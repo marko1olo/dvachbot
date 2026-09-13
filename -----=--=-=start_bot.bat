@@ -17,7 +17,12 @@ echo Close this window to stop the whole bot tree.
 echo stop_bot.bat is only a fallback for a stuck hidden process.
 echo ======================================================
 
-python -X utf8 -u bot_watchdog.py
+if exist "venv\Scripts\python.exe" (
+    "venv\Scripts\python.exe" -X utf8 -u bot_watchdog.py
+) else (
+    python -X utf8 -u bot_watchdog.py
+)
+set "WATCHDOG_EXIT=%ERRORLEVEL%"
 
 if exist bot.stop (
     echo.
@@ -28,8 +33,17 @@ if exist bot.stop (
     exit /b 0
 )
 
+if "%WATCHDOG_EXIT%"=="0" (
+    echo.
+    echo [INFO] Bot Supervisor exited cleanly (code 0).
+    echo Check logs\bot_supervisor.log if another instance is already running.
+    echo Press any key to close window...
+    pause >nul
+    exit /b 0
+)
+
 echo.
-echo [WARNING] Supervisor/Bot stopped. Auto-restarting in 3 seconds...
+echo [WARNING] Supervisor/Bot stopped (code %WATCHDOG_EXIT%). Auto-restarting in 3 seconds...
 echo (To completely stop the bot, create 'bot.stop' or close this console window)
 timeout /t 3 /nobreak >nul
 goto loop
