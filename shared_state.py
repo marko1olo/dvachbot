@@ -996,6 +996,7 @@ class NewPostParams:
     is_shadow_muted: bool
     stream: str = 'ru'
     reply_to_message_id: int | None = None
+    chat_type: str = 'private'
 
 STOP_WORDS = set([
     'и', 'в', 'во', 'не', 'что', 'он', 'на', 'я', 'с', 'со', 'как', 'а', 'то',

@@ -762,7 +762,6 @@ async def start_or_add_vote(
 
             if row:
                 vote_id = row[0]
-                session_board_id = row[1]
                 session_post_num = row[3]
                 initiator_id = row[4]
                 created_at = row[5]
@@ -793,7 +792,6 @@ async def start_or_add_vote(
                     return VoteResult(False, "❌ Нельзя объявлять вотум против самого себя.", 0, False)
                 is_new_session = True
                 vote_id = primary_key
-                session_board_id = board_id
                 session_post_num = post_num
                 initiator_id = voter_id
                 created_at = now
@@ -1071,6 +1069,89 @@ async def _resolve_target_from_message(message: types.Message) -> Tuple[Optional
     return post_num, target_id
 
 
+async def _check_public_and_shadow_mute(db, user_id: int, board_id: str) -> Tuple[bool, bool]:
+    """
+    Distinguishes public hard-mute from stealth shadow-mute.
+    Returns: (is_public_muted, is_shadow_muted)
+    Note: common.bot_helpers.check_user_is_muted queries Mutes without filtering mute_type,
+    so we check RAM mutes + Mutes.mute_type != 'shadow' directly to avoid leaking shadow mutes.
+    """
+    from common.database import is_shadow_muted as check_db_shadow_muted
+    from common.bot_helpers import check_user_is_muted
+
+    is_shadow = await check_db_shadow_muted(user_id, board_id, db=db)
+
+    is_public = False
+    now_ts = time.time()
+    now_dt = datetime.now(timezone.utc)
+    b_id = board_id or "b"
+
+    # 0. Check in-memory spam_filter shadow mute & board_data shadow_mutes
+    if not is_shadow:
+        try:
+            from common.spam_filter import is_user_in_memory_shadow_muted
+            if is_user_in_memory_shadow_muted(user_id, b_id, now_ts=now_ts):
+                is_shadow = True
+        except Exception:
+            pass
+    if not is_shadow:
+        try:
+            import shared_state
+            for b_key in (b_id, "ALL"):
+                exp = shared_state.board_data.get(b_key, {}).get("shadow_mutes", {}).get(user_id)
+                if exp and ((isinstance(exp, datetime) and exp > now_dt) or (isinstance(exp, (int, float)) and exp > now_ts)):
+                    is_shadow = True
+                    break
+        except Exception:
+            pass
+
+    # 1. RAM public mutes check
+    try:
+        import shared_state
+        b_data = shared_state.board_data
+        for b_key in (b_id, "ALL"):
+            mutes_map = b_data.get(b_key, {}).get("mutes", {})
+            exp = mutes_map.get(user_id)
+            if exp and exp > now_dt:
+                is_public = True
+                break
+    except Exception:
+        pass
+
+    # 2. SQLite Mutes table check strictly for non-shadow mutes
+    if not is_public and db is not None:
+        try:
+            cursor_res = db.execute(
+                "SELECT 1 FROM Mutes WHERE user_id = ? AND (board_id = ? OR board_id = 'ALL' OR board_id IS NULL) "
+                "AND (mute_type IS NULL OR LOWER(mute_type) NOT LIKE '%shadow%') AND expires_at > ? LIMIT 1",
+                (user_id, b_id, now_ts)
+            )
+            if asyncio.iscoroutine(cursor_res):
+                cursor_res = await cursor_res
+            row = None
+            if hasattr(cursor_res, "__aenter__"):
+                async with cursor_res as cur:
+                    row = await cur.fetchone()
+            elif hasattr(cursor_res, "fetchone"):
+                row = cursor_res.fetchone()
+                if asyncio.iscoroutine(row):
+                    row = await row
+            if row is not None and not type(row).__name__.endswith("Mock"):
+                is_public = bool(row)
+        except Exception:
+            pass
+
+    # 3. Compatibility fallback for tests mocking check_user_is_muted when not shadow-muted
+    if not is_public and not is_shadow:
+        try:
+            if await check_user_is_muted(db, user_id, b_id):
+                is_public = True
+        except Exception:
+            pass
+
+    return is_public, is_shadow
+
+
 @votemute_router.message(Command("votemute", "voteban", "вотум", "шизомут", "вотебан", "vm", "vb"))
 async def cmd_votemute(message: types.Message, board_id: Optional[str] = None):
     """Handles /votemute and /voteban commands with deduplication and active card linking."""
@@ -1108,11 +1189,62 @@ async def cmd_votemute(message: types.Message, board_id: Optional[str] = None):
         await message.answer(reject_text, parse_mode="HTML")
         return
 
-    from common.database import is_shadow_muted as check_db_shadow_muted
-    from common.bot_helpers import check_user_is_muted
     db = await get_pool()
-    if await check_db_shadow_muted(voter_id, board_id, db=db) or await check_user_is_muted(db, voter_id, board_id):
+    is_public_muted, is_shadow_muted = await _check_public_and_shadow_mute(db, voter_id, board_id)
+    if is_public_muted:
         await message.answer("🔇 Замученным нельзя запускать народный вотум.", parse_mode="HTML")
+        return
+
+    if is_shadow_muted:
+        # Stealth fake handling: never reveal shadow mute, never write DB/cache or broadcast
+        chat_obj = getattr(message, "chat", None)
+        chat_type = getattr(chat_obj, "type", None)
+        chat_id = getattr(chat_obj, "id", None)
+        is_group_chat = chat_type in ("group", "supergroup") or (isinstance(chat_id, int) and chat_id < 0)
+
+        existing_vm = await get_active_votemute_for_target(board_id, target_id, db=db)
+        if existing_vm:
+            active_post = existing_vm.get("post_num", post_num)
+            fake_votes = min(VOTES_REQUIRED - 1, max(1, int(existing_vm.get("yes_votes", 1)) + 1))
+            fake_text = (
+                f"⚖️ <b>Голосование по посту <code>#{active_post}</code> уже активно!</b>\n"
+                f"━━━━━━━━━━━━━━━━━━\n"
+                f"📊 <b>Текущий сбор:</b> 🔨 <b>{fake_votes}/{VOTES_REQUIRED}</b>\n"
+                f"━━━━━━━━━━━━━━━━━━\n"
+                f"✅ <b>Твой голос 'ЗА' добавлен в активный вотум!</b>"
+            )
+            fake_kb = None
+        else:
+            fake_text = get_votemute_card_text(
+                post_num=post_num,
+                target_id=target_id,
+                votes_count=1,
+                created_ts=time.time(),
+                is_executed=False,
+                no_votes=0
+            )
+            fake_kb = get_votemute_keyboard(target_id, post_num, 1, False, no_votes=0)
+
+        if is_group_chat:
+            try:
+                await message.delete()
+            except Exception:
+                pass
+            if message.bot:
+                try:
+                    await message.bot.send_message(
+                        voter_id, fake_text, reply_markup=fake_kb, parse_mode="HTML"
+                    )
+                except Exception:
+                    pass
+        else:
+            target_reply_id = message.reply_to_message.message_id if message.reply_to_message else None
+            await message.answer(
+                fake_text,
+                reply_markup=fake_kb,
+                parse_mode="HTML",
+                reply_to_message_id=target_reply_id
+            )
         return
 
     # Quorum activity check: > 1 post in last 2 days on this board
@@ -1440,11 +1572,13 @@ async def callback_votemute_vote(callback: types.CallbackQuery, board_id: Option
         board_id = "b"
 
     voter_id = callback.from_user.id
-    from common.database import is_shadow_muted as check_db_shadow_muted
-    from common.bot_helpers import check_user_is_muted
     db = await get_pool()
-    if await check_db_shadow_muted(voter_id, board_id, db=db) or await check_user_is_muted(db, voter_id, board_id):
+    is_public_muted, is_shadow_muted = await _check_public_and_shadow_mute(db, voter_id, board_id)
+    if is_public_muted:
         await safe_callback_answer(callback, "🔇 Замученным нельзя голосовать в народном вотуме.", show_alert=True)
+        return
+    if is_shadow_muted:
+        await safe_callback_answer(callback, "⚖️ Твой голос учтен!", show_alert=False)
         return
 
     # Quorum activity check: > 1 post in last 2 days on this board

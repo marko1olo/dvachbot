@@ -351,7 +351,7 @@ MIN_PROVIDER_INTERVAL: dict[str, float] = {
 }
 
 def _get_provider_lock(provider: str) -> asyncio.Lock:
-    global _PROVIDER_LOCKS, _PROVIDER_LOCKS_LOOP
+    global _PROVIDER_LOCKS_LOOP
     try:
         current_loop = asyncio.get_running_loop()
     except RuntimeError:
@@ -840,7 +840,6 @@ async def _summarize_inner(prompt: str, text_dump: str, hf_token: str | None = N
     import time
     now_ts = time.time()
     skip_providers: set[str] = set()
-    provider_safety_count: dict[str, int] = {}
     provider_model_counts: dict[str, int] = {}
     for _, _prov in models_cascade:
         provider_model_counts[_prov] = provider_model_counts.get(_prov, 0) + 1
@@ -1392,18 +1391,27 @@ class TelegraphHTMLParser(HTMLParser):
         tag = tag.lower()
         if tag not in self.allowed_tags:
             return
-        
+
+        if tag == "br":
+            self.stack[-1]["children"].append({"tag": "br"})
+            return
+
         node = {"tag": tag}
         if attrs:
-            node["attrs"] = {name: val for name, val in attrs if val is not None}
+            if tag == "a":
+                safe_attrs = {name: val for name, val in attrs if name == "href" and val is not None}
+                if safe_attrs:
+                    node["attrs"] = safe_attrs
+            else:
+                node["attrs"] = {name: val for name, val in attrs if val is not None}
         node["children"] = []
-        
+
         self.stack[-1]["children"].append(node)
         self.stack.append(node)
 
     def handle_endtag(self, tag):
         tag = tag.lower()
-        if tag not in self.allowed_tags:
+        if tag not in self.allowed_tags or tag == "br":
             return
         
         temp = []

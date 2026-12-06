@@ -238,7 +238,6 @@ def draw_leaderboard_card(data: LeaderboardData) -> io.BytesIO:
         bg_top = (15, 17, 24)
         bg_bot = (10, 12, 18)
         accent_color = (250, 180, 20)      # Rich Amber Gold
-        accent_glow = (250, 180, 20, 30)
         card_fill = (22, 26, 36)
         card_stroke = (45, 54, 75)
         badge_bg = (40, 32, 12)
@@ -247,7 +246,6 @@ def draw_leaderboard_card(data: LeaderboardData) -> io.BytesIO:
         bg_top = (12, 18, 28)
         bg_bot = (8, 12, 20)
         accent_color = (20, 200, 240)      # Cyber Cyan
-        accent_glow = (20, 200, 240, 30)
         card_fill = (18, 25, 42)
         card_stroke = (35, 50, 80)
         badge_bg = (12, 35, 48)
@@ -256,7 +254,6 @@ def draw_leaderboard_card(data: LeaderboardData) -> io.BytesIO:
         bg_top = (28, 16, 12)
         bg_bot = (16, 10, 8)
         accent_color = (255, 90, 30)       # Toxic Flame Orange
-        accent_glow = (255, 90, 30, 35)
         card_fill = (38, 22, 16)
         card_stroke = (75, 42, 28)
         badge_bg = (48, 24, 12)
@@ -265,7 +262,6 @@ def draw_leaderboard_card(data: LeaderboardData) -> io.BytesIO:
         bg_top = (22, 14, 26)
         bg_bot = (14, 8, 18)
         accent_color = (245, 80, 160)      # Neon Magenta
-        accent_glow = (245, 80, 160, 30)
         card_fill = (28, 20, 36)
         card_stroke = (65, 42, 80)
         badge_bg = (45, 18, 40)

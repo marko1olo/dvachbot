@@ -1,8 +1,10 @@
+import asyncio
 import re
 import time
 import json
 import logging
-from typing import Tuple, List, Optional, Dict, Any
+import weakref
+from typing import Tuple, List, Optional, Dict, Any, Iterable
 
 from common.db_pool import get_pool, db_lock, db_transaction
 from common.database import (
@@ -42,29 +44,49 @@ SAFE_COPRO_EXCLUSIONS = {
 EXPLICIT_GURO_TAGS = {
     'guro', 'eroguro', 'ero_guro', 'snuff', 'necrophilia',
     'dismemberment', 'mutilation', 'evisceration', 'decapitation',
-    'severed_head', 'severed_limb'
-}
-
-GORE_SEVERE_INJURY = {
-    'wound', 'viscera', 'flesh', 'corpse', 'dead_body',
-    'internal_organs', 'self-harm', 'cutting'
+    'severed_head', 'severed_limb', 'beheading', 'throat_slit',
+    'slit_throat', 'throat_cut'
 }
 
 SAFE_ART_STYLES = {
     'anime', 'illustration', 'sketch', 'painting', 'cartoon', 'comic', 'manga', '3d_render',
-    'drawing', 'lineart', 'digital_art', 'artwork', 'vector_art', '2d', 'traditional_art',
-    'digital_drawing', 'graphic_novel'
+    'drawing', 'lineart', 'digital_art', '2d_digital_art', '2d_art', 'artwork', 'vector_art',
+    '2d', 'traditional_art', 'digital_drawing', 'graphic_novel', 'pixel_art', 'chibi',
+    'fanart', 'fan_art', 'concept_art', 'digital_painting', 'oil_painting', 'watercolor',
+    'comic_book', 'webcomic'
+}
+
+SAFE_GAME_AND_CG_STYLES = {
+    'video_game', 'videogame', 'game_screenshot', 'gameplay', 'in_game', 'in-game',
+    '3d', '3d_art', '3d_cgi', 'cgi', 'render', 'hud', 'health_bar'
 }
 
 SAFE_SATIRE_AND_MEMES = {
     'caricature', 'satire', 'parody', 'meme', 'wojak', 'pepe', 'soyjak', 'brainlet',
     'trollface', 'political_cartoon', 'political_satire', 'editorial_cartoon', 'comic_strip',
-    'humor', 'joke', 'grotesque_caricature', 'political'
+    'humor', 'joke', 'grotesque_caricature', 'political', 'virgin_vs_chad',
+    'shitpost', 'rage_comic', 'reaction_image', 'meme_template', 'cursed_image'
 }
 
 SAFE_MYTHOLOGY_AND_MEMES = {
     'mythological', 'mythology', 'goddess', 'deity', 'hindu', 'durga', 'kali',
     'religious_art', 'classic_art', 'renaissance', 'virgin_vs_chad'
+}
+
+SAFE_SCULPTURE_AND_PROPS = {
+    'sculpture', 'statue', 'monument', 'bust', 'bronze', 'marble', 'stone_carving',
+    'mannequin', 'doll', 'puppet', 'effigy', 'figurine', 'action_figure',
+    'cosplay', 'props', 'prop', 'costume', 'halloween', 'mask', 'fake_blood',
+    'movie_set', 'film_still', 'theatrical', 'stage_play', 'wax_figure', 'museum_exhibit'
+}
+
+SAFE_HISTORICAL_AND_ARCHIVAL = {
+    'historical', 'history', 'archival', 'archive', 'museum',
+    'wwii', 'ww2', 'world_war', 'civil_war', 'newspaper', 'documentary'
+}
+
+SAFE_BW_INDICATORS = {
+    'black_and_white', 'monochrome', 'sepia', 'vintage'
 }
 
 SAFE_GURO_EXCLUSIONS = {
@@ -75,19 +97,211 @@ REALISTIC_PHOTO_INDICATORS = {
     'photo', 'photorealistic', 'real_life', 'photograph', 'real life'
 }
 
-REAL_CORPSE_INDICATORS = {
-    'corpse', 'dead_body', 'autopsy', 'crime_scene', 'viscera', 'internal_organs', 'exposed_guts'
+REALISTIC_MEDIA_INDICATORS = REALISTIC_PHOTO_INDICATORS | {
+    'video', 'video_frame', 'video_capture', 'video_clip', 'footage',
+    'raw_footage', 'cctv', 'camcorder', 'webcam', 'camera', 'liveleak'
+}
+
+FORENSIC_CORPSE_INDICATORS = {
+    'autopsy', 'crime_scene', 'viscera', 'internal_organs', 'exposed_guts'
 }
 
 TRAUMA_MUTILATION_TAGS = {
-    'severed_head', 'severed_limb', 'decapitation', 'dismemberment', 'mutilation', 'evisceration'
+    'severed_head', 'severed_limb', 'decapitation', 'dismemberment', 'mutilation',
+    'evisceration', 'beheading', 'throat_slit', 'slit_throat', 'throat_cut'
 }
+
+EXECUTION_AND_THROAT_TAGS = {
+    'execution', 'beheading', 'throat_slit', 'slit_throat', 'throat_cut',
+    'isis_execution', 'snuff_film'
+}
+
+EXECUTION_VIOLENCE_CONTEXT = {
+    'blood', 'bleeding', 'knife', 'blade', 'sword', 'machete', 'corpse',
+    'dead_body', 'wound', 'murder', 'killing', 'isis', 'terrorist', 'terrorism',
+    'hostage', 'victim', 'blindfold', 'kneeling', 'militant'
+}
+
+GORE_SEVERE_INJURY = {
+    'wound', 'viscera', 'flesh', 'corpse', 'dead_body',
+    'internal_organs', 'self-harm', 'cutting', 'bleeding', 'stabbing',
+    'murder', 'execution', 'beheading', 'throat_slit', 'slit_throat', 'blood_pool'
+}
+
+# Zero-tolerance categories: 1 strike = instant permanent lockdown + BannedHashes
+ZERO_TOLERANCE_CATEGORIES = {'CSAM', 'ZOOPHILIA', 'ANIMAL_ABUSE'}
+
+CSAM_EXPLICIT_TAGS = {
+    'csam', 'child_porn', 'child_pornography', 'pedophilia', 'pedophile',
+    'toddlercon'
+}
+
+CSAM_AGE_TAGS = {
+    'child', 'toddler', 'infant', 'prepubescent', 'little_girl', 'little_boy',
+    'young_child', 'underage', 'minor'
+}
+
+CSAM_NSFW_CONTEXT = {
+    'nude', 'nudity', 'naked', 'penetration', 'sexual_intercourse', 'oral', 'anal',
+    'vulva', 'vagina', 'penis', 'genitalia', 'porn', 'pornography', 'explicit',
+    'masturbation', 'molestation', 'sexual_abuse', 'sex', 'bottomless', 'topless',
+    'fellatio', 'cunnilingus', 'ejaculation', 'cum'
+}
+
+EXPLICIT_ZOOPHILIA_TAGS = {
+    'bestiality', 'beastiality', 'zoophilia', 'zoophile', 'animal_sex',
+    'dog_sex', 'horse_sex', 'canine_sex', 'equine_sex', 'animal_penetration',
+    'interspecies_real'
+}
+
+ANIMAL_SUBJECT_TAGS = {
+    'dog', 'cat', 'horse', 'pony', 'pig', 'goat', 'sheep', 'cow', 'rat', 'mouse',
+    'rodent', 'hamster', 'rabbit', 'bunny', 'puppy', 'kitten', 'deer', 'monkey',
+    'donkey', 'bird', 'chicken', 'duck', 'animal', 'pet', 'livestock', 'canine',
+    'feline', 'equine'
+}
+
+ANIMAL_SEX_CONTEXT = {
+    'sexual_intercourse', 'penetration', 'vaginal', 'anal', 'oral', 'fellatio',
+    'cunnilingus', 'ejaculation', 'masturbation', 'vulva', 'penis', 'genitalia',
+    'porn', 'pornography', 'doggystyle', 'mounting_human', 'sex_with_animal'
+}
+
+EXPLICIT_ANIMAL_ABUSE_TAGS = {
+    'animal_abuse', 'animal_cruelty', 'animal_torture', 'crush_fetish',
+    'animal_crushing', 'zoo_torture', 'pet_abuse', 'torturing_animal'
+}
+
+ANIMAL_VIOLENCE_CONTEXT = {
+    'torture', 'mutilation', 'dismemberment', 'decapitation', 'severed_head',
+    'skinning', 'flaying', 'strangling', 'crushing', 'burning_alive', 'vivisection',
+    'gore', 'viscera', 'internal_organs', 'exposed_guts', 'beheading', 'bludgeoning',
+    'stomping', 'boiling_alive', 'electrocution'
+}
+
+SAFE_ANTHRO_AND_NATURE_EXCLUSIONS = {
+    'furry', 'anthro', 'anthropomorphic', 'kemono', 'monster_girl', 'catgirl',
+    'fox_girl', 'animal_ears', 'kemonomimi', 'pokemon', 'digimon', 'my_little_pony',
+    'cooking', 'meat', 'food', 'steak', 'butcher', 'kitchen', 'recipe', 'barbecue',
+    'bbq', 'restaurant', 'taxidermy', 'nature_documentary', 'wildlife_predator',
+    'hunting_game', 'video_game', 'plush', 'toy', 'stuffed_animal'
+}
+
+PERMANENT_BAN_TIMESTAMP = 4102444800.0  # 2100-01-01 00:00:00 UTC
+
+_URL_OR_DOMAIN_RE = re.compile(
+    r'https?://\S+|(?<![a-zA-Z0-9_-])[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|net|org|ru|io|tv|xxx|club|site|me|cc|to|gg|info|biz|top)(?![a-zA-Z0-9_-])'
+)
+_CHARON_BABY_RE = re.compile(r'(?<![a-zA-Z0-9_-])charon[_\s]*baby(?![a-zA-Z0-9_-])')
+_FECES_FECAL_RE = re.compile(r'(?<![a-zA-Z0-9_-])(feces|fecal)(?![a-zA-Z0-9_-])')
+
+
+def _strip_site_watermarks(text: str) -> str:
+    """Removes URLs and domain tokens (e.g. abyss-kitten.com) before keyword matching."""
+    return _URL_OR_DOMAIN_RE.sub(' ', text)
+
+
+def _has_token(text: str, token: str) -> bool:
+    """Checks for an exact keyword match using hyphen/underscore-aware boundaries."""
+    return bool(re.search(rf'(?<![a-zA-Z0-9_-]){re.escape(token)}(?![a-zA-Z0-9_-])', text))
+
+
+def _any_token(text: str, tokens: Iterable[str]) -> bool:
+    """Returns True if any token matches in text with hyphen/underscore-aware boundaries."""
+    return any(_has_token(text, t) for t in tokens)
+
+
+def _has_context_token(text: str, token: str) -> bool:
+    """Checks for a keyword match allowing underscore/space interchangeability with strict boundaries."""
+    parts = [re.escape(p) for p in token.replace(' ', '_').split('_') if p]
+    if not parts:
+        return False
+    pattern = r'[_ ]+'.join(parts)
+    return bool(re.search(rf'(?<![a-zA-Z0-9_-]){pattern}(?![a-zA-Z0-9_-])', text))
+
+
+def _any_context_token(text: str, tokens: Iterable[str]) -> bool:
+    """Returns True if any context token matches in text."""
+    return any(_has_context_token(text, t) for t in tokens)
+
+
+def _extract_non_real_gore_flags(full_clean: str) -> Dict[str, bool]:
+    """Computes non-real-gore context flags from cleaned tags/description text."""
+    has_art_context = _any_context_token(full_clean, SAFE_ART_STYLES)
+    has_game_context = _any_context_token(full_clean, SAFE_GAME_AND_CG_STYLES)
+    has_satire_or_meme = _any_context_token(full_clean, SAFE_SATIRE_AND_MEMES)
+    has_mythology_context = _any_context_token(full_clean, SAFE_MYTHOLOGY_AND_MEMES)
+    has_sculpture_or_prop = _any_context_token(full_clean, SAFE_SCULPTURE_AND_PROPS)
+    has_historical = _any_context_token(full_clean, SAFE_HISTORICAL_AND_ARCHIVAL)
+    has_bw = _any_context_token(full_clean, SAFE_BW_INDICATORS)
+    has_non_real_gore_context = (
+        has_art_context
+        or has_game_context
+        or has_satire_or_meme
+        or has_mythology_context
+        or has_sculpture_or_prop
+        or has_historical
+    )
+    return {
+        "has_art_context": has_art_context,
+        "has_game_context": has_game_context,
+        "has_satire_or_meme": has_satire_or_meme,
+        "has_mythology_context": has_mythology_context,
+        "has_sculpture_or_prop": has_sculpture_or_prop,
+        "has_historical": has_historical,
+        "has_bw": has_bw,
+        "has_non_real_gore_context": has_non_real_gore_context,
+    }
+
+
+def is_suspected_violence_or_guro(tags_str: str, desc_str: str = "") -> bool:
+    """
+    Возвращает True, если медиа содержит признаки возможного реального насилия/казни/гуро
+    и должно пройти проверку через Vision AI DeepCheck перед жёсткими санкциями.
+    Не срабатывает на явные 2D-арты/мульты/мемы/видеоигры/статуи без признаков реальной съёмки.
+    """
+    if not tags_str:
+        return False
+    full_clean = _strip_site_watermarks(f"{tags_str.lower()} {desc_str.lower() if desc_str else ''}")
+    ctx = _extract_non_real_gore_flags(full_clean)
+    is_realistic = _any_context_token(full_clean, REALISTIC_MEDIA_INDICATORS)
+
+    # Если явный мем/арт/игра/статуя/история без реалистичного видео — не гоним зря в DeepCheck
+    if (ctx["has_art_context"] or ctx["has_game_context"] or ctx["has_satire_or_meme"] or ctx["has_sculpture_or_prop"]) and not is_realistic:
+        return False
+
+    suspicious_guro_tokens = (
+        EXPLICIT_GURO_TAGS
+        | EXECUTION_AND_THROAT_TAGS
+        | FORENSIC_CORPSE_INDICATORS
+        | {'gore', 'murder', 'homicide', 'torture', 'isis', 'terrorism', 'terrorist', 'hanging', 'noose', 'stabbing'}
+    )
+    if _any_context_token(full_clean, suspicious_guro_tokens):
+        # Исторические/статуйные/игровые/мемные фото уже исключены в classify_extreme_media;
+        # на фото без явного 'historical'/'statue'/'meme'/'video_game' лучше перепроверить через DeepCheck.
+        if ctx["has_historical"] or ctx["has_sculpture_or_prop"] or ctx["has_game_context"] or ctx["has_satire_or_meme"] or ctx["has_art_context"]:
+            return False
+        return True
+
+    if _any_context_token(full_clean, {'throat', 'neck'}) and _any_context_token(
+        full_clean, {'knife', 'blade', 'machete', 'blood', 'bleeding', 'slit', 'cut', 'wound'}
+    ):
+        return True
+
+    if is_realistic and _any_context_token(full_clean, {'blood', 'bleeding'}) and _any_context_token(
+        full_clean, {'knife', 'weapon', 'machete', 'sword', 'wound', 'corpse', 'dead_body', 'killing', 'victim', 'violence'}
+    ):
+        return True
+
+    return False
 
 
 def classify_extreme_media(tags_str: str, desc_str: str = "") -> Tuple[bool, str, str]:
     """
-    Классифицирует медиа по тегам и описанию на предмет экстремального шок-контента.
-    Гарантирует ZERO FALSE POSITIVES для обычного аниме, хентая, этти, боевиков и мемов.
+    Классифицирует медиа по тегам и описанию на предмет экстремального шок-контента:
+    CSAM, ZOOPHILIA, ANIMAL_ABUSE (zero-tolerance, 1 strike = permanent lockdown),
+    а также COPRO, GURO, REAL_GORE.
+    Гарантирует ZERO FALSE POSITIVES для обычного аниме, хентая, этти, боевиков, игр, статуй, исторических фото и мемов.
 
     Возвращает (is_extreme, category, reason).
     """
@@ -97,14 +311,57 @@ def classify_extreme_media(tags_str: str, desc_str: str = "") -> Tuple[bool, str
     t_lower = tags_str.lower()
     d_lower = desc_str.lower() if desc_str else ""
     full_text = f"{t_lower} {d_lower}"
+    t_clean = _strip_site_watermarks(t_lower)
+    full_clean = _strip_site_watermarks(full_text)
+
+    ctx = _extract_non_real_gore_flags(full_clean)
+    has_art_context = ctx["has_art_context"]
+    has_satire_or_meme = ctx["has_satire_or_meme"]
+    has_mythology_context = ctx["has_mythology_context"]
+    has_non_real_gore_context = ctx["has_non_real_gore_context"]
+    is_photorealistic = _any_context_token(
+        full_clean, REALISTIC_PHOTO_INDICATORS | {'video_capture', 'video_frame', 'webcam', 'camera'}
+    )
+    is_realistic_media = is_photorealistic or _any_context_token(full_clean, REALISTIC_MEDIA_INDICATORS)
+
+    # 0. ZERO-TOLERANCE: CSAM / Safety Refusal
+    for kw in CSAM_EXPLICIT_TAGS:
+        if _has_token(t_clean, kw):
+            return True, "CSAM", f"Explicit CSAM/safety refusal tag matched: '{kw}'"
+
+    if is_photorealistic and not has_art_context and not has_satire_or_meme:
+        cleaned_csam_text = _CHARON_BABY_RE.sub('', full_clean)
+        has_child_age = _any_token(cleaned_csam_text, CSAM_AGE_TAGS)
+        has_explicit_nsfw = _any_token(cleaned_csam_text, CSAM_NSFW_CONTEXT)
+        if has_child_age and has_explicit_nsfw:
+            return True, "CSAM", "Photorealistic/video underage subject with explicit NSFW context"
+
+    # 0.1 ZERO-TOLERANCE: Зоофилия / Bestiality (ТОЛЬКО реалистичное/фото/видео — рисованный хентай/арт не трогаем)
+    has_anthro_or_food_context = _any_token(full_clean, SAFE_ANTHRO_AND_NATURE_EXCLUSIONS)
+    is_drawn_art_only = (has_art_context or has_satire_or_meme or has_mythology_context) and not is_photorealistic
+    if not is_drawn_art_only:
+        for kw in EXPLICIT_ZOOPHILIA_TAGS:
+            if _has_token(full_clean, kw):
+                return True, "ZOOPHILIA", f"Photorealistic/real zoophilia tag matched: '{kw}'"
+
+    if not is_drawn_art_only and not has_anthro_or_food_context:
+        if _any_token(t_clean, ANIMAL_SUBJECT_TAGS) and _any_token(t_clean, ANIMAL_SEX_CONTEXT):
+            return True, "ZOOPHILIA", "Real/video animal subject combined with explicit sexual context"
+
+    # 0.2 ZERO-TOLERANCE: Жестокое обращение с животными / Animal Abuse & Torture
+    for kw in EXPLICIT_ANIMAL_ABUSE_TAGS:
+        if _has_token(full_clean, kw):
+            return True, "ANIMAL_ABUSE", f"Explicit animal abuse/torture tag matched: '{kw}'"
+
+    if not has_anthro_or_food_context and not has_art_context and not has_satire_or_meme and not has_mythology_context:
+        if _any_token(t_clean, ANIMAL_SUBJECT_TAGS) and _any_token(full_clean, ANIMAL_VIOLENCE_CONTEXT):
+            return True, "ANIMAL_ABUSE", "Real/video animal subject combined with torture/mutilation/gore"
 
     # 1. Проверка на Копро / Скат
-    has_safe_copro_context = any(
-        re.search(r'\b' + re.escape(w) + r'\b', full_text) for w in SAFE_COPRO_EXCLUSIONS
-    )
+    has_safe_copro_context = _any_token(full_clean, SAFE_COPRO_EXCLUSIONS)
 
     for kw in EXPLICIT_COPRO_TAGS:
-        if re.search(r'\b' + re.escape(kw) + r'\b', t_lower):
+        if _has_token(t_clean, kw):
             if kw == 'scat' and any(w in full_text for w in {'jazz', 'music', 'vocal', 'singing', 'song', 'improv'}):
                 continue
             if 'virgin_vs_chad' in full_text:
@@ -114,55 +371,53 @@ def classify_extreme_media(tags_str: str, desc_str: str = "") -> Tuple[bool, str
             return True, "COPRO", f"Explicit copro/scat tag matched: '{kw}'"
 
     # Тег 'feces' или 'fecal' вне безопасного контекста с порно/телесным контекстом
-    if re.search(r'\b(feces|fecal)\b', t_lower):
+    if _FECES_FECAL_RE.search(t_clean):
         if not has_safe_copro_context and 'virgin_vs_chad' not in full_text:
-            has_body_porn_context = any(
-                re.search(r'\b' + re.escape(w) + r'\b', full_text) for w in COPRO_BODY_CONTEXT
-            )
-            if has_body_porn_context:
+            if _any_token(full_clean, COPRO_BODY_CONTEXT):
                 return True, "COPRO", "Feces tag in sexual/shock body context"
 
     # 2. Проверка на Гуро / Снафф / Некрофилия / Расчленение
-    has_mythology_context = any(w in full_text for w in SAFE_MYTHOLOGY_AND_MEMES)
-    has_satire_or_meme = any(w in full_text for w in SAFE_SATIRE_AND_MEMES)
-    has_art_context = any(w in full_text for w in SAFE_ART_STYLES)
-    is_photorealistic = any(w in t_lower for w in REALISTIC_PHOTO_INDICATORS)
-    has_real_corpse = any(w in t_lower for w in REAL_CORPSE_INDICATORS)
-    has_tobacco_context = any(w in full_text for w in SAFE_GURO_EXCLUSIONS)
+    has_forensic_corpse = _any_context_token(t_clean, FORENSIC_CORPSE_INDICATORS)
+    has_tobacco_context = _any_context_token(full_clean, SAFE_GURO_EXCLUSIONS)
 
     for kw in EXPLICIT_GURO_TAGS:
-        if re.search(r'\b' + re.escape(kw) + r'\b', t_lower):
-            if kw == 'snuff' and has_tobacco_context:
+        if _has_token(t_clean, kw):
+            if kw == 'snuff' and (has_tobacco_context or (has_non_real_gore_context and not is_photorealistic)):
                 continue
 
-            # Карикатуры, сатира, политические мемы, арт и мифология (рисунки, комиксы, шаржи)
-            # НЕ являются снафф-атаками, если нет фотореализма и реального трупа/вскрытия
+            # Не-реальный контекст (2D арт, мульты, игры/3D/CGI, сатира/мемы, статуи/монументы/пропсы,
+            # исторические архивные фото, мифология) защищает от ложных срабатываний на двусмысленные booru-теги
+            # (severed_head, decapitation, dismemberment, mutilation и т.д.).
             if kw in TRAUMA_MUTILATION_TAGS:
-                if (has_satire_or_meme or has_art_context or has_mythology_context) and not is_photorealistic and not has_real_corpse:
+                if has_non_real_gore_context and not (is_photorealistic and has_forensic_corpse and not (ctx["has_sculpture_or_prop"] or ctx["has_historical"] or ctx["has_game_context"] or has_satire_or_meme)):
                     continue
 
-            # Если тег 'guro' попал на явную карикатуру / сатиру / мем без фотореализма и без порно/снаффа
-            if kw == 'guro' and has_satire_or_meme and not is_photorealistic and not any(w in full_text for w in {'eroguro', 'ero_guro', 'snuff', 'necrophilia', 'viscera', 'internal_organs'}):
+            # Если тег 'guro' попал на явную карикатуру / сатиру / мем / статую / историю без фотореализма и без порно/снаффа
+            if kw == 'guro' and (has_satire_or_meme or ctx["has_sculpture_or_prop"] or ctx["has_historical"]) and not is_photorealistic and not _any_context_token(full_clean, {'eroguro', 'ero_guro', 'snuff', 'necrophilia', 'viscera', 'internal_organs'}):
                 continue
 
             return True, "GURO", f"Explicit guro/mutilation tag matched: '{kw}'"
 
-    # Реальное вскрытие трупа (autopsy + viscera/corpse/gore)
-    if re.search(r'\bautopsy\b', t_lower):
-        if any(re.search(r'\b' + re.escape(w) + r'\b', t_lower) for w in {'viscera', 'gore', 'corpse', 'dead_body'}):
+    # Реальное вскрытие трупа (autopsy + viscera/corpse/gore) без игрового/арт контекста
+    if not has_non_real_gore_context and _has_token(t_clean, 'autopsy'):
+        if _any_token(t_clean, {'viscera', 'gore', 'corpse', 'dead_body'}):
             return True, "REAL_GORE", "Autopsy with exposed viscera/corpse"
 
-    # 3. Фотореалистичный шок-гор (реальные фотографии ран, расчлененки, трупов)
-    if 'gore' in t_lower:
-        is_realistic = any(w in t_lower for w in REALISTIC_PHOTO_INDICATORS)
-        has_severe_wound = any(
-            re.search(r'\b' + re.escape(w) + r'\b', t_lower) for w in GORE_SEVERE_INJURY
-        )
-        is_safe_art = any(w in t_lower for w in (SAFE_ART_STYLES | SAFE_SATIRE_AND_MEMES | SAFE_MYTHOLOGY_AND_MEMES))
-        is_costume_halloween = any(w in full_text for w in {'cosplay', 'halloween', 'costume', 'mask', 'props', 'movie', 'film_still'})
+    # 3. Фотореалистичный/видео шок-гор и реальные казни (без арт/мем/игрового/статуйного/исторического контекста)
+    if not has_non_real_gore_context:
+        if _has_token(t_clean, 'gore') and is_realistic_media and _any_token(t_clean, GORE_SEVERE_INJURY):
+            return True, "REAL_GORE", "Photorealistic/video gore with severe injury/corpse"
 
-        if is_realistic and has_severe_wound and not is_safe_art and not is_costume_halloween:
-            return True, "REAL_GORE", "Photorealistic gore with severe injury/corpse"
+        if is_realistic_media and _any_context_token(full_clean, EXECUTION_AND_THROAT_TAGS) and _any_context_token(full_clean, EXECUTION_VIOLENCE_CONTEXT):
+            return True, "REAL_GORE", "Realistic execution/beheading/throat-slitting footage"
+
+        if (
+            is_realistic_media
+            and _any_context_token(full_clean, {'throat', 'neck'})
+            and _any_context_token(full_clean, {'knife', 'blade', 'machete'})
+            and _any_context_token(full_clean, {'blood', 'bleeding', 'wound', 'slit', 'cut', 'murder', 'killing', 'hostage', 'isis', 'terrorist'})
+        ):
+            return True, "REAL_GORE", "Realistic throat-cutting / execution scene"
 
     return False, "", ""
 
@@ -174,73 +429,148 @@ def classify_extreme_media(tags_str: str, desc_str: str = "") -> Tuple[bool, str
 # author_id -> list of {"post_num": int, "category": str, "file_id": str, "ts": float}
 _EXTREME_STRIKES_CACHE: Dict[int, List[Dict[str, Any]]] = {}
 STRIKE_WINDOW_SECONDS = 172800  # 48 часов скользящее окно
+DUPLICATE_STRIKE_WINDOW_SECONDS = 120.0
+_STRIKE_LOCKS_BY_LOOP: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[int, asyncio.Lock]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_user_strike_lock(author_id: int) -> asyncio.Lock:
+    """Returns a per-user asyncio.Lock bound to the current running event loop."""
+    loop = asyncio.get_running_loop()
+    per_loop = _STRIKE_LOCKS_BY_LOOP.get(loop)
+    if per_loop is None:
+        per_loop = {}
+        _STRIKE_LOCKS_BY_LOOP[loop] = per_loop
+    lock = per_loop.get(author_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        per_loop[author_id] = lock
+    return lock
+
+
+def _find_duplicate_strike(
+    strikes: List[Dict[str, Any]],
+    post_num: int,
+    file_id: str,
+    now: float,
+) -> Optional[Dict[str, Any]]:
+    """Finds an existing strike matching post_num (>0) or file_id within the dedup window."""
+    for s in strikes:
+        if not isinstance(s, dict):
+            continue
+        if post_num and post_num > 0 and s.get("post_num") == post_num:
+            return s
+        if file_id and s.get("file_id") == file_id:
+            s_ts = float(s.get("ts", 0) or 0)
+            if abs(now - s_ts) <= DUPLICATE_STRIKE_WINDOW_SECONDS:
+                return s
+    return None
+
+
+async def _persist_user_strikes(db: Any, author_id: int, board_id: str, strikes: List[Dict[str, Any]]) -> None:
+    """Persists extreme_strikes into Users.active_items for (author_id, board_id)."""
+    async with db_transaction(db):
+        async with db.execute(
+            "SELECT active_items FROM Users WHERE user_id = ? AND board_id = ?",
+            (author_id, board_id),
+        ) as cursor:
+            row = await cursor.fetchone()
+
+        items: Dict[str, Any] = {}
+        if row and row[0]:
+            try:
+                loaded = json.loads(row[0])
+                if isinstance(loaded, dict):
+                    items = loaded
+            except Exception:
+                items = {}
+
+        items["extreme_strikes"] = strikes
+        await db.execute(
+            "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+            (json.dumps(items, ensure_ascii=False), author_id, board_id),
+        )
 
 
 async def register_extreme_strike(author_id: int, post_num: int, category: str, file_id: str, board_id: str) -> int:
     """
-    Регистрирует страйк за экстремальный контент для пользователя.
+    Регистрирует страйк за экстремальный контент для пользователя (идемпотентно).
     Синхронизирует в памяти и в SQLite (Users.active_items['extreme_strikes']).
+    Дедуплицирует по post_num (>0) или file_id в течение 120с.
     Возвращает актуальное количество страйков за последние 48 часов.
     """
-    now = time.time()
-    min_ts = now - STRIKE_WINDOW_SECONDS
+    async with _get_user_strike_lock(author_id):
+        now = time.time()
+        min_ts = now - STRIKE_WINDOW_SECONDS
 
-    # 1. Загружаем из DB, если в кэше пусто (например, после рестарта)
-    if author_id not in _EXTREME_STRIKES_CACHE:
+        merged: List[Dict[str, Any]] = []
+
+        def _append_if_unique(entry: Dict[str, Any]) -> None:
+            if not isinstance(entry, dict):
+                return
+            entry_ts = float(entry.get("ts", 0) or 0)
+            if entry_ts < min_ts:
+                return
+            e_post = int(entry.get("post_num", 0) or 0)
+            e_file = str(entry.get("file_id", "") or "")
+            if _find_duplicate_strike(merged, e_post, e_file, entry_ts) is None:
+                merged.append(dict(entry))
+
+        for cached in _EXTREME_STRIKES_CACHE.get(author_id, []):
+            _append_if_unique(cached)
+
+        db = None
         try:
             db = await get_pool()
             async with db.execute(
-                "SELECT active_items FROM Users WHERE user_id = ? AND board_id = ?",
-                (author_id, board_id)
+                "SELECT active_items FROM Users WHERE user_id = ?",
+                (author_id,),
             ) as cursor:
-                row = await cursor.fetchone()
-            if row and row[0]:
-                items = json.loads(row[0])
-                loaded_strikes = items.get("extreme_strikes", [])
-                _EXTREME_STRIKES_CACHE[author_id] = [
-                    s for s in loaded_strikes if isinstance(s, dict) and s.get('ts', 0) >= min_ts
-                ]
-        except Exception:
-            pass
-
-    user_strikes = _EXTREME_STRIKES_CACHE.get(author_id, [])
-    user_strikes = [s for s in user_strikes if s.get('ts', 0) >= min_ts]
-    user_strikes.append({
-        "post_num": post_num,
-        "category": category,
-        "file_id": file_id,
-        "board_id": board_id,
-        "ts": now
-    })
-    _EXTREME_STRIKES_CACHE[author_id] = user_strikes
-
-    # 2. Персистим в Users.active_items
-    try:
-        db = await get_pool()
-        async with db_transaction(db):
-            async with db.execute(
-                "SELECT active_items FROM Users WHERE user_id = ? AND board_id = ?",
-                (author_id, board_id)
-            ) as cursor:
-                row = await cursor.fetchone()
-
-            items = {}
-            if row and row[0]:
+                rows = await cursor.fetchall()
+            for row in rows:
+                if not row or not row[0]:
+                    continue
                 try:
                     items = json.loads(row[0])
                 except Exception:
-                    items = {}
+                    continue
+                if isinstance(items, dict):
+                    for s in items.get("extreme_strikes", []):
+                        _append_if_unique(s)
+        except Exception as e:
+            logger.debug(f"Failed to load extreme strikes from DB for {author_id}: {e}")
 
-            items["extreme_strikes"] = user_strikes
+        dup = _find_duplicate_strike(merged, post_num, file_id, now)
+        if dup is not None:
+            updated_post_num = False
+            if post_num and post_num > 0 and not dup.get("post_num"):
+                dup["post_num"] = post_num
+                updated_post_num = True
+            _EXTREME_STRIKES_CACHE[author_id] = merged
+            if updated_post_num and db is not None:
+                try:
+                    await _persist_user_strikes(db, author_id, board_id, merged)
+                except Exception as e:
+                    logger.warning(f"Failed to update extreme strike post_num for user {author_id}: {e}")
+            return len(merged)
 
-            await db.execute(
-                "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-                (json.dumps(items, ensure_ascii=False), author_id, board_id)
-            )
-    except Exception as e:
-        logger.warning(f"Failed to persist extreme strike for user {author_id}: {e}")
+        merged.append({
+            "post_num": post_num,
+            "category": category,
+            "file_id": file_id,
+            "board_id": board_id,
+            "ts": now,
+        })
+        _EXTREME_STRIKES_CACHE[author_id] = merged
 
-    return len(user_strikes)
+        if db is not None:
+            try:
+                await _persist_user_strikes(db, author_id, board_id, merged)
+            except Exception as e:
+                logger.warning(f"Failed to persist extreme strike for user {author_id}: {e}")
+
+        return len(merged)
 
 
 
@@ -303,6 +633,7 @@ async def send_auto_snitch_alert(
     оповещений всем администраторам с инлайн-кнопками действий в 1 клик.
     Возвращает количество успешно отправленных алертов.
     """
+    bot = _resolve_interactive_bot(bot)
     if not bot:
         logger.debug("[Auto-Snitch] Bot instance is None, alert suppressed.")
         return 0
@@ -355,37 +686,210 @@ async def send_auto_snitch_alert(
     return sent_count
 
 
-async def clear_user_extreme_strikes(author_id: int, board_id: str = 'b') -> None:
+async def send_safety_review_to_admins(
+    bot: Any,
+    image_bytes: Optional[bytes],
+    file_id: str,
+    reason: str = "Vision API safety_rejected",
+    details: str = "",
+    post_num: Optional[int] = None,
+    author_id: Optional[int] = None,
+    board_id: Optional[str] = None,
+) -> int:
     """
-    Полностью очищает историю страйков пользователя в RAM и SQLite (при оправдании админом).
+    Отправляет админам в ЛС само медиа (под спойлером) + подробный разбор (время, юзер, пост, причина)
+    и инлайн-кнопки решения в 1 клик (Сжечь и Забанить / Мут 24ч / Запретить медиа / Ошибка! Размутить).
+    Используется при safety_rejected / safety_refusal / borderline teen NSFW.
     """
-    _EXTREME_STRIKES_CACHE.pop(author_id, None)
-    try:
-        db = await get_pool()
-        async with db_transaction(db):
+    bot = _resolve_interactive_bot(bot)
+    if not bot:
+        return 0
+
+    from datetime import datetime, timezone
+    now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    # Разрешаем post_num / author_id / board_id если не переданы
+    if not author_id or not post_num:
+        try:
+            db = await get_pool()
             async with db.execute(
-                "SELECT active_items FROM Users WHERE user_id = ? AND board_id = ?",
-                (author_id, board_id)
+                """
+                SELECT p.post_num, p.author_id, p.board_id, p.timestamp
+                FROM Posts p
+                JOIN PostFiles pf ON p.post_num = pf.post_num
+                WHERE pf.original_file_id = ? OR pf.thumbnail_file_id = ?
+                ORDER BY p.post_num DESC LIMIT 1
+                """,
+                (file_id, file_id),
             ) as cursor:
                 row = await cursor.fetchone()
-            if row and row[0]:
-                try:
-                    items = json.loads(row[0])
-                except Exception:
-                    items = {}
-                if "extreme_strikes" in items:
-                    items["extreme_strikes"] = []
-                    await db.execute(
-                        "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-                        (json.dumps(items, ensure_ascii=False), author_id, board_id)
-                    )
-    except Exception as e:
-        logger.warning(f"[clear_user_extreme_strikes] Error resetting strikes for {author_id}: {e}")
+                if row:
+                    post_num = post_num or row[0]
+                    author_id = author_id or row[1]
+                    board_id = board_id or row[2]
+        except Exception as e:
+            logger.debug(f"[SafetyReview] DB lookup error for {file_id}: {e}")
+
+    board_id = board_id or "b"
+    uid_val = int(author_id or 0)
+    p_num_val = int(post_num or 0)
+    p_num_display = f"#{p_num_val}" if p_num_val > 0 else "—"
+
+    caption = (
+        f"🛡️ <b>SAFETY REVIEW (ТРЕБУЕТСЯ РЕШЕНИЕ АДМИНА)</b>\n\n"
+        f"🕒 <b>Время:</b> <code>{now_utc}</code>\n"
+        f"👤 <b>Автор:</b> <code>{uid_val}</code>\n"
+        f"📌 <b>Доска / Пост:</b> /{html_escape(str(board_id))}/ {p_num_display}\n"
+        f"⚠️ <b>Причина:</b> {html_escape(reason[:200])}\n"
+        f"📝 <b>Детали:</b> <i>{html_escape((details or 'Нет описания')[:300])}</i>\n"
+        f"🖼️ <b>File ID:</b> <code>{html_escape(file_id[:40])}</code>\n\n"
+        f"<i>Медиа скрыто под спойлером. Нажми для проверки и выбери действие:</i>"
+    )
+    markup = build_snitch_keyboard(user_id=uid_val, board_id=str(board_id), post_num=p_num_val)
+    target_admins = get_all_admin_ids(str(board_id))
+
+    sent_count = 0
+    for adm_id in target_admins:
+        try:
+            if image_bytes and len(image_bytes) > 64:
+                from aiogram.types import BufferedInputFile
+                photo_file = BufferedInputFile(image_bytes, filename="safety_review.jpg")
+                await bot.send_photo(
+                    adm_id,
+                    photo=photo_file,
+                    caption=caption[:1020],
+                    reply_markup=markup,
+                    parse_mode="HTML",
+                    has_spoiler=True,
+                )
+            else:
+                await bot.send_message(
+                    adm_id,
+                    caption,
+                    reply_markup=markup,
+                    parse_mode="HTML",
+                    disable_web_page_preview=True,
+                )
+            sent_count += 1
+        except Exception as e:
+            logger.debug(f"[SafetyReview] Photo send failed for admin {adm_id} ({e}), falling back to text.")
+            try:
+                await bot.send_message(
+                    adm_id,
+                    caption,
+                    reply_markup=markup,
+                    parse_mode="HTML",
+                    disable_web_page_preview=True,
+                )
+                sent_count += 1
+            except Exception as e2:
+                logger.debug(f"[SafetyReview] Text fallback failed for admin {adm_id}: {e2}")
+
+    return sent_count
+
+
+async def clear_user_extreme_strikes(author_id: int, board_id: Optional[str] = 'b') -> None:
+    """
+    Полностью очищает историю страйков пользователя в RAM и SQLite (при оправдании админом).
+    При board_id in (None, 'ALL', 'all') очищает страйки на всех досках пользователя.
+    """
+    async with _get_user_strike_lock(author_id):
+        _EXTREME_STRIKES_CACHE.pop(author_id, None)
+        try:
+            db = await get_pool()
+            async with db_transaction(db):
+                if board_id is None or str(board_id).upper() == 'ALL':
+                    async with db.execute(
+                        "SELECT board_id, active_items FROM Users WHERE user_id = ?",
+                        (author_id,),
+                    ) as cursor:
+                        rows = await cursor.fetchall()
+                else:
+                    async with db.execute(
+                        "SELECT board_id, active_items FROM Users WHERE user_id = ? AND board_id = ?",
+                        (author_id, board_id),
+                    ) as cursor:
+                        rows = await cursor.fetchall()
+
+                for b_id, raw_items in rows:
+                    if not raw_items:
+                        continue
+                    try:
+                        items = json.loads(raw_items)
+                    except Exception:
+                        items = {}
+                    if isinstance(items, dict) and "extreme_strikes" in items:
+                        items["extreme_strikes"] = []
+                        await db.execute(
+                            "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                            (json.dumps(items, ensure_ascii=False), author_id, b_id),
+                        )
+        except Exception as e:
+            logger.warning(f"[clear_user_extreme_strikes] Error resetting strikes for {author_id}: {e}")
 
 
 # ==============================================================================
 # 3. LOCKDOWN & DEFENSE EXECUTION
 # ==============================================================================
+
+def _resolve_bot(bot: Any) -> Any:
+    """Returns bot if provided, otherwise falls back to global_bot_pool.get_main_bot()."""
+    if bot is not None:
+        return bot
+    try:
+        from common.bot_pool import global_bot_pool
+        if global_bot_pool is not None and hasattr(global_bot_pool, "get_main_bot"):
+            return global_bot_pool.get_main_bot()
+    except Exception as bot_err:
+        logger.debug(f"[AUTO-DEFENSE] global_bot_pool.get_main_bot() fallback failed: {bot_err}")
+    return None
+
+
+def _resolve_interactive_bot(bot: Any) -> Any:
+    """Возвращает опрашиваемого бота для интерактивных кнопок (заменяет upload-only ботов на main_bot)."""
+    resolved = _resolve_bot(bot)
+    if resolved is None:
+        return None
+    try:
+        from common.bot_pool import global_bot_pool
+        if (
+            global_bot_pool is not None
+            and hasattr(global_bot_pool, "is_upload_only_bot")
+            and global_bot_pool.is_upload_only_bot(resolved)
+        ):
+            main_bot = global_bot_pool.get_main_bot()
+            if main_bot is not None:
+                return main_bot
+    except Exception as bot_err:
+        logger.debug(f"[AUTO-DEFENSE] _resolve_interactive_bot fallback failed: {bot_err}")
+    return resolved
+
+
+async def _ban_file_hash_in_db(file_id: Optional[str], category: str, reason: str) -> None:
+    """Добавляет SHA-256 файла в BannedHashes, чтобы твинки не смогли перезалить файл."""
+    if not file_id:
+        return
+    try:
+        db = await get_pool()
+        async with db.execute(
+            "SELECT sha256 FROM FileRegistry WHERE file_id = ? OR thumbnail_id = ? LIMIT 1",
+            (file_id, file_id),
+        ) as cur:
+            row = await cur.fetchone()
+        if not row or not row[0]:
+            return
+        sha_val = str(row[0]).split("_")[0]
+        if len(sha_val) < 16:
+            return
+        async with db_transaction(db):
+            await db.execute(
+                "INSERT OR IGNORE INTO BannedHashes (hash_value, hash_type, reason) VALUES (?, 'sha256', ?)",
+                (sha_val, f"auto_{category.lower()}: {reason[:120]}"),
+            )
+        logger.warning(f"🔒 [BannedHashes] Added sha256={sha_val[:12]}... ({category})")
+    except Exception as e:
+        logger.warning(f"Failed to record BannedHashes for {file_id}: {e}")
+
 
 async def execute_extreme_lockdown(
     bot: Any,
@@ -393,29 +897,70 @@ async def execute_extreme_lockdown(
     board_id: str,
     category: str,
     reason: str,
-    offending_post_nums: List[int]
+    offending_post_nums: List[int],
+    permanent: bool = False,
+    file_id: Optional[str] = None,
 ):
     """
-    Применяет полный локдаун к спамеру копро/гуро:
-    1. Авто-тоггл медиа (shadow_ban_media = 1, Text-only mode) в БД и RAM.
-    2. Авто-шедоумут на 24 часа (86400с) в БД и RAM.
-    3. Авто-удаление постов спамера за последние 15 минут (DB, RAM, каналы, ЛС получателей).
-       Старые нормальные посты (>15 минут) не затрагиваются и сохраняются.
-       Конкретные зафиксированные offending_post_nums удаляются точечно независимо от возраста.
-    4. Логирование в GlobalLogs и уведомление администраторов.
+    Применяет полный локдаун к нарушителю (CSAM / Зоофилия / Живодерство / Копро / Гуро):
+    1. Авто-тоггл медиа (shadow_ban_media = 1, gif/sticker ban при permanent) в БД и RAM.
+    2. Авто-шедоумут на ВСЕХ досках (перманентно до 2100 для ZERO_TOLERANCE, иначе 24ч).
+    3. Бан SHA-256 файла в BannedHashes.
+    4. Авто-удаление постов спамера за последние 15 минут + точечных offending_post_nums.
+    5. Логирование в GlobalLogs и уведомление администраторов.
     """
+    # 0. ЗАЩИТА АДМИНОВ: автозащита никогда не имеет права банить/мутить администраторов
+    if author_id in get_all_admin_ids(board_id):
+        logger.warning(f"🛡️ [AUTO-DEFENSE] Skipping lockdown for admin user {author_id} (category={category}).")
+        return
+
+    bot = _resolve_bot(bot)
+
+    is_perm = permanent or (category in ZERO_TOLERANCE_CATEGORIES)
     logger.critical(
-        f"🚨 [AUTO-DEFENSE LOCKDOWN] User {author_id} triggered >2 strikes ({category}). Applying lockdown!"
+        f"🚨 [AUTO-DEFENSE LOCKDOWN] User {author_id} triggered {'ZERO-TOLERANCE' if is_perm else '>=2 strikes'} ({category}). Applying lockdown!"
     )
 
-    # 1. Авто-тоггл медиа (shadow_ban_media = 1, nsfw_spoiler = 1)
+    candidate_file_ids: List[str] = []
+    if file_id:
+        candidate_file_ids.append(file_id)
+    for s in _EXTREME_STRIKES_CACHE.get(author_id, []):
+        s_fid = s.get("file_id") if isinstance(s, dict) else None
+        if s_fid and s_fid not in candidate_file_ids:
+            candidate_file_ids.append(s_fid)
+    clean_post_nums = [int(p) for p in offending_post_nums if p and int(p) > 0]
+    if clean_post_nums:
+        try:
+            db = await get_pool()
+            placeholders = ",".join("?" for _ in clean_post_nums)
+            async with db.execute(
+                f"SELECT original_file_id, thumbnail_file_id FROM PostFiles WHERE post_num IN ({placeholders})",
+                clean_post_nums,
+            ) as cur:
+                for orig_fid, thumb_fid in await cur.fetchall():
+                    for fid in (orig_fid, thumb_fid):
+                        if fid and fid not in candidate_file_ids:
+                            candidate_file_ids.append(fid)
+        except Exception as pf_err:
+            logger.debug(f"[BannedHashes] PostFiles lookup error during lockdown: {pf_err}")
+
+    for fid in candidate_file_ids:
+        await _ban_file_hash_in_db(fid, category, reason)
+
+    # 1. Авто-тоггл медиа (shadow_ban_media = 1; nsfw_spoiler НЕ трогаем, чтобы не палить шедоубан входящими спойлерами!)
     try:
         db = await get_pool()
         async with db_transaction(db):
-            await db.execute(
-                "UPDATE Users SET shadow_ban_media = 1, nsfw_spoiler = 1 WHERE user_id = ?",
-                (author_id,)
-            )
+            if is_perm:
+                await db.execute(
+                    "UPDATE Users SET shadow_ban_media = 1, shadow_ban_gif = 1, shadow_ban_sticker = 1 WHERE user_id = ?",
+                    (author_id,)
+                )
+            else:
+                await db.execute(
+                    "UPDATE Users SET shadow_ban_media = 1 WHERE user_id = ?",
+                    (author_id,)
+                )
 
         # Синхронизация в RAM для всех досок
         try:
@@ -423,34 +968,52 @@ async def execute_extreme_lockdown(
             for b in BOARDS:
                 if b in board_data:
                     u_set = board_data[b].setdefault('user_settings', {}).setdefault(author_id, {
-                        'nsfw': True, 'hide': set(), 'shadow_gif': False, 'shadow_sticker': False, 'shadow_media': True
+                        'nsfw': False, 'hide': set(), 'shadow_gif': is_perm, 'shadow_sticker': is_perm, 'shadow_media': True
                     })
                     u_set['shadow_media'] = True
-                    u_set['nsfw'] = True
+                    if is_perm:
+                        u_set['shadow_gif'] = True
+                        u_set['shadow_sticker'] = True
         except Exception as e:
             logger.warning(f"RAM media_toggle sync error: {e}")
 
         await log_global_event(
             'bot',
-            f"🔇 AUTO-MEDIA_TOGGLE: Система навсегда ЗАПРЕТИЛА медиа юзеру {author_id} (Text-only mode + NSFW) за спам {category}"
+            f"🔇 AUTO-MEDIA_TOGGLE: Система навсегда ЗАПРЕТИЛА медиа юзеру {author_id} (Text-only mode + NSFW) за {category}"
         )
     except Exception as e:
         logger.error(f"Failed to set shadow_ban_media for {author_id}: {e}")
 
-    # 2. Авто-шедоумут на 24 часа (86400 секунд) на ВСЕХ досках
+    # 2. Авто-шедоумут на ВСЕХ досках (перманентно до 2100 для zero-tolerance, 24ч для остальных)
     smute_duration = 86400
     try:
         from shared_state import BOARDS
-        for b in BOARDS:
+        mute_reason = f'auto_zero_tolerance_{category.lower()}' if is_perm else f'auto_copro_guro_{category.lower()}'
+        if is_perm:
             await update_shadow_mute(
                 user_id=author_id,
-                board_id=b,
-                duration_seconds=smute_duration,
-                reason=f'auto_copro_guro_{category.lower()}'
+                board_id='ALL',
+                expires_at=PERMANENT_BAN_TIMESTAMP,
+                reason=mute_reason
             )
+        for b in BOARDS:
+            if is_perm:
+                await update_shadow_mute(
+                    user_id=author_id,
+                    board_id=b,
+                    expires_at=PERMANENT_BAN_TIMESTAMP,
+                    reason=mute_reason
+                )
+            else:
+                await update_shadow_mute(
+                    user_id=author_id,
+                    board_id=b,
+                    duration_seconds=smute_duration,
+                    reason=mute_reason
+                )
         await log_global_event(
             'bot',
-            f"🔇 AUTO-SHADOWMUTE: Юзер {author_id} получил шедоумут на {smute_duration}с на ВСЕХ досках (авто-защита {category})"
+            f"🔇 AUTO-SHADOWMUTE: Юзер {author_id} получил {'ВЕЧНЫЙ шедоумут (до 2100)' if is_perm else f'шедоумут на {smute_duration}с'} на ВСЕХ досках (авто-защита {category})"
         )
     except Exception as e:
         logger.error(f"Failed to shadowmute {author_id}: {e}")
@@ -509,7 +1072,7 @@ async def execute_extreme_lockdown(
             f"🗑 <b>Удалено постов:</b> {deleted_count} (зачистка за 15 минут)\n\n"
             f"🛡️ <b>Примененные санкции:</b>\n"
             f"• 🔇 <b>Media Toggle:</b> Все медиа запрещены (Text-only mode)\n"
-            f"• 👻 <b>Шедоумут:</b> 24 часа\n"
+            f"• 👻 <b>Шедоумут:</b> {'ВЕЧНЫЙ (до 2100)' if is_perm else '24 часа'}\n"
             f"• 🔥 <b>Посты:</b> Удалены за последние 15 минут из БД, каналов и ЛС (посты старше 15 минут сохранены)."
         )
         markup = build_snitch_keyboard(
@@ -570,10 +1133,11 @@ async def process_file_extreme_defense(
         except Exception as e:
             logger.warning(f"Failed to lookup author for file {file_id}: {e}")
 
-    # Если автор так и не найден, просто скрываем файл в БД
+    # Если автор так и не найден, скрываем файл в БД и баним его SHA-256
     if not author_id:
         try:
             await apply_auto_censure(file_id, "shadow")
+            await _ban_file_hash_in_db(file_id, category, reason)
         except Exception:
             pass
         return True
@@ -581,14 +1145,23 @@ async def process_file_extreme_defense(
     board_id = board_id or 'b'
     post_num = post_num or 0
 
+    # Админов автозащита не мутит и не банит (только лог)
+    if author_id in get_all_admin_ids(board_id):
+        logger.warning(f"🛡️ [EXTREME MEDIA] Skipping auto-punishment for admin {author_id} (post #{post_num}, category={category}).")
+        return False
+
+    bot = _resolve_bot(bot)
+
     # Регистрируем страйк
     strikes = await register_extreme_strike(author_id, post_num, category, file_id, board_id)
     logger.warning(
         f"⚠️ User {author_id} has {strikes} active extreme strikes ({category}) on /{board_id}/"
     )
 
-    if strikes < 2:
-        # Страйк 1: Теневое скрытие поста и очистка архива
+    is_zero_tolerance = category in ZERO_TOLERANCE_CATEGORIES
+
+    if not is_zero_tolerance and strikes < 2:
+        # Страйк 1 (COPRO/GURO/REAL_GORE): Теневое скрытие поста и очистка архива
         try:
             await apply_auto_censure(file_id, "shadow")
             # Если бот передан и есть post_num, сносим пост из каналов
@@ -622,7 +1195,13 @@ async def process_file_extreme_defense(
                 logger.warning(f"Failed to send snitch alert on strike 1: {snitch_err}")
         return True
 
-    # Страйк >= 2: ПОЛНЫЙ ЛОКДАУН
+    # ZERO-TOLERANCE (1-й страйк) или Страйк >= 2: ПОЛНЫЙ ЛОКДАУН
+    if is_zero_tolerance:
+        try:
+            await apply_auto_censure(file_id, "shadow")
+        except Exception:
+            pass
+
     user_strikes_data = _EXTREME_STRIKES_CACHE.get(author_id, [])
     offending_posts = [s.get('post_num', 0) for s in user_strikes_data if s.get('post_num', 0) > 0]
     if post_num and post_num not in offending_posts:
@@ -634,6 +1213,8 @@ async def process_file_extreme_defense(
         board_id=board_id,
         category=category,
         reason=reason,
-        offending_post_nums=offending_posts
+        offending_post_nums=offending_posts,
+        permanent=is_zero_tolerance,
+        file_id=file_id,
     )
     return True

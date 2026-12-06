@@ -143,6 +143,19 @@ async def _create_tables(db):
         ON UserTransactions(user_id, timestamp DESC);
         ''')
 
+        await cursor.execute('''
+        CREATE TABLE IF NOT EXISTS ServedAnimeMedia (
+            media_hash TEXT PRIMARY KEY,
+            url TEXT NOT NULL,
+            category TEXT,
+            served_at REAL NOT NULL
+        );
+        ''')
+        await cursor.execute('''
+        CREATE INDEX IF NOT EXISTS idx_served_anime_time 
+        ON ServedAnimeMedia(served_at);
+        ''')
+
         await cursor.execute("""
         CREATE TABLE IF NOT EXISTS Boards (
             board_id TEXT PRIMARY KEY,
@@ -745,6 +758,50 @@ async def _create_tables(db):
         await cursor.execute("""
         CREATE INDEX IF NOT EXISTS idx_user_immunity_exp ON UserImmunity(expires_at);
         """)
+        await cursor.execute("""
+        CREATE TABLE IF NOT EXISTS DailyDigestHistory (
+            digest_date TEXT PRIMARY KEY,
+            total_posts INTEGER NOT NULL DEFAULT 0,
+            total_reactions INTEGER NOT NULL DEFAULT 0,
+            based_op_id INTEGER,
+            based_op_reactions INTEGER DEFAULT 0,
+            based_op_reward REAL DEFAULT 25000.0,
+            clown_id INTEGER,
+            clown_reactions INTEGER DEFAULT 0,
+            clown_reward REAL DEFAULT 1.0,
+            sacred_pasta_post_num INTEGER,
+            sacred_pasta_author_id INTEGER,
+            sacred_pasta_reactions INTEGER DEFAULT 0,
+            sacred_pasta_reward REAL DEFAULT 5000.0,
+            created_at REAL NOT NULL,
+            payload_json TEXT,
+            is_published INTEGER DEFAULT 0
+        );
+        """)
+        await cursor.execute("""
+        CREATE INDEX IF NOT EXISTS idx_daily_digest_created ON DailyDigestHistory(created_at);
+        """)
+        await cursor.execute("""
+        CREATE TABLE IF NOT EXISTS ArchiveChannels (
+            channel_id INTEGER PRIMARY KEY,
+            role TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active',
+            title TEXT DEFAULT '',
+            invite_or_username TEXT DEFAULT '',
+            priority INTEGER NOT NULL DEFAULT 100,
+            consecutive_failures INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT DEFAULT '',
+            last_success_at REAL,
+            last_failure_at REAL,
+            banned_at REAL,
+            promoted_at REAL,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL
+        );
+        """)
+        await cursor.execute("""
+        CREATE INDEX IF NOT EXISTS idx_archive_channels_role_status ON ArchiveChannels(role, status, priority);
+        """)
 
 
 async def _apply_migrations(db):
@@ -1111,6 +1168,58 @@ async def _apply_migrations(db):
             print("✅ Migrated: Ensured 'Votemutes' and 'VotemuteVotes' tables exist.")
         except aiosqlite.OperationalError: pass
 
+        try:
+            await db.execute("""
+            CREATE TABLE IF NOT EXISTS DailyDigestHistory (
+                digest_date TEXT PRIMARY KEY,
+                total_posts INTEGER NOT NULL DEFAULT 0,
+                total_reactions INTEGER NOT NULL DEFAULT 0,
+                based_op_id INTEGER,
+                based_op_reactions INTEGER DEFAULT 0,
+                based_op_reward REAL DEFAULT 25000.0,
+                clown_id INTEGER,
+                clown_reactions INTEGER DEFAULT 0,
+                clown_reward REAL DEFAULT 1.0,
+                sacred_pasta_post_num INTEGER,
+                sacred_pasta_author_id INTEGER,
+                sacred_pasta_reactions INTEGER DEFAULT 0,
+                sacred_pasta_reward REAL DEFAULT 5000.0,
+                created_at REAL NOT NULL,
+                payload_json TEXT,
+                is_published INTEGER DEFAULT 0
+            );
+            """)
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_daily_digest_created ON DailyDigestHistory(created_at);")
+            print("✅ Migrated: Ensured 'DailyDigestHistory' table exists.")
+        except aiosqlite.OperationalError: pass
+
+        try:
+            await db.execute("ALTER TABLE DailyDigestHistory ADD COLUMN is_published INTEGER DEFAULT 0;")
+        except aiosqlite.OperationalError: pass
+
+        try:
+            await db.execute("""
+            CREATE TABLE IF NOT EXISTS ArchiveChannels (
+                channel_id INTEGER PRIMARY KEY,
+                role TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active',
+                title TEXT DEFAULT '',
+                invite_or_username TEXT DEFAULT '',
+                priority INTEGER NOT NULL DEFAULT 100,
+                consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT DEFAULT '',
+                last_success_at REAL,
+                last_failure_at REAL,
+                banned_at REAL,
+                promoted_at REAL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            );
+            """)
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_archive_channels_role_status ON ArchiveChannels(role, status, priority);")
+            print("✅ Migrated: Ensured 'ArchiveChannels' table exists.")
+        except aiosqlite.OperationalError: pass
+
 async def _create_indices(db):
     async with db.cursor() as cursor:
         await cursor.execute("CREATE INDEX IF NOT EXISTS idx_votemutes_target_status ON Votemutes(board_id, target_id, status);")
@@ -1288,6 +1397,7 @@ async def _create_indices(db):
             "CREATE INDEX IF NOT EXISTS idx_bottles_sender ON Bottles(sender_id);",
             "CREATE INDEX IF NOT EXISTS idx_usertransactions_user_cat ON UserTransactions(user_id, category, timestamp DESC);",
             "CREATE INDEX IF NOT EXISTS idx_users_user_board_bal ON Users(user_id, board_id, balance);",
+            "CREATE INDEX IF NOT EXISTS idx_archive_channels_role_status ON ArchiveChannels(role, status, priority);",
         ):
             try:
                 await cursor.execute(idx_sql)
@@ -1368,6 +1478,7 @@ async def initialize_database():
             await _create_indices(db)
             await _create_triggers(db)
             await _insert_initial_data(db)
+            await seed_archive_channels_from_config(db=db, commit=False)
             if not ENABLE_REPLY_NOTIFICATIONS:
                 await db.execute("DELETE FROM NotificationQueue")
 
@@ -2354,11 +2465,24 @@ async def create_post(
                             if not final_thread_id and inherited_thread_id is not None:
                                 final_thread_id = str(inherited_thread_id)
 
-                        # Гарантируем строго непрерывную последовательную нумерацию постов без пропусков:
-                        # Внутри db_transaction(immediate=True) вычисляем следующий post_num на основе актуального MAX(post_num).
+                        # Гарантируем монотонно возрастающую нумерацию постов без повторного использования номеров после вайпов:
+                        # Внутри db_transaction(immediate=True) берём max(MAX(post_num) в Posts, seq в sqlite_sequence) + 1.
                         async with db.execute("SELECT COALESCE(MAX(post_num), 0) FROM Posts") as max_cur:
                             max_row = await max_cur.fetchone()
-                            next_post_num = (max_row[0] if max_row else 0) + 1
+                            max_in_posts = int(max_row[0]) if max_row and max_row[0] is not None else 0
+
+                        seq_in_sqlite_sequence = 0
+                        try:
+                            async with db.execute(
+                                "SELECT COALESCE(seq, 0) FROM sqlite_sequence WHERE name = 'Posts'"
+                            ) as seq_cur:
+                                seq_row = await seq_cur.fetchone()
+                                if seq_row and seq_row[0] is not None:
+                                    seq_in_sqlite_sequence = int(seq_row[0])
+                        except Exception:
+                            seq_in_sqlite_sequence = 0
+
+                        next_post_num = max(max_in_posts, seq_in_sqlite_sequence) + 1
 
                         post_query = """
                             INSERT INTO Posts (post_num, board_id, author_id, content, timestamp, thread_id, reply_to_post_num, stream, is_shadow, ip)
@@ -2367,13 +2491,16 @@ async def create_post(
                         async with db.execute(
                             post_query,
                             (next_post_num, board_id, author_id, content_json, timestamp, final_thread_id, valid_reply_to, stream, 1 if is_shadow_muted else 0, ip)
-                        ) as cursor:
+                        ):
                             post_num = next_post_num
 
-                        await db.execute(
-                            "UPDATE sqlite_sequence SET seq = ? WHERE name = 'Posts'",
-                            (post_num,)
-                        )
+                        try:
+                            await db.execute(
+                                "UPDATE sqlite_sequence SET seq = ? WHERE name = 'Posts'",
+                                (post_num,)
+                            )
+                        except Exception:
+                            pass
 
                         if final_thread_id and not is_shadow_muted:
                             try:
@@ -2636,7 +2763,6 @@ async def get_shadow_mute_info(user_id: int, board_id: str) -> dict:
         pass
 
     now_ts = time.time()
-    now_dt = datetime.now(UTC)
 
     # 1. RAM check
     try:
@@ -2726,7 +2852,7 @@ async def apply_shadow_mute(
     except Exception:
         pass
 
-    MAX_VIOLATION_ESCALATION_SEC = 86400.0  # Потолок для злостных нарушений: 24 часа
+    # MAX_VIOLATION_ESCALATION_SEC = 86400.0  # Потолок для злостных нарушений: 24 часа
     BASE_CAP_SEC = 1800.0                   # Базовый потолок первичного мута: 30 минут
     now_ts = time.time()
 
@@ -10857,3 +10983,851 @@ async def sync_user_immunity_from_db(db) -> int:
         return 0
 
 
+async def get_daily_digest_record(db, digest_date: str) -> Optional[dict]:
+    """
+    Получает запись суточного дайджеста за указанную дату (YYYY-MM-DD).
+    """
+    from common.db_pool import get_pool
+    if db is None:
+        db = await get_pool()
+    try:
+        async with db.execute(
+            """
+            SELECT digest_date, total_posts, total_reactions,
+                   based_op_id, based_op_reactions, based_op_reward,
+                   clown_id, clown_reactions, clown_reward,
+                   sacred_pasta_post_num, sacred_pasta_author_id, sacred_pasta_reactions, sacred_pasta_reward,
+                   created_at, payload_json, is_published
+            FROM DailyDigestHistory WHERE digest_date = ?
+            """,
+            (digest_date,)
+        ) as cur:
+            row = await cur.fetchone()
+            if not row:
+                return None
+            return {
+                "digest_date": row[0],
+                "total_posts": row[1],
+                "total_reactions": row[2],
+                "based_op_id": row[3],
+                "based_op_reactions": row[4],
+                "based_op_reward": row[5],
+                "clown_id": row[6],
+                "clown_reactions": row[7],
+                "clown_reward": row[8],
+                "sacred_pasta_post_num": row[9],
+                "sacred_pasta_author_id": row[10],
+                "sacred_pasta_reactions": row[11],
+                "sacred_pasta_reward": row[12],
+                "created_at": row[13],
+                "payload_json": row[14],
+                "is_published": bool(row[15]) if len(row) > 15 else False,
+            }
+    except Exception as e:
+        logger.error(f"Error fetching daily digest record for {digest_date}: {e}")
+        return None
+
+
+async def save_daily_digest_record(db, record: dict) -> bool:
+    """
+    Сохраняет запись суточного дайджеста в DailyDigestHistory.
+    """
+    from common.db_pool import get_pool, db_transaction
+    if db is None:
+        db = await get_pool()
+    try:
+        async with db_transaction(db):
+            await db.execute(
+                """
+                INSERT INTO DailyDigestHistory (
+                    digest_date, total_posts, total_reactions,
+                    based_op_id, based_op_reactions, based_op_reward,
+                    clown_id, clown_reactions, clown_reward,
+                    sacred_pasta_post_num, sacred_pasta_author_id, sacred_pasta_reactions, sacred_pasta_reward,
+                    created_at, payload_json, is_published
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(digest_date) DO UPDATE SET
+                    total_posts = excluded.total_posts,
+                    total_reactions = excluded.total_reactions,
+                    based_op_id = excluded.based_op_id,
+                    based_op_reactions = excluded.based_op_reactions,
+                    based_op_reward = excluded.based_op_reward,
+                    clown_id = excluded.clown_id,
+                    clown_reactions = excluded.clown_reactions,
+                    clown_reward = excluded.clown_reward,
+                    sacred_pasta_post_num = excluded.sacred_pasta_post_num,
+                    sacred_pasta_author_id = excluded.sacred_pasta_author_id,
+                    sacred_pasta_reactions = excluded.sacred_pasta_reactions,
+                    sacred_pasta_reward = excluded.sacred_pasta_reward,
+                    created_at = excluded.created_at,
+                    payload_json = excluded.payload_json,
+                    is_published = COALESCE(DailyDigestHistory.is_published, excluded.is_published)
+                """,
+                (
+                    record.get("digest_date"),
+                    int(record.get("total_posts", 0)),
+                    int(record.get("total_reactions", 0)),
+                    record.get("based_op_id"),
+                    int(record.get("based_op_reactions", 0)),
+                    float(record.get("based_op_reward", 25000.0)),
+                    record.get("clown_id"),
+                    int(record.get("clown_reactions", 0)),
+                    float(record.get("clown_reward", 1.0)),
+                    record.get("sacred_pasta_post_num"),
+                    record.get("sacred_pasta_author_id"),
+                    int(record.get("sacred_pasta_reactions", 0)),
+                    float(record.get("sacred_pasta_reward", 5000.0)),
+                    float(record.get("created_at", time.time())),
+                    record.get("payload_json", "{}"),
+                    1 if record.get("is_published") else 0,
+                )
+            )
+        return True
+    except Exception as e:
+        logger.error(f"Error saving daily digest record: {e}")
+        return False
+
+
+async def mark_daily_digest_published(db, digest_date: str) -> bool:
+    """
+    Отмечает дайджест за указанную дату как успешно опубликованный.
+    """
+    from common.db_pool import get_pool, db_transaction
+    if db is None:
+        db = await get_pool()
+    try:
+        async with db_transaction(db):
+            await db.execute(
+                "UPDATE DailyDigestHistory SET is_published = 1 WHERE digest_date = ?",
+                (digest_date,)
+            )
+            await db.execute(
+                "INSERT INTO GlobalStats (key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value = '1'",
+                (f"daily_digest_published_{digest_date}",)
+            )
+        return True
+    except Exception as e:
+        logger.error(f"Error marking daily digest published for {digest_date}: {e}")
+        return False
+
+
+# --- 4-TIER ARCHIVE CHANNEL REGISTRY, FAILOVER & UNIFIED DELETION HELPERS ---
+
+_ARCHIVE_CHANNEL_SELECT_COLS = (
+    "channel_id, role, status, title, invite_or_username, priority, "
+    "consecutive_failures, last_error, last_success_at, last_failure_at, "
+    "banned_at, promoted_at, created_at, updated_at"
+)
+_ARCHIVE_ROLE_SORT_RANK = {
+    "public_open": 0,
+    "private_storage": 1,
+    "standby_private": 2,
+}
+
+
+def _row_to_archive_channel_dict(row) -> dict[str, Any]:
+    return {
+        "channel_id": int(row[0]),
+        "role": row[1],
+        "status": row[2],
+        "title": row[3] or "",
+        "invite_or_username": row[4] or "",
+        "priority": int(row[5] if row[5] is not None else 100),
+        "consecutive_failures": int(row[6] if row[6] is not None else 0),
+        "last_error": row[7] or "",
+        "last_success_at": row[8],
+        "last_failure_at": row[9],
+        "banned_at": row[10],
+        "promoted_at": row[11],
+        "created_at": row[12],
+        "updated_at": row[13],
+    }
+
+
+def _sort_archive_channel_dicts(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(
+        items,
+        key=lambda ch: (
+            0 if ch["status"] == "active" else (1 if ch["status"] == "disabled" else 2),
+            _ARCHIVE_ROLE_SORT_RANK.get(ch["role"], 99),
+            ch["consecutive_failures"],
+            ch["priority"],
+            ch["created_at"] or 0.0,
+            ch["channel_id"],
+        ),
+    )
+
+
+async def _sync_archive_system_settings_tx(db) -> dict[str, Any]:
+    """Synchronizes active 4-tier archive channel IDs into SystemSettings inside an open transaction."""
+    async with db.execute(
+        f"SELECT {_ARCHIVE_CHANNEL_SELECT_COLS} FROM ArchiveChannels WHERE status = 'active'"
+    ) as cur:
+        active_rows = [_row_to_archive_channel_dict(r) for r in await cur.fetchall()]
+    active_rows = _sort_archive_channel_dicts(active_rows)
+
+    public_row = next((r for r in active_rows if r["role"] == "public_open"), None)
+    storage_row = next((r for r in active_rows if r["role"] == "private_storage"), None)
+    standby_rows = [r for r in active_rows if r["role"] == "standby_private"]
+
+    public_id = public_row["channel_id"] if public_row else 0
+    storage_id = storage_row["channel_id"] if storage_row else 0
+    standby_ids = [r["channel_id"] for r in standby_rows]
+    mirror_ids = [r["channel_id"] for r in active_rows]
+    public_link = public_row["invite_or_username"] if public_row else ""
+
+    settings_pairs = [
+        ("active_public_archive_channel_id", str(public_id)),
+        ("active_private_storage_channel_id", str(storage_id)),
+        ("active_standby_archive_channels", json.dumps(standby_ids)),
+        ("active_mirror_archive_channels", json.dumps(mirror_ids)),
+        ("active_public_archive_link", public_link),
+    ]
+    for k, v in settings_pairs:
+        await db.execute(
+            "INSERT OR REPLACE INTO SystemSettings (key, value) VALUES (?, ?)",
+            (k, v),
+        )
+    return {
+        "public_open": public_id,
+        "private_storage": storage_id,
+        "standby_private": standby_ids,
+        "mirror_channels": mirror_ids,
+        "public_link": public_link,
+    }
+
+
+async def seed_archive_channels_from_config(
+    db=None,
+    *,
+    commit: bool = True,
+    seed_config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """
+    Idempotently seeds ArchiveChannels from env/config defaults and marks known dead
+    channels as 'banned' so they are never retried across restarts.
+    Existing active/promoted/banned records for configured channels are preserved.
+    """
+    from common.config import (
+        ARCHIVE_CHANNEL_ROLE_PRIVATE_STORAGE,
+        ARCHIVE_CHANNEL_ROLE_PUBLIC_OPEN,
+        ARCHIVE_CHANNEL_ROLE_STANDBY_PRIVATE,
+        ARCHIVE_CHANNEL_STATUS_ACTIVE,
+        ARCHIVE_CHANNEL_STATUS_BANNED,
+        get_archive_seed_config,
+    )
+
+    cfg = seed_config if seed_config is not None else get_archive_seed_config()
+    now_ts = time.time()
+    conn = db if db is not None else await get_pool()
+
+    async def _apply(target_db) -> dict[str, Any]:
+        seeded_count = 0
+        banned_seeded = 0
+
+        async def _insert_if_missing(cid: int, role: str, status: str, priority: int, reason: str = ""):
+            nonlocal seeded_count, banned_seeded
+            if not cid:
+                return
+            async with target_db.execute(
+                "SELECT status FROM ArchiveChannels WHERE channel_id = ?",
+                (int(cid),),
+            ) as cur:
+                existing = await cur.fetchone()
+            if existing is not None:
+                return
+            banned_ts = now_ts if status == ARCHIVE_CHANNEL_STATUS_BANNED else None
+            await target_db.execute(
+                """
+                INSERT INTO ArchiveChannels (
+                    channel_id, role, status, title, invite_or_username, priority,
+                    consecutive_failures, last_error, banned_at, created_at, updated_at
+                ) VALUES (?, ?, ?, '', '', ?, 0, ?, ?, ?, ?)
+                """,
+                (int(cid), role, status, priority, reason, banned_ts, now_ts, now_ts),
+            )
+            if status == ARCHIVE_CHANNEL_STATUS_BANNED:
+                banned_seeded += 1
+            else:
+                seeded_count += 1
+
+        pub_id = int(cfg.get("public_open") or 0)
+        stor_id = int(cfg.get("private_storage") or 0)
+        standby_ids = [int(c) for c in (cfg.get("standby_private") or []) if int(c or 0) != 0]
+        dead_ids = [int(c) for c in (cfg.get("dead_channels") or []) if int(c or 0) != 0]
+
+        if pub_id:
+            await _insert_if_missing(pub_id, ARCHIVE_CHANNEL_ROLE_PUBLIC_OPEN, ARCHIVE_CHANNEL_STATUS_ACTIVE, 10)
+        if stor_id and stor_id != pub_id:
+            await _insert_if_missing(stor_id, ARCHIVE_CHANNEL_ROLE_PRIVATE_STORAGE, ARCHIVE_CHANNEL_STATUS_ACTIVE, 20)
+        for idx, sb_id in enumerate(standby_ids):
+            if sb_id not in (pub_id, stor_id):
+                await _insert_if_missing(
+                    sb_id,
+                    ARCHIVE_CHANNEL_ROLE_STANDBY_PRIVATE,
+                    ARCHIVE_CHANNEL_STATUS_ACTIVE,
+                    30 + idx * 10,
+                )
+        for dead_id in dead_ids:
+            if dead_id not in (pub_id, stor_id) and dead_id not in standby_ids:
+                await _insert_if_missing(
+                    dead_id,
+                    ARCHIVE_CHANNEL_ROLE_STANDBY_PRIVATE,
+                    ARCHIVE_CHANNEL_STATUS_BANNED,
+                    999,
+                    "Known dead channel suppressed at startup",
+                )
+
+        snapshot = await _sync_archive_system_settings_tx(target_db)
+        return {
+            "seeded": seeded_count,
+            "banned_seeded": banned_seeded,
+            "snapshot": snapshot,
+        }
+
+    try:
+        if commit:
+            async with db_transaction(conn):
+                return await _apply(conn)
+        return await _apply(conn)
+    except Exception as e:
+        logger.error("Error seeding ArchiveChannels: %s", e, exc_info=True)
+        return {"seeded": 0, "banned_seeded": 0, "snapshot": {}}
+
+
+async def list_archive_channels(
+    role: str | None = None,
+    status: str | None = None,
+    db=None,
+) -> list[dict[str, Any]]:
+    conn = db if db is not None else await get_pool()
+    clauses = []
+    params: list[Any] = []
+    if role:
+        clauses.append("role = ?")
+        params.append(role)
+    if status:
+        clauses.append("status = ?")
+        params.append(status)
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    try:
+        async with conn.execute(
+            f"SELECT {_ARCHIVE_CHANNEL_SELECT_COLS} FROM ArchiveChannels {where_sql}",
+            tuple(params),
+        ) as cur:
+            rows = await cur.fetchall()
+        return _sort_archive_channel_dicts([_row_to_archive_channel_dict(r) for r in rows])
+    except Exception as e:
+        logger.error("Error listing ArchiveChannels: %s", e)
+        return []
+
+
+async def get_archive_channel(channel_id: int, db=None) -> dict[str, Any] | None:
+    conn = db if db is not None else await get_pool()
+    try:
+        async with conn.execute(
+            f"SELECT {_ARCHIVE_CHANNEL_SELECT_COLS} FROM ArchiveChannels WHERE channel_id = ?",
+            (int(channel_id),),
+        ) as cur:
+            row = await cur.fetchone()
+        return _row_to_archive_channel_dict(row) if row else None
+    except Exception as e:
+        logger.error("Error getting ArchiveChannel %s: %s", channel_id, e)
+        return None
+
+
+async def get_active_archive_channels(role: str | None = None, db=None) -> list[dict[str, Any]]:
+    return await list_archive_channels(role=role, status="active", db=db)
+
+
+async def get_active_public_archive_channel(db=None) -> dict[str, Any] | None:
+    items = await get_active_archive_channels(role="public_open", db=db)
+    return items[0] if items else None
+
+
+async def get_active_private_storage_channel(db=None) -> dict[str, Any] | None:
+    items = await get_active_archive_channels(role="private_storage", db=db)
+    return items[0] if items else None
+
+
+async def upsert_archive_channel(
+    channel_id: int,
+    role: str,
+    *,
+    status: str = "active",
+    title: str = "",
+    invite_or_username: str = "",
+    priority: int | None = None,
+    demote_existing_single_role: bool = False,
+    db=None,
+) -> dict[str, Any] | None:
+    from common.config import ARCHIVE_CHANNEL_ROLES
+
+    if role not in ARCHIVE_CHANNEL_ROLES:
+        raise ValueError(f"Unsupported archive channel role: {role}")
+    cid = int(channel_id)
+    if cid == 0:
+        raise ValueError("channel_id must be non-zero")
+
+    conn = db if db is not None else await get_pool()
+    now_ts = time.time()
+    default_prio = 10 if role == "public_open" else (20 if role == "private_storage" else 30)
+    eff_prio = int(priority if priority is not None else default_prio)
+
+    async with db_transaction(conn):
+        if demote_existing_single_role and status == "active":
+            if role == "public_open":
+                await conn.execute(
+                    """
+                    UPDATE ArchiveChannels
+                    SET role = 'standby_private', priority = CASE WHEN priority < 30 THEN 30 ELSE priority END,
+                        updated_at = ?
+                    WHERE role = 'public_open' AND status = 'active' AND channel_id != ?
+                    """,
+                    (now_ts, cid),
+                )
+            elif role == "private_storage":
+                await conn.execute(
+                    """
+                    UPDATE ArchiveChannels
+                    SET role = 'standby_private', priority = CASE WHEN priority < 30 THEN 30 ELSE priority END,
+                        updated_at = ?
+                    WHERE role = 'private_storage' AND status = 'active' AND channel_id != ?
+                    """,
+                    (now_ts, cid),
+                )
+
+        banned_ts = now_ts if status == "banned" else None
+        promoted_ts = now_ts if role == "public_open" and status == "active" else None
+        await conn.execute(
+            """
+            INSERT INTO ArchiveChannels (
+                channel_id, role, status, title, invite_or_username, priority,
+                consecutive_failures, last_error, banned_at, promoted_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 0, '', ?, ?, ?, ?)
+            ON CONFLICT(channel_id) DO UPDATE SET
+                role = excluded.role,
+                status = excluded.status,
+                title = CASE WHEN excluded.title != '' THEN excluded.title ELSE ArchiveChannels.title END,
+                invite_or_username = CASE
+                    WHEN excluded.invite_or_username != '' THEN excluded.invite_or_username
+                    ELSE ArchiveChannels.invite_or_username
+                END,
+                priority = excluded.priority,
+                consecutive_failures = CASE WHEN excluded.status = 'active' THEN 0 ELSE ArchiveChannels.consecutive_failures END,
+                last_error = CASE WHEN excluded.status = 'active' THEN '' ELSE ArchiveChannels.last_error END,
+                banned_at = CASE WHEN excluded.status = 'banned' THEN excluded.banned_at ELSE NULL END,
+                promoted_at = COALESCE(excluded.promoted_at, ArchiveChannels.promoted_at),
+                updated_at = excluded.updated_at
+            """,
+            (cid, role, status, title or "", invite_or_username or "", eff_prio, banned_ts, promoted_ts, now_ts, now_ts),
+        )
+        await _sync_archive_system_settings_tx(conn)
+    return await get_archive_channel(cid, db=conn)
+
+
+async def record_archive_channel_success(channel_id: int, db=None) -> bool:
+    conn = db if db is not None else await get_pool()
+    now_ts = time.time()
+    try:
+        async with db_transaction(conn):
+            res = await conn.execute(
+                """
+                UPDATE ArchiveChannels
+                SET consecutive_failures = 0,
+                    last_error = '',
+                    last_success_at = ?,
+                    updated_at = ?
+                WHERE channel_id = ?
+                """,
+                (now_ts, now_ts, int(channel_id)),
+            )
+            return res.rowcount > 0
+    except Exception as e:
+        logger.debug("record_archive_channel_success skipped for %s: %s", channel_id, e)
+        return False
+
+
+async def _promote_standby_tx(
+    conn,
+    target_channel_id: int | None = None,
+    *,
+    dead_public_channel_id: int | None = None,
+    reason: str = "",
+) -> dict[str, Any]:
+    from common.config import ARCHIVE_TARGET_STANDBY_COUNT
+
+    now_ts = time.time()
+    old_public_id = int(dead_public_channel_id) if dead_public_channel_id else None
+
+    if dead_public_channel_id:
+        await conn.execute(
+            """
+            UPDATE ArchiveChannels
+            SET status = 'banned',
+                banned_at = COALESCE(banned_at, ?),
+                last_error = CASE WHEN ? != '' THEN ? ELSE last_error END,
+                updated_at = ?
+            WHERE channel_id = ?
+            """,
+            (now_ts, reason, reason[:500], now_ts, int(dead_public_channel_id)),
+        )
+    else:
+        async with conn.execute(
+            "SELECT channel_id FROM ArchiveChannels WHERE role = 'public_open' AND status = 'active' LIMIT 1"
+        ) as cur:
+            row = await cur.fetchone()
+            if row:
+                old_public_id = int(row[0])
+
+    chosen = None
+    if target_channel_id:
+        async with conn.execute(
+            f"SELECT {_ARCHIVE_CHANNEL_SELECT_COLS} FROM ArchiveChannels "
+            "WHERE channel_id = ? AND status = 'active' AND role != 'private_storage' LIMIT 1",
+            (int(target_channel_id),),
+        ) as cur:
+            r = await cur.fetchone()
+            if r:
+                chosen = _row_to_archive_channel_dict(r)
+    else:
+        async with conn.execute(
+            f"SELECT {_ARCHIVE_CHANNEL_SELECT_COLS} FROM ArchiveChannels "
+            "WHERE role = 'standby_private' AND status = 'active' "
+            "ORDER BY consecutive_failures ASC, priority ASC, created_at ASC, channel_id ASC LIMIT 1"
+        ) as cur:
+            r = await cur.fetchone()
+            if r:
+                chosen = _row_to_archive_channel_dict(r)
+
+    if not chosen:
+        snapshot = await _sync_archive_system_settings_tx(conn)
+        return {
+            "promoted": False,
+            "new_public_channel_id": None,
+            "old_public_channel_id": old_public_id,
+            "remaining_standby_count": len(snapshot.get("standby_private", [])),
+            "target_standby_count": ARCHIVE_TARGET_STANDBY_COUNT,
+            "vacant_standby_slots": max(0, ARCHIVE_TARGET_STANDBY_COUNT - len(snapshot.get("standby_private", []))),
+            "snapshot": snapshot,
+        }
+
+    new_pub_id = chosen["channel_id"]
+    if old_public_id and old_public_id != new_pub_id and not dead_public_channel_id:
+        await conn.execute(
+            """
+            UPDATE ArchiveChannels
+            SET role = 'standby_private', priority = CASE WHEN priority < 30 THEN 30 ELSE priority END,
+                updated_at = ?
+            WHERE channel_id = ? AND status = 'active'
+            """,
+            (now_ts, old_public_id),
+        )
+
+    await conn.execute(
+        """
+        UPDATE ArchiveChannels
+        SET role = 'public_open',
+            status = 'active',
+            priority = 10,
+            consecutive_failures = 0,
+            last_error = '',
+            promoted_at = ?,
+            updated_at = ?
+        WHERE channel_id = ?
+        """,
+        (now_ts, now_ts, new_pub_id),
+    )
+
+    snapshot = await _sync_archive_system_settings_tx(conn)
+    rem_standby = len(snapshot.get("standby_private", []))
+    vacant = max(0, ARCHIVE_TARGET_STANDBY_COUNT - rem_standby)
+    failover_info = {
+        "ts": now_ts,
+        "old_public_channel_id": old_public_id,
+        "new_public_channel_id": new_pub_id,
+        "remaining_standby_count": rem_standby,
+        "reason": reason[:300],
+    }
+    await conn.execute(
+        "INSERT OR REPLACE INTO SystemSettings (key, value) VALUES (?, ?)",
+        ("last_archive_failover_at", str(now_ts)),
+    )
+    await conn.execute(
+        "INSERT OR REPLACE INTO SystemSettings (key, value) VALUES (?, ?)",
+        ("last_archive_failover_info", json.dumps(failover_info)),
+    )
+    return {
+        "promoted": True,
+        "new_public_channel_id": new_pub_id,
+        "old_public_channel_id": old_public_id,
+        "remaining_standby_count": rem_standby,
+        "target_standby_count": ARCHIVE_TARGET_STANDBY_COUNT,
+        "vacant_standby_slots": vacant,
+        "snapshot": snapshot,
+    }
+
+
+async def promote_standby_archive_channel(
+    target_channel_id: int | None = None,
+    *,
+    dead_public_channel_id: int | None = None,
+    reason: str = "",
+    db=None,
+) -> dict[str, Any]:
+    """Atomically promotes the healthiest standby_private channel (or target_channel_id) to public_open."""
+    conn = db if db is not None else await get_pool()
+    async with db_transaction(conn):
+        return await _promote_standby_tx(
+            conn,
+            target_channel_id=target_channel_id,
+            dead_public_channel_id=dead_public_channel_id,
+            reason=reason,
+        )
+
+
+async def mark_archive_channel_banned(channel_id: int, reason: str = "", db=None) -> dict[str, Any]:
+    """Marks channel banned and automatically promotes standby_private if it was public_open."""
+    return await record_archive_channel_failure(
+        channel_id,
+        error_text=reason or "Manually marked banned",
+        all_bots_inaccessible=True,
+        db=db,
+    )
+
+
+async def record_archive_channel_failure(
+    channel_id: int,
+    error_text: str = "",
+    *,
+    all_bots_inaccessible: bool = False,
+    failure_threshold: int | None = None,
+    db=None,
+) -> dict[str, Any]:
+    """
+    Tracks consecutive forbidden/chat-not-found/kicked errors per channel.
+    When confirmed dead (all_bots_inaccessible or consecutive_failures >= threshold),
+    marks the channel 'banned' and triggers automatic failover if role == 'public_open'.
+    """
+    from common.config import ARCHIVE_BAN_FAILURE_THRESHOLD, ARCHIVE_TARGET_STANDBY_COUNT
+
+    cid = int(channel_id)
+    threshold = max(1, int(failure_threshold if failure_threshold is not None else ARCHIVE_BAN_FAILURE_THRESHOLD))
+    now_ts = time.time()
+    err_clean = (error_text or "")[:500]
+    conn = db if db is not None else await get_pool()
+
+    async with db_transaction(conn):
+        async with conn.execute(
+            f"SELECT {_ARCHIVE_CHANNEL_SELECT_COLS} FROM ArchiveChannels WHERE channel_id = ?",
+            (cid,),
+        ) as cur:
+            row = await cur.fetchone()
+
+        if not row:
+            # Unregistered channel (e.g. legacy fallback) -> register as banned if all bots inaccessible
+            should_ban = bool(all_bots_inaccessible or 1 >= threshold)
+            status = "banned" if should_ban else "active"
+            await conn.execute(
+                """
+                INSERT INTO ArchiveChannels (
+                    channel_id, role, status, title, invite_or_username, priority,
+                    consecutive_failures, last_error, last_failure_at, banned_at, created_at, updated_at
+                ) VALUES (?, 'standby_private', ?, '', '', 100, 1, ?, ?, ?, ?, ?)
+                """,
+                (cid, status, err_clean, now_ts, now_ts if should_ban else None, now_ts, now_ts),
+            )
+            snapshot = await _sync_archive_system_settings_tx(conn)
+            return {
+                "channel_id": cid,
+                "role": "standby_private",
+                "banned": should_ban,
+                "already_banned": False,
+                "consecutive_failures": 1,
+                "error": err_clean,
+                "failover": None,
+                "remaining_standby_count": len(snapshot.get("standby_private", [])),
+                "target_standby_count": ARCHIVE_TARGET_STANDBY_COUNT,
+                "snapshot": snapshot,
+            }
+
+        ch = _row_to_archive_channel_dict(row)
+        if ch["status"] == "banned":
+            snapshot = await _sync_archive_system_settings_tx(conn)
+            return {
+                "channel_id": cid,
+                "role": ch["role"],
+                "banned": True,
+                "already_banned": True,
+                "consecutive_failures": ch["consecutive_failures"],
+                "error": err_clean or ch["last_error"],
+                "failover": None,
+                "remaining_standby_count": len(snapshot.get("standby_private", [])),
+                "target_standby_count": ARCHIVE_TARGET_STANDBY_COUNT,
+                "snapshot": snapshot,
+            }
+
+        new_failures = ch["consecutive_failures"] + 1
+        should_ban = bool(all_bots_inaccessible or new_failures >= threshold)
+        new_status = "banned" if should_ban else ch["status"]
+        await conn.execute(
+            """
+            UPDATE ArchiveChannels
+            SET consecutive_failures = ?,
+                status = ?,
+                last_error = ?,
+                last_failure_at = ?,
+                banned_at = CASE WHEN ? = 'banned' THEN COALESCE(banned_at, ?) ELSE banned_at END,
+                updated_at = ?
+            WHERE channel_id = ?
+            """,
+            (new_failures, new_status, err_clean, now_ts, new_status, now_ts, now_ts, cid),
+        )
+
+        failover_res = None
+        if should_ban and ch["role"] == "public_open":
+            failover_res = await _promote_standby_tx(
+                conn,
+                dead_public_channel_id=cid,
+                reason=err_clean,
+            )
+            snapshot = failover_res.get("snapshot", {})
+        else:
+            snapshot = await _sync_archive_system_settings_tx(conn)
+
+        rem_standby = len(snapshot.get("standby_private", []))
+        return {
+            "channel_id": cid,
+            "role": ch["role"],
+            "banned": should_ban,
+            "already_banned": False,
+            "consecutive_failures": new_failures,
+            "error": err_clean,
+            "failover": failover_res,
+            "remaining_standby_count": rem_standby,
+            "target_standby_count": ARCHIVE_TARGET_STANDBY_COUNT,
+            "vacant_standby_slots": max(0, ARCHIVE_TARGET_STANDBY_COUNT - rem_standby),
+            "snapshot": snapshot,
+        }
+
+
+async def set_archive_channel_status(
+    channel_id: int,
+    status: str,
+    role: str | None = None,
+    db=None,
+) -> bool:
+    from common.config import ARCHIVE_CHANNEL_ROLES
+
+    if status not in ("active", "banned", "disabled"):
+        raise ValueError(f"Unsupported status: {status}")
+    if role is not None and role not in ARCHIVE_CHANNEL_ROLES:
+        raise ValueError(f"Unsupported role: {role}")
+
+    conn = db if db is not None else await get_pool()
+    now_ts = time.time()
+    async with db_transaction(conn):
+        if role is not None:
+            res = await conn.execute(
+                """
+                UPDATE ArchiveChannels
+                SET status = ?, role = ?,
+                    consecutive_failures = CASE WHEN ? = 'active' THEN 0 ELSE consecutive_failures END,
+                    banned_at = CASE WHEN ? = 'banned' THEN COALESCE(banned_at, ?) ELSE NULL END,
+                    updated_at = ?
+                WHERE channel_id = ?
+                """,
+                (status, role, status, status, now_ts, now_ts, int(channel_id)),
+            )
+        else:
+            res = await conn.execute(
+                """
+                UPDATE ArchiveChannels
+                SET status = ?,
+                    consecutive_failures = CASE WHEN ? = 'active' THEN 0 ELSE consecutive_failures END,
+                    banned_at = CASE WHEN ? = 'banned' THEN COALESCE(banned_at, ?) ELSE NULL END,
+                    updated_at = ?
+                WHERE channel_id = ?
+                """,
+                (status, status, status, now_ts, now_ts, int(channel_id)),
+            )
+        await _sync_archive_system_settings_tx(conn)
+        return res.rowcount > 0
+
+
+async def remove_archive_channel(channel_id: int, db=None) -> bool:
+    conn = db if db is not None else await get_pool()
+    async with db_transaction(conn):
+        res = await conn.execute("DELETE FROM ArchiveChannels WHERE channel_id = ?", (int(channel_id),))
+        await _sync_archive_system_settings_tx(conn)
+        return res.rowcount > 0
+
+
+async def get_all_channel_copies_bulk(
+    post_nums: list[int],
+    include_post_channel_message_id: bool = False,
+) -> list[tuple[int, int, int]]:
+    """
+    Returns [(post_num, channel_id, message_id), ...] across ALL linked channels
+    in ChannelCopies (chunk-safe for large post lists).
+    """
+    clean_nums = sorted({int(p) for p in post_nums if p is not None})
+    if not clean_nums:
+        return []
+    db = await get_pool()
+    results: list[tuple[int, int, int]] = []
+    seen: set[tuple[int, int, int]] = set()
+    try:
+        for chunk in iter_sql_chunks(clean_nums, chunk_size=400):
+            placeholders = ",".join("?" for _ in chunk)
+            async with db.execute(
+                f"SELECT post_num, channel_id, message_id FROM ChannelCopies WHERE post_num IN ({placeholders})",
+                chunk,
+            ) as cur:
+                for row in await cur.fetchall():
+                    key = (int(row[0]), int(row[1]), int(row[2]))
+                    if key not in seen:
+                        seen.add(key)
+                        results.append(key)
+
+        if include_post_channel_message_id:
+            pub_row = await get_active_public_archive_channel(db=db)
+            pub_cid = pub_row["channel_id"] if pub_row else 0
+            if not pub_cid:
+                val = await get_system_setting("active_public_archive_channel_id")
+                if val and val.lstrip("-").isdigit():
+                    pub_cid = int(val)
+            if pub_cid:
+                for chunk in iter_sql_chunks(clean_nums, chunk_size=400):
+                    placeholders = ",".join("?" for _ in chunk)
+                    async with db.execute(
+                        f"SELECT post_num, channel_message_id FROM Posts "
+                        f"WHERE post_num IN ({placeholders}) AND channel_message_id IS NOT NULL AND channel_message_id != 0",
+                        chunk,
+                    ) as cur:
+                        for row in await cur.fetchall():
+                            key = (int(row[0]), int(pub_cid), int(row[1]))
+                            if key not in seen:
+                                seen.add(key)
+                                results.append(key)
+    except Exception as e:
+        logger.error("Error in get_all_channel_copies_bulk: %s", e)
+    return results
+
+
+async def delete_channel_copies_by_posts(post_nums: list[int]) -> int:
+    """Deletes ChannelCopies records for the given post_nums in SQL-safe chunks."""
+    clean_nums = sorted({int(p) for p in post_nums if p is not None})
+    if not clean_nums:
+        return 0
+    db = await get_pool()
+    deleted = 0
+    async with db_transaction(db):
+        for chunk in iter_sql_chunks(clean_nums, chunk_size=400):
+            placeholders = ",".join("?" for _ in chunk)
+            res = await db.execute(
+                f"DELETE FROM ChannelCopies WHERE post_num IN ({placeholders})",
+                chunk,
+            )
+            deleted += max(0, res.rowcount or 0)
+    return deleted

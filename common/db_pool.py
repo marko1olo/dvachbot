@@ -433,11 +433,10 @@ async def create_pool():
 
 async def wal_checkpoint_truncate(db=None, timeout: float = 5.0) -> bool:
     """
-    Принудительный асинхронный сброс всех данных из WAL в основной файл базы данных
+    Принутельный асинхронный сброс всех данных из WAL в основной файл базы данных
     и усечение WAL-файла до 0 байт (PRAGMA wal_checkpoint(TRUNCATE)).
     Защищен таймаутом timeout (по умолчанию 5.0с) для предотвращения дедлоков event loop.
     """
-    global _db_connection
     try:
         async def _do_truncate():
             async with db_lock:
@@ -524,7 +523,6 @@ async def reset_orphaned_transaction(db=None) -> bool:
     даже при незавершенной активной транзакции в SQLite.
     Возвращает True, если был выполнен ROLLBACK.
     """
-    global _db_connection
     conn = db or _db_connection
     if not conn:
         return False
@@ -752,7 +750,7 @@ class db_transaction:
 
                 try:
                     await asyncio.shield(_do_commit())
-                except BaseException as commit_exc:
+                except BaseException:
                     # Если COMMIT упал с ошибкой или был прерван, выполняем ROLLBACK под shield!
                     try:
                         await asyncio.shield(self.db.execute("ROLLBACK"))

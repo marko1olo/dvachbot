@@ -42,8 +42,16 @@ SNS_THEME_RC = {
 }
 
 
-def connect_stats_db(uri_path='file:dvach_bot.db?mode=ro', timeout=15.0):
-    conn = sqlite3.connect(uri_path, uri=True, timeout=timeout)
+def connect_stats_db(uri_path=None, timeout=15.0):
+    if uri_path is None:
+        from pathlib import Path
+        from common.config import DB_NAME
+        db_str = str(DB_NAME)
+        if db_str == ":memory:" or db_str.startswith("file:"):
+            uri_path = db_str
+        else:
+            uri_path = f"file:{Path(db_str).as_posix()}?mode=ro"
+    conn = sqlite3.connect(uri_path, uri=uri_path.startswith("file:"), timeout=timeout)
     try:
         try:
             conn.execute('PRAGMA journal_mode=WAL;')
@@ -159,7 +167,7 @@ def _generate_chart_2(c, images):
         bar_colors = [cmap_wau(0.3 + 0.65 * v / max_c) for v in counts]
 
         fig, ax = plt.subplots(figsize=(12, 5))
-        bars = ax.bar(xs, counts, color=bar_colors, edgecolor='#0d1117', linewidth=0.7, zorder=2)
+        ax.bar(xs, counts, color=bar_colors, edgecolor='#0d1117', linewidth=0.7, zorder=2)
 
         # Trend line (rolling 3)
         roll3 = pd.Series(counts).rolling(3, min_periods=1).mean().tolist()
@@ -890,7 +898,6 @@ def _generate_chart_14(thirty_days_ago, c, images):
                         fontsize=7, ha='center', fontweight='bold')
 
                 # Stats box — include original flash count
-                flash_pct  = 100 * (arr_s < 5).sum() / len(arr_s)
                 deep_pct   = 100 * (arr_s > 30).sum() / len(arr_s)
                 total_sess = len(arr_s) + flash_count
                 stats_txt  = (f'Всего: {total_sess:,}  |Мгнов.<1м: {flash_count:,}  '
@@ -1753,10 +1760,9 @@ def _generate_chart_27(images):
                 ax.fill(angles, vals_r, color='#39d353', alpha=0.22)
                 ax.plot(angles, vals_r, color='#39d353', linewidth=2.5)
                 # Mark each point with dot + value label
-                for angle, val, cat in zip(angles[:-1], ref_vals, categories):
+                for angle, val, _cat in zip(angles[:-1], ref_vals, categories):
                     ax.plot(angle, val, 'o', color='#39d353', markersize=7, zorder=5)
                     label_r = val + 0.1 if val < 0.85 else val - 0.15
-                    clean_cat = cat.replace('\n', ' ')
                     ax.text(angle, label_r, f'{val*100:.0f}%',
                             ha='center', va='center', fontsize=8,
                             color='#80ffaa', fontweight='bold')
@@ -2740,9 +2746,48 @@ def fetch_user_stats_data(user_id: int, board_id: str) -> dict:
     with contextlib.closing(connect_stats_db()) as conn:
         with contextlib.closing(conn.cursor()) as c:
 
-            # 1. Fetch user profile & global balance across all boards
-            c.execute("SELECT SUM(balance), MAX(role), MIN(created_at), MAX(custom_prefix), MAX(active_items) FROM Users WHERE user_id = ?", (user_id,))
+            # 1. Fetch user profile scoped to current board & global isolation check
+            c.execute(
+                "SELECT SUM(CASE WHEN board_id = ? THEN balance END), "
+                "MAX(CASE WHEN board_id = ? THEN role END), "
+                "MIN(CASE WHEN board_id = ? THEN created_at END), "
+                "MAX(CASE WHEN board_id = ? THEN custom_prefix END), "
+                "MAX(CASE WHEN board_id = ? THEN active_items END), "
+                "MAX(COALESCE(is_isolated, 0)) "
+                "FROM Users WHERE user_id = ?",
+                (board_id, board_id, board_id, board_id, board_id, user_id),
+            )
             profile = c.fetchone()
+
+            is_isolated = bool(profile[5]) if (profile and len(profile) > 5 and profile[5]) else False
+            if is_isolated:
+                return {
+                    'balance': 0.0,
+                    'role': 'user',
+                    'created_at': time.time(),
+                    'custom_prefix': None,
+                    'posts_count': 0,
+                    'rx_received': 0,
+                    'rx_given': 0,
+                    'mutes_count': 0,
+                    'rank': 1,
+                    'total_users': 1,
+                    'cringe_factor': 0,
+                    'fav_board': board_id,
+                    'chronotype': 'Скрыто (самоизоляция)',
+                    'post_style': 'Скрыто',
+                    'avg_len': 0,
+                    'approval_pct': 0,
+                    'badges': ['Самоизоляция'],
+                    'active_items': {},
+                    'duel_wins': 0,
+                    'duel_losses': 0,
+                    'gear_defense': 0,
+                    'gear_toxicity': 0,
+                    'gear_charisma': 0,
+                    'gear_luck': 0,
+                    'is_isolated': True,
+                }
 
             if profile and profile[0] is not None:
                 balance = float(profile[0])
@@ -2758,8 +2803,12 @@ def fetch_user_stats_data(user_id: int, board_id: str) -> dict:
             except Exception:
                 active_items = {}
 
-            # 2. Fetch all user posts for multi-dimensional analytics
-            c.execute("SELECT post_num, timestamp, board_id, content FROM Posts WHERE author_id = ?", (user_id,))
+            # 2. Fetch user posts scoped to current board (exclude shadow posts & cross-board spying)
+            c.execute(
+                "SELECT post_num, timestamp, board_id, content FROM Posts "
+                "WHERE author_id = ? AND board_id = ? AND IFNULL(is_shadow, 0) = 0",
+                (user_id, board_id),
+            )
             posts = c.fetchall()
             posts_count = len(posts)
 
@@ -2795,9 +2844,12 @@ def fetch_user_stats_data(user_id: int, board_id: str) -> dict:
                     except Exception:
                         pass
 
-            # 3. Reactions given by user
+            # 3. Reactions given by user (scoped to current board)
             user_str = f'"{user_id}"'
-            c.execute("SELECT content FROM Posts WHERE content LIKE ?", (f'%{user_str}%',))
+            c.execute(
+                "SELECT content FROM Posts WHERE board_id = ? AND IFNULL(is_shadow, 0) = 0 AND content LIKE ?",
+                (board_id, f'%{user_str}%'),
+            )
             rx_given_posts = c.fetchall()
             rx_given = 0
             for p in rx_given_posts:
@@ -2808,15 +2860,15 @@ def fetch_user_stats_data(user_id: int, board_id: str) -> dict:
                 except Exception:
                     pass
 
-            # 4. Count mutes
-            c.execute("SELECT COUNT(*) FROM Mutes WHERE user_id = ?", (user_id,))
+            # 4. Count mutes on this board
+            c.execute("SELECT COUNT(*) FROM Mutes WHERE user_id = ? AND board_id = ?", (user_id, board_id))
             mutes_count = c.fetchone()[0]
 
             # 5. Rank among all posters on this board
             c.execute("""
                 SELECT author_id, COUNT(*) as cnt 
                 FROM Posts 
-                WHERE board_id = ? AND author_id > 0 
+                WHERE board_id = ? AND author_id > 0 AND IFNULL(is_shadow, 0) = 0 
                 GROUP BY author_id 
                 ORDER BY cnt DESC
             """, (board_id,))
@@ -2827,8 +2879,8 @@ def fetch_user_stats_data(user_id: int, board_id: str) -> dict:
                 rank = len(board_posters) + 1
             total_users = max(len(board_posters), 1)
 
-            # 6. Chronotype & Fav Board
-            fav_board = board_counter.most_common(1)[0][0] if board_counter else board_id
+            # 6. Chronotype & Fav Board (keep scoped to current board to prevent cross-board spying)
+            fav_board = board_id
             peak_hour = hour_counter.most_common(1)[0][0] if hour_counter else 22
             if 0 <= peak_hour < 6:
                 chronotype = f"Ночной сыч ({peak_hour:02d}:00)"
@@ -3081,8 +3133,8 @@ def _format_text_report(data: UserStatsCardData) -> str:
         f"💡 <i>Карточка персонажа RPG и гардероб: /avatar</i>"
     )
     # STRICT LAW OF ANONYMITY: Ensure raw numerical Telegram user_id never leaks in text report
-    if data.user_id and data.user_id > 10000:
-        raw_uid_str = str(data.user_id)
+    if isinstance(data.user_id, (int, float)) and data.user_id > 10000:
+        raw_uid_str = str(int(data.user_id))
         if raw_uid_str in res:
             from common.anon_identity import get_anon_id
             anon_tag = get_anon_id(data.user_id, stream="ru")

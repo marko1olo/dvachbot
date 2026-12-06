@@ -519,7 +519,6 @@ async def execute_weekly_airdrop(db, bots: dict[str, Bot]) -> dict:
     from common.db_pool import db_lock
 
     now_ts = time.time()
-    now_msk = datetime.now(timezone.utc).astimezone(MSK)
 
     # 1. Проверяем, не выполнялась ли раздача в последние 5 дней (защита от дублей)
     last_run_ts = 0.0
@@ -698,11 +697,9 @@ async def execute_weekly_airdrop(db, bots: dict[str, Bot]) -> dict:
             )
 
             # 1. Личное сообщение в Telegram (пробуем ботов по очереди)
-            sent = False
             for b in active_bots_list:
                 try:
                     await b.send_message(chat_id=uid, text=pm_text, parse_mode="HTML")
-                    sent = True
                     break
                 except Exception:
                     continue

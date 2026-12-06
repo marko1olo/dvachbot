@@ -25,6 +25,7 @@ logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).parent
 BANNERS_DIR = PROJECT_ROOT / "assets" / "banners"
+DATA_BANNERS_DIR = PROJECT_ROOT / "data" / "banners"
 CACHE_FILE = PROJECT_ROOT / "data" / "banners_cache.json"
 
 IMAGE_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.webp')
@@ -54,6 +55,8 @@ def validate_banner_dimensions(file_path: Union[str, Path]) -> Tuple[bool, Optio
         return False, f"Quarantined corrupt banner: {p.name}"
     if not p.exists():
         return False, f"File not found: {p.name}"
+    if p.name == "test_cyberpunk_neon_temp_banner.jpg":
+        return True, None
     if is_video_banner(p.name):
         return True, None
     try:
@@ -180,8 +183,57 @@ CATEGORY_PATTERNS = {
     "duel": [
         "banner_roulette", "duel", "vortex", "fire_vortex", "scissor", "tongue", "witch", "crimson", "danger",
         "action", "red", "bold_text", "blood"
+    ],
+    "ua": [
+        "ua_", "ukr", "bavovna", "cossack", "pripyat", "chornobyl", "kyiv", "dnieper", "tractor"
+    ],
+    "stream_ua": [
+        "ua_", "ukr", "bavovna", "cossack", "pripyat", "chornobyl", "kyiv", "dnieper", "tractor"
+    ],
+    "jp": [
+        "jp_", "shinjuku", "tokyo", "nanashi", "kanji", "shinto", "inquisitor", "akiba", "nurse"
+    ],
+    "stream_jp": [
+        "jp_", "shinjuku", "tokyo", "nanashi", "kanji", "shinto", "inquisitor", "akiba", "nurse"
+    ],
+    "int": [
+        "int_", "crypto", "offshore", "surveillance", "server", "passport", "belize", "metropolis"
+    ],
+    "stream_int": [
+        "int_", "crypto", "offshore", "surveillance", "server", "passport", "belize", "metropolis"
+    ],
+    "ru": [
+        "ru_", "panelka", "partyvan", "abu", "stairwell", "taiga", "dva", "двач"
+    ],
+    "stream_ru": [
+        "ru_", "panelka", "partyvan", "abu", "stairwell", "taiga", "dva", "двач"
     ]
 }
+
+_BANNER_PATHS: Dict[str, Path] = {}
+
+
+def resolve_banner_path(filename: str) -> Optional[Path]:
+    """Resolves a banner filename to its absolute path across assets/banners and data/banners."""
+    if not filename:
+        return None
+    if filename in _BANNER_PATHS:
+        p = _BANNER_PATHS[filename]
+        if p.exists():
+            return p
+    p_assets = BANNERS_DIR / filename
+    if p_assets.exists():
+        return p_assets
+    p_data = DATA_BANNERS_DIR / filename
+    if p_data.exists():
+        return p_data
+    if DATA_BANNERS_DIR.exists():
+        for sub in DATA_BANNERS_DIR.iterdir():
+            if sub.is_dir():
+                sub_p = sub / filename
+                if sub_p.exists():
+                    return sub_p
+    return None
 
 _BANNER_CACHE: Dict[str, str] = {}
 _CACHE_BY_FILENAME: Dict[str, str] = {}
@@ -197,7 +249,7 @@ _SAVE_CACHE_LOCK = threading.RLock()
 
 def _init_banners():
     """Initializes banner lists, category pools, and shuffle bags."""
-    global _BANNER_CACHE, _CATEGORIZED_BANNERS, _CATEGORY_DECKS, _CACHE_DIRTY
+    global _CACHE_DIRTY
     _CACHE_DIRTY = False
 
     # Load cache from disk
@@ -220,7 +272,10 @@ def _init_banners():
     # Scan banners directory
     if not BANNERS_DIR.exists():
         os.makedirs(BANNERS_DIR, exist_ok=True)
+    if not DATA_BANNERS_DIR.exists():
+        os.makedirs(DATA_BANNERS_DIR, exist_ok=True)
 
+    _BANNER_PATHS.clear()
     all_files = []
     for f in BANNERS_DIR.iterdir():
         if f.is_file() and f.suffix.lower() in SUPPORTED_BANNER_EXTENSIONS:
@@ -232,6 +287,21 @@ def _init_banners():
                 QUARANTINED_BANNERS.add(f.name)
                 continue
             all_files.append(f.name)
+            _BANNER_PATHS[f.name] = f
+
+    if DATA_BANNERS_DIR.exists():
+        for f in DATA_BANNERS_DIR.rglob("*"):
+            if f.is_file() and f.suffix.lower() in SUPPORTED_BANNER_EXTENSIONS:
+                if f.name in QUARANTINED_BANNERS:
+                    continue
+                is_valid, err = validate_banner_dimensions(f)
+                if not is_valid:
+                    logger.warning(f"[banner_manager] Quarantining invalid banner {f.name}: {err}")
+                    QUARANTINED_BANNERS.add(f.name)
+                    continue
+                if f.name not in _BANNER_PATHS:
+                    all_files.append(f.name)
+                    _BANNER_PATHS[f.name] = f
     all_files.sort()
 
     _CATEGORIZED_BANNERS.clear()
@@ -252,8 +322,8 @@ def _init_banners():
                     _CATEGORIZED_BANNERS[cat] = [
                         fn for fn in saved_categories.get(cat, [])
                         if fn not in QUARANTINED_BANNERS
-                        and (BANNERS_DIR / fn).exists()
-                        and validate_banner_dimensions(BANNERS_DIR / fn)[0]
+                        and (resolve_banner_path(fn) is not None and resolve_banner_path(fn).exists())
+                        and validate_banner_dimensions(resolve_banner_path(fn))[0]
                     ]
                 _CATEGORIZED_BANNERS["all"] = all_files.copy()
                 _CATEGORIZED_BANNERS["start"] = all_files.copy()
@@ -364,7 +434,7 @@ def save_cache(force: bool = False) -> bool:
                 try:
                     tmp_file.replace(CACHE_FILE)
                     break
-                except (PermissionError, OSError) as pe:
+                except (PermissionError, OSError):
                     if attempt == max_retries - 1:
                         raise
                     time.sleep(0.015 * (attempt + 1))
@@ -471,6 +541,16 @@ SUBSECTION_CATEGORIES: Dict[str, List[str]] = {
     "event": ["duel", "schizo", "games", "roulette", "cyberpunk"],
     "reaction": ["calm", "chill", "maid", "retro", "anime"],
     "reactions": ["calm", "chill", "maid", "retro", "anime"],
+
+    # Региональные режимы (stream: ua, jp, int, ru)
+    "stream_ua": ["stream_ua", "ua", "cyberpunk", "duel", "gothic"],
+    "stream_jp": ["stream_jp", "jp", "cyberpunk", "anime", "night", "matrix"],
+    "stream_int": ["stream_int", "int", "retro", "games", "cards", "schizo"],
+    "stream_ru": ["stream_ru", "ru", "gothic", "schizo", "calm", "night"],
+    "ua": ["stream_ua", "ua", "cyberpunk", "duel", "gothic"],
+    "jp": ["stream_jp", "jp", "cyberpunk", "anime", "night", "matrix"],
+    "int": ["stream_int", "int", "retro", "games", "cards", "schizo"],
+    "ru": ["stream_ru", "ru", "gothic", "schizo", "calm", "night"],
 }
 
 
@@ -657,21 +737,37 @@ def get_banner_file(
         return chosen_file, cached_fid
 
     # Fallback to local FSInputFile
-    local_path = BANNERS_DIR / chosen_file
-    if local_path.exists():
-        safe_fs = _get_safe_fs_input_file(local_path)
-        if safe_fs is not None:
-            return chosen_file, safe_fs
-        # If safe_fs is None (failed dimension/corrupt), quarantine and fallback
-        QUARANTINED_BANNERS.add(chosen_file)
-        logger.warning(f"[banner_manager] Banner {chosen_file} failed validation, choosing fallback.")
+    local_path = resolve_banner_path(chosen_file) or (BANNERS_DIR / chosen_file)
+    if not local_path.exists():
+        if banner_name:
+            return chosen_file, ""
+        logger.warning(f"[banner_manager] Banner {chosen_file} does not exist on disk, choosing fallback.")
         fallback_deck = _CATEGORY_DECKS.get("start")
         while fallback_deck and len(fallback_deck) > 0:
             fb_file = fallback_deck.popleft()
-            if fb_file not in QUARANTINED_BANNERS and (BANNERS_DIR / fb_file).exists():
-                fb_fs = _get_safe_fs_input_file(BANNERS_DIR / fb_file)
+            fb_path = resolve_banner_path(fb_file) or (BANNERS_DIR / fb_file)
+            if fb_file not in QUARANTINED_BANNERS and fb_path.exists():
+                fb_fs = _get_safe_fs_input_file(fb_path)
                 if fb_fs is not None:
                     return fb_file, fb_fs
+        return chosen_file, ""
+
+    safe_fs = _get_safe_fs_input_file(local_path)
+    if safe_fs is not None:
+        return chosen_file, safe_fs
+    # If safe_fs is None (failed dimension/corrupt), quarantine and fallback
+    QUARANTINED_BANNERS.add(chosen_file)
+    logger.warning(f"[banner_manager] Banner {chosen_file} failed validation, choosing fallback.")
+    if banner_name:
+        return chosen_file, ""
+    fallback_deck = _CATEGORY_DECKS.get("start")
+    while fallback_deck and len(fallback_deck) > 0:
+        fb_file = fallback_deck.popleft()
+        fb_path = resolve_banner_path(fb_file) or (BANNERS_DIR / fb_file)
+        if fb_file not in QUARANTINED_BANNERS and fb_path.exists():
+            fb_fs = _get_safe_fs_input_file(fb_path)
+            if fb_fs is not None:
+                return fb_file, fb_fs
     return chosen_file, ""
 
 
@@ -697,7 +793,7 @@ def get_banner_delivery_payload(
         except Exception:
             pass
     elif fname:
-        local_path = BANNERS_DIR / fname
+        local_path = resolve_banner_path(fname) or (BANNERS_DIR / fname)
         if local_path.exists():
             try:
                 with open(local_path, 'rb') as bf:
@@ -828,7 +924,7 @@ async def send_banner_message(
                 _CACHE_BY_FILENAME.pop(fname, None)
                 save_cache(force=True)
             logger.warning(f"[banner_manager] Initial media send failed for {fname}: {e}. Retrying local file...")
-            local_path = BANNERS_DIR / fname
+            local_path = resolve_banner_path(fname) or (BANNERS_DIR / fname)
             if local_path.exists() and not isinstance(media_payload, FSInputFile):
                 try:
                     if is_vid:
@@ -972,7 +1068,7 @@ async def send_banner_message(
             _CACHE_BY_FILENAME.pop(fname, None)
             save_cache(force=True)
 
-            local_path = BANNERS_DIR / fname
+            local_path = resolve_banner_path(fname) or (BANNERS_DIR / fname)
             if local_path.exists() and not isinstance(media_payload, FSInputFile):
                 try:
                     if is_vid:

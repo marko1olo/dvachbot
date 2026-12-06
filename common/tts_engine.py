@@ -507,7 +507,30 @@ async def synthesize_cyberchad_voice_with_meta(
     :return: Tuple of (audio_bytes or None, used CyberchadPreset).
     """
     active_preset = get_preset(preset) if preset is not None else get_random_preset()
-    active_voice = voice if voice is not None else active_preset.voice
+
+    # Strict Male Alpha Persona Policy:
+    # 1. Explicitly support voice="male" / "alpha" / "chad" -> DEFAULT_VOICE (ru-RU-DmitryNeural)
+    # 2. Strictly reject any female voice selection (e.g. "female", Svetlana, Dariya) and force DEFAULT_VOICE
+    MALE_VOICE_ALIASES = {"male", "alpha", "chad", "brutal", "мужской", "мужик"}
+    FEMALE_VOICE_PATTERNS = {
+        "female", "woman", "girl", "женский", "баба", "девушка",
+        "ru-ru-svetlananeural", "ru-ru-dariayaneural", "svetlana", "dariya"
+    }
+
+    if voice is not None:
+        v_clean = str(voice).strip().lower()
+        if v_clean in MALE_VOICE_ALIASES:
+            active_voice = DEFAULT_VOICE
+        elif any(f_pat in v_clean for f_pat in FEMALE_VOICE_PATTERNS):
+            logger.warning(
+                f"🚫 [TTS] Female voice selection '{voice}' is strictly forbidden for Cyberchad. "
+                f"Forcing canonical male alpha voice: {DEFAULT_VOICE}."
+            )
+            active_voice = DEFAULT_VOICE
+        else:
+            active_voice = voice
+    else:
+        active_voice = active_preset.voice
 
     # Validation: If input is completely empty or whitespace, return gracefully without attempting synthesis
     if not text or not str(text).strip():
@@ -632,9 +655,13 @@ async def synthesize_cyberchad_voice_with_meta(
             return None, active_preset
 
         # Step 2: Apply Cyberchad DSP & convert to OGG Opus via ffmpeg if available
-        ffmpeg_bin = shutil.which("ffmpeg") or "ffmpeg"
+        ffmpeg_bin = shutil.which("ffmpeg")
         needs_cyborg_pitch_down = is_gtts_fallback or is_female_voice
         effective_apply_dsp = apply_dsp or needs_cyborg_pitch_down
+
+        if needs_cyborg_pitch_down and not ffmpeg_bin:
+            logger.warning("🚫 [TTS] FFmpeg unavailable to pitch-shift female/gTTS audio. Suppressing output.")
+            return None, active_preset
 
         if effective_apply_dsp and ffmpeg_bin:
             # If fallback was gTTS or Svetlana, the raw audio is female.

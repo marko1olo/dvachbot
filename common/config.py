@@ -79,6 +79,126 @@ STORAGE_CHANNELS = {
     'jp': int(os.getenv("FILE_STORAGE_CHANNEL_ID_JP", 0)),
 }
 
+# --- 4-TIER ARCHIVE CHANNEL TOPOLOGY & FAILOVER CONFIG ---
+ARCHIVE_CHANNEL_ROLE_PUBLIC_OPEN = "public_open"
+ARCHIVE_CHANNEL_ROLE_PRIVATE_STORAGE = "private_storage"
+ARCHIVE_CHANNEL_ROLE_STANDBY_PRIVATE = "standby_private"
+ARCHIVE_CHANNEL_ROLES = (
+    ARCHIVE_CHANNEL_ROLE_PUBLIC_OPEN,
+    ARCHIVE_CHANNEL_ROLE_PRIVATE_STORAGE,
+    ARCHIVE_CHANNEL_ROLE_STANDBY_PRIVATE,
+)
+ARCHIVE_CHANNEL_STATUS_ACTIVE = "active"
+ARCHIVE_CHANNEL_STATUS_BANNED = "banned"
+ARCHIVE_CHANNEL_STATUS_DISABLED = "disabled"
+
+# Известные мёртвые каналы из инцидента #609138/#609141 — подавляются при старте
+DEAD_ARCHIVE_CHANNEL_IDS = frozenset({
+    -1003549106152,
+    -1003651702446,
+    -1003614166511,
+})
+
+
+def _parse_int_env(name: str, default: int = 0) -> int:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    raw = raw.strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def _parse_channel_id_list(raw: str | None) -> list[int]:
+    if not raw:
+        return []
+    result: list[int] = []
+    seen: set[int] = set()
+    for part in str(raw).split(","):
+        token = part.strip()
+        if not token:
+            continue
+        try:
+            cid = int(token)
+        except ValueError:
+            continue
+        if cid != 0 and cid not in seen:
+            seen.add(cid)
+            result.append(cid)
+    return result
+
+
+ARCHIVE_TARGET_STANDBY_COUNT = max(1, _parse_int_env("ARCHIVE_TARGET_STANDBY_COUNT", 2))
+ARCHIVE_BAN_FAILURE_THRESHOLD = max(1, _parse_int_env("ARCHIVE_BAN_FAILURE_THRESHOLD", 3))
+ARCHIVE_POSTING_BOT_ID = os.getenv("ARCHIVE_POSTING_BOT_ID", "test")
+ARCHIVE_PUBLIC_CHANNEL_ID = _parse_int_env("ARCHIVE_PUBLIC_CHANNEL_ID", _parse_int_env("ARCHIVE_CHANNEL_ID", 0))
+ARCHIVE_PRIVATE_STORAGE_CHANNEL_ID = _parse_int_env(
+    "ARCHIVE_PRIVATE_STORAGE_CHANNEL_ID",
+    int(STORAGE_CHANNELS.get("ru") or STORAGE_CHANNELS.get("en") or STORAGE_CHANNELS.get("jp") or 0),
+)
+ARCHIVE_STANDBY_CHANNELS = _parse_channel_id_list(os.getenv("ARCHIVE_STANDBY_CHANNELS"))
+
+
+def get_storage_channel_id(stream: str = "ru") -> int:
+    """Returns active storage channel ID for stream with fallback to 'ru' and configured private storage."""
+    cid = int(STORAGE_CHANNELS.get(stream) or STORAGE_CHANNELS.get("ru") or 0)
+    if cid:
+        return cid
+    return int(ARCHIVE_PRIVATE_STORAGE_CHANNEL_ID or 0)
+
+
+def get_archive_seed_config() -> dict:
+    """
+    Returns structured 4-tier archive channel seed configuration derived from env vars:
+      - public_open: single open archive channel ID (0 if unset)
+      - private_storage: single closed media/site storage channel ID (0 if unset)
+      - standby_private: list of closed reserve channel IDs
+      - dead_channels: known banned/dead channel IDs to suppress unless explicitly overridden
+    """
+    explicit_public = _parse_int_env("ARCHIVE_PUBLIC_CHANNEL_ID", 0)
+    env_archive_single = _parse_int_env("ARCHIVE_CHANNEL_ID", 0)
+    env_mirror_list = _parse_channel_id_list(os.getenv("ARCHIVE_CHANNELS") or os.getenv("MIRROR_CHANNELS"))
+    env_standby_list = _parse_channel_id_list(os.getenv("ARCHIVE_STANDBY_CHANNELS"))
+    env_dead_list = set(_parse_channel_id_list(os.getenv("ARCHIVE_DEAD_CHANNELS")))
+
+    dead_channels = set(DEAD_ARCHIVE_CHANNEL_IDS) | env_dead_list
+
+    public_open = explicit_public or (env_archive_single if env_archive_single not in dead_channels else 0)
+    if not public_open:
+        for cid in env_mirror_list:
+            if cid not in dead_channels:
+                public_open = cid
+                break
+
+    private_storage = _parse_int_env(
+        "ARCHIVE_PRIVATE_STORAGE_CHANNEL_ID",
+        int(STORAGE_CHANNELS.get("ru") or STORAGE_CHANNELS.get("en") or STORAGE_CHANNELS.get("jp") or 0),
+    )
+    if private_storage in dead_channels or private_storage == public_open:
+        if not _parse_int_env("ARCHIVE_PRIVATE_STORAGE_CHANNEL_ID", 0):
+            private_storage = 0 if private_storage == public_open else private_storage
+
+    standby_private: list[int] = []
+    assigned = {c for c in (public_open, private_storage) if c}
+    for cid in env_standby_list + env_mirror_list:
+        if cid not in assigned and cid not in dead_channels and cid not in standby_private:
+            standby_private.append(cid)
+            assigned.add(cid)
+
+    # Explicitly configured channels are never pre-marked dead
+    dead_channels -= assigned
+    return {
+        "public_open": public_open,
+        "private_storage": private_storage,
+        "standby_private": standby_private,
+        "dead_channels": sorted(dead_channels),
+    }
+
+
 # Список стран СНГ для автоопределения русского потока (ISO 3166-1 alpha-2)
 CIS_COUNTRY_CODES = {'RU', 'UA', 'BY', 'KZ', 'KG', 'TJ', 'UZ', 'AM', 'AZ', 'MD', 'TM'}
 

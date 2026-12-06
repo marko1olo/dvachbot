@@ -1577,7 +1577,7 @@ def register_dice_duel_handlers(dp: Any):
     """
     Registers all commands, shortcuts, and callback query handlers into aiogram dispatcher.
     """
-    global cmd_dice_duel_entry, cmd_dice_duel
+    global cmd_dice_duel_entry
 
     @dp.message(F.text.regexp(r"^/(?:dice|diceduel|кости|дайсы)(\d+[kк]?|all|всё|все)(?:\s+.*)?$", flags=re.IGNORECASE))
     async def cmd_dice_duel_shorthand(message: Message, board_id: str | None = None, stream: str = 'ru'):

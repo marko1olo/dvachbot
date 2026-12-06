@@ -811,10 +811,6 @@ def _monitor_child(child: subprocess.Popen) -> bool:
                         "status=stale" in details or "http_error=503" in details
                     )
                     queue_total = _extract_latest_queue_total()
-                    queue_safe = (
-                        queue_total is None
-                        or queue_total <= SAFE_RESTART_QUEUE_LIMIT
-                    )
                     deadlock_log_age = _file_age_sec(LOG_DIR / "bot_deadlock_watchdog.log")
                     recent_deadlock_dump = deadlock_log_age is not None and deadlock_log_age <= 90.0
 

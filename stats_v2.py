@@ -61,9 +61,17 @@ SNS_RC_V2 = {
 
 SPARK_BARS = [" ", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
 
-def connect_ro_db(db_path: str = "file:dvach_bot.db?mode=ro", timeout: float = 15.0) -> sqlite3.Connection:
+def connect_ro_db(db_path: str | None = None, timeout: float = 15.0) -> sqlite3.Connection:
     """Connects to SQLite in read-only WAL mode safely."""
-    conn = sqlite3.connect(db_path, uri=True, timeout=timeout)
+    if db_path is None:
+        from pathlib import Path
+        from common.config import DB_NAME
+        db_str = str(DB_NAME)
+        if db_str == ":memory:" or db_str.startswith("file:"):
+            db_path = db_str
+        else:
+            db_path = f"file:{Path(db_str).as_posix()}?mode=ro"
+    conn = sqlite3.connect(db_path, uri=str(db_path).startswith("file:"), timeout=timeout)
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA journal_mode=WAL;")
@@ -235,7 +243,7 @@ def generate_economy_heists_poster() -> io.BytesIO:
                     names.reverse(); vol_vals.reverse()
                     bars = ax1.barh(names, vol_vals, color=COLOR_AMBER, edgecolor=THEME_BG, height=0.6)
                     for b, v in zip(bars, vol_vals):
-                        ax1.text(b.get_width() + max(vol_vals)*0.02, b.get_y() + b.get_height()/2, f"{int(v):,} ₪", va='center', fontsize=8, color=COLOR_TEXT_MAIN, fontweight='bold')
+                        ax1.text(b.get_width() + max(vol_vals or [1])*0.02, b.get_y() + b.get_height()/2, f"{int(v):,} ₪", va='center', fontsize=8, color=COLOR_TEXT_MAIN, fontweight='bold')
                     ax1.set_xlim(0, max(max(vol_vals or [1]) * 1.3, 1))
                     ax1.set_title("Топ-6 Трейдеров Борды (Объем транзакций)", fontsize=11, fontweight='bold', color=COLOR_AMBER)
                 else:
@@ -248,7 +256,7 @@ def generate_economy_heists_poster() -> io.BytesIO:
                 names.reverse(); stolen_vals.reverse()
                 bars = ax1.barh(names, stolen_vals, color=COLOR_PINK, edgecolor=THEME_BG, height=0.6)
                 for b, v in zip(bars, stolen_vals):
-                    ax1.text(b.get_width() + max(stolen_vals)*0.02, b.get_y() + b.get_height()/2, f"{int(v):,} ₪", va='center', fontsize=8, color=COLOR_TEXT_MAIN, fontweight='bold')
+                    ax1.text(b.get_width() + max(stolen_vals or [1])*0.02, b.get_y() + b.get_height()/2, f"{int(v):,} ₪", va='center', fontsize=8, color=COLOR_TEXT_MAIN, fontweight='bold')
                 ax1.set_xlim(0, max(max(stolen_vals or [1]) * 1.3, 1))
                 ax1.set_title("Топ-6 Форточников Борды (/rob)", fontsize=11, fontweight='bold', color=COLOR_PINK)
 
@@ -744,7 +752,7 @@ def generate_drama_beef_poster() -> io.BytesIO:
                 pair_labels.reverse(); clash_cnts.reverse()
                 bars1 = ax1.barh(pair_labels, clash_cnts, color=COLOR_PINK, edgecolor=THEME_BG, height=0.6)
                 for b, v in zip(bars1, clash_cnts):
-                    ax1.text(b.get_width() + max(clash_cnts)*0.02, b.get_y() + b.get_height()/2, f"{v} стычек", va='center', fontsize=8, color=COLOR_TEXT_MAIN, fontweight='bold')
+                    ax1.text(b.get_width() + max(clash_cnts or [1])*0.02, b.get_y() + b.get_height()/2, f"{v} стычек", va='center', fontsize=8, color=COLOR_TEXT_MAIN, fontweight='bold')
                 ax1.set_xlim(0, max(max(clash_cnts or [1]) * 1.3, 1))
                 ax1.set_title("Топ-6 Заклятых Врагов Борды (Beef Intensity Index)", fontsize=11, fontweight='bold', color=COLOR_PINK)
             else:
@@ -779,7 +787,7 @@ def generate_drama_beef_poster() -> io.BytesIO:
             # 3. Attention Vampires vs Donors
             c.execute("""
                 SELECT author_id, COUNT(*) as posts_cnt 
-                FROM Posts WHERE author_id IS NOT NULL AND timestamp > (strftime('%s', 'now') - 30 * 86400)
+                FROM Posts WHERE author_id IS NOT NULL AND author_id > 0 AND timestamp > (strftime('%s', 'now') - 30 * 86400)
                 GROUP BY author_id ORDER BY posts_cnt DESC LIMIT 8
             """)
             top_posters = c.fetchall()
@@ -1056,7 +1064,7 @@ def generate_forensics_report_text(
         f"• Поступило репортов: <code>{mod['total_reports']}</code>\n"
         f"• Арестов за ложные доносы: <code>{mod['false_report_arrests']}</code>\n\n"
         f"💰 <b>Экономика:</b>\n"
-        f"• Штрафов за наглый грабеж: <code>{mod['false_report_arrests']}</code> шт (<code>{eco['robbery_fines_volume']:,} ₪</code>)\n"
+        f"• Штрафов за наглый грабеж: <code>{eco['robbery_fines_count']}</code> шт (<code>{eco['robbery_fines_volume']:,} ₪</code>)\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━"
     )
     return report

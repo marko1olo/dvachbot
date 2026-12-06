@@ -221,8 +221,6 @@ def build_character_card(
     has_curse = cursed_until > now_ts or active_items.get("cursed_until", 0) > now_ts
     has_shit = active_items.get("shit_until", 0) > now_ts
     has_vomit = active_items.get("vomit_until", 0) > now_ts
-    has_flag_ua = active_items.get("flag_ua_until", 0) > now_ts
-    has_flag_ru = active_items.get("flag_ru_until", 0) > now_ts
 
     w_stats = get_wardrobe_total_stats(active_items, current_time=now_ts)
     w_tox = w_stats.get("total_toxicity", 0)

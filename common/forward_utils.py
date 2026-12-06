@@ -239,6 +239,23 @@ def _clean_nested_blockquotes(text: str) -> str:
     return text
 
 
+def _is_single_outer_blockquote(stripped: str) -> bool:
+    """Returns True only if stripped starts with <blockquote> whose matching </blockquote> is at the very end."""
+    if not re.match(r'^<blockquote\b[^>]*>', stripped, flags=re.IGNORECASE):
+        return False
+    if not re.search(r'</blockquote>$', stripped, flags=re.IGNORECASE):
+        return False
+    depth = 0
+    for m in re.finditer(r'<(/?)blockquote\b[^>]*>', stripped, flags=re.IGNORECASE):
+        if m.group(1):
+            depth -= 1
+            if depth == 0 and m.end() != len(stripped):
+                return False
+        else:
+            depth += 1
+    return depth == 0
+
+
 def format_forwarded_quote(text: str, is_forward: bool = False, expandable: bool | None = None) -> str:
     """
     Wraps forwarded text or quoted board posts into native Telegram <blockquote>...</blockquote>.
@@ -255,8 +272,8 @@ def format_forwarded_quote(text: str, is_forward: bool = False, expandable: bool
     if not stripped:
         return text
 
-    # If the text is already entirely wrapped in <blockquote>...</blockquote>, do not double-wrap
-    if re.match(r'^<blockquote\b[^>]*>.*</blockquote>$', stripped, flags=re.IGNORECASE | re.DOTALL):
+    # If the text is already entirely wrapped in a single <blockquote>...</blockquote>, do not double-wrap
+    if _is_single_outer_blockquote(stripped):
         return text
 
     # Choose whether to use expandable blockquote based on content length/lines

@@ -1,0 +1,816 @@
+# -*- coding: utf-8 -*-
+"""
+daily_digest.py — Суточный дайджест реакций и наград (Daily Reaction Digest & Rewards).
+
+Архитектура и механики:
+1. Периодический сбор статистики реакций за прошедшие 24 часа (каждые сутки):
+   - Учитываются реакции из таблицы Posts (колонка content -> reactions -> users).
+   - Исключаются реакции автора на самого себя (self-reactions) и виртуальные служебные аккаунты.
+2. Номинации борды:
+   👑 Базированный ОП суток:
+      Автор с наибольшим числом положительных реакций (👍, ❤️, 🔥, 💯, 😂, etc.).
+      Награда: 25 000 ₪ + титул/бейдж «👑 Базированный ОП суток» в паспорт.
+   💩 Сорт говна суток (Главный Опущенный):
+      Автор с наибольшим числом негативных реакций (💩, 🤡, 🤮, 👎, 😡, etc.).
+      Публичный шейминг в сводке + утешительный 1 ржавый шекель + клеймо «🤡 Сорт говна суток».
+   📜 Священная Паста суток:
+      Пост с наибольшим числом реакций размышлений и шока (🤔, 🧐, 🤯, 😱, etc.).
+      Премия автору: 5 000 ₪ + титул «📜 Священная Паста суток».
+3. Атомарные финансовые транзакции:
+   - Начисление шекелей строго внутри db_transaction(db).
+   - Запись каждой операции в UserTransactions через record_user_transaction.
+   - Защита от двойных начислений (идемпотентность по digest_date через DailyDigestHistory и GlobalStats).
+4. Бейджи и титулы:
+   - Обновление Users.active_items (daily_titles и badges).
+   - Интеграция с командой /passport (cmd_passport).
+5. Публикация карточки:
+   - Генерация стильной карточки в аутентичном 2ch-стиле.
+   - Публикация в новостной канал / на главную доску.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections import defaultdict
+from dataclasses import dataclass, asdict
+from datetime import datetime, timezone, timedelta
+import html
+import json
+import logging
+import time
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
+
+logger = logging.getLogger("daily_digest")
+
+UTC = timezone.utc
+
+# ─── Финансовые награды и константы ──────────────────────────────────────────
+BASED_OP_REWARD = 25000.0
+CLOWN_REWARD = 1.0
+SACRED_PASTA_REWARD = 5000.0
+
+BASED_OP_TITLE = "👑 Базированный ОП суток"
+CLOWN_TITLE = "💩 Сорт говна суток"
+SACRED_PASTA_TITLE = "📜 Священная Паста суток"
+
+BASED_OP_BADGE_ID = "badge_based_op_daily"
+CLOWN_BADGE_ID = "badge_clown_daily"
+SACRED_PASTA_BADGE_ID = "badge_sacred_pasta_daily"
+
+DAILY_DIGEST_INTERVAL_SECONDS = 86400  # 24 часа
+
+# ─── Категории реакций ───────────────────────────────────────────────────────
+try:
+    from shared_state import (
+        POSITIVE_REACTIONS, LAUGHING_REACTIONS,
+        NEGATIVE_REACTIONS, CLOWN_REACTION, INSULT_REACTIONS,
+        THINKING_REACTIONS, SHOCK_REACTIONS
+    )
+except ImportError:
+    POSITIVE_REACTIONS = {'👍', '❤', '🔥', '❤‍🔥', '😍', '👌', '💯', '🙏', '🎉', '❤️', '♥️', '🥰', '🤩'}
+    LAUGHING_REACTIONS = {'😂', '🤣', '😁', '😄', '😆'}
+    NEGATIVE_REACTIONS = {'👎', '💩', '🤮', '🤢', '😡', '🤬', '🖕'}
+    CLOWN_REACTION = {'🤡'}
+    INSULT_REACTIONS = {'🐓', '🐖'}
+    THINKING_REACTIONS = {'🤔', '🧐', '🤨'}
+    SHOCK_REACTIONS = {'🤯', '😱', '😮', '😯', '😲'}
+
+POSITIVE_SET: Set[str] = set(POSITIVE_REACTIONS) | set(LAUGHING_REACTIONS)
+NEGATIVE_SET: Set[str] = set(NEGATIVE_REACTIONS) | set(CLOWN_REACTION) | set(INSULT_REACTIONS)
+THINKING_SET: Set[str] = set(THINKING_REACTIONS) | set(SHOCK_REACTIONS)
+
+# Диапазон ID виртуальных анонов (мимикрия), которые не могут быть награждены
+VIRTUAL_ANON_START = 770100001
+VIRTUAL_ANON_END = 770100050
+
+
+@dataclass
+class DailyReactionStats:
+    """Статистика реакций за суточный период."""
+    digest_date: str
+    start_ts: float
+    end_ts: float
+    total_posts: int = 0
+    total_reactions: int = 0
+    positive_reactions_total: int = 0
+    negative_reactions_total: int = 0
+    thinking_reactions_total: int = 0
+    based_op_id: Optional[int] = None
+    based_op_reactions: int = 0
+    clown_id: Optional[int] = None
+    clown_reactions: int = 0
+    sacred_pasta_post_num: Optional[int] = None
+    sacred_pasta_author_id: Optional[int] = None
+    sacred_pasta_reactions: int = 0
+    sacred_pasta_snippet: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+def is_eligible_human_author(author_id: Optional[int]) -> bool:
+    """Проверяет, что автор поста — реальный пользователь, а не системный/бот аккаунт."""
+    if not author_id or not isinstance(author_id, int):
+        return False
+    if author_id <= 0:
+        return False
+    if VIRTUAL_ANON_START <= author_id <= VIRTUAL_ANON_END:
+        return False
+    return True
+
+
+def extract_post_text(content: Any, text_content: Optional[str] = None) -> str:
+    """Извлекает читаемый текст поста для карточки."""
+    if text_content and isinstance(text_content, str) and text_content.strip():
+        return text_content.strip()
+
+    if isinstance(content, dict):
+        txt = content.get("text") or content.get("text_content") or ""
+        if isinstance(txt, str) and txt.strip():
+            return txt.strip()
+
+    if isinstance(content, str) and content.strip():
+        try:
+            parsed = json.loads(content)
+            if isinstance(parsed, dict):
+                txt = parsed.get("text") or parsed.get("text_content") or ""
+                if isinstance(txt, str) and txt.strip():
+                    return txt.strip()
+        except Exception:
+            return content.strip()
+
+    return ""
+
+
+async def collect_daily_reaction_stats(
+    db,
+    start_ts: float,
+    end_ts: float,
+    digest_date: Optional[str] = None
+) -> DailyReactionStats:
+    """
+    Анализирует все посты за временной интервал [start_ts, end_ts]
+    и формирует объект статистики суточного дайджеста.
+    """
+    if not digest_date:
+        digest_date = datetime.fromtimestamp(start_ts, tz=UTC).strftime("%Y-%m-%d")
+
+    stats = DailyReactionStats(
+        digest_date=digest_date,
+        start_ts=start_ts,
+        end_ts=end_ts
+    )
+
+    # Пробуем выборку с колонкой is_shadow, если есть, иначе без нее (с детерминированной сортировкой)
+    query_with_shadow = """
+        SELECT post_num, author_id, content, text_content, timestamp, is_shadow
+        FROM Posts
+        WHERE timestamp >= ? AND timestamp <= ?
+        ORDER BY timestamp ASC, post_num ASC
+    """
+    query_fallback = """
+        SELECT post_num, author_id, content, text_content, timestamp, 0 as is_shadow
+        FROM Posts
+        WHERE timestamp >= ? AND timestamp <= ?
+        ORDER BY timestamp ASC, post_num ASC
+    """
+
+    try:
+        async with db.execute(query_with_shadow, (start_ts, end_ts)) as cur:
+            rows = await cur.fetchall()
+    except Exception:
+        async with db.execute(query_fallback, (start_ts, end_ts)) as cur:
+            rows = await cur.fetchall()
+
+    stats.total_posts = len(rows)
+
+    author_pos_counts: Dict[int, int] = defaultdict(int)
+    author_neg_counts: Dict[int, int] = defaultdict(int)
+    author_earliest_ts: Dict[int, float] = {}
+    # post_num -> (author_id, thinking_count, text_snippet, timestamp)
+    post_thinking_map: Dict[int, Tuple[int, int, str, float]] = {}
+
+    for row in rows:
+        post_num = row[0]
+        author_id = row[1]
+        raw_content = row[2]
+        raw_text_content = row[3]
+        row_ts = float(row[4]) if len(row) > 4 and row[4] is not None else 0.0
+        is_shadow = bool(row[5]) if len(row) > 5 else False
+
+        if is_shadow:
+            continue
+
+        if is_eligible_human_author(author_id):
+            if author_id not in author_earliest_ts:
+                author_earliest_ts[author_id] = row_ts
+
+        # Парсим reactions
+        content_dict = {}
+        if isinstance(raw_content, dict):
+            content_dict = raw_content
+        elif isinstance(raw_content, str):
+            try:
+                content_dict = json.loads(raw_content)
+            except Exception:
+                content_dict = {}
+
+        reactions_root = content_dict.get("reactions") if isinstance(content_dict, dict) else {}
+        reactions_users = reactions_root.get("users") if isinstance(reactions_root, dict) else {}
+        if not isinstance(reactions_users, dict):
+            continue
+
+        post_thinking_count = 0
+        text_snippet = extract_post_text(content_dict, raw_text_content)
+
+        for reactor_raw, emoji_list in reactions_users.items():
+            try:
+                reactor_id = int(reactor_raw)
+            except (ValueError, TypeError):
+                reactor_id = 0
+
+            # Строго исключаем реакции автора на самого себя (anti-self-boost)
+            if reactor_id == author_id and author_id > 0:
+                continue
+
+            if not isinstance(emoji_list, (list, tuple, set)):
+                continue
+
+            for em in emoji_list:
+                if not isinstance(em, str):
+                    continue
+                stats.total_reactions += 1
+
+                if em in POSITIVE_SET:
+                    stats.positive_reactions_total += 1
+                    if is_eligible_human_author(author_id):
+                        author_pos_counts[author_id] += 1
+
+                elif em in NEGATIVE_SET:
+                    stats.negative_reactions_total += 1
+                    if is_eligible_human_author(author_id):
+                        author_neg_counts[author_id] += 1
+
+                elif em in THINKING_SET:
+                    stats.thinking_reactions_total += 1
+                    post_thinking_count += 1
+
+        if post_thinking_count > 0 and is_eligible_human_author(author_id):
+            post_thinking_map[post_num] = (author_id, post_thinking_count, text_snippet, row_ts)
+
+    # 1. Базированный ОП: автор с наибольшим количеством положительных реакций.
+    # Детерминированный tie-breaker:
+    # 1) максимальное число лайков (x[1])
+    # 2) при равенстве — более ранний пост автора (-author_earliest_ts)
+    # 3) при равенстве времени — наименьший author_id (-x[0])
+    if author_pos_counts:
+        top_pos_author = max(
+            author_pos_counts.items(),
+            key=lambda x: (x[1], -author_earliest_ts.get(x[0], float('inf')), -x[0])
+        )
+        if top_pos_author[1] > 0:
+            stats.based_op_id = top_pos_author[0]
+            stats.based_op_reactions = top_pos_author[1]
+
+    # 2. Сорт говна: автор с наибольшим количеством негативных реакций.
+    # Детерминированный tie-breaker:
+    # 1) максимальное число дизлайков (x[1])
+    # 2) при равенстве — более ранний пост автора (-author_earliest_ts)
+    # 3) при равенстве времени — наименьший author_id (-x[0])
+    if author_neg_counts:
+        top_neg_author = max(
+            author_neg_counts.items(),
+            key=lambda x: (x[1], -author_earliest_ts.get(x[0], float('inf')), -x[0])
+        )
+        if top_neg_author[1] > 0:
+            stats.clown_id = top_neg_author[0]
+            stats.clown_reactions = top_neg_author[1]
+
+    # 3. Священная Паста: пост с наибольшим количеством реакций размышлений / шока.
+    # Детерминированный tie-breaker:
+    # 1) максимальное число реакций (x[1][1])
+    # 2) при равенстве — более ранний timestamp поста (-x[1][3])
+    # 3) при равенстве — наименьший post_num (-x[0])
+    if post_thinking_map:
+        top_post = max(
+            post_thinking_map.items(),
+            key=lambda x: (x[1][1], -x[1][3], -x[0])
+        )
+        if top_post[1][1] > 0:
+            stats.sacred_pasta_post_num = top_post[0]
+            stats.sacred_pasta_author_id = top_post[1][0]
+            stats.sacred_pasta_reactions = top_post[1][1]
+            stats.sacred_pasta_snippet = top_post[1][2]
+
+    return stats
+
+
+def update_user_daily_badges(
+    active_items: dict,
+    nomination: str,
+    title: str,
+    badge_id: str,
+    digest_date: str,
+    reactions_count: int
+) -> dict:
+    """
+    Обновляет словарь active_items пользователя, проставляя активный титул
+    и аккумулируя бейджи в персональной коллекции.
+    """
+    if not isinstance(active_items, dict):
+        active_items = {}
+
+    # Активный титул суток для паспорта
+    active_items["daily_titles"] = {
+        "title": title,
+        "nomination": nomination,
+        "date": digest_date,
+        "awarded_at": time.time(),
+        "reactions_count": reactions_count
+    }
+
+    # Постоянный инвентарь бейджей/достижений
+    badges = active_items.setdefault("badges", {})
+    if not isinstance(badges, dict):
+        badges = {}
+        active_items["badges"] = badges
+
+    if badge_id not in badges:
+        badges[badge_id] = {
+            "name": title,
+            "first_awarded_date": digest_date,
+            "last_awarded_date": digest_date,
+            "count": 1
+        }
+    else:
+        badges[badge_id]["last_awarded_date"] = digest_date
+        badges[badge_id]["count"] = int(badges[badge_id].get("count", 0)) + 1
+
+    return active_items
+
+
+def format_user_daily_title(active_items: dict) -> str:
+    """
+    Форматирует суточный титул пользователя для вывода в команде /passport.
+    """
+    if not isinstance(active_items, dict):
+        return ""
+    daily = active_items.get("daily_titles")
+    if not daily or not isinstance(daily, dict):
+        return ""
+
+    title = daily.get("title", "")
+    date_str = daily.get("date", "")
+    nomination = daily.get("nomination", "")
+    if not title:
+        return ""
+
+    if nomination == "clown":
+        label = "🤡 <b>Клеймо суток:</b>"
+    elif nomination == "sacred_pasta":
+        label = "📜 <b>Шедевр суток:</b>"
+    else:
+        label = "👑 <b>Титул суток:</b>"
+
+    date_suffix = f" <i>({date_str})</i>" if date_str else ""
+    return f"{label} {title}{date_suffix}"
+
+
+async def award_daily_digest_winners(
+    db,
+    stats: DailyReactionStats,
+    force: bool = False
+) -> Dict[str, Any]:
+    """
+    Атомарно начисляет шекели, записывает транзакции в UserTransactions,
+    добавляет бейджи в Users.active_items и сохраняет отчет в DailyDigestHistory.
+    Гарантирует строгую идемпотентность.
+    """
+    from common.db_pool import db_transaction
+    from common.database import record_user_transaction, save_daily_digest_record, get_daily_digest_record
+
+    # 1. Проверка идемпотентности
+    if not force:
+        existing = await get_daily_digest_record(db, stats.digest_date)
+        if existing:
+            logger.info(f"Суточный дайджест за {stats.digest_date} уже был начислен ранее.")
+            return {"status": "already_awarded", "digest_date": stats.digest_date}
+
+    awarded_details: Dict[str, Any] = {
+        "status": "awarded",
+        "digest_date": stats.digest_date,
+        "based_op": None,
+        "clown": None,
+        "sacred_pasta": None,
+    }
+
+    async with db_transaction(db):
+        now_ts = time.time()
+
+        # Helper для загрузки и сохранения active_items
+        async def _apply_user_reward_and_badge(
+            user_id: int,
+            amount: float,
+            nomination: str,
+            title: str,
+            badge_id: str,
+            reactions_count: int,
+            tx_description: str
+        ):
+            # 1. Баланс пользователя
+            await db.execute(
+                """
+                INSERT INTO Users (user_id, board_id, balance, status)
+                VALUES (?, 'b', ?, 'active')
+                ON CONFLICT(user_id, board_id) DO UPDATE SET
+                    balance = balance + ?
+                """,
+                (user_id, amount, amount)
+            )
+
+            # 2. Леджер транзакций
+            await record_user_transaction(
+                db=db,
+                user_id=user_id,
+                amount=amount,
+                category="daily_digest_reward",
+                description=tx_description,
+                timestamp=int(now_ts)
+            )
+
+            # 3. Active_items бейджи
+            async with db.execute(
+                "SELECT active_items FROM Users WHERE user_id = ? AND board_id = 'b'",
+                (user_id,)
+            ) as c:
+                row = await c.fetchone()
+
+            raw_items = row[0] if row else "{}"
+            try:
+                items_dict = json.loads(raw_items) if isinstance(raw_items, str) else dict(raw_items)
+            except Exception:
+                items_dict = {}
+
+            updated_items = update_user_daily_badges(
+                active_items=items_dict,
+                nomination=nomination,
+                title=title,
+                badge_id=badge_id,
+                digest_date=stats.digest_date,
+                reactions_count=reactions_count
+            )
+
+            await db.execute(
+                "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = 'b'",
+                (json.dumps(updated_items, ensure_ascii=False), user_id)
+            )
+
+        # 1. Награждение Базированного ОП
+        if stats.based_op_id and stats.based_op_reactions > 0:
+            await _apply_user_reward_and_badge(
+                user_id=stats.based_op_id,
+                amount=BASED_OP_REWARD,
+                nomination="based_op",
+                title=BASED_OP_TITLE,
+                badge_id=BASED_OP_BADGE_ID,
+                reactions_count=stats.based_op_reactions,
+                tx_description=f"👑 Награда: Базированный ОП суток ({stats.digest_date}) +{int(BASED_OP_REWARD):,} ₪"
+            )
+            awarded_details["based_op"] = {
+                "user_id": stats.based_op_id,
+                "reactions": stats.based_op_reactions,
+                "reward": BASED_OP_REWARD
+            }
+
+        # 2. Награждение Сорта говна суток
+        if stats.clown_id and stats.clown_reactions > 0:
+            await _apply_user_reward_and_badge(
+                user_id=stats.clown_id,
+                amount=CLOWN_REWARD,
+                nomination="clown",
+                title=CLOWN_TITLE,
+                badge_id=CLOWN_BADGE_ID,
+                reactions_count=stats.clown_reactions,
+                tx_description=f"💩 Утешительный приз: Сорт говна суток ({stats.digest_date}) +{int(CLOWN_REWARD)} ₪"
+            )
+            awarded_details["clown"] = {
+                "user_id": stats.clown_id,
+                "reactions": stats.clown_reactions,
+                "reward": CLOWN_REWARD
+            }
+
+        # 3. Награждение Священной Пасты
+        if stats.sacred_pasta_author_id and stats.sacred_pasta_reactions > 0:
+            await _apply_user_reward_and_badge(
+                user_id=stats.sacred_pasta_author_id,
+                amount=SACRED_PASTA_REWARD,
+                nomination="sacred_pasta",
+                title=SACRED_PASTA_TITLE,
+                badge_id=SACRED_PASTA_BADGE_ID,
+                reactions_count=stats.sacred_pasta_reactions,
+                tx_description=f"📜 Премия: Священная Паста суток #{stats.sacred_pasta_post_num} ({stats.digest_date}) +{int(SACRED_PASTA_REWARD):,} ₪"
+            )
+            awarded_details["sacred_pasta"] = {
+                "post_num": stats.sacred_pasta_post_num,
+                "author_id": stats.sacred_pasta_author_id,
+                "reactions": stats.sacred_pasta_reactions,
+                "reward": SACRED_PASTA_REWARD
+            }
+
+        # 4. Сохранение записи в DailyDigestHistory
+        record_data = {
+            "digest_date": stats.digest_date,
+            "total_posts": stats.total_posts,
+            "total_reactions": stats.total_reactions,
+            "based_op_id": stats.based_op_id,
+            "based_op_reactions": stats.based_op_reactions,
+            "based_op_reward": BASED_OP_REWARD if stats.based_op_id else 0.0,
+            "clown_id": stats.clown_id,
+            "clown_reactions": stats.clown_reactions,
+            "clown_reward": CLOWN_REWARD if stats.clown_id else 0.0,
+            "sacred_pasta_post_num": stats.sacred_pasta_post_num,
+            "sacred_pasta_author_id": stats.sacred_pasta_author_id,
+            "sacred_pasta_reactions": stats.sacred_pasta_reactions,
+            "sacred_pasta_reward": SACRED_PASTA_REWARD if stats.sacred_pasta_author_id else 0.0,
+            "created_at": now_ts,
+            "payload_json": json.dumps(stats.to_dict(), ensure_ascii=False)
+        }
+        await save_daily_digest_record(db, record_data)
+
+        # 5. Установка флагов в GlobalStats
+        await db.execute(
+            """
+            INSERT INTO GlobalStats (key, value) VALUES ('last_daily_reaction_digest_run', ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (str(now_ts),)
+        )
+        await db.execute(
+            """
+            INSERT INTO GlobalStats (key, value) VALUES (?, '1')
+            ON CONFLICT(key) DO UPDATE SET value = '1'
+            """,
+            (f"daily_digest_awarded_{stats.digest_date}",)
+        )
+
+    return awarded_details
+
+
+def format_daily_digest_card(stats: DailyReactionStats, stream: str = 'ru') -> str:
+    """
+    Генерирует стильную HTML-карточку дайджеста в аутентичном 2ch-стиле.
+    Строго соблюдает анонимность пользователей (get_anon_id).
+    """
+    try:
+        from common.anon_identity import get_anon_id
+    except ImportError:
+        def get_anon_id(uid: int, stream: str = 'ru') -> str:
+            return f"Анон [{str(uid)[-4:]}]"
+
+    # Форматирование номинанта Базированного ОП
+    if stats.based_op_id and stats.based_op_reactions > 0:
+        op_anon = get_anon_id(stats.based_op_id, stream=stream)
+        op_block = (
+            f"👑 <b>Базированный ОП суток:</b>\n"
+            f"👉 <b>{op_anon}</b>\n"
+            f"Собрал <b>{stats.based_op_reactions}</b> одобрительных реакций анонов!\n"
+            f"💰 <i>Награда: +{int(BASED_OP_REWARD):,} ₪ и золотой бейдж в /passport.</i>"
+        )
+    else:
+        op_block = (
+            "👑 <b>Базированный ОП суток:</b>\n"
+            "<i>Сегодня никто не заслужил уважения борды — сплошной порожняк.</i>"
+        )
+
+    # Форматирование номинанта Сорта говна суток
+    if stats.clown_id and stats.clown_reactions > 0:
+        clown_anon = get_anon_id(stats.clown_id, stream=stream)
+        clown_block = (
+            f"💩 <b>Сорт говна суток (Главный Опущенный):</b>\n"
+            f"👉 <b>{clown_anon}</b>\n"
+            f"Словил <b>{stats.clown_reactions}</b> кусков говна, сажи и блевоты!\n"
+            f"💩 <i>Публично опущен перед всей бордой.</i>\n"
+            f"🪙 <i>Утешительный приз: 1 ржавый шекель на проезд.</i>"
+        )
+    else:
+        clown_block = (
+            "💩 <b>Сорт говна суток (Главный Опущенный):</b>\n"
+            "<i>Удивительно, но сегодня обошлось без эпических сливов.</i>"
+        )
+
+    # Форматирование номинанта Священной Пасты
+    if stats.sacred_pasta_post_num and stats.sacred_pasta_reactions > 0:
+        pasta_anon = get_anon_id(stats.sacred_pasta_author_id or 0, stream=stream)
+        raw_text = stats.sacred_pasta_snippet.strip()
+        if len(raw_text) > 180:
+            raw_text = raw_text[:180] + "..."
+        safe_snippet = html.escape(raw_text) if raw_text else "<i>[Медиаконтент]</i>"
+
+        pasta_block = (
+            f"📜 <b>Священная Паста суток:</b>\n"
+            f"Пост <b>#{stats.sacred_pasta_post_num}</b> от <b>{pasta_anon}</b>\n"
+            f"Собрал <b>{stats.sacred_pasta_reactions}</b> реакций глубокого шока и размышлений!\n"
+            f"💬 <i>«{safe_snippet}»</i>\n"
+            f"💰 <i>Премия автору: +{int(SACRED_PASTA_REWARD):,} ₪ и почетный статус.</i>"
+        )
+    else:
+        pasta_block = (
+            "📜 <b>Священная Паста суток:</b>\n"
+            "<i>Философов и шок-контента сегодня не нашлось — думайте шире, аноны.</i>"
+        )
+
+    card = (
+        f"📰 <b>СУТОЧНЫЙ ДАЙДЖЕСТ РЕАКЦИЙ ТГАЧ | {stats.digest_date}</b>\n"
+        f"<i>Итоги реакции-войн за прошедшие 24 часа. Кто стал богом борды, а кто смыт в унитаз.</i>\n\n"
+        f"📊 <b>Суточная сводка:</b>\n"
+        f"• Опубликовано постов: <code>{stats.total_posts}</code>\n"
+        f"• Всего реакций: <code>{stats.total_reactions}</code>\n"
+        f"  (🔥 Одобрение: <b>{stats.positive_reactions_total}</b> | "
+        f"💩 Говно/Сажа: <b>{stats.negative_reactions_total}</b> | "
+        f"🤔 Мысли: <b>{stats.thinking_reactions_total}</b>)\n\n"
+        f"────────────────────\n"
+        f"{op_block}\n\n"
+        f"{clown_block}\n\n"
+        f"{pasta_block}\n"
+        f"────────────────────\n"
+        f"🎲 <i>Ставь реакции на посты — определяй, кто король треда, а кто у параши!</i>"
+    )
+
+    return card
+
+
+async def publish_daily_digest(
+    bot: Any,
+    stats: DailyReactionStats,
+    target_chat_id: Optional[Union[int, str]] = None,
+    stream: str = 'ru',
+    db: Any = None
+) -> bool:
+    """
+    Публикует карточку дайджеста в целевой канал/чат Telegram.
+    При возникновении сетевых ошибок или отсутствии бота безопасно логирует.
+    """
+    import os
+    if bot is None:
+        logger.warning("publish_daily_digest: Bot instance is None, publication skipped.")
+        return False
+
+    chat_to_send = target_chat_id
+    if not chat_to_send:
+        try:
+            from common.config import STORAGE_CHANNELS
+            news_ch = os.getenv("NEWS_CHANNEL")
+            if news_ch:
+                chat_to_send = news_ch
+            elif isinstance(STORAGE_CHANNELS, dict) and STORAGE_CHANNELS.get('ru'):
+                chat_to_send = STORAGE_CHANNELS['ru']
+            elif isinstance(STORAGE_CHANNELS, dict) and STORAGE_CHANNELS.get('b'):
+                chat_to_send = STORAGE_CHANNELS['b']
+        except Exception:
+            chat_to_send = None
+
+    if not chat_to_send:
+        chat_to_send = os.getenv("NEWS_CHANNEL", "@tgach_news")
+
+    card_text = format_daily_digest_card(stats, stream=stream)
+
+    try:
+        await bot.send_message(
+            chat_id=chat_to_send,
+            text=card_text,
+            parse_mode="HTML"
+        )
+        logger.info(f"✅ Карточка суточного дайджеста успешно опубликована в {chat_to_send}")
+
+        if db is not None:
+            try:
+                from common.database import mark_daily_digest_published
+                await mark_daily_digest_published(db, stats.digest_date)
+            except Exception as e:
+                logger.warning(f"Failed to mark digest published in DB: {e}")
+
+        return True
+    except Exception as e:
+        logger.error(f"❌ Ошибка публикации дайджеста в {chat_to_send}: {e}")
+        return False
+
+
+async def run_daily_reaction_digest(
+    db,
+    bots: Optional[Any] = None,
+    force: bool = False,
+    target_date_str: Optional[str] = None,
+    target_chat_id: Optional[Union[int, str]] = None
+) -> Dict[str, Any]:
+    """
+    Основная процедура сбора статистики, награждения и публикации суточного дайджеста.
+    Гарантирует двухфазную надежность:
+    Phase 1: Атомарный расчет и выплата в SQLite.
+    Phase 2: Отправка в Telegram с защитой от повторного спама при рестарте.
+    """
+    now = datetime.now(UTC)
+
+    if target_date_str:
+        try:
+            target_dt = datetime.strptime(target_date_str, "%Y-%m-%d").replace(tzinfo=UTC)
+            start_dt = target_dt
+            end_dt = target_dt + timedelta(days=1)
+            digest_date = target_date_str
+        except ValueError:
+            raise ValueError(f"Invalid target_date_str format: '{target_date_str}'. Expected 'YYYY-MM-DD'.")
+    else:
+        # По умолчанию берем предыдущие полные сутки UTC (00:00 до 23:59:59 UTC)
+        yesterday_dt = (now - timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        start_dt = yesterday_dt
+        end_dt = yesterday_dt + timedelta(days=1)
+        digest_date = yesterday_dt.strftime("%Y-%m-%d")
+
+    start_ts = start_dt.timestamp()
+    end_ts = end_dt.timestamp()
+
+    logger.info(f"Запуск расчета суточного дайджеста за {digest_date} [{start_ts} .. {end_ts}]")
+
+    from common.database import get_daily_digest_record
+    existing_rec = await get_daily_digest_record(db, digest_date)
+    if existing_rec and not force and existing_rec.get("is_published"):
+        logger.info(f"Суточный дайджест за {digest_date} уже полностью завершен и опубликован.")
+        return {
+            "status": "already_completed",
+            "digest_date": digest_date,
+            "published": True,
+            "stats": existing_rec
+        }
+
+    # 1. Сбор статистики
+    stats = await collect_daily_reaction_stats(db, start_ts=start_ts, end_ts=end_ts, digest_date=digest_date)
+
+    # 2. Награждение победителей и запись в историю
+    award_res = await award_daily_digest_winners(db, stats, force=force)
+
+    # 3. Публикация карточки (если бот упал в прошлый раз, Phase 1 уже завершена, и мы досылаем карточку)
+    active_bot = None
+    if bots:
+        if isinstance(bots, dict):
+            active_bot = bots.get("b") or next(iter(bots.values()), None)
+        else:
+            active_bot = bots
+
+    published = False
+    if active_bot:
+        published = await publish_daily_digest(active_bot, stats, target_chat_id=target_chat_id, db=db)
+
+    award_res["published"] = published
+    award_res["stats"] = stats.to_dict()
+    return award_res
+
+
+async def daily_reaction_digest_loop(bots: Optional[Any] = None) -> None:
+    """
+    Периодический фоновый воркер суточного дайджеста.
+    Запускается в фоне, проверяет дату последнего запуска и срабатывает раз в сутки в 00:00 UTC.
+    """
+    from common.db_pool import get_pool, db_lock
+
+    logger.info("Инициализация цикла суточного дайджеста реакций (daily_reaction_digest_loop)...")
+    await asyncio.sleep(45)  # Прогрев при старте приложения
+
+    while True:
+        try:
+            db = await get_pool()
+            now = datetime.now(UTC)
+
+            # Вычисляем время до следующего 00:05 UTC (небольшой буфер для завершения постов суток)
+            next_midnight = (now + timedelta(days=1)).replace(hour=0, minute=5, second=0, microsecond=0)
+            sleep_seconds = max(60.0, (next_midnight - now).total_seconds())
+
+            # Проверяем дату последнего запуска из GlobalStats
+            async with db_lock:
+                async with db.execute(
+                    "SELECT value FROM GlobalStats WHERE key = 'last_daily_reaction_digest_run'"
+                ) as cur:
+                    row = await cur.fetchone()
+                last_run_ts = float(row[0]) if row and row[0] else 0.0
+
+            # Если сегодня еще не запускался за вчерашний день
+            yesterday_str = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+            async with db_lock:
+                async with db.execute(
+                    "SELECT value FROM GlobalStats WHERE key = ?",
+                    (f"daily_digest_awarded_{yesterday_str}",)
+                ) as cur:
+                    flag_row = await cur.fetchone()
+                already_awarded_yesterday = bool(flag_row and flag_row[0] == "1")
+
+            if not already_awarded_yesterday and (time.time() - last_run_ts > 43200):
+                logger.info(f"Обнаружен пропущенный дайджест за {yesterday_str}. Запуск немедленно...")
+                await run_daily_reaction_digest(db, bots=bots)
+
+            logger.info(f"Следующий суточный дайджест запланирован через {sleep_seconds / 3600:.2f} ч.")
+            await asyncio.sleep(sleep_seconds)
+
+            # Очередной запуск
+            await run_daily_reaction_digest(db, bots=bots)
+
+        except Exception as e:
+            logger.error(f"Ошибка в daily_reaction_digest_loop: {e}", exc_info=True)
+            await asyncio.sleep(120)

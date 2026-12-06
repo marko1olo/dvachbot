@@ -186,7 +186,6 @@ def format_referral_dashboard_message(
     site_url = f"{SITE_PUBLIC_BASE_URL.rstrip('/')}/{board_id}/"
 
     snippet = VIRAL_SNIPPETS.get(stream, VIRAL_SNIPPETS["ru"])
-    share_text = f"{snippet}\n{ref_link}"
     share_url = build_share_url(ref_link, snippet)
 
     if stream in ("en", "int"):

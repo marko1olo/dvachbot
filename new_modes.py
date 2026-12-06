@@ -216,8 +216,6 @@ _OPERATOR_CALLS = [
 
 def matrix_transform(text: str, header: str | None = None) -> tuple[str, str]:
     """Декомпиляция через Матрицу: системный перехват, глитчи, допрос Смита, дизассемблер x86_64, звонок Танкиста."""
-    words = text.split()
-
     res = text
     for k, v in _MATRIX_DICTIONARY.items():
         res = re.sub(r'\b' + re.escape(k) + r'\b', random.choice(v), res, flags=re.IGNORECASE)

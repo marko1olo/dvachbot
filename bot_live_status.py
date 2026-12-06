@@ -1,3 +1,4 @@
+import argparse
 import contextlib
 
 import json
@@ -112,22 +113,29 @@ def _latest_delivery_lines(limit: int = 5) -> list[str]:
     return lines[-limit:]
 
 
-def _db_counts() -> dict:
+def _db_counts(run_quick_check: bool = False, timeout: float = 5.0) -> dict:
     if not DB_PATH.exists():
         return {"error": "db missing"}
     result: dict[str, object] = {}
     try:
-        with contextlib.closing(sqlite3.connect(DB_PATH, timeout=15.0)) as conn:
-            try: conn.execute('PRAGMA journal_mode=WAL')
-            except: pass
-            try: conn.execute('PRAGMA synchronous=NORMAL')
-            except: pass
-            try: conn.execute('PRAGMA busy_timeout=15000')
-            except: pass
-            try: conn.execute('PRAGMA wal_autocheckpoint=500')
-            except: pass
+        try:
+            conn = sqlite3.connect(f"{DB_PATH.as_uri()}?mode=ro", uri=True, timeout=timeout)
+        except Exception:
+            conn = sqlite3.connect(DB_PATH, timeout=timeout)
+        with contextlib.closing(conn) as conn:
+            try:
+                conn.execute("PRAGMA query_only = ON")
+            except sqlite3.Error:
+                pass
+            try:
+                conn.execute(f"PRAGMA busy_timeout={int(max(1.0, timeout) * 1000)}")
+            except sqlite3.Error:
+                pass
             cur = conn.cursor()
-            result["quick_check"] = cur.execute("PRAGMA quick_check").fetchone()[0]
+            if run_quick_check:
+                result["quick_check"] = cur.execute("PRAGMA quick_check").fetchone()[0]
+            else:
+                result["quick_check"] = "skipped (pass --quick-check to run)"
             result["Users"] = cur.execute("SELECT COUNT(*) FROM Users").fetchone()[0]
             result["Posts"] = cur.execute("SELECT COUNT(*) FROM Posts").fetchone()[0]
             result["PostCopies"] = cur.execute("SELECT COUNT(*) FROM PostCopies").fetchone()[0]
@@ -154,6 +162,8 @@ def _db_counts() -> dict:
 
 def _fmt_age(ts: object) -> str:
     try:
+        if not isinstance(ts, (int, float, str)):
+            return "?"
         return f"{max(0.0, time.time() - float(ts)):.1f}s"
     except Exception:
         return "?"
@@ -188,11 +198,16 @@ def _runtime_pid(runtime: dict) -> int | None:
         return None
 
 
-def _print_json() -> None:
+def _print_json(run_quick_check: bool = False, skip_db: bool = False, db_timeout: float = 5.0) -> None:
     health_status, health_payload = _health()
     runtime = _latest_runtime_snapshot()
     lock_pid = _read_pid(LOCK_PATH)
     runtime_pid = _runtime_pid(runtime)
+    db_info: dict[str, object] = (
+        {"skipped": True}
+        if skip_db
+        else _db_counts(run_quick_check=run_quick_check, timeout=db_timeout)
+    )
     payload = {
         "lock_pid": lock_pid,
         "lock_pid_exists": _pid_exists(lock_pid),
@@ -204,7 +219,7 @@ def _print_json() -> None:
         "runtime_pid_matches_lock": bool(lock_pid and runtime_pid == lock_pid),
         "runtime_age_sec": _runtime_age_sec(runtime),
         "runtime": runtime,
-        "db": _db_counts(),
+        "db": db_info,
         "logs": {
             "stdout": str(STDOUT_LOG),
             "runtime": str(RUNTIME_LOG),
@@ -215,9 +230,49 @@ def _print_json() -> None:
     print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
 
 
-def main() -> int:
-    if any(arg.lower() == "--json" for arg in sys.argv[1:]):
-        _print_json()
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Single-shot live status reporter for TGACH bot."
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print machine-readable JSON status.",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Run a single status check and exit immediately (default behavior).",
+    )
+    parser.add_argument(
+        "--quick-check",
+        action="store_true",
+        help="Run PRAGMA quick_check on dvach_bot.db (can be slow on multi-GB DBs).",
+    )
+    parser.add_argument(
+        "--skip-db",
+        action="store_true",
+        help="Skip SQLite queries and report only logs/heartbeat/lock/health.",
+    )
+    parser.add_argument(
+        "--db-timeout",
+        type=float,
+        default=5.0,
+        help="SQLite connect/busy timeout in seconds (default: 5.0).",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_arg_parser()
+    args = parser.parse_args(sys.argv[1:] if argv is None else argv)
+
+    if args.json:
+        _print_json(
+            run_quick_check=args.quick_check,
+            skip_db=args.skip_db,
+            db_timeout=args.db_timeout,
+        )
         return 0
 
     heartbeat = _read_json(HEARTBEAT_PATH)
@@ -226,7 +281,11 @@ def main() -> int:
     queues = runtime.get("queues", {}) if isinstance(runtime, dict) else {}
     delivery_priority = runtime.get("delivery_priority", {}) if isinstance(runtime, dict) else {}
     durable = runtime.get("durable_delivery", {}) if isinstance(runtime, dict) else {}
-    db = _db_counts()
+    db = (
+        {"skipped": True}
+        if args.skip_db
+        else _db_counts(run_quick_check=args.quick_check, timeout=args.db_timeout)
+    )
     lock_pid = _read_pid(LOCK_PATH)
     runtime_pid = _runtime_pid(runtime)
     runtime_match_note = "matches lock" if lock_pid and runtime_pid == lock_pid else "STALE/OLD PID"

@@ -302,7 +302,6 @@ def _format_procedural_bugurt(text: str) -> str:
         f"<code>&gt;&gt;{p1+3}</code>: <i>«{sample_replies[2]}»</i>"
     )
 
-    posts = random.randint(150, 499)
     sage = random.randint(10, 98)
     roll = random.randint(10, 99)
     roll_text = f"🎲 Ролл: {roll}"
@@ -539,7 +538,6 @@ def _format_punitive_deanon(text: str) -> str:
     op_id = random.randint(10000000, 99999999)
     preview_raw = text[:50].strip() or "высер омежки"
     preview = _mutate_text(preview_raw)
-    mutated = _mutate_text(text[:250])
     surnames = ["Сычёв", "Омежкин", "Дрочилин", "Чуханов", "Терпилов", "Подшконочный"]
     names = ["Алексей", "Семён", "Антон", "Евгений", "Владислав"]
     age = random.randint(19, 28)
