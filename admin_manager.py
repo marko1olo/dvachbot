@@ -26,6 +26,7 @@ from common.database import (
 )
 
 router = Router()
+archive_admin_router = Router(name="archive_admin")
 
 @router.message(Command("say"))
 async def cmd_admin_say(message: types.Message, board_id: str | None, stream: str = 'ru'):
@@ -1176,10 +1177,6 @@ async def handle_snitch_callback(callback: types.CallbackQuery):
         return
 
     board_id = parts[3] or 'b'
-    try:
-        post_num = int(parts[4])
-    except ValueError:
-        post_num = 0
 
     admin_id = callback.from_user.id
     from bot_helpers import is_admin
@@ -1292,16 +1289,49 @@ async def handle_snitch_callback(callback: types.CallbackQuery):
 
     msg = callback.message
     if isinstance(msg, types.Message):
-        old_text = getattr(msg, "html_text", None) or getattr(msg, "text", None) or ""
-        cleaned_text = old_text.replace("<i>Выберите действие одной кнопкой:</i>", "").strip()
-        updated_text = (
-            f"{cleaned_text}\n\n"
-            f"✅ <b>Решение принято:</b> {action_title} админом {admin_ref}"
+        raw_html = getattr(msg, "html_text", None)
+        raw_text = getattr(msg, "text", None)
+        raw_cap = getattr(msg, "caption", None)
+        old_text = (
+            raw_html if isinstance(raw_html, str) and raw_html
+            else (raw_text if isinstance(raw_text, str) and raw_text else (raw_cap if isinstance(raw_cap, str) else ""))
         )
-        try:
-            await msg.edit_text(updated_text, parse_mode="HTML", reply_markup=None)
-        except Exception as edit_err:
-            logger.warning(f"[handle_snitch_callback] Failed to edit message: {edit_err}")
+        cleaned_text = (
+            old_text
+            .replace("<i>Выберите действие одной кнопкой:</i>", "")
+            .replace("<i>Медиа скрыто под спойлером. Нажми для проверки и выбери действие:</i>", "")
+            .strip()
+        )
+        decision_banner = f"✅ <b>Решение принято:</b> {action_title} админом {admin_ref}"
+        updated_text = f"{cleaned_text}\n\n{decision_banner}".strip() if cleaned_text else decision_banner
+
+        is_media_msg = (
+            isinstance(getattr(msg, "photo", None), (list, tuple))
+            or (isinstance(raw_cap, str) and not isinstance(raw_text, str))
+        )
+        if is_media_msg:
+            caption_payload = updated_text if len(updated_text) <= 1020 else decision_banner[:1020]
+            try:
+                await msg.edit_caption(caption=caption_payload, parse_mode="HTML", reply_markup=None)
+            except Exception as edit_err:
+                logger.warning(f"[handle_snitch_callback] Failed to edit caption: {edit_err}")
+                try:
+                    await msg.edit_caption(caption=decision_banner[:1020], parse_mode="HTML", reply_markup=None)
+                except Exception:
+                    try:
+                        await msg.edit_reply_markup(reply_markup=None)
+                    except Exception:
+                        pass
+        else:
+            text_payload = updated_text if len(updated_text) <= 4000 else decision_banner
+            try:
+                await msg.edit_text(text_payload, parse_mode="HTML", reply_markup=None)
+            except Exception as edit_err:
+                logger.warning(f"[handle_snitch_callback] Failed to edit message: {edit_err}")
+                try:
+                    await msg.edit_reply_markup(reply_markup=None)
+                except Exception:
+                    pass
 
     try:
         await safe_callback_answer(callback, alert_feedback or f"Действие выполнено: {action_title}", show_alert=False)
@@ -1387,10 +1417,10 @@ async def cmd_shadowmute_threads(message: Message, board_id: str | None, stream:
         return
     try:
         duration_str = duration_str.lower().replace(" ", "")
-        if duration_str.endswith("m"): total_seconds, time_str = int(duration_str[:-1]) * 60, f"{int(duration_str[:-1])} мин"
-        elif duration_str.endswith("h"): total_seconds, time_str = int(duration_str[:-1]) * 3600, f"{int(duration_str[:-1])} час"
-        elif duration_str.endswith("d"): total_seconds, time_str = int(duration_str[:-1]) * 86400, f"{int(duration_str[:-1])} дней"
-        else: total_seconds, time_str = int(duration_str) * 60, f"{int(duration_str)} мин"
+        if duration_str.endswith("m"): total_seconds = int(duration_str[:-1]) * 60
+        elif duration_str.endswith("h"): total_seconds = int(duration_str[:-1]) * 3600
+        elif duration_str.endswith("d"): total_seconds = int(duration_str[:-1]) * 86400
+        else: total_seconds = int(duration_str) * 60
     except (ValueError, AttributeError):
         await message.answer("❌ Error format. Ex: 10m, 2h, 1d" if lang == 'en' else "❌ Неверный формат. Примеры: 10m, 2h, 1d")
         await message.delete()
@@ -1521,7 +1551,10 @@ async def cmd_sdel(message: types.Message, board_id: str | None, stream: str = '
         return
     post_num, author_id = post_info
     all_copies = await get_post_copies(post_num)
-    if not all_copies:
+    from archive_manager import delete_post_from_all_channels
+    from common.database import get_all_channel_copies
+    channel_copies = await get_all_channel_copies(post_num)
+    if not all_copies and not channel_copies:
         err = f"No copies found for #{post_num}." if lang == 'en' else f"Не найдено отправленных копий для поста #{post_num}."
         await message.answer(err)
         await message.delete()
@@ -1529,19 +1562,54 @@ async def cmd_sdel(message: types.Message, board_id: str | None, stream: str = '
     wait_txt = "🧹 Сношу посты этого юзера..." if lang != 'en' else "🧹 Wiping posts..."
     wait_msg = await message.answer(wait_txt)
     tasks = []
-    for recipient_id, message_id in all_copies:
+    for recipient_id, message_id in (all_copies or []):
         if recipient_id != author_id:
             task = message.bot.delete_message(recipient_id, message_id)
             tasks.append(task)
-    results = await asyncio.gather(*tasks, return_exceptions=True)
+    results = await asyncio.gather(*tasks, return_exceptions=True) if tasks else []
     deleted_count = sum(1 for res in results if res is True)
-    await log_global_event('bot', f"👻 SDEL: Админ {message.from_user.id} скрытно удалил пост #{post_num} на /{board_id}/ (удалено {deleted_count} копий)")
+
+    chan_res = await delete_post_from_all_channels(
+        post_num,
+        bots=GLOBAL_BOTS,
+        delete_db_copies=True,
+        fallback_bot=message.bot,
+    )
+    chan_deleted = int(chan_res.get("deleted", 0))
+
+    try:
+        from common.db_pool import db_transaction
+        db = await get_pool()
+        async with db_transaction(db):
+            await db.execute(
+                "DELETE FROM PostCopies WHERE post_num = ? AND recipient_id != ?",
+                (post_num, author_id),
+            )
+            await db.execute("UPDATE Posts SET is_shadow = 1 WHERE post_num = ?", (post_num,))
+    except Exception as db_err:
+        logger.warning(f"DB update error in admin_manager.cmd_sdel for #{post_num}: {db_err}")
+
+    await log_global_event(
+        'bot',
+        f"👻 SDEL: Админ {message.from_user.id} скрытно удалил пост #{post_num} на /{board_id}/ "
+        f"(PM={deleted_count}, каналы={chan_deleted})"
+    )
+    pm_total = max(0, len(all_copies) - 1)
     if lang == 'en':
-        report = f"👻 Post #{post_num} shadow deleted.\nRemoved copies: {deleted_count} of {len(all_copies) - 1}."
+        report = (
+            f"👻 Post #{post_num} shadow deleted.\n"
+            f"Removed PM copies: {deleted_count} of {pm_total}; archive channels: {chan_deleted}."
+        )
     elif lang == 'jp':
-        report = f"👻 投稿 #{post_num} をシャドウ削除しました。\n削除数: {deleted_count} / {len(all_copies) - 1}."
+        report = (
+            f"👻 投稿 #{post_num} をシャドウ削除しました。\n"
+            f"削除数: {deleted_count} / {pm_total} (チャンネル: {chan_deleted})."
+        )
     else:
-        report = f"👻 Пост #{post_num} был 'теневым' образом удален.\nУдалено копий: {deleted_count} из {len(all_copies) - 1}."
+        report = (
+            f"👻 Пост #{post_num} был 'теневым' образом удален.\n"
+            f"Удалено копий: {deleted_count} из {pm_total} (каналы: {chan_deleted})."
+        )
     try: await wait_msg.delete()
     except Exception: pass
     await message.answer(report)
@@ -1733,3 +1801,264 @@ async def process_admin_menu(callback: types.CallbackQuery, board_id: str | None
         # we can just answer it for now
         status = "ВКЛЮЧЕН" if new_val else "ВЫКЛЮЧЕН"
         await callback.answer(f"Локдаун {status}", show_alert=True)
+
+
+def _format_archive_cluster_status_text(status_data: dict) -> str:
+    pub = status_data.get("public_open")
+    stor = status_data.get("private_storage")
+    standbys = status_data.get("standby_private") or []
+    banned = status_data.get("banned") or []
+    rem = status_data.get("remaining_standby_count", len(standbys))
+    target_sb = status_data.get("target_standby_count", 2)
+
+    def _fmt(ch: dict | None, empty_lbl: str = "<i>не назначен</i>") -> str:
+        if not ch:
+            return empty_lbl
+        title = escape_html(str(ch.get("title") or ""))
+        title_part = f" ({title})" if title else ""
+        fails = ch.get("consecutive_failures", 0)
+        return f"<code>{ch['channel_id']}</code>{title_part} [fails={fails}]"
+
+    lines = [
+        "🗄 <b>Кластер архивных каналов (4-tier)</b>\n",
+        f"🌐 <b>public_open (открытый):</b> {_fmt(pub)}",
+        f"🔒 <b>private_storage (CDN/сайт):</b> {_fmt(stor)}",
+        f"🛡 <b>standby_private (запасные {rem}/{target_sb}):</b>",
+    ]
+    if standbys:
+        for idx, sb in enumerate(standbys, 1):
+            lines.append(f"  {idx}. {_fmt(sb)}")
+    else:
+        lines.append("  <i>нет активных резервов</i>")
+
+    if banned:
+        lines.append(f"\n☠️ <b>banned ({len(banned)}):</b>")
+        for bch in banned[:10]:
+            err = escape_html(str(bch.get("last_error") or "")[:60])
+            lines.append(f"  • <code>{bch['channel_id']}</code> ({bch['role']}) {err}".rstrip())
+
+    lines.append(
+        "\n<b>Команды:</b>\n"
+        "<code>/archive add &lt;id&gt; &lt;public_open|private_storage|standby_private&gt; [title]</code>\n"
+        "<code>/archive promote [id]</code> — вывести standby в public_open\n"
+        "<code>/archive ban &lt;id&gt;</code> — пометить канал забаненным\n"
+        "<code>/archive remove &lt;id&gt;</code> — удалить из реестра\n"
+        "<code>/archive wipe_post &lt;post_num&gt;</code> — снести пост из всех каналов и БД"
+    )
+    return "\n".join(lines)
+
+
+def _build_archive_status_keyboard(status_data: dict, board_id: str) -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton(text="🔄 Обновить статус", callback_data=f"admin_archive:refresh:{board_id}")]
+    ]
+    if status_data.get("standby_private"):
+        rows.append([
+            InlineKeyboardButton(
+                text="🔁 Вывести standby → public_open",
+                callback_data=f"admin_archive:promote:{board_id}",
+            )
+        ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@archive_admin_router.message(Command("archive"))
+@router.message(Command("archive"))
+async def cmd_archive_manage(message: types.Message, board_id: str | None, stream: str = 'ru'):
+    from common.config import ADMIN_IDS, ARCHIVE_CHANNEL_ROLES
+    from archive_manager import (
+        add_archive_channel_and_sync,
+        delete_post_from_all_channels,
+        get_archive_cluster_status,
+        handle_archive_channel_all_bots_failed,
+        promote_archive_channel_and_sync,
+        sync_runtime_archive_targets,
+    )
+    from common.database import remove_archive_channel
+
+    uid = message.from_user.id
+    if not ((board_id and is_admin(uid, board_id)) or uid in ADMIN_IDS):
+        return
+
+    args = (message.text or message.caption or "").split()
+    sub = args[1].lower() if len(args) > 1 else "status"
+
+    if sub in ("status", "list", "info"):
+        st = await get_archive_cluster_status()
+        kb = _build_archive_status_keyboard(st, board_id or "b")
+        await message.answer(_format_archive_cluster_status_text(st), parse_mode="HTML", reply_markup=kb)
+        return
+
+    if sub == "add":
+        if len(args) < 4:
+            await message.answer(
+                "Использование: <code>/archive add &lt;channel_id&gt; &lt;public_open|private_storage|standby_private&gt; [title]</code>",
+                parse_mode="HTML",
+            )
+            return
+        try:
+            cid = int(args[2])
+        except ValueError:
+            await message.answer("❌ Неверный channel_id.")
+            return
+        role = args[3].strip().lower()
+        if role not in ARCHIVE_CHANNEL_ROLES:
+            await message.answer(f"❌ Неизвестная роль. Допустимые: {', '.join(ARCHIVE_CHANNEL_ROLES)}")
+            return
+        title = " ".join(args[4:]).strip() if len(args) > 4 else ""
+        await add_archive_channel_and_sync(cid, role, title=title, demote_existing_single_role=True)
+        await log_global_event("bot", f"🗄 ARCHIVE ADD: Admin {uid} added {cid} as {role}")
+        st = await get_archive_cluster_status()
+        await message.answer(
+            f"✅ Канал <code>{cid}</code> добавлен как <b>{role}</b>.\n\n{_format_archive_cluster_status_text(st)}",
+            parse_mode="HTML",
+        )
+        return
+
+    if sub == "promote":
+        target_cid = None
+        if len(args) >= 3:
+            try:
+                target_cid = int(args[2])
+            except ValueError:
+                await message.answer("❌ Неверный channel_id.")
+                return
+        res = await promote_archive_channel_and_sync(
+            target_channel_id=target_cid,
+            reason=f"Manual promote by admin {uid}",
+            bots=GLOBAL_BOTS,
+            notify_admins=False,
+        )
+        if not res.get("promoted"):
+            await message.answer("⚠️ Нет доступного активного standby_private канала для вывода в public_open.")
+            return
+        await log_global_event(
+            "bot",
+            f"🔁 ARCHIVE PROMOTE: Admin {uid} promoted {res.get('new_public_channel_id')} "
+            f"(old={res.get('old_public_channel_id')})",
+        )
+        st = await get_archive_cluster_status()
+        await message.answer(
+            f"✅ Канал <code>{res.get('new_public_channel_id')}</code> выведен в <b>public_open</b>.\n\n"
+            f"{_format_archive_cluster_status_text(st)}",
+            parse_mode="HTML",
+        )
+        return
+
+    if sub == "ban":
+        if len(args) < 3:
+            await message.answer("Использование: <code>/archive ban &lt;channel_id&gt;</code>", parse_mode="HTML")
+            return
+        try:
+            cid = int(args[2])
+        except ValueError:
+            await message.answer("❌ Неверный channel_id.")
+            return
+        res = await handle_archive_channel_all_bots_failed(
+            cid,
+            f"Manually banned by admin {uid}",
+            bots=GLOBAL_BOTS,
+            all_bots_inaccessible=True,
+        )
+        st = await get_archive_cluster_status()
+        failover_note = ""
+        if (res.get("failover") or {}).get("promoted"):
+            failover_note = f"\n🔁 Авто-фейловер: выведен <code>{res['failover']['new_public_channel_id']}</code>."
+        await message.answer(
+            f"☠️ Канал <code>{cid}</code> помечен как <b>banned</b>.{failover_note}\n\n"
+            f"{_format_archive_cluster_status_text(st)}",
+            parse_mode="HTML",
+        )
+        return
+
+    if sub in ("remove", "rm", "del"):
+        if len(args) < 3:
+            await message.answer("Использование: <code>/archive remove &lt;channel_id&gt;</code>", parse_mode="HTML")
+            return
+        try:
+            cid = int(args[2])
+        except ValueError:
+            await message.answer("❌ Неверный channel_id.")
+            return
+        removed = await remove_archive_channel(cid)
+        await sync_runtime_archive_targets()
+        await message.answer(
+            f"🗑 Канал <code>{cid}</code> {'удалён из реестра' if removed else 'не найден'}.",
+            parse_mode="HTML",
+        )
+        return
+
+    if sub in ("wipe_post", "wipe"):
+        target_pnum = None
+        if len(args) >= 3 and args[2].lstrip("#").isdigit():
+            target_pnum = int(args[2].lstrip("#"))
+        elif message.reply_to_message:
+            info = await get_post_info_by_copy(message.chat.id, message.reply_to_message.message_id)
+            if info:
+                target_pnum = info[0]
+        if not target_pnum:
+            await message.answer("Использование: <code>/archive wipe_post &lt;post_num&gt;</code>", parse_mode="HTML")
+            return
+        chan_res = await delete_post_from_all_channels(
+            target_pnum,
+            bots=GLOBAL_BOTS,
+            delete_db_copies=False,
+            fallback_bot=message.bot,
+        )
+        pm_deleted = await delete_single_post(target_pnum, message.bot)
+        await log_global_event(
+            "bot",
+            f"🧹 ARCHIVE WIPE POST: Admin {uid} wiped #{target_pnum} "
+            f"(channels_deleted={chan_res.get('deleted')}, total={pm_deleted})",
+        )
+        await message.answer(
+            f"🧹 Пост <code>#{target_pnum}</code> снесён отовсюду.\n"
+            f"Каналы: {chan_res.get('deleted', 0)}/{chan_res.get('total_copies', 0)} "
+            f"(уже удалено: {chan_res.get('already_gone', 0)}); всего с БД/ЛС: {pm_deleted}.",
+            parse_mode="HTML",
+        )
+        return
+
+    st = await get_archive_cluster_status()
+    await message.answer(_format_archive_cluster_status_text(st), parse_mode="HTML")
+
+
+@archive_admin_router.callback_query(F.data.startswith("admin_archive:"))
+@router.callback_query(F.data.startswith("admin_archive:"))
+async def on_admin_archive_callback(callback: types.CallbackQuery):
+    from common.config import ADMIN_IDS
+    from archive_manager import get_archive_cluster_status, promote_archive_channel_and_sync
+
+    parts = (callback.data or "").split(":")
+    action = parts[1] if len(parts) > 1 else "refresh"
+    board_id = parts[2] if len(parts) > 2 else "b"
+    uid = callback.from_user.id
+    if not (is_admin(uid, board_id) or uid in ADMIN_IDS):
+        await safe_callback_answer(callback, "Нет прав", show_alert=True)
+        return
+
+    if action == "promote":
+        res = await promote_archive_channel_and_sync(
+            reason=f"Callback promote by admin {uid}",
+            bots=GLOBAL_BOTS,
+            notify_admins=False,
+        )
+        note = (
+            f"Выведен standby: {res.get('new_public_channel_id')}"
+            if res.get("promoted")
+            else "Нет активного standby_private канала"
+        )
+        await safe_callback_answer(callback, note, show_alert=not res.get("promoted"))
+    else:
+        await safe_callback_answer(callback, "Обновлено")
+
+    st = await get_archive_cluster_status()
+    if isinstance(callback.message, types.Message):
+        try:
+            await callback.message.edit_text(
+                _format_archive_cluster_status_text(st),
+                parse_mode="HTML",
+                reply_markup=_build_archive_status_keyboard(st, board_id),
+            )
+        except TelegramBadRequest:
+            pass

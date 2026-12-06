@@ -9,7 +9,10 @@ def balance_html_tags(text: str) -> str:
     """Balances unclosed tags and strips orphan closing tags for Telegram HTML parse safety."""
     if not text:
         return ""
-    allowed = {'b', 'i', 'u', 's', 'code', 'pre', 'a', 'tg-spoiler', 'tg-emoji', 'blockquote', 'em', 'strong'}
+    allowed = {
+        'b', 'i', 'u', 's', 'code', 'pre', 'a', 'tg-spoiler',
+        'tg-emoji', 'blockquote', 'em', 'strong', 'ins', 'strike', 'del', 'span'
+    }
     parts = re.split(r'(</?[a-zA-Z0-9_-]+\b[^>]*>)', text)
     stack = []
     out = []
@@ -21,7 +24,8 @@ def balance_html_tags(text: str) -> str:
                 tag_name = m.group(2).lower()
                 if tag_name in allowed:
                     if not is_closing:
-                        stack.append(tag_name)
+                        if not part.endswith('/>'):
+                            stack.append(tag_name)
                         out.append(part)
                     else:
                         if stack and stack[-1] == tag_name:

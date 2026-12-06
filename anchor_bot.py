@@ -210,8 +210,6 @@ async def fire_anchor_post(
     stream: str,
     recent_messages: Union[list[str], str],
 ) -> bool:
-    now = time.time()
-
     msg_count_info = len(recent_messages) if isinstance(recent_messages, list) else len(recent_messages.splitlines())
     print(f"[Anchor] Firing on board '{board_id}' ({msg_count_info} msg lines context)", flush=True)
 
@@ -232,7 +230,6 @@ async def fire_anchor_post(
     print(f"[Anchor] Posting: '{reply_text[:80]}...' on {board_id}", flush=True)
 
     try:
-        from datetime import datetime, timezone
         from common.tts_engine import synthesize_cyberchad_voice_with_meta
 
         # Synthesize audio with timeout guard (15s ceiling)
@@ -252,7 +249,6 @@ async def fire_anchor_post(
             print(f"[Anchor] TTS synthesis failed or audio too small (<{min_voice_size} bytes). Aborting post to prevent text leak.", flush=True)
             return False
 
-        now_dt = datetime.now(timezone.utc)
         content = {
             'type': 'voice',
             'voice_bytes': voice_bytes,

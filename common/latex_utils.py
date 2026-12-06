@@ -130,6 +130,19 @@ def to_subscript(s: str) -> str:
     return "".join(SUBSCRIPT_MAP.get(c, c) for c in s)
 
 
+def _find_closing_brace(text: str, open_brace_idx: int) -> int:
+    """Given the index of '{', returns the index right after its matching '}', or -1 if unclosed."""
+    depth = 1
+    idx = open_brace_idx + 1
+    while idx < len(text) and depth > 0:
+        if text[idx] == '{':
+            depth += 1
+        elif text[idx] == '}':
+            depth -= 1
+        idx += 1
+    return idx if depth == 0 else -1
+
+
 def _unpack_braced_command(text: str, cmd: str) -> str:
     """Unpacks command with braces like \\text{...} handling nested braces."""
     pattern = re.compile(rf'\\{cmd}\s*\{{')
@@ -137,21 +150,11 @@ def _unpack_braced_command(text: str, cmd: str) -> str:
         m = pattern.search(text)
         if not m:
             break
-        start = m.start()
-        content_start = m.end()
-        depth = 1
-        idx = content_start
-        while idx < len(text) and depth > 0:
-            if text[idx] == '{':
-                depth += 1
-            elif text[idx] == '}':
-                depth -= 1
-            idx += 1
-        if depth == 0:
-            inner = text[content_start:idx - 1]
-            text = text[:start] + inner + text[idx:]
-        else:
+        end_idx = _find_closing_brace(text, m.end() - 1)
+        if end_idx == -1:
             break
+        inner = text[m.end():end_idx - 1]
+        text = text[:m.start()] + inner + text[end_idx:]
     return text
 
 
@@ -162,21 +165,11 @@ def _replace_fmt_command(text: str, cmd: str, open_tag: str, close_tag: str) -> 
         m = pattern.search(text)
         if not m:
             break
-        start = m.start()
-        content_start = m.end()
-        depth = 1
-        idx = content_start
-        while idx < len(text) and depth > 0:
-            if text[idx] == '{':
-                depth += 1
-            elif text[idx] == '}':
-                depth -= 1
-            idx += 1
-        if depth == 0:
-            inner = text[content_start:idx - 1]
-            text = text[:start] + f"{open_tag}{inner}{close_tag}" + text[idx:]
-        else:
+        end_idx = _find_closing_brace(text, m.end() - 1)
+        if end_idx == -1:
             break
+        inner = text[m.end():end_idx - 1]
+        text = text[:m.start()] + f"{open_tag}{inner}{close_tag}" + text[end_idx:]
     return text
 
 
@@ -221,27 +214,18 @@ def normalize_latex(text: str) -> str:
     text = _replace_fmt_command(text, 'textit', '<i>', '</i>')
     text = _replace_fmt_command(text, 'mathit', '<i>', '</i>')
 
-    # 6. \\sqrt{...} -> √(inner)
-    pattern_sqrt = re.compile(r'\\sqrt\s*\{')
+    # 6. \\sqrt[n]{...} and \\sqrt{...} -> ⁿ√(inner) / √(inner)
+    pattern_sqrt = re.compile(r'\\sqrt(?:\s*\[([^\]]+)\])?\s*\{')
     while True:
         m = pattern_sqrt.search(text)
         if not m:
             break
-        start = m.start()
-        content_start = m.end()
-        depth = 1
-        idx = content_start
-        while idx < len(text) and depth > 0:
-            if text[idx] == '{':
-                depth += 1
-            elif text[idx] == '}':
-                depth -= 1
-            idx += 1
-        if depth == 0:
-            inner = text[content_start:idx - 1]
-            text = text[:start] + f"√({inner})" + text[idx:]
-        else:
+        end_idx = _find_closing_brace(text, m.end() - 1)
+        if end_idx == -1:
             break
+        inner = text[m.end():end_idx - 1]
+        root_deg = to_superscript(m.group(1).strip()) if m.group(1) else ""
+        text = text[:m.start()] + f"{root_deg}√({inner})" + text[end_idx:]
 
     # 7. \\frac{num}{den} -> (num)/(den)
     pattern_frac = re.compile(r'\\frac\s*\{')
@@ -249,32 +233,17 @@ def normalize_latex(text: str) -> str:
         m = pattern_frac.search(text)
         if not m:
             break
-        start = m.start()
-        idx1 = m.end()
-        depth = 1
-        while idx1 < len(text) and depth > 0:
-            if text[idx1] == '{':
-                depth += 1
-            elif text[idx1] == '}':
-                depth -= 1
-            idx1 += 1
-        if depth != 0:
+        idx1 = _find_closing_brace(text, m.end() - 1)
+        if idx1 == -1:
             break
         num = text[m.end():idx1 - 1]
         while idx1 < len(text) and text[idx1].isspace():
             idx1 += 1
         if idx1 < len(text) and text[idx1] == '{':
-            idx2 = idx1 + 1
-            depth = 1
-            while idx2 < len(text) and depth > 0:
-                if text[idx2] == '{':
-                    depth += 1
-                elif text[idx2] == '}':
-                    depth -= 1
-                idx2 += 1
-            if depth == 0:
+            idx2 = _find_closing_brace(text, idx1)
+            if idx2 != -1:
                 den = text[idx1 + 1:idx2 - 1]
-                text = text[:start] + f"({num})/({den})" + text[idx2:]
+                text = text[:m.start()] + f"({num})/({den})" + text[idx2:]
                 continue
         break
 

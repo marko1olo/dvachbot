@@ -107,16 +107,13 @@ if __name__ == "__main__":  # pragma: no cover
     print("Запуск менеджера бэкапов напрямую для теста...")
     if not os.path.exists(DB_NAME):
         print(f"Файл '{DB_NAME}' не найден. Для теста создайте сначала пустую базу данных.")
-        import sys
         sys.exit(1)
 
     result_path = create_gzipped_dump(DB_NAME, BACKUP_DIR)
 
     if result_path:
         print(f"\nУспех! Бэкап создан: {result_path}")
-        import sys
         sys.exit(0)
     else:
         print("\nНе удалось создать бэкап.")
-        import sys
         sys.exit(1)

@@ -37,14 +37,14 @@ GRAPH_STATS_BACKUP_PATH = "graph.json.bak"
 GRAPH_STATS_RETENTION_DAYS = 90
 
 try:
-    import seaborn as sns
+    import importlib
+    importlib.import_module("seaborn")
     GRAPH_LIBS_AVAILABLE = True
 except ImportError:
     GRAPH_LIBS_AVAILABLE = False
 
 FONTS_CACHE = []
 try:
-    from PIL import ImageFont
     for ff in ["arial.ttf", "DejaVuSans.ttf", "FreeSans.ttf", "OpenSans-Regular.ttf"]:
         try:
             FONTS_CACHE.append(ImageFont.truetype(ff, 40))
@@ -438,7 +438,8 @@ def _generate_ridge_plot(ctx: ChartContext):
     """, (board_id, since_90))
     dh = defaultdict(lambda: _np.zeros(24))
     for dow, hr, cnt in cur.fetchall():
-        dh[dow][hr] = cnt
+        if dow is not None and hr is not None:
+            dh[dow][hr] = cnt
     days_ru = ['Вс','Пн','Вт','Ср','Чт','Пт','Сб']
     day_colors = ['#f78166','#58a6ff','#79c0ff','#d2a8ff','#ffa657','#39d353','#e3b341']
     hrs = _np.arange(24)
@@ -489,7 +490,8 @@ def _generate_weekday_heatmap(ctx: ChartContext):
     """, (board_id, since_180))
     grid = _np.zeros((7, 24))
     for dow, hr, cnt in cur.fetchall():
-        grid[dow][hr] = cnt
+        if dow is not None and hr is not None:
+            grid[dow][hr] = cnt
 
     days_ru_full = ['Воскресенье','Понедельник','Вторник','Среда','Четверг','Пятница','Суббота']
     fig, ax3 = _plt.subplots(figsize=(10, 4.5), facecolor=BG)
@@ -603,8 +605,14 @@ def _generate_stats_charts_locked(board_id: str) -> list[bytes]:
     })
 
     import os
-    db_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'dvach_bot.db')
-    con = _sqlite3.connect(db_path)
+    from pathlib import Path
+    from common.config import DB_NAME
+    db_path = DB_NAME if DB_NAME else os.path.join(os.path.dirname(os.path.abspath(__file__)), 'dvach_bot.db')
+    db_str = str(db_path)
+    if db_str == ":memory:" or db_str.startswith("file:"):
+        con = _sqlite3.connect(db_str, uri=db_str.startswith("file:"))
+    else:
+        con = _sqlite3.connect(f"file:{Path(db_str).as_posix()}?mode=ro", uri=True)
     try: con.execute('PRAGMA journal_mode=WAL')
     except (_sqlite3.OperationalError, _sqlite3.DatabaseError): pass
     try: con.execute('PRAGMA synchronous=NORMAL')

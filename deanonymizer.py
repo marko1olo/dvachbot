@@ -373,7 +373,7 @@ def _format_hitman(data: dict) -> str:
         f"ИСПОЛНЕНИЕ: {random.choice(methods)}.\n"
         f"СТАТУС: {status}"
     )
-    return f"<code>{escape_html(text)}</code>"
+    return f"<code>{text}</code>"
 
 def _format_dating_app(data: dict) -> str:
     name = data['name']
@@ -430,7 +430,7 @@ def _format_ukrainian(data: dict) -> str:
     address_intros = [
         f"<b>Місцезнаходження:</b> {address}, тимчасово окупована територія.",
         f"<b>Зафіксовано за адресою:</b> {address}.",
-        f"<b>Ймовірне місце дислокації:</b> {address}."
+        f"<b>Ймовірне місце дислокації:</b> {address}.",
         f"<b>Адреса:</b> {address}.",
         f"<b>Оккупована територія:</b> {address}.",
         f"<b>Місце проживання:</b> {address}, тимчасово окупована територія."
@@ -448,7 +448,7 @@ def _format_ukrainian(data: dict) -> str:
     details_intros = [
         f"<b>Що відомо:</b> {details_str}.",
         f"<b>Особливі прикмети:</b> {details_str}.",
-        f"<b>Агентурні дані:</b> {details_str}."
+        f"<b>Агентурні дані:</b> {details_str}.",
         f"<b>Відомо, що:</b> {details_str}.",
         f"<b>Додатково:</b> {details_str}."
     ]
@@ -498,7 +498,7 @@ def _format_schizo(data: dict) -> str:
     ]
     num_lines = random.randint(4, 7)
     selected_lines = random.sample(schizo_phrases, k=min(len(schizo_phrases), num_lines))
-    return "<code>" + "\n".join(escape_html(line) for line in selected_lines) + "</code>"
+    return "<code>" + "\n".join(selected_lines) + "</code>"
 
 def _format_default(data: dict) -> str:
     name = data['name']

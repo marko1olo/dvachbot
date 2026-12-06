@@ -2898,7 +2898,6 @@ async def cmd_fake_passport(message: types.Message, board_id: Optional[str] = No
 
     items = await load_user_active_items(db, user_id, board_id)
     pass_cnt = int(items.get("fake_passport", 0) or 0)
-    stars = int(items.get("wanted_stars", 0) or 0)
 
     if pass_cnt >= 1:
         items["fake_passport"] = pass_cnt - 1

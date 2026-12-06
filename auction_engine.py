@@ -464,7 +464,6 @@ def build_auction_list_kb(page: int, total_pages: int) -> InlineKeyboardMarkup:
         InlineKeyboardButton(text="🏦 Банк Абу (/bank)", callback_data="bank_main_hub"),
     ])
     rows.append([
-        InlineKeyboardButton(text="◀️ Назад", callback_data="menu_main"),
         InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main"),
     ])
     return InlineKeyboardMarkup(inline_keyboard=rows)

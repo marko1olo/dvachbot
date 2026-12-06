@@ -34,7 +34,7 @@ from common.database import (
     get_post_by_num, update_post_content, get_pool, get_max_post_num,
     add_or_activate_user, deduct_user_global_balance, find_post_by_file_id
 )
-from common.db_pool import db_lock
+from common.db_pool import db_lock, LazyLock
 from common.forward_utils import is_forward_message, is_forwarded_from_bot, contains_board_post_header, format_forwarded_quote
 from post_helpers import _quote_info_from_content
 from shared_state import *
@@ -51,7 +51,7 @@ from shared_state import (
 from common.task_manager import spawn_task
 from delivery_manager import execute_delayed_edit, complete_media_group_after_delay
 from broadcaster import send_message_to_users
-from post_helpers import format_header
+from post_helpers import format_header, format_thread_post_header
 from common.thread_manager import get_thread_info
 from common.bot_helpers import _get_user_active_items
 from common.bot_helpers import delete_message_after_delay
@@ -101,6 +101,10 @@ async def resolve_archive_or_inline_reply(text: str) -> tuple[int | None, str]:
         except Exception as e:
             logger.warning(f"⚠️ Ошибка при разрешении hex thread_id: {e}")
             return None, text
+
+    if raw_id <= 0 or raw_id > 2147483647:
+        return None, text
+
     resolved_post_num = None
 
     try:
@@ -129,6 +133,12 @@ async def resolve_archive_or_inline_reply(text: str) -> tuple[int | None, str]:
                     row = await cursor.fetchone()
                     if row:
                         resolved_post_num = row[0]
+
+        # Verify that resolved post actually exists in Posts table (prevent broken links from stale copies)
+        if resolved_post_num and resolved_post_num != raw_id:
+            actual_post = await get_post_by_num(resolved_post_num)
+            if not actual_post:
+                resolved_post_num = None
     except Exception as e:
         logger.warning(f"⚠️ Ошибка при разрешении archive link: {e}")
         return None, text
@@ -370,7 +380,10 @@ CYBERCHAD_AMULET_RATE_LIMIT_REJECTIONS: list[str] = [
     "Огонь по готовности, командир! Дай пару секунд остыть стволу, чтобы следующий залп выжег всё до основания!",
 ]
 
-_ALL_RATE_LIMIT_REJECTIONS: set[str] = set(CYBERCHAD_RATE_LIMIT_REJECTIONS) | set(_EXTRA_RATE_LIMIT_REJECTIONS) | set(_LEGACY_RATE_LIMIT_REJECTIONS) | set(CYBERCHAD_AMULET_RATE_LIMIT_REJECTIONS)
+# Extend rate limit rejections with expanded bitard assets if present
+import text_assets
+_EXPANDED_RL = getattr(text_assets, "CYBERCHAD_RATE_LIMIT_REJECTIONS", [])
+_ALL_RATE_LIMIT_REJECTIONS: set[str] = set(CYBERCHAD_RATE_LIMIT_REJECTIONS) | set(_EXTRA_RATE_LIMIT_REJECTIONS) | set(_LEGACY_RATE_LIMIT_REJECTIONS) | set(CYBERCHAD_AMULET_RATE_LIMIT_REJECTIONS) | set(_EXPANDED_RL)
 
 RATE_LIMIT_REJECTION_MARKERS = (
     "лимит на нытьё", "лимит на нытье", "минутный кулдаун", "таймер тикает",
@@ -890,6 +903,7 @@ async def send_author_reaction_notification(
                     reply_to_message_id=reply_to_message_id,
                     parse_mode="HTML"
                 )
+                logger.info(f"✅ [REACTION_NOTIFY] Sent reply DM to author {author_id} (reply_to={reply_to_message_id})")
                 return True
             except TelegramRetryAfter as flood:
                 if flood.retry_after <= 15:
@@ -901,6 +915,7 @@ async def send_author_reaction_notification(
                             reply_to_message_id=reply_to_message_id,
                             parse_mode="HTML"
                         )
+                        logger.info(f"✅ [REACTION_NOTIFY] Sent reply DM after RetryAfter to author {author_id}")
                         return True
                     except Exception:
                         pass
@@ -918,6 +933,7 @@ async def send_author_reaction_notification(
                 notify_text,
                 parse_mode="HTML"
             )
+            logger.info(f"✅ [REACTION_NOTIFY] Sent plain DM to author {author_id}")
             return True
         except TelegramRetryAfter as flood:
             if flood.retry_after <= 15:
@@ -928,25 +944,31 @@ async def send_author_reaction_notification(
                         notify_text,
                         parse_mode="HTML"
                     )
+                    logger.info(f"✅ [REACTION_NOTIFY] Sent plain DM after RetryAfter to author {author_id}")
                     return True
                 except Exception:
                     pass
         except TelegramForbiddenError:
             continue
         except TelegramBadRequest as e:
-            if "chat not found" in str(e).lower():
-                continue
-            logger.debug(f"[send_author_reaction_notification] plain send failed: {e}")
-            break
+            logger.debug(f"[send_author_reaction_notification] plain send failed ({e}), trying next bot")
+            continue
         except Exception as e:
-            logger.warning(f"[send_author_reaction_notification] unexpected error: {e}")
-            break
+            logger.warning(f"[send_author_reaction_notification] unexpected error ({e}), trying next bot")
+            continue
 
+    logger.warning(f"⚠️ [REACTION_NOTIFY] Failed to send DM notification to author {author_id} across {len(bots_to_try)} bot(s)")
     return False
 
 
 @message_router.message_reaction()
-async def handle_message_reaction(reaction: types.MessageReactionUpdated, board_id: str | None, bot_instance: Optional[Bot] = None):
+async def handle_message_reaction(
+    reaction: types.MessageReactionUpdated,
+    board_id: str | None,
+    bot_instance: Optional[Bot] = None,
+    bot: Optional[Bot] = None,
+    **kwargs
+):
     """
     Обрабатывает реакции: уведомления автору и репост в канал "Лучшее".
     Исправлено: теперь ищет пост в БД, если он выгружен из RAM.
@@ -1030,6 +1052,8 @@ async def handle_message_reaction(reaction: types.MessageReactionUpdated, board_
             except Exception:
                 pass
 
+        content_to_save = {}
+        async with storage_lock:
             if 'reactions' not in post_data or not isinstance(post_data.get('reactions'), dict) or 'users' not in post_data['reactions']:
                 if isinstance(post_data.get('content'), dict) and 'reactions' in post_data['content']:
                     post_data['reactions'] = post_data['content']['reactions']
@@ -1059,7 +1083,8 @@ async def handle_message_reaction(reaction: types.MessageReactionUpdated, board_
                         current_positive_count += 1
 
             is_already_best = post_data.get('forwarded_to_best', False)
-            content_to_save = post_data.get('content', {}).copy()
+            raw_content = post_data.get('content')
+            content_to_save = raw_content.copy() if isinstance(raw_content, dict) else {}
 
         # Сохраняем обновленный контент с реакциями в БД (вне lock для производительности)
         if content_to_save:
@@ -1069,7 +1094,7 @@ async def handle_message_reaction(reaction: types.MessageReactionUpdated, board_
         from shared_state import LIKES_THRESHOLD
         best_threshold = 3 if board_id and board_id not in ('b',) else LIKES_THRESHOLD
         if current_positive_count >= best_threshold and not is_already_best:
-            final_bot = bot_instance if bot_instance else reaction.bot
+            final_bot = bot_instance or bot or getattr(reaction, 'bot', None)
             if final_bot:
                 try:
                     from news_channel_publisher import publish_to_best_channel
@@ -1274,51 +1299,56 @@ async def handle_message_reaction(reaction: types.MessageReactionUpdated, board_
                             """,
                             (author_id, board_id, neutral_reward, neutral_reward)
                         )
-        if should_trigger_edit:
-            author_id_for_notify = None
-            text_for_notify = None
-            newly_added = set(new_emojis) - old_emojis
-            if newly_added and author_id and author_id != user_id:
-                async with author_reaction_notify_lock:
-                    now_n = time.time()
-                    a_timestamps = author_reaction_notify_tracker[author_id]
-                    while a_timestamps and a_timestamps[0] <= now_n - 60:
-                        if isinstance(a_timestamps, list):
-                            a_timestamps.pop(0)
-                        else:
-                            a_timestamps.popleft()
-                    if len(a_timestamps) < AUTHOR_NOTIFY_LIMIT_PER_MINUTE:
-                        a_timestamps.append(now_n)
-                        author_id_for_notify = author_id
-                        lang = 'en' if board_id == 'int' else 'ru'
-                        emoji = list(newly_added)[0]
-                        category = 'neutral'
-                        if emoji in POSITIVE_REACTIONS: category = 'positive'
-                        elif emoji in LAUGHING_REACTIONS: category = 'laughing'
-                        elif emoji in NEGATIVE_REACTIONS: category = 'negative'
-                        elif emoji in CLOWN_REACTION: category = 'clown'
-                        elif emoji in THINKING_REACTIONS: category = 'thinking'
-                        elif emoji in SHOCK_REACTIONS: category = 'shock'
-                        elif emoji in SAD_REACTIONS: category = 'sad'
-                        elif emoji in POLITICAL_REACTIONS: category = 'political'
-                        elif emoji in SYMBOLIC_REACTIONS: category = 'symbolic'
-                        elif emoji in INSULT_REACTIONS: category = 'insult'
-                        phrases = REACTION_NOTIFY_PHRASES.get(lang, {}).get(category) or REACTION_NOTIFY_PHRASES.get('ru', {}).get('positive', [])
-                        if phrases:
-                            phrase_template = random.choice(phrases)
-                            try:
-                                text_for_notify = phrase_template.format(post_num=post_num)
-                            except Exception:
-                                text_for_notify = None
-            final_bot_instance = bot_instance if bot_instance else reaction.bot
-            if author_id_for_notify and text_for_notify:
-                spawn_task(send_author_reaction_notification(
-                    author_id=author_id_for_notify,
-                    notify_text=text_for_notify,
-                    reply_to_message_id=author_message_id_for_reply,
-                    bot_instance=final_bot_instance
-                ))
-            if not final_bot_instance: return
+        # 1. Уведомление автору в ЛС (не зависит от лимита на редактирование ленты should_trigger_edit)
+        author_id_for_notify = None
+        text_for_notify = None
+        notify_emoji = ""
+        newly_added = set(new_emojis) - old_emojis
+        if newly_added and author_id and author_id != user_id and author_id != 0:
+            async with author_reaction_notify_lock:
+                now_n = time.time()
+                a_timestamps = author_reaction_notify_tracker[author_id]
+                while a_timestamps and a_timestamps[0] <= now_n - 60:
+                    if isinstance(a_timestamps, list):
+                        a_timestamps.pop(0)
+                    else:
+                        a_timestamps.popleft()
+                if len(a_timestamps) < AUTHOR_NOTIFY_LIMIT_PER_MINUTE:
+                    a_timestamps.append(now_n)
+                    author_id_for_notify = author_id
+                    lang = 'en' if board_id == 'int' else 'ru'
+                    notify_emoji = list(newly_added)[0]
+                    category = 'neutral'
+                    if notify_emoji in POSITIVE_REACTIONS: category = 'positive'
+                    elif notify_emoji in LAUGHING_REACTIONS: category = 'laughing'
+                    elif notify_emoji in NEGATIVE_REACTIONS: category = 'negative'
+                    elif notify_emoji in CLOWN_REACTION: category = 'clown'
+                    elif notify_emoji in THINKING_REACTIONS: category = 'thinking'
+                    elif notify_emoji in SHOCK_REACTIONS: category = 'shock'
+                    elif notify_emoji in SAD_REACTIONS: category = 'sad'
+                    elif notify_emoji in POLITICAL_REACTIONS: category = 'political'
+                    elif notify_emoji in SYMBOLIC_REACTIONS: category = 'symbolic'
+                    elif notify_emoji in INSULT_REACTIONS: category = 'insult'
+                    phrases = REACTION_NOTIFY_PHRASES.get(lang, {}).get(category) or REACTION_NOTIFY_PHRASES.get('ru', {}).get('positive', [])
+                    if phrases:
+                        phrase_template = random.choice(phrases)
+                        try:
+                            text_for_notify = phrase_template.format(post_num=post_num)
+                        except Exception:
+                            text_for_notify = None
+
+        final_bot_instance = bot_instance or bot or getattr(reaction, 'bot', None)
+        if author_id_for_notify and text_for_notify:
+            logger.info(f"🔔 [REACTION_NOTIFY] Dispatching DM to author {author_id_for_notify} for post #{post_num} (emoji={notify_emoji}, reply_to={author_message_id_for_reply})")
+            spawn_task(send_author_reaction_notification(
+                author_id=author_id_for_notify,
+                notify_text=text_for_notify,
+                reply_to_message_id=author_message_id_for_reply,
+                bot_instance=final_bot_instance
+            ))
+
+        # 2. Отложенное обновление счётчиков реакций на копиях поста
+        if should_trigger_edit and final_bot_instance:
             async with pending_edit_lock:
                 if post_num in pending_edit_tasks: pending_edit_tasks[post_num].cancel()
                 new_task = spawn_task(execute_delayed_edit(post_num, final_bot_instance, None, None, delay=3.0))
@@ -1679,38 +1709,55 @@ async def run_reaction_mimicry_cycle(
 async def reaction_mimicry_worker_loop(bots_provider: Any = None):
     """
     Background worker periodically running reaction mimicry on candidate posts.
-    Interval: 25-45 minutes with +/- 5 minutes jitter.
+    Delegates to reaction_mimicry_worker.reaction_mimicry_worker_loop.
     """
-    logger.info("🤖 [reaction_mimicry] Starting background reaction mimicry worker...")
-    await asyncio.sleep(45.0)
-
-    while True:
-        try:
-            bot_instance = None
-            if callable(bots_provider):
-                bots = bots_provider()
-                if isinstance(bots, dict):
-                    bot_instance = bots.get('b') or bots.get('ru') or (next(iter(bots.values())) if bots else None)
-                elif hasattr(bots, 'send_message'):
-                    bot_instance = bots
-
-            await run_reaction_mimicry_cycle(bot_instance=bot_instance)
-        except asyncio.CancelledError:
-            logger.info("🛑 [reaction_mimicry] Worker loop cancelled.")
-            raise
-        except Exception as e:
-            logger.error(f"❌ [reaction_mimicry] Error in worker loop: {e}")
-
-        # Sleep with jitter: 25-45 min +/- 5 min
-        delay = random.randint(25 * 60, 45 * 60) + random.randint(-300, 300)
-        delay = max(60, delay)
-        logger.info(f"⏳ [reaction_mimicry] Next cycle in {delay // 60}m {delay % 60}s...")
-        try:
-            await asyncio.sleep(delay)
-        except asyncio.CancelledError:
-            break
+    from reaction_mimicry_worker import reaction_mimicry_worker_loop as new_worker_loop
+    await new_worker_loop(bots_provider=bots_provider)
 
 _last_shadow_echo_ts: dict[int, float] = {}
+_SHADOW_FAKE_POST_CACHE_LIMIT = 2000
+_shadow_message_to_post: dict[tuple[int, int], int] = {}
+_shadow_post_to_mid: dict[tuple[int, int], int] = {}
+_shadow_fake_posts: dict[tuple[int, int], dict] = {}
+
+
+def _trim_shadow_fake_caches() -> None:
+    while len(_shadow_message_to_post) > _SHADOW_FAKE_POST_CACHE_LIMIT:
+        _shadow_message_to_post.pop(next(iter(_shadow_message_to_post)), None)
+    while len(_shadow_post_to_mid) > _SHADOW_FAKE_POST_CACHE_LIMIT:
+        _shadow_post_to_mid.pop(next(iter(_shadow_post_to_mid)), None)
+    while len(_shadow_fake_posts) > _SHADOW_FAKE_POST_CACHE_LIMIT:
+        _shadow_fake_posts.pop(next(iter(_shadow_fake_posts)), None)
+
+
+def _record_shadow_fake_post(
+    user_id: int,
+    fake_post_num: int,
+    board_id: str,
+    user_content: dict,
+    send_results: Any,
+) -> None:
+    """Tracks a shadow-rejected post strictly per-user so replies to own fake posts work."""
+    stored_content = user_content.copy()
+    stored_content.pop("image_bytes", None)
+    stored_content.pop("voice_bytes", None)
+    _shadow_fake_posts[(user_id, fake_post_num)] = {
+        "author_id": user_id,
+        "board_id": board_id,
+        "content": stored_content,
+    }
+    if isinstance(send_results, list):
+        for uid, item in send_results:
+            if uid != user_id or item is None:
+                continue
+            items = item if isinstance(item, list) else [item]
+            for sent_m in items:
+                mid = getattr(sent_m, "message_id", None)
+                if isinstance(mid, int):
+                    _shadow_message_to_post[(user_id, mid)] = fake_post_num
+                    _shadow_post_to_mid.setdefault((user_id, fake_post_num), mid)
+    _trim_shadow_fake_caches()
+
 
 def _format_shadow_text(raw_text: str) -> str:
     if not raw_text:
@@ -1721,11 +1768,17 @@ def _format_shadow_text(raw_text: str) -> str:
         return f"↪️ <code>{escape_html(plain_text_quote)}</code>"
     return RE_REPLY_QUOTE_FORMAT.sub(replacer, clean)
 
+
 def _build_shadow_echo_content(message: Message) -> dict:
     c_type = str(getattr(message.content_type, 'value', message.content_type)).lower()
     content = {'type': c_type}
     if c_type == 'text':
-        content['text'] = _format_shadow_text(message.text or "")
+        html_val = getattr(message, 'html_text', None)
+        raw_text = html_val if isinstance(html_val, str) else (message.text or "")
+        content['text'] = _format_shadow_text(raw_text)
+        plain_chk = (message.text if isinstance(getattr(message, 'text', None), str) else "") or ""
+        if plain_chk.lower().strip().startswith(("sage", "сажа")):
+            content['is_sage'] = True
     elif c_type in ['photo', 'video', 'animation', 'document', 'audio', 'voice']:
         file_obj = getattr(message, c_type, None)
         if isinstance(file_obj, list) and file_obj:
@@ -1738,12 +1791,110 @@ def _build_shadow_echo_content(message: Message) -> dict:
                 content['filename'] = fn
             if mt:
                 content['mime_type'] = mt
-        content['caption'] = _format_shadow_text(message.caption or "")
+        cap_html = getattr(message, 'caption_html_text', None)
+        raw_cap = cap_html if isinstance(cap_html, str) else (message.caption or "")
+        content['caption'] = _format_shadow_text(raw_cap)
+        plain_chk = (message.caption if isinstance(getattr(message, 'caption', None), str) else "") or ""
+        if plain_chk.lower().strip().startswith(("sage", "сажа")):
+            content['is_sage'] = True
     elif c_type in ['sticker', 'video_note']:
         file_obj = getattr(message, c_type, None)
         if file_obj:
             content['file_id'] = getattr(file_obj, 'file_id', None)
     return content
+
+
+def _match_shadow_inline_reply(inline_src: str, user_id: int) -> tuple[int | None, str]:
+    """Matches inline >>fake_post_num against the user's own shadow-rejected posts."""
+    if not inline_src or not isinstance(inline_src, str):
+        return None, inline_src
+    m_fake = RE_ARCHIVE_LINK.search(inline_src)
+    if not m_fake:
+        return None, inline_src
+    cand_str = m_fake.group(3) or m_fake.group(1) or m_fake.group(4) or m_fake.group(5) or m_fake.group(2)
+    if not (cand_str and cand_str.isdigit()):
+        return None, inline_src
+    cand_num = int(cand_str)
+    if (user_id, cand_num) not in _shadow_fake_posts:
+        return None, inline_src
+    prefix_part = inline_src[:m_fake.start()].strip()
+    suffix_part = inline_src[m_fake.end():].strip()
+    rest_text = f"{prefix_part} {suffix_part}".strip()
+    return cand_num, (rest_text if rest_text else f">>{cand_num}")
+
+
+async def _resolve_shadow_reply_target(
+    message: Message,
+    user_id: int,
+    echo_content: dict,
+) -> tuple[int | None, int | None]:
+    """
+    Resolves (reply_to_post, reply_to_message_id) for shadow-muted messages
+    from real posts, archive/inline links, OR the user's own previous fake posts.
+    """
+    reply_to_post: int | None = None
+    reply_to_mid: int | None = None
+
+    reply_msg = getattr(message, 'reply_to_message', None)
+    raw_reply_mid = getattr(reply_msg, 'message_id', None) if reply_msg else None
+    if reply_msg and isinstance(raw_reply_mid, int):
+        reply_to_post = _shadow_message_to_post.get((user_id, raw_reply_mid))
+        if not reply_to_post:
+            chat_obj = getattr(message, 'chat', None)
+            chat_id = getattr(chat_obj, 'id', None) if chat_obj else None
+            try:
+                reply_to_post = await resolve_reply_from_message(reply_msg, chat_id)
+            except Exception:
+                reply_to_post = None
+        if not reply_to_post:
+            try:
+                from post_helpers import extract_post_num_from_message
+                ext_pnum = extract_post_num_from_message(reply_msg)
+                if ext_pnum and (user_id, ext_pnum) in _shadow_fake_posts:
+                    reply_to_post = ext_pnum
+            except Exception:
+                pass
+        if reply_to_post:
+            reply_to_mid = raw_reply_mid
+
+    if not reply_to_post:
+        raw_txt = message.text if isinstance(getattr(message, 'text', None), str) else None
+        raw_cap = message.caption if isinstance(getattr(message, 'caption', None), str) else None
+        inline_src = raw_txt or raw_cap or ""
+        if inline_src:
+            try:
+                resolved_pnum, cleaned_txt = await resolve_archive_or_inline_reply(inline_src)
+            except Exception:
+                resolved_pnum, cleaned_txt = None, inline_src
+            if not resolved_pnum:
+                resolved_pnum, cleaned_txt = _match_shadow_inline_reply(inline_src, user_id)
+            if resolved_pnum:
+                reply_to_post = resolved_pnum
+                if 'text' in echo_content:
+                    cur_html = echo_content.get('text') or ""
+                    m_html = RE_ARCHIVE_LINK.search(cur_html)
+                    if m_html:
+                        rem_html = f"{cur_html[:m_html.start()].strip()} {cur_html[m_html.end():].strip()}".strip()
+                        echo_content['text'] = _format_shadow_text(rem_html) if rem_html else _format_shadow_text(cleaned_txt)
+                    else:
+                        echo_content['text'] = _format_shadow_text(cleaned_txt)
+                elif 'caption' in echo_content:
+                    cur_html = echo_content.get('caption') or ""
+                    m_html = RE_ARCHIVE_LINK.search(cur_html)
+                    if m_html:
+                        rem_html = f"{cur_html[:m_html.start()].strip()} {cur_html[m_html.end():].strip()}".strip()
+                        echo_content['caption'] = _format_shadow_text(rem_html) if rem_html else ""
+                    else:
+                        echo_content['caption'] = _format_shadow_text(cleaned_txt) if cleaned_txt != f">>{resolved_pnum}" else ""
+
+    if reply_to_post and reply_to_mid is None:
+        reply_to_mid = _shadow_post_to_mid.get((user_id, reply_to_post))
+        if reply_to_mid is None:
+            raw_copy = post_to_messages.get(reply_to_post, {}).get(user_id)
+            if raw_copy:
+                reply_to_mid = raw_copy[0] if isinstance(raw_copy, list) else raw_copy
+
+    return reply_to_post, reply_to_mid
 
 async def _is_user_shadow_muted_early(user_id: int, board_id: str, message: Message) -> bool:
     if is_admin(user_id, board_id):
@@ -1831,14 +1982,15 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
                     _last_shadow_echo_ts.pop(u, None)
 
         echo_content = _build_shadow_echo_content(message)
+        echo_reply_to_post, echo_reply_to_mid = await _resolve_shadow_reply_target(message, user_id, echo_content)
         shadow_ctx = shared_state.ShadowRejectContext(
             bot=message.bot,
             board_id=board_id,
             user_id=user_id,
             content=echo_content,
-            reply_to_post=None,
+            reply_to_post=echo_reply_to_post,
             stream=stream,
-            reply_to_message_id=message.message_id
+            reply_to_message_id=echo_reply_to_mid
         )
         if delay > 0.0:
             async def _delayed_shadow_echo(wait_sec: float, s_ctx: shared_state.ShadowRejectContext):
@@ -2031,7 +2183,9 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
                     except Exception:
                         pass
                     reply_to_post = None
-                    if message.reply_to_message:
+                    reply_to_mid = None
+                    if message.reply_to_message and isinstance(getattr(message.reply_to_message, 'message_id', None), int):
+                        reply_to_mid = message.reply_to_message.message_id
                         try:
                             reply_to_post = await resolve_reply_from_message(message.reply_to_message, message.chat.id)
                         except Exception:
@@ -2053,7 +2207,8 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
                         user_id=user_id,
                         content=c_dict,
                         reply_to_post=reply_to_post,
-                        stream=stream
+                        stream=stream,
+                        reply_to_message_id=reply_to_mid if reply_to_post else None
                     ))
                     return
 
@@ -2157,7 +2312,6 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
         def replacer(match):
             plain_text_quote = clean_html_tags(match.group(0))
             return f"↪️ <code>{escape_html(plain_text_quote)}</code>"
-        processed_html_text = RE_REPLY_QUOTE_FORMAT.sub(replacer, html_text_content)
     except (TelegramBadRequest, TelegramForbiddenError): return
     except Exception as e:
         logger.error(f"Error in handle_message: {e}")
@@ -2234,6 +2388,11 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
 
             if is_shadow_muted:
                 logger.info(f"👻 [MULTI_REPLY: SHADOW_MUTE] user={user_id} board={board_id} reply_to={post_num_to_reply}")
+                multi_reply_mid = (
+                    message.reply_to_message.message_id
+                    if (message.reply_to_message and isinstance(getattr(message.reply_to_message, 'message_id', None), int) and i == 0)
+                    else None
+                )
                 await process_shadow_reject(shared_state.ShadowRejectContext(
                     bot=message.bot,
                     board_id=board_id,
@@ -2241,7 +2400,7 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
                     content=content,
                     reply_to_post=post_num_to_reply,
                     stream=stream,
-                    reply_to_message_id=message.message_id
+                    reply_to_message_id=multi_reply_mid
                 ))
             else:
                 post_num = await process_new_post(shared_state.NewPostParams(
@@ -2252,7 +2411,8 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
                     reply_to_post=post_num_to_reply,
                     is_shadow_muted=False,
                     stream=stream,
-                    reply_to_message_id=message.reply_to_message.message_id if (message.reply_to_message and i == 0) else None
+                    reply_to_message_id=message.reply_to_message.message_id if (message.reply_to_message and i == 0) else None,
+                    chat_type=getattr(message.chat, 'type', 'private') or 'private'
                 ))
                 if not post_num:
                     logger.error(f"❌ [MULTI_REPLY: PROCESS_NEW_POST_FAILED] user={user_id} board={board_id} reply_to={post_num_to_reply}")
@@ -2348,7 +2508,11 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
     except TelegramBadRequest: pass
     reply_to_post = None
     if message.reply_to_message:
-        reply_to_post = await resolve_reply_from_message(message.reply_to_message, message.chat.id)
+        raw_rmid = getattr(message.reply_to_message, 'message_id', None)
+        if isinstance(raw_rmid, int):
+            reply_to_post = _shadow_message_to_post.get((user_id, raw_rmid))
+        if not reply_to_post:
+            reply_to_post = await resolve_reply_from_message(message.reply_to_message, message.chat.id)
         if not reply_to_post and not is_shadow_muted and getattr(getattr(message, 'chat', None), 'type', None) == 'private':
             try:
                 from post_helpers import extract_post_num_from_message
@@ -2415,6 +2579,8 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
 
     if not reply_to_post and text_for_corpus:
         resolved_pnum, cleaned_corpus_text = await resolve_archive_or_inline_reply(text_for_corpus)
+        if not resolved_pnum and is_shadow_muted:
+            resolved_pnum, cleaned_corpus_text = _match_shadow_inline_reply(text_for_corpus, user_id)
         if resolved_pnum:
             reply_to_post = resolved_pnum
             text_for_corpus = cleaned_corpus_text
@@ -2471,6 +2637,11 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
 
     if is_shadow_muted:
         logger.info(f"👻 [MSG DIVERTED: SHADOW_MUTE] user={user_id} board={board_id} reply_to={reply_to_post}")
+        shadow_reply_mid = (
+            message.reply_to_message.message_id
+            if (reply_to_post and message.reply_to_message and isinstance(getattr(message.reply_to_message, 'message_id', None), int))
+            else None
+        )
         await process_shadow_reject(shared_state.ShadowRejectContext(
             bot=message.bot,
             board_id=board_id,
@@ -2478,7 +2649,7 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
             content=content,
             reply_to_post=reply_to_post,
             stream=stream,
-            reply_to_message_id=message.message_id
+            reply_to_message_id=shadow_reply_mid
         ))
     else:
         post_num = await process_new_post(shared_state.NewPostParams(
@@ -2489,7 +2660,8 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
             reply_to_post=reply_to_post,
             is_shadow_muted=False,
             stream=stream,
-            reply_to_message_id=message.reply_to_message.message_id if message.reply_to_message else None
+            reply_to_message_id=message.reply_to_message.message_id if message.reply_to_message else None,
+            chat_type=getattr(message.chat, 'type', 'private') or 'private'
         ))
         if not post_num:
             logger.error(
@@ -2634,11 +2806,10 @@ async def check_spam(user_id: int, msg: Message, board_id: str) -> bool:
                     ))
                     return True  # Route to process_shadow_reject!
         except Exception as fr_err:
-            pass
+            logger.debug(f"Extreme media registry pre-check failed: {fr_err}")
 
     msg_date_ts = msg.date.timestamp() if getattr(msg, 'date', None) else time.time()
     media_group_id = getattr(msg, 'media_group_id', None)
-    is_media = raw_content_type in ('photo', 'video', 'animation', 'document', 'audio', 'voice', 'video_note')
 
     from common.spam_filter import get_user_total_posts
     posts_count = await get_user_total_posts(user_id)
@@ -2774,23 +2945,92 @@ async def apply_penalty(bot_instance: Bot, user_id: int, msg_type: str, board_id
 
         await apply_shadow_mute(user_id, board_id, duration_seconds=1200.0, reason=reason, is_exponential=False)
 
+_shadow_reject_num_lock = LazyLock()
+_shadow_thread_local_counters: dict[tuple[str, str, int], int] = {}
+
+
 async def process_shadow_reject(ctx: shared_state.ShadowRejectContext):
     """
     Эмулирует успешную публикацию поста, но отправляет его ТОЛЬКО автору.
-    Не пишет в БД, не увеличивает счетчики.
+    Не пишет пост в таблицу Posts, резервирует номер в sqlite_sequence
+    для исключения коллизий номерков с последующими реальными постами.
     Форматирует заголовок, бейджи и контент строго как при обычной публикации.
     """
-    global shadow_fake_post_counters
-    shadow_key = (ctx.board_id, ctx.user_id)
-    last_fake_post_num = shadow_fake_post_counters.get(shadow_key, 0)
-    current_counter = state.get('post_counter', 0)
-    fake_post_num = max(current_counter + 1, last_fake_post_num + 1)
-    shadow_fake_post_counters[shadow_key] = fake_post_num
-    # Продвигаем post_counter в RAM, чтобы последующие реальные посты других юзеров не коллидили по номеру
-    state['post_counter'] = fake_post_num
+    # Искусственный лаг 0.5-1.5с эмулирует реальную обработку и доставку ДО вычисления номера,
+    # чтобы минимизировать окно рассинхронизации с параллельными реальными/системными постами
+    await asyncio.sleep(random.uniform(0.5, 1.5))
+
+    async with _shadow_reject_num_lock:
+        db_max_post = 0
+        db = None
+        try:
+            async with asyncio.timeout(0.5):
+                db = await get_pool()
+                async with db.execute("SELECT COALESCE(MAX(post_num), 0) FROM Posts") as cur:
+                    row = await cur.fetchone()
+                    if row and isinstance(row[0], int):
+                        db_max_post = row[0]
+                try:
+                    async with db.execute(
+                        "SELECT COALESCE(seq, 0) FROM sqlite_sequence WHERE name = 'Posts'"
+                    ) as seq_cur:
+                        seq_row = await seq_cur.fetchone()
+                        if seq_row and isinstance(seq_row[0], int):
+                            db_max_post = max(db_max_post, seq_row[0])
+                except Exception:
+                    pass
+        except Exception:
+            db_max_post = 0
+            db = None
+
+        shadow_key = (ctx.board_id, ctx.user_id)
+        user_shadow_key = ("__user__", ctx.user_id)
+        last_fake_post_num = max(
+            shadow_fake_post_counters.get(shadow_key, 0),
+            shadow_fake_post_counters.get(user_shadow_key, 0),
+        )
+        current_counter = state.get('post_counter', 0)
+        fake_post_num = max(db_max_post, current_counter, last_fake_post_num) + 1
+        shadow_fake_post_counters[shadow_key] = fake_post_num
+        shadow_fake_post_counters[user_shadow_key] = fake_post_num
+        # Продвигаем post_counter в RAM и sqlite_sequence, чтобы последующие реальные посты других юзеров не коллидили по номеру
+        state['post_counter'] = fake_post_num
+
+        if db is not None:
+            try:
+                async with asyncio.timeout(0.5):
+                    from common.db_pool import db_transaction
+                    async with db_transaction(db, immediate=True):
+                        cur = await db.execute(
+                            "UPDATE sqlite_sequence SET seq = MAX(COALESCE(seq, 0), ?) WHERE name = 'Posts'",
+                            (fake_post_num,)
+                        )
+                        if getattr(cur, "rowcount", 0) == 0:
+                            await db.execute(
+                                "INSERT INTO sqlite_sequence (name, seq) VALUES ('Posts', ?)",
+                                (fake_post_num,)
+                            )
+            except Exception:
+                pass
 
     # Передаем реальный ctx.user_id вместо 0, чтобы сохранились VIP-префиксы, кастомные бейджи и авторский цвет
-    header_text = await format_header(ctx.board_id, fake_post_num, ctx.user_id, stream=ctx.stream)
+    b_data = board_data.get(ctx.board_id, {})
+    user_loc = b_data.get('user_state', {}).get(ctx.user_id, {}).get('location', 'main')
+    if ctx.board_id in THREAD_BOARDS and user_loc and user_loc != 'main':
+        thread_info = b_data.get('threads_data', {}).get(user_loc) or get_thread_info(ctx.board_id, str(user_loc)) or {}
+        real_local_next = len(thread_info.get('posts', [])) + 1
+        t_key = (ctx.board_id, str(user_loc), ctx.user_id)
+        local_post_num = max(real_local_next, _shadow_thread_local_counters.get(t_key, 0) + 1)
+        _shadow_thread_local_counters[t_key] = local_post_num
+        if len(_shadow_thread_local_counters) > 2000:
+            for k in list(_shadow_thread_local_counters.keys())[:500]:
+                _shadow_thread_local_counters.pop(k, None)
+        header_text = await format_thread_post_header(
+            ctx.board_id, local_post_num, ctx.user_id, thread_info,
+            stream=ctx.stream, global_post_num=fake_post_num
+        )
+    else:
+        header_text = await format_header(ctx.board_id, fake_post_num, ctx.user_id, stream=ctx.stream)
 
     repost_count = ctx.content.get('repost_count')
     if isinstance(repost_count, int) and repost_count > 1:
@@ -2808,25 +3048,44 @@ async def process_shadow_reject(ctx: shared_state.ShadowRejectContext):
 
     # Добавляем превью цитаты, если пост был ответом на другой пост
     if ctx.reply_to_post and 'quote_info' not in user_content:
-        quote_info = await build_quick_quote_info(ctx.reply_to_post)
+        quote_info = await build_quick_quote_info(ctx.reply_to_post, current_max_override=fake_post_num - 1)
+        if not quote_info:
+            try:
+                fake_parent = _shadow_fake_posts.get((ctx.user_id, int(ctx.reply_to_post)))
+                if fake_parent:
+                    quote_distance = getattr(shared_state, 'QUICK_QUOTE_POST_DISTANCE', QUICK_QUOTE_POST_DISTANCE)
+                    if quote_distance <= 0 or (fake_post_num - 1 - int(ctx.reply_to_post)) > quote_distance:
+                        quote_info = _quote_info_from_content(fake_parent.get('content'))
+            except (ValueError, TypeError):
+                pass
         if quote_info:
             user_content['quote_info'] = quote_info
 
-    # Искусственный лаг 0.5-1.5с эмулирует реальную обработку и доставку
-    await asyncio.sleep(random.uniform(0.5, 1.5))
+    reply_mid = ctx.reply_to_message_id if (ctx.reply_to_post and isinstance(ctx.reply_to_message_id, int)) else None
+    if ctx.reply_to_post and reply_mid is None:
+        try:
+            p_int = int(ctx.reply_to_post)
+            reply_mid = _shadow_post_to_mid.get((ctx.user_id, p_int))
+            if reply_mid is None:
+                raw_copy = post_to_messages.get(p_int, {}).get(ctx.user_id)
+                if raw_copy:
+                    reply_mid = raw_copy[0] if isinstance(raw_copy, list) else raw_copy
+        except (ValueError, TypeError):
+            pass
 
-    reply_info_for_author = {ctx.user_id: ctx.reply_to_message_id} if ctx.reply_to_message_id else None
+    reply_info_for_author = {ctx.user_id: reply_mid} if (ctx.reply_to_post and reply_mid is not None) else None
 
-    await send_message_to_users(shared_state.BroadcastConfig(
+    send_results = await send_message_to_users(shared_state.BroadcastConfig(
         bot_instance=ctx.bot,
         board_id=ctx.board_id,
         recipients={ctx.user_id}, # Только автор!
         content=user_content,
         reply_info=reply_info_for_author
     ))
+    _record_shadow_fake_post(ctx.user_id, fake_post_num, ctx.board_id, user_content, send_results)
     logger.info(f"👻 [SHADOW] Теневой отброс поста #{fake_post_num} от {ctx.user_id} на доске {ctx.board_id}")
 
-async def build_quick_quote_info(reply_to_post: int | None) -> dict | None:
+async def build_quick_quote_info(reply_to_post: int | None, current_max_override: int | None = None) -> dict | None:
     if not reply_to_post:
         return None
     try:
@@ -2841,11 +3100,16 @@ async def build_quick_quote_info(reply_to_post: int | None) -> dict | None:
         current_max = int(current_max_post or 0)
     except Exception:
         current_max = 0
+    if current_max_override is not None:
+        current_max = max(current_max, int(current_max_override))
 
     quote_distance = getattr(shared_state, 'QUICK_QUOTE_POST_DISTANCE', QUICK_QUOTE_POST_DISTANCE)
     if quote_distance > 0 and (current_max - reply_to_post_num) <= quote_distance:
         return None
-    replied_post_data = await get_post_by_num(reply_to_post_num)
+    try:
+        replied_post_data = await get_post_by_num(reply_to_post_num)
+    except Exception:
+        return None
     if not replied_post_data:
         return None
     return _quote_info_from_content(replied_post_data.get('content'))

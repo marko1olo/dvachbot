@@ -1398,7 +1398,6 @@ def get_user_sellable_items_list(active_items: Dict[str, Any]) -> List[Tuple[str
 @market_router.message(Command("market", "bazar", "рынок", "базар", "барахолка", "market_catalog", ignore_case=True, ignore_mention=True))
 async def cmd_market(message: types.Message, board_id: str | None = None, stream: str = 'ru') -> None:
     """Главный экран каталога Барахолки с поддержкой быстрого перехода по категориям и страницам."""
-    b_id = board_id or "b"
     user_id = message.from_user.id if message.from_user else message.chat.id
     db = await get_pool()
     wallet_balance = await get_user_global_balance(db, user_id)
@@ -1610,7 +1609,6 @@ async def cb_market_main_hub(callback: types.CallbackQuery, board_id: str | None
     """Возврат в главное меню Барахолки."""
     from common.bot_helpers import safe_callback_answer
     try:
-        b_id = board_id or "b"
         user_id = callback.from_user.id
         db = await get_pool()
         wallet_balance = await get_user_global_balance(db, user_id)
@@ -1634,7 +1632,6 @@ async def cb_market_cat(callback: types.CallbackQuery, board_id: str | None = No
     """Просмотр категории каталога с пагинацией и сортировкой."""
     from common.bot_helpers import safe_callback_answer
     try:
-        b_id = board_id or "b"
         user_id = callback.from_user.id
         raw = callback.data
 
@@ -1685,7 +1682,6 @@ async def cb_market_lot(callback: types.CallbackQuery, board_id: str | None = No
     """Детальный просмотр лота на Базаре."""
     from common.bot_helpers import safe_callback_answer
     try:
-        b_id = board_id or "b"
         user_id = callback.from_user.id
         parts = callback.data.split(":")
         raw_id = parts[1] if len(parts) > 1 else ""
@@ -1913,7 +1909,6 @@ async def cmd_cancel_market(message: types.Message, board_id: str | None = None,
 @market_router.message(Command("my_lots", "мои_лоты", "mylots", ignore_case=True, ignore_mention=True))
 async def cmd_my_lots(message: types.Message, board_id: str | None = None):
     """Просмотр активных лотов пользователя с безопасной пагинацией."""
-    b_id = board_id or "b"
     user_id = message.from_user.id
     db = await get_pool()
 
@@ -1953,7 +1948,6 @@ async def cb_market_my_lots(callback: types.CallbackQuery, board_id: str | None 
     """Список активных лотов пользователя с пагинацией."""
     from common.bot_helpers import safe_callback_answer
     try:
-        b_id = board_id or "b"
         user_id = callback.from_user.id
         db = await get_pool()
 

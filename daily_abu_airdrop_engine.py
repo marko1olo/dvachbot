@@ -331,7 +331,6 @@ async def check_and_grant_newbie_post_bonus(
         # Персистентный алерт в БД (если бот закрыт)
         if create_alert is not None:
             try:
-                db2 = await get_pool()
                 await create_alert(
                     user_id=user_id,
                     content=(

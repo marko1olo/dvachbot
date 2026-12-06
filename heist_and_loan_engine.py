@@ -135,7 +135,7 @@ async def check_participant_muted(db, user_id: int, board_id: str = "b") -> bool
         try:
             now_ts = time.time()
             async with db.execute(
-                "SELECT 1 FROM Mutes WHERE user_id = ? AND (board_id = ? OR board_id = 'ALL') AND expires_at > ? LIMIT 1",
+                "SELECT 1 FROM Mutes WHERE user_id = ? AND (board_id = ? OR board_id = 'ALL' OR board_id IS NULL) AND (mute_type IS NULL OR mute_type != 'shadow') AND expires_at > ? LIMIT 1",
                 (user_id, board_id, now_ts)
             ) as cur:
                 return await cur.fetchone() is not None

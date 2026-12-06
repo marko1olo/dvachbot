@@ -7,8 +7,9 @@ def is_retryable_error(exception):
     Checks if an HTTPStatusError is retryable (429, 500, 502, 503, 504).
     """
     if isinstance(exception, httpx.HTTPStatusError):
-        status = exception.response.status_code
-        return status in (429, 500, 502, 503, 504)
+        resp = getattr(exception, "response", None)
+        if resp is not None:
+            return resp.status_code in (429, 500, 502, 503, 504)
     return False
 
 # Декоратор для экспоненциального бэкоффа (от 1 до 10 секунд, максимум 5 попыток)

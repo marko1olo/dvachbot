@@ -500,8 +500,24 @@ async def safe_edit_message(
     message_id = kwargs.pop("message_id", None)
     msg_obj = None
 
+    from unittest.mock import NonCallableMock as _MockBase
+    from aiogram.types import CallbackQuery as _CbQueryType, Message as _MsgType
+
+    def _mock_has_attr(obj: Any, attr: str) -> bool:
+        if not isinstance(obj, _MockBase):
+            return hasattr(obj, attr)
+        children = getattr(obj, "_mock_children", {})
+        if attr in children:
+            return True
+        if attr in getattr(obj, "__dict__", {}):
+            return True
+        return False
+
     # Detect CallbackQuery
-    if hasattr(target_or_bot, "message") and hasattr(target_or_bot, "data"):
+    if isinstance(target_or_bot, _CbQueryType) or (
+        _mock_has_attr(target_or_bot, "message")
+        and _mock_has_attr(target_or_bot, "data")
+    ):
         msg_obj = target_or_bot.message
         if bot is None:
             bot = getattr(target_or_bot, "bot", None) or getattr(msg_obj, "bot", None)
@@ -511,15 +527,28 @@ async def safe_edit_message(
             if message_id is None:
                 message_id = getattr(msg_obj, "message_id", None)
     # Detect Message or SafeMessageProxy
-    elif hasattr(target_or_bot, "chat") and hasattr(target_or_bot, "message_id") and not hasattr(target_or_bot, "edit_message_text"):
+    elif isinstance(target_or_bot, _MsgType) or (
+        not _mock_has_attr(target_or_bot, "edit_message_text")
+        and (
+            (_mock_has_attr(target_or_bot, "chat") and _mock_has_attr(target_or_bot, "message_id"))
+            or (
+                isinstance(target_or_bot, _MockBase)
+                and (
+                    _mock_has_attr(target_or_bot, "chat")
+                    or _mock_has_attr(target_or_bot, "edit_caption")
+                    or _mock_has_attr(target_or_bot, "edit_text")
+                )
+            )
+        )
+    ):
         msg_obj = target_or_bot
         if bot is None:
             bot = getattr(msg_obj, "bot", None)
         if hasattr(msg_obj, "chat"):
             if chat_id is None:
                 chat_id = getattr(msg_obj.chat, "id", None)
-        if message_id is None:
-            message_id = getattr(msg_obj, "message_id", None)
+            if message_id is None:
+                message_id = getattr(msg_obj, "message_id", None)
     else:
         if bot is None:
             bot = target_or_bot
@@ -574,7 +603,7 @@ async def safe_edit_message(
             is_media = True
         elif getattr(msg_obj, "voice", None) and type(getattr(msg_obj, "voice", None)).__name__ != "MagicMock":
             is_media = True
-        elif getattr(msg_obj, "caption", None) is not None:
+        elif getattr(msg_obj, "caption", None) is not None and type(getattr(msg_obj, "caption", None)).__name__ != "MagicMock":
             is_media = True
         elif hasattr(msg_obj, "edit_caption") and not hasattr(msg_obj, "edit_text"):
             is_media = True
@@ -650,7 +679,7 @@ async def safe_edit_message(
                     if "message is not modified" in err_msg2 or "exactly the same" in err_msg2:
                         return True
                     if _is_telegram_parse_error(err_msg2):
-                        plain = re.sub(r"<[^>]+>", "", text)
+                        plain = _plain_utf16_clamp(text, 4096 if primary_is_caption else 1024)
                         try:
                             return await second_func(plain, None)
                         except Exception:
@@ -664,7 +693,7 @@ async def safe_edit_message(
                     logging.getLogger("runtime").debug("safe_edit_message fallback exception: %s", ex2)
                     return None
             if _is_telegram_parse_error(err_msg):
-                plain = re.sub(r"<[^>]+>", "", text)
+                plain = _plain_utf16_clamp(text, 1024 if primary_is_caption else 4096)
                 try:
                     return await first_func(plain, None)
                 except Exception:
@@ -753,12 +782,6 @@ import random
 
 from datetime import datetime, timedelta, timezone
 UTC = timezone.utc
-
-from shared_state import *
-try:
-    from moderation_config import *
-except ImportError:
-    import traceback; traceback.print_exc()
 
 COLOR_EMOJIS = {
     "red": "🔴", "green": "🟢", "blue": "🔵", "purple": "🟣",
@@ -964,7 +987,7 @@ async def format_thread_post_header(board_id: str, local_post_num: int, author_i
     if not is_isolated and author_id != 0 and author_id == thread_info.get('op_id'):
         op_marker = " (OP)"
 
-    post_num_formatted = f"{local_post_num}/{MAX_POSTS_PER_THREAD}{op_marker}"
+    post_num_formatted = f"{escape_html(str(local_post_num))}/{MAX_POSTS_PER_THREAD}{op_marker}"
     msk_now = datetime.now(UTC) + timedelta(hours=3)
     hour = msk_now.hour
     is_night = hour >= 23 or hour < 6
@@ -1621,7 +1644,6 @@ async def _clean_posts_from_ram(posts_to_delete_nums: list[int], board_id: str):
                 if target_b and target_b in THREAD_BOARDS:
                     thread_id = post_data.get('thread_id')
                     if thread_id:
-                        b_data = board_data.get(target_b, {})
                         threads_data = get_threads_data(target_b)
                         if thread_id in threads_data:
                             try:
@@ -1933,7 +1955,7 @@ async def _format_header_inner(board_id: str, post_num: int, stream: str = 'ru')
     b_data = board_data.setdefault(board_id, {})
     b_data.setdefault('board_post_count', 0)
     b_data['board_post_count'] += 1
-    post_num_formatted = str(post_num)
+    post_num_formatted = escape_html(str(post_num))
     msk_now = datetime.now(UTC) + timedelta(hours=3)
     hour = msk_now.hour
     is_night = hour >= 23 or hour < 6

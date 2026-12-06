@@ -1,6 +1,7 @@
 import shared_state
 import asyncio
 import os
+import sys
 import mimetypes
 import re
 import random
@@ -14,16 +15,502 @@ import io
 from typing import *
 
 from shared_state import *
-from common.config import DATA_DIR
+from common.config import (
+    DATA_DIR,
+    ADMIN_IDS,
+    STORAGE_CHANNELS,
+    ARCHIVE_TARGET_STANDBY_COUNT,
+    DEAD_ARCHIVE_CHANNEL_IDS,
+)
 from common.board_config import BOARD_CONFIG
 from common.html_utils import escape_html, convert_site_tags_to_telegram
 from common.text_utils import sanitize_html, clean_html_tags, generate_poll_text_display, clean_html_for_tg
-from common.database import add_channel_copy
+from common.database import (
+    add_channel_copy,
+    delete_channel_copies_by_posts,
+    get_active_archive_channels,
+    get_active_public_archive_channel,
+    get_all_channel_copies_bulk,
+    list_archive_channels,
+    log_global_event,
+    promote_standby_archive_channel,
+    record_archive_channel_failure,
+    record_archive_channel_success,
+    seed_archive_channels_from_config,
+    upsert_archive_channel,
+)
 
 logger = logging.getLogger(__name__)
 
 _INACCESSIBLE_CHANNELS: set[int] = set()
 _BOT_INACCESSIBLE_CHANNELS: set[tuple[Any, int]] = set()
+_LAST_CHANNEL_ERRORS: dict[int, str] = {}
+
+_DEFAULT_MIRROR_CHANNELS_SNAPSHOT: list[int] = [int(c) for c in (MIRROR_CHANNELS or []) if c]
+_LAST_SYNCED_MIRROR_CHANNELS: list[int] | None = None
+_DEFAULT_ARCHIVE_CHANNEL_ID_SNAPSHOT: int = int(ARCHIVE_CHANNEL_ID or 0)
+_LAST_SYNCED_ARCHIVE_CHANNEL_ID: int | None = None
+
+
+def _mark_bot_channel_inaccessible(bot: Any, channel_id: int, err: Exception | str) -> None:
+    bot_key = _get_bot_key(bot)
+    _BOT_INACCESSIBLE_CHANNELS.add((bot_key, int(channel_id)))
+    _LAST_CHANNEL_ERRORS[int(channel_id)] = str(err)[:500]
+
+
+def _collect_archive_candidate_bots(
+    bots: dict[str, Any] | None = None,
+    board_id: str | None = None,
+    primary_bot: Any = None,
+    prefer_archive_bot: bool = False,
+) -> list[Any]:
+    """Builds a deduplicated ordered list of candidate bots for archive operations."""
+    g_bots = getattr(shared_state, 'GLOBAL_BOTS', {}) or {}
+    archive_bot_id = getattr(shared_state, 'ARCHIVE_POSTING_BOT_ID', ARCHIVE_POSTING_BOT_ID)
+    candidate_bots: list[Any] = []
+
+    def _add(b: Any) -> None:
+        if b is not None and b not in candidate_bots:
+            candidate_bots.append(b)
+
+    if primary_bot is not None and (not board_id or board_id in AUTHORIZED_ARCHIVE_BOTS):
+        _add(primary_bot)
+    for pool in (bots, g_bots):
+        if not isinstance(pool, dict) or not pool:
+            continue
+        if prefer_archive_bot:
+            _add(pool.get(archive_bot_id))
+            _add(pool.get('b'))
+            if board_id:
+                _add(pool.get(board_id))
+        else:
+            if board_id and board_id in AUTHORIZED_ARCHIVE_BOTS:
+                _add(pool.get(board_id))
+            _add(pool.get(archive_bot_id))
+            _add(pool.get('b'))
+        for b in pool.values():
+            _add(b)
+    _add(primary_bot)
+    return candidate_bots
+
+
+async def sync_runtime_archive_targets(db=None) -> dict[str, Any]:
+    """
+    Synchronizes runtime archive constants (ARCHIVE_CHANNEL_ID, MIRROR_CHANNELS,
+    STORAGE_CHANNELS['ru'], REALTIME_ARCHIVE_CHANNEL_ID) with active ArchiveChannels rows.
+    """
+    global ARCHIVE_CHANNEL_ID, MIRROR_CHANNELS
+    global _LAST_SYNCED_ARCHIVE_CHANNEL_ID, _LAST_SYNCED_MIRROR_CHANNELS
+
+    active_rows = await get_active_archive_channels(db=db)
+    banned_rows = await list_archive_channels(status="banned", db=db)
+
+    active_ids = {int(r["channel_id"]) for r in active_rows}
+    for cid in active_ids:
+        _INACCESSIBLE_CHANNELS.discard(cid)
+    for b_row in banned_rows:
+        _INACCESSIBLE_CHANNELS.add(int(b_row["channel_id"]))
+
+    public_row = next((r for r in active_rows if r["role"] == "public_open"), None)
+    storage_row = next((r for r in active_rows if r["role"] == "private_storage"), None)
+    standby_rows = [r for r in active_rows if r["role"] == "standby_private"]
+
+    pub_id = int(public_row["channel_id"]) if public_row else 0
+    stor_id = int(storage_row["channel_id"]) if storage_row else 0
+    mirror_ids = [int(r["channel_id"]) for r in active_rows]
+
+    ARCHIVE_CHANNEL_ID = pub_id
+    MIRROR_CHANNELS = list(mirror_ids)
+    _LAST_SYNCED_ARCHIVE_CHANNEL_ID = pub_id
+    _LAST_SYNCED_MIRROR_CHANNELS = list(mirror_ids)
+
+    shared_state.ARCHIVE_CHANNEL_ID = pub_id
+    if isinstance(getattr(shared_state, "MIRROR_CHANNELS", None), list):
+        shared_state.MIRROR_CHANNELS[:] = mirror_ids
+    else:
+        shared_state.MIRROR_CHANNELS = list(mirror_ids)
+
+    if stor_id and isinstance(STORAGE_CHANNELS, dict):
+        STORAGE_CHANNELS["ru"] = stor_id
+
+    main_mod = sys.modules.get("main")
+    if main_mod is not None:
+        if hasattr(main_mod, "REALTIME_ARCHIVE_CHANNEL_ID"):
+            main_mod.REALTIME_ARCHIVE_CHANNEL_ID = pub_id
+        if hasattr(main_mod, "ARCHIVE_CHANNEL_ID"):
+            main_mod.ARCHIVE_CHANNEL_ID = pub_id
+        if hasattr(main_mod, "MIRROR_CHANNELS"):
+            main_mod.MIRROR_CHANNELS = list(mirror_ids)
+
+    pp_mod = sys.modules.get("post_processor")
+    if pp_mod is not None and hasattr(pp_mod, "ARCHIVE_CHANNEL_ID"):
+        pp_mod.ARCHIVE_CHANNEL_ID = pub_id
+
+    return {
+        "public_open": pub_id,
+        "private_storage": stor_id,
+        "standby_private": [int(r["channel_id"]) for r in standby_rows],
+        "mirror_channels": mirror_ids,
+        "banned_channels": [int(r["channel_id"]) for r in banned_rows],
+    }
+
+
+async def _resolve_mirror_channels_for_delivery() -> list[int]:
+    """
+    Resolves active mirror channels for post delivery.
+    Preserves explicit test monkey-patches on archive_manager.MIRROR_CHANNELS while
+    enforcing DB ArchiveChannels active/banned status and suppressing known dead channels.
+    """
+    cur_mirror = [int(c) for c in (MIRROR_CHANNELS or []) if int(c or 0) != 0]
+    externally_patched = (
+        cur_mirror != _DEFAULT_MIRROR_CHANNELS_SNAPSHOT
+        and (_LAST_SYNCED_MIRROR_CHANNELS is None or cur_mirror != _LAST_SYNCED_MIRROR_CHANNELS)
+    )
+
+    banned_rows = await list_archive_channels(status="banned")
+    banned_ids = {int(r["channel_id"]) for r in banned_rows}
+    for bid in banned_ids:
+        _INACCESSIBLE_CHANNELS.add(bid)
+
+    if externally_patched:
+        return [
+            cid for cid in cur_mirror
+            if cid not in _INACCESSIBLE_CHANNELS and cid not in banned_ids
+        ]
+
+    all_db_rows = await list_archive_channels()
+    if all_db_rows:
+        return [
+            int(r["channel_id"])
+            for r in all_db_rows
+            if r["status"] == "active" and int(r["channel_id"]) not in _INACCESSIBLE_CHANNELS
+        ]
+
+    # Legacy fallback when ArchiveChannels has not been seeded yet: suppress known dead defaults.
+    return [
+        cid for cid in cur_mirror
+        if cid not in _INACCESSIBLE_CHANNELS
+        and cid not in banned_ids
+        and cid not in DEAD_ARCHIVE_CHANNEL_IDS
+    ]
+
+
+async def _resolve_public_archive_channel_id() -> int:
+    """
+    Resolves the single open public archive channel (public_open).
+    Preserves explicit test monkey-patches on archive_manager.ARCHIVE_CHANNEL_ID.
+    """
+    cur_pub = int(ARCHIVE_CHANNEL_ID or 0)
+    externally_patched = (
+        cur_pub != _DEFAULT_ARCHIVE_CHANNEL_ID_SNAPSHOT
+        and (_LAST_SYNCED_ARCHIVE_CHANNEL_ID is None or cur_pub != _LAST_SYNCED_ARCHIVE_CHANNEL_ID)
+    )
+    if externally_patched:
+        return 0 if cur_pub in _INACCESSIBLE_CHANNELS else cur_pub
+
+    pub_row = await get_active_public_archive_channel()
+    if pub_row:
+        cid = int(pub_row["channel_id"])
+        return 0 if cid in _INACCESSIBLE_CHANNELS else cid
+
+    all_db_rows = await list_archive_channels()
+    if all_db_rows:
+        return 0
+
+    if cur_pub and cur_pub not in _INACCESSIBLE_CHANNELS and cur_pub not in DEAD_ARCHIVE_CHANNEL_IDS:
+        return cur_pub
+    return 0
+
+
+async def notify_admins_archive_failover(
+    event: dict[str, Any],
+    bots: dict[str, Any] | None = None,
+) -> int:
+    """Sends a clear alert to ADMIN_IDS on channel ban or standby failover promotion."""
+    failover = event.get("failover") or {}
+    promoted = bool(failover.get("promoted"))
+    dead_cid = event.get("channel_id")
+    role = event.get("role", "unknown")
+    err_txt = escape_html(str(event.get("error") or "all bots inaccessible")[:200])
+
+    if promoted:
+        old_pub = failover.get("old_public_channel_id") or dead_cid
+        new_pub = failover.get("new_public_channel_id")
+        rem_standby = int(failover.get("remaining_standby_count", 0))
+        target_standby = int(failover.get("target_standby_count", ARCHIVE_TARGET_STANDBY_COUNT))
+        vacant = int(failover.get("vacant_standby_slots", max(0, target_standby - rem_standby)))
+        text = (
+            "🚨 <b>АВТО-ФЕЙЛОВЕР АРХИВА</b>\n\n"
+            f"☠️ Открытый канал <code>{old_pub}</code> признан мёртвым/забаненным (<code>{err_txt}</code>) "
+            "и переведён в статус <b>banned</b> (повторные попытки остановлены).\n"
+            f"✅ Резервный канал <code>{new_pub}</code> автоматически выведен в <b>public_open</b>!\n"
+            f"🛡 Осталось закрытых резервных (<code>standby_private</code>): "
+            f"<b>{rem_standby}/{target_standby}</b> (свободных слотов: {vacant}).\n\n"
+            "📌 <b>Что сделать сейчас:</b>\n"
+            "1. Откройте новый канал <code>" + str(new_pub) + "</code> для анонов (при необходимости).\n"
+            "2. Создайте новый закрытый резервный канал, добавьте туда ботов и привяжите его командой:\n"
+            "<code>/archive add &lt;channel_id&gt; standby_private</code>\n"
+            "3. Проверить состояние кластера: <code>/archive status</code>"
+        )
+        log_msg = (
+            f"🚨 ARCHIVE FAILOVER: dead public={old_pub} -> promoted={new_pub}, "
+            f"remaining_standby={rem_standby}/{target_standby}"
+        )
+    elif event.get("banned") and not event.get("already_banned"):
+        rem_standby = int(event.get("remaining_standby_count", 0))
+        target_standby = int(event.get("target_standby_count", ARCHIVE_TARGET_STANDBY_COUNT))
+        role_note = (
+            "⚠️ Критично: свободных standby-каналов не осталось!"
+            if role == "public_open"
+            else "ℹ️ Закрытый канал выключен из рассылки, шумные ретраи остановлены."
+        )
+        text = (
+            "⚠️ <b>АРХИВНЫЙ КАНАЛ ОТКЛЮЧЁН (BANNED)</b>\n\n"
+            f"☠️ Канал <code>{dead_cid}</code> (роль: <code>{escape_html(str(role))}</code>) недоступен "
+            f"для всех ботов (<code>{err_txt}</code>).\n"
+            f"{role_note}\n"
+            f"🛡 Активных <code>standby_private</code>: <b>{rem_standby}/{target_standby}</b>.\n\n"
+            f"📌 Добавьте замену командой:\n<code>/archive add &lt;channel_id&gt; {escape_html(str(role))}</code>"
+        )
+        log_msg = (
+            f"⚠️ ARCHIVE CHANNEL BANNED: channel={dead_cid} role={role} "
+            f"remaining_standby={rem_standby}/{target_standby}"
+        )
+    else:
+        return 0
+
+    try:
+        await log_global_event("bot", log_msg)
+    except Exception:
+        pass
+
+    admin_ids = sorted({int(aid) for aid in (ADMIN_IDS or set()) if int(aid or 0) > 0})
+    if not admin_ids:
+        return 0
+
+    candidate_bots = _collect_archive_candidate_bots(bots=bots)
+    if not candidate_bots:
+        return 0
+
+    notified = 0
+    for admin_id in admin_ids:
+        for bot_inst in candidate_bots:
+            try:
+                await bot_inst.send_message(admin_id, text, parse_mode="HTML")
+                notified += 1
+                break
+            except TelegramRetryAfter as e:
+                await asyncio.sleep(min(float(e.retry_after) + 0.5, 5.0))
+            except Exception:
+                continue
+    return notified
+
+
+async def handle_archive_channel_all_bots_failed(
+    channel_id: int,
+    error_text: str = "",
+    *,
+    bots: dict[str, Any] | None = None,
+    all_bots_inaccessible: bool = True,
+) -> dict[str, Any]:
+    """
+    Handles repeated or total bot inaccessibility for a channel:
+    marks it banned in SQLite, promotes healthiest standby_private if it was public_open,
+    refreshes runtime globals + SystemSettings, and notifies ADMIN_IDS.
+    """
+    res = await record_archive_channel_failure(
+        int(channel_id),
+        error_text=error_text or _LAST_CHANNEL_ERRORS.get(int(channel_id), "all bots inaccessible"),
+        all_bots_inaccessible=all_bots_inaccessible,
+    )
+    if res.get("banned"):
+        _INACCESSIBLE_CHANNELS.add(int(channel_id))
+        await sync_runtime_archive_targets()
+        if not res.get("already_banned"):
+            await notify_admins_archive_failover(res, bots=bots)
+    return res
+
+
+async def setup_archive_tier_and_sync(
+    *,
+    public_open: int = 0,
+    private_storage: int = 0,
+    standby_private: list[int] | None = None,
+) -> dict[str, Any]:
+    """Convenience helper to seed/configure the 4-tier cluster and synchronize runtime state."""
+    if public_open:
+        await upsert_archive_channel(public_open, "public_open", priority=10, demote_existing_single_role=True)
+    if private_storage:
+        await upsert_archive_channel(private_storage, "private_storage", priority=20, demote_existing_single_role=True)
+    for idx, sb_id in enumerate(standby_private or []):
+        if sb_id:
+            await upsert_archive_channel(sb_id, "standby_private", priority=30 + idx * 10)
+    await seed_archive_channels_from_config()
+    return await sync_runtime_archive_targets()
+
+
+async def add_archive_channel_and_sync(
+    channel_id: int,
+    role: str,
+    *,
+    title: str = "",
+    invite_or_username: str = "",
+    demote_existing_single_role: bool = True,
+) -> dict[str, Any]:
+    row = await upsert_archive_channel(
+        channel_id,
+        role,
+        status="active",
+        title=title,
+        invite_or_username=invite_or_username,
+        demote_existing_single_role=demote_existing_single_role,
+    )
+    _INACCESSIBLE_CHANNELS.discard(int(channel_id))
+    for k in list(_BOT_INACCESSIBLE_CHANNELS):
+        if k[1] == int(channel_id):
+            _BOT_INACCESSIBLE_CHANNELS.discard(k)
+    snapshot = await sync_runtime_archive_targets()
+    return {"channel": row, "snapshot": snapshot}
+
+
+async def promote_archive_channel_and_sync(
+    target_channel_id: int | None = None,
+    *,
+    dead_public_channel_id: int | None = None,
+    reason: str = "Manual admin promotion",
+    bots: dict[str, Any] | None = None,
+    notify_admins: bool = False,
+) -> dict[str, Any]:
+    res = await promote_standby_archive_channel(
+        target_channel_id=target_channel_id,
+        dead_public_channel_id=dead_public_channel_id,
+        reason=reason,
+    )
+    if dead_public_channel_id:
+        _INACCESSIBLE_CHANNELS.add(int(dead_public_channel_id))
+    snapshot = await sync_runtime_archive_targets()
+    res["runtime"] = snapshot
+    if notify_admins and res.get("promoted"):
+        await notify_admins_archive_failover(
+            {"channel_id": res.get("old_public_channel_id"), "role": "public_open", "error": reason, "failover": res},
+            bots=bots,
+        )
+    return res
+
+
+async def get_archive_cluster_status() -> dict[str, Any]:
+    channels = await list_archive_channels()
+    active = [c for c in channels if c["status"] == "active"]
+    banned = [c for c in channels if c["status"] == "banned"]
+    standby_active = [c for c in active if c["role"] == "standby_private"]
+    return {
+        "public_open": next((c for c in active if c["role"] == "public_open"), None),
+        "private_storage": next((c for c in active if c["role"] == "private_storage"), None),
+        "standby_private": standby_active,
+        "banned": banned,
+        "all_channels": channels,
+        "remaining_standby_count": len(standby_active),
+        "target_standby_count": ARCHIVE_TARGET_STANDBY_COUNT,
+        "vacant_standby_slots": max(0, ARCHIVE_TARGET_STANDBY_COUNT - len(standby_active)),
+    }
+
+
+async def delete_posts_from_all_channels(
+    post_nums: list[int],
+    bots: dict[str, Any] | None = None,
+    *,
+    delete_db_copies: bool = True,
+    fallback_bot: Any = None,
+) -> dict[str, Any]:
+    """
+    Unified 1-call deletion across ALL linked archive, storage, public, and standby channels
+    via ChannelCopies (and Posts.channel_message_id fallback).
+    """
+    clean_nums = sorted({int(p) for p in post_nums if p is not None})
+    if not clean_nums:
+        return {"total_copies": 0, "deleted": 0, "already_gone": 0, "failed": 0, "channels": []}
+
+    copies = await get_all_channel_copies_bulk(clean_nums, include_post_channel_message_id=True)
+    candidate_bots = _collect_archive_candidate_bots(bots=bots, primary_bot=fallback_bot)
+
+    deleted = 0
+    already_gone = 0
+    failed = 0
+    touched_channels: set[int] = set()
+
+    for _pnum, chan_id, msg_id in copies:
+        touched_channels.add(int(chan_id))
+        if not candidate_bots:
+            failed += 1
+            continue
+
+        msg_handled = False
+        for bot_inst in candidate_bots:
+            bot_key = _get_bot_key(bot_inst)
+            if (bot_key, int(chan_id)) in _BOT_INACCESSIBLE_CHANNELS:
+                continue
+            for attempt in range(2):
+                try:
+                    await bot_inst.delete_message(chat_id=int(chan_id), message_id=int(msg_id))
+                    deleted += 1
+                    msg_handled = True
+                    break
+                except TelegramRetryAfter as e:
+                    if attempt == 0:
+                        await asyncio.sleep(min(float(e.retry_after) + 0.2, 5.0))
+                        continue
+                    break
+                except TelegramBadRequest as e:
+                    err_l = str(e).lower()
+                    if (
+                        "message to delete not found" in err_l
+                        or "message_id_invalid" in err_l
+                        or "message can't be deleted" in err_l
+                    ):
+                        already_gone += 1
+                        msg_handled = True
+                        break
+                    if _is_chat_not_found_or_forbidden(e):
+                        _mark_bot_channel_inaccessible(bot_inst, chan_id, e)
+                    break
+                except TelegramForbiddenError as e:
+                    _mark_bot_channel_inaccessible(bot_inst, chan_id, e)
+                    break
+                except Exception as e:
+                    if _is_chat_not_found_or_forbidden(e):
+                        _mark_bot_channel_inaccessible(bot_inst, chan_id, e)
+                    break
+            if msg_handled:
+                break
+        if not msg_handled:
+            failed += 1
+
+    if delete_db_copies:
+        await delete_channel_copies_by_posts(clean_nums)
+
+    return {
+        "total_copies": len(copies),
+        "deleted": deleted,
+        "already_gone": already_gone,
+        "failed": failed,
+        "channels": sorted(touched_channels),
+    }
+
+
+async def delete_post_from_all_channels(
+    post_num: int,
+    bots: dict[str, Any] | None = None,
+    *,
+    delete_db_copies: bool = True,
+    fallback_bot: Any = None,
+) -> dict[str, Any]:
+    """Unified 1-call deletion for a single post across all linked archive/mirror/standby channels."""
+    return await delete_posts_from_all_channels(
+        [int(post_num)],
+        bots=bots,
+        delete_db_copies=delete_db_copies,
+        fallback_bot=fallback_bot,
+    )
 
 
 def _get_bot_key(bot: Any) -> Any:
@@ -353,7 +840,7 @@ async def _send_archive_media_group(sender_bot, channel_id: int, content: dict, 
     except TelegramBadRequest as e:
         if _is_chat_not_found_or_forbidden(e):
             bot_key = _get_bot_key(sender_bot)
-            _BOT_INACCESSIBLE_CHANNELS.add((bot_key, channel_id))
+            _mark_bot_channel_inaccessible(sender_bot, channel_id, e)
             logger.warning(f"⚠️ [Archive] Bot {bot_key} cannot access channel {channel_id} on media group ({e}).")
             return None, []
         logger.warning(f"⚠️ TelegramBadRequest on media group ({e}). Forcing download fallback...")
@@ -369,7 +856,7 @@ async def _send_archive_media_group(sender_bot, channel_id: int, content: dict, 
         except Exception as ex:
             if _is_chat_not_found_or_forbidden(ex):
                 bot_key = _get_bot_key(sender_bot)
-                _BOT_INACCESSIBLE_CHANNELS.add((bot_key, channel_id))
+                _mark_bot_channel_inaccessible(sender_bot, channel_id, ex)
                 logger.warning(f"⚠️ [Archive] Bot {bot_key} cannot access channel {channel_id} on media group fallback ({ex}).")
                 return None, []
             logger.error(f"❌ Media group fallback failed: {ex}. Sending as text...")
@@ -377,7 +864,7 @@ async def _send_archive_media_group(sender_bot, channel_id: int, content: dict, 
             return msg, []
     except TelegramForbiddenError as e:
         bot_key = _get_bot_key(sender_bot)
-        _BOT_INACCESSIBLE_CHANNELS.add((bot_key, channel_id))
+        _mark_bot_channel_inaccessible(sender_bot, channel_id, e)
         logger.warning(f"⚠️ [Archive] Bot {bot_key} forbidden on media group for channel {channel_id} ({e}).")
         return None, []
     except TelegramRetryAfter:
@@ -389,7 +876,7 @@ async def _send_archive_media_group(sender_bot, channel_id: int, content: dict, 
     except Exception as e:
         if _is_chat_not_found_or_forbidden(e):
             bot_key = _get_bot_key(sender_bot)
-            _BOT_INACCESSIBLE_CHANNELS.add((bot_key, channel_id))
+            _mark_bot_channel_inaccessible(sender_bot, channel_id, e)
             logger.warning(f"⚠️ [Archive] Bot {bot_key} cannot access channel {channel_id} ({e}).")
             return None, []
         logger.error(f"⚠️ Failed to send archive media group to channel {channel_id}: {e}")
@@ -484,7 +971,7 @@ async def _send_archive_single_media(sender_bot, channel_id: int, content: dict,
     except TelegramBadRequest as e:
         if _is_chat_not_found_or_forbidden(e):
             bot_key = _get_bot_key(sender_bot)
-            _BOT_INACCESSIBLE_CHANNELS.add((bot_key, channel_id))
+            _mark_bot_channel_inaccessible(sender_bot, channel_id, e)
             logger.warning(f"⚠️ [Archive] Bot {bot_key} cannot access channel {channel_id} ({e}).")
             return None, []
         err_str = str(e).lower()
@@ -504,7 +991,7 @@ async def _send_archive_single_media(sender_bot, channel_id: int, content: dict,
                 except TelegramBadRequest as be:
                     if _is_chat_not_found_or_forbidden(be):
                         bot_key = _get_bot_key(sender_bot)
-                        _BOT_INACCESSIBLE_CHANNELS.add((bot_key, channel_id))
+                        _mark_bot_channel_inaccessible(sender_bot, channel_id, be)
                         logger.warning(f"⚠️ [Archive] Bot {bot_key} cannot access channel {channel_id} on buffer send ({be}).")
                         return None, []
                     b_err_str = str(be).lower()
@@ -520,7 +1007,7 @@ async def _send_archive_single_media(sender_bot, channel_id: int, content: dict,
                 except Exception as ex:
                     if _is_chat_not_found_or_forbidden(ex):
                         bot_key = _get_bot_key(sender_bot)
-                        _BOT_INACCESSIBLE_CHANNELS.add((bot_key, channel_id))
+                        _mark_bot_channel_inaccessible(sender_bot, channel_id, ex)
                         return None, []
                     logger.warning(f"Single media fallback failed for {orig_fid}: {ex}")
                     msg = await _send_single_text_fallback()
@@ -530,7 +1017,7 @@ async def _send_archive_single_media(sender_bot, channel_id: int, content: dict,
                 return msg, []
     except TelegramForbiddenError as e:
         bot_key = _get_bot_key(sender_bot)
-        _BOT_INACCESSIBLE_CHANNELS.add((bot_key, channel_id))
+        _mark_bot_channel_inaccessible(sender_bot, channel_id, e)
         logger.warning(f"⚠️ [Archive] Bot {bot_key} forbidden on single media for channel {channel_id} ({e}).")
         return None, []
     except TelegramRetryAfter:
@@ -542,7 +1029,7 @@ async def _send_archive_single_media(sender_bot, channel_id: int, content: dict,
     except Exception as e:
         if _is_chat_not_found_or_forbidden(e):
             bot_key = _get_bot_key(sender_bot)
-            _BOT_INACCESSIBLE_CHANNELS.add((bot_key, channel_id))
+            _mark_bot_channel_inaccessible(sender_bot, channel_id, e)
             logger.warning(f"⚠️ [Archive] Bot {bot_key} cannot access channel {channel_id} ({e}).")
             return None, []
         logger.warning(f"⚠️ Failed to send single archive media ({ct_str}) to channel {channel_id}: {e}")
@@ -610,7 +1097,7 @@ async def _send_archive_media(sender_bot, channel_id: int, content: dict, conten
                     )
                 except TelegramBadRequest as parse_err:
                     if _is_chat_not_found_or_forbidden(parse_err):
-                        _BOT_INACCESSIBLE_CHANNELS.add((bot_key, channel_id))
+                        _mark_bot_channel_inaccessible(sender_bot, channel_id, parse_err)
                         return None, []
                     err_msg = str(parse_err).lower()
                     if "can't parse entities" in err_msg or "find end tag" in err_msg or "tag" in err_msg or "too long" in err_msg:
@@ -633,12 +1120,12 @@ async def _send_archive_media(sender_bot, channel_id: int, content: dict, conten
         except TelegramRetryAfter as e:
             await asyncio.sleep(e.retry_after + 1)
         except TelegramForbiddenError as e:
-            _BOT_INACCESSIBLE_CHANNELS.add((bot_key, channel_id))
+            _mark_bot_channel_inaccessible(sender_bot, channel_id, e)
             logger.warning(f"⚠️ [Archive] Bot {bot_key} forbidden on channel {channel_id}: {e}.")
             break
         except TelegramBadRequest as e:
             if _is_chat_not_found_or_forbidden(e):
-                _BOT_INACCESSIBLE_CHANNELS.add((bot_key, channel_id))
+                _mark_bot_channel_inaccessible(sender_bot, channel_id, e)
                 logger.warning(f"⚠️ [Archive] Bot {bot_key} cannot access channel {channel_id} ({e}).")
                 break
             err_msg = str(e).lower()
@@ -657,13 +1144,13 @@ async def _send_archive_media(sender_bot, channel_id: int, content: dict, conten
                     return sent_message, new_files_data
                 except Exception as ex2:
                     if _is_chat_not_found_or_forbidden(ex2):
-                        _BOT_INACCESSIBLE_CHANNELS.add((bot_key, channel_id))
+                        _mark_bot_channel_inaccessible(sender_bot, channel_id, ex2)
                         break
             logger.warning(f"Archive TelegramBadRequest ({channel_id}): {e}")
             break
         except Exception as e:
             if _is_chat_not_found_or_forbidden(e):
-                _BOT_INACCESSIBLE_CHANNELS.add((bot_key, channel_id))
+                _mark_bot_channel_inaccessible(sender_bot, channel_id, e)
                 logger.warning(f"⚠️ [Archive] Bot {bot_key} cannot access channel {channel_id} ({e}).")
                 break
             logger.warning(f"Archive media sending error on attempt {attempt}: {e}")
@@ -714,7 +1201,13 @@ async def _update_archive_post_content(post_num: int, content: dict, content_typ
     await update_post_content(post_num, new_content)
 
 async def post_archive_to_channel(bots: dict[str, Bot], file_path: str, board_id: str, thread_info: dict) -> None:
-    if not ARCHIVE_CHANNEL_ID or ARCHIVE_CHANNEL_ID == 0:
+    cur_pub = int(ARCHIVE_CHANNEL_ID or 0)
+    externally_patched = (
+        cur_pub != _DEFAULT_ARCHIVE_CHANNEL_ID_SNAPSHOT
+        and (_LAST_SYNCED_ARCHIVE_CHANNEL_ID is None or cur_pub != _LAST_SYNCED_ARCHIVE_CHANNEL_ID)
+    )
+    target_channel_id = await _resolve_public_archive_channel_id()
+    if not target_channel_id:
         try:
             if os.path.exists(file_path):
                 os.remove(file_path)
@@ -722,33 +1215,16 @@ async def post_archive_to_channel(bots: dict[str, Bot], file_path: str, board_id
             pass
         return
 
-    g_bots = getattr(shared_state, 'GLOBAL_BOTS', {}) or {}
-    candidate_bots = []
-    if bots:
-        if bots.get(shared_state.ARCHIVE_POSTING_BOT_ID):
-            candidate_bots.append(bots[shared_state.ARCHIVE_POSTING_BOT_ID])
-        if bots.get('b') and bots['b'] not in candidate_bots:
-            candidate_bots.append(bots['b'])
-        if bots.get(board_id) and bots[board_id] not in candidate_bots:
-            candidate_bots.append(bots[board_id])
-        for b in bots.values():
-            if b not in candidate_bots:
-                candidate_bots.append(b)
-    if g_bots:
-        if g_bots.get(shared_state.ARCHIVE_POSTING_BOT_ID) and g_bots[shared_state.ARCHIVE_POSTING_BOT_ID] not in candidate_bots:
-            candidate_bots.append(g_bots[shared_state.ARCHIVE_POSTING_BOT_ID])
-        if g_bots.get('b') and g_bots['b'] not in candidate_bots:
-            candidate_bots.append(g_bots['b'])
-        for b in g_bots.values():
-            if b not in candidate_bots:
-                candidate_bots.append(b)
-
+    candidate_bots = _collect_archive_candidate_bots(
+        bots=bots, board_id=board_id, prefer_archive_bot=True
+    )
     if not candidate_bots:
         print("⛔ Ошибка: бот для постинга архивов не найден в списке активных ботов.")
         try:
             if os.path.exists(file_path):
                 os.remove(file_path)
-        except OSError: pass
+        except OSError:
+            pass
         return
 
     try:
@@ -760,31 +1236,54 @@ async def post_archive_to_channel(bots: dict[str, Bot], file_path: str, board_id
             f"<b>Доска:</b> {board_name}\n"
             f"<b>Заголовок:</b> {title}"
         )
-        sent = False
-        for bot_instance in candidate_bots:
-            bot_key = _get_bot_key(bot_instance)
-            if (bot_key, ARCHIVE_CHANNEL_ID) in _BOT_INACCESSIBLE_CHANNELS:
-                continue
-            try:
-                document = FSInputFile(file_path)
-                await bot_instance.send_document(
-                    chat_id=ARCHIVE_CHANNEL_ID,
-                    document=document,
-                    caption=caption,
-                    parse_mode="HTML",
-                    request_timeout=60
-                )
-                sent = True
-                print(f"✅ Архив треда '{title}' отправлен в канал {ARCHIVE_CHANNEL_ID}.")
-                break
-            except Exception as e:
-                if _is_chat_not_found_or_forbidden(e):
-                    _BOT_INACCESSIBLE_CHANNELS.add((bot_key, ARCHIVE_CHANNEL_ID))
-                    logger.warning(f"⚠️ [Archive] Bot {bot_key} cannot send thread archive to channel {ARCHIVE_CHANNEL_ID}: {e}")
-                else:
-                    logger.warning(f"⚠️ Failed to send archive with bot {bot_key}: {e}")
+
+        async def _try_send_archive_doc(chan_id: int) -> bool:
+            for bot_instance in candidate_bots:
+                bot_key = _get_bot_key(bot_instance)
+                if (bot_key, chan_id) in _BOT_INACCESSIBLE_CHANNELS:
+                    continue
+                try:
+                    document = FSInputFile(file_path)
+                    await bot_instance.send_document(
+                        chat_id=chan_id,
+                        document=document,
+                        caption=caption,
+                        parse_mode="HTML",
+                        request_timeout=60
+                    )
+                    if not externally_patched:
+                        await record_archive_channel_success(chan_id)
+                    print(f"✅ Архив треда '{title}' отправлен в канал {chan_id}.")
+                    return True
+                except Exception as e:
+                    if _is_chat_not_found_or_forbidden(e):
+                        _mark_bot_channel_inaccessible(bot_instance, chan_id, e)
+                        logger.warning(f"⚠️ [Archive] Bot {bot_key} cannot send thread archive to channel {chan_id}: {e}")
+                    else:
+                        logger.warning(f"⚠️ Failed to send archive with bot {bot_key}: {e}")
+            return False
+
+        sent = await _try_send_archive_doc(target_channel_id)
         if not sent:
-            print(f"⛔ Не удалось отправить архив треда '{title}' в канал {ARCHIVE_CHANNEL_ID} всеми доступными ботами.")
+            all_inaccessible = all(
+                (_get_bot_key(b), target_channel_id) in _BOT_INACCESSIBLE_CHANNELS
+                for b in candidate_bots
+            )
+            if all_inaccessible and not externally_patched:
+                failover_res = await handle_archive_channel_all_bots_failed(
+                    target_channel_id,
+                    _LAST_CHANNEL_ERRORS.get(target_channel_id, "all bots inaccessible"),
+                    bots=bots,
+                    all_bots_inaccessible=True,
+                )
+                new_pub_id = (failover_res.get("failover") or {}).get("new_public_channel_id")
+                if new_pub_id and int(new_pub_id) != int(target_channel_id):
+                    sent = await _try_send_archive_doc(int(new_pub_id))
+            elif all_inaccessible:
+                _INACCESSIBLE_CHANNELS.add(target_channel_id)
+
+        if not sent:
+            print(f"⛔ Не удалось отправить архив треда '{title}' в канал {target_channel_id} всеми доступными ботами.")
     except Exception as e:
         print(f"⛔ Критическая ошибка при отправке архива треда в канал: {e}")
     finally:
@@ -955,31 +1454,18 @@ async def post_special_num_to_channel(bots: dict[str, Bot], board_id: str, post_
     Отправляет уведомление о "счастливом" посте (гет/квадрипл/пентипл и т.д.) в канал архивов/новостей.
     Надежно обрабатывает все типы медиа, экранирует HTML и сохраняет связку копии в БД.
     """
-    if not ARCHIVE_CHANNEL_ID or ARCHIVE_CHANNEL_ID == 0 or ARCHIVE_CHANNEL_ID in _INACCESSIBLE_CHANNELS:
+    cur_pub = int(ARCHIVE_CHANNEL_ID or 0)
+    externally_patched = (
+        cur_pub != _DEFAULT_ARCHIVE_CHANNEL_ID_SNAPSHOT
+        and (_LAST_SYNCED_ARCHIVE_CHANNEL_ID is None or cur_pub != _LAST_SYNCED_ARCHIVE_CHANNEL_ID)
+    )
+    target_channel_id = await _resolve_public_archive_channel_id()
+    if not target_channel_id or target_channel_id in _INACCESSIBLE_CHANNELS:
         return
     try:
-        g_bots = getattr(shared_state, 'GLOBAL_BOTS', {}) or {}
-        candidate_bots = []
-        if bots:
-            if board_id in AUTHORIZED_ARCHIVE_BOTS and bots.get(board_id):
-                candidate_bots.append(bots[board_id])
-            if bots.get(ARCHIVE_POSTING_BOT_ID) and bots[ARCHIVE_POSTING_BOT_ID] not in candidate_bots:
-                candidate_bots.append(bots[ARCHIVE_POSTING_BOT_ID])
-            if bots.get('b') and bots['b'] not in candidate_bots:
-                candidate_bots.append(bots['b'])
-            for b in bots.values():
-                if b not in candidate_bots:
-                    candidate_bots.append(b)
-        if g_bots:
-            if board_id in AUTHORIZED_ARCHIVE_BOTS and g_bots.get(board_id) and g_bots[board_id] not in candidate_bots:
-                candidate_bots.append(g_bots[board_id])
-            if g_bots.get(ARCHIVE_POSTING_BOT_ID) and g_bots[ARCHIVE_POSTING_BOT_ID] not in candidate_bots:
-                candidate_bots.append(g_bots[ARCHIVE_POSTING_BOT_ID])
-            if g_bots.get('b') and g_bots['b'] not in candidate_bots:
-                candidate_bots.append(g_bots['b'])
-            for b in g_bots.values():
-                if b not in candidate_bots:
-                    candidate_bots.append(b)
+        candidate_bots = _collect_archive_candidate_bots(
+            bots=bots, board_id=board_id, prefer_archive_bot=False
+        )
 
         if not candidate_bots:
             print(f"⛔ Ошибка [post_special_num_to_channel]: боты для постинга в канал архивов не найдены для поста #{post_num}.")
@@ -1011,78 +1497,102 @@ async def post_special_num_to_channel(bots: dict[str, Bot], board_id: str, post_
         final_caption = prepare_telegram_text(caption_text, max_len=1024)
         final_text_for_message = prepare_telegram_text(caption_text, max_len=4096)
 
-        sent_msg = None
-        for archive_bot in candidate_bots:
-            bot_key = _get_bot_key(archive_bot)
-            if (bot_key, ARCHIVE_CHANNEL_ID) in _BOT_INACCESSIBLE_CHANNELS:
-                continue
-            for attempt in range(3):
-                try:
-                    if content_type_str == 'photo' and file_id:
-                        sent_msg = await archive_bot.send_photo(ARCHIVE_CHANNEL_ID, file_id, caption=final_caption, parse_mode="HTML")
-                    elif content_type_str == 'video' and file_id:
-                        sent_msg = await archive_bot.send_video(ARCHIVE_CHANNEL_ID, file_id, caption=final_caption, parse_mode="HTML")
-                    elif content_type_str == 'animation' and file_id:
-                        sent_msg = await archive_bot.send_animation(ARCHIVE_CHANNEL_ID, file_id, caption=final_caption, parse_mode="HTML")
-                    elif content_type_str == 'document' and file_id:
-                        sent_msg = await archive_bot.send_document(ARCHIVE_CHANNEL_ID, file_id, caption=final_caption, parse_mode="HTML")
-                    elif content_type_str == 'audio' and file_id:
-                        sent_msg = await archive_bot.send_audio(ARCHIVE_CHANNEL_ID, file_id, caption=final_caption, parse_mode="HTML")
-                    elif content_type_str == 'voice' and file_id:
-                        await archive_bot.send_voice(ARCHIVE_CHANNEL_ID, file_id)
-                        sent_msg = await archive_bot.send_message(ARCHIVE_CHANNEL_ID, final_caption, parse_mode="HTML", disable_web_page_preview=True)
-                    elif content_type_str == 'sticker' and file_id:
-                        await archive_bot.send_sticker(ARCHIVE_CHANNEL_ID, file_id)
-                        sent_msg = await archive_bot.send_message(ARCHIVE_CHANNEL_ID, final_caption, parse_mode="HTML", disable_web_page_preview=True)
-                    elif content_type_str == 'video_note' and file_id:
-                        await archive_bot.send_video_note(ARCHIVE_CHANNEL_ID, file_id)
-                        sent_msg = await archive_bot.send_message(ARCHIVE_CHANNEL_ID, final_caption, parse_mode="HTML", disable_web_page_preview=True)
-                    else:
-                        sent_msg = await archive_bot.send_message(ARCHIVE_CHANNEL_ID, final_text_for_message, parse_mode="HTML", disable_web_page_preview=True)
+        async def _send_special_to_chan(chan_id: int) -> bool:
+            for archive_bot in candidate_bots:
+                bot_key = _get_bot_key(archive_bot)
+                if (bot_key, chan_id) in _BOT_INACCESSIBLE_CHANNELS:
+                    continue
+                for attempt in range(3):
+                    try:
+                        sent_msg = None
+                        if content_type_str == 'photo' and file_id:
+                            sent_msg = await archive_bot.send_photo(chan_id, file_id, caption=final_caption, parse_mode="HTML")
+                        elif content_type_str == 'video' and file_id:
+                            sent_msg = await archive_bot.send_video(chan_id, file_id, caption=final_caption, parse_mode="HTML")
+                        elif content_type_str == 'animation' and file_id:
+                            sent_msg = await archive_bot.send_animation(chan_id, file_id, caption=final_caption, parse_mode="HTML")
+                        elif content_type_str == 'document' and file_id:
+                            sent_msg = await archive_bot.send_document(chan_id, file_id, caption=final_caption, parse_mode="HTML")
+                        elif content_type_str == 'audio' and file_id:
+                            sent_msg = await archive_bot.send_audio(chan_id, file_id, caption=final_caption, parse_mode="HTML")
+                        elif content_type_str == 'voice' and file_id:
+                            await archive_bot.send_voice(chan_id, file_id)
+                            sent_msg = await archive_bot.send_message(chan_id, final_caption, parse_mode="HTML", disable_web_page_preview=True)
+                        elif content_type_str == 'sticker' and file_id:
+                            await archive_bot.send_sticker(chan_id, file_id)
+                            sent_msg = await archive_bot.send_message(chan_id, final_caption, parse_mode="HTML", disable_web_page_preview=True)
+                        elif content_type_str == 'video_note' and file_id:
+                            await archive_bot.send_video_note(chan_id, file_id)
+                            sent_msg = await archive_bot.send_message(chan_id, final_caption, parse_mode="HTML", disable_web_page_preview=True)
+                        else:
+                            sent_msg = await archive_bot.send_message(chan_id, final_text_for_message, parse_mode="HTML", disable_web_page_preview=True)
 
-                    if sent_msg:
-                        try:
-                            from common.database import add_channel_copy
-                            await add_channel_copy(post_num, ARCHIVE_CHANNEL_ID, sent_msg.message_id)
-                        except Exception:
-                            pass
-                        print(f"✅ Уведомление о счастливом посте #{post_num} ({label}) отправлено в канал.")
-                        return
+                        if sent_msg:
+                            try:
+                                await add_channel_copy(post_num, chan_id, sent_msg.message_id)
+                            except Exception:
+                                pass
+                            if not externally_patched:
+                                await record_archive_channel_success(chan_id)
+                            print(f"✅ Уведомление о счастливом посте #{post_num} ({label}) отправлено в канал {chan_id}.")
+                            return True
 
-                except (TelegramForbiddenError, TelegramBadRequest) as e:
-                    if _is_chat_not_found_or_forbidden(e):
-                        _BOT_INACCESSIBLE_CHANNELS.add((bot_key, ARCHIVE_CHANNEL_ID))
+                    except (TelegramForbiddenError, TelegramBadRequest) as e:
+                        if _is_chat_not_found_or_forbidden(e):
+                            _mark_bot_channel_inaccessible(archive_bot, chan_id, e)
+                            break
+                        err_msg = str(e).lower()
+                        if "can't parse entities" in err_msg or "find end tag" in err_msg or "tag" in err_msg:
+                            try:
+                                plain_txt = clean_html_tags(caption_text)
+                                if len(plain_txt) > 4096:
+                                    plain_txt = plain_txt[:4090] + "..."
+                                sent_msg = await archive_bot.send_message(chan_id, plain_txt, parse_mode=None, disable_web_page_preview=True)
+                                if sent_msg:
+                                    try:
+                                        await add_channel_copy(post_num, chan_id, sent_msg.message_id)
+                                    except Exception:
+                                        pass
+                                    if not externally_patched:
+                                        await record_archive_channel_success(chan_id)
+                                    return True
+                            except Exception as ex_text:
+                                if _is_chat_not_found_or_forbidden(ex_text):
+                                    _mark_bot_channel_inaccessible(archive_bot, chan_id, ex_text)
+                                    break
                         break
-                    err_msg = str(e).lower()
-                    if "can't parse entities" in err_msg or "find end tag" in err_msg or "tag" in err_msg:
-                        try:
-                            plain_txt = clean_html_tags(caption_text)
-                            if len(plain_txt) > 4096:
-                                plain_txt = plain_txt[:4090] + "..."
-                            sent_msg = await archive_bot.send_message(ARCHIVE_CHANNEL_ID, plain_txt, parse_mode=None, disable_web_page_preview=True)
-                            if sent_msg:
-                                try:
-                                    from common.database import add_channel_copy
-                                    await add_channel_copy(post_num, ARCHIVE_CHANNEL_ID, sent_msg.message_id)
-                                except Exception:
-                                    pass
-                                return
-                        except Exception as ex_text:
-                            if _is_chat_not_found_or_forbidden(ex_text):
-                                _BOT_INACCESSIBLE_CHANNELS.add((bot_key, ARCHIVE_CHANNEL_ID))
-                                break
-                    break
-                except TelegramRetryAfter as e:
-                    await asyncio.sleep(e.retry_after + 1)
-                except (TelegramNetworkError, asyncio.TimeoutError, aiohttp.ClientError):
-                    if attempt < 2:
-                        await asyncio.sleep(1.0)
-                except Exception as e:
-                    if _is_chat_not_found_or_forbidden(e):
-                        _BOT_INACCESSIBLE_CHANNELS.add((bot_key, ARCHIVE_CHANNEL_ID))
+                    except TelegramRetryAfter as e:
+                        await asyncio.sleep(e.retry_after + 1)
+                    except (TelegramNetworkError, asyncio.TimeoutError, aiohttp.ClientError):
+                        if attempt < 2:
+                            await asyncio.sleep(1.0)
+                    except Exception as e:
+                        if _is_chat_not_found_or_forbidden(e):
+                            _mark_bot_channel_inaccessible(archive_bot, chan_id, e)
+                            break
+                        logger.warning(f"Happy post #{post_num} attempt error: {e}")
                         break
-                    logger.warning(f"Happy post #{post_num} attempt error: {e}")
-                    break
+            return False
+
+        if await _send_special_to_chan(target_channel_id):
+            return
+
+        all_inaccessible = all(
+            (_get_bot_key(b), target_channel_id) in _BOT_INACCESSIBLE_CHANNELS
+            for b in candidate_bots
+        )
+        if all_inaccessible and not externally_patched:
+            failover_res = await handle_archive_channel_all_bots_failed(
+                target_channel_id,
+                _LAST_CHANNEL_ERRORS.get(target_channel_id, "all bots inaccessible"),
+                bots=bots,
+                all_bots_inaccessible=True,
+            )
+            new_pub_id = (failover_res.get("failover") or {}).get("new_public_channel_id")
+            if new_pub_id and int(new_pub_id) != int(target_channel_id):
+                await _send_special_to_chan(int(new_pub_id))
+        elif all_inaccessible:
+            _INACCESSIBLE_CHANNELS.add(target_channel_id)
     except Exception as e:
         import traceback
         print(f"⛔ Не удалось отправить счастливый пост #{post_num} в канал: {e}\n{traceback.format_exc()}")
@@ -1099,13 +1609,7 @@ async def _forward_post_to_realtime_archive(bot_instance: Bot, board_id: str, po
                 return
 
     g_bots = getattr(shared_state, 'GLOBAL_BOTS', {}) or {}
-    archive_bot = g_bots.get(ARCHIVE_POSTING_BOT_ID) or g_bots.get('b')
-    primary_bot = bot_instance if (board_id in AUTHORIZED_ARCHIVE_BOTS and bot_instance) else (archive_bot or bot_instance or g_bots.get('b'))
-
-    all_bots = []
-    for b in [primary_bot, archive_bot, g_bots.get('b'), bot_instance] + list(g_bots.values()):
-        if b and b not in all_bots:
-            all_bots.append(b)
+    all_bots = _collect_archive_candidate_bots(bots=None, board_id=board_id, primary_bot=bot_instance)
 
     if not all_bots:
         logger.warning(f"⚠️ [Archive] Нет доступных ботов для отправки поста #{post_num} в архив.")
@@ -1118,10 +1622,19 @@ async def _forward_post_to_realtime_archive(bot_instance: Bot, board_id: str, po
     content_type = content.get("type", "text")
     text_to_send = _format_archive_text_content(content, header_text) or header_text
 
+    target_channels = await _resolve_mirror_channels_for_delivery()
+    if not target_channels:
+        return
+
     db_updated = False
-    for channel_id in MIRROR_CHANNELS:
-        if not channel_id or channel_id == 0 or channel_id in _INACCESSIBLE_CHANNELS:
+    processed_channels: set[int] = set()
+    idx = 0
+    while idx < len(target_channels):
+        channel_id = int(target_channels[idx])
+        idx += 1
+        if not channel_id or channel_id == 0 or channel_id in _INACCESSIBLE_CHANNELS or channel_id in processed_channels:
             continue
+        processed_channels.add(channel_id)
         try:
             from common.database import get_pool
             db = await get_pool()
@@ -1145,11 +1658,25 @@ async def _forward_post_to_realtime_archive(bot_instance: Bot, board_id: str, po
         if sent_message:
             try:
                 await add_channel_copy(post_num, channel_id, sent_message.message_id)
+                await record_archive_channel_success(channel_id)
                 if not db_updated and new_files_data:
                     await _update_archive_post_content(post_num, content, content_type, new_files_data, sender_bot_id)
                     db_updated = True
             except Exception:
                 pass
         else:
-            logger.warning(f"⚠️ [Archive] Пост #{post_num} не удалось доставить в канал {channel_id} — все боты ({len(all_bots)}) недоступны или не имеют доступа.")
-
+            all_inaccessible = all((_get_bot_key(b), channel_id) in _BOT_INACCESSIBLE_CHANNELS for b in all_bots)
+            err_detail = _LAST_CHANNEL_ERRORS.get(channel_id, "")
+            res = await handle_archive_channel_all_bots_failed(
+                channel_id,
+                err_detail or f"All {len(all_bots)} bots inaccessible",
+                bots=g_bots,
+                all_bots_inaccessible=all_inaccessible,
+            )
+            new_pub_id = (res.get("failover") or {}).get("new_public_channel_id")
+            if new_pub_id and int(new_pub_id) not in processed_channels and int(new_pub_id) not in target_channels:
+                target_channels.append(int(new_pub_id))
+            logger.warning(
+                f"⚠️ [Archive] Пост #{post_num} не удалось доставить в канал {channel_id} — "
+                f"все боты ({len(all_bots)}) недоступны (banned={res.get('banned')})."
+            )

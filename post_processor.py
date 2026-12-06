@@ -91,6 +91,7 @@ class NewPostContext:
     is_shadow_muted: bool
     stream: str = 'ru'
     reply_to_message_id: int | None = None
+    chat_type: str = 'private'
 
 class NewPostProcessor:
     def __init__(self, context: NewPostContext):
@@ -102,6 +103,7 @@ class NewPostProcessor:
         self.is_shadow_muted = context.is_shadow_muted
         self.stream = context.stream
         self.reply_to_message_id = context.reply_to_message_id
+        self.chat_type = getattr(context, 'chat_type', 'private') or 'private'
 
         self.b_data = board_data.get(self.board_id, {})
         self.current_post_num = None
@@ -120,7 +122,8 @@ class NewPostProcessor:
 
     async def _determine_recipients_and_thread(self):
         user_location = self.b_data.get('user_state', {}).get(self.user_id, {}).get('location', 'main')
-        if self.board_id in THREAD_BOARDS and user_location != 'main':
+        chat_type = getattr(self, 'chat_type', 'private') or 'private'
+        if chat_type == 'private' and self.board_id in THREAD_BOARDS and user_location != 'main':
             self.thread_id = user_location
         else:
             self.thread_id = None
@@ -334,7 +337,7 @@ class NewPostProcessor:
             reply_to=self.reply_to_post,
             is_shadow_muted=self.is_shadow_muted,
             is_from_site=False,
-            thread_id_from_bot=self.thread_id or getattr(self, 'referenced_thread_id', None),
+            thread_id_from_bot=self.thread_id,
             stream=self.stream
         )
 
@@ -358,7 +361,7 @@ class NewPostProcessor:
                     reply_to=self.reply_to_post,
                     is_shadow_muted=self.is_shadow_muted,
                     is_from_site=False,
-                    thread_id_from_bot=self.thread_id or getattr(self, 'referenced_thread_id', None),
+                    thread_id_from_bot=self.thread_id,
                     stream=self.stream
                 )
                 if self.current_post_num is not None:
@@ -1005,7 +1008,8 @@ async def process_new_post(params: shared_state.NewPostParams) -> int | None:
         reply_to_post=params.reply_to_post,
         is_shadow_muted=params.is_shadow_muted,
         stream=params.stream,
-        reply_to_message_id=getattr(params, 'reply_to_message_id', None)
+        reply_to_message_id=getattr(params, 'reply_to_message_id', None),
+        chat_type=getattr(params, 'chat_type', 'private') or 'private'
     )
     processor = NewPostProcessor(context)
     return await processor.execute()

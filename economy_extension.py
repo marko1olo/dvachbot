@@ -48,12 +48,6 @@ import random
 import re
 import httpx
 from typing import Tuple
-
-try:
-    from main import cmd_mega
-except Exception:
-    async def cmd_mega(*args, **kwargs):
-        pass
 import os
 import logging
 
@@ -544,7 +538,6 @@ async def cb_work_claim_quests(callback: types.CallbackQuery, board_id: str | No
         pass
 
     # In-place refresh of quests view
-    from common.daily_quests_engine import render_quests_text
     text, can_claim = render_quests_text(active_items)
     kb_rows = []
     if can_claim:

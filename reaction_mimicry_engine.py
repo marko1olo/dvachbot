@@ -14,7 +14,7 @@ Features:
   - Dynamic Mood Cycle: 'chill', 'toxic', 'horny', 'troll', 'based' shifting with diurnal rhythm or time.
   - Hybrid Classifier: Instant heuristic matching + LLM analysis (Groq/Gemini) with strict 4.0s timeout & graceful fallback.
   - Virtual Anon Pool: Deterministic user IDs (770100001..770100050) preventing duplicate self-reactions.
-  - Persistent State: Stored in data/reaction_mimicry_state.json (capped at 1000 processed posts).
+  - Persistent State: Stored in data/reaction_mimicry_state.json (capped at 5000 processed posts).
 """
 
 import asyncio
@@ -35,7 +35,7 @@ logger = logging.getLogger("reaction_mimicry")
 # =============================================================================
 
 STATE_FILE_PATH = os.path.join("data", "reaction_mimicry_state.json")
-MAX_PROCESSED_POSTS_HISTORY = 1000
+MAX_PROCESSED_POSTS_HISTORY = 5000
 
 VIRTUAL_ANON_BASE_ID = 770100001
 VIRTUAL_ANON_POOL_SIZE = 50
@@ -178,20 +178,22 @@ def get_default_state() -> Dict[str, Any]:
         "current_mood": "chill",
         "last_mood_update": 0.0,
         "processed_post_nums": [],
+        "last_batch_max_post_num": 0,
         "persona_stats": {k: 0 for k in PERSONAS.keys()},
         "total_reactions_placed": 0
     }
 
 
-def load_mimicry_state(file_path: str = STATE_FILE_PATH) -> Dict[str, Any]:
+def load_mimicry_state(file_path: Optional[str] = None) -> Dict[str, Any]:
     """Loads state synchronously with error fallback."""
     global _ACTIVE_STATE
-    if not os.path.exists(file_path):
+    resolved_path = file_path or STATE_FILE_PATH
+    if not os.path.exists(resolved_path):
         _ACTIVE_STATE = get_default_state()
         return _ACTIVE_STATE
 
     try:
-        with open(file_path, "r", encoding="utf-8") as f:
+        with open(resolved_path, "r", encoding="utf-8") as f:
             data = json.load(f)
             # Ensure all required keys exist
             defaults = get_default_state()
@@ -204,24 +206,27 @@ def load_mimicry_state(file_path: str = STATE_FILE_PATH) -> Dict[str, Any]:
             _ACTIVE_STATE = data
             return data
     except Exception as e:
-        logger.warning(f"Failed to load reaction mimicry state from {file_path}: {e}")
+        logger.warning(f"Failed to load reaction mimicry state from {resolved_path}: {e}")
         _ACTIVE_STATE = get_default_state()
         return _ACTIVE_STATE
 
 
-def save_mimicry_state(state: Dict[str, Any], file_path: str = STATE_FILE_PATH) -> bool:
+def save_mimicry_state(state: Dict[str, Any], file_path: Optional[str] = None) -> bool:
     """Saves state atomically using temporary file replacement."""
     global _ACTIVE_STATE
+    resolved_path = file_path or STATE_FILE_PATH
     _ACTIVE_STATE = state
     try:
-        os.makedirs(os.path.dirname(file_path), exist_ok=True)
-        tmp_path = f"{file_path}.tmp"
+        parent_dir = os.path.dirname(resolved_path)
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+        tmp_path = f"{resolved_path}.tmp"
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(state, f, ensure_ascii=False, indent=2)
-        os.replace(tmp_path, file_path)
+        os.replace(tmp_path, resolved_path)
         return True
     except Exception as e:
-        logger.error(f"Failed to save reaction mimicry state to {file_path}: {e}")
+        logger.error(f"Failed to save reaction mimicry state to {resolved_path}: {e}")
         return False
 
 
@@ -580,16 +585,61 @@ async def _invoke_llm_completion_safe(prompt: str) -> Optional[str]:
         return None
 
 
+def _strip_llm_thinking_and_fences(raw_resp: str) -> str:
+    """Strips closed/unclosed thinking tags and extracts fenced JSON body when present."""
+    if not raw_resp or not isinstance(raw_resp, str):
+        return ""
+    try:
+        from common.text_utils import _strip_raw_thinking_tags
+        cleaned = _strip_raw_thinking_tags(raw_resp)
+    except Exception:
+        cleaned = re.sub(
+            r"<(?:think|reasoning|thought|reflection)\b[^>]*>.*?</(?:think|reasoning|thought|reflection)>",
+            "",
+            raw_resp,
+            flags=re.DOTALL | re.IGNORECASE,
+        )
+        cleaned = re.sub(
+            r"<(?:think|reasoning|thought|reflection)\b[^>]*>.*$",
+            "",
+            cleaned,
+            flags=re.DOTALL | re.IGNORECASE,
+        ).strip()
+    return cleaned
+
+
+def _decode_first_json_dict(text: str) -> Optional[Dict[str, Any]]:
+    """Finds and decodes the first valid JSON object inside arbitrary text."""
+    if not text:
+        return None
+    decoder = json.JSONDecoder()
+    idx = 0
+    while True:
+        brace_pos = text.find("{", idx)
+        if brace_pos == -1:
+            return None
+        try:
+            obj, _ = decoder.raw_decode(text, brace_pos)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+        idx = brace_pos + 1
+
+
 def _parse_llm_json_response(raw_resp: str) -> Optional[Tuple[str, List[str]]]:
     """Parses JSON output from LLM, validating persona and emoji."""
-    if not raw_resp:
+    if not raw_resp or not isinstance(raw_resp, str):
+        return None
+    cleaned = _strip_llm_thinking_and_fences(raw_resp)
+    if not cleaned:
         return None
     try:
-        # Extract json block if surrounded by markdown code fences
-        match = re.search(r"\{.*\}", raw_resp, re.DOTALL)
-        if not match:
+        code_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", cleaned, re.IGNORECASE)
+        candidate = code_match.group(1).strip() if code_match else cleaned
+        payload = _decode_first_json_dict(candidate) or _decode_first_json_dict(cleaned)
+        if not payload:
             return None
-        payload = json.loads(match.group(0))
         persona = str(payload.get("persona", "")).strip().lower()
         reactions = payload.get("reactions")
 
@@ -648,6 +698,226 @@ async def decide_post_reactions(
     if use_llm:
         return await evaluate_post_llm(post_data, current_mood=current_mood)
     return evaluate_post_heuristics(post_data, current_mood=current_mood)
+
+
+# =============================================================================
+# COLLECTIVE ANON BATCH LLM ARCHITECTURE (50 POSTS / BATCH)
+# =============================================================================
+
+COLLECTIVE_ANON_SYSTEM_PROMPT = (
+    "Ты — коллективный анон борды (2ch / ТГАЧ). Твоё сознание объединяет архетипы борды:\n"
+    "1. Анимешник (любит аниме, вайфу, 2D-тянок) -> ставит: ❤️, 🔥, 😍, 🥰\n"
+    "2. Хейтер/токсик (хейтит кринж, сопли, нытье, тупость, зумеров) -> ставит: 💩, 🤡, 🤮, 🖕\n"
+    "3. Философ (ценит годные пасты, глубокие мысли, ночную меланхолию, базу) -> ставит: 🤔, 🧐, 🤯, 👍, 💯\n"
+    "4. Нормис/нейтрал (смеется над мемами, одобряет нейтральный/жизненный контент) -> ставит: 👍, 👌, 😂, 👏\n\n"
+    "Проанализируй список постов ниже (текст + описание/теги прикрепленных изображений).\n"
+    "ЖЁСТКОЕ ОГРАНИЧЕНИЕ: из всей пачки (до 50 постов) выбери ТОЛЬКО от 5 до 10 (МАКСИМУМ 10!) самых выразительных, "
+    "смешных, кринжовых, базированных или цепляющих постов и поставь им 1-2 эмодзи-реакции от лица борды.\n"
+    "НЕ реагируй на каждый пост! Все остальные (~40+) обычные, проходные или невыразительные посты ОБЯЗАТЕЛЬНО оставь без реакции "
+    "(не включай их в JSON или укажи пустой список []).\n"
+    "НЕ используй регулярные выражения — оценивай контекст, смысл, юмор, токсичность или эстетику как реальный живой анон борды.\n\n"
+    "Верни СТРОГО JSON-объект без пояснений и без markdown:\n"
+    '{\n  "<post_num>": ["<emoji1>", ...]\n}'
+)
+
+
+def build_collective_anon_batch_prompt(posts: List[Dict[str, Any]]) -> Tuple[str, str]:
+    """
+    Builds system prompt and structured corpus text for collective anon batch analysis.
+    Extracts text, vision tags, and media descriptions for up to 50 posts.
+    """
+    formatted_posts = []
+    for p in posts:
+        p_num = p.get("post_num") or p.get("num") or 0
+        b_id = str(p.get("board_id") or "b")
+        text, tags, _, _ = _extract_post_features(p)
+        clean_text = text[:400].replace("\n", " ").strip() if text else "нет текста"
+
+        media_desc = ""
+        if tags:
+            media_desc = f"теги изображения: {', '.join(tags[:8])}"
+
+        cnt = p.get("content") if isinstance(p.get("content"), dict) else {}
+        desc = cnt.get("description") or p.get("description")
+        if desc and isinstance(desc, str):
+            clean_desc = desc[:200].replace("\n", " ").strip()
+            media_desc = f"{media_desc} ({clean_desc})" if media_desc else clean_desc
+
+        if not media_desc:
+            media_desc = "медиа нет"
+
+        formatted_posts.append(
+            f"Пост #{p_num} [/{b_id}/]:\n  Текст: {clean_text}\n  Медиа: {media_desc}"
+        )
+
+    corpus_text = "\n\n".join(formatted_posts)
+    return COLLECTIVE_ANON_SYSTEM_PROMPT, corpus_text
+
+
+def parse_collective_anon_batch_response(raw_resp: str) -> Dict[int, List[str]]:
+    """
+    Parses LLM batch response into {post_num: [emojis]}.
+    Handles raw JSON, markdown-wrapped JSON (```json ... ```), thinking-tag leaks,
+    truncated JSON blocks, mixed key types, and strips unwanted emojis or malformed items.
+    """
+    if not raw_resp or not isinstance(raw_resp, str):
+        return {}
+
+    cleaned = _strip_llm_thinking_and_fences(raw_resp)
+    if not cleaned:
+        return {}
+
+    # Strip markdown code blocks if present (including unclosed trailing fence)
+    code_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", cleaned, re.IGNORECASE)
+    if code_match:
+        candidate = code_match.group(1).strip()
+    else:
+        candidate = re.sub(r"^\s*```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE).strip()
+
+    data = _decode_first_json_dict(candidate) or _decode_first_json_dict(cleaned)
+
+    # Recovery for truncated JSON responses (e.g., max_tokens cut off mid-object)
+    if data is None and "{" in candidate:
+        recovered: Dict[str, Any] = {}
+        for m in re.finditer(r'"(\d+)"\s*:\s*(\[[^\]\[]*\]|"[^"]*")', candidate):
+            try:
+                recovered[m.group(1)] = json.loads(m.group(2))
+            except Exception:
+                continue
+        if recovered:
+            data = recovered
+
+    if not isinstance(data, dict):
+        return {}
+
+    results: Dict[int, List[str]] = {}
+    for k, val in data.items():
+        try:
+            post_num = int(k)
+        except (ValueError, TypeError):
+            continue
+
+        if post_num <= 0:
+            continue
+
+        raw_emojis = []
+        if isinstance(val, list):
+            raw_emojis = val
+        elif isinstance(val, str):
+            raw_emojis = [val]
+        elif isinstance(val, dict) and "reactions" in val:
+            rx = val["reactions"]
+            raw_emojis = rx if isinstance(rx, list) else [str(rx)]
+
+        cleaned_emojis = []
+        for em in raw_emojis:
+            if isinstance(em, str):
+                s = em.strip()
+                if s and len(s) <= 4:
+                    cleaned_emojis.append(s)
+
+        if cleaned_emojis:
+            results[post_num] = cleaned_emojis[:2]
+
+    return results
+
+
+def infer_persona_from_reactions(emojis: List[str]) -> str:
+    """
+    Maps emoji reactions to one of the canonical board personas:
+    - horny_weeb: ❤️, 🔥, 😍, 🥰, ❤‍🔥
+    - toxic_oldfag: 💩, 🤮, 🖕, 🤢
+    - clown_troll: 🤡, 😂, 🤣
+    - deep_sych: 🤔, 🧐, 🤯, 😢
+    - based_chad: 👍, 👌, 💯, 👏
+    """
+    if not emojis:
+        return "based_chad"
+
+    for em in emojis:
+        if em in ("❤️", "🔥", "😍", "🥰", "❤‍🔥"):
+            return "horny_weeb"
+        if em in ("💩", "🤮", "🖕", "🤢"):
+            return "toxic_oldfag"
+        if em in ("🤡", "😂", "🤣"):
+            return "clown_troll"
+        if em in ("🤔", "🧐", "🤯", "😢"):
+            return "deep_sych"
+        if em in ("👍", "👌", "💯", "👏"):
+            return "based_chad"
+
+    return "based_chad"
+
+
+async def evaluate_batch_llm(
+    posts: List[Dict[str, Any]],
+    timeout_sec: float = 20.0
+) -> Dict[int, List[str]]:
+    """
+    Evaluates up to 50 posts simultaneously using LLM with collective anon prompt.
+    If LLM times out or fails, falls back gracefully to evaluate_post_heuristics for each post.
+    Guarantees no unhandled exceptions.
+    """
+    if not posts:
+        return {}
+
+    system_prompt, corpus_text = build_collective_anon_batch_prompt(posts)
+    valid_post_nums = {
+        p.get("post_num") or p.get("num")
+        for p in posts
+        if (p.get("post_num") or p.get("num"))
+    }
+
+    try:
+        from summarize import dispatch_llm_completion
+        raw_output = await asyncio.wait_for(
+            dispatch_llm_completion(
+                prompt=system_prompt,
+                text_dump=corpus_text,
+                model_preference="fast"
+            ),
+            timeout=timeout_sec
+        )
+        parsed = parse_collective_anon_batch_response(raw_output or "")
+        if parsed and valid_post_nums:
+            parsed = {k: v for k, v in parsed.items() if k in valid_post_nums}
+        if parsed:
+            if len(posts) >= 20:
+                cap = random.randint(5, 10)
+                if len(parsed) > cap:
+                    selected_keys = set(random.sample(list(parsed.keys()), cap))
+                    parsed = {k: v for k, v in parsed.items() if k in selected_keys}
+            return parsed
+    except (asyncio.TimeoutError, Exception) as e:
+        logger.debug(f"evaluate_batch_llm falling back to heuristics: {e}")
+
+    # Fallback to heuristics for candidate posts (strictly 5-10 reactions on full batches)
+    fallback_results: Dict[int, List[str]] = {}
+    if len(posts) <= 3:
+        candidates_to_eval = posts
+    else:
+        if len(posts) >= 20:
+            sample_target = min(len(posts), random.randint(5, 10))
+        else:
+            sample_target = max(1, min(len(posts), int(round(len(posts) * 0.35))))
+        scored_posts = sorted(
+            posts,
+            key=lambda p: (
+                len(p.get("tags") or []) * 3 + (len(str(p.get("text") or "")) // 50) + random.uniform(0, 2)
+            ),
+            reverse=True
+        )
+        candidates_to_eval = scored_posts[:sample_target]
+
+    for p in candidates_to_eval:
+        p_num = p.get("post_num") or p.get("num")
+        if not p_num:
+            continue
+        _, reactions = evaluate_post_heuristics(p)
+        if reactions:
+            fallback_results[p_num] = reactions[:2]
+
+    return fallback_results
 
 
 # =============================================================================

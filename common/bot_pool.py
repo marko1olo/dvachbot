@@ -41,14 +41,17 @@ class MultiStreamBotPool:
         # Кулдауны ботов по времени (bot_id -> timestamp истечения)
         self.cooldown_bots: Dict[int, float] = {}
 
-        # Обязательно добавляем основной BOT_TOKEN в кэш для возможности скачивания его файлов
+        # Обязательно добавляем основной BOT_TOKEN в кэш (это главный опрашиваемый бот для ДМ и кнопок)
         main_token = os.getenv("BOT_TOKEN")
+        self._main_bot_id: Optional[int] = None
         if main_token and ':' in main_token:
             try:
                 bot_id = int(main_token.split(':')[0])
-                bot = Bot(token=main_token, session=AiohttpSession())
+                _pool_proxy_url = os.getenv("HTTPS_PROXY") or os.getenv("HTTP_PROXY") or os.getenv("PROXY_URL") or None
+                bot = Bot(token=main_token, session=AiohttpSession(proxy=_pool_proxy_url))
                 self._shared_bots[bot_id] = bot
                 self.all_bots.append(bot)
+                self._main_bot_id = bot_id
             except Exception as e:
                 logger.error(f"Error loading main BOT_TOKEN into BotPool: {e}")
 
@@ -102,7 +105,8 @@ class MultiStreamBotPool:
                     bot = self._shared_bots[bot_id]
                 else:
                     # Создаем новую сессию только для уникальных токенов
-                    bot = Bot(token=t, session=AiohttpSession())
+                    _pool_proxy_url = os.getenv("HTTPS_PROXY") or os.getenv("HTTP_PROXY") or os.getenv("PROXY_URL") or None
+                    bot = Bot(token=t, session=AiohttpSession(proxy=_pool_proxy_url))
                     self._shared_bots[bot_id] = bot
                     self.all_bots.append(bot)
 
@@ -402,7 +406,12 @@ class MultiStreamBotPool:
         return None
 
     def get_main_bot(self) -> Optional[Bot]:
-        """Возвращает 'главного' бота (первый из RU пула)."""
+        """Возвращает главного опрашиваемого бота (BOT_TOKEN), с фолбэком на RU пул."""
+        main_bot_id = getattr(self, '_main_bot_id', None)
+        if main_bot_id and main_bot_id not in self.disabled_bot_ids:
+            main_bot = self._shared_bots.get(main_bot_id)
+            if main_bot is not None:
+                return main_bot
         self.init_stream('ru')
         ru_bots = self.bots_map.get('ru')
         if ru_bots:
@@ -410,6 +419,20 @@ class MultiStreamBotPool:
         if self.all_bots:
             return self.all_bots[0]
         return None
+
+    def is_upload_only_bot(self, bot: object) -> bool:
+        """Проверяет, является ли бот неопрашиваемым воркером из UPLOAD_BOT_POOL."""
+        if not bot:
+            return False
+        bot_id = getattr(bot, 'id', None)
+        if not bot_id and hasattr(bot, 'token') and ':' in str(bot.token):
+            try:
+                bot_id = int(str(bot.token).split(':', 1)[0])
+            except (ValueError, TypeError):
+                return False
+        if not bot_id or bot_id == getattr(self, '_main_bot_id', None):
+            return False
+        return any(bot_id in stream_bots for stream_bots in self.bots_map.values())
 
     def mark_bot_dead(self, bot_id: int):
         """Помечает бота как неактивного (logged out) и удаляет из всех пулов и итераторов."""

@@ -1,0 +1,15 @@
+[flake8]
+max-line-length = 120
+exclude =
+    venv,
+    .git,
+    __pycache__,
+    node_modules,
+    data,
+    assets,
+    templates,
+    logs,
+    backups,
+    .agents,
+    scripts,
+    verification_scripts

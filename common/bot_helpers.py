@@ -457,27 +457,29 @@ async def check_user_is_muted(db, user_id: int, board_id: str | None = None) -> 
        (all_mutes.get(user_id) and all_mutes[user_id] > now_dt):
         return True
 
-    # 2. DB check
-    try:
-        cursor_res = db.execute(
-            "SELECT 1 FROM Mutes WHERE user_id = ? AND (board_id = ? OR board_id = 'ALL' OR board_id IS NULL) AND expires_at > ? LIMIT 1",
-            (user_id, b_id, now_ts)
-        )
-        if asyncio.iscoroutine(cursor_res):
-            cursor_res = await cursor_res
-        row = None
-        if hasattr(cursor_res, "__aenter__"):
-            async with cursor_res as c:
-                row = await c.fetchone()
-        elif hasattr(cursor_res, "fetchone"):
-            row = cursor_res.fetchone()
-            if asyncio.iscoroutine(row):
-                row = await row
-        if row is not None:
-            if not type(row).__name__.endswith("Mock"):
-                return bool(row)
-    except Exception:
-        pass
+    # 2. DB check (exclude shadow mutes so stealth is preserved)
+    if db is not None:
+        try:
+            cursor_res = db.execute(
+                "SELECT 1 FROM Mutes WHERE user_id = ? AND (board_id = ? OR board_id = 'ALL' OR board_id IS NULL) "
+                "AND (mute_type IS NULL OR LOWER(mute_type) NOT LIKE '%shadow%') AND expires_at > ? LIMIT 1",
+                (user_id, b_id, now_ts)
+            )
+            if asyncio.iscoroutine(cursor_res):
+                cursor_res = await cursor_res
+            row = None
+            if hasattr(cursor_res, "__aenter__"):
+                async with cursor_res as c:
+                    row = await c.fetchone()
+            elif hasattr(cursor_res, "fetchone"):
+                row = cursor_res.fetchone()
+                if asyncio.iscoroutine(row):
+                    row = await row
+            if row is not None:
+                if not type(row).__name__.endswith("Mock"):
+                    return bool(row)
+        except Exception:
+            pass
     return False
 
 
@@ -518,9 +520,12 @@ async def accept_duel_logic(message: types.Message, challenger_id: int, board_id
         await message.answer("Нельзя принять собственный вызов, трус.")
         return
 
-    # Мут-гард для принимающего
+    # Мут-гард для принимающего (shadow mute must stay stealthy)
     from common.database import is_shadow_muted as check_db_shadow_muted
-    if await check_db_shadow_muted(user_id, board_id, db=db) or await check_user_is_muted(db, user_id, board_id):
+    if await check_db_shadow_muted(user_id, board_id, db=db):
+        await message.answer("⚔️ Эта дуэль уже была принята или истекла.")
+        return
+    if await check_user_is_muted(db, user_id, board_id):
         await message.answer("🔇 Замученным нельзя принимать дуэли.")
         return
 
@@ -561,13 +566,19 @@ async def accept_duel_logic(message: types.Message, challenger_id: int, board_id
                     amount = duel.get("amount", 0)
                     ch_escrowed = bool(duel.get("escrowed", False))
                     # Мут-гард для создателя дуэли: если его замутили пока вызов висел
-                    if await check_db_shadow_muted(challenger_id, board_id, db=db) or await check_user_is_muted(db, challenger_id, board_id):
+                    ch_shadow_muted = await check_db_shadow_muted(challenger_id, board_id, db=db)
+                    ch_public_muted = False if ch_shadow_muted else await check_user_is_muted(db, challenger_id, board_id)
+                    if ch_shadow_muted or ch_public_muted:
                         if ch_escrowed:
                             async with db_transaction(db):
                                 await add_user_global_balance(db, challenger_id, board_id, amount)
                                 await record_user_transaction(db, challenger_id, amount, 'duel', 'Возврат ставки: создатель замучен')
                         _active_duels.pop(challenger_id, None)
-                        reject_msg = f"⚔️ Вызывающий Анон [{get_anon_id(challenger_id)}] был замучен — дуэль отменена."
+                        reject_msg = (
+                            "⚔️ Эта дуэль уже была принята или истекла."
+                            if ch_shadow_muted else
+                            f"⚔️ Вызывающий Анон [{get_anon_id(challenger_id)}] был замучен — дуэль отменена."
+                        )
                     else:
                         async with db_transaction(db):
                             # 1. Verify and escrow challenger stake if not already escrowed
@@ -705,7 +716,6 @@ async def accept_duel_logic(message: types.Message, challenger_id: int, board_id
 
     if net_win >= 100000 and (net_win / max(1, amount)) >= 5.0 and bot:
         try:
-            from post_processor import process_new_post
             import shared_state
             hype_text = (
                 f"⚔️🔥 <b>МЕГА-ДУЭЛЬ: РАЗНОС НА {amount:,} ₪!</b> 🔥⚔️\n\n"

@@ -64,11 +64,16 @@ line-length = 120
 target-version = "py311"
 exclude = [
     ".git",
+    ".agents",
     "venv",
     "__pycache__",
     ".pytest_cache",
     ".ruff_cache",
+    ".mypy_cache",
+    "backups",
     "_archive",
+    "_logs",
+    "_reports",
     "scripts/archive",
 ]
 
@@ -78,4 +83,34 @@ ignore = [
     "E501",
     "B008",
     "B904",
+]
+
+[tool.flake8]
+max-line-length = 120
+exclude = [
+    ".git",
+    ".agents",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
+    "backups",
+    "_archive",
+    "_logs",
+    "_reports",
+    "scripts/archive",
+]
+
+[tool.mypy]
+python_version = "3.11"
+explicit_package_bases = true
+ignore_missing_imports = true
+follow_imports = "silent"
+exclude = [
+    "^venv/",
+    "^\\.agents/",
+    "^backups/",
+    "^_archive/",
+    "^scripts/archive/",
 ]

@@ -268,11 +268,6 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-from shared_state import (
-    board_data, messages_storage, state,
-    message_queues, current_deliveries, pending_edit_tasks,
-    pending_edit_lock, posts_pending_deletion, runtime_logger
-)
 from common.html_utils import escape_html
 from common.task_manager import spawn_task
 from broadcaster import (
@@ -712,14 +707,26 @@ async def edit_post_for_all_recipients(post_num: int, bot_instance: Bot):
         mentioned_authors = {}
         mentions = RE_YOU_PATTERN.findall(text_or_caption_base)
         if mentions:
+            missing_mentions = []
             async with storage_lock:
                 for m_num_str in mentions:
                     try:
                         m_num = int(m_num_str)
                         if m_num in messages_storage:
                             mentioned_authors[m_num] = messages_storage[m_num].get("author_id")
+                        else:
+                            missing_mentions.append(m_num)
                     except ValueError:
                         continue
+            if missing_mentions:
+                for m_num in missing_mentions:
+                    try:
+                        from common.database import get_post_by_num
+                        db_p = await get_post_by_num(m_num)
+                        if db_p:
+                            mentioned_authors[m_num] = db_p.get("author_id")
+                    except Exception:
+                        pass
         text_with_you_links = add_you_to_my_posts_fast(
             text_or_caption_base,
             post_data_copy.get('author_id'),
@@ -2509,18 +2516,6 @@ async def site_posts_broadcaster():
         except Exception as e:
             runtime_logger.error(f"⛔ ОШИБКА в site_posts_broadcaster: {e}", exc_info=True)
             await asyncio.sleep(10)
-def _site_public_url(raw_url: str | None) -> str | None:
-    if not raw_url:
-        return None
-    url = str(raw_url).strip()
-    if not url:
-        return None
-    if url.startswith(("http://", "https://")):
-        return url
-    base = getattr(main, "SITE_PUBLIC_BASE_URL", None) or SITE_PUBLIC_BASE_URL
-    if url.startswith("/"):
-        return f"{base}{url}"
-    return f"{base}/{url.lstrip('/')}"
 
 
 def _site_media_item(file_info: dict) -> dict | None:

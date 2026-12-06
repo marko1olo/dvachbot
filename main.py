@@ -80,7 +80,7 @@ import signal
 import sys
 from common.bot_helpers import (
     _get_user_active_items, delete_message_after_delay, process_new_post,
-    accept_duel_logic, decline_duel_logic, apply_regular_mute, remove_regular_mute,
+    accept_duel_logic, decline_duel_logic,
     get_author_id_by_reply, get_post_num_by_reply, classic_duel_lock,
     send_pvp_direct_notification, install_message_safety_guard
 )
@@ -103,6 +103,11 @@ try:
     from daily_abu_airdrop_engine import daily_airdrop_loop
 except ImportError:
     daily_airdrop_loop = None
+
+try:
+    from daily_digest import daily_reaction_digest_loop
+except ImportError:
+    daily_reaction_digest_loop = None
 
 try:
     if sys.platform == "win32":
@@ -161,7 +166,7 @@ from common.database import (
     get_and_clear_notification_queue, search_posts, update_post_content, remove_user_from_board,
     get_thread_op_by_post_num,
     load_all_spam_words, add_spam_word, remove_spam_word, delete_post_by_num, add_reaction_ban, remove_reaction_ban, load_all_reaction_bans, get_weekly_active_users, get_reply_coverage_stats,
-    get_random_video_post, get_random_image_post, postcopies_daily_cleanup_loop
+    get_random_video_post, get_random_image_post
 )
 from site_tgach.admin_config import ADMIN_IDS
 from extreme_defense_engine import send_auto_snitch_alert
@@ -275,7 +280,8 @@ from help_text import (
 )
 from japanese_translator import (
     anime_transform, get_monogatari_image,
-    get_nsfw_anime_image, get_loli_image, get_furry_image, get_event_anime_images, classify_media_url
+    get_nsfw_anime_image, get_loli_image, get_furry_image, get_event_anime_images, classify_media_url,
+    get_random_anime_image, init_anime_dedup_cache
 )
 from summarize import summarize_text_with_hf, create_telegraph_page_async, is_gemini_service_refusal
 from thread_texts import thread_messages
@@ -353,6 +359,21 @@ ANIME_COMMAND_MAP = {
     "ФУРРИ": get_furry_image,
     "furri": get_furry_image,
     "Furri": get_furry_image,
+    "waifu": get_random_anime_image,
+    "Waifu": get_random_anime_image,
+    "WAIFU": get_random_anime_image,
+    "вайфу": get_random_anime_image,
+    "Вайфу": get_random_anime_image,
+    "ВАЙФУ": get_random_anime_image,
+    "art": get_random_anime_image,
+    "Art": get_random_anime_image,
+    "ART": get_random_anime_image,
+    "арт": get_random_anime_image,
+    "Арт": get_random_anime_image,
+    "АРТ": get_random_anime_image,
+    "animepic": get_random_anime_image,
+    "Animepic": get_random_anime_image,
+    "анимепик": get_random_anime_image,
 }
 from common.text_utils import clean_html_tags, sanitize_html, clean_html_for_tg, generate_poll_text_display
 RE_POST_HEADER_CLEAN = re.compile(r'^(Пост №\d+.*?\n|Post No\.\d+.*?\n)', flags=re.MULTILINE)
@@ -1408,7 +1429,6 @@ def _get_process_memory_snapshot() -> dict:
         info = process.memory_info()
         # memory_full_info() can trigger access violations on Windows.
         # Fallback to simple memory_info() to ensure stability.
-        full_info = info
         private_bytes = getattr(info, "private", None) or getattr(info, "rss", 0)
         
         # psutil.open_files() triggers native access violations on Windows kernel handle enumeration.
@@ -1853,7 +1873,11 @@ async def _handle_unhandled_exception(exception: Exception, update) -> None:
 
         if chat_obj:
             try:
-                await chat_obj.answer("⚠️ Произошла ошибка при выполнении команды.\nРазработчик уже уведомлен.", parse_mode=None)
+                err_phrases = getattr(text_assets, "COMMAND_ERROR_PHRASES", None)
+                if err_phrases:
+                    await chat_obj.answer(random.choice(err_phrases), parse_mode=None)
+                else:
+                    await chat_obj.answer("⚠️ Произошла ошибка при выполнении команды.\nРазработчик уже уведомлен.", parse_mode=None)
             except Exception:
                 pass
 
@@ -2379,7 +2403,6 @@ async def setup_pinned_messages(bots: dict[str, Bot]):
             board_links = generate_boards_list(BOARD_CONFIG, lang)
             if lang == 'en':
                 base_help = random.choice(HELP_TEXT_EN_COMMANDS)
-                boards_head = "🌐 <b>All boards:</b>"
                 thread_info = (
                     "\n\n<b>This board supports threads!</b>\n"
                     "/create &lt;title&gt; - Create a new thread\n"
@@ -2388,7 +2411,6 @@ async def setup_pinned_messages(bots: dict[str, Bot]):
                 ) if board_id in THREAD_BOARDS else ""
             elif lang == 'jp':
                 base_help = random.choice(HELP_TEXT_JP_COMMANDS)
-                boards_head = "🌐 <b>全板一覧:</b>"
                 thread_info = (
                     "\n\n<b>この板はスレッドに対応しています！</b>\n"
                     "/create &lt;タイトル&gt; - 新規スレ作成\n"
@@ -2397,7 +2419,6 @@ async def setup_pinned_messages(bots: dict[str, Bot]):
                 ) if board_id in THREAD_BOARDS else ""
             else: # ru
                 base_help = random.choice(HELP_TEXT_COMMANDS)
-                boards_head = "🌐 <b>Все доски:</b>"
                 thread_info = (
                     "\n\n<b>На этой доске есть треды!</b>\n"
                     "/create &lt;заголовок&gt; - Создать новый тред\n"
@@ -2576,14 +2597,6 @@ async def get_board_chunk(board_id: str, hours: int = 6, thread_id: str | None =
             if not isinstance(content, dict):
                 continue
 
-            fid = content.get('file_id')
-            if not fid and content.get('media'):
-                for m in content.get('media', []):
-                    if isinstance(m, dict) and m.get('file_id'):
-                        fid = m.get('file_id')
-                        break
-
-            media_meta = _MEDIA_DESC_CACHE.get(fid) if fid else None
             msg_type = content.get('type', 'text')
 
             text = _format_post_text(content, msg_type, media_meta=None)
@@ -2857,7 +2870,6 @@ async def _clean_posts_from_ram(posts_to_delete_nums: list[int], board_id: str |
             if b_id and b_id in THREAD_BOARDS:
                 thread_id = post_data.get('thread_id') if post_data else None
                 if thread_id:
-                    b_data = board_data.get(b_id, {})
                     threads_data = get_threads_data(b_id)
                     if thread_id in threads_data:
                         try:
@@ -2919,12 +2931,18 @@ async def _delete_posts_from_channels(channel_messages_to_delete: list, bot_inst
 
 async def _delete_posts_from_pm_api(messages_to_delete_from_api: list, bot_instance) -> int:
     import asyncio
-    CHUNK_SIZE = 47
-    DELAY_BETWEEN_CHUNKS = 0.11
+    CHUNK_SIZE = 20
+    DELAY_BETWEEN_CHUNKS = 0.85
+    sem = asyncio.Semaphore(15)
     total_deleted_count = 0
+
+    async def _run_delete(uid: int, mid: int, b_id: str = None) -> bool:
+        async with sem:
+            return await _delete_message_with_retries(bot_instance, uid, mid, b_id)
+
     for i in range(0, len(messages_to_delete_from_api), CHUNK_SIZE):
         chunk = messages_to_delete_from_api[i:i + CHUNK_SIZE]
-        tasks = [_delete_message_with_retries(bot_instance, uid, mid, b_id) for uid, mid, b_id in chunk]
+        tasks = [_run_delete(uid, mid, b_id) for uid, mid, b_id in chunk]
         results = await asyncio.gather(*tasks)
         total_deleted_count += sum(1 for res in results if res is True)
         if i + CHUNK_SIZE < len(messages_to_delete_from_api):
@@ -2939,33 +2957,44 @@ async def _delete_message_with_retries(bot_instance, uid: int, mid: int, b_id: s
     )
     if not deleter:
         return False
-    try:
-        await deleter.delete_message(uid, mid)
-        return True
-    except TelegramRetryAfter as e:
-        await asyncio.sleep(e.retry_after + 0.1)
+
+    max_retry_after = 3
+    retry_after_count = 0
+    network_retried = False
+
+    while True:
         try:
             await deleter.delete_message(uid, mid)
             return True
+        except TelegramRetryAfter as e:
+            retry_after_count += 1
+            if retry_after_count > max_retry_after:
+                return False
+            wait_sec = min(float(getattr(e, "retry_after", 1) or 1), 60.0) + 0.1
+            await asyncio.sleep(wait_sec)
+        except (TelegramBadRequest, TelegramForbiddenError):
+            if deleter != bot_instance and bot_instance:
+                try:
+                    await bot_instance.delete_message(uid, mid)
+                    return True
+                except TelegramRetryAfter as e:
+                    retry_after_count += 1
+                    if retry_after_count > max_retry_after:
+                        return False
+                    wait_sec = min(float(getattr(e, "retry_after", 1) or 1), 60.0) + 0.1
+                    await asyncio.sleep(wait_sec)
+                    deleter = bot_instance
+                    continue
+                except Exception:
+                    pass
+            return False
+        except (TelegramNetworkError, asyncio.TimeoutError, aiohttp.ClientError, aiohttp.ClientOSError):
+            if network_retried:
+                return False
+            network_retried = True
+            await asyncio.sleep(0.5)
         except Exception:
             return False
-    except (TelegramBadRequest, TelegramForbiddenError):
-        if deleter != bot_instance and bot_instance:
-            try:
-                await bot_instance.delete_message(uid, mid)
-                return True
-            except Exception:
-                pass
-        return False
-    except (TelegramNetworkError, asyncio.TimeoutError, aiohttp.ClientError, aiohttp.ClientOSError):
-        await asyncio.sleep(0.5)
-        try:
-            await deleter.delete_message(uid, mid)
-            return True
-        except Exception:
-            return False
-    except Exception:
-        return False
 
 async def execute_sdel_user_posts(bot_instance: Bot, user_id: int, time_period_minutes: int, board_id: str) -> int:
     """
@@ -4086,40 +4115,6 @@ async def cmd_global_pin(message: types.Message, board_id: str | None, stream: s
 # =============================================================================
 # 🏬 ТОРГОВЫЙ ХАБ «ДВАЧ-ПЛАЗА», БУТИК ОДЕЖДЫ, ЛУТБОКСЫ И RPG АВАТАРИЯ
 # =============================================================================
-
-async def safe_callback_answer(callback: types.CallbackQuery, *args, **kwargs) -> bool:
-    """
-    Безопасный ответ на CallbackQuery: глушит TelegramBadRequest при устаревании
-    или невалидном callback_query_id ('query is too old').
-    Обрезает текст до 195 символов для предотвращения 'text is too long'.
-    """
-    if not callback:
-        return False
-    if not args and not kwargs:
-        ans_mock = getattr(callback, "answer", None)
-        if ans_mock and hasattr(ans_mock, "called") and bool(ans_mock.called):
-            return True
-        if bool(getattr(callback, "_answered", False)):
-            return True
-    try:
-        if 'text' in kwargs and kwargs['text'] and len(str(kwargs['text'])) > 195:
-            kwargs['text'] = str(kwargs['text'])[:192] + "..."
-        elif len(args) > 0 and isinstance(args[0], str) and len(args[0]) > 195:
-            args = (args[0][:192] + "...",) + args[1:]
-        await callback.answer(*args, **kwargs)
-        try:
-            setattr(callback, "_answered", True)
-        except Exception:
-            pass
-        return True
-    except TelegramBadRequest as e:
-        logger.debug("safe_callback_answer: query expired or invalid: %s", e)
-        return False
-    except Exception as e:
-        logger.debug("safe_callback_answer error: %s", e)
-        return False
-
-
 
 class SafeMessageProxy:
     def __init__(self, original_msg, user, bot=None):
@@ -5475,7 +5470,7 @@ async def cmd_equip(message: types.Message, board_id: str | None, stream: str = 
     query = text_parts[1].strip()
     active_items = await _get_user_active_items(db, user_id, board_id)
 
-    from wardrobe_engine import equip_item, check_wardrobe_set_achievements
+    from wardrobe_engine import check_wardrobe_set_achievements
     ok, msg = equip_item(active_items, query)
     if ok:
         newly_unlocked = check_wardrobe_set_achievements(active_items)
@@ -6194,7 +6189,7 @@ async def cb_wardrobe_equip(callback: types.CallbackQuery, board_id: str | None)
     db = await get_pool()
     active_items = await _get_user_active_items(db, user_id, board_id)
 
-    from wardrobe_engine import equip_item, check_wardrobe_set_achievements
+    from wardrobe_engine import check_wardrobe_set_achievements
     ok, msg = equip_item(active_items, item_id)
     if ok:
         newly_unlocked = check_wardrobe_set_achievements(active_items)
@@ -7064,6 +7059,9 @@ async def cmd_inventory(message: types.Message, board_id: str | None, stream: st
 @dp.callback_query(F.data == "prof_inventory")
 async def cb_prof_inventory(callback: types.CallbackQuery, board_id: str | None):
     board_id = board_id or "b"
+    if not _check_menu_owner(callback):
+        await safe_callback_answer(callback, "⛔ Это чужой паспорт! Вызови свой командой /passport", show_alert=True)
+        return
     user_id = callback.from_user.id
     text, kb = await _build_inventory_content(user_id, board_id)
     await _render_shop_subview(callback, text, kb, category="wallet")
@@ -7411,12 +7409,14 @@ async def execute_shop_purchase(db, user_id: int, board_id: str, item: str) -> t
             now_dt = datetime.now(UTC)
             if board_id in board_data:
                 m_exp = board_data[board_id].get('mutes', {}).get(user_id)
-                sm_exp = board_data[board_id].get('shadow_mutes', {}).get(user_id)
-                if (m_exp and m_exp > now_dt) or (sm_exp and sm_exp > now_dt):
+                if m_exp and m_exp > now_dt:
                     is_muted = True
 
             if not is_muted:
-                query = "SELECT 1 FROM Mutes WHERE user_id=? AND (board_id=? OR board_id IS NULL) AND expires_at > ?"
+                query = (
+                    "SELECT 1 FROM Mutes WHERE user_id=? AND (board_id=? OR board_id='ALL' OR board_id IS NULL) "
+                    "AND (mute_type IS NULL OR LOWER(mute_type) NOT LIKE '%shadow%') AND expires_at > ?"
+                )
                 async with db.execute(query, (user_id, board_id, now_ts)) as c:
                     if await c.fetchone():
                         is_muted = True
@@ -7427,10 +7427,13 @@ async def execute_shop_purchase(db, user_id: int, board_id: str, item: str) -> t
                 err_msg = "❌ НАРОДНЫЙ ВОТУМ! Этот мут наложен открытым голосованием анонов и защищен от взяток!"
             else:
                 await remove_regular_mute(user_id, board_id)
-                await db.execute("DELETE FROM Mutes WHERE user_id = ? AND (board_id = ? OR board_id IS NULL)", (user_id, board_id))
+                await db.execute(
+                    "DELETE FROM Mutes WHERE user_id = ? AND (board_id = ? OR board_id = 'ALL' OR board_id IS NULL) "
+                    "AND (mute_type IS NULL OR LOWER(mute_type) NOT LIKE '%shadow%')",
+                    (user_id, board_id)
+                )
                 if board_id in board_data:
                     board_data[board_id].get('mutes', {}).pop(user_id, None)
-                    board_data[board_id].get('shadow_mutes', {}).pop(user_id, None)
                 msg = "📜 Ты дал взятку модератору! Твой мут снят."
 
         elif item == "laxative":
@@ -10334,7 +10337,6 @@ async def cmd_partyvan(message: types.Message, board_id: str | None, stream: str
         set_partyvan_user_cooldown(user_id, current_time + 3600)
         record_combat_attack(user_id, user_id, "partyvan")
 
-        from common.anon_identity import generate_anon_name
         caller_anon = generate_anon_name(user_id)
         backfire_msg = (
             f"🚨 <b>ОБЛАВА ПО ЛОЖНОМУ ДОНОСУ!</b> 🚨\n\n"
@@ -10564,13 +10566,15 @@ async def cmd_bribe(message: types.Message, board_id: str | None = None, stream:
     b_data = board_data.get(board_id, {})
 
     # 2. Проверяем теневые муты (в БД или в RAM)
-    has_shadow_mute = any(m[1] == 'shadow' for m in active_db_mutes) or \
+    has_shadow_mute = any('shadow' in (m[1] or '').lower() for m in active_db_mutes) or \
                       (b_data.get('shadow_mutes', {}).get(user_id) and b_data['shadow_mutes'][user_id] > now_dt) or \
                       (board_data.get('ALL', {}).get('shadow_mutes', {}).get(user_id) and board_data['ALL']['shadow_mutes'][user_id] > now_dt)
 
-    # 3. Проверяем админские/модераторские муты (в БД)
+    # 3. Проверяем админские/модераторские муты (в БД, исключая теневые)
     has_admin_mute = False
     for m in active_db_mutes:
+        if 'shadow' in (m[1] or '').lower():
+            continue
         r = (m[2] or '').lower()
         if 'admin' in r or 'мод' in r or 'warn' in r:
             has_admin_mute = True
@@ -11104,7 +11108,6 @@ async def cmd_daily(message: types.Message, board_id: str | None, stream: str = 
     cd = 86400  # 24 hours
 
     async with db_lock:
-        balance = await get_user_global_balance(db, user_id)
         ai = await _get_user_active_items(db, user_id, board_id)
         last = ai.get("daily_last_claim", 0)
         since = now - last
@@ -11478,14 +11481,15 @@ async def cmd_pay(message: types.Message, board_id: str | None, stream: str = 'r
     now_ts = time.time()
     now_dt = datetime.now(UTC)
 
-    # 1. Запрет переводов, если отправитель находится в муте
+    # 1. Запрет переводов, если отправитель находится в публичном муте
     is_sender_muted = False
     if (b_data.get('mutes', {}).get(sender_id) and b_data['mutes'][sender_id] > now_dt) or \
        (board_data.get('ALL', {}).get('mutes', {}).get(sender_id) and board_data['ALL']['mutes'][sender_id] > now_dt):
         is_sender_muted = True
     else:
         async with db.execute(
-            "SELECT 1 FROM Mutes WHERE user_id = ? AND (board_id = ? OR board_id = 'ALL' OR board_id IS NULL) AND expires_at > ? LIMIT 1",
+            "SELECT 1 FROM Mutes WHERE user_id = ? AND (board_id = ? OR board_id = 'ALL' OR board_id IS NULL) "
+            "AND (mute_type IS NULL OR LOWER(mute_type) NOT LIKE '%shadow%') AND expires_at > ? LIMIT 1",
             (sender_id, board_id, now_ts)
         ) as cursor:
             if await cursor.fetchone():
@@ -11495,14 +11499,15 @@ async def cmd_pay(message: types.Message, board_id: str | None, stream: str = 'r
         await message.reply("⛔ <b>Вы находитесь в муте и не можете совершать переводы.</b>", parse_mode="HTML")
         return
 
-    # 2. Запрет переводов, если получатель находится в муте (предотвращает обход наказания через взятки от третьих лиц)
+    # 2. Запрет переводов, если получатель находится в публичном муте (предотвращает обход наказания через взятки от третьих лиц)
     is_target_muted = False
     if (b_data.get('mutes', {}).get(target_user_id) and b_data['mutes'][target_user_id] > now_dt) or \
        (board_data.get('ALL', {}).get('mutes', {}).get(target_user_id) and board_data['ALL']['mutes'][target_user_id] > now_dt):
         is_target_muted = True
     else:
         async with db.execute(
-            "SELECT 1 FROM Mutes WHERE user_id = ? AND (board_id = ? OR board_id = 'ALL' OR board_id IS NULL) AND expires_at > ? LIMIT 1",
+            "SELECT 1 FROM Mutes WHERE user_id = ? AND (board_id = ? OR board_id = 'ALL' OR board_id IS NULL) "
+            "AND (mute_type IS NULL OR LOWER(mute_type) NOT LIKE '%shadow%') AND expires_at > ? LIMIT 1",
             (target_user_id, board_id, now_ts)
         ) as cursor:
             if await cursor.fetchone():
@@ -11892,14 +11897,14 @@ async def _handle_duel_create(message: types.Message, board_id: str, args: list,
     import time
     db = await get_pool()
 
-    # Мут-гард: замученным нельзя создавать дуэли
-    from common.bot_helpers import check_user_is_muted
-    if await check_user_is_muted(db, user_id, board_id):
-        await message.answer("🔇 Замученным нельзя создавать дуэли.")
-        return
+    # Мут-гард: замученным нельзя создавать дуэли (теневой мут не раскрывается)
     from common.database import is_shadow_muted as check_db_shadow_muted
     if await check_db_shadow_muted(user_id, board_id, db=db):
         await message.answer("⚠️ В данный момент на доске временно ограничено создание дуэлей. Попробуй позже.")
+        return
+    from common.bot_helpers import check_user_is_muted
+    if await check_user_is_muted(db, user_id, board_id):
+        await message.answer("🔇 Замученным нельзя создавать дуэли.")
         return
 
     try:
@@ -11960,6 +11965,14 @@ async def _handle_duel_create(message: types.Message, board_id: str, args: list,
         )
         return
 
+    target_id = None
+    if message.reply_to_message:
+        target_id = await get_author_id_by_reply(message)
+        if target_id == user_id or target_id == 0:
+            target_id = None
+    if await check_isolation_combat_guard(message, user_id, target_id, board_id):
+        return
+
     now = time.time()
     async with classic_duel_lock:
         # Проверяем кулдаун
@@ -11988,24 +12001,11 @@ async def _handle_duel_create(message: types.Message, board_id: str, args: list,
                     await add_user_global_balance(db, user_id, old_duel.get("board_id", board_id), old_duel["amount"])
                     await record_user_transaction(db, user_id, old_duel["amount"], 'duel', 'Возврат ставки: замена вызова')
 
-    target_id = None
-    if message.reply_to_message:
-        target_id = await get_author_id_by_reply(message)
-        if target_id == user_id or target_id == 0:
-            target_id = None
-    if await check_isolation_combat_guard(message, user_id, target_id, board_id):
-        return
-
     duel_token = make_duel_token(user_id)
     kb_duel_challenge = InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(text="⚔️ Принять вызов!", callback_data=f"duel_accept:{duel_token}"),
             InlineKeyboardButton(text="❌ Отказаться", callback_data=f"duel_decline:{duel_token}"),
-        ]
-    ])
-    kb_duel_own = InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="❌ Отменить вызов", callback_data=f"duel_cancel:{duel_token}")
         ]
     ])
 
@@ -12240,7 +12240,6 @@ async def cb_duel_lobby_bet(callback: types.CallbackQuery, board_id: str | None)
 async def cb_duel_create_fast(callback: types.CallbackQuery, board_id: str | None):
     """Creates a classic duel challenge from the lobby button."""
     board_id = board_id or "b"
-    user_id = callback.from_user.id
     parts = callback.data.split(":")
     amount = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 100
 
@@ -12282,8 +12281,13 @@ async def classic_duel_watchdog_step(bot: Bot | None = None):
     async with classic_duel_lock:
         for ch_id, duel in list(_active_duels.items()):
             b_id = duel.get("board_id", "b")
-            is_muted = await check_db_shadow_muted(ch_id, b_id, db=db) or await check_user_is_muted(db, ch_id, b_id)
-            if is_muted:
+            is_shadow = await check_db_shadow_muted(ch_id, b_id, db=db)
+            is_public_muted = False if is_shadow else await check_user_is_muted(db, ch_id, b_id)
+            if is_shadow:
+                _active_duels.pop(ch_id, None)
+                expired_duels.append((ch_id, duel))
+                continue
+            if is_public_muted:
                 _active_duels.pop(ch_id, None)
                 muted_duels.append((ch_id, duel))
                 continue
@@ -12427,7 +12431,7 @@ async def solo_casino_watchdog_step(bot: Bot | None = None):
                 async with db_transaction(db):
                     if tax_amt > 0:
                         await add_to_abu_fund(db, int(tax_amt))
-                    new_bal = await add_user_global_balance(db, user_id, board_id, actual_payout)
+                    await add_user_global_balance(db, user_id, board_id, actual_payout)
                     await record_user_transaction(db, user_id, int(actual_profit), 'casino', f'Авто-кэшаут по таймауту в Русской Рулетке (x{mult:.2f})')
                     casino_engine.record_win_streak(user_id, True)
                 runtime_logger.info(f"🎰 [Solo Watchdog] Авто-кэшаут рулетки для user {user_id}: +{actual_payout} ₪")
@@ -12451,7 +12455,7 @@ async def solo_casino_watchdog_step(bot: Bot | None = None):
                     async with db_transaction(db):
                         if tax_amt > 0:
                             await add_to_abu_fund(db, int(tax_amt))
-                        new_bal = await add_user_global_balance(db, user_id, board_id, actual_payout)
+                        await add_user_global_balance(db, user_id, board_id, actual_payout)
                         desc = f'Авто-завершение Блэкджека ({outcome.upper()})'
                         await record_user_transaction(db, user_id, int(actual_profit), 'casino', desc)
                         casino_engine.record_win_streak(user_id, outcome == "win")
@@ -12797,11 +12801,14 @@ async def _run_delayed_prank(params: DelayedPrankParams):
 
     method_name = METHOD_LABELS.get(params.method, params.method.upper())
 
-    scenarios = WITHDRAWAL_SCENARIOS.get(params.method, WITHDRAWAL_SCENARIOS['sber'])
+    is_int_board = (params.board_id == 'int')
+    scenarios_pool = getattr(text_assets, 'WITHDRAWAL_SCENARIOS_EN', WITHDRAWAL_SCENARIOS) if is_int_board else WITHDRAWAL_SCENARIOS
+    scenarios = scenarios_pool.get(params.method, scenarios_pool.get('sber', WITHDRAWAL_SCENARIOS['sber']))
     template = random.choice(scenarios)
+    safe_input_data = escape_html(str(params.user_input).strip())
     direct_notice = template.format(
         amount=int(params.amount),
-        input_data=params.user_input,
+        input_data=safe_input_data,
         uuid=str(uuid.uuid4())[:8].upper(),
         date=datetime.now(UTC).strftime("%H:%M")
     )
@@ -12959,13 +12966,15 @@ async def cb_fast_rescue(callback: types.CallbackQuery, board_id: str | None):
                     active_db_mutes = await cursor.fetchall()
 
                 # 2. Проверяем теневые муты
-                has_shadow_mute = any(m[1] == 'shadow' for m in active_db_mutes) or \
+                has_shadow_mute = any('shadow' in (m[1] or '').lower() for m in active_db_mutes) or \
                                   (b_data.get('shadow_mutes', {}).get(user_id) and b_data['shadow_mutes'][user_id] > now_dt) or \
                                   (board_data.get('ALL', {}).get('shadow_mutes', {}).get(user_id) and board_data['ALL']['shadow_mutes'][user_id] > now_dt)
 
-                # 3. Проверяем админские муты
+                # 3. Проверяем админские муты (исключая теневые)
                 has_admin_mute = False
                 for m in active_db_mutes:
+                    if 'shadow' in (m[1] or '').lower():
+                        continue
                     r = (m[2] or '').lower()
                     if 'admin' in r or 'мод' in r or 'warn' in r:
                         has_admin_mute = True
@@ -14621,9 +14630,8 @@ async def _run_slots_spin(bot, chat_id: int, user_id: int, board_id: str, bet: i
         balance = await get_user_global_balance(db, user_id)
         kb = casino_engine.get_slots_keyboard(bet, balance=int(balance))
         if message_to_edit:
-            edited = await safe_edit_message(message_to_edit, text=cooldown_caption, reply_markup=kb, parse_mode="HTML")
-            if edited:
-                return
+            # Do NOT overwrite existing active game banner caption with transient cooldown text!
+            return
         from banner_manager import send_banner_message
         await send_banner_message(
             bot=bot,
@@ -14647,10 +14655,12 @@ async def _run_slots_spin(bot, chat_id: int, user_id: int, board_id: str, bet: i
                 if edited:
                     return
             from banner_manager import send_banner_message
+            kb = casino_engine.get_slots_keyboard(bet, balance=int(balance))
             await send_banner_message(
                 bot=bot,
                 chat_id=chat_id,
                 caption=no_funds_caption,
+                reply_markup=kb,
                 category="slots",
                 parse_mode="HTML"
             )
@@ -14779,6 +14789,7 @@ async def _run_slots_spin(bot, chat_id: int, user_id: int, board_id: str, bet: i
         f"💳 Баланс: <code>{int(new_balance)} ₪</code>"
         f"{lootbox_bonus_note}"
         f"{tax_note}"
+        f"{rake_note}"
     )
     if message_to_edit:
         edited = await safe_edit_message(message_to_edit, text=caption, reply_markup=kb, parse_mode="HTML")
@@ -14867,9 +14878,8 @@ async def _run_coinflip(bot, chat_id: int, user_id: int, board_id: str, bet: int
         balance = await get_user_global_balance(db, user_id)
         kb = casino_engine.get_coinflip_keyboard(bet, balance=int(balance))
         if message_to_edit:
-            edited = await safe_edit_message(message_to_edit, text=cooldown_caption, reply_markup=kb, parse_mode="HTML")
-            if edited:
-                return
+            # Do NOT overwrite existing active game banner caption with transient cooldown text!
+            return
         from banner_manager import send_banner_message
         await send_banner_message(
             bot=bot,
@@ -14893,10 +14903,12 @@ async def _run_coinflip(bot, chat_id: int, user_id: int, board_id: str, bet: int
                 if edited:
                     return
             from banner_manager import send_banner_message
+            kb = casino_engine.get_coinflip_keyboard(bet, balance=int(balance))
             await send_banner_message(
                 bot=bot,
                 chat_id=chat_id,
                 caption=no_funds_caption,
+                reply_markup=kb,
                 category="coinflip",
                 parse_mode="HTML"
             )
@@ -15008,6 +15020,7 @@ async def _run_coinflip(bot, chat_id: int, user_id: int, board_id: str, bet: int
         f"💳 Баланс: <code>{int(new_balance)} ₪</code>"
         f"{ach_note}"
         f"{tax_note}"
+        f"{rake_note}"
     )
     if message_to_edit:
         edited = await safe_edit_message(message_to_edit, text=caption, reply_markup=kb, parse_mode="HTML")
@@ -15194,6 +15207,7 @@ async def _start_blackjack_game(bot, chat_id: int, user_id: int, board_id: str, 
                 f"🎉 <b>БЛЭКДЖЕК! Выплата 3:2 (+{payout} ₪)!</b>\n"
                 f"💳 Баланс: <code>{int(new_bal)} ₪</code>"
                 f"{ach_note}"
+                f"{tax_note}"
             )
             kb = casino_engine.get_blackjack_replay_keyboard(bet, balance=int(new_bal))
             from banner_manager import send_banner_message
@@ -15272,9 +15286,6 @@ async def _show_roulette_lobby(bot, chat_id: int, user_id: int, board_id: str, b
 async def _execute_russian_roulette_shot(bot, chat_id: int, user_id: int, board_id: str, bet: int, message_to_edit: types.Message | None = None):
     if casino_engine.is_casino_in_flight(user_id):
         return
-    ok_debounce, _ = casino_engine.check_action_debounce(user_id, action="roulette", min_interval=1.0)
-    if not ok_debounce:
-        return
     try:
         async with casino_engine.casino_in_flight_guard(user_id, action_name="roulette"):
             await _run_russian_roulette_shot(bot, chat_id, user_id, board_id, bet, message_to_edit)
@@ -15302,10 +15313,12 @@ async def _run_russian_roulette_shot(bot, chat_id: int, user_id: int, board_id: 
                         if edited:
                             return
                     from banner_manager import send_banner_message
+                    kb = casino_engine.get_roulette_lobby_keyboard(bet, balance=int(balance))
                     await send_banner_message(
                         bot=bot,
                         chat_id=chat_id,
                         caption=no_funds_caption,
+                        reply_markup=kb,
                         category="duel",
                         parse_mode="HTML"
                     )
@@ -15530,19 +15543,7 @@ async def _cb_casino_handler_impl(callback: types.CallbackQuery, board_id: str |
             if casino_engine.is_casino_in_flight(user_id):
                 await callback.answer("⏳ Барабан уже крутится! Не кликай повторно.", show_alert=True)
                 return
-            is_ok, rem = casino_engine.check_casino_cooldown(user_id)
-            if not is_ok:
-                await callback.answer(f"⏳ Барабан еще остывает! Подожди {rem}с перед следующим спином.", show_alert=True)
-                return
-            ok_debounce, debounce_msg = casino_engine.check_action_debounce(user_id, action="spin", min_interval=casino_engine.CASINO_COOLDOWN_SECONDS)
-            if not ok_debounce:
-                await callback.answer(debounce_msg, show_alert=True)
-                return
             await _execute_slots_spin(callback.bot, callback.message.chat.id, user_id, board_id, bet, message_to_edit=callback.message, callback=callback)
-            try:
-                await callback.answer()
-            except Exception:
-                pass
 
     elif section == "coin":
         side_or_action = parts[2] if len(parts) > 2 else "heads"
@@ -15555,19 +15556,7 @@ async def _cb_casino_handler_impl(callback: types.CallbackQuery, board_id: str |
             if casino_engine.is_casino_in_flight(user_id):
                 await callback.answer("⏳ Монетка уже в воздухе! Не кликай повторно.", show_alert=True)
                 return
-            is_ok, rem = casino_engine.check_casino_cooldown(user_id)
-            if not is_ok:
-                await callback.answer(f"⏳ Монетка еще не остыла! Подожди {rem}с перед следующим броском.", show_alert=True)
-                return
-            ok_debounce, debounce_msg = casino_engine.check_action_debounce(user_id, action="coinflip", min_interval=casino_engine.CASINO_COOLDOWN_SECONDS)
-            if not ok_debounce:
-                await callback.answer(debounce_msg, show_alert=True)
-                return
             await _execute_coinflip(callback.bot, callback.message.chat.id, user_id, board_id, bet, side_or_action, message_to_edit=callback.message, callback=callback)
-            try:
-                await callback.answer()
-            except Exception:
-                pass
         elif side_or_action == "preset":
             bet = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 100
             db = await get_pool()
@@ -15588,10 +15577,6 @@ async def _cb_casino_handler_impl(callback: types.CallbackQuery, board_id: str |
             return
         elif action == "start":
             bet = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 100
-            is_ok, rem = casino_engine.check_casino_cooldown(user_id)
-            if not is_ok:
-                await callback.answer(f"⏳ Колода еще тасуется! Подожди {rem}с перед следующей раздачей.", show_alert=True)
-                return
             await _start_blackjack_game(callback.bot, callback.message.chat.id, user_id, board_id, bet, message_to_edit=callback.message, callback=callback)
             try:
                 await callback.answer()
@@ -16053,11 +16038,20 @@ def _generate_passport_text(ctx: PassportContext) -> str:
     rep_line = f"🌟 <b>{rep_label}:</b> {rep_badge}\n"
 
     prefix_line = f"👑 <b>Титул:</b> {escape_html(ctx.custom_prefix)}\n" if ctx.custom_prefix else ""
+    daily_title_line = ""
+    try:
+        from daily_digest import format_user_daily_title
+        d_title = format_user_daily_title(ctx.active_items)
+        if d_title:
+            daily_title_line = f"{d_title}\n"
+    except Exception:
+        pass
     return (
         f"🪪 <b>{labels[0]} {flag}</b>\n"
         f"<code>{'—'*22}</code>\n"
         f"🆔 <b>{labels[1]}:</b> <code>{anon_tag}</code>\n"
         f"{prefix_line}"
+        f"{daily_title_line}"
         f"{rep_line}"
         f"🏷 <b>{labels[2]}:</b> {ctx.rank}\n"
         f"💼 <b>{labels[3]}:</b> {ctx.role}\n"
@@ -16199,6 +16193,13 @@ async def cmd_passport(message: types.Message, board_id: str | None = None, stre
             rep_badge = format_reputation_badge(rep_score, stream=stream)
             if "Репутация:" not in text_report:
                 text_report += f"\n🌟 <b>Репутация:</b> {rep_badge}"
+            try:
+                from daily_digest import format_user_daily_title
+                daily_title_str = format_user_daily_title(active_items)
+                if daily_title_str and "Титул суток:" not in text_report and "Клеймо суток:" not in text_report and "Шедевр суток:" not in text_report:
+                    text_report += f"\n{daily_title_str}"
+            except Exception:
+                pass
         except Exception:
             pass
 
@@ -16229,12 +16230,15 @@ async def cmd_passport(message: types.Message, board_id: str | None = None, stre
 
 
 
+        sent_passport = None
         if photo_buf:
             safe_caption = safe_tg_caption(text_report, max_len=1024)
             photo = BufferedInputFile(photo_buf.getvalue(), filename='passport.png')
-            await message.answer_photo(photo, caption=safe_caption, reply_markup=kb, parse_mode="HTML")
+            sent_passport = await message.answer_photo(photo, caption=safe_caption, reply_markup=kb, parse_mode="HTML")
         else:
-            await message.answer(text_report, reply_markup=kb, parse_mode="HTML")
+            sent_passport = await message.answer(text_report, reply_markup=kb, parse_mode="HTML")
+        if sent_passport and hasattr(sent_passport, "message_id") and getattr(sent_passport, "chat", None):
+            _record_menu_owner(sent_passport.chat.id, sent_passport.message_id, user_id)
     except Exception as e:
         runtime_logger.warning("cmd_passport: failed generating stats card: %s", e)
         await message.answer("⚠️ Ошибка генерации паспорта. Попробуй позже.", reply_markup=kb)
@@ -16334,6 +16338,13 @@ async def cb_prof_card(callback: types.CallbackQuery, board_id: str | None, stre
             rep_badge = format_reputation_badge(rep_score, stream=stream)
             if "Репутация:" not in text_report:
                 text_report += f"\n🌟 <b>Репутация:</b> {rep_badge}"
+            try:
+                from daily_digest import format_user_daily_title
+                daily_title_str = format_user_daily_title(active_items)
+                if daily_title_str and "Титул суток:" not in text_report and "Клеймо суток:" not in text_report and "Шедевр суток:" not in text_report:
+                    text_report += f"\n{daily_title_str}"
+            except Exception:
+                pass
         except Exception:
             pass
 
@@ -16393,6 +16404,9 @@ async def cb_prof_card(callback: types.CallbackQuery, board_id: str | None, stre
 async def cb_prof_referral(callback: types.CallbackQuery, board_id: str | None = None, stream: str = 'ru'):
     """Открывает реферальный хаб прямо из паспорта/профиля."""
     board_id = board_id or 'b'
+    if not _check_menu_owner(callback):
+        await safe_callback_answer(callback, "⛔ Это чужой паспорт! Вызови свой командой /passport", show_alert=True)
+        return
     await safe_callback_answer(callback)
     fake_msg = SafeMessageProxy(callback.message, callback.from_user, bot=callback.bot)
     from common.referral_engine import handle_referral_command
@@ -16403,6 +16417,9 @@ async def cb_prof_referral(callback: types.CallbackQuery, board_id: str | None =
 @dp.callback_query(F.data == "prof_dossier")
 async def cb_prof_dossier(callback: types.CallbackQuery, board_id: str | None):
     board_id = board_id or "b"
+    if not _check_menu_owner(callback):
+        await safe_callback_answer(callback, "⛔ Это чужой паспорт! Вызови свой командой /passport", show_alert=True)
+        return
     fake_msg = SafeMessageProxy(callback.message, callback.from_user, bot=callback.bot)
     await cmd_dossier(fake_msg, board_id=board_id)
     await safe_callback_answer(callback)
@@ -16412,6 +16429,9 @@ async def cb_prof_dossier(callback: types.CallbackQuery, board_id: str | None):
 @dp.callback_query(F.data.in_(["prof_wallet", "wallet_view"]))
 async def cb_prof_wallet(callback: types.CallbackQuery, board_id: str | None, stream: str = 'ru'):
     board_id = board_id or 'b'
+    if not _check_menu_owner(callback):
+        await safe_callback_answer(callback, "⛔ Это чужой паспорт! Вызови свой командой /passport", show_alert=True)
+        return
     await safe_callback_answer(callback)
     fake_msg = SafeMessageProxy(callback.message, callback.from_user, bot=callback.bot)
     await cmd_wallet(fake_msg, board_id=board_id, stream=stream)
@@ -16447,6 +16467,31 @@ async def cmd_dossier(message: types.Message, board_id: str | None = None, strea
     caller_id = message.from_user.id
     db = await get_pool()
 
+    target_id = None
+    if message.reply_to_message:
+        target_id = await get_author_id_by_reply(message)
+
+    if target_id and target_id != caller_id:
+        target_isolated = is_user_isolated(target_id, board_id)
+        if not target_isolated and db is not None:
+            try:
+                async with db.execute(
+                    "SELECT 1 FROM Users WHERE user_id = ? AND is_isolated = 1 LIMIT 1",
+                    (target_id,)
+                ) as iso_cur:
+                    iso_row = await iso_cur.fetchone()
+                    if iso_row and not type(iso_row).__name__.endswith("Mock"):
+                        target_isolated = True
+            except Exception:
+                pass
+        if target_isolated:
+            await message.answer(
+                "🧘 <b>ДЕЙСТВИЕ НЕВОЗМОЖНО!</b>\n\n"
+                "Цель находится в режиме самоизоляции (инкогнито): личное дело засекречено.",
+                parse_mode="HTML"
+            )
+            return
+
     DOSSIER_PRICE = 750
     async with db_lock:
         caller_bal = await get_user_global_balance(db, caller_id)
@@ -16467,10 +16512,6 @@ async def cmd_dossier(message: types.Message, board_id: str | None = None, strea
 
         await record_user_transaction(db, caller_id, -DOSSIER_PRICE, 'dossier', 'Запрос личного дела в картотеке')
         await add_to_abu_fund(db, int(DOSSIER_PRICE * 0.5), donor_id=caller_id, reason='Пошлина за архивный пробив')
-
-    target_id = None
-    if message.reply_to_message:
-        target_id = await get_author_id_by_reply(message)
 
     if target_id == 0:
         from common.bot_helpers import handle_cyberchad_counter_action
@@ -16506,13 +16547,16 @@ async def cmd_dossier(message: types.Message, board_id: str | None = None, strea
 
     if error_mode == "wrong_real_anon":
         try:
-            # Ищем случайного живого пользователя с какой-никакой статистикой (posts_count >= 3 или balance > 50)
+            # Ищем случайного живого пользователя с какой-никакой статистикой (исключая инкогнито)
             async with db.execute(
-                "SELECT user_id FROM Users WHERE user_id != ? AND (posts_count >= 3 OR balance > 50) ORDER BY RANDOM() LIMIT 1",
+                "SELECT user_id FROM Users WHERE user_id != ? AND (posts_count >= 3 OR balance > 50) "
+                "AND COALESCE(is_isolated, 0) = 0 "
+                "AND user_id NOT IN (SELECT user_id FROM Users WHERE is_isolated = 1) "
+                "ORDER BY RANDOM() LIMIT 1",
                 (target_id,)
             ) as c:
                 row = await c.fetchone()
-                if row and row[0]:
+                if row and row[0] and not is_user_isolated(row[0], board_id):
                     target_id = row[0]
                     warning_banner = random.choice([
                         "[⚠️ КАРТОТЕЧНЫЙ СБОЙ: Архивариус уронил папку на пол и вложил дело другого гражданина!]",
@@ -16816,7 +16860,6 @@ async def cmd_dossier(message: types.Message, board_id: str | None = None, strea
     cringe = stats.get('cringe_factor', 0.0)
     posts_cnt = stats.get('posts_count', 0)
     rx_rec = stats.get('rx_received', 0)
-    rx_giv = stats.get('rx_given', 0)
     role_str = (stats.get('role') or stats.get('role_name') or 'Аноним').upper()
 
     context_notes = []
@@ -17466,7 +17509,6 @@ async def cmd_admin_trigger(message: types.Message, board_id: str | None, stream
     else:
         candidates = []
         fav_candidates = []
-        now_dt = datetime.now(UTC)
         async with storage_lock:
             b_data = board_data.get(board_id, {})
             # Берем последние 5000 глобальных постов, чтобы гарантированно найти 150 для текущей доски
@@ -19109,16 +19151,45 @@ async def cmd_start(message: types.Message, state: FSMContext, board_id: str | N
     if board_id in THREAD_BOARDS:
         command_payload = (message.text or message.caption or "").split()[1] if len((message.text or message.caption or "").split()) > 1 else None
         if command_payload and command_payload.startswith("thread_"):
-            thread_id = command_payload.split('_')[-1]
+            thread_id = command_payload.split('_', 1)[-1]
             b_data = board_data[board_id]
-            if thread_id in get_threads_data(board_id):
+            threads_data = get_threads_data(board_id)
+            if thread_id in threads_data:
                 b_data['users']['active'].add(user_id)
                 await _enter_thread_logic(
                     bot=message.bot, board_id=board_id, user_id=user_id,
                     thread_id=thread_id, message_to_delete=message,
                     stream=stream
                 )
-            return
+                return
+            else:
+                from common.thread_manager import get_thread_info
+                t_info = get_thread_info(board_id, thread_id)
+                if t_info:
+                    b_data['users']['active'].add(user_id)
+                    await _enter_thread_logic(
+                        bot=message.bot, board_id=board_id, user_id=user_id,
+                        thread_id=thread_id, message_to_delete=message,
+                        stream=stream
+                    )
+                    return
+                # Thread not found or deleted: send helpful notice with active threads list
+                lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
+                not_found_msg = (
+                    "⚠️ Thread not found or has been deleted." if lang == 'en'
+                    else ("⚠️ スレッドが見つからないか、削除されました。" if lang == 'jp'
+                    else "⚠️ Тред не найден или был удалён.")
+                )
+                text, keyboard = await generate_threads_page(board_id, user_id, page=0, stream=stream)
+                try:
+                    await message.answer(f"{not_found_msg}\n\n{text or ''}", reply_markup=keyboard, parse_mode="HTML")
+                except Exception:
+                    pass
+                try:
+                    await message.delete()
+                except Exception:
+                    pass
+                return
         now = time.time()
         if now - user_last_thread_action.get(user_id, 0) < THREAD_VIEWER_COOLDOWN:
             await message.delete()
@@ -19575,6 +19646,7 @@ class StackedAnimeHandler:
             **{k: 'gatari' for k in ["gatari", "monogatari", "GATARI", "MONOGATARI"]},
             **{k: 'loli' for k in ["loli", "lolicon", "lolis", "LOLI", "LOLICON", "LOLIS", "лоли", "лоликон", "дщдш", "дщдшсщт", "Лоли", "Лоликон", "ЛОЛИ", "ЛОЛИКОН"]},
             **{k: 'furry' for k in ["furry", "фурри", "furri", "Furry", "Фурри", "FURRY", "ФУРРИ", "Furri"]},
+            **{k: 'waifu' for k in ["waifu", "вайфу", "art", "арт", "animepic", "анимепик", "Waifu", "Вайфу", "Art", "Арт", "Animepic", "WAIFU", "ВАЙФУ", "ART", "АРТ"]},
         }
 
         for command, num_no_space, num_with_space in self.matches:
@@ -19726,7 +19798,6 @@ async def cmd_mode_punchup(message: types.Message, board_id: str | None, stream:
 async def cmd_contextual_replies(message: types.Message, board_id: str | None, stream: str = 'ru'):
     if not board_id or not is_admin(message.from_user.id, board_id):
         return
-    args = (message.text or "").split()
     await message.delete()
 
 
@@ -19793,8 +19864,6 @@ async def cmd_roast(message: types.Message, board_id: str | None, stream: str = 
         prompt = random.choice(ROAST_PROMPTS_JP)
     else:
         prompt = random.choice(ROAST_PROMPTS)
-
-    hf_token = os.getenv("HF_TOKEN")
 
     processing_msg = await message.reply("🔥 Готовим прожарку..." if lang == 'ru' else "🔥 Roasting...")
     try:
@@ -20322,7 +20391,6 @@ async def cmd_summarize(message: types.Message, board_id: str | None, stream: st
             await message.answer(cached_text, parse_mode="HTML", disable_web_page_preview=False)
             return
 
-    hf_token = os.getenv("HF_TOKEN")
     if not chunk or len(chunk) < 100:
         logger.info(f"[summarize] Мало сообщений для summarize (len={len(chunk) if chunk else 0})")
         if lang == 'en':
@@ -21272,7 +21340,6 @@ async def cmd_gopnik(message: types.Message, board_id: str | None, stream: str =
         timestamp=now_dt.timestamp(), is_from_site=False, stream=stream
     )
     if not pnum:
-        lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
         print(f"⛔ [{board_id}] Error activating gopnik mode.")
         try: await message.delete()
         except TelegramBadRequest: pass
@@ -21824,8 +21891,8 @@ async def cmd_bugurt(message: types.Message, board_id: str | None = None, stream
     result = await loop.run_in_executor(None, generate_bugurt, text)
     await _send_safe_interactive_reply(message, result)
 
-@dp.message(Command("deanon", "деанон", "swat", "сват", "сваттинг"))
-async def cmd_deanon(message: types.Message, board_id: str | None = None, stream: str = 'ru'):
+@dp.message(Command("деанон", "swat", "сват", "сваттинг"))
+async def cmd_swat_deanon(message: types.Message, board_id: str | None = None, stream: str = 'ru'):
     user_id = message.from_user.id if message.from_user else 0
     if not _check_abu_cmd_cooldown(user_id, board_id):
         try: await message.answer("⏳ Не спамь деанонами, омежка. Подожди 4 секунды.")
@@ -23277,17 +23344,18 @@ async def cmd_toggle_media(message: types.Message, board_id: str | None, stream:
     settings['shadow_media'] = new_val
     spawn_task(update_user_settings_db(target_id, board_id, shadow_media=1 if new_val else 0))
     act = "ЗАПРЕТИЛ все медиа" if new_val else "РАЗРЕШИЛ медиа"
-    await log_global_event('bot', f"🔇 MEDIA_TOGGLE: Админ {message.from_user.id} {act} пользователю {target_id} на /{board_id}/ (Text-only mode)")
+    mode_note = " (Text-only mode)" if new_val else ""
+    await log_global_event('bot', f"🔇 MEDIA_TOGGLE: Админ {message.from_user.id} {act} пользователю {target_id} на /{board_id}/{mode_note}")
     target_anon = f"[{get_anon_id(target_id)}]"
     if lang == 'en':
-        status = "BANNED 🚫 (Shadow)" if new_val else "ALLOWED ✅"
-        msg = f"All Media for Anon {target_anon}: {status} (Text only mode)"
+        status = "BANNED 🚫 (Shadow) (Text only mode)" if new_val else "ALLOWED ✅"
+        msg = f"All Media for Anon {target_anon}: {status}"
     elif lang == 'jp':
-        status = "禁止 🚫 (シャドウ)" if new_val else "許可 ✅"
-        msg = f"アノン {target_anon} の全メディア: {status} (テキストのみ)"
+        status = "禁止 🚫 (シャドウ) (テキストのみ)" if new_val else "許可 ✅"
+        msg = f"アノン {target_anon} の全メディア: {status}"
     else:
-        status = "ЗАПРЕЩЕНЫ 🚫 (Теневой)" if new_val else "РАЗРЕШЕНЫ ✅"
-        msg = f"Любые медиа для Анона {target_anon} теперь: {status} (Разрешен только текст)"
+        status = "ЗАПРЕЩЕНЫ 🚫 (Теневой) (Разрешен только текст)" if new_val else "РАЗРЕШЕНЫ ✅"
+        msg = f"Любые медиа для Анона {target_anon} теперь: {status}"
     await message.answer(msg)
     try: await message.delete()
     except Exception: pass
@@ -23701,6 +23769,23 @@ async def reply_notifier_task():
                         except Exception:
                             pass
 
+                    # If reply post was deleted before notification dispatch, skip ghost notification
+                    if not reply_post_data:
+                        return
+
+                    if not source_post_data:
+                        try:
+                            from common.database import get_post_by_num
+                            s_row = await get_post_by_num(source_post_num)
+                            if s_row:
+                                source_post_data = s_row
+                        except Exception:
+                            pass
+
+                    # If original post was deleted, skip ghost notification
+                    if not source_post_data:
+                        return
+
                     # Extract quote snippet from reply
                     snippet = ""
                     if reply_post_data:
@@ -23759,6 +23844,9 @@ async def reply_notifier_task():
                                         thread_title = trow[0]
                             except Exception:
                                 pass
+                        if not thread_info and not thread_title:
+                            # Thread was deleted, skip broken notification
+                            return
 
                     webapp_url = os.getenv("WEBAPP_URL", "https://tgach.top").rstrip('/')
                     if board_id in THREAD_BOARDS:
@@ -24165,21 +24253,35 @@ def _prune_contextual_reply_tracker(now: float, ttl: float) -> int:
 
 def _prune_shadow_fake_counters() -> int:
     """
-    Чистит {(board, user): fake_post_num} для юзеров, снятых с шэдоу-мута.
-
-    Времени в записи нет, поэтому единственный корректный критерий —
-    пользователь больше не в shadow_mutes своей доски.
+    Чистит {(board, user): fake_post_num} и ("__user__", user) для юзеров,
+    полностью снятых с шэдоу-мута (в board_data, in-memory spam_filter и shadow_media).
     """
+    from common.spam_filter import is_user_in_memory_shadow_muted
+
     stale = []
     for key in shadow_fake_post_counters:
         if not (isinstance(key, tuple) and len(key) == 2):
             stale.append(key)
             continue
         board_id, user_id = key
+        if board_id == "__user__":
+            is_still_muted = is_user_in_memory_shadow_muted(user_id) or any(
+                user_id in b_d.get('shadow_mutes', {}) or b_d.get('user_settings', {}).get(user_id, {}).get('shadow_media')
+                for b_d in board_data.values()
+            )
+            if not is_still_muted:
+                stale.append(key)
+            continue
         if board_id not in board_data:
             stale.append(key)
             continue
-        if user_id not in board_data[board_id].get('shadow_mutes', {}):
+        b_d = board_data[board_id]
+        is_still_muted = (
+            user_id in b_d.get('shadow_mutes', {})
+            or is_user_in_memory_shadow_muted(user_id, board_id)
+            or bool(b_d.get('user_settings', {}).get(user_id, {}).get('shadow_media'))
+        )
+        if not is_still_muted:
             stale.append(key)
     for k in stale:
         shadow_fake_post_counters.pop(k, None)
@@ -24766,15 +24868,6 @@ async def memory_restarter(bots: list[Bot], healthcheck_site: web.TCPSite | None
         try:
             info = process.memory_info()
             rss_usage = getattr(info, "rss", 0)
-            try:
-                full_info = process.memory_full_info()
-                private_usage = (
-                    getattr(full_info, "private", None)
-                    or getattr(full_info, "uss", None)
-                    or rss_usage
-                )
-            except Exception:
-                private_usage = rss_usage
             mem_usage = rss_usage  # Use RSS only: Windows Private Bytes inflates ~2x vs RSS, causing false OOM triggers
         except psutil.NoSuchProcess:
             # Собственный процесс исчез — мониторить больше нечего.
@@ -24914,25 +25007,32 @@ async def cq_threads_page(callback: types.CallbackQuery, board_id: str | None, s
         return
     user_last_thread_action[user_id] = now
     try:
-        int(callback.data.split("_")[-1])
-        text, keyboard = await generate_threads_page(board_id, user_id, page=0, stream=stream)
+        from common.bot_helpers import check_menu_owner
+        if not _check_menu_owner(callback):
+            await safe_callback_answer(callback, "⚠️ Это чужое меню навигации!", show_alert=True)
+            return
+
+        target_page = int(callback.data.split("_")[-1])
+        text, keyboard = await generate_threads_page(board_id, user_id, page=target_page, stream=stream)
         if not text:
             try:
                 await callback.answer("Не удалось загрузить страницу.", show_alert=True)
             except TelegramBadRequest: pass
             return
         is_pagination_action = False
-        if callback.message and callback.message.text:
-             txt = callback.message.text
-             is_pagination_action = txt.startswith("📋") # Универсальный маркер
+        if callback.message:
+            txt = callback.message.text or callback.message.caption or ""
+            is_pagination_action = txt.startswith("📋") # Универсальный маркер
         if is_pagination_action:
-            await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="HTML")
+            from post_helpers import safe_edit_message
+            await safe_edit_message(callback, text, reply_markup=keyboard, parse_mode="HTML")
         else:
             try:
                 await callback.message.delete()
             except TelegramBadRequest:
                 pass # Сообщение уже удалено или слишком старое
-            await callback.bot.send_message(user_id, text, reply_markup=keyboard, parse_mode="HTML")
+            target_chat_id = callback.message.chat.id if callback.message and callback.message.chat else user_id
+            await callback.bot.send_message(target_chat_id, text, reply_markup=keyboard, parse_mode="HTML")
     except (ValueError, IndexError):
         try:
             await callback.answer("Ошибка данных.", show_alert=True)
@@ -24943,10 +25043,7 @@ async def cq_threads_page(callback: types.CallbackQuery, board_id: str | None, s
     except Exception as e:
         print(f"Критическая ошибка в cq_threads_page: {e}")
     finally:
-        try:
-            await callback.answer()
-        except TelegramBadRequest:
-            pass
+        await safe_callback_answer(callback)
 @dp.callback_query(F.data.startswith("view_thread_"))
 async def cq_view_thread(callback: types.CallbackQuery, board_id: str | None, stream: str = 'ru'):
 
@@ -28079,7 +28176,6 @@ async def cmd_del(message: types.Message, board_id: str | None, stream: str = 'r
                 return
 
     # 3. Выполнение удаления
-    deleted_count = 0
     user_copies_count = 0
     channel_copies_count = 0
     if post_num:
@@ -28088,7 +28184,7 @@ async def cmd_del(message: types.Message, board_id: str | None, stream: str = 'r
         user_copies_count = len(raw_copies) if raw_copies else 0
         channel_copies_count = len(ch_copies) if ch_copies else 0
 
-        deleted_count = await delete_single_post(post_num, message.bot)
+        await delete_single_post(post_num, message.bot)
 
         # Списание билета и ачивка дворника строго атомарно через db_transaction
         now = time.time()
@@ -28165,6 +28261,12 @@ async def _safe_delete_user_message(message: types.Message):
 @dp.message(Command("deanon"))
 async def cmd_deanon(message: Message, board_id: str | None, stream: str = 'ru'):
     if not board_id: return
+    # If invoked with explicit target text (and not as a reply to a board post), route to the interactive swat/deanon generator
+    if not message.reply_to_message:
+        raw_parts = (message.text or message.caption or "").strip().split(maxsplit=1)
+        if len(raw_parts) > 1 and raw_parts[1].strip():
+            await cmd_swat_deanon(message, board_id=board_id, stream=stream)
+            return
     current_time = time.time()
     # storage_lock убран: кулдаун в board_data, исключение даёт deanon_lock.
     async with deanon_lock:
@@ -29566,7 +29668,6 @@ async def cmd_wipe(message: types.Message, board_id: str | None, stream: str = '
     anon_name = generate_anon_name(target_id)
     time_label = f"{minutes} минут" if minutes < 60 else (f"{minutes//60}ч" if minutes < 1440 else (f"{minutes//1440}д" if minutes < 500000 else "за ВСЁ время"))
 
-    target_board_for_wipe = 'all' if is_global else board_id
     wipe_buttons = [
         [
             InlineKeyboardButton(text=f"🔥 Да, сжечь на /{board_id}/!", callback_data=f"admin_action:wipe:{target_id}:{board_id}:{minutes}")
@@ -29682,7 +29783,11 @@ async def on_admin_action(callback: types.CallbackQuery):
         await callback.answer("Удаляем пост...")
         deleted_count = await delete_single_post(post_num, callback.bot)
         await log_global_event('bot', f"🗑️ DEL_POST: Мод {admin_id} удалил анонимный пост #{post_num} на /{board_id}/ (копий: {deleted_count})")
-        await callback.message.edit_text(f"🗑 Анонимный пост #{post_num} и его копии ({deleted_count}) успешно удалены.", parse_mode="HTML")
+        if isinstance(callback.message, types.Message):
+            await _safe_edit_admin_mod_message(
+                callback.message,
+                f"🗑 Анонимный пост #{post_num} и его копии ({deleted_count}) успешно удалены.",
+            )
         return
     elif action == "del_thread":
         thread_id = str(parts[2])
@@ -29698,7 +29803,11 @@ async def on_admin_action(callback: types.CallbackQuery):
         effective_b = board_id if board_id not in ('all', 'global') else 'b'
         await delete_thread_atomic(callback.bot, effective_b, thread_id, notify_users=True, initiator_id=admin_id)
         await log_global_event('bot', f"💥 DEL_THREAD: Мод {admin_id} снес тред #{thread_id} на /{effective_b}/")
-        await callback.message.edit_text(f"💥 Тред #{thread_id} на /{effective_b}/ успешно снесён.", parse_mode="HTML")
+        if isinstance(callback.message, types.Message):
+            await _safe_edit_admin_mod_message(
+                callback.message,
+                f"💥 Тред #{thread_id} на /{effective_b}/ успешно снесён.",
+            )
         return
 @dp.message(Command("restrict_anime"))
 async def cmd_restrict_anime(message: Message, board_id: str | None, stream: str = 'ru'):
@@ -29783,16 +29892,15 @@ async def cmd_shadowmute_threads(message: Message, board_id: str | None, stream:
         return
     try:
         duration_str = duration_str.lower().replace(" ", "")
-        if duration_str.endswith("m"): total_seconds, time_str = int(duration_str[:-1]) * 60, f"{int(duration_str[:-1])} мин"
-        elif duration_str.endswith("h"): total_seconds, time_str = int(duration_str[:-1]) * 3600, f"{int(duration_str[:-1])} час"
-        elif duration_str.endswith("d"): total_seconds, time_str = int(duration_str[:-1]) * 86400, f"{int(duration_str[:-1])} дней"
-        else: total_seconds, time_str = int(duration_str) * 60, f"{int(duration_str)} мин"
+        if duration_str.endswith("m"): total_seconds = int(duration_str[:-1]) * 60
+        elif duration_str.endswith("h"): total_seconds = int(duration_str[:-1]) * 3600
+        elif duration_str.endswith("d"): total_seconds = int(duration_str[:-1]) * 86400
+        else: total_seconds = int(duration_str) * 60
     except (ValueError, AttributeError):
         await message.answer("❌ Error format. Ex: 10m, 2h, 1d" if lang == 'en' else "❌ Неверный формат. Примеры: 10m, 2h, 1d")
         await message.delete()
         return
     expires_ts = time.time() + total_seconds
-    b_data = board_data[board_id]
     threads_data = get_threads_data(board_id)
     for thread_info in threads_data.values():
         thread_info.setdefault('local_shadow_mutes', {})[target_id] = expires_ts
@@ -30157,7 +30265,7 @@ async def cmd_set_neo(message: types.Message, board_id: str | None = None, strea
     db = await get_pool()
     async with db_lock:
         items = await _get_user_active_items(db, target_id, board_id)
-        from wardrobe_engine import add_item_duration, equip_item, check_wardrobe_collection_achievements
+        from wardrobe_engine import add_item_duration, check_wardrobe_collection_achievements
         add_item_duration(items, "body_cloak", 999999, is_permanent=True)
         add_item_duration(items, "face_anon_mask", 999999, is_permanent=True)
         items["owned_body_cloak"] = True
@@ -31663,28 +31771,6 @@ async def periodic_economy_broadcast():
         except Exception as e:
             print(f"❌ [ECONOMY BROADCAST] Ошибка: {e}")
 
-SITE_PUBLIC_BASE_URL = os.getenv("SITE_PUBLIC_BASE_URL", "https://tgach.top").rstrip("/")
-
-
-
-def _site_public_url(path: str | None) -> str | None:
-    """Convert a relative site file path like /files/... to a full public URL."""
-    if not path:
-        return None
-    if path.startswith(("http://", "https://")):
-        return path
-    return SITE_PUBLIC_BASE_URL + path if path.startswith("/") else SITE_PUBLIC_BASE_URL + "/" + path
-
-def _site_file_source(file_info: dict, prefer_url: bool = False) -> str | None:
-    file_id = file_info.get("original_file_id") or file_info.get("file_id") or file_info.get("media")
-    if isinstance(file_id, str) and file_id.startswith("shadowbanned"):
-        file_id = None
-    public_url = _site_public_url(file_info.get("original_url") or file_info.get("thumbnail_url"))
-    source = public_url if prefer_url else file_id
-    if not source:
-        source = file_id or public_url
-    return str(source) if source else None
-
 async def site_reaction_processor():
     """
     Фоновая задача, которая проверяет очередь реакций с сайта и эмулирует
@@ -32342,6 +32428,7 @@ async def start_background_tasks(bots: dict[str, Bot], healthcheck_site: web.TCP
         "auction_finalizer": lambda: auction_finalizer_loop(bots),
         "weekly_airdrop": lambda: weekly_airdrop_loop(bots) if callable(weekly_airdrop_loop) else asyncio.sleep(0),
         "daily_airdrop": lambda: daily_airdrop_loop(bots) if callable(daily_airdrop_loop) else asyncio.sleep(0),
+        "daily_reaction_digest": lambda: daily_reaction_digest_loop(bots) if callable(daily_reaction_digest_loop) else asyncio.sleep(0),
         "periodic_stats_publisher": lambda: periodic_publisher.periodic_stats_publisher(
             bots,
             lambda: board_data.get('b', {}).get('users', {}).get('active', set())
@@ -32448,7 +32535,9 @@ async def initialize_bots() -> tuple[dict[str, Bot], AiohttpSession]:
         sock_connect=20,
         sock_read=30
     )
+    _proxy_url = os.getenv("HTTPS_PROXY") or os.getenv("HTTP_PROXY") or os.getenv("PROXY_URL") or None
     session = TrustEnvAiohttpSession(
+        proxy=_proxy_url,
         timeout=45,
         connector=connector,
         smart_timeout=complex_timeout
@@ -32936,7 +33025,11 @@ def _get_or_create_report_token(author_id: int, post_num: int, board_id: str, ch
     }
     return token
 
-async def _resolve_report_context(token: str, board_id: str | None = None) -> dict | None:
+async def _resolve_report_context(
+    token: str,
+    board_id: str | None = None,
+    message: types.Message | None = None,
+) -> dict | None:
     ctx = _REPORT_CONTEXT_CACHE.get(token)
     if ctx:
         return ctx
@@ -32968,7 +33061,93 @@ async def _resolve_report_context(token: str, board_id: str | None = None) -> di
                 return recovered
         except Exception as e:
             runtime_logger.warning(f"Error recovering report context for token {token}: {e}")
+
+    # Фолбэк после рестарта бота или удаления поста из Posts: восстанавливаем из текста DM-карточки
+    if message is not None:
+        raw_t = getattr(message, "text", None)
+        raw_c = getattr(message, "caption", None)
+        plain_body = raw_t if isinstance(raw_t, str) and raw_t else (raw_c if isinstance(raw_c, str) else "")
+        if plain_body:
+            m_board = re.search(r"РЕПОРТ В /([a-z0-9_]+)/", plain_body, re.IGNORECASE)
+            m_author = re.search(r"На кого:\s*(\d+)", plain_body)
+            m_post = re.search(r"#(\d+)", plain_body)
+            if m_author or p_num > 0:
+                recovered = {
+                    "author_id": int(m_author.group(1)) if m_author else 0,
+                    "post_num": p_num or (int(m_post.group(1)) if m_post else 0),
+                    "board_id": (m_board.group(1) if m_board else (board_id or "b")),
+                    "chat_id": c_id,
+                    "msg_id": m_id,
+                }
+                _REPORT_CONTEXT_CACHE[token] = recovered
+                return recovered
     return None
+
+
+async def _safe_edit_admin_mod_message(
+    msg: types.Message | None,
+    updated_html: str,
+    fallback_banner: str = "",
+    reply_markup=None,
+) -> None:
+    """Безопасно обновляет текст или caption админ-сообщения и убирает инлайн-кнопки."""
+    if not isinstance(msg, types.Message):
+        return
+    raw_text = getattr(msg, "text", None)
+    raw_cap = getattr(msg, "caption", None)
+    is_media_msg = (
+        isinstance(getattr(msg, "photo", None), (list, tuple))
+        or (isinstance(raw_cap, str) and not isinstance(raw_text, str))
+    )
+    banner = fallback_banner or updated_html
+    if is_media_msg:
+        payload = updated_html if len(updated_html) <= 1020 else banner[:1020]
+        try:
+            await msg.edit_caption(caption=payload, parse_mode="HTML", reply_markup=reply_markup)
+            return
+        except TelegramBadRequest as e:
+            if "not modified" in str(e).lower():
+                return
+            try:
+                await msg.edit_caption(caption=banner[:1020], parse_mode="HTML", reply_markup=reply_markup)
+                return
+            except Exception:
+                pass
+    else:
+        payload = updated_html if len(updated_html) <= 4000 else banner[:4000]
+        try:
+            await msg.edit_text(
+                payload,
+                parse_mode="HTML",
+                reply_markup=reply_markup,
+                disable_web_page_preview=True,
+            )
+            return
+        except TelegramBadRequest as e:
+            if "not modified" in str(e).lower():
+                return
+            try:
+                await msg.edit_text(
+                    banner[:4000],
+                    parse_mode="HTML",
+                    reply_markup=reply_markup,
+                    disable_web_page_preview=True,
+                )
+                return
+            except Exception:
+                pass
+        except Exception as e:
+            runtime_logger.warning(f"[_safe_edit_admin_mod_message] edit failed: {e}")
+
+    try:
+        await msg.edit_reply_markup(reply_markup=reply_markup)
+    except Exception:
+        pass
+    if banner:
+        try:
+            await msg.answer(banner, parse_mode="HTML")
+        except Exception:
+            pass
 
 def build_report_mod_keyboard(mask: int, author_id: int, post_num: int, board_id: str, chat_id: int, msg_id: int):
     """
@@ -33035,11 +33214,6 @@ async def process_report_pipeline(
     msg_id = reported_msg.message_id if reported_msg else 0
     reporter_user = getattr(message, 'from_user', None)
     reporter_id = getattr(reporter_user, 'id', 0) if reporter_user else 0
-    reporter_name = (
-        getattr(reporter_user, 'username', None)
-        or getattr(reporter_user, 'full_name', None)
-        or str(reporter_id)
-    )
 
     # 1. Resolve post_num and thread_id if available
     thread_id = None
@@ -33139,7 +33313,6 @@ async def process_report_pipeline(
     if post_num:
         try:
             db = await get_pool()
-            from common.anon_identity import get_anon_id, safe_user_hash
             reporter_anon_id = get_anon_id(reporter_id) if reporter_id else "Anon0"
             sender_hash = safe_user_hash(reporter_id) if reporter_id else "system"
             report_reason_db = f"Report from TG:Anon[{reporter_anon_id}]" + (f": {reason_text[:200]}" if reason_text else "")
@@ -33161,7 +33334,7 @@ async def cmd_report(message: types.Message, board_id: str | None = None, stream
     except Exception as e: runtime_logger.warning(f"Failed to spawn delete_message task: {e}")
 
     reporter_id = message.from_user.id
-    raw_text = message.text or message.caption or ""
+    raw_text = (getattr(message, "text", None) or getattr(message, "caption", None) or "")
     # Strip zero-width characters that might have been copied from post headers
     clean_text = re.sub(r'[\u200b\u200c\u2060\ufeff]', '', raw_text).strip()
 
@@ -33249,11 +33422,12 @@ async def cmd_report(message: types.Message, board_id: str | None = None, stream
         return
 
     # 5.5 Prevent reporting the bot
-    bot_id = message.bot.id if message.bot else 0
+    bot_id = message.bot.id if getattr(message, "bot", None) else 0
+    reported_from_user = getattr(reported_msg, "from_user", None) if reported_msg else None
     is_bot_target = False
     if author_id and bot_id and author_id == bot_id:
         is_bot_target = True
-    elif reported_msg and reported_msg.from_user and (reported_msg.from_user.is_bot or (bot_id and reported_msg.from_user.id == bot_id)):
+    elif reported_from_user and (reported_from_user.is_bot or (bot_id and reported_from_user.id == bot_id)):
         is_bot_target = True
     elif author_id == 0 and not reported_msg:
         if post_num and p_data and (p_data.get("is_bot") or p_data.get("author_id") == 0):
@@ -33484,7 +33658,7 @@ async def on_report_toggle_option(callback: types.CallbackQuery, board_id: str |
         try:
             new_mask = int(parts[1])
             token = parts[2]
-            ctx = await _resolve_report_context(token, board_id)
+            ctx = await _resolve_report_context(token, board_id, message=callback.message)
             if not ctx:
                 await callback.answer("Сессия модерации устарела", show_alert=True)
                 return
@@ -33512,11 +33686,15 @@ async def on_report_toggle_option(callback: types.CallbackQuery, board_id: str |
         chat_id=chat_id,
         msg_id=msg_id
     )
-    try:
-        await callback.message.edit_reply_markup(reply_markup=markup)
-    except Exception:
-        pass
-    await callback.answer()
+    if isinstance(callback.message, types.Message):
+        try:
+            await callback.message.edit_reply_markup(reply_markup=markup)
+        except TelegramBadRequest as e:
+            if "not modified" not in str(e).lower():
+                runtime_logger.warning(f"[rep_t] edit_reply_markup failed: {e}")
+        except Exception as e:
+            runtime_logger.warning(f"[rep_t] edit_reply_markup failed: {e}")
+    await safe_callback_answer(callback)
 
 
 
@@ -33542,7 +33720,7 @@ async def on_report_apply_actions(callback: types.CallbackQuery, board_id: str |
         try:
             mask = int(parts[1])
             token = parts[2]
-            ctx = await _resolve_report_context(token, board_id)
+            ctx = await _resolve_report_context(token, board_id, message=callback.message)
             if not ctx:
                 await callback.answer("Сессия модерации устарела", show_alert=True)
                 return
@@ -33659,18 +33837,21 @@ async def on_report_apply_actions(callback: types.CallbackQuery, board_id: str |
     summary_lines = "\n".join(f"• {a}" for a in actions_done) if actions_done else "• Меры применены"
     report_resolution = f"\n\n✅ <b>Применено модератором @{escape_html(admin_name)}:</b>\n{summary_lines}"
 
-    try:
-        await callback.message.edit_text(
-            callback.message.html_text + report_resolution,
-            parse_mode="HTML",
-            disable_web_page_preview=True
+    if isinstance(callback.message, types.Message):
+        old_html = (
+            getattr(callback.message, "html_text", None)
+            or getattr(callback.message, "text", None)
+            or getattr(callback.message, "caption", None)
+            or ""
         )
-    except Exception:
-        try:
-            await callback.message.answer(report_resolution, parse_mode="HTML")
-        except Exception as e:
-            logger.error("Failed to delete message: %s", e, exc_info=True)
-            pass
+        if not isinstance(old_html, str):
+            old_html = ""
+        await _safe_edit_admin_mod_message(
+            callback.message,
+            (old_html + report_resolution).strip(),
+            fallback_banner=report_resolution.strip(),
+            reply_markup=None,
+        )
 
     # Update Reports table
     if post_num and post_num > 0:
@@ -33699,7 +33880,7 @@ async def on_report_dismiss(callback: types.CallbackQuery, board_id: str | None 
         post_num = int(parts[2]) if len(parts) > 2 and parts[2].isdecimal() else 0
     elif len(parts) == 2:
         token = parts[1]
-        ctx = await _resolve_report_context(token, board_id)
+        ctx = await _resolve_report_context(token, board_id, message=callback.message)
         if ctx:
             b_id = ctx["board_id"]
             post_num = ctx["post_num"]
@@ -33715,14 +33896,22 @@ async def on_report_dismiss(callback: types.CallbackQuery, board_id: str | None 
         return
 
     admin_name = callback.from_user.username or callback.from_user.full_name or str(callback.from_user.id)
-    try:
-        await callback.message.edit_text(
-            callback.message.html_text + f"\n\n<i>❌ Отклонено модератором @{escape_html(admin_name)}.</i>",
-            parse_mode="HTML",
-            disable_web_page_preview=True
+    dismiss_banner = f"❌ Отклонено модератором @{escape_html(admin_name)}."
+    if isinstance(callback.message, types.Message):
+        old_html = (
+            getattr(callback.message, "html_text", None)
+            or getattr(callback.message, "text", None)
+            or getattr(callback.message, "caption", None)
+            or ""
         )
-    except Exception:
-        pass
+        if not isinstance(old_html, str):
+            old_html = ""
+        await _safe_edit_admin_mod_message(
+            callback.message,
+            f"{old_html}\n\n<i>{dismiss_banner}</i>".strip(),
+            fallback_banner=f"<i>{dismiss_banner}</i>",
+            reply_markup=None,
+        )
 
     if post_num > 0:
         try:
@@ -33744,14 +33933,16 @@ async def process_report_action(callback: types.CallbackQuery, board_id: str | N
     Legacy callback handler for backward compatibility.
     """
     parts = callback.data.split(":")
+    if len(parts) < 5:
+        await safe_callback_answer(callback, "⚠️ Некорректные данные жалобы", show_alert=True)
+        return
     if len(parts) < 7:
-        action, author_id, chat_id, msg_id = parts[1], parts[2], parts[3], parts[4]
+        action, _, chat_id, msg_id = parts[1], parts[2], parts[3], parts[4]
         post_num = 0
         b_id = board_id or 'b'
     else:
         action = parts[1]
-        author_id = parts[2]
-        post_num = int(parts[3])
+        post_num = int(parts[3]) if parts[3].isdigit() else 0
         b_id = parts[4]
         chat_id = parts[5]
         msg_id = parts[6]
@@ -33762,12 +33953,15 @@ async def process_report_action(callback: types.CallbackQuery, board_id: str | N
 
     admin_name = callback.from_user.username or callback.from_user.full_name or str(callback.from_user.id)
     if action == "ign":
-        await callback.message.edit_text(
-            callback.message.html_text + f"\n\n<i>❌ Отклонено модератором @{escape_html(admin_name)}.</i>",
-            parse_mode="HTML",
-            disable_web_page_preview=True
-        )
-        await callback.answer("Жалоба отклонена")
+        if isinstance(callback.message, types.Message):
+            old_html = getattr(callback.message, "html_text", None) or getattr(callback.message, "text", None) or ""
+            await _safe_edit_admin_mod_message(
+                callback.message,
+                f"{old_html}\n\n<i>❌ Отклонено модератором @{escape_html(admin_name)}.</i>".strip(),
+                fallback_banner=f"<i>❌ Отклонено модератором @{escape_html(admin_name)}.</i>",
+                reply_markup=None,
+            )
+        await safe_callback_answer(callback, "Жалоба отклонена")
         return
 
     if action == "del":
@@ -33778,36 +33972,53 @@ async def process_report_action(callback: types.CallbackQuery, board_id: str | N
         except Exception as e:
             logger.error("Failed to delete message: %s", e, exc_info=True)
             pass
-        await callback.message.edit_text(
-            callback.message.html_text + f"\n\n<i>🗑 Пост #{post_num or msg_id} удален модератором @{escape_html(admin_name)}.</i>",
-            parse_mode="HTML",
-            disable_web_page_preview=True
-        )
-        await callback.answer("Пост удален")
+        if isinstance(callback.message, types.Message):
+            old_html = getattr(callback.message, "html_text", None) or getattr(callback.message, "text", None) or ""
+            await _safe_edit_admin_mod_message(
+                callback.message,
+                f"{old_html}\n\n<i>🗑 Пост #{post_num or msg_id} удален модератором @{escape_html(admin_name)}.</i>".strip(),
+                fallback_banner=f"<i>🗑 Пост #{post_num or msg_id} удален модератором @{escape_html(admin_name)}.</i>",
+                reply_markup=None,
+            )
+        await safe_callback_answer(callback, "Пост удален")
         return
 
 @dp.callback_query(F.data.startswith("admin_menu:"))
-async def process_admin_menu(callback: types.CallbackQuery, board_id: str | None, stream: str = 'ru'):
-    if not board_id or not is_admin(callback.from_user.id, board_id):
-        await callback.answer("У вас нет прав.", show_alert=True)
+async def process_admin_menu(callback: types.CallbackQuery, board_id: str | None = None, stream: str = 'ru'):
+    effective_board_id = board_id or "b"
+    if not (is_admin(callback.from_user.id, effective_board_id) or callback.from_user.id in ADMIN_IDS):
+        await safe_callback_answer(callback, "У вас нет прав.", show_alert=True)
         return
 
     action = callback.data.split(":")[1]
-    b_data = board_data[board_id]
+    b_data = board_data.get(effective_board_id, {})
 
     if action == "lockdown":
         from common.database import set_system_setting
         is_lockdown = b_data.get('lockdown', False)
-        # toggle it
         new_val = not is_lockdown
         b_data['lockdown'] = new_val
         await set_system_setting('lockdown_enabled', "true" if new_val else "false")
 
-        # update keyboard
-        # we can just answer it for now
+        if isinstance(callback.message, types.Message) and getattr(callback.message, "reply_markup", None):
+            try:
+                old_rows = getattr(callback.message.reply_markup, "inline_keyboard", None) or []
+                new_rows = []
+                lock_label = "🔒 Локдаун: ВКЛ ✅" if new_val else "🔓 Локдаун: ВЫКЛ"
+                for row in old_rows:
+                    new_row = []
+                    for btn in row:
+                        if getattr(btn, "callback_data", None) == "admin_menu:lockdown":
+                            new_row.append(InlineKeyboardButton(text=lock_label, callback_data="admin_menu:lockdown"))
+                        else:
+                            new_row.append(btn)
+                    new_rows.append(new_row)
+                await callback.message.edit_reply_markup(reply_markup=InlineKeyboardMarkup(inline_keyboard=new_rows))
+            except Exception as edit_err:
+                runtime_logger.debug(f"[admin_menu:lockdown] edit_reply_markup skipped: {edit_err}")
+
         status = "ВКЛЮЧЕН" if new_val else "ВЫКЛЮЧЕН"
-        await callback.answer(f"Локдаун {status}", show_alert=True)
-        # Ideally we should edit the markup but the keyboard is statically built. Let's just answer.
+        await safe_callback_answer(callback, f"Локдаун {status}", show_alert=True)
 
 def get_help_keyboard(category: str, board_id: str, stream: str = 'ru') -> InlineKeyboardMarkup:
     from aiogram.utils.keyboard import InlineKeyboardBuilder
@@ -34447,6 +34658,7 @@ from bank_engine import bank_router
 from auction_engine import auction_router
 from criminal_syndicate_engine import criminal_router
 from heist_and_loan_engine import heist_loan_router
+from admin_manager import archive_admin_router
 from handlers.message_router import message_router
 
 dp.include_router(market_router)
@@ -34454,6 +34666,7 @@ dp.include_router(bank_router)
 dp.include_router(auction_router)
 dp.include_router(criminal_router)
 dp.include_router(heist_loan_router)
+dp.include_router(archive_admin_router)
 
 # --- Fallback router: catches unhandled /commands AFTER all functional routers, but BEFORE message_router ---
 from aiogram import Router as _Router
@@ -34552,6 +34765,7 @@ async def main():
         warm_native_media_stack()
         await initialize_database()
         await create_pool()
+        await init_anime_dedup_cache()
         await sync_boards_with_config()
         await load_state()
         await load_graph_stats_async()

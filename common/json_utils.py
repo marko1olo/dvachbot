@@ -9,7 +9,7 @@ try:
         return orjson.loads(data)
 
     def fast_json_dumps(obj, default=str) -> str:
-        return orjson.dumps(obj, default=default).decode('utf-8')
+        return orjson.dumps(obj, default=default, option=orjson.OPT_NON_STR_KEYS).decode('utf-8')
 
 except ImportError:
     def fast_json_loads(data: str | bytes):

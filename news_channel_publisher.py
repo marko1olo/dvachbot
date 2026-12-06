@@ -203,9 +203,6 @@ async def publish_to_best_channel(
     bot_info = await bot.get_me()
     bot_uname = bot_info.username or "tgach_bot"
 
-    author_id = post_data.get('author_id', 0)
-    anon_tag = f"<code>[{get_anon_id(author_id)}]</code>" if author_id > 0 else "Аноним"
-
     header_text = (
         f"🔥 <b>ГОДНОТА С /{board_id}/ — {board_name}</b> (Пост #{post_num})\n"
         f"⭐️ <b>Рейтинг:</b> +{likes_count} реакций"

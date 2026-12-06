@@ -12,13 +12,13 @@ RE_DANGEROUS_SINGLE = re.compile(r'<\s*(iframe|svg|form|object|embed|link)\b[^>]
 # Ловит и закавыченные, и голые значения: on*=alert(1) без кавычек прежний
 # паттерн (требовавший ["']) пропускал целиком.
 RE_EVENT_HANDLERS = re.compile(
-    r'''\s+on\w+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)''',
+    r'''(?:[\s/]+)on\w+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)''',
     flags=re.IGNORECASE,
 )
 # style Telegram не поддерживает ни на одном теге, а в вебе это вектор
 # для оверлеев поверх страницы.
 RE_STYLE_ATTR = re.compile(
-    r'''\s+style\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)''',
+    r'''(?:[\s/]+)style\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)''',
     flags=re.IGNORECASE,
 )
 
@@ -62,6 +62,23 @@ RE_ATTRS = re.compile(
     r'''\b([a-z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))''',
     flags=re.IGNORECASE,
 )
+RE_ANCHOR_TAG_CHECK = re.compile(r'^<\s*(/?)\s*a(?:\s|>|$)', flags=re.IGNORECASE)
+
+
+def _extract_safe_href(tag_or_attrs: str) -> str | None:
+    """Extracts and HTML-escapes an http/https/tg href attribute from tag text or attrs."""
+    for attr_m in RE_ATTRS.finditer(tag_or_attrs):
+        if attr_m.group(1).lower() == "href":
+            val = (
+                attr_m.group(2)
+                if attr_m.group(2) is not None
+                else (attr_m.group(3) if attr_m.group(3) is not None else attr_m.group(4))
+            )
+            if val and val.lower().strip().startswith(("http://", "https://", "tg://")):
+                return html.escape(val.strip(), quote=True)
+            return None
+    return None
+
 
 def sanitize_html(text: str) -> str:
     if not text: return ""
@@ -76,29 +93,27 @@ def sanitize_html(text: str) -> str:
         tag_text = match.group(0)
         tag_lower = tag_text.lower()
 
+        anchor_m = RE_ANCHOR_TAG_CHECK.match(tag_lower)
+        is_a_open = bool(anchor_m and not anchor_m.group(1))
+        is_a_close = bool(anchor_m and anchor_m.group(1))
         valid_a_tag = None
-        if tag_lower.startswith('<a'):
-            for attr_m in RE_ATTRS.finditer(tag_text):
-                attr_name = attr_m.group(1).lower()
-                if attr_name == "href":
-                    val = attr_m.group(2) if attr_m.group(2) is not None else (attr_m.group(3) if attr_m.group(3) is not None else attr_m.group(4))
-                    if val and val.lower().strip().startswith(("http://", "https://", "tg://")):
-                        safe_val = html.escape(val, quote=True)
-                        valid_a_tag = f'<a href="{safe_val}">'
-                    break
+        if is_a_open:
+            safe_val = _extract_safe_href(tag_text)
+            if safe_val:
+                valid_a_tag = f'<a href="{safe_val}">'
 
         if start > last_idx:
             chunk = text[last_idx:start]
             chunk_escaped = chunk.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
             parts.append(chunk_escaped)
 
-        if tag_lower.startswith('<a'):
+        if is_a_open:
             if valid_a_tag:
                 open_a_count += 1
                 parts.append(valid_a_tag)
             else:
                 parts.append(tag_text.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;'))
-        elif tag_lower.startswith('</a'):
+        elif is_a_close:
             if open_a_count > 0:
                 open_a_count -= 1
                 parts.append('</a>')
@@ -114,7 +129,7 @@ def sanitize_html(text: str) -> str:
         parts.append(chunk_escaped)
 
     result = "".join(parts)
-    result = re.sub(r'&amp;(lt|gt|amp|quot|#\d+);', r'&\1;', result)
+    result = re.sub(r'&amp;(lt|gt|amp|quot|#\d+|#x[0-9a-fA-F]+);', r'&\1;', result)
     return balance_html_tags(result)
 
 def clean_html_for_tg(text: str) -> str:
@@ -139,13 +154,27 @@ def clean_html_for_tg(text: str) -> str:
         except Exception:
             pass
 
+    text = text.replace('\x00', '')
+
     # First unwrap custom Telegram emoji tags <tg-emoji emoji-id="...">EMOJI</tg-emoji> -> EMOJI
     text = unwrap_tg_emoji(text)
+
+    # Protect inline backtick code spans so markdown */** inside code isn't mangled
+    code_placeholders: list[str] = []
+
+    def _stash_code(m: re.Match) -> str:
+        idx = len(code_placeholders)
+        code_placeholders.append(f'<code>{m.group(1)}</code>')
+        return f'\x00TG_CODE_{idx}\x00'
+
+    text = re.sub(r'`(.*?)`', _stash_code, text)
 
     # Markdown -> HTML
     text = re.sub(r'\*\*(.*?)\*\*', r'<b>\1</b>', text)
     text = re.sub(r'(?<!\*)\*([^\*\n]+)\*(?!\*)', r'<i>\1</i>', text)
-    text = re.sub(r'`(.*?)`', r'<code>\1</code>', text)
+
+    for idx, code_html in enumerate(code_placeholders):
+        text = text.replace(f'\x00TG_CODE_{idx}\x00', code_html)
 
     # Convert layout/semantic tags to whitespace BEFORE stripping
     # <p>, <br>, <h1-6>, <li>, <div> etc -> newlines
@@ -160,13 +189,19 @@ def clean_html_for_tg(text: str) -> str:
     allowed = {'b', 'i', 'u', 's', 'code', 'pre', 'a', 'tg-spoiler', 'tg-emoji', 'blockquote'}
 
     def _replace_tag(m):
-        closing = m.group(1)  # '/' or None
+        closing = m.group(1)  # '/' or ''
         tag = m.group(2).lower()
         attrs = m.group(3)
         if tag in allowed:
             if closing:
                 return f'</{tag}>'
-            return f'<{tag}{attrs}>'
+            if tag == 'a':
+                safe_href = _extract_safe_href(attrs)
+                if safe_href:
+                    return f'<a href="{safe_href}">'
+                return ''
+            cleaned_attrs = strip_unsafe_attributes(attrs)
+            return f'<{tag}{cleaned_attrs}>'
         return ''  # strip completely
 
     text = re.sub(r'<(/?)([a-zA-Z][a-zA-Z0-9_-]*)([^>]*)>', _replace_tag, text)
@@ -180,14 +215,14 @@ def clean_html_for_tg(text: str) -> str:
     out = []
     for part in parts:
         if part.startswith('<') and part.endswith('>'):
-            m = re.match(r'<(/)?([a-zA-Z]+)\b([^>]*)>', part)
+            m = re.match(r'<(/)?([a-zA-Z0-9_-]+)\b([^>]*)>', part)
             if m:
                 is_closing = bool(m.group(1))
                 tag_name = m.group(2).lower()
-                attrs = m.group(3)
                 if tag_name in allowed:
                     if not is_closing:
-                        stack.append(tag_name)
+                        if not part.endswith('/>'):
+                            stack.append(tag_name)
                         out.append(part)
                     else:
                         if stack and stack[-1] == tag_name:
@@ -203,7 +238,7 @@ def clean_html_for_tg(text: str) -> str:
             # else: malformed tag, skip
         else:
             # Escape bare & and < and > in text nodes so Telegram HTML parser never errors
-            safe_part = re.sub(r'&(?!(?:amp|lt|gt|quot);)', '&amp;', part)
+            safe_part = re.sub(r'&(?!(?:amp|lt|gt|quot|#\d+|#x[0-9a-fA-F]+);)', '&amp;', part)
             safe_part = safe_part.replace('<', '&lt;').replace('>', '&gt;')
             out.append(safe_part)
     while stack:

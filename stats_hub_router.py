@@ -19,6 +19,7 @@ from aiogram.types import (
 
 import stats_v2
 import my_wrapped_generator
+from common.anon_identity import get_anon_id
 
 logger = logging.getLogger("stats_hub")
 router = Router(name="stats_hub_router")
@@ -108,7 +109,7 @@ async def cmd_my_wrapped(message: types.Message, **kwargs):
     status_msg = await message.reply("⏳ <i>Генерирую твой персональный 2ch Wrapped...</i>", parse_mode="HTML")
     try:
         buf = await asyncio.to_thread(my_wrapped_generator.generate_my_wrapped_poster, user_id)
-        input_file = BufferedInputFile(buf.getvalue(), filename=f"wrapped_{user_id}.png")
+        input_file = BufferedInputFile(buf.getvalue(), filename=f"wrapped_{get_anon_id(user_id)}.png")
         await message.reply_photo(
             photo=input_file,
             caption="🎴 <b>Твой персональный ТГАЧ Wrapped готов!</b>\nПересылай в тред или хвастайся перед анонами.",
@@ -243,7 +244,7 @@ async def on_stats_v2_callback(callback: types.CallbackQuery, board_id: str | No
         user_id = callback.from_user.id
         try:
             buf = await asyncio.to_thread(my_wrapped_generator.generate_my_wrapped_poster, user_id)
-            input_file = BufferedInputFile(buf.getvalue(), filename=f"wrapped_{user_id}.png")
+            input_file = BufferedInputFile(buf.getvalue(), filename=f"wrapped_{get_anon_id(user_id)}.png")
             if callback.message:
                 await callback.message.answer_photo(
                     photo=input_file,

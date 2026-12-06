@@ -10,9 +10,10 @@ from aiogram import Router, F, types
 from aiogram.types import Message, WebAppInfo, InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.exceptions import TelegramForbiddenError, TelegramBadRequest, TelegramRetryAfter
 from deanonymizer import generate_deanon_info
-from common.database import get_post_info_by_copy, get_pool, update_user_settings_db
+from common.database import get_post_info_by_copy, get_pool, update_user_settings_db, update_shadow_mute, log_global_event
 from common.board_config import BOARD_CONFIG
 from common.html_utils import escape_html
+from common.anon_identity import get_anon_id, generate_anon_name, safe_user_hash
 from thread_texts import thread_messages
 from text_assets import INVITE_TEXTS, INVITE_TEXTS_EN, INVITE_TEXTS_JP, DEANON_COOLDOWN_PHRASES
 from common.db_pool import db_lock
@@ -61,14 +62,15 @@ async def cmd_shadowmute(message: Message, board_id: str | None, stream: str = '
             b_data = board_data[board_id]
             b_data['shadow_mutes'][target_id] = expires_dt
         await update_shadow_mute(target_id, board_id, expires_dt.timestamp())
-        await log_global_event('bot', f"👻 SHADOWMUTE: Мод {message.from_user.id} скрыл {target_id} на /{board_id}/ до {expires_dt.strftime('%H:%M:%S')}")
+        await log_global_event('bot', f"👻 SHADOWMUTE: Мод {safe_user_hash(message.from_user.id)} скрыл {safe_user_hash(target_id)} на /{board_id}/ до {expires_dt.strftime('%H:%M:%S')}")
         board_name = BOARD_CONFIG[board_id]['name']
+        anon_hash = get_anon_id(target_id, stream=lang)
         if lang == 'en':
-            msg = f"👻 Shadowmuted user <code>{target_id}</code> for {time_str} on {board_name}."
+            msg = f"👻 Shadowmuted user <code>[{anon_hash}]</code> for {time_str} on {board_name}."
         elif lang == 'jp':
-            msg = f"👻 ユーザー <code>{target_id}</code> を {board_name} で {time_str} シャドウミュートしました。"
+            msg = f"👻 ユーザー <code>[{anon_hash}]</code> を {board_name} で {time_str} シャドウミュートしました。"
         else:
-            msg = f"👻 Тихо замучен пользователь <code>{target_id}</code> на {time_str} на доске {board_name}."
+            msg = f"👻 Тихо замучен пользователь <code>[{anon_hash}]</code> на {time_str} на доске {board_name}."
         await message.answer(msg, parse_mode="HTML")
     except ValueError:
         err = "❌ Invalid format. Ex: <code>30m</code>, <code>2h</code>" if lang == 'en' else "❌ Неверный формат времени. Примеры: <code>30m</code>, <code>2h</code>, <code>1d</code>"
@@ -968,21 +970,35 @@ async def cmd_global_top(message: types.Message, board_id: str | None, stream: s
     try:
         async with db_lock:
             db = await get_pool()
-            # Top 10 by posts
-            q_posts = "SELECT author_id, COUNT(*) as cnt FROM Posts GROUP BY author_id ORDER BY cnt DESC LIMIT 10"
+            # Top 10 by posts (exclude shadow posts, system author_id=0, and isolated users)
+            q_posts = (
+                "SELECT author_id, COUNT(*) as cnt FROM Posts "
+                "WHERE author_id > 0 AND IFNULL(is_shadow, 0) = 0 "
+                "AND author_id NOT IN (SELECT DISTINCT user_id FROM Users WHERE IFNULL(is_isolated, 0) = 1) "
+                "GROUP BY author_id ORDER BY cnt DESC LIMIT 10"
+            )
             async with db.execute(q_posts) as cursor:
                 rows = await cursor.fetchall()
                 for r in rows:
                     if r[0]: top_posters.append((r[0], r[1]))
 
-            # Top 10 by balance
-            q_rich = "SELECT user_id, SUM(balance) as bal FROM Users GROUP BY user_id ORDER BY bal DESC LIMIT 10"
+            # Top 10 by balance (exclude isolated users)
+            q_rich = (
+                "SELECT user_id, SUM(balance) as bal FROM Users "
+                "WHERE user_id > 0 "
+                "GROUP BY user_id HAVING MAX(IFNULL(is_isolated, 0)) = 0 "
+                "ORDER BY bal DESC LIMIT 10"
+            )
             async with db.execute(q_rich) as cursor:
                 rows = await cursor.fetchall()
                 for r in rows:
                     if r[0]: top_rich.append((r[0], r[1]))
     except Exception as e:
-        print(f"Error fetching top: {e}")
+        runtime_logger.warning(f"Error fetching global top: {e}")
+        try:
+            await wait_msg.delete()
+        except Exception:
+            pass
         return
 
     def format_table(data_list, value_suffix=""):
@@ -1507,14 +1523,29 @@ async def cmd_deanon(message: Message, board_id: str | None, stream: str = 'ru')
         await _safe_delete_user_message(message)
         return
 
-    # Проверка режима самоизоляции
+    # Проверка режима самоизоляции (RAM + БД на всех досках)
     user_settings = b_data.get('user_settings', {})
-    if user_settings.get(user_id, {}).get('is_isolated'):
+
+    async def _is_isolated_anywhere(uid: int) -> bool:
+        if user_settings.get(uid, {}).get('is_isolated'):
+            return True
+        try:
+            async with db_lock:
+                db = await get_pool()
+                async with db.execute(
+                    "SELECT 1 FROM Users WHERE user_id = ? AND IFNULL(is_isolated, 0) = 1 LIMIT 1",
+                    (uid,),
+                ) as cur:
+                    return (await cur.fetchone()) is not None
+        except Exception:
+            return False
+
+    if await _is_isolated_anywhere(user_id):
         reply_text = "🧘 You are in self-isolation. Deanon is unavailable." if lang == 'en' else "🧘 Вы находитесь в режиме самоизоляции. Пробив других анонов недоступен."
         await message.answer(reply_text)
         await _safe_delete_user_message(message)
         return
-    if user_settings.get(original_author_id, {}).get('is_isolated'):
+    if await _is_isolated_anywhere(original_author_id):
         reply_text = "🧘 Dossier classified: target is in self-isolation." if lang == 'en' else "🧘 <b>Досье засекречено!</b> Анон находится в режиме самоизоляции и недосягаем для деанона."
         await message.answer(reply_text, parse_mode="HTML")
         await _safe_delete_user_message(message)
@@ -1886,9 +1917,14 @@ async def cmd_report(message: types.Message, board_id: str | None, stream: str =
     rep_raw = reported_msg.text or reported_msg.caption or '<медиа>'
     if len(rep_raw) > 1000:
         rep_raw = rep_raw[:1000] + "..."
+    reporter_name = escape_html(generate_anon_name(message.from_user.id))
+    reporter_hash = get_anon_id(message.from_user.id)
+    has_author = bool(author_id and str(author_id) != "0")
+    author_name = escape_html(generate_anon_name(author_id)) if has_author else "Аноним"
+    author_hash = get_anon_id(author_id) if has_author else "unknown"
     report_text = f"🚨 <b>Новый РЕПОРТ в /{board_id}/</b>\n"
-    report_text += f"От кого: <code>{message.from_user.id}</code>\n"
-    report_text += f"На кого: <code>{author_id}</code>\n"
+    report_text += f"От кого: <code>{reporter_name}</code> [<code>{reporter_hash}</code>]\n"
+    report_text += f"На кого: <code>{author_name}</code> [<code>{author_hash}</code>]\n"
     report_text += f"Текст: <i>{escape_html(rep_raw)}</i>"
 
     for admin_id in admins:
@@ -1917,7 +1953,8 @@ async def process_report_action(callback: types.CallbackQuery, board_id: str | N
     admin_id = callback.from_user.id
     msg_base = callback.message.html_text or callback.message.caption_html_text or (callback.message.text or "")
     if not msg_base:
-        msg_base = f"🚨 <b>РЕПОРТ в /{board_id}/</b>\nНа кого: <code>{author_id}</code>"
+        author_hash = get_anon_id(author_id) if author_id and author_id != "0" else "unknown"
+        msg_base = f"🚨 <b>РЕПОРТ в /{board_id}/</b>\nНа кого: <code>[{author_hash}]</code>"
 
     if action == "ign":
         try:
@@ -1964,7 +2001,7 @@ async def process_report_action(callback: types.CallbackQuery, board_id: str | N
             b_data.setdefault('bans', {})[target_id] = time.time() + (duration_hours * 3600)
 
         deleted_posts = await delete_user_posts(callback.bot, target_id, 1440, board_id)
-        await log_global_event('bot', f"🚨 BAN: Мод {admin_id} забанил по репорту {target_id} на {duration_hours}ч в /{board_id}/ (удалено {deleted_posts} постов)")
+        await log_global_event('bot', f"🚨 BAN: Мод {safe_user_hash(admin_id)} забанил по репорту {safe_user_hash(target_id)} на {duration_hours}ч в /{board_id}/ (удалено {deleted_posts} постов)")
 
         # Also try to delete the specific reported message just in case
         try:
@@ -2083,7 +2120,8 @@ except ImportError:
     HAS_WORDCLOUD = False
 
 try:
-    import matplotlib
+    import importlib
+    importlib.import_module("matplotlib")
     GRAPH_LIBS_AVAILABLE = True
 except ImportError:
     GRAPH_LIBS_AVAILABLE = False

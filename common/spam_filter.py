@@ -510,7 +510,7 @@ RE_CONTEXTUAL_AD_PHRASES = re.compile(
 # Promo call-to-action hooks (links, channels, promo codes, referral terms)
 RE_PROMO_HOOK = re.compile(
     r'(?:'
-    r'https?://|t\.me/|@\w{4,}|промокод|бонус|фрибет|вывод|'
+    r'https?://|t\.me/|@\w{4,}|промокод|бонус|фрибет|вывод|депозит|зеркал\w*|ставк[ауе]|'
     r'переходи|подпишись|в\s+шапке|в\s+закрепе|по\s+ссылке|ссылка\s+в|реф(?:ка|ералка)?'
     r')',
     re.IGNORECASE | re.UNICODE
@@ -607,13 +607,101 @@ def canonicalize_spam_text(text: str, map_homoglyphs: bool = False) -> str:
     return norm
 
 
+_PHONE_MESSENGER_DOMAINS = (
+    "wa.me",
+    "api.whatsapp.com",
+    "chat.whatsapp.com",
+    "t.me",
+    "telegram.me",
+    "viber.click",
+)
+
+_SAFE_CONTENT_DOMAINS = (
+    "youtube.com",
+    "youtu.be",
+    "reddit.com",
+    "redd.it",
+    "v.redd.it",
+    "i.redd.it",
+    "github.com",
+    "habr.com",
+    "wikipedia.org",
+    "twitch.tv",
+    "vk.com",
+    "imgur.com",
+    "x.com",
+    "twitter.com",
+    "fxtwitter.com",
+    "vxtwitter.com",
+    "steamcommunity.com",
+    "store.steampowered.com",
+    "rutube.ru",
+    "dzen.ru",
+    "open.spotify.com",
+    "soundcloud.com",
+    "coub.com",
+    "vimeo.com",
+    "tiktok.com",
+    "arxiv.org",
+    "stackoverflow.com",
+    "dtf.ru",
+    "vc.ru",
+    "ixbt.com",
+    "3dnews.ru",
+    "kinopoisk.ru",
+    "imdb.com",
+    "tgach.top",
+    "2ch.hk",
+    "2ch.life",
+    "dvach.top",
+)
+
+
+def _extract_url_host(url: str) -> str:
+    """Extracts normalized lowercase hostname from an HTTP(S)/www URL."""
+    raw = url.strip().lower()
+    if "://" in raw:
+        raw = raw.split("://", 1)[1]
+    host = re.split(r'[/?#:]', raw, maxsplit=1)[0]
+    if host.startswith("www."):
+        host = host[4:]
+    return host
+
+
+def _host_matches_domains(host: str, domains: Tuple[str, ...]) -> bool:
+    """Checks exact domain or subdomain match without partial-suffix leaks."""
+    if not host:
+        return False
+    return any(host == d or host.endswith(f".{d}") for d in domains)
+
+
+def _is_phone_messenger_url(url: str) -> bool:
+    """Returns True only for messenger links where a phone number could be embedded."""
+    host = _extract_url_host(url)
+    return _host_matches_domains(host, _PHONE_MESSENGER_DOMAINS) or host.endswith(".whatsapp.com")
+
+
+def _strip_non_phone_urls(text: str) -> str:
+    """Replaces non-messenger web URLs with spaces so numeric IDs in paths/queries are not misread as phones."""
+    return RE_URL.sub(lambda m: m.group(0) if _is_phone_messenger_url(m.group(0)) else " ", text)
+
+
+def _strip_safe_content_urls(text: str) -> str:
+    """Replaces known safe content platform URLs (YouTube, Reddit, GitHub, etc.) with spaces."""
+    return RE_URL.sub(
+        lambda m: " " if _host_matches_domains(_extract_url_host(m.group(0)), _SAFE_CONTENT_DOMAINS) else m.group(0),
+        text,
+    )
+
+
 def contains_phone_number(text: str) -> bool:
     """Returns True if the text contains a leaked mobile phone number."""
     if not text or not isinstance(text, str):
         return False
-    if bool(RE_PHONE_DOX.search(text)):
+    stripped = _strip_non_phone_urls(text)
+    if bool(RE_PHONE_DOX.search(stripped)):
         return True
-    cleaned = canonicalize_spam_text(text)
+    cleaned = canonicalize_spam_text(stripped)
     return bool(RE_PHONE_DOX.search(cleaned))
 
 
@@ -621,19 +709,17 @@ def extract_phone_numbers(text: str) -> List[str]:
     """Extracts all matched mobile phone numbers from text."""
     if not text or not isinstance(text, str):
         return []
-    res = [match.group(0) for match in RE_PHONE_DOX.finditer(text)]
+    stripped = _strip_non_phone_urls(text)
+    res = [match.group(0) for match in RE_PHONE_DOX.finditer(stripped)]
     if not res:
-        cleaned = canonicalize_spam_text(text)
+        cleaned = canonicalize_spam_text(stripped)
         res = [match.group(0) for match in RE_PHONE_DOX.finditer(cleaned)]
     return res
 
 
-def mask_phone_numbers(text: str, replacement: str = DOX_MASK_REPLACEMENT) -> str:
-    """Masks all mobile phone numbers in text with replacement label."""
-    if not text or not isinstance(text, str):
-        return text
-    res = RE_PHONE_DOX.sub(replacement, text)
-    cleaned = canonicalize_spam_text(text)
+def _mask_phone_segment(segment: str, replacement: str) -> str:
+    res = RE_PHONE_DOX.sub(replacement, segment)
+    cleaned = canonicalize_spam_text(segment)
     if RE_PHONE_DOX.search(cleaned):
         for match in RE_PHONE_DOX.finditer(cleaned):
             leaked_raw = match.group(0)
@@ -644,6 +730,29 @@ def mask_phone_numbers(text: str, replacement: str = DOX_MASK_REPLACEMENT) -> st
             except Exception:
                 pass
     return res
+
+
+def mask_phone_numbers(text: str, replacement: str = DOX_MASK_REPLACEMENT) -> str:
+    """Masks all mobile phone numbers in text with replacement label while preserving legitimate URLs."""
+    if not text or not isinstance(text, str):
+        return text
+    non_phone_spans = [
+        (m.start(), m.end())
+        for m in RE_URL.finditer(text)
+        if not _is_phone_messenger_url(m.group(0))
+    ]
+    if not non_phone_spans:
+        return _mask_phone_segment(text, replacement)
+    parts: List[str] = []
+    pos = 0
+    for start, end in non_phone_spans:
+        if start > pos:
+            parts.append(_mask_phone_segment(text[pos:start], replacement))
+        parts.append(text[start:end])
+        pos = end
+    if pos < len(text):
+        parts.append(_mask_phone_segment(text[pos:], replacement))
+    return "".join(parts)
 
 
 def check_dox_content(
@@ -745,8 +854,11 @@ def is_spam_filtered(text: str, board_id: str, user_id: int) -> bool:
     for wl in sorted(URL_WHITELIST, key=len, reverse=True):
         clean_canonical = clean_canonical.replace(wl, "")
 
+    non_url_canonical = RE_URL.sub(" ", clean_canonical)
     clean_with_cyrillic = clean_canonical.translate(HOMOGLYPH_LATIN_TO_CYRILLIC)
     clean_with_latin = clean_canonical.translate(HOMOGLYPH_CYRILLIC_TO_LATIN)
+    non_url_with_cyrillic = non_url_canonical.translate(HOMOGLYPH_LATIN_TO_CYRILLIC)
+    non_url_with_latin = non_url_canonical.translate(HOMOGLYPH_CYRILLIC_TO_LATIN)
 
     for word in banned_words:
         w = canonicalize_spam_text(str(word)).strip()
@@ -754,8 +866,12 @@ def is_spam_filtered(text: str, board_id: str, user_id: int) -> bool:
             continue
         w_cyr = w.translate(HOMOGLYPH_LATIN_TO_CYRILLIC)
         w_lat = w.translate(HOMOGLYPH_CYRILLIC_TO_LATIN)
-        if (w in clean_canonical or w in clean_with_cyrillic or w in clean_with_latin or
-            w_cyr in clean_with_cyrillic or w_lat in clean_with_latin):
+        if '.' in w or '/' in w or 'http' in w:
+            hay_base, hay_cyr, hay_lat = clean_canonical, clean_with_cyrillic, clean_with_latin
+        else:
+            hay_base, hay_cyr, hay_lat = non_url_canonical, non_url_with_cyrillic, non_url_with_latin
+        if (w in hay_base or w in hay_cyr or w in hay_lat or
+            w_cyr in hay_cyr or w_lat in hay_lat):
             return True
     return False
 
@@ -1152,7 +1268,6 @@ def check_link_or_ad_spam(user_id: int, board_id: str, text: str, now_ts: float 
     if not text or not isinstance(text, str):
         return False, ""
 
-    now = now_ts or time.time()
     clean_text = text
 
     # Remove whitelisted domains before evaluation (longest match first)
@@ -1183,20 +1298,29 @@ def check_link_or_ad_spam(user_id: int, board_id: str, text: str, now_ts: float 
         return True, "Запрещенная инвайт-ссылка Telegram"
 
     # 2. Ad / Casino / Crypto / Scam keywords
-    # 2a. Explicit casino / gambling / scam brands: unconditionally forbidden
     target_texts = (clean_text, norm_text, trans_text)
     if non_quote_text:
         target_texts_scam = (non_quote_text, non_quote_norm, non_quote_trans)
     else:
         target_texts_scam = target_texts
 
+    # 2a. Explicit scam brands (e.g. 1xbet):
+    # Avoid muting established users (posts_count >= 20) for bare conversational mentions
+    # unless a promo hook (non-content link, @channel, promo code, bonus, etc.) is present,
+    # or the account is an untrusted newbie (< 20 posts) posting a short/promo-like drop.
     if any(RE_EXPLICIT_SCAM_BRANDS.search(t) for t in target_texts_scam):
-        return True, "Рекламный или скам-текст"
+        has_promo_hook = any(RE_PROMO_HOOK.search(_strip_safe_content_urls(t)) for t in target_texts_scam)
+        if has_promo_hook:
+            return True, "Рекламный или скам-текст"
 
-    # 2b. Contextual ad/scam phrases: require promo hook (link, @channel, promo code)
+        eval_len = len((non_quote_text or clean_text).strip())
+        if p_count < 20 and eval_len < 80:
+            return True, "Рекламный или скам-текст"
+
+    # 2b. Contextual ad/scam phrases: require promo hook (non-content link, @channel, promo code)
     # or untrusted brand new account status to prevent false positives in conversation/critique
     if any(RE_CONTEXTUAL_AD_PHRASES.search(t) for t in target_texts_scam):
-        has_promo_hook = any(RE_PROMO_HOOK.search(t) for t in target_texts)
+        has_promo_hook = any(RE_PROMO_HOOK.search(_strip_safe_content_urls(t)) for t in target_texts)
         if has_promo_hook:
             return True, "Рекламный или скам-текст"
 
@@ -1430,7 +1554,7 @@ def check_repost_spam(
 
         if should_shadow_mute and user_id:
             try:
-                loop = asyncio.get_running_loop()
+                asyncio.get_running_loop()
                 from common.task_manager import spawn_task
                 eff_mute_dur = mute_duration_sec if mute_duration_sec is not None else REPOST_FLOOD_MUTE_SEC
                 spawn_task(
@@ -1985,8 +2109,8 @@ def check_beggar_phishing_spam(text: str) -> Tuple[bool, str]:
 
 def check_text_copro_flood(text: str) -> Tuple[bool, str]:
     """
-    Детектор текстового копро-вайпа (5+ фекальных корней, либо 3+ корней капсом/повторами в одном посте).
-    Обычное бытовое ругательство и обсуждение плохих игр/фильмов (1-3 разных слова в обычном регистре) не блокирует.
+    Детектор текстового копро-вайпа (5+ фекальных корней в одном посте).
+    Обычное бытовое ругательство или единичные упоминания (1-4 слова, включая одиночное «говна») не блокирует.
     """
     if not text or len(text.strip()) < 10:
         return False, ""
@@ -2004,22 +2128,9 @@ def check_text_copro_flood(text: str) -> Tuple[bool, str]:
     raw_matches = re.findall(pattern, norm)
     matches = [m for m in raw_matches if not any(m.startswith(safe) for safe in SAFE_NON_FECAL_PREFIXES)]
 
-    # 1. 5+ фекальных корней в посте = безусловный копро-вайп
+    # Single clean threshold: require >= 5 fecal roots so casual 1-4 word mentions never mute.
     if len(matches) >= 5:
         return True, f"Текстовый копро-вайп ({len(matches)} фекальных корней в посте)"
-
-    # 2. 5+ корней требуют подтверждения агрессивного вайпа: повторы одного корня или КАПС
-    if len(matches) >= 5:
-        unique_matches = set(matches)
-        if len(unique_matches) <= 1:
-            return True, f"Текстовый копро-вайп (повторы фекальных корней: {len(matches)})"
-
-        upper_matches = [
-            m.group(0) for m in re.finditer(pattern, text, re.IGNORECASE)
-            if m.group(0).isupper() and not any(m.group(0).lower().startswith(safe) for safe in SAFE_NON_FECAL_PREFIXES)
-        ]
-        if len(upper_matches) >= 5:
-            return True, f"Текстовый копро-вайп (капс-вайп фекальными корнями: {len(upper_matches)})"
 
     return False, ""
 
@@ -2142,14 +2253,21 @@ CONSONANTS = set("бвгджзйклмнпрстфхцчшщbcdfghjklmnpqrstvwxz
 ALLOWED_NO_VOWEL_WORDS = {
     "спс", "ппц", "спб", "мск", "чзх", "нз", "кст", "крч", "пнх", "дтп",
     "смс", "чп", "ввп", "кгб", "фсб", "мвд", "блять", "хз", "мб", "ок",
+    "збс", "пжл", "ркн", "чсв", "ктс", "бтв", "кмк", "ггвп", "кдпв", "тлдр",
     "в", "с", "к", "о", "у", "я", "и", "а", "не", "но", "он", "оч", "до",
     "из", "за", "по", "со", "ко", "во", "же", "ли", "бы", "то", "ну",
     "мда", "хд", "xd", "втф",
-    "brb", "btw", "thx", "pls", "wtf", "idk", "tbh", "ngl"
+    "brb", "btw", "thx", "pls", "wtf", "idk", "tbh", "ngl",
+    "vpn", "api", "url", "jpg", "png", "gif", "mp4", "mp3", "pdf", "zip",
+    "exe", "fps", "cpu", "gpu", "ssd", "hdd", "ram", "usb", "rgb", "rpg",
+    "mmo", "npc", "afk", "omg", "imo", "imho", "fyi", "rip", "ggwp",
+    "www", "com", "org", "net",
 }
 
 VALID_CONSONANT_CLUSTERS = {
-    "встр", "вспл", "взгл", "вскр", "нстр", "рств", "нтств", "ндств", "пльс"
+    "встр", "вспл", "взгл", "вскр", "нстр", "рств", "нтств", "ндств", "пльс",
+    "вств", "тств", "йств", "мств", "дстр", "вздр", "вскл", "нскр", "кстр",
+    "льтр", "нтрр", "рхзв", "ghts", "ngth", "ngths", "nths", "rthd", "ckgr", "rtph",
 }
 
 LAUGHTER_WORDS = {
@@ -2212,7 +2330,7 @@ def is_laughter_or_slang_token(token: str) -> bool:
     if re.fullmatch(r'^[оo]+$', t):
         return True
     # Dots / ellipsis: '....', '.....'
-    if re.fullmatch(r'^\.+$|', t):
+    if re.fullmatch(r'^\.+$', t):
         return True
     # De-elongate repeated vowels: e.g. 'даааа' -> 'да', 'неееет' -> 'нет', 'мдааа' -> 'мда'
     collapsed = re.sub(r'([аеёиоуыэюяaeiouyмm])\1{2,}', r'\1', t)
@@ -2222,10 +2340,29 @@ def is_laughter_or_slang_token(token: str) -> bool:
         return True
     return False
 
+def _is_pure_emoji_or_expressive_punct(text: str) -> bool:
+    """Returns True if non-whitespace text consists strictly of emojis/modifiers or ?!.,… reactions."""
+    stripped = re.sub(r'\s+', '', text)
+    if not stripped:
+        return True
+    if re.fullmatch(r'[?!.…,]+', stripped):
+        return True
+    for ch in stripped:
+        cp = ord(ch)
+        is_emoji = (
+            0x1F1E0 <= cp <= 0x1FAFF
+            or 0x2600 <= cp <= 0x27BF
+            or cp in (0x200D, 0xFE0E, 0xFE0F, 0x20E3)
+        )
+        if not is_emoji:
+            return False
+    return True
+
+
 def is_actual_keysmash_or_gibberish(text: str, posts_count: int | None = None) -> bool:
     """
     Detects true keysmash, home-row smashes, or consonant gibberish.
-    Returns False for legitimate human conversation, common slang, laughing, or valid words.
+    Returns False for legitimate human conversation, common slang, laughing, URLs, emojis, or valid words.
     Users with posts_count >= 100 are exempt from hard keysmash detection.
     """
     if posts_count is not None and posts_count >= 100:
@@ -2234,7 +2371,10 @@ def is_actual_keysmash_or_gibberish(text: str, posts_count: int | None = None) -
     if not text or not isinstance(text, str):
         return False
 
-    cleaned = text.strip()
+    # Strip HTTP(S)/www URLs and t.me/ paths so short links (youtu.be/xyz, redd.it/...) never look like consonant smash
+    text_no_urls = RE_URL.sub(' ', text)
+    text_no_urls = re.sub(r'(?:t\.me|telegram\.me)/\S+', ' ', text_no_urls, flags=re.IGNORECASE)
+    cleaned = text_no_urls.strip()
     if not cleaned:
         return False
 
@@ -2249,6 +2389,10 @@ def is_actual_keysmash_or_gibberish(text: str, posts_count: int | None = None) -
     # Extract alphanumeric tokens
     tokens = re.findall(r'[a-zA-Zа-яА-ЯёЁ0-9]+', cleaned_lower)
 
+    # Pure emoji or normal expressive punctuation ('😂😂😂😂', '????', '!!!!') is not keysmash
+    if not tokens and _is_pure_emoji_or_expressive_punct(cleaned_lower):
+        return False
+
     # If all tokens are laughter or slang, it's NOT keysmash
     if tokens and all(is_laughter_or_slang_token(tok) for tok in tokens):
         return False
@@ -2262,6 +2406,9 @@ def is_actual_keysmash_or_gibberish(text: str, posts_count: int | None = None) -
         has_abusive_repeat = False
         for tok in tokens:
             if is_laughter_or_slang_token(tok):
+                continue
+            # Multi-digit numbers like 10000 or 600000 have >1 unique digit; '1111' has 1 unique digit
+            if tok.isdigit() and len(set(tok)) > 1:
                 continue
             if re.search(r'(.)\1{3,}', tok):
                 has_abusive_repeat = True
@@ -2535,7 +2682,9 @@ async def evaluate_message_for_autoshadowmute(
         exp_ts = info.get('expires_at') or (now + 1200.0)
         set_in_memory_shadow_mute(user_id, board_id, exp_ts)
         return True, "Уже в теневом муте", exp_ts
-    text_content = content if isinstance(content, str) else (content.get('text') or content.get('caption') if isinstance(content, dict) else None)
+    raw_text_candidate = content if isinstance(content, str) else (
+        (content.get('text') or content.get('caption')) if isinstance(content, dict) else None
+    )
 
     if not media_group_id and isinstance(content, dict):
         media_group_id = content.get('media_group_id')
@@ -2550,6 +2699,24 @@ async def evaluate_message_for_autoshadowmute(
         or bool(media_hash)
         or bool(media_group_id)
     )
+
+    # Media messages often pass file_id as `content`; never evaluate raw file_id strings as text/captions.
+    if is_media and isinstance(raw_text_candidate, str):
+        stripped_cand = raw_text_candidate.strip()
+        if (
+            (file_id and stripped_cand == file_id)
+            or (file_unique_id and stripped_cand == file_unique_id)
+            or (
+                msg_type != 'text'
+                and ' ' not in stripped_cand
+                and bool(re.fullmatch(r'[A-Za-z0-9_-]{20,}', stripped_cand))
+            )
+        ):
+            text_content = None
+        else:
+            text_content = raw_text_candidate
+    else:
+        text_content = raw_text_candidate
 
     # 1. Flood check
     is_flood, flood_reason = check_flood(
@@ -2656,7 +2823,7 @@ async def evaluate_message_for_autoshadowmute(
     # 3. Cross-board spam check
     if text_content or file_unique_id or file_id:
         payload = text_content or file_unique_id or file_id or ""
-        if not _check_cross_board_spam(user_id, board_id, payload, msg_type, raw_content_type):
+        if not _check_cross_board_spam(user_id, board_id, payload, msg_type, raw_content_type, now_ts=now):
             cb_reason = "Кросс-борд веерный спам по доскам"
             from common.database import apply_shadow_mute
             logger.warning(

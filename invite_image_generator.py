@@ -1652,8 +1652,6 @@ def _render_layout_comic_bubble(
     tgach_logo: Image.Image
 ) -> Image.Image:
     """Layout 11: Pop-Art Action Comic with speech bubble, action badges and vibrant high-energy layout."""
-    canvas = Image.new("RGBA", (target_width, target_height), (20, 20, 30, 255))
-
     base_conv = ImageEnhance.Color(base.convert("RGB")).enhance(1.3)
     base_conv = ImageEnhance.Contrast(base_conv).enhance(1.15)
 
