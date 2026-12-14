@@ -145,9 +145,11 @@ async def test_votemute_broadcast_spawns_for_active_users(isolated_test_db):
         assert mock_msg.answer_photo.called or mock_msg.answer.called
         # Allow background task to execute
         await asyncio.sleep(0.05)
-        assert mock_bcast.called
-        # Verify no duplicate text push is sent
-        assert not mock_push.called
+        # Heavy banner spam stays disabled, lightweight push_votemute_open delivers interactive card
+        assert not mock_bcast.called
+        assert mock_push.called
+        assert mock_push.call_args.kwargs.get("reply_markup") is not None
+        assert mock_push.call_args.kwargs.get("on_sent") is not None
 
 
 @pytest.mark.asyncio

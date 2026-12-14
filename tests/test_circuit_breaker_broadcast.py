@@ -41,7 +41,7 @@ class TestCircuitBreakerBroadcast(unittest.IsolatedAsyncioTestCase):
         # 150 users flagged as blocked (> 10% of 1000)
         broadcaster.blocked_users = set(range(1, 151))
 
-        with patch("common.database.remove_users_from_board_batch", new_callable=AsyncMock) as mock_db_remove:
+        with patch("common.database.deactivate_users_from_board_batch", new_callable=AsyncMock) as mock_db_remove:
             await broadcaster._remove_blocked_users()
             # Database removal must NOT have been called
             mock_db_remove.assert_not_called()
@@ -63,7 +63,7 @@ class TestCircuitBreakerBroadcast(unittest.IsolatedAsyncioTestCase):
         # Small number of blocked users (below threshold)
         broadcaster.blocked_users = {1, 2, 3}
 
-        with patch("common.database.remove_users_from_board_batch", new_callable=AsyncMock) as mock_db_remove:
+        with patch("common.database.deactivate_users_from_board_batch", new_callable=AsyncMock) as mock_db_remove:
             await broadcaster._remove_blocked_users()
             mock_db_remove.assert_not_called()
             self.assertIn(1, self.b_data["users"]["active"])
@@ -82,7 +82,7 @@ class TestCircuitBreakerBroadcast(unittest.IsolatedAsyncioTestCase):
         # 3 normal user blocks
         broadcaster.blocked_users = {10, 20, 30}
 
-        with patch("common.database.remove_users_from_board_batch", new_callable=AsyncMock) as mock_db_remove:
+        with patch("common.database.deactivate_users_from_board_batch", new_callable=AsyncMock) as mock_db_remove:
             await broadcaster._remove_blocked_users()
             mock_db_remove.assert_called_once()
             called_args = mock_db_remove.call_args[0]

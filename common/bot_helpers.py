@@ -616,8 +616,8 @@ async def _get_user_active_items(db, user_id: int, board_id: str | None = None) 
             raise RuntimeError(
                 f"_get_user_active_items timed out after {_ACTIVE_ITEMS_FETCH_ATTEMPTS} attempts (user={user_id})"
             ) from e
-        except Exception:
-            return {}
+        except Exception as e:
+            raise RuntimeError(f"_get_user_active_items failed (user={user_id}): {e}") from e
     raise RuntimeError(f"_get_user_active_items timed out (user={user_id})") from last_timeout
 
 async def accept_duel_logic(message: types.Message, challenger_id: int, board_id: str, user_id: int | None = None):

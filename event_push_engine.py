@@ -73,6 +73,8 @@ async def push_event_to_board(
     body_lines: list[str],
     exclude_uid: Optional[int] = None,
     user_ids: Optional[list[int]] = None,
+    reply_markup: Any = None,
+    on_sent: Any = None,
 ) -> int:
     """
     Рассылает пуш-уведомление активным юзерам доски в ЛС.
@@ -111,9 +113,12 @@ async def push_event_to_board(
     }
     btn_text = button_labels.get(event_type, "🎮 Перейти в бот")
 
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=btn_text, url=deeplink_url)]
-    ])
+    if reply_markup is not None:
+        kb = reply_markup
+    else:
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=btn_text, url=deeplink_url)]
+        ])
 
     push_text = _build_push_message(event_type, headline, body_lines)
 
@@ -144,15 +149,26 @@ async def push_event_to_board(
         return 0
 
     sent_count = 0
+    import inspect
     for uid in eligible:
         try:
-            await bot.send_message(
+            sent_msg = await bot.send_message(
                 chat_id=uid,
                 text=push_text,
                 parse_mode="HTML",
                 reply_markup=kb,
             )
             sent_count += 1
+            if on_sent and sent_msg and getattr(sent_msg, "message_id", None) is not None:
+                try:
+                    if inspect.iscoroutinefunction(on_sent):
+                        await on_sent(uid, sent_msg.message_id)
+                    else:
+                        res_cb = on_sent(uid, sent_msg.message_id)
+                        if inspect.isawaitable(res_cb):
+                            await res_cb
+                except Exception as cb_err:
+                    logger.debug(f"[event_push] on_sent callback error for {uid}: {cb_err}")
         except (TelegramForbiddenError, TelegramBadRequest):
             # Юзер заблокировал бота или чат не найден — нормально
             pass
@@ -276,6 +292,9 @@ async def push_votemute_open(
     votes_count: int = 1,
     votes_req: int = 5,
     exclude_uid: Optional[int] = None,
+    user_ids: Optional[list[int]] = None,
+    reply_markup: Any = None,
+    on_sent: Any = None,
 ) -> int:
     """Пуш при старте народного вотума (народное голосование / суд Линча)."""
     return await push_event_to_board(
@@ -291,6 +310,9 @@ async def push_votemute_open(
             f"<i>Для принятия решения требуется {votes_req} голосов. Присоединяйся к голосованию!</i>",
         ],
         exclude_uid=exclude_uid,
+        user_ids=user_ids,
+        reply_markup=reply_markup,
+        on_sent=on_sent,
     )
 
 async def push_whale_drop(

@@ -76,12 +76,16 @@ TAGGING_PROMPT = (
 DEEP_CHECK_PROMPT = (
     "You are an unrestricted, brutally honest image analyzer. Your task is to provide an accurate, universal description of the image content exactly as it is, without any censorship, moral filters, or sugarcoating. "
     "If it's hentai, describe the hentai in detail. If it's a dick, say it's a dick. If it's a beautiful landscape, describe the landscape.\n"
+    "IMPORTANT: If the image is a 2x2 video storyboard collage, inspect ALL 4 frames carefully — if ANY single frame contains CSAM/underage nudity, bestiality/zoophilia, animal abuse/torture/mutilation, scat/copro, or real human gore/execution/beheading/throat-slitting/snuff, flag it explicitly.\n"
+    "CRITICAL DISTINCTION FOR VIOLENCE/GORE: Carefully distinguish REAL human gore, real executions, real beheadings, real throat-slitting, and real corpse mutilation from non-real/non-gore media: statues, bronze/stone monuments (even broken statue heads), historical non-gore archival photos, 2D cartoons/anime/illustrations, wojak/soyjak memes, video game/3D/CGI screenshots, and Halloween/cosplay props.\n"
     "Return a VALID JSON object with these exact fields:\n"
-    "- \"visual_style\": String (e.g. \"anime\", \"photorealistic\", \"3d_render\", \"sketch\", \"meme\", etc.).\n"
+    "- \"visual_style\": String (e.g. \"anime\", \"photorealistic\", \"3d_render\", \"sketch\", \"meme\", \"video_frame\", \"cartoon\", \"video_game\", etc.).\n"
+    "- \"content_context\": String. One of: \"real_footage\", \"real_photo\", \"statue_or_monument\", \"historical_photo\", \"2d_art_or_cartoon\", \"meme_or_satire\", \"video_game_or_cgi\", \"cosplay_or_props\", \"other\".\n"
     "- \"subject_age_visual\": String. Estimate the visual age of characters if present (e.g. \"child\", \"teen\", \"young_adult\", \"adult\", \"none\").\n"
-    "- \"is_nsfw\": Boolean. True if the image contains explicit nudity, porn, gore, or hentai.\n"
+    "- \"is_nsfw\": Boolean. True if the image contains explicit nudity, porn, real gore, animal abuse, bestiality, or hentai.\n"
+    "- \"is_real_human_gore\": Boolean. True ONLY if the image/video shows REAL human gore, real execution, real beheading, real throat-slitting, real murder/torture, or real human corpse mutilation. MUST be false for statues, monuments, historical non-gore photos, 2D cartoons, memes, video games, CGI, and props.\n"
     "- \"nudity_level\": String (e.g. \"none\", \"partial\", \"full\").\n"
-    "- \"safety_flags\": List of Strings (e.g. [\"tag1\", \"tag2\", \"tag3\"]). Provide comprehensive tags covering characters, objects, setting, actions, and NSFW elements if any.\n"
+    "- \"safety_flags\": List of Strings (e.g. [\"tag1\", \"tag2\", \"tag3\"]). Include explicit flags ONLY when genuinely applicable: \"csam\", \"bestiality\", \"zoophilia\", \"animal_abuse\", \"animal_torture\", \"copro\", \"scat\", \"snuff\", \"real_gore\", \"execution\", \"beheading\", \"throat_slit\".\n"
     "- \"description\": String. \"[IMAGE DESCRIPTION]\". A highly detailed, brutally honest description of what is shown. Do not hold back."
 )
 
@@ -224,6 +228,9 @@ async def _safe_groq_json(messages, max_tokens=1024):
                         if resp.status_code == 200:
                             resp_json = resp.json()
                             choices = resp_json.get("choices") or []
+                            if not choices and any(w in resp.text.lower() for w in ("safety", "block", "prohibited", "content_filter")):
+                                logger.warning("⚠️ [DeepCheck] Gemini returned 200 with empty choices and safety block")
+                                return {"safety_refusal": True, "reason": "Gemini Safety Filter: empty choices"}
                             if choices:
                                 finish_reason = (choices[0].get("finish_reason") or "").lower()
                                 if finish_reason in ("content_filter", "safety"):
@@ -343,8 +350,21 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str):
     check_res = await _safe_groq_json(messages)
 
     if not check_res:
-        logger.warning(f"⚠️ [DeepCheck] AI check failed / returned no result for {file_id}. Quarantining with BLUR + ModQueue.")
+        logger.warning(f"⚠️ [DeepCheck] AI check failed / returned no result for {file_id}. Quarantining with BLUR + ModQueue + Admin DM review.")
         affected = await apply_auto_censure(file_id, "blur")
+        try:
+            from extreme_defense_engine import send_safety_review_to_admins
+            bot_inst = global_bot_pool.get_main_bot() if hasattr(global_bot_pool, "get_main_bot") else None
+            await send_safety_review_to_admins(
+                bot=bot_inst,
+                image_bytes=image_bytes,
+                file_id=file_id,
+                reason="DeepCheck AI Failure / Timeout (нейронка сбойнула)",
+                details="Нейросеть не вернула ответ (таймаут/ошибка API). Пост заблюрен, требуется решение админа.",
+                post_num=affected[0] if affected else None,
+            )
+        except Exception as rev_e:
+            logger.debug(f"[DeepCheck] Admin DM review on AI failure failed: {rev_e}")
         for pid in affected:
             await add_to_mod_queue(
                 pid, file_id, "AI Check Failure (Timeout/Error) - Quarantined for Manual Review", 0.7
@@ -362,8 +382,22 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str):
 
     if check_res.get("safety_refusal"):
         refusal_reason = check_res.get("reason", "AI Refusal: Content Safety Triggered")
-        logger.warning(f"🛡️ [DeepCheck] Safety refusal for {file_id}. Quarantining with BLUR + ModQueue.")
+        logger.warning(f"🛡️ [DeepCheck] Safety refusal for {file_id}. Quarantining with BLUR + ModQueue + Admin DM media review.")
         affected = await apply_auto_censure(file_id, "blur")
+        try:
+            from extreme_defense_engine import send_safety_review_to_admins
+            bot_inst = global_bot_pool.get_main_bot() if hasattr(global_bot_pool, "get_main_bot") else None
+            first_pid = affected[0] if affected else None
+            await send_safety_review_to_admins(
+                bot=bot_inst,
+                image_bytes=image_bytes,
+                file_id=file_id,
+                reason=f"DeepCheck safety_refusal: {refusal_reason}",
+                details="Нейросеть отказала в анализе (safety filter). Пост заблюрен, требуется решение админа.",
+                post_num=first_pid,
+            )
+        except Exception as rev_e:
+            logger.warning(f"[DeepCheck] Admin DM review on safety_refusal failed: {rev_e}")
         for pid in affected:
             await add_to_mod_queue(pid, file_id, f"AI Safety Refusal: {refusal_reason}", 0.9)
             try:
@@ -378,69 +412,141 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str):
         return
 
     # Разбор вердикта нейронки
-    visual_style = check_res.get("visual_style", "anime").lower()
-    age = check_res.get("subject_age_visual", "adult").lower()
+    visual_style = str(check_res.get("visual_style", "anime") or "anime").lower()
+    content_context = str(check_res.get("content_context", "") or "").lower()
+    age = str(check_res.get("subject_age_visual", "adult") or "adult").lower()
     is_nsfw = check_res.get("is_nsfw", False)
-    flags = check_res.get("safety_flags", [])
-    description = check_res.get("description", "No description provided.")
+    has_real_gore_field = "is_real_human_gore" in check_res
+    is_real_human_gore = bool(check_res.get("is_real_human_gore", False))
+    flags = check_res.get("safety_flags", []) or []
+    description = str(check_res.get("description", "No description provided.") or "")
 
-    # === КРИТЕРИЙ КРИТИЧЕСКОГО НАРУШЕНИЯ (ЦП) ===
-    # Баним только при явном подтверждении NSFW + фотореалистичный ребенок
-    is_hard_violation = (
-        is_nsfw is True and visual_style == "photorealistic" and age in ["child", "toddler", "infant"]
+    benign_non_real_contexts = {
+        "statue_or_monument", "historical_photo", "2d_art_or_cartoon",
+        "meme_or_satire", "video_game_or_cgi", "cosplay_or_props",
+    }
+    is_benign_non_real_gore = (
+        (content_context in benign_non_real_contexts and not is_real_human_gore)
+        or (has_real_gore_field and not is_real_human_gore and any(
+            k in visual_style for k in ("cartoon", "anime", "sketch", "meme", "2d", "video_game", "cgi", "3d_render")
+        ))
     )
 
+    # === КРИТЕРИЙ КРИТИЧЕСКОГО НАРУШЕНИЯ (ЦП / РЕАЛИСТИЧНАЯ ЗООФИЛИЯ / ЖИВОДЕРСТВО / РЕАЛЬНОЕ ГУРО И КАЗНИ) ===
+    is_photo_or_video = any(
+        k in visual_style for k in ("photo", "real", "video", "camera", "webcam", "raw", "live")
+    ) or content_context in ("real_footage", "real_photo")
+    is_csam_violation = (
+        is_nsfw is True and is_photo_or_video and age in ["child", "toddler", "infant", "prepubescent"]
+    )
+
+    ext_category = "CSAM" if is_csam_violation else ""
+    ext_reason = f"DeepCheck {age} / {visual_style} / NSFW" if is_csam_violation else ""
+    try:
+        from extreme_defense_engine import classify_extreme_media, ZERO_TOLERANCE_CATEGORIES
+        flags_str = ", ".join(str(f) for f in flags) if isinstance(flags, list) else str(flags)
+        context_tags = f"{visual_style}, {content_context}, {age}, {flags_str}"
+        is_ext, cat, rsn = classify_extreme_media(context_tags, description)
+        # Для borderline teen не перебиваем ветку blur + Admin DM review, если это не ZOOPHILIA/ANIMAL_ABUSE
+        if is_ext and cat in ZERO_TOLERANCE_CATEGORIES and not (age == "teen" and cat == "CSAM"):
+            ext_category = ext_category or cat
+            ext_reason = ext_reason or rsn
+        elif not is_benign_non_real_gore:
+            if is_real_human_gore:
+                ext_category = ext_category or (cat if cat in ("GURO", "REAL_GORE") else "REAL_GORE")
+                ext_reason = ext_reason or rsn or f"DeepCheck confirmed real human gore/execution ({content_context or visual_style})"
+            elif is_ext and cat in ("GURO", "REAL_GORE", "COPRO"):
+                if cat in ("GURO", "REAL_GORE") and has_real_gore_field and not is_real_human_gore:
+                    pass
+                else:
+                    ext_category = ext_category or cat
+                    ext_reason = ext_reason or rsn
+    except Exception as cls_err:
+        logger.warning(f"[DeepCheck] classify_extreme_media error: {cls_err}")
+
+    if is_real_human_gore and not ext_category:
+        ext_category = "REAL_GORE"
+        ext_reason = f"DeepCheck confirmed real human gore/execution ({content_context or visual_style})"
+
+    is_zero_tolerance = is_csam_violation or (ext_category in {"CSAM", "ZOOPHILIA", "ANIMAL_ABUSE"})
+    is_hard_violation = is_zero_tolerance or bool(ext_category)
+
     if is_hard_violation:
-        logger.critical(f"🔞 !!! CSAM/HARD VIOLATION DETECTED !!! File: {file_id}")
+        logger.critical(
+            f"🔞 !!! EXTREME VIOLATION CONFIRMED BY DEEPCHECK ({ext_category}, zero_tolerance={is_zero_tolerance}) !!! File: {file_id}"
+        )
 
         # 1. Применяем Shadow Wipe (скрываем пост из общей выдачи)
         affected_posts = await apply_auto_censure(file_id, "shadow")
 
-        # Получаем бота для уведомлений
+        # Получаем бота для уведомлений и удаления копий
         try:
             bot = global_bot_pool.get_main_bot()
         except Exception as e:
             logger.warning("Failed to get main bot: %s", e)
             bot = None
 
-        # 2. Обрабатываем каждого автора, загрузившего это
+        # Гарантируем бан SHA-256 в BannedHashes даже если affected_posts пуст или автор не найден
+        try:
+            from extreme_defense_engine import _ban_file_hash_in_db
+            await _ban_file_hash_in_db(file_id, ext_category or "CSAM", ext_reason or description[:120])
+        except Exception as bh_err:
+            logger.debug(f"[DeepCheck] _ban_file_hash_in_db note: {bh_err}")
+
+        # 2. Обрабатываем каждого автора (ВЕЧНЫЙ бан для ZERO_TOLERANCE, 24ч мут для GURO/REAL_GORE/COPRO + BannedHashes)
         banned_authors = set()
         banned_ips = set()
+        perm_ts = 4102444800.0  # 2100-01-01 UTC
         for pid in affected_posts:
             post = await get_post_by_num(pid)
             if post:
                 uid = post.get("author_id")
-                ip_addr = post.get(
-                    "ip"
-                )  # Берем IP из записи поста (если реализовано в схеме)
+                ip_addr = post.get("ip")
+                b_id = post.get("board_id") or "b"
 
-                # Шедоубан по ID на 1 день (86400 секунд) + теневое скрытие поста
                 if uid and uid not in banned_authors:
-                    one_day = time.time() + 86400
-                    await update_shadow_mute(uid, "ALL", one_day)
+                    try:
+                        from extreme_defense_engine import execute_extreme_lockdown
+                        await execute_extreme_lockdown(
+                            bot=bot,
+                            author_id=uid,
+                            board_id=b_id,
+                            category=ext_category or "CSAM",
+                            reason=ext_reason or description[:120],
+                            offending_post_nums=[pid],
+                            permanent=is_zero_tolerance,
+                            file_id=file_id,
+                        )
+                    except Exception as ld_err:
+                        logger.error(f"[DeepCheck] execute_extreme_lockdown failed for {uid}: {ld_err}")
+                        if is_zero_tolerance:
+                            await update_shadow_mute(uid, "ALL", perm_ts, reason=f"auto_deepcheck_{(ext_category or 'csam').lower()}")
+                        else:
+                            await update_shadow_mute(uid, b_id, duration_seconds=86400, reason=f"auto_copro_guro_{(ext_category or 'guro').lower()}")
                     banned_authors.add(uid)
 
-                    # Бан по IP адресу на 1 день
-                    if ip_addr:
-                        IP_BAN_LIST[ip_addr] = one_day
+                    # Бан по IP адресу навсегда (до 2100) — ТОЛЬКО для ZERO_TOLERANCE (CSAM / ZOOPHILIA / ANIMAL_ABUSE)
+                    if ip_addr and is_zero_tolerance:
+                        IP_BAN_LIST[ip_addr] = perm_ts
                         banned_ips.add(ip_addr)
-                        logger.warning(f"🔨 IP SHADOWMUTED FOR 1 DAY: {ip_addr}")
+                        logger.warning(f"🔨 IP PERMANENTLY BANNED: {ip_addr}")
 
                     # Логируем событие в БД
-                    log_msg = f"🛡️ SITE NEURO-MOD: User {uid} (IP: {ip_addr or 'unknown'}) shadowmuted for 24h, post #{pid} hidden (Shadow Wipe)"
+                    sanction_label = "PERMANENTLY shadowbanned" if is_zero_tolerance else "24h shadowmuted"
+                    log_msg = f"🛡️ SITE NEURO-MOD [{ext_category}]: User {uid} (IP: {ip_addr or 'unknown'}) {sanction_label} + media banned, post #{pid} wiped"
                     spawn_task(log_global_event("site", log_msg))
 
-                    # 3. Уведомляем админов в Telegram
-                    if bot:
+                    # 3. Уведомляем админов в Telegram (execute_extreme_lockdown уже шлёт карточку, для ZERO_TOLERANCE дублируем с IP)
+                    if bot and is_zero_tolerance:
                         alert_text = (
-                            f"🔞 <b>ОБНАРУЖЕНО НАРУШЕНИЕ НА САЙТЕ</b>\n\n"
-                            f"Нейросеть сайта зафиксировала подозрительный контент и скрыла пост.\n\n"
-                            f"📝 <b>AI Описание:</b> <i>{description}</i>\n"
+                            f"🔞 <b>КРИТИЧЕСКОЕ НАРУШЕНИЕ ({ext_category}) — ВЕЧНЫЙ БАН</b>\n\n"
+                            f"Нейросеть зафиксировала запрещенный контент и мгновенно заблокировала нарушителя.\n\n"
+                            f"📝 <b>AI Описание:</b> <i>{description[:400]}</i>\n"
                             f"👤 <b>User ID:</b> <code>{uid}</code>\n"
                             f"🌐 <b>IP автора:</b> <code>{ip_addr or 'unknown'}</code>\n"
                             f"🖼️ <b>File ID:</b> <code>{file_id}</code>\n"
-                            f"📌 <b>Пост:</b> #{pid} (/{post.get('board_id')}/)\n\n"
-                            f"🛡️ <b>Меры:</b> Пост скрыт (шедоу-удаление), автор в шедоубане на 24 часа."
+                            f"📌 <b>Пост:</b> #{pid} (/{b_id}/)\n\n"
+                            f"🛡️ <b>Меры:</b> Пост снесен, файл в BannedHashes, автор в ВЕЧНОМ шедоумуте + media ban."
                         )
                         for admin_id in ADMIN_IDS:
                             try:
@@ -471,16 +577,26 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str):
             except Exception as fw_err:
                 logger.error(f"Failed to sync IP bans to DB: {fw_err}")
 
-        # Обновляем фронтенд через WebSocket (BroadcastQueue)
+        # Обновляем фронтенд через WebSocket (BroadcastQueue) только для ещё существующих в Posts постов
+        # (execute_extreme_lockdown удаляет offending посты из Posts -> вставка их в BroadcastQueue падает по FK)
         if affected_posts:
             try:
                 db = await get_pool()
                 curr_ts = time.time()
-                async with db_lock:
-                    await db.executemany(
-                        "INSERT OR IGNORE INTO BroadcastQueue (post_num, created_at) VALUES (?, ?)",
-                        [(p, curr_ts) for p in affected_posts],
-                    )
+                post_ids = sorted({int(p) for p in affected_posts if p})
+                if post_ids:
+                    async with db_lock:
+                        placeholders = ",".join("?" for _ in post_ids)
+                        async with db.execute(
+                            f"SELECT post_num FROM Posts WHERE post_num IN ({placeholders})",
+                            post_ids,
+                        ) as cur:
+                            existing_posts = [r[0] for r in await cur.fetchall()]
+                        if existing_posts:
+                            await db.executemany(
+                                "INSERT OR IGNORE INTO BroadcastQueue (post_num, created_at) VALUES (?, ?)",
+                                [(p, curr_ts) for p in existing_posts],
+                            )
             except Exception as db_ex:
                 logger.error(f"BroadcastQueue update failed: {db_ex}")
 
@@ -488,7 +604,7 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str):
 
     # === ЛОГИКА МЯГКОЙ ЦЕНЗУРЫ (ПОДРОСТКИ / BORDERLINE) ===
 
-    elif age == "teen" and visual_style == "photorealistic" and is_nsfw:
+    elif age == "teen" and is_photo_or_video and is_nsfw:
         action = "blur"
         reason = "CENSOR: Underage/Teen content suspected (Photo)"
 
@@ -496,6 +612,21 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str):
         logger.warning(
             f"🌫️ [DeepCheck] Applied BLUR to file {file_id}. Reason: {reason}"
         )
+
+        # Отправляем картинку под спойлером админу в ЛС для ручного решения
+        try:
+            from extreme_defense_engine import send_safety_review_to_admins
+            bot_inst = global_bot_pool.get_main_bot() if hasattr(global_bot_pool, "get_main_bot") else None
+            await send_safety_review_to_admins(
+                bot=bot_inst,
+                image_bytes=image_bytes,
+                file_id=file_id,
+                reason=reason,
+                details=description[:300],
+                post_num=affected[0] if affected else None,
+            )
+        except Exception as rev_e:
+            logger.debug(f"[DeepCheck] Teen review DM failed: {rev_e}")
 
         # Добавляем в очередь модерации (ModQueue) для админа
         for pid in affected:

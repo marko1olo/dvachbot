@@ -1151,8 +1151,8 @@ class MessageBroadcaster:
         freed = await purge_fn(self.board_id, users_to_remove_db) if purge_fn else 0
 
         if users_to_remove_db:
-            from common.database import remove_users_from_board_batch
-            await remove_users_from_board_batch(users_to_remove_db, self.board_id)
+            from common.database import deactivate_users_from_board_batch
+            await deactivate_users_from_board_batch(users_to_remove_db, self.board_id)
 
         # Очистка PostCopies в SQLite и маппингов post_to_messages/message_to_post
         await remove_blocked_user_copies(self.blocked_users)

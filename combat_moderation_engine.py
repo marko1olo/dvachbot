@@ -655,6 +655,10 @@ async def callback_combat_bail(callback: types.CallbackQuery):
             await callback.answer("⏳ Время действия этого мута или залога истекло.", show_alert=True)
             return
 
+        if payer_id == sess.attacker_id:
+            await callback.answer("🚫 Нападавший не может сам выкупить свою жертву из-под мута.", show_alert=True)
+            return
+
         if sess.is_appealed:
             await callback.answer("⚖️ Этот мут уже был отменен общественным голосованием анонов.", show_alert=True)
             return

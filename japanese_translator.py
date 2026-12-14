@@ -1745,14 +1745,14 @@ def record_served_image(url: str = "", content_hash: str = "", category: str = "
             from common.task_manager import spawn_task
             async def _persist():
                 try:
-                    from common.db_pool import get_pool, db_lock, safe_commit
+                    from common.db_pool import get_pool, db_lock, db_transaction
                     async with db_lock:
                         conn = await get_pool()
-                        await conn.execute(
-                            "INSERT OR IGNORE INTO ServedAnimeMedia (media_hash, url, category, served_at) VALUES (?, ?, ?, ?)",
-                            (content_hash or url, url or "", category, time.time())
-                        )
-                        await safe_commit(conn)
+                        async with db_transaction(conn):
+                            await conn.execute(
+                                "INSERT OR IGNORE INTO ServedAnimeMedia (media_hash, url, category, served_at) VALUES (?, ?, ?, ?)",
+                                (content_hash or url, url or "", category, time.time())
+                            )
                 except Exception as e:
                     print(f"⚠️ [ANIME_DEDUP] Ошибка записи ServedAnimeMedia: {e}")
             spawn_task(_persist())
@@ -1764,19 +1764,19 @@ def record_served_image(url: str = "", content_hash: str = "", category: str = "
 async def init_anime_dedup_cache():
     """Pre-populates in-memory deduplication cache from SQLite ServedAnimeMedia table on startup."""
     try:
-        from common.db_pool import get_pool, db_lock, safe_commit
+        from common.db_pool import get_pool, db_lock, db_transaction
         async with db_lock:
             conn = await get_pool()
-            await conn.execute("""
-                CREATE TABLE IF NOT EXISTS ServedAnimeMedia (
-                    media_hash TEXT PRIMARY KEY,
-                    url TEXT NOT NULL,
-                    category TEXT,
-                    served_at REAL NOT NULL
-                );
-            """)
-            await conn.execute("CREATE INDEX IF NOT EXISTS idx_served_anime_time ON ServedAnimeMedia(served_at);")
-            await safe_commit(conn)
+            async with db_transaction(conn):
+                await conn.execute("""
+                    CREATE TABLE IF NOT EXISTS ServedAnimeMedia (
+                        media_hash TEXT PRIMARY KEY,
+                        url TEXT NOT NULL,
+                        category TEXT,
+                        served_at REAL NOT NULL
+                    );
+                """)
+                await conn.execute("CREATE INDEX IF NOT EXISTS idx_served_anime_time ON ServedAnimeMedia(served_at);")
         async with conn.execute(
             "SELECT media_hash, url FROM ServedAnimeMedia ORDER BY served_at DESC LIMIT ?",
             (_MAX_RECENT_SERVED,)
