@@ -41,6 +41,7 @@ def is_video_banner(filename: str) -> bool:
 MAX_TELEGRAM_PHOTO_DIMENSION = 10000
 MAX_TELEGRAM_PHOTO_RATIO = 20.0
 QUARANTINED_BANNERS: Set[str] = {"sample_b8d5a566f74cc07816a3635c6ef08a2a.jpg"}
+_VALIDATED_DIMENSIONS_CACHE: Dict[Tuple[str, int, int], Tuple[bool, Optional[str]]] = {}
 
 def validate_banner_dimensions(file_path: Union[str, Path]) -> Tuple[bool, Optional[str]]:
     """
@@ -60,17 +61,29 @@ def validate_banner_dimensions(file_path: Union[str, Path]) -> Tuple[bool, Optio
     if is_video_banner(p.name):
         return True, None
     try:
+        st = p.stat()
+        cache_key = (str(p), st.st_size, st.st_mtime_ns)
+        cached = _VALIDATED_DIMENSIONS_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
         from PIL import Image
+        res: Tuple[bool, Optional[str]]
         with Image.open(p) as img:
             w, h = img.size
             if w <= 0 or h <= 0:
-                return False, f"Invalid zero dimension: {w}x{h}"
-            if max(w, h) > MAX_TELEGRAM_PHOTO_DIMENSION:
-                return False, f"Dimension exceeds {MAX_TELEGRAM_PHOTO_DIMENSION}px: {w}x{h}"
-            ratio = max(w / h, h / w)
-            if ratio > MAX_TELEGRAM_PHOTO_RATIO:
-                return False, f"Aspect ratio {ratio:.2f} exceeds max {MAX_TELEGRAM_PHOTO_RATIO}:1 ({w}x{h})"
-            return True, None
+                res = (False, f"Invalid zero dimension: {w}x{h}")
+            elif max(w, h) > MAX_TELEGRAM_PHOTO_DIMENSION:
+                res = (False, f"Dimension exceeds {MAX_TELEGRAM_PHOTO_DIMENSION}px: {w}x{h}")
+            else:
+                ratio = max(w / h, h / w)
+                if ratio > MAX_TELEGRAM_PHOTO_RATIO:
+                    res = (False, f"Aspect ratio {ratio:.2f} exceeds max {MAX_TELEGRAM_PHOTO_RATIO}:1 ({w}x{h})")
+                else:
+                    res = (True, None)
+        if len(_VALIDATED_DIMENSIONS_CACHE) > 15000:
+            _VALIDATED_DIMENSIONS_CACHE.clear()
+        _VALIDATED_DIMENSIONS_CACHE[cache_key] = res
+        return res
     except Exception as e:
         return False, f"Image verify failed: {e}"
 
@@ -318,12 +331,11 @@ def _init_banners():
             with open(CATEGORIES_FILE, "r", encoding="utf-8") as f:
                 saved_categories = json.load(f)
             if isinstance(saved_categories, dict) and "start" in saved_categories:
+                valid_files_set = set(all_files)
                 for cat in CATEGORY_PATTERNS:
                     _CATEGORIZED_BANNERS[cat] = [
                         fn for fn in saved_categories.get(cat, [])
-                        if fn not in QUARANTINED_BANNERS
-                        and (resolve_banner_path(fn) is not None and resolve_banner_path(fn).exists())
-                        and validate_banner_dimensions(resolve_banner_path(fn))[0]
+                        if fn in valid_files_set
                     ]
                 _CATEGORIZED_BANNERS["all"] = all_files.copy()
                 _CATEGORIZED_BANNERS["start"] = all_files.copy()
