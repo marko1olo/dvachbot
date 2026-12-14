@@ -1312,7 +1312,8 @@ async def cmd_votemute(message: types.Message, board_id: Optional[str] = None):
 
         # Update all active cards in background
         vm_key = generate_votemute_key(target_id, active_post)
-        asyncio.create_task(_sync_all_votemute_cards(message.bot, vm_key, target_id, active_post))
+        from common.task_manager import spawn_task
+        spawn_task(_sync_all_votemute_cards(message.bot, vm_key, target_id, active_post))
         return
 
     # Fresh session: cast initial vote
@@ -1342,7 +1343,8 @@ async def cmd_votemute(message: types.Message, board_id: Optional[str] = None):
         )
         vm_key = generate_votemute_key(target_id, post_num)
         if message.bot:
-            asyncio.create_task(_sync_all_votemute_cards(message.bot, vm_key, target_id, post_num))
+            from common.task_manager import spawn_task
+            spawn_task(_sync_all_votemute_cards(message.bot, vm_key, target_id, post_num))
         return
 
     card_text = get_votemute_card_text(
@@ -1437,15 +1439,14 @@ async def cmd_votemute(message: types.Message, board_id: Optional[str] = None):
         except Exception:
             pass
 
-    # Broadcast interactive voting card to active board subscribers (single source of truth with banner)
+    # Broadcast interactive voting card to active board subscribers.
+    # Heavy photo-banner spam is disabled (ENABLE_VOTEMUTE_PM_BROADCAST = False);
+    # instead, send a lightweight cooldown-guarded event_push_engine notification
+    # with live voting buttons and record delivered copies for counter sync.
     if ok and not is_executed:
         async def _do_votemute_broadcast():
             try:
-                if not ENABLE_VOTEMUTE_PM_BROADCAST:
-                    logger.info("Votemute PM banner broadcast is disabled to prevent user spam.")
-                    return
                 import shared_state
-                from banner_manager import broadcast_banner_to_users
                 b_data = shared_state.board_data.get(board_id, {})
                 active_users = list(b_data.get('users', {}).get('active', []))
                 banned_users = set(b_data.get('users', {}).get('banned', []))
@@ -1460,17 +1461,33 @@ async def cmd_votemute(message: types.Message, board_id: Optional[str] = None):
                         if vm_record:
                             vm_record.setdefault("broadcast_msgs", []).append((uid, mid))
 
-                await broadcast_banner_to_users(
-                    bot=message.bot,
-                    user_ids=recipients,
-                    exclude_uid=voter_id,
-                    caption=card_text,
-                    reply_markup=keyboard,
-                    category=["schizo", "duel", "gothic", "cyberpunk", "matrix"],
-                    banner_name=banner_fname,
-                    parse_mode="HTML",
-                    on_sent=_on_sent,
-                )
+                if ENABLE_VOTEMUTE_PM_BROADCAST:
+                    from banner_manager import broadcast_banner_to_users
+                    await broadcast_banner_to_users(
+                        bot=message.bot,
+                        user_ids=recipients,
+                        exclude_uid=voter_id,
+                        caption=card_text,
+                        reply_markup=keyboard,
+                        category=["schizo", "duel", "gothic", "cyberpunk", "matrix"],
+                        banner_name=banner_fname,
+                        parse_mode="HTML",
+                        on_sent=_on_sent,
+                    )
+                elif recipients:
+                    import event_push_engine
+                    await event_push_engine.push_votemute_open(
+                        bot=message.bot,
+                        board_id=board_id,
+                        post_num=post_num,
+                        target_anon_id=get_anon_id(target_id),
+                        votes_count=current_votes,
+                        votes_req=VOTES_REQUIRED,
+                        exclude_uid=voter_id,
+                        user_ids=recipients,
+                        reply_markup=keyboard,
+                        on_sent=_on_sent,
+                    )
 
                 # Persist updated broadcast_msgs so they survive bot restarts
                 async with votemute_lock:
@@ -1488,7 +1505,8 @@ async def cmd_votemute(message: types.Message, board_id: Optional[str] = None):
             except Exception as e:
                 logger.warning(f"Error in _do_votemute_broadcast: {e}")
 
-        asyncio.create_task(_do_votemute_broadcast())
+        from common.task_manager import spawn_task
+        spawn_task(_do_votemute_broadcast())
 async def _sync_all_votemute_cards(bot, vm_key: str, target_id: int, post_num: int, skip_msg: Optional[Tuple[int, int]] = None, is_expired: bool = False):
     """Synchronizes UI and button counters across all broadcast copies of a votemute card."""
     if not bot:

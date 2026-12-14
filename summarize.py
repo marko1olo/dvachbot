@@ -942,6 +942,7 @@ async def _summarize_inner(prompt: str, text_dump: str, hf_token: str | None = N
         skip_model = False
         consecutive_429 = 0
         consecutive_empty = 0
+        consecutive_404 = 0
 
         for api_key in active_keys:
             if skip_model or provider in skip_providers:
@@ -986,8 +987,7 @@ async def _summarize_inner(prompt: str, text_dump: str, hf_token: str | None = N
                     else:
                         logger.warning(f"⚠️ {provider} model {model_name} returned empty/safety content (finish_reason={finish_reason})")
                         if finish_reason in ("safety", "content_filter"):
-                            logger.warning(f"🛡️ Safety filter triggered for {provider} on model {model_name}. Skipping provider {provider} for this prompt.")
-                            skip_providers.add(provider)
+                            logger.warning(f"🛡️ Safety filter triggered for {provider} on model {model_name}. Skipping model.")
                             skip_model = True
                             break
                         else:
@@ -1102,8 +1102,7 @@ async def _summarize_inner(prompt: str, text_dump: str, hf_token: str | None = N
                         else:
                             logger.warning(f"⚠️ {provider} model {model_name} returned empty/None content (finish_reason={finish_reason})")
                             if finish_reason in ("safety", "content_filter"):
-                                logger.warning(f"🛡️ Safety filter triggered for {provider} on model {model_name}. Skipping provider {provider} for this prompt.")
-                                skip_providers.add(provider)
+                                logger.warning(f"🛡️ Safety filter triggered for {provider} on model {model_name}. Skipping model.")
                                 skip_model = True
                                 break
                             else:
@@ -1116,8 +1115,15 @@ async def _summarize_inner(prompt: str, text_dump: str, hf_token: str | None = N
                 err_str = str(e).strip() or repr(e)
                 logger.warning(f"⚠️ {provider} call failed ({model_name}) key=...{api_key[-6:]}: {err_str[:120]}")
                 if "404" in err_str or "model_not_found" in err_str or "does not exist" in err_str.lower():
-                    logger.warning(f"⚠️ {provider} model {model_name} not found (404). Skipping model.")
-                    break
+                    consecutive_404 += 1
+                    _key_model_cooldowns[(provider, model_name, api_key)] = time.time() + 3600.0
+                    if consecutive_404 >= 2 or consecutive_404 >= len(active_keys):
+                        logger.warning(f"⚠️ {provider} model {model_name} unavailable/404 across keys. Placing model on 1h cooldown.")
+                        _model_cooldowns[model_name] = time.time() + 3600.0
+                        skip_model = True
+                        break
+                    logger.warning(f"⚠️ {provider} model {model_name} 404 on key ...{api_key[-6:]}. Cooling key-model 1h and trying next key.")
+                    continue
                 if "unauthorized_client" in err_str.lower() or "unauthorized client" in err_str.lower():
                     logger.warning(f"⚠️ {provider} client rejected upstream (unauthorized_client). Placing provider on 1h cooldown.")
                     _provider_cooldowns[provider] = time.time() + 3600.0

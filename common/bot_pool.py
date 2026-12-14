@@ -35,8 +35,10 @@ class MultiStreamBotPool:
         # Множество загруженных потоков (защита от повторной загрузки)
         self._loaded_streams = set()
 
-        # Множество отключенных/неактивных bot_id
+        # Множество отключенных/неактивных bot_id (плюс персистентный кэш dead-токенов)
         self.disabled_bot_ids = set()
+        self._dead_bots_cache_path = Path(__file__).parent.parent / "data" / "dead_upload_bots.json"
+        self._load_dead_bots_cache()
 
         # Кулдауны ботов по времени (bot_id -> timestamp истечения)
         self.cooldown_bots: Dict[int, float] = {}
@@ -54,6 +56,57 @@ class MultiStreamBotPool:
                 self._main_bot_id = bot_id
             except Exception as e:
                 logger.error(f"Error loading main BOT_TOKEN into BotPool: {e}")
+
+    def _load_dead_bots_cache(self):
+        """Загружает кэш недавно умерших (Unauthorized) ботов с TTL 7 дней, чтобы не перебирать их после рестарта."""
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return
+        try:
+            if not self._dead_bots_cache_path.exists():
+                return
+            import json, time
+            raw = json.loads(self._dead_bots_cache_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return
+            now = time.time()
+            ttl = 7 * 86400
+            loaded = 0
+            for k, ts in raw.items():
+                try:
+                    bid = int(k)
+                    if isinstance(ts, (int, float)) and (now - ts) < ttl:
+                        self.disabled_bot_ids.add(bid)
+                        loaded += 1
+                except (ValueError, TypeError):
+                    continue
+            if loaded:
+                logger.info(f"🔇 Loaded {loaded} cached dead bot_id(s) from dead_upload_bots.json")
+        except Exception as e:
+            logger.debug(f"Failed to load dead bots cache: {e}")
+
+    def _save_dead_bots_cache(self):
+        """Атомарно сохраняет dead bot_id (без секретов/токенов) на диск."""
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return
+        try:
+            import json, time
+            self._dead_bots_cache_path.parent.mkdir(parents=True, exist_ok=True)
+            now = time.time()
+            existing = {}
+            if self._dead_bots_cache_path.exists():
+                try:
+                    raw = json.loads(self._dead_bots_cache_path.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        existing = {k: v for k, v in raw.items() if isinstance(v, (int, float)) and (now - v) < 7 * 86400}
+                except Exception:
+                    existing = {}
+            for bid in self.disabled_bot_ids:
+                existing.setdefault(str(bid), now)
+            tmp_p = self._dead_bots_cache_path.with_suffix(".json.tmp")
+            tmp_p.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+            tmp_p.replace(self._dead_bots_cache_path)
+        except Exception as e:
+            logger.debug(f"Failed to save dead bots cache: {e}")
 
     def _get_stream_pool(self, stream_code: str) -> str:
         if stream_code == 'en':
@@ -122,6 +175,8 @@ class MultiStreamBotPool:
             logger.info(f"✅ Loaded {len(bots_list)} unique bots for stream '{stream_code}'")
         else:
             logger.warning(f"⚠️ No valid bots found for stream '{stream_code}'")
+            if stream_code != 'ru':
+                self.init_stream('ru')
 
     def mark_bot_cooldown(self, bot_id: int, duration_sec: float = 15.0):
         """Отправляет бота в кулдаун при TelegramRetryAfter/FloodWait (по умолчанию 15 секунд)."""
@@ -441,6 +496,7 @@ class MultiStreamBotPool:
 
         self.disabled_bot_ids.add(bot_id)
         logger.warning(f"🚨 Bot {bot_id} is logged out/dead. Disabling across all streams.")
+        self._save_dead_bots_cache()
 
         # Удаляем из кэша уникальных ботов
         bot = self._shared_bots.pop(bot_id, None)
@@ -475,6 +531,8 @@ class MultiStreamBotPool:
                 else:
                     self.iterators.pop(stream_code, None)
                     logger.warning(f"⚠️ No active bots left for stream '{stream_code}'!")
+                    if stream_code != 'ru':
+                        self.init_stream('ru')
 
     def mark_bot_dead_by_token(self, token: str):
         """Вспомогательный метод для удаления бота по токену."""

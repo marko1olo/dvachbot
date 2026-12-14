@@ -5469,18 +5469,21 @@ async def cmd_equip(message: types.Message, board_id: str | None, stream: str = 
         return
 
     query = text_parts[1].strip()
-    active_items = await _get_user_active_items(db, user_id, board_id)
 
     from wardrobe_engine import check_wardrobe_set_achievements
-    ok, msg = equip_item(active_items, query)
+    ok = False
+    msg = ""
+    async with db_lock:
+        active_items = await _get_user_active_items(db, user_id, board_id)
+        ok, msg = equip_item(active_items, query)
+        if ok:
+            newly_unlocked = check_wardrobe_set_achievements(active_items)
+            async with db_transaction(db):
+                for ach in newly_unlocked:
+                    await add_user_global_balance(db, user_id, board_id, ach["reward_cash"])
+                    await record_user_transaction(db, user_id, ach["reward_cash"], 'achievements', f'Сет-достижение: {ach["name"]}')
+                await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ?", (json.dumps(active_items), user_id))
     if ok:
-        newly_unlocked = check_wardrobe_set_achievements(active_items)
-        async with db_lock:
-            for ach in newly_unlocked:
-                await add_user_global_balance(db, user_id, board_id, ach["reward_cash"])
-                await record_user_transaction(db, user_id, ach["reward_cash"], 'achievements', f'Сет-достижение: {ach["name"]}')
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ?", (json.dumps(active_items), user_id))
-            await db.commit()
         await message.reply(f"✅ {msg}\nТвой персонаж: /avatar", parse_mode="HTML")
     else:
         await message.reply(f"❌ {msg}\nПроверь доступный гардероб: /wardrobe", parse_mode="HTML")
@@ -5507,14 +5510,16 @@ async def cmd_unequip(message: types.Message, board_id: str | None, stream: str 
         return
 
     query = text_parts[1].strip()
-    active_items = await _get_user_active_items(db, user_id, board_id)
-
-    from wardrobe_engine import unequip_slot
-    ok, msg = unequip_slot(active_items, query)
+    ok = False
+    msg = ""
+    async with db_lock:
+        active_items = await _get_user_active_items(db, user_id, board_id)
+        from wardrobe_engine import unequip_slot
+        ok, msg = unequip_slot(active_items, query)
+        if ok:
+            async with db_transaction(db):
+                await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ?", (json.dumps(active_items), user_id))
     if ok:
-        async with db_lock:
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ?", (json.dumps(active_items), user_id))
-            await db.commit()
         await message.reply(f"✅ {msg}", parse_mode="HTML")
     else:
         await message.reply(f"❌ {msg}", parse_mode="HTML")
@@ -13661,121 +13666,72 @@ async def cb_onboard_first_shift(callback: types.CallbackQuery, board_id: str | 
 
 
 @dp.callback_query(F.data == "work_overtime")
-
 async def cb_work_overtime(callback: types.CallbackQuery, board_id: str | None = None):
-
     board_id = board_id or "b"
-
     user_id = callback.from_user.id
-
     db = await get_pool()
-
-    items = await _get_user_active_items(db, user_id, board_id)
-
-    balance = await get_user_global_balance(db, user_id)
-
-
-
     from common.reputation_engine import is_soft_locked, rescue_soft_locked_user, execute_free_rest
 
+    rescued = False
+    rest_ok = False
+    rest_msg = ""
+    async with db_lock:
+        items = await _get_user_active_items(db, user_id, board_id)
+        balance = await get_user_global_balance(db, user_id)
+        if is_soft_locked(items, balance):
+            rescued, _msg, updated_items = rescue_soft_locked_user(user_id, items, balance, stream="ru")
+            if rescued:
+                async with db_transaction(db):
+                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ?", (json.dumps(updated_items), user_id))
+        if not rescued:
+            rest_ok, rest_msg, _remaining = execute_free_rest(user_id, items, stream="ru")
+            if rest_ok:
+                async with db_transaction(db):
+                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ?", (json.dumps(items), user_id))
 
-
-    if is_soft_locked(items, balance):
-
-        rescued, msg, updated_items = rescue_soft_locked_user(user_id, items, balance, stream="ru")
-
-        if rescued:
-
-            async with db_transaction(db):
-
-                await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ?", (json.dumps(updated_items), user_id))
-
-            await safe_callback_answer(callback, "Гуманитарная помощь Абу выдана! +40⚡ +40❤️", show_alert=True)
-
-            text, kb = await _build_work_card(user_id, board_id)
-
-            await safe_edit_message(callback.message, text, reply_markup=kb, parse_mode="HTML")
-
-            return
-
-
-
-    # Check free rest
-
-    ok, rest_msg, remaining = execute_free_rest(user_id, items, stream="ru")
-
-    if ok:
-
-        async with db_transaction(db):
-
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ?", (json.dumps(items), user_id))
-
-        await safe_callback_answer(callback, f"😴 Ты вздремнул на сверхурочных! {rest_msg}", show_alert=True)
-
+    if rescued:
+        await safe_callback_answer(callback, "Гуманитарная помощь Абу выдана! +40⚡ +40❤️", show_alert=True)
         text, kb = await _build_work_card(user_id, board_id)
-
         await safe_edit_message(callback.message, text, reply_markup=kb, parse_mode="HTML")
-
+    elif rest_ok:
+        await safe_callback_answer(callback, f"😴 Ты вздремнул на сверхурочных! {rest_msg}", show_alert=True)
+        text, kb = await _build_work_card(user_id, board_id)
+        await safe_edit_message(callback.message, text, reply_markup=kb, parse_mode="HTML")
     else:
-
         await safe_callback_answer(callback, f"⏳ {rest_msg}", show_alert=True)
 
 
-
-
-
 @dp.message(Command("rest", "отдых", "спать", "поспать", "сычевать", "сычевание", ignore_case=True, ignore_mention=True))
-
 async def cmd_rest(message: types.Message, board_id: str | None = None, stream: str = 'ru'):
-
     """Команда /rest — бесплатное восстановление энергии и здоровья на диване (cooldown 5 мин)."""
-
     board_id = board_id or "b"
-
     user_id = message.from_user.id
-
     db = await get_pool()
-
-    items = await _get_user_active_items(db, user_id, board_id)
-
-    balance = await get_user_global_balance(db, user_id)
-
-
-
     from common.reputation_engine import is_soft_locked, rescue_soft_locked_user, execute_free_rest
 
+    rescued = False
+    rescue_msg = ""
+    rest_ok = False
+    rest_msg = ""
+    async with db_lock:
+        items = await _get_user_active_items(db, user_id, board_id)
+        balance = await get_user_global_balance(db, user_id)
+        if is_soft_locked(items, balance):
+            rescued, rescue_msg, updated_items = rescue_soft_locked_user(user_id, items, balance, stream=stream)
+            if rescued:
+                async with db_transaction(db):
+                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ?", (json.dumps(updated_items), user_id))
+        if not rescued:
+            rest_ok, rest_msg, _remaining = execute_free_rest(user_id, items, stream=stream)
+            if rest_ok:
+                async with db_transaction(db):
+                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ?", (json.dumps(items), user_id))
 
-
-    # Auto rescue check
-
-    if is_soft_locked(items, balance):
-
-        rescued, rescue_msg, updated_items = rescue_soft_locked_user(user_id, items, balance, stream=stream)
-
-        if rescued:
-
-            async with db_transaction(db):
-
-                await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ?", (json.dumps(updated_items), user_id))
-
-            await message.answer(rescue_msg, parse_mode="HTML")
-
-            return
-
-
-
-    ok, rest_msg, remaining = execute_free_rest(user_id, items, stream=stream)
-
-    if ok:
-
-        async with db_transaction(db):
-
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ?", (json.dumps(items), user_id))
-
+    if rescued:
+        await message.answer(rescue_msg, parse_mode="HTML")
+    elif rest_ok:
         await message.answer(f"🛋️ {rest_msg}\n\n<i>Следующий отдых доступен через 5 минут.</i>", parse_mode="HTML")
-
     else:
-
         await message.answer(f"⏳ {rest_msg}\n\n<i>Нужно взбодриться быстрее? Купи Flash Ultra в /shop!</i>", parse_mode="HTML")
 
 
@@ -27946,30 +27902,40 @@ async def _process_stacked_anime_command(
                         err_str = str(e)
                         runtime_logger.warning(f"TelegramBadRequest sending event media group: {err_str}")
                         handled_drop = False
-                        if "WEBPAGE_MEDIA_EMPTY" in err_str or "WEBPAGE_CURL_FAILED" in err_str or "wrong type" in err_str.lower():
-                            # Extract the exact failed message index (#N) reported by Telegram
-                            m_idx = re.search(r'failed to send message #(\d+)', err_str)
-                            if m_idx:
-                                bad_idx = int(m_idx.group(1)) - 1
-                                if 0 <= bad_idx < len(media):
-                                    runtime_logger.info(f"Pruning broken media item #{bad_idx + 1} from event album")
-                                    media.pop(bad_idx)
-                                    if media:
-                                        # Re-assign caption to the first remaining item
-                                        media[0].caption = waifu_drop_caption
-                                        media[0].parse_mode = 'HTML'
-                                        try:
-                                            if len(media) == 1:
-                                                item = media[0]
-                                                if isinstance(item, InputMediaVideo):
-                                                    await message.bot.send_video(chat_id=message.chat.id, video=item.media, caption=item.caption, parse_mode='HTML', supports_streaming=True)
-                                                else:
-                                                    await message.bot.send_photo(chat_id=message.chat.id, photo=item.media, caption=item.caption, parse_mode='HTML')
-                                            else:
-                                                await message.bot.send_media_group(chat_id=message.chat.id, media=media)
-                                            handled_drop = True
-                                        except Exception as prune_retry_err:
-                                            runtime_logger.debug(f"Retry after pruning bad item failed: {prune_retry_err}")
+                        cur_err = err_str
+                        max_prune = len(media)
+                        for _ in range(max_prune):
+                            if not ("WEBPAGE_MEDIA_EMPTY" in cur_err or "WEBPAGE_CURL_FAILED" in cur_err or "wrong type" in cur_err.lower()):
+                                break
+                            m_idx = re.search(r'failed to send message #(\d+)', cur_err)
+                            if not m_idx:
+                                break
+                            bad_idx = int(m_idx.group(1)) - 1
+                            if not (0 <= bad_idx < len(media)):
+                                break
+                            runtime_logger.info(f"Pruning broken media item #{bad_idx + 1} from event album")
+                            media.pop(bad_idx)
+                            if not media:
+                                break
+                            media[0].caption = waifu_drop_caption
+                            media[0].parse_mode = 'HTML'
+                            try:
+                                if len(media) == 1:
+                                    item = media[0]
+                                    if isinstance(item, InputMediaVideo):
+                                        await message.bot.send_video(chat_id=message.chat.id, video=item.media, caption=item.caption, parse_mode='HTML', supports_streaming=True)
+                                    else:
+                                        await message.bot.send_photo(chat_id=message.chat.id, photo=item.media, caption=item.caption, parse_mode='HTML')
+                                else:
+                                    await message.bot.send_media_group(chat_id=message.chat.id, media=media)
+                                handled_drop = True
+                                break
+                            except TelegramBadRequest as prune_bad_err:
+                                cur_err = str(prune_bad_err)
+                                runtime_logger.debug(f"Retry after pruning bad item hit BadRequest: {cur_err}")
+                            except Exception as prune_retry_err:
+                                runtime_logger.debug(f"Retry after pruning bad item failed: {prune_retry_err}")
+                                break
                         if not handled_drop:
                             caption_sent = False
                             for m_item in media:

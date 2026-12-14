@@ -7448,6 +7448,33 @@ async def remove_users_from_board_batch(user_ids: list[int], board_id: str):
 
     if total_deleted > 0:
         print(f"  > DB: Удалено {total_deleted} пользователей с доски '{board_id}'.")
+
+
+async def deactivate_users_from_board_batch(user_ids: list[int], board_id: str):
+    """
+    Мягко деактивирует заблокировавших/отключившихся пользователей на доске (status = 'blocked'),
+    сохраняя их баланс, смены, инвентарь (active_items) и статистику постов.
+    """
+    if not user_ids:
+        return
+
+    from common.db_pool import get_pool, db_transaction
+
+    db = await get_pool()
+    total_updated = 0
+    async with db_transaction(db):
+        for chunk in iter_sql_chunks(user_ids, SQL_VAR_CHUNK):
+            placeholders = ','.join('?' for _ in chunk)
+            query = (
+                f"UPDATE Users SET status = 'blocked' "
+                f"WHERE board_id = ? AND user_id IN ({placeholders}) AND status = 'active'"
+            )
+            params = [board_id] + list(chunk)
+            async with db.execute(query, params) as cursor:
+                total_updated += cursor.rowcount
+
+    if total_updated > 0:
+        print(f"  > DB: Деактивировано {total_updated} заблокировавших пользователей на доске '{board_id}' (профиль и баланс сохранены).")
 async def ban_hash(value: str, type: str, reason: str):
     from common.db_pool import get_pool, db_lock
     # При сбросе кэша в глобальной области видимости может потребоваться импорт или доступ к переменной модуля

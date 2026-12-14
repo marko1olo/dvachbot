@@ -639,6 +639,9 @@ def format_daily_digest_card(stats: DailyReactionStats, stream: str = 'ru') -> s
     return card
 
 
+_FORBIDDEN_DIGEST_CHATS: set[str] = set()
+
+
 async def publish_daily_digest(
     bot: Any,
     stats: DailyReactionStats,
@@ -651,48 +654,72 @@ async def publish_daily_digest(
     При возникновении сетевых ошибок или отсутствии бота безопасно логирует.
     """
     import os
+    from aiogram.exceptions import TelegramForbiddenError, TelegramBadRequest
     if bot is None:
         logger.warning("publish_daily_digest: Bot instance is None, publication skipped.")
         return False
 
-    chat_to_send = target_chat_id
-    if not chat_to_send:
+    candidates: list[Union[int, str]] = []
+    seen_candidates: set[str] = set()
+
+    def _add_candidate(val: Any) -> None:
+        if val is None or val == "":
+            return
+        s = str(val).strip()
+        if not s or s in seen_candidates:
+            return
+        seen_candidates.add(s)
+        if s.lstrip("-").isdigit():
+            candidates.append(int(s))
+        else:
+            candidates.append(s)
+
+    if target_chat_id:
+        _add_candidate(target_chat_id)
+    else:
         try:
             from common.config import STORAGE_CHANNELS
-            news_ch = os.getenv("NEWS_CHANNEL")
-            if news_ch:
-                chat_to_send = news_ch
-            elif isinstance(STORAGE_CHANNELS, dict) and STORAGE_CHANNELS.get('ru'):
-                chat_to_send = STORAGE_CHANNELS['ru']
-            elif isinstance(STORAGE_CHANNELS, dict) and STORAGE_CHANNELS.get('b'):
-                chat_to_send = STORAGE_CHANNELS['b']
+            _add_candidate(os.getenv("NEWS_CHANNEL"))
+            if isinstance(STORAGE_CHANNELS, dict):
+                for key in ('ru', 'b', 'public', 'main'):
+                    _add_candidate(STORAGE_CHANNELS.get(key))
         except Exception:
-            chat_to_send = None
-
-    if not chat_to_send:
-        chat_to_send = os.getenv("NEWS_CHANNEL", "@tgach_news")
+            pass
+        if not candidates:
+            _add_candidate(os.getenv("NEWS_CHANNEL", "@tgach_news"))
 
     card_text = format_daily_digest_card(stats, stream=stream)
 
-    try:
-        await bot.send_message(
-            chat_id=chat_to_send,
-            text=card_text,
-            parse_mode="HTML"
-        )
-        logger.info(f"✅ Карточка суточного дайджеста успешно опубликована в {chat_to_send}")
+    for chat_to_send in candidates:
+        if not target_chat_id and str(chat_to_send) in _FORBIDDEN_DIGEST_CHATS:
+            continue
+        try:
+            await bot.send_message(
+                chat_id=chat_to_send,
+                text=card_text,
+                parse_mode="HTML"
+            )
+            logger.info(f"✅ Карточка суточного дайджеста успешно опубликована в {chat_to_send}")
 
-        if db is not None:
-            try:
-                from common.database import mark_daily_digest_published
-                await mark_daily_digest_published(db, stats.digest_date)
-            except Exception as e:
-                logger.warning(f"Failed to mark digest published in DB: {e}")
+            if db is not None:
+                try:
+                    from common.database import mark_daily_digest_published
+                    await mark_daily_digest_published(db, stats.digest_date)
+                except Exception as e:
+                    logger.warning(f"Failed to mark digest published in DB: {e}")
 
-        return True
-    except Exception as e:
-        logger.error(f"❌ Ошибка публикации дайджеста в {chat_to_send}: {e}")
-        return False
+            return True
+        except (TelegramForbiddenError, TelegramBadRequest) as e:
+            err_l = str(e).lower()
+            if isinstance(e, TelegramForbiddenError) or "kicked" in err_l or "chat not found" in err_l:
+                _FORBIDDEN_DIGEST_CHATS.add(str(chat_to_send))
+                logger.warning(f"⚠️ Канал дайджеста {chat_to_send} недоступен ({e}) — пробую резервный / отключаю до рестарта.")
+            else:
+                logger.error(f"❌ Ошибка публикации дайджеста в {chat_to_send}: {e}")
+        except Exception as e:
+            logger.error(f"❌ Ошибка публикации дайджеста в {chat_to_send}: {e}")
+
+    return False
 
 
 async def run_daily_reaction_digest(
