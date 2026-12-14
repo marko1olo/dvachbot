@@ -1679,7 +1679,7 @@ async def cmd_del(message: types.Message, board_id: str | None, stream: str = 'r
     if not admin_status:
         import time
         db = await get_pool()
-        from common.bot_helpers import _get_user_active_items
+        from common.bot_helpers import _get_user_active_items, sync_janitor_state
         active_items = await _get_user_active_items(db, user_id, board_id)
         janitor_until = active_items.get("janitor_until", 0)
         janitor_deletes_left = active_items.get("janitor_deletes_left", 0)
@@ -1687,6 +1687,22 @@ async def cmd_del(message: types.Message, board_id: str | None, stream: str = 'r
             is_janitor = True
     if not admin_status and not is_janitor:
         return
+    if is_janitor:
+        # Same realistic janitor pacing as main /del: 60s cooldown + max 3/day (global).
+        _now = time.time()
+        _last_del = active_items.get("last_janitor_del_ts", 0) or 0
+        if _now - _last_del < 60:
+            await message.answer(f"⏳ <b>Метла перегрелась!</b> Подожди {int(60 - (_now - _last_del))} сек перед следующим удалением.", parse_mode="HTML")
+            try: await message.delete()
+            except Exception: pass
+            return
+        _hist = [t for t in (active_items.get("janitor_del_history") or []) if _now - t < 86400]
+        active_items["janitor_del_history"] = _hist
+        if len(_hist) >= 3:
+            await message.answer("🚫 <b>Суточный лимит дворника исчерпан!</b> Максимум 3 удаления в сутки.", parse_mode="HTML")
+            try: await message.delete()
+            except Exception: pass
+            return
     lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
     if not message.reply_to_message:
         msg = "Reply to a message: <code>/del</code>" if lang == 'en' else               ("返信して使ってください: <code>/del</code>" if lang == 'jp' else                "⚠️ Ответьте на сообщение, которое хотите удалить: <code>/del</code>")
@@ -1709,11 +1725,17 @@ async def cmd_del(message: types.Message, board_id: str | None, stream: str = 'r
             db = await get_pool()
         janitor_deletes_left -= 1
         active_items["janitor_deletes_left"] = janitor_deletes_left
+        _now = time.time()
+        _hist = [t for t in (active_items.get("janitor_del_history") or []) if _now - t < 86400]
+        _hist.append(_now)
+        active_items["janitor_del_history"] = _hist
+        active_items["last_janitor_del_ts"] = _now
         async with db_lock:
             await db.execute(
                 "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
                 (json.dumps(active_items), user_id, board_id)
             )
+            await sync_janitor_state(db, user_id, active_items)
             await db.commit()
     deleted_count = await delete_single_post(post_num, message.bot)
     role_str = "Админ" if admin_status else "Дворник"

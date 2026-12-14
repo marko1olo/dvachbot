@@ -463,7 +463,9 @@ async def _call_gemini_native_rest(
     for safety_settings in thresholds_to_try:
         gen_config = {
             "temperature": temperature,
-            "maxOutputTokens": 2048,
+            # Was hardcoded 2048 despite cascade passing model_max_tokens=None
+            # for Gemini ("без урезания") — long summaries died mid-word here.
+            "maxOutputTokens": 8192,
         }
         # Note: Google Gemini REST API (v1beta generateContent) does NOT support
         # presencePenalty or frequencyPenalty on Flash / Flash-Lite models, throwing
@@ -893,17 +895,18 @@ async def _summarize_inner(prompt: str, text_dump: str, hf_token: str | None = N
         active_keys = active_keys[:8]
 
         # Безопасный лимит выходных токенов: для Gemini None (без урезания)
-        # Для AgentRouter (DeepSeek reasoning): 4096 токенов
-        # Для Groq: для persona 1024 токена, для summary 3500 токенов
+        # Для AgentRouter (DeepSeek reasoning): 6000 токенов
+        # Для Groq: для persona 2048 токенов, для summary 6000 токенов
+        # (старые 1024/3500 регулярно резали саммари на полуслове)
         is_persona = model_preference in ("persona", "persona_gemini")
         if provider == "gemini":
             model_max_tokens = None
         elif provider == "agentrouter":
-            model_max_tokens = 4096
+            model_max_tokens = 6000
         elif is_persona:
-            model_max_tokens = 1024
+            model_max_tokens = 2048
         else:
-            model_max_tokens = 3500
+            model_max_tokens = 6000
 
         # Защита от 413 Payload Too Large и избыточного сжигания токенов при сохранении начала (ОП-поста), середины и хвоста треда
         if len(text_dump) > 80000:
@@ -968,6 +971,10 @@ async def _summarize_inner(prompt: str, text_dump: str, hf_token: str | None = N
                             logger.warning(f"🛡️ Canned refusal/helpline detected from {model_name}. Skipping model.")
                             skip_model = True
                             break
+                        if result and finish_reason in ("length", "max_tokens", "max_output_tokens") and len(result) < 1200:
+                            logger.warning(f"⚠️ {model_name} truncated output ({len(result)} chars, finish=length) — rejecting, trying next model")
+                            skip_model = True
+                            break
                         if result:
                             return result
                         else:
@@ -1008,6 +1015,7 @@ async def _summarize_inner(prompt: str, text_dump: str, hf_token: str | None = N
                         ar_payload = {
                             "model": model_name,
                             "input": ar_input,
+                            "max_output_tokens": 8192,
                         }
                         ar_base = base_url.rstrip("/")
                         ar_resp = await http_client.post(
@@ -1032,6 +1040,11 @@ async def _summarize_inner(prompt: str, text_dump: str, hf_token: str | None = N
                                 result = clean_ai_thinking(extracted_txt)
                                 if result and (any(m in result.lower() for m in _CANNED_REFUSAL_MARKERS) or is_gemini_service_refusal(result)):
                                     logger.warning(f"🛡️ Canned refusal/helpline detected from {model_name}. Skipping model.")
+                                    skip_model = True
+                                    break
+                                _ar_incomplete = ((ar_data.get("incomplete_details") or {}).get("reason") or "")
+                                if result and _ar_incomplete == "max_output_tokens" and len(result) < 1200:
+                                    logger.warning(f"⚠️ {model_name} truncated output ({len(result)} chars, incomplete=max_output_tokens) — rejecting, trying next model")
                                     skip_model = True
                                     break
                                 if result:
@@ -1072,6 +1085,10 @@ async def _summarize_inner(prompt: str, text_dump: str, hf_token: str | None = N
                             result = clean_ai_thinking(result)
                             if result and (any(m in result.lower() for m in _CANNED_REFUSAL_MARKERS) or is_gemini_service_refusal(result)):
                                 logger.warning(f"🛡️ Canned refusal/helpline detected from {model_name}. Skipping model.")
+                                skip_model = True
+                                break
+                            if result and finish_reason in ("length", "max_tokens", "max_output_tokens") and len(result) < 1200:
+                                logger.warning(f"⚠️ {model_name} truncated output ({len(result)} chars, finish=length) — rejecting, trying next model")
                                 skip_model = True
                                 break
                             if result:
@@ -1276,27 +1293,39 @@ def _telegraph_create_page_sync(token: str, title: str, content_nodes: list) -> 
     def _get_payload_size(nodes: list) -> int:
         return len(json.dumps(nodes, ensure_ascii=False).encode('utf-8'))
 
+    def _shrink_single_node(node) -> list:
+        # Single massive node: flatten ALL text children and keep the HEAD
+        # (old code truncated only children[0] or replaced the whole page
+        # with a placeholder when the first child was an inline node).
+        parts: list[str] = []
+
+        def _collect(n):
+            if isinstance(n, str):
+                parts.append(n)
+            elif isinstance(n, dict):
+                for _c in n.get("children") or []:
+                    _collect(_c)
+
+        _collect(node)
+        text = "".join(parts)
+        if not text:
+            return [{"tag": "p", "children": ["... (Текст сокращен из-за лимита Telegraph)"]}]
+        return [{"tag": "p", "children": [text[:14000] + "… (Текст сокращен из-за лимита Telegraph)"]}]
+
     # Ensure initial payload is safely under Telegraph's limit (<= 55,000 bytes)
     while _get_payload_size(content_nodes) > 55000:
-        if len(content_nodes) > 1:
-            if isinstance(content_nodes[-1], dict) and content_nodes[-1].get("children") == [{"tag": "i", "children": ["... (Текст сокращен из-за лимита Telegraph)"]}]:
+        if isinstance(content_nodes[-1], dict) and content_nodes[-1].get("children") == [{"tag": "i", "children": ["... (Текст сокращен из-за лимита Telegraph)"]}]:
+            if len(content_nodes) > 1:
                 content_nodes.pop()
+        if len(content_nodes) > 1:
             new_len = max(1, int(len(content_nodes) * 0.75))
             if new_len >= len(content_nodes):
                 new_len = len(content_nodes) - 1
             content_nodes = content_nodes[:new_len]
             content_nodes.append({"tag": "p", "children": [{"tag": "i", "children": ["... (Текст сокращен из-за лимита Telegraph)"]}]})
         else:
-            # Single massive node: truncate text inside the node
-            node = content_nodes[0]
-            if isinstance(node, dict) and "children" in node and node["children"]:
-                first_child = node["children"][0]
-                if isinstance(first_child, str):
-                    node["children"][0] = first_child[:8000] + "… (Текст сокращен из-за лимита Telegraph)"
-                else:
-                    node["children"] = ["... (Текст сокращен из-за лимита Telegraph)"]
-            else:
-                content_nodes = [{"tag": "p", "children": ["... (Текст сокращен из-за лимита Telegraph)"]}]
+            # Single massive node: keep flattened head text (see helper).
+            content_nodes = _shrink_single_node(content_nodes[0])
             break
 
     payload = {
@@ -1325,7 +1354,7 @@ def _telegraph_create_page_sync(token: str, title: str, content_nodes: list) -> 
                         content_nodes = content_nodes[:new_len]
                         content_nodes.append({"tag": "p", "children": [{"tag": "i", "children": ["... (Текст сокращен из-за лимита Telegraph)"]}]})
                     else:
-                        content_nodes = [{"tag": "p", "children": ["... (Текст сокращен из-за лимита Telegraph)"]}]
+                        content_nodes = _shrink_single_node(content_nodes[0])
                     payload["content"] = json.dumps(content_nodes, ensure_ascii=False)
                     continue
                 raise RuntimeError(f"Telegraph createPage error: {err_str}")
@@ -1342,7 +1371,7 @@ def _telegraph_create_page_sync(token: str, title: str, content_nodes: list) -> 
                     content_nodes = content_nodes[:new_len]
                     content_nodes.append({"tag": "p", "children": [{"tag": "i", "children": ["... (Текст сокращен из-за лимита Telegraph)"]}]})
                 else:
-                    content_nodes = [{"tag": "p", "children": ["... (Текст сокращен из-за лимита Telegraph)"]}]
+                    content_nodes = _shrink_single_node(content_nodes[0])
                 payload["content"] = json.dumps(content_nodes, ensure_ascii=False)
             time.sleep(1.5 * (attempt + 1))
             
@@ -1545,9 +1574,16 @@ def _create_telegraph_page_blocking(title: str, html_content: str, author: str =
             pass
         
     # Prevent Telegraph CONTENT_TOO_BIG error (limits at ~64KB of JSON payload, AST nodes take ~3x size)
-    if len(html_content) > 18000:
-        logger.warning(f"Telegraph content too big ({len(html_content)} chars), pre-truncating safely to 18000...")
-        truncated = safe_truncate_telegram_html(html_content, max_utf16=18000, suffix="")
+    # Was 18000 chars — that alone truncated most long summaries; the payload
+    # shrink loop in _telegraph_create_page_sync (55KB) is the real guard.
+    # Also cap UTF-8 byte budget (~48KB) so dense Cyrillic texts don't immediately blow past 55KB.
+    utf8_len = len(html_content.encode("utf-8"))
+    if len(html_content) > 32000 or utf8_len > 48000:
+        target_chars = 32000
+        if utf8_len > 48000:
+            target_chars = max(12000, min(32000, int(len(html_content) * (44000 / utf8_len))))
+        logger.warning(f"Telegraph content too big ({len(html_content)} chars, {utf8_len}B), pre-truncating safely to {target_chars}...")
+        truncated = safe_truncate_telegram_html(html_content, max_utf16=target_chars, suffix="")
         html_content = truncated + "\n\n<i>... (Саммари сокращено по лимиту Telegraph)</i>"
         
     nodes = _text_to_telegraph_nodes(html_content)

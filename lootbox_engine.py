@@ -717,12 +717,15 @@ def apply_lootbox_reward(
             if k == "equipped_head" and v == "hat_tinfoil":
                 continue
             elif k == "janitor_until":
-                current_exp = active_items.get("janitor_until", 0)
-                base = current_exp if current_exp > now else now
-                active_items["janitor_until"] = min(base + 6 * 3600, max_protection_cap)
-                active_items["janitor_deletes_left"] = active_items.get("janitor_deletes_left", 0) + 5
-                note = "🧹 <b>Билет Дворника:</b> +6 часов и +5 удалений!"
+                # Janitor rights are SHOP-ONLY: never grant from lootbox
+                # payloads (current roll tables don't emit this key, but a
+                # stray/legacy payload must not mint free deletes) — scrap it.
+                final_cash += 200
+                note = "🧹 <b>Билет Дворника из кейса:</b> права дворника продаются только в /shop — метла ушла в утиль (+200 ₪)!"
                 recycle_msg = (recycle_msg + "\n" + note) if recycle_msg else note
+            elif k == "janitor_deletes_left":
+                # Companion key of the payload above: never apply directly.
+                pass
             elif k in ("knife_gun", "mute_gun", "partyvan_gun", "pepperspray_gun", "shit_gun", "pills_gun", "laxative_gun", "schizopill_gun"):
                 if payload.get("bundle_type") != "combat_kit":
                     if active_items.get(k):
