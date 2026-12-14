@@ -178,7 +178,7 @@ WORK_VACANCIES: Dict[str, Dict[str, Any]] = {
         "penalty": 15,
         "reward_range": (40, 95),
         "risk_pct": 0.08,
-        "item_drop": "janitor_broom",
+        "item_drop": "trash_lootbox",
         "item_drop_chance": 0.06,
         "phrases": [
             "Героически отскрёб жвачки и окурки у третьего подъезда: старшая по дому выдала <code>+{reward} ₪</code>!",
@@ -683,7 +683,7 @@ WORK_VACANCIES: Dict[str, Dict[str, Any]] = {
         "penalty": 110,
         "reward_range": (380, 780),
         "risk_pct": 0.16,
-        "item_drop": "janitor_broom",
+        "item_drop": "mute_gun",
         "item_drop_chance": 0.06,
         "phrases": [
             "Успешно забанил 300 ботов с гифками шредингера за одну минуту: премия от Абу <code>+{reward} ₪</code>!",

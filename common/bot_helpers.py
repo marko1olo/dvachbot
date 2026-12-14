@@ -175,6 +175,71 @@ def is_admin(uid: int, board_id: Optional[str] = None) -> bool:
     admins = bconf.get('admins', [])
     return uid in admins
 
+# --- Janitor ticket (GLOBAL state, synced across all board rows) ---
+# Realistic rules: ticket is bought in /shop only (+3 deletes, +6h, max 6 left,
+# max 7 days ahead, 2 purchases/day enforced by shop). The fields below are a
+# single spendable balance mirrored into EVERY Users row of the user on every
+# grant/spend (see sync_janitor_state), because merge_user_active_items_rows
+# aggregates them with MAX across rows — writing a decrement to only the
+# current board row let other rows "refund" the spent delete on the next read.
+JANITOR_TICKET_DELETES = 3
+JANITOR_TICKET_SECONDS = 6 * 3600
+JANITOR_MAX_DELETES_LEFT = 6
+JANITOR_MAX_SECONDS_AHEAD = 7 * 86400
+JANITOR_FIELDS = ("janitor_until", "janitor_deletes_left", "janitor_del_history", "last_janitor_del_ts")
+
+# Floor for work_shifts derived from already-unlocked work achievements, so a
+# lost/reset counter self-heals to at least the highest achieved milestone.
+WORK_ACHIEVEMENT_SHIFT_FLOOR = {
+    "ach_first_work": 1, "ach_work_10": 10, "ach_work_50": 50, "ach_work_100": 100,
+    "ach_work_150": 150, "ach_work_250": 250, "ach_work_400": 400, "ach_work_600": 600,
+    "ach_work_800": 800, "ach_work_1000": 1000, "ach_work_1337": 1337,
+}
+
+
+def grant_janitor_ticket(items: dict, now: float | None = None) -> dict:
+    """Grant ONE shop janitor ticket onto a merged active_items dict (in place).
+
+    Expired leftovers do not carry over; deletes are capped at
+    JANITOR_MAX_DELETES_LEFT and expiry at now + JANITOR_MAX_SECONDS_AHEAD.
+    """
+    now_ts = int(now if now is not None else time.time())
+    until = int(items.get("janitor_until", 0) or 0)
+    left = int(items.get("janitor_deletes_left", 0) or 0) if until > now_ts else 0
+    base = until if until > now_ts else now_ts
+    items["janitor_until"] = min(base + JANITOR_TICKET_SECONDS, now_ts + JANITOR_MAX_SECONDS_AHEAD)
+    items["janitor_deletes_left"] = min(JANITOR_MAX_DELETES_LEFT, left + JANITOR_TICKET_DELETES)
+    return items
+
+
+async def sync_janitor_state(db, user_id: int, items: dict) -> None:
+    """Mirror janitor fields from a merged items dict into ALL board rows.
+
+    Caller MUST hold db_lock (all call sites do). Without this, the MAX-merge
+    in merge_user_active_items_rows resurrects spent deletes from stale rows.
+    """
+    fields = {
+        "janitor_until": int(items.get("janitor_until", 0) or 0),
+        "janitor_deletes_left": int(items.get("janitor_deletes_left", 0) or 0),
+        "janitor_del_history": items.get("janitor_del_history") or [],
+        "last_janitor_del_ts": int(items.get("last_janitor_del_ts", 0) or 0),
+    }
+    async with db.execute("SELECT board_id, active_items FROM Users WHERE user_id = ?", (user_id,)) as cur:
+        rows = await cur.fetchall()
+    for b_id, a_str in rows:
+        try:
+            data = json.loads(a_str) if isinstance(a_str, str) and a_str else {}
+        except Exception:
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        data.update(fields)
+        await db.execute(
+            "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+            (json.dumps(data), user_id, b_id),
+        )
+
+
 def merge_user_active_items_rows(rows: list, board_id: str | None = None, user_id: int | None = None) -> dict:
     """
     Consistently aggregates and synchronizes user assets across all boards so that
@@ -201,6 +266,8 @@ def merge_user_active_items_rows(rows: list, board_id: str | None = None, user_i
     mother_sold = False
     janitor_deletes_left = 0
     janitor_until = 0
+    janitor_history_all: set = set()
+    last_janitor_del_ts = 0
     badge_color = None
     badge_color_active = False
     badge_color_expires = 0
@@ -285,6 +352,14 @@ def merge_user_active_items_rows(rows: list, board_id: str | None = None, user_i
         jdl = data.get("janitor_deletes_left", 0)
         if isinstance(jdl, (int, float)) and jdl > janitor_deletes_left:
             janitor_deletes_left = int(jdl)
+        _hist = data.get("janitor_del_history") or []
+        if isinstance(_hist, list):
+            for _ht in _hist:
+                if isinstance(_ht, (int, float)) and _ht > 0:
+                    janitor_history_all.add(int(_ht))
+        _lts = data.get("last_janitor_del_ts", 0)
+        if isinstance(_lts, (int, float)) and _lts > last_janitor_del_ts:
+            last_janitor_del_ts = int(_lts)
 
         # 7. Badge color
         bce = data.get("badge_color_expires", 0)
@@ -377,6 +452,16 @@ def merge_user_active_items_rows(rows: list, board_id: str | None = None, user_i
     if merged_daily_quests:
         result["daily_quests"] = merged_daily_quests
 
+    # work_shifts self-heal floor from unlocked work achievements: if the
+    # counter was ever wiped (e.g. saved back from an empty load), it must
+    # never drop below the highest milestone the user provably reached.
+    _ach_floor = 0
+    for _ach in all_achievements:
+        _f = WORK_ACHIEVEMENT_SHIFT_FLOOR.get(_ach, 0)
+        if _f > _ach_floor:
+            _ach_floor = _f
+    if _ach_floor > max_shifts:
+        max_shifts = _ach_floor
     if max_shifts > 0:
         result["work_shifts"] = max_shifts
     if all_achievements:
@@ -397,8 +482,20 @@ def merge_user_active_items_rows(rows: list, board_id: str | None = None, user_i
         result["mother_sold"] = True
     if janitor_until > 0:
         result["janitor_until"] = janitor_until
-    if janitor_deletes_left > 0:
-        result["janitor_deletes_left"] = janitor_deletes_left
+        # Clamp bloated/stacked counters to one realistic ticket ceiling;
+        # an expired ticket carries no deletes at all.
+        _now_ts = time.time()
+        if janitor_until > _now_ts and janitor_deletes_left > 0:
+            result["janitor_deletes_left"] = min(JANITOR_MAX_DELETES_LEFT, janitor_deletes_left)
+        else:
+            result["janitor_deletes_left"] = 0
+    if janitor_history_all:
+        _now_ts = time.time()
+        _pruned = sorted(t for t in janitor_history_all if 0 <= _now_ts - t < 86400)
+        if _pruned:
+            result["janitor_del_history"] = _pruned
+    if last_janitor_del_ts > 0:
+        result["last_janitor_del_ts"] = last_janitor_del_ts
     if current_items and "badge_color" in current_items:
         c_val = current_items.get("badge_color")
         result["badge_color"] = c_val if c_val not in ("none", "off", "0", "") else None
@@ -483,25 +580,45 @@ async def check_user_is_muted(db, user_id: int, board_id: str | None = None) -> 
     return False
 
 
+_ACTIVE_ITEMS_FETCH_TIMEOUT = 6.0
+_ACTIVE_ITEMS_FETCH_ATTEMPTS = 3
+
+
 async def _get_user_active_items(db, user_id: int, board_id: str | None = None) -> dict:
     """
     Asynchronously loads and merges user active_items across all boards.
+
+    On DB-timeout this RETRIES and ultimately RAISES instead of returning {}:
+    callers load -> mutate -> save back, so a silent {} on timeout used to
+    wipe the user's whole active_items row (work_shifts, wardrobe, guns,
+    achievements...) with a nearly-empty dict.
     """
     from common.db_pool import db_lock, db_transaction
-    try:
-        async with asyncio.timeout(2.0):
-            async def _fetch_and_merge():
-                async with db.execute("SELECT board_id, active_items FROM Users WHERE user_id = ?", (user_id,)) as c:
-                    rows = await c.fetchall()
-                return merge_user_active_items_rows(rows, board_id, user_id=user_id)
+    last_timeout: Exception | None = None
+    for attempt in range(max(1, _ACTIVE_ITEMS_FETCH_ATTEMPTS)):
+        try:
+            async with asyncio.timeout(_ACTIVE_ITEMS_FETCH_TIMEOUT):
+                async def _fetch_and_merge():
+                    async with db.execute("SELECT board_id, active_items FROM Users WHERE user_id = ?", (user_id,)) as c:
+                        rows = await c.fetchall()
+                    return merge_user_active_items_rows(rows, board_id, user_id=user_id)
 
-            if getattr(db_lock, "is_owned_by_current_task", lambda: False)():
-                return await _fetch_and_merge()
-            else:
-                async with db_lock:
+                if getattr(db_lock, "is_owned_by_current_task", lambda: False)():
                     return await _fetch_and_merge()
-    except Exception:
-        return {}
+                else:
+                    async with db_lock:
+                        return await _fetch_and_merge()
+        except TimeoutError as e:
+            last_timeout = e
+            if attempt + 1 < _ACTIVE_ITEMS_FETCH_ATTEMPTS:
+                await asyncio.sleep(0.3 * (attempt + 1))
+                continue
+            raise RuntimeError(
+                f"_get_user_active_items timed out after {_ACTIVE_ITEMS_FETCH_ATTEMPTS} attempts (user={user_id})"
+            ) from e
+        except Exception:
+            return {}
+    raise RuntimeError(f"_get_user_active_items timed out (user={user_id})") from last_timeout
 
 async def accept_duel_logic(message: types.Message, challenger_id: int, board_id: str, user_id: int | None = None):
     import time

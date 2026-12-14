@@ -2139,7 +2139,9 @@ def check_sybil_and_wall_of_text_raid(
     user_id: int,
     board_id: str,
     text: str,
-    now_ts: float | None = None
+    now_ts: float | None = None,
+    is_forward: bool = False,
+    is_reply: bool = False
 ) -> Tuple[bool, str, int]:
     """
     Детектор скоординированных сеток ботов (Sybil Raid) и веерного спама длинными пастами.
@@ -2148,7 +2150,16 @@ def check_sybil_and_wall_of_text_raid(
     - Дубль длинного текста от другого аккаунта за 30 минут = 24 часа мут (Sybil Raid).
     - Дубль на другую доску за 5 минут = 1 час мут (Cross-board blast).
     - 3-й повтор пасты одним юзером за 15 минут = 30 минут мут.
+    - FORWARDS are exempt and NOT recorded: a forwarded post (incl. board
+      copies forwarded back to reply) becomes the forwarder's own message
+      textually, so counting it punished legit repost/reply mechanics as a
+      Sybil raid ("повторяю чужое = спамлю").
+    - REPLIES quoting another user's long text are not a different-user
+      Sybil hit either (quote-reply is normal board behaviour); same-user
+      repeat/cross-board blast counting still applies to replies.
     """
+    if is_forward:
+        return False, "", 0
     if not text or len(text.strip()) < WALL_OF_TEXT_MIN_LEN:
         return False, "", 0
 
@@ -2176,7 +2187,8 @@ def check_sybil_and_wall_of_text_raid(
                 return True, "double_tap_drop", 0
 
             # 2. Sybil Raid (different user, same wall of text within 30 min)
-            if prev_uid != user_id and now - prev_ts <= SYBIL_RAID_WINDOW_SEC:
+            # Replies quoting someone else's text are exempt from this hit.
+            if prev_uid != user_id and not is_reply and now - prev_ts <= SYBIL_RAID_WINDOW_SEC:
                 _board_recent_wall_of_texts.append((now, user_id, board_id, norm_cur, text[:60]))
                 return True, f"Сетка ботов / Sybil Raid: дубль длинного текста от пользователя {prev_uid}", 86400
 
@@ -2651,6 +2663,7 @@ async def evaluate_message_for_autoshadowmute(
     is_reply: bool = False,
     posts_count: int | None = None,
     media_group_id: str | None = None,
+    is_forward: bool = False,
 ) -> Tuple[bool, str, float]:
     """
     Comprehensive evaluation of an incoming message for auto-shadowmute:
@@ -2807,8 +2820,10 @@ async def evaluate_message_for_autoshadowmute(
             return True, copro_reason, expires_at
 
     # 2.3. Sybil Raid & Wall-of-Text Check (long text >= 100 chars across users/boards)
+    # Forwards are exempt inside check_sybil (not recorded, not punished);
+    # replies quoting others are exempt from the different-user Sybil hit.
     if text_content:
-        is_raid, raid_reason, raid_mute_sec = check_sybil_and_wall_of_text_raid(user_id, board_id, text_content, now_ts=now)
+        is_raid, raid_reason, raid_mute_sec = check_sybil_and_wall_of_text_raid(user_id, board_id, text_content, now_ts=now, is_forward=is_forward, is_reply=is_reply)
         if is_raid:
             if raid_reason == "double_tap_drop":
                 logger.info(f"👻 [SPAM_FILTER: DOUBLE_TAP_DROP] user={user_id} board={board_id}")
@@ -2820,8 +2835,9 @@ async def evaluate_message_for_autoshadowmute(
             expires_at = await apply_shadow_mute(user_id, board_id, duration_seconds=float(raid_mute_sec), reason=raid_reason, is_exponential=False)
             return True, raid_reason, expires_at
 
-    # 3. Cross-board spam check
-    if text_content or file_unique_id or file_id:
+    # 3. Cross-board spam check (forwards exempt: reposting a forwarded
+    # message to another board is a legit reply/quote mechanic, not a blast)
+    if not is_forward and (text_content or file_unique_id or file_id):
         payload = text_content or file_unique_id or file_id or ""
         if not _check_cross_board_spam(user_id, board_id, payload, msg_type, raw_content_type, now_ts=now):
             cb_reason = "Кросс-борд веерный спам по доскам"
@@ -2865,7 +2881,8 @@ async def analyze_message_for_spam(
     skip_cross_board: bool = False,
     skip_bayan: bool = False,
     posts_count: int | None = None,
-    media_group_id: str | None = None
+    media_group_id: str | None = None,
+    is_forward: bool = False
 ) -> Tuple[SpamResult, int]:
     """
     Decoupled engine for spam analysis.
@@ -2880,7 +2897,7 @@ async def analyze_message_for_spam(
     if msg_type == 'audio' or (content is None and msg_type is None):
         return SpamResult.CLEAN, 0
 
-    if content and not skip_cross_board:
+    if content and not skip_cross_board and not is_forward:
         if not _check_cross_board_spam(user_id, board_id, content, msg_type, raw_content_type):
             return SpamResult.GLOBAL_BAN_REQUIRED, 0
 

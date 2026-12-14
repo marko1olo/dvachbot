@@ -539,10 +539,10 @@ async def test_cb_work_do_drop_keys_handling():
     assert items3.get("tinfoil_until", 0) > int(time.time())
     assert "tinfoil_hat_gun" not in items3
 
-    # 4. janitor_broom
+    # 4. janitor_broom (shop-only policy: work drops scrap it for +250 cash instead of granting deletes)
     items4 = await _test_drop("janitor_broom")
-    assert items4.get("janitor_deletes_left") == 3
-    assert items4.get("janitor_until", 0) > int(time.time())
+    assert not items4.get("janitor_deletes_left")
+    assert not items4.get("janitor_until")
     assert "janitor_broom_gun" not in items4
 
     # 5. knife_gun (should not become knife_gun_gun)

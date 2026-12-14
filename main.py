@@ -82,7 +82,8 @@ from common.bot_helpers import (
     _get_user_active_items, delete_message_after_delay, process_new_post,
     accept_duel_logic, decline_duel_logic,
     get_author_id_by_reply, get_post_num_by_reply, classic_duel_lock,
-    send_pvp_direct_notification, install_message_safety_guard
+    send_pvp_direct_notification, install_message_safety_guard,
+    grant_janitor_ticket, sync_janitor_state
 )
 install_message_safety_guard()
 
@@ -7303,11 +7304,10 @@ async def execute_shop_purchase(db, user_id: int, board_id: str, item: str) -> t
             if buys >= 2:
                 err_msg = "🚫 Ты уже купил 2 билета за сегодня! Профсоюз дворников запрещает монополию."
             else:
-                max_cap = now + 7 * 86400
-                current_exp = active_items.get("janitor_until", 0)
-                base = current_exp if current_exp > now else now
-                active_items["janitor_until"] = min(base + 6 * 3600, max_cap)
-                active_items["janitor_deletes_left"] = min(6, active_items.get("janitor_deletes_left", 0) + 3)
+                # ONLY shop grants janitor rights: +3 deletes / +6h, capped
+                # (see grant_janitor_ticket). Free sources (work broom drops,
+                # streak bonus, lootbox) no longer grant tickets.
+                grant_janitor_ticket(active_items, now=now)
                 msg = f"🚮 Ты получил Билет Дворника на 6 часов (+3 удаления через /del)! Доступно удалений: {active_items['janitor_deletes_left']}."
 
         elif item == "mute":
@@ -7536,6 +7536,10 @@ async def execute_shop_purchase(db, user_id: int, board_id: str, item: str) -> t
                 "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
                 (json.dumps(active_items), user_id, board_id)
             )
+        if item == "janitor":
+            # Mirror the ticket into every board row (still under db_lock):
+            # otherwise MAX-merge on other boards refunds spent deletes.
+            await sync_janitor_state(db, user_id, active_items)
 
     from shared_state import record_shop_purchase_async
     await record_shop_purchase_async(db, user_id, item)
@@ -11090,7 +11094,7 @@ async def cmd_stats(message: types.Message, board_id: str | None, stream: str = 
 DAILY_STREAK_REWARDS = {
     1: {"cash": 100, "item": None, "desc": "+100 ₪"},
     2: {"cash": 200, "item": None, "desc": "+200 ₪"},
-    3: {"cash": 350, "item": "janitor", "desc": "+350 ₪ и Билет Дворника (3 удаления на 3ч)"},
+    3: {"cash": 550, "item": None, "desc": "+550 ₪"},
     4: {"cash": 500, "item": None, "desc": "+500 ₪"},
     5: {"cash": 750, "item": "mute", "desc": "+750 ₪ и Заряженный Мут-Ган"},
     6: {"cash": 1000, "item": None, "desc": "+1 000 ₪"},
@@ -11138,11 +11142,7 @@ async def cmd_daily(message: types.Message, board_id: str | None, stream: str = 
         item_drop = reward_info["item"]
         item_note = ""
 
-        if item_drop == "janitor":
-            ai["janitor_until"] = max(ai.get("janitor_until", 0), now) + 3 * 3600
-            ai["janitor_deletes_left"] = ai.get("janitor_deletes_left", 0) + 3
-            item_note = "\n🚮 <b>Бонус стрика:</b> Получен Билет Дворника на 3 часа (3 удаления /del)!"
-        elif item_drop == "mute":
+        if item_drop == "mute":
             ai["mute_gun"] = True
             item_note = "\n🔇 <b>Бонус стрика:</b> Получен заряженный Мут-Ган (/shoot)!"
         elif item_drop == "lootbox":
@@ -13363,7 +13363,7 @@ async def cb_work_do(callback: types.CallbackQuery, board_id: str | None = None)
                     "lootbox_trash": "🗑️ Мусорный Лутбокс",
                     "gold_safe": "👑 Золотой Сейф",
                     "lootbox_gold": "👑 Золотой Сейф",
-                    "janitor_broom": "🚮 Метла Дворника (+3 удаления)",
+                    "janitor_broom": "🚮 Метла Дворника (утиль +250 ₪)",
                     "tinfoil_hat": "👽 Шапочка из фольги",
                     "tinfoil": "👽 Шапочка из фольги",
                     "pepperspray": "🧯 Перцовый баллончик",
@@ -13395,8 +13395,11 @@ async def cb_work_do(callback: types.CallbackQuery, board_id: str | None = None)
                     items["tinfoil_hat"] = int(time.time()) + 21600
                     items["tinfoil_until"] = int(time.time()) + 21600
                 elif dropped_item == "janitor_broom":
-                    items["janitor_deletes_left"] = items.get("janitor_deletes_left", 0) + 3
-                    items["janitor_until"] = int(time.time()) + 86400
+                    # Janitor rights are SHOP-ONLY now: a found broom is
+                    # scrapped for cash instead of granting free deletes.
+                    await add_user_global_balance(db, user_id, board_id, 250)
+                    await record_user_transaction(db, user_id, 250, 'work', 'Метла дворника сдана в утиль (билеты — только в /shop)')
+                    drop_note = "\n🧹 Метла дворника сдана в утиль: +250 ₪ (Билет Дворника продаётся только в /shop)"
                 else:
                     # Specific gun keys, weapons or consumables without double suffixes
                     key = dropped_item if (dropped_item.endswith("_gun") or dropped_item in ["pepperspray", "partyvan", "schizopill", "megaphone", "shield"]) else f"{dropped_item}_gun"
@@ -20418,8 +20421,8 @@ async def cmd_summarize(message: types.Message, board_id: str | None, stream: st
         print(f"[summarize] Error during HF summarize: {e}")
         summary = None
 
-    if not summary or summary.startswith('Нейронка сдохла'):
-        print("[summarize] Summary failed or empty, activating extractive fallback...")
+    if not summary or summary.startswith('Нейронка сдохла') or len(summary.strip()) < 200:
+        print("[summarize] Summary failed/empty/truncated, activating extractive fallback...")
         try:
             from common.extractive_summary import generate_extractive_summary
             summary = generate_extractive_summary(chunk, prompt, lang=lang, paragraph_count=paragraph_count, board_id=board_id, context_name=context_name)
@@ -28216,6 +28219,10 @@ async def cmd_del(message: types.Message, board_id: str | None, stream: str = 'r
                         "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
                         (json.dumps(active_items), user_id, board_id)
                     )
+                # Mirror the spent delete (counter + daily history + cooldown)
+                # into EVERY board row while still holding db_lock, otherwise
+                # MAX-merge resurrects the spent delete from a stale row.
+                await sync_janitor_state(db, user_id, active_items)
 
         # Маскировка ID дворника: Anon[...] (хэш) без утечки сырого числового ID
         if is_janitor:
@@ -31284,8 +31291,8 @@ async def periodic_board_summary():
             summary = await summarize_text_with_hf(prompt, chunk)
             summary = clean_html_for_tg(summary)
 
-            if not summary or summary.startswith('Нейронка сдохла'):
-                logger.warning(f"⚠️ [PERIODIC SUMMARY] LLM недоступна, extractive fallback...")
+            if not summary or summary.startswith('Нейронка сдохла') or len(summary.strip()) < 400:
+                logger.warning(f"⚠️ [PERIODIC SUMMARY] LLM недоступна/обрезана, extractive fallback...")
                 try:
                     from common.extractive_summary import generate_extractive_summary
                     summary = generate_extractive_summary(chunk, prompt, lang='ru', paragraph_count=auto_paragraph_count, board_id=board_id)

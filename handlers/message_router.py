@@ -2823,6 +2823,13 @@ async def check_spam(user_id: int, msg: Message, board_id: str) -> bool:
         await handle_shadow_mute_continuation(user_id, board_id, reason="Постинг в муте (тихий дроп без продления)")
         return True  # Let handle_message route to process_shadow_reject!
 
+    # Forward context: forwarded board copies / reposts become the sender's
+    # own message textually — duplicate-text detectors must exempt them.
+    try:
+        _is_forward = bool(is_forward_message(msg) or is_forwarded_from_bot(msg, getattr(msg, 'bot', None)))
+    except Exception:
+        _is_forward = False
+
     # 1. Comprehensive auto-shadowmute evaluation (Flood, Link/Ad spam, Cross-board, 3+ Bayans in 3 min)
     should_mute, mute_reason, mute_exp = await evaluate_message_for_autoshadowmute(
         user_id=user_id,
@@ -2835,7 +2842,8 @@ async def check_spam(user_id: int, msg: Message, board_id: str) -> bool:
         now_ts=msg_date_ts,
         is_reply=bool(getattr(msg, 'reply_to_message', None)),
         posts_count=posts_count,
-        media_group_id=media_group_id
+        media_group_id=media_group_id,
+        is_forward=_is_forward
     )
     if should_mute:
         if mute_exp == 0.0 or mute_reason == "double_tap_drop" or "Сетевой дубль" in mute_reason:
@@ -2866,7 +2874,7 @@ async def check_spam(user_id: int, msg: Message, board_id: str) -> bool:
         return True
 
     # 2. Legacy / rate limit analysis
-    result, level = await analyze_message_for_spam(user_id, board_id, content, msg_type, raw_content_type, skip_bayan=True)
+    result, level = await analyze_message_for_spam(user_id, board_id, content, msg_type, raw_content_type, skip_bayan=True, is_forward=_is_forward)
     if result == SpamResult.GLOBAL_BAN_REQUIRED:
         msg_str = f"🚨 [GLOBAL] РЕЙД-БОТ / СПАМЕР ОБНАРУЖЕН: user {user_id}. Выдан глобальный теневой мут на 7 дней на ВСЕХ досках."
         logger.warning(f"🚨 [CHECK_SPAM: GLOBAL_BAN_TRIGGERED] user={user_id}")
