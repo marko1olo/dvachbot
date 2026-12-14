@@ -108,8 +108,8 @@ def _detect_real_ext(filepath: str) -> str:
             return ".webp"
         if header[:2] == b'BM':
             return ".bmp"
-    except Exception:
-        import traceback; traceback.print_exc()
+    except Exception as e:
+        logger.debug(f"Could not detect file extension for {filepath}: {e}")
     return ""
 
 def _bot_id_from_token(token: str | None) -> int | None:
@@ -153,8 +153,8 @@ async def close_internal_file_bots():
     for bot in list(_INTERNAL_FILE_BOTS.values()):
         try:
             await bot.session.close()
-        except Exception:
-            import traceback; traceback.print_exc()
+        except Exception as e:
+            logger.debug(f"Failed to close internal file bot session cleanly: {e}")
     _INTERNAL_FILE_BOTS.clear()
 
 async def _find_msg_info(file_id: str):
@@ -298,6 +298,15 @@ async def _process_single_task(task):
             await remove_mirror_task(task_id)
             logger.info(f"⏭️ Skip {file_id[:8]} (catbox paused): already mirrored on external host.")
             return
+        if (
+            mirror_type == 'catbox'
+            and not is_catbox_available()
+            and not is_0x0_available()
+            and not file_id.startswith("AgAC")
+        ):
+            # Video/GIF/Doc fallbacks require catbox or 0x0; avoid downloading bytes just to fail.
+            await reschedule_mirror_task(task_id, attempt)
+            return
 
         msg_info = None
         msg_info_fetched = False
@@ -348,16 +357,16 @@ async def _process_single_task(task):
             if "file_id_invalid" in err_str or "wrong file_id" in err_str:
                 await get_msg_info_deferred()
                 if not is_photo and not msg_info:
-                    # Non-photo, no context at all - truly dead
-                    logger.error(f"🗑️ File {file_id[:10]} is DEAD (non-photo, no msg context). Removing task.")
+                    # Non-photo, no context at all - expected expired/cross-bot stale file_id
+                    logger.info(f"🗑️ File {file_id[:10]} is DEAD (non-photo, no msg context). Removing task.")
                     await remove_mirror_task(task_id)
                     return
                 elif not is_photo:
-                    logger.error(f"🗑️ File {file_id[:10]} is invalid and not a photo. Removing.")
+                    logger.info(f"🗑️ File {file_id[:10]} is invalid and not a photo. Removing.")
                     await remove_mirror_task(task_id)
                     return
                 elif is_photo and not msg_info:
-                    logger.error(f"🗑️ File {file_id[:10]} is DEAD (photo rejected by Bot API, and no msg context for MTProto). Removing task.")
+                    logger.info(f"🗑️ File {file_id[:10]} is DEAD (photo rejected by Bot API, and no msg context for MTProto). Removing task.")
                     await remove_mirror_task(task_id)
                     return
                 else:
@@ -453,7 +462,8 @@ async def _process_single_task(task):
 
                     actual_mirror_type = mirror_type
                     if mirror_type == 'catbox':
-                        if is_catbox_available() and fsize <= 200 * 1024 * 1024:
+                        was_avail = is_catbox_available()
+                        if was_avail and fsize <= 200 * 1024 * 1024:
                             try:
                                 success_link = await asyncio.wait_for(upload_file_to_catbox(lpath), timeout=90.0)
                             except asyncio.TimeoutError:
@@ -461,10 +471,14 @@ async def _process_single_task(task):
                                 success_link = None
 
                         if not success_link:
-                            logger.warning(
+                            _mw_msg = (
                                 f"⚠️ [MirrorWorker] Catbox unavailable or failed for {file_id[:10]} (size={fsize / 1024 / 1024:.2f} MB). "
                                 f"Attempting cascade fallback (pixhost -> imgbb -> 0x0 -> freeimage)..."
                             )
+                            if was_avail:
+                                logger.warning(_mw_msg)
+                            else:
+                                logger.debug(_mw_msg)
                             # 1. Фоллбек: pixhost для картинок до 10MB
                             if fsize <= PIXHOST_MAX_MB * 1024 * 1024:
                                 try:
@@ -557,7 +571,8 @@ async def _process_single_task(task):
         else:
             if download_success:
                 if attempt >= MAX_MIRROR_ATTEMPTS:
-                    logger.warning(f"🗑️ Upload failed {attempt} times for {file_id[:10]} ({mirror_type}). Removing task.")
+                    log_fn = logger.info if (mirror_type == 'catbox' and not is_catbox_available()) else logger.warning
+                    log_fn(f"🗑️ Upload failed {attempt} times for {file_id[:10]} ({mirror_type}). Removing task.")
                     await remove_mirror_task(task_id)
                 else:
                     await reschedule_mirror_task(task_id, attempt)

@@ -195,8 +195,22 @@ async def get_active_client(bot_token: str):
             logger.info(f"🔌 [MTProto] Client started (In-Memory) for bot {short_token}")
             return client
         except Exception as e:
-            logger.error(f"❌ Failed to start MTProto client: {e}", exc_info=True)
-            _CONNECTION_COOLDOWN[bot_token] = time.time() + 60
+            err_str = str(e).upper()
+            if "420" in err_str or "FLOOD_WAIT" in err_str or "EXPORTAUTHORIZATION" in err_str:
+                wait_s = 300
+                for part in str(e).split():
+                    if part.isdecimal() and int(part) > 10:
+                        wait_s = int(part)
+                        break
+                flood_until = time.time() + wait_s
+                global _GLOBAL_MTPROTO_FLOOD_UNTIL
+                _GLOBAL_MTPROTO_FLOOD_UNTIL = max(_GLOBAL_MTPROTO_FLOOD_UNTIL, flood_until)
+                _save_flood_state(_GLOBAL_MTPROTO_FLOOD_UNTIL)
+                _CONNECTION_COOLDOWN[bot_token] = flood_until
+                logger.warning(f"⏳ [MTProto] FloodWait ({wait_s}s) while starting client {short_token}. Cooldown set.")
+            else:
+                logger.error(f"❌ Failed to start MTProto client: {e}", exc_info=True)
+                _CONNECTION_COOLDOWN[bot_token] = time.time() + 60
             return None
 
 async def download_file_mtproto(bot_token: str, file_id: str, output_path: str, chat_id: int = None, message_id: int = None) -> bool:
@@ -294,6 +308,7 @@ async def download_file_mtproto(bot_token: str, file_id: str, output_path: str, 
         _save_flood_state(_GLOBAL_MTPROTO_FLOOD_UNTIL)
         _CONNECTION_COOLDOWN[bot_token] = flood_until
         logger.warning(f"⚠️ [MTProto] FloodWait ({wait_s}s) on bot {secret_fingerprint(bot_token)}. Global MTProto cooldown set until +{wait_s}s.")
+        return False
     except (ValueError, KeyError) as e:
         logger.warning(f"⚠️ [MTProto] Invalid file_id format for {file_id[:15]}... ({e})")
         return False
@@ -302,7 +317,7 @@ async def download_file_mtproto(bot_token: str, file_id: str, output_path: str, 
         if "420" in err_str or "FLOOD_WAIT" in err_str or "EXPORTAUTHORIZATION" in err_str:
             wait_s = 300
             for part in str(e).split():
-                if part.isdigit() and int(part) > 10:
+                if part.isdecimal() and int(part) > 10:
                     wait_s = int(part)
                     break
             flood_until = time.time() + wait_s
