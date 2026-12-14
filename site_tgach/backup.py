@@ -5,7 +5,7 @@ import zipfile
 import time
 from datetime import datetime
 from aiogram.types import FSInputFile
-from aiogram.exceptions import TelegramRetryAfter
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 
 from common.db_pool import get_pool
 from common.database import get_system_setting, set_system_setting
@@ -16,6 +16,18 @@ logger = logging.getLogger("backup_daemon")
 
 # Интервал: 7 дней (раз в неделю)
 BACKUP_INTERVAL = 7 * 24 * 3600
+_DISABLED_BACKUP_ADMINS: set[int] = set()
+
+
+def _is_permanent_delivery_error(exc: Exception) -> bool:
+    if isinstance(exc, TelegramForbiddenError):
+        return True
+    err_str = str(exc).lower()
+    if isinstance(exc, TelegramBadRequest) and any(
+        marker in err_str for marker in ("chat not found", "user is deactivated", "bot was blocked")
+    ):
+        return True
+    return any(marker in err_str for marker in ("user is deactivated", "bot was blocked by the user"))
 
 def split_file_by_size(file_path: str, chunk_size: int = 25 * 1024 * 1024):
     file_size = os.path.getsize(file_path)
@@ -111,23 +123,39 @@ async def create_db_backup(bot) -> bool:
         created_files.extend(packed_files)
 
         # 3. Отправка админам (Network bound, асинхронно)
+        delivered_admins = 0
         for admin_id in ADMIN_IDS:
+            if admin_id in _DISABLED_BACKUP_ADMINS:
+                continue
+
+            admin_failed_permanently = False
+            admin_sent_all_parts = True
             for i, part_path in enumerate(parts_to_send):
                 caption = (
                     f"📦 <b>Auto-Backup</b> (Part {i+1}/{len(parts_to_send)})\n"
                     f"📅 {datetime.now().strftime('%d.%m.%Y %H:%M')}"
                 )
                 max_retries = 3
+                part_sent = False
                 for attempt in range(1, max_retries + 1):
                     try:
                         input_file = FSInputFile(part_path, filename=os.path.basename(part_path))
                         await bot.send_document(chat_id=admin_id, document=input_file, caption=caption, parse_mode="HTML", request_timeout=300)
                         await asyncio.sleep(2)
+                        part_sent = True
                         break
                     except TelegramRetryAfter as e:
                         logger.warning(f"FloodWait sending backup to {admin_id}, waiting {e.retry_after}s...")
                         await asyncio.sleep(e.retry_after + 2)
                     except Exception as e:
+                        if _is_permanent_delivery_error(e):
+                            _DISABLED_BACKUP_ADMINS.add(admin_id)
+                            logger.warning(
+                                f"⚠️ Backup skipped for unreachable/deactivated admin {admin_id}: {e}"
+                            )
+                            admin_failed_permanently = True
+                            admin_sent_all_parts = False
+                            break
                         if attempt == max_retries:
                             logger.error(f"Failed to send {part_path} to {admin_id} after {max_retries} attempts: {e}", exc_info=True)
                         else:
@@ -135,7 +163,19 @@ async def create_db_backup(bot) -> bool:
                             logger.warning(f"Attempt {attempt} failed to send {part_path} to {admin_id}: {e}. Retrying in {backoff}s...")
                             await asyncio.sleep(backoff)
 
-        logger.info("✅ Backup broadcast completed.")
+                if admin_failed_permanently:
+                    break
+                if not part_sent:
+                    admin_sent_all_parts = False
+
+            if admin_sent_all_parts and not admin_failed_permanently:
+                delivered_admins += 1
+
+        if delivered_admins == 0:
+            logger.warning("⚠️ Backup broadcast finished without reaching any active admin.")
+            return False
+
+        logger.info(f"✅ Backup broadcast completed ({delivered_admins} active admin(s)).")
         return True
 
     except Exception as e:

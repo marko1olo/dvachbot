@@ -720,8 +720,6 @@ RANDOM_DEAD_FILE_IDS: dict[str, float] = {}
 
 def _get_cache_backend_safe():
     """Returns FastAPICache backend if initialized, else None."""
-    if getattr(FastAPICache, "_backend", None) is None:
-        return None
     try:
         return FastAPICache.get_backend()
     except AssertionError:
@@ -742,7 +740,7 @@ def _mark_random_dead_file(file_id: str | None):
     RANDOM_DEAD_FILE_IDS[str(file_id)] = now
 
     try:
-        backend = FastAPICache.get_backend()
+        backend = _get_cache_backend_safe()
         if backend:
             async def _cache_dead_keys():
                 try:
@@ -766,6 +764,221 @@ def _is_random_dead_file(file_id: str | None) -> bool:
         RANDOM_DEAD_FILE_IDS.pop(str(file_id), None)
         return False
     return True
+
+
+_SAFE_INLINE_MEDIA_TYPES = {
+    "image/jpeg", "image/pjpeg", "image/png", "image/webp", "image/gif",
+    "video/mp4", "video/webm", "video/quicktime", "video/ogg",
+    "audio/ogg", "audio/mpeg", "audio/mp3", "audio/wav", "audio/opus", "audio/webm",
+}
+
+_SAFE_INLINE_EXTS = {
+    ".jpg", ".jpeg", ".png", ".webp", ".gif",
+    ".mp4", ".webm", ".mov", ".ogv",
+    ".ogg", ".mp3", ".wav", ".opus",
+}
+
+_MIME_TO_EXT = {
+    "image/jpeg": ".jpg",
+    "image/pjpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "video/mp4": ".mp4",
+    "video/webm": ".webm",
+    "video/quicktime": ".mov",
+    "video/ogg": ".ogv",
+    "audio/ogg": ".ogg",
+    "audio/mpeg": ".mp3",
+    "audio/mp3": ".mp3",
+    "audio/wav": ".wav",
+    "audio/opus": ".opus",
+    "audio/webm": ".webm",
+}
+
+_EXT_TO_MIME = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
+    ".ogv": "video/ogg",
+    ".ogg": "audio/ogg",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".opus": "audio/opus",
+}
+
+_BROWSER_UNPLAYABLE_VIDEO_EXTS = {
+    ".mkv", ".avi", ".wmv", ".flv", ".ts", ".m2ts", ".3gp", ".vob", ".rmvb",
+}
+
+_BROWSER_UNPLAYABLE_VIDEO_MIMES = {
+    "video/x-matroska", "application/x-matroska", "video/x-msvideo",
+    "video/x-ms-wmv", "video/x-flv", "video/mp2t", "video/3gpp",
+}
+
+
+def _normalize_media_type(raw_type: str | None) -> str:
+    if not raw_type:
+        return ""
+    return raw_type.split(";", 1)[0].strip().lower()
+
+
+def _infer_media_type(
+    file_id: str | None,
+    file_path: str | None,
+    filename: str | None,
+    header_type: str | None,
+    default_type: str = "application/octet-stream",
+) -> str:
+    """Resolve canonical browser-safe Content-Type from upstream header, path/filename extension, or Telegram file_id prefix."""
+    normalized_header = _normalize_media_type(header_type)
+    clean_path = (file_path or "").split("?", 1)[0].strip()
+    clean_name = (filename or "").split("?", 1)[0].strip()
+
+    for candidate in (clean_path, clean_name):
+        if not candidate:
+            continue
+        ext = os.path.splitext(candidate)[1].lower()
+        if ext in _EXT_TO_MIME:
+            guessed = _EXT_TO_MIME[ext]
+            if not normalized_header or normalized_header in ("application/octet-stream", "binary/octet-stream"):
+                return guessed
+            if normalized_header in _SAFE_INLINE_MEDIA_TYPES:
+                return normalized_header
+            return guessed
+
+    guessed_mime = mimetypes.guess_type(clean_path or clean_name)[0]
+    if guessed_mime:
+        guessed_mime = _normalize_media_type(guessed_mime)
+
+    if normalized_header and normalized_header not in ("application/octet-stream", "binary/octet-stream"):
+        return normalized_header
+    if guessed_mime:
+        return guessed_mime
+
+    fid = file_id or ""
+    if fid.startswith(("AgAC", "AAMC")):
+        return "image/jpeg"
+    if fid.startswith(("BAAC", "CQAC", "CgAC")):
+        return "video/mp4"
+    return default_type
+
+
+def _build_proxy_media_headers_and_disposition(
+    resp,
+    fallback_path: str,
+    filename: str | None,
+    media_type: str,
+    cache_control: str,
+) -> dict[str, str]:
+    """Build CORS, Range/206, caching, and Content-Disposition headers shared by file proxies."""
+    headers = {
+        "Access-Control-Allow-Origin": "*",
+        "Accept-Ranges": resp.headers.get("Accept-Ranges", "bytes"),
+        "Cache-Control": cache_control,
+        "X-Content-Type-Options": "nosniff",
+    }
+    for header_name in ("Last-Modified", "ETag"):
+        value = resp.headers.get(header_name)
+        if value:
+            headers[header_name] = value
+    if resp.status == 206:
+        for header_name in ("Content-Range", "Content-Length"):
+            value = resp.headers.get(header_name)
+            if value:
+                headers[header_name] = value
+
+    base_fallback = os.path.basename((fallback_path or "").split("?", 1)[0])
+    safe_filename = sanitize_header_filename(filename or base_fallback)
+    file_ext = os.path.splitext(safe_filename)[1].lower()
+    norm_type = _normalize_media_type(media_type)
+    if not file_ext and norm_type:
+        inferred_ext = _MIME_TO_EXT.get(norm_type, "")
+        if inferred_ext:
+            safe_filename += inferred_ext
+            file_ext = inferred_ext
+
+    is_safe_mime = norm_type in _SAFE_INLINE_MEDIA_TYPES
+    disposition = "inline" if is_safe_mime else "attachment"
+    headers["Content-Disposition"] = format_content_disposition(disposition, safe_filename)
+    return headers
+
+
+def _is_playable_random_media_file(file_obj: dict, media_kind: str = "video") -> bool:
+    """Reject broken, empty, failed, or browser-unplayable media files before sending to roulette/feed."""
+    if not isinstance(file_obj, dict):
+        return False
+    if file_obj.get("is_broken") or file_obj.get("download_failed"):
+        return False
+    if file_obj.get("tags") in ("download_failed", "error"):
+        return False
+    fid = file_obj.get("original_file_id")
+    if not fid or _is_random_dead_file(fid):
+        return False
+    if file_obj.get("type") == "text":
+        return False
+
+    fname = str(file_obj.get("filename") or "").lower()
+    mime = _normalize_media_type(file_obj.get("mime_type"))
+    if media_kind == "video":
+        ext = os.path.splitext(fname.split("?", 1)[0])[1].lower()
+        if ext in _BROWSER_UNPLAYABLE_VIDEO_EXTS or mime in _BROWSER_UNPLAYABLE_VIDEO_MIMES:
+            return False
+    return True
+
+
+def _collect_random_media_sources(
+    primary_url: str | None,
+    file_id: str | None,
+    mirrors: dict | None,
+    is_ru: bool = False,
+    media_kind: str = "video",
+) -> list[str]:
+    """Assemble deduplicated, ordered playback fallback URLs for video and image roulettes."""
+    sources: list[str] = []
+    seen: set[str] = set()
+
+    def _add(url: str | None):
+        if not url or not isinstance(url, str):
+            return
+        clean = url.strip()
+        if not clean or clean in seen:
+            return
+        if clean.startswith(("http://", "https://")) and not is_safe_url(clean):
+            return
+        seen.add(clean)
+        sources.append(clean)
+
+    _add(primary_url)
+    m = mirrors if isinstance(mirrors, dict) else {}
+    _add(m.get("r2") or m.get("r2_url"))
+
+    if media_kind == "image":
+        _add(m.get("freeimage"))
+        _add(m.get("imgbb"))
+        _add(m.get("pixhost"))
+        _add(m.get("telegraph"))
+
+    hf_source = m.get("huggingface")
+    if is_hf_link_allowed(hf_source, VALID_HF_REPOS):
+        _add(hf_source)
+
+    if not is_ru:
+        _add(m.get("zeroxzero") or m.get("0x0"))
+        _add(m.get("catbox"))
+
+    if file_id:
+        _add(f"/files/{file_id}")
+        # Allow bypassing a broken primary external or Telegram route if needed
+        _add(f"/files/{file_id}?skip=telegram" if not is_ru else None)
+
+    return sources
 
 
 def _upload_bot_attempt_count(stream: str) -> int:
@@ -1001,6 +1214,121 @@ def nick_from_hash(author_id: Union[str, int, None], stream: str = "ru") -> str:
     if s_id in _HASH_TO_ANON_NAME:
         return _HASH_TO_ANON_NAME[s_id]
     return generate_anon_name(author_id, stream=stream)
+
+
+def iso_ephemeral_author_hash(post_id: Union[int, str, None], base_author_hash: str) -> str:
+    """Compute per-post unlinkable author hash for incognito (is_isolated) users."""
+    return hashlib.sha256(f"iso:{post_id or 0}:{base_author_hash}:{SECRET_KEY}".encode()).hexdigest()[:12]
+
+
+async def get_isolated_user_hashes() -> set[str]:
+    """Return 12-char author hashes of users with site/bot incognito (is_isolated=1) enabled."""
+    try:
+        db = await get_pool()
+        async with db.execute("SELECT DISTINCT user_id FROM Users WHERE is_isolated = 1") as cursor:
+            rows = await cursor.fetchall()
+        return {get_user_hash(row[0]) for row in rows if row and row[0]}
+    except Exception:
+        return set()
+
+
+async def is_user_isolated(user_id: Union[int, str, None]) -> bool:
+    """Check whether a Telegram user has incognito (is_isolated=1) enabled."""
+    if not user_id:
+        return False
+    try:
+        uid = int(user_id)
+        db = await get_pool()
+        async with db.execute(
+            "SELECT 1 FROM Users WHERE user_id = ? AND is_isolated = 1 LIMIT 1",
+            (uid,),
+        ) as cursor:
+            return (await cursor.fetchone()) is not None
+    except Exception:
+        return False
+
+
+async def set_user_incognito_status(user_id: int, enabled: bool) -> bool:
+    """Persist incognito (is_isolated) flag for a user across all board profiles."""
+    from common.db_pool import safe_begin_immediate, safe_commit, safe_rollback
+
+    val = 1 if enabled else 0
+    now_ts = time.time()
+    async with db_lock:
+        db = await get_pool()
+        await safe_begin_immediate(db)
+        try:
+            cursor = await db.execute(
+                "UPDATE Users SET is_isolated = ?, isolation_last_toggle = ? WHERE user_id = ?",
+                (val, now_ts, user_id),
+            )
+            if cursor.rowcount == 0:
+                async with db.execute(
+                    "SELECT board_id FROM Boards ORDER BY CASE WHEN board_id = 'b' THEN 0 ELSE 1 END LIMIT 1"
+                ) as b_cur:
+                    b_row = await b_cur.fetchone()
+                target_board = b_row[0] if b_row and b_row[0] else "b"
+                await db.execute(
+                    """
+                    INSERT OR IGNORE INTO Users (user_id, board_id, is_isolated, isolation_last_toggle)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (user_id, target_board, val, now_ts),
+                )
+            await safe_commit(db)
+        except Exception:
+            await safe_rollback(db)
+            raise
+
+    try:
+        import shared_state
+        if enabled:
+            shared_state.ISOLATED_USERS.add(user_id)
+        else:
+            shared_state.ISOLATED_USERS.discard(user_id)
+    except Exception:
+        pass
+    return bool(val)
+
+
+async def apply_incognito_masking(
+    posts: List[dict],
+    viewer_id: Union[int, str, None] = None,
+    isolated_hashes: set[str] | None = None,
+) -> List[dict]:
+    """Mask persistent anon identity and OP badge on posts authored by incognito (is_isolated) users."""
+    if not posts:
+        return posts
+    if isolated_hashes is None:
+        isolated_hashes = await get_isolated_user_hashes()
+
+    viewer_hash = get_user_hash(viewer_id) if viewer_id else None
+
+    def _mask_single(post_obj: dict):
+        if not isinstance(post_obj, dict):
+            return
+        raw_aid = post_obj.get("author_id")
+        if raw_aid and raw_aid != "system":
+            base_hash = safe_user_hash(raw_aid)
+        else:
+            base_hash = ""
+        if (base_hash and base_hash in isolated_hashes) or post_obj.get("is_isolated"):
+            pid = post_obj.get("id") or post_obj.get("post_num") or 0
+            post_obj["author_id"] = iso_ephemeral_author_hash(pid, base_hash or "anon")
+            stream = post_obj.get("stream") or "ru"
+            post_obj["anon_name"] = (
+                "Anonymous" if stream == "en" else ("名無し" if stream == "jp" else "Аноним")
+            )
+            post_obj["is_by_op"] = False
+            if viewer_hash and base_hash == viewer_hash:
+                post_obj["is_yours"] = True
+
+    for p in posts:
+        _mask_single(p)
+        if isinstance(p, dict) and p.get("latest_replies"):
+            for r in p["latest_replies"]:
+                _mask_single(r)
+    return posts
 
 
 class NoParsingFilter(logging.Filter):
@@ -1886,7 +2214,9 @@ class ConnectionManager:
                 self.ip_counts.pop(ip, None)
 
     async def broadcast_post_update(self, post_data: dict):
-        enriched = _convert_and_enrich_posts([post_data])[0]
+        enriched_list = _convert_and_enrich_posts([post_data])
+        await apply_incognito_masking(enriched_list)
+        enriched = enriched_list[0]
 
         message = orjson.dumps({"event_type": "update", "post": enriched}).decode(
             "utf-8"
@@ -1981,7 +2311,9 @@ class ConnectionManager:
     async def broadcast_post(self, post_data: dict, board_id: str):
         stream = post_data.get("stream", "ru")
         is_thread = post_data.get("thread_id") is not None
-        enriched_post = _convert_and_enrich_posts([post_data])[0]
+        enriched_list = _convert_and_enrich_posts([post_data])
+        await apply_incognito_masking(enriched_list)
+        enriched_post = enriched_list[0]
 
         if "content" not in enriched_post or not isinstance(
             enriched_post["content"], dict
@@ -2121,7 +2453,6 @@ async def lifespan(app: FastAPI):
     neuro_manager = NeuroManager(app.state.file_uploader_bot)
     random_index_task = spawn_task(refresh_random_indexes())
     app.state.neuro_manager = neuro_manager
-    NEURO_ENABLED = False
 
     async def neuro_loop():
         from site_tgach.neuro_poster import POSTING_INTERVALS
@@ -2200,7 +2531,7 @@ async def lifespan(app: FastAPI):
         shutdown_image_executors()
         await close_internal_file_bots()
         await close_all_mtproto_clients()
-        if GLOBAL_HTTP_SESSION:
+        if GLOBAL_HTTP_SESSION and not GLOBAL_HTTP_SESSION.closed:
             await GLOBAL_HTTP_SESSION.close()
         if GLOBAL_PROXY_HTTP_SESSION and not GLOBAL_PROXY_HTTP_SESSION.closed:
             await GLOBAL_PROXY_HTTP_SESSION.close()
@@ -2432,7 +2763,7 @@ def clean_zalgo(text: str) -> str:
 
 REQUEST_FLOOD_TRACKER = defaultdict(list)
 LOCAL_DIAGNOSTIC_IPS = {"127.0.0.1", "::1", "localhost"}
-SITE_HEALTH_PATHS = {"/healthz", "/site_healthz"}
+SITE_HEALTH_PATHS = {"/health", "/healthz", "/site_healthz"}
 
 
 def is_bot_by_headers(request: Request) -> bool:
@@ -2803,6 +3134,7 @@ Host: {request.url.hostname}
     return Response(content=content, media_type="text/plain")
 
 
+@app.get("/health", include_in_schema=False)
 @app.get("/healthz", include_in_schema=False)
 @app.get("/site_healthz", include_in_schema=False)
 async def site_healthz():
@@ -3421,14 +3753,21 @@ def _apply_xss_protection(text: str) -> str:
 def _format_lines_and_greentext(text: str) -> str:
     text = NEWLINE_PATTERN.sub("\n", text)
 
+    _existing_a_or_url = re.compile(
+        r'(<a\b[^>]*>.*?</a>)|(?<!["\'=])(https?://[^\s<>"\'`\]]+)',
+        re.IGNORECASE | re.DOTALL,
+    )
+
     def replace_url(match):
-        full = match.group(0)
+        if match.group(1) is not None:
+            return match.group(1)
+        full = match.group(2)
         url_part, suffix = _clean_url_and_suffix(full)
         if not url_part:
             return full
         return f'<a href="{url_part}" target="_blank" rel="noopener noreferrer">{url_part}</a>{suffix}'
 
-    text = URL_PATTERN.sub(replace_url, text)
+    text = _existing_a_or_url.sub(replace_url, text)
 
     lines = []
     for line in text.split("\n"):
@@ -3905,6 +4244,8 @@ async def enrich_extra_data(posts: List[dict], is_ru: bool = True):
             for r in p["latest_replies"]:
                 apply_votes(r)
 
+    await apply_incognito_masking(posts)
+
 
 def _process_media_group(content: dict) -> None:
     file_list = []
@@ -4084,7 +4425,6 @@ def _convert_and_enrich_posts(posts: List[dict]) -> List[dict]:
         elif raw_text:
             raw_text = re.sub(r'(?:\r?\n)*🧵\s*(?:<|&lt;)a\s+href=[^>]+(?:>|&gt;).*?(?:<|&lt;)/a(?:>|&gt;)', '', raw_text, flags=re.IGNORECASE)
             content["text"] = raw_text
-        has_text = bool(str(raw_text).strip())
         has_files = bool(content.get("files"))
         if current_type != "poll":
             if has_files:
@@ -4490,7 +4830,11 @@ async def enrich_heavy_data(posts: List[dict]):
                 else:
                     # Сохраняем зеркала в скрытые поля для фазы гидратации
                     f["_mirrors"] = mirror_map.get(fid, {})
-                    f["_thumb_mirrors"] = mirror_map.get(tid, {}) if tid else {}
+                    if is_thumb_failed:
+                        f["thumbnail_download_failed"] = True
+                        f["_thumb_mirrors"] = {}
+                    else:
+                        f["_thumb_mirrors"] = mirror_map.get(tid, {}) if tid else {}
 
         if p.get("content", {}).get("files"):
             attach_file_meta(p["content"]["files"])
@@ -4512,6 +4856,8 @@ async def enrich_heavy_data(posts: List[dict]):
                 if r.get("content", {}).get("files"):
                     attach_file_meta(r["content"]["files"])
 
+    await apply_incognito_masking(posts)
+
 
 def finalize_posts_for_user(
     posts: List[dict], user_id: int, is_ru: bool, op_author_id: str = None
@@ -4528,9 +4874,10 @@ def finalize_posts_for_user(
 
     for p in posts:
         p_author_hash = p.get("author_id")
+        p_id = p.get("id") or p.get("post_num") or 0
 
         # 1. Метка "Это мой пост" (You)
-        if user_hash and p_author_hash == user_hash:
+        if user_hash and p_author_hash in (user_hash, iso_ephemeral_author_hash(p_id, user_hash)):
             p["is_yours"] = True
 
         # 2. Метка "Автор треда" (OP)
@@ -4550,6 +4897,8 @@ def finalize_posts_for_user(
                 f["original_url"], f["thumbnail_url"] = _select_mirror_strategically(
                     f, mirrors, thumb_mirrors, is_ru
                 )
+                if f.get("thumbnail_download_failed"):
+                    f["thumbnail_url"] = f["original_url"]
 
         if p.get("content", {}).get("files"):
             apply_urls(p["content"]["files"])
@@ -4560,10 +4909,9 @@ def finalize_posts_for_user(
 
         if p.get("latest_replies"):
             for r in p["latest_replies"]:
-                # Исправлено: сравниваем с хэшем (user_hash), а не int ID
-                if user_hash and r.get("author_id") == user_hash:
+                r_id = r.get("id") or r.get("post_num") or 0
+                if user_hash and r.get("author_id") in (user_hash, iso_ephemeral_author_hash(r_id, user_hash)):
                     r["is_yours"] = True
-                # Исправлено: имя переменной (было current_op_id) и логика
                 if effective_op_id and r.get("author_id") == effective_op_id:
                     r["is_by_op"] = True
                 if r.get("content", {}).get("files"):
@@ -4619,6 +4967,7 @@ def login_page(request: Request):
     )
 
 
+@app.get("/rules", include_in_schema=False)
 @app.get("/rules/")
 async def rules_page(request: Request):
     return templates.TemplateResponse(
@@ -4656,7 +5005,8 @@ async def search_page(
         else []
     )
     results = await asyncio.to_thread(_convert_and_enrich_posts, results)
-    await enrich_extra_data(results)
+    is_ru = await is_request_from_ru(request)
+    await enrich_extra_data(results, is_ru=is_ru)
     return templates.TemplateResponse(
         request=request,
         name="search_results.jinja2",
@@ -4744,6 +5094,7 @@ async def favourites_page(
             "site_mode": SITE_ACCESS_MODE,
             "session": {"user": user},
         },
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, private"},
     )
 
 
@@ -4876,6 +5227,7 @@ async def history_page(
             "site_mode": SITE_ACCESS_MODE,
             "session": {"user": user},
         },
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, private"},
     )
 
 
@@ -4908,15 +5260,44 @@ async def about_page(request: Request, user: dict | None = Depends(get_optional_
     )
 
 
+class IncognitoToggleRequest(BaseModel):
+    enabled: bool
+
+
+@app.get("/api/my/incognito")
+async def api_get_my_incognito(user: dict = Depends(get_required_user)):
+    is_incognito = await is_user_isolated(int(user["id"]))
+    return JSONResponse(
+        {"is_incognito": is_incognito},
+        headers={"Cache-Control": "no-store, private"},
+    )
+
+
+@app.post("/api/my/incognito")
+@limiter.limit("30/minute", key_func=get_user_id_from_session)
+async def api_toggle_my_incognito(
+    request: Request,
+    data: IncognitoToggleRequest,
+    user: dict = Depends(get_required_user),
+):
+    new_state = await set_user_incognito_status(int(user["id"]), data.enabled)
+    return JSONResponse(
+        {"status": "ok", "is_incognito": new_state},
+        headers={"Cache-Control": "no-store, private"},
+    )
+
+
 @app.get("/my/")
 async def my_posts_page(
     request: Request, user: dict | None = Depends(get_optional_user)
 ):
     user_stats = None
+    is_incognito = False
     if user:
         try:
-            from stats_generator import fetch_user_stats_data, _get_slang_comment, generate_schizo_name
             u_id = int(user["id"])
+            is_incognito = await is_user_isolated(u_id)
+            from stats_generator import fetch_user_stats_data, _get_slang_comment, generate_schizo_name
             user_stats = fetch_user_stats_data(u_id, "b")
             user_stats["schizo_name"] = generate_schizo_name(u_id)
             user_stats["comment"] = _get_slang_comment(
@@ -4935,7 +5316,9 @@ async def my_posts_page(
             "session": {"user": user},
             "BOT_USERNAME": BOT_USERNAME,
             "user_stats": user_stats,
+            "is_incognito": is_incognito,
         },
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, private"},
     )
 
 
@@ -4953,6 +5336,7 @@ async def my_replies_page(
             "session": {"user": user},
             "BOT_USERNAME": BOT_USERNAME,
         },
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, private"},
     )
 
 
@@ -5506,7 +5890,8 @@ async def honey_pot_troll(request: Request):
     ):
         return Response(status_code=404)
 
-    user = request.session.get("user")
+    session_data = request.scope.get("session") if hasattr(request, "scope") else None
+    user = session_data.get("user") if isinstance(session_data, dict) else None
     if user and user.get("is_admin"):
         return JSONResponse({"detail": "Not Found"}, status_code=404)
 
@@ -5903,8 +6288,8 @@ async def api_captcha_generate(request: Request):
             {
                 "log_x": log_x,
                 "log_y": log_y,
-                "monkey_x": random.randint(10, container_w - 40),
-                "monkey_y": random.randint(10, container_h - 40),
+                "monkey_x": monkey_x,
+                "monkey_y": monkey_y,
             }
         )
     elif mode == "bottle":
@@ -6072,6 +6457,7 @@ async def api_get_updates(board_id: str, since: float):
     safe_since = max(since, time.time() - 86400)
     raw_posts = await get_updates_since(board_id, safe_since)
     posts = await asyncio.to_thread(_convert_and_enrich_posts, raw_posts)
+    await apply_incognito_masking(posts)
     return Response(
         content=orjson.dumps(posts),
         media_type="application/json",
@@ -6166,7 +6552,22 @@ async def api_get_media_feed(
     posts = _convert_and_enrich_posts(raw_posts)
     is_ru = await is_request_from_ru(request)
     await enrich_extra_data(posts, is_ru=is_ru)
-    return posts
+    await apply_incognito_masking(posts, viewer_id=observer_id)
+    playable_posts = []
+    for post in posts:
+        files = post.get("content", {}).get("files", [])
+        clean_files = [
+            f for f in files
+            if _is_playable_random_media_file(
+                f,
+                media_kind="video" if f.get("type") in ("video", "gif", "animation", "video_note") else "image",
+            )
+            and (f.get("original_url") or f.get("original_file_id"))
+        ]
+        if clean_files:
+            post["content"]["files"] = clean_files
+            playable_posts.append(post)
+    return playable_posts
 
 
 @app.get("/roulette")
@@ -6237,12 +6638,16 @@ async def random_image_page(
 @limiter.limit("60/minute")
 async def api_random_image_next(request: Request, boards: Optional[str] = None):
     try:
+        from common.database import get_file_mirrors
+
         allowed_boards = None
         if boards:
             allowed_boards = [b.strip() for b in boards.split(",") if b.strip()]
 
+        is_ru = await is_request_from_ru(request)
         deadline = time.monotonic() + RANDOM_API_DEADLINE_SEC
-        for _ in range(8):
+        seen_fids: set[str] = set()
+        for _ in range(10):
             if time.monotonic() >= deadline:
                 break
             post_data = await get_random_image_post(allowed_boards=allowed_boards)
@@ -6264,10 +6669,14 @@ async def api_random_image_next(request: Request, boards: Optional[str] = None):
 
             idx = post.get("_selected_file_index")
             if idx is not None and 0 <= idx < len(files):
-                target_file = files[idx]
-            elif files:
+                candidate = files[idx]
+                if candidate.get("type") in ["image", "photo", "sticker"] and _is_playable_random_media_file(candidate, media_kind="image"):
+                    target_file = candidate
+            if not target_file and files:
                 valid_media = [
-                    f for f in files if f.get("type") in ["image", "photo", "sticker"]
+                    f for f in files
+                    if f.get("type") in ["image", "photo", "sticker"]
+                    and _is_playable_random_media_file(f, media_kind="image")
                 ]
                 if valid_media:
                     target_file = random.choice(valid_media)
@@ -6276,14 +6685,28 @@ async def api_random_image_next(request: Request, boards: Optional[str] = None):
                 continue
 
             file_id = target_file.get("original_file_id")
+            if not file_id or file_id in seen_fids:
+                continue
+            seen_fids.add(file_id)
+
             if not await _is_random_file_available_with_deadline(file_id, deadline):
                 continue
 
-            src = target_file.get("original_url")
+            try:
+                mirrors_dict = await get_file_mirrors(file_id)
+            except Exception:
+                mirrors_dict = {}
+            src, _ = _select_mirror_strategically(target_file, mirrors_dict or {}, {}, is_ru)
+            if not src:
+                src = target_file.get("original_url") or f"/files/{file_id}"
+            sources = _collect_random_media_sources(
+                src, file_id, mirrors_dict, is_ru=is_ru, media_kind="image"
+            )
 
             return {
                 "src": src,
                 "file_id": file_id,
+                "sources": sources,
                 "post_id": post["id"],
                 "board_id": post["board_id"],
                 "thread_id": post.get("thread_id") or post["id"],
@@ -6619,31 +7042,46 @@ async def archive_chat_view(
 
 @app.post("/api/my-posts-content")
 @limiter.limit("10/minute", key_func=get_user_id_from_session)
-async def api_get_my_posts_content(request: Request, data: PostNumsRequest):
+async def api_get_my_posts_content(
+    request: Request,
+    data: PostNumsRequest,
+    user: dict = Depends(get_current_user_or_guest),
+):
     """
     1. Защищен лимитом (10 раз в минуту на IP).
-    2. Защищен КЭШЕМ (60 сек). Если юзер спамит F5, база данных НЕ трогается, ответ берется из памяти.
+    2. Защищен КЭШЕМ (60 сек). Не раскрывает shadow-посты чужих пользователей.
     """
     if not data.post_nums:
         return []
     unique_ids = sorted(list(set(data.post_nums)))[:200]
     if not unique_ids:
         return []
+    viewer_id = user.get("id") if user else None
+    viewer_hash = get_user_hash(viewer_id) if viewer_id else None
+    is_admin = bool(user and user.get("is_admin"))
+
     ids_str = ",".join(map(str, unique_ids))
-    cache_key = f"myposts_v2:{hashlib.sha256(ids_str.encode()).hexdigest()}"
-    backend = FastAPICache.get_backend()
-    if backend:
+    cache_key = f"myposts_v3:{hashlib.sha256(ids_str.encode()).hexdigest()}"
+    backend = _get_cache_backend_safe()
+    if backend and not is_admin and not viewer_id:
         cached_data = await backend.get(cache_key)
         if cached_data:
             return orjson.loads(cached_data)
     from common.database import get_posts_batch
 
-    posts = await get_posts_batch(unique_ids)
-    posts = _convert_and_enrich_posts(posts)
+    raw_posts = await get_posts_batch(unique_ids)
+    visible_raw = [
+        p for p in raw_posts
+        if not p.get("is_shadow")
+        or is_admin
+        or (viewer_hash and safe_user_hash(p.get("author_id")) == viewer_hash)
+    ]
+    has_shadow_visible = any(p.get("is_shadow") for p in visible_raw)
+    posts = _convert_and_enrich_posts(visible_raw)
 
     is_ru = await is_request_from_ru(request)
     await enrich_extra_data(posts, is_ru=is_ru)
-    if backend:
+    if backend and not has_shadow_visible and not is_admin:
         await backend.set(cache_key, orjson.dumps(posts), expire=60)
     return posts
 
@@ -6703,9 +7141,12 @@ async def read_board_threads(
     op_posts = _convert_and_enrich_posts(op_posts)
     is_ru = await is_request_from_ru(request)
     await enrich_extra_data(op_posts, is_ru=is_ru)
-    uid = observer_id
+    user_hash = get_user_hash(observer_id) if observer_id else None
     for post in op_posts:
-        if post.get("author_id") == uid:
+        if user_hash and post.get("author_id") in (
+            user_hash,
+            iso_ephemeral_author_hash(post.get("id") or 0, user_hash),
+        ):
             post["is_op"] = True
     is_skeleton = False
 
@@ -6756,6 +7197,9 @@ async def read_board_chat(
         board_id, offset=0, stream=request.state.stream, observer_id=observer_id
     )
 
+    chat_view_posts = _convert_and_enrich_posts(chat_posts)
+    await apply_incognito_masking(chat_view_posts, viewer_id=observer_id)
+
     return templates.TemplateResponse(
         request=request,
         name="chat.jinja2",
@@ -6764,7 +7208,7 @@ async def read_board_chat(
             "board_id": board_id,
             "boards": BOARD_CONFIG,
             "board_info": BOARD_CONFIG[board_id],
-            "posts": _convert_and_enrich_posts(chat_posts),
+            "posts": chat_view_posts,
             "BOT_USERNAME": BOT_USERNAME,
             "site_mode": SITE_ACCESS_MODE,
             "session": {"user": user},
@@ -6848,10 +7292,16 @@ async def read_thread(
 
     if user_id:
         user_hash = get_user_hash(user_id)
-        if op_post.get("author_id") == user_hash:
+        if op_post.get("author_id") in (
+            user_hash,
+            iso_ephemeral_author_hash(op_post.get("id") or 0, user_hash),
+        ):
             op_post["is_op_yours"] = True
         for reply in replies:
-            if reply.get("author_id") == user_hash:
+            if reply.get("author_id") in (
+                user_hash,
+                iso_ephemeral_author_hash(reply.get("id") or 0, user_hash),
+            ):
                 reply["is_yours"] = True
     is_skeleton = False
 
@@ -6861,7 +7311,7 @@ async def read_thread(
     cache_key = f"thread_html:{board_id}:{post_num}:{stream}"
 
     if not user and not is_skeleton:
-        backend = FastAPICache.get_backend()
+        backend = _get_cache_backend_safe()
         if backend:
             cached = await backend.get(cache_key)
             if cached:
@@ -6918,7 +7368,7 @@ async def read_thread(
     )
 
     if not user and not is_skeleton:
-        backend = FastAPICache.get_backend()
+        backend = _get_cache_backend_safe()
         if backend:
             await backend.set(cache_key, html_content, expire=300)
 
@@ -7159,20 +7609,6 @@ async def read_board_catalog(
 ):
     if board_id not in BOARD_CONFIG:
         raise HTTPException(status_code=404, detail="Board not found")
-    user_agent = request.headers.get("user-agent", "").lower()
-    bot_markers = [
-        "bot",
-        "crawl",
-        "slurp",
-        "spider",
-        "mediapartners",
-        "whatsapp",
-        "telegram",
-        "discord",
-        "facebook",
-        "pinterest",
-    ]
-    is_bot = any(marker in user_agent for marker in bot_markers)
 
     threads = []
     is_skeleton = False
@@ -7240,13 +7676,27 @@ async def api_get_meta(url: str):
         for item in addr_info:
             ip_str = item[4][0]
             ip_obj = ipaddress.ip_address(ip_str)
+            mapped = getattr(ip_obj, "ipv4_mapped", None)
             # Блокируем приватные сети (10.x, 172.x, 192.x), петли (127.x),
-            # линк-локальные (169.254.x) и прочие системные адреса
+            # линк-локальные (169.254.x), зарезервированные и неспецифицированные адреса
             if (
                 ip_obj.is_private
                 or ip_obj.is_loopback
                 or ip_obj.is_link_local
                 or ip_obj.is_multicast
+                or ip_obj.is_reserved
+                or ip_obj.is_unspecified
+                or (
+                    mapped is not None
+                    and (
+                        mapped.is_private
+                        or mapped.is_loopback
+                        or mapped.is_link_local
+                        or mapped.is_multicast
+                        or mapped.is_reserved
+                        or mapped.is_unspecified
+                    )
+                )
             ):
                 logger.warning(f"🚨 SSRF ATTEMPT BLOCKED: {hostname} -> {ip_str}")
                 return JSONResponse(
@@ -7284,7 +7734,12 @@ async def api_get_meta(url: str):
                         if downloaded > 1024 * 1024:  # 1MB limit
                             break
 
-                    raw_html = b"".join(chunks).decode("utf-8", errors="ignore")
+                    raw_bytes = b"".join(chunks)
+                    enc = resp.encoding or "utf-8"
+                    try:
+                        raw_html = raw_bytes.decode(enc, errors="replace")
+                    except LookupError:
+                        raw_html = raw_bytes.decode("utf-8", errors="replace")
 
                 # Если скачали успешно, парсим и возвращаем
                 loop = asyncio.get_running_loop()
@@ -7297,14 +7752,20 @@ async def api_get_meta(url: str):
                 title_val = title.get("content") if title else None
                 image_val = image.get("content") if image else None
                 desc_val = desc.get("content") if desc else None
+                if isinstance(title_val, list):
+                    title_val = title_val[0] if title_val else None
+                if isinstance(image_val, list):
+                    image_val = image_val[0] if image_val else None
+                if isinstance(desc_val, list):
+                    desc_val = desc_val[0] if desc_val else None
                 return {
                     "title": (
-                        title_val
+                        str(title_val)
                         if title_val
                         else (soup.title.string if soup.title and soup.title.string else url)
                     ),
-                    "image": image_val,
-                    "description": (desc_val[:100] + "...") if desc_val else None,
+                    "image": str(image_val) if image_val else None,
+                    "description": (str(desc_val)[:100] + "...") if desc_val else None,
                     "url": url,
                 }
         except Exception:
@@ -8299,13 +8760,10 @@ async def api_create_post(
         raise HTTPException(status_code=403, detail=t("err_read_only_mode"))
     if post_mode == "new_thread":
         limit_seconds = 600 if is_guest else 300
-        limit_desc = f"{limit_seconds // 60} мин"
     elif post_mode == "chat_post":
         limit_seconds = 5
-        limit_desc = "5 сек"
     else:
         limit_seconds = 10
-        limit_desc = f"{limit_seconds} сек"
 
     action_key = "thread" if post_mode == "new_thread" else "post"
     key = f"cooldown_{board_id}_{author_id}_{action_key}"
@@ -8327,7 +8785,6 @@ async def api_create_post(
     stop_words = SPAM_WORDS_CACHE.get("all", set()) | SPAM_WORDS_CACHE.get(
         board_id, set()
     )
-    text_safe = text or ""
     if text is None:
         text = ""
     if images is None:
@@ -8860,10 +9317,13 @@ async def api_create_post(
 
     local_logger.info("--- END api_create_post ---")
     if broadcast_post:
-        spawn_task(add_post_to_random_cache(broadcast_post))
-        return broadcast_post
+        import copy
+        spawn_task(add_post_to_random_cache(copy.deepcopy(broadcast_post)))
+        enriched_resp = _convert_and_enrich_posts([copy.deepcopy(broadcast_post)])
+        await apply_incognito_masking(enriched_resp, viewer_id=author_id)
+        return enriched_resp[0]
 
-    return {
+    fallback_resp = {
         "id": new_post_num,
         "board_id": board_id,
         "author_id": safe_user_hash(author_id),
@@ -8873,6 +9333,8 @@ async def api_create_post(
         "thread_id": final_thread_id,
         "is_op_post": post_mode == "new_thread",
     }
+    await apply_incognito_masking([fallback_resp], viewer_id=author_id)
+    return fallback_resp
 
 
 @lru_cache(maxsize=8)
@@ -9429,8 +9891,10 @@ async def api_roulette_next(request: Request, boards: Optional[str] = None):
     if boards:
         allowed_boards = [b.strip() for b in boards.split(",") if b.strip()]
 
+    is_ru = await is_request_from_ru(request)
     deadline = time.monotonic() + RANDOM_API_DEADLINE_SEC
-    for _ in range(8):
+    seen_fids: set[str] = set()
+    for _ in range(10):
         if time.monotonic() >= deadline:
             break
         try:
@@ -9449,10 +9913,12 @@ async def api_roulette_next(request: Request, boards: Optional[str] = None):
 
         idx = raw_post.get("_selected_file_index")
         if idx is not None and 0 <= idx < len(files):
-            video_file = files[idx]
-        elif files:
+            candidate = files[idx]
+            if candidate.get("type") in ["video", "gif", "animation", "video_note"] and _is_playable_random_media_file(candidate, media_kind="video"):
+                video_file = candidate
+        if not video_file and files:
             for f in files:
-                if f["type"] in ["video", "gif", "animation", "video_note"]:
+                if f.get("type") in ["video", "gif", "animation", "video_note"] and _is_playable_random_media_file(f, media_kind="video"):
                     video_file = f
                     break
 
@@ -9460,27 +9926,32 @@ async def api_roulette_next(request: Request, boards: Optional[str] = None):
             continue
 
         file_id = video_file.get("original_file_id")
+        if not file_id or file_id in seen_fids:
+            continue
+        seen_fids.add(file_id)
+
         if not await _is_random_file_available_with_deadline(file_id, deadline):
             continue
 
-        src = video_file["original_url"]
-        sources = [src]
-
-        if file_id:
+        try:
             mirrors_dict = await get_file_mirrors(file_id)
-            if "catbox" in mirrors_dict:
-                sources.append(mirrors_dict["catbox"])
-            hf_source = mirrors_dict.get("huggingface")
-            if is_hf_link_allowed(hf_source, VALID_HF_REPOS):
-                sources.append(hf_source)
-            if "0x0" in mirrors_dict:
-                sources.append(mirrors_dict["0x0"])
+        except Exception:
+            mirrors_dict = {}
+
+        src, poster = _select_mirror_strategically(video_file, mirrors_dict or {}, {}, is_ru)
+        if not src:
+            src = video_file.get("original_url") or f"/files/{file_id}"
+        if not poster:
+            poster = video_file.get("thumbnail_url", "")
+        sources = _collect_random_media_sources(
+            src, file_id, mirrors_dict, is_ru=is_ru, media_kind="video"
+        )
 
         return {
             "src": src,
             "file_id": file_id,
             "sources": sources,
-            "poster": video_file.get("thumbnail_url", ""),
+            "poster": poster,
             "post_id": post["id"],
             "board_id": post["board_id"],
             "thread_id": post.get("thread_id"),
@@ -9659,14 +10130,64 @@ async def api_admin_logs(user: dict | None = Depends(get_optional_user)):
 
 
 @app.get("/api/post/{post_num}")
-async def api_get_post(post_num: int, request: Request):
+async def api_get_post(
+    post_num: int,
+    request: Request,
+    user: dict = Depends(get_current_user_or_guest),
+):
     post = await get_post_by_num(post_num)
     if not post:
+        raise HTTPException(status_code=404, detail="Post not found")
+    viewer_hash = get_user_hash(user["id"]) if user and user.get("id") else None
+    is_admin = bool(user and user.get("is_admin"))
+    if post.get("is_shadow") and not is_admin and safe_user_hash(post.get("author_id")) != viewer_hash:
         raise HTTPException(status_code=404, detail="Post not found")
     enriched_list = _convert_and_enrich_posts([post])
     is_ru = await is_request_from_ru(request)
     await enrich_extra_data(enriched_list, is_ru=is_ru)
     return enriched_list[0]
+
+
+@app.get("/api/thread/{thread_id}/vibe")
+@limiter.limit("5/minute", key_func=get_user_id_from_session)
+async def api_thread_vibe(thread_id: int, request: Request):
+    current_count = await get_post_count_in_thread(thread_id)
+    stream = getattr(request.state, "stream", "ru")
+    cache_key = f"vibe_v3_{stream}_{thread_id}"
+    backend = _get_cache_backend_safe()
+    cached_data_raw = await backend.get(cache_key) if backend else None
+
+    if cached_data_raw:
+        try:
+            cached_data = json.loads(cached_data_raw)
+            cached_count = cached_data.get("count", 0)
+            if (current_count - cached_count) < 10:
+                return {
+                    "vibe": cached_data.get("vibe"),
+                    "icon": cached_data.get("icon"),
+                }
+        except Exception:
+            pass
+    thread_data = await get_thread_by_op_post(thread_id)
+    if not thread_data:
+        raise HTTPException(404, "Thread not found")
+    op_post, replies = thread_data
+    optimized_text = optimize_thread_context(op_post, replies, max_posts=50)
+    stream = getattr(request.state, "stream", "ru")
+    try:
+        vibe_raw = await request.app.state.neuro_manager.analyze_vibe(
+            optimized_text, stream
+        )
+    except Exception as e:
+        logger.warning(f"Thread vibe analysis failed for #{thread_id}: {e}")
+        vibe_raw = "Neutral"
+    icon_text = vibe_to_icon(vibe_raw)
+    if vibe_raw and "API Error" not in vibe_raw and not str(vibe_raw).startswith("Нейронка сдохла") and backend:
+        to_cache = json.dumps(
+            {"count": current_count, "vibe": vibe_raw, "icon": icon_text}
+        )
+        await backend.set(cache_key, to_cache, expire=86400)
+    return {"vibe": vibe_raw, "icon": icon_text}
 
 
 @app.get("/api/thread/{board_id}/{thread_id}")
@@ -9763,8 +10284,13 @@ async def api_get_catalog(
     backend = _get_cache_backend_safe()
     cached = await backend.get(cache_key) if backend else None
     if cached:
-        posts = orjson.loads(cached)
+        try:
+            posts = orjson.loads(cached)
+        except Exception:
+            posts = None
     else:
+        posts = None
+    if posts is None:
         raw = await get_op_posts_for_board(
             board_id, sort_by=sort, page=1, page_size=100, stream=stream, reply_limit=0
         )
@@ -9973,48 +10499,6 @@ async def random_thread_redirect():
     if res:
         return RedirectResponse(url=f"/{res[0]}/res/{res[1]}.html", status_code=303)
     return RedirectResponse(url="/", status_code=303)
-
-
-@app.get("/api/thread/{thread_id}/vibe")
-@limiter.limit("5/minute", key_func=get_user_id_from_session)
-async def api_thread_vibe(thread_id: int, request: Request):
-    current_count = await get_post_count_in_thread(thread_id)
-    stream = getattr(request.state, "stream", "ru")
-    cache_key = f"vibe_v3_{stream}_{thread_id}"
-    backend = _get_cache_backend_safe()
-    cached_data_raw = await backend.get(cache_key) if backend else None
-
-    if cached_data_raw:
-        try:
-            cached_data = json.loads(cached_data_raw)
-            cached_count = cached_data.get("count", 0)
-            if (current_count - cached_count) < 10:
-                return {
-                    "vibe": cached_data.get("vibe"),
-                    "icon": cached_data.get("icon"),
-                }
-        except Exception:
-            pass
-    thread_data = await get_thread_by_op_post(thread_id)
-    if not thread_data:
-        raise HTTPException(404, "Thread not found")
-    op_post, replies = thread_data
-    optimized_text = optimize_thread_context(op_post, replies, max_posts=50)
-    stream = getattr(request.state, "stream", "ru")
-    try:
-        vibe_raw = await request.app.state.neuro_manager.analyze_vibe(
-            optimized_text, stream
-        )
-    except Exception as e:
-        logger.warning(f"Thread vibe analysis failed for #{thread_id}: {e}")
-        vibe_raw = "Neutral"
-    icon_text = vibe_to_icon(vibe_raw)
-    if vibe_raw and "API Error" not in vibe_raw and not str(vibe_raw).startswith("Нейронка сдохла") and backend:
-        to_cache = json.dumps(
-            {"count": current_count, "vibe": vibe_raw, "icon": icon_text}
-        )
-        await backend.set(cache_key, to_cache, expire=86400)
-    return {"vibe": vibe_raw, "icon": icon_text}
 
 
 def vibe_to_icon(vibe_text):
@@ -10582,10 +11066,7 @@ async def auth_by_token(data: TokenAuth, request: Request):
         )
         raise HTTPException(status_code=403, detail=msg)
     uid = int(u["user_id"])
-    is_admin_hard = uid in ADMIN_IDS
     role_db = await get_user_role(uid)
-    is_admin = is_admin_hard or role_db == "admin"
-    is_mod = role_db == "mod"
     request.session["user"] = {
         "id": uid,
         "role": role_db,
@@ -10740,25 +11221,26 @@ async def get_cached_file_path(
 ) -> tuple[str, str] | None:
     if not file_id or _is_random_dead_file(file_id):
         return None
-    backend = FastAPICache.get_backend()
+    backend = _get_cache_backend_safe()
     dead_key = (
         f"dead_file:{'protected' if allow_protected_tokens else 'public'}:{file_id}"
     )
-    cached_path = await backend.get(f"fpath:{file_id}")
-    if cached_path:
-        p, bot_id_text = cached_path.split("|", 1)
-        try:
-            cached_bot_id = int(bot_id_text)
-        except ValueError:
-            cached_bot_id = None
-        token = _resolve_known_file_bot_token(
-            cached_bot_id, allow_protected_tokens=allow_protected_tokens
-        )
-        if token:
-            return p, token
+    if backend:
+        cached_path = await backend.get(f"fpath:{file_id}")
+        if cached_path:
+            p, bot_id_text = cached_path.split("|", 1)
+            try:
+                cached_bot_id = int(bot_id_text)
+            except ValueError:
+                cached_bot_id = None
+            token = _resolve_known_file_bot_token(
+                cached_bot_id, allow_protected_tokens=allow_protected_tokens
+            )
+            if token:
+                return p, token
 
-    if await backend.get(dead_key):
-        return None
+        if await backend.get(dead_key):
+            return None
 
     # ПРАВКА: Пытаемся получить владельца несколько раз, если база занята
     owner_id = await get_file_owner_id(file_id)
@@ -10767,7 +11249,8 @@ async def get_cached_file_path(
     # ПРАВКА: Функция-хелпер для сохранения успеха
     async def save_success(path, token, bot_id=None):
         if bot_id:
-            await backend.set(f"fpath:{file_id}", f"{path}|{bot_id}", expire=3600)
+            if backend:
+                await backend.set(f"fpath:{file_id}", f"{path}|{bot_id}", expire=3600)
             await register_file_owner(file_id, bot_id)
         return path, token
 
@@ -10867,16 +11350,33 @@ async def _is_random_file_available(file_id: str | None) -> bool:
         return False
 
     try:
+        from common.database import is_file_permanently_failed
+        if await is_file_permanently_failed(file_id):
+            _mark_random_dead_file(file_id)
+            return False
+    except Exception:
+        pass
+
+    try:
         mirrors = await get_file_mirrors(file_id)
+        if not isinstance(mirrors, dict):
+            mirrors = {}
     except Exception:
         mirrors = {}
 
-    if (
-        mirrors.get("catbox")
-        or mirrors.get("0x0")
-        or is_hf_link_allowed(mirrors.get("huggingface"), VALID_HF_REPOS)
-    ):
-        return True
+    external_candidates = [
+        mirrors.get("r2") or mirrors.get("r2_url"),
+        mirrors.get("freeimage"),
+        mirrors.get("imgbb"),
+        mirrors.get("pixhost"),
+        mirrors.get("catbox"),
+        mirrors.get("0x0") or mirrors.get("zeroxzero"),
+        mirrors.get("huggingface") if is_hf_link_allowed(mirrors.get("huggingface"), VALID_HF_REPOS) else None,
+    ]
+    for candidate_url in external_candidates:
+        if candidate_url and isinstance(candidate_url, str) and is_safe_url(candidate_url):
+            if await check_url_alive(candidate_url):
+                return True
 
     if await get_cached_file_path(file_id):
         return True
@@ -10972,70 +11472,20 @@ async def _proxy_protected_telegram_file(
         resp.release()
 
     try:
-        guessed_type = mimetypes.guess_type(filename or file_path)[0]
-        media_type = resp.headers.get("Content-Type")
-        if not media_type or media_type == "application/octet-stream":
-            if file_id.startswith(("AgAC", "AAMC")) or file_path.endswith((".jpg", ".jpeg")):
-                guessed_type = "image/jpeg"
-            elif file_path.endswith(".png"):
-                guessed_type = "image/png"
-            elif file_id.startswith(("BAAC", "CQAC", "BQAC", "CgAC")) or file_path.endswith(".mp4"):
-                guessed_type = "video/mp4"
-            media_type = guessed_type or media_type or "image/jpeg"
-
-        SAFE_INLINE_MEDIA_TYPES = {
-            "image/jpeg", "image/png", "image/webp", "image/gif",
-            "video/mp4", "video/webm", "video/quicktime",
-            "audio/ogg", "audio/mpeg", "audio/mp3", "audio/wav", "audio/opus",
-        }
-
-        MIME_TO_EXT = {
-            "image/jpeg": ".jpg",
-            "image/pjpeg": ".jpg",
-            "image/png": ".png",
-            "image/webp": ".webp",
-            "image/gif": ".gif",
-            "video/mp4": ".mp4",
-            "video/webm": ".webm",
-            "video/quicktime": ".mov",
-            "audio/ogg": ".ogg",
-            "audio/mpeg": ".mp3",
-            "audio/mp3": ".mp3",
-            "audio/wav": ".wav",
-            "audio/opus": ".opus",
-        }
-
-        headers = {
-            "Access-Control-Allow-Origin": "*",
-            "Accept-Ranges": resp.headers.get("Accept-Ranges", "bytes"),
-            "Cache-Control": "public, max-age=2592000, immutable",
-            "X-Content-Type-Options": "nosniff",
-        }
-        for header_name in ("Last-Modified", "ETag"):
-            value = resp.headers.get(header_name)
-            if value:
-                headers[header_name] = value
-        if resp.status == 206:
-            for header_name in ("Content-Range", "Content-Length"):
-                value = resp.headers.get(header_name)
-                if value:
-                    headers[header_name] = value
-
-        safe_filename = sanitize_header_filename(filename or os.path.basename(file_path))
-        file_ext = os.path.splitext(safe_filename)[1].lower()
-        if not file_ext and media_type:
-            inferred_ext = MIME_TO_EXT.get(media_type.split(";")[0].strip().lower(), "")
-            if inferred_ext:
-                safe_filename += inferred_ext
-                file_ext = inferred_ext
-
-        is_safe_ext = file_ext in ('.jpg', '.jpeg', '.png', '.webp', '.gif', '.mp4', '.webm', '.mov', '.ogg', '.mp3', '.wav', '.opus')
-        is_safe_mime = media_type in SAFE_INLINE_MEDIA_TYPES
-
-        if is_safe_mime or (is_safe_ext and is_safe_mime):
-            headers["Content-Disposition"] = format_content_disposition("inline", safe_filename)
-        else:
-            headers["Content-Disposition"] = format_content_disposition("attachment", safe_filename)
+        media_type = _infer_media_type(
+            file_id=file_id,
+            file_path=file_path,
+            filename=filename,
+            header_type=resp.headers.get("Content-Type"),
+            default_type="image/jpeg",
+        )
+        headers = _build_proxy_media_headers_and_disposition(
+            resp=resp,
+            fallback_path=file_path,
+            filename=filename,
+            media_type=media_type,
+            cache_control="public, max-age=2592000, immutable",
+        )
     except Exception:
         await close_upstream()
         raise
@@ -11115,64 +11565,20 @@ async def _proxy_external_url(
         resp.release()
 
     try:
-        guessed_type = mimetypes.guess_type(filename or url)[0]
-        media_type = resp.headers.get("Content-Type")
-        if not media_type or media_type == "application/octet-stream":
-            media_type = guessed_type or media_type or "application/octet-stream"
-
-        SAFE_INLINE_MEDIA_TYPES = {
-            "image/jpeg", "image/png", "image/webp", "image/gif",
-            "video/mp4", "video/webm", "video/quicktime",
-            "audio/ogg", "audio/mpeg", "audio/mp3", "audio/wav", "audio/opus",
-        }
-
-        headers = {
-            "Access-Control-Allow-Origin": "*",
-            "Accept-Ranges": resp.headers.get("Accept-Ranges", "bytes"),
-            "Cache-Control": "public, max-age=86400",
-            "X-Content-Type-Options": "nosniff",
-        }
-        for header_name in ("Last-Modified", "ETag"):
-            value = resp.headers.get(header_name)
-            if value:
-                headers[header_name] = value
-        if resp.status == 206:
-            for header_name in ("Content-Range", "Content-Length"):
-                value = resp.headers.get(header_name)
-                if value:
-                    headers[header_name] = value
-
-        MIME_TO_EXT = {
-            "image/jpeg": ".jpg",
-            "image/pjpeg": ".jpg",
-            "image/png": ".png",
-            "image/webp": ".webp",
-            "image/gif": ".gif",
-            "video/mp4": ".mp4",
-            "video/webm": ".webm",
-            "video/quicktime": ".mov",
-            "audio/ogg": ".ogg",
-            "audio/mpeg": ".mp3",
-            "audio/mp3": ".mp3",
-            "audio/wav": ".wav",
-            "audio/opus": ".opus",
-        }
-
-        safe_filename = sanitize_header_filename(filename or os.path.basename(url.split("?")[0]))
-        file_ext = os.path.splitext(safe_filename)[1].lower()
-        if not file_ext and media_type:
-            inferred_ext = MIME_TO_EXT.get(media_type.split(";")[0].strip().lower(), "")
-            if inferred_ext:
-                safe_filename += inferred_ext
-                file_ext = inferred_ext
-
-        is_safe_ext = file_ext in ('.jpg', '.jpeg', '.png', '.webp', '.gif', '.mp4', '.webm', '.mov', '.ogg', '.mp3', '.wav', '.opus')
-        is_safe_mime = media_type in SAFE_INLINE_MEDIA_TYPES
-
-        if is_safe_mime or (is_safe_ext and is_safe_mime):
-            headers["Content-Disposition"] = format_content_disposition("inline", safe_filename)
-        else:
-            headers["Content-Disposition"] = format_content_disposition("attachment", safe_filename)
+        media_type = _infer_media_type(
+            file_id=None,
+            file_path=url,
+            filename=filename,
+            header_type=resp.headers.get("Content-Type"),
+            default_type="application/octet-stream",
+        )
+        headers = _build_proxy_media_headers_and_disposition(
+            resp=resp,
+            fallback_path=url,
+            filename=filename,
+            media_type=media_type,
+            cache_control="public, max-age=86400",
+        )
     except Exception:
         await close_upstream()
         raise
@@ -11228,6 +11634,8 @@ URL_STATUS_CACHE = {}
 
 
 async def check_url_alive(url: str) -> bool:
+    if not url or not isinstance(url, str) or not is_safe_url(url):
+        return False
     if len(URL_STATUS_CACHE) > 5000:
         URL_STATUS_CACHE.clear()
     now = time.time()
@@ -11236,9 +11644,12 @@ async def check_url_alive(url: str) -> bool:
         if now - ts < 600:
             return is_alive
     try:
-        async with httpx.AsyncClient(timeout=1.5, verify=False) as client:
+        async with httpx.AsyncClient(timeout=1.5, verify=False, follow_redirects=True) as client:
             resp = await client.head(url)
-            is_alive = resp.status_code == 200
+            if resp.status_code in (405, 501):
+                resp = await client.get(url, headers={"Range": "bytes=0-0"})
+            ct = _normalize_media_type(resp.headers.get("Content-Type"))
+            is_alive = resp.status_code in (200, 206) and not ct.startswith("text/html")
             URL_STATUS_CACHE[url] = (is_alive, now)
             return is_alive
     except Exception:
@@ -11295,23 +11706,14 @@ async def get_telegram_file(
             raise HTTPException(status_code=404, detail="File permanently unavailable.")
     except HTTPException:
         raise
-    except Exception as e:
+    except Exception:
         pass
 
-    # Parse skip and fallback parameters early for fast bypass
+    # Parse skip parameter early for fast bypass
     skipped_types = [s.strip().lower() for s in skip.split(",") if s.strip()] if skip else []
-    in_fallback = bool(skipped_types) or request.query_params.get("fallback") == "1"
 
     # Динамическое определение страны
     is_ru = await is_request_from_ru(request)
-
-    # Заголовки против кэширования редиректов
-    no_cache_headers = {
-        "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
-        "Pragma": "no-cache",
-        "Expires": "0",
-        "Access-Control-Allow-Origin": "*",
-    }
 
     # Video thumbnail resolution & dynamic ffmpeg extraction for /thumb/ & /preview/ routes
     req_path_lower = request.url.path.lower()
@@ -11404,10 +11806,9 @@ async def get_telegram_file(
                     logger.warning(f"Dynamic video frame extraction failed for {file_id}: {e}")
 
     # --- SMART WAIT LOOP ---
-    backend = getattr(FastAPICache, "_backend", None)
+    backend = _get_cache_backend_safe()
     mirrors = {}
 
-    is_video_ext = is_video_id
     max_attempts = 1
 
     for attempt in range(max_attempts):
@@ -11512,7 +11913,7 @@ async def get_telegram_file(
                 # Always proxy through server to prevent bot token leakage in HTTP 307 headers
                 return await _proxy_protected_telegram_file(file_id, path, token, filename, request)
             except HTTPException:
-                logger.warning(f"Telegram proxy failed for {file_id[:10]}, continuing fallback")
+                logger.debug(f"Telegram proxy failed for {file_id[:10]}, continuing fallback")
 
     # 5. Shadow Telegram
     if shadow_file_id and "telegram" not in skipped_types:
@@ -11522,7 +11923,7 @@ async def get_telegram_file(
             try:
                 return await _proxy_protected_telegram_file(shadow_file_id, path, token, filename, request)
             except HTTPException:
-                logger.warning(f"Shadow telegram proxy failed for {shadow_file_id[:10]}, continuing fallback")
+                logger.debug(f"Shadow telegram proxy failed for {shadow_file_id[:10]}, continuing fallback")
 
     # 6. Catbox
     if catbox_link and "catbox" not in skipped_types:
@@ -11535,7 +11936,7 @@ async def get_telegram_file(
         try:
             return await _proxy_external_url(catbox_link, filename, request)
         except HTTPException:
-            logger.warning(f"Catbox proxy failed for {file_id[:10]}, continuing fallback")
+            logger.debug(f"Catbox proxy failed for {file_id[:10]}, continuing fallback")
 
     # 7. 0x0.st
     if zeroxzero_link and "0x0" not in skipped_types:
@@ -11548,7 +11949,7 @@ async def get_telegram_file(
         try:
             return await _proxy_external_url(zeroxzero_link, filename, request)
         except HTTPException:
-            logger.warning(f"0x0 proxy failed for {file_id[:10]}, continuing fallback")
+            logger.debug(f"0x0 proxy failed for {file_id[:10]}, continuing fallback")
 
 
     # 9. Fallback для превью (миниатюр) и видео
@@ -11578,7 +11979,7 @@ async def get_telegram_file(
             logger.info(f"Fallback thumbnail {file_id[:10]} -> original {orig_fid[:10]}")
             return await get_telegram_file(orig_fid, request, filename, skip, visited_fids=visited_fids)
 
-    elif file_id.startswith(("BAAC", "CQAC", "BQAC", "CgAC")):
+    elif is_thumb_endpoint and file_id.startswith(("BAAC", "CQAC", "BQAC", "CgAC")):
         thumb_fid = None
         try:
             db = await get_pool()
@@ -11673,7 +12074,11 @@ async def api_poll_vote(
 
 @app.post("/api/favourites")
 @limiter.limit("30/minute")
-async def api_get_favourite_threads(request: Request, data: FavouriteThreads):
+async def api_get_favourite_threads(
+    request: Request,
+    data: FavouriteThreads,
+    user: dict = Depends(get_current_user_or_guest),
+):
     if not data.thread_ids:
         return []
     db = await get_pool()
@@ -11681,6 +12086,8 @@ async def api_get_favourite_threads(request: Request, data: FavouriteThreads):
     if not clean_ids:
         return []
 
+    viewer_hash = get_user_hash(user["id"]) if user and user.get("id") else None
+    is_admin = bool(user and user.get("is_admin"))
     placeholders = ",".join("?" for _ in clean_ids)
     query = f"""
         SELECT 
@@ -11697,6 +12104,9 @@ async def api_get_favourite_threads(request: Request, data: FavouriteThreads):
             rows = await cursor.fetchall()
             res = []
             for r in rows:
+                is_shadow = bool(r[9])
+                if is_shadow and not is_admin and safe_user_hash(r[4]) != viewer_hash:
+                    continue
                 try:
                     content = json.loads(r[2]) if isinstance(r[2], str) else r[2]
                 except Exception:
@@ -11713,13 +12123,14 @@ async def api_get_favourite_threads(request: Request, data: FavouriteThreads):
                         "is_pinned": bool(r[6]),
                         "is_endless": bool(r[7]),
                         "thread_type": r[8] or "default",
-                        "is_shadow": bool(r[9]),
+                        "is_shadow": is_shadow,
                         "is_op_hidden": bool(r[10]),
                         "stream": r[11] or "ru",
                     }
                 )
             posts = _convert_and_enrich_posts(res)
-            await enrich_extra_data(posts)
+            is_ru = await is_request_from_ru(request)
+            await enrich_extra_data(posts, is_ru=is_ru)
             for post in posts:
                 post["reply_count"] = 0
                 post["posts_count"] = 1
@@ -11905,7 +12316,9 @@ async def api_lift_ban(data: LiftBanRequest, user: dict = Depends(get_required_u
 
 
 @app.get("/debug_tasks")
-async def debug_tasks():
+async def debug_tasks(user: dict | None = Depends(get_optional_user)):
+    if not user or not user.get("is_admin"):
+        raise HTTPException(status_code=404, detail="Not found")
     import traceback
     res = []
     for task in asyncio.all_tasks():
