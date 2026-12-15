@@ -2216,6 +2216,10 @@ async def update_shadow_mute(user_id: int, board_id: str = 'b', expires_at: floa
     try:
         async with db_transaction(db):
             if expires_at and expires_at > datetime.now(UTC).timestamp():
+                await db.execute(
+                    "DELETE FROM Mutes WHERE user_id = ? AND board_id = ? AND mute_type = 'shadow' AND thread_id IS NULL",
+                    (user_id, board_id)
+                )
                 try:
                     await db.execute(
                         """
@@ -2250,21 +2254,27 @@ async def update_shadow_mute(user_id: int, board_id: str = 'b', expires_at: floa
                     "DELETE FROM Mutes WHERE user_id = ? AND board_id = ? AND mute_type = 'shadow'",
                     (user_id, board_id)
                 )
+                try:
+                    from common.spam_filter import clear_in_memory_shadow_mutes, _in_memory_shadow_muted_users
+                    if board_id == 'ALL':
+                        clear_in_memory_shadow_mutes(user_id)
+                    else:
+                        _in_memory_shadow_muted_users.pop((user_id, str(board_id)), None)
+                        _in_memory_shadow_muted_users.pop(user_id, None)
+                except Exception:
+                    pass
     except Exception as e:
         logger.debug(f"ℹ️ Error updating shadow mute: {e}")
         try:
-            from shared_state import board_data
-            if board_id in board_data:
+            from shared_state import board_data, BOARDS
+            if board_id == 'ALL':
+                for b in list(BOARDS) + ['ALL']:
+                    if b in board_data:
+                        board_data[b].get('shadow_mutes', {}).pop(user_id, None)
+            elif board_id in board_data:
                 board_data[board_id].get('shadow_mutes', {}).pop(user_id, None)
         except Exception:
             pass
-            try:
-                from shared_state import board_data
-                if board_id in board_data:
-                    board_data[board_id].get('shadow_mutes', {}).pop(user_id, None)
-            except Exception:
-                pass
-            logging.getLogger("database").error(f"⛔ Error updating shadow mute for user {user_id}: {e}")
 async def create_thread(thread_id: str, board_id: str, op_id: int, title: str, created_at: float, stream: str = 'ru'):
     """
     Создает новую запись о треде в таблице Threads и обновляет локацию.
@@ -2852,7 +2862,7 @@ async def apply_shadow_mute(
     except Exception:
         pass
 
-    # MAX_VIOLATION_ESCALATION_SEC = 86400.0  # Потолок для злостных нарушений: 24 часа
+    MAX_VIOLATION_ESCALATION_SEC = 86400.0  # Потолок для повторных нарушений (is_exponential=True): 24 часа
     BASE_CAP_SEC = 1800.0                   # Базовый потолок первичного мута: 30 минут
     now_ts = time.time()
 
@@ -2866,7 +2876,7 @@ async def apply_shadow_mute(
 
     info = await get_shadow_mute_info(user_id, board_id)
 
-    effective_cap = (7 * 86400.0) if board_id == 'ALL' else BASE_CAP_SEC
+    effective_cap = (7 * 86400.0) if board_id == 'ALL' else (MAX_VIOLATION_ESCALATION_SEC if is_exponential else BASE_CAP_SEC)
 
     if info['is_muted']:
         cur_expires = info['expires_at'] or (now_ts + info['remaining_seconds'])
@@ -5698,6 +5708,16 @@ async def lift_shadow_ban(user_id: int, board_id: str):
             board_data[b_name].get('shadow_mutes', {}).pop(user_id, None)
     except Exception:
         pass
+    try:
+        from common.spam_filter import clear_in_memory_shadow_mutes, _in_memory_shadow_muted_users
+        if board_id == 'ALL':
+            clear_in_memory_shadow_mutes(user_id)
+        else:
+            _in_memory_shadow_muted_users.pop((user_id, str(board_id)), None)
+            _in_memory_shadow_muted_users.pop((user_id, 'ALL'), None)
+            _in_memory_shadow_muted_users.pop(user_id, None)
+    except Exception:
+        pass
 
 async def apply_regular_mute(user_id: int, board_id: str, duration_seconds: int, reason: str | None = None):
     """
@@ -5766,16 +5786,12 @@ async def remove_global_mute(user_id: int, mute_type: str | None = None):
                     board_data[b].get('shadow_mutes', {}).pop(user_id, None)
     except Exception:
         pass
-    try:
-        from shared_state import board_data, BOARDS
-        for b in list(BOARDS) + ['ALL']:
-            if b in board_data:
-                if mute_type == 'mute' or mute_type is None:
-                    board_data[b].get('mutes', {}).pop(user_id, None)
-                if mute_type == 'shadow' or mute_type is None:
-                    board_data[b].get('shadow_mutes', {}).pop(user_id, None)
-    except Exception:
-        pass
+    if mute_type in ('shadow', None):
+        try:
+            from common.spam_filter import clear_in_memory_shadow_mutes
+            clear_in_memory_shadow_mutes(user_id)
+        except Exception:
+            pass
 async def get_board_media_posts(board_id: str, page: int = 1, page_size: int = 20, stream: str = 'ru', observer_id: Optional[int] = None) -> list:
     """
     Получает посты с доски с файлами.

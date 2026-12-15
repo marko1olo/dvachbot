@@ -341,3 +341,46 @@ async def test_borderline_messages_never_shadowmuted(msg_text):
 def test_true_keysmash_properly_detected(keysmash_text):
     """Verifies that true keysmash and keyboard walks ARE still caught correctly."""
     assert is_actual_keysmash_or_gibberish(keysmash_text) is True
+
+
+def test_single_board_in_memory_shadow_mute_does_not_leak_globally():
+    """Single-board shadow mute in RAM must apply only to that board, never all boards."""
+    uid = 888777666
+    clear_in_memory_shadow_mutes(uid)
+    set_in_memory_shadow_mute(uid, "b", duration_seconds=1800.0)
+    assert is_user_in_memory_shadow_muted(uid, "b") is True
+    assert is_user_in_memory_shadow_muted(uid, "po") is False
+    assert is_user_in_memory_shadow_muted(uid, "ALL") is False
+    assert is_user_in_memory_shadow_muted(uid) is True
+    clear_in_memory_shadow_mutes(uid)
+
+
+@pytest.mark.asyncio
+async def test_mutes_no_null_thread_duplicates_and_upgrade_and_unmute_sync(isolated_test_db):
+    """update_shadow_mute and apply_shadow_mute_multi_boards never duplicate NULL thread_id rows, upgrade short mutes, and unmutes clear RAM cache."""
+    from common.database import update_shadow_mute, remove_global_mute
+    from common.spam_filter import apply_shadow_mute_multi_boards, is_user_in_memory_shadow_muted, clear_in_memory_shadow_mutes
+
+    uid = 777666555
+    clear_in_memory_shadow_mutes(uid)
+
+    with patch("common.db_pool.get_pool", return_value=isolated_test_db):
+        await update_shadow_mute(uid, "b", duration_seconds=1800, reason="first")
+        await update_shadow_mute(uid, "b", duration_seconds=1800, reason="second")
+
+        async with isolated_test_db.execute(
+            "SELECT COUNT(*) FROM Mutes WHERE user_id = ? AND board_id = 'b' AND mute_type = 'shadow'",
+            (uid,),
+        ) as cur:
+            row = await cur.fetchone()
+            assert row[0] == 1, f"Expected 1 row in Mutes, got {row[0]}"
+
+        # Multi-board escalation from 30m to 7d must write 7d (not return old 30m!)
+        exp_7d = await apply_shadow_mute_multi_boards(uid, ["b", "po"], duration_seconds=7 * 86400, reason="escalate_7d")
+        assert exp_7d > time.time() + 6 * 86400
+        assert is_user_in_memory_shadow_muted(uid, "po") is True
+
+        # Global unmute must clear RAM shield as well
+        await remove_global_mute(uid)
+        assert is_user_in_memory_shadow_muted(uid, "b") is False
+        assert is_user_in_memory_shadow_muted(uid, "po") is False

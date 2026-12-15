@@ -1228,6 +1228,17 @@ async def get_author_id_by_reply(msg: types.Message) -> int | None:
     if msg.reply_to_message.forward_from and not msg.reply_to_message.forward_from.is_bot:
         return msg.reply_to_message.forward_from.id
 
+    if reply_user and reply_user.is_bot:
+        reply_raw = msg.reply_to_message.text or msg.reply_to_message.caption or ""
+        if "АВТОСТУКАЧ" in reply_raw:
+            import re as _re
+            snitch_match = _re.search(r'Нарушитель:\s*(\d+)', reply_raw)
+            if snitch_match:
+                try:
+                    return int(snitch_match.group(1))
+                except ValueError:
+                    pass
+
     target_chat_id = msg.reply_to_message.chat.id
     reply_mid = msg.reply_to_message.message_id
     lookup_key = (target_chat_id, reply_mid)

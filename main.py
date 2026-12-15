@@ -17990,8 +17990,17 @@ async def cmd_whois(message: types.Message, board_id: str | None, stream: str = 
     report.append(f"💩 <b>Постов:</b> {post_count}")
     report.append(f"<code>{'—'*20}</code>")
 
+    def _fmt_mute_remaining(end_dt: datetime) -> str:
+        secs = max(0, int((end_dt - now_dt).total_seconds()))
+        if secs >= 3650 * 86400:
+            return "PERM"
+        if secs >= 48 * 3600:
+            return f"{secs // 86400}d"
+        return f"{secs // 60}m"
+
     total_activity = False
     now_dt = datetime.now(UTC)
+    all_smute_end = board_data.get('ALL', {}).get('shadow_mutes', {}).get(target_id, datetime.min.replace(tzinfo=UTC))
     for b_id in BOARDS:
         b_data = board_data[b_id]
         status = []
@@ -18003,15 +18012,16 @@ async def cmd_whois(message: types.Message, board_id: str | None, stream: str = 
 
         mute_end = b_data.get('mutes', {}).get(target_id, datetime.min.replace(tzinfo=UTC))
         if mute_end > now_dt:
-            td = mute_end - now_dt
-            status.append(f"🔇 Mute ({int(td.total_seconds()//60)}m)")
+            status.append(f"🔇 Mute ({_fmt_mute_remaining(mute_end)})")
 
         smute_end = b_data.get('shadow_mutes', {}).get(target_id, datetime.min.replace(tzinfo=UTC))
+        if smute_end <= now_dt and all_smute_end > now_dt:
+            smute_end = all_smute_end
         if smute_end > now_dt:
-            td = smute_end - now_dt
-            status.append(f"👻 Shadow ({int(td.total_seconds()//60)}m)")
+            status.append(f"👻 Shadow ({_fmt_mute_remaining(smute_end)})")
 
         u_set = b_data.get('user_settings', {}).get(target_id, {})
+        if u_set.get('shadow_media'): status.append("NoMedia")
         if u_set.get('shadow_gif'): status.append("NoGIF")
         if u_set.get('shadow_sticker'): status.append("NoSticker")
         if u_set.get('lie_media'): status.append("LieMedia")
@@ -18023,6 +18033,10 @@ async def cmd_whois(message: types.Message, board_id: str | None, stream: str = 
             total_activity = True
             board_name = escape_html(BOARD_CONFIG[b_id]['name'])
             report.append(f"<b>{board_name}</b>: {', '.join(status)}")
+
+    if not total_activity and all_smute_end > now_dt:
+        total_activity = True
+        report.append(f"<b>ALL</b>: 👻 Shadow ({_fmt_mute_remaining(all_smute_end)})")
 
     if not total_activity:
         if lang == 'en': report.append("<i>No info (not active on any board).</i>")
@@ -30694,9 +30708,13 @@ async def handle_audio(message: Message, board_id: str | None, stream: str = 'ru
     user_id = message.from_user.id
     if not board_id: return
     b_data = board_data[board_id]
-    if user_id in b_data['users']['banned'] or \
-       (b_data['mutes'].get(user_id) and b_data['mutes'][user_id] > datetime.now(UTC)):
-        await message.delete()
+    if not is_admin(user_id, board_id) and (
+        user_id in b_data['users']['banned'] or
+        (b_data['mutes'].get(user_id) and b_data['mutes'][user_id] > datetime.now(UTC))
+    ):
+        try:
+            await message.delete()
+        except TelegramBadRequest: pass
         return
     b_data['last_activity'][user_id] = datetime.now(UTC)
     spam_res = await check_spam(user_id, message, board_id)
@@ -30705,8 +30723,8 @@ async def handle_audio(message: Message, board_id: str | None, stream: str = 'ru
     elif not spam_res:
         try:
             await message.delete()
-            await apply_penalty(message.bot, user_id, 'audio', board_id)
         except TelegramBadRequest: pass
+        await apply_penalty(message.bot, user_id, 'audio', board_id)
     else:
         try:
             await message.delete()
@@ -30714,14 +30732,18 @@ async def handle_audio(message: Message, board_id: str | None, stream: str = 'ru
 
     # --- ИЗМЕНЕНИЕ: Проверка Shadow Mute + Shadow Media ---
     from common.database import is_shadow_muted as db_is_shadow_muted
-    is_shadow_muted = (user_id in b_data['shadow_mutes'] and
-                       b_data['shadow_mutes'][user_id] > datetime.now(UTC))
-    if not is_shadow_muted and await db_is_shadow_muted(user_id, board_id):
-        is_shadow_muted = True
+    from common.spam_filter import is_user_in_memory_shadow_muted
+    is_shadow_muted = False
+    if not is_admin(user_id, board_id):
+        is_shadow_muted = is_user_in_memory_shadow_muted(user_id, board_id) or (
+            user_id in b_data['shadow_mutes'] and b_data['shadow_mutes'][user_id] > datetime.now(UTC)
+        )
+        if not is_shadow_muted and await db_is_shadow_muted(user_id, board_id):
+            is_shadow_muted = True
 
-    user_settings = b_data.get('user_settings', {}).get(user_id, {})
-    if user_settings.get('shadow_media'):
-        is_shadow_muted = True
+        user_settings = b_data.get('user_settings', {}).get(user_id, {})
+        if user_settings.get('shadow_media'):
+            is_shadow_muted = True
     # ----------------------------------------------------
 
     reply_to_post = None
@@ -30788,7 +30810,9 @@ async def handle_voice(message: Message, board_id: str | None, stream: str = 'ru
     user_id = message.from_user.id
     if not board_id: return
     b_data = board_data[board_id]
-    if user_id in b_data['users']['banned'] or (b_data['mutes'].get(user_id) and b_data['mutes'][user_id] > datetime.now(UTC)):
+    if not is_admin(user_id, board_id) and (
+        user_id in b_data['users']['banned'] or (b_data['mutes'].get(user_id) and b_data['mutes'][user_id] > datetime.now(UTC))
+    ):
         try:
             await message.delete()
         except TelegramBadRequest: pass
@@ -30800,8 +30824,8 @@ async def handle_voice(message: Message, board_id: str | None, stream: str = 'ru
     elif not spam_res:
         try:
             await message.delete()
-            await apply_penalty(message.bot, user_id, 'voice', board_id) # Voice often treated similarly for spam
         except TelegramBadRequest: pass
+        await apply_penalty(message.bot, user_id, 'voice', board_id) # Voice often treated similarly for spam
     else:
         try:
             await message.delete()
@@ -30809,13 +30833,18 @@ async def handle_voice(message: Message, board_id: str | None, stream: str = 'ru
 
     # --- ИЗМЕНЕНИЕ: Проверка Shadow Mute + Shadow Media ---
     from common.database import is_shadow_muted as db_is_shadow_muted
-    is_shadow_muted = (user_id in b_data['shadow_mutes'] and b_data['shadow_mutes'][user_id] > datetime.now(UTC))
-    if not is_shadow_muted and await db_is_shadow_muted(user_id, board_id):
-        is_shadow_muted = True
+    from common.spam_filter import is_user_in_memory_shadow_muted
+    is_shadow_muted = False
+    if not is_admin(user_id, board_id):
+        is_shadow_muted = is_user_in_memory_shadow_muted(user_id, board_id) or (
+            user_id in b_data['shadow_mutes'] and b_data['shadow_mutes'][user_id] > datetime.now(UTC)
+        )
+        if not is_shadow_muted and await db_is_shadow_muted(user_id, board_id):
+            is_shadow_muted = True
 
-    user_settings = b_data.get('user_settings', {}).get(user_id, {})
-    if user_settings.get('shadow_media'):
-        is_shadow_muted = True
+        user_settings = b_data.get('user_settings', {}).get(user_id, {})
+        if user_settings.get('shadow_media'):
+            is_shadow_muted = True
     # ----------------------------------------------------
 
     reply_to_post = None
@@ -30856,7 +30885,9 @@ async def handle_video_note(message: Message, board_id: str | None, stream: str 
     user_id = message.from_user.id
     if not board_id: return
     b_data = board_data[board_id]
-    if user_id in b_data['users']['banned'] or (b_data['mutes'].get(user_id) and b_data['mutes'][user_id] > datetime.now(UTC)):
+    if not is_admin(user_id, board_id) and (
+        user_id in b_data['users']['banned'] or (b_data['mutes'].get(user_id) and b_data['mutes'][user_id] > datetime.now(UTC))
+    ):
         try:
             await message.delete()
         except TelegramBadRequest: pass
@@ -30868,8 +30899,8 @@ async def handle_video_note(message: Message, board_id: str | None, stream: str 
     elif not spam_res:
         try:
             await message.delete()
-            await apply_penalty(message.bot, user_id, 'video_note', board_id)
         except TelegramBadRequest: pass
+        await apply_penalty(message.bot, user_id, 'video_note', board_id)
     else:
         try:
             await message.delete()
@@ -30877,14 +30908,19 @@ async def handle_video_note(message: Message, board_id: str | None, stream: str 
 
     # --- ИЗМЕНЕНИЕ: Проверка Shadow Mute + Shadow Media ---
     from common.database import is_shadow_muted as db_is_shadow_muted
-    is_shadow_muted = (user_id in b_data['shadow_mutes'] and b_data['shadow_mutes'][user_id] > datetime.now(UTC))
-    if not is_shadow_muted and await db_is_shadow_muted(user_id, board_id):
-        is_shadow_muted = True
+    from common.spam_filter import is_user_in_memory_shadow_muted
+    is_shadow_muted = False
+    if not is_admin(user_id, board_id):
+        is_shadow_muted = is_user_in_memory_shadow_muted(user_id, board_id) or (
+            user_id in b_data['shadow_mutes'] and b_data['shadow_mutes'][user_id] > datetime.now(UTC)
+        )
+        if not is_shadow_muted and await db_is_shadow_muted(user_id, board_id):
+            is_shadow_muted = True
 
-    user_settings = b_data.get('user_settings', {}).get(user_id, {})
-    # Вот эта проверка добавлена для кружков
-    if user_settings.get('shadow_media'):
-        is_shadow_muted = True
+        user_settings = b_data.get('user_settings', {}).get(user_id, {})
+        # Вот эта проверка добавлена для кружков
+        if user_settings.get('shadow_media'):
+            is_shadow_muted = True
     # ----------------------------------------------------
 
     reply_to_post = None

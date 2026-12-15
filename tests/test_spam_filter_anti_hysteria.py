@@ -57,6 +57,17 @@ def test_beggar_phishing_spam_detection():
     is_spam, reason = check_beggar_phishing_spam(crypto_beg)
     assert is_spam is True
 
+    # Multiline beggar template without literal "на еду"
+    multiline_beg = (
+        "Аноны, немного неловко просить, но сейчас действительно нужна помощь.\n"
+        "Остался без работы, с деньгами совсем тяжело, продуктов практически нет. "
+        "Даже день рождения прошёл без возможности купить себе что-нибудь поесть.\n"
+        "Если кто-то сможет помочь хотя бы немного, буду очень благодарен.\n"
+        "ТГ: @crytribute"
+    )
+    is_spam, reason = check_beggar_phishing_spam(multiline_beg)
+    assert is_spam is True
+
     # Innocent conversational messages MUST NOT trigger
     innocent_1 = "Помогите найти трек из видео плиз @username"
     assert check_beggar_phishing_spam(innocent_1)[0] is False
@@ -140,3 +151,70 @@ def test_cross_board_fast_blast():
     assert res2 is True
     assert "Веерный спам" in reason2
     assert mute2 == 3600
+
+
+def test_legitimate_urls_not_flagged_by_antidox_or_stopwords_or_keysmash():
+    """Reddit/YouTube/VK URLs with numeric IDs or slugs must never trigger Anti-Dox, substring stop-words, or keysmash."""
+    from common.spam_filter import (
+        contains_phone_number,
+        extract_phone_numbers,
+        mask_phone_numbers,
+        check_link_or_ad_spam,
+        is_spam_filtered,
+        set_spam_filter_words,
+        is_actual_keysmash_or_gibberish,
+    )
+
+    legit_urls = [
+        "https://www.reddit.com/r/pikabu/s/8912345678",
+        "https://youtu.be/8912345678",
+        "https://youtube.com/shorts/89123456789",
+        "https://vk.com/wall-380123456_789",
+        "https://redd.it/1abc",
+        "https://youtu.be/xyz",
+    ]
+    for url in legit_urls:
+        assert contains_phone_number(url) is False, f"False Anti-Dox phone match on {url}"
+        assert extract_phone_numbers(url) == []
+        assert mask_phone_numbers(url) == url
+        flagged, reason = check_link_or_ad_spam(55501, "b", url, posts_count=1)
+        assert flagged is False, f"False link spam on {url}: {reason}"
+        assert is_actual_keysmash_or_gibberish(url, posts_count=1) is False
+
+    # Real leaked phone next to a legitimate URL must still be caught & masked without corrupting URL
+    mixed = "смотри https://youtu.be/8912345678 но вот номер +7 999 123-45-67"
+    assert contains_phone_number(mixed) is True
+    masked = mask_phone_numbers(mixed)
+    assert "https://youtu.be/8912345678" in masked
+    assert "+7 999 123-45-67" not in masked
+
+    # Messenger phone leak t.me/+7... must still be caught
+    assert contains_phone_number("https://t.me/+79991234567") is True
+
+    # Safe content URL alongside conversational mention must not trigger RE_PROMO_HOOK
+    flagged_conv, _ = check_link_or_ad_spam(
+        55502,
+        "b",
+        "Посмотрите разбор на https://youtube.com/watch?v=dQw4w9WgXcQ про то как 1xbet разводит",
+        posts_count=25,
+    )
+    assert flagged_conv is False
+
+    # Non-domain stop-word must not match random URL path segments, but still matches plain text
+    set_spam_filter_words("b", {"бот"})
+    try:
+        assert is_spam_filtered("https://www.reddit.com/r/python/comments/abc/my_bot_guide/", "b", 55503) is False
+        assert is_spam_filtered("тут какой-то бот спамит", "b", 55503) is True
+    finally:
+        set_spam_filter_words("b", set())
+
+
+def test_short_human_expressions_and_numbers_not_keysmash():
+    """Emojis, expressive punctuation, 10000, and valid Russian consonant clusters must not trigger keysmash."""
+    from common.spam_filter import is_actual_keysmash_or_gibberish
+
+    for ok_msg in ["😂😂😂😂", "🤡🤡🤡🤡", "????", "!!!!", "10000", ">>600000", "здравствуй", "збс", "vpn"]:
+        assert is_actual_keysmash_or_gibberish(ok_msg, posts_count=0) is False, f"False keysmash on {ok_msg!r}"
+
+    for bad_msg in ["1111", "))))", "fgh", "asdfgh"]:
+        assert is_actual_keysmash_or_gibberish(bad_msg, posts_count=0) is True, f"Missed keysmash on {bad_msg!r}"

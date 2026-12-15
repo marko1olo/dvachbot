@@ -2030,8 +2030,43 @@ async def process_complete_media_group(media_group_key: str, group: dict, bot_in
     is_large_group = len(media_chunks) > 1
     original_caption = group.get('caption')
     if not is_shadow_muted and original_caption and not is_admin(user_id, board_id):
-        from common.spam_filter import is_spam_filtered
-        if is_spam_filtered(original_caption, board_id, user_id):
+        from common.spam_filter import is_spam_filtered, evaluate_message_for_autoshadowmute, get_user_total_posts
+        if board_id != 'trash':
+            try:
+                mg_posts_count = await get_user_total_posts(user_id)
+                should_mute, mute_reason, mute_exp = await evaluate_message_for_autoshadowmute(
+                    user_id=user_id,
+                    board_id=board_id,
+                    content=original_caption,
+                    msg_type="text",
+                    raw_content_type="media_group",
+                    now_ts=time.time(),
+                    is_reply=bool(group.get('reply_to_post')),
+                    posts_count=mg_posts_count,
+                    media_group_id=media_group_key,
+                    is_forward=bool(group.get('is_forward', False)),
+                )
+                if should_mute:
+                    is_shadow_muted = True
+                    runtime_logger.warning(f"🛡️ [MEDIAGRP] Autoshadowmute caption from {user_id}: {mute_reason}")
+                    if mute_exp and mute_reason != "double_tap_drop":
+                        try:
+                            from extreme_defense_engine import send_auto_snitch_alert
+                            exp_str = f"Истекает: {datetime.fromtimestamp(mute_exp, tz=UTC).strftime('%Y-%m-%d %H:%M:%S UTC')}"
+                            spawn_task(send_auto_snitch_alert(
+                                bot=bot_instance,
+                                user_id=user_id,
+                                board_id=board_id,
+                                post_num=None,
+                                reason=f"Авто-шедоумут спам-фильтра (альбом): {mute_reason}",
+                                details=original_caption[:250],
+                                extra_info=exp_str,
+                            ))
+                        except Exception:
+                            pass
+            except Exception as mg_spam_err:
+                runtime_logger.debug(f"[MEDIAGRP] evaluate_message_for_autoshadowmute error: {mg_spam_err}")
+        if not is_shadow_muted and is_spam_filtered(original_caption, board_id, user_id):
             is_shadow_muted = True
             runtime_logger.warning(f"🛡️ [MEDIAGRP] Spam/Dox detected in media group caption from {user_id}. Shadow muting album.")
     is_long_caption = original_caption and len(original_caption) > CAPTION_LENGTH_LIMIT
