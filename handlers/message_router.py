@@ -2118,14 +2118,28 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
                     )
                 except Exception:
                     pass
-                try:
-                    from common.db import execute_write
-                    await execute_write("UPDATE Users SET shadow_ban_sticker = 1 WHERE user_id = ?", (user_id,))
-                    b_data.setdefault('user_settings', {}).setdefault(user_id, {})['shadow_sticker'] = True
-                    from common.database import apply_shadow_mute
-                    await apply_shadow_mute(user_id, board_id, duration_seconds=1200.0, reason=f"Эксплойт-стикер Lottie: {guard_reason}", is_exponential=False)
-                except Exception:
-                    pass
+                if not is_admin(user_id, board_id):
+                    try:
+                        db_st = await get_pool()
+                        async with db_transaction(db_st):
+                            await db_st.execute("UPDATE Users SET shadow_ban_sticker = 1 WHERE user_id = ?", (user_id,))
+                        b_data.setdefault('user_settings', {}).setdefault(user_id, {})['shadow_sticker'] = True
+                        from common.database import apply_shadow_mute, log_global_event
+                        st_exp = await apply_shadow_mute(user_id, board_id, duration_seconds=1200.0, reason=f"Эксплойт-стикер Lottie: {guard_reason}", is_exponential=False)
+                        spawn_task(log_global_event('bot', f"🚨 EXPLOIT STICKER: Пользователю {user_id} выдан шедоумут 20м + запрет стикеров ({guard_reason})"))
+                        from extreme_defense_engine import send_auto_snitch_alert
+                        exp_str = f"Истекает: {datetime.fromtimestamp(st_exp, tz=timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}" if st_exp else ""
+                        spawn_task(send_auto_snitch_alert(
+                            bot=message.bot,
+                            user_id=user_id,
+                            board_id=board_id,
+                            post_num=None,
+                            reason=f"Краш/эксплойт стикер Lottie: {guard_reason}",
+                            details=f"file_id={message.sticker.file_id[:40]}",
+                            extra_info=exp_str
+                        ))
+                    except Exception:
+                        pass
                 return
 
         if not is_admin(user_id, board_id):
@@ -2176,10 +2190,28 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
                 )
                 if is_repost_blocked:
                     logger.warning(
-                        f"👻 [REPOST_SPAM_SHADOW_DIVERTED] user={user_id} board={board_id}: {toxic_response}"
+                        f"👻 [REPOST_SPAM_SHADOW_DIVERTED] user={user_id} board={board_id} mute_exp={mute_exp}: {toxic_response}"
                     )
                     try:
                         await message.delete()
+                    except Exception:
+                        pass
+                    if not mute_exp or mute_exp <= 0.0:
+                        return
+                    try:
+                        from common.database import log_global_event
+                        from extreme_defense_engine import send_auto_snitch_alert
+                        spawn_task(log_global_event('bot', f"🚫 REPOST SPAM: Авто-шедоумут юзера {user_id} на /{board_id}/: {toxic_response}"))
+                        exp_str = f"Автомут: ~2 мин (Истекает: {datetime.fromtimestamp(mute_exp, tz=timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')})"
+                        spawn_task(send_auto_snitch_alert(
+                            bot=message.bot,
+                            user_id=user_id,
+                            board_id=board_id,
+                            post_num=None,
+                            reason="Авто-шедоумут за спам репостами из пабликов",
+                            details=(message.text or message.caption or "(Репост из канала)")[:250],
+                            extra_info=exp_str
+                        ))
                     except Exception:
                         pass
                     reply_to_post = None
@@ -2194,11 +2226,11 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
                     c_dict = {'type': c_type, 'is_forward': True}
                     if c_type == 'text':
                         c_dict['text'] = message.text or ""
-                    elif c_type in ['photo', 'video', 'document', 'animation', 'audio', 'voice']:
-                        file_obj = getattr(message, c_type)
+                    elif c_type in ['photo', 'video', 'document', 'animation', 'audio', 'voice', 'video_note']:
+                        file_obj = getattr(message, c_type, None)
                         if isinstance(file_obj, list) and file_obj:
                             file_obj = file_obj[-1]
-                        c_dict['file_id'] = getattr(file_obj, 'file_id', '')
+                        c_dict['file_id'] = getattr(file_obj, 'file_id', '') if file_obj else ''
                         if message.caption:
                             c_dict['caption'] = message.caption
                     await process_shadow_reject(shared_state.ShadowRejectContext(
@@ -2320,13 +2352,15 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
     input_text = cursed_text_override if cursed_text_override else (html_text_content if html_text_content else (message.text or message.caption or ""))
     multi_reply_blocks, limit_hit = _parse_and_split_multi_replies(input_text)
 
-    from common.database import is_shadow_muted as check_db_shadow_muted
+    from common.database import is_shadow_muted as check_db_shadow_muted, get_shadow_mute_info
     if is_user_in_memory_shadow_muted(user_id, board_id):
         is_shadow_muted = not is_admin(user_id, board_id)
     else:
-        db_sm = await check_db_shadow_muted(user_id, board_id)
+        db_sm_info = await get_shadow_mute_info(user_id, board_id)
+        db_sm = bool(db_sm_info.get('is_muted'))
         if db_sm:
-            set_in_memory_shadow_mute(user_id, board_id)
+            exp_ts = db_sm_info.get('expires_at') or (time.time() + float(db_sm_info.get('remaining_seconds') or 1200.0))
+            set_in_memory_shadow_mute(user_id, board_id, exp_ts)
         ram_sm = bool(user_id in b_data.get('shadow_mutes', {}) and b_data['shadow_mutes'][user_id] > datetime.now(UTC))
         is_shadow_muted = (not is_admin(user_id, board_id) and (ram_sm or db_sm))
 
@@ -2378,15 +2412,16 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
 
             if is_sage: content['is_sage'] = True
 
-            if not is_shadow_muted and text_chunk and not is_admin(user_id, board_id):
+            chunk_shadow_muted = is_shadow_muted
+            if not chunk_shadow_muted and text_chunk and not is_admin(user_id, board_id):
                 if is_spam_filtered(text_chunk, board_id, user_id):
-                    is_shadow_muted = True
+                    chunk_shadow_muted = True
                 else:
                     spawn_task(check_and_send_contextual_reply(message.bot, user_id, text_chunk, board_id, stream=stream))
-            elif not is_shadow_muted and text_chunk:
+            elif not chunk_shadow_muted and text_chunk:
                 spawn_task(check_and_send_contextual_reply(message.bot, user_id, text_chunk, board_id, stream=stream))
 
-            if is_shadow_muted:
+            if chunk_shadow_muted:
                 logger.info(f"👻 [MULTI_REPLY: SHADOW_MUTE] user={user_id} board={board_id} reply_to={post_num_to_reply}")
                 multi_reply_mid = (
                     message.reply_to_message.message_id
@@ -2609,9 +2644,9 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
         if is_spam_filtered(text_for_corpus, board_id, user_id):
             is_shadow_muted = True
 
-    if text_for_corpus:
+    if text_for_corpus and not is_shadow_muted:
         async with storage_lock: last_messages.append(text_for_corpus)
-        if board_id != 'trash' and not is_shadow_muted:
+        if board_id != 'trash':
             spawn_task(check_and_send_contextual_reply(message.bot, user_id, text_for_corpus, board_id, stream=stream))
     if not is_admin(user_id, board_id):
         user_settings = b_data.get('user_settings', {}).get(user_id, {})
@@ -2771,19 +2806,32 @@ async def check_spam(user_id: int, msg: Message, board_id: str) -> bool:
             except Exception:
                 pass
             try:
-                from common.db import execute_write
-                await execute_write("UPDATE Users SET shadow_ban_sticker = 1 WHERE user_id = ?", (user_id,))
+                db_st = await get_pool()
+                async with db_transaction(db_st):
+                    await db_st.execute("UPDATE Users SET shadow_ban_sticker = 1 WHERE user_id = ?", (user_id,))
                 b_data = board_data.get(board_id, {})
                 b_data.setdefault('user_settings', {}).setdefault(user_id, {})['shadow_sticker'] = True
             except Exception:
                 pass
-            return False
+            try:
+                from common.database import apply_shadow_mute
+                await apply_shadow_mute(user_id, board_id, duration_seconds=1200.0, reason=f"Эксплойт-стикер Lottie: {guard_reason}", is_exponential=False)
+                await msg.delete()
+            except Exception:
+                pass
+            return "DROP"
     elif f_id in KNOWN_CRASH_FILE_IDS or f_uid in KNOWN_CRASH_FILE_IDS:
         try:
             main.runtime_logger.warning(f"🚨 [CRASH_STICKER_BLOCKED] Dropped crash sticker {f_id} from user {user_id}")
         except Exception:
             pass
-        return False
+        try:
+            from common.database import apply_shadow_mute
+            await apply_shadow_mute(user_id, board_id, duration_seconds=1200.0, reason="Краш-стикер", is_exponential=False)
+            await msg.delete()
+        except Exception:
+            pass
+        return "DROP"
 
     # 0.5 Known Extreme Content (Copro / Guro) Pre-check
     if f_id and raw_content_type in ('photo', 'video', 'animation', 'document'):
@@ -2831,10 +2879,17 @@ async def check_spam(user_id: int, msg: Message, board_id: str) -> bool:
         _is_forward = False
 
     # 1. Comprehensive auto-shadowmute evaluation (Flood, Link/Ad spam, Cross-board, 3+ Bayans in 3 min)
+    # Include media caption if present so captioned media cannot bypass text detectors.
+    msg_caption = getattr(msg, 'caption', None)
+    eval_content: Any = (
+        {'caption': msg_caption, 'file_id': f_id, 'file_unique_id': f_uid}
+        if (msg_caption and raw_content_type != 'text')
+        else content
+    )
     should_mute, mute_reason, mute_exp = await evaluate_message_for_autoshadowmute(
         user_id=user_id,
         board_id=board_id,
-        content=content,
+        content=eval_content,
         msg_type=msg_type or raw_content_type,
         raw_content_type=raw_content_type,
         file_unique_id=f_uid,
@@ -2859,14 +2914,26 @@ async def check_spam(user_id: int, msg: Message, board_id: str) -> bool:
         spawn_task(log_global_event('bot', f"🚫 AUTO-SPAM: Шедоумут юзера {user_id} на /{board_id}/: {mute_reason}"))
         try:
             from extreme_defense_engine import send_auto_snitch_alert
-            exp_str = f"Истекает: {datetime.fromtimestamp(mute_exp, tz=timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}" if mute_exp else "Длительность: 24h"
+            rem_sec = max(0, int(round(mute_exp - time.time()))) if mute_exp else 0
+            if rem_sec >= 86400:
+                dur_label = f"{rem_sec // 86400} дн"
+            elif rem_sec >= 3600:
+                dur_label = f"{rem_sec // 3600} ч"
+            else:
+                dur_label = f"{max(1, round(rem_sec / 60))} мин"
+            exp_str = (
+                f"Автомут: {dur_label} (до {datetime.fromtimestamp(mute_exp, tz=timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')})"
+                if mute_exp
+                else "Автомут активен"
+            )
+            details_text = msg_caption or (content if isinstance(content, str) and content != f_id else "")
             spawn_task(send_auto_snitch_alert(
                 bot=msg.bot,
                 user_id=user_id,
                 board_id=board_id,
                 post_num=None,
                 reason=f"Авто-шедоумут спам-фильтра: {mute_reason}",
-                details=content[:250] if content else "(Медиа / файл)",
+                details=details_text[:250] if details_text else "(Медиа / файл)",
                 extra_info=exp_str
             ))
         except Exception as snitch_err:
@@ -2874,7 +2941,8 @@ async def check_spam(user_id: int, msg: Message, board_id: str) -> bool:
         return True
 
     # 2. Legacy / rate limit analysis
-    result, level = await analyze_message_for_spam(user_id, board_id, content, msg_type, raw_content_type, skip_bayan=True, is_forward=_is_forward)
+    legacy_text = msg_caption or (content if isinstance(content, str) else "")
+    result, level = await analyze_message_for_spam(user_id, board_id, legacy_text, msg_type, raw_content_type, skip_bayan=True, posts_count=posts_count, is_forward=_is_forward)
     if result == SpamResult.GLOBAL_BAN_REQUIRED:
         msg_str = f"🚨 [GLOBAL] РЕЙД-БОТ / СПАМЕР ОБНАРУЖЕН: user {user_id}. Выдан глобальный теневой мут на 7 дней на ВСЕХ досках."
         logger.warning(f"🚨 [CHECK_SPAM: GLOBAL_BAN_TRIGGERED] user={user_id}")
@@ -2898,6 +2966,8 @@ async def check_spam(user_id: int, msg: Message, board_id: str) -> bool:
         return True  # Route to process_shadow_reject!
     elif result in (SpamResult.BAYAN_MUTE, SpamResult.SHADOW_MUTE_REQUIRED):
         logger.info(f"👻 [CHECK_SPAM: BAYAN_OR_SHADOW] user={user_id} board={board_id} result={result}")
+        from common.database import apply_shadow_mute
+        await apply_shadow_mute(user_id, board_id, duration_seconds=1200.0, reason=f"Автошедоумут ({result.name})", is_exponential=False)
         return True  # Route to process_shadow_reject!
     elif result == SpamResult.BAN_REQUIRED:
         logger.warning(f"🚫 [CHECK_SPAM: RATE_LIMIT_BAN] user={user_id} board={board_id} type={msg_type}")
@@ -3249,11 +3319,11 @@ async def handle_media_group_init(message: Message, board_id: str | None, stream
         if is_user_in_memory_shadow_muted(user_id, board_id):
             return
         try:
-            from common.database import is_shadow_muted as _sm_mg
-            from common.db_pool import get_pool as _get_pool_mg
-            _db_mg = await _get_pool_mg()
-            if await _sm_mg(user_id, board_id, db=_db_mg):
-                set_in_memory_shadow_mute(user_id, board_id)
+            from common.database import get_shadow_mute_info as _sm_info_mg
+            _mg_info = await _sm_info_mg(user_id, board_id)
+            if _mg_info.get('is_muted'):
+                _mg_exp = _mg_info.get('expires_at') or (time.time() + float(_mg_info.get('remaining_seconds') or 1200.0))
+                set_in_memory_shadow_mute(user_id, board_id, _mg_exp)
                 return
         except Exception:
             b_sm = b_data.get('shadow_mutes', {})
@@ -3327,11 +3397,26 @@ async def handle_media_group_init(message: Message, board_id: str | None, stream
                     media_group_id=media_group_id
                 )
                 if is_flood:
-                    from common.database import apply_shadow_mute
+                    from common.database import apply_shadow_mute, log_global_event
                     tier = get_user_tier(mg_posts_count)
                     base_sec = tier.get('flood_base_mute_sec', 300.0)
-                    await apply_shadow_mute(user_id, board_id, duration_seconds=base_sec,
-                                            reason=f"Флуд медиагруппами: {flood_reason}", is_exponential=False)
+                    mg_exp = await apply_shadow_mute(user_id, board_id, duration_seconds=base_sec,
+                                                     reason=f"Флуд медиагруппами: {flood_reason}", is_exponential=False)
+                    spawn_task(log_global_event('bot', f"🚫 AUTO-SPAM (MEDIAGRP): Шедоумут юзера {user_id} на /{board_id}/: {flood_reason}"))
+                    try:
+                        from extreme_defense_engine import send_auto_snitch_alert
+                        exp_str = f"Автомут: {max(1, round(base_sec / 60))} мин (до {datetime.fromtimestamp(mg_exp, tz=timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')})" if mg_exp else ""
+                        spawn_task(send_auto_snitch_alert(
+                            bot=message.bot,
+                            user_id=user_id,
+                            board_id=board_id,
+                            post_num=None,
+                            reason=f"Авто-шедоумут спам-фильтра (альбом): {flood_reason}",
+                            details=(message.caption or "(Медиагруппа)")[:250],
+                            extra_info=exp_str,
+                        ))
+                    except Exception:
+                        pass
                     current_media_groups.pop(media_group_key, None)
                     if 'init_event' in group:
                         group['init_event'].set()

@@ -144,27 +144,37 @@ async def test_direct_call_bypasses_board_cooldown():
 # ==============================================================================
 
 def test_build_snitch_keyboard():
-    """Проверяет структуру и callback_data кнопок Автостукача."""
+    """Проверяет структуру и callback_data кнопок Автостукача (только шедоумуты разной длительности, без бана)."""
     kb = build_snitch_keyboard(user_id=12345, board_id="b", post_num=999)
     assert isinstance(kb, InlineKeyboardMarkup)
-    assert len(kb.inline_keyboard) == 2
+    assert len(kb.inline_keyboard) == 3
 
-    row0 = kb.inline_keyboard[0]
-    row1 = kb.inline_keyboard[1]
-    assert len(row0) == 2
+    row0, row1, row2 = kb.inline_keyboard
+    assert len(row0) == 3
     assert len(row1) == 2
+    assert len(row2) == 1
 
-    assert "Сжечь и Забанить" in row0[0].text
-    assert row0[0].callback_data == "snitch:ban:12345:b:999"
+    assert "Мут 1ч" in row0[0].text
+    assert row0[0].callback_data == "snitch:mute1h:12345:b:999"
 
-    assert "Подтвердить мут" in row0[1].text
+    assert "Мут 24ч" in row0[1].text
     assert row0[1].callback_data == "snitch:mute:12345:b:999"
 
-    assert "Запретить медиа" in row1[0].text
-    assert row1[0].callback_data == "snitch:media:12345:b:999"
+    assert "Мут 7д" in row0[2].text
+    assert row0[2].callback_data == "snitch:mute7d:12345:b:999"
 
-    assert "Размутить" in row1[1].text
-    assert row1[1].callback_data == "snitch:pardon:12345:b:999"
+    assert "Сжечь + Мут 30д" in row1[0].text
+    assert row1[0].callback_data == "snitch:burn30d:12345:b:999"
+
+    assert "Запретить медиа" in row1[1].text
+    assert row1[1].callback_data == "snitch:media:12345:b:999"
+
+    assert "Размутить" in row2[0].text
+    assert row2[0].callback_data == "snitch:pardon:12345:b:999"
+
+    # Ни на одной кнопке не должно быть слова 'бан'
+    all_texts = [btn.text.lower() for row in kb.inline_keyboard for btn in row]
+    assert not any("бан" in t for t in all_texts)
 
 
 @pytest.mark.asyncio
@@ -188,6 +198,8 @@ async def test_send_auto_snitch_alert():
     call_kwargs = bot_mock.send_message.call_args[1]
     assert "АВТОСТУКАЧ: ОБНАРУЖЕН НАРУШИТЕЛЬ" in call_args[1]
     assert "777888" in call_args[1]
+    from common.anon_identity import generate_anon_name
+    assert generate_anon_name(777888) in call_args[1]
     assert "#10101" in call_args[1]
     assert "Вайп-флуд" in call_args[1]
     assert call_kwargs.get("reply_markup") is not None
@@ -209,41 +221,61 @@ async def test_handle_snitch_callback_permission_denied():
 
 
 @pytest.mark.asyncio
-async def test_handle_snitch_callback_ban_action(isolated_test_db):
-    """Проверяет действие 'Сжечь и Забанить': бан в БД/RAM, удаление постов и апдейт карточки."""
+async def test_handle_snitch_callback_burn30d_and_duration_mutes_no_ban(isolated_test_db):
+    """Проверяет 'Сжечь + Мут 30д' и муты разной длительности: снос постов и 30д/1ч/7д шедоумут БЕЗ бана."""
+    from common.spam_filter import is_user_in_memory_shadow_muted, clear_in_memory_shadow_mutes
     db = isolated_test_db
     admin_id = next(iter(ADMIN_IDS))
     target_id = 111333
     board_id = "b"
+    clear_in_memory_shadow_mutes(target_id)
 
-    # Инициализация доски в RAM
     b_data = board_data.setdefault(board_id, {})
-    b_data.setdefault("users", {"banned": set(), "active": {target_id}})
+    users_map = b_data.setdefault("users", {"banned": set(), "active": set()})
+    users_map["banned"].discard(target_id)
+    users_map["active"].add(target_id)
+    b_data.setdefault("shadow_mutes", {})
 
     cb = mock.AsyncMock(spec=types.CallbackQuery)
     cb.bot = mock.AsyncMock()
     cb.from_user = mock.MagicMock(id=admin_id, username="testadmin")
-    cb.data = f"snitch:ban:{target_id}:{board_id}:777"
+    cb.data = f"snitch:burn30d:{target_id}:{board_id}:777"
     cb.answer = mock.AsyncMock()
-    cb.message = mock.AsyncMock()
+    cb.message = mock.AsyncMock(spec=types.Message)
     cb.message.html_text = "🚨 <b>АВТОСТУКАЧ</b>\nНарушитель: 111333\n<i>Выберите действие одной кнопкой:</i>"
     cb.message.edit_text = mock.AsyncMock()
 
     with mock.patch("admin_manager.is_admin", return_value=True), \
-         mock.patch("post_helpers.delete_user_posts", new=mock.AsyncMock(return_value=5)) as mock_del:
+         mock.patch("post_helpers.delete_user_posts", new=mock.AsyncMock(return_value=5)) as mock_del, \
+         mock.patch("common.db_pool.get_pool", return_value=db):
 
         await handle_snitch_callback(cb)
 
         assert mock_del.called
-        assert target_id in b_data["users"]["banned"]
-        assert target_id not in b_data["users"]["active"]
+        # Никакого бана — только шедоумут
+        assert target_id not in b_data["users"]["banned"]
+        assert target_id in b_data["users"]["active"]
+        assert is_user_in_memory_shadow_muted(target_id, board_id) is True
 
         assert cb.message.edit_text.called
         edited_text = cb.message.edit_text.call_args[0][0]
         assert "Решение принято:" in edited_text
-        assert "Сжёг и забанил" in edited_text
+        assert "Сжёг посты и выдал мут 30д" in edited_text
         assert "@testadmin" in edited_text
         assert cb.message.edit_text.call_args[1].get("reply_markup") is None
+
+    # Проверка защиты от target_id == 0 (анонимный пользователь сайта)
+    cb_zero = mock.AsyncMock(spec=types.CallbackQuery)
+    cb_zero.from_user = mock.MagicMock(id=admin_id, username="testadmin")
+    cb_zero.data = "snitch:burn30d:0:b:777"
+    cb_zero.answer = mock.AsyncMock()
+    with mock.patch("post_helpers.delete_user_posts", new=mock.AsyncMock()) as mock_del_zero:
+        await handle_snitch_callback(cb_zero)
+        mock_del_zero.assert_not_called()
+        assert cb_zero.answer.called
+        assert "author_id=0" in cb_zero.answer.call_args[0][0]
+
+    clear_in_memory_shadow_mutes(target_id)
 
 
 @pytest.mark.asyncio
@@ -274,13 +306,12 @@ async def test_handle_snitch_callback_pardon_action(isolated_test_db):
     cb.from_user = mock.MagicMock(id=admin_id, username="admin_boss")
     cb.data = f"snitch:pardon:{target_id}:{board_id}:888"
     cb.answer = mock.AsyncMock()
-    cb.message = mock.AsyncMock()
+    cb.message = mock.AsyncMock(spec=types.Message)
     cb.message.html_text = "🚨 <b>АВТОСТУКАЧ</b>\nНарушитель: 222444\n<i>Выберите действие одной кнопкой:</i>"
     cb.message.edit_text = mock.AsyncMock()
 
     with mock.patch("admin_manager.is_admin", return_value=True), \
          mock.patch("common.database.remove_global_mute", new=mock.AsyncMock()) as mock_remove_gm, \
-         mock.patch("common.database.update_shadow_mute", new=mock.AsyncMock()) as mock_unmute, \
          mock.patch("common.database.add_or_activate_user", new=mock.AsyncMock()) as mock_activate, \
          mock.patch("extreme_defense_engine.get_pool", return_value=db), \
          mock.patch("admin_manager.get_pool", return_value=db):
@@ -289,7 +320,6 @@ async def test_handle_snitch_callback_pardon_action(isolated_test_db):
 
         # Мут снят и проверен вызов remove_global_mute
         assert mock_remove_gm.called
-        assert mock_unmute.called
         assert mock_activate.called
         assert target_id in b_data["users"]["active"]
         assert target_id not in b_data["users"]["banned"]
@@ -308,3 +338,73 @@ async def test_handle_snitch_callback_pardon_action(isolated_test_db):
         edited_text = cb.message.edit_text.call_args[0][0]
         assert "Оправдал и размутил" in edited_text
         assert "@admin_boss" in edited_text
+
+
+@pytest.mark.asyncio
+async def test_snitch_pardon_clears_in_memory_shadow_mute_and_whois_reply_resolves_snitch_target(isolated_test_db):
+    from common.spam_filter import set_in_memory_shadow_mute, is_user_in_memory_shadow_muted, clear_in_memory_shadow_mutes
+    from common.bot_helpers import get_author_id_by_reply
+
+    target_id = 5886342443
+    clear_in_memory_shadow_mutes(target_id)
+    set_in_memory_shadow_mute(target_id, "b", duration_seconds=1800.0)
+    assert is_user_in_memory_shadow_muted(target_id, "b") is True
+
+    admin_id = next(iter(ADMIN_IDS))
+    cb = mock.AsyncMock(spec=types.CallbackQuery)
+    cb.bot = mock.AsyncMock()
+    cb.from_user = mock.MagicMock(id=admin_id, username="admin_boss")
+    cb.data = f"snitch:pardon:{target_id}:b:0"
+    cb.answer = mock.AsyncMock()
+    cb.message = mock.AsyncMock(spec=types.Message)
+    cb.message.html_text = f"🚨 <b>АВТОСТУКАЧ</b>\nНарушитель: {target_id}\n<i>Выберите действие одной кнопкой:</i>"
+    cb.message.edit_text = mock.AsyncMock()
+
+    with mock.patch("admin_manager.is_admin", return_value=True), \
+         mock.patch("common.database.remove_global_mute", new=mock.AsyncMock()), \
+         mock.patch("common.database.update_shadow_mute", new=mock.AsyncMock()), \
+         mock.patch("common.database.add_or_activate_user", new=mock.AsyncMock()), \
+         mock.patch("extreme_defense_engine.get_pool", return_value=isolated_test_db), \
+         mock.patch("admin_manager.get_pool", return_value=isolated_test_db):
+        await handle_snitch_callback(cb)
+
+    assert is_user_in_memory_shadow_muted(target_id, "b") is False
+
+    # Reply /info to an АВТОСТУКАЧ card whose Контент contains another post header must still return Нарушитель ID
+    reply_msg = mock.MagicMock(spec=types.Message)
+    reply_msg.from_user = mock.MagicMock(id=1, is_bot=True)
+    reply_msg.forward_from = None
+    reply_msg.chat = mock.MagicMock(id=admin_id)
+    reply_msg.message_id = 99999
+    reply_msg.text = (
+        f"🚨 АВТОСТУКАЧ: ОБНАРУЖЕН НАРУШИТЕЛЬ\n\n"
+        f"👤 Нарушитель: {target_id} (Анон [Сутуро9])\n"
+        f"📌 Доска: /b/\n"
+        f"📩 Пост: —\n"
+        f"💬 Контент:\nПост №620591\nТекст..."
+    )
+    reply_msg.caption = None
+    whois_msg = mock.MagicMock(spec=types.Message)
+    whois_msg.reply_to_message = reply_msg
+
+    resolved = await get_author_id_by_reply(whois_msg)
+    assert resolved == target_id
+
+
+@pytest.mark.asyncio
+async def test_execute_extreme_lockdown_skips_anonymous_author_zero():
+    from extreme_defense_engine import execute_extreme_lockdown
+
+    with mock.patch("post_helpers.delete_user_posts", new=mock.AsyncMock()) as mock_wipe, \
+         mock.patch("common.spam_filter.apply_shadow_mute_multi_boards", new=mock.AsyncMock()) as mock_mute:
+        await execute_extreme_lockdown(
+            bot=mock.AsyncMock(),
+            author_id=0,
+            board_id="b",
+            category="GURO",
+            reason="site anon test",
+            offending_post_nums=[999999],
+            permanent=False,
+        )
+        mock_wipe.assert_not_called()
+        mock_mute.assert_not_called()

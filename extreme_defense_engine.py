@@ -487,10 +487,22 @@ async def _persist_user_strikes(db: Any, author_id: int, board_id: str, strikes:
                 items = {}
 
         items["extreme_strikes"] = strikes
-        await db.execute(
+        payload = json.dumps(items, ensure_ascii=False)
+        cur = await db.execute(
             "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-            (json.dumps(items, ensure_ascii=False), author_id, board_id),
+            (payload, author_id, board_id),
         )
+        if cur.rowcount == 0:
+            async with db.execute(
+                "SELECT board_id FROM Users WHERE user_id = ? LIMIT 1",
+                (author_id,),
+            ) as fb_cur:
+                fb_row = await fb_cur.fetchone()
+            if fb_row:
+                await db.execute(
+                    "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                    (payload, author_id, fb_row[0]),
+                )
 
 
 async def register_extreme_strike(author_id: int, post_num: int, category: str, file_id: str, board_id: str) -> int:
@@ -588,34 +600,47 @@ def get_all_admin_ids(board_id: Optional[str] = None) -> set[int]:
 
 def build_snitch_keyboard(user_id: int, board_id: str, post_num: int | None = None) -> InlineKeyboardMarkup:
     """
-    Формирует инлайн-клавиатуру для Автостукача с действиями в 1 клик:
-    - [🔥 Сжечь и Забанить] -> snitch:ban:<user_id>:<board_id>:<post_num>
-    - [👻 Подтвердить мут 24ч] -> snitch:mute:<user_id>:<board_id>:<post_num>
-    - [🔇 Запретить медиа] -> snitch:media:<user_id>:<board_id>:<post_num>
+    Формирует инлайн-клавиатуру для Автостукача с действиями в 1 клик
+    (без бана — только шедоумуты разной длительности, запрет медиа и снятие):
+    - [👻 Мут 1ч]   -> snitch:mute1h:<user_id>:<board_id>:<post_num>
+    - [👻 Мут 24ч]  -> snitch:mute:<user_id>:<board_id>:<post_num>
+    - [👻 Мут 7д]   -> snitch:mute7d:<user_id>:<board_id>:<post_num>
+    - [🔥 Сжечь + Мут 30д] -> snitch:burn30d:<user_id>:<board_id>:<post_num>
+    - [🔇 Запретить медиа]  -> snitch:media:<user_id>:<board_id>:<post_num>
     - [🔓 Ошибка! Размутить] -> snitch:pardon:<user_id>:<board_id>:<post_num>
     """
     p_num = int(post_num or 0)
     return InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(
-                text="🔥 Сжечь и Забанить",
-                callback_data=f"snitch:ban:{user_id}:{board_id}:{p_num}"
+                text="👻 Мут 1ч",
+                callback_data=f"snitch:mute1h:{user_id}:{board_id}:{p_num}"
             ),
             InlineKeyboardButton(
-                text="👻 Подтвердить мут 24ч",
+                text="👻 Мут 24ч",
                 callback_data=f"snitch:mute:{user_id}:{board_id}:{p_num}"
-            )
+            ),
+            InlineKeyboardButton(
+                text="👻 Мут 7д",
+                callback_data=f"snitch:mute7d:{user_id}:{board_id}:{p_num}"
+            ),
         ],
         [
+            InlineKeyboardButton(
+                text="🔥 Сжечь + Мут 30д",
+                callback_data=f"snitch:burn30d:{user_id}:{board_id}:{p_num}"
+            ),
             InlineKeyboardButton(
                 text="🔇 Запретить медиа",
                 callback_data=f"snitch:media:{user_id}:{board_id}:{p_num}"
             ),
+        ],
+        [
             InlineKeyboardButton(
                 text="🔓 Ошибка! Размутить",
                 callback_data=f"snitch:pardon:{user_id}:{board_id}:{p_num}"
-            )
-        ]
+            ),
+        ],
     ])
 
 
@@ -641,14 +666,10 @@ async def send_auto_snitch_alert(
     p_num_display = f"#{post_num}" if post_num and post_num > 0 else "—"
     anon_name = ""
     try:
-        from post_helpers import generate_anon_name
+        from common.anon_identity import generate_anon_name
         anon_name = generate_anon_name(user_id)
     except Exception:
-        try:
-            from common.text_utils import generate_anon_name
-            anon_name = generate_anon_name(user_id)
-        except Exception:
-            anon_name = f"Анон #{user_id % 10000:04d}"
+        anon_name = f"Анон #{user_id % 10000:04d}"
 
     escaped_details = html_escape(details[:500]) if details else "Отсутствует"
     escaped_reason = html_escape(reason)
@@ -698,7 +719,7 @@ async def send_safety_review_to_admins(
 ) -> int:
     """
     Отправляет админам в ЛС само медиа (под спойлером) + подробный разбор (время, юзер, пост, причина)
-    и инлайн-кнопки решения в 1 клик (Сжечь и Забанить / Мут 24ч / Запретить медиа / Ошибка! Размутить).
+    и инлайн-кнопки решения в 1 клик (Шедоумут 1ч / 24ч / 7д / Сжечь+30д / Запретить медиа / Размутить).
     Используется при safety_rejected / safety_refusal / borderline teen NSFW.
     """
     bot = _resolve_interactive_bot(bot)
@@ -712,21 +733,30 @@ async def send_safety_review_to_admins(
     if not author_id or not post_num:
         try:
             db = await get_pool()
-            async with db.execute(
-                """
-                SELECT p.post_num, p.author_id, p.board_id, p.timestamp
-                FROM Posts p
-                JOIN PostFiles pf ON p.post_num = pf.post_num
-                WHERE pf.original_file_id = ? OR pf.thumbnail_file_id = ?
-                ORDER BY p.post_num DESC LIMIT 1
-                """,
-                (file_id, file_id),
-            ) as cursor:
-                row = await cursor.fetchone()
-                if row:
-                    post_num = post_num or row[0]
-                    author_id = author_id or row[1]
-                    board_id = board_id or row[2]
+            if post_num:
+                async with db.execute(
+                    "SELECT post_num, author_id, board_id, timestamp FROM Posts WHERE post_num = ? LIMIT 1",
+                    (int(post_num),),
+                ) as cursor:
+                    row = await cursor.fetchone()
+            else:
+                row = None
+            if not row and file_id:
+                async with db.execute(
+                    """
+                    SELECT p.post_num, p.author_id, p.board_id, p.timestamp
+                    FROM Posts p
+                    JOIN PostFiles pf ON p.post_num = pf.post_num
+                    WHERE pf.original_file_id = ? OR pf.thumbnail_file_id = ?
+                    ORDER BY p.post_num DESC LIMIT 1
+                    """,
+                    (file_id, file_id),
+                ) as cursor:
+                    row = await cursor.fetchone()
+            if row:
+                post_num = post_num or row[0]
+                author_id = author_id if author_id is not None else row[1]
+                board_id = board_id or row[2]
         except Exception as e:
             logger.debug(f"[SafetyReview] DB lookup error for {file_id}: {e}")
 
@@ -748,6 +778,9 @@ async def send_safety_review_to_admins(
     markup = build_snitch_keyboard(user_id=uid_val, board_id=str(board_id), post_num=p_num_val)
     target_admins = get_all_admin_ids(str(board_id))
 
+    from common.text_chunker import safe_html_truncate
+    safe_caption = safe_html_truncate(caption, 1020)
+
     sent_count = 0
     for adm_id in target_admins:
         try:
@@ -757,7 +790,7 @@ async def send_safety_review_to_admins(
                 await bot.send_photo(
                     adm_id,
                     photo=photo_file,
-                    caption=caption[:1020],
+                    caption=safe_caption,
                     reply_markup=markup,
                     parse_mode="HTML",
                     has_spoiler=True,
@@ -909,7 +942,11 @@ async def execute_extreme_lockdown(
     4. Авто-удаление постов спамера за последние 15 минут + точечных offending_post_nums.
     5. Логирование в GlobalLogs и уведомление администраторов.
     """
-    # 0. ЗАЩИТА АДМИНОВ: автозащита никогда не имеет права банить/мутить администраторов
+    # 0. ЗАЩИТА АДМИНОВ И АНОНИМНЫХ ПОСТОВ САЙТА (author_id <= 0):
+    # Никогда не применяем массовый вайп/локдаун к author_id=0 (иначе снесёт все анонимные посты сайта).
+    if not author_id or author_id <= 0:
+        logger.warning(f"🛡️ [AUTO-DEFENSE] Skipping user lockdown for anonymous/invalid author_id={author_id} (category={category}).")
+        return
     if author_id in get_all_admin_ids(board_id):
         logger.warning(f"🛡️ [AUTO-DEFENSE] Skipping lockdown for admin user {author_id} (category={category}).")
         return
@@ -988,29 +1025,15 @@ async def execute_extreme_lockdown(
     smute_duration = 86400
     try:
         from shared_state import BOARDS
+        from common.spam_filter import apply_shadow_mute_multi_boards
         mute_reason = f'auto_zero_tolerance_{category.lower()}' if is_perm else f'auto_copro_guro_{category.lower()}'
-        if is_perm:
-            await update_shadow_mute(
-                user_id=author_id,
-                board_id='ALL',
-                expires_at=PERMANENT_BAN_TIMESTAMP,
-                reason=mute_reason
-            )
-        for b in BOARDS:
-            if is_perm:
-                await update_shadow_mute(
-                    user_id=author_id,
-                    board_id=b,
-                    expires_at=PERMANENT_BAN_TIMESTAMP,
-                    reason=mute_reason
-                )
-            else:
-                await update_shadow_mute(
-                    user_id=author_id,
-                    board_id=b,
-                    duration_seconds=smute_duration,
-                    reason=mute_reason
-                )
+        dur_sec = max(86400.0, PERMANENT_BAN_TIMESTAMP - time.time()) if is_perm else float(smute_duration)
+        await apply_shadow_mute_multi_boards(
+            user_id=author_id,
+            board_ids=list(BOARDS),
+            duration_seconds=dur_sec,
+            reason=mute_reason
+        )
         await log_global_event(
             'bot',
             f"🔇 AUTO-SHADOWMUTE: Юзер {author_id} получил {'ВЕЧНЫЙ шедоумут (до 2100)' if is_perm else f'шедоумут на {smute_duration}с'} на ВСЕХ досках (авто-защита {category})"
@@ -1133,11 +1156,24 @@ async def process_file_extreme_defense(
         except Exception as e:
             logger.warning(f"Failed to lookup author for file {file_id}: {e}")
 
-    # Если автор так и не найден, скрываем файл в БД и баним его SHA-256
+    # Если автор так и не найден (или это анонимный пост сайта author_id=0), скрываем файл, сносим копии и баним SHA-256
     if not author_id:
         try:
             await apply_auto_censure(file_id, "shadow")
             await _ban_file_hash_in_db(file_id, category, reason)
+            if bot and post_num and post_num > 0:
+                from common.database import get_all_channel_copies
+                from post_helpers import _delete_posts_from_channels
+                channel_copies = await get_all_channel_copies(post_num)
+                if channel_copies:
+                    await _delete_posts_from_channels(
+                        [(c_id, m_id, board_id or 'b') for c_id, m_id in channel_copies],
+                        bot
+                    )
+            await log_global_event(
+                'bot',
+                f"⚠️ AUTO-DEFENSE (anon/site): Пост #{post_num or 0} скрыт и хэш забанен (теги: {category})."
+            )
         except Exception:
             pass
         return True
@@ -1166,7 +1202,8 @@ async def process_file_extreme_defense(
             await apply_auto_censure(file_id, "shadow")
             # Если бот передан и есть post_num, сносим пост из каналов
             if bot and post_num > 0:
-                from main import get_all_channel_copies, _delete_posts_from_channels
+                from common.database import get_all_channel_copies
+                from post_helpers import _delete_posts_from_channels
                 channel_copies = await get_all_channel_copies(post_num)
                 if channel_copies:
                     await _delete_posts_from_channels(

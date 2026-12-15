@@ -126,6 +126,35 @@ def test_sybil_reply_quoting_other_user_exempt():
     assert not hit
 
 
+def test_sybil_blocked_copycat_never_hijacks_original_author():
+    from common.spam_filter import check_sybil_and_wall_of_text_raid
+    now = time.time()
+    # 1. Original author A posts long text
+    hit_a1, _, _ = check_sybil_and_wall_of_text_raid(111, "b", LONG_TEXT, now_ts=now)
+    assert not hit_a1
+    # 2. Copycat B posts identical text -> blocked by Sybil Raid, must NOT pollute tracker
+    hit_b, reason_b, sec_b = check_sybil_and_wall_of_text_raid(222, "b", LONG_TEXT, now_ts=now + 18)
+    assert hit_b and "111" in reason_b and sec_b == 86400
+    # 3. Original author A posts again 3m later -> must NOT be falsely blamed for copying blocked B
+    hit_a2, reason_a2, _ = check_sybil_and_wall_of_text_raid(111, "b", LONG_TEXT, now_ts=now + 220)
+    assert not hit_a2, f"Original author framed by blocked copycat: {reason_a2}"
+
+
+def test_sybil_quote_reply_does_not_steal_ownership_or_block_double_tap():
+    from common.spam_filter import check_sybil_and_wall_of_text_raid
+    now = time.time()
+    # 1. Author A posts long text
+    assert not check_sybil_and_wall_of_text_raid(111, "b", LONG_TEXT, now_ts=now)[0]
+    # 2. User B quote-replies (exempt)
+    assert not check_sybil_and_wall_of_text_raid(222, "b", LONG_TEXT, now_ts=now + 1.0, is_reply=True)[0]
+    # 3. Author A double-taps within 3.0s -> must still be double_tap_drop (not shadowed by B)
+    hit_dt, reason_dt, sec_dt = check_sybil_and_wall_of_text_raid(111, "b", LONG_TEXT, now_ts=now + 2.0)
+    assert hit_dt and reason_dt == "double_tap_drop" and sec_dt == 0
+    # 4. Author A posts again 100s later -> must NOT trigger Sybil Raid blaming B
+    hit_a, reason_a, _ = check_sybil_and_wall_of_text_raid(111, "b", LONG_TEXT, now_ts=now + 100.0)
+    assert not hit_a, f"Quote-replier stole ownership: {reason_a}"
+
+
 # ---------------- Telegraph truncation ----------------
 
 class _FakeResp:

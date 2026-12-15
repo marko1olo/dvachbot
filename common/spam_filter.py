@@ -74,8 +74,8 @@ def set_in_memory_shadow_mute(
     else:
         exp_ts = float(expires_at)
 
-    _in_memory_shadow_muted_users[user_id] = exp_ts
     if board_id == 'ALL' or board_id is None:
+        _in_memory_shadow_muted_users[user_id] = exp_ts
         _in_memory_shadow_muted_users[(user_id, 'ALL')] = exp_ts
         try:
             from shared_state import BOARDS
@@ -84,6 +84,8 @@ def set_in_memory_shadow_mute(
         except Exception:
             pass
     elif isinstance(board_id, (list, set, tuple)):
+        if 'ALL' in board_id:
+            _in_memory_shadow_muted_users[user_id] = exp_ts
         for b in board_id:
             _in_memory_shadow_muted_users[(user_id, str(b))] = exp_ts
     else:
@@ -125,6 +127,15 @@ def is_user_in_memory_shadow_muted(user_id: int, board_id: str | None = None, no
                 return True
             else:
                 _in_memory_shadow_muted_users.pop((user_id, 'ALL'), None)
+    else:
+        for k in list(_in_memory_shadow_muted_users.keys()):
+            if isinstance(k, tuple) and k[0] == user_id:
+                exp_b = _in_memory_shadow_muted_users.get(k)
+                if exp_b is not None:
+                    if exp_b > now:
+                        return True
+                    else:
+                        _in_memory_shadow_muted_users.pop(k, None)
 
     return False
 
@@ -477,6 +488,32 @@ def get_cached_user_account_age_days(user_id: int) -> float:
                     conn.close()
     except Exception:
         pass
+    return 0.0
+
+
+async def get_user_account_age_days_async(user_id: int) -> float:
+    """Async account age lookup using aiosqlite pool + TTL cache (zero blocking sqlite3 on event loop)."""
+    now = time.time()
+    cached = _user_account_age_cache.get(user_id)
+    if cached and (now - cached[0] < USER_ACCOUNT_AGE_CACHE_TTL):
+        return cached[1]
+    try:
+        from common.db_pool import get_pool
+        db = await get_pool()
+        async with db.execute("SELECT MIN(created_at) FROM Users WHERE user_id = ? AND created_at > 0", (user_id,)) as cur:
+            row = await cur.fetchone()
+            if row and row[0]:
+                age_days = max(0.0, (now - float(row[0])) / 86400.0)
+                _user_account_age_cache[user_id] = (now, age_days)
+                return age_days
+        async with db.execute("SELECT MIN(timestamp) FROM Posts WHERE author_id = ? AND timestamp > 0", (user_id,)) as cur:
+            row = await cur.fetchone()
+            if row and row[0]:
+                age_days = max(0.0, (now - float(row[0])) / 86400.0)
+                _user_account_age_cache[user_id] = (now, age_days)
+                return age_days
+    except Exception:
+        return get_cached_user_account_age_days(user_id)
     return 0.0
 
 
@@ -1110,32 +1147,37 @@ def check_flood(
         mg_entry = mg_map.get(mg_str)
         if isinstance(mg_entry, dict):
             if mg_entry.get('count', 0) < MAX_MEDIA_GROUP_ITEMS:
-                mg_entry['count'] += 1
+                if record_history:
+                    mg_entry['count'] += 1
                 # Subsequent message in legitimate media group album -> bypass flood count cleanly!
                 return False, ""
         elif isinstance(mg_entry, (int, float)):
-            mg_map[mg_str] = {'first_ts': float(mg_entry), 'count': 2}
+            if record_history:
+                mg_map[mg_str] = {'first_ts': float(mg_entry), 'count': 2}
             return False, ""
         else:
             # First item in this media group
-            _seen_media_groups[user_id][mg_str] = {'first_ts': now, 'count': 1}
+            if record_history:
+                _seen_media_groups[user_id][mg_str] = {'first_ts': now, 'count': 1}
 
     # 2. Media burst buffering: protects rapid image series / albums without media_group_id
     if is_media:
         burst = _user_media_burst_tracker[user_id]
         if burst['last_ts'] > 0.0 and (now - burst['last_ts'] <= MEDIA_BURST_GAP):
-            burst['count'] += 1
-            burst['last_ts'] = now
+            next_count = burst['count'] + 1
+            if record_history:
+                burst['count'] = next_count
+                burst['last_ts'] = now
             # Resolve user tier for allowed burst size
             if posts_count is None:
                 posts_count = get_cached_user_posts(user_id)
             tier = get_user_tier(posts_count)
             mult = tier.get('multiplier', 1.0)
             max_media_allowed = int(MEDIA_BURST_MAX_ITEMS * (1.8 if mult >= 1.75 else (1.2 if mult > 1.0 else 1.0)))
-            if burst['count'] <= max_media_allowed:
+            if next_count <= max_media_allowed:
                 # Absorbed into media burst buffer!
                 return False, ""
-        else:
+        elif record_history:
             burst['count'] = 1
             burst['first_ts'] = now
             burst['last_ts'] = now
@@ -1535,7 +1577,7 @@ def check_repost_spam(
         logger.warning(
             f"🚫 REPOST SPAM: User {user_id} exceeded repost limit ({len(tracker)}/{repost_limit} in {REPOST_WINDOW_SEC}s) on /{board_id}/"
         )
-        if media_group_id:
+        if media_group_id and record_history:
             _seen_repost_media_groups[tracker_key][str(media_group_id)] = {
                 'first_ts': now, 'blocked': True, 'response': response
             }
@@ -1572,7 +1614,7 @@ def check_repost_spam(
                 logger.warning(f"Failed to spawn shadow mute task for repost spam (user {user_id}): {e}")
         return True, response
 
-    if media_group_id:
+    if media_group_id and record_history:
         _seen_repost_media_groups[tracker_key][str(media_group_id)] = {
             'first_ts': now, 'blocked': False, 'response': ""
         }
@@ -1605,7 +1647,7 @@ async def check_repost_spam_async(
         return False, "", 0.0
 
     if posts_count is None and isinstance(user_id, int) and user_id > 0:
-        posts_count = get_cached_user_posts(user_id)
+        posts_count = await get_user_total_posts(user_id)
     tier = get_user_tier(posts_count if posts_count is not None else 0)
     repost_limit = tier.get('repost_limit', REPOST_LIMIT_PER_MINUTE)
     can_mute = tier.get('can_repost_mute', True)
@@ -1633,7 +1675,8 @@ async def check_repost_spam_async(
     if should_shadow_mute:
         eff_mute_dur = mute_duration_sec if mute_duration_sec is not None else REPOST_FLOOD_MUTE_SEC
         try:
-            expires_at = await apply_shadow_mute(
+            from common.database import apply_shadow_mute as _db_apply_shadow_mute
+            expires_at = await _db_apply_shadow_mute(
                 user_id=user_id,
                 board_id=board_id,
                 duration_seconds=eff_mute_dur,
@@ -1886,15 +1929,13 @@ async def apply_shadow_mute_multi_boards(
         pass
 
     now_ts = time.time()
-
-    # If already in memory with active mute: skip repeated DB writes
-    if is_user_in_memory_shadow_muted(user_id, now_ts=now_ts):
-        existing_exp = _in_memory_shadow_muted_users.get(user_id) or _in_memory_shadow_muted_users.get((user_id, 'ALL'))
-        if existing_exp and existing_exp > now_ts:
-            return existing_exp
-
     new_duration = float(duration_seconds or 1200.0)
     new_expires_at = now_ts + new_duration
+
+    # If already in memory with an ALL-boards active mute >= requested expiry: skip repeated DB writes
+    existing_exp = _in_memory_shadow_muted_users.get(user_id) or _in_memory_shadow_muted_users.get((user_id, 'ALL'))
+    if existing_exp and existing_exp > now_ts and existing_exp >= new_expires_at - 1.0:
+        return existing_exp
 
     # 1. Update in-memory cache and volatile trackers immediately
     set_in_memory_shadow_mute(user_id, board_ids, new_expires_at)
@@ -1931,6 +1972,11 @@ async def apply_shadow_mute_multi_boards(
         from common.db_pool import get_pool, db_transaction
         db = await get_pool()
         async with db_transaction(db):
+            placeholders = ",".join("?" for _ in target_boards)
+            await db.execute(
+                f"DELETE FROM Mutes WHERE user_id = ? AND mute_type = 'shadow' AND thread_id IS NULL AND board_id IN ({placeholders})",
+                (user_id, *target_boards)
+            )
             try:
                 await db.executemany(
                     """
@@ -1986,13 +2032,16 @@ async def apply_shadow_mute(
 
     now_ts = time.time()
 
-    # Fast check: If user is already in-memory shadow muted, avoid repeating DB writes!
+    # Fast check: If user is already in-memory shadow muted with >= target expiry, avoid repeating DB writes!
     b_str = board_id if isinstance(board_id, str) else None
-    if is_user_in_memory_shadow_muted(user_id, b_str, now_ts=now_ts):
+    is_multi_target = (board_id == 'ALL' or isinstance(board_id, (list, set, tuple)))
+    effective_dur = float(duration_seconds or 1200.0) if is_multi_target else min(1800.0, float(duration_seconds or 1200.0))
+    target_exp = now_ts + effective_dur
+    if b_str and is_user_in_memory_shadow_muted(user_id, b_str, now_ts=now_ts):
         existing_exp = _in_memory_shadow_muted_users.get(user_id) or (
             _in_memory_shadow_muted_users.get((user_id, b_str)) if b_str else None
         )
-        if existing_exp and existing_exp > now_ts:
+        if existing_exp and existing_exp > now_ts and existing_exp >= target_exp - 1.0:
             return existing_exp
 
     # Check multi-board mute
@@ -2073,8 +2122,8 @@ def normalize_wall_text(text: str) -> str:
 
 
 RE_BEGGAR_PHRASES = re.compile(
-    r'(?:(?:нужна|прошу|ищу|помогите|сбор|скиньте|подайте|задонатьте)\s+.{1,100}?(?:на\s+еду|с\s+едой|на\s+хлеб|денег|рублей|рубл|копеечк|на\s+проживание|выжить|покушать|на\s+проезд)|'
-    r'(?:помощь\s+с\s+едой|сбор\s+средств|непростой\s+период|тяжелый\s+период|буду\s+искренне\s+благодарен\s+любой\s+поддержк)|'
+    r'(?:(?:нужна|прошу|ищу|помогите|сбор|скиньте|подайте|задонатьте)\s+.{1,100}?(?:на\s+еду|с\s+едой|на\s+хлеб|денег|рублей|рубл|копеечк|на\s+проживание|выжить|покушать|поесть|продуктов|на\s+проезд)|'
+    r'(?:помощь\s+с\s+едой|сбор\s+средств|непростой\s+период|тяжелый\s+период|буду\s+(?:искренне|очень)\s+благодарен(?:\s+любой\s+поддержк|\s+всем)|продуктов\s+(?:практически\s+|совсем\s+|почти\s+)?нет|с\s+деньгами\s+(?:совсем\s+|очень\s+)?(?:тяжело|туго|плохо)|купить\s+(?:себе\s+)?(?:что-?нибудь\s+)?поесть)|'
     r'(?:(?:nuzhna|proshu|pomogite|sbor|skinte|podate)\s+.{1,100}?(?:s\s+edoy|na\s+edu|na\s+khleb|deneg|rubley|vyzhit|pokushat))|'
     r'(?:pomoshch\s+s\s+edoy|sbor\s+sredstv|neprostoy\s+period|tyazhelyy\s+period|budu\s+iskrenne\s+blagodaren))'
 )
@@ -2095,6 +2144,7 @@ def check_beggar_phishing_spam(text: str) -> Tuple[bool, str]:
 
     norm = unicodedata.normalize('NFKC', text)
     norm = RE_ZERO_WIDTH.sub('', norm).lower()
+    norm = re.sub(r'\s+', ' ', norm)
 
     # Short-circuit check using precompiled regex
     if not RE_BEGGAR_PHRASES.search(norm):
@@ -2135,6 +2185,16 @@ def check_text_copro_flood(text: str) -> Tuple[bool, str]:
     return False, ""
 
 
+def _wall_entry_matches(norm_cur: str, prev_norm: str) -> bool:
+    if prev_norm == norm_cur:
+        return True
+    max_len = max(len(prev_norm), len(norm_cur))
+    if max_len > 0 and abs(len(prev_norm) - len(norm_cur)) / max_len <= 0.15:
+        if difflib.SequenceMatcher(None, norm_cur[:250], prev_norm[:250]).ratio() >= 0.85:
+            return True
+    return False
+
+
 def check_sybil_and_wall_of_text_raid(
     user_id: int,
     board_id: str,
@@ -2155,16 +2215,28 @@ def check_sybil_and_wall_of_text_raid(
       textually, so counting it punished legit repost/reply mechanics as a
       Sybil raid ("повторяю чужое = спамлю").
     - REPLIES quoting another user's long text are not a different-user
-      Sybil hit either (quote-reply is normal board behaviour); same-user
+      Sybil hit either (quote-reply is normal board behaviour), and replies
+      never overwrite original authorship for Sybil attribution; same-user
       repeat/cross-board blast counting still applies to replies.
+    - Blocked hits are NEVER appended to the tracker so a blocked copycat
+      cannot hijack authorship and frame the original author.
     """
     if is_forward:
         return False, "", 0
+    try:
+        from bot_helpers import is_admin
+        if user_id and is_admin(user_id, board_id):
+            return False, "", 0
+    except Exception:
+        pass
     if not text or len(text.strip()) < WALL_OF_TEXT_MIN_LEN:
         return False, "", 0
 
-    now = now_ts or time.time()
-    norm_cur = normalize_wall_text(text)
+    now = now_ts if now_ts is not None else time.time()
+    clean_text = RE_REPLY_QUOTE_PREFIX.sub('', text).strip()
+    if not clean_text or len(clean_text) < WALL_OF_TEXT_MIN_LEN:
+        return False, "", 0
+    norm_cur = normalize_wall_text(clean_text)
     if len(norm_cur) < 70:
         return False, "", 0
 
@@ -2172,39 +2244,37 @@ def check_sybil_and_wall_of_text_raid(
     while _board_recent_wall_of_texts and (now - _board_recent_wall_of_texts[0][0] > SYBIL_RAID_WINDOW_SEC):
         _board_recent_wall_of_texts.popleft()
 
+    # 1. Double-tap protection first (same user, <= 3 seconds apart) so older entries never shadow a retry
+    for entry in reversed(_board_recent_wall_of_texts):
+        prev_ts, prev_uid, prev_norm = entry[0], entry[1], entry[3]
+        if now - prev_ts > 3.0:
+            break
+        if prev_uid == user_id and _wall_entry_matches(norm_cur, prev_norm):
+            return True, "double_tap_drop", 0
+
     user_repeat_count = 0
-    for prev_ts, prev_uid, prev_bid, prev_norm, prev_raw in _board_recent_wall_of_texts:
-        is_match = False
-        if prev_norm == norm_cur:
-            is_match = True
-        elif abs(len(prev_norm) - len(norm_cur)) / max(len(prev_norm), len(norm_cur)) <= 0.15:
-            if difflib.SequenceMatcher(None, norm_cur[:250], prev_norm[:250]).ratio() >= 0.85:
-                is_match = True
+    for entry in _board_recent_wall_of_texts:
+        prev_ts, prev_uid, prev_bid, prev_norm = entry[0], entry[1], entry[2], entry[3]
+        prev_is_reply = entry[5] if len(entry) > 5 else False
+        if not _wall_entry_matches(norm_cur, prev_norm):
+            continue
 
-        if is_match:
-            # 1. Double-tap protection (same user, <= 3 seconds apart)
-            if prev_uid == user_id and now - prev_ts <= 3.0:
-                return True, "double_tap_drop", 0
+        # 2. Sybil Raid (different user, same wall of text within 30 min)
+        # Replies quoting someone else's text are exempt from this hit and cannot act as Sybil source.
+        if not prev_is_reply and prev_uid != user_id and not is_reply and now - prev_ts <= SYBIL_RAID_WINDOW_SEC:
+            return True, f"Сетка ботов / Sybil Raid: дубль длинного текста от пользователя {prev_uid}", 86400
 
-            # 2. Sybil Raid (different user, same wall of text within 30 min)
-            # Replies quoting someone else's text are exempt from this hit.
-            if prev_uid != user_id and not is_reply and now - prev_ts <= SYBIL_RAID_WINDOW_SEC:
-                _board_recent_wall_of_texts.append((now, user_id, board_id, norm_cur, text[:60]))
-                return True, f"Сетка ботов / Sybil Raid: дубль длинного текста от пользователя {prev_uid}", 86400
+        # 3. Cross-board fast blast (same user, different board within 5 min)
+        if prev_uid == user_id and prev_bid != board_id and now - prev_ts <= CROSS_BOARD_FAST_SEC:
+            return True, f"Веерный спам длинной пастой по доскам (/{prev_bid}/ -> /{board_id}/)", 3600
 
-            # 3. Cross-board fast blast (same user, different board within 5 min)
-            if prev_uid == user_id and prev_bid != board_id and now - prev_ts <= CROSS_BOARD_FAST_SEC:
-                _board_recent_wall_of_texts.append((now, user_id, board_id, norm_cur, text[:60]))
-                return True, f"Веерный спам длинной пастой по доскам (/{prev_bid}/ -> /{board_id}/)", 3600
-
-            if prev_uid == user_id and now - prev_ts <= 900.0:
-                user_repeat_count += 1
+        if prev_uid == user_id and now - prev_ts <= 900.0:
+            user_repeat_count += 1
 
     if user_repeat_count >= 2:
-        _board_recent_wall_of_texts.append((now, user_id, board_id, norm_cur, text[:60]))
         return True, "Повторный спам длинной пастой (3+ за 15 мин)", 1800
 
-    _board_recent_wall_of_texts.append((now, user_id, board_id, norm_cur, text[:60]))
+    _board_recent_wall_of_texts.append((now, user_id, board_id, norm_cur, text[:60], is_reply))
     return False, "", 0
 
 def calculate_dynamic_spam_mute_duration(
@@ -2564,6 +2634,12 @@ def check_short_gibberish_flood(
         return False, "", 0
 
     try:
+        from bot_helpers import is_admin
+        if is_admin(user_id, 'b'):
+            return False, "", 0
+    except Exception:
+        pass
+    try:
         from site_tgach.admin_config import ADMIN_IDS
         if user_id in ADMIN_IDS:
             return False, "", 0
@@ -2590,21 +2666,10 @@ def check_short_gibberish_flood(
     now = float(now_ts) if now_ts is not None else time.time()
     tracker = _short_gibberish_tracker[user_id]
 
-    if p_count >= 10000:
-        fast_limit = 12
-        slow_limit = 16
-        fast_window = 5.0
-        slow_window = 10.0
-    elif p_count >= 500:
-        fast_limit = 8
-        slow_limit = 12
-        fast_window = 5.0
-        slow_window = 10.0
-    else:
-        fast_limit = SHORT_GIBBERISH_FAST_LIMIT
-        slow_limit = SHORT_GIBBERISH_SLOW_LIMIT
-        fast_window = SHORT_GIBBERISH_FAST_WINDOW
-        slow_window = SHORT_GIBBERISH_SLOW_WINDOW
+    fast_limit = SHORT_GIBBERISH_FAST_LIMIT
+    slow_limit = SHORT_GIBBERISH_SLOW_LIMIT
+    fast_window = SHORT_GIBBERISH_FAST_WINDOW
+    slow_window = SHORT_GIBBERISH_SLOW_WINDOW
 
     # Prune timestamps older than slow_window
     while tracker and (now - tracker[0] > slow_window):
@@ -2772,7 +2837,12 @@ async def evaluate_message_for_autoshadowmute(
 
     # 2. Link / Ad / Scam spam check
     if text_content:
-        is_link_spam, link_reason = check_link_or_ad_spam(user_id, board_id, text_content, now_ts=now, posts_count=posts_count)
+        acc_age_days = None
+        if RE_TG_PROMO.search(text_content) or RE_CONTEXTUAL_AD_PHRASES.search(text_content):
+            acc_age_days = await get_user_account_age_days_async(user_id)
+        is_link_spam, link_reason = check_link_or_ad_spam(
+            user_id, board_id, text_content, now_ts=now, posts_count=posts_count, account_age_days=acc_age_days
+        )
         if is_link_spam:
             from common.database import apply_shadow_mute
             logger.warning(
@@ -2786,10 +2856,11 @@ async def evaluate_message_for_autoshadowmute(
         is_beggar, beggar_reason = check_beggar_phishing_spam(text_content)
         if is_beggar:
             from common.database import apply_shadow_mute
-            logger.warning(
-                f"🚫 [SPAM_FILTER_TRIGGER: BEGGAR_SCAM] user={user_id} board={board_id} reason='{beggar_reason}' duration=86400s"
-            )
             expires_at = await apply_shadow_mute(user_id, board_id, duration_seconds=86400.0, reason=beggar_reason, is_exponential=False)
+            eff_sec = max(0, int(expires_at - now)) if expires_at else 86400
+            logger.warning(
+                f"🚫 [SPAM_FILTER_TRIGGER: BEGGAR_SCAM] user={user_id} board={board_id} reason='{beggar_reason}' effective={eff_sec}s (requested=86400s)"
+            )
             return True, beggar_reason, expires_at
 
     # 2.2. Stop-words consecutive spam check (>2 messages with stop words in 180s -> 1h shadowmute)
@@ -2808,7 +2879,7 @@ async def evaluate_message_for_autoshadowmute(
             )
             return True, sw_reason, expires_at
 
-    # 2.2. Text Copro-Wipe Check (3+ fecal roots in one message)
+    # 2.2. Text Copro-Wipe Check (5+ fecal roots in one message)
     if text_content:
         is_copro_text, copro_reason = check_text_copro_flood(text_content)
         if is_copro_text:
@@ -2829,10 +2900,12 @@ async def evaluate_message_for_autoshadowmute(
                 logger.info(f"👻 [SPAM_FILTER: DOUBLE_TAP_DROP] user={user_id} board={board_id}")
                 return True, "Сетевой дубль сообщения (лаг Telegram)", 0.0
             from common.database import apply_shadow_mute
+            target_scope = 'ALL' if "Веерный спам" in raid_reason else board_id
+            expires_at = await apply_shadow_mute(user_id, target_scope, duration_seconds=float(raid_mute_sec), reason=raid_reason, is_exponential=False)
+            eff_sec = max(0, int(expires_at - now)) if expires_at else raid_mute_sec
             logger.warning(
-                f"🚫 [SPAM_FILTER_TRIGGER: SYBIL_WALL_OF_TEXT] user={user_id} board={board_id} reason='{raid_reason}' duration={raid_mute_sec}s"
+                f"🚫 [SPAM_FILTER_TRIGGER: SYBIL_WALL_OF_TEXT] user={user_id} board={target_scope} reason='{raid_reason}' effective={eff_sec}s (requested={raid_mute_sec}s)"
             )
-            expires_at = await apply_shadow_mute(user_id, board_id, duration_seconds=float(raid_mute_sec), reason=raid_reason, is_exponential=False)
             return True, raid_reason, expires_at
 
     # 3. Cross-board spam check (forwards exempt: reposting a forwarded
@@ -3273,6 +3346,16 @@ def prune_stale_spam_filter_state(now_ts: float | None = None) -> dict[str, int]
     except Exception as e:
         logger.debug(f"Stage 16 board_data_shadow_mutes error: {e}")
         pruned["board_data_shadow_mutes"] = 0
+
+    # 17. _user_account_age_cache TTL pruning
+    try:
+        stale_age = [uid for uid, (ts, _) in list(_user_account_age_cache.items()) if now - ts > USER_ACCOUNT_AGE_CACHE_TTL]
+        for uid in stale_age:
+            _user_account_age_cache.pop(uid, None)
+        pruned["_user_account_age_cache"] = len(stale_age)
+    except Exception as e:
+        logger.debug(f"Stage 17 _user_account_age_cache error: {e}")
+        pruned["_user_account_age_cache"] = 0
 
     return pruned
 

@@ -1176,6 +1176,10 @@ async def handle_snitch_callback(callback: types.CallbackQuery):
         await safe_callback_answer(callback, "⚠️ Неверный ID нарушителя", show_alert=True)
         return
 
+    if target_id <= 0:
+        await safe_callback_answer(callback, "⚠️ Невозможно применить к анонимному пользователю сайта (author_id=0)", show_alert=True)
+        return
+
     board_id = parts[3] or 'b'
 
     admin_id = callback.from_user.id
@@ -1189,7 +1193,15 @@ async def handle_snitch_callback(callback: types.CallbackQuery):
     action_title = ""
     alert_feedback = ""
 
-    if action == "ban":
+    mute_presets = {
+        "mute1h": (3600, "snitch_confirmed_mute_1h", "Выдал шедоумут 1ч", "Шедоумут на 1 час выдан на всех досках"),
+        "mute": (86400, "snitch_confirmed_mute_24h", "Подтвердил мут 24ч", "Шедоумут на 24 часа подтверждён на всех досках"),
+        "mute24h": (86400, "snitch_confirmed_mute_24h", "Подтвердил мут 24ч", "Шедоумут на 24 часа подтверждён на всех досках"),
+        "mute7d": (7 * 86400, "snitch_confirmed_mute_7d", "Выдал шедоумут 7д", "Шедоумут на 7 дней выдан на всех досках"),
+    }
+
+    if action in ("burn30d", "ban"):
+        from common.spam_filter import apply_shadow_mute_multi_boards
         deleted_count = 0
         try:
             from post_helpers import delete_user_posts
@@ -1197,33 +1209,34 @@ async def handle_snitch_callback(callback: types.CallbackQuery):
         except Exception as del_err:
             logger.warning(f"[Auto-Snitch] Failed to delete user posts for {target_id}: {del_err}")
 
-        await update_user_status(target_id, board_id, 'banned')
-        async with storage_lock:
-            for b in BOARDS:
-                b_data = board_data.get(b)
-                if b_data and 'users' in b_data:
-                    b_data['users']['banned'].add(target_id)
-                    b_data['users']['active'].discard(target_id)
+        duration = 30 * 86400  # 30 дней шедоумут (без бана)
+        await apply_shadow_mute_multi_boards(
+            user_id=target_id,
+            board_ids=list(BOARDS),
+            duration_seconds=duration,
+            reason="snitch_burn_shadow_30d"
+        )
+        await log_global_event('bot', f"🔥 SNITCH BURN+MUTE 30D: Мод {admin_id} снёс {deleted_count} пст и выдал шедоумут 30д нарушителю {target_id} на всех досках")
+        action_title = "Сжёг посты и выдал мут 30д"
+        alert_feedback = f"Снесено постов: {deleted_count}, выдан шедоумут на 30 дней"
 
-        await log_global_event('bot', f"🔥 SNITCH BAN: Мод {admin_id} сжёг и забанил нарушителя {target_id} на /{board_id}/ (снесено {deleted_count} пст)")
-        action_title = "Сжёг и забанил"
-        alert_feedback = f"Нарушитель забанен, снесено постов: {deleted_count}"
-
-    elif action == "mute":
-        from common.database import update_shadow_mute
-        duration = 86400  # 24 часа
-        for b in BOARDS:
-            await update_shadow_mute(user_id=target_id, board_id=b, duration_seconds=duration, reason="snitch_confirmed_mute_24h")
-        await log_global_event('bot', f"👻 SNITCH MUTE: Мод {admin_id} подтвердил мут 24ч для {target_id} на всех досках")
-        action_title = "Подтвердил мут 24ч"
-        alert_feedback = "Шедоумут на 24 часа подтверждён на всех досках"
+    elif action in mute_presets:
+        from common.spam_filter import apply_shadow_mute_multi_boards
+        duration, reason_tag, action_title, alert_feedback = mute_presets[action]
+        await apply_shadow_mute_multi_boards(
+            user_id=target_id,
+            board_ids=list(BOARDS),
+            duration_seconds=duration,
+            reason=reason_tag
+        )
+        await log_global_event('bot', f"👻 SNITCH MUTE ({duration}s): Мод {admin_id} — {action_title} для {target_id} на всех досках")
 
     elif action == "media":
         from common.db_pool import get_pool, db_transaction
         db = await get_pool()
         async with db_transaction(db):
             await db.execute(
-                "UPDATE Users SET shadow_ban_media = 1, nsfw_spoiler = 1 WHERE user_id = ?",
+                "UPDATE Users SET shadow_ban_media = 1 WHERE user_id = ?",
                 (target_id,)
             )
         for b in BOARDS:
@@ -1235,16 +1248,16 @@ async def handle_snitch_callback(callback: types.CallbackQuery):
         alert_feedback = "Медиа навсегда запрещены для нарушителя"
 
     elif action == "pardon":
-        from common.database import update_shadow_mute, add_or_activate_user, remove_global_mute
+        from common.database import add_or_activate_user, remove_global_mute
+        from common.spam_filter import clear_in_memory_shadow_mutes
         from extreme_defense_engine import clear_user_extreme_strikes
         from common.db_pool import get_pool, db_transaction
 
-        # 1. Снимаем глобальный мут и муты со всех досок
+        # 1. Снимаем глобальный мут, кэш быстрого фильтра и муты со всех досок
+        clear_in_memory_shadow_mutes(target_id)
         await remove_global_mute(target_id)
-        for b in BOARDS:
-            await update_shadow_mute(user_id=target_id, board_id=b, expires_at=0)
 
-        # 2. Разбаниваем и размучиваем во всех кэшах в памяти
+        # 2. Снимаем теневые ограничения во всех кэшах в памяти
         async with storage_lock:
             for b in list(BOARDS) + ['ALL']:
                 b_data = board_data.get(b)
@@ -1259,12 +1272,17 @@ async def handle_snitch_callback(callback: types.CallbackQuery):
                     u_set = b_data.get('user_settings', {}).get(target_id)
                     if u_set:
                         u_set['shadow_media'] = False
+                        u_set['shadow_gif'] = False
+                        u_set['shadow_sticker'] = False
         await add_or_activate_user(target_id, board_id)
 
-        # 3. В транзакции SQLite сбрасываем cursed_until = 0, shadow_ban_media = 0
+        # 3. В транзакции SQLite сбрасываем cursed_until = 0 и теневые запреты медиа/гиф/стикеров
         db = await get_pool()
         async with db_transaction(db):
-            await db.execute("UPDATE Users SET cursed_until = 0, shadow_ban_media = 0 WHERE user_id = ?", (target_id,))
+            await db.execute(
+                "UPDATE Users SET cursed_until = 0, shadow_ban_media = 0, shadow_ban_gif = 0, shadow_ban_sticker = 0, nsfw_spoiler = 0 WHERE user_id = ?",
+                (target_id,)
+            )
 
         # 4. Снимаем народный мут (votemute) и очищаем unbribable_votemute_until со всех досок
         try:
@@ -1274,8 +1292,8 @@ async def handle_snitch_callback(callback: types.CallbackQuery):
         except Exception as vm_pardon_err:
             logger.warning(f"Error lifting votemute in snitch pardon: {vm_pardon_err}")
 
-        # 5. Очищаем страйки экстремального контента
-        await clear_user_extreme_strikes(target_id, board_id)
+        # 5. Очищаем страйки экстремального контента по всем доскам
+        await clear_user_extreme_strikes(target_id, 'ALL')
         await log_global_event('bot', f"🔓 SNITCH PARDON: Мод {admin_id} оправдал и размутил {target_id}")
         action_title = "Оправдал и размутил (Ложная тревога)"
         alert_feedback = "Пользователь оправдан, муты сняты, медиа разблокированы"

@@ -55,6 +55,8 @@ import shared_state
 
 class TestAutoShadowmuteAndBayans(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        from common.spam_filter import clear_in_memory_shadow_mutes
+        clear_in_memory_shadow_mutes()
         _bayan_tracker.clear()
         _bayan_mute_count.clear()
         _bayan_mute_last_ts.clear()
@@ -79,14 +81,16 @@ class TestAutoShadowmuteAndBayans(unittest.IsolatedAsyncioTestCase):
         }
 
     def tearDown(self):
+        from common.spam_filter import clear_in_memory_shadow_mutes
+        clear_in_memory_shadow_mutes()
         common.config.ADMIN_IDS.discard(self.admin_id)
         site_tgach.admin_config.ADMIN_IDS.discard(self.admin_id)
         reset_repost_tracker()
 
     async def test_three_bayans_in_three_minutes_triggers_twenty_min_mute(self):
-        """3 bayans within 180s must trigger exactly 20 minutes (1200s) shadowmute."""
+        """3 bayans (>=80 chars) within 180s must trigger exactly 20 minutes (1200s) shadowmute."""
         base_time = 1000000.0
-        text = "Это совершенно одинаковый тестовый текст баяна"
+        text = "Это достаточно длинный тестовый текст баяна для проверки порога восемьдесят символов на доске."
 
         # 1st post -> recorded, no mute
         is_mute, dur = check_bayan(self.user_id, content=text, msg_type="text", board_id=self.board_id, now_ts=base_time)
@@ -124,7 +128,7 @@ class TestAutoShadowmuteAndBayans(unittest.IsolatedAsyncioTestCase):
     async def test_exponential_shadowmute_escalation_on_repeated_bayan(self):
         """Repeatedly triggering bayan mute escalates up to 30 min (1800s) cap: 1200 -> 1800 -> 1800."""
         base_time = 1000000.0
-        text = "Баян для проверки экспоненциального роста мута"
+        text = "Длинный баян для проверки экспоненциального роста длительности теневого мута на имиджборде."
 
         # 1st strike (3 bayans): 1200s (20m)
         check_bayan(self.user_id, content=text, msg_type="text", board_id=self.board_id, now_ts=base_time)
@@ -162,10 +166,10 @@ class TestAutoShadowmuteAndBayans(unittest.IsolatedAsyncioTestCase):
             self.assertAlmostEqual(cur_exp, initial_exp, delta=1.0)
 
     async def test_bayan_detection_fuzzy_text(self):
-        """Fuzzy text similarity >= 85% must be detected as a duplicate."""
+        """Fuzzy text similarity >= 85% (for >=80 char posts) must be detected as a duplicate."""
         base_time = 1000000.0
-        t1 = "Привет всем двачерам, как ваши дела сегодня вечером?"
-        t2 = "Привет всем двачерам, как ваши дела сегодня вечером!"
+        t1 = "Привет всем двачерам, как ваши дела сегодня вечером и что нового произошло в треде за этот день?"
+        t2 = "Привет всем двачерам, как ваши дела сегодня вечером и что нового произошло в треде за этот день!"
 
         check_bayan(self.user_id, content=t1, msg_type="text", board_id=self.board_id, now_ts=base_time)
         is_dup, reason = is_bayan(self.user_id, self.board_id, content=t2, msg_type="text", now_ts=base_time + 10.0)
@@ -217,15 +221,15 @@ class TestAutoShadowmuteAndBayans(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(res3)
 
     async def test_link_and_ad_spam_detection(self):
-        """Telegram links and casino mentions are allowed; phone dox leaks must trigger spam."""
+        """Telegram invite links and phone dox leaks are blocked; casino mentions and archive links are allowed."""
         now = 1000000.0
 
-        # Telegram links are allowed
+        # Telegram invite links are blocked for non-admins (RE_TG_INVITE)
         is_sp, r = check_link_or_ad_spam(self.user_id, self.board_id, "Вступайте в чат t.me/+AbCdEfGhIjKl", now_ts=now)
-        self.assertFalse(is_sp)
+        self.assertTrue(is_sp)
 
         is_sp, r = check_link_or_ad_spam(self.user_id, self.board_id, "Конфа тут: t.me/joinchat/xyz12345", now_ts=now)
-        self.assertFalse(is_sp)
+        self.assertTrue(is_sp)
 
         # Casino / brand mentions are allowed (no mute for mere words without scam)
         is_sp, r = check_link_or_ad_spam(self.user_id, self.board_id, "Поднимай бабло в 1win и казино вулкан вавада", now_ts=now)
