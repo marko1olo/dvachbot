@@ -101,3 +101,30 @@ assets/banners/.compressed/
 .mem_*.json
 combat_cooldowns.json
 
+# Local analysis artifacts and runtime state — never commit (raw user IDs / tokens)
+*_profile.md
+_reports/
+Docs/AUDIT_*.md
+_archive/latest_posts*.json
+_archive/found_posts.json
+_archive/analysis_out.json
+_archive/audit_report.json
+_archive/debug_sets.json
+_archive/recent_logs.json
+_archive/recent_mutes.json
+_archive/feedback_analysis.json
+_archive/all_complaints.txt
+_archive/filtered_posts.txt
+_archive/ORIGINAL_REQUEST.md
+_archive/SUMMARIZATION_MODELS_REPORT.md
+_archive/svg_search.json
+_archive/extract_latest_posts.py
+_archive/print_filtered.py
+_archive/search_main.py
+data/last_24h_posts.json
+data/keys_status.txt
+data/telegraph_token.txt
+data/reaction_broadcast_state.json
+thread_user_states.json
+thread_threads.json
+

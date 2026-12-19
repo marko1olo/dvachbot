@@ -1,6 +1,6 @@
 import os
 
-for root, dirs, files in os.walk('C:/Users/danat/Desktop/dvachbot'):
+for root, dirs, files in os.walk('.'):
     if 'venv' in root or '.git' in root: continue
     for file in files:
         if file.endswith('.py'):
