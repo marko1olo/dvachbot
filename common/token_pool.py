@@ -197,9 +197,10 @@ class TokenRotator:
         until = time.time() + float(duration)
         with self._lock:
             if model:
-                self._model_cooldown_until[(clean, str(model))] = until
+                km = (clean, str(model))
+                self._model_cooldown_until[km] = max(self._model_cooldown_until.get(km, 0.0), until)
             else:
-                self._cooldown_until[clean] = until
+                self._cooldown_until[clean] = max(self._cooldown_until.get(clean, 0.0), until)
 
     def get_token(self, model: str | None = None) -> str | None:
         """

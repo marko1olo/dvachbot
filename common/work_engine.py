@@ -1943,7 +1943,7 @@ def format_vacancy_dossier(
     if equipped_head == "hat_crown" and job_id in ["courier", "deputy", "scam", "escort_sugar", "abu_consigliere", "shadow_oligarch", "cam_model", "deep_state_operator", "cheburnet_leviathan", "zog_chairman", "dvach_creator"]:
         gear_mult += 0.20
         active_synergies.append("👑 Корона (+20%)")
-    if equipped_face in ["face_wasserman_glasses", "face_thug_glasses"] and job_id in ["captcha", "it_freelance", "spy", "crypto_wiper", "crypto_cartel", "propaganda_troll", "matrix_architect", "mod_b", "deep_state_operator", "cheburnet_leviathan", "zog_chairman", "dvach_creator"]:
+    if equipped_face == "face_wasserman_glasses" and job_id in ["captcha", "it_freelance", "spy", "crypto_wiper", "crypto_cartel", "propaganda_troll", "matrix_architect", "mod_b", "deep_state_operator", "cheburnet_leviathan", "zog_chairman", "dvach_creator"]:
         gear_mult += 0.15
         active_synergies.append("👓 Очки (+15%)")
 
@@ -2241,37 +2241,42 @@ def execute_job_action(
             except Exception:
                 pass
 
-        # Calculate Salary Multiplier from Gear & Sets
+        # Calculate Salary Multiplier from Gear & Sets (aligned with wardrobe_engine.py SSOT)
         salary_mult = 1.0
         buff_notes = []
 
-        # Individual Gear Buffs
-        if torso == "body_wasserman":
-            salary_mult += 0.25
-            buff_notes.append("🦺 Жилетка Вассермана: +25% ЗП")
-        if head == "hat_crown" and job_id in ["courier", "deputy", "scam", "escort_sugar", "abu_consigliere", "shadow_oligarch", "cam_model", "deep_state_operator", "cheburnet_leviathan", "zog_chairman", "dvach_creator"]:
-            salary_mult += 0.20
-            buff_notes.append("👑 Корона: +20% чаевых")
-        if face in ["face_wasserman_glasses", "face_thug_glasses"] and job_id in ["captcha", "it_freelance", "spy", "crypto_wiper", "crypto_cartel", "propaganda_troll", "matrix_architect", "mod_b", "deep_state_operator", "cheburnet_leviathan", "zog_chairman", "dvach_creator"]:
-            salary_mult += 0.15
-            buff_notes.append("👓 Очки Интеллекта: +15% ЗП")
-
-        # Set Bonuses
         try:
             from wardrobe_engine import get_active_set_bonus
             active_set = get_active_set_bonus(current_items)
-            if active_set:
-                if active_set.get("id") in ["set_wasserman", "set_onotole"]:
-                    salary_mult += 0.40
-                    buff_notes.append("🦺 Сет Онотоле: +40% ЗП")
-                elif active_set.get("id") in ["set_gop_skuf", "set_skuf"]:
-                    salary_mult += 0.35
-                    buff_notes.append("🍺 Сет Сыча: +35% получки")
-                elif active_set.get("id") == "set_neo":
-                    salary_mult += 0.25
-                    buff_notes.append("😎 Сет Нео: +25% ЗП")
         except Exception:
             active_set = None
+
+        active_set_id = active_set.get("id") if isinstance(active_set, dict) else None
+        has_wasserman_set = active_set_id in ("set_wasserman", "set_onotole")
+
+        # Individual Gear Buffs (avoid double-stacking Wasserman pieces with set_wasserman)
+        if has_wasserman_set:
+            salary_mult += 0.40
+            buff_notes.append("🦺 Сет Онотоле: +40% ЗП")
+        else:
+            if torso == "body_wasserman":
+                salary_mult += 0.25
+                buff_notes.append("🦺 Жилетка Вассермана: +25% ЗП")
+            if face == "face_wasserman_glasses" and job_id in ["captcha", "it_freelance", "spy", "crypto_wiper", "crypto_cartel", "propaganda_troll", "matrix_architect", "mod_b", "deep_state_operator", "cheburnet_leviathan", "zog_chairman", "dvach_creator"]:
+                salary_mult += 0.15
+                buff_notes.append("👓 Очки Интеллекта: +15% ЗП")
+
+        if head == "hat_crown" and job_id in ["courier", "deputy", "scam", "escort_sugar", "abu_consigliere", "shadow_oligarch", "cam_model", "deep_state_operator", "cheburnet_leviathan", "zog_chairman", "dvach_creator"]:
+            salary_mult += 0.20
+            buff_notes.append("👑 Корона: +20% чаевых")
+
+        # Other Set Bonuses
+        if active_set_id in ("set_gop_skuf", "set_skuf"):
+            salary_mult += 0.35
+            buff_notes.append("🍺 Сет Сыча: +35% получки")
+        elif active_set_id == "set_neo":
+            salary_mult += 0.25
+            buff_notes.append("😎 Сет Нео: +25% ЗП")
 
         # Night Shift Multiplier (x1.5 from 00:00 to 07:00 MSK)
         if is_night_shift_active(now):

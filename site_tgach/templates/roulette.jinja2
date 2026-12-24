@@ -226,7 +226,7 @@
         </div>
     </div>
     <!-- Подключаем основной JS (там будет менеджер) -->
-    <script src="/static/js/main.min.js?v=10.3"></script>
+    <script src="/static/js/main.min.js?v={{ static_version }}"></script>
     <script>
     const FilterManager = {
         key: 'tgach_tv_filter',
@@ -287,6 +287,11 @@
             
             // Сбрасываем кэш прелоада и грузим новое видео
             if (window.RouletteManager) {
+                if (window.RouletteManager._skipTimer) {
+                    clearTimeout(window.RouletteManager._skipTimer);
+                    window.RouletteManager._skipTimer = null;
+                }
+                window.RouletteManager.errorCount = 0;
                 window.RouletteManager.isLoading = false;
                 window.RouletteManager.nextVideoData = null;
                 window.RouletteManager.preloadBuffer = []; // Очищаем новый буфер

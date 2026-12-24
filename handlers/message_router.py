@@ -32,9 +32,10 @@ from common.html_utils import escape_html
 from common.text_utils import clean_html_tags, sanitize_html
 from common.database import (
     get_post_by_num, update_post_content, get_pool, get_max_post_num,
-    add_or_activate_user, deduct_user_global_balance, find_post_by_file_id
+    add_or_activate_user, deduct_user_global_balance, find_post_by_file_id,
+    record_user_transaction,
 )
-from common.db_pool import db_lock, LazyLock
+from common.db_pool import db_lock, db_transaction, LazyLock
 from common.forward_utils import is_forward_message, is_forwarded_from_bot, contains_board_post_header, format_forwarded_quote
 from post_helpers import _quote_info_from_content
 from shared_state import *
@@ -49,7 +50,13 @@ from shared_state import (
 )
 
 from common.task_manager import spawn_task
+from common.anon_identity import get_anon_id
 from delivery_manager import execute_delayed_edit, complete_media_group_after_delay
+
+# Bounded per-(author_id, board_id) accumulators used as fallback for real 5-event DM totals
+# when UserTransactions is unavailable in minimal test databases.
+_REACTION_REWARD_BATCH_SUMS: Dict[Tuple[int, str], int] = {}
+_REACTION_PENALTY_BATCH_SUMS: Dict[Tuple[int, str], int] = {}
 from broadcaster import send_message_to_users
 from post_helpers import format_header, format_thread_post_header
 from common.thread_manager import get_thread_info
@@ -1145,13 +1152,9 @@ async def handle_message_reaction(
                     elif is_new_neutral:
                         new_type = 'neutral'
 
-                    prev_type = paid_reactors.get(user_id)
-
-                    if new_type is None:
-                        # Реакция снята полностью
-                        paid_reactors.pop(user_id, None)
-                    elif prev_type != new_type:
-                        # Новый тип реакции
+                    # Защита от фарма add->remove->add и переключения like<->neutral<->dislike:
+                    # каждый реактор может быть учтён экономически не более 1 раза на пост.
+                    if new_type is not None and user_id not in paid_reactors:
                         paid_reactors[user_id] = new_type
                         action = new_type
 
@@ -1170,135 +1173,231 @@ async def handle_message_reaction(
                                 _daily_mimic_author_rewards[author_id].append(now_ts)
 
                 if action is not None:
-                    async with db_lock:
-                        db = await get_pool()
+                    reactor_tag = get_anon_id(user_id)
+                    dedup_marker = f"пост #{post_num} [{reactor_tag}]"
+                    pending_dm_notif: Optional[Tuple[Any, int, str]] = None
+                    db = await get_pool()
 
-                    if action == 'like':
-                        # Награда за качественный пост (сопоставимо со сменами работы 150-450 ₪):
-                        # 75% случаев: 150-300 ₪
-                        # 20% случаев: 320-500 ₪ (годный контент / жирный лайк)
-                        # 5% случаев: 550-850 ₪ (святая база / джекпот)
-                        roll_like = random.random()
-                        if roll_like < 0.75:
-                            reward_amount = random.randint(150, 300)
-                        elif roll_like < 0.95:
-                            reward_amount = random.randint(320, 500)
-                        else:
-                            reward_amount = random.randint(550, 850)
+                    async with db_transaction(db):
+                        already_paid_in_db = False
+                        try:
+                            async with db.execute(
+                                """
+                                SELECT description FROM UserTransactions
+                                WHERE user_id = ?
+                                  AND category IN ('reaction_bonus', 'reaction_penalty')
+                                  AND description LIKE ?
+                                LIMIT 1
+                                """,
+                                (author_id, f"%{dedup_marker}%"),
+                            ) as c_dup:
+                                dup_row = await c_dup.fetchone()
+                                if dup_row and isinstance(dup_row[0], str) and dedup_marker in dup_row[0]:
+                                    already_paid_in_db = True
+                        except Exception:
+                            already_paid_in_db = False
 
-                        await db.execute(
-                            """
-                            INSERT INTO Users (user_id, board_id, balance, reaction_reward_counter) 
-                            VALUES (?, ?, ?, 1) 
-                            ON CONFLICT(user_id, board_id) DO UPDATE SET 
-                            balance = balance + ?, 
-                            reaction_reward_counter = COALESCE(reaction_reward_counter, 0) + 1
-                            """,
-                            (author_id, board_id, reward_amount, reward_amount)
-                        )
+                        if not already_paid_in_db:
+                            if action == 'like':
+                                # Награда за качественный пост (сопоставимо со сменами работы 150-450 ₪):
+                                # 75% случаев: 150-300 ₪
+                                # 20% случаев: 320-500 ₪ (годный контент / жирный лайк)
+                                # 5% случаев: 550-850 ₪ (святая база / джекпот)
+                                roll_like = random.random()
+                                if roll_like < 0.75:
+                                    reward_amount = random.randint(150, 300)
+                                elif roll_like < 0.95:
+                                    reward_amount = random.randint(320, 500)
+                                else:
+                                    reward_amount = random.randint(550, 850)
 
-                        # Проверяем счетчик наград для отправки уведомления (каждые 5 лайков)
-                        async with db.execute(
-                            "SELECT reaction_reward_counter FROM Users WHERE user_id = ? AND board_id = ?",
-                            (author_id, board_id)
-                        ) as c:
-                            row = await c.fetchone()
+                                await db.execute(
+                                    """
+                                    INSERT INTO Users (user_id, board_id, balance, reaction_reward_counter) 
+                                    VALUES (?, ?, ?, 1) 
+                                    ON CONFLICT(user_id, board_id) DO UPDATE SET 
+                                    balance = balance + ?, 
+                                    reaction_reward_counter = COALESCE(reaction_reward_counter, 0) + 1
+                                    """,
+                                    (author_id, board_id, reward_amount, reward_amount)
+                                )
+                                await record_user_transaction(
+                                    db,
+                                    author_id,
+                                    reward_amount,
+                                    "reaction_bonus",
+                                    f"Бонус за лайк на {dedup_marker}",
+                                )
+                                batch_key = (author_id, board_id)
+                                if len(_REACTION_REWARD_BATCH_SUMS) > 10000 and batch_key not in _REACTION_REWARD_BATCH_SUMS:
+                                    _REACTION_REWARD_BATCH_SUMS.pop(next(iter(_REACTION_REWARD_BATCH_SUMS)), None)
+                                _REACTION_REWARD_BATCH_SUMS[batch_key] = _REACTION_REWARD_BATCH_SUMS.get(batch_key, 0) + reward_amount
 
-                        if row and row[0] and row[0] >= 5:
-                            await db.execute(
-                                "UPDATE Users SET reaction_reward_counter = 0 WHERE user_id = ? AND board_id = ?",
-                                (author_id, board_id)
-                            )
+                                # Проверяем счетчик наград для отправки уведомления (каждые 5 лайков)
+                                async with db.execute(
+                                    "SELECT reaction_reward_counter FROM Users WHERE user_id = ? AND board_id = ?",
+                                    (author_id, board_id)
+                                ) as c:
+                                    row = await c.fetchone()
 
-                            async with db.execute("SELECT SUM(balance) FROM Users WHERE user_id = ?", (author_id,)) as c_sum:
-                                sum_row = await c_sum.fetchone()
-                                global_balance = sum_row[0] if sum_row and sum_row[0] else 0
-
-                            if random.random() < 0.5:
-                                # Совокупный куш за 5 качественных реакций
-                                display_reward = random.randint(1000, 2200)
-                                notif_tpl = random.choice(EARNING_NOTIFICATIONS)
-                                notif_text = notif_tpl.format(amount=display_reward, balance=int(global_balance)).replace("RUB", "₪").replace("₽", "₪")
-                                final_bot = bot_instance if bot_instance else reaction.bot
-                                spawn_task(_send_notification_quietly(final_bot, author_id, notif_text))
-
-                    elif action == 'dislike':
-                        # Штраф за дизлайк/сажу (мотивирует не шитпостить):
-                        # 80% случаев: 75-175 ₪
-                        # 20% случаев: 200-320 ₪ (закидали тухлыми помидорами)
-                        if random.random() < 0.80:
-                            penalty_amount = random.randint(75, 175)
-                        else:
-                            penalty_amount = random.randint(200, 320)
-
-                        if is_virtual_mimic:
-                            # Soft overdraft protection: do not deduct penalty if user has zero or negative balance
-                            async with db.execute("SELECT balance FROM Users WHERE user_id = ? AND board_id = ?", (author_id, board_id)) as cur_bal:
-                                bal_row = await cur_bal.fetchone()
-                                current_bal = bal_row[0] if bal_row and bal_row[0] else 0
-                            if current_bal <= 0:
-                                penalty_amount = 0
-                            else:
-                                penalty_amount = min(penalty_amount, current_bal)
-
-                        if penalty_amount > 0:
-                            await deduct_user_global_balance(db, author_id, board_id, penalty_amount)
-                        await db.execute(
-                            """
-                            INSERT INTO Users (user_id, board_id, balance, reaction_penalty_counter) 
-                            VALUES (?, ?, 0, 1) 
-                            ON CONFLICT(user_id, board_id) DO UPDATE SET 
-                            reaction_penalty_counter = COALESCE(reaction_penalty_counter, 0) + 1
-                            """,
-                            (author_id, board_id)
-                        )
-
-                        # Проверяем счетчик штрафов для отправки уведомления (каждые 5 дизлайков)
-                        async with db.execute(
-                            "SELECT reaction_penalty_counter FROM Users WHERE user_id = ? AND board_id = ?",
-                            (author_id, board_id)
-                        ) as c:
-                            row = await c.fetchone()
-
-                        if row and row[0] and row[0] >= 5:
-                            await db.execute(
-                                "UPDATE Users SET reaction_penalty_counter = 0 WHERE user_id = ? AND board_id = ?",
-                                (author_id, board_id)
-                            )
-
-                            async with db.execute("SELECT SUM(balance) FROM Users WHERE user_id = ?", (author_id,)) as c_sum:
-                                sum_row = await c_sum.fetchone()
-                                global_balance = sum_row[0] if sum_row and sum_row[0] else 0
-
-                            if random.random() < 0.5:
-                                # Совокупный штраф за 5 дизлайков
-                                penalty_display = random.randint(500, 1200)
-                                notif_pool = getattr(shared_state, 'PENALTY_NOTIFICATIONS', None)
-                                if not notif_pool:
+                                if row and isinstance(row[0], (int, float)) and row[0] >= 5:
+                                    batch_cnt = int(row[0])
+                                    await db.execute(
+                                        "UPDATE Users SET reaction_reward_counter = 0 WHERE user_id = ? AND board_id = ?",
+                                        (author_id, board_id)
+                                    )
+                                    display_reward = _REACTION_REWARD_BATCH_SUMS.pop(batch_key, 0)
                                     try:
-                                        from text_assets import PENALTY_NOTIFICATIONS as P_NOTIFS
-                                        notif_pool = P_NOTIFS
-                                    except ImportError:
-                                        notif_pool = [
-                                            "💩 <b>САЖА-ШТРАФ | TGACH</b>\nАноны закидали твой пост сажей! Списано <b>-{amount} ₪</b>.\n💰 Баланс: <code>{balance} ₪</code>\n👉 Пополнить баланс: /work"
-                                        ]
-                                notif_tpl = random.choice(notif_pool)
-                                notif_text = notif_tpl.format(amount=penalty_display, balance=int(global_balance)).replace("RUB", "₪").replace("₽", "₪")
-                                final_bot = bot_instance if bot_instance else reaction.bot
-                                spawn_task(_send_notification_quietly(final_bot, author_id, notif_text))
+                                        async with db.execute(
+                                            """
+                                            SELECT COALESCE(SUM(amount), 0) FROM (
+                                                SELECT amount FROM UserTransactions
+                                                WHERE user_id = ? AND category = 'reaction_bonus'
+                                                  AND amount > 0 AND description LIKE 'Бонус за лайк%'
+                                                ORDER BY id DESC LIMIT ?
+                                            )
+                                            """,
+                                            (author_id, batch_cnt),
+                                        ) as c_rsum:
+                                            rsum_row = await c_rsum.fetchone()
+                                            if rsum_row and isinstance(rsum_row[0], (int, float)) and rsum_row[0] > 0:
+                                                display_reward = int(round(rsum_row[0]))
+                                    except Exception:
+                                        pass
 
-                    elif action == 'neutral':
-                        # Символический бонус за активность/эмодзи в треде (25-65 ₪)
-                        neutral_reward = random.randint(25, 65)
-                        await db.execute(
-                            """
-                            INSERT INTO Users (user_id, board_id, balance) 
-                            VALUES (?, ?, ?) 
-                            ON CONFLICT(user_id, board_id) DO UPDATE SET 
-                            balance = balance + ?
-                            """,
-                            (author_id, board_id, neutral_reward, neutral_reward)
-                        )
+                                    async with db.execute("SELECT SUM(balance) FROM Users WHERE user_id = ?", (author_id,)) as c_sum:
+                                        sum_row = await c_sum.fetchone()
+                                        global_balance = sum_row[0] if sum_row and sum_row[0] else 0
+
+                                    if display_reward > 0 and random.random() < 0.5:
+                                        notif_tpl = random.choice(EARNING_NOTIFICATIONS)
+                                        notif_text = notif_tpl.format(amount=int(display_reward), balance=int(global_balance)).replace("RUB", "₪").replace("₽", "₪")
+                                        final_bot = bot_instance if bot_instance else reaction.bot
+                                        pending_dm_notif = (final_bot, author_id, notif_text)
+
+                            elif action == 'dislike':
+                                # Штраф за дизлайк/сажу (мотивирует не шитпостить):
+                                # 80% случаев: 75-175 ₪
+                                # 20% случаев: 200-320 ₪ (закидали тухлыми помидорами)
+                                if random.random() < 0.80:
+                                    penalty_amount = random.randint(75, 175)
+                                else:
+                                    penalty_amount = random.randint(200, 320)
+
+                                if is_virtual_mimic:
+                                    # Soft overdraft protection: do not deduct penalty if user has zero or negative balance
+                                    async with db.execute("SELECT balance FROM Users WHERE user_id = ? AND board_id = ?", (author_id, board_id)) as cur_bal:
+                                        bal_row = await cur_bal.fetchone()
+                                        current_bal = bal_row[0] if bal_row and bal_row[0] else 0
+                                    if current_bal <= 0:
+                                        penalty_amount = 0
+                                    else:
+                                        penalty_amount = min(penalty_amount, current_bal)
+
+                                deducted = False
+                                if penalty_amount > 0:
+                                    deduct_res = await deduct_user_global_balance(db, author_id, board_id, penalty_amount)
+                                    if isinstance(deduct_res, (tuple, list)) and len(deduct_res) > 0:
+                                        deducted = bool(deduct_res[0])
+                                    elif isinstance(deduct_res, (bool, int, float)):
+                                        deducted = bool(deduct_res)
+
+                                if deducted:
+                                    await record_user_transaction(
+                                        db,
+                                        author_id,
+                                        -penalty_amount,
+                                        "reaction_penalty",
+                                        f"Штраф за дизлайк на {dedup_marker}",
+                                    )
+                                    await db.execute(
+                                        """
+                                        INSERT INTO Users (user_id, board_id, balance, reaction_penalty_counter) 
+                                        VALUES (?, ?, 0, 1) 
+                                        ON CONFLICT(user_id, board_id) DO UPDATE SET 
+                                        reaction_penalty_counter = COALESCE(reaction_penalty_counter, 0) + 1
+                                        """,
+                                        (author_id, board_id)
+                                    )
+                                    p_batch_key = (author_id, board_id)
+                                    if len(_REACTION_PENALTY_BATCH_SUMS) > 10000 and p_batch_key not in _REACTION_PENALTY_BATCH_SUMS:
+                                        _REACTION_PENALTY_BATCH_SUMS.pop(next(iter(_REACTION_PENALTY_BATCH_SUMS)), None)
+                                    _REACTION_PENALTY_BATCH_SUMS[p_batch_key] = _REACTION_PENALTY_BATCH_SUMS.get(p_batch_key, 0) + int(round(penalty_amount))
+
+                                    # Проверяем счетчик штрафов для отправки уведомления (каждые 5 дизлайков)
+                                    async with db.execute(
+                                        "SELECT reaction_penalty_counter FROM Users WHERE user_id = ? AND board_id = ?",
+                                        (author_id, board_id)
+                                    ) as c:
+                                        row = await c.fetchone()
+
+                                    if row and isinstance(row[0], (int, float)) and row[0] >= 5:
+                                        p_batch_cnt = int(row[0])
+                                        await db.execute(
+                                            "UPDATE Users SET reaction_penalty_counter = 0 WHERE user_id = ? AND board_id = ?",
+                                            (author_id, board_id)
+                                        )
+                                        penalty_display = _REACTION_PENALTY_BATCH_SUMS.pop(p_batch_key, 0)
+                                        try:
+                                            async with db.execute(
+                                                """
+                                                SELECT COALESCE(SUM(ABS(amount)), 0) FROM (
+                                                    SELECT amount FROM UserTransactions
+                                                    WHERE user_id = ? AND category = 'reaction_penalty'
+                                                      AND amount < 0
+                                                    ORDER BY id DESC LIMIT ?
+                                                )
+                                                """,
+                                                (author_id, p_batch_cnt),
+                                            ) as c_psum:
+                                                psum_row = await c_psum.fetchone()
+                                                if psum_row and isinstance(psum_row[0], (int, float)) and psum_row[0] > 0:
+                                                    penalty_display = int(round(psum_row[0]))
+                                        except Exception:
+                                            pass
+
+                                        async with db.execute("SELECT SUM(balance) FROM Users WHERE user_id = ?", (author_id,)) as c_sum:
+                                            sum_row = await c_sum.fetchone()
+                                            global_balance = sum_row[0] if sum_row and sum_row[0] else 0
+
+                                        if penalty_display > 0 and random.random() < 0.5:
+                                            notif_pool = getattr(shared_state, 'PENALTY_NOTIFICATIONS', None)
+                                            if not notif_pool:
+                                                try:
+                                                    from text_assets import PENALTY_NOTIFICATIONS as P_NOTIFS
+                                                    notif_pool = P_NOTIFS
+                                                except ImportError:
+                                                    notif_pool = [
+                                                        "💩 <b>САЖА-ШТРАФ | TGACH</b>\nАноны закидали твой пост сажей! Списано <b>-{amount} ₪</b>.\n💰 Баланс: <code>{balance} ₪</code>\n👉 Пополнить баланс: /work"
+                                                    ]
+                                            notif_tpl = random.choice(notif_pool)
+                                            notif_text = notif_tpl.format(amount=int(penalty_display), balance=int(global_balance)).replace("RUB", "₪").replace("₽", "₪")
+                                            final_bot = bot_instance if bot_instance else reaction.bot
+                                            pending_dm_notif = (final_bot, author_id, notif_text)
+
+                            elif action == 'neutral':
+                                # Символический бонус за активность/эмодзи в треде (25-65 ₪)
+                                neutral_reward = random.randint(25, 65)
+                                await db.execute(
+                                    """
+                                    INSERT INTO Users (user_id, board_id, balance) 
+                                    VALUES (?, ?, ?) 
+                                    ON CONFLICT(user_id, board_id) DO UPDATE SET 
+                                    balance = balance + ?
+                                    """,
+                                    (author_id, board_id, neutral_reward, neutral_reward)
+                                )
+                                await record_user_transaction(
+                                    db,
+                                    author_id,
+                                    neutral_reward,
+                                    "reaction_bonus",
+                                    f"Бонус за реакцию на {dedup_marker}",
+                                )
+
+                    if pending_dm_notif:
+                        p_bot, p_uid, p_text = pending_dm_notif
+                        spawn_task(_send_notification_quietly(p_bot, p_uid, p_text))
         # 1. Уведомление автору в ЛС (не зависит от лимита на редактирование ленты should_trigger_edit)
         author_id_for_notify = None
         text_for_notify = None
@@ -1457,13 +1556,14 @@ async def apply_mimic_reaction_to_post(
         now_ts = time.time()
         async with _daily_mimic_reward_lock:
             past_rewards = _daily_mimic_author_rewards.get(author_id, [])
-            _daily_mimic_author_rewards[author_id] = [t for t in past_rewards if (now_ts - t) < 86400.0]
-            if is_pos and len(_daily_mimic_author_rewards[author_id]) < MAX_MIMIC_PAID_REACTIONS_PER_DAY:
-                _daily_mimic_author_rewards[author_id].append(now_ts)
+            cleaned_rewards = [t for t in past_rewards if (now_ts - t) < 86400.0]
+            if is_pos and len(cleaned_rewards) < MAX_MIMIC_PAID_REACTIONS_PER_DAY:
+                cleaned_rewards.append(now_ts)
+                _daily_mimic_author_rewards[author_id] = cleaned_rewards
                 reward_amt = random.randint(150, 300)
                 try:
-                    async with db_lock:
-                        db = await get_pool()
+                    db = await get_pool()
+                    async with db_transaction(db):
                         await db.execute(
                             """
                             INSERT INTO Users (user_id, board_id, balance, reaction_reward_counter)
@@ -1474,21 +1574,41 @@ async def apply_mimic_reaction_to_post(
                             """,
                             (author_id, effective_board_id, reward_amt, reward_amt)
                         )
+                        await record_user_transaction(
+                            db,
+                            author_id,
+                            reward_amt,
+                            "reaction_mimicry_bonus",
+                            f"Реакция анонов на пост #{post_num} ({''.join(clean_emojis)})",
+                        )
                 except Exception as econ_err:
                     logger.debug(f"[apply_mimic_reaction] Reward DB error: {econ_err}")
-            elif is_neg:
-                penalty_amt = random.randint(50, 100)
-                try:
-                    async with db_lock:
+            else:
+                if cleaned_rewards:
+                    _daily_mimic_author_rewards[author_id] = cleaned_rewards
+                else:
+                    _daily_mimic_author_rewards.pop(author_id, None)
+                if is_neg:
+                    penalty_amt = random.randint(50, 100)
+                    try:
                         db = await get_pool()
-                        async with db.execute("SELECT balance FROM Users WHERE user_id = ? AND board_id = ?", (author_id, effective_board_id)) as cur_bal:
-                            b_row = await cur_bal.fetchone()
-                            cur_b = b_row[0] if b_row and b_row[0] else 0
-                        if cur_b > 0:
-                            actual_penalty = min(penalty_amt, cur_b)
-                            await deduct_user_global_balance(db, author_id, effective_board_id, actual_penalty)
-                except Exception as econ_err:
-                    logger.debug(f"[apply_mimic_reaction] Penalty DB error: {econ_err}")
+                        async with db_transaction(db):
+                            async with db.execute("SELECT balance FROM Users WHERE user_id = ? AND board_id = ?", (author_id, effective_board_id)) as cur_bal:
+                                b_row = await cur_bal.fetchone()
+                                cur_b = b_row[0] if b_row and b_row[0] else 0
+                            if cur_b > 0:
+                                actual_penalty = min(penalty_amt, cur_b)
+                                deducted, _ = await deduct_user_global_balance(db, author_id, effective_board_id, actual_penalty)
+                                if deducted:
+                                    await record_user_transaction(
+                                        db,
+                                        author_id,
+                                        -actual_penalty,
+                                        "reaction_mimicry_penalty",
+                                        f"Штраф за реакции на пост #{post_num} ({''.join(clean_emojis)})",
+                                    )
+                    except Exception as econ_err:
+                        logger.debug(f"[apply_mimic_reaction] Penalty DB error: {econ_err}")
 
     # 3. Publish to 'Лучшее' channel if threshold met (4+ for /b/, 3+ for other boards)
     from shared_state import LIKES_THRESHOLD
@@ -1590,6 +1710,25 @@ async def run_reaction_mimicry_cycle(
                 logger.debug(f"[reaction_mimicry] DB fetch fallback error: {db_err}")
 
     # 2. Filter posts
+    excluded_boards = set(THREAD_BOARDS) | {"thread"}
+    banned_users_by_board: Dict[str, Set[int]] = {}
+    muted_users_by_board: Dict[str, Set[int]] = {}
+    for b_key, b_val in board_data.items():
+        if not isinstance(b_val, dict):
+            continue
+        ram_banned = b_val.get("users", {}).get("banned", set())
+        if ram_banned:
+            banned_users_by_board.setdefault(b_key, set()).update(ram_banned)
+        for src_key in ("mutes", "shadow_mutes"):
+            src_map = b_val.get(src_key, {})
+            if isinstance(src_map, dict):
+                for uid, exp in src_map.items():
+                    exp_ts = exp.timestamp() if isinstance(exp, datetime) else (float(exp) if isinstance(exp, (int, float)) else 0.0)
+                    if exp_ts > now:
+                        muted_users_by_board.setdefault(b_key, set()).add(uid)
+    global_banned_users = banned_users_by_board.get("ALL", set())
+    global_muted_users = muted_users_by_board.get("ALL", set())
+
     processed_set = set(state.get("processed_post_nums", []))
     eligible = []
 
@@ -1598,8 +1737,26 @@ async def run_reaction_mimicry_cycle(
         if not p_num or p_num <= 0:
             continue
 
+        post_board = post.get("board_id") or "b"
+        if post_board in excluded_boards:
+            continue
+
+        if post.get("is_shadow") or (isinstance(post.get("content"), dict) and post["content"].get("is_shadow_reject")):
+            continue
+
         if p_num in processed_set:
             continue
+
+        author_id_check = post.get("author_id")
+        if isinstance(author_id_check, int) and author_id_check > 0:
+            if (
+                author_id_check in global_banned_users
+                or author_id_check in banned_users_by_board.get(post_board, set())
+                or author_id_check in global_muted_users
+                or author_id_check in muted_users_by_board.get(post_board, set())
+                or is_user_in_memory_shadow_muted(author_id_check, post_board, now_ts=now)
+            ):
+                continue
 
         # Check if virtual anon already reacted
         rx_users = {}

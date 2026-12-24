@@ -1,4 +1,5 @@
 import httpx
+import json
 import logging
 import os
 import random
@@ -10,7 +11,43 @@ CATBOX_HASH = os.getenv("CATBOX_USER_HASH", None)
 CATBOX_HASH_DISABLE_SECONDS = 3600
 CATBOX_PAUSE_COOLDOWN = int(os.getenv("CATBOX_PAUSE_COOLDOWN_SEC", "7200"))  # 2 hours cooldown on 412 / storage issues
 _CATBOX_HASH_DISABLED_UNTIL = 0.0
-_CATBOX_GLOBAL_DISABLED_UNTIL = 0.0
+_CATBOX_HASH_DISABLED = False
+_CATBOX_STATE_PATH = Path(__file__).parent.parent / "data" / "catbox_state.json"
+
+
+def _load_catbox_state() -> float:
+    """Loads persisted Catbox global pause deadline; skips disk during pytest."""
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return 0.0
+    try:
+        if not _CATBOX_STATE_PATH.exists():
+            return 0.0
+        raw = json.loads(_CATBOX_STATE_PATH.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return 0.0
+        val = float(raw.get("global_disabled_until", 0.0))
+        return val if val > time.time() else 0.0
+    except Exception:
+        return 0.0
+
+
+def _save_catbox_state(disabled_until: float) -> None:
+    """Atomically persists Catbox global pause deadline; skips disk during pytest."""
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    try:
+        _CATBOX_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = _CATBOX_STATE_PATH.with_suffix(".json.tmp")
+        tmp_path.write_text(
+            json.dumps({"global_disabled_until": float(disabled_until)}, indent=2),
+            encoding="utf-8",
+        )
+        tmp_path.replace(_CATBOX_STATE_PATH)
+    except Exception as e:
+        logger.debug(f"Failed to persist catbox state: {e}")
+
+
+_CATBOX_GLOBAL_DISABLED_UNTIL = _load_catbox_state()
 
 
 def is_catbox_available() -> bool:
@@ -42,7 +79,7 @@ async def _send_request(client, url, data, files=None):
 
 
 def _catbox_hash_is_enabled() -> bool:
-    return bool(CATBOX_HASH) and time.time() >= _CATBOX_HASH_DISABLED_UNTIL
+    return bool(CATBOX_HASH) and not _CATBOX_HASH_DISABLED and time.time() >= _CATBOX_HASH_DISABLED_UNTIL
 
 
 def _build_data(req_type: str, file_source):
@@ -60,15 +97,18 @@ def _is_invalid_uploader(resp: httpx.Response) -> bool:
 
 
 def _disable_bad_catbox_hash():
-    global CATBOX_HASH, _CATBOX_HASH_DISABLED_UNTIL
+    global CATBOX_HASH, _CATBOX_HASH_DISABLED_UNTIL, _CATBOX_HASH_DISABLED
+    had_hash = bool(CATBOX_HASH) and not _CATBOX_HASH_DISABLED
     CATBOX_HASH = None
+    _CATBOX_HASH_DISABLED = True
     _CATBOX_HASH_DISABLED_UNTIL = float("inf")
-    logger.warning("Catbox userhash rejected (invalid uploader); zeroed CATBOX_HASH and switched to anonymous upload.")
+    if had_hash:
+        logger.warning("Catbox userhash rejected (invalid uploader); zeroed CATBOX_HASH and switched to anonymous upload.")
 
 
-def _read_upload_file(file_source: str) -> tuple[str, bytes]:
+def _open_upload_file(file_source: str):
     path = Path(file_source)
-    return path.name, path.read_bytes()
+    return path.name, open(path, "rb")
 
 async def _upload_logic(req_type, file_source, is_file=False):
     """
@@ -96,44 +136,60 @@ async def _upload_logic(req_type, file_source, is_file=False):
             transport = httpx.AsyncHTTPTransport(local_address=bind_addr, retries=3)
 
             async with httpx.AsyncClient(
-                timeout=request_timeout,
+                timeout=httpx.Timeout(request_timeout, connect=10.0),
                 verify=False,
                 proxy=proxy_cfg,
                 transport=transport,
                 headers=headers
             ) as client:
+                upload_handle = None
+                try:
+                    if is_file:
+                        # Поддержка загрузки из памяти: (filename, bytes)
+                        if isinstance(file_source, tuple):
+                            fname, fbytes = file_source
+                            files = {'fileToUpload': (fname, fbytes)}
+                            data = _build_data(req_type, file_source)
+                            if mode_name == "Proxy":
+                                logger.info(f"⬆️ Uploading BYTES to Catbox ({mode_name})...")
+                            resp = await _send_request(client, url, data, files)
+                        else:
+                            try:
+                                fname, upload_handle = await asyncio.to_thread(_open_upload_file, file_source)
+                            except FileNotFoundError:
+                                logger.error(f"Catbox: File not found {file_source}")
+                                return None
 
-                if is_file:
-                    # Поддержка загрузки из памяти: (filename, bytes)
-                    if isinstance(file_source, tuple):
-                        fname, fbytes = file_source
-                        files = {'fileToUpload': (fname, fbytes)}
-                        data = _build_data(req_type, file_source)
-                        if mode_name == "Proxy":
-                            logger.info(f"⬆️ Uploading BYTES to Catbox ({mode_name})...")
-                        resp = await _send_request(client, url, data, files)
+                            files = {'fileToUpload': (fname, upload_handle)}
+                            data = _build_data(req_type, file_source)
+                            if mode_name == "Proxy":
+                                logger.info(f"⬆️ Uploading FILE to Catbox ({mode_name})...")
+                            resp = await _send_request(client, url, data, files)
                     else:
-                        if not os.path.exists(file_source):
-                            logger.error(f"Catbox: File not found {file_source}")
-                            return None
-
-                        fname, fbytes = await asyncio.to_thread(_read_upload_file, file_source)
-                        files = {'fileToUpload': (fname, fbytes)}
+                        files = None
                         data = _build_data(req_type, file_source)
-                        if mode_name == "Proxy":
-                            logger.info(f"⬆️ Uploading FILE to Catbox ({mode_name})...")
-                        resp = await _send_request(client, url, data, files)
-                else:
-                    files = None
-                    data = _build_data(req_type, file_source)
-                    resp = await _send_request(client, url, data)
+                        resp = await _send_request(client, url, data)
 
-                if _is_invalid_uploader(resp):
-                    _disable_bad_catbox_hash()
-                    if data.get('userhash'):
-                        anonymous_data = dict(data)
-                        anonymous_data.pop('userhash', None)
-                        resp = await _send_request(client, url, anonymous_data, files)
+                    if _is_invalid_uploader(resp):
+                        used_hash = bool(data.get('userhash'))
+                        _disable_bad_catbox_hash()
+                        if used_hash:
+                            anonymous_data = dict(data)
+                            anonymous_data.pop('userhash', None)
+                            if upload_handle is not None:
+                                await asyncio.to_thread(upload_handle.seek, 0)
+                            resp = await _send_request(client, url, anonymous_data, files)
+                        if _is_invalid_uploader(resp):
+                            _CATBOX_GLOBAL_DISABLED_UNTIL = time.time() + CATBOX_PAUSE_COOLDOWN
+                            _save_catbox_state(_CATBOX_GLOBAL_DISABLED_UNTIL)
+                            logger.warning(
+                                f"❌ Catbox anonymous upload rejected (invalid uploader/banned): {resp.text[:120]}. "
+                                f"Pausing Catbox uploads for {int(CATBOX_PAUSE_COOLDOWN // 60)}m."
+                            )
+                            return None
+                finally:
+                    if upload_handle is not None:
+                        await asyncio.to_thread(upload_handle.close)
 
                 if resp.status_code == 200:
                     link = resp.text.strip()
@@ -145,6 +201,7 @@ async def _upload_logic(req_type, file_source, is_file=False):
 
                 elif resp.status_code == 412 or "uploads paused" in resp.text.lower() or "storage issues" in resp.text.lower():
                     _CATBOX_GLOBAL_DISABLED_UNTIL = time.time() + CATBOX_PAUSE_COOLDOWN
+                    _save_catbox_state(_CATBOX_GLOBAL_DISABLED_UNTIL)
                     logger.warning(f"❌ Catbox Service Paused/Blocked: {resp.text[:120]}. Pausing Catbox uploads for {int(CATBOX_PAUSE_COOLDOWN // 60)}m.")
                     return None
                 elif resp.status_code in [429, 500, 502, 503]:

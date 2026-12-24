@@ -187,6 +187,9 @@
                             <span>/{{ post.board_id }}/ - <span class="post-author">{{ post.author_id | nick_from_hash }}</span> </span>
                             <span><a href="/{{ post.board_id }}/res/{{ post.thread_id or post.id }}.html#post-{{ post.id }}" class="post-num-link" target="_blank" rel="noopener noreferrer">#{{ post.id }}</a> {% if post.is_yours or (request.state.user_hash and post.author_id == request.state.user_hash) or (session.user and post.author_id == session.user.id) %}<span class="you-marker">(You)</span>{% endif %}</span>
                             <span class="ts-recalc" data-ts="{{ post.timestamp }}">{{ post.timestamp | format_timestamp }}</span>
+                            <div class="post-actions">
+                                <a href="#" class="post-header-link action-report" data-post-num="{{ post.id }}" title="{{ request.state.t('action_report') }}">{{ request.state.t('action_report') }}</a>
+                            </div>
                         </div>
                         <div class="post-content">
                             {% if post.content.files %}
@@ -242,7 +245,7 @@
                             {% endif %}
                             <div class="post-text-content">
                                 {% if post.reply_to_post_num %}
-                                    <p class="reply-indicator"> Ответ на <a href="#post-{{ post.reply_to_post_num }}" class="post-link" data-post-num="{{ post.reply_to_post_num }}">&gt;&gt;{{ post.reply_to_post_num }}</a></p>
+                                    <p class="reply-indicator"> Ответ на <a href="/{{ post.board_id }}/res/{{ post.thread_id or post.id }}.html#post-{{ post.reply_to_post_num }}" class="post-link" data-post-num="{{ post.reply_to_post_num }}">&gt;&gt;{{ post.reply_to_post_num }}</a></p>
                                 {% endif %}
                                 <div class="post-text">{{ post.content.text | format_post_text | safe }}</div>
                             </div>
@@ -434,6 +437,6 @@
         <div id="iv-loader" class="iv-loader" style="display: none;"></div>
     </div>
     <div id="loading-indicator" class="loading-indicator">Отправка...</div>
-    <script src="/static/js/main.min.js?v=10.3" defer></script>
+    <script src="/static/js/main.min.js?v={{ static_version }}" defer></script>
 </body>
 </html>

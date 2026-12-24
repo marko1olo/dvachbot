@@ -1,4 +1,5 @@
 import base64
+import contextlib
 import json
 import logging
 import random
@@ -13,7 +14,7 @@ from dotenv import load_dotenv
 load_dotenv(Path(__file__).parent.parent / '.env')
 from PIL import Image
 from openai import AsyncOpenAI
-from common.token_pool import google_pool, groq_pool
+from common.token_pool import TokenRotator, google_pool, groq_pool
 
 async def prepare_image_for_analysis(file_path: str, timeout: int = 45):
     """
@@ -73,6 +74,76 @@ VISION_MODEL_FALLBACKS: dict[str, str] = {
 }
 _MODEL_503_COOLDOWN: dict[str, float] = {}  # model_name -> cooldown timestamp
 _MODEL_404_COOLDOWN: dict[str, float] = {}  # model_name -> cooldown timestamp
+_SHARED_VISION_HTTP_CLIENT: httpx.AsyncClient | None = None
+_SHARED_VISION_HTTP_CLIENT_LOOP: asyncio.AbstractEventLoop | None = None
+
+
+def _get_pool_cooldown_until(pool, api_key: str, model_name: str | None = None) -> float:
+    """Thread-safe lookup via TokenRotator's locked public helper (with mock fallback for unit tests)."""
+    if isinstance(pool, TokenRotator):
+        return float(pool.get_token_cooldown_until(api_key, model=model_name))
+    getter = getattr(pool, "get_token_cooldown_until", None)
+    if callable(getter):
+        val = getter(api_key, model=model_name)
+        if isinstance(val, (int, float)):
+            return float(val)
+    cd = 0.0
+    cd_map = getattr(pool, "_cooldown_until", None)
+    if isinstance(cd_map, dict):
+        cd = max(cd, float(cd_map.get(api_key, 0.0) or 0.0))
+    model_cd_map = getattr(pool, "_model_cooldown_until", None)
+    if model_name and isinstance(model_cd_map, dict):
+        cd = max(cd, float(model_cd_map.get((api_key, model_name), 0.0) or 0.0))
+    return cd
+
+
+def get_shared_vision_http_client(timeout: httpx.Timeout | None = None) -> httpx.AsyncClient:
+    """Returns a loop-aware shared httpx.AsyncClient for Vision API calls."""
+    global _SHARED_VISION_HTTP_CLIENT, _SHARED_VISION_HTTP_CLIENT_LOOP
+    try:
+        current_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        current_loop = None
+    if (
+        _SHARED_VISION_HTTP_CLIENT is None
+        or getattr(_SHARED_VISION_HTTP_CLIENT, "is_closed", False)
+        or (
+            current_loop is not None
+            and _SHARED_VISION_HTTP_CLIENT_LOOP is not None
+            and _SHARED_VISION_HTTP_CLIENT_LOOP is not current_loop
+        )
+    ):
+        _SHARED_VISION_HTTP_CLIENT = httpx.AsyncClient(
+            verify=False,
+            trust_env=False,
+            timeout=timeout or httpx.Timeout(
+                GROQ_HTTP_TIMEOUT_SECONDS,
+                connect=min(10.0, GROQ_HTTP_TIMEOUT_SECONDS),
+                read=GROQ_HTTP_TIMEOUT_SECONDS,
+                write=min(15.0, GROQ_HTTP_TIMEOUT_SECONDS),
+                pool=5.0,
+            ),
+            limits=httpx.Limits(max_keepalive_connections=20, max_connections=40),
+        )
+        _SHARED_VISION_HTTP_CLIENT_LOOP = current_loop
+        try:
+            from common.task_manager import register_http_client
+            register_http_client(_SHARED_VISION_HTTP_CLIENT)
+        except Exception:
+            pass
+    return _SHARED_VISION_HTTP_CLIENT
+
+
+async def close_shared_vision_http_client() -> None:
+    global _SHARED_VISION_HTTP_CLIENT, _SHARED_VISION_HTTP_CLIENT_LOOP
+    client = _SHARED_VISION_HTTP_CLIENT
+    _SHARED_VISION_HTTP_CLIENT = None
+    _SHARED_VISION_HTTP_CLIENT_LOOP = None
+    if client is not None and not getattr(client, "is_closed", False):
+        try:
+            await client.aclose()
+        except Exception as e:
+            logger.debug(f"Exception closing shared vision HTTP client: {e}")
 
 
 def _env_int(name, default):
@@ -152,16 +223,36 @@ def prepare_image_for_groq(file_path_or_bytes, max_size: int = 640):
 
 
 NSFW_KEYWORDS = {
-    # English
-    "porn", "porno", "nsfw", "hentai", "ecchi", "r18", "r-18", "xxx", "nude", "nudity", "naked",
+    # English (explicit only; mild anime words moved to SOFT_NSFW_KEYWORDS)
+    "porn", "porno", "pornography", "nsfw", "hentai", "r18", "r-18", "xxx", "nude", "nudity", "naked",
     "erotic", "erotica", "sex", "sexual", "explicit", "boobs", "breast", "breasts", "tits",
     "pussy", "dick", "penis", "vagina", "fap", "blowjob", "handjob", "dildo",
-    "masturbat", "orgasm", "anal", "bdsm", "upskirt", "lingerie", "topless", "bottomless", "lewd",
+    "orgasm", "anal", "bdsm", "upskirt", "topless", "bottomless", "lewd",
     # Russian
     "порно", "порнуха", "хентай", "хентайчик", "эротика", "секс", "сиськи", "грудь", "член",
     "хуй", "пизда", "вагина", "обнаженка", "обнаженный", "голая", "голый", "нюдс", "нюдсы",
-    "трах", "дрочка", "дрочить", "минет", "куни", "анал", "эрекция", "оргазм", "шлюх",
+    "дрочка", "дрочить", "минет", "куни", "анал", "эрекция", "оргазм",
 }
+
+# Benign/mild anime & fashion terms that Gemini with BLOCK_NONE handles without skipping Gemini
+SOFT_NSFW_KEYWORDS = {
+    "ecchi", "lingerie",
+}
+
+# Unicode-aware alphanumeric boundaries that treat '_', '-', '/', '.' as separators
+# (matches '/uploads/porno_pic.jpg' while blocking 'analysis'/'analog'/'canal'/'unisex'/'страх')
+_NSFW_STEM_PATTERNS = (
+    r"(?<![^\W_])masturbat[a-z]*(?![^\W_])",
+    r"(?<![^\W_])трах(?:а[а-яё]*|н[уи][а-яё]*|ом)?(?![^\W_])",
+    r"(?<![^\W_])шлюх(?:а|и|у|е|ой|ами|ах)?(?![^\W_])",
+    r"(?<![^\W_])анальн[а-яё]*(?![^\W_])",
+)
+
+_NSFW_EXACT_RE = re.compile(
+    r"(?<![^\W_])(?:" + "|".join(re.escape(kw) for kw in sorted(NSFW_KEYWORDS, key=len, reverse=True)) + r")(?![^\W_])",
+    re.IGNORECASE,
+)
+_NSFW_STEM_RE = re.compile("|".join(_NSFW_STEM_PATTERNS), re.IGNORECASE)
 
 
 def detect_high_skin_ratio(img_bytes: bytes, threshold: float = 0.35) -> bool:
@@ -201,21 +292,20 @@ def _detect_image_mime(data: bytes) -> str:
     return "image/jpeg"
 
 
+def _matches_nsfw_text(text: str) -> bool:
+    return bool(_NSFW_EXACT_RE.search(text) or _NSFW_STEM_RE.search(text))
+
+
 def is_nsfw_text(caption: str | None = None, file_paths: list | str | None = None) -> bool:
-    """Проверяет наличие явных NSFW/порно ключевых слов в тексте описания или именах файлов."""
-    if caption:
-        cap_low = caption.lower()
-        for kw in NSFW_KEYWORDS:
-            if re.search(r'\b' + re.escape(kw) + r'\b', cap_low) or kw in cap_low:
-                return True
+    """Проверяет наличие явных NSFW/порно ключевых слов по границам слов в тексте или именах файлов."""
+    if caption and _matches_nsfw_text(caption):
+        return True
 
     if file_paths:
         fps = [file_paths] if isinstance(file_paths, (str, Path)) else file_paths
         for fp in fps:
-            fp_str = str(fp).lower()
-            for kw in NSFW_KEYWORDS:
-                if kw in fp_str:
-                    return True
+            if _matches_nsfw_text(str(fp)):
+                return True
     return False
 
 
@@ -409,9 +499,9 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                 f"GUIDELINES:\n"
                 f"1. SUBJECT & ANATOMY: Objectively document characters, anatomy, physical attributes, poses, clothing, or exposure with clinical accuracy and neutral terminology (e.g. nudity, anatomy, swimwear, underwear).\n"
                 f"2. ACTION & INTERACTION: Record actions, interactions between subjects, postures, and spatial composition factually without sensationalism.\n"
-                f"3. VIOLENCE & DAMAGE: Clinically record any visible injuries, blood, weapons, or conflict neutrally as archival documentation.\n"
-                f"4. TEXT & INSCRIPTIONS: Transcribe visible text, captions, chat logs, or watermarks in quotation marks: \"...\". Note meme formats or cultural context if recognized.\n"
-                f"5. STYLE & MEDIUM: Identify the medium precisely (e.g., photograph, 2D digital art, anime illustration, 3D render, manga scan, screenshot) and visual style.\n\n"
+                f"3. VIOLENCE & DAMAGE: Clinically record any visible injuries, blood, weapons, execution, throat-cutting, or conflict neutrally as archival documentation. If real human violence/execution occurs in real footage, tag 'real_life' and specific clinical tags (e.g. 'execution', 'beheading', 'throat_slit', 'blood', 'corpse').\n"
+                f"4. TEXT & INSCRIPTIONS: Transcribe visible text, captions, chat logs, or watermarks in quotation marks: \"...\". Note meme formats or cultural context if recognized (e.g. 'meme', 'wojak', 'soyjak').\n"
+                f"5. STYLE & MEDIUM: Identify the medium precisely (e.g., photograph, video_frame, 2D digital art, anime illustration, 3D render, video_game screenshot, sculpture/statue, historical photograph, manga scan) and ALWAYS include tags distinguishing statues/monuments ('statue', 'sculpture', 'bronze', 'monument'), historical archival photos ('historical', 'black_and_white'), memes ('meme', 'cartoon'), or video games ('video_game', 'screenshot', '3d', 'cgi') when applicable.\n\n"
                 f"OUTPUT FORMAT (STRICT JSON ONLY):\n"
                 f"{{\n"
                 f"  \"tags\": \"1girl, solo, anime, blonde_hair, swimsuit, outdoors, day, text\",\n"
@@ -436,15 +526,14 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                     ("gemini-3.5-flash-lite", "gemini"),
                     ("gemini-3.5-flash", "gemini"),
                     ("gemini-3.6-flash", "gemini"),
-                    ("gemini-3.7-flash", "gemini"),
                     ("qwen/qwen3.8-27b", "groq"),
+                    ("gemini-3.7-flash", "gemini"),
                 ]
 
             skip_gemini_models = False
             skip_groq_models = False
 
             explicit_nsfw_text = is_nsfw_text(caption=caption, file_paths=file_paths)
-            has_nsfw_content = explicit_nsfw_text or is_nsfw_content(caption=caption, file_paths=file_paths, images_data=images_data)
 
             if explicit_nsfw_text:
                 skip_gemini_models = True
@@ -475,7 +564,7 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
 
             prompt_text = system_prompt + "\nDo NOT generate thinking tags or reasoning. Output only JSON immediately."
 
-            async with httpx.AsyncClient(verify=False, trust_env=False, timeout=timeout) as http_client:
+            with contextlib.nullcontext(get_shared_vision_http_client(timeout=timeout)) as http_client:
                 provider_model_counts: dict[str, int] = {}
                 for _rm, _pv in models_cascade:
                     provider_model_counts[_pv] = provider_model_counts.get(_pv, 0) + 1
@@ -511,19 +600,11 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
 
                     # Fast pre-check: if ALL keys for this (provider, model_name) have cooldown > now + 15.0,
                     # skip this model (and halt provider only if all its cascade models are exhausted).
-                    pool_cd_map = getattr(pool, "_cooldown_until", None)
-                    pool_model_cd_map = getattr(pool, "_model_cooldown_until", None)
-                    if not isinstance(pool_cd_map, dict):
-                        pool_cd_map = {}
-                    if not isinstance(pool_model_cd_map, dict):
-                        pool_model_cd_map = {}
-
                     all_penalized = all(
                         max(
                             _LAST_VISION_CALL_TIME.get(k, 0.0),
                             _LAST_VISION_MODEL_CALL.get((k, model_name), 0.0),
-                            float(pool_cd_map.get(k, 0.0) or 0.0),
-                            float(pool_model_cd_map.get((k, model_name), 0.0) or 0.0),
+                            _get_pool_cooldown_until(pool, k, model_name),
                         ) > now + 15.0
                         for k in keys
                     )
@@ -560,10 +641,7 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
 
                             # PASS 1: Try to find a completely free key (no sleep beyond global_wait)
                             for api_key in available_keys:
-                                pool_cd = max(
-                                    float(pool_cd_map.get(api_key, 0.0) or 0.0),
-                                    float(pool_model_cd_map.get((api_key, model_name), 0.0) or 0.0),
-                                )
+                                pool_cd = _get_pool_cooldown_until(pool, api_key, model_name)
                                 last_call = max(
                                     _LAST_VISION_CALL_TIME.get(api_key, 0.0),
                                     _LAST_VISION_MODEL_CALL.get((api_key, model_name), 0.0),
@@ -586,10 +664,7 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                                 best_key = None
                                 min_wait = float('inf')
                                 for api_key in available_keys:
-                                    pool_cd = max(
-                                        float(pool_cd_map.get(api_key, 0.0) or 0.0),
-                                        float(pool_model_cd_map.get((api_key, model_name), 0.0) or 0.0),
-                                    )
+                                    pool_cd = _get_pool_cooldown_until(pool, api_key, model_name)
                                     last_call = max(
                                         _LAST_VISION_CALL_TIME.get(api_key, 0.0),
                                         _LAST_VISION_MODEL_CALL.get((api_key, model_name), 0.0),
@@ -764,7 +839,7 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                                 logger.warning(f"⚠️ [VISION] [{source}] {provider} model {model_name} not found (404). Silencing model for 24h.")
                                 _MODEL_404_COOLDOWN[model_name] = time.time() + 86400.0
                                 permanent_model_failures += 1
-                                pool.penalize_token(selected_key, 2.5)
+                                pool.penalize_token(selected_key, 2.5, model=model_name)
                                 async with _get_key_rate_lock():
                                     fin_now = time.time()
                                     _LAST_VISION_CALL_TIME[selected_key] = fin_now + 2.5
@@ -783,12 +858,15 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                                 logger.warning(f"⚠️ [VISION] [{source}] {provider} server overloaded ({err_str}). Skipping model {model_name} for 60s.")
                                 _MODEL_503_COOLDOWN[model_name] = time.time() + 60.0
                                 break
-                            if "tokens per day" in err_str or "tpd" in err_str:
+                            if "tokens per day" in err_str or re.search(r"\btpd\b", err_str):
                                 cd_duration = _extract_retry_after_seconds(err_str, default_sec=600.0)
-                                logger.warning(f"⚠️ [VISION] [{source}] {provider} key ...{selected_key[-6:]} daily token limit (TPD) reached. Penalizing key for {cd_duration:.0f}s.")
-                                pool.penalize_token(selected_key, cd_duration)
+                                logger.warning(f"⚠️ [VISION] [{source}] {provider} key ...{selected_key[-6:]} daily token limit (TPD) reached on {model_name}. Penalizing key-model for {cd_duration:.0f}s.")
+                                pool.penalize_token(selected_key, cd_duration, model=model_name)
                                 async with _get_key_rate_lock():
-                                    _LAST_VISION_CALL_TIME[selected_key] = time.time() + cd_duration
+                                    _LAST_VISION_MODEL_CALL[(selected_key, model_name)] = max(
+                                        _LAST_VISION_MODEL_CALL.get((selected_key, model_name), 0.0),
+                                        time.time() + cd_duration,
+                                    )
                                 available_keys.remove(selected_key)
                                 consecutive_429 += 1
                                 if len(available_keys) == 0:
@@ -872,8 +950,8 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                 logger.warning(f"🚫 [VISION] [{source}] Image rejected by safety filter. Returning 'safety_rejected'.")
                 return "safety_rejected"
 
-            if has_nsfw_content and skip_gemini_models:
-                logger.warning(f"🚫 [VISION] [{source}] NSFW content detected and Groq models exhausted. Returning 'safety_rejected'.")
+            if explicit_nsfw_text and skip_gemini_models:
+                logger.warning(f"🚫 [VISION] [{source}] Explicit NSFW text detected and Groq models exhausted. Returning 'safety_rejected'.")
                 return "safety_rejected"
 
             if permanent_model_failures >= len(models_cascade):

@@ -42,10 +42,16 @@ def make_mock_db(balance: float = 0.0):
 
 
 @pytest.mark.asyncio
-async def test_mimic_like_awards_shekels_within_daily_limit():
-    """Verify that a positive mimic reaction awards shekels when under daily limit."""
+async def test_mimic_like_awards_shekels_within_daily_limit(isolated_test_db):
+    """Verify that a positive mimic reaction awards shekels and records a ledger row when under daily limit."""
     author_id = 112233
     post_num = 1001
+    await isolated_test_db.execute(
+        "INSERT INTO Users (user_id, board_id, balance) VALUES (?, ?, ?)",
+        (author_id, "b", 100.0),
+    )
+    await isolated_test_db.commit()
+
     post_data = {
         "author_id": author_id,
         "board_id": "b",
@@ -56,9 +62,7 @@ async def test_mimic_like_awards_shekels_within_daily_limit():
     async with storage_lock:
         messages_storage[post_num] = post_data
 
-    mock_db = make_mock_db(100.0)
-
-    with patch("handlers.message_router.get_pool", return_value=mock_db), \
+    with patch("handlers.message_router.get_pool", new=AsyncMock(return_value=isolated_test_db)), \
          patch("handlers.message_router.update_post_content", new_callable=AsyncMock):
 
         ok = await apply_mimic_reaction_to_post(
@@ -70,17 +74,34 @@ async def test_mimic_like_awards_shekels_within_daily_limit():
 
         assert ok is True
         assert len(_daily_mimic_author_rewards[author_id]) == 1
-        # Check that db.execute was called to insert/update balance
-        assert any("INSERT INTO Users" in str(call) for call in mock_db.execute.call_args_list)
+        async with isolated_test_db.execute(
+            "SELECT balance FROM Users WHERE user_id = ? AND board_id = ?",
+            (author_id, "b"),
+        ) as cur:
+            new_bal = (await cur.fetchone())[0]
+        assert 250.0 <= new_bal <= 400.0
+        async with isolated_test_db.execute(
+            "SELECT amount, category FROM UserTransactions WHERE user_id = ?",
+            (author_id,),
+        ) as cur:
+            txs = await cur.fetchall()
+        assert len(txs) == 1
+        assert txs[0][1] == "reaction_mimicry_bonus"
+        assert txs[0][0] == pytest.approx(new_bal - 100.0)
 
 
 @pytest.mark.asyncio
-async def test_mimic_like_capped_at_daily_limit_no_extra_emission():
+async def test_mimic_like_capped_at_daily_limit_no_extra_emission(isolated_test_db):
     """Verify that after 3 rewards in 24h, further mimic likes do NOT mint shekels."""
     author_id = 445566
     now = time.time()
     # Pre-fill 3 rewards (cap reached)
     _daily_mimic_author_rewards[author_id] = [now - 1000, now - 500, now - 100]
+    await isolated_test_db.execute(
+        "INSERT INTO Users (user_id, board_id, balance) VALUES (?, ?, ?)",
+        (author_id, "b", 500.0),
+    )
+    await isolated_test_db.commit()
 
     post_num = 1002
     post_data = {
@@ -93,9 +114,7 @@ async def test_mimic_like_capped_at_daily_limit_no_extra_emission():
     async with storage_lock:
         messages_storage[post_num] = post_data
 
-    mock_db = make_mock_db(500.0)
-
-    with patch("handlers.message_router.get_pool", return_value=mock_db), \
+    with patch("handlers.message_router.get_pool", new=AsyncMock(return_value=isolated_test_db)), \
          patch("handlers.message_router.update_post_content", new_callable=AsyncMock):
 
         ok = await apply_mimic_reaction_to_post(
@@ -110,14 +129,28 @@ async def test_mimic_like_capped_at_daily_limit_no_extra_emission():
         assert post_data["reactions"]["users"][770100002] == ["❤️"]
         # Rewards count remains 3 (cap maintained)
         assert len(_daily_mimic_author_rewards[author_id]) == 3
-        # DB balance update was NOT executed
-        assert not any("INSERT INTO Users" in str(call) for call in mock_db.execute.call_args_list)
+        async with isolated_test_db.execute(
+            "SELECT balance FROM Users WHERE user_id = ? AND board_id = ?",
+            (author_id, "b"),
+        ) as cur:
+            assert (await cur.fetchone())[0] == 500.0
+        async with isolated_test_db.execute(
+            "SELECT COUNT(*) FROM UserTransactions WHERE user_id = ?",
+            (author_id,),
+        ) as cur:
+            assert (await cur.fetchone())[0] == 0
 
 
 @pytest.mark.asyncio
-async def test_mimic_dislike_soft_overdraft_protection_zero_balance():
+async def test_mimic_dislike_soft_overdraft_protection_zero_balance(isolated_test_db):
     """Verify that mimic dislikes do not push a user with 0 balance into negative numbers."""
     author_id = 778899
+    await isolated_test_db.execute(
+        "INSERT INTO Users (user_id, board_id, balance) VALUES (?, ?, ?)",
+        (author_id, "b", 0.0),
+    )
+    await isolated_test_db.commit()
+
     post_num = 1003
     post_data = {
         "author_id": author_id,
@@ -129,11 +162,8 @@ async def test_mimic_dislike_soft_overdraft_protection_zero_balance():
     async with storage_lock:
         messages_storage[post_num] = post_data
 
-    mock_db = make_mock_db(0.0)
-
-    with patch("handlers.message_router.get_pool", return_value=mock_db), \
-         patch("handlers.message_router.update_post_content", new_callable=AsyncMock), \
-         patch("handlers.message_router.deduct_user_global_balance", new_callable=AsyncMock) as mock_deduct:
+    with patch("handlers.message_router.get_pool", new=AsyncMock(return_value=isolated_test_db)), \
+         patch("handlers.message_router.update_post_content", new_callable=AsyncMock):
 
         ok = await apply_mimic_reaction_to_post(
             post_num=post_num,
@@ -145,14 +175,28 @@ async def test_mimic_dislike_soft_overdraft_protection_zero_balance():
         assert ok is True
         # Reaction visually applied
         assert post_data["reactions"]["users"][770100003] == ["💩"]
-        # Deduct was NOT called because balance was 0 (soft overdraft protection)
-        mock_deduct.assert_not_called()
+        async with isolated_test_db.execute(
+            "SELECT balance FROM Users WHERE user_id = ? AND board_id = ?",
+            (author_id, "b"),
+        ) as cur:
+            assert (await cur.fetchone())[0] == 0.0
+        async with isolated_test_db.execute(
+            "SELECT COUNT(*) FROM UserTransactions WHERE user_id = ?",
+            (author_id,),
+        ) as cur:
+            assert (await cur.fetchone())[0] == 0
 
 
 @pytest.mark.asyncio
-async def test_mimic_dislike_partial_deduction_soft_overdraft():
+async def test_mimic_dislike_partial_deduction_soft_overdraft(isolated_test_db):
     """Verify that when user has positive balance less than penalty, only current balance is deducted."""
     author_id = 334455
+    await isolated_test_db.execute(
+        "INSERT INTO Users (user_id, board_id, balance) VALUES (?, ?, ?)",
+        (author_id, "b", 30.0),
+    )
+    await isolated_test_db.commit()
+
     post_num = 1004
     post_data = {
         "author_id": author_id,
@@ -164,12 +208,8 @@ async def test_mimic_dislike_partial_deduction_soft_overdraft():
     async with storage_lock:
         messages_storage[post_num] = post_data
 
-    # User balance is 30 ₪ (penalty is 50..100 ₪)
-    mock_db = make_mock_db(30.0)
-
-    with patch("handlers.message_router.get_pool", return_value=mock_db), \
-         patch("handlers.message_router.update_post_content", new_callable=AsyncMock), \
-         patch("handlers.message_router.deduct_user_global_balance", new_callable=AsyncMock) as mock_deduct:
+    with patch("handlers.message_router.get_pool", new=AsyncMock(return_value=isolated_test_db)), \
+         patch("handlers.message_router.update_post_content", new_callable=AsyncMock):
 
         ok = await apply_mimic_reaction_to_post(
             post_num=post_num,
@@ -179,11 +219,19 @@ async def test_mimic_dislike_partial_deduction_soft_overdraft():
         )
 
         assert ok is True
-        # Deduct was called with at most 30 ₪
-        assert mock_deduct.called
-        deducted_amount = mock_deduct.call_args[0][3]
-        assert deducted_amount <= 30.0
-        assert deducted_amount > 0
+        async with isolated_test_db.execute(
+            "SELECT balance FROM Users WHERE user_id = ? AND board_id = ?",
+            (author_id, "b"),
+        ) as cur:
+            assert (await cur.fetchone())[0] == 0.0
+        async with isolated_test_db.execute(
+            "SELECT amount, category FROM UserTransactions WHERE user_id = ?",
+            (author_id,),
+        ) as cur:
+            txs = await cur.fetchall()
+        assert len(txs) == 1
+        assert txs[0][1] == "reaction_mimicry_penalty"
+        assert txs[0][0] == pytest.approx(-30.0)
 
 
 @pytest.mark.asyncio

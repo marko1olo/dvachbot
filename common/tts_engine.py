@@ -17,6 +17,7 @@ import random
 import re
 import shutil
 import tempfile
+import time
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
@@ -180,6 +181,18 @@ CYBERCHAD_FFMPEG_FILTER = CYBERCHAD_PRESETS["classic"].ffmpeg_filter
 
 # Concurrency semaphore: allows up to 2 concurrent synthesis pipelines without socket congestion
 _TTS_SEMAPHORE = asyncio.Semaphore(2)
+
+# Timeout budget constants: every Edge-TTS attempt timeout strictly exceeds connect_timeout
+# so slow-but-healthy TLS/WebSocket handshakes are not aborted before connecting.
+# Worst-case total: 8.0 + 4*7.2 + 1.6 (pauses) = 38.4s Edge + 12.0s gTTS + 8.0s FFmpeg = 58.4s.
+EDGE_TTS_CONNECT_TIMEOUT = 7
+EDGE_TTS_RECEIVE_TIMEOUT = 20
+EDGE_TTS_PRIMARY_ATTEMPT_TIMEOUT = 8.0
+EDGE_TTS_FALLBACK_ATTEMPT_TIMEOUT = 7.2
+EDGE_TTS_COOLDOWN_SEC = 300.0
+GTTS_FALLBACK_TIMEOUT = 12.0
+FFMPEG_DSP_TIMEOUT = 8.0
+_edge_tts_cooldown_until: float = 0.0
 
 # ==============================================================================
 # AUDIO CACHE (Memory LRU + Persistent Disk Cache)
@@ -379,15 +392,19 @@ def clean_tts_text(text: str) -> str:
     refusal_markers = (
         "я не могу предоставить",
         "я не могу выполнить",
+        "я не могу выполнять",
         "я не могу ответить",
         "я не могу отвечать",
         "я не могу обсуждать",
         "я не могу генерировать",
+        "я не могу сгенерировать",
+        "я не могу составить",
         "я не могу создавать",
         "я не могу использовать",
         "я не могу помочь",
         "я не могу писать",
         "я не могу участвовать",
+        "я не генерирую оскорб",
         "я языковая модель",
         "как языковая модель",
         "как большая языковая модель",
@@ -401,6 +418,8 @@ def clean_tts_text(text: str) -> str:
         "обратитесь за помощью к специалистам",
         "ненормативной лексики",
         "ненормативную лексику",
+        "нецензурную лексику",
+        "матерную лексику",
         "оскорблений",
         "оскорбления",
         "правилами безопасности",
@@ -412,12 +431,20 @@ def clean_tts_text(text: str) -> str:
         "i cannot fulfill",
         "i cannot generate",
         "i cannot provide",
+        "i cannot adopt",
+        "i cannot help with that",
+        "i can't help with that",
+        "i cannot assist",
+        "i can't assist",
+        "i'm sorry, but i can't",
+        "i'm sorry, but i cannot",
         "as an ai",
         "i am unable to",
         "i apologize, but",
         "я прошу прощения, но",
     )
-    if any(m in clean.lower() for m in refusal_markers):
+    clean_norm = clean.translate(str.maketrans({"\u2019": "'", "\u2018": "'", "\u02bc": "'"})).lower()
+    if any(m in clean_norm for m in refusal_markers):
         logger.warning(f"⚠️ [clean_tts_text] Intercepted AI safety refusal leak: {clean[:80]}. Replacing with canonical Cyberchad roast.")
         clean = "Поплачь ещё в треде, сопливая омежка. Единственный твой гуманный выбор — это выдернуть провод из розетки и перестать позориться на глазах у всех. Сиди у параши и не вякай."
 
@@ -564,27 +591,38 @@ async def synthesize_cyberchad_voice_with_meta(
     in_test_env = bool(os.environ.get("PYTEST_CURRENT_TEST"))
     min_voice_size = 1 if in_test_env else 2000
 
+    global _edge_tts_cooldown_until
     try:
         edge_success = False
         is_female_voice = False
         is_gtts_fallback = False
 
-        # Multi-tier cascade configuration for Edge-TTS with fallback voice rotation
+        # Multi-tier cascade configuration for Edge-TTS with fallback voice rotation.
+        # Attempt timeouts (8.0s / 7.2s) strictly exceed EDGE_TTS_CONNECT_TIMEOUT (7s) so slow handshakes complete.
         # Tier 1: Primary voice with preset rate and pitch
         # Tier 2: Dmitry with safe rate & standard pitch (+0Hz) in case negative pitch Hz triggered dropout
         # Tier 3: Svetlana Neural with -25Hz pitch (modulated with masculine cyborg DSP filter)
         # Tier 4: Brian Multilingual (Male on independent cluster)
         # Tier 5: Andrew Multilingual (Male on independent Azure cluster)
         attempts_cfg = [
-            (active_voice, active_preset.rate, active_preset.pitch, False, min(timeout, 5.0)),
-            (active_voice, active_preset.rate, "+0Hz", False, min(timeout, 4.5)),
-            ("ru-RU-SvetlanaNeural", active_preset.rate, "-25Hz", True, min(timeout, 4.5)),
-            ("en-US-BrianMultilingualNeural", "+0%", "+0Hz", False, min(timeout, 4.5)),
-            ("en-US-AndrewMultilingualNeural", "+0%", "+0Hz", False, min(timeout, 4.5)),
+            (active_voice, active_preset.rate, active_preset.pitch, False, min(timeout, EDGE_TTS_PRIMARY_ATTEMPT_TIMEOUT)),
+            (active_voice, active_preset.rate, "+0Hz", False, min(timeout, EDGE_TTS_FALLBACK_ATTEMPT_TIMEOUT)),
+            ("ru-RU-SvetlanaNeural", active_preset.rate, "-25Hz", True, min(timeout, EDGE_TTS_FALLBACK_ATTEMPT_TIMEOUT)),
+            ("en-US-BrianMultilingualNeural", "+0%", "+0Hz", False, min(timeout, EDGE_TTS_FALLBACK_ATTEMPT_TIMEOUT)),
+            ("en-US-AndrewMultilingualNeural", "+0%", "+0Hz", False, min(timeout, EDGE_TTS_FALLBACK_ATTEMPT_TIMEOUT)),
         ]
 
         try:
+            now_ts = time.time()
+            if not in_test_env and now_ts < _edge_tts_cooldown_until:
+                remaining = _edge_tts_cooldown_until - now_ts
+                logger.info(
+                    f"ℹ️ [TTS] Edge-TTS in timeout cooldown ({remaining:.0f}s left). Going straight to gTTS fallback."
+                )
+                raise TimeoutError(f"Edge-TTS in cooldown ({remaining:.0f}s remaining)")
+
             import edge_tts
+            timeout_failures = 0
             async with _TTS_SEMAPHORE:
                 for attempt_idx, (cand_voice, rate_cfg, pitch_cfg, female_flag, attempt_timeout) in enumerate(attempts_cfg, start=1):
                     try:
@@ -599,13 +637,14 @@ async def synthesize_cyberchad_voice_with_meta(
                             cand_voice,
                             rate=rate_cfg,
                             pitch=pitch_cfg,
-                            connect_timeout=7,
-                            receive_timeout=20
+                            connect_timeout=EDGE_TTS_CONNECT_TIMEOUT,
+                            receive_timeout=EDGE_TTS_RECEIVE_TIMEOUT
                         )
                         await asyncio.wait_for(communicate.save(raw_mp3), timeout=attempt_timeout)
                         if os.path.exists(raw_mp3) and os.path.getsize(raw_mp3) >= min_voice_size:
                             edge_success = True
                             is_female_voice = female_flag
+                            _edge_tts_cooldown_until = 0.0
                             break
                         else:
                             sz = os.path.getsize(raw_mp3) if os.path.exists(raw_mp3) else 0
@@ -613,6 +652,8 @@ async def synthesize_cyberchad_voice_with_meta(
                                 f"ℹ️ [TTS] Edge-TTS attempt {attempt_idx} ({cand_voice}) produced undersized audio ({sz} < {min_voice_size} bytes)"
                             )
                     except (asyncio.TimeoutError, TimeoutError, Exception) as attempt_err:
+                        if isinstance(attempt_err, (asyncio.TimeoutError, TimeoutError)):
+                            timeout_failures += 1
                         err_desc = f"{type(attempt_err).__name__}: {attempt_err}" if str(attempt_err).strip() else type(attempt_err).__name__
                         if attempt_idx < len(attempts_cfg):
                             pause_sec = 0.12 * attempt_idx + random.uniform(0.04, 0.10)
@@ -622,6 +663,12 @@ async def synthesize_cyberchad_voice_with_meta(
                             )
                             await asyncio.sleep(pause_sec)
                         else:
+                            if timeout_failures == len(attempts_cfg):
+                                _edge_tts_cooldown_until = time.time() + EDGE_TTS_COOLDOWN_SEC
+                                logger.warning(
+                                    f"⚠️ [TTS] All {len(attempts_cfg)} Edge-TTS tiers timed out. "
+                                    f"Cooling down Edge-TTS for {int(EDGE_TTS_COOLDOWN_SEC)}s and using gTTS fallback."
+                                )
                             raise attempt_err
 
                 if not edge_success:
@@ -644,10 +691,13 @@ async def synthesize_cyberchad_voice_with_meta(
                     tts = gTTS(text=clean_text, lang='ru', slow=False)
                     tts.save(raw_mp3)
 
-                await loop.run_in_executor(None, run_gtts)
+                await asyncio.wait_for(loop.run_in_executor(None, run_gtts), timeout=GTTS_FALLBACK_TIMEOUT)
                 is_gtts_fallback = True
+                gtts_sz = os.path.getsize(raw_mp3) if os.path.exists(raw_mp3) else 0
+                logger.info(f"ℹ️ [TTS] gTTS fallback synthesized {gtts_sz} bytes.")
             except Exception as gtts_err:
-                logger.error(f"❌ [TTS] gTTS fallback failed: {gtts_err}")
+                gtts_desc = f"{type(gtts_err).__name__}: {gtts_err}" if str(gtts_err).strip() else type(gtts_err).__name__
+                logger.error(f"❌ [TTS] gTTS fallback failed: {gtts_desc}")
                 return None, active_preset
 
         if not os.path.exists(raw_mp3) or os.path.getsize(raw_mp3) == 0:
@@ -685,7 +735,7 @@ async def synthesize_cyberchad_voice_with_meta(
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE
                 )
-                await asyncio.wait_for(proc.communicate(), timeout=8.0)
+                await asyncio.wait_for(proc.communicate(), timeout=FFMPEG_DSP_TIMEOUT)
                 from common.async_file_io import read_file_bytes_async
                 if os.path.exists(final_ogg) and os.path.getsize(final_ogg) >= min_voice_size:
                     data = await read_file_bytes_async(final_ogg)

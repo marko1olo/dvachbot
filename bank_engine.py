@@ -419,11 +419,16 @@ def calculate_deposit_state(deposit: Dict[str, Any], current_ts: Optional[float]
     is_locked = now < locked_until
     remaining_lock_sec = max(0.0, locked_until - now)
 
-    # Для срочных вкладов («skuf», «mmm_abu»): по истечении срока блокировки ставка переводится на базовую ставку сейфа «sych» (0.5%/сутки)
+    # Для срочных вкладов («skuf», «mmm_abu»): по истечении срока блокировки (или при битом locked_until <= created_at)
+    # ставка переводится на базовую ставку сейфа «sych» (0.5%/сутки)
+    canon_tier = tier_info["id"]
     effective_daily_rate = daily_rate
-    if tier_id in ("skuf", "mmm_abu") and locked_until > created_at:
+    if canon_tier in ("skuf", "mmm_abu"):
         post_lock_rate = BANK_TIERS["sych"]["daily_rate"]
-        if now <= locked_until:
+        if locked_until <= created_at:
+            effective_daily_rate = min(daily_rate, post_lock_rate)
+            instant_accrual = principal * (effective_daily_rate / 86400.0) * elapsed_seconds
+        elif now <= locked_until:
             instant_accrual = principal * (daily_rate / 86400.0) * elapsed_seconds
         elif last_accrual >= locked_until:
             effective_daily_rate = post_lock_rate
@@ -832,9 +837,9 @@ async def execute_abu_bank_haircut(
         threshold = 500000.0
 
     query = """
-        SELECT id, user_id, board_id, tier_id, principal, accrued_interest, last_accrual_at, created_at, daily_rate
+        SELECT id, user_id, board_id, tier_id, principal, accrued_interest, last_accrual_at, created_at, locked_until, daily_rate
         FROM BankDeposits
-        WHERE status = 'active' AND (principal >= ? OR (principal + accrued_interest) >= ?)
+        WHERE status = 'active' AND principal > 0 AND (principal >= ? OR (principal + accrued_interest) >= ?)
     """
     affected_deposits = []
     affected_users = set()
@@ -860,18 +865,33 @@ async def execute_abu_bank_haircut(
     from achievements_engine import check_and_unlock_achievement
 
     now = time.time()
-    for dep_id, user_id, board_id, tier_id, principal, accrued_interest, last_accrual_at, created_at, daily_rate in rows:
-        principal = float(principal)
+    for dep_id, user_id, board_id, tier_id, principal, accrued_interest, last_accrual_at, created_at, locked_until, daily_rate in rows:
+        principal = float(principal or 0.0)
+        if math.isnan(principal) or math.isinf(principal) or principal <= 0.0:
+            continue
         tier_info = get_tier_info(tier_id) or BANK_TIERS.get(tier_id, BANK_TIERS["sych"])
         d_rate = float(daily_rate) if daily_rate is not None else float(tier_info["daily_rate"])
-        base_accrued = float(accrued_interest or 0.0)
-        last_accrual = float(last_accrual_at or created_at or now)
-        elapsed = max(0.0, now - last_accrual)
-        rate_per_sec = d_rate / 86400.0
-        instant_accrual = principal * rate_per_sec * elapsed
-        new_accrued = round(base_accrued + instant_accrual, 2)
+        dep_state = calculate_deposit_state(
+            {
+                "id": dep_id,
+                "user_id": user_id,
+                "board_id": board_id or "b",
+                "tier_id": tier_id,
+                "principal": principal,
+                "accrued_interest": float(accrued_interest or 0.0),
+                "last_accrual_at": last_accrual_at,
+                "created_at": created_at,
+                "locked_until": locked_until,
+                "daily_rate": d_rate,
+            },
+            current_ts=now,
+        )
+        new_accrued = float(dep_state["accrued_interest"])
+        eff_daily_rate = float(dep_state["daily_rate"])
 
         shave = round(principal * haircut_pct, 2)
+        if shave <= 0.0:
+            continue
         new_principal = round(principal - shave, 2)
         total_confiscated += shave
         affected_users.add(user_id)
@@ -890,10 +910,10 @@ async def execute_abu_bank_haircut(
 
         if not dry_run:
             async with db_transaction(db):
-                # Обновляем тело вклада и фиксируем начисленные проценты до момента стрижки (только если вклад еще активен)
+                # Обновляем тело вклада и фиксируем начисленные проценты и актуальную ставку до момента стрижки
                 async with db.execute(
-                    "UPDATE BankDeposits SET principal = ?, accrued_interest = ?, last_accrual_at = ? WHERE id = ? AND status = 'active'",
-                    (new_principal, new_accrued, now, dep_id)
+                    "UPDATE BankDeposits SET principal = ?, accrued_interest = ?, daily_rate = ?, last_accrual_at = ? WHERE id = ? AND status = 'active'",
+                    (new_principal, new_accrued, eff_daily_rate, now, dep_id)
                 ) as upd_cursor:
                     if getattr(upd_cursor, "rowcount", 0) == 0:
                         continue  # Уже отозван или закрыт параллельно
@@ -922,6 +942,19 @@ async def execute_abu_bank_haircut(
                         )
                 except Exception as e:
                     logger.error(f"Error awarding ach_mmm_investor to {user_id}: {e}")
+
+    if not affected_deposits:
+        return {
+            "status": "noop",
+            "message": f"Нет активных вкладов с телом свыше 0 ₪ и порогом {threshold:,.0f} ₪.",
+            "threshold": threshold,
+            "haircut_pct": haircut_pct,
+            "affected_users_count": 0,
+            "affected_deposits_count": 0,
+            "total_confiscated": 0.0,
+            "dry_run": dry_run,
+            "details": []
+        }
 
     return {
         "status": "success",
@@ -1705,6 +1738,7 @@ async def cb_bank_do_deposit(callback: types.CallbackQuery, board_id: str | None
         user_id = callback.from_user.id
         raw = callback.data or ""
 
+        is_wallet_preset = False
         if ":" in raw:
             parts = raw.split(":")
             if len(parts) < 3:
@@ -1731,8 +1765,10 @@ async def cb_bank_do_deposit(callback: types.CallbackQuery, board_id: str | None
             db_temp = await get_pool()
             w_bal = await get_user_global_balance(db_temp, user_id)
             if amt_str in ("all", "все"):
+                is_wallet_preset = True
                 amount = math.floor(w_bal * 100.0) / 100.0
             elif amt_str in ("half", "пол"):
+                is_wallet_preset = True
                 amount = math.floor(w_bal * 0.5 * 100.0) / 100.0
             else:
                 try:
@@ -1743,7 +1779,7 @@ async def cb_bank_do_deposit(callback: types.CallbackQuery, board_id: str | None
                     return
 
         if math.isnan(amount) or math.isinf(amount) or amount <= 0:
-            if amount <= 0:
+            if is_wallet_preset and amount <= 0:
                 await callback.answer("❌ В кошельке 0 ₪! Нельзя открыть вклад с нулевым балансом.", show_alert=True)
             else:
                 await callback.answer("❌ Сумма депозита должна быть положительным числом.", show_alert=True)
@@ -1791,6 +1827,20 @@ async def cb_bank_do_deposit(callback: types.CallbackQuery, board_id: str | None
             await safe_callback_answer(callback)
 
 
+async def _get_bank_wanted_stars(db, user_id: int, board_id: str, current_ts: Optional[float] = None) -> int:
+    """Возвращает уровень розыска с проверкой отбытия срока и автоматического снижения звёзд."""
+    now_ts = current_ts if current_ts is not None else time.time()
+    from common.bot_helpers import _get_user_active_items
+    ai_data = await _get_user_active_items(db, user_id, board_id)
+    from criminal_syndicate_engine import apply_wanted_decay, check_and_release_sentence_served
+    if await check_and_release_sentence_served(db, user_id, board_id, ai_data, current_ts=now_ts):
+        ai_data = await _get_user_active_items(db, user_id, board_id)
+    elif apply_wanted_decay(ai_data, current_ts=now_ts):
+        from criminal_syndicate_engine import sync_user_criminal_status
+        await sync_user_criminal_status(db, user_id, ai_data)
+    return int(ai_data.get("wanted_stars", 0) or 0)
+
+
 @bank_router.callback_query(F.data.in_(["bank_withdraw_menu"]) | F.data.startswith("bank_withdraw_page:"))
 async def cb_bank_withdraw_menu(callback: types.CallbackQuery, board_id: str | None = None, original_user_id: int | None = None):
     """Список депозитов, доступных для вывода, с постраничной пагинацией."""
@@ -1806,17 +1856,12 @@ async def cb_bank_withdraw_menu(callback: types.CallbackQuery, board_id: str | N
         db = await get_pool()
 
         try:
-            from common.bot_helpers import _get_user_active_items
-            ai_data = await _get_user_active_items(db, user_id, b_id)
-            from criminal_syndicate_engine import apply_wanted_decay, sync_user_criminal_status
-            if apply_wanted_decay(ai_data, current_ts=time.time()):
-                await sync_user_criminal_status(db, user_id, ai_data)
-            if int(ai_data.get("wanted_stars", 0) or 0) >= 5:
+            if await _get_bank_wanted_stars(db, user_id, b_id) >= 5:
                 await callback.answer("🚨 Вы находитесь в федеральном розыске (5★)! Все банковские операции заблокированы.", show_alert=True)
                 answered = True
                 return
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"[cb_bank_withdraw_menu] Wanted check error for {user_id}: {e}")
 
         page = 0
         if callback.data and callback.data.startswith("bank_withdraw_page:"):
@@ -1847,17 +1892,12 @@ async def cb_bank_withdraw_all_ready(callback: types.CallbackQuery, board_id: st
         db = await get_pool()
 
         try:
-            from common.bot_helpers import _get_user_active_items
-            ai_data = await _get_user_active_items(db, user_id, b_id)
-            from criminal_syndicate_engine import apply_wanted_decay, sync_user_criminal_status
-            if apply_wanted_decay(ai_data, current_ts=time.time()):
-                await sync_user_criminal_status(db, user_id, ai_data)
-            if int(ai_data.get("wanted_stars", 0) or 0) >= 5:
+            if await _get_bank_wanted_stars(db, user_id, b_id) >= 5:
                 await callback.answer("🚨 Вы находитесь в федеральном розыске (5★)! Все банковские операции заблокированы.", show_alert=True)
                 answered = True
                 return
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"[cb_bank_withdraw_all_ready] Wanted check error for {user_id}: {e}")
 
         total_p, total_a, deposits = await get_user_bank_summary(db, user_id)
         ready_deposits = [d for d in deposits if not d["is_locked"]]
@@ -1917,17 +1957,12 @@ async def cb_bank_withdraw_sel(callback: types.CallbackQuery, board_id: str | No
         db = await get_pool()
 
         try:
-            from common.bot_helpers import _get_user_active_items
-            ai_data = await _get_user_active_items(db, user_id, b_id)
-            from criminal_syndicate_engine import apply_wanted_decay, sync_user_criminal_status
-            if apply_wanted_decay(ai_data, current_ts=time.time()):
-                await sync_user_criminal_status(db, user_id, ai_data)
-            if int(ai_data.get("wanted_stars", 0) or 0) >= 5:
+            if await _get_bank_wanted_stars(db, user_id, b_id) >= 5:
                 await callback.answer("🚨 Вы находитесь в федеральном розыске (5★)! Все банковские операции заблокированы.", show_alert=True)
                 answered = True
                 return
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"[cb_bank_withdraw_sel] Wanted check error for {user_id}: {e}")
         total_p, total_a, deposits = await get_user_bank_summary(db, user_id)
         target_dep = next((d for d in deposits if d["id"] == dep_id), None)
 
@@ -2010,17 +2045,12 @@ async def cb_bank_withdraw_confirm(callback: types.CallbackQuery, board_id: str 
         db = await get_pool()
 
         try:
-            from common.bot_helpers import _get_user_active_items
-            ai_data = await _get_user_active_items(db, user_id, b_id)
-            from criminal_syndicate_engine import apply_wanted_decay, sync_user_criminal_status
-            if apply_wanted_decay(ai_data, current_ts=time.time()):
-                await sync_user_criminal_status(db, user_id, ai_data)
-            if int(ai_data.get("wanted_stars", 0) or 0) >= 5:
+            if await _get_bank_wanted_stars(db, user_id, b_id) >= 5:
                 await callback.answer("🚨 Вы находитесь в федеральном розыске (5★)! Все банковские операции заблокированы.", show_alert=True)
                 answered = True
                 return
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"[cb_bank_withdraw_confirm] Wanted check error for {user_id}: {e}")
 
         ok, payout, principal, interest, penalty, is_default, err = await withdraw_bank_deposit(
             db, dep_id, user_id, b_id, force_early=True

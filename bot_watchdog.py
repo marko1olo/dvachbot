@@ -838,9 +838,11 @@ def _monitor_child(child: subprocess.Popen) -> bool:
                             _close_child_log(child)
                             return False
                         else:
+                            stdout_age_str = f"{stdout_age:.1f}s" if stdout_age is not None else "n/a"
+                            runtime_age_str = f"{runtime_age:.1f}s" if runtime_age is not None else "n/a"
                             log(
                                 f"Health probe failed ({health_failures}/{HEALTH_FAIL_LIMIT}: {details}), "
-                                f"but child is actively working (stdout_age={stdout_age:.1f}s, runtime_age={runtime_age:.1f}s, queue_total={queue_total}). "
+                                f"but child is actively working (stdout_age={stdout_age_str}, runtime_age={runtime_age_str}, queue_total={queue_total}). "
                                 "Deferring restart to prevent killing active broadcast."
                             )
 

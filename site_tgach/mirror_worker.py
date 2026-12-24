@@ -31,7 +31,7 @@ async def cleanup_mirror_queue(batch_size: int = 2000, max_batches: int = 30) ->
     """
     Bounded batch cleanup of MirrorQueue to eliminate queue bloat:
     1) Tasks already mirrored in FileMirrors for the requested mirror_type.
-    2) Exhausted tasks (attempts > MAX_MIRROR_ATTEMPTS).
+    2) Exhausted tasks (attempts >= MAX_MIRROR_ATTEMPTS).
     3) Stale tasks (>7d old) that already have another external mirror or are orphaned from PostFiles.
     """
     from common.db_pool import get_pool, db_lock
@@ -72,7 +72,7 @@ async def cleanup_mirror_queue(batch_size: int = 2000, max_batches: int = 30) ->
         "already_mirrored",
     )
     await _delete_in_batches(
-        "attempts > ?",
+        "attempts >= ?",
         (MAX_MIRROR_ATTEMPTS,),
         "max_attempts",
     )
@@ -269,16 +269,41 @@ async def _try_imgbb_upload(lpath: str, file_id: str, file_info) -> str | None:
         return None
 
 
+async def _defer_mirror_task_without_bump(task_id: int, delay_sec: float = 3600.0) -> None:
+    """Pushes next_run_at forward while paused without incrementing attempts past cap."""
+    from common.db_pool import get_pool, db_lock
+
+    next_time = time.time() + max(60.0, delay_sec)
+    async with db_lock:
+        try:
+            db = await get_pool()
+            await db.execute("BEGIN IMMEDIATE")
+            await db.execute(
+                "UPDATE MirrorQueue SET next_run_at = ? WHERE id = ?",
+                (next_time, task_id),
+            )
+            await db.execute("COMMIT")
+        except Exception as e:
+            try:
+                await db.execute("ROLLBACK")
+            except Exception:
+                pass
+            logger.debug(f"Failed to defer paused mirror task {task_id}: {e}")
+
+
 async def _process_single_task(task):
     file_id, mirror_type, task_id, attempt = task['file_id'], task['mirror_type'], task['id'], task['attempts']
 
     try:
         if mirror_type == '0x0' and not is_0x0_available():
-            await reschedule_mirror_task(task_id, attempt)
+            if attempt >= MAX_MIRROR_ATTEMPTS - 1:
+                await _defer_mirror_task_without_bump(task_id)
+            else:
+                await reschedule_mirror_task(task_id, attempt)
             return
 
         # 0. Защита от бесконечных циклов
-        if attempt > MAX_MIRROR_ATTEMPTS:
+        if attempt >= MAX_MIRROR_ATTEMPTS:
             logger.warning(f"🗑️ Removing stale task {task_id}: max attempts ({MAX_MIRROR_ATTEMPTS}) reached.")
             await remove_mirror_task(task_id)
             return
@@ -305,7 +330,10 @@ async def _process_single_task(task):
             and not file_id.startswith("AgAC")
         ):
             # Video/GIF/Doc fallbacks require catbox or 0x0; avoid downloading bytes just to fail.
-            await reschedule_mirror_task(task_id, attempt)
+            if attempt >= MAX_MIRROR_ATTEMPTS - 1:
+                await _defer_mirror_task_without_bump(task_id)
+            else:
+                await reschedule_mirror_task(task_id, attempt)
             return
 
         msg_info = None

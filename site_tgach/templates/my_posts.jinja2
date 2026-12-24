@@ -144,6 +144,54 @@
             font-size: 1.05em;
             color: var(--text-secondary);
         }
+        .privacy-incognito-card {
+            background: var(--bg-post);
+            border: 1px solid var(--border-separator);
+            border-radius: 12px;
+            padding: 16px 20px;
+            margin-bottom: 22px;
+            box-shadow: var(--shadow-main);
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+        }
+        .privacy-incognito-row {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 12px;
+            flex-wrap: wrap;
+        }
+        .incognito-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 4px 10px;
+            border-radius: 999px;
+            font-size: 0.85em;
+            font-weight: 700;
+            background: rgba(128, 128, 128, 0.14);
+            color: var(--text-secondary);
+        }
+        .incognito-badge.active {
+            background: rgba(76, 175, 80, 0.18);
+            color: #2e7d32;
+        }
+        .incognito-toggle-btn {
+            min-height: 44px;
+            padding: 8px 16px;
+            border-radius: 10px;
+            border: 1px solid var(--border-primary);
+            background: var(--bg-secondary, rgba(128,128,128,0.1));
+            color: var(--text-primary);
+            font-weight: 600;
+            cursor: pointer;
+        }
+        .incognito-toggle-btn.active {
+            background: var(--accent-primary);
+            color: #fff;
+            border-color: var(--accent-primary);
+        }
     </style>
 </head>
 <body class="page-my-posts" 
@@ -237,40 +285,40 @@
         {% if user_stats %}
         <div class="user-stats-card">
             <div class="usc-header">
-                <span class="usc-prefix">{{ user_stats.custom_prefix or '[АНОНИМ]' }}</span>
-                <span class="usc-schizo">🤖 {{ user_stats.schizo_name }}</span>
-                <span class="usc-role usc-role-{{ user_stats.role }}">{{ user_stats.role | upper }}</span>
+                <span class="usc-prefix">{{ user_stats.get('custom_prefix') or '[АНОНИМ]' }}</span>
+                <span class="usc-schizo">🤖 {{ user_stats.get('schizo_name', '') }}</span>
+                <span class="usc-role usc-role-{{ user_stats.get('role', 'user') }}">{{ (user_stats.get('role') or 'user') | upper }}</span>
             </div>
             <div class="usc-grid">
                 <div class="usc-item">
                     <span class="usc-label">Ранг на доске:</span>
-                    <span class="usc-value">#{{ user_stats.rank }} / {{ user_stats.total_users }}</span>
+                    <span class="usc-value">#{{ user_stats.get('rank', 0) }} / {{ user_stats.get('total_users', 0) }}</span>
                 </div>
                 <div class="usc-item">
                     <span class="usc-label">Баланс:</span>
-                    <span class="usc-value">🪙 {{ "%.2f"|format(user_stats.balance) }}</span>
+                    <span class="usc-value">🪙 {{ "%.2f"|format(user_stats.get('balance', 0) or 0) }}</span>
                 </div>
                 <div class="usc-item">
                     <span class="usc-label">Всего постов:</span>
-                    <span class="usc-value">✍️ {{ user_stats.posts_count }}</span>
+                    <span class="usc-value">✍️ {{ user_stats.get('posts_count', 0) }}</span>
                 </div>
                 <div class="usc-item">
                     <span class="usc-label">Реакций получено/дано:</span>
-                    <span class="usc-value">🔥 {{ user_stats.rx_received }} / {{ user_stats.rx_given }}</span>
+                    <span class="usc-value">🔥 {{ user_stats.get('rx_received', 0) }} / {{ user_stats.get('rx_given', 0) }}</span>
                 </div>
                 <div class="usc-item">
                     <span class="usc-label">Мутов получено:</span>
-                    <span class="usc-value">🔇 {{ user_stats.mutes_count }}</span>
+                    <span class="usc-value">🔇 {{ user_stats.get('mutes_count', 0) }}</span>
                 </div>
                 <div class="usc-item">
                     <span class="usc-label">Детектор лжи (медиа):</span>
-                    <span class="usc-value">📸 {{ "%.1f"|format(user_stats.lie_media * 100) }}%</span>
+                    <span class="usc-value">📸 {{ "%.1f"|format((user_stats.get('lie_media', 0) or 0) * 100) }}%</span>
                 </div>
             </div>
-            {% if user_stats.comment %}
+            {% if user_stats.get('comment') %}
             <div class="usc-comment">
                 <span class="usc-comment-quote">💬</span>
-                <div>{{ user_stats.comment }}</div>
+                <div>{{ user_stats.get('comment') }}</div>
             </div>
             {% endif %}
         </div>
@@ -280,6 +328,39 @@
             <a href="/login" class="btn btn-primary" style="display: inline-block; text-decoration: none;">Авторизоваться</a>
         </div>
         {% endif %}
+
+        <section class="privacy-incognito-card" id="profile-incognito-section">
+            <div class="privacy-incognito-row">
+                <div>
+                    <div style="font-weight: 700; font-size: 1.05em;">🕵️ Режим инкогнито</div>
+                    <div style="font-size: 0.88em; color: var(--text-secondary); margin-top: 4px;">
+                        Скрывает постоянный анонимный ник и метку (OP) во всех тредах и лентах; каждый пост получает одноразовый хеш.
+                    </div>
+                </div>
+                {% if session.user %}
+                <div style="display: flex; align-items: center; gap: 10px;">
+                    <span id="incognito-status-badge" class="incognito-badge {{ 'active' if is_incognito else '' }}">
+                        {{ 'Включён' if is_incognito else 'Выключен' }}
+                    </span>
+                    <button
+                        type="button"
+                        id="profile-incognito-toggle"
+                        class="incognito-toggle-btn {{ 'active' if is_incognito else '' }}"
+                        data-enabled="{{ 'true' if is_incognito else 'false' }}">
+                        {{ 'Выключить инкогнито' if is_incognito else 'Включить инкогнито' }}
+                    </button>
+                </div>
+                {% else %}
+                <span class="incognito-badge">Войдите для серверного скрытия</span>
+                {% endif %}
+            </div>
+            <div class="privacy-incognito-row" style="border-top: 1px dashed var(--border-separator); padding-top: 10px;">
+                <label for="profile-local-incognito-toggle" style="font-size: 0.92em; cursor: pointer;">
+                    Не сохранять историю просмотров и список моих постов в этом браузере
+                </label>
+                <input type="checkbox" id="profile-local-incognito-toggle" style="width: 20px; height: 20px; cursor: pointer;">
+            </div>
+        </section>
 
         <div id="my-posts-feed" class="thread-list">
             <div id="mp-loader" style="text-align: center; padding: 50px; color: var(--text-secondary);">
@@ -366,13 +447,63 @@
         </button>
     </nav>
 
-    <script src="/static/js/main.min.js?v=10.3"></script>
+    <script src="/static/js/main.min.js?v={{ static_version }}"></script>
     <script>
         document.addEventListener('DOMContentLoaded', () => {
             if(window.MyPostsPage) {
                 window.MyPostsPage.init();
             } else {
                 document.getElementById('my-posts-feed').innerHTML = '<div style="text-align:center;color:red;padding:20px;">Ошибка JS: Модуль не загружен.</div>';
+            }
+
+            const localToggle = document.getElementById('profile-local-incognito-toggle');
+            if (localToggle) {
+                const currentSettings = (window.SettingsManager && window.SettingsManager.current)
+                    ? window.SettingsManager.current
+                    : JSON.parse(localStorage.getItem('user_settings') || '{}');
+                localToggle.checked = Boolean(currentSettings.incognitoMode);
+                localToggle.addEventListener('change', () => {
+                    if (window.SettingsManager && typeof window.SettingsManager.setIncognitoMode === 'function') {
+                        window.SettingsManager.setIncognitoMode(localToggle.checked);
+                    } else {
+                        const s = JSON.parse(localStorage.getItem('user_settings') || '{}');
+                        s.incognitoMode = localToggle.checked;
+                        localStorage.setItem('user_settings', JSON.stringify(s));
+                    }
+                });
+            }
+
+            const serverBtn = document.getElementById('profile-incognito-toggle');
+            const badge = document.getElementById('incognito-status-badge');
+            if (serverBtn) {
+                const renderServerIncognito = (enabled) => {
+                    serverBtn.dataset.enabled = enabled ? 'true' : 'false';
+                    serverBtn.classList.toggle('active', enabled);
+                    serverBtn.textContent = enabled ? 'Выключить инкогнито' : 'Включить инкогнито';
+                    if (badge) {
+                        badge.classList.toggle('active', enabled);
+                        badge.textContent = enabled ? 'Включён' : 'Выключен';
+                    }
+                };
+                serverBtn.addEventListener('click', async () => {
+                    const nextState = serverBtn.dataset.enabled !== 'true';
+                    serverBtn.disabled = true;
+                    try {
+                        const res = await fetch('/api/my/incognito', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ enabled: nextState }),
+                        });
+                        if (res.ok) {
+                            const data = await res.json();
+                            renderServerIncognito(Boolean(data.is_incognito));
+                        }
+                    } catch (e) {
+                        console.error('Incognito toggle failed:', e);
+                    } finally {
+                        serverBtn.disabled = false;
+                    }
+                });
             }
         });
     </script>

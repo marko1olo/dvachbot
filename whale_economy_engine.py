@@ -765,6 +765,60 @@ def calculate_wealth_tax(balance: float, idle_hours: float = 0.0, deposit_balanc
     return round(base_tax, 2)
 
 
+def _accrue_bank_deposit_row(drow: Tuple[Any, ...], now: float) -> Tuple[int, float, float, float]:
+    """
+    Computes up-to-date deposit interest via bank_engine.calculate_deposit_state(),
+    enforcing post-lock downgrade to the base sych rate (0.5%/day) for skuf/mmm_abu
+    and guaranteeing zero accrual when principal <= 0.
+    Returns (dep_id, d_princ, curr_accr, effective_daily_rate).
+    """
+    from bank_engine import BANK_TIERS, calculate_deposit_state, normalize_tier_id
+
+    dep_id = drow[0]
+    d_princ = float(drow[1] or 0.0)
+    d_accr = float(drow[2] or 0.0)
+    post_lock_rate = float(BANK_TIERS["sych"]["daily_rate"])
+    raw_rate = float(drow[3]) if drow[3] is not None else post_lock_rate
+    created_at = float(drow[5] or now)
+    last_accr = float(drow[4] or drow[5] or now)
+    raw_locked_until = drow[6] if len(drow) > 6 else None
+    locked_until = float(raw_locked_until) if raw_locked_until is not None else created_at
+    raw_tier = str(drow[7]).strip().lower() if len(drow) > 7 and drow[7] else "sych"
+    tier_id = normalize_tier_id(raw_tier) or "sych"
+
+    if math.isnan(d_princ) or math.isinf(d_princ) or d_princ <= 0.0:
+        clean_accr = 0.0 if (math.isnan(d_accr) or math.isinf(d_accr) or d_accr < 0.0) else round(d_accr, 2)
+        eff_rate = (
+            min(raw_rate, post_lock_rate)
+            if tier_id in ("skuf", "mmm_abu") and locked_until <= now
+            else raw_rate
+        )
+        return dep_id, 0.0, clean_accr, eff_rate
+
+    # Term deposits (skuf/mmm_abu) without a valid positive lock window (locked_until <= created_at)
+    # are already unlocked; clamp input rate so calculate_deposit_state does not retain promo rate.
+    effective_input_rate = (
+        min(raw_rate, post_lock_rate)
+        if tier_id in ("skuf", "mmm_abu") and locked_until <= created_at
+        else raw_rate
+    )
+
+    dep_state = calculate_deposit_state(
+        {
+            "id": dep_id,
+            "tier_id": tier_id,
+            "principal": d_princ,
+            "accrued_interest": d_accr,
+            "daily_rate": effective_input_rate,
+            "last_accrual_at": last_accr,
+            "created_at": created_at,
+            "locked_until": locked_until,
+        },
+        current_ts=now,
+    )
+    return dep_id, d_princ, float(dep_state["accrued_interest"]), float(dep_state["daily_rate"])
+
+
 async def process_daily_wealth_tax(db: Any) -> Dict[str, Any]:
     """
     Runs daily across all users with total wealth (wallet + bank deposits) > 5,000 ₪.
@@ -790,11 +844,17 @@ async def process_daily_wealth_tax(db: Any) -> Dict[str, Any]:
                     ),
                     b AS (
                         SELECT user_id, SUM(principal + accrued_interest) as bank_total 
-                        FROM BankDeposits WHERE status = 'active' GROUP BY user_id
+                        FROM BankDeposits
+                        WHERE status = 'active' AND (principal > 0 OR accrued_interest > 0)
+                        GROUP BY user_id
                     )
                     SELECT u.user_id, COALESCE(w.wallet_bal, 0.0) as wallet_bal, COALESCE(b.bank_total, 0.0) as bank_bal,
                            (COALESCE(w.wallet_bal, 0.0) + COALESCE(b.bank_total, 0.0)) as total_bal
-                    FROM (SELECT user_id FROM Users UNION SELECT user_id FROM BankDeposits WHERE status = 'active') u
+                    FROM (
+                        SELECT user_id FROM Users
+                        UNION
+                        SELECT user_id FROM BankDeposits WHERE status = 'active' AND (principal > 0 OR accrued_interest > 0)
+                    ) u
                     LEFT JOIN w ON u.user_id = w.user_id
                     LEFT JOIN b ON u.user_id = b.user_id
                     WHERE (COALESCE(w.wallet_bal, 0.0) + COALESCE(b.bank_total, 0.0)) > 5000
@@ -810,14 +870,13 @@ async def process_daily_wealth_tax(db: Any) -> Dict[str, Any]:
             async with db.execute(query) as c:
                 rich_users = await c.fetchall()
 
+            has_user_tx = False
+            async with db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='UserTransactions'") as txc:
+                if await txc.fetchone():
+                    has_user_tx = True
+
             for row in rich_users:
                 uid = row[0]
-                # Режим самоизоляции: накопленный капитал заморожен/зарезервирован, налог не взимается
-                async with db.execute("SELECT COALESCE(is_isolated, 0) FROM Users WHERE user_id = ?", (uid,)) as iso_c:
-                    iso_row = await iso_c.fetchone()
-                    if iso_row and iso_row[0]:
-                        continue
-
                 wallet_bal = float(row[1] or 0.0)
                 bank_bal = float(row[2] or 0.0)
                 total_bal = float(row[3] or 0.0)
@@ -837,6 +896,40 @@ async def process_daily_wealth_tax(db: Any) -> Dict[str, Any]:
                 except Exception:
                     idle_hours = 0.0
 
+                # Режим самоизоляции: освобождаем только если ВСЕ строки пользователя в Users имеют
+                # is_isolated=1 (и строка существует, т.е. не orphan BankDeposits) И пользователь
+                # реально неактивен (idle >= 24ч и нет активных операций в UserTransactions за 24ч).
+                async with db.execute(
+                    "SELECT MIN(COALESCE(is_isolated, 0)), COUNT(*) FROM Users WHERE user_id = ?",
+                    (uid,)
+                ) as iso_c:
+                    iso_row = await iso_c.fetchone()
+                    is_fully_isolated = bool(
+                        iso_row and iso_row[1] and int(iso_row[1]) > 0 and int(iso_row[0] or 0) == 1
+                    )
+
+                if is_fully_isolated and idle_hours >= 24.0:
+                    has_recent_tx = False
+                    if has_user_tx:
+                        try:
+                            async with db.execute(
+                                """
+                                SELECT 1 FROM UserTransactions
+                                WHERE user_id = ? AND timestamp >= ?
+                                  AND category NOT IN (
+                                      'tax', 'bank_wealth_tax', 'confiscation',
+                                      'daily_digest_reward', 'interest', 'bank_interest'
+                                  )
+                                LIMIT 1
+                                """,
+                                (uid, now - 86400.0)
+                            ) as tx_chk:
+                                has_recent_tx = bool(await tx_chk.fetchone())
+                        except Exception:
+                            has_recent_tx = False
+                    if not has_recent_tx:
+                        continue
+
                 tax = calculate_wealth_tax(total_bal, idle_hours=idle_hours, deposit_balance=bank_bal)
                 if tax <= 0:
                     continue
@@ -854,7 +947,8 @@ async def process_daily_wealth_tax(db: Any) -> Dict[str, Any]:
 
                 if rem_tax > 0.001 and bank_bal > 0 and has_bank:
                     async with db.execute("""
-                        SELECT id, principal, accrued_interest, daily_rate, last_accrual_at, created_at FROM BankDeposits
+                        SELECT id, principal, accrued_interest, daily_rate, last_accrual_at, created_at, locked_until, tier_id
+                        FROM BankDeposits
                         WHERE user_id = ? AND status = 'active'
                         ORDER BY principal DESC, id ASC
                     """, (uid,)) as dc:
@@ -862,16 +956,14 @@ async def process_daily_wealth_tax(db: Any) -> Dict[str, Any]:
                     for drow in deps:
                         if rem_tax <= 0.001:
                             break
-                        dep_id = drow[0]
-                        d_princ = float(drow[1] or 0.0)
-                        d_accr = float(drow[2] or 0.0)
-                        d_rate = float(drow[3]) if drow[3] is not None else 0.005
-                        last_accr = float(drow[4] or drow[5] or now)
-                        elapsed = max(0.0, now - last_accr)
-                        instant = d_princ * (d_rate / 86400.0) * elapsed
-                        curr_accr = round(d_accr + instant, 2)
+                        dep_id, d_princ, curr_accr, eff_rate = _accrue_bank_deposit_row(drow, now)
                         d_tot = d_princ + curr_accr
                         if d_tot <= 0:
+                            await db.execute("""
+                                UPDATE BankDeposits
+                                SET principal = 0.0, accrued_interest = 0.0, daily_rate = ?, last_accrual_at = ?, status = 'closed'
+                                WHERE id = ?
+                            """, (eff_rate, now, dep_id))
                             continue
                         cut = min(d_tot, rem_tax)
                         if d_princ >= cut:
@@ -881,9 +973,18 @@ async def process_daily_wealth_tax(db: Any) -> Dict[str, Any]:
                             new_princ = 0.0
                             rem_c = cut - d_princ
                             new_accr = max(0.0, round(curr_accr - rem_c, 2))
-                        await db.execute("""
-                            UPDATE BankDeposits SET principal = ?, accrued_interest = ?, last_accrual_at = ? WHERE id = ?
-                        """, (new_princ, new_accr, now, dep_id))
+                        if new_princ <= 0.0 and new_accr <= 0.0:
+                            await db.execute("""
+                                UPDATE BankDeposits
+                                SET principal = 0.0, accrued_interest = 0.0, daily_rate = ?, last_accrual_at = ?, status = 'closed'
+                                WHERE id = ?
+                            """, (eff_rate, now, dep_id))
+                        else:
+                            await db.execute("""
+                                UPDATE BankDeposits
+                                SET principal = ?, accrued_interest = ?, daily_rate = ?, last_accrual_at = ?
+                                WHERE id = ?
+                            """, (new_princ, new_accr, eff_rate, now, dep_id))
                         rem_tax -= cut
                         bank_cut += cut
 
@@ -900,7 +1001,7 @@ async def process_daily_wealth_tax(db: Any) -> Dict[str, Any]:
                     if bank_cut > 0:
                         b_amt_str = f"{int(bank_cut):,}" if bank_cut == int(bank_cut) else f"{bank_cut:,.2f}"
                         await record_user_transaction(
-                            db, uid, 0, 'bank_wealth_tax',
+                            db, uid, -round(bank_cut, 2), 'bank_wealth_tax',
                             f'Налог со вклада (-{b_amt_str} ₪)'
                         )
                     details.append({"user_id": uid, "tax": actual_tax, "balance_before": total_bal})
@@ -1013,10 +1114,16 @@ async def execute_oligarch_raid(
                         ),
                         b AS (
                             SELECT user_id, SUM(principal + accrued_interest) as bank_total 
-                            FROM BankDeposits WHERE status = 'active' GROUP BY user_id
+                            FROM BankDeposits
+                            WHERE status = 'active' AND (principal > 0 OR accrued_interest > 0)
+                            GROUP BY user_id
                         )
                         SELECT u.user_id, (COALESCE(w.wallet_bal, 0.0) + COALESCE(b.bank_total, 0.0)) as total_wealth
-                        FROM (SELECT user_id FROM Users UNION SELECT user_id FROM BankDeposits WHERE status = 'active') u
+                        FROM (
+                            SELECT user_id FROM Users
+                            UNION
+                            SELECT user_id FROM BankDeposits WHERE status = 'active' AND (principal > 0 OR accrued_interest > 0)
+                        ) u
                         LEFT JOIN w ON u.user_id = w.user_id
                         LEFT JOIN b ON u.user_id = b.user_id
                         WHERE u.user_id NOT IN (SELECT user_id FROM Users WHERE is_isolated = 1)
@@ -1125,7 +1232,8 @@ async def execute_oligarch_raid(
 
             if rem_to_deduct > 0.001 and oligarch_bank > 0 and has_bank:
                 async with db.execute("""
-                    SELECT id, principal, accrued_interest, daily_rate, last_accrual_at, created_at FROM BankDeposits
+                    SELECT id, principal, accrued_interest, daily_rate, last_accrual_at, created_at, locked_until, tier_id
+                    FROM BankDeposits
                     WHERE user_id = ? AND status = 'active'
                     ORDER BY principal DESC, id ASC
                 """, (target_id,)) as dc:
@@ -1134,16 +1242,14 @@ async def execute_oligarch_raid(
                 for drow in dep_rows:
                     if rem_to_deduct <= 0.001:
                         break
-                    dep_id = drow[0]
-                    d_princ = float(drow[1] or 0.0)
-                    d_accr = float(drow[2] or 0.0)
-                    d_rate = float(drow[3]) if drow[3] is not None else 0.005
-                    last_accr = float(drow[4] or drow[5] or now)
-                    elapsed = max(0.0, now - last_accr)
-                    instant = d_princ * (d_rate / 86400.0) * elapsed
-                    curr_accr = round(d_accr + instant, 2)
+                    dep_id, d_princ, curr_accr, eff_rate = _accrue_bank_deposit_row(drow, now)
                     d_total = d_princ + curr_accr
                     if d_total <= 0:
+                        await db.execute("""
+                            UPDATE BankDeposits
+                            SET principal = 0.0, accrued_interest = 0.0, daily_rate = ?, last_accrual_at = ?, status = 'closed'
+                            WHERE id = ?
+                        """, (eff_rate, now, dep_id))
                         continue
 
                     cut = min(d_total, rem_to_deduct)
@@ -1155,9 +1261,18 @@ async def execute_oligarch_raid(
                         rem_cut = cut - d_princ
                         new_accr = max(0.0, round(curr_accr - rem_cut, 2))
 
-                    await db.execute("""
-                        UPDATE BankDeposits SET principal = ?, accrued_interest = ?, last_accrual_at = ? WHERE id = ?
-                    """, (new_princ, new_accr, now, dep_id))
+                    if new_princ <= 0.0 and new_accr <= 0.0:
+                        await db.execute("""
+                            UPDATE BankDeposits
+                            SET principal = 0.0, accrued_interest = 0.0, daily_rate = ?, last_accrual_at = ?, status = 'closed'
+                            WHERE id = ?
+                        """, (eff_rate, now, dep_id))
+                    else:
+                        await db.execute("""
+                            UPDATE BankDeposits
+                            SET principal = ?, accrued_interest = ?, daily_rate = ?, last_accrual_at = ?
+                            WHERE id = ?
+                        """, (new_princ, new_accr, eff_rate, now, dep_id))
 
                     rem_to_deduct -= cut
                     bank_deducted += cut

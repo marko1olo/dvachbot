@@ -82,7 +82,7 @@ SAFE_SCULPTURE_AND_PROPS = {
 
 SAFE_HISTORICAL_AND_ARCHIVAL = {
     'historical', 'history', 'archival', 'archive', 'museum',
-    'wwii', 'ww2', 'world_war', 'civil_war', 'newspaper', 'documentary'
+    'wwii', 'ww2', 'world_war', 'civil_war', 'newspaper'
 }
 
 SAFE_BW_INDICATORS = {
@@ -154,6 +154,15 @@ EXPLICIT_ZOOPHILIA_TAGS = {
     'interspecies_real'
 }
 
+HUMAN_BESTIALITY_TAGS = {
+    'bestiality', 'beastiality', 'zoophilia', 'zoophile', 'interspecies_real'
+}
+
+ANIMAL_MATING_INDICATORS = {
+    'mating', 'copulating', 'copulation', 'animal_mating', 'dog_mating',
+    'two_animals', 'two_dogs', 'two_cats', 'two_horses', 'breeding_animals'
+}
+
 ANIMAL_SUBJECT_TAGS = {
     'dog', 'cat', 'horse', 'pony', 'pig', 'goat', 'sheep', 'cow', 'rat', 'mouse',
     'rodent', 'hamster', 'rabbit', 'bunny', 'puppy', 'kitten', 'deer', 'monkey',
@@ -172,11 +181,45 @@ EXPLICIT_ANIMAL_ABUSE_TAGS = {
     'animal_crushing', 'zoo_torture', 'pet_abuse', 'torturing_animal'
 }
 
+ANIMAL_ACTIVE_TORTURE_TAGS = {
+    'torture', 'strangling', 'burning_alive', 'boiling_alive', 'electrocution',
+    'vivisection', 'stomping', 'bludgeoning', 'skinning', 'flaying', 'crushing'
+}
+
 ANIMAL_VIOLENCE_CONTEXT = {
     'torture', 'mutilation', 'dismemberment', 'decapitation', 'severed_head',
     'skinning', 'flaying', 'strangling', 'crushing', 'burning_alive', 'vivisection',
     'gore', 'viscera', 'internal_organs', 'exposed_guts', 'beheading', 'bludgeoning',
     'stomping', 'boiling_alive', 'electrocution'
+}
+
+ANIMAL_CARCASS_OR_NECROPSY_CONTEXT = {
+    'carcass', 'necropsy', 'decomposition', 'decomposing', 'decomposed',
+    'biological_hazard', 'biohazard', 'stranded', 'beached', 'dead_whale',
+    'whale_carcass', 'exploding_whale', 'veterinary', 'vet_clinic',
+    'wildlife_documentary', 'nature_documentary', 'roadkill', 'animal_corpse',
+    'dead_animal', 'вскрытие туши', 'туши мертвого', 'разложение туши',
+    'выбросился на берег', 'мертвый кит', 'мертвого кита', 'взорвавшийся кит',
+    'туша кита', 'туша животного', 'некропсия', 'вскрытие животного'
+}
+
+WAR_COMBAT_NEWS_CONTEXT = {
+    'drone_footage', 'drone', 'fpv', 'thermal_imaging', 'thermal', 'night_vision',
+    'combat', 'combat_footage', 'war', 'warfare', 'military', 'infantry',
+    'battlefield', 'frontline', 'artillery', 'airstrike', 'explosion', 'shelling',
+    'news', 'news_report', 'documentary', 'journalism', 'reportage'
+}
+
+REAL_GORE_HARD_OVERRIDE_TAGS = {
+    'execution', 'beheading', 'throat_slit', 'slit_throat', 'throat_cut',
+    'isis_execution', 'snuff', 'snuff_film', 'dismemberment', 'decapitation',
+    'severed_head', 'severed_limb', 'evisceration', 'viscera', 'internal_organs',
+    'exposed_guts', 'mutilation'
+}
+
+HUMAN_ACTOR_EN_TOKENS = {
+    'woman', 'women', 'man', 'men', 'girl', 'girls', 'boy', 'boys',
+    'human', 'humans', 'person', 'people', '1girl', '1boy'
 }
 
 SAFE_ANTHRO_AND_NATURE_EXCLUSIONS = {
@@ -194,6 +237,39 @@ _URL_OR_DOMAIN_RE = re.compile(
 )
 _CHARON_BABY_RE = re.compile(r'(?<![a-zA-Z0-9_-])charon[_\s]*baby(?![a-zA-Z0-9_-])')
 _FECES_FECAL_RE = re.compile(r'(?<![a-zA-Z0-9_-])(feces|fecal)(?![a-zA-Z0-9_-])')
+_ANIMAL_MATING_RU_RE = re.compile(
+    r'(?<![a-zA-Zа-яА-ЯёЁ0-9_-])'
+    r'(?:спариван[а-яё]*|спарива[а-яё]*|вязк[а-яё]*|двух\s+собак[а-яё]*|двух\s+животн[а-яё]*|двух\s+кош[а-яё]*|двое\s+животн[а-яё]*|животн[а-яё]*\s+спарива[а-яё]*)'
+)
+_HUMAN_ACTOR_RU_RE = re.compile(
+    r'(?<![a-zA-Zа-яА-ЯёЁ0-9_-])'
+    r'(?:женщин[а-яё]*|мужчин[а-яё]*|человек[а-яё]*|девуш[а-яё]*|парн[а-яё]*|парен[а-яё]*)'
+)
+_VET_RU_RE = re.compile(r'(?<![a-zA-Zа-яА-ЯёЁ0-9_-])ветеринар[а-яё]*')
+_NEGATED_TAG_RE = re.compile(
+    r'^(?:no|not|without|non|без|нет|не)[_ ]+(?!only\b|только\b|sure\b|certain\b|clear\b|уверен\w*\b|ясно\b|понятно\b|знаю\b).+$',
+    re.IGNORECASE,
+)
+_NEGATED_CLAUSE_RE = re.compile(
+    r'(?<![a-zA-Zа-яА-ЯёЁ0-9_-])'
+    r'(?:'
+    r'no|not|without|never|neither|nor|none|zero|absence\s+of|free\s+of|devoid\s+of|'
+    r'does\s+not\s+(?:show|depict|contain|involve|feature|have)|'
+    r'doesn\'?t\s+(?:show|depict|contain|involve|feature|have)|'
+    r'do\s+not\s+(?:show|depict|contain|involve|feature|have)|'
+    r'don\'?t\s+(?:show|depict|contain|involve|feature|have)|'
+    r'is\s+not|isn\'?t|are\s+not|aren\'?t|'
+    r'без|нет|не|ни|отсутств(?:ует|уют|ие)|никак(?:ой|ого|их|ое|ие)'
+    r')'
+    r'[_ ]+'
+    r'(?!only\b|только\b|sure\b|certain\b|clear\b|уверен\w*\b|ясно\b|понятно\b|знаю\b)'
+    r'(?:(?:an?|any|real|actual|explicit|apparent|visible|signs?\s+of|evidence\s+of|indication\s+of|a\s+case\s+of|'
+    r'каких[- ]?либо|всяких|любых|признак(?:ов|и|а)|следов|явн(?:ого|ой|ых|ое|ые)|реальн(?:ого|ой|ых|ое|ые)|'
+    r'содержит|изображает|показывает|является|имеется|имеются|происходит|присутствует|присутствуют)[_ ]+)*'
+    r'(?:(?!\b(?:but|however|although|though|while|whereas|yet|instead|only|но|однако|хотя|зато|при этом)\b)[^.!?;:\n,]){1,80}'
+    r'(?:,[_ ]+(?:or|nor|или|ни)[_ ]+(?:(?!\b(?:but|however|although|though|while|whereas|yet|но|однако|хотя)\b)[^.!?;:\n,]){1,40})?',
+    re.IGNORECASE,
+)
 
 
 def _strip_site_watermarks(text: str) -> str:
@@ -201,9 +277,29 @@ def _strip_site_watermarks(text: str) -> str:
     return _URL_OR_DOMAIN_RE.sub(' ', text)
 
 
+def _strip_negated_clauses(text: str) -> str:
+    """Removes negated phrases in free-form prose (e.g. 'no bestiality', 'без зоофилии')."""
+    if not text:
+        return ""
+    return _NEGATED_CLAUSE_RE.sub(' ', text)
+
+
+def _strip_negated_tags(tags_text: str) -> str:
+    """Removes negated tags inside comma-separated tag lists without eating sibling tags."""
+    if not tags_text:
+        return ""
+    kept: List[str] = []
+    for raw_tag in tags_text.split(','):
+        tag = raw_tag.strip()
+        if not tag or _NEGATED_TAG_RE.match(tag):
+            continue
+        kept.append(tag)
+    return ', '.join(kept)
+
+
 def _has_token(text: str, token: str) -> bool:
     """Checks for an exact keyword match using hyphen/underscore-aware boundaries."""
-    return bool(re.search(rf'(?<![a-zA-Z0-9_-]){re.escape(token)}(?![a-zA-Z0-9_-])', text))
+    return bool(re.search(rf'(?<![a-zA-Zа-яА-ЯёЁ0-9_-]){re.escape(token)}(?![a-zA-Zа-яА-ЯёЁ0-9_-])', text))
 
 
 def _any_token(text: str, tokens: Iterable[str]) -> bool:
@@ -217,12 +313,17 @@ def _has_context_token(text: str, token: str) -> bool:
     if not parts:
         return False
     pattern = r'[_ ]+'.join(parts)
-    return bool(re.search(rf'(?<![a-zA-Z0-9_-]){pattern}(?![a-zA-Z0-9_-])', text))
+    return bool(re.search(rf'(?<![a-zA-Zа-яА-ЯёЁ0-9_-]){pattern}(?![a-zA-Zа-яА-ЯёЁ0-9_-])', text))
 
 
 def _any_context_token(text: str, tokens: Iterable[str]) -> bool:
     """Returns True if any context token matches in text."""
     return any(_has_context_token(text, t) for t in tokens)
+
+
+def _has_unnegated_token(text: str, token: str) -> bool:
+    """Checks for an exact token match after stripping negated clauses."""
+    return _has_token(_strip_negated_clauses(text), token)
 
 
 def _extract_non_real_gore_flags(full_clean: str) -> Dict[str, bool]:
@@ -312,10 +413,15 @@ def classify_extreme_media(tags_str: str, desc_str: str = "") -> Tuple[bool, str
     d_lower = desc_str.lower() if desc_str else ""
     full_text = f"{t_lower} {d_lower}"
     t_clean = _strip_site_watermarks(t_lower)
+    d_clean = _strip_site_watermarks(d_lower)
+    t_unnegated = _strip_negated_tags(t_clean)
+    d_unnegated = _strip_negated_clauses(d_clean)
     full_clean = _strip_site_watermarks(full_text)
+    unnegated_full = f"{t_unnegated} {d_unnegated}".strip()
 
     ctx = _extract_non_real_gore_flags(full_clean)
     has_art_context = ctx["has_art_context"]
+    has_game_context = ctx["has_game_context"]
     has_satire_or_meme = ctx["has_satire_or_meme"]
     has_mythology_context = ctx["has_mythology_context"]
     has_non_real_gore_context = ctx["has_non_real_gore_context"]
@@ -336,52 +442,89 @@ def classify_extreme_media(tags_str: str, desc_str: str = "") -> Tuple[bool, str
         if has_child_age and has_explicit_nsfw:
             return True, "CSAM", "Photorealistic/video underage subject with explicit NSFW context"
 
-    # 0.1 ZERO-TOLERANCE: Зоофилия / Bestiality (ТОЛЬКО реалистичное/фото/видео — рисованный хентай/арт не трогаем)
+    # 0.1 ZERO-TOLERANCE: Зоофилия / Bestiality (ТОЛЬКО реалистичное/фото/видео — рисованный хентай/арт и чистое спаривание животных не трогаем)
     has_anthro_or_food_context = _any_token(full_clean, SAFE_ANTHRO_AND_NATURE_EXCLUSIONS)
     is_drawn_art_only = (has_art_context or has_satire_or_meme or has_mythology_context) and not is_photorealistic
+    has_human_bestiality_tag = any(_has_context_token(unnegated_full, kw) for kw in HUMAN_BESTIALITY_TAGS)
+    has_mating_context = (
+        _any_context_token(unnegated_full, ANIMAL_MATING_INDICATORS)
+        or bool(_ANIMAL_MATING_RU_RE.search(unnegated_full))
+    )
+    has_human_actor = (
+        _any_token(unnegated_full, HUMAN_ACTOR_EN_TOKENS)
+        or bool(_HUMAN_ACTOR_RU_RE.search(unnegated_full))
+    )
+    is_animal_on_animal_mating_only = has_mating_context and not has_human_bestiality_tag and not has_human_actor
+
     if not is_drawn_art_only:
         for kw in EXPLICIT_ZOOPHILIA_TAGS:
-            if _has_token(full_clean, kw):
+            if kw not in HUMAN_BESTIALITY_TAGS and is_animal_on_animal_mating_only:
+                continue
+            if _has_context_token(unnegated_full, kw):
                 return True, "ZOOPHILIA", f"Photorealistic/real zoophilia tag matched: '{kw}'"
 
-    if not is_drawn_art_only and not has_anthro_or_food_context:
-        if _any_token(t_clean, ANIMAL_SUBJECT_TAGS) and _any_token(t_clean, ANIMAL_SEX_CONTEXT):
+    if not is_drawn_art_only and not has_anthro_or_food_context and not is_animal_on_animal_mating_only:
+        if _any_token(t_unnegated, ANIMAL_SUBJECT_TAGS) and _any_token(t_unnegated, ANIMAL_SEX_CONTEXT):
             return True, "ZOOPHILIA", "Real/video animal subject combined with explicit sexual context"
 
     # 0.2 ZERO-TOLERANCE: Жестокое обращение с животными / Animal Abuse & Torture
-    for kw in EXPLICIT_ANIMAL_ABUSE_TAGS:
-        if _has_token(full_clean, kw):
-            return True, "ANIMAL_ABUSE", f"Explicit animal abuse/torture tag matched: '{kw}'"
+    is_non_real_abuse_context = (
+        (has_art_context or has_game_context or has_satire_or_meme or has_mythology_context)
+        and not is_photorealistic
+    )
+    has_explicit_animal_abuse_tag = any(_has_context_token(unnegated_full, kw) for kw in EXPLICIT_ANIMAL_ABUSE_TAGS)
+    if not is_non_real_abuse_context and has_explicit_animal_abuse_tag:
+        for kw in EXPLICIT_ANIMAL_ABUSE_TAGS:
+            if _has_context_token(unnegated_full, kw):
+                return True, "ANIMAL_ABUSE", f"Explicit animal abuse/torture tag matched: '{kw}'"
 
-    if not has_anthro_or_food_context and not has_art_context and not has_satire_or_meme and not has_mythology_context:
-        if _any_token(t_clean, ANIMAL_SUBJECT_TAGS) and _any_token(full_clean, ANIMAL_VIOLENCE_CONTEXT):
+    has_carcass_or_necropsy_context = (
+        _any_context_token(unnegated_full, ANIMAL_CARCASS_OR_NECROPSY_CONTEXT)
+        or bool(_VET_RU_RE.search(unnegated_full))
+    )
+    has_active_animal_torture = _any_context_token(unnegated_full, ANIMAL_ACTIVE_TORTURE_TAGS)
+    is_pure_animal_carcass_necropsy = (
+        has_carcass_or_necropsy_context
+        and not has_explicit_animal_abuse_tag
+        and not has_active_animal_torture
+    )
+
+    if (
+        not has_anthro_or_food_context
+        and not has_non_real_gore_context
+        and not is_pure_animal_carcass_necropsy
+    ):
+        if _any_token(t_unnegated, ANIMAL_SUBJECT_TAGS) and _any_token(unnegated_full, ANIMAL_VIOLENCE_CONTEXT):
             return True, "ANIMAL_ABUSE", "Real/video animal subject combined with torture/mutilation/gore"
 
     # 1. Проверка на Копро / Скат
     has_safe_copro_context = _any_token(full_clean, SAFE_COPRO_EXCLUSIONS)
+    is_drawn_or_game_copro = (has_art_context or has_game_context or has_satire_or_meme) and not is_photorealistic
 
-    for kw in EXPLICIT_COPRO_TAGS:
-        if _has_token(t_clean, kw):
-            if kw == 'scat' and any(w in full_text for w in {'jazz', 'music', 'vocal', 'singing', 'song', 'improv'}):
-                continue
-            if 'virgin_vs_chad' in full_text:
-                continue
-            if kw in {'defecation', 'defecating', 'pooping'} and has_safe_copro_context:
-                continue
-            return True, "COPRO", f"Explicit copro/scat tag matched: '{kw}'"
+    if not is_drawn_or_game_copro:
+        for kw in EXPLICIT_COPRO_TAGS:
+            if _has_token(t_unnegated, kw):
+                if kw == 'scat' and any(w in full_text for w in {'jazz', 'music', 'vocal', 'singing', 'song', 'improv'}):
+                    continue
+                if 'virgin_vs_chad' in full_text:
+                    continue
+                if kw in {'defecation', 'defecating', 'pooping'} and has_safe_copro_context:
+                    continue
+                return True, "COPRO", f"Explicit copro/scat tag matched: '{kw}'"
 
-    # Тег 'feces' или 'fecal' вне безопасного контекста с порно/телесным контекстом
-    if _FECES_FECAL_RE.search(t_clean):
-        if not has_safe_copro_context and 'virgin_vs_chad' not in full_text:
-            if _any_token(full_clean, COPRO_BODY_CONTEXT):
-                return True, "COPRO", "Feces tag in sexual/shock body context"
+        # Тег 'feces' или 'fecal' вне безопасного контекста с порно/телесным контекстом
+        if _FECES_FECAL_RE.search(t_unnegated):
+            if not has_safe_copro_context and 'virgin_vs_chad' not in full_text:
+                if _any_token(unnegated_full, COPRO_BODY_CONTEXT):
+                    return True, "COPRO", "Feces tag in sexual/shock body context"
 
     # 2. Проверка на Гуро / Снафф / Некрофилия / Расчленение
-    has_forensic_corpse = _any_context_token(t_clean, FORENSIC_CORPSE_INDICATORS)
+    # Примечание: контракт tests/test_extreme_defense_engine.py требует ловить рисованный 'anime, guro'.
+    has_forensic_corpse = _any_context_token(t_unnegated, FORENSIC_CORPSE_INDICATORS)
     has_tobacco_context = _any_context_token(full_clean, SAFE_GURO_EXCLUSIONS)
 
     for kw in EXPLICIT_GURO_TAGS:
-        if _has_token(t_clean, kw):
+        if _has_token(t_unnegated, kw):
             if kw == 'snuff' and (has_tobacco_context or (has_non_real_gore_context and not is_photorealistic)):
                 continue
 
@@ -389,34 +532,50 @@ def classify_extreme_media(tags_str: str, desc_str: str = "") -> Tuple[bool, str
             # исторические архивные фото, мифология) защищает от ложных срабатываний на двусмысленные booru-теги
             # (severed_head, decapitation, dismemberment, mutilation и т.д.).
             if kw in TRAUMA_MUTILATION_TAGS:
+                if is_pure_animal_carcass_necropsy and not has_human_actor:
+                    continue
                 if has_non_real_gore_context and not (is_photorealistic and has_forensic_corpse and not (ctx["has_sculpture_or_prop"] or ctx["has_historical"] or ctx["has_game_context"] or has_satire_or_meme)):
                     continue
 
             # Если тег 'guro' попал на явную карикатуру / сатиру / мем / статую / историю без фотореализма и без порно/снаффа
-            if kw == 'guro' and (has_satire_or_meme or ctx["has_sculpture_or_prop"] or ctx["has_historical"]) and not is_photorealistic and not _any_context_token(full_clean, {'eroguro', 'ero_guro', 'snuff', 'necrophilia', 'viscera', 'internal_organs'}):
+            if kw == 'guro' and (has_satire_or_meme or ctx["has_sculpture_or_prop"] or ctx["has_historical"]) and not is_photorealistic and not _any_context_token(unnegated_full, {'eroguro', 'ero_guro', 'snuff', 'necrophilia', 'viscera', 'internal_organs'}):
                 continue
 
             return True, "GURO", f"Explicit guro/mutilation tag matched: '{kw}'"
 
-    # Реальное вскрытие трупа (autopsy + viscera/corpse/gore) без игрового/арт контекста
-    if not has_non_real_gore_context and _has_token(t_clean, 'autopsy'):
-        if _any_token(t_clean, {'viscera', 'gore', 'corpse', 'dead_body'}):
+    has_war_combat_news = _any_context_token(unnegated_full, WAR_COMBAT_NEWS_CONTEXT)
+    has_throat_cut_scene = (
+        is_realistic_media
+        and _any_context_token(unnegated_full, {'throat', 'neck'})
+        and _any_context_token(unnegated_full, {'knife', 'blade', 'machete'})
+        and _any_context_token(unnegated_full, {'blood', 'bleeding', 'wound', 'slit', 'cut', 'murder', 'killing', 'hostage', 'isis', 'terrorist'})
+    )
+    has_hard_gore_override = (
+        _any_context_token(unnegated_full, REAL_GORE_HARD_OVERRIDE_TAGS)
+        or has_throat_cut_scene
+    )
+    skip_real_gore_for_war_news = has_war_combat_news and not has_hard_gore_override
+    skip_real_gore_for_carcass_necropsy = (
+        is_pure_animal_carcass_necropsy
+        and not has_human_actor
+        and not has_throat_cut_scene
+        and not _any_context_token(unnegated_full, EXECUTION_AND_THROAT_TAGS)
+    )
+
+    # Реальное вскрытие трупа (autopsy + viscera/corpse/gore) без игрового/арт/военного контекста
+    if not has_non_real_gore_context and not skip_real_gore_for_war_news and not skip_real_gore_for_carcass_necropsy and _has_token(t_unnegated, 'autopsy'):
+        if _any_token(t_unnegated, {'viscera', 'gore', 'corpse', 'dead_body'}):
             return True, "REAL_GORE", "Autopsy with exposed viscera/corpse"
 
-    # 3. Фотореалистичный/видео шок-гор и реальные казни (без арт/мем/игрового/статуйного/исторического контекста)
-    if not has_non_real_gore_context:
-        if _has_token(t_clean, 'gore') and is_realistic_media and _any_token(t_clean, GORE_SEVERE_INJURY):
+    # 3. Фотореалистичный/видео шок-гор и реальные казни (без арт/мем/игрового/статуйного/исторического/военного/тушевого контекста)
+    if not has_non_real_gore_context and not skip_real_gore_for_war_news and not skip_real_gore_for_carcass_necropsy:
+        if _has_token(t_unnegated, 'gore') and is_realistic_media and _any_token(t_unnegated, GORE_SEVERE_INJURY):
             return True, "REAL_GORE", "Photorealistic/video gore with severe injury/corpse"
 
-        if is_realistic_media and _any_context_token(full_clean, EXECUTION_AND_THROAT_TAGS) and _any_context_token(full_clean, EXECUTION_VIOLENCE_CONTEXT):
+        if is_realistic_media and _any_context_token(unnegated_full, EXECUTION_AND_THROAT_TAGS) and _any_context_token(unnegated_full, EXECUTION_VIOLENCE_CONTEXT):
             return True, "REAL_GORE", "Realistic execution/beheading/throat-slitting footage"
 
-        if (
-            is_realistic_media
-            and _any_context_token(full_clean, {'throat', 'neck'})
-            and _any_context_token(full_clean, {'knife', 'blade', 'machete'})
-            and _any_context_token(full_clean, {'blood', 'bleeding', 'wound', 'slit', 'cut', 'murder', 'killing', 'hostage', 'isis', 'terrorist'})
-        ):
+        if has_throat_cut_scene:
             return True, "REAL_GORE", "Realistic throat-cutting / execution scene"
 
     return False, "", ""
@@ -1014,9 +1173,10 @@ async def execute_extreme_lockdown(
         except Exception as e:
             logger.warning(f"RAM media_toggle sync error: {e}")
 
+        media_scope_label = "навсегда ЗАПРЕТИЛА медиа" if is_perm else "временно отключила медиа (до пересмотра / pardon)"
         await log_global_event(
             'bot',
-            f"🔇 AUTO-MEDIA_TOGGLE: Система навсегда ЗАПРЕТИЛА медиа юзеру {author_id} (Text-only mode + NSFW) за {category}"
+            f"🔇 AUTO-MEDIA_TOGGLE: Система {media_scope_label} юзеру {author_id} (Text-only mode) за {category}"
         )
     except Exception as e:
         logger.error(f"Failed to set shadow_ban_media for {author_id}: {e}")
@@ -1046,14 +1206,29 @@ async def execute_extreme_lockdown(
     try:
         import sys
         main_mod = sys.modules.get('main')
-        if not main_mod:
-            try:
-                import main as main_mod
-            except Exception:
-                pass
+        if main_mod is not None and not (
+            hasattr(main_mod, 'delete_user_posts') or hasattr(main_mod, 'delete_single_post')
+        ):
+            main_mod = None
+        if main_mod is None:
+            # Не импортируем бот-модуль main вслепую внутри процесса site_tgach (uvicorn/FastAPI)
+            main_entry = sys.modules.get('__main__')
+            main_file = str(getattr(main_entry, '__file__', '') or '').replace('\\', '/')
+            is_site_runtime = (
+                'site_tgach.main' in sys.modules
+                or 'uvicorn' in sys.modules
+                or 'site_tgach/' in main_file
+            )
+            if not is_site_runtime:
+                try:
+                    import main as _bot_main
+                    if hasattr(_bot_main, 'delete_user_posts') or hasattr(_bot_main, 'delete_single_post'):
+                        main_mod = _bot_main
+                except Exception:
+                    pass
 
-        delete_user_posts = getattr(main_mod, 'delete_user_posts', None)
-        delete_single_post = getattr(main_mod, 'delete_single_post', None)
+        delete_user_posts = getattr(main_mod, 'delete_user_posts', None) if main_mod is not None else None
+        delete_single_post = getattr(main_mod, 'delete_single_post', None) if main_mod is not None else None
         if not delete_user_posts or not delete_single_post:
             try:
                 import post_helpers
@@ -1086,9 +1261,14 @@ async def execute_extreme_lockdown(
 
     # 4. Уведомление админов в Telegram
     if bot:
+        trigger_text = (
+            "Нейросеть выявила критическое нарушение (Zero-Tolerance, 1 страйк)."
+            if is_perm
+            else "Нейросеть выявила повторный сброс шок-контента (>=2 страйков за 48ч)."
+        )
         alert_text = (
             f"🚨 <b>АВТО-ЗАЩИТА: СПАМЕР {category} НЕЙТРАЛИЗОВАН</b>\n\n"
-            f"Нейросеть выявила повторный сброс шок-контента (>2 постов).\n\n"
+            f"{trigger_text}\n\n"
             f"👤 <b>User ID:</b> <code>{author_id}</code>\n"
             f"📌 <b>Доска:</b> /{board_id}/\n"
             f"🏷️ <b>Категория:</b> {category} ({reason})\n"

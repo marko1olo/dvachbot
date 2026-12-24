@@ -119,9 +119,29 @@ class MultiStreamBotPool:
         """Вызывается при старте сервера в main.py для предзагрузки основного пула."""
         self.init_stream(stream)
 
+    def _fallback_stream_to_ru(self, stream_code: str) -> None:
+        """Populates a non-'ru' stream with active 'ru' bots even when 'ru' is already loaded."""
+        if stream_code == 'ru':
+            return
+        if 'ru' not in self._loaded_streams:
+            self.init_stream('ru')
+        ru_active = [
+            (bid, bot) for bid, bot in self.bots_map.get('ru', {}).items()
+            if bid not in self.disabled_bot_ids
+        ]
+        if ru_active:
+            self.bots_map[stream_code] = dict(ru_active)
+            self.iterators[stream_code] = itertools.cycle(ru_active)
+            self.iterators.setdefault('ru', itertools.cycle(ru_active))
+            logger.info(
+                f"🔄 Stream '{stream_code}' has 0 active bots; falling back to {len(ru_active)} active bot(s) from 'ru'."
+            )
+
     def init_stream(self, stream_code: str):
         """Атомарная и ленивая инициализация пула для конкретного региона."""
         if stream_code in self._loaded_streams:
+            if stream_code != 'ru' and not self.bots_map.get(stream_code):
+                self._fallback_stream_to_ru(stream_code)
             return
 
         # Сразу ставим флаг, чтобы параллельные загрузки файлов (asyncio.gather)
@@ -135,6 +155,8 @@ class MultiStreamBotPool:
             pool_str = os.getenv("UPLOAD_BOT_POOL", "")
 
         if not pool_str:
+            if stream_code != 'ru':
+                self._fallback_stream_to_ru(stream_code)
             return
 
         tokens = [t.strip() for t in pool_str.split(',') if t.strip()]
@@ -176,7 +198,7 @@ class MultiStreamBotPool:
         else:
             logger.warning(f"⚠️ No valid bots found for stream '{stream_code}'")
             if stream_code != 'ru':
-                self.init_stream('ru')
+                self._fallback_stream_to_ru(stream_code)
 
     def mark_bot_cooldown(self, bot_id: int, duration_sec: float = 15.0):
         """Отправляет бота в кулдаун при TelegramRetryAfter/FloodWait (по умолчанию 15 секунд)."""
@@ -521,6 +543,7 @@ class MultiStreamBotPool:
                 spawn_task(self._close_bot_session(bot))
 
         # Удаляем из bots_map во всех регионах и перестраиваем итераторы
+        emptied_non_ru_streams: List[str] = []
         for stream_code, bots in self.bots_map.items():
             if bot_id in bots:
                 del bots[bot_id]
@@ -532,7 +555,9 @@ class MultiStreamBotPool:
                     self.iterators.pop(stream_code, None)
                     logger.warning(f"⚠️ No active bots left for stream '{stream_code}'!")
                     if stream_code != 'ru':
-                        self.init_stream('ru')
+                        emptied_non_ru_streams.append(stream_code)
+        for stream_code in emptied_non_ru_streams:
+            self._fallback_stream_to_ru(stream_code)
 
     def mark_bot_dead_by_token(self, token: str):
         """Вспомогательный метод для удаления бота по токену."""

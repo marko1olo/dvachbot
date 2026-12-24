@@ -10,7 +10,7 @@ from aiogram import Router, F, types
 from aiogram.types import Message, WebAppInfo, InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.exceptions import TelegramForbiddenError, TelegramBadRequest, TelegramRetryAfter
 from deanonymizer import generate_deanon_info
-from common.database import get_post_info_by_copy, get_pool, update_user_settings_db, update_shadow_mute, log_global_event
+from common.database import get_post_info_by_copy, get_pool, update_user_settings_db, update_shadow_mute, log_global_event, deactivate_users_from_board_batch
 from common.board_config import BOARD_CONFIG
 from common.html_utils import escape_html
 from common.anon_identity import get_anon_id, generate_anon_name, safe_user_hash
@@ -719,7 +719,7 @@ async def cmd_whisper(message: types.Message, board_id: str | None, stream: str 
                     await main.purge_users_from_board_ram(board_id, [target_id])
                 if board_id in board_data and 'users' in board_data[board_id]:
                     board_data[board_id]['users']['active'].discard(target_id)
-                await remove_user_from_board(target_id, board_id)
+                await deactivate_users_from_board_batch([target_id], board_id)
             except Exception as purge_err:
                 runtime_logger.info(f"Failed to purge blocked whisper user {target_id}: {purge_err}")
             break

@@ -318,7 +318,7 @@ async def _create_tables(db):
             status TEXT NOT NULL DEFAULT 'active',
             yes_votes INTEGER NOT NULL DEFAULT 1,
             no_votes INTEGER NOT NULL DEFAULT 0,
-            required_votes INTEGER NOT NULL DEFAULT 5,
+            required_votes INTEGER NOT NULL DEFAULT 3,
             card_chat_id INTEGER,
             card_message_id INTEGER,
             broadcast_msgs TEXT DEFAULT '[]'
@@ -1146,7 +1146,7 @@ async def _apply_migrations(db):
                 status TEXT NOT NULL DEFAULT 'active',
                 yes_votes INTEGER NOT NULL DEFAULT 1,
                 no_votes INTEGER NOT NULL DEFAULT 0,
-                required_votes INTEGER NOT NULL DEFAULT 5,
+                required_votes INTEGER NOT NULL DEFAULT 3,
                 card_chat_id INTEGER,
                 card_message_id INTEGER,
                 broadcast_msgs TEXT DEFAULT '[]'
@@ -1196,6 +1196,30 @@ async def _apply_migrations(db):
         try:
             await db.execute("ALTER TABLE DailyDigestHistory ADD COLUMN is_published INTEGER DEFAULT 0;")
         except aiosqlite.OperationalError: pass
+
+        try:
+            dedup_cur = await cursor.execute("""
+                DELETE FROM Mutes
+                WHERE rowid IN (
+                    SELECT rowid FROM (
+                        SELECT rowid,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY user_id, board_id, mute_type, COALESCE(thread_id, '')
+                                   ORDER BY expires_at DESC, rowid DESC
+                               ) AS rn
+                        FROM Mutes
+                    )
+                    WHERE rn > 1
+                );
+            """)
+            if dedup_cur.rowcount and dedup_cur.rowcount > 0:
+                print(f"✅ Migrated: Deduplicated {dedup_cur.rowcount} duplicate row(s) from Mutes.")
+            await cursor.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_mutes_unique_coalesce "
+                "ON Mutes (user_id, board_id, mute_type, COALESCE(thread_id, ''));"
+            )
+        except aiosqlite.OperationalError as mute_idx_err:
+            print(f"⚠️ Migration warning (Mutes dedup/unique index): {mute_idx_err}")
 
         try:
             await db.execute("""
@@ -5564,6 +5588,7 @@ async def apply_auto_censure(file_id: str, action: str) -> list[int]:
 
     async with db_lock:
         for attempt in range(10):
+            db = None
             try:
                 db = await get_pool()
                 await db.execute("BEGIN IMMEDIATE")
@@ -5621,16 +5646,18 @@ async def apply_auto_censure(file_id: str, action: str) -> list[int]:
                 return affected_posts
 
             except sqlite3.OperationalError as e:
-                try: await db.execute("ROLLBACK")
-                except (sqlite3.OperationalError, sqlite3.DatabaseError): pass
+                if db is not None:
+                    try: await db.execute("ROLLBACK")
+                    except (sqlite3.OperationalError, sqlite3.DatabaseError): pass
                 if "locked" in str(e).lower() or "busy" in str(e).lower():
                     await db_sleep(0.2 * (attempt + 1))
                     continue
                 print(f"⚠️ Auto-Censure DB Error: {e}")
                 break
             except Exception as e:
-                try: await db.execute("ROLLBACK")
-                except (sqlite3.OperationalError, sqlite3.DatabaseError): pass
+                if db is not None:
+                    try: await db.execute("ROLLBACK")
+                    except (sqlite3.OperationalError, sqlite3.DatabaseError): pass
                 print(f"⚠️ Auto-Censure DB Error: {e}")
                 break
 
@@ -9675,12 +9702,9 @@ async def _resolve_post_num_threshold(db, cutoff_ts: float) -> Optional[int]:
 
 
 async def _passive_wal_checkpoint(db) -> None:
-    from common.db_pool import db_lock
+    from common.db_pool import run_wal_checkpoint
     try:
-        async def _ckpt():
-            async with db_lock:
-                await db.execute("PRAGMA wal_checkpoint(PASSIVE);")
-        await asyncio.wait_for(_ckpt(), timeout=2.0)
+        await run_wal_checkpoint(db, mode="PASSIVE", timeout=2.0, skip_if_busy=True)
     except Exception:
         pass
 
@@ -9836,14 +9860,14 @@ async def clean_old_media_reposts_daily(
 
 async def clean_stale_mirror_queue(
     retention_days: int = 7,
-    max_attempts: int = 10,
+    max_attempts: int = 5,
     batch_size: int = 2000,
     max_batches: Optional[int] = None,
 ) -> int:
     """
     Удаляет из MirrorQueue: (1) уже отзеркаленные в FileMirrors,
     (2) устаревшие задачи (next_run_at старше retention_days),
-    (3) исчерпавшие попытки (attempts >= max_attempts).
+    (3) исчерпавшие попытки (attempts >= max_attempts, по умолчанию 5 — MAX_MIRROR_ATTEMPTS).
     """
     from common.db_pool import get_pool
     cutoff = time.time() - (retention_days * 86400)
@@ -10380,7 +10404,7 @@ async def apply_daily_wealth_tax(db, current_ts: Optional[float] = None) -> tupl
             WITH all_uids AS (
                 SELECT user_id FROM Users
                 UNION
-                SELECT user_id FROM BankDeposits WHERE status = 'active'
+                SELECT user_id FROM BankDeposits WHERE status = 'active' AND (principal > 0 OR accrued_interest > 0)
                 UNION
                 SELECT seller_id AS user_id FROM MarketListings WHERE status = 'active'
             ),
@@ -10388,11 +10412,9 @@ async def apply_daily_wealth_tax(db, current_ts: Optional[float] = None) -> tupl
                 SELECT user_id, SUM(balance) as wallet_bal FROM Users GROUP BY user_id
             ),
             b AS (
-                SELECT user_id, SUM(
-                    principal * (1.0 + (daily_rate / 86400.0) * MAX(0.0, ? - COALESCE(NULLIF(last_accrual_at, 0), created_at, ?))) + accrued_interest
-                ) as bank_total
+                SELECT user_id, SUM(principal + accrued_interest) as bank_total
                 FROM BankDeposits
-                WHERE status = 'active'
+                WHERE status = 'active' AND (principal > 0 OR accrued_interest > 0)
                 GROUP BY user_id
             ),
             m AS (
@@ -10409,11 +10431,15 @@ async def apply_daily_wealth_tax(db, current_ts: Optional[float] = None) -> tupl
             LEFT JOIN w ON a.user_id = w.user_id
             LEFT JOIN b ON a.user_id = b.user_id
             LEFT JOIN m ON a.user_id = m.user_id
-            LEFT JOIN (SELECT user_id, MAX(is_isolated) as is_iso FROM Users GROUP BY user_id) iso ON a.user_id = iso.user_id
+            LEFT JOIN (
+                SELECT user_id, MIN(COALESCE(is_isolated, 0)) as is_iso, COUNT(*) as u_cnt
+                FROM Users
+                GROUP BY user_id
+            ) iso ON a.user_id = iso.user_id
             WHERE (COALESCE(w.wallet_bal, 0.0) + COALESCE(b.bank_total, 0.0) + COALESCE(m.market_total, 0.0)) > 5000
-              AND COALESCE(iso.is_iso, 0) = 0
+              AND NOT (COALESCE(iso.u_cnt, 0) > 0 AND COALESCE(iso.is_iso, 0) = 1)
         """
-        async with db.execute(query, (now_ts, now_ts)) as c:
+        async with db.execute(query) as c:
             rich_users = await c.fetchall()
 
         affected = 0
@@ -10445,8 +10471,9 @@ async def apply_daily_wealth_tax(db, current_ts: Optional[float] = None) -> tupl
 
             # 2. Если в кошельке не хватило, списываем оставшийся налог с активных депозитов в банке
             if tax_to_deduct > 0.001 and bank_bal > 0:
+                from whale_economy_engine import _accrue_bank_deposit_row
                 async with db.execute(
-                    "SELECT id, principal, accrued_interest, daily_rate, last_accrual_at, created_at "
+                    "SELECT id, principal, accrued_interest, daily_rate, last_accrual_at, created_at, locked_until, tier_id "
                     "FROM BankDeposits WHERE user_id = ? AND status = 'active' "
                     "ORDER BY principal DESC, id ASC",
                     (uid,)
@@ -10457,35 +10484,33 @@ async def apply_daily_wealth_tax(db, current_ts: Optional[float] = None) -> tupl
                     if tax_to_deduct <= 0.001:
                         break
                     dep_id = dep[0]
-                    dep_princ = float(dep[1] or 0.0)
-                    dep_accr = float(dep[2] or 0.0)
-                    dep_rate = float(dep[3] or 0.0)
-                    dep_last_val = dep[4] if (dep[4] is not None and float(dep[4]) > 0) else dep[5]
-                    dep_last = float(dep_last_val) if (dep_last_val is not None and float(dep_last_val) > 0) else now_ts
-
-                    # Accrue dynamic real-time interest up to now_ts
-                    elapsed = max(0.0, now_ts - dep_last)
-                    instant_accrual = dep_princ * (dep_rate / 86400.0) * elapsed
-                    total_accr = round(dep_accr + instant_accrual, 2)
+                    _accr_dep_id, dep_princ, total_accr, eff_rate = _accrue_bank_deposit_row(dep, now_ts)
                     dep_val = round(dep_princ + total_accr, 2)
                     if dep_val <= 0:
+                        await db.execute(
+                            "UPDATE BankDeposits SET principal = 0.0, accrued_interest = 0.0, daily_rate = ?, last_accrual_at = ?, status = 'closed' WHERE id = ?",
+                            (eff_rate, now_ts, dep_id)
+                        )
                         continue
 
                     cut = min(dep_val, tax_to_deduct)
                     # Списываем сначала с principal
                     if dep_princ >= cut:
-                        new_princ = dep_princ - cut
-                        new_accr = total_accr
+                        new_princ = round(dep_princ - cut, 2)
+                        new_accr = round(total_accr, 2)
+                    else:
+                        new_princ = 0.0
+                        rem_cut = cut - dep_princ
+                        new_accr = max(0.0, round(total_accr - rem_cut, 2))
+                    if new_princ <= 0.0 and new_accr <= 0.0:
                         await db.execute(
-                            "UPDATE BankDeposits SET principal = ?, accrued_interest = ?, last_accrual_at = ? WHERE id = ?",
-                            (round(new_princ, 2), round(new_accr, 2), now_ts, dep_id)
+                            "UPDATE BankDeposits SET principal = 0.0, accrued_interest = 0.0, daily_rate = ?, last_accrual_at = ?, status = 'closed' WHERE id = ?",
+                            (eff_rate, now_ts, dep_id)
                         )
                     else:
-                        rem_cut = cut - dep_princ
-                        new_accr = max(0.0, total_accr - rem_cut)
                         await db.execute(
-                            "UPDATE BankDeposits SET principal = 0.0, accrued_interest = ?, last_accrual_at = ? WHERE id = ?",
-                            (round(new_accr, 2), now_ts, dep_id)
+                            "UPDATE BankDeposits SET principal = ?, accrued_interest = ?, daily_rate = ?, last_accrual_at = ? WHERE id = ?",
+                            (new_princ, new_accr, eff_rate, now_ts, dep_id)
                         )
 
                     tax_to_deduct -= cut
@@ -10510,7 +10535,7 @@ async def apply_daily_wealth_tax(db, current_ts: Optional[float] = None) -> tupl
                     await record_user_transaction(
                         db,
                         user_id=uid,
-                        amount=0,
+                        amount=-round(bank_deducted, 2),
                         category="bank_wealth_tax",
                         description=f"Налог со вклада (-{b_amt_str} ₪)"
                     )
@@ -10619,7 +10644,7 @@ async def record_user_transaction(
     category_clean = (category.lower().strip() if isinstance(category, str) else 'other')
     if not isinstance(amount, (int, float)) or math.isnan(amount) or math.isinf(amount):
         return None
-    if amount == 0 and category_clean != 'bank_wealth_tax':
+    if amount == 0:
         return None
 
     if not category or not isinstance(category, str):

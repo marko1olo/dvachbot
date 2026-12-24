@@ -1,4 +1,5 @@
 import os
+import re
 import logging
 import asyncio
 from common.task_manager import spawn_task
@@ -72,6 +73,29 @@ def _load_flood_state() -> float:
     except Exception:
         pass
     return 0.0
+
+_FLOOD_WAIT_PATTERNS = (
+    re.compile(r"flood_wait[_\s]+(\d+)", re.IGNORECASE),
+    re.compile(r"wait\s+of\s+(\d+)\s+seconds?", re.IGNORECASE),
+    re.compile(r"retry[_\s]+after[_\s]+(\d+)", re.IGNORECASE),
+)
+
+
+def _extract_flood_wait_seconds(exc: BaseException, default: int = 300) -> int:
+    """Extract explicit Telegram FloodWait duration in seconds without matching error codes or IDs."""
+    for attr in ("seconds", "value"):
+        attr_val = getattr(exc, attr, None)
+        if isinstance(attr_val, (int, float)) and not isinstance(attr_val, bool) and attr_val > 0:
+            return int(attr_val)
+    msg = str(exc)
+    for pattern in _FLOOD_WAIT_PATTERNS:
+        match = pattern.search(msg)
+        if match:
+            seconds = int(match.group(1))
+            if seconds > 0:
+                return seconds
+    return default
+
 
 def _save_flood_state(flood_until: float):
     try:
@@ -197,11 +221,7 @@ async def get_active_client(bot_token: str):
         except Exception as e:
             err_str = str(e).upper()
             if "420" in err_str or "FLOOD_WAIT" in err_str or "EXPORTAUTHORIZATION" in err_str:
-                wait_s = 300
-                for part in str(e).split():
-                    if part.isdecimal() and int(part) > 10:
-                        wait_s = int(part)
-                        break
+                wait_s = _extract_flood_wait_seconds(e)
                 flood_until = time.time() + wait_s
                 global _GLOBAL_MTPROTO_FLOOD_UNTIL
                 _GLOBAL_MTPROTO_FLOOD_UNTIL = max(_GLOBAL_MTPROTO_FLOOD_UNTIL, flood_until)
@@ -302,7 +322,7 @@ async def download_file_mtproto(bot_token: str, file_id: str, output_path: str, 
         logger.warning(f"⚠️ [MTProto] File reference expired: {file_id[:10]}...")
         return False
     except FloodWait as e:
-        wait_s = int(getattr(e, "value", 300) or 300)
+        wait_s = _extract_flood_wait_seconds(e)
         flood_until = time.time() + wait_s
         _GLOBAL_MTPROTO_FLOOD_UNTIL = max(_GLOBAL_MTPROTO_FLOOD_UNTIL, flood_until)
         _save_flood_state(_GLOBAL_MTPROTO_FLOOD_UNTIL)
@@ -315,11 +335,7 @@ async def download_file_mtproto(bot_token: str, file_id: str, output_path: str, 
     except Exception as e:
         err_str = str(e).upper()
         if "420" in err_str or "FLOOD_WAIT" in err_str or "EXPORTAUTHORIZATION" in err_str:
-            wait_s = 300
-            for part in str(e).split():
-                if part.isdecimal() and int(part) > 10:
-                    wait_s = int(part)
-                    break
+            wait_s = _extract_flood_wait_seconds(e)
             flood_until = time.time() + wait_s
             _GLOBAL_MTPROTO_FLOOD_UNTIL = max(_GLOBAL_MTPROTO_FLOOD_UNTIL, flood_until)
             _save_flood_state(_GLOBAL_MTPROTO_FLOOD_UNTIL)

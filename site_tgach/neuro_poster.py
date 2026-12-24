@@ -307,7 +307,7 @@ class NeuroManager:
                     except Exception as g_err:
                         err_str = str(g_err).lower()
                         if "429" in err_str or "rate limit" in err_str or "quota" in err_str:
-                            google_pool.penalize_token(g_key, 120.0)
+                            google_pool.penalize_token(g_key, 120.0, model=g_model)
                             await asyncio.sleep(0.01 if os.environ.get("PYTEST_CURRENT_TEST") else 2.5)
                             logger.warning(f"⚠️ Gemini key rate limited (429) for {g_model}. Switching key.")
                             break

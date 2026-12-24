@@ -876,11 +876,12 @@ class TestM2MicroFixAndShopWiring:
         msg.reply.assert_called_once()
         assert "АУКЦИОННЫЙ ДОМ ДВАЧА" in msg.reply.call_args[0][0]
 
-        # 2. /auction create custom_role 50000 5000 24 Тестовый Барон
+        # 2. /auction create custom_role 50000 5000 24 Тестовый Барон (admin only)
         msg.reset_mock()
         msg.board_id = "b"
         msg.text = "/auction create custom_role 50000 5000 24 Тестовый Барон"
-        await cmd_auction(msg)
+        with patch("common.config.ADMIN_IDS", {user_id}):
+            await cmd_auction(msg)
         assert "успешно создан" in msg.reply.call_args[0][0]
 
         # 3. /auction now lists the lot

@@ -170,6 +170,119 @@ MALICIOUS_SCANNER_EXTENSIONS = (
     ".ini",
 )
 
+_MALICIOUS_DOTFILE_PREFIXES = (
+    ".env",
+    ".git",
+    ".ssh",
+    ".bash",
+    ".profile",
+    ".history",
+    ".aws",
+    ".rhosts",
+    ".sh_history",
+    ".wget",
+    ".htpasswd",
+    ".htaccess",
+    ".ds_store",
+    ".bak",
+    ".old",
+    ".save",
+    ".log",
+    ".conf",
+    ".sql",
+)
+
+_MALICIOUS_MULTI_PREFIXES = (
+    "/storage/logs",
+    "/api/v1",
+    "/+cscol+",
+    "/+cscoe+",
+)
+
+_MALICIOUS_ROOT_SEGMENTS = {
+    "goform",
+    "hello.world",
+    "mcp",
+    "sse",
+    "wp",
+    "xmlrpc",
+    "wlwmanifest",
+    "bitrix",
+    "joomla",
+    "drupal",
+    "laravel",
+    "symfony",
+    "vendor",
+    "composer",
+    "ajax",
+    "admin",
+    "phpmyadmin",
+    "setup",
+    "config",
+    "backup",
+    "dump",
+    "db.sql",
+    "console",
+    "shell",
+    "root",
+    "eval",
+    "invoker",
+    "actuator",
+    "dashboard",
+    "cpanel",
+    "whm",
+    "sql",
+    "install",
+    "+cscol+",
+    "+cscoe+",
+    "autodiscover",
+    "owa",
+    "exchange",
+    "ecp",
+    "_catalogs",
+    "hnap1",
+    "nmap",
+    "evox",
+    "sdk",
+    "phpunit",
+    "cgi-bin",
+    "1.bak",
+    "0.bak",
+    "a.bak",
+    "12.bak",
+    "config.json",
+    "config.php",
+    "onfig.js",
+}
+
+_MALICIOUS_ANY_SEGMENTS = {
+    "phpmyadmin",
+    "xmlrpc",
+    "wlwmanifest",
+    "autodiscover",
+    "phpunit",
+    "cgi-bin",
+    "hnap1",
+    "goform",
+    "invoker",
+    "actuator",
+    "cpanel",
+    "whm",
+    "+cscol+",
+    "+cscoe+",
+    "_catalogs",
+    "db.sql",
+}
+
+_MALICIOUS_WP_SEGMENTS = {
+    "wp-admin",
+    "wp-login",
+    "wp-content",
+    "wp-includes",
+    "wp-config",
+    "wp-json",
+}
+
 def should_trap_bot(path: str, user_agent: str | None = None) -> bool:
     """Determines whether a 404 path constitutes a malicious scanner that should trigger an auto-trap.
 
@@ -181,7 +294,12 @@ def should_trap_bot(path: str, user_agent: str | None = None) -> bool:
     if not path or not isinstance(path, str):
         return False
 
-    clean_path = path.split("?")[0].strip().lower()
+    clean_path = path.split("?")[0].split("#")[0].strip().lower()
+    if not clean_path:
+        return False
+    if not clean_path.startswith("/"):
+        clean_path = "/" + clean_path.lstrip("/")
+    clean_path = re.sub(r"/{2,}", "/", clean_path)
 
     # Rule 1: RFC-standard / well-known paths are NEVER trapped under any circumstances
     if is_whitelisted_well_known(clean_path):
@@ -202,15 +320,35 @@ def should_trap_bot(path: str, user_agent: str | None = None) -> bool:
     if is_safe_asset:
         return False
 
-    # Rule 3: Malicious scanner detection
+    # Rule 3: Malicious scanner detection using exact, prefix, and segment matching
+    segments = [seg for seg in clean_path.split("/") if seg]
+    first_seg = segments[0] if segments else ""
+
     is_malicious = False
-    if any(p.lower() in clean_path for p in MALICIOUS_SCANNER_PATTERNS):
+    if clean_path.endswith(MALICIOUS_SCANNER_EXTENSIONS):
         is_malicious = True
-    elif clean_path.endswith(MALICIOUS_SCANNER_EXTENSIONS):
+    elif any(
+        clean_path == prefix or clean_path.startswith(prefix + "/")
+        for prefix in _MALICIOUS_MULTI_PREFIXES
+    ):
         is_malicious = True
     elif clean_path.startswith(("/_", "/~", "/api/v", "/wp-")):
         is_malicious = True
-    elif clean_path.startswith("/.") and not clean_path.startswith("/.well-known/"):
+    elif first_seg.startswith(".") and first_seg != ".well-known":
+        is_malicious = True
+    elif first_seg in _MALICIOUS_ROOT_SEGMENTS:
+        is_malicious = True
+    elif any(
+        seg.startswith(_MALICIOUS_DOTFILE_PREFIXES)
+        for seg in segments
+    ):
+        is_malicious = True
+    elif first_seg != "tag" and any(
+        seg in _MALICIOUS_ANY_SEGMENTS
+        or seg in _MALICIOUS_WP_SEGMENTS
+        or seg.startswith("_vti")
+        for seg in segments
+    ):
         is_malicious = True
 
     # If it's a legitimate crawler requesting a non-malicious URL that 404s, do NOT trap
@@ -338,7 +476,7 @@ def is_safe_url(url: str, allowed_domains: set[str] | None = None) -> bool:
         return False
 
 # --- PoW (Защита от спама) ---
-POW_CACHE = {}
+POW_CACHE: dict[str, float] = {}
 MAX_POW_CACHE_SIZE = 5000 # Лимит для предотвращения утечки памяти
 DEFAULT_POW_DIFFICULTY = 4
 
@@ -424,9 +562,9 @@ def verify_pow(challenge: str, nonce: str, difficulty: int = DEFAULT_POW_DIFFICU
         return True
     return False
 
-IP_BAN_LIST = {}
+IP_BAN_LIST: dict[str, float] = {}
 # REQUEST_HISTORY теперь хранит { ip: [count, window_start_ts] }
-REQUEST_HISTORY = {}
+REQUEST_HISTORY: dict[str, list] = {}
 MAX_HISTORY_SIZE = 10000 # Максимальное кол-во IP в памяти
 MAX_BAN_LIST_SIZE = 10000
 

@@ -242,6 +242,7 @@
                         <span class="ts-recalc" data-ts="{{ post.timestamp }}">{{ post.timestamp | format_timestamp }}</span>
                         {% if post.content.sage %}<span class="sage-indicator">SAGE</span>{% endif %}
                         <div class="post-actions">
+                            <a href="#" class="post-header-link action-report" data-post-num="{{ post.id }}" title="{{ request.state.t('action_report') }}">{{ request.state.t('action_report') }}</a>
                             <button class="action-menu-trigger" 
                                 data-post-num="{{ post.id }}" 
                                 data-board-id="{{ board_id }}" 
@@ -567,7 +568,7 @@
     </div>
     <div id="new-posts-indicator" style="display: none;"></div>
     <div id="loading-indicator" class="loading-indicator">Отправка...</div>
-    <script src="/static/js/main.min.js?v=10.3" defer></script>
+    <script src="/static/js/main.min.js?v={{ static_version }}" defer></script>
     <div class="modal" id="bottle-modal" style="display: none;">
         <h3>Отправить записку анону</h3>
         <form id="bottle-form">

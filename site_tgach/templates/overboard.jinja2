@@ -238,6 +238,7 @@
                             </div>
                             {% endif %}
                             <div class="post-actions">
+                                <a href="#" class="post-header-link action-report" data-post-num="{{ post.id }}" title="{{ request.state.t('action_report') }}">{{ request.state.t('action_report') }}</a>
                                 <button class="action-menu-trigger" 
                                     data-post-num="{{ post.id }}" 
                                     data-board-id="{{ post.board_id }}" 
@@ -404,6 +405,9 @@
                                                 <a href="/{{ reply.board_id }}/res/{{ post.id }}.html#post-{{ reply.reply_to_post_num }}" class="post-link" data-post-num="{{ reply.reply_to_post_num }}" style="margin-left: 4px; font-size: 0.85em; color: var(--text-secondary);">&gt;&gt;{{ reply.reply_to_post_num }}</a>
                                             {% endif %}
                                             <time class="ts-recalc" data-ts="{{ reply.timestamp }}">{{ reply.timestamp | format_timestamp }}</time>
+                                            <div class="post-actions">
+                                                <a href="#" class="post-header-link action-report" data-post-num="{{ reply.id }}" title="{{ request.state.t('action_report') }}">{{ request.state.t('action_report') }}</a>
+                                            </div>
                                         </div>
                                         <div class="post-content" style="flex-direction: row; align-items: flex-start; flex-wrap: wrap;">
                                             {% if reply.content.files %}
@@ -631,7 +635,7 @@
     </div>
     <div id="new-posts-indicator" style="display: none;"></div>
     <div id="loading-indicator" class="loading-indicator">Отправка...</div>
-    <script src="/static/js/main.min.js?v=10.3" defer></script>
+    <script src="/static/js/main.min.js?v={{ static_version }}" defer></script>
     <div class="modal" id="filters-modal" style="display: none;">
         <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border-separator); margin-bottom: 15px; padding-bottom: 10px;">
             <h3 style="margin: 0; border: none; padding: 0;">🛡️ Фильтрация контента</h3>

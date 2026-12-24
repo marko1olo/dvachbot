@@ -55,15 +55,17 @@ async def generate_rss(board_id: str, request):
                 pid, content_raw, ts = row
                 try:
                     content = json.loads(content_raw)
+                    if not isinstance(content, dict):
+                        content = {}
                     raw_text = content.get('text')
                     # 'text' приходит null'ом у медиа-тредов и числом у битых
                     # записей: срез по не-строке бросал TypeError, и пост молча
                     # выпадал из ленты вместо заголовка "Media Thread".
                     if not isinstance(raw_text, str):
                         raw_text = ''
-                    text = raw_text[:100] or "Media Thread"
-                    # Очистка от HTML для RSS
-                    clean_text = CLEAN_HTML_RE.sub('', text)
+                    # Очистка от HTML для RSS до усечения, чтобы не рвать теги пополам
+                    clean_text = (CLEAN_HTML_RE.sub('', raw_text).strip()[:100]) or "Media Thread"
+                    text = (raw_text if (raw_text.strip() and len(raw_text) <= 100) else clean_text) or "Media Thread"
 
                     link = f"{base_url}/{board_id}/res/{pid}.html"
                     # Текст поста — пользовательский ввод. Без экранирования

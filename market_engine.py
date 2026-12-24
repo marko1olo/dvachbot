@@ -81,6 +81,7 @@ __all__ = [
     "create_market_listing",
     "cancel_market_listing",
     "buy_market_listing",
+    "expire_stale_market_listings",
     "get_market_catalog",
     "get_user_listings",
     "get_market_listing",
@@ -925,6 +926,94 @@ async def buy_market_listing(
         }
 
         return True, seller_id, price, payout, fee, item_dict, ""
+
+
+async def expire_stale_market_listings(
+    db,
+    ttl_days: float = 30.0,
+    current_ts: Optional[float] = None,
+    batch_size: int = 100,
+) -> Dict[str, Any]:
+    """
+    Атомарно закрывает зависшие активные лоты старше ttl_days (opt-in/callable helper):
+    - Лоты с непросроченным предметом (оружие, вечный шмот, кейсы, живые расходники)
+      переводятся в статус 'expired_returned' (исключает повторный возврат/дюп через cancel_market_listing),
+      а предмет атомарно возвращается в active_items продавца.
+    - Лоты с уже истёкшим временным предметом (expires_at <= now, не is_permanent)
+      переводятся в статус 'expired' без возврата протухшего предмета.
+    - Записи из MarketListings никогда не удаляются деструктивно.
+    """
+    if not isinstance(ttl_days, (int, float)) or math.isnan(ttl_days) or math.isinf(ttl_days) or ttl_days <= 0:
+        raise ValueError("ttl_days must be a positive finite number")
+
+    await ensure_market_schema(db)
+    now = float(current_ts) if current_ts is not None else time.time()
+    cutoff = now - float(ttl_days) * 86400.0
+    limit = max(1, min(int(batch_size), 500))
+
+    processed = 0
+    returned = 0
+    expired_items = 0
+    lot_ids: List[int] = []
+
+    async with db_transaction(db):
+        async with db.execute(
+            """
+            SELECT id, seller_id, seller_board_id, item_id, item_type, item_name, item_data, price
+            FROM MarketListings
+            WHERE status = 'active' AND created_at <= ?
+            ORDER BY created_at ASC, id ASC
+            LIMIT ?
+            """,
+            (cutoff, limit),
+        ) as c:
+            rows = await c.fetchall()
+
+        for lot_id, seller_id, seller_board_id, item_id, item_type, item_name, raw_data, _price in rows:
+            item_data: Dict[str, Any] = {}
+            if raw_data:
+                try:
+                    parsed = json.loads(raw_data)
+                    if isinstance(parsed, dict):
+                        item_data = parsed
+                except Exception:
+                    item_data = {}
+
+            exp_ts = item_data.get("expires_at")
+            item_already_expired = bool(
+                exp_ts is not None
+                and not item_data.get("is_permanent")
+                and now >= float(exp_ts)
+            )
+            target_status = "expired" if item_already_expired else "expired_returned"
+
+            async with db.execute(
+                "UPDATE MarketListings SET status = ?, cancelled_at = ? WHERE id = ? AND status = 'active'",
+                (target_status, now, lot_id),
+            ) as cur_upd:
+                if getattr(cur_upd, "rowcount", 0) == 0:
+                    continue
+
+            if not item_already_expired:
+                s_board = seller_board_id or "b"
+                active_items = await _load_user_active_items_for_update(db, seller_id, s_board)
+                active_items = restore_item_to_active_items(
+                    active_items, item_id, item_type, item_data, is_seller_cancel=True
+                )
+                await _save_user_active_items(db, seller_id, s_board, active_items)
+                returned += 1
+            else:
+                expired_items += 1
+
+            processed += 1
+            lot_ids.append(lot_id)
+
+    return {
+        "processed": processed,
+        "returned": returned,
+        "expired_items": expired_items,
+        "lot_ids": lot_ids,
+    }
 
 
 # -----------------------------------------------------------------------------

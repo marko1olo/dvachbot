@@ -41,6 +41,8 @@ from shared_state import (
     storage_lock,
     pending_edit_tasks,
     pending_edit_lock,
+    board_data,
+    THREAD_BOARDS,
     LIKES_THRESHOLD,
     POSITIVE_REACTIONS,
     NEGATIVE_REACTIONS,
@@ -54,7 +56,9 @@ from common.database import (
     get_post_by_num,
     update_post_content,
     deduct_user_global_balance,
+    record_user_transaction,
 )
+from common.db_pool import db_transaction
 from reaction_mimicry_engine import (
     load_mimicry_state,
     save_mimicry_state,
@@ -186,8 +190,8 @@ async def _local_apply_mimic_reaction_to_post(
                 _daily_mimic_author_rewards[author_id] = cleaned_rewards
                 reward_amt = random.randint(150, 300)
                 try:
-                    async with db_lock:
-                        db = await get_pool()
+                    db = await get_pool()
+                    async with db_transaction(db):
                         await db.execute(
                             """
                             INSERT INTO Users (user_id, board_id, balance, reaction_reward_counter)
@@ -197,6 +201,13 @@ async def _local_apply_mimic_reaction_to_post(
                             reaction_reward_counter = COALESCE(reaction_reward_counter, 0) + 1
                             """,
                             (author_id, effective_board_id, reward_amt, reward_amt)
+                        )
+                        await record_user_transaction(
+                            db,
+                            author_id,
+                            reward_amt,
+                            "reaction_mimicry_bonus",
+                            f"Реакция анонов на пост #{post_num} ({''.join(clean_emojis)})",
                         )
                 except Exception as econ_err:
                     logger.debug(f"[apply_mimic_reaction] Reward DB error: {econ_err}")
@@ -208,14 +219,22 @@ async def _local_apply_mimic_reaction_to_post(
                 if is_neg:
                     penalty_amt = random.randint(50, 100)
                     try:
-                        async with db_lock:
-                            db = await get_pool()
+                        db = await get_pool()
+                        async with db_transaction(db):
                             async with db.execute("SELECT balance FROM Users WHERE user_id = ? AND board_id = ?", (author_id, effective_board_id)) as cur_bal:
                                 b_row = await cur_bal.fetchone()
                                 cur_b = b_row[0] if b_row and b_row[0] else 0
                             if cur_b > 0:
                                 actual_penalty = min(penalty_amt, cur_b)
-                                await deduct_user_global_balance(db, author_id, effective_board_id, actual_penalty)
+                                deducted, _ = await deduct_user_global_balance(db, author_id, effective_board_id, actual_penalty)
+                                if deducted:
+                                    await record_user_transaction(
+                                        db,
+                                        author_id,
+                                        -actual_penalty,
+                                        "reaction_mimicry_penalty",
+                                        f"Штраф за реакции на пост #{post_num} ({''.join(clean_emojis)})",
+                                    )
                     except Exception as econ_err:
                         logger.debug(f"[apply_mimic_reaction] Penalty DB error: {econ_err}")
 
@@ -602,6 +621,34 @@ class MimicryBatchProcessor:
         last_batch_max_post_num = int(state.get("last_batch_max_post_num") or 0)
         now = time.time()
 
+        # Exclude thread-based boards (e.g. /thread/, /test/) from mimicry reactions
+        excluded_boards = set(THREAD_BOARDS) | {"thread"}
+        if board_id and board_id in excluded_boards:
+            return []
+
+        # Collect restricted users (banned, muted, shadowmuted) from RAM and DB
+        banned_users_by_board: Dict[str, Set[int]] = {}
+        muted_users_by_board: Dict[str, Set[int]] = {}
+        for b_key, b_val in board_data.items():
+            if not isinstance(b_val, dict):
+                continue
+            ram_banned = b_val.get("users", {}).get("banned", set())
+            if ram_banned:
+                banned_users_by_board.setdefault(b_key, set()).update(ram_banned)
+            for src_key in ("mutes", "shadow_mutes"):
+                src_map = b_val.get(src_key, {})
+                if isinstance(src_map, dict):
+                    for uid, exp in src_map.items():
+                        exp_ts = exp.timestamp() if isinstance(exp, datetime) else (float(exp) if isinstance(exp, (int, float)) else 0.0)
+                        if exp_ts > now:
+                            muted_users_by_board.setdefault(b_key, set()).add(uid)
+
+        db_conn_for_filters = None
+        try:
+            db_conn_for_filters = await get_pool()
+        except Exception:
+            db_conn_for_filters = None
+
         raw_candidates: List[Dict[str, Any]] = []
 
         # 1. From messages_storage
@@ -609,24 +656,32 @@ class MimicryBatchProcessor:
             sorted_items = sorted(messages_storage.items(), key=lambda x: x[0], reverse=True)
             for p_num, p_data in sorted_items[:limit * 2]:
                 if isinstance(p_data, dict):
-                    if board_id and p_data.get("board_id") != board_id:
+                    p_board = p_data.get("board_id") or "b"
+                    if p_board in excluded_boards:
+                        continue
+                    if board_id and p_board != board_id:
                         continue
                     c = dict(p_data)
                     c["post_num"] = p_num
                     raw_candidates.append(c)
 
         # 2. From DB if insufficient
-        if len(raw_candidates) < limit:
+        if len(raw_candidates) < limit and db_conn_for_filters is not None:
             try:
-                db = await get_pool()
-                query = (
-                    "SELECT post_num, board_id, author_id, content, timestamp "
-                    "FROM Posts WHERE board_id = ? ORDER BY post_num DESC LIMIT ?"
-                    if board_id else
-                    "SELECT post_num, board_id, author_id, content, timestamp "
-                    "FROM Posts ORDER BY post_num DESC LIMIT ?"
-                )
-                params = (board_id, limit * 2) if board_id else (limit * 2,)
+                db = db_conn_for_filters
+                if board_id:
+                    query = (
+                        "SELECT post_num, board_id, author_id, content, timestamp "
+                        "FROM Posts WHERE board_id = ? AND IFNULL(is_shadow, 0) = 0 ORDER BY post_num DESC LIMIT ?"
+                    )
+                    params: Tuple[Any, ...] = (board_id, limit * 2)
+                else:
+                    placeholders = ",".join("?" for _ in excluded_boards)
+                    query = (
+                        f"SELECT post_num, board_id, author_id, content, timestamp "
+                        f"FROM Posts WHERE board_id NOT IN ({placeholders}) AND IFNULL(is_shadow, 0) = 0 ORDER BY post_num DESC LIMIT ?"
+                    )
+                    params = tuple(sorted(excluded_boards)) + (limit * 2,)
                 async with db.execute(query, params) as cur:
                     rows = await cur.fetchall()
                     existing_nums = {p.get("post_num") for p in raw_candidates}
@@ -646,6 +701,40 @@ class MimicryBatchProcessor:
             except Exception as db_err:
                 logger.debug(f"[MimicryBatchProcessor] DB fetch error: {db_err}")
 
+        # Query DB bans and active mutes/shadowmutes for candidate authors
+        candidate_author_ids: Set[int] = set()
+        for post in raw_candidates:
+            a_id = post.get("author_id")
+            if isinstance(a_id, int) and a_id > 0:
+                candidate_author_ids.add(a_id)
+
+        if candidate_author_ids and db_conn_for_filters is not None:
+            author_list = sorted(candidate_author_ids)
+            for chunk_start in range(0, len(author_list), 500):
+                chunk = author_list[chunk_start:chunk_start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                try:
+                    async with db_conn_for_filters.execute(
+                        f"SELECT user_id, board_id FROM Users WHERE status = 'banned' AND user_id IN ({placeholders})",
+                        tuple(chunk),
+                    ) as cur:
+                        for row in await cur.fetchall():
+                            banned_users_by_board.setdefault(row[1] or "b", set()).add(row[0])
+                except Exception as ban_err:
+                    logger.debug(f"[MimicryBatchProcessor] Ban check DB error: {ban_err}")
+                try:
+                    async with db_conn_for_filters.execute(
+                        f"SELECT user_id, board_id FROM Mutes WHERE expires_at > ? AND user_id IN ({placeholders})",
+                        (now,) + tuple(chunk),
+                    ) as cur:
+                        for row in await cur.fetchall():
+                            muted_users_by_board.setdefault(row[1] or "b", set()).add(row[0])
+                except Exception as mute_err:
+                    logger.debug(f"[MimicryBatchProcessor] Mute check DB error: {mute_err}")
+
+        global_banned_users = banned_users_by_board.get("ALL", set())
+        global_muted_users = muted_users_by_board.get("ALL", set())
+
         # Filter candidates
         eligible: List[Dict[str, Any]] = []
         for post in raw_candidates:
@@ -653,8 +742,31 @@ class MimicryBatchProcessor:
             if not p_num or p_num <= 0:
                 continue
 
+            post_board = post.get("board_id") or "b"
+            if post_board in excluded_boards:
+                continue
+
+            if post.get("is_shadow") or (isinstance(post.get("content"), dict) and post["content"].get("is_shadow_reject")):
+                continue
+
             if p_num in processed_set or (last_batch_max_post_num > 0 and p_num <= last_batch_max_post_num):
                 continue
+
+            author_id = post.get("author_id")
+            if isinstance(author_id, int) and author_id > 0:
+                if (
+                    author_id in global_banned_users
+                    or author_id in banned_users_by_board.get(post_board, set())
+                    or author_id in global_muted_users
+                    or author_id in muted_users_by_board.get(post_board, set())
+                ):
+                    continue
+                try:
+                    from common.spam_filter import is_user_in_memory_shadow_muted
+                    if is_user_in_memory_shadow_muted(author_id, post_board, now_ts=now):
+                        continue
+                except Exception:
+                    pass
 
             # Check if virtual anon already reacted
             rx_users = {}

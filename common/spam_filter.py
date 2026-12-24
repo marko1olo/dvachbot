@@ -2812,11 +2812,12 @@ async def evaluate_message_for_autoshadowmute(
             base_mute = float(calculate_dynamic_spam_mute_duration(
                 text=text_content, count=b_cnt, window=b_win, posts_count=posts_count, user_id=user_id
             ))
+        expires_at = await apply_shadow_mute(user_id, board_id, duration_seconds=base_mute, reason=flood_reason, is_exponential=False)
+        eff_sec = max(0, int(expires_at - now)) if expires_at else int(base_mute)
         logger.warning(
             f"🚫 [SPAM_FILTER_TRIGGER: FLOOD] user={user_id} board={board_id} posts={posts_count} "
-            f"tier={tier.get('name')} reason='{flood_reason}' duration={base_mute}s"
+            f"tier={tier.get('name')} reason='{flood_reason}' effective={eff_sec}s (requested={int(base_mute)}s)"
         )
-        expires_at = await apply_shadow_mute(user_id, board_id, duration_seconds=base_mute, reason=flood_reason, is_exponential=False)
         return True, flood_reason, expires_at
 
     # 1.1. Short gibberish / keysmash macro flood check
@@ -2826,12 +2827,13 @@ async def evaluate_message_for_autoshadowmute(
         )
         if is_gib:
             from common.database import apply_shadow_mute
-            logger.warning(
-                f"🚫 [SPAM_FILTER_TRIGGER: SHORT_GIBBERISH_FLOOD] user={user_id} board={board_id} posts={posts_count} "
-                f"reason='{gib_reason}' duration={gib_mute_sec}s"
-            )
             expires_at = await apply_shadow_mute(
                 user_id, board_id, duration_seconds=float(gib_mute_sec), reason=gib_reason, is_exponential=False
+            )
+            eff_sec = max(0, int(expires_at - now)) if expires_at else int(gib_mute_sec)
+            logger.warning(
+                f"🚫 [SPAM_FILTER_TRIGGER: SHORT_GIBBERISH_FLOOD] user={user_id} board={board_id} posts={posts_count} "
+                f"reason='{gib_reason}' effective={eff_sec}s (requested={gib_mute_sec}s)"
             )
             return True, gib_reason, expires_at
 
@@ -2845,10 +2847,11 @@ async def evaluate_message_for_autoshadowmute(
         )
         if is_link_spam:
             from common.database import apply_shadow_mute
-            logger.warning(
-                f"🚫 [SPAM_FILTER_TRIGGER: LINK_OR_AD] user={user_id} board={board_id} reason='{link_reason}' duration={BAYAN_BASE_MUTE_SEC}s"
-            )
             expires_at = await apply_shadow_mute(user_id, board_id, duration_seconds=BAYAN_BASE_MUTE_SEC, reason=link_reason, is_exponential=False)
+            eff_sec = max(0, int(expires_at - now)) if expires_at else BAYAN_BASE_MUTE_SEC
+            logger.warning(
+                f"🚫 [SPAM_FILTER_TRIGGER: LINK_OR_AD] user={user_id} board={board_id} reason='{link_reason}' effective={eff_sec}s (requested={BAYAN_BASE_MUTE_SEC}s)"
+            )
             return True, link_reason, expires_at
 
     # 2.1. Beggar & Phishing Scam Template Check
@@ -2870,12 +2873,13 @@ async def evaluate_message_for_autoshadowmute(
         )
         if is_sw_flood:
             from common.database import apply_shadow_mute
-            logger.warning(
-                f"🚫 [SPAM_FILTER_TRIGGER: STOP_WORDS_FLOOD] user={user_id} board={board_id} posts={posts_count} "
-                f"reason='{sw_reason}' duration={sw_mute_sec}s"
-            )
             expires_at = await apply_shadow_mute(
                 user_id, board_id, duration_seconds=float(sw_mute_sec), reason=sw_reason, is_exponential=False
+            )
+            eff_sec = max(0, int(expires_at - now)) if expires_at else int(sw_mute_sec)
+            logger.warning(
+                f"🚫 [SPAM_FILTER_TRIGGER: STOP_WORDS_FLOOD] user={user_id} board={board_id} posts={posts_count} "
+                f"reason='{sw_reason}' effective={eff_sec}s (requested={sw_mute_sec}s)"
             )
             return True, sw_reason, expires_at
 
@@ -2884,10 +2888,11 @@ async def evaluate_message_for_autoshadowmute(
         is_copro_text, copro_reason = check_text_copro_flood(text_content)
         if is_copro_text:
             from common.database import apply_shadow_mute
-            logger.warning(
-                f"🚫 [SPAM_FILTER_TRIGGER: COPRO_TEXT] user={user_id} board={board_id} reason='{copro_reason}' duration={BAYAN_BASE_MUTE_SEC}s"
-            )
             expires_at = await apply_shadow_mute(user_id, board_id, duration_seconds=BAYAN_BASE_MUTE_SEC, reason=copro_reason, is_exponential=False)
+            eff_sec = max(0, int(expires_at - now)) if expires_at else BAYAN_BASE_MUTE_SEC
+            logger.warning(
+                f"🚫 [SPAM_FILTER_TRIGGER: COPRO_TEXT] user={user_id} board={board_id} reason='{copro_reason}' effective={eff_sec}s (requested={BAYAN_BASE_MUTE_SEC}s)"
+            )
             return True, copro_reason, expires_at
 
     # 2.3. Sybil Raid & Wall-of-Text Check (long text >= 100 chars across users/boards)
@@ -2915,10 +2920,11 @@ async def evaluate_message_for_autoshadowmute(
         if not _check_cross_board_spam(user_id, board_id, payload, msg_type, raw_content_type, now_ts=now):
             cb_reason = "Кросс-борд веерный спам по доскам"
             from common.database import apply_shadow_mute
-            logger.warning(
-                f"🚫 [SPAM_FILTER_TRIGGER: CROSS_BOARD] user={user_id} board=ALL duration={BAYAN_BASE_MUTE_SEC}s"
-            )
             expires_at = await apply_shadow_mute(user_id, 'ALL', duration_seconds=BAYAN_BASE_MUTE_SEC, reason=cb_reason, is_exponential=False)
+            eff_sec = max(0, int(expires_at - now)) if expires_at else BAYAN_BASE_MUTE_SEC
+            logger.warning(
+                f"🚫 [SPAM_FILTER_TRIGGER: CROSS_BOARD] user={user_id} board=ALL effective={eff_sec}s (requested={BAYAN_BASE_MUTE_SEC}s)"
+            )
             return True, cb_reason, expires_at
 
     # 4. Bayan check (>= 3 bayans in 3 minutes)
@@ -2936,10 +2942,11 @@ async def evaluate_message_for_autoshadowmute(
     if is_bayan_trigger:
         reason = "3+ баяна за 3 минуты"
         from common.database import apply_shadow_mute
-        logger.warning(
-            f"🚫 [SPAM_FILTER_TRIGGER: BAYAN] user={user_id} board={board_id} duration={bayan_mute_sec}s"
-        )
         expires_at = await apply_shadow_mute(user_id, board_id, duration_seconds=float(bayan_mute_sec), reason=reason, is_exponential=False)
+        eff_sec = max(0, int(expires_at - now)) if expires_at else int(bayan_mute_sec)
+        logger.warning(
+            f"🚫 [SPAM_FILTER_TRIGGER: BAYAN] user={user_id} board={board_id} effective={eff_sec}s (requested={bayan_mute_sec}s)"
+        )
         return True, reason, expires_at
 
     return False, "", 0.0

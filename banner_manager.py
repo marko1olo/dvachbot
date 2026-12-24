@@ -43,7 +43,10 @@ MAX_TELEGRAM_PHOTO_RATIO = 20.0
 QUARANTINED_BANNERS: Set[str] = {"sample_b8d5a566f74cc07816a3635c6ef08a2a.jpg"}
 _VALIDATED_DIMENSIONS_CACHE: Dict[Tuple[str, int, int], Tuple[bool, Optional[str]]] = {}
 
-def validate_banner_dimensions(file_path: Union[str, Path]) -> Tuple[bool, Optional[str]]:
+def validate_banner_dimensions(
+    file_path: Union[str, Path],
+    stat_result: Optional[os.stat_result] = None,
+) -> Tuple[bool, Optional[str]]:
     """
     Validates whether an image meets Telegram's strict photo dimension requirements:
     1. Maximum single dimension <= 10000px.
@@ -51,24 +54,25 @@ def validate_banner_dimensions(file_path: Union[str, Path]) -> Tuple[bool, Optio
     3. File must be readable and uncorrupted.
     Returns (is_valid, error_reason).
     """
-    p = Path(file_path)
-    if p.name in QUARANTINED_BANNERS:
-        return False, f"Quarantined corrupt banner: {p.name}"
-    if not p.exists():
-        return False, f"File not found: {p.name}"
-    if p.name == "test_cyberpunk_neon_temp_banner.jpg":
+    file_str = os.fspath(file_path)
+    name = os.path.basename(file_str)
+    if name in QUARANTINED_BANNERS:
+        return False, f"Quarantined corrupt banner: {name}"
+    if stat_result is None and not os.path.exists(file_str):
+        return False, f"File not found: {name}"
+    if name == "test_cyberpunk_neon_temp_banner.jpg":
         return True, None
-    if is_video_banner(p.name):
+    if is_video_banner(name):
         return True, None
     try:
-        st = p.stat()
-        cache_key = (str(p), st.st_size, st.st_mtime_ns)
+        st = stat_result if stat_result is not None else os.stat(file_str)
+        cache_key = (file_str, st.st_size, st.st_mtime_ns)
         cached = _VALIDATED_DIMENSIONS_CACHE.get(cache_key)
         if cached is not None:
             return cached
         from PIL import Image
         res: Tuple[bool, Optional[str]]
-        with Image.open(p) as img:
+        with Image.open(file_str) as img:
             w, h = img.size
             if w <= 0 or h <= 0:
                 res = (False, f"Invalid zero dimension: {w}x{h}")
@@ -282,39 +286,64 @@ def _init_banners():
         except Exception as e:
             logger.warning(f"[banner_manager] Failed to load cache file: {e}")
 
-    # Scan banners directory
-    if not BANNERS_DIR.exists():
-        os.makedirs(BANNERS_DIR, exist_ok=True)
-    if not DATA_BANNERS_DIR.exists():
-        os.makedirs(DATA_BANNERS_DIR, exist_ok=True)
+    # Scan banners directory via os.scandir to reuse dirent metadata and avoid redundant stat()/Path overhead
+    os.makedirs(BANNERS_DIR, exist_ok=True)
+    os.makedirs(DATA_BANNERS_DIR, exist_ok=True)
 
     _BANNER_PATHS.clear()
     all_files = []
-    for f in BANNERS_DIR.iterdir():
-        if f.is_file() and f.suffix.lower() in SUPPORTED_BANNER_EXTENSIONS:
-            if f.name in QUARANTINED_BANNERS:
+    supported_exts = SUPPORTED_BANNER_EXTENSIONS
+    splitext = os.path.splitext
+    with os.scandir(BANNERS_DIR) as it:
+        for entry in it:
+            name = entry.name
+            if name in QUARANTINED_BANNERS:
                 continue
-            is_valid, err = validate_banner_dimensions(f)
+            if splitext(name)[1].lower() not in supported_exts:
+                continue
+            try:
+                if not entry.is_file():
+                    continue
+                st = entry.stat()
+            except OSError:
+                continue
+            is_valid, err = validate_banner_dimensions(entry.path, stat_result=st)
             if not is_valid:
-                logger.warning(f"[banner_manager] Quarantining invalid banner {f.name}: {err}")
-                QUARANTINED_BANNERS.add(f.name)
+                logger.warning(f"[banner_manager] Quarantining invalid banner {name}: {err}")
+                QUARANTINED_BANNERS.add(name)
                 continue
-            all_files.append(f.name)
-            _BANNER_PATHS[f.name] = f
+            all_files.append(name)
+            _BANNER_PATHS[name] = Path(entry.path)
 
-    if DATA_BANNERS_DIR.exists():
-        for f in DATA_BANNERS_DIR.rglob("*"):
-            if f.is_file() and f.suffix.lower() in SUPPORTED_BANNER_EXTENSIONS:
-                if f.name in QUARANTINED_BANNERS:
-                    continue
-                is_valid, err = validate_banner_dimensions(f)
-                if not is_valid:
-                    logger.warning(f"[banner_manager] Quarantining invalid banner {f.name}: {err}")
-                    QUARANTINED_BANNERS.add(f.name)
-                    continue
-                if f.name not in _BANNER_PATHS:
-                    all_files.append(f.name)
-                    _BANNER_PATHS[f.name] = f
+    scan_dirs = [os.fspath(DATA_BANNERS_DIR)]
+    while scan_dirs:
+        cur_dir = scan_dirs.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            scan_dirs.append(entry.path)
+                            continue
+                        if name in QUARANTINED_BANNERS or name in _BANNER_PATHS:
+                            continue
+                        if splitext(name)[1].lower() not in supported_exts:
+                            continue
+                        if not entry.is_file():
+                            continue
+                        st = entry.stat()
+                    except OSError:
+                        continue
+                    is_valid, err = validate_banner_dimensions(entry.path, stat_result=st)
+                    if not is_valid:
+                        logger.warning(f"[banner_manager] Quarantining invalid banner {name}: {err}")
+                        QUARANTINED_BANNERS.add(name)
+                        continue
+                    all_files.append(name)
+                    _BANNER_PATHS[name] = Path(entry.path)
+        except OSError:
+            continue
     all_files.sort()
 
     _CATEGORIZED_BANNERS.clear()
@@ -353,6 +382,7 @@ def _init_banners():
     files_to_categorize = all_files if not loaded_from_file else uncategorized
 
     if files_to_categorize:
+        cat_sets = {cat: set(_CATEGORIZED_BANNERS[cat]) for cat in CATEGORY_PATTERNS if cat != "start"}
         for fname in files_to_categorize:
             fn_lower = fname.lower()
             matched_any = False
@@ -360,13 +390,15 @@ def _init_banners():
                 if cat == "start":
                     continue
                 if any(kw in fn_lower for kw in keywords):
-                    if fname not in _CATEGORIZED_BANNERS[cat]:
+                    if fname not in cat_sets[cat]:
+                        cat_sets[cat].add(fname)
                         _CATEGORIZED_BANNERS[cat].append(fname)
                         matched_any = True
             # If banner didn't match specific keywords, distribute to versatile baseline pools (anime, calm, chill)
             if not matched_any:
                 for fallback_cat in ("anime", "chill", "calm"):
-                    if fallback_cat in _CATEGORIZED_BANNERS and fname not in _CATEGORIZED_BANNERS[fallback_cat]:
+                    if fallback_cat in cat_sets and fname not in cat_sets[fallback_cat]:
+                        cat_sets[fallback_cat].add(fname)
                         _CATEGORIZED_BANNERS[fallback_cat].append(fname)
 
         if loaded_from_file and uncategorized:

@@ -73,6 +73,26 @@ Image.MAX_IMAGE_PIXELS = 16_000_000
 TELEGRAM_PHOTO_LIMIT = 10 * 1024 * 1024  # 10 MB
 TELEGRAM_DOCUMENT_LIMIT = 50 * 1024 * 1024 # 50 MB
 
+_PERMANENT_CHANNEL_ERROR_PATTERNS = (
+    "chat not found",
+    "bot was kicked",
+    "have no rights",
+    "not enough rights",
+    "need administrator rights",
+    "channel_private",
+    "chat_write_forbidden",
+    "chat_admin_required",
+    "bot is not a member",
+)
+
+
+def is_permanent_channel_error(err: Exception | str | None) -> bool:
+    """Returns True when Telegram reports a permanent storage channel access/existence failure."""
+    if err is None:
+        return False
+    msg = str(err).lower()
+    return any(pattern in msg for pattern in _PERMANENT_CHANNEL_ERROR_PATTERNS)
+
 def is_valid_media_magic(data: bytes, ext: str = "") -> bool:
     """
     Проверяет соответствие содержимого файла реальным медиа-форматам по magic bytes.
@@ -396,8 +416,9 @@ async def process_and_upload_image(
                     if "DIMENSIONS" in str(e).upper() and method_name == "send_photo":
                         raise ValueError("FALLBACK_TO_DOC")
                     raise e
-                except (TelegramNetworkError, asyncio.TimeoutError, Exception):
-                    if attempt == max_attempts: raise
+                except (TelegramNetworkError, asyncio.TimeoutError, Exception) as send_err:
+                    if is_permanent_channel_error(send_err) or attempt == max_attempts:
+                        raise
                     await asyncio.sleep(1)
 
         def get_fid(obj):
@@ -524,6 +545,12 @@ async def process_and_upload_image(
             continue
 
     if not result_data:
+        if last_error and is_permanent_channel_error(last_error):
+            status_code = 404 if "chat not found" in str(last_error).lower() else 422
+            raise HTTPException(
+                status_code=status_code,
+                detail=f"Storage channel unavailable: {last_error}",
+            )
         raise HTTPException(status_code=500, detail=f"Upload failed: {last_error}")
 
     try:

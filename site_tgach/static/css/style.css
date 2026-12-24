@@ -258,7 +258,7 @@ hr.thread-separator { border-top-width: 2px; margin: 25px 0; }
         min-width: 0 !important;
     }
     html, body {
-        overflow-x: hidden;
+        overflow-x: clip;
         max-width: 100vw;
     }
 }
@@ -9639,15 +9639,22 @@ html.theme-cyberpunk .post.is-sage {
         width: 100% !important;
     }
     .board-nav-top {
-        flex-wrap: wrap !important;
-        white-space: normal !important; 
-        overflow-x: hidden !important;
+        flex-wrap: nowrap !important;
+        white-space: nowrap !important;
+        overflow-x: auto !important;
+        overflow-y: hidden !important;
+        justify-content: flex-start !important;
+        -webkit-overflow-scrolling: touch;
+        scrollbar-width: none;
+    }
+    .board-nav-top::-webkit-scrollbar {
+        display: none;
     }
     html, body {
-        overflow-x: hidden !important;
+        overflow-x: clip !important;
         position: relative;
         width: 100%;
-        max-width: 100%;
+        max-width: 100vw;
     }
 
     * {
@@ -10525,14 +10532,37 @@ html, body {
         justify-content: center !important;
     }
 
-    /* Board header and navigation bar wrap cleanly without horizontal scroll */
+    /* Board header and navigation bar: single compact scrollable chip strip on mobile */
     .board-nav-top {
         display: flex !important;
-        flex-wrap: wrap !important;
-        justify-content: center !important;
-        overflow-x: hidden !important;
-        padding: 6px 8px !important;
+        flex-wrap: nowrap !important;
+        justify-content: flex-start !important;
+        align-items: center !important;
+        overflow-x: auto !important;
+        overflow-y: hidden !important;
+        white-space: nowrap !important;
+        -webkit-overflow-scrolling: touch;
+        scrollbar-width: none;
+        padding: 2px 8px !important;
         gap: 4px !important;
+        min-height: 40px !important;
+        max-width: 100vw !important;
+        box-sizing: border-box !important;
+    }
+    .board-nav-top::-webkit-scrollbar {
+        display: none;
+    }
+    .board-nav-top > span {
+        flex-shrink: 0 !important;
+        margin-left: 2px !important;
+        margin-right: 2px !important;
+        line-height: 1 !important;
+    }
+    .board-nav-top a {
+        flex-shrink: 0 !important;
+        white-space: nowrap !important;
+        padding: 4px 8px !important;
+        margin: 0 !important;
     }
     .board-header-nav {
         display: flex !important;
@@ -10572,10 +10602,13 @@ html, body {
         height: 140px !important;
     }
     .header-main-row {
-        height: auto !important;
-        flex-wrap: wrap !important;
-        padding: 6px 8px !important;
+        height: 46px !important;
+        flex-wrap: nowrap !important;
+        padding: 4px 8px !important;
         gap: 6px !important;
+    }
+    .user-actions {
+        gap: 4px !important;
     }
     .header-group-right {
         margin-left: auto !important;
@@ -10622,5 +10655,25 @@ html, body {
     }
     .search-form.compact-search input {
         max-width: 85px !important;
+    }
+}
+
+.action-report {
+    white-space: nowrap;
+}
+.action-report:hover {
+    color: var(--action-danger, var(--accent-primary)) !important;
+}
+.action-report.action-reported {
+    opacity: 0.5;
+    cursor: default;
+    pointer-events: none;
+}
+@media (max-width: 768px) {
+    .post-actions .action-report {
+        min-height: 44px;
+        display: inline-flex;
+        align-items: center;
+        padding: 0 6px;
     }
 }

@@ -176,6 +176,7 @@ def test_face_glasses_buff():
         assert change >= int(450 * 1.15)
 
     # 2. Eligible job with thug glasses: crypto_cartel
+    # 2. Thug glasses do NOT grant intelligence salary buff
     items_crypto = {
         "work_shifts": 250,
         "work_cooldowns": {},
@@ -184,8 +185,7 @@ def test_face_glasses_buff():
     with patch("random.random", return_value=0.5):
         succ, change, msg, drop = execute_job_action("crypto_cartel", items_crypto)
         assert succ is True
-        assert "Очки Интеллекта: +15% ЗП" in msg
-        assert change >= int(2000 * 1.15)
+        assert "Очки Интеллекта" not in msg
 
     # 3. Non-eligible job: sweeper
     items_sweeper = {
@@ -270,8 +270,8 @@ def test_stacking_gear_and_set_buffs():
          patch("random.random", return_value=0.5):
         succ, change, msg, drop = execute_job_action("deputy", items)
         assert succ is True
-        assert change == int(1000 * 1.85)
-        assert "Жилетка Вассермана: +25% ЗП" in msg
+        assert change == int(1000 * 1.60)
+        assert "Жилетка Вассермана" not in msg
         assert "Корона: +20% чаевых" in msg
         assert "Сет Онотоле: +40% ЗП" in msg
 

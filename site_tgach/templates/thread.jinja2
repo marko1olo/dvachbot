@@ -111,7 +111,7 @@
       "@context": "https://schema.org",
       "@type": "DiscussionForumPosting",
       "url": "{{ request.url }}",
-      "headline": "{{ op_post.content.text | clean_title | truncate(100) | replace('"', '\\"') }}",
+      "headline": {{ (op_post.content.text | clean_title | truncate(100)) | tojson }},
       "datePublished": "{{ op_post.timestamp | format_iso_time }}",
       "image": [
         {% if op_post.content.files and op_post.content.files[0].thumbnail_url %}
@@ -134,7 +134,7 @@
         {% for reply in replies[:50] %}
         {
           "@type": "Comment",
-          "text": "{{ reply.content.text | striptags | replace('"', '\\"') | truncate(300) }}",
+          "text": {{ (reply.content.text | striptags | truncate(300)) | tojson }},
           "datePublished": "{{ reply.timestamp | format_iso_time }}",
           "author": {
             "@type": "Person",
@@ -322,6 +322,7 @@
                         <button class="header-btn" onclick="ThreadPlayer.start()" title="Авто-проигрывание" style="background:none; border:none; cursor:pointer;">🎬</button>
                     </span>
                     <div class="post-actions">
+                        <a href="#" class="post-header-link action-report" data-post-num="{{ op_post.id }}" title="{{ request.state.t('action_report') }}">{{ request.state.t('action_report') }}</a>
                         <button class="action-menu-trigger" 
                             data-post-num="{{ op_post.id }}" 
                             data-board-id="{{ board_id }}" 
@@ -581,6 +582,7 @@
                             <span class="ts-recalc" data-ts="{{ reply.timestamp }}">{{ reply.timestamp | format_timestamp }}</span>
                             {% if reply.content.sage %}<span class="sage-indicator">SAGE</span>{% endif %}
                             <div class="post-actions">
+                                <a href="#" class="post-header-link action-report" data-post-num="{{ reply.id }}" title="{{ request.state.t('action_report') }}">{{ request.state.t('action_report') }}</a>
                                 <button class="action-menu-trigger" 
                                     data-post-num="{{ reply.id }}" 
                                     data-board-id="{{ board_id }}" 
@@ -1120,7 +1122,7 @@
                 <a href="#" class="menu-btn admin-action" data-action="stealth" style="color: #e67e22;">🥷 Stealth Edit</a>
             </div>
         </div>
-        <script src="/static/js/main.min.js?v=10.3" defer></script>
+        <script src="/static/js/main.min.js?v={{ static_version }}" defer></script>
     <div class="modal" id="bottle-modal" style="display: none;">
         <h3>Отправить записку анону</h3>
         <form id="bottle-form">

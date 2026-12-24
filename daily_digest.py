@@ -79,9 +79,10 @@ POSITIVE_SET: Set[str] = set(POSITIVE_REACTIONS) | set(LAUGHING_REACTIONS)
 NEGATIVE_SET: Set[str] = set(NEGATIVE_REACTIONS) | set(CLOWN_REACTION) | set(INSULT_REACTIONS)
 THINKING_SET: Set[str] = set(THINKING_REACTIONS) | set(SHOCK_REACTIONS)
 
-# Диапазон ID виртуальных анонов (мимикрия), которые не могут быть награждены
+# Диапазон ID виртуальных анонов мимикрии реакций (770100001..770199999,
+# синхронно с handlers/message_router.py, reaction_mimicry_worker.py, admin_manager.py, main.py).
 VIRTUAL_ANON_START = 770100001
-VIRTUAL_ANON_END = 770100050
+VIRTUAL_ANON_END = 770199999
 
 
 @dataclass
@@ -108,13 +109,20 @@ class DailyReactionStats:
         return asdict(self)
 
 
+def is_virtual_mimic_user_id(user_id: Optional[int]) -> bool:
+    """Возвращает True для синтетических ID мимикрии реакций (770100001..770199999)."""
+    if not user_id or not isinstance(user_id, int) or isinstance(user_id, bool):
+        return False
+    return VIRTUAL_ANON_START <= user_id <= VIRTUAL_ANON_END
+
+
 def is_eligible_human_author(author_id: Optional[int]) -> bool:
     """Проверяет, что автор поста — реальный пользователь, а не системный/бот аккаунт."""
-    if not author_id or not isinstance(author_id, int):
+    if not author_id or not isinstance(author_id, int) or isinstance(author_id, bool):
         return False
     if author_id <= 0:
         return False
-    if VIRTUAL_ANON_START <= author_id <= VIRTUAL_ANON_END:
+    if is_virtual_mimic_user_id(author_id):
         return False
     return True
 
@@ -229,6 +237,10 @@ async def collect_daily_reaction_stats(
             except (ValueError, TypeError):
                 reactor_id = 0
 
+            # Строго исключаем синтетические реакции мимикрии (770100001..770199999)
+            if is_virtual_mimic_user_id(reactor_id):
+                continue
+
             # Строго исключаем реакции автора на самого себя (anti-self-boost)
             if reactor_id == author_id and author_id > 0:
                 continue
@@ -273,16 +285,23 @@ async def collect_daily_reaction_stats(
             stats.based_op_reactions = top_pos_author[1]
 
     # 2. Сорт говна: автор с наибольшим количеством негативных реакций.
+    # Не выдаём одновременно based_op и clown одному и тому же анону, если есть второй кандидат.
     # Детерминированный tie-breaker:
     # 1) максимальное число дизлайков (x[1])
     # 2) при равенстве — более ранний пост автора (-author_earliest_ts)
     # 3) при равенстве времени — наименьший author_id (-x[0])
     if author_neg_counts:
-        top_neg_author = max(
-            author_neg_counts.items(),
-            key=lambda x: (x[1], -author_earliest_ts.get(x[0], float('inf')), -x[0])
-        )
-        if top_neg_author[1] > 0:
+        neg_candidates = [
+            item for item in author_neg_counts.items()
+            if item[1] > 0 and item[0] != stats.based_op_id
+        ]
+        if not neg_candidates:
+            neg_candidates = [item for item in author_neg_counts.items() if item[1] > 0]
+        if neg_candidates:
+            top_neg_author = max(
+                neg_candidates,
+                key=lambda x: (x[1], -author_earliest_ts.get(x[0], float('inf')), -x[0])
+            )
             stats.clown_id = top_neg_author[0]
             stats.clown_reactions = top_neg_author[1]
 
@@ -379,7 +398,8 @@ def format_user_daily_title(active_items: dict) -> str:
 async def award_daily_digest_winners(
     db,
     stats: DailyReactionStats,
-    force: bool = False
+    force: bool = False,
+    is_published: bool = False
 ) -> Dict[str, Any]:
     """
     Атомарно начисляет шекели, записывает транзакции в UserTransactions,
@@ -533,9 +553,15 @@ async def award_daily_digest_winners(
             "sacred_pasta_reactions": stats.sacred_pasta_reactions,
             "sacred_pasta_reward": SACRED_PASTA_REWARD if stats.sacred_pasta_author_id else 0.0,
             "created_at": now_ts,
-            "payload_json": json.dumps(stats.to_dict(), ensure_ascii=False)
+            "payload_json": json.dumps(stats.to_dict(), ensure_ascii=False),
+            "is_published": bool(is_published),
         }
         await save_daily_digest_record(db, record_data)
+        if is_published:
+            await db.execute(
+                "UPDATE DailyDigestHistory SET is_published = 1 WHERE digest_date = ?",
+                (stats.digest_date,)
+            )
 
         # 5. Установка флагов в GlobalStats
         await db.execute(
@@ -683,10 +709,18 @@ async def publish_daily_digest(
             if isinstance(STORAGE_CHANNELS, dict):
                 for key in ('ru', 'b', 'public', 'main'):
                     _add_candidate(STORAGE_CHANNELS.get(key))
-        except Exception:
-            pass
-        if not candidates:
-            _add_candidate(os.getenv("NEWS_CHANNEL", "@tgach_news"))
+        except Exception as cfg_err:
+            logger.debug("publish_daily_digest failed to read STORAGE_CHANNELS: %s", cfg_err)
+        if db is not None:
+            try:
+                from common.database import get_active_archive_channels
+                archive_rows = await get_active_archive_channels(db=db)
+                for row in archive_rows or ():
+                    if isinstance(row, dict):
+                        _add_candidate(row.get("channel_id"))
+            except Exception as arch_err:
+                logger.warning("publish_daily_digest failed to query ArchiveChannels fallback: %s", arch_err)
+        _add_candidate(os.getenv("NEWS_CHANNEL") or "@tgach_news")
 
     card_text = format_daily_digest_card(stats, stream=stream)
 
@@ -719,6 +753,12 @@ async def publish_daily_digest(
         except Exception as e:
             logger.error(f"❌ Ошибка публикации дайджеста в {chat_to_send}: {e}")
 
+    logger.error(
+        "⛔ Не удалось опубликовать суточный дайджест за %s ни в один канал (кандидаты: %s). "
+        "Проверьте NEWS_CHANNEL / STORAGE_CHANNELS и права бота в канале.",
+        stats.digest_date,
+        [str(c) for c in candidates],
+    )
     return False
 
 
@@ -730,10 +770,11 @@ async def run_daily_reaction_digest(
     target_chat_id: Optional[Union[int, str]] = None
 ) -> Dict[str, Any]:
     """
-    Основная процедура сбора статистики, награждения и публикации суточного дайджеста.
-    Гарантирует двухфазную надежность:
-    Phase 1: Атомарный расчет и выплата в SQLite.
-    Phase 2: Отправка в Telegram с защитой от повторного спама при рестарте.
+    Основная процедура сбора статистики, публикации и награждения суточного дайджеста.
+    Гарантирует двухфазную надежность БЕЗ фантомной эмиссии:
+    Phase 1: Публикация карточки в Telegram (флаг daily_digest_published_<date> защищает от дублей).
+    Phase 2: Атомарный расчет/выплата наград и запись is_published=1 в SQLite.
+    Если публикация не удалась (нет бота или мертвый канал), шекели НЕ начисляются.
     """
     now = datetime.now(UTC)
 
@@ -771,10 +812,7 @@ async def run_daily_reaction_digest(
     # 1. Сбор статистики
     stats = await collect_daily_reaction_stats(db, start_ts=start_ts, end_ts=end_ts, digest_date=digest_date)
 
-    # 2. Награждение победителей и запись в историю
-    award_res = await award_daily_digest_winners(db, stats, force=force)
-
-    # 3. Публикация карточки (если бот упал в прошлый раз, Phase 1 уже завершена, и мы досылаем карточку)
+    # Определяем активного бота для публикации
     active_bot = None
     if bots:
         if isinstance(bots, dict):
@@ -782,11 +820,69 @@ async def run_daily_reaction_digest(
         else:
             active_bot = bots
 
-    published = False
-    if active_bot:
-        published = await publish_daily_digest(active_bot, stats, target_chat_id=target_chat_id, db=db)
+    # Legacy recovery: если запись уже существует (награждена старой версией до публикации),
+    # не начисляем деньги повторно — только досылаем карточку и проставляем is_published=1.
+    if existing_rec and not force and not existing_rec.get("is_published"):
+        published = False
+        if active_bot:
+            published = await publish_daily_digest(active_bot, stats, target_chat_id=target_chat_id, db=db)
+        else:
+            logger.error(
+                "⛔ Суточный дайджест за %s ожидает досылки (is_published=0), но бот отсутствует. Повторное награждение заблокировано.",
+                digest_date,
+            )
+        return {
+            "status": "already_awarded",
+            "digest_date": digest_date,
+            "published": published,
+            "stats": stats.to_dict(),
+        }
 
-    award_res["published"] = published
+    # 2. Сначала проверяем факт публикации (чтобы не минтить 30k+ ₪/сутки в пустоту при мертвом канале)
+    already_published_flag = False
+    if not force:
+        try:
+            async with db.execute(
+                "SELECT value FROM GlobalStats WHERE key = ?",
+                (f"daily_digest_published_{digest_date}",)
+            ) as cur:
+                pub_row = await cur.fetchone()
+                already_published_flag = bool(pub_row and pub_row[0] == "1")
+        except Exception:
+            already_published_flag = False
+
+    if already_published_flag:
+        published = True
+    elif active_bot:
+        published = await publish_daily_digest(active_bot, stats, target_chat_id=target_chat_id, db=db)
+    else:
+        published = False
+
+    if not published:
+        logger.error(
+            "⛔ Суточный дайджест за %s НЕ опубликован (бот=%s, target_chat_id=%s) — "
+            "награды НЕ начислены (потенциальная эмиссия: based_op=%s ₪, clown=%s ₪, pasta=%s ₪). "
+            "Проверьте NEWS_CHANNEL / STORAGE_CHANNELS и права бота.",
+            digest_date,
+            "missing" if active_bot is None else "present",
+            target_chat_id or "auto",
+            int(BASED_OP_REWARD) if stats.based_op_id else 0,
+            int(CLOWN_REWARD) if stats.clown_id else 0,
+            int(SACRED_PASTA_REWARD) if stats.sacred_pasta_author_id else 0,
+        )
+        return {
+            "status": "publish_failed",
+            "digest_date": digest_date,
+            "based_op": None,
+            "clown": None,
+            "sacred_pasta": None,
+            "published": False,
+            "stats": stats.to_dict(),
+        }
+
+    # 3. Публикация подтверждена — атомарно начисляем награды и фиксируем is_published=1
+    award_res = await award_daily_digest_winners(db, stats, force=force, is_published=True)
+    award_res["published"] = True
     award_res["stats"] = stats.to_dict()
     return award_res
 

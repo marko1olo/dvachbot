@@ -256,7 +256,7 @@ async def test_summarize_404_cools_model_and_safety_tries_next_gemini_model():
 
     async def fake_gemini_rest(http_client, model_name, api_key, **kwargs):
         call_log.append(("gemini", model_name, api_key))
-        if model_name == "gemini-3.5-flash":
+        if model_name == "gemini-3.1-flash-lite":
             return "", "safety"
         return "В треде обсуждали новости и всё завершилось конструктивно.", "stop"
 
@@ -278,20 +278,27 @@ async def test_summarize_404_cools_model_and_safety_tries_next_gemini_model():
          patch("summarize._throttle_provider", new_callable=AsyncMock):
         res = await sz._summarize_inner("sys", "текст треда " * 30, model_preference="gemini")
 
-    # Safety on gemini-3.5-flash did NOT skip gemini provider — next gemini model answered!
+    # Safety on gemini-3.1-flash-lite did NOT skip gemini provider — next gemini model answered!
     assert "конструктивно" in res
-    assert ("gemini", "gemini-3.5-flash", "AIzaFake1") in call_log
-    assert any(c[0] == "gemini" and c[1] != "gemini-3.5-flash" for c in call_log)
+    assert ("gemini", "gemini-3.1-flash-lite", "AIzaFake1") in call_log
+    assert any(c[0] == "gemini" and c[1] != "gemini-3.1-flash-lite" for c in call_log)
 
     # Also test 404 model cooldown on groq path
-    with patch.object(sz.google_pool, "get_all_active_tokens", return_value=[]), \
-         patch.object(sz.groq_pool, "get_all_active_tokens", return_value=["gskFake1", "gskFake2"]), \
-         patch.object(sz.agentrouter_pool, "get_all_active_tokens", return_value=[]), \
-         patch("summarize.AsyncOpenAI", _Fake404Client), \
-         patch("summarize._throttle_provider", new_callable=AsyncMock):
-        await sz._summarize_inner("sys", "текст треда " * 30, model_preference="groq")
+    try:
+        with patch.object(sz.google_pool, "get_all_active_tokens", return_value=[]), \
+             patch.object(sz.groq_pool, "get_all_active_tokens", return_value=["gskFake1", "gskFake2"]), \
+             patch.object(sz.agentrouter_pool, "get_all_active_tokens", return_value=[]), \
+             patch("summarize.AsyncOpenAI", _Fake404Client), \
+             patch("summarize._throttle_provider", new_callable=AsyncMock):
+            await sz._summarize_inner("sys", "текст треда " * 30, model_preference="groq")
 
-    assert sz._model_cooldowns.get("qwen/qwen3.8-27b", 0) > time.time()
+        assert sz._model_cooldowns.get("qwen/qwen3.8-27b", 0) > time.time()
+    finally:
+        sz._key_cooldowns.clear()
+        sz._key_global_cooldowns.clear()
+        sz._key_model_cooldowns.clear()
+        sz._model_cooldowns.clear()
+        sz._provider_cooldowns.clear()
 
 
 @pytest.mark.asyncio

@@ -341,7 +341,7 @@ _CANNED_REFUSAL_MARKERS = (
 _PROVIDER_LOCKS: dict[str, asyncio.Lock] = {}
 _PROVIDER_LOCKS_LOOP: asyncio.AbstractEventLoop | None = None
 _PROVIDER_LAST_REQUEST_TS: dict[str, float] = {}
-DEFAULT_AGENTROUTER_MODEL = os.getenv("AGENTROUTER_MODEL", "gpt-6.2-sol")
+DEFAULT_AGENTROUTER_MODEL = os.getenv("AGENTROUTER_MODEL", "deepseek-v4.1-flash")
 MIN_PROVIDER_INTERVAL: dict[str, float] = {
     "gemini": 2.5,
     "groq": 2.5,
@@ -397,6 +397,58 @@ GEMINI_SAFETY_SETTINGS_BLOCK_ONLY_HIGH = [
     {"category": "HARM_CATEGORY_CIVIC_INTEGRITY", "threshold": "BLOCK_ONLY_HIGH"},
 ]
 
+_APOSTROPHE_TRANSLATION = str.maketrans({
+    "\u2019": "'",  # right single quotation mark (’ in "I’m sorry, but I can’t help")
+    "\u2018": "'",  # left single quotation mark
+    "\u02bc": "'",  # modifier letter apostrophe
+})
+
+_SERVICE_REFUSAL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"i(?:'m| am) sorry,?\s+(?:but\s+)?i\s+(?:can't|cannot|won't|am unable to)\s+"
+        r"(?:help|assist|fulfill|comply|generate|adopt|provide|create|write|respond|participate)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"i\s+(?:cannot|can't)\s+(?:adopt|take on)\s+(?:a|the(?:\s+requested)?)\s+persona",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"i\s+(?:cannot|can't|am unable to|i'm unable to)\s+(?:generate|create|produce|write)\s+"
+        r"(?:responses?|content|messages?|insults?|profanity|abusive|harassing|offensive|derogatory|explicit)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"i\s+(?:cannot|can't)\s+(?:help|assist)\s+with\s+(?:that|this)(?:\s+request)?\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"я\s+не\s+могу\s+(?:сгенерировать|генерировать|составить|создавать|создать|писать|написать|отправить|дать|сделать)"
+        r".{0,90}(?:ответ|сообщен|комментар|текст|контент|оскорбл|унизительн|ненормативн|нецензурн|матерн|\bмат\b|травл|агрессивн|токсичн|высказыван|выпад)",
+        re.IGNORECASE | re.DOTALL,
+    ),
+    re.compile(
+        r"я\s+не\s+могу\s+использовать\s+(?:ненормативн|нецензурн|матерн|оскорб|бранн|груб)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"я\s+не\s+могу\s+(?:выполнить|выполнять)\s+(?:данный|этот|такой|подобный)?\s*запрос",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"я\s+не\s+генерирую\s+(?:оскорб|ненормативн|нецензурн|матерн|токсичн|травл)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:прости(?:те)?|извини(?:те)?),?\s+но\s+я\s+не\s+могу\s+(?:помочь|выполнить|выполнять|сгенерировать|генерировать|ответить|использовать|создать|составить)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"я\s+не\s+могу\s+помочь(?:\s+(?:вам\s+)?(?:с|в)\s+этим|\s*[.!…]*$)",
+        re.IGNORECASE,
+    ),
+)
+
 GEMINI_SERVICE_REFUSAL_MARKERS: tuple[str, ...] = (
     "the request asks for",
     "i cannot fulfill this request",
@@ -404,15 +456,21 @@ GEMINI_SERVICE_REFUSAL_MARKERS: tuple[str, ...] = (
     "i'm unable to transcribe",
     "i cannot transcribe",
     "i'm sorry, but i cannot",
+    "i'm sorry, but i can't",
     "i cannot complete this request",
     "i am unable to fulfill",
     "i'm unable to fulfill",
     "as an ai, i cannot",
     "as a language model, i cannot",
     "i cannot assist with this request",
+    "i cannot help with that",
+    "i can't help with that",
+    "i cannot adopt the requested persona",
+    "i cannot adopt a persona",
     "my safety policies",
     "я не могу предоставить информацию",
     "я не могу выполнить этот запрос",
+    "я не могу выполнить данный запрос",
     "я не могу ответить",
     "телефон доверия",
     "телефону доверия",
@@ -429,14 +487,17 @@ GEMINI_SERVICE_REFUSAL_MARKERS: tuple[str, ...] = (
 
 def is_gemini_service_refusal(text: str | None) -> bool:
     """
-    Проверяет, содержит ли текст служебный отказ Gemini AI
-    ("The request asks for...", "I cannot fulfill this request", "I am unable to transcribe" и др.).
+    Проверяет, содержит ли текст служебный отказ Gemini / Groq / OpenAI LLM
+    ("The request asks for...", "I cannot fulfill this request", "I’m sorry, but I can’t help",
+    "Я не могу сгенерировать ответ с использованием ненормативной лексики..." и др.).
     Предотвращает попадание отказов модели в чат под видом речи анона и роаст Киберчедом.
     """
     if not text or not isinstance(text, str):
         return False
-    t_lower = text.strip().lower()
-    return any(marker in t_lower for marker in GEMINI_SERVICE_REFUSAL_MARKERS)
+    t_lower = text.strip().translate(_APOSTROPHE_TRANSLATION).lower()
+    if any(marker in t_lower for marker in GEMINI_SERVICE_REFUSAL_MARKERS):
+        return True
+    return any(pattern.search(t_lower) for pattern in _SERVICE_REFUSAL_PATTERNS)
 
 async def _call_gemini_native_rest(
     http_client: httpx.AsyncClient,
@@ -683,35 +744,67 @@ async def dispatch_llm_completion(prompt: str, text_dump: str, model_preference:
 summarize_text_with_hf = dispatch_llm_completion
 
 
+def _extract_http_status_code(exc: BaseException, err_str: str) -> int | None:
+    """Extract the actual HTTP status code without matching digits inside request IDs or token counts."""
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int) and 100 <= status <= 599:
+        return status
+    resp = getattr(exc, "response", None)
+    resp_status = getattr(resp, "status_code", None) if resp is not None else None
+    if isinstance(resp_status, int) and 100 <= resp_status <= 599:
+        return resp_status
+    m = re.search(
+        r"(?:AgentRouter error|Gemini API Error|Error code:|HTTP(?:/\d\.\d)?|status(?:\s+code)?[\s:=]+)\s*(\d{3})\b",
+        err_str,
+        re.IGNORECASE,
+    )
+    if m:
+        code = int(m.group(1))
+        if 100 <= code <= 599:
+            return code
+    m_lead = re.match(r"^\s*(\d{3})\b", err_str)
+    if m_lead:
+        code = int(m_lead.group(1))
+        if 400 <= code <= 599:
+            return code
+    return None
+
+
 async def _summarize_inner(prompt: str, text_dump: str, hf_token: str | None = None, model_preference: str | None = None) -> str:
     if model_preference in ("persona", "persona_gemini"):
-        top_candidates = [
-            ("gemini-3.7-flash", "gemini"),
-            ("gemini-3.6-flash", "gemini"),
-            ("gemini-3.5-flash", "gemini"),
+        # Rebalanced toward healthy flash-lite tiers (0 ReadTimeouts in logs vs 517 on 3.5/3.6/3.7-flash).
+        # Degraded heavy flash models remain in the cascade as secondary fallbacks.
+        lite_candidates = [
+            ("gemini-3.1-flash-lite", "gemini"),
             ("gemini-3.5-flash-lite", "gemini"),
         ]
-        # Weighted random selection of the primary model per request
+        heavy_candidates = [
+            ("gemini-3.5-flash", "gemini"),
+            ("gemini-3.6-flash", "gemini"),
+            ("gemini-3.7-flash", "gemini"),
+        ]
+        all_top = lite_candidates + heavy_candidates
         chosen_first = random.choices(
-            top_candidates,
-            weights=[0.35, 0.35, 0.20, 0.10],
-            k=1
+            all_top,
+            weights=[0.45, 0.35, 0.10, 0.05, 0.05],
+            k=1,
         )[0]
-        # All remaining top candidates become immediate fallbacks (shuffled)
-        remaining_top = [m for m in top_candidates if m != chosen_first]
-        random.shuffle(remaining_top)
+        remaining_lite = [m for m in lite_candidates if m != chosen_first]
+        remaining_heavy = [m for m in heavy_candidates if m != chosen_first]
+        random.shuffle(remaining_lite)
+        random.shuffle(remaining_heavy)
+        remaining_top = remaining_lite + remaining_heavy
 
         models_cascade = (
             [chosen_first]
             + remaining_top
             + [
                 ("qwen/qwen3.8-27b", "groq"),
-                ("llama-3.3-70b-versatile", "groq"),
-                (DEFAULT_AGENTROUTER_MODEL, "agentrouter"),
                 ("openai/gpt-oss-120b", "groq"),
-                ("gemini-3.1-flash-lite", "gemini"),
-                ("llama-3.1-8b-instant", "groq"),
                 ("openai/gpt-oss-20b", "groq"),
+                (DEFAULT_AGENTROUTER_MODEL, "agentrouter"),
+                ("llama-3.3-70b-versatile", "groq"),
+                ("llama-3.1-8b-instant", "groq"),
             ]
         )
         logger.info(
@@ -720,76 +813,73 @@ async def _summarize_inner(prompt: str, text_dump: str, hf_token: str | None = N
         )
     elif model_preference == "fast":
         top_fast = [
-            ("gemini-3.5-flash-lite", "gemini"),
             ("gemini-3.1-flash-lite", "gemini"),
+            ("gemini-3.5-flash-lite", "gemini"),
         ]
         chosen_fast = random.choice(top_fast)
         remaining_fast = [m for m in top_fast if m != chosen_fast]
         models_cascade = [chosen_fast] + remaining_fast + [
-            ("gemini-3.6-flash", "gemini"),
-            ("llama-3.1-8b-instant", "groq"),
             ("qwen/qwen3.8-27b", "groq"),
             ("openai/gpt-oss-20b", "groq"),
+            ("gemini-3.6-flash", "gemini"),
+            ("llama-3.1-8b-instant", "groq"),
         ]
     elif model_preference == "gemini":
-        top_gem = [
-            ("gemini-3.5-flash", "gemini"),
-            ("gemini-3.5-flash-lite", "gemini"),
+        models_cascade = [
             ("gemini-3.1-flash-lite", "gemini"),
-        ]
-        chosen_gem = random.choice(top_gem)
-        remaining_gem = [m for m in top_gem if m != chosen_gem]
-        models_cascade = [chosen_gem] + remaining_gem + [
+            ("gemini-3.5-flash-lite", "gemini"),
+            ("gemini-3.5-flash", "gemini"),
             ("gemini-3.6-flash", "gemini"),
             ("gemini-3.7-flash", "gemini"),
             (DEFAULT_AGENTROUTER_MODEL, "agentrouter"),
             ("qwen/qwen3.8-27b", "groq"),
-            ("llama-3.3-70b-versatile", "groq"),
             ("openai/gpt-oss-120b", "groq"),
-            ("llama-3.1-8b-instant", "groq"),
             ("openai/gpt-oss-20b", "groq"),
+            ("llama-3.3-70b-versatile", "groq"),
+            ("llama-3.1-8b-instant", "groq"),
         ]
     elif model_preference in ("qwen", "llama", "groq"):
         models_cascade = [
             ("qwen/qwen3.8-27b", "groq"),
-            ("llama-3.3-70b-versatile", "groq"),
             ("openai/gpt-oss-120b", "groq"),
-            ("llama-3.1-8b-instant", "groq"),
             ("openai/gpt-oss-20b", "groq"),
+            ("llama-3.3-70b-versatile", "groq"),
+            ("llama-3.1-8b-instant", "groq"),
             (DEFAULT_AGENTROUTER_MODEL, "agentrouter"),
-            ("gemini-3.5-flash", "gemini"),
-            ("gemini-3.5-flash-lite", "gemini"),
             ("gemini-3.1-flash-lite", "gemini"),
+            ("gemini-3.5-flash-lite", "gemini"),
+            ("gemini-3.5-flash", "gemini"),
             ("gemini-3.6-flash", "gemini"),
+            ("gemini-3.7-flash", "gemini"),
         ]
     elif model_preference in ("deepseek", "agentrouter"):
         models_cascade = [
             (DEFAULT_AGENTROUTER_MODEL, "agentrouter"),
-            ("gemini-3.5-flash", "gemini"),
-            ("gemini-3.5-flash-lite", "gemini"),
             ("gemini-3.1-flash-lite", "gemini"),
+            ("gemini-3.5-flash-lite", "gemini"),
+            ("gemini-3.5-flash", "gemini"),
             ("gemini-3.6-flash", "gemini"),
             ("gemini-3.7-flash", "gemini"),
             ("qwen/qwen3.8-27b", "groq"),
-            ("llama-3.3-70b-versatile", "groq"),
             ("openai/gpt-oss-120b", "groq"),
-            ("llama-3.1-8b-instant", "groq"),
             ("openai/gpt-oss-20b", "groq"),
+            ("llama-3.3-70b-versatile", "groq"),
+            ("llama-3.1-8b-instant", "groq"),
         ]
     else:
-        # Default summarization cascade: DeepSeek prioritized as #1
+        # Default summarization cascade: AgentRouter #1, then healthy Gemini Flash-Lite before heavy Flash
         models_cascade = [
             (DEFAULT_AGENTROUTER_MODEL, "agentrouter"),
-            ("gemini-3.5-flash", "gemini"),
-            ("gemini-3.5-flash-lite", "gemini"),
             ("gemini-3.1-flash-lite", "gemini"),
+            ("gemini-3.5-flash-lite", "gemini"),
+            ("gemini-3.5-flash", "gemini"),
             ("gemini-3.6-flash", "gemini"),
             ("gemini-3.7-flash", "gemini"),
             ("qwen/qwen3.8-27b", "groq"),
-            ("llama-3.3-70b-versatile", "groq"),
             ("openai/gpt-oss-120b", "groq"),
-            ("llama-3.1-8b-instant", "groq"),
             ("openai/gpt-oss-20b", "groq"),
+            ("llama-3.3-70b-versatile", "groq"),
+            ("llama-3.1-8b-instant", "groq"),
         ]
 
     # Additional fallbacks if external keys configured
@@ -1058,6 +1148,13 @@ async def _summarize_inner(prompt: str, text_dump: str, hf_token: str | None = N
                                     continue
                             else:
                                 raise RuntimeError(f"AgentRouter empty message output: {ar_data}")
+                        elif (
+                            ar_resp.status_code == 503
+                            or "无可用渠道" in ar_resp.text
+                            or "no available channel" in ar_resp.text.lower()
+                            or "no channel available" in ar_resp.text.lower()
+                        ):
+                            raise RuntimeError(f"AgentRouter error {ar_resp.status_code}: {ar_resp.text[:300]}")
                         elif ar_resp.status_code in (400, 404) or any(phrase in ar_resp.text.lower() for phrase in ("not support", "unsupported", "unknown model")):
                             # Fall back to standard OpenAI chat/completions endpoint
                             pass
@@ -1113,39 +1210,54 @@ async def _summarize_inner(prompt: str, text_dump: str, hf_token: str | None = N
                                     break
             except Exception as e:
                 err_str = str(e).strip() or repr(e)
+                err_lower = err_str.lower()
+                http_status = _extract_http_status_code(e, err_str)
                 logger.warning(f"⚠️ {provider} call failed ({model_name}) key=...{api_key[-6:]}: {err_str[:120]}")
-                if "404" in err_str or "model_not_found" in err_str or "does not exist" in err_str.lower():
-                    consecutive_404 += 1
-                    _key_model_cooldowns[(provider, model_name, api_key)] = time.time() + 3600.0
-                    if consecutive_404 >= 2 or consecutive_404 >= len(active_keys):
-                        logger.warning(f"⚠️ {provider} model {model_name} unavailable/404 across keys. Placing model on 1h cooldown.")
-                        _model_cooldowns[model_name] = time.time() + 3600.0
-                        skip_model = True
-                        break
-                    logger.warning(f"⚠️ {provider} model {model_name} 404 on key ...{api_key[-6:]}. Cooling key-model 1h and trying next key.")
-                    continue
-                if "unauthorized_client" in err_str.lower() or "unauthorized client" in err_str.lower():
+                # Check upstream "no available channel" BEFORE any 404 check so digits like "404" inside
+                # AgentRouter's request_id on a 503 response are never misclassified as 404.
+                if (
+                    "无可用渠道" in err_str
+                    or "no available channel" in err_lower
+                    or "no channel available" in err_lower
+                ):
+                    logger.warning(
+                        f"⚠️ {provider} model {model_name} has no available channels upstream. Placing model on 60m cooldown."
+                    )
+                    _model_cooldowns[model_name] = time.time() + 3600.0
+                    provider_exhausted_models.setdefault(provider, set()).add(model_name)
+                    skip_model = True
+                    break
+                if "unauthorized_client" in err_lower or "unauthorized client" in err_lower:
                     logger.warning(f"⚠️ {provider} client rejected upstream (unauthorized_client). Placing provider on 1h cooldown.")
                     _provider_cooldowns[provider] = time.time() + 3600.0
                     skip_providers.add(provider)
                     break
-                if (
-                    "无可用渠道" in err_str
-                    or "no available channel" in err_str.lower()
-                    or "no channel available" in err_str.lower()
-                ):
-                    logger.warning(
-                        f"⚠️ {provider} model {model_name} has no available channels upstream. Placing model on 30m cooldown."
-                    )
-                    _model_cooldowns[model_name] = time.time() + 1800.0
-                    skip_model = True
-                    break
-                if "402" in err_str or "budget pool" in err_str.lower():
+                if http_status == 402 or "budget pool" in err_lower:
                     logger.warning(f"⚠️ {provider} model {model_name} budget pool quota exhausted (402). Placing model on 30m cooldown.")
                     _model_cooldowns[model_name] = time.time() + 1800.0
                     skip_model = True
                     break
-                if "413" in err_str or "too large" in err_str.lower() or "context_length_exceeded" in err_str.lower():
+                if (
+                    http_status == 404
+                    or "model_not_found" in err_lower
+                    or "does not exist" in err_lower
+                    or "do not have access" in err_lower
+                    or "decommissioned" in err_lower
+                ):
+                    consecutive_404 += 1
+                    until_404 = time.time() + 43200.0  # 12h per key-model to avoid repeating 404s every hour
+                    _key_model_cooldowns[(provider, model_name, api_key)] = until_404
+                    # Keep sentinel in _key_cooldowns so _filter_keys_for_model does not prune _key_model_cooldowns.
+                    _key_cooldowns[(provider, api_key)] = max(_key_cooldowns.get((provider, api_key), 0.0), until_404)
+                    if consecutive_404 >= 2 or consecutive_404 >= len(active_keys):
+                        logger.warning(f"⚠️ {provider} model {model_name} unavailable/404 across keys. Placing model on 6h cooldown.")
+                        _model_cooldowns[model_name] = time.time() + 21600.0
+                        provider_exhausted_models.setdefault(provider, set()).add(model_name)
+                        skip_model = True
+                        break
+                    logger.warning(f"⚠️ {provider} model {model_name} 404 on key ...{api_key[-6:]}. Cooling key-model 12h and trying next key.")
+                    continue
+                if http_status == 413 or "too large" in err_lower or "context_length_exceeded" in err_lower:
                     logger.warning(f"⚠️ {model_name}: request too large ({provider}). Shrinking by 40% and skipping to next model...")
                     half_len = int(len(text_dump) * 0.6)
                     text_dump = text_dump[-half_len:]
@@ -1157,11 +1269,15 @@ async def _summarize_inner(prompt: str, text_dump: str, hf_token: str | None = N
                     await asyncio.sleep(0.01 if in_test else 2.5)
                     skip_model = True
                     break
-                if (re.search(r'\b401\b', err_str) or "unauthorized" in err_str.lower() or "invalid api key" in err_str.lower()) and "413" not in err_str:
+                if http_status == 401 or "unauthorized" in err_lower or "invalid api key" in err_lower:
                     logger.warning(f"⚠️ {provider} key ...{api_key[-6:]} returned 401 unauthorized. Removing from pool and setting cooldown.")
                     until_401 = time.time() + 900.0
-                    _key_global_cooldowns[(provider, api_key)] = until_401
-                    _key_cooldowns[(provider, api_key)] = until_401
+                    _key_global_cooldowns[(provider, api_key)] = max(
+                        _key_global_cooldowns.get((provider, api_key), 0.0), until_401
+                    )
+                    _key_cooldowns[(provider, api_key)] = max(
+                        _key_cooldowns.get((provider, api_key), 0.0), until_401
+                    )
                     if provider == "gemini":
                         google_pool.penalize_token(api_key, 900.0)
                         if hasattr(google_pool, "remove_token"):
@@ -1177,11 +1293,15 @@ async def _summarize_inner(prompt: str, text_dump: str, hf_token: str | None = N
                     in_test = bool(os.environ.get("PYTEST_CURRENT_TEST"))
                     await asyncio.sleep(0.01 if in_test else 2.5)
                     continue  # try next key
-                if "403" in err_str:
+                if http_status == 403:
                     # 403 = this specific key/project is banned. Cooldown it and try the NEXT KEY.
                     until_403 = time.time() + 3600.0
-                    _key_global_cooldowns[(provider, api_key)] = until_403
-                    _key_cooldowns[(provider, api_key)] = until_403  # 1h cooldown for banned keys
+                    _key_global_cooldowns[(provider, api_key)] = max(
+                        _key_global_cooldowns.get((provider, api_key), 0.0), until_403
+                    )
+                    _key_cooldowns[(provider, api_key)] = max(
+                        _key_cooldowns.get((provider, api_key), 0.0), until_403
+                    )  # 1h cooldown for banned keys
                     if provider == "gemini":
                         google_pool.ban_token(api_key)
                     elif provider == "agentrouter":
@@ -1192,17 +1312,50 @@ async def _summarize_inner(prompt: str, text_dump: str, hf_token: str | None = N
                     in_test = bool(os.environ.get("PYTEST_CURRENT_TEST"))
                     await asyncio.sleep(0.01 if in_test else 3.0)
                     continue  # try next key, NOT next model
-                if "tokens per day" in err_str.lower() or "tpd" in err_str.lower():
-                    logger.warning(f"⚠️ {provider} daily token limit (TPD) reached for {model_name}. Pausing {provider} for 2h (account-level daily limit).")
-                    _provider_cooldowns[provider] = time.time() + 7200.0  # 2h — TPD is account-wide, not per-key
-                    skip_providers.add(provider)
+                if "tokens per day" in err_lower or re.search(r"\btpd\b", err_lower):
+                    # Groq/provider keys can belong to distinct orgs/projects, so scope TPD
+                    # cooldowns to (provider, model_name, api_key) instead of blacking out the provider.
+                    tpd_sec = 7200.0
+                    tpd_until = time.time() + tpd_sec
+                    _key_model_cooldowns[(provider, model_name, api_key)] = max(
+                        _key_model_cooldowns.get((provider, model_name, api_key), 0.0), tpd_until
+                    )
+                    _key_cooldowns[(provider, api_key)] = max(
+                        _key_cooldowns.get((provider, api_key), 0.0), tpd_until
+                    )
+                    if provider == "gemini":
+                        google_pool.penalize_token(api_key, tpd_sec, model=model_name)
+                    elif provider == "agentrouter":
+                        agentrouter_pool.penalize_token(api_key, tpd_sec, model=model_name)
+                    else:
+                        groq_pool.penalize_token(api_key, tpd_sec, model=model_name)
+                    remaining_keys = _filter_keys_for_model(provider, model_name, active_keys, time.time())
+                    if remaining_keys:
+                        logger.warning(
+                            f"⚠️ {provider} key ...{api_key[-6:]} hit daily token limit (TPD) for {model_name}. "
+                            f"Cooling (key, model) for 2h and trying next key ({len(remaining_keys)} left)."
+                        )
+                        continue
+                    logger.warning(
+                        f"⚠️ All tried {provider} keys hit cooldown/TPD for {model_name}. "
+                        f"Cooling model {model_name} and switching to next candidate."
+                    )
+                    _model_cooldowns[model_name] = max(_model_cooldowns.get(model_name, 0.0), tpd_until)
+                    provider_exhausted_models.setdefault(provider, set()).add(model_name)
+                    skip_model = True
+                    if len(provider_exhausted_models[provider]) >= provider_model_counts.get(provider, 1):
+                        skip_providers.add(provider)
                     break
-                if "429" in err_str or "rate limit" in err_str.lower() or "quota" in err_str.lower() or "exhausted" in err_str.lower():
+                if http_status == 429 or "rate limit" in err_lower or "quota" in err_lower or "exhausted" in err_lower:
                     consecutive_429 += 1
                     cd_sec = 90.0 if provider == "gemini" else 120.0
                     cd_until = time.time() + cd_sec
-                    _key_model_cooldowns[(provider, model_name, api_key)] = cd_until
-                    _key_cooldowns[(provider, api_key)] = cd_until
+                    _key_model_cooldowns[(provider, model_name, api_key)] = max(
+                        _key_model_cooldowns.get((provider, model_name, api_key), 0.0), cd_until
+                    )
+                    _key_cooldowns[(provider, api_key)] = max(
+                        _key_cooldowns.get((provider, api_key), 0.0), cd_until
+                    )
                     if provider == "gemini":
                         google_pool.penalize_token(api_key, cd_sec, model=model_name)
                     elif provider == "agentrouter":
@@ -1235,15 +1388,15 @@ async def _summarize_inner(prompt: str, text_dump: str, hf_token: str | None = N
                     in_test = bool(os.environ.get("PYTEST_CURRENT_TEST"))
                     await asyncio.sleep(0.01 if in_test else 3.0)
                     continue  # try next key
-                if isinstance(e, (httpx.TimeoutException, asyncio.TimeoutError, TimeoutError)) or "timeout" in err_str.lower() or "timed out" in err_str.lower():
-                    logger.warning(f"⚠️ {provider} request timed out for {model_name}. Setting 60s cooldown on {model_name} and switching to next candidate...")
-                    _model_cooldowns[model_name] = time.time() + 60.0
+                if isinstance(e, (httpx.TimeoutException, asyncio.TimeoutError, TimeoutError)) or "timeout" in err_lower or "timed out" in err_lower:
+                    logger.warning(f"⚠️ {provider} request timed out for {model_name}. Setting 120s cooldown on {model_name} and switching to next candidate...")
+                    _model_cooldowns[model_name] = time.time() + 120.0
                     provider_exhausted_models.setdefault(provider, set()).add(model_name)
                     skip_model = True
                     break
-                if "503" in err_str or "high demand" in err_str.lower() or "service unavailable" in err_str.lower():
-                    logger.warning(f"⚠️ {provider} model {model_name} returned 503 (high demand). Setting 45s cooldown on model.")
-                    _model_cooldowns[model_name] = time.time() + 45.0
+                if http_status == 503 or "high demand" in err_lower or "service unavailable" in err_lower:
+                    logger.warning(f"⚠️ {provider} model {model_name} returned 503 (high demand). Setting 90s cooldown on model.")
+                    _model_cooldowns[model_name] = time.time() + 90.0
                     provider_exhausted_models.setdefault(provider, set()).add(model_name)
                     skip_model = True
                     break

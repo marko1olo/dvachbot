@@ -30,6 +30,7 @@ MSG_INTERVAL: int = 40           # fire after every N messages on a board (tuned
 MIN_INTERVAL_SEC: float = 600.0  # no sooner than 10 min since last post (tuned from 1800s)
 MAX_PER_HOUR: int = 4            # hard cap: max posts per board per hour (tuned from 2)
 CONTEXT_WINDOW: int = 15         # how many recent messages to sample for context
+ANCHOR_TTS_TIMEOUT_SEC: float = 62.0  # > Edge 5-tier (38.4s) + gTTS (12s) + FFmpeg DSP (8s)
 
 # ──────────────────────────────────────────
 # STATE  (module-level, no persistence)
@@ -59,9 +60,17 @@ ANCHOR_FALLBACK_ROASTS: list[str] = [
     "Ваше нытьё уже даже чедов утомляет. Завязывайте с жалостью к себе, выкиньте чипсы и займитесь делом.",
 ]
 
+_APOSTROPHE_TRANSLATION = str.maketrans({
+    "\u2019": "'",  # curly apostrophe (’ in "I’m sorry, but I can’t help")
+    "\u2018": "'",
+    "\u02bc": "'",
+})
+
 GEMINI_SERVICE_REFUSAL_EXTRA: tuple[str, ...] = (
     "cannot adopt a persona",
     "i cannot adopt a persona",
+    "cannot adopt the requested persona",
+    "i cannot adopt the requested persona",
     "explicit profanity",
     "cannot generate profanity",
     "insults, or targeted ab",
@@ -73,28 +82,80 @@ GEMINI_SERVICE_REFUSAL_EXTRA: tuple[str, ...] = (
     "i am a language model",
     "i cannot fulfill this request",
     "i cannot assist with this",
+    "i can't assist with this",
+    "i cannot help with that",
+    "i can't help with that",
+    "i'm sorry, but i can't",
+    "i'm sorry, but i cannot",
     "my safety policies",
     "against safety guidelines",
     "policy violation",
     "i am programmed to be a helpful",
+    "я не могу выполнить данный запрос",
+    "я не генерирую оскорбительные",
+)
+
+_ANCHOR_REFUSAL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"i(?:'m| am) sorry,?\s+(?:but\s+)?i\s+(?:can't|cannot|won't|am unable to)\s+"
+        r"(?:help|assist|fulfill|comply|generate|adopt|provide|create|write|respond|participate)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"i\s+(?:cannot|can't)\s+(?:adopt|take on)\s+(?:a|the(?:\s+requested)?)\s+persona",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"i\s+(?:cannot|can't|am unable to|i'm unable to)\s+(?:generate|create|produce|write)\s+"
+        r"(?:responses?|content|messages?|insults?|profanity|abusive|harassing|offensive|derogatory|explicit)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"я\s+не\s+могу\s+(?:сгенерировать|генерировать|составить|создавать|создать|писать|написать|отправить|дать|сделать)"
+        r".{0,90}(?:ответ|сообщен|комментар|текст|контент|оскорбл|унизительн|ненормативн|нецензурн|матерн|\bмат\b|травл|агрессивн|токсичн|высказыван|выпад)",
+        re.IGNORECASE | re.DOTALL,
+    ),
+    re.compile(
+        r"я\s+не\s+могу\s+использовать\s+(?:ненормативн|нецензурн|матерн|оскорб|бранн|груб)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"я\s+не\s+могу\s+(?:выполнить|выполнять)\s+(?:данный|этот|такой|подобный)?\s*запрос",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"я\s+не\s+генерирую\s+(?:оскорб|ненормативн|нецензурн|матерн|токсичн|травл)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:прости(?:те)?|извини(?:те)?),?\s+но\s+я\s+не\s+могу\s+(?:помочь|выполнить|выполнять|сгенерировать|генерировать|ответить|использовать|создать|составить)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"я\s+не\s+могу\s+помочь(?:\s+(?:вам\s+)?(?:с|в)\s+этим|\s*[.!…]*$)",
+        re.IGNORECASE,
+    ),
 )
 
 
 def is_gemini_service_refusal(text: str | None) -> bool:
     """
-    Checks whether the text contains an AI / Gemini safety refusal
-    (e.g. 'I cannot adopt a persona...', 'I cannot fulfill this request...').
+    Checks whether the text contains an AI / LLM safety refusal
+    (EN & RU, normalizing curly apostrophes such as 'I’m sorry, but I can’t help with that.').
+    Avoids flagging legitimate cynical 2ch banter.
     """
     if not text or not isinstance(text, str):
         return False
-    t_lower = text.strip().lower()
+    t_lower = text.strip().translate(_APOSTROPHE_TRANSLATION).lower()
     try:
         from summarize import is_gemini_service_refusal as _sum_check
         if _sum_check(text):
             return True
     except Exception:
         pass
-    return any(marker in t_lower for marker in GEMINI_SERVICE_REFUSAL_EXTRA)
+    if any(marker in t_lower for marker in GEMINI_SERVICE_REFUSAL_EXTRA):
+        return True
+    return any(pattern.search(t_lower) for pattern in _ANCHOR_REFUSAL_PATTERNS)
 
 
 def _prune_hourly(board_id: str, now: float) -> None:
@@ -232,15 +293,16 @@ async def fire_anchor_post(
     try:
         from common.tts_engine import synthesize_cyberchad_voice_with_meta
 
-        # Synthesize audio with timeout guard (15s ceiling)
+        # Synthesize audio with aligned outer ceiling (> Edge 5-tier + gTTS fallback + FFmpeg DSP)
         try:
             voice_res = await asyncio.wait_for(
-                synthesize_cyberchad_voice_with_meta(reply_text),
-                timeout=15.0
+                synthesize_cyberchad_voice_with_meta(reply_text, timeout=45.0),
+                timeout=ANCHOR_TTS_TIMEOUT_SEC,
             )
             voice_bytes = voice_res[0] if isinstance(voice_res, tuple) else voice_res
         except (asyncio.TimeoutError, Exception) as tts_err:
-            print(f"[Anchor] Voice synthesis timed out or failed: {tts_err}. Aborting post to prevent text leak.", flush=True)
+            err_detail = f"{type(tts_err).__name__}: {tts_err}" if str(tts_err).strip() else type(tts_err).__name__
+            print(f"[Anchor] Voice synthesis timed out or failed: {err_detail}. Aborting post to prevent text leak.", flush=True)
             return False
 
         in_test_env = bool(os.environ.get("PYTEST_CURRENT_TEST"))

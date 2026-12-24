@@ -350,6 +350,7 @@
                                 <a href="#" class="favourite-btn" data-thread-id="{{ post.id }}" title="{{ request.state.t('fav_title') }}">⭐</a>
                                 <a href="/{{ board_id }}/res/{{ post.id }}.html" class="post-header-link">{{ request.state.t('btn_goto_thread', '[ В тред ]') }}</a>
                                 <div class="post-actions">
+                                    <a href="#" class="post-header-link action-report" data-post-num="{{ post.id }}" title="{{ request.state.t('action_report') }}">{{ request.state.t('action_report') }}</a>
                                     <button class="action-menu-trigger" 
                                         data-post-num="{{ post.id }}" 
                                         data-board-id="{{ board_id }}" 
@@ -514,6 +515,7 @@
                                     </span>
                                     <span class="ts-recalc" data-ts="{{ reply.timestamp }}">{{ reply.timestamp | format_timestamp }}</span>
                                     <div class="post-actions">
+                                        <a href="#" class="post-header-link action-report" data-post-num="{{ reply.id }}" title="{{ request.state.t('action_report') }}">{{ request.state.t('action_report') }}</a>
                                         <button class="action-menu-trigger" 
                                             data-post-num="{{ reply.id }}" 
                                             data-board-id="{{ board_id }}" 
@@ -982,7 +984,7 @@
                     <a href="#" class="menu-btn admin-action" data-action="stealth" style="color: #e67e22;">🥷 Stealth Edit</a>
                 </div>
             </div>
-            <script src="/static/js/main.min.js?v=10.3" defer></script>
+            <script src="/static/js/main.min.js?v={{ static_version }}" defer></script>
         <div class="modal" id="bottle-modal" style="display: none;">
             <h3>Отправить записку анону</h3>
             <form id="bottle-form">

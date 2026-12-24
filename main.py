@@ -165,6 +165,7 @@ from common.database import (
     get_pending_delivery_queue_items,
     get_or_create_api_token, remove_regular_mute, apply_regular_mute,
     get_and_clear_notification_queue, search_posts, update_post_content, remove_user_from_board,
+    deactivate_users_from_board_batch,
     get_thread_op_by_post_num,
     load_all_spam_words, add_spam_word, remove_spam_word, delete_post_by_num, add_reaction_ban, remove_reaction_ban, load_all_reaction_bans, get_weekly_active_users, get_reply_coverage_stats,
     get_random_video_post, get_random_image_post
@@ -376,7 +377,7 @@ ANIME_COMMAND_MAP = {
     "Animepic": get_random_anime_image,
     "анимепик": get_random_anime_image,
 }
-from common.text_utils import clean_html_tags, sanitize_html, clean_html_for_tg, generate_poll_text_display
+from common.text_utils import clean_html_tags, sanitize_html, clean_html_for_tg, generate_poll_text_display, clean_ai_thinking
 RE_POST_HEADER_CLEAN = re.compile(r'^(Пост №\d+.*?\n|Post No\.\d+.*?\n)', flags=re.MULTILINE)
 RE_SYSTEM_HEADER_CLEAN = re.compile(r'^(###.*?###|<i>.*?</i>)\s*\n?', flags=re.MULTILINE)
 _ANIME_KEYS_SORTED = sorted(ANIME_COMMAND_MAP.keys(), key=len, reverse=True)
@@ -1800,8 +1801,8 @@ async def _handle_telegram_forbidden_error(update) -> None:
             async with storage_lock:
                 board_data[board_id]['users']['active'].discard(user_id)
             await purge_users_from_board_ram(board_id, [user_id])
-            await remove_user_from_board(user_id, board_id)
-            print(f"🚫 [{board_id}] Юзер {user_id} блокнул бота. Данные удалены (RAM почистится автоматически).")
+            await deactivate_users_from_board_batch([user_id], board_id)
+            print(f"🚫 [{board_id}] Юзер {user_id} блокнул бота. Пользователь деактивирован (профиль и баланс сохранены, RAM почистится автоматически).")
 
 async def _handle_telegram_bad_request(exception: Exception, update) -> None:
     err_msg = str(exception).lower()
@@ -2160,6 +2161,10 @@ async def graceful_shutdown(bots: list[Bot], healthcheck_site: web.TCPSite | Non
     try:
         await dp.stop_polling()
         print("⏸ Polling остановлен.")
+    except RuntimeError as e:
+        if "Polling is not started" not in str(e):
+            logger.warning(f"⚠️ Ошибка при остановке polling: {e}")
+            runtime_logger.warning(f"Ошибка при остановке polling: {e}")
     except Exception as e:
         logger.warning(f"⚠️ Ошибка при остановке polling: {e}")
         runtime_logger.warning(f"Ошибка при остановке polling: {e}")
@@ -13113,20 +13118,22 @@ async def _build_work_card(user_id: int, board_id: str) -> tuple[str, InlineKeyb
     # Cooldown reduction from slippers
     cd_mult = 0.8 if items.get("equipped_feet") == "feet_slippers" else 1.0
 
-    # Gear / Set Salary Buff calculation
+    # Gear / Set Salary Buff calculation (matches common/work_engine.py SSOT — no double-stacking Wasserman set)
     salary_buff_pct = 0
-    if items.get("equipped_torso") == "body_wasserman": salary_buff_pct += 25
-    if items.get("equipped_head") == "hat_crown": salary_buff_pct += 20
-    if items.get("equipped_face") in ["face_wasserman_glasses", "face_thug_glasses"]: salary_buff_pct += 15
     try:
         from wardrobe_engine import get_active_set_bonus
         active_set = get_active_set_bonus(items)
-        if active_set:
-            if active_set.get("id") in ["set_wasserman", "set_onotole"]: salary_buff_pct += 40
-            elif active_set.get("id") in ["set_gop_skuf", "set_skuf"]: salary_buff_pct += 35
-            elif active_set.get("id") == "set_neo": salary_buff_pct += 25
     except Exception:
         active_set = None
+    active_set_id = active_set.get("id") if active_set else None
+    if active_set_id in ["set_wasserman", "set_onotole"]:
+        salary_buff_pct += 40
+    else:
+        if items.get("equipped_torso") == "body_wasserman": salary_buff_pct += 25
+        if items.get("equipped_face") == "face_wasserman_glasses": salary_buff_pct += 15
+    if items.get("equipped_head") == "hat_crown": salary_buff_pct += 20
+    if active_set_id in ["set_gop_skuf", "set_skuf"]: salary_buff_pct += 35
+    elif active_set_id == "set_neo": salary_buff_pct += 25
 
     buff_str = f" 🔥 <b>+{salary_buff_pct}%</b>" if salary_buff_pct > 0 else " <i>нет баффов</i>"
 
@@ -13889,9 +13896,7 @@ async def _handle_dice_bet_quick(callback: types.CallbackQuery, board_id: str | 
                 # VIP Table Rake
                 rake, active_bet = casino_engine.calculate_vip_table_rake(bet)
                 if rake > 0:
-                    if casino_engine.is_burn_vip_rake(bet):
-                        await record_user_transaction(db, user_id, -rake, 'burn_rake', f'Сжигание VIP-рейка 10% в костях (ставка {bet} ₪)')
-                    else:
+                    if not casino_engine.is_burn_vip_rake(bet):
                         await add_to_abu_fund(db, rake)
 
                 # Raid Chance
@@ -14651,8 +14656,7 @@ async def _run_slots_spin(bot, chat_id: int, user_id: int, board_id: str, bet: i
         rake, active_bet = casino_engine.calculate_vip_table_rake(bet)
         if rake > 0:
             if casino_engine.is_burn_vip_rake(bet):
-                await record_user_transaction(db, user_id, -rake, 'burn_rake', f'Сжигание VIP-рейка 10% в слотах (ставка {bet} ₪)')
-                rake_note = f"\n🔥 <b>Сжигаемый VIP-рейк (10%):</b> -{rake:,} ₪ навсегда сожжены!"
+                rake_note = f"\n🔥 <b>Сжигаемый VIP-рейк (10%):</b> {rake:,} ₪ из ставки сожжены навсегда!"
             else:
                 await add_to_abu_fund(db, rake)
                 rake_note = f"\n🎩 <b>VIP-рейк (2%):</b> -{rake:,} ₪ в фонд Абу."
@@ -14896,8 +14900,7 @@ async def _run_coinflip(bot, chat_id: int, user_id: int, board_id: str, bet: int
         rake, active_bet = casino_engine.calculate_vip_table_rake(bet)
         if rake > 0:
             if casino_engine.is_burn_vip_rake(bet):
-                await record_user_transaction(db, user_id, -rake, 'burn_rake', f'Сжигание VIP-рейка 10% в монетке (ставка {bet} ₪)')
-                rake_note = f"\n🔥 <b>Сжигаемый VIP-рейк (10%):</b> -{rake:,} ₪ навсегда сожжены!"
+                rake_note = f"\n🔥 <b>Сжигаемый VIP-рейк (10%):</b> {rake:,} ₪ из ставки сожжены навсегда!"
             else:
                 await add_to_abu_fund(db, rake)
                 rake_note = f"\n🎩 <b>VIP-рейк (2%):</b> -{rake:,} ₪ в фонд Абу."
@@ -15116,11 +15119,8 @@ async def _start_blackjack_game(bot, chat_id: int, user_id: int, board_id: str, 
 
             # VIP Table Rake
             rake, active_bet = casino_engine.calculate_vip_table_rake(bet)
-            if rake > 0:
-                if casino_engine.is_burn_vip_rake(bet):
-                    await record_user_transaction(db, user_id, -rake, 'burn_rake', f'Сжигание VIP-рейка 10% в блэкджеке (ставка {bet} ₪)')
-                else:
-                    await add_to_abu_fund(db, rake)
+            if rake > 0 and not casino_engine.is_burn_vip_rake(bet):
+                await add_to_abu_fund(db, rake)
 
             ok, new_bal = await deduct_user_global_balance(db, user_id, board_id, bet)
             if not ok:
@@ -15563,11 +15563,10 @@ async def _cb_casino_handler_impl(callback: types.CallbackQuery, board_id: str |
             p_score = casino_engine.calculate_hand(p_hand)
 
             if p_score > 21:
-                # Bust
+                # Bust (stake was already deducted and logged when the hand started)
                 casino_engine.active_bj_sessions.pop(user_id, None)
                 async with db_transaction(db):
                     await add_to_abu_fund(db, bet)
-                    await record_user_transaction(db, user_id, -bet, 'casino', 'Перебор в Блэкджеке (>21)')
                     casino_engine.record_win_streak(user_id, False)
                     new_bal = await get_user_global_balance(db, user_id)
 
@@ -15616,10 +15615,9 @@ async def _cb_casino_handler_impl(callback: types.CallbackQuery, board_id: str |
             p_score = casino_engine.calculate_hand(p_hand)
 
             if p_score > 21:
-                # Double bust
+                # Double bust (both initial bet and double bet were already deducted and logged)
                 async with db_transaction(db):
                     await add_to_abu_fund(db, bet)
-                    await record_user_transaction(db, user_id, -bet, 'casino', 'Перебор на дабле в Блэкджеке')
                     casino_engine.record_win_streak(user_id, False)
                     new_bal = await get_user_global_balance(db, user_id)
                 caption = (
@@ -15673,13 +15671,13 @@ async def _cb_casino_handler_impl(callback: types.CallbackQuery, board_id: str |
                     if tax_amt > 0: await add_to_abu_fund(db, int(tax_amt))
                     new_bal = await add_user_global_balance(db, user_id, board_id, payout)
                     if payout > bet:
-                        await record_user_transaction(db, user_id, int(actual_profit), 'casino', f'Победа в Блэкджеке ({p_score} vs {d_score})')
+                        await record_user_transaction(db, user_id, int(payout), 'casino', f'Победа в Блэкджеке ({p_score} vs {d_score})')
                         casino_engine.record_win_streak(user_id, True)
                     else:
-                        await record_user_transaction(db, user_id, 0, 'casino', 'Ничья в Блэкджеке')
+                        await record_user_transaction(db, user_id, int(payout), 'casino', 'Ничья в Блэкджеке')
                 else:
+                    # Stake was already deducted and logged on deal/double — do not double-log -bet
                     await add_to_abu_fund(db, bet)
-                    await record_user_transaction(db, user_id, -bet, 'casino', f'Слив в Блэкджеке ({p_score} vs {d_score})')
                     casino_engine.record_win_streak(user_id, False)
                     new_bal = await get_user_global_balance(db, user_id)
 
@@ -15702,9 +15700,10 @@ async def _cb_casino_handler_impl(callback: types.CallbackQuery, board_id: str |
             lost = bet - refund
             async with db_transaction(db):
                 await add_to_abu_fund(db, lost)
-                await record_user_transaction(db, user_id, -lost, 'casino', 'Сдача в Блэкджеке (-50%)')
                 casino_engine.record_win_streak(user_id, False)
                 new_bal = await add_user_global_balance(db, user_id, board_id, refund)
+                if refund > 0:
+                    await record_user_transaction(db, user_id, int(refund), 'casino', 'Возврат 50% при сдаче в Блэкджеке')
             caption = (
                 f"🏳️ <b>БЛЭКДЖЕК: СДАЧА</b>\n\n"
                 f"Ты сбросил карты и вернул половину ставки (<code>+{refund} ₪</code>).\n"
@@ -19117,12 +19116,31 @@ def detect_suggested_stream(lang_code: str | None) -> str:
 async def cmd_start(message: types.Message, state: FSMContext, board_id: str | None, stream: str = 'ru'):
     user_id = message.from_user.id
     if not board_id: return
-    command_payload = (message.text or message.caption or "").split()[1] if len((message.text or message.caption or "").split()) > 1 else None
+    raw_start_text = (message.text or message.caption or "").strip()
+    start_parts = raw_start_text.split()
+    command_payload = start_parts[1] if len(start_parts) > 1 else None
     if command_payload and command_payload.lower() == "token":
         await cmd_token(message, board_id, stream=stream)
         return
+    if (
+        command_payload
+        and command_payload.lower().startswith(("ref_", "ref-", "r_"))
+        and not command_payload.lower().startswith("thread_")
+    ):
+        try:
+            from common.referral_engine import process_start_referral
+            db_ref = await get_pool()
+            await process_start_referral(
+                db=db_ref,
+                bot=message.bot,
+                user_id=user_id,
+                text_payload=raw_start_text,
+                board_id=board_id,
+                stream=stream,
+            )
+        except Exception as e:
+            logger.warning(f"[referral] Ошибка обработки реферала: {e}")
     if board_id in THREAD_BOARDS:
-        command_payload = (message.text or message.caption or "").split()[1] if len((message.text or message.caption or "").split()) > 1 else None
         if command_payload and command_payload.startswith("thread_"):
             thread_id = command_payload.split('_', 1)[-1]
             b_data = board_data[board_id]
@@ -19174,47 +19192,6 @@ async def cmd_start(message: types.Message, state: FSMContext, board_id: str | N
         await message.delete()
         return
     b_data = board_data[board_id]
-
-    db = await get_pool()
-
-    # 1. Проверяем, существует ли пользователь в БД глобально (на любой доске)
-    async with db.execute("SELECT 1 FROM Users WHERE user_id = ? LIMIT 1", (user_id,)) as c:
-        user_exists_globally = await c.fetchone()
-
-    # 2. Если пользователя нет в БД — он считается "новым" для реферальной системы
-    if not user_exists_globally:
-        args = (message.text or message.caption or "").split()
-        if len(args) > 1 and args[1].startswith("ref_"):
-            try:
-                ref_tok = args[1].replace("ref_", "").strip()
-                referrer_id = None
-                if ref_tok.isdigit() and len(ref_tok) >= 7:
-                    referrer_id = int(ref_tok)
-                else:
-                    from common.database import get_user_id_by_referral_code
-                    referrer_id = await get_user_id_by_referral_code(db, ref_tok)
-                if referrer_id != user_id:
-                    async with db_lock:
-                        # Начисляем 1488 шекелей рефереру (UPSERT: создаем запись, если её нет)
-                        await db.execute("""
-                            INSERT INTO Users (user_id, board_id, balance, referrals_count) 
-                            VALUES (?, ?, 1488, 1) 
-                            ON CONFLICT(user_id, board_id) DO UPDATE SET 
-                            balance = balance + 1488, 
-                            referrals_count = referrals_count + 1
-                        """, (referrer_id, board_id))
-
-                        async with db.execute("SELECT SUM(balance) FROM Users WHERE user_id = ?", (referrer_id,)) as c_sum:
-                            sum_row = await c_sum.fetchone()
-                            ref_balance = sum_row[0] if sum_row and sum_row[0] else 1488
-
-                    try:
-                        ref_stream = await get_user_stream(referrer_id, board_id)
-                        notif_text = REFERRAL_BONUS_MESSAGES.get(ref_stream, REFERRAL_BONUS_MESSAGES['ru']).format(balance=int(ref_balance))
-                        await message.bot.send_message(referrer_id, notif_text, parse_mode="HTML")
-                    except Exception: pass
-            except Exception as e:
-                logger.warning(f"[referral] Ошибка обработки реферала: {e}")
 
     async def _send_group_dm_fallback():
         if getattr(getattr(message, "chat", None), "type", "private") == "private":
@@ -21058,9 +21035,7 @@ async def cmd_roll100(message: types.Message, board_id: str | None, stream: str 
                     # VIP Table Rake
                     rake, active_bet = casino_engine.calculate_vip_table_rake(bet)
                     if rake > 0:
-                        if casino_engine.is_burn_vip_rake(bet):
-                            await record_user_transaction(db, user_id, -rake, 'burn_rake', f'Сжигание VIP-рейка 10% в костях (ставка {bet} ₪)')
-                        else:
+                        if not casino_engine.is_burn_vip_rake(bet):
                             await add_to_abu_fund(db, rake)
 
                     # Raid Chance
@@ -28063,6 +28038,16 @@ async def cmd_del(message: types.Message, board_id: str | None, stream: str = 'r
         except Exception: pass
         return
 
+    if not admin_status and is_janitor:
+        from common.database import is_shadow_muted as _sm_del
+        from common.spam_filter import is_user_in_memory_shadow_muted
+        if is_user_in_memory_shadow_muted(user_id, board_id) or await _sm_del(user_id, board_id, db=db):
+            try:
+                await message.delete()
+            except Exception:
+                pass
+            return
+
     key = (target_msg.chat.id, target_msg.message_id)
     post_num = message_to_post.get(key)
     if not post_num:
@@ -28073,8 +28058,8 @@ async def cmd_del(message: types.Message, board_id: str | None, stream: str = 'r
         post_num = extract_post_num_from_message(target_msg)
 
     # 1.5. Проверка существования поста в БД/RAM (защита билетов дворника от сгорания)
+    existing_post = None
     if post_num:
-        existing_post = None
         async with storage_lock:
             if post_num in messages_storage:
                 existing_post = messages_storage[post_num]
@@ -31240,11 +31225,25 @@ async def _check_board_inactivity_for_auto_summary(board_id: str, last_summary_t
 
 
 
+async def _get_eligible_auto_summary_boards() -> list[str]:
+    """Возвращает активные не-тредовые доски, подходящие для авто-саммари."""
+    preferred_order = ['b', 'sex']
+    candidates = [bid for bid in preferred_order if bid in board_data]
+    candidates.extend(sorted(bid for bid in board_data.keys() if bid not in preferred_order))
+    eligible: list[str] = []
+    for bid in candidates:
+        if bid in THREAD_BOARDS or bid in ('test', 'bunker'):
+            continue
+        if await _is_board_eligible_for_motivation(bid):
+            eligible.append(bid)
+    return eligible
+
+
 async def periodic_board_summary():
     """
-    Автоматическое саммари для борды /b/, которое публикуется НЕ чаще раза в 8-10 часов
-    и СТРОГО при неактивности (в окно затишья, когда чат затих >= 30 минут, но накопилось
-    достаточно новых сообщений для полноценного обзора).
+    Автоматическое саммари для активных досок (например, /b/, /sex/ и досок с >= 15 постами за 7 дней),
+    которое публикуется НЕ чаще раза в 8-10 часов на доску и СТРОГО при неактивности
+    (в окно затишья >= 30 минут, когда накопилось достаточно новых сообщений).
     """
     import random
     from datetime import datetime, timezone
@@ -31252,168 +31251,179 @@ async def periodic_board_summary():
     # Пауза при старте бота для завершения инициализации
     await asyncio.sleep(random.randint(60, 120))
 
-    board_id = 'b'
+    target_min_interval = 28800.0
     while True:
         try:
-            now_ts = time.time()
-            last_ts = _get_last_auto_summary_time(board_id)
-
-            # 1. Проверяем минимальный интервал: 8 часов (28800 сек)
-            target_min_interval = 28800.0
-            elapsed = now_ts - last_ts
-            if elapsed < target_min_interval and last_ts > 0:
-                wait_sec = max(60.0, min(target_min_interval - elapsed, 1800.0))
-                logger.info(f"⏳ [PERIODIC SUMMARY] Cooldown: прошло {elapsed/3600:.1f}ч из 8ч. Сон {int(wait_sec)}с...")
-                await asyncio.sleep(wait_sec)
-                continue
-
-            if board_id not in board_data:
+            eligible_boards = await _get_eligible_auto_summary_boards()
+            if not eligible_boards:
                 await asyncio.sleep(300)
                 continue
 
-            # 2. Проверяем неактивность (затишье) и достаточность накопленного контента
-            can_summarize, reason = await _check_board_inactivity_for_auto_summary(board_id, last_ts)
-            if not can_summarize:
-                logger.info(f"ℹ️ [PERIODIC SUMMARY] Пропуск авто-саммари: {reason}. Следующая проверка через 15-30 минут...")
-                await asyncio.sleep(random.randint(900, 1800))
-                continue
+            now_ts = time.time()
+            published_any = False
+            needs_short_recheck = False
+            min_cooldown_remaining = 1800.0
 
-            logger.info(f"📝 [PERIODIC SUMMARY] Условия выполнены ({reason}). Начинаю генерацию авто-саммари для /{board_id}/...")
+            for board_id in eligible_boards:
+                last_ts = _get_last_auto_summary_time(board_id)
 
-            # Автосаммари: 5-7 абзацев для полноценного прогона
-            auto_paragraph_count = random.randint(5, 7)
-            prompt, info_text, chunk, is_blat, is_warhammer = await _get_summarize_prompt_and_chunk(board_id, None, {}, 'ru', auto_paragraph_count)
+                # 1. Проверяем минимальный интервал: 8 часов (28800 сек)
+                elapsed = now_ts - last_ts
+                if elapsed < target_min_interval and last_ts > 0:
+                    remaining = max(60.0, target_min_interval - elapsed)
+                    min_cooldown_remaining = min(min_cooldown_remaining, remaining)
+                    logger.info(f"⏳ [PERIODIC SUMMARY] /{board_id}/ cooldown: прошло {elapsed/3600:.1f}ч из 8ч.")
+                    continue
 
-            if not chunk or len(chunk) < 200:
-                logger.info(f"❌ [PERIODIC SUMMARY] Слишком короткий чанк: {len(chunk) if chunk else 0} символов.")
-                await asyncio.sleep(1800)
-                continue
+                if board_id not in board_data:
+                    continue
 
-            logger.info(f"📝 [PERIODIC SUMMARY] paragraphs={auto_paragraph_count} blat={is_blat} warhammer={is_warhammer} chunk_len={len(chunk)} chars")
-            summary = await summarize_text_with_hf(prompt, chunk)
-            summary = clean_html_for_tg(summary)
+                # 2. Проверяем неактивность (затишье) и достаточность накопленного контента
+                can_summarize, reason = await _check_board_inactivity_for_auto_summary(board_id, last_ts)
+                if not can_summarize:
+                    logger.info(f"ℹ️ [PERIODIC SUMMARY] Пропуск авто-саммари для /{board_id}/: {reason}.")
+                    needs_short_recheck = True
+                    continue
 
-            if not summary or summary.startswith('Нейронка сдохла') or len(summary.strip()) < 400:
-                logger.warning(f"⚠️ [PERIODIC SUMMARY] LLM недоступна/обрезана, extractive fallback...")
-                try:
-                    from common.extractive_summary import generate_extractive_summary
-                    summary = generate_extractive_summary(chunk, prompt, lang='ru', paragraph_count=auto_paragraph_count, board_id=board_id)
-                    summary = clean_html_for_tg(summary)
-                except Exception as fb_err:
-                    logger.error(f"❌ [PERIODIC SUMMARY] Extractive fallback error: {fb_err}")
+                logger.info(f"📝 [PERIODIC SUMMARY] Условия выполнены для /{board_id}/ ({reason}). Начинаю генерацию авто-саммари...")
 
-            if not summary or summary.startswith('Нейронка сдохла'):
-                logger.error(f"❌ [PERIODIC SUMMARY] Ошибка генерации саммари: {repr(summary[:80]) if summary else 'пусто'}")
-                await asyncio.sleep(1800)
-                continue
+                # Автосаммари: 5-7 абзацев для полноценного прогона
+                auto_paragraph_count = random.randint(5, 7)
+                prompt, info_text, chunk, is_blat, is_warhammer = await _get_summarize_prompt_and_chunk(board_id, None, {}, 'ru', auto_paragraph_count)
 
-            date_str = datetime.now().strftime('%d.%m %H:%M')
+                if not chunk or len(chunk) < 200:
+                    logger.info(f"❌ [PERIODIC SUMMARY] /{board_id}/ слишком короткий чанк: {len(chunk) if chunk else 0} символов.")
+                    needs_short_recheck = True
+                    continue
 
-            if is_warhammer:
-                title = f"Священный Вокс-Отчет доски /b/ - {date_str}"
-                author_name = "Техножрец Омниссии"
-            elif is_blat:
-                title = f"Воровской прогон из Кибер-Хаты - {date_str}"
-                author_name = "Кибер-Смотрящий"
-            else:
-                title = f"Саммари доски /b/ - {date_str}"
-                author_name = "ТГАЧ"
+                logger.info(f"📝 [PERIODIC SUMMARY] /{board_id}/ paragraphs={auto_paragraph_count} blat={is_blat} warhammer={is_warhammer} chunk_len={len(chunk)} chars")
+                summary = await summarize_text_with_hf(prompt, chunk)
+                summary = clean_html_for_tg(summary)
 
-            telegraph_url = await create_telegraph_page_async(title, summary, author=author_name)
+                if not summary or summary.startswith('Нейронка сдохла') or len(summary.strip()) < 400:
+                    logger.warning(f"⚠️ [PERIODIC SUMMARY] /{board_id}/ LLM недоступна/обрезана, extractive fallback...")
+                    try:
+                        from common.extractive_summary import generate_extractive_summary
+                        summary = generate_extractive_summary(chunk, prompt, lang='ru', paragraph_count=auto_paragraph_count, board_id=board_id)
+                        summary = clean_html_for_tg(summary)
+                    except Exception as fb_err:
+                        logger.error(f"❌ [PERIODIC SUMMARY] Extractive fallback error for /{board_id}/: {fb_err}")
 
-            if telegraph_url:
+                if not summary or summary.startswith('Нейронка сдохла'):
+                    logger.error(f"❌ [PERIODIC SUMMARY] /{board_id}/ ошибка генерации саммари: {repr(summary[:80]) if summary else 'пусто'}")
+                    needs_short_recheck = True
+                    continue
+
+                date_str = datetime.now().strftime('%d.%m %H:%M')
+
                 if is_warhammer:
-                    final_text = (
-                        f"⚙️ <b>Вокс-депеша Механикус</b> ⚙️\n\n"
-                        f"Священный сервитор обработал инфо-потоки сектора /b/:\n"
-                        f"📖 <b><a href='{telegraph_url}'>Вскрыть дата-свиток на Telegraph</a></b>\n\n"
-                        f"🔗 {telegraph_url}"
-                    )
+                    title = f"Священный Вокс-Отчет доски /{board_id}/ - {date_str}"
+                    author_name = "Техножрец Омниссии"
                 elif is_blat:
-                    final_text = (
-                        f"♠️ <b>Свежий расклад по палате</b> ♠️\n\n"
-                        f"Кибер-Смотрящий раскидал по понятиям, что произошло за последние часы:\n"
-                        f"📖 <b><a href='{telegraph_url}'>Вскрыть маляву на Telegraph</a></b>\n\n"
-                        f"🔗 {telegraph_url}"
-                    )
+                    title = f"Воровской прогон из Кибер-Хаты - {date_str}"
+                    author_name = "Кибер-Смотрящий"
                 else:
-                    final_text = (
-                        f"☕️ <b>Авто-саммари палаты</b> ☕️\n\n"
-                        f"Пока вы спали, в палате произошло следующее:\n"
-                        f"📖 <b><a href='{telegraph_url}'>Читать выжимку на Telegraph</a></b>\n\n"
-                        f"🔗 {telegraph_url}"
-                    )
+                    title = f"Саммари доски /{board_id}/ - {date_str}"
+                    author_name = "ТГАЧ"
+
+                telegraph_url = await create_telegraph_page_async(title, summary, author=author_name)
+
+                if telegraph_url:
+                    if is_warhammer:
+                        final_text = (
+                            f"⚙️ <b>Вокс-депеша Механикус</b> ⚙️\n\n"
+                            f"Священный сервитор обработал инфо-потоки сектора /{board_id}/:\n"
+                            f"📖 <b><a href='{telegraph_url}'>Вскрыть дата-свиток на Telegraph</a></b>\n\n"
+                            f"🔗 {telegraph_url}"
+                        )
+                    elif is_blat:
+                        final_text = (
+                            f"♠️ <b>Свежий расклад по палате</b> ♠️\n\n"
+                            f"Кибер-Смотрящий раскидал по понятиям, что произошло за последние часы:\n"
+                            f"📖 <b><a href='{telegraph_url}'>Вскрыть маляву на Telegraph</a></b>\n\n"
+                            f"🔗 {telegraph_url}"
+                        )
+                    else:
+                        final_text = (
+                            f"☕️ <b>Авто-саммари палаты</b> ☕️\n\n"
+                            f"Пока вы спали, в палате произошло следующее:\n"
+                            f"📖 <b><a href='{telegraph_url}'>Читать выжимку на Telegraph</a></b>\n\n"
+                            f"🔗 {telegraph_url}"
+                        )
+                else:
+                    if is_warhammer:
+                        signet = "\n\n<i><b>⚙️ Запись заверена сервитором Адептус Механикус.</b>\nХвала Омниссии!</i>"
+                        summary_truncated = _tg_safe_truncate(summary, max_utf16=3000)
+                        final_text = f"⚙️ <b>Вокс-депеша /{board_id}/</b> ⚙️\n\n{summary_truncated}{signet}"
+                    elif is_blat:
+                        signet = (
+                            "\n\n<i><b>♠️ Малява составлена Смотрящим.</b>\n"
+                            "Жизнь ворам, хуй мусорам! АУЕ!</i>"
+                        )
+                        summary_truncated = _tg_safe_truncate(summary, max_utf16=3000)
+                        final_text = f"♠️ <b>Расклад по палате</b> ♠️\n\n{summary_truncated}{signet}"
+                    else:
+                        summary_truncated = _tg_safe_truncate(summary, max_utf16=3400)
+                        final_text = f"☕️ <b>Авто-саммари палаты</b> ☕️\n\n{summary_truncated}"
+
+                # Постим прямо в борду как системное сообщение
+                b_data = board_data[board_id]
+                recipients = b_data['users']['active'] - b_data['users']['banned']
+                if not recipients:
+                    needs_short_recheck = True
+                    continue
+
+                from banner_manager import get_banner_delivery_payload, is_video_banner
+                target_bot = GLOBAL_BOTS.get(board_id) or shared_state.GLOBAL_BOTS.get(board_id) or GLOBAL_BOTS.get('b')
+                b_bot_id = getattr(target_bot, "id", None)
+                fname, fid, img_bytes = get_banner_delivery_payload(category="summary", bot_id=b_bot_id)
+                # Для Telegraph ВСЕГДА используем type: 'text', чтобы Telegram автоматически развернул Instant View веб-превью статьи
+                is_photo = False if telegraph_url else bool(fid or img_bytes)
+                if is_photo and len(final_text) > 1024:
+                    is_photo = False
+
+                media_type = ('video' if is_video_banner(fname) else 'photo') if is_photo else 'text'
+                content_obj = {
+                    'type': media_type,
+                    'file_id': fid if is_photo else None,
+                    'image_bytes': img_bytes if is_photo else None,
+                    'caption': final_text if is_photo else None,
+                    'text': final_text,
+                    'is_system_message': True,
+                    'archive_allowed': True
+                }
+                pnum = await create_post(board_id=board_id, author_id=0, content=content_obj, timestamp=time.time())
+                if pnum:
+                    header_base = await format_header(board_id, pnum)
+                    content_obj['header'] = f"### SUMMARY ###\n{header_base}"
+                    await update_post_content(pnum, content_obj)
+
+                    async with storage_lock:
+                        messages_storage[pnum] = {
+                            'author_id': 0,
+                            'timestamp': datetime.now(UTC),
+                            'content': content_obj,
+                            'board_id': board_id
+                        }
+
+                    await enqueue_board_message(board_id, {
+                        "recipients": recipients,
+                        "content": content_obj,
+                        "post_num": pnum,
+                        "board_id": board_id
+                    })
+
+                pub_ts = time.time()
+                _set_last_auto_summary_time(board_id, pub_ts)
+                b_data['last_summarize_time'] = pub_ts
+                published_any = True
+                logger.info(f"✅ [PERIODIC SUMMARY] Авто-саммари успешно опубликовано в /{board_id}/ (post_num={pnum}).")
+
+            if published_any or needs_short_recheck:
+                wait_sec = random.randint(900, 1800)
             else:
-                if is_warhammer:
-                    signet = "\n\n<i><b>⚙️ Запись заверена сервитором Адептус Механикус.</b>\nХвала Омниссии!</i>"
-                    summary_truncated = _tg_safe_truncate(summary, max_utf16=3000)
-                    final_text = f"⚙️ <b>Вокс-депеша /b/</b> ⚙️\n\n{summary_truncated}{signet}"
-                elif is_blat:
-                    signet = (
-                        "\n\n<i><b>♠️ Малява составлена Смотрящим.</b>\n"
-                        "Жизнь ворам, хуй мусорам! АУЕ!</i>"
-                    )
-                    summary_truncated = _tg_safe_truncate(summary, max_utf16=3000)
-                    final_text = f"♠️ <b>Расклад по палате</b> ♠️\n\n{summary_truncated}{signet}"
-                else:
-                    summary_truncated = _tg_safe_truncate(summary, max_utf16=3400)
-                    final_text = f"☕️ <b>Авто-саммари палаты</b> ☕️\n\n{summary_truncated}"
-
-            # Постим прямо в борду как системное сообщение
-            b_data = board_data[board_id]
-            recipients = b_data['users']['active'] - b_data['users']['banned']
-            if not recipients:
-                await asyncio.sleep(1800)
-                continue
-
-            from banner_manager import get_banner_delivery_payload, is_video_banner
-            target_bot = GLOBAL_BOTS.get(board_id) or shared_state.GLOBAL_BOTS.get(board_id) or GLOBAL_BOTS.get('b')
-            b_bot_id = getattr(target_bot, "id", None)
-            fname, fid, img_bytes = get_banner_delivery_payload(category="summary", bot_id=b_bot_id)
-            # Для Telegraph ВСЕГДА используем type: 'text', чтобы Telegram автоматически развернул Instant View веб-превью статьи
-            is_photo = False if telegraph_url else bool(fid or img_bytes)
-            if is_photo and len(final_text) > 1024:
-                is_photo = False
-
-            media_type = ('video' if is_video_banner(fname) else 'photo') if is_photo else 'text'
-            content_obj = {
-                'type': media_type,
-                'file_id': fid if is_photo else None,
-                'image_bytes': img_bytes if is_photo else None,
-                'caption': final_text if is_photo else None,
-                'text': final_text,
-                'is_system_message': True,
-                'archive_allowed': True
-            }
-            pnum = await create_post(board_id=board_id, author_id=0, content=content_obj, timestamp=time.time())
-            if pnum:
-                header_base = await format_header(board_id, pnum)
-                content_obj['header'] = f"### SUMMARY ###\n{header_base}"
-                await update_post_content(pnum, content_obj)
-
-                async with storage_lock:
-                    messages_storage[pnum] = {
-                        'author_id': 0,
-                        'timestamp': datetime.now(UTC),
-                        'content': content_obj,
-                        'board_id': board_id
-                    }
-
-                await enqueue_board_message(board_id, {
-                    "recipients": recipients,
-                    "content": content_obj,
-                    "post_num": pnum,
-                    "board_id": board_id
-                })
-
-            pub_ts = time.time()
-            _set_last_auto_summary_time(board_id, pub_ts)
-            b_data['last_summarize_time'] = pub_ts
-
-            # Следующий цикл не чаще раза в 8-10 часов (28800 - 36000 секунд)
-            next_sleep_sec = random.randint(28800, 36000)
-            logger.info(f"✅ [PERIODIC SUMMARY] Авто-саммари успешно опубликовано в /{board_id}/ (post_num={pnum}). Следующий выпуск не раньше чем через {next_sleep_sec//3600}ч {(next_sleep_sec%3600)//60}м")
-            await asyncio.sleep(next_sleep_sec)
+                wait_sec = max(60.0, min(min_cooldown_remaining, 1800.0))
+            await asyncio.sleep(wait_sec)
 
         except Exception as e:
             logger.error(f"❌ [PERIODIC SUMMARY] Ошибка в periodic_board_summary: {e}", exc_info=True)
@@ -32393,7 +32403,20 @@ async def start_background_tasks(bots: dict[str, Bot], healthcheck_site: web.TCP
 
     from conan import conan_roaster
     start_event_loop_stall_watchdog()
+    try:
+        from common.bot_pool import global_bot_pool
+        if global_bot_pool is not None:
+            for bot_obj in bots.values():
+                global_bot_pool.register_external_bot(bot_obj)
+    except Exception as pool_err:
+        runtime_logger.warning(f"Failed to register GLOBAL_BOTS in global_bot_pool: {pool_err}")
     active_bots_list = list(bots.values())
+    async def _start_reaction_motivation_broadcast():
+        rbe = await asyncio.to_thread(__import__, 'reaction_broadcast_engine')
+        return await rbe.reaction_motivation_broadcast_loop(
+            lambda: bots.get('ru') or bots.get('b') or (next(iter(bots.values())) if bots else None)
+        )
+
     tasks_to_run = {
         "event_loop_health_tick": lambda: event_loop_health_tick_task(),
         "controlled_stop_watcher": lambda: controlled_stop_watcher_task(),
@@ -32447,9 +32470,7 @@ async def start_background_tasks(bots: dict[str, Bot], healthcheck_site: web.TCP
         "ttt_watchdog": lambda: ttt_engine.start_ttt_watchdog_loop(bots.get('ru') or active_bots_list[0]),
         "classic_duel_watchdog": lambda: start_classic_duel_watchdog_loop(bots.get('ru') or active_bots_list[0]),
         "solo_casino_watchdog": lambda: start_solo_casino_watchdog_loop(bots.get('ru') or active_bots_list[0]),
-        "reaction_motivation_broadcast": lambda: __import__('reaction_broadcast_engine').reaction_motivation_broadcast_loop(
-            lambda: bots.get('ru') or bots.get('b') or (next(iter(bots.values())) if bots else None)
-        ),
+        "reaction_motivation_broadcast": _start_reaction_motivation_broadcast,
         "reaction_mimicry_worker": lambda: __import__('handlers.message_router', fromlist=['reaction_mimicry_worker_loop']).reaction_mimicry_worker_loop(
             lambda: bots
         ),
@@ -32466,26 +32487,66 @@ from aiogram.client.session.aiohttp import AiohttpSession
 class TrustEnvAiohttpSession(AiohttpSession):
     """
     Кастомная сессия.
-    - connector: для ограничения соединений.
-    - smart_timeout: сложный объект таймаута для aiohttp (VPN-оптимизация).
+    - connector: опциональный внешний коннектор (legacy/тесты).
+    - connector_kwargs: параметры пула/DNS/SSL, применяемые и для TCPConnector, и для ProxyConnector.
+    - smart_timeout: сложный объект aiohttp.ClientTimeout (VPN-оптимизация).
     """
-    def __init__(self, connector=None, smart_timeout=None, **kwargs):
+    def __init__(self, connector=None, smart_timeout=None, connector_kwargs=None, **kwargs):
         self._connector = connector
         self._smart_timeout = smart_timeout
+        self._extra_connector_kwargs = dict(connector_kwargs) if connector_kwargs else {}
         super().__init__(**kwargs)
-    async def _create_session(self, **kwargs) -> aiohttp.ClientSession:
+
+    async def create_session(self) -> aiohttp.ClientSession:
         """
-        Создает клиентскую сессию aiohttp.
-        Здесь мы подменяем обычный timeout на наш умный smart_timeout.
+        Создает клиентскую сессию aiohttp с trust_env=True, smart_timeout
+        и параметрами коннектора (TCPConnector без прокси или ProxyConnector/ChainProxyConnector с прокси).
         """
-        if self._smart_timeout:
-            kwargs['timeout'] = self._smart_timeout
-        return aiohttp.ClientSession(
-            connector=self._connector,
-            trust_env=True,
-            **self._session_kwargs,
-            **kwargs,
-        )
+        from aiohttp.hdrs import USER_AGENT
+        from aiohttp.http import SERVER_SOFTWARE
+        from aiogram.__meta__ import __version__
+
+        if self._should_reset_connector:
+            await self.close()
+
+        if self._session is None or self._session.closed:
+            if self._connector is not None and not self._connector.closed:
+                connector = self._connector
+                self._connector = None
+                use_trust_env = True
+            else:
+                init_kwargs = dict(self._connector_init)
+                if self._proxy is not None:
+                    # ProxyConnector already routes via self._proxy; trust_env=True causes
+                    # aiohttp to apply env HTTP(S)_PROXY a second time (TimeoutError).
+                    # Keep safe pool/DNS/keep-alive kwargs without overriding TLS context.
+                    for pool_key in ("limit", "limit_per_host", "ttl_dns_cache", "force_close"):
+                        if pool_key in self._extra_connector_kwargs:
+                            init_kwargs[pool_key] = self._extra_connector_kwargs[pool_key]
+                    use_trust_env = False
+                else:
+                    if self._extra_connector_kwargs:
+                        init_kwargs.update(self._extra_connector_kwargs)
+                    use_trust_env = True
+                connector = self._connector_type(**init_kwargs)
+
+            session_timeout = self._smart_timeout if self._smart_timeout is not None else aiohttp.ClientTimeout(total=self.timeout)
+            self._session = aiohttp.ClientSession(
+                connector=connector,
+                timeout=session_timeout,
+                trust_env=use_trust_env,
+                headers={
+                    USER_AGENT: f"{SERVER_SOFTWARE} aiogram/{__version__}",
+                },
+            )
+            self._should_reset_connector = False
+
+        return self._session
+
+    async def make_request(self, bot, method, timeout: int | None = None):
+        effective_timeout = self._smart_timeout if (timeout is None and self._smart_timeout is not None) else timeout
+        return await super().make_request(bot, method, timeout=effective_timeout)
+
     @property
     def closed(self) -> bool:
         """Проверяет, создана ли внутренняя сессия и закрыта ли она"""
@@ -32529,14 +32590,14 @@ async def initialize_bots() -> tuple[dict[str, Bot], AiohttpSession]:
     ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ssl_context.check_hostname = False
     ssl_context.verify_mode = ssl.CERT_NONE
-    connector = aiohttp.TCPConnector(
+    connector_kwargs = dict(
         limit=300,  # Увеличен до 300 для предотвращения socket starvation при параллельных рассылках и 13 поллингах
         limit_per_host=100,
         ttl_dns_cache=300,
         enable_cleanup_closed=True,
         force_close=False,  # ВЕРНУЛИ KEEP-ALIVE, ПЕРЕСТАНУТ ОТВАЛИВАТЬСЯ СОКЕТЫ
         family=socket.AF_INET,
-        ssl=ssl_context
+        ssl=ssl_context,
     )
     complex_timeout = aiohttp.ClientTimeout(
         total=45,
@@ -32548,8 +32609,8 @@ async def initialize_bots() -> tuple[dict[str, Bot], AiohttpSession]:
     session = TrustEnvAiohttpSession(
         proxy=_proxy_url,
         timeout=45,
-        connector=connector,
-        smart_timeout=complex_timeout
+        smart_timeout=complex_timeout,
+        connector_kwargs=connector_kwargs,
     )
     default_properties = DefaultBotProperties(parse_mode="HTML")
     bots_temp = {}
@@ -32579,6 +32640,13 @@ async def initialize_bots() -> tuple[dict[str, Bot], AiohttpSession]:
     for bid, bot_obj in results:
         if bot_obj is not None:
             active_bots[bid] = bot_obj
+    try:
+        from common.bot_pool import global_bot_pool
+        if global_bot_pool is not None:
+            for bot_obj in active_bots.values():
+                global_bot_pool.register_external_bot(bot_obj)
+    except Exception as pool_err:
+        runtime_logger.warning(f"Failed to register active board bots in global_bot_pool: {pool_err}")
     print(f"--- Инициализация завершена: {len(active_bots)} из {len(bots_temp)} активны ---\n")
     return active_bots, session
 
@@ -33325,10 +33393,11 @@ async def process_report_pipeline(
             reporter_anon_id = get_anon_id(reporter_id) if reporter_id else "Anon0"
             sender_hash = safe_user_hash(reporter_id) if reporter_id else "system"
             report_reason_db = f"Report from TG:Anon[{reporter_anon_id}]" + (f": {reason_text[:200]}" if reason_text else "")
-            await db.execute(
-                "INSERT INTO Reports (post_num, category, reason, sender_ip_hash, created_at) VALUES (?, ?, ?, ?, ?)",
-                (post_num, "user_report", report_reason_db, sender_hash, time.time())
-            )
+            async with db_transaction(db):
+                await db.execute(
+                    "INSERT INTO Reports (post_num, category, reason, sender_ip_hash, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (post_num, "user_report", report_reason_db, sender_hash, time.time())
+                )
         except Exception as e:
             runtime_logger.error(f"Error inserting into Reports table: {e}", exc_info=True)
 
@@ -34808,6 +34877,7 @@ async def main():
                 print(f"💸 [DropEngine] Восстановлено {loaded_drops} активных дропов шекелей.")
         except Exception as e:
             print(f"⚠️ Ошибка инициализации DropEngine: {e}")
+        await asyncio.to_thread(__import__, 'banner_manager')
         background_tasks = await start_background_tasks(GLOBAL_BOTS, healthcheck_site)
         print("⏳ Даем 1.5 секунд на инициализацию...")
         await asyncio.sleep(1.5)

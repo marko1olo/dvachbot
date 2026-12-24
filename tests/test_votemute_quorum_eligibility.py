@@ -216,7 +216,7 @@ async def test_anon_two_posts_within_48h_vote_accepted(isolated_test_db):
 
     mock_cb.answer.assert_called_once()
     assert "голос учтен" in mock_cb.answer.call_args[0][0]
-    assert "[2/5]" in mock_cb.answer.call_args[0][0]
+    assert "[2/3]" in mock_cb.answer.call_args[0][0]
 
     # В БД стало 2 голоса
     async with db.execute("SELECT yes_votes FROM Votemutes WHERE target_id = ?", (target_id,)) as cur:
@@ -458,7 +458,7 @@ async def test_admin_zero_posts_initiates_and_votes_exempt(isolated_test_db):
 
         mock_cb.answer.assert_called_once()
         assert "голос учтен" in mock_cb.answer.call_args[0][0]
-        assert "[2/5]" in mock_cb.answer.call_args[0][0]
+        assert "[2/3]" in mock_cb.answer.call_args[0][0]
 
         # В БД зафиксировано 2 голоса
         async with db.execute("SELECT yes_votes FROM Votemutes WHERE target_id = ?", (target_id,)) as cur:
@@ -506,3 +506,147 @@ async def test_start_or_add_vote_eligibility_enforcement(isolated_test_db):
         )
         assert ok_override is True
         assert votes_override == 1
+
+
+# ============================================================================
+# ТЕСТ 9-12: Shadow-mute stealth vs Public hard-mute in cmd_votemute & callback
+# ============================================================================
+@pytest.mark.asyncio
+async def test_shadow_muted_cmd_votemute_stealth_no_leak(isolated_test_db):
+    """Shadow-muted user running /votemute never sees 'Замученным нельзя' and creates no DB/broadcast state."""
+    db = isolated_test_db
+    active_votemutes.clear()
+    target_id, post_num = await setup_target_and_post(db, target_id=909001, post_num=809001, board_id="b")
+    shadow_voter = 10091
+
+    await db.execute(
+        "INSERT INTO Mutes (user_id, board_id, mute_type, expires_at, thread_id) VALUES (?, 'b', 'shadow', ?, '')",
+        (shadow_voter, time.time() + 3600)
+    )
+    await db.commit()
+
+    mock_msg = AsyncMock()
+    mock_msg.from_user = MagicMock(id=shadow_voter)
+    mock_msg.chat = MagicMock(id=shadow_voter, type="private")
+    mock_msg.reply_to_message = None
+    mock_msg.bot = AsyncMock()
+    mock_msg.answer = AsyncMock()
+
+    with patch("votemute_engine.get_pool", return_value=db), \
+         patch("votemute_engine._resolve_target_from_message", return_value=(post_num, target_id)), \
+         patch("banner_manager.broadcast_banner_to_users", new_callable=AsyncMock) as mock_bcast:
+        await cmd_votemute(mock_msg, board_id="b")
+
+    mock_msg.answer.assert_called_once()
+    reply_text = mock_msg.answer.call_args[0][0]
+    assert "Замученным" not in reply_text
+    assert f"#{post_num}" in reply_text
+    assert mock_bcast.call_count == 0
+    assert len(active_votemutes) == 0
+
+    async with db.execute("SELECT COUNT(*) FROM Votemutes WHERE target_id = ?", (target_id,)) as cur:
+        assert (await cur.fetchone())[0] == 0
+
+
+@pytest.mark.asyncio
+async def test_public_muted_cmd_votemute_still_blocked(isolated_test_db):
+    """Publicly muted user (mute_type='mute') is still blocked from launching /votemute."""
+    db = isolated_test_db
+    active_votemutes.clear()
+    target_id, post_num = await setup_target_and_post(db, target_id=909002, post_num=809002, board_id="b")
+    public_muted_voter = 10092
+
+    await db.execute(
+        "INSERT INTO Mutes (user_id, board_id, mute_type, expires_at, thread_id) VALUES (?, 'b', 'mute', ?, '')",
+        (public_muted_voter, time.time() + 3600)
+    )
+    await db.commit()
+
+    mock_msg = AsyncMock()
+    mock_msg.from_user = MagicMock(id=public_muted_voter)
+    mock_msg.chat = MagicMock(id=public_muted_voter, type="private")
+    mock_msg.reply_to_message = None
+    mock_msg.bot = AsyncMock()
+    mock_msg.answer = AsyncMock()
+
+    with patch("votemute_engine.get_pool", return_value=db), \
+         patch("votemute_engine._resolve_target_from_message", return_value=(post_num, target_id)):
+        await cmd_votemute(mock_msg, board_id="b")
+
+    mock_msg.answer.assert_called_once()
+    assert "Замученным нельзя запускать народный вотум" in mock_msg.answer.call_args[0][0]
+
+
+@pytest.mark.asyncio
+async def test_shadow_muted_callback_votemute_vote_stealth_no_leak(isolated_test_db):
+    """Shadow-muted user clicking votemute button gets stealth fake ack without DB/cache mutation."""
+    db = isolated_test_db
+    active_votemutes.clear()
+    target_id, post_num = await setup_target_and_post(db, target_id=909003, post_num=809003, board_id="b")
+
+    initiator_id = 709003
+    for off in (3600, 3000, 2400, 1800, 1200):
+        await insert_post_for_user(db, initiator_id, "b", age_seconds=off)
+    with patch("votemute_engine.get_pool", return_value=db):
+        ok, _, votes, _ = await start_or_add_vote("b", target_id, post_num, initiator_id)
+    assert ok is True and votes == 1
+
+    shadow_voter = 10093
+    await db.execute(
+        "INSERT INTO Mutes (user_id, board_id, mute_type, expires_at, thread_id) VALUES (?, 'b', 'shadow', ?, '')",
+        (shadow_voter, time.time() + 3600)
+    )
+    await db.commit()
+
+    token = get_votemute_callback_token(target_id, post_num)
+    mock_cb = AsyncMock()
+    mock_cb.data = f"vm_vote:yes:{token}"
+    mock_cb.from_user = MagicMock(id=shadow_voter)
+    mock_cb.message = AsyncMock(caption=None, photo=None, edit_text=AsyncMock())
+    mock_cb.bot = AsyncMock()
+    mock_cb.answer = AsyncMock()
+
+    with patch("votemute_engine.get_pool", return_value=db):
+        await callback_votemute_vote(mock_cb, board_id="b")
+
+    mock_cb.answer.assert_called_once()
+    ans_text = mock_cb.answer.call_args[0][0]
+    assert "Замученным" not in ans_text
+    assert "голос учтен" in ans_text
+    assert mock_cb.answer.call_args[1].get("show_alert") is False
+    mock_cb.message.edit_text.assert_not_called()
+
+    async with db.execute("SELECT yes_votes FROM Votemutes WHERE target_id = ?", (target_id,)) as cur:
+        assert (await cur.fetchone())[0] == 1
+    async with db.execute("SELECT COUNT(*) FROM VotemuteVotes WHERE voter_id = ?", (shadow_voter,)) as cur:
+        assert (await cur.fetchone())[0] == 0
+
+
+@pytest.mark.asyncio
+async def test_public_muted_callback_votemute_vote_still_blocked(isolated_test_db):
+    """Publicly muted user clicking votemute button is blocked with alert."""
+    db = isolated_test_db
+    active_votemutes.clear()
+    target_id, post_num = await setup_target_and_post(db, target_id=909004, post_num=809004, board_id="b")
+
+    public_muted_voter = 10094
+    await db.execute(
+        "INSERT INTO Mutes (user_id, board_id, mute_type, expires_at, thread_id) VALUES (?, 'b', 'mute', ?, '')",
+        (public_muted_voter, time.time() + 3600)
+    )
+    await db.commit()
+
+    token = get_votemute_callback_token(target_id, post_num)
+    mock_cb = AsyncMock()
+    mock_cb.data = f"vm_vote:yes:{token}"
+    mock_cb.from_user = MagicMock(id=public_muted_voter)
+    mock_cb.message = AsyncMock(caption=None, photo=None, edit_text=AsyncMock())
+    mock_cb.bot = AsyncMock()
+    mock_cb.answer = AsyncMock()
+
+    with patch("votemute_engine.get_pool", return_value=db):
+        await callback_votemute_vote(mock_cb, board_id="b")
+
+    mock_cb.answer.assert_called_once()
+    assert "Замученным нельзя голосовать" in mock_cb.answer.call_args[0][0]
+    assert mock_cb.answer.call_args[1].get("show_alert") is True

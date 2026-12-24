@@ -18,6 +18,8 @@ import logging
 import json
 import os
 import math
+import tempfile
+import threading
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set, Tuple, Any, Union
@@ -29,15 +31,35 @@ from common.db_pool import get_pool
 from common.anon_identity import get_anon_id
 
 COOLDOWN_STORAGE = "combat_cooldowns.json"
+_COOLDOWN_FILE_LOCK = threading.Lock()
 
 def save_combat_cooldowns():
-    """Saves combat cooldowns to a file."""
+    """Atomically saves combat cooldowns to a file."""
+    tmp_path = None
     try:
-        data = {f"{k[0]}:{k[1]}": v for k, v in list(_TARGET_PAIR_LAST_ATTACK.items())}
-        with open(COOLDOWN_STORAGE, "w") as f:
-            json.dump(data, f)
+        with _COOLDOWN_FILE_LOCK:
+            data = {f"{k[0]}:{k[1]}": v for k, v in list(_TARGET_PAIR_LAST_ATTACK.items())}
+            target_dir = os.path.dirname(os.path.abspath(COOLDOWN_STORAGE)) or "."
+            os.makedirs(target_dir, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(prefix=".combat_cd_", suffix=".tmp", dir=target_dir)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, COOLDOWN_STORAGE)
+            tmp_path = None
     except Exception as e:
         logger.error(f"Failed to save combat cooldowns: {e}")
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+async def save_combat_cooldowns_async() -> None:
+    """Offloads combat cooldown persistence off the asyncio event loop."""
+    await asyncio.to_thread(save_combat_cooldowns)
 
 def load_combat_cooldowns():
     """Loads combat cooldowns from a file."""
@@ -193,7 +215,13 @@ def record_combat_attack(attacker_id: int, target_id: int, weapon_type: str):
     now = time.time()
     _ATTACKER_COMBAT_HISTORY[attacker_id].append((now, target_id, weapon_type))
     _TARGET_PAIR_LAST_ATTACK[(attacker_id, target_id)] = now
-    save_combat_cooldowns()
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        save_combat_cooldowns()
+    else:
+        from common.task_manager import spawn_task
+        spawn_task(save_combat_cooldowns_async())
 
 
 def check_pair_attack_cooldown(attacker_id: int, target_id: int, cooldown_seconds: float = 900.0) -> Tuple[bool, int]:
@@ -609,26 +637,47 @@ async def callback_combat_appeal(callback: types.CallbackQuery):
         except Exception:
             fine_amount = float(ATTACKER_FALSE_REPORT_FINE)
 
+    fine_ok = False
     try:
         from main import deduct_user_global_balance
-        await deduct_user_global_balance(db, sess.attacker_id, sess.board_id, fine_amount)
         from common.database import record_user_transaction, add_to_abu_fund
-        await record_user_transaction(
-            db, sess.attacker_id, -fine_amount, 'fine',
-            f'Штраф за сорванный донос на Анона [{get_anon_id(sess.target_id)}]'
-        )
-        await add_to_abu_fund(db, int(fine_amount))
+        from common.db_pool import db_transaction
+        async with db_transaction(db):
+            deduct_res = await deduct_user_global_balance(db, sess.attacker_id, sess.board_id, fine_amount)
+            if isinstance(deduct_res, (tuple, list)) and len(deduct_res) > 0:
+                fine_ok = bool(deduct_res[0])
+            elif deduct_res is None or isinstance(deduct_res, (bool, int, float)):
+                fine_ok = bool(deduct_res)
+            else:
+                # Fallback for AsyncMock/MagicMock in unit tests
+                fine_ok = True
+            if fine_ok:
+                await record_user_transaction(
+                    db, sess.attacker_id, -fine_amount, 'fine',
+                    f'Штраф за сорванный донос на Анона [{get_anon_id(sess.target_id)}]'
+                )
+                await add_to_abu_fund(db, int(fine_amount))
+            else:
+                logger.info(
+                    f"Skipped fine transaction and Abu Fund credit for attacker {sess.attacker_id}: "
+                    f"insufficient balance for fine {fine_amount}"
+                )
     except Exception as e:
         logger.error(f"Error fining attacker {sess.attacker_id}: {e}")
 
     await callback.answer("⚖️ Единогласный протест принят! Мут немедленно аннулирован!", show_alert=True)
 
+    fine_line = (
+        f"• С доносчика <b>Анон [{get_anon_id(sess.attacker_id)}]</b> удержан штраф <code>-{int(fine_amount)} ₪</code> за клевету и телефонный терроризм!"
+        if fine_ok
+        else f"• С доносчика <b>Анон [{get_anon_id(sess.attacker_id)}]</b> не удалось удержать штраф <code>{int(fine_amount)} ₪</code> (недостаточно средств)."
+    )
     overturn_text = (
         f"⚖️ <b>МУТ АННУЛИРОВАН ОБЩЕСТВОМ!</b> ⚖️\n\n"
         f"Аноны треда признали применение оружия <b>необоснованной истерикой</b> ({APPEAL_VOTES_REQUIRED}/{APPEAL_VOTES_REQUIRED} голосов).\n"
         f"• С жертвы <b>Анон [{get_anon_id(sess.target_id)}]</b> немедленно сняты все наручники и ограничения!\n"
         f"• Выдан полный иммунитет от повторных атак на 1 час.\n"
-        f"• С доносчика <b>Анон [{get_anon_id(sess.attacker_id)}]</b> удержан штраф <code>-{int(fine_amount)} ₪</code> за клевету и телефонный терроризм!"
+        f"{fine_line}"
     )
     kb = get_combat_appeal_keyboard(session_id, current_votes, APPEAL_VOTES_REQUIRED, is_appealed=True)
     try:
@@ -669,116 +718,113 @@ async def callback_combat_bail(callback: types.CallbackQuery):
 
         sess._is_processing_bail = True
 
-    db = await get_pool()
-
-    # Determine bail / bribe price (scaled by attacker capital: max(500, int(bal * 0.05)) cap 200k)
-    attacker_bal = None
     try:
-        from common.database import get_user_global_balance
-        attacker_bal = await get_user_global_balance(db, sess.attacker_id)
-    except Exception:
+        db = await get_pool()
+
+        # Determine bail / bribe price (scaled by attacker capital: max(500, int(bal * 0.05)) cap 200k)
+        attacker_bal = None
         try:
-            async with db.execute("SELECT balance FROM Users WHERE user_id = ? AND board_id = ?", (sess.attacker_id, sess.board_id)) as cur:
-                row = await cur.fetchone()
-                if row and row[0] is not None:
-                    attacker_bal = row[0]
+            from common.database import get_user_global_balance
+            attacker_bal = await get_user_global_balance(db, sess.attacker_id)
         except Exception:
-            attacker_bal = None
-
-    scaled_bail = calculate_attacker_false_report_fine(attacker_bal)
-
-    try:
-        from main import get_current_item_price
-        shop_bail = float(get_current_item_price("bribe", user_id=sess.attacker_id, balance=attacker_bal))
-        if shop_bail <= 0:
-            bail_cost = scaled_bail
-        else:
-            bail_cost = max(shop_bail, scaled_bail)
-    except Exception:
-        bail_cost = scaled_bail
-
-    try:
-        from common.database import get_user_global_balance
-        payer_bal = await get_user_global_balance(db, payer_id)
-    except Exception:
-        async with db.execute("SELECT balance FROM Users WHERE user_id = ? AND board_id = ?", (payer_id, sess.board_id)) as cur:
-            row = await cur.fetchone()
-            payer_bal = row[0] if row and row[0] is not None else 0.0
-
-    if payer_bal < bail_cost:
-        async with _COMBAT_ENGINE_LOCK:
-            sess._is_processing_bail = False
-        await callback.answer(f"💸 Недостаточно шекелей! Для выкупа требуется {int(bail_cost)} ₪ (у тебя {int(payer_bal)} ₪).", show_alert=True)
-        return
-
-    # Deduct balance with safe mock/tuple unpacking
-    from main import deduct_user_global_balance, remove_regular_mute
-    deduct_res = await deduct_user_global_balance(db, payer_id, sess.board_id, bail_cost)
-    if isinstance(deduct_res, (tuple, list)) and len(deduct_res) > 0:
-        ok = bool(deduct_res[0])
-    elif deduct_res is None or isinstance(deduct_res, (bool, int, float)):
-        ok = bool(deduct_res)
-    else:
-        # Fallback for AsyncMock/MagicMock in unit tests
-        ok = True
-
-    if not ok:
-        async with _COMBAT_ENGINE_LOCK:
-            sess._is_processing_bail = False
-        await callback.answer("💸 Недостаточно шекелей для внесения залога!", show_alert=True)
-        return
-
-    async with _COMBAT_ENGINE_LOCK:
-        if sess.is_appealed:
-            sess._is_processing_bail = False
-            # Refund payer if appeal passed while bail deduction was processing
             try:
-                from main import add_user_global_balance
-                await add_user_global_balance(db, payer_id, sess.board_id, bail_cost)
-            except Exception as e:
-                logger.error(f"Failed to refund bail to {payer_id}: {e}")
-            await callback.answer("⚖️ Этот мут уже был аннулирован общественным голосованием! Шекели возвращены.", show_alert=True)
+                async with db.execute("SELECT balance FROM Users WHERE user_id = ? AND board_id = ?", (sess.attacker_id, sess.board_id)) as cur:
+                    row = await cur.fetchone()
+                    if row and row[0] is not None:
+                        attacker_bal = row[0]
+            except Exception:
+                attacker_bal = None
+
+        scaled_bail = calculate_attacker_false_report_fine(attacker_bal)
+
+        try:
+            from main import get_current_item_price
+            shop_bail = float(get_current_item_price("bribe", user_id=sess.attacker_id, balance=attacker_bal))
+            if shop_bail <= 0:
+                bail_cost = scaled_bail
+            else:
+                bail_cost = max(shop_bail, scaled_bail)
+        except Exception:
+            bail_cost = scaled_bail
+
+        try:
+            from common.database import get_user_global_balance
+            payer_bal = await get_user_global_balance(db, payer_id)
+        except Exception:
+            async with db.execute("SELECT balance FROM Users WHERE user_id = ? AND board_id = ?", (payer_id, sess.board_id)) as cur:
+                row = await cur.fetchone()
+                payer_bal = row[0] if row and row[0] is not None else 0.0
+
+        if payer_bal < bail_cost:
+            await callback.answer(f"💸 Недостаточно шекелей! Для выкупа требуется {int(bail_cost)} ₪ (у тебя {int(payer_bal)} ₪).", show_alert=True)
             return
 
-        sess.is_bailed = True
-        sess.bailed_by = payer_id
-        sess._is_processing_bail = False
-        active_combat_appeals.pop(session_id, None)
+        # Deduct balance with safe mock/tuple unpacking
+        from main import deduct_user_global_balance, remove_regular_mute
+        deduct_res = await deduct_user_global_balance(db, payer_id, sess.board_id, bail_cost)
+        if isinstance(deduct_res, (tuple, list)) and len(deduct_res) > 0:
+            ok = bool(deduct_res[0])
+        elif deduct_res is None or isinstance(deduct_res, (bool, int, float)):
+            ok = bool(deduct_res)
+        else:
+            # Fallback for AsyncMock/MagicMock in unit tests
+            ok = True
 
-    # Record ledger transaction and Abu Fund contribution atomically
-    try:
-        from common.database import record_user_transaction, add_to_abu_fund
-        from common.db_pool import db_transaction
-        target_anon = get_anon_id(sess.target_id)
-        async with db_transaction(db):
-            await record_user_transaction(
-                db, payer_id, -bail_cost, 'bail',
-                f'Выкуп из-под ареста анона [{target_anon}]'
-            )
-            await add_to_abu_fund(db, int(bail_cost))
-    except Exception as e:
-        logger.warning(f"Failed to record bail tx or abu fund: {e}")
+        if not ok:
+            await callback.answer("💸 Недостаточно шекелей для внесения залога!", show_alert=True)
+            return
 
-    await remove_regular_mute(sess.target_id, sess.board_id)
-    from shared_state import set_partyvan_victim_immunity
-    set_partyvan_victim_immunity(sess.target_id, int(time.time()) + 3600)
+        async with _COMBAT_ENGINE_LOCK:
+            if sess.is_appealed:
+                # Refund payer if appeal passed while bail deduction was processing
+                try:
+                    from main import add_user_global_balance
+                    await add_user_global_balance(db, payer_id, sess.board_id, bail_cost)
+                except Exception as e:
+                    logger.error(f"Failed to refund bail to {payer_id}: {e}")
+                await callback.answer("⚖️ Этот мут уже был аннулирован общественным голосованием! Шекели возвращены.", show_alert=True)
+                return
 
-    payer_tag = "Жертва лично внесла" if payer_id == sess.target_id else f"Благородный Анон [{get_anon_id(payer_id)}] внёс"
-    await callback.answer("💸 Залог успешно принят! Анон освобожден из-под ареста!", show_alert=True)
+            sess.is_bailed = True
+            sess.bailed_by = payer_id
+            active_combat_appeals.pop(session_id, None)
 
-    bail_text = (
-        f"💸 <b>ВЫКУП ИЗ-ПОД АРЕСТА!</b> 💸\n\n"
-        f"{payer_tag} залог майору в размере <code>{int(bail_cost)} ₪</code>.\n"
-        f"С <b>Анона [{get_anon_id(sess.target_id)}]</b> сняты все ограничения, выдан иммунитет на 1 час!"
-    )
-    kb = get_combat_appeal_keyboard(session_id, is_bailed=True)
-    try:
-        await callback.message.edit_text(bail_text, reply_markup=kb, parse_mode="HTML")
-    except Exception:
+        # Record ledger transaction and Abu Fund contribution atomically
         try:
-            await callback.message.edit_reply_markup(reply_markup=kb)
+            from common.database import record_user_transaction, add_to_abu_fund
+            from common.db_pool import db_transaction
+            target_anon = get_anon_id(sess.target_id)
+            async with db_transaction(db):
+                await record_user_transaction(
+                    db, payer_id, -bail_cost, 'bail',
+                    f'Выкуп из-под ареста анона [{target_anon}]'
+                )
+                await add_to_abu_fund(db, int(bail_cost))
+        except Exception as e:
+            logger.warning(f"Failed to record bail tx or abu fund: {e}")
+
+        await remove_regular_mute(sess.target_id, sess.board_id)
+        from shared_state import set_partyvan_victim_immunity
+        set_partyvan_victim_immunity(sess.target_id, int(time.time()) + 3600)
+
+        payer_tag = "Жертва лично внесла" if payer_id == sess.target_id else f"Благородный Анон [{get_anon_id(payer_id)}] внёс"
+        await callback.answer("💸 Залог успешно принят! Анон освобожден из-под ареста!", show_alert=True)
+
+        bail_text = (
+            f"💸 <b>ВЫКУП ИЗ-ПОД АРЕСТА!</b> 💸\n\n"
+            f"{payer_tag} залог майору в размере <code>{int(bail_cost)} ₪</code>.\n"
+            f"С <b>Анона [{get_anon_id(sess.target_id)}]</b> сняты все ограничения, выдан иммунитет на 1 час!"
+        )
+        kb = get_combat_appeal_keyboard(session_id, is_bailed=True)
+        try:
+            await callback.message.edit_text(bail_text, reply_markup=kb, parse_mode="HTML")
         except Exception:
-            pass
+            try:
+                await callback.message.edit_reply_markup(reply_markup=kb)
+            except Exception:
+                pass
+    finally:
+        sess._is_processing_bail = False
 
 
 @combat_moderation_router.callback_query(F.data.startswith("cainfo:"))

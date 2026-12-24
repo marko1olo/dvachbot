@@ -74,21 +74,22 @@ async def test_concurrent_5th_vote_single_verdict(isolated_test_db):
     for v in voters:
         await seed_voter(db, v, board_id=board_id)
 
-    # Cast 4 votes first
-    for v in voters[:4]:
+    # Cast (VOTES_REQUIRED - 1) votes first
+    pre_quorum = votemute_engine.VOTES_REQUIRED - 1
+    for v in voters[:pre_quorum]:
         ok, msg, current, executed = await votemute_engine.start_or_add_vote(
             board_id=board_id, target_id=target_id, post_num=post_num, voter_id=v, vote_type="yes"
         )
         assert ok is True
         assert executed is False
-    assert current == 4
+    assert current == pre_quorum
 
-    # Now voters[4] and voters[5] cast the 5th vote at the exact same millisecond via asyncio.gather
+    # Now two voters cast the winning vote at the exact same millisecond via asyncio.gather
     mute_mock = AsyncMock()
     with patch("votemute_engine._apply_unbribable_iron_mute", mute_mock):
         res1, res2 = await asyncio.gather(
-            votemute_engine.start_or_add_vote(board_id=board_id, target_id=target_id, post_num=post_num, voter_id=voters[4], vote_type="yes"),
-            votemute_engine.start_or_add_vote(board_id=board_id, target_id=target_id, post_num=post_num, voter_id=voters[5], vote_type="yes"),
+            votemute_engine.start_or_add_vote(board_id=board_id, target_id=target_id, post_num=post_num, voter_id=voters[pre_quorum], vote_type="yes"),
+            votemute_engine.start_or_add_vote(board_id=board_id, target_id=target_id, post_num=post_num, voter_id=voters[pre_quorum + 1], vote_type="yes"),
         )
 
     # Exactly one must have triggered the verdict execution
@@ -106,7 +107,7 @@ async def test_concurrent_5th_vote_single_verdict(isolated_test_db):
     async with db.execute("SELECT status, yes_votes FROM Votemutes WHERE target_id = ?", (target_id,)) as cur:
         row = await cur.fetchone()
         assert row[0] == "executed"
-        assert row[1] == 5
+        assert row[1] == votemute_engine.VOTES_REQUIRED
 
 
 @pytest.mark.asyncio

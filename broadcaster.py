@@ -838,7 +838,8 @@ class MessageBroadcaster:
             ):
                 self._media_probe_done = True
             is_heavy_delivery = is_album or has_raw_media
-            send_timeout_sec = max(DELIVERY_PER_RECIPIENT_TIMEOUT_SEC, 120.0) if is_heavy_delivery else DELIVERY_PER_RECIPIENT_TIMEOUT_SEC
+            heavy_timeout_cap = min(45.0, PRIORITY_PHASE_BUDGET_SEC) if PRIORITY_PHASE_BUDGET_SEC > 0 else 45.0
+            send_timeout_sec = max(DELIVERY_PER_RECIPIENT_TIMEOUT_SEC, heavy_timeout_cap) if is_heavy_delivery else DELIVERY_PER_RECIPIENT_TIMEOUT_SEC
             should_probe_single = (
                 not self._media_probe_done
                 and len(queue) > 1
@@ -890,7 +891,7 @@ class MessageBroadcaster:
                     elif isinstance(res, TelegramForbiddenError):
                         self.blocked_users.add(uid)
                         self.stats['blocks'] += 1
-                    elif isinstance(res, (TelegramNetworkError, asyncio.TimeoutError, aiohttp.ClientError)):
+                    elif isinstance(res, (TelegramNetworkError, asyncio.TimeoutError, aiohttp.ClientError, ConnectionResetError, OSError)):
                         if isinstance(res, asyncio.TimeoutError):
                             self.stats['timeouts'] += 1
                         recipient_retry_counts[uid] += 1
@@ -2534,7 +2535,16 @@ class MessageBroadcaster:
                             request_timeout=request_timeout,
                         )
                     else:
-                        common_kwargs[ct] = current_content.get("file_id")
+                        file_id = current_content.get("file_id")
+                        if not file_id or (isinstance(file_id, str) and not file_id.strip()):
+                            self.stats['errors'] += 1
+                            if not getattr(self, '_missing_media_fid_warned', False):
+                                self._missing_media_fid_warned = True
+                                runtime_logger.warning(
+                                    f"⚠️ [MISSING_MEDIA_FILE_ID] Post #{self.post_num}: skipping {ct} delivery with empty/missing file_id."
+                                )
+                            return None
+                        common_kwargs[ct] = file_id
                         send_method = getattr(self.bot_instance, f"send_{ct}")
                         res = await send_method(**common_kwargs)
                     self.stats['success'] += 1
@@ -2860,6 +2870,15 @@ class MessageBroadcaster:
                 return None
             except (aiohttp.ClientConnectorError, TelegramNetworkError, asyncio.TimeoutError):
                 self.stats['timeouts'] += 1
+                return None
+            except (ConnectionResetError, OSError) as net_err:
+                if attempt < min(2, max_attempts - 1):
+                    await asyncio.sleep(0.5 * (attempt + 1))
+                    continue
+                self.stats['timeouts'] += 1
+                runtime_logger.warning(
+                    f"⚠️ Connection reset/OS error in _send_one for user {uid}: {type(net_err).__name__}: {net_err}"
+                )
                 return None
             except (aiohttp.ServerDisconnectedError, aiohttp.ClientPayloadError):
                 self.stats['ghosts'] += 1

@@ -71,6 +71,16 @@ PROXY_URL = None
 RE_LINK_REF = re.compile(r"(?:>>|&gt;&gt;)(\d+)")
 
 
+def _should_verify_tls() -> bool:
+    """Enable TLS verification by default unless explicitly opted out via env."""
+    return os.getenv("IMPORTER_INSECURE_SKIP_VERIFY", "").strip().lower() not in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
 class MemoryUploadFile:
     """
     Класс-обертка для BytesIO, имитирующий поведение UploadFile из FastAPI.
@@ -157,19 +167,19 @@ class ThreadImporter:
             return ""
 
         replacements = {
+            r"двачер": "тгачер",
             r"двач": "тгач",
             r"харкач": "тгач",
             r"сосач": "тгач",
-            r"двачер": "тгачер",
             r"двощ": "тгач",
             r"абу": "админ",
             r"mailru": "tganon",
-            r"2ch": "tgach",
-            r"2ch.su": "tgach.site",
-            r"2ch.org": "tgach.site",
+            r"2ch\.su": "tgach.site",
+            r"2ch\.org": "tgach.site",
+            r"4chan\.org": "tgach.site",
             r"2chan": "tgach",
             r"4chan": "tgach",
-            r"4chan.org": "tgach.site",
+            r"2ch": "tgach",
         }
         for pattern, replacement in replacements.items():
             raw_html = re.sub(pattern, replacement, raw_html, flags=re.IGNORECASE)
@@ -244,16 +254,17 @@ class ThreadImporter:
                 req_headers = {"User-Agent": self.client.headers.get("user-agent", "Mozilla/5.0")} if self.client else {"User-Agent": "Mozilla/5.0"}
 
                 # Передаем куки только если это 2ch (для доступа к скрытым разделам, если есть пасскод)
-                req_cookies = self.client.cookies if (self.client and is_2ch) else {}
+                req_cookies = self.client.cookies if (self.client and is_2ch) else None
+                verify_tls = _should_verify_tls()
 
                 async with httpx.AsyncClient(
-                    verify=False,
+                    verify=verify_tls,
                     http2=False,
                     follow_redirects=False,
                     timeout=httpx.Timeout(timeout=30.0, connect=10.0, read=25.0, write=10.0),
                     cookies=req_cookies,
                     transport=httpx.AsyncHTTPTransport(
-                        local_address=BIND_IPV4, retries=2, proxy=PROXY_URL
+                        local_address=BIND_IPV4, retries=2, proxy=PROXY_URL, verify=verify_tls
                     ),
                 ) as media_client:
                     async with media_client.stream("GET", url, headers=req_headers) as resp:
@@ -302,6 +313,9 @@ class ThreadImporter:
                         if resp.status_code == 404:
                             logger.warning(f"⚠️ 404 Not Found: {url}")
                             return None
+                        if 300 <= resp.status_code < 400:
+                            logger.warning(f"🛡️ Blocked redirect ({resp.status_code}) for media URL: {url}")
+                            return None
                         if resp.status_code in [403, 503, 429]:
                             logger.warning(
                                 f"⚠️ Server returned {resp.status_code}. Retrying..."
@@ -337,10 +351,11 @@ class ThreadImporter:
             try:
                 if "thread" in parts:
                     idx = parts.index("thread")
-                    board = parts[idx - 1]
-                    thread_id = parts[idx + 1].split(".")[0]
-                    target_url = f"https://a.4cdn.org/{board}/thread/{thread_id}.json"
-            except ValueError:
+                    if 0 < idx < len(parts) - 1:
+                        board = parts[idx - 1]
+                        thread_id = parts[idx + 1].split(".")[0]
+                        target_url = f"https://a.4cdn.org/{board}/thread/{thread_id}.json"
+            except (ValueError, IndexError):
                 import traceback; traceback.print_exc()
         if "dobrochan" in target_url:
             if target_url.endswith(".xhtml") or target_url.endswith(".html"):
@@ -349,16 +364,18 @@ class ThreadImporter:
                 )
         elif "2chan.net" in target_url:
             if target_url.endswith(".htm"):
-                target_url = target_url.replace(".htm", ".json")
+                target_url = target_url[:-4] + ".json"
             elif not target_url.endswith(".json"):
                 target_url += ".json"
         elif target_url.endswith(".html"):
-            target_url = target_url.replace(".html", ".json")
+            target_url = target_url[:-5] + ".json"
 
         logger.info(f"🌐 Fetching JSON: {target_url}")
         if not is_safe_url(target_url, allowed_domains=ALLOWED_IMPORT_DOMAINS):
             logger.warning(f"🛡️ SSRF BLOCKED fetch from unsafe/disallowed URL: {target_url}")
             raise ValueError(f"SSRF Protection: URL {target_url} is not allowed or unsafe")
+        if self.client is None:
+            raise RuntimeError("HTTP client is not initialized")
 
         try:
             MAX_JSON_SIZE = 10 * 1024 * 1024
@@ -367,13 +384,18 @@ class ThreadImporter:
             ) as response:
                 if response.status_code != 200:
                     raise Exception(f"HTTP {response.status_code}")
-                data_accumulated = b""
+                data_accumulated = bytearray()
                 async for chunk in response.aiter_bytes():
-                    data_accumulated += chunk
+                    data_accumulated.extend(chunk)
                     if len(data_accumulated) > MAX_JSON_SIZE:
                         raise Exception("JSON too large (Limit 10MB)")
-                return json.loads(data_accumulated)
-        except json.JSONDecodeError as jde:
+                raw_bytes = bytes(data_accumulated)
+                try:
+                    return json.loads(raw_bytes)
+                except UnicodeDecodeError:
+                    enc = response.encoding or "cp1251"
+                    return json.loads(raw_bytes.decode(enc, errors="replace"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as jde:
             logger.warning(f"Server returned non-JSON response from {target_url}: {jde}")
             raise ValueError(f"Server returned non-JSON response from {target_url}") from jde
         except Exception as e:
@@ -382,9 +404,14 @@ class ThreadImporter:
 
     def extract_posts_data(self, json_data: Any) -> List[Dict]:
         if isinstance(json_data, dict):
-            if "posts" in json_data:
+            if "posts" in json_data and isinstance(json_data["posts"], list):
                 return json_data["posts"]
-            if "threads" in json_data and isinstance(json_data["threads"], list):
+            if (
+                "threads" in json_data
+                and isinstance(json_data["threads"], list)
+                and json_data["threads"]
+                and isinstance(json_data["threads"][0], dict)
+            ):
                 return json_data["threads"][0].get("posts", [])
             for v in json_data.values():
                 if isinstance(v, list) and v and isinstance(v[0], dict):
@@ -412,6 +439,8 @@ class ThreadImporter:
         # Сбор ссылок на файлы из JSON
         if post.get("files"):
             for f in post["files"]:
+                if not isinstance(f, dict):
+                    continue
                 path = f.get("path") or f.get("src") or f.get("url")
                 name = (
                     f.get("name")
@@ -436,6 +465,8 @@ class ThreadImporter:
 
         if post.get("extra_files"):
             for ef in post["extra_files"]:
+                if not isinstance(ef, dict):
+                    continue
                 if ef.get("tim") and ef.get("ext"):
                     filename = str(ef["tim"]) + str(ef["ext"])
                     display_name = (ef.get("filename") or str(ef["tim"])) + str(
@@ -447,7 +478,7 @@ class ThreadImporter:
         if not target_files:
             return []
 
-        downloaded_versions = []
+        downloaded_versions: List[Dict[str, Any]] = []
 
         async with semaphore:
             for f in target_files:
@@ -540,7 +571,7 @@ class ThreadImporter:
                             file_data["buffer"], file_data["name"], file_data["content_type"]
                         )
                         res = await process_and_upload_image(
-                            fake_file, 50 * 1024 * 1024, uploader_bot, self.channel_id
+                            fake_file, 50 * 1024 * 1024, uploader_bot, self.channel_id  # type: ignore[arg-type]
                         )
                         if res:
                             break
@@ -589,7 +620,7 @@ class ThreadImporter:
     class _RefReplacer:
         def __init__(self, id_map: Dict[str, int]):
             self.id_map = id_map
-            self.reply_to_id = None
+            self.reply_to_id: Optional[int] = None
 
         def __call__(self, match) -> str:
             old_ref = match.group(1)
@@ -616,10 +647,9 @@ class ThreadImporter:
         source_url: str,
         target_board: str,
         stream: str = "ru",
-        sim_settings: dict = None,
+        sim_settings: Optional[dict] = None,
     ):
-        start_time = time.time()
-        use_sim = sim_settings and sim_settings.get("enabled", False)
+        use_sim = bool(sim_settings and sim_settings.get("enabled", False))
         task_id = str(uuid.uuid4()) if use_sim else None
         logger.info(
             f"🚀 START IMPORT: {source_url} -> /{target_board}/ [{stream}] Sim: {use_sim}"
@@ -666,10 +696,11 @@ class ThreadImporter:
         }
 
         # Configured Transport from New Version
+        verify_tls = _should_verify_tls()
         transport = httpx.AsyncHTTPTransport(
             local_address=BIND_IPV4,  # Принудительный IPv4 для OpenVPN
             retries=3,
-            verify=False,
+            verify=verify_tls,
             http2=False,  # Строго HTTP/1.1
             proxy=PROXY_URL,
         )
@@ -724,8 +755,8 @@ class ThreadImporter:
                 if is_4chan:
                     parts = source_url.split("/")
                     board_name = "b"
-                    for i, p in enumerate(parts):
-                        if "boards.4chan" in p or "boards.4channel" in p:
+                    for i, part in enumerate(parts):
+                        if "boards.4chan" in part or "boards.4channel" in part:
                             if i + 1 < len(parts):
                                 board_name = parts[i + 1]
                             break
@@ -741,7 +772,7 @@ class ThreadImporter:
                 logger.info("⏳ Phase 2: Downloading media & normalizing HTML...")
 
                 next_log_threshold = 0
-                for i, p in enumerate(posts):
+                for i, post_item in enumerate(posts):
                     # Logging Progress
                     current_pct = (i + 1) / total_posts * 100
                     if current_pct >= next_log_threshold or i == total_posts - 1:
@@ -750,13 +781,21 @@ class ThreadImporter:
                         )
                         next_log_threshold += 10
 
+                    is_op = i == 0
                     try:
-                        old_id = str(p.get("num") or p.get("no") or p.get("id") or i)
+                        if not isinstance(post_item, dict):
+                            raise ValueError("Malformed post item")
+                        old_id = str(post_item.get("num") or post_item.get("no") or post_item.get("id") or i)
                         raw_text = (
-                            p.get("comment") or p.get("com") or p.get("body") or ""
+                            post_item.get("comment") or post_item.get("com") or post_item.get("body") or ""
                         )
+                        if not isinstance(raw_text, str):
+                            raw_text = str(raw_text)
                         raw_text = raw_text.replace("<wbr>", "")
                         clean_text = await self.normalize_html(raw_text)
+
+                        raw_subject = post_item.get("subject") or post_item.get("sub") or ""
+                        clean_subject = await self.normalize_html(str(raw_subject)) if raw_subject else ""
 
                         if target_board == "wh40k":
                             _, w_content = warhammer_transform(
@@ -764,7 +803,6 @@ class ThreadImporter:
                             )
                             clean_text = w_content
 
-                        is_op = i == 0
                         author_id = op_persona_id if is_op else random.choice(personas)
                         if not use_sim:
                             offset_seconds = (total_posts - i) * 60
@@ -773,7 +811,7 @@ class ThreadImporter:
                             post_timestamp = 0
 
                         files_data = await self._process_single_post_media(
-                            p,
+                            post_item,
                             base_url,
                             domain_root,
                             semaphore,
@@ -785,11 +823,12 @@ class ThreadImporter:
                             {
                                 "old_id": old_id,
                                 "text": clean_text,
+                                "subject": clean_subject,
                                 "files": files_data,
                                 "timestamp": post_timestamp,
                                 "author_id": author_id,
                                 "is_op": is_op,
-                                "raw_text": p.get("comment") or p.get("com") or "",
+                                "raw_text": post_item.get("comment") or post_item.get("com") or "",
                             }
                         )
                     except Exception as post_error:
@@ -806,7 +845,7 @@ class ThreadImporter:
                 if not prepared_posts:
                     return
 
-                if use_sim:
+                if use_sim and task_id and sim_settings:
                     await self._queue_posts_for_simulation(
                         prepared_posts, target_board, stream, task_id, sim_settings
                     )
@@ -964,7 +1003,7 @@ class ThreadImporter:
                     chunk = replies_data[i : i + chunk_size]
                     if chunk:
                         values_placeholders = []
-                        params = []
+                        params: List[Any] = []
                         for p_data in chunk:
                             content = json.dumps(
                                 {
@@ -1117,237 +1156,281 @@ class ThreadImporter:
                 raise e
 
 
+async def _delete_import_queue_ids(queue_ids: List[int], max_retries: int = 3) -> bool:
+    """Delete processed/failed ImportQueue rows with bounded retries and logging."""
+    if not queue_ids:
+        return True
+    chunk_size = 500
+    for attempt in range(max_retries):
+        try:
+            async with db_lock, get_db_connection() as conn:
+                for i in range(0, len(queue_ids), chunk_size):
+                    chunk = queue_ids[i : i + chunk_size]
+                    placeholders = ",".join(["?"] * len(chunk))
+                    await conn.execute(
+                        f"DELETE FROM ImportQueue WHERE id IN ({placeholders})",
+                        chunk,
+                    )
+                await conn.commit()
+            return True
+        except Exception as e:
+            if attempt < max_retries - 1:
+                logger.warning(
+                    "⚠️ [Sim] Failed to delete %d ImportQueue items (attempt %d/%d): %s",
+                    len(queue_ids),
+                    attempt + 1,
+                    max_retries,
+                    e,
+                )
+                await asyncio.sleep(0.5 * (attempt + 1))
+            else:
+                logger.error(
+                    "❌ [Sim] Exhausted retries deleting %d ImportQueue items %s: %s",
+                    len(queue_ids),
+                    queue_ids,
+                    e,
+                    exc_info=True,
+                )
+    return False
+
+
+async def process_import_queue_batch(app_state_broadcast_queue) -> int:
+    """Process one batch of ready ImportQueue items without holding DB locks across sleeps."""
+    now = time.time()
+    op_threads_map: Dict[str, str] = {}
+    task_refs: Dict[str, set] = {}
+    parsed_batch: List[Dict[str, Any]] = []
+    all_replacements: Dict[Tuple[str, str], int] = {}
+
+    # Phase 1: short read-only snapshot; close connection before creating posts or sleeping.
+    async with get_db_connection() as conn:
+        async with conn.execute(
+            """
+            SELECT id, task_id, board_id, original_post_num, reply_to_original, 
+                   content, author_id, stream, is_op, thread_title 
+            FROM ImportQueue 
+            WHERE publish_at <= ? 
+            ORDER BY publish_at ASC, original_post_num ASC 
+            LIMIT 10
+        """,
+            (now,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+
+        if not rows:
+            return 0
+
+        non_op_task_ids = list({row[1] for row in rows if not row[8]})
+        if non_op_task_ids:
+            q_op = """
+                SELECT task_id, real_post_num
+                FROM ImportRefMap
+                WHERE rowid IN (
+                    SELECT MIN(rowid)
+                    FROM ImportRefMap
+                    WHERE task_id IN (SELECT value FROM json_each(?))
+                    GROUP BY task_id
+                )
+            """
+            async with conn.execute(q_op, (json.dumps(non_op_task_ids),)) as cur_op:
+                async for t_row in cur_op:
+                    op_threads_map[t_row[0]] = str(t_row[1])
+
+        for row in rows:
+            (
+                q_id,
+                task_id,
+                board_id,
+                orig_num,
+                reply_to_orig,
+                content_str,
+                author_id,
+                stream,
+                is_op,
+                title,
+            ) = row
+
+            try:
+                content = json.loads(content_str)
+                text = content.get("text", "")
+            except Exception as e:
+                parsed_batch.append({
+                    "row": row,
+                    "content": None,
+                    "text": "",
+                    "refs": [],
+                    "error": e,
+                })
+                continue
+
+            refs = re.findall(r"(?:>>|&gt;&gt;)(\d+)", text)
+            if refs or reply_to_orig not in (None, "", 0, "0"):
+                task_refs.setdefault(task_id, set()).update(refs)
+                if reply_to_orig not in (None, "", 0, "0"):
+                    task_refs[task_id].add(str(reply_to_orig))
+
+            parsed_batch.append({
+                "row": row,
+                "content": content,
+                "text": text,
+                "refs": refs,
+                "error": None,
+            })
+
+        if task_refs:
+            for t_id, t_refs in task_refs.items():
+                refs_json = json.dumps(list(t_refs))
+                q_map = (
+                    "SELECT original_post_num, real_post_num "
+                    "FROM ImportRefMap, json_each(?) "
+                    "WHERE task_id = ? AND original_post_num = CAST(json_each.value AS TEXT)"
+                )
+                async with conn.execute(q_map, [refs_json, t_id]) as map_cur:
+                    async for m_row in map_cur:
+                        all_replacements[(t_id, str(m_row[0]))] = m_row[1]
+
+    # Phase 2: publish items without holding an open DB connection or write lock across sleeps.
+    processed_ids: List[int] = []
+    failed_ids: List[int] = []
+
+    for item in parsed_batch:
+        row = item["row"]
+        (
+            q_id,
+            task_id,
+            board_id,
+            orig_num,
+            reply_to_orig,
+            content_str,
+            author_id,
+            stream,
+            is_op,
+            title,
+        ) = row
+
+        try:
+            if item["error"]:
+                raise item["error"]
+
+            content = item["content"]
+            text = item["text"]
+
+            # Map all known original IDs for this task, not just IDs matched in post text.
+            replacements: Dict[str, int] = {
+                orig_id: real_id
+                for (t_id, orig_id), real_id in all_replacements.items()
+                if t_id == task_id
+            }
+            real_reply_to: Optional[int] = None
+
+            if replacements:
+
+                def _sim_id_replacer(match):
+                    oid = match.group(1)
+                    if oid in replacements:
+                        return f">>{replacements[oid]}"
+                    return match.group(0)
+
+                text = RE_LINK_REF.sub(_sim_id_replacer, text)
+
+            content["text"] = text
+
+            if reply_to_orig not in (None, "", 0, "0"):
+                reply_key = str(reply_to_orig)
+                if reply_key in replacements:
+                    real_reply_to = replacements[reply_key]
+
+            final_thread_id_db = None
+            if not is_op:
+                final_thread_id_db = op_threads_map.get(task_id)
+
+            post_mode = "new_thread" if is_op else "reply"
+            new_post_num = await create_post(
+                author_id=author_id,
+                board_id=board_id,
+                content=content,
+                timestamp=time.time(),
+                reply_to=real_reply_to,
+                is_from_site=True,
+                post_mode=post_mode,
+                stream=stream,
+                thread_id_from_bot=final_thread_id_db,
+            )
+
+            if new_post_num:
+                if is_op:
+                    await create_thread_entry(
+                        new_post_num,
+                        board_id,
+                        author_id,
+                        title or "Imported",
+                        time.time(),
+                        stream=stream,
+                    )
+                elif final_thread_id_db:
+                    await update_thread_last_updated(
+                        int(final_thread_id_db), time.time()
+                    )
+                await process_backlinks(
+                    new_post_num, content["text"], real_reply_to
+                )
+
+                async with db_lock, get_db_connection() as ref_conn:
+                    await ref_conn.execute(
+                        "INSERT OR IGNORE INTO ImportRefMap (task_id, original_post_num, real_post_num) VALUES (?, ?, ?)",
+                        (task_id, str(orig_num), new_post_num),
+                    )
+                    await ref_conn.commit()
+                all_replacements[(task_id, str(orig_num))] = new_post_num
+                if is_op:
+                    op_threads_map.setdefault(task_id, str(new_post_num))
+                processed_ids.append(q_id)
+
+                if app_state_broadcast_queue:
+                    bp = await get_post_for_broadcast(new_post_num)
+                    if bp:
+                        await app_state_broadcast_queue.put(bp)
+
+                logger.info(
+                    f"🎭 [Sim] Published #{new_post_num} (was {orig_num}) on /{board_id}/"
+                )
+
+                await asyncio.sleep(random.uniform(0.5, 2.5))
+
+            else:
+                logger.error(
+                    f"❌ [Sim] Failed to create post for queue item {q_id}"
+                )
+                logger.critical(
+                    f"CRITICAL [DLQ]: Failed to create post for ImportQueue item {q_id} (task_id={task_id}, orig_num={orig_num})"
+                )
+                failed_ids.append(q_id)
+
+        except Exception as e:
+            logger.error(
+                f"❌ [Sim] Exception while processing ImportQueue item {q_id}: {e}",
+                exc_info=True,
+            )
+            logger.critical(
+                f"CRITICAL [DLQ]: ImportQueue item {q_id} failed with exception: {e}"
+            )
+            failed_ids.append(q_id)
+
+    all_done_ids = processed_ids + failed_ids
+    if all_done_ids:
+        await _delete_import_queue_ids(all_done_ids)
+    return len(all_done_ids)
+
+
 async def process_import_queue(app_state_broadcast_queue):
     while True:
         try:
-            now = time.time()
-            async with get_db_connection() as conn:
-                async with conn.execute(
-                    """
-                    SELECT id, task_id, board_id, original_post_num, reply_to_original, 
-                           content, author_id, stream, is_op, thread_title 
-                    FROM ImportQueue 
-                    WHERE publish_at <= ? 
-                    ORDER BY publish_at ASC, original_post_num ASC 
-                    LIMIT 10
-                """,
-                    (now,),
-                ) as cursor:
-                    rows = await cursor.fetchall()
-
-                if not rows:
-                    await asyncio.sleep(5)
-                    continue
-
-
-                non_op_task_ids = list({row[1] for row in rows if not row[8]})
-                op_threads_map = {}
-                if non_op_task_ids:
-                    q_op = """
-                        SELECT task_id, real_post_num
-                        FROM ImportRefMap
-                        WHERE rowid IN (
-                            SELECT MIN(rowid)
-                            FROM ImportRefMap
-                            WHERE task_id IN (SELECT value FROM json_each(?))
-                            GROUP BY task_id
-                        )
-                    """
-                    async with conn.execute(q_op, (json.dumps(non_op_task_ids),)) as cur_op:
-                        async for t_row in cur_op:
-                            op_threads_map[t_row[0]] = str(t_row[1])
-
-                processed_ids = []
-                failed_ids = []
-
-                # Pre-fetch all replacements for the current batch
-                task_refs = {}
-                parsed_batch = []
-                for row in rows:
-                    (
-                        q_id,
-                        task_id,
-                        board_id,
-                        orig_num,
-                        reply_to_orig,
-                        content_str,
-                        author_id,
-                        stream,
-                        is_op,
-                        title,
-                    ) = row
-
-                    try:
-                        content = json.loads(content_str)
-                        text = content.get("text", "")
-                    except Exception as e:
-                        # If parsing fails or content is not a dict, we don't fetch refs.
-                        # We will re-raise or handle this in the main loop to preserve original error handling.
-                        parsed_batch.append({
-                            "row": row,
-                            "content": None,
-                            "text": "",
-                            "refs": [],
-                            "error": e
-                        })
-                        continue
-
-                    refs = re.findall(r"(?:>>|&gt;&gt;)(\d+)", text)
-                    if refs:
-                        if task_id not in task_refs:
-                            task_refs[task_id] = set()
-                        task_refs[task_id].update(refs)
-
-                    parsed_batch.append({
-                        "row": row,
-                        "content": content,
-                        "text": text,
-                        "refs": refs,
-                        "error": None
-                    })
-
-                all_replacements = {}
-                if task_refs:
-                    for t_id, t_refs in task_refs.items():
-                        refs_json = json.dumps(list(t_refs))
-                        q_map = "SELECT original_post_num, real_post_num FROM ImportRefMap, json_each(?) WHERE task_id = ? AND original_post_num = json_each.value"
-                        async with conn.execute(q_map, [refs_json, t_id]) as map_cur:
-                            async for m_row in map_cur:
-                                all_replacements[(t_id, str(m_row[0]))] = m_row[1]
-
-                for item in parsed_batch:
-                    row = item["row"]
-                    (
-                        q_id,
-                        task_id,
-                        board_id,
-                        orig_num,
-                        reply_to_orig,
-                        content_str,
-                        author_id,
-                        stream,
-                        is_op,
-                        title,
-                    ) = row
-
-                    try:
-                        # Re-raise any error caught during pre-parsing to preserve original behavior
-                        if item["error"]:
-                            raise item["error"]
-
-                        content = item["content"]
-                        text = item["text"]
-                        refs = item["refs"]
-
-                        replacements = {}
-                        real_reply_to = None
-
-                        if refs:
-                            for ref in refs:
-                                key = (task_id, ref)
-                                if key in all_replacements:
-                                    replacements[ref] = all_replacements[key]
-
-                        if replacements:
-
-                            def _sim_id_replacer(match):
-                                oid = match.group(1)
-                                if oid in replacements:
-                                    return f">>{replacements[oid]}"
-                                return match.group(0)
-
-                            text = RE_LINK_REF.sub(_sim_id_replacer, text)
-
-                        content["text"] = text
-
-                        if reply_to_orig and reply_to_orig in replacements:
-                            real_reply_to = replacements[reply_to_orig]
-
-                        final_thread_id_db = None
-                        if not is_op:
-                            final_thread_id_db = op_threads_map.get(task_id)
-
-                        post_mode = "new_thread" if is_op else "reply"
-                        new_post_num = await create_post(
-                            author_id=author_id,
-                            board_id=board_id,
-                            content=content,
-                            timestamp=time.time(),
-                            reply_to=real_reply_to,
-                            is_from_site=True,
-                            post_mode=post_mode,
-                            stream=stream,
-                            thread_id_from_bot=final_thread_id_db,
-                        )
-
-                        if new_post_num:
-                            if is_op:
-                                await create_thread_entry(
-                                    new_post_num,
-                                    board_id,
-                                    author_id,
-                                    title or "Imported",
-                                    time.time(),
-                                    stream=stream,
-                                )
-                            elif final_thread_id_db:
-                                await update_thread_last_updated(
-                                    int(final_thread_id_db), time.time()
-                                )
-                            await process_backlinks(
-                                new_post_num, content["text"], real_reply_to
-                            )
-
-                            async with db_lock:
-                                await conn.execute(
-                                    "INSERT INTO ImportRefMap (task_id, original_post_num, real_post_num) VALUES (?, ?, ?)",
-                                    (task_id, orig_num, new_post_num),
-                                )
-                                await conn.commit()
-                            processed_ids.append(q_id)
-
-                            if app_state_broadcast_queue:
-                                bp = await get_post_for_broadcast(new_post_num)
-                                if bp:
-                                    await app_state_broadcast_queue.put(bp)
-
-                            logger.info(
-                                f"🎭 [Sim] Published #{new_post_num} (was {orig_num}) on /{board_id}/"
-                            )
-
-                            await asyncio.sleep(random.uniform(0.5, 2.5))
-
-                        else:
-                            logger.error(
-                                f"❌ [Sim] Failed to create post for queue item {q_id}"
-                            )
-                            logger.critical(
-                                f"CRITICAL [DLQ]: Failed to create post for ImportQueue item {q_id} (task_id={task_id}, orig_num={orig_num})"
-                            )
-                            failed_ids.append(q_id)
-
-                    except Exception as e:
-                        logger.error(
-                            f"❌ [Sim] Exception while processing ImportQueue item {q_id}: {e}",
-                            exc_info=True,
-                        )
-                        logger.critical(
-                            f"CRITICAL [DLQ]: ImportQueue item {q_id} failed with exception: {e}"
-                        )
-                        failed_ids.append(q_id)
-
-                all_done_ids = processed_ids + failed_ids
-                if all_done_ids:
-                    try:
-                        async with db_lock:
-                            placeholders = ",".join(["?"] * len(all_done_ids))
-                            await conn.execute(
-                                f"DELETE FROM ImportQueue WHERE id IN ({placeholders})",
-                                all_done_ids,
-                            )
-                            await conn.commit()
-                    except Exception:
-                        pass
-
-        except Exception:
+            handled = await process_import_queue_batch(app_state_broadcast_queue)
+            if handled == 0:
+                await asyncio.sleep(5)
+        except Exception as e:
+            logger.error(
+                f"❌ [Sim] Import queue loop error: {e}",
+                exc_info=True,
+            )
             await asyncio.sleep(10)

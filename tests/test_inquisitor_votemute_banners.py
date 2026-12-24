@@ -54,7 +54,7 @@ async def test_chaos_voting_concurrency_and_alternations(isolated_test_db):
     Simulate 50 simultaneous votes for the same post, including rapid alternations of 'yes' and 'no' buttons.
     VERIFY:
     - Atomic tallying (no votes lost or double-counted, exact sync between Votemutes and VotemuteVotes).
-    - Exactly 1 execution of the unbribable iron mute if threshold (5) is reached.
+    - Exactly 1 execution of the unbribable iron mute if threshold (3) is reached.
     - Zero deadlock under votemute_lock (LazyLock) within bounded time limit.
     """
     db = isolated_test_db
@@ -77,8 +77,9 @@ async def test_chaos_voting_concurrency_and_alternations(isolated_test_db):
         await seed_eligible_voter(db, v, board_id=board_id)
 
     # Phase 1: Rapid button alternations before quorum is reached
-    # 4 voters rapidly switch back and forth: yes -> no -> yes -> no
-    alternator_voters = voter_ids[:4]
+    # (VOTES_REQUIRED - 1) voters rapidly switch back and forth: yes -> no -> yes -> no
+    alternators_count = votemute_engine.VOTES_REQUIRED - 1
+    alternator_voters = voter_ids[:alternators_count]
     async def alternate_voter(vid: int):
         # 4 toggles each: yes -> no -> yes -> no
         for v_type in ["yes", "no", "yes", "no"]:
@@ -98,20 +99,20 @@ async def test_chaos_voting_concurrency_and_alternations(isolated_test_db):
     )
 
     # Verify atomic tallying after alternations:
-    # All 4 alternators ended on "no", so yes_votes == 0, no_votes == 4
+    # All alternator voters ended on "no", so yes_votes == 0, no_votes == alternators_count
     vm_key = votemute_engine.generate_votemute_key(target_id, post_num)
     async with db.execute("SELECT yes_votes, no_votes, status FROM Votemutes WHERE vote_id = ?", (vm_key,)) as cur:
         row = await cur.fetchone()
         assert row is not None, "Votemutes row must exist"
         assert row[0] == 0, f"Expected yes_votes=0, got {row[0]}"
-        assert row[1] == 4, f"Expected no_votes=4, got {row[1]}"
+        assert row[1] == alternators_count, f"Expected no_votes={alternators_count}, got {row[1]}"
         assert row[2] == "active", "Session must remain active"
 
-    # Verify VotemuteVotes table consistency: exactly 4 rows, all 'no'
+    # Verify VotemuteVotes table consistency: exact count of 'no' rows
     async with db.execute("SELECT vote_type, COUNT(*) FROM VotemuteVotes WHERE vote_id = ? GROUP BY vote_type", (vm_key,)) as cur:
         rows = await cur.fetchall()
         tally_map = dict(rows)
-        assert tally_map.get("no") == 4
+        assert tally_map.get("no") == alternators_count
         assert tally_map.get("yes") is None
 
     # Phase 2: Extreme burst: remaining 46 voters + 4 alternators all switch/vote "yes" at the exact same millisecond
@@ -131,7 +132,7 @@ async def test_chaos_voting_concurrency_and_alternations(isolated_test_db):
             timeout=10.0,
         )
 
-    # Exactly 1 voter crosses threshold 5 and triggers the verdict!
+    # Exactly 1 voter crosses threshold and triggers the verdict!
     executed_results = [r for r in results if r[0] is True and r[3] is True]
     assert len(executed_results) == 1, (
         f"Exactly 1 caller must trigger execution! Found {len(executed_results)}"
@@ -152,7 +153,7 @@ async def test_chaos_voting_concurrency_and_alternations(isolated_test_db):
     async with db.execute("SELECT status, yes_votes FROM Votemutes WHERE vote_id = ?", (vm_key,)) as cur:
         final_row = await cur.fetchone()
         assert final_row[0] == "executed"
-        assert final_row[1] == 5
+        assert final_row[1] == votemute_engine.VOTES_REQUIRED
 
 
 # ============================================================================

@@ -23,6 +23,7 @@ from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from common.db_pool import get_pool
 from common.database import get_user_global_balance
 from common.anon_identity import get_anon_id, generate_anon_name
+from common.task_manager import spawn_task
 from whale_economy_engine import (
     ensure_auction_schema,
     create_auction,
@@ -171,7 +172,7 @@ def format_outbid_notification(
 
     return (
         f"🔔 <b>ВНИМАНИЕ! ТВОЮ СТАВКУ ПЕРЕБИЛИ!</b>\n\n"
-        f"🏛️ <b>Аукцион:</b> #{auction_id} ({lot_title})\n"
+        f"🏛️ <b>Аукцион:</b> #{auction_id} ({html.escape(str(lot_title))})\n"
         f"👤 <b>Новый лидер:</b> {clean_leader}\n"
         f"⚡ <b>Новая ставка:</b> {format_shekels(new_bid)}\n\n"
         f"💰 <b>Возврат депозита:</b> Твоя заблокированная ставка {format_shekels(refunded_amount)} "
@@ -497,7 +498,7 @@ async def cmd_auction(message: types.Message, board_id: str | None = None, **kwa
             return
         res = await cancel_auction(db, auc_id)
         if not res.get("ok"):
-            await message.reply(f"❌ Ошибка отмены аукциона: {res.get('error')}")
+            await message.reply(f"❌ Ошибка отмены аукциона: {html.escape(str(res.get('error')))}")
             return
         ref_txt = f"\nЛидеру <b>{generate_anon_name(res.get('refunded_to'))}</b> возвращено {res.get('refunded_amount'):,.0f} ₪ из эскроу." if res.get("refunded_to") else ""
         await message.reply(f"🛑 <b>Аукцион #{auc_id} успешно отменен!</b>{ref_txt}")
@@ -505,6 +506,11 @@ async def cmd_auction(message: types.Message, board_id: str | None = None, **kwa
 
     # /auction create <lot_type> <start_price> <min_step> <duration_hours> <title>
     if len(parts) >= 6 and parts[1].lower() == "create":
+        from common.config import ADMIN_IDS
+        user_id = message.from_user.id if message.from_user else 0
+        if user_id not in ADMIN_IDS:
+            await message.reply("❌ Создавать аукционы могут только администраторы.")
+            return
         lot_type = parts[2].lower().strip()
         if lot_type not in ("custom_role", "board_pin", "custom_badge"):
             await message.reply(
@@ -523,7 +529,7 @@ async def cmd_auction(message: types.Message, board_id: str | None = None, **kwa
                 raise ValueError("Параметры вне допустимого диапазона (мин. цена 1 ₪, мин. шаг 1 ₪, длительность от 0.02 до 720 ч).")
         except ValueError as err_val:
             await message.reply(
-                f"❌ Неверные параметры: {err_val}\n"
+                f"❌ Неверные параметры: {html.escape(str(err_val))}\n"
                 "Формат: <code>/auction create &lt;lot_type&gt; &lt;start_price&gt; &lt;min_step&gt; &lt;duration_hours&gt; &lt;title&gt;</code>"
             )
             return
@@ -533,12 +539,14 @@ async def cmd_auction(message: types.Message, board_id: str | None = None, **kwa
                 db, lot_type, title, f"Аукционный лот: {title}", start_price, min_step, duration_sec, board_id
             )
         except ValueError as err_create:
-            await message.reply(f"❌ Ошибка создания аукциона: {err_create}")
+            await message.reply(f"❌ Ошибка создания аукциона: {html.escape(str(err_create))}")
             return
 
+        safe_title = html.escape(str(title))
+        safe_lot_type = html.escape(str(lot_type))
         await message.reply(
             f"🏛️ <b>Аукцион #{auc_id} успешно создан!</b>\n\n"
-            f"📦 <b>Лот:</b> {title} ({lot_type})\n"
+            f"📦 <b>Лот:</b> {safe_title} ({safe_lot_type})\n"
             f"💰 <b>Стартовая цена:</b> {int(start_price):,} ₪\n"
             f"⚡ <b>Мин. шаг:</b> +{int(min_step):,} ₪\n"
             f"⏳ <b>Длительность:</b> {duration_hours} ч.\n\n"
@@ -836,7 +844,7 @@ async def cmd_whale_safe(message: types.Message, board_id: str | None = None, **
     if "ЛОХ" not in tier_upper and "ТРОЛЛИНГ" not in tier_upper:
         try:
             from event_push_engine import push_whale_drop
-            asyncio.create_task(push_whale_drop(
+            spawn_task(push_whale_drop(
                 bot=message.bot,
                 board_id=board_id,
                 winner_anon_id=get_anon_id(user_id),
@@ -850,7 +858,7 @@ async def cmd_whale_safe(message: types.Message, board_id: str | None = None, **
 
         try:
             from news_channel_publisher import publish_whale_safe_rare_drop
-            asyncio.create_task(publish_whale_safe_rare_drop(
+            spawn_task(publish_whale_safe_rare_drop(
                 bot=message.bot,
                 user_id=user_id,
                 tier_name=res['tier'],
@@ -904,10 +912,26 @@ async def cmd_raid_oligarch(message: types.Message, board_id: str | None = None,
             except ValueError:
                 provided_voters = []
 
+    # Enforce caller mute and self-isolation guards for both direct and lobby raids
+    from common.database import is_shadow_muted as check_db_shadow_muted
+    from common.bot_helpers import check_user_is_muted
+    if await check_db_shadow_muted(user_id, board_id, db=db) or await check_user_is_muted(db, user_id, board_id):
+        await message.reply("🔇 Замученным нельзя участвовать в рейдах ОБЭП.")
+        return
+
+    try:
+        async with db.execute("SELECT COALESCE(is_isolated, 0) FROM Users WHERE user_id = ?", (user_id,)) as iso_c:
+            iso_row = await iso_c.fetchone()
+            if iso_row and iso_row[0]:
+                await message.reply("🧘 Вы находитесь в режиме самоизоляции. Участие в рейдах ОБЭП заблокировано.", parse_mode="HTML")
+                return
+    except Exception:
+        pass
+
     if len(provided_voters) >= 5:
         res = await execute_oligarch_raid(db, provided_voters, target_id, board_id)
         if not res.get("ok"):
-            await message.reply(f"❌ <b>Рейд не удался:</b> {res.get('error')}")
+            await message.reply(f"❌ <b>Рейд не удался:</b> {html.escape(str(res.get('error')))}")
             return
 
         from common.anon_identity import generate_anon_name
@@ -930,11 +954,12 @@ async def cmd_raid_oligarch(message: types.Message, board_id: str | None = None,
     # Proletarian qualification check for initiator
     is_ok, reason = await check_raid_proletarian(db, user_id)
     if not is_ok:
-        await message.reply(f"❌ <b>Ты не можешь объявить рейд ОБЭП!</b>\n{reason}", parse_mode="HTML")
+        await message.reply(f"❌ <b>Ты не можешь объявить рейд ОБЭП!</b>\n{html.escape(str(reason))}", parse_mode="HTML")
         return
 
-    # Check active raid in this chat
+    # Check active raid in this chat and create lobby atomically under _raid_lock
     now_ts = time.time()
+    raid_id = uuid.uuid4().hex[:8]
     async with _raid_lock:
         for r_id, r_info in list(_ACTIVE_RAIDS.items()):
             if r_info.get("chat_id") == message.chat.id and (now_ts - r_info.get("created_at", 0) < 600):
@@ -942,15 +967,14 @@ async def cmd_raid_oligarch(message: types.Message, board_id: str | None = None,
                 await message.reply(f"⚠️ В этом чате уже идет сбор рабочего рейда ОБЭП ({cnt}/5)! Присоединяйся к нему по кнопке выше.")
                 return
 
-    # Interactive Raid Lobby
-    raid_id = uuid.uuid4().hex[:8]
-    _ACTIVE_RAIDS[raid_id] = {
-        "voters": [user_id],
-        "target_id": target_id,
-        "board_id": board_id,
-        "created_at": time.time(),
-        "chat_id": message.chat.id,
-    }
+        # Interactive Raid Lobby
+        _ACTIVE_RAIDS[raid_id] = {
+            "voters": [user_id],
+            "target_id": target_id,
+            "board_id": board_id,
+            "created_at": now_ts,
+            "chat_id": message.chat.id,
+        }
 
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🚩 Вступить в рейд ОБЭП (1/5)", callback_data=f"raid_join_{raid_id}")]
@@ -979,7 +1003,7 @@ async def cmd_raid_oligarch(message: types.Message, board_id: str | None = None,
             oligarch_bal = int(await _get_bal(db_push, target_id))
         oligarch_anon = get_anon_id(target_id) if target_id else "???"
         potential_loot = min(int(oligarch_bal * 0.10 * 0.30), 60000)
-        asyncio.create_task(push_raid_oligarch(
+        spawn_task(push_raid_oligarch(
             bot=message.bot,
             board_id=board_id,
             oligarch_anon_id=oligarch_anon,
@@ -1163,7 +1187,7 @@ async def cb_raid_join(callback: types.CallbackQuery):
             from event_push_engine import push_raid_success
             from common.anon_identity import get_anon_id
             target_anon = get_anon_id(res["target_id"])
-            asyncio.create_task(push_raid_success(
+            spawn_task(push_raid_success(
                 bot=callback.bot,
                 board_id=raid["board_id"],
                 target_anon_id=target_anon,
@@ -1176,7 +1200,7 @@ async def cb_raid_join(callback: types.CallbackQuery):
         # Публикация новости о раскулачивании в «Тгач Новости»
         try:
             from news_channel_publisher import publish_oligarch_raid_news
-            asyncio.create_task(publish_oligarch_raid_news(
+            spawn_task(publish_oligarch_raid_news(
                 bot=callback.bot,
                 user_id=res["target_id"],
                 tax_amount=int(res["confiscated"]),

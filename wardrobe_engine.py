@@ -1252,10 +1252,13 @@ def apply_armor_durability_hit(
 def calculate_item_repair_cost(
     item_id: str,
     current_durability: float,
-    user_balance: float = 0.0
+    user_balance: float = 0.0,
+    is_fraction: bool = False,
 ) -> int:
     """
     Рассчитывает стоимость ремонта предмета гардероба.
+    По умолчанию current_durability задается в процентах 0.0..100.0 (единый масштаб wardrobe_engine).
+    Для дробной шкалы 0.0..1.0 передавайте is_fraction=True.
     Стоимость масштабируется от базовой цены предмета и недостающей прочности.
     Для состоятельных пользователей добавляется небольшой налог на ремонт
     (int(user_balance * 0.002), max 10,000 ₪), создавая активный sink валюты.
@@ -1264,18 +1267,21 @@ def calculate_item_repair_cost(
     base_price = int(item.get("price", 100))
 
     if current_durability is None:
-        cur_dur = 100.0
+        cur_dur = 1.0 if is_fraction else 100.0
     else:
         try:
             cur_dur = float(current_durability)
+            if math.isnan(cur_dur) or math.isinf(cur_dur):
+                cur_dur = 1.0 if is_fraction else 100.0
         except (ValueError, TypeError):
-            cur_dur = 100.0
-    cur_dur = max(0.0, min(100.0, cur_dur))
+            cur_dur = 1.0 if is_fraction else 100.0
 
-    if cur_dur > 1.0:
-        missing_ratio = max(0.0, min(1.0, (100.0 - cur_dur) / 100.0))
-    else:
+    if is_fraction:
+        cur_dur = max(0.0, min(1.0, cur_dur))
         missing_ratio = max(0.0, min(1.0, 1.0 - cur_dur))
+    else:
+        cur_dur = max(0.0, min(100.0, cur_dur))
+        missing_ratio = max(0.0, min(1.0, (100.0 - cur_dur) / 100.0))
 
     if missing_ratio <= 0.0001:
         return 0

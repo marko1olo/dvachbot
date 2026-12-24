@@ -316,7 +316,7 @@
             <a href="#" id="ri-link-btn" target="_blank">🔗 В тред</a>
         </div>
     </div>
-    <script src="/static/js/main.min.js?v=10.3"></script>
+    <script src="/static/js/main.min.js?v={{ static_version }}"></script>
     <div class="modal-overlay" id="modal-overlay" style="display: none;"></div>
     <div id="filter-modal" class="filter-modal">
         <div class="filter-content">
@@ -376,6 +376,11 @@
             document.getElementById('filter-modal').style.display = 'none';
             
             if (window.ImageRouletteManager) {
+                if (window.ImageRouletteManager._skipTimer) {
+                    clearTimeout(window.ImageRouletteManager._skipTimer);
+                    window.ImageRouletteManager._skipTimer = null;
+                }
+                window.ImageRouletteManager.errorCount = 0;
                 window.ImageRouletteManager.isLoading = false;
                 window.ImageRouletteManager.isPreloading = false;
                 window.ImageRouletteManager.preloadBuffer = [];

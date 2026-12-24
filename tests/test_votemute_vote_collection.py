@@ -68,9 +68,11 @@ async def test_votemute_vote_collection_and_increment(isolated_test_db):
     voter_2_id = 778899
     token = votemute_engine.get_votemute_callback_token(target_id, post_num)
 
-    mock_msg = AsyncMock()
+    mock_msg = AsyncMock(spec=Message)
     mock_msg.caption = None
     mock_msg.photo = None
+    mock_msg.chat = MagicMock(id=100)
+    mock_msg.message_id = 999
     mock_msg.edit_text = AsyncMock()
 
     mock_cb = AsyncMock()
@@ -87,11 +89,11 @@ async def test_votemute_vote_collection_and_increment(isolated_test_db):
     # Проверяем, что голос принят
     mock_cb.answer.assert_called()
     assert "голос учтен" in mock_cb.answer.call_args[0][0]
-    assert "[2/5]" in mock_cb.answer.call_args[0][0]
+    assert "[2/3]" in mock_cb.answer.call_args[0][0]
 
     # Проверяем, что карточка была обновлена
     mock_msg.edit_text.assert_called_once()
-    assert "[2/5]" in mock_msg.edit_text.call_args[1]["reply_markup"].inline_keyboard[0][0].text
+    assert "[2/3]" in mock_msg.edit_text.call_args[1]["reply_markup"].inline_keyboard[0][0].text
 
     # Повторный клик тем же пользователем -> отказ с сообщением о дубликате
     mock_cb.reset_mock()
@@ -132,9 +134,11 @@ async def test_votemute_db_recovery_after_bot_restart(isolated_test_db):
     # Клик нового пользователя после рестарта должен восстановить сессию и засчитать голос
     await seed_voter_activity(db, 991122, board_id=board_id)
     new_voter = 991122
-    mock_msg = AsyncMock()
+    mock_msg = AsyncMock(spec=Message)
     mock_msg.caption = "Баннер воте-мута"
     mock_msg.photo = [MagicMock()]
+    mock_msg.chat = MagicMock(id=100)
+    mock_msg.message_id = 1000
     mock_msg.edit_caption = AsyncMock()
 
     mock_cb = AsyncMock()
@@ -244,7 +248,7 @@ async def test_votemute_dual_voting_and_vote_switching(isolated_test_db):
     cb_1 = AsyncMock()
     cb_1.data = f"vm_vote:yes:{token}"
     cb_1.from_user = MagicMock(id=voter_1)
-    cb_1.message = AsyncMock(caption=None, photo=None, edit_text=AsyncMock())
+    cb_1.message = AsyncMock(spec=Message, caption=None, photo=None, chat=MagicMock(id=100), message_id=1001, edit_text=AsyncMock())
     cb_1.bot = AsyncMock()
     cb_1.answer = AsyncMock()
 
@@ -254,7 +258,7 @@ async def test_votemute_dual_voting_and_vote_switching(isolated_test_db):
     assert "голос учтен" in cb_1.answer.call_args[0][0]
     # Кнопки должны содержать счетчики
     kb = cb_1.message.edit_text.call_args[1]["reply_markup"].inline_keyboard
-    assert "[1/5]" in kb[0][0].text
+    assert "[1/3]" in kb[0][0].text
     assert "[0]" in kb[0][1].text
 
     # Voter 2 голосует ПРОТИВ
@@ -262,7 +266,7 @@ async def test_votemute_dual_voting_and_vote_switching(isolated_test_db):
     cb_2 = AsyncMock()
     cb_2.data = f"vm_vote:no:{token}"
     cb_2.from_user = MagicMock(id=voter_2)
-    cb_2.message = AsyncMock(caption=None, photo=None, edit_text=AsyncMock())
+    cb_2.message = AsyncMock(spec=Message, caption=None, photo=None, chat=MagicMock(id=100), message_id=1001, edit_text=AsyncMock())
     cb_2.bot = AsyncMock()
     cb_2.answer = AsyncMock()
 
@@ -270,7 +274,7 @@ async def test_votemute_dual_voting_and_vote_switching(isolated_test_db):
         await votemute_engine.callback_votemute_vote(cb_2, board_id=board_id)
 
     kb2 = cb_2.message.edit_text.call_args[1]["reply_markup"].inline_keyboard
-    assert "[1/5]" in kb2[0][0].text
+    assert "[1/3]" in kb2[0][0].text
     assert "[1]" in kb2[0][1].text
 
     # Voter 1 переключает свой голос с ЗА на ПРОТИВ
@@ -282,7 +286,7 @@ async def test_votemute_dual_voting_and_vote_switching(isolated_test_db):
     assert "голос изменен" in cb_1.answer.call_args[0][0]
     kb3 = cb_1.message.edit_text.call_args[1]["reply_markup"].inline_keyboard
     # Теперь YES = 0, NO = 2
-    assert "[0/5]" in kb3[0][0].text
+    assert "[0/3]" in kb3[0][0].text
     assert "[2]" in kb3[0][1].text
 
     # Повторный клик ПРОТИВ от Voter 1 -> отказ
@@ -311,9 +315,9 @@ async def test_votemute_acquittal_when_no_quorum_reached(isolated_test_db):
     votemute_engine.active_votemutes.clear()
     await seed_voter_activity(db, *range(7001, 7006), board_id=board_id)
 
-    # 5 анонов голосуют ПРОТИВ мута
+    # 3 анона голосуют ПРОТИВ мута
     with patch("votemute_engine.get_pool", return_value=db):
-        for v_id in range(7001, 7006):
+        for v_id in range(7001, 7004):
             ok, msg, yes_votes, executed = await votemute_engine.start_or_add_vote(
                 board_id=board_id,
                 target_id=target_id,
@@ -329,9 +333,51 @@ async def test_votemute_acquittal_when_no_quorum_reached(isolated_test_db):
     async with db.execute("SELECT status, no_votes, yes_votes FROM Votemutes WHERE target_id = ?", (target_id,)) as cur:
         row = await cur.fetchone()
         assert row[0] == "rejected"
-        assert row[1] == 5
+        assert row[1] == 3
         assert row[2] == 0
 
     # Проверяем, что мут НЕ был наложен
     is_muted, _ = await votemute_engine.check_user_unbribable_mute(target_id, board_id)
     assert is_muted is False
+
+
+@pytest.mark.asyncio
+async def test_cmd_votemute_ignores_in_memory_shadow_mute(isolated_test_db):
+    from datetime import datetime, timedelta, UTC
+    from unittest.mock import AsyncMock, MagicMock, patch
+    import time
+    import votemute_engine
+    from shared_state import board_data
+
+    db = isolated_test_db
+    voter_id = 930001
+    target_id = 930002
+    board_id = "b"
+    target_post_num = 830002
+
+    await db.execute(
+        "INSERT INTO Posts (post_num, board_id, author_id, content, timestamp) VALUES (?, ?, ?, ?, ?)",
+        (target_post_num, board_id, target_id, '{"type":"text","text":"Target post"}', time.time()),
+    )
+    await db.commit()
+
+    board_data.setdefault(board_id, {})
+    board_data[board_id].setdefault("shadow_mutes", {})[voter_id] = datetime.now(UTC) + timedelta(minutes=15)
+
+    msg = AsyncMock()
+    msg.from_user.id = voter_id
+    msg.from_user.username = "shadow_voter"
+    msg.text = f"/votemute >>{target_post_num}"
+    msg.reply_to_message = None
+    msg.answer = AsyncMock()
+    msg.reply = AsyncMock()
+    msg.bot = AsyncMock()
+
+    try:
+        with patch.object(votemute_engine, "start_or_add_vote", new_callable=AsyncMock):
+            await votemute_engine.cmd_votemute(msg, board_id)
+        all_texts = [c[0][0] for c in msg.answer.call_args_list if c[0]] + [c[0][0] for c in msg.reply.call_args_list if c[0]]
+        for txt in all_texts:
+            assert "замученным" not in txt.lower(), f"cmd_votemute leaked shadowmute: {txt}"
+    finally:
+        board_data[board_id].get("shadow_mutes", {}).pop(voter_id, None)

@@ -119,17 +119,31 @@ def upload_folder_sync(folder, token, repo):
 
     return False
 
+def _sanitize_download_filename(fname_db: str | None) -> str | None:
+    """Sanitize a DB-provided filename to block path traversal and null bytes."""
+    if not fname_db or not isinstance(fname_db, str):
+        return None
+    if "\x00" in fname_db or "/" in fname_db or "\\" in fname_db or ".." in fname_db:
+        logger.warning("HF Batcher: rejected unsafe filename from DB: %r", fname_db)
+        return None
+    cleaned = os.path.basename(fname_db).strip()
+    if not cleaned or cleaned in (".", "..") or "\x00" in cleaned:
+        return None
+    return cleaned
+
+
 async def _download_http_safe(url, path):
     strategies = [{"proxy": PROXY_URL, "name": "Proxy"}, {"proxy": None, "name": "Direct"}]
     for strat in strategies:
         try:
-            transport = AsyncHTTPTransport(local_address="0.0.0.0")
-            async with httpx.AsyncClient(timeout=300.0, proxy=strat["proxy"], transport=transport, verify=False) as client:
+            transport = AsyncHTTPTransport(local_address="0.0.0.0", verify=True)
+            async with httpx.AsyncClient(timeout=300.0, proxy=strat["proxy"], transport=transport, verify=True) as client:
                 async with client.stream("GET", url) as r:
                     if r.status_code == 200:
                         await write_async_iter_bytes_to_file(r.aiter_bytes(), path)
                         return True
-        except Exception:
+        except Exception as e:
+            logger.debug("HF Batcher HTTP download failed (%s): %s", strat["name"], e)
             continue
     return False
 
@@ -176,9 +190,10 @@ async def process_queue_batch():
                     if not bot: return None
 
                     sub = hashlib.md5(fid.encode(), usedforsecurity=False).hexdigest()[:2]
-                    fname_db = details.get("filename") if details else None
+                    fname_db = _sanitize_download_filename(details.get("filename") if details else None)
 
                     fdir = os.path.join(media_root, sub); os.makedirs(fdir, exist_ok=True)
+                    media_dir_abs = os.path.abspath(fdir)
 
                     fresh_file_id = fid
                     final_filename = fname_db
@@ -191,10 +206,16 @@ async def process_queue_batch():
                         if file_path:
                             if not final_filename:
                                 ext = os.path.splitext(file_path)[1]
-                                if not ext: ext = ".jpg"
-                                final_filename = f"{fid}{ext}"
+                                if not ext or "/" in ext or "\\" in ext or "\x00" in ext or ".." in ext:
+                                    ext = ".jpg"
+                                final_filename = _sanitize_download_filename(f"{fid}{ext}")
+                                if not final_filename:
+                                    return None
 
-                            lpath = os.path.abspath(os.path.join(fdir, final_filename))
+                            lpath = os.path.abspath(os.path.join(media_dir_abs, os.path.basename(final_filename)))
+                            if os.path.commonpath([media_dir_abs, lpath]) != media_dir_abs:
+                                logger.warning("HF Batcher: blocked escaped download path for %s", fid[:10])
+                                return None
 
                             if await _download_http_safe(f"https://api.telegram.org/file/bot{bot.token}/{file_path}", lpath):
                                 return (fid, final_filename, sub)
@@ -215,9 +236,14 @@ async def process_queue_batch():
                         return None
 
                     if not final_filename:
-                        final_filename = f"{fid}.dat"
+                        final_filename = _sanitize_download_filename(f"{fid}.dat")
+                        if not final_filename:
+                            return None
 
-                    lpath = os.path.abspath(os.path.join(fdir, final_filename))
+                    lpath = os.path.abspath(os.path.join(media_dir_abs, os.path.basename(final_filename)))
+                    if os.path.commonpath([media_dir_abs, lpath]) != media_dir_abs:
+                        logger.warning("HF Batcher: blocked escaped MTProto download path for %s", fid[:10])
+                        return None
 
                     info = await find_file_message_info(fid)
                     c_id, m_id = None, None

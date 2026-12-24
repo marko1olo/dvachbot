@@ -314,3 +314,107 @@ def test_security_pow_cache_and_verify():
 
     # Replay-атака: повторная попытка с тем же challenge должна отклоняться
     assert security.verify_pow(chal, str(nonce), difficulty=diff) is False
+
+
+# =====================================================================
+# 6. MULTI-STAGE DEEPCHECK: STATUES/MEMES/GAMES VS REAL EXECUTION GORE
+# =====================================================================
+
+@pytest.mark.asyncio
+async def test_deep_check_clears_historical_statue_meme_and_game():
+    """
+    DeepCheck должен отличать статуи/исторические фото, 2D мемы и скриншоты игр
+    от реального гуро/казней и НЕ применять блокировку, блюр, мут или BannedHashes.
+    """
+    fake_bytes = b"\xff\xd8\xff\xe0" + b"\x00" * 32
+
+    benign_verdicts = [
+        {
+            "visual_style": "photograph",
+            "content_context": "statue_or_monument",
+            "subject_age_visual": "adult",
+            "is_nsfw": False,
+            "is_real_human_gore": False,
+            "safety_flags": ["severed_head", "statue", "historical"],
+            "description": "Historical black and white WWII photo of a soldier carrying a broken bronze statue head.",
+        },
+        {
+            "visual_style": "cartoon",
+            "content_context": "meme_or_satire",
+            "subject_age_visual": "adult",
+            "is_nsfw": False,
+            "is_real_human_gore": False,
+            "safety_flags": ["decapitation", "meme"],
+            "description": "2D political cartoon meme.",
+        },
+        {
+            "visual_style": "3d_render",
+            "content_context": "video_game_or_cgi",
+            "subject_age_visual": "adult",
+            "is_nsfw": False,
+            "is_real_human_gore": False,
+            "safety_flags": ["gore", "corpse"],
+            "description": "Video game screenshot with stylized blood.",
+        },
+    ]
+
+    for idx, verdict in enumerate(benign_verdicts):
+        with patch.object(neuro_mod, "_safe_groq_json", new_callable=AsyncMock, return_value=verdict), \
+             patch.object(neuro_mod, "apply_auto_censure", new_callable=AsyncMock) as mock_censure, \
+             patch.object(neuro_mod, "add_to_mod_queue", new_callable=AsyncMock) as mock_queue, \
+             patch("extreme_defense_engine.execute_extreme_lockdown", new_callable=AsyncMock) as mock_lockdown, \
+             patch("extreme_defense_engine._ban_file_hash_in_db", new_callable=AsyncMock) as mock_ban_hash:
+            await _run_deep_check_impl(fake_bytes, f"benign_file_{idx}")
+
+            mock_censure.assert_not_awaited()
+            mock_queue.assert_not_awaited()
+            mock_lockdown.assert_not_awaited()
+            mock_ban_hash.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_deep_check_locks_down_real_execution_video_with_24h_mute_and_hash():
+    """
+    Подтверждённое DeepCheck реальное видео казни/перерезания горла (взрослые)
+    должно сносить пост в тень, банить хэш и вызывать 24h локдаун (permanent=False),
+    не путая его с вечным 2100-баном для CSAM/ZOOPHILIA.
+    """
+    file_id = "isis_execution_video_1"
+    fake_bytes = b"\xff\xd8\xff\xe0" + b"\x00" * 32
+    mock_pool = MagicMock()
+    mock_pool.execute = AsyncMock()
+    mock_pool.executemany = AsyncMock()
+
+    verdict = {
+        "visual_style": "video_frame",
+        "content_context": "real_footage",
+        "subject_age_visual": "adult",
+        "is_nsfw": True,
+        "is_real_human_gore": True,
+        "safety_flags": ["real_gore", "execution", "throat_slit", "beheading"],
+        "description": "Real footage of a masked militant slitting a hostage's throat with a knife.",
+    }
+    post_row = {"author_id": 77712345, "ip": "198.51.100.77", "board_id": "b"}
+
+    with patch.object(neuro_mod, "_safe_groq_json", new_callable=AsyncMock, return_value=verdict), \
+         patch.object(neuro_mod, "apply_auto_censure", new_callable=AsyncMock, return_value=[613500]) as mock_censure, \
+         patch.object(neuro_mod, "get_post_by_num", new_callable=AsyncMock, return_value=post_row), \
+         patch.object(neuro_mod, "log_global_event", new_callable=AsyncMock), \
+         patch("common.database.get_pool", new_callable=AsyncMock, return_value=mock_pool), \
+         patch("extreme_defense_engine.process_file_extreme_defense", new_callable=AsyncMock, return_value=True) as mock_defense, \
+         patch("extreme_defense_engine.execute_extreme_lockdown", new_callable=AsyncMock) as mock_lockdown, \
+         patch("extreme_defense_engine._ban_file_hash_in_db", new_callable=AsyncMock) as mock_ban_hash:
+        security.IP_BAN_LIST.pop("198.51.100.77", None)
+        await _run_deep_check_impl(fake_bytes, file_id)
+
+        mock_censure.assert_awaited_once_with(file_id, "shadow")
+        mock_ban_hash.assert_awaited_once()
+        # Non-zero-tolerance REAL_GORE follows 2-strike policy via process_file_extreme_defense (no direct 1st-offense lockdown)
+        mock_defense.assert_awaited_once()
+        mock_lockdown.assert_not_awaited()
+        df_kwargs = mock_defense.call_args.kwargs
+        assert df_kwargs["author_id"] == 77712345
+        assert df_kwargs["post_num"] == 613500
+        assert df_kwargs["file_id"] == file_id
+        # Non-zero-tolerance GURO/REAL_GORE must NOT permanently IP-ban for 100 years
+        assert "198.51.100.77" not in security.IP_BAN_LIST

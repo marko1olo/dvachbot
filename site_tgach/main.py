@@ -105,8 +105,10 @@ from site_tgach.security import (
 )
 from warhammer_mode import warhammer_transform
 from site_tgach.image_processing import (
+    is_permanent_channel_error,
     shutdown_image_executors,
 )
+from site_tgach.catbox import is_catbox_available
 from site_tgach.mtproto_client import _cleanup_idle_clients, close_all_mtproto_clients
 
 try:
@@ -709,6 +711,9 @@ SITE_SECURITY_MAP_MAX_KEYS = int(os.getenv("SITE_SECURITY_MAP_MAX_KEYS", "10000"
 SITE_DB_MAINTENANCE_ENABLED = os.getenv(
     "SITE_DB_MAINTENANCE_ENABLED", "0"
 ).strip().lower() in {"1", "true", "yes", "on"}
+SITE_TAGGING_WORKER_ENABLED = os.getenv(
+    "SITE_TAGGING_WORKER_ENABLED", "false"
+).strip().lower() in {"1", "true", "yes", "on"}
 RANDOM_DEAD_FILE_TTL_SEC = int(os.getenv("SITE_RANDOM_DEAD_FILE_TTL_SEC", "300"))
 RANDOM_DEAD_FILE_MAX_KEYS = int(os.getenv("SITE_RANDOM_DEAD_FILE_MAX_KEYS", "5000"))
 RANDOM_API_DEADLINE_SEC = float(os.getenv("SITE_RANDOM_API_DEADLINE_SEC", "6.0"))
@@ -996,6 +1001,35 @@ def _upload_bot_attempt_count(stream: str) -> int:
         return 1
 
 
+async def _get_fallback_storage_channels(exclude_ids: set[int]) -> list[int]:
+    """Returns active private/standby ArchiveChannels IDs from DB as storage fallbacks."""
+    try:
+        from common.database import get_active_archive_channels
+
+        rows = await get_active_archive_channels()
+    except Exception:
+        return []
+    role_rank = {"private_storage": 0, "standby_private": 1}
+    candidates = []
+    for row in rows or []:
+        role = row.get("role")
+        cid = row.get("channel_id")
+        if role not in role_rank or not cid:
+            continue
+        cid_int = int(cid)
+        if cid_int in exclude_ids:
+            continue
+        candidates.append((role_rank[role], row.get("priority", 999), cid_int))
+    candidates.sort()
+    seen = set()
+    result = []
+    for _, _, cid_int in candidates:
+        if cid_int not in seen:
+            seen.add(cid_int)
+            result.append(cid_int)
+    return result
+
+
 async def upload_with_bot_pool(
     file_obj, stream: str, channel_id: int, max_size_bytes: int, log
 ) -> tuple:
@@ -1010,36 +1044,73 @@ async def upload_with_bot_pool(
         else process_and_upload_image
     )
     attempts = _upload_bot_attempt_count(stream)
-    tried_bot_ids = set()
     last_error = None
+    channels_to_try = [channel_id]
+    tried_channel_ids: set[int] = set()
+    db_fallbacks_loaded = False
 
-    for _ in range(attempts):
-        try:
-            bot_id, bot_inst = global_bot_pool.get_next_bot(stream)
-        except Exception as e:
-            last_error = e
-            break
-
-        if bot_id in tried_bot_ids:
+    idx = 0
+    while idx < len(channels_to_try):
+        active_channel_id = channels_to_try[idx]
+        idx += 1
+        if active_channel_id in tried_channel_ids:
             continue
-        tried_bot_ids.add(bot_id)
+        tried_channel_ids.add(active_channel_id)
+        tried_bot_ids = set()
+        channel_dead = False
 
-        try:
-            await file_obj.seek(0)
-        except Exception:
-            import traceback; traceback.print_exc()
-
-        try:
-            res = await func(file_obj, max_size_bytes, bot_inst, channel_id)
-            return (res, bot_id)
-        except HTTPException as e:
-            last_error = e
-            if e.status_code < 500:
+        for _ in range(attempts):
+            try:
+                bot_id, bot_inst = global_bot_pool.get_next_bot(stream)
+            except Exception as e:
+                last_error = e
                 break
-            log.warning(f"Upload retryable error on bot {bot_id}: {e.detail}")
-        except Exception as e:
-            last_error = e
-            log.warning(f"Upload retryable error on bot {bot_id}: {e}")
+
+            if bot_id in tried_bot_ids:
+                continue
+            tried_bot_ids.add(bot_id)
+
+            try:
+                await file_obj.seek(0)
+            except Exception:
+                import traceback; traceback.print_exc()
+
+            try:
+                res = await func(file_obj, max_size_bytes, bot_inst, active_channel_id)
+                return (res, bot_id)
+            except HTTPException as e:
+                last_error = e
+                detail_str = str(e.detail)
+                if (
+                    (e.status_code in (404, 422) and "storage channel" in detail_str.lower())
+                    or is_permanent_channel_error(detail_str)
+                ):
+                    channel_dead = True
+                    log.error(
+                        f"Storage channel {active_channel_id} permanently unavailable on bot {bot_id}: {detail_str}"
+                    )
+                    break
+                if e.status_code < 500:
+                    return (None, None)
+                log.warning(f"Upload retryable error on bot {bot_id}: {e.detail}")
+            except Exception as e:
+                last_error = e
+                if is_permanent_channel_error(e):
+                    channel_dead = True
+                    log.error(
+                        f"Storage channel {active_channel_id} permanently unavailable on bot {bot_id}: {e}"
+                    )
+                    break
+                log.warning(f"Upload retryable error on bot {bot_id}: {e}")
+
+        if channel_dead and not db_fallbacks_loaded:
+            db_fallbacks_loaded = True
+            fallback_channels = await _get_fallback_storage_channels(tried_channel_ids)
+            if fallback_channels:
+                log.warning(
+                    f"Trying {len(fallback_channels)} ArchiveChannels fallback(s) after dead storage channel {active_channel_id}"
+                )
+                channels_to_try.extend(fallback_channels)
 
     log.error(f"Upload failed after bot pool retries: {last_error}")
     return (None, None)
@@ -2412,7 +2483,12 @@ async def lifespan(app: FastAPI):
         )
     try:
         step_started = startup_mark("file uploader bot begin")
-        file_uploader_bot = Bot(token=FILE_UPLOADER_BOT_TOKEN)
+        from aiogram.client.session.aiohttp import AiohttpSession
+        file_uploader_bot = (
+            Bot(token=FILE_UPLOADER_BOT_TOKEN, session=AiohttpSession(proxy=PROXY_URL))
+            if PROXY_URL
+            else Bot(token=FILE_UPLOADER_BOT_TOKEN)
+        )
         app.state.file_uploader_bot = file_uploader_bot
         startup_mark("file uploader bot done", step_started)
 
@@ -2437,7 +2513,13 @@ async def lifespan(app: FastAPI):
     mtproto_task = spawn_task(mtproto_cleanup_task())
     shadow_task = spawn_task(shadow_cleanup_task())
     captcha_task = spawn_task(captcha_cleanup_task())
-    tagging_task = spawn_task(tagging_loop())
+    tagging_task = None
+    if SITE_TAGGING_WORKER_ENABLED:
+        tagging_task = spawn_task(tagging_loop())
+    else:
+        logger.info(
+            "INFO:     Site tagging worker disabled (SITE_TAGGING_WORKER_ENABLED=false); bot tagging_loop remains authoritative."
+        )
     maintenance_task = None
     if SITE_DB_MAINTENANCE_ENABLED:
         maintenance_task = spawn_task(db_maintenance_task())
@@ -2701,12 +2783,11 @@ async def custom_access_log_middleware(request: Request, call_next):
         else:
             action = f"{request.method} post API /{target}/"
 
-    v_logger.info(f"[DO] {client_ip} | {action}")
-
     start_time = time.time()
     try:
         response = await call_next(request)
     except Exception:
+        v_logger.info(f"[DO] {client_ip} | {action} -> 500")
         if request.method == "POST" and path.startswith("/api/post/"):
             logger.exception(
                 "site_post_unhandled_exception method=%s path=%s content_length=%s",
@@ -2715,6 +2796,7 @@ async def custom_access_log_middleware(request: Request, call_next):
                 request.headers.get("content-length", "-"),
             )
         raise
+    v_logger.info(f"[DO] {client_ip} | {action} -> {response.status_code}")
     if response.status_code == 403:
         logger.warning(
             f"🚫 403 FORBIDDEN: IP={client_ip} Path={request.url.path} UA={request.headers.get('user-agent')}"
@@ -3041,7 +3123,7 @@ app.mount(
     name="static",
 )
 templates = Jinja2Templates(directory=os.path.join(site_root, "templates"))
-templates.env.globals["static_version"] = "10.3"
+templates.env.globals["static_version"] = "10.5"
 app.state.templates = templates
 
 from site_tgach.stats_api import router as stats_v2_router
@@ -3134,10 +3216,47 @@ Host: {request.url.hostname}
     return Response(content=content, media_type="text/plain")
 
 
+def _is_direct_loopback_request(request: Request | None) -> bool:
+    if request is None:
+        return False
+    headers = request.headers
+    if (
+        headers.get("x-forwarded-for")
+        or headers.get("cf-connecting-ip")
+        or headers.get("x-real-ip")
+    ):
+        return False
+    client_host = getattr(request.client, "host", None) if getattr(request, "client", None) else None
+    return client_host in ("127.0.0.1", "::1")
+
+
 @app.get("/health", include_in_schema=False)
 @app.get("/healthz", include_in_schema=False)
 @app.get("/site_healthz", include_in_schema=False)
-async def site_healthz():
+async def site_healthz(request: Request = None):
+    db_ok = False
+    db_error = None
+    try:
+        db = await get_pool()
+        if db:
+            async with db.execute("SELECT 1") as cursor:
+                await cursor.fetchone()
+            db_ok = True
+    except Exception as exc:
+        db_error = str(exc)
+
+    status_code = 200 if db_ok else 503
+
+    if not _is_direct_loopback_request(request):
+        return JSONResponse(
+            {
+                "status": "ok" if db_ok else "error",
+                "db_ok": db_ok,
+            },
+            status_code=status_code,
+            headers={"Cache-Control": "no-store"},
+        )
+
     process_data = {"pid": os.getpid()}
     if psutil:
         try:
@@ -3152,18 +3271,10 @@ async def site_healthz():
             )
         except Exception as exc:
             process_data["error"] = str(exc)
-    db_ok = False
-    try:
-        db = await get_pool()
-        if db:
-            async with db.execute("SELECT 1") as cursor:
-                await cursor.fetchone()
-            db_ok = True
-    except Exception as exc:
-        process_data["db_error"] = str(exc)
+    if db_error is not None:
+        process_data["db_error"] = db_error
 
     status_str = "ok" if db_ok else "degraded"
-    status_code = 200 if db_ok else 503
 
     return JSONResponse(
         {
@@ -9034,9 +9145,11 @@ async def api_create_post(
 
         tasks = [upload_task(f) for f in all_files_to_upload if f.filename]
         if tasks:
+            failed_uploads = 0
             results = await asyncio.gather(*tasks)
             for res_data, uploader_bot_id in results:
                 if not res_data:
+                    failed_uploads += 1
                     continue
                 if res_data.get("banned"):
                     has_banned_content = True
@@ -9054,6 +9167,22 @@ async def api_create_post(
                     _file_owner_pairs_for_upload_result(res_data, uploader_bot_id)
                 )
                 files_data.append(res_data)
+            if (
+                not has_banned_content
+                and not files_data
+                and failed_uploads == len(tasks)
+            ):
+                lang = getattr(request.state, "lang", "ru")
+                err_detail = (
+                    "Media upload failed (storage temporarily unavailable). Please try again later."
+                    if lang == "en"
+                    else (
+                        "メディアのアップロードに失敗しました（ストレージが一時的に利用できません）。後でもう一度お試しください。"
+                        if lang == "jp"
+                        else "Не удалось загрузить медиафайлы (хранилище временно недоступно). Попробуйте позже."
+                    )
+                )
+                raise HTTPException(status_code=503, detail=err_detail)
 
     if picrandom and len(files_data) < 4:
         from common.database import get_random_file_from_db
@@ -9107,6 +9236,8 @@ async def api_create_post(
             content["type"] = "text"
         elif files_data:
             content["type"] = "files"
+        elif has_banned_content:
+            return {"Status": "OK", "Num": 0}
         else:
             raise HTTPException(status_code=400, detail="Empty post.")
     if not final_text and not files_data:
@@ -9595,6 +9726,30 @@ def get_fastapi_cache_snapshot() -> dict:
         return {"error": str(exc)}
 
 
+_LAST_SITE_GC_TS: float = 0.0
+_LAST_SITE_GC_RSS_MB: float = 0.0
+SITE_GC_MIN_INTERVAL_SEC = int(os.getenv("SITE_GC_MIN_INTERVAL_SEC", "1800"))
+SITE_GC_RSS_THRESHOLD_MB = float(os.getenv("SITE_GC_RSS_THRESHOLD_MB", "1200"))
+SITE_GC_RSS_GROWTH_MB = float(os.getenv("SITE_GC_RSS_GROWTH_MB", "150"))
+
+
+def _maybe_run_site_gc() -> bool:
+    global _LAST_SITE_GC_TS, _LAST_SITE_GC_RSS_MB
+    now = time.monotonic()
+    if _LAST_SITE_GC_TS > 0 and (now - _LAST_SITE_GC_TS) < SITE_GC_MIN_INTERVAL_SEC:
+        return False
+    rss_mb = float(get_site_process_snapshot().get("rss_mb", 0) or 0)
+    if rss_mb < SITE_GC_RSS_THRESHOLD_MB:
+        return False
+    if _LAST_SITE_GC_RSS_MB > 0 and (rss_mb - _LAST_SITE_GC_RSS_MB) < SITE_GC_RSS_GROWTH_MB:
+        return False
+    import gc
+    gc.collect()
+    _LAST_SITE_GC_TS = now
+    _LAST_SITE_GC_RSS_MB = float(get_site_process_snapshot().get("rss_mb", rss_mb) or rss_mb)
+    return True
+
+
 async def cleanup_fastapi_cache_once() -> dict:
     backend = FastAPICache.get_backend()
     store = getattr(backend, "_store", None)
@@ -9632,8 +9787,7 @@ async def cleanup_fastapi_cache_once() -> dict:
     else:
         await _cleanup_unlocked()
     if expired_removed or cap_removed:
-        import gc
-        gc.collect()
+        _maybe_run_site_gc()
     return {
         "keys": len(store),
         "expired_removed": expired_removed,
@@ -9747,10 +9901,7 @@ async def site_cache_cleanup_task():
             map_result = cleanup_site_runtime_maps_once()
 
             try:
-                proc_info = get_site_process_snapshot()
-                if proc_info.get("rss_mb", 0) > 400:
-                    import gc
-                    gc.collect()
+                _maybe_run_site_gc()
             except Exception:
                 pass
 
@@ -11150,13 +11301,31 @@ async def _fetch_telegram_path(file_id: str, bot_token: str, bot_id: int | None 
 
         if PROXY_URL:
             try:
-                async with GLOBAL_HTTP_SESSION.get(url, proxy=PROXY_URL, timeout=aiohttp.ClientTimeout(total=5.0, sock_connect=3.0)) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        if data.get("ok"):
-                            return data["result"]["file_path"]
-                    elif resp.status == 400:
-                        return None
+                proxy_timeout = aiohttp.ClientTimeout(total=5.0, sock_connect=3.0)
+                if PROXY_URL.lower().startswith("socks"):
+                    from aiohttp_socks import ProxyConnector
+
+                    socks_connector = ProxyConnector.from_url(PROXY_URL)
+                    async with aiohttp.ClientSession(
+                        connector=socks_connector, timeout=proxy_timeout
+                    ) as socks_session:
+                        async with socks_session.get(url, timeout=proxy_timeout) as resp:
+                            if resp.status == 200:
+                                data = await resp.json()
+                                if data.get("ok"):
+                                    return data["result"]["file_path"]
+                            elif resp.status == 400:
+                                return None
+                else:
+                    async with GLOBAL_HTTP_SESSION.get(
+                        url, proxy=PROXY_URL, timeout=proxy_timeout
+                    ) as resp:
+                        if resp.status == 200:
+                            data = await resp.json()
+                            if data.get("ok"):
+                                return data["result"]["file_path"]
+                        elif resp.status == 400:
+                            return None
             except Exception:
                 pass
 
@@ -11416,6 +11585,11 @@ async def _is_random_file_available_with_deadline(
         return False
 
 
+_MIRROR_ENQUEUE_COOLDOWN: dict[str, float] = {}
+_MIRROR_ENQUEUE_COOLDOWN_SEC = 3600.0
+_MIRROR_ENQUEUE_MAX_KEYS = 10000
+
+
 async def _proxy_protected_telegram_file(
     file_id: str,
     file_path: str,
@@ -11424,9 +11598,37 @@ async def _proxy_protected_telegram_file(
     request: Request | None = None,
 ):
     try:
-        existing_mirrors = await get_file_mirrors(file_id)
-        if not existing_mirrors or "catbox" not in existing_mirrors:
-            await add_to_mirror_queue(file_id, "catbox")
+        now_ts = time.time()
+        if (
+            is_catbox_available()
+            and _MIRROR_ENQUEUE_COOLDOWN.get(file_id, 0.0) <= now_ts
+        ):
+            existing_mirrors = await get_file_mirrors(file_id)
+            has_external_mirror = any(
+                not str(m_key).startswith("tg_") and bool(m_url)
+                for m_key, m_url in (existing_mirrors or {}).items()
+            )
+            if not has_external_mirror:
+                already_queued = False
+                try:
+                    db = await get_pool()
+                    async with db.execute(
+                        "SELECT 1 FROM MirrorQueue WHERE file_id = ? AND mirror_type = 'catbox' LIMIT 1",
+                        (file_id,),
+                    ) as cur:
+                        already_queued = (await cur.fetchone()) is not None
+                except Exception:
+                    already_queued = False
+                if not already_queued:
+                    await add_to_mirror_queue(file_id, "catbox")
+            if len(_MIRROR_ENQUEUE_COOLDOWN) >= _MIRROR_ENQUEUE_MAX_KEYS:
+                cutoff = now_ts
+                expired = [k for k, exp in _MIRROR_ENQUEUE_COOLDOWN.items() if exp <= cutoff]
+                for k in expired:
+                    _MIRROR_ENQUEUE_COOLDOWN.pop(k, None)
+                if len(_MIRROR_ENQUEUE_COOLDOWN) >= _MIRROR_ENQUEUE_MAX_KEYS:
+                    _MIRROR_ENQUEUE_COOLDOWN.clear()
+            _MIRROR_ENQUEUE_COOLDOWN[file_id] = now_ts + _MIRROR_ENQUEUE_COOLDOWN_SEC
     except Exception as mq_err:
         logger.debug(f"Mirror queue skip/check failed for {file_id[:10]}: {mq_err}")
 
@@ -11520,6 +11722,41 @@ async def _proxy_protected_telegram_file(
     )
 
 
+_CATBOX_PROXY_HOSTS = frozenset({"files.catbox.moe", "i.catbox.moe", "catbox.moe"})
+_CATBOX_CB_FAIL_THRESHOLD = int(os.getenv("SITE_CATBOX_CB_FAIL_THRESHOLD", "3"))
+_CATBOX_CB_OPEN_SEC = float(os.getenv("SITE_CATBOX_CB_OPEN_SEC", "90.0"))
+_CATBOX_CB_STATE: dict[str, float | int] = {"failures": 0, "open_until": 0.0}
+
+
+def _is_catbox_proxy_url(url: str) -> bool:
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except Exception:
+        return False
+    return host in _CATBOX_PROXY_HOSTS or host.endswith(".catbox.moe")
+
+
+def _is_catbox_circuit_open() -> bool:
+    return time.monotonic() < float(_CATBOX_CB_STATE["open_until"])
+
+
+def _record_catbox_proxy_success() -> None:
+    _CATBOX_CB_STATE["failures"] = 0
+    _CATBOX_CB_STATE["open_until"] = 0.0
+
+
+def _record_catbox_proxy_failure() -> None:
+    failures = int(_CATBOX_CB_STATE["failures"]) + 1
+    _CATBOX_CB_STATE["failures"] = failures
+    if failures >= _CATBOX_CB_FAIL_THRESHOLD:
+        _CATBOX_CB_STATE["open_until"] = time.monotonic() + _CATBOX_CB_OPEN_SEC
+        logger.warning(
+            "Catbox proxy circuit-breaker OPEN after %d consecutive failures; fast-failing for %.0fs.",
+            failures,
+            _CATBOX_CB_OPEN_SEC,
+        )
+
+
 async def _proxy_external_url(
     url: str,
     filename: str | None = None,
@@ -11528,6 +11765,9 @@ async def _proxy_external_url(
     if not is_safe_url(url):
         logger.warning(f"🛡️ SSRF BLOCKED external proxy request: {url}")
         raise HTTPException(status_code=404, detail="File unavailable")
+    is_catbox = _is_catbox_proxy_url(url)
+    if is_catbox and _is_catbox_circuit_open():
+        raise HTTPException(status_code=503, detail="Catbox upstream temporarily unavailable.")
     session = _get_shared_aiohttp_session()
     try:
         request_headers = {
@@ -11538,13 +11778,15 @@ async def _proxy_external_url(
             if range_header:
                 request_headers["Range"] = range_header
         stream_timeout = aiohttp.ClientTimeout(
-            connect=10.0,
-            sock_connect=10.0,
-            sock_read=None,
-            total=None,
+            connect=6.0,
+            sock_connect=6.0,
+            sock_read=15.0,
+            total=25.0,
         )
         resp = await session.get(url, headers=request_headers, timeout=stream_timeout, allow_redirects=False)
     except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError) as e:
+        if is_catbox:
+            _record_catbox_proxy_failure()
         logger.warning(f"Proxy external file upstream unavailable ({url[:80]}): {e}")
         raise HTTPException(status_code=404, detail="File unavailable.")
     except Exception as e:
@@ -11552,8 +11794,12 @@ async def _proxy_external_url(
         raise HTTPException(status_code=404, detail="File unavailable.")
 
     if resp.status not in (200, 206):
+        if is_catbox and resp.status in (502, 503, 504):
+            _record_catbox_proxy_failure()
         resp.release()
         raise HTTPException(status_code=404, detail="File unavailable.")
+    if is_catbox:
+        _record_catbox_proxy_success()
 
     closed = False
 

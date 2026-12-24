@@ -269,10 +269,10 @@ async def _purge_dead_user(user_id: int, board_id: str = 'b') -> None:
         logger.warning("Failed to purge user %s from board RAM: %s", user_id, err)
 
     try:
-        from common.database import remove_user_from_board
-        await remove_user_from_board(user_id, board_id)
+        from common.database import deactivate_users_from_board_batch
+        await deactivate_users_from_board_batch([user_id], board_id)
     except Exception as err:
-        logger.warning("Failed to remove user %s from board DB: %s", user_id, err)
+        logger.warning("Failed to deactivate user %s on board DB: %s", user_id, err)
 
 
 async def send_stats_to_user(bot: Bot, chat_id: int):

@@ -1,4 +1,7 @@
 import asyncio
+import ipaddress
+import json
+import sys
 import time
 import logging
 
@@ -1181,6 +1184,10 @@ async def handle_snitch_callback(callback: types.CallbackQuery):
         return
 
     board_id = parts[3] or 'b'
+    try:
+        post_num = int(parts[4]) if parts[4] else 0
+    except ValueError:
+        post_num = 0
 
     admin_id = callback.from_user.id
     from bot_helpers import is_admin
@@ -1188,6 +1195,10 @@ async def handle_snitch_callback(callback: types.CallbackQuery):
 
     if not (is_admin(admin_id, board_id) or admin_id in ADMIN_IDS):
         await safe_callback_answer(callback, "⛔ У вас нет прав администратора!", show_alert=True)
+        return
+
+    if action == "pardon" and target_id == admin_id:
+        await safe_callback_answer(callback, "⛔ Нельзя размутить самого себя через Автостукача.", show_alert=True)
         return
 
     action_title = ""
@@ -1276,13 +1287,140 @@ async def handle_snitch_callback(callback: types.CallbackQuery):
                         u_set['shadow_sticker'] = False
         await add_or_activate_user(target_id, board_id)
 
-        # 3. В транзакции SQLite сбрасываем cursed_until = 0 и теневые запреты медиа/гиф/стикеров
+        # 3. В транзакции SQLite сбрасываем cursed_until = 0, теневые запреты медиа/гиф/стикеров,
+        #    а также восстанавливаем пост (auto_censure), снимаем BannedHashes и ip_blacklist для post_num
         db = await get_pool()
+        unbanned_ip = ""
+        restored_post_content = False
         async with db_transaction(db):
             await db.execute(
                 "UPDATE Users SET cursed_until = 0, shadow_ban_media = 0, shadow_ban_gif = 0, shadow_ban_sticker = 0, nsfw_spoiler = 0 WHERE user_id = ?",
                 (target_id,)
             )
+            if post_num > 0:
+                async with db.execute(
+                    "SELECT author_id, content, is_shadow, ip FROM Posts WHERE post_num = ? LIMIT 1",
+                    (post_num,),
+                ) as p_cur:
+                    p_row = await p_cur.fetchone()
+                if p_row and p_row[0] is not None and int(p_row[0]) == target_id:
+                    raw_content, is_shadow_val, raw_ip = p_row[1], p_row[2], p_row[3]
+                    content_dict = {}
+                    content_changed = False
+                    if raw_content:
+                        try:
+                            parsed = json.loads(raw_content)
+                            if isinstance(parsed, dict):
+                                content_dict = parsed
+                        except Exception:
+                            content_dict = {}
+                    if content_dict.get("is_censored"):
+                        content_dict["is_censored"] = False
+                        content_changed = True
+                        restored_post_content = True
+
+                    if is_shadow_val and content_changed:
+                        await db.execute(
+                            "UPDATE Posts SET is_shadow = 0, content = ? WHERE post_num = ?",
+                            (json.dumps(content_dict, ensure_ascii=False), post_num),
+                        )
+                    elif is_shadow_val:
+                        await db.execute(
+                            "UPDATE Posts SET is_shadow = 0 WHERE post_num = ?",
+                            (post_num,),
+                        )
+                    elif content_changed:
+                        await db.execute(
+                            "UPDATE Posts SET content = ? WHERE post_num = ?",
+                            (json.dumps(content_dict, ensure_ascii=False), post_num),
+                        )
+
+                    candidate_fids = set()
+                    async with db.execute(
+                        "SELECT original_file_id, thumbnail_file_id FROM PostFiles WHERE post_num = ?",
+                        (post_num,),
+                    ) as pf_cur:
+                        for orig_fid, thumb_fid in await pf_cur.fetchall():
+                            if orig_fid:
+                                candidate_fids.add(str(orig_fid))
+                            if thumb_fid:
+                                candidate_fids.add(str(thumb_fid))
+                    for key in ("file_id", "thumbnail_id"):
+                        fid_val = content_dict.get(key)
+                        if fid_val:
+                            candidate_fids.add(str(fid_val))
+
+                    if candidate_fids:
+                        fid_list = sorted(candidate_fids)
+                        fid_ph = ",".join("?" for _ in fid_list)
+                        sha_candidates = set()
+                        async with db.execute(
+                            f"SELECT sha256 FROM FileRegistry WHERE file_id IN ({fid_ph}) OR thumbnail_id IN ({fid_ph})",
+                            fid_list + fid_list,
+                        ) as fr_cur:
+                            for (raw_sha,) in await fr_cur.fetchall():
+                                if not raw_sha:
+                                    continue
+                                s_sha = str(raw_sha)
+                                sha_candidates.add(s_sha)
+                                base_sha = s_sha.split("_")[0]
+                                if len(base_sha) >= 16:
+                                    sha_candidates.add(base_sha)
+                        if sha_candidates:
+                            sha_list = sorted(sha_candidates)
+                            sha_ph = ",".join("?" for _ in sha_list)
+                            await db.execute(
+                                f"DELETE FROM BannedHashes WHERE hash_value IN ({sha_ph})",
+                                sha_list,
+                            )
+
+                    cand_ip = str(raw_ip or "").strip()
+                    if cand_ip:
+                        is_non_loopback = False
+                        try:
+                            ip_obj = ipaddress.ip_address(cand_ip)
+                            mapped = ip_obj.ipv4_mapped if isinstance(ip_obj, ipaddress.IPv6Address) else None
+                            is_non_loopback = (not ip_obj.is_loopback) and (mapped is None or not mapped.is_loopback)
+                        except ValueError:
+                            is_non_loopback = False
+                        if is_non_loopback:
+                            unbanned_ip = cand_ip
+                            async with db.execute(
+                                "SELECT value FROM SystemSettings WHERE key = 'ip_blacklist' LIMIT 1"
+                            ) as bl_cur:
+                                bl_row = await bl_cur.fetchone()
+                            if bl_row and bl_row[0]:
+                                tokens = [tok.strip() for tok in str(bl_row[0]).split(",") if tok.strip()]
+                                filtered = [tok for tok in tokens if tok != cand_ip]
+                                if len(filtered) != len(tokens):
+                                    await db.execute(
+                                        "INSERT INTO SystemSettings (key, value) VALUES ('ip_blacklist', ?) "
+                                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                                        (",".join(filtered),),
+                                    )
+
+        if restored_post_content and post_num in messages_storage:
+            cached_content = messages_storage[post_num].get("content")
+            if isinstance(cached_content, dict):
+                cached_content["is_censored"] = False
+
+        if unbanned_ip:
+            sec_mod = sys.modules.get("site_tgach.security")
+            if sec_mod is None:
+                try:
+                    import site_tgach.security as sec_mod
+                except Exception as sec_err:
+                    logger.debug(f"[Auto-Snitch Pardon] site_tgach.security unavailable: {sec_err}")
+            if sec_mod is not None and hasattr(sec_mod, "IP_BAN_LIST"):
+                sec_mod.IP_BAN_LIST.pop(unbanned_ip, None)
+
+            site_main_mod = sys.modules.get("site_tgach.main")
+            get_cached = getattr(site_main_mod, "get_setting_cached", None) if site_main_mod is not None else None
+            if get_cached is not None and hasattr(get_cached, "cache_clear"):
+                try:
+                    get_cached.cache_clear()
+                except Exception:
+                    pass
 
         # 4. Снимаем народный мут (votemute) и очищаем unbribable_votemute_until со всех досок
         try:
@@ -1332,24 +1470,26 @@ async def handle_snitch_callback(callback: types.CallbackQuery):
             try:
                 await msg.edit_caption(caption=caption_payload, parse_mode="HTML", reply_markup=None)
             except Exception as edit_err:
-                logger.warning(f"[handle_snitch_callback] Failed to edit caption: {edit_err}")
-                try:
-                    await msg.edit_caption(caption=decision_banner[:1020], parse_mode="HTML", reply_markup=None)
-                except Exception:
+                if "message is not modified" not in str(edit_err).lower():
+                    logger.warning(f"[handle_snitch_callback] Failed to edit caption: {type(edit_err).__name__}: {edit_err}")
                     try:
-                        await msg.edit_reply_markup(reply_markup=None)
+                        await msg.edit_caption(caption=decision_banner[:1020], parse_mode="HTML", reply_markup=None)
                     except Exception:
-                        pass
+                        try:
+                            await msg.edit_reply_markup(reply_markup=None)
+                        except Exception:
+                            pass
         else:
             text_payload = updated_text if len(updated_text) <= 4000 else decision_banner
             try:
                 await msg.edit_text(text_payload, parse_mode="HTML", reply_markup=None)
             except Exception as edit_err:
-                logger.warning(f"[handle_snitch_callback] Failed to edit message: {edit_err}")
-                try:
-                    await msg.edit_reply_markup(reply_markup=None)
-                except Exception:
-                    pass
+                if "message is not modified" not in str(edit_err).lower():
+                    logger.warning(f"[handle_snitch_callback] Failed to edit message: {type(edit_err).__name__}: {edit_err}")
+                    try:
+                        await msg.edit_reply_markup(reply_markup=None)
+                    except Exception:
+                        pass
 
     try:
         await safe_callback_answer(callback, alert_feedback or f"Действие выполнено: {action_title}", show_alert=False)

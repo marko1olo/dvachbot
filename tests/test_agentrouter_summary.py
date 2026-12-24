@@ -143,8 +143,8 @@ async def test_agentrouter_fallback_when_no_keys(
     result = await summarize_text_with_hf("Prompt", "Text content")
 
     assert result == "Gemini summary response"
-    # First model called should be gemini-3.5-flash since deepseek was skipped
-    assert mock_client.chat.completions.create.call_args[1]["model"] == "gemini-3.5-flash"
+    # First model called should be gemini-3.1-flash-lite since deepseek was skipped
+    assert mock_client.chat.completions.create.call_args[1]["model"] == "gemini-3.1-flash-lite"
 
 
 @pytest.mark.asyncio

@@ -297,13 +297,13 @@ def test_apply_armor_durability_hit_slot_and_error_handling():
 def test_calculate_item_repair_cost_proportional():
     """Repair cost scales with base price and missing durability fraction."""
     # body_cloak price = 550 ₪
-    # Fully intact (100% or 1.0) -> cost 0
+    # Fully intact (100% or 1.0 with is_fraction=True) -> cost 0
     assert calculate_item_repair_cost("body_cloak", 100.0, 0.0) == 0
-    assert calculate_item_repair_cost("body_cloak", 1.0, 0.0) == 0
+    assert calculate_item_repair_cost("body_cloak", 1.0, 0.0, is_fraction=True) == 0
 
-    # 50% damaged (cur=50.0 or 0.5) -> 550 * 0.50 = 275 ₪
+    # 50% damaged (cur=50.0 or 0.5 with is_fraction=True) -> 550 * 0.50 = 275 ₪
     assert calculate_item_repair_cost("body_cloak", 50.0, 0.0) == 275
-    assert calculate_item_repair_cost("body_cloak", 0.5, 0.0) == 275
+    assert calculate_item_repair_cost("body_cloak", 0.5, 0.0, is_fraction=True) == 275
 
     # Completely broken (0.0) -> 550 * 1.0 = 550 ₪
     assert calculate_item_repair_cost("body_cloak", 0.0, 0.0) == 550

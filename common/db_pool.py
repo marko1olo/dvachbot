@@ -431,32 +431,108 @@ async def create_pool():
     """Алиас для инициализации, использует ту же безопасную логику."""
     return await get_pool()
 
+_wal_checkpoint_lock = None
+_wal_checkpoint_lock_loop = None
+_VALID_WAL_CHECKPOINT_MODES = frozenset({"PASSIVE", "FULL", "RESTART", "TRUNCATE"})
+
+
+def _get_wal_checkpoint_lock() -> asyncio.Lock:
+    """Возвращает модульный loop-aware asyncio.Lock для сериализации WAL-чекпоинтов."""
+    global _wal_checkpoint_lock, _wal_checkpoint_lock_loop
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    if _wal_checkpoint_lock is None or (loop is not None and _wal_checkpoint_lock_loop is not loop):
+        _wal_checkpoint_lock = asyncio.Lock()
+        _wal_checkpoint_lock_loop = loop
+    return _wal_checkpoint_lock
+
+
+def _interrupt_sqlite_connection(conn) -> None:
+    """Прерывает зависший SQLite-запрос через thread-safe sqlite3.Connection.interrupt()."""
+    if conn is None:
+        return
+    raw_conn = getattr(conn, "_conn", None)
+    interrupt_fn = getattr(raw_conn, "interrupt", None)
+    if callable(interrupt_fn):
+        try:
+            interrupt_fn()
+        except Exception:
+            pass
+
+
+async def run_wal_checkpoint(
+    db=None,
+    mode: str = "PASSIVE",
+    timeout: float = 5.0,
+    skip_if_busy: bool = False,
+) -> tuple[bool, object]:
+    """
+    Сериализованный запуск PRAGMA wal_checkpoint(<mode>) с финализацией курсора,
+    защитой от наложения чекпоинтов и interrupt() при таймауте.
+    Возвращает (completed_without_error, row_or_none).
+    """
+    safe_mode = str(mode or "PASSIVE").upper()
+    if safe_mode not in _VALID_WAL_CHECKPOINT_MODES:
+        safe_mode = "PASSIVE"
+
+    ckpt_lock = _get_wal_checkpoint_lock()
+    if skip_if_busy and ckpt_lock.locked():
+        return False, None
+
+    conn = db or _db_connection
+    if conn is None:
+        return True, None
+
+    acquired_ckpt = False
+    try:
+        if skip_if_busy:
+            if ckpt_lock.locked():
+                return False, None
+            await ckpt_lock.acquire()
+            acquired_ckpt = True
+        else:
+            await asyncio.wait_for(ckpt_lock.acquire(), timeout=timeout)
+            acquired_ckpt = True
+
+        async def _do_exec():
+            async with db_lock:
+                async with conn.execute(f"PRAGMA wal_checkpoint({safe_mode});") as cursor:
+                    return await cursor.fetchone()
+
+        row = await asyncio.wait_for(_do_exec(), timeout=timeout)
+        return True, row
+    except (asyncio.TimeoutError, TimeoutError):
+        if acquired_ckpt:
+            _interrupt_sqlite_connection(conn)
+        logger.warning(f"[DB] WAL Checkpoint ({safe_mode}) timed out after {timeout:.1f}s")
+        return False, None
+    except Exception as e:
+        logger.warning(f"[DB] WAL Checkpoint ({safe_mode}) error: {e}")
+        return False, None
+    finally:
+        if acquired_ckpt and ckpt_lock.locked():
+            ckpt_lock.release()
+
+
 async def wal_checkpoint_truncate(db=None, timeout: float = 5.0) -> bool:
     """
     Принутельный асинхронный сброс всех данных из WAL в основной файл базы данных
     и усечение WAL-файла до 0 байт (PRAGMA wal_checkpoint(TRUNCATE)).
-    Защищен таймаутом timeout (по умолчанию 5.0с) для предотвращения дедлоков event loop.
+    Защищен таймаутом timeout (по умолчанию 5.0с) и сериализацией WAL-чекпоинтов.
     """
-    try:
-        async def _do_truncate():
-            async with db_lock:
-                conn = db or _db_connection
-                if conn is None:
-                    return True
-                async with conn.execute("PRAGMA wal_checkpoint(TRUNCATE);") as cursor:
-                    row = await cursor.fetchone()
-                    if row:
-                        busy, log_frames, ckpt_frames = row
-                        print(f"[DB] WAL Checkpoint (TRUNCATE): Busy={busy}, Log={log_frames}, Checkpointed={ckpt_frames}")
-                        return busy == 0
-                    return True
-
-        return await asyncio.wait_for(_do_truncate(), timeout=timeout)
-    except (asyncio.TimeoutError, TimeoutError):
-        logger.warning(f"[DB] WAL Checkpoint (TRUNCATE) timed out after {timeout:.1f}s")
-    except Exception as e:
-        print(f"[DB] WAL Checkpoint (TRUNCATE) error: {e}")
-    return False
+    conn = db or _db_connection
+    if conn is None:
+        return True
+    ok, row = await run_wal_checkpoint(conn, mode="TRUNCATE", timeout=timeout, skip_if_busy=False)
+    if not ok:
+        return False
+    if row:
+        busy, log_frames, ckpt_frames = row
+        print(f"[DB] WAL Checkpoint (TRUNCATE): Busy={busy}, Log={log_frames}, Checkpointed={ckpt_frames}")
+        return busy == 0
+    return True
 
 
 async def close_pool():
@@ -953,30 +1029,26 @@ async def sqlite_wal_checkpoint_task(interval_seconds: int = 600, checkpoint_tim
             is_night_time = 3 <= current_hour < 6
             mode = "TRUNCATE" if is_night_time else "PASSIVE"
 
-            async def _do_checkpoint():
-                async with db_lock:
-                    async with db.execute(f"PRAGMA wal_checkpoint({mode});") as cursor:
-                        row = await cursor.fetchone()
-                        if row:
-                            busy, log_frames, ckpt_frames = row
-                            wal_logger.info(
-                                f"💾 [WAL Checkpoint] Mode={mode}, Busy={busy}, Log={log_frames}, Checkpointed={ckpt_frames}"
-                            )
+            if _get_wal_checkpoint_lock().locked():
+                continue
 
-            try:
-                await asyncio.wait_for(_do_checkpoint(), timeout=checkpoint_timeout)
-            except (asyncio.TimeoutError, TimeoutError):
-                wal_logger.warning(f"⚠️ [WAL Checkpoint] Mode={mode} timed out after {checkpoint_timeout}s, skipping.")
-                # Если ночной TRUNCATE заблокировался, пробуем быстрый PASSIVE без ожидания
-                if mode == "TRUNCATE":
-                    try:
-                        async def _fallback_passive():
-                            async with db_lock:
-                                await db.execute("PRAGMA wal_checkpoint(PASSIVE);")
-                        await asyncio.wait_for(_fallback_passive(), timeout=2.0)
-                        wal_logger.info("💾 [WAL Checkpoint] Fallback PASSIVE completed successfully.")
-                    except Exception:
-                        pass
+            ok, row = await run_wal_checkpoint(
+                db,
+                mode=mode,
+                timeout=checkpoint_timeout,
+                skip_if_busy=True,
+            )
+            if ok:
+                if row:
+                    busy, log_frames, ckpt_frames = row
+                    wal_logger.info(
+                        f"💾 [WAL Checkpoint] Mode={mode}, Busy={busy}, Log={log_frames}, Checkpointed={ckpt_frames}"
+                    )
+            elif mode == "TRUNCATE":
+                wal_logger.warning(f"⚠️ [WAL Checkpoint] Mode={mode} skipped/timed out after {checkpoint_timeout}s, trying PASSIVE.")
+                fb_ok, _ = await run_wal_checkpoint(db, mode="PASSIVE", timeout=2.0, skip_if_busy=True)
+                if fb_ok:
+                    wal_logger.info("💾 [WAL Checkpoint] Fallback PASSIVE completed successfully.")
 
         except asyncio.CancelledError:
             break

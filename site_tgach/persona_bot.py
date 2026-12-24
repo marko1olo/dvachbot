@@ -1,7 +1,5 @@
 import logging
 import random
-import re
-from summarize import summarize_text_with_hf
 
 logger = logging.getLogger("persona_bot")
 
@@ -44,7 +42,6 @@ def get_random_persona_prompt(is_dialogue: bool = False):
 Ты гиперактивный, энергичный подстрекатель, который создает движение. Ты подхватываешь любую тему, раздуваешь из мухи слона, призываешь всех подключаться к обсуждению или делаешь из этого шоу. Речь динамичная, броская, с ярким живым сленгом."""
     ]
 
-    multi_msg = False
     multi_instruction = "Напиши строго ОДНО краткое лаконичное сообщение (максимум 1-2 коротких предложения, до 150 символов)."
 
     # Агрессивные (Вспыльчивый спорщик, Двач-циник) — вес 0.4 (2.5х реже остальных)
@@ -100,51 +97,10 @@ def is_valid_for_persona(post_text: str) -> bool:
 
 async def generate_anon_reply(context_text: str, target_post: str, is_dialogue: bool = False, atmosphere_text: str = "") -> list[str] | None:
     """
-    Генератор ответов Киберчеда (замена старой текстовой Персоны).
-    Поддерживает JSON Schema и механизм отказа от ответа (reply: false).
+    Orphaned legacy helper (no importers in codebase).
+    Domain-isolation guard: site_tgach/ must not import bot-domain ai_manager directly.
     """
-    try:
-        from ai_manager import CYBERCHAD_SYSTEM_JSON_PROMPT, parse_cyberchad_response
-
-        # Ограничение длины входящих дампов
-        context_text = (context_text[:15000] + "...") if len(context_text) > 15000 else context_text
-        atmosphere_text = (atmosphere_text[:15000] + "...") if len(atmosphere_text) > 15000 else atmosphere_text
-        target_post = (target_post[:3000] + "...") if len(target_post) > 3000 else target_post
-
-        full_text = ""
-        if atmosphere_text:
-            full_text += f"=== АТМОСФЕРА ЧАТА / ДРУГИЕ СООБЩЕНИЯ ===\n{atmosphere_text}\n\n"
-
-        full_text += f"=== КОНТЕКСТ ДИАЛОГА ===\n{context_text}\n\n=== ЦЕЛЕВОЙ ПОСТ ДЛЯ ОТВЕТА ===\n{target_post}\n\nТВОЙ ВЕРДИКТ И РАЗНОС (верни строго валидный JSON):"
-
-        print(f"🤖 [Cyberchad Engine] Generating reply for: '{target_post[:60]}...' (is_dialogue={is_dialogue})", flush=True)
-        raw_reply = await summarize_text_with_hf(
-            prompt=CYBERCHAD_SYSTEM_JSON_PROMPT,
-            text_dump=full_text,
-            model_preference="persona"
-        )
-
-        if not raw_reply:
-            return None
-
-        parsed = parse_cyberchad_response(raw_reply)
-        if not parsed.get("reply", True):
-            print(f"ℹ️ [Cyberchad Engine] Отказ от ответа (reply=False): {parsed.get('reason_if_skipped', 'не указана')}", flush=True)
-            return None
-
-        reply = (parsed.get("text") or "").strip()
-        if not reply or len(reply) < 3:
-            return None
-
-        reply = re.sub(r"<[^>]*>", "", reply)
-        reply = re.sub(r"#\d{3,6}", "", reply)
-        reply = reply.replace('\n', ' ').strip()
-
-        if "|||" in reply:
-            parts = [p.strip() for p in reply.split("|||") if p.strip()]
-            return parts[:3] if parts else None
-        else:
-            return [reply] if reply else None
-    except Exception as e:
-        print(f"❌ [Cyberchad Engine] Critical generation error: {e}", flush=True)
-        return None
+    raise RuntimeError(
+        "site_tgach.persona_bot.generate_anon_reply is disabled to preserve bot/site domain isolation; "
+        "do not import ai_manager inside site_tgach/."
+    )

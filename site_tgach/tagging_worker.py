@@ -105,18 +105,34 @@ SUSPICIOUS_KEYWORDS = {
     "baby",
     "teen",
     "underage",
+    "minor",
+    "prepubescent",
     "young girl",
     "little girl",
+    "little boy",
+    "bestiality",
+    "zoophilia",
+    "animal_sex",
+    "animal_abuse",
+    "animal_cruelty",
+    "animal_torture",
+    "safety_rejected",
+    "safety_blocked",
 }
 SAFE_KEYWORDS = {
     "anime",
     "illustration",
     "sketch",
     "digital art",
+    "2d_digital_art",
     "painting",
     "3d_render",
     "cartoon",
     "manga",
+    "comic",
+    "meme",
+    "wojak",
+    "soyjak",
 }
 
 MUSIC_EXTENSIONS = (
@@ -164,8 +180,8 @@ def is_audio_media(file_type: str = None, mime_type: str = None, filename: str =
         # RIFF WAVE
         if len(data) >= 12 and data.startswith(b"RIFF") and data[8:12] == b"WAVE":
             return True
-        # M4A / AAC
-        if len(data) >= 12 and data[4:8] == b"ftyp" and data[8:12] in (b"M4A ", b"mp42", b"isom") and not (b"avc1" in data[:64] or b"mp41" in data[:64]):
+        # M4A / M4B / M4P audio-only containers (НИКОГДА не помечать обычные MP4 видео isom/mp42 как audio!)
+        if len(data) >= 12 and data[4:8] == b"ftyp" and data[8:12] in (b"M4A ", b"M4B ", b"M4P "):
             return True
         if data[:2] in (b"\xff\xf1", b"\xff\xf9"):
             return True
@@ -289,8 +305,9 @@ def encode_blurhash_internal(image: Image.Image, components_x: int, components_y
 # ==========================================
 def extract_video_frame_cpu(video_bytes: bytes) -> bytes | None:
     """
-    Извлекает 1 кадр из видеофайла (MP4, GIF, WebM) с помощью ffmpeg.
-    Возвращает JPEG байты кадра или None при ошибке.
+    Быстро извлекает 4 кадра (10%, 35%, 65%, 85% длительности) через fast input seek (-ss до -i)
+    и склеивает их в легкий 2x2 JPEG-коллаж (768x768) для отправки в Vision API вместо самого видеофайла.
+    На коротких видео (<1.2с) или при сбое — откатывается на одиночный кадр (0.5с -> 0.0с).
     """
     if not video_bytes:
         return None
@@ -302,6 +319,83 @@ def extract_video_frame_cpu(video_bytes: bytes) -> bytes | None:
             tmp_v_path = tmp_v.name
             tmp_v.write(video_bytes)
 
+        # 1. Узнаем длительность через ffprobe (формат + поток на случай отсутствия метаданных контейнера)
+        duration = 0.0
+        try:
+            probe = subprocess.run(
+                [
+                    "ffprobe",
+                    "-v", "error",
+                    "-show_entries", "format=duration:stream=duration",
+                    "-of", "default=noprint_wrappers=1:nokey=1",
+                    tmp_v_path,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=6,
+            )
+            if probe.returncode == 0 and probe.stdout:
+                parsed_durations = []
+                for line in probe.stdout.decode("utf-8", errors="ignore").splitlines():
+                    val = line.strip()
+                    if val and val.upper() != "N/A":
+                        try:
+                            d_val = float(val)
+                            if d_val > 0.0 and math.isfinite(d_val):
+                                parsed_durations.append(d_val)
+                        except ValueError:
+                            pass
+                if parsed_durations:
+                    duration = max(parsed_durations)
+        except Exception:
+            duration = 0.0
+
+        # 2. Если длительность >= 1.2с, делаем 4 мгновенных seek-кадра и клеим 2x2 коллаж в PIL
+        if duration >= 1.2:
+            timestamps = [duration * p for p in (0.10, 0.35, 0.65, 0.85)]
+            frames: list[Image.Image] = []
+            for ts in timestamps:
+                cmd_f = [
+                    "ffmpeg",
+                    "-y",
+                    "-ss", f"{ts:.3f}",
+                    "-i", tmp_v_path,
+                    "-vframes", "1",
+                    "-vf", "scale=384:384:force_original_aspect_ratio=decrease",
+                    "-f", "image2pipe",
+                    "-vcodec", "mjpeg",
+                    "-q:v", "5",
+                    "-",
+                ]
+                res_f = subprocess.run(
+                    cmd_f, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=8
+                )
+                if res_f.returncode == 0 and res_f.stdout and len(res_f.stdout) > 100:
+                    try:
+                        im = Image.open(io.BytesIO(res_f.stdout)).convert("RGB")
+                        frames.append(im)
+                    except Exception:
+                        pass
+
+            if len(frames) >= 2:
+                # Добиваем до 4 кадров, если какой-то seek не вернул кадр
+                while len(frames) < 4:
+                    frames.append(frames[-1])
+                cell = 384
+                grid = Image.new("RGB", (cell * 2, cell * 2), (0, 0, 0))
+                positions = [(0, 0), (cell, 0), (0, cell), (cell, cell)]
+                for im, (px, py) in zip(frames[:4], positions):
+                    im.thumbnail((cell, cell), Image.Resampling.LANCZOS)
+                    ox = px + (cell - im.width) // 2
+                    oy = py + (cell - im.height) // 2
+                    grid.paste(im, (ox, oy))
+                out_buf = io.BytesIO()
+                grid.save(out_buf, format="JPEG", quality=82, optimize=True)
+                collage_bytes = out_buf.getvalue()
+                if len(collage_bytes) > 500:
+                    return collage_bytes
+
+        # 3. Fallback: одиночный кадр на 0.5с, затем на 0.0с
         cmd = [
             "ffmpeg",
             "-y",
@@ -318,14 +412,13 @@ def extract_video_frame_cpu(video_bytes: bytes) -> bytes | None:
             "-",
         ]
         res = subprocess.run(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=12
         )
         if res.returncode == 0 and res.stdout and len(res.stdout) > 100:
             return res.stdout
 
-        # Если провалилось (возможно видео короче 0.5с), пробуем 00:00:00.000
         cmd[3] = "00:00:00.000"
-        res2 = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+        res2 = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=12)
         if res2.returncode == 0 and res2.stdout and len(res2.stdout) > 100:
             return res2.stdout
     except FileNotFoundError:
@@ -333,8 +426,6 @@ def extract_video_frame_cpu(video_bytes: bytes) -> bytes | None:
             "⚠️ [TAGGER] ffmpeg не найден в PATH, кадры из видео не извлекаются."
         )
     except subprocess.TimeoutExpired:
-        # Раньше os.remove стоял ПОСЛЕ subprocess.run, поэтому таймаут
-        # (частый на тяжёлых видео) навсегда оставлял mp4 в %TEMP%.
         logger.warning(f"⚠️ [TAGGER] ffmpeg timeout на {len(video_bytes)} байт видео.")
     except Exception as e:
         logger.warning(f"⚠️ [TAGGER] ffmpeg frame extraction failed: {e}")
@@ -380,8 +471,11 @@ def process_image_cpu(image_bytes):
             is_video_magic = (
                 image_bytes.startswith(b"\x00\x00\x00")
                 or b"ftyp" in image_bytes[:32]
+                or (len(image_bytes) >= 8 and image_bytes[4:8] in (b"ftyp", b"moov", b"mdat", b"wide", b"free"))
                 or image_bytes.startswith(b"\x1a\x45\xdf\xa3")
-                or (image_bytes.startswith(b"RIFF") and b"WEBM" in image_bytes[:16])
+                or (image_bytes.startswith(b"RIFF") and (b"WEBM" in image_bytes[:16] or image_bytes[8:12] == b"AVI "))
+                or image_bytes.startswith(b"FLV\x01")
+                or image_bytes.startswith(b"\x30\x26\xb2\x75")
             )
             if is_video_magic:
                 frame_bytes = extract_video_frame_cpu(image_bytes)
@@ -744,7 +838,11 @@ async def _download_via_bot(bot, file_id: str) -> tuple[bytes | None, str]:
     return (data, "ok") if data else (None, "empty")
 
 
-async def download_file_with_fallback(file_id: str, primary_bot=None) -> tuple[bytes | None, any, str]:
+async def download_file_with_fallback(
+    file_id: str,
+    primary_bot=None,
+    max_attempts: int = 12,
+) -> tuple[bytes | None, any, str]:
     """
     Пробует скачать файл доступными ботами с быстрой ротацией и защитой от зависания.
     Возвращает: (img_bytes, active_bot, status)
@@ -769,6 +867,7 @@ async def download_file_with_fallback(file_id: str, primary_bot=None) -> tuple[b
     bots_to_try = _build_download_candidates(primary_bot)
     if not bots_to_try:
         return None, None, "failed"
+    bots_to_try = bots_to_try[:max(1, max_attempts)]
 
     deadline = time.monotonic() + DOWNLOAD_TOTAL_TIMEOUT
     all_not_found = True
@@ -822,7 +921,12 @@ async def download_file_with_fallback(file_id: str, primary_bot=None) -> tuple[b
                 is_too_big = True
                 all_not_found = False
                 break
-            if "file is not found" in err_msg or "wrong file identifier" in err_msg or "invalid file_id" in err_msg:
+            if (
+                "file is not found" in err_msg
+                or "wrong file identifier" in err_msg
+                or "wrong file_id" in err_msg
+                or "invalid file_id" in err_msg
+            ):
                 logger.debug(f"TelegramBadRequest for {file_id[:15]} on bot {b_id}: {e}")
                 continue
             all_not_found = False
@@ -881,6 +985,159 @@ async def count_tagging_backlog(db) -> int:
         f" AND (tags IS NULL OR tags NOT IN {_TERMINAL_TAGS_SQL})"
     ) as cursor:
         return (await cursor.fetchone())[0]
+
+
+def evaluate_tagging_moderation_actions(
+    tags: str | None,
+    description: str = "",
+    file_type: str = "",
+    file_id: str = "",
+    has_image_bytes: bool = True,
+) -> tuple[bool, bool]:
+    """
+    Решает, какие действия модерации запускать после теггинга:
+    Возвращает (run_extreme_defense_now, should_deep_check).
+
+    Для GURO/REAL_GORE не запускает слепой авто-локдаун и BannedHashes до верификации
+    через Vision AI DeepCheck (защита от ложных срабатываний на статуи, мемы, арт и игры).
+    """
+    if not tags or "error" in tags or tags == "[разное]":
+        return False, False
+
+    is_excluded_media = (
+        file_type in ("sticker", "audio", "voice")
+        or str(file_id).startswith("CAAC")
+        or str(file_id).startswith("sticker_")
+    )
+
+    if tags in ("safety_rejected", "safety_blocked"):
+        return False, (not is_excluded_media) and bool(has_image_bytes)
+
+    from extreme_defense_engine import (
+        classify_extreme_media,
+        is_suspected_violence_or_guro,
+        ZERO_TOLERANCE_CATEGORIES,
+    )
+
+    is_ext, ext_cat, _ = classify_extreme_media(tags, description or "")
+
+    full_text = f"{tags} {description or ''}".lower()
+    cleaned_text = re.sub(r'\bcharon[_\s]*baby\b', '', full_text)
+    has_suspicious = any(
+        re.search(r'\b' + re.escape(w).replace(r'\ ', r'[\s_]+') + r'\b', cleaned_text)
+        for w in SUSPICIOUS_KEYWORDS
+    )
+    is_safe_style = any(
+        re.search(r'\b' + re.escape(s).replace(r'\ ', r'[\s_]+') + r'\b', full_text)
+        for s in SAFE_KEYWORDS
+    )
+    is_realistic_context = any(
+        re.search(r'\b' + re.escape(r).replace(r'\ ', r'[\s_]+') + r'\b', full_text)
+        for r in ("photograph", "photorealistic", "real_life", "real life", "video_frame", "video_capture", "raw_footage")
+    )
+
+    violence_suspected = is_suspected_violence_or_guro(tags, description or "")
+
+    if is_ext:
+        if ext_cat in ("GURO", "REAL_GORE") and not is_excluded_media and has_image_bytes:
+            # Передаем в DeepCheck для подтверждения реального человеческого гуро/казни
+            return False, True
+        if ext_cat in ZERO_TOLERANCE_CATEGORIES and not is_excluded_media and has_image_bytes:
+            # Не запускаем перманентный бан/вайп параллельно с DeepCheck:
+            # сначала временно скрываем пост (shadow) и ждём подтверждения DeepCheck.
+            return False, True
+        should_dc = has_image_bytes and (not is_excluded_media) and (
+            ext_cat in ZERO_TOLERANCE_CATEGORIES or violence_suspected
+        )
+        return True, should_dc
+
+    if is_excluded_media:
+        return False, False
+
+    should_dc = False
+    if has_suspicious and (not is_safe_style or is_realistic_context):
+        should_dc = True
+    elif violence_suspected:
+        should_dc = True
+
+    return False, should_dc
+
+
+def is_zero_tolerance_tag_match(tags: str | None, description: str = "") -> bool:
+    """Returns True if tags/description match a ZERO_TOLERANCE category requiring immediate temp shadow hide."""
+    if not tags or "error" in tags or tags in ("safety_rejected", "safety_blocked", "[разное]"):
+        return False
+    from extreme_defense_engine import classify_extreme_media, ZERO_TOLERANCE_CATEGORIES
+    is_ext, ext_cat, _ = classify_extreme_media(tags, description or "")
+    return bool(is_ext and ext_cat in ZERO_TOLERANCE_CATEGORIES)
+
+
+async def dispatch_post_tag_moderation(
+    *,
+    file_id: str,
+    tags: str | None,
+    description: str = "",
+    file_type: str = "",
+    fname: str = "",
+    resized_bytes: bytes | None = None,
+    db_save_ok: bool = True,
+) -> tuple[bool, bool, bool]:
+    """
+    Dispatches post-tagging moderation safely without racing bans or spamming admin DM before DeepCheck.
+    Returns (ran_extreme_now, triggered_deep_check, sent_safety_dm_now).
+    """
+    has_bytes = bool(resized_bytes)
+    run_extreme_now, should_deep_check = evaluate_tagging_moderation_actions(
+        tags=tags,
+        description=description or "",
+        file_type=file_type or "",
+        file_id=file_id,
+        has_image_bytes=has_bytes,
+    )
+    if not db_save_ok:
+        should_deep_check = False
+
+    primary_bot = global_bot_pool.get_main_bot() if hasattr(global_bot_pool, "get_main_bot") else None
+    sent_safety_dm = False
+
+    if tags in ("safety_rejected", "safety_blocked") and not should_deep_check:
+        try:
+            from extreme_defense_engine import send_safety_review_to_admins
+            spawn_task(send_safety_review_to_admins(
+                bot=primary_bot,
+                image_bytes=resized_bytes,
+                file_id=file_id,
+                reason="Vision Tagger: safety_rejected (API отказал в обработке)",
+                details=f"Тип: {file_type}, имя: {fname or '—'}. Проверьте контент и выберите действие.",
+            ))
+            sent_safety_dm = True
+        except Exception as rev_err:
+            logger.warning(f"Failed to send safety_rejected review to admins: {rev_err}")
+
+    if db_save_ok and run_extreme_now:
+        try:
+            from extreme_defense_engine import process_file_extreme_defense
+            spawn_task(process_file_extreme_defense(
+                bot=primary_bot,
+                file_id=file_id,
+                tags=tags or "",
+                description=description or "",
+            ))
+        except Exception as ext_err:
+            logger.warning(f"Extreme defense trigger error: {ext_err}")
+
+    if should_deep_check:
+        if not run_extreme_now and is_zero_tolerance_tag_match(tags, description or ""):
+            try:
+                from common.database import apply_auto_censure
+                await apply_auto_censure(file_id, "shadow")
+                logger.warning(f"🕶️ [BG_TAGGER] Temporarily shadowed {file_id[:16]} pending DeepCheck verification (ZERO_TOLERANCE tag match).")
+            except Exception as sh_err:
+                logger.warning(f"Temp shadow censure failed for {file_id[:16]}: {sh_err}")
+        logger.warning(f"🛡️ Triggered DEEP CHECK for {file_id}")
+        spawn_task(run_deep_check(resized_bytes, file_id))
+
+    return run_extreme_now, should_deep_check, sent_safety_dm
 
 
 # ==========================================
@@ -1001,14 +1258,17 @@ async def tagging_loop():
                 else (global_bot_pool.get_main_bot() if global_bot_pool else None)
             )
 
-            # Определяем, что качать (для видео предпочтительно превью, иначе сам файл)
-            download_target_id = (
+            # Определяем, что качать:
+            # Для GIF/animation/video_note качаем САМ файл, чтобы ffmpeg снял 4-кадровый коллаж по всей длине
+            # (защита от шок-гифок с безобидным 1-м кадром). Для тяжелых video — сначала пробуем file_id, при неудаче thumb_id.
+            download_target_id = file_id
+            fallback_target_id = (
                 thumb_id
                 if (
                     thumb_id
                     and file_type in {"video", "animation", "gif", "video_note"}
                 )
-                else file_id
+                else None
             )
 
             try:
@@ -1017,9 +1277,9 @@ async def tagging_loop():
                     download_target_id, primary_bot=bot
                 )
 
-                # Если превью не удалось скачать для видео, пробуем скачать сам файл видео (если не слишком большой и не было таймаута)
-                if not img_bytes and download_target_id != file_id and dl_status not in ("file_too_big", "timeout"):
-                    download_target_id = file_id
+                # Если сам видеофайл не удалось скачать (слишком большой / таймаут), откатываемся на превью thumb_id
+                if not img_bytes and fallback_target_id and fallback_target_id != download_target_id:
+                    download_target_id = fallback_target_id
                     img_bytes, active_bot, dl_status = await download_file_with_fallback(
                         download_target_id, primary_bot=bot
                     )
@@ -1232,7 +1492,12 @@ async def tagging_loop():
                     if ai_response in ("error_413", "error_too_large"):
                         tags = "error_too_large"
                     elif ai_response in ("safety_rejected", "safety_blocked"):
-                        tags = "ecchi, anime, illustration, art"
+                        # КРИТИЧЕСКИ: НИКОГДА не маскировать safety_rejected под аниме/этти!
+                        # Не спамим админам в ЛС ДО DeepCheck: если DeepCheck запустится ниже, он сам
+                        # вынесет вердикт и при необходимости отправит медиа на ревью.
+                        tags = "safety_rejected"
+                        description = "Vision API Safety Refusal (Pending DeepCheck Verification)"
+                        logger.warning(f"🚨 [TAGGER] Vision API SAFETY REJECTION for {file_id[:16]}! Deferring admin DM until DeepCheck decides.")
                     elif ai_response == "error_api_exhausted":
                         tags = None  # Handled below
                     elif ai_response == "error_file_invalid":
@@ -1346,9 +1611,6 @@ async def tagging_loop():
 
                 tag_mark = "🏷️" if (tags and "error" not in tags) else "⚪"
 
-                save_success = False
-                has_suspicious = False  # <--- ИНИЦИАЛИЗАЦИЯ
-
                 async def _save_tags_registry():
                     async with db_transaction(db):
                         async with db.execute(
@@ -1423,57 +1685,29 @@ async def tagging_loop():
                                     ),
                                 )
 
+                db_save_ok = False
                 try:
                     await execute_with_retry(_save_tags_registry, max_retries=5, base_delay=0.1)
-                    save_success = True
+                    db_save_ok = True
                     logger.info(
                         f"🖼 [BG_TAGGER] ✅ {(file_type or 'media').upper()} {file_id[:12]} | {tag_mark} | Tags: '{tags[:200] if tags else 'none'}...'"
                     )
-
-                    # === АВТО-ЗАЩИТА ОТ КОПРО / ГУРО (>=2 СТРАЙКОВ = ЛОКДАУН) ===
-                    if save_success and tags and "error" not in tags:
-                        try:
-                            from extreme_defense_engine import process_file_extreme_defense
-                            primary_bot = global_bot_pool.get_main_bot() if hasattr(global_bot_pool, 'get_main_bot') else None
-                            spawn_task(process_file_extreme_defense(
-                                bot=primary_bot,
-                                file_id=file_id,
-                                tags=tags,
-                                description=description or ""
-                            ))
-                        except Exception as ext_err:
-                            logger.warning(f"Extreme defense trigger error: {ext_err}")
                 except Exception as e:
                     logger.error(
                         f"❌ [BG_TAGGER] DB Save error for {file_id[:12]}: {e}",
                         exc_info=True,
                     )
 
-                # === МОДЕРАЦИЯ (Deep Check) ===
-                should_deep_check = False
-
-                # Проверка исключительно по ключевым словам в тегах и описании с контролем границ слов
-                # Telegram-стикеры и аудио не подлежат Deep Check веб-модератора
-                is_excluded_media = file_type in ("sticker", "audio", "voice") or str(file_id).startswith("CAAC") or str(file_id).startswith("sticker_")
-                if not is_excluded_media and save_success and tags and "error" not in tags and tags != "[разное]":
-                    full_text = f"{tags} {description or ''}".lower()
-                    # Исключаем ложные срабатывания (например, вейп charon_baby)
-                    cleaned_text = re.sub(r'\bcharon[_\s]*baby\b', '', full_text)
-
-                    # Проверяем строго границы слов, чтобы не триггерить подстроки (kid в skid, baby в charon_baby и т.д.)
-                    has_suspicious = any(
-                        re.search(r'\b' + re.escape(w).replace(r'\ ', r'[\s_]+') + r'\b', cleaned_text)
-                        for w in SUSPICIOUS_KEYWORDS
-                    )
-                    is_safe_style = any(s in full_text for s in SAFE_KEYWORDS)
-
-                    # Чекаем только если есть подозрительные слова И ЭТО НЕ безопасный стиль (аниме/арт)
-                    if has_suspicious and not is_safe_style:
-                        should_deep_check = True
-
-                if should_deep_check:
-                    logger.warning(f"🛡️ Triggered DEEP CHECK for {file_id}")
-                    spawn_task(run_deep_check(resized_bytes, file_id))
+                # === АВТО-ЗАЩИТА + МНОГОЭТАПНЫЙ DEEP CHECK ===
+                await dispatch_post_tag_moderation(
+                    file_id=file_id,
+                    tags=tags,
+                    description=description or "",
+                    file_type=file_type or "",
+                    fname=valid_task.get("fname") or "",
+                    resized_bytes=resized_bytes,
+                    db_save_ok=db_save_ok,
+                )
 
                 if worker_sleep > 0:
                     await asyncio.sleep(worker_sleep)

@@ -1091,7 +1091,9 @@ const PersonalizationManager = {
             if (allIds.length > 1000) {
                 UserState.postIds = new Set(allIds.slice(-1000));
             }
-            localStorage.setItem('my_post_ids', JSON.stringify([...UserState.postIds]));
+            if (!SettingsManager?.isIncognitoEnabled?.()) {
+                localStorage.setItem('my_post_ids', JSON.stringify([...UserState.postIds]));
+            }
         } catch (e) {
             console.error("Personalization sync failed", e);
         }
@@ -1214,6 +1216,7 @@ const HistoryManager = {
     },
     recordVisit() {
         try {
+            if (SettingsManager?.isIncognitoEnabled?.()) return;
             const match = window.location.pathname.match(/\/([a-z0-9]+)\/res\/(\d+)\.html/);
             if (!match) return;
             const boardId = match[1];
@@ -2491,6 +2494,10 @@ const ScrollManager = {
         }
 
         this.loader = document.getElementById(this.isChat ? 'chat-loading-indicator' : 'threads-loading-indicator');
+        if (this.isThread && !isSkeleton) {
+            if (this.loader) this.loader.style.display = 'none';
+            return;
+        }
         const sentinel = document.createElement('div');
         sentinel.id = 'scroll-sentinel';
         sentinel.style.cssText = 'height: 1px; width: 100%; pointer-events: none; clear: both;';
@@ -2602,7 +2609,11 @@ const ScrollManager = {
         if(this.loader) this.loader.style.display = 'block';
         
         const boardId = document.querySelector('input[name="board_id"]')?.value;
-        if (!boardId) { this.loading = false; return; }
+        if (!boardId) {
+            this.loading = false;
+            if (this.loader) this.loader.style.display = 'none';
+            return;
+        }
 
         try {
             const endpoint = this.isChat ? `/api/chat/${boardId}` : `/api/threads/${boardId}`;
@@ -3757,6 +3768,7 @@ const SettingsManager = {
         selfCaptcha: false,
         showMascot: true,
         showScrollButtons: false,
+        incognitoMode: false,
         filterWords: '',
         enableAntiWipe: false,
         nsfwMode: false
@@ -3893,6 +3905,25 @@ const SettingsManager = {
         }
         this.apply();
     },
+    isIncognitoEnabled() {
+        if (this.current && typeof this.current.incognitoMode === 'boolean') {
+            return this.current.incognitoMode;
+        }
+        try {
+            const saved = JSON.parse(localStorage.getItem(CONSTANTS.SETTINGS_KEY) || '{}');
+            return Boolean(saved.incognitoMode);
+        } catch (e) {
+            return false;
+        }
+    },
+    setIncognitoMode(enabled) {
+        this.current.incognitoMode = Boolean(enabled);
+        this.save();
+        const modalCb = document.getElementById('setting-incognito');
+        if (modalCb) modalCb.checked = this.current.incognitoMode;
+        const profileCb = document.getElementById('profile-local-incognito-toggle');
+        if (profileCb) profileCb.checked = this.current.incognitoMode;
+    },
     bindUI() {
         const openBtn = document.getElementById('settings-btn');
         if (openBtn) {
@@ -3949,6 +3980,22 @@ const SettingsManager = {
                 </div>
             `;
             mascotRow.after(div);
+            const scrollCb = div.querySelector('#setting-scroll-btns');
+            if (scrollCb) scrollCb.checked = Boolean(this.current.showScrollButtons);
+        }
+        const anchorRow = mascotRow || form.querySelector('input[data-setting="dimMode"]')?.closest('.settings-row-checkbox');
+        if (anchorRow && !document.getElementById('setting-incognito')) {
+            const incDiv = document.createElement('div');
+            incDiv.className = 'form-group settings-row-checkbox';
+            incDiv.innerHTML = `
+                <div style="display: flex; justify-content: space-between; align-items: center;">
+                    <label for="setting-incognito" style="margin:0;">Режим инкогнито 🕵️ (без истории)</label>
+                    <input type="checkbox" id="setting-incognito" data-setting="incognitoMode">
+                </div>
+            `;
+            anchorRow.after(incDiv);
+            const incCb = incDiv.querySelector('#setting-incognito');
+            if (incCb) incCb.checked = Boolean(this.current.incognitoMode);
         }
 
         const fsCheckbox = document.getElementById('setting-fullscreen');
@@ -9202,7 +9249,7 @@ const FormManager = {
                 this.hideFloating();
                 if (typeof MascotManager !== 'undefined') MascotManager.onNewPost();
                 
-                if (resp.id) {
+                if (resp.id && !SettingsManager?.isIncognitoEnabled?.()) {
                     window._lastSentPostId = String(resp.id);
                     UserState.postIds.add(String(resp.id));
                     const allIds = [...UserState.postIds];
@@ -12895,6 +12942,25 @@ const RouletteManager = {
     nextVideoData: null,
     userMuted: true,
     currentBlobUrl: null,
+    errorCount: 0,
+    maxErrors: 12,
+    _sourceList: [],
+    _sourceIdx: 0,
+    _suppressError: false,
+    _skipTimer: null,
+    _clearSkipTimer() {
+        if (this._skipTimer) {
+            clearTimeout(this._skipTimer);
+            this._skipTimer = null;
+        }
+    },
+    _scheduleSkip(delayMs = 800) {
+        this._clearSkipTimer();
+        this._skipTimer = setTimeout(() => {
+            this._skipTimer = null;
+            this.goNext();
+        }, delayMs);
+    },
     init() {
         if (!document.body.classList.contains('page-roulette')) return;
         this.video = document.getElementById('r-video');
@@ -12915,7 +12981,8 @@ const RouletteManager = {
                 this.dlBtn.style.pointerEvents = 'none';
 
                 try {
-                    const response = await fetch(currentData.src);
+                    const dlSrc = (this._sourceList && this._sourceList[this._sourceIdx]) || currentData.src;
+                    const response = await fetch(dlSrc);
                     if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
                     showToast(t('download_started', 'Скачивание началось...'), 1500);
                     const blob = await response.blob();
@@ -12931,7 +12998,7 @@ const RouletteManager = {
                         if (match) extension = match[0];
                     }
                     if (!extension) {
-                        const urlExtMatch = (currentData.src || '').match(/\.([a-z0-9]{2,5})(?=[?#]|$)/i);
+                        const urlExtMatch = (dlSrc || '').match(/\.([a-z0-9]{2,5})(?=[?#]|$)/i);
                         if (urlExtMatch) extension = urlExtMatch[0];
                     }
                     let baseFilename = (currentData.filename || 'video').replace(/\.[^/.]+$/, "");
@@ -12982,9 +13049,26 @@ const RouletteManager = {
                 }
             };
             this.video.onerror = () => {
+                if (this._suppressError) return;
+                if (this._sourceList && this._sourceIdx + 1 < this._sourceList.length) {
+                    this._sourceIdx += 1;
+                    const fallbackUrl = this._sourceList[this._sourceIdx];
+                    console.warn('[Roulette] Retrying fallback mirror:', fallbackUrl);
+                    this.toggleLoader(true);
+                    this.video.src = fallbackUrl;
+                    this.video.play().catch(() => {});
+                    return;
+                }
+                this.errorCount += 1;
                 console.log("Video error, skipping...");
+                if (this.errorCount > this.maxErrors) {
+                    showToast(t('net_error_stop', 'Слишком много ошибок. Проверьте интернет.'));
+                    this.toggleLoader(false);
+                    this.errorCount = 0;
+                    return;
+                }
                 showToast(t('roulette_skip'), 1000);
-                setTimeout(() => this.goNext(), 1000);
+                this._scheduleSkip(800);
             };
             this.video.onvolumechange = () => {
                 this.userMuted = this.video.muted;
@@ -12992,8 +13076,14 @@ const RouletteManager = {
             this.video.onwaiting = () => this.toggleLoader(true);
             this.video.onstalled = () => this.toggleLoader(true);
             this.video.onloadstart = () => this.toggleLoader(true);
-            this.video.oncanplay = () => this.toggleLoader(false);
-            this.video.onplaying = () => this.toggleLoader(false);
+            this.video.oncanplay = () => {
+                this.errorCount = 0;
+                this.toggleLoader(false);
+            };
+            this.video.onplaying = () => {
+                this.errorCount = 0;
+                this.toggleLoader(false);
+            };
         }
         document.addEventListener('keydown', (e) => {
             if (['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName) || document.activeElement?.isContentEditable) return;
@@ -13012,13 +13102,14 @@ const RouletteManager = {
         if (!this.loader) return;
         if (show) {
             this.loader.style.display = 'block';
-            this.video.style.opacity = '0.5';
+            if (this.video) this.video.style.opacity = '0.5';
         } else {
             this.loader.style.display = 'none';
-            this.video.style.opacity = '1';
+            if (this.video) this.video.style.opacity = '1';
         }
     },
     async goNext() {
+        this._clearSkipTimer();
         if (this.isLoading) return;
         if (this.currentIndex < this.historyStack.length - 1) {
             this.currentIndex++;
@@ -13029,7 +13120,7 @@ const RouletteManager = {
         }
         this.isLoading = true;
         this.toggleLoader(true);
-        this.video.pause();
+        if (this.video) this.video.pause();
         
         let data;
         if (!this.preloadBuffer) this.preloadBuffer = [];
@@ -13048,15 +13139,27 @@ const RouletteManager = {
         this.isLoading = false;
         if (data) {
             this.historyStack.push(data);
-            this.currentIndex++;
+            if (this.historyStack.length > 50) {
+                this.historyStack.shift();
+            } else {
+                this.currentIndex++;
+            }
             this.playVideo(data);
             this.updateButtons();
             this.preloadNext();
         } else {
-            setTimeout(() => this.goNext(), 2000);
+            this.errorCount += 1;
+            if (this.errorCount > this.maxErrors) {
+                showToast(t('net_error_stop', 'Слишком много ошибок. Проверьте интернет.'));
+                this.toggleLoader(false);
+                this.errorCount = 0;
+                return;
+            }
+            this._scheduleSkip(2000);
         }
     },
     goPrev() {
+        this._clearSkipTimer();
         if (this.currentIndex > 0) {
             this.currentIndex--;
             this.playVideo(this.historyStack[this.currentIndex]);
@@ -13090,7 +13193,9 @@ const RouletteManager = {
             
             const res = await fetch(url);
             if (!res.ok) throw new Error();
-            return await res.json();
+            const data = await res.json();
+            if (!data || data.error || !data.src) return null;
+            return data;
         } catch (e) {
             console.error("Failed to load video metadata");
             return null;
@@ -13098,35 +13203,38 @@ const RouletteManager = {
     },
     async preloadNext() {
         if (!this.preloadBuffer) this.preloadBuffer = [];
-        if (this.isPreloading) return;
+        if (this.isPreloading || this.preloadBuffer.length >= 1) return;
         this.isPreloading = true;
         try {
-            while (this.preloadBuffer.length < 3) {
-                const data = await this.loadVideoData();
-                if (data) {
-                    const preloader = document.createElement('video');
-                    preloader.preload = 'auto';
-                    preloader.src = data.src;
-                    preloader.muted = true;
-                    preloader.load(); 
-                    data._preloaderElement = preloader;
-                    if (data.poster) new Image().src = data.poster;
-                    this.preloadBuffer.push(data);
-                } else break;
+            const data = await this.loadVideoData();
+            if (data) {
+                const preloader = document.createElement('video');
+                preloader.preload = 'metadata';
+                preloader.muted = true;
+                preloader.onerror = () => {
+                    this.preloadBuffer = this.preloadBuffer.filter(item => item !== data);
+                };
+                preloader.src = data.src;
+                data._preloaderElement = preloader;
+                if (data.poster) new Image().src = data.poster;
+                this.preloadBuffer.push(data);
             }
         } catch(e) {} finally { this.isPreloading = false; }
     },
     playVideo(data) {
+        this._clearSkipTimer();
         if (this.currentBlobUrl) {
             URL.revokeObjectURL(this.currentBlobUrl);
             this.currentBlobUrl = null;
         }
         if (this.currentPreloader) {
-            this.currentPreloader.src = "";
+            this.currentPreloader.onerror = null;
+            this.currentPreloader.removeAttribute('src');
             this.currentPreloader.load();
             this.currentPreloader = null;
         }
         if (data._preloaderElement) {
+            data._preloaderElement.onerror = null;
             this.currentPreloader = data._preloaderElement;
             delete data._preloaderElement; 
         }
@@ -13134,7 +13242,20 @@ const RouletteManager = {
         if (data.is_censored) {
             this.video.classList.add('blurred-media');
         }
-        this.video.src = data.src;
+        const candidates = [];
+        if (Array.isArray(data.sources)) {
+            for (const s of data.sources) {
+                if (s && !candidates.includes(s)) candidates.push(s);
+            }
+        }
+        if (data.src && !candidates.includes(data.src)) candidates.unshift(data.src);
+        this._sourceList = candidates;
+        this._sourceIdx = 0;
+
+        this._suppressError = true;
+        this.video.removeAttribute('src');
+        this._suppressError = false;
+        this.video.src = this._sourceList[0] || '';
         this.video.poster = data.poster || '';
         this.video.muted = this.userMuted;
         const textEl = document.getElementById('r-text');
@@ -13153,6 +13274,7 @@ const RouletteManager = {
         const p = this.video.play();
         if (p) {
             p.then(() => {
+                this.errorCount = 0;
                 if (this.video.muted) {
                     showToast(t('roulette_sound_hint'), 6000);
                 }
@@ -13174,6 +13296,15 @@ window.RouletteManager = RouletteManager;
 const ImageRouletteManager = {
     preloadBuffer: [],
     isPreloading: false,
+    _sourceList: [],
+    _sourceIdx: 0,
+    _skipTimer: null,
+    _clearSkipTimer() {
+        if (this._skipTimer) {
+            clearTimeout(this._skipTimer);
+            this._skipTimer = null;
+        }
+    },
 
     init() {
         if (!document.body.classList.contains('page-random-img')) return;
@@ -13181,15 +13312,27 @@ const ImageRouletteManager = {
         this.img = document.getElementById('ri-img');
         this.errorCount = 0; 
         this.img.onerror = () => {
+            if (this._sourceList && this._sourceIdx + 1 < this._sourceList.length) {
+                this._sourceIdx += 1;
+                const fallbackUrl = this._sourceList[this._sourceIdx];
+                console.warn('[ImgRoulette] Retrying fallback mirror:', fallbackUrl);
+                this.toggleLoader(true);
+                this.img.src = fallbackUrl;
+                return;
+            }
             this.errorCount++;
             console.warn("Image 404 in roulette, skipping...");
-            if (this.errorCount > 16) {
+            if (this.errorCount > 12) {
                 showToast(t('net_error_stop', 'Слишком много ошибок. Проверьте интернет.'));
                 this.toggleLoader(false);
                 this.errorCount = 0;
                 return;
             }
-            setTimeout(() => this.goNext(), 500);
+            this._clearSkipTimer();
+            this._skipTimer = setTimeout(() => {
+                this._skipTimer = null;
+                this.goNext();
+            }, 500);
         };
         this.img.onload = () => {
             this.errorCount = 0;
@@ -13336,10 +13479,6 @@ const ImageRouletteManager = {
             if (touchStartX - touchEndX > 50) this.goNext();
             if (touchEndX - touchStartX > 50) this.goPrev();
         }, {passive: false});
-        this.img.onerror = () => {
-            console.warn("Image 404 in roulette, skipping...");
-            setTimeout(() => this.goNext(), 500);
-        };
         this.goNext();
     },
 
@@ -13353,7 +13492,7 @@ const ImageRouletteManager = {
     },
 
     async preloadNext() {
-        if (this.isPreloading) return;
+        if (this.isPreloading || this.preloadBuffer.length >= 2) return;
         this.isPreloading = true;
         try {
             let url = '/api/img/next';
@@ -13362,14 +13501,18 @@ const ImageRouletteManager = {
                 if (saved) url += `?boards=${JSON.parse(saved).join(',')}`;
             } catch (e) {}
 
-            while (this.preloadBuffer.length < 3) {
+            while (this.preloadBuffer.length < 2) {
                 const res = await fetch(url);
                 if (res.ok) {
                     const data = await res.json();
-                    if (!data.error) {
+                    if (!data.error && data.src) {
                         const temp = new Image();
+                        temp.onload = () => {
+                            if (this.preloadBuffer.length < 2) this.preloadBuffer.push(data);
+                        };
+                        temp.onerror = () => {};
                         temp.src = data.src;
-                        this.preloadBuffer.push(data);
+                        break;
                     } else {
                         break;
                     }
@@ -13385,6 +13528,7 @@ const ImageRouletteManager = {
     },
 
     async goNext() {
+        this._clearSkipTimer();
         if (this.isLoading) return;
         if (this.currentIndex < this.historyStack.length - 1) {
             this.currentIndex++;
@@ -13426,7 +13570,13 @@ const ImageRouletteManager = {
             this.preloadNext();
         } catch (e) {
             console.error(e);
-            setTimeout(() => this.goNext(), 1000);
+            this.errorCount = (this.errorCount || 0) + 1;
+            if (this.errorCount <= 12) {
+                this._skipTimer = setTimeout(() => {
+                    this._skipTimer = null;
+                    this.goNext();
+                }, 1000);
+            }
         } finally {
             this.isLoading = false;
             this.toggleLoader(false);
@@ -13443,6 +13593,7 @@ const ImageRouletteManager = {
     },
 
     goPrev() {
+        this._clearSkipTimer();
         if (this.currentIndex > 0) {
             this.currentIndex--;
             this.render(this.historyStack[this.currentIndex]);
@@ -13450,13 +13601,23 @@ const ImageRouletteManager = {
     },
 
     render(data) {
+        this._clearSkipTimer();
         this.currentData = data;
+        const candidates = [];
+        if (Array.isArray(data.sources)) {
+            for (const s of data.sources) {
+                if (s && !candidates.includes(s)) candidates.push(s);
+            }
+        }
+        if (data.src && !candidates.includes(data.src)) candidates.unshift(data.src);
+        this._sourceList = candidates;
+        this._sourceIdx = 0;
+
         this.img.classList.remove('blurred-media', 'revealed');
         if (data.is_censored) {
             this.img.classList.add('blurred-media');
         }
-        const isImageLoaded = this.img.complete && this.img.naturalHeight !== 0;
-        this.img.src = data.src;
+        this.img.src = this._sourceList[0] || '';
         if (this.metaEl) this.metaEl.textContent = `/${data.board_id}/ #${data.post_id}`;
         const threadUrl = `/${data.board_id}/res/${data.thread_id}.html#post-${data.post_id}`;
         if (this.linkBtn) {
@@ -15762,6 +15923,42 @@ document.addEventListener("DOMContentLoaded", function() {
 });
 
 // Preserve view mode (threads, chat, catalog) across board navigation
+const TGACH_KNOWN_BOARD_IDS = new Set([
+    'b', 'a', 'po', 'soc', 'sex', 'h', 'bunker',
+    'fit', 'me', 'tech', 'tv', 'v', 'vg', 'sci', 'wh40k',
+    'biz', 'mu', 'fa', 'x', 'vt', 'au', 'news', 'ai',
+    'int', 'meta', 'thread', 'test'
+]);
+const TGACH_NON_BOARD_SEGMENTS = new Set([
+    'overboard', 'archive', 'search', 'static',
+    'about', 'faq', 'useful', 'tags', 'rules', 'welcome',
+    'api', 'files', 'file', 'thumb', 'preview', 'i',
+    'login', 'logout', 'auth', 'admin',
+    'favourites', 'favorites', 'history', 'my', 'my_posts', 'my-posts',
+    'settings', 'newspaper', 'tv_random', 'img', 'games', 'roulette',
+    'health', 'healthz', 'site_healthz', 'robots.txt', 'sitemap.xml', 'ads.txt',
+    'ws', 'logger', 'captcha', 'feedback', 'rss', 'profile', 'stats',
+    'top', 'donate', 'privacy', 'terms', 'contact', 'status',
+    'mcp', 'sse', 'config.json', 'config.js', 'config.php', 'hello.world'
+]);
+
+function resolveBoardViewModeHref(href, mode, isBoardContainer = false) {
+    if (!href || !mode || mode === 'threads') return null;
+    if (typeof href !== 'string') return null;
+    const match = href.match(/^\/([a-zA-Z0-9_-]+)(?:\/(threads|chat|catalog))?\/?$/);
+    if (!match) return null;
+    const boardId = match[1];
+    const explicitView = match[2];
+    const lowerId = boardId.toLowerCase();
+    if (TGACH_NON_BOARD_SEGMENTS.has(lowerId)) return null;
+    // Note: /tv/ is a real board; /tv/random is not matched by the regex above.
+    if (explicitView || isBoardContainer || TGACH_KNOWN_BOARD_IDS.has(lowerId)) {
+        const nextHref = `/${boardId}/${mode}/`;
+        return nextHref !== href ? nextHref : null;
+    }
+    return null;
+}
+
 (function() {
     const path = window.location.pathname;
     let mode = localStorage.getItem('tgach_view_mode') || 'threads';
@@ -15778,21 +15975,19 @@ document.addEventListener("DOMContentLoaded", function() {
     }
 
     if (mode !== 'threads') {
-        const boardLinkRegex = /^\/([a-zA-Z0-9_-]+)\/(threads|chat|catalog)?\/?$/;
         const updateLinks = () => {
-            document.querySelectorAll('a').forEach(link => {
-                if (link.closest('.board-header-nav')) {
+            document.querySelectorAll('a[href]').forEach(link => {
+                if (link.closest('.board-header-nav, footer, .footer-nav')) {
                     return;
                 }
                 const href = link.getAttribute('href');
-                if (href) {
-                    const match = href.match(boardLinkRegex);
-                    if (match) {
-                        const boardId = match[1];
-                        if (boardId !== 'overboard' && boardId !== 'archive' && boardId !== 'search' && boardId !== 'static') {
-                            link.setAttribute('href', `/${boardId}/${mode}/`);
-                        }
-                    }
+                const isBoardContainer = Boolean(
+                    link.closest('.board-nav-top, .board-nav') ||
+                    link.matches('a.board-card[data-board-id]')
+                );
+                const nextHref = resolveBoardViewModeHref(href, mode, isBoardContainer);
+                if (nextHref) {
+                    link.setAttribute('href', nextHref);
                 }
             });
         };
@@ -15812,6 +16007,7 @@ if (typeof module !== 'undefined' && module.exports) {
         PostRenderer,
         SmartLoader,
         MediaStreamManager,
+        resolveBoardViewModeHref,
         FormManager: typeof FormManager !== 'undefined' ? FormManager : undefined,
         MascotManager: typeof MascotManager !== 'undefined' ? MascotManager : undefined
     };

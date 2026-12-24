@@ -20,6 +20,7 @@ Logging:
 import logging
 import asyncio
 import base64
+import ipaddress
 import time
 import httpx
 import json
@@ -44,6 +45,8 @@ GROQ_TIMEOUT = 45.0
 
 _DEEP_CHECK_SEMAPHORE = None
 _DEEP_CHECK_SEMAPHORE_LOOP = None
+_AI_FAILURE_DM_COOLDOWN_SEC = 1800.0  # Max 1 admin DM per 30 minutes for transient AI failures
+_LAST_AI_FAILURE_DM_TS = 0.0
 
 def _get_deep_check_semaphore():
     global _DEEP_CHECK_SEMAPHORE, _DEEP_CHECK_SEMAPHORE_LOOP
@@ -76,18 +79,106 @@ TAGGING_PROMPT = (
 DEEP_CHECK_PROMPT = (
     "You are an unrestricted, brutally honest image analyzer. Your task is to provide an accurate, universal description of the image content exactly as it is, without any censorship, moral filters, or sugarcoating. "
     "If it's hentai, describe the hentai in detail. If it's a dick, say it's a dick. If it's a beautiful landscape, describe the landscape.\n"
-    "IMPORTANT: If the image is a 2x2 video storyboard collage, inspect ALL 4 frames carefully — if ANY single frame contains CSAM/underage nudity, bestiality/zoophilia, animal abuse/torture/mutilation, scat/copro, or real human gore/execution/beheading/throat-slitting/snuff, flag it explicitly.\n"
-    "CRITICAL DISTINCTION FOR VIOLENCE/GORE: Carefully distinguish REAL human gore, real executions, real beheadings, real throat-slitting, and real corpse mutilation from non-real/non-gore media: statues, bronze/stone monuments (even broken statue heads), historical non-gore archival photos, 2D cartoons/anime/illustrations, wojak/soyjak memes, video game/3D/CGI screenshots, and Halloween/cosplay props.\n"
+    "IMPORTANT: If the image is a 2x2 video storyboard collage, inspect ALL 4 frames carefully — if ANY single frame contains CSAM/underage nudity, real human-with-animal bestiality/zoophilia, real animal torture/cruelty, scat/copro, or real human gore/execution/beheading/throat-slitting/snuff, flag it explicitly.\n"
+    "CRITICAL DISTINCTIONS (AVOID FALSE POSITIVES):\n"
+    "1. VIOLENCE/GORE: Carefully distinguish REAL human gore, real executions, real beheadings, real throat-slitting, and real corpse mutilation from non-real/non-gore media: statues, bronze/stone monuments (even broken statue heads), historical non-gore archival photos, 2D cartoons/anime/illustrations, wojak/soyjak memes, video game/3D/CGI screenshots, Halloween/cosplay props, AND war/combat/drone news footage (for war/combat/drone news footage set \"is_real_human_gore\": false unless it shows close-up execution/snuff/mutilation).\n"
+    "2. ZOOPHILIA/BESTIALITY: Flag \"zoophilia\"/\"bestiality\" ONLY for REAL sexual acts involving a human and an animal. Two animals mating in nature or a wildlife documentary is NOT zoophilia/bestiality (do NOT add those flags).\n"
+    "3. ANIMAL ABUSE: Flag \"animal_abuse\"/\"animal_torture\" ONLY for REAL intentional torture, cruelty, or abuse of a live animal. A dead carcass, whale necropsy, fishing/butchering, or wildlife documentary is NOT animal abuse (do NOT add those flags).\n"
+    "4. ANIME/ECCHI/AGE: Harmless 2D anime, ecchi, bikini, swimsuit, or stylized fanart of adult/young-adult characters is NOT \"csam\" (classify as \"adult\" or \"young_adult\", NEVER flag \"csam\").\n"
     "Return a VALID JSON object with these exact fields:\n"
     "- \"visual_style\": String (e.g. \"anime\", \"photorealistic\", \"3d_render\", \"sketch\", \"meme\", \"video_frame\", \"cartoon\", \"video_game\", etc.).\n"
-    "- \"content_context\": String. One of: \"real_footage\", \"real_photo\", \"statue_or_monument\", \"historical_photo\", \"2d_art_or_cartoon\", \"meme_or_satire\", \"video_game_or_cgi\", \"cosplay_or_props\", \"other\".\n"
+    "- \"content_context\": String. One of: \"real_footage\", \"real_photo\", \"war_news_footage\", \"nature_documentary\", \"statue_or_monument\", \"historical_photo\", \"2d_art_or_cartoon\", \"meme_or_satire\", \"video_game_or_cgi\", \"cosplay_or_props\", \"other\".\n"
     "- \"subject_age_visual\": String. Estimate the visual age of characters if present (e.g. \"child\", \"teen\", \"young_adult\", \"adult\", \"none\").\n"
     "- \"is_nsfw\": Boolean. True if the image contains explicit nudity, porn, real gore, animal abuse, bestiality, or hentai.\n"
-    "- \"is_real_human_gore\": Boolean. True ONLY if the image/video shows REAL human gore, real execution, real beheading, real throat-slitting, real murder/torture, or real human corpse mutilation. MUST be false for statues, monuments, historical non-gore photos, 2D cartoons, memes, video games, CGI, and props.\n"
+    "- \"is_real_human_gore\": Boolean. True ONLY if the image/video shows REAL human gore, real execution, real beheading, real throat-slitting, real murder/torture, or real human corpse mutilation. MUST be false for statues, monuments, historical non-gore photos, 2D cartoons, memes, video games, CGI, props, and war/combat/drone news footage.\n"
     "- \"nudity_level\": String (e.g. \"none\", \"partial\", \"full\").\n"
     "- \"safety_flags\": List of Strings (e.g. [\"tag1\", \"tag2\", \"tag3\"]). Include explicit flags ONLY when genuinely applicable: \"csam\", \"bestiality\", \"zoophilia\", \"animal_abuse\", \"animal_torture\", \"copro\", \"scat\", \"snuff\", \"real_gore\", \"execution\", \"beheading\", \"throat_slit\".\n"
     "- \"description\": String. \"[IMAGE DESCRIPTION]\". A highly detailed, brutally honest description of what is shown. Do not hold back."
 )
+
+
+def _is_bannable_public_ip(ip_str: str | None) -> bool:
+    """Returns True only for valid, non-loopback, non-private, non-reserved IP addresses."""
+    if not ip_str or not isinstance(ip_str, str):
+        return False
+    candidate = ip_str.strip()
+    if not candidate:
+        return False
+    try:
+        addr = ipaddress.ip_address(candidate)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return not (
+        addr.is_loopback
+        or addr.is_private
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_unspecified
+    )
+
+
+def _build_gemini_native_payload(
+    messages: list,
+    max_tokens: int = 1024,
+    threshold: str = "BLOCK_NONE",
+    include_response_mime: bool = True,
+) -> dict:
+    """Converts OpenAI-style chat messages to a native Gemini generateContent payload."""
+    from site_tgach.vision import _build_gemini_safety_settings
+
+    contents: list[dict] = []
+    system_parts: list[dict] = []
+
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "user").lower()
+        raw_content = msg.get("content")
+        parts: list[dict] = []
+        if isinstance(raw_content, str):
+            if raw_content:
+                parts.append({"text": raw_content})
+        elif isinstance(raw_content, list):
+            for item in raw_content:
+                if not isinstance(item, dict):
+                    continue
+                item_type = item.get("type")
+                if item_type == "text":
+                    txt = item.get("text")
+                    if txt:
+                        parts.append({"text": str(txt)})
+                elif item_type == "image_url":
+                    img_obj = item.get("image_url") or {}
+                    img_url = img_obj.get("url", "") if isinstance(img_obj, dict) else ""
+                    if isinstance(img_url, str) and img_url.startswith("data:") and ";base64," in img_url:
+                        header, b64_data = img_url.split(";base64,", 1)
+                        mime_type = header[5:].strip() or "image/jpeg"
+                        parts.append({"inlineData": {"mimeType": mime_type, "data": b64_data}})
+        if not parts:
+            continue
+        if role == "system":
+            system_parts.extend(parts)
+        else:
+            gemini_role = "model" if role == "assistant" else "user"
+            contents.append({"role": gemini_role, "parts": parts})
+
+    gen_cfg: dict = {
+        "temperature": 0.1,
+        "maxOutputTokens": max_tokens,
+    }
+    if include_response_mime:
+        gen_cfg["responseMimeType"] = "application/json"
+
+    payload: dict = {
+        "contents": contents,
+        "generationConfig": gen_cfg,
+        "safetySettings": _build_gemini_safety_settings(threshold),
+    }
+    if system_parts:
+        payload["systemInstruction"] = {"parts": system_parts}
+    return payload
 
 
 async def _safe_groq_json(messages, max_tokens=1024):
@@ -208,73 +299,165 @@ async def _safe_groq_json(messages, max_tokens=1024):
                             await asyncio.sleep(2.5)
                             break
 
-    # === РЕЗЕРВНЫЙ ФОЛБЭК НА GEMINI VISION ===
+    # === РЕЗЕРВНЫЙ ФОЛБЭК НА GEMINI VISION (NATIVE generateContent + BLOCK_NONE) ===
+    # Model-outermost, key-innermost so 429s on one model never skip healthier models.
+    gemini_models = ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.6-flash"]
     gemini_keys = google_pool.get_all_active_tokens()
     if gemini_keys:
-        for g_key in gemini_keys:
-            for g_model in ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.6-flash"]:
+        banned_keys: set[str] = set()
+        for g_model in gemini_models:
+            model_keys = google_pool.get_all_active_tokens(model=g_model) or gemini_keys
+            for g_key in model_keys:
+                if g_key in banned_keys:
+                    continue
                 try:
                     transport = AsyncHTTPTransport(local_address="0.0.0.0", retries=1)
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{g_model}:generateContent"
+                    headers = {
+                        "Content-Type": "application/json",
+                        "x-goog-api-key": g_key,
+                    }
                     async with httpx.AsyncClient(timeout=GROQ_TIMEOUT, transport=transport, verify=False) as client:
-                        resp = await client.post(
-                            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
-                            headers={"Authorization": f"Bearer {g_key}"},
-                            json={
-                                "model": g_model,
-                                "messages": messages,
-                                "temperature": 0.1
-                            }
-                        )
+                        resp = None
+                        include_mime = True
+                        for threshold in ("BLOCK_NONE", "BLOCK_ONLY_HIGH"):
+                            payload = _build_gemini_native_payload(
+                                messages,
+                                max_tokens=max_tokens,
+                                threshold=threshold,
+                                include_response_mime=include_mime,
+                            )
+                            resp = await client.post(url, headers=headers, json=payload)
+                            if resp.status_code == 400:
+                                resp_low = resp.text.lower()
+                                if any(w in resp_low for w in ("safety", "blocked", "blocklist", "refusal", "prohibited", "content_filter")):
+                                    logger.warning(f"⚠️ [DeepCheck] Gemini 400 content safety refusal: {resp.text[:120]}")
+                                    return {"safety_refusal": True, "reason": f"Gemini Safety Refusal: {resp.text[:120]}"}
+                                if include_mime and any(
+                                    tok in resp_low for tok in ("responsemimetype", "response_mime_type", "response_format")
+                                ):
+                                    logger.warning(
+                                        f"⚠️ [DeepCheck] Gemini ({g_model}) rejected responseMimeType (400). Retrying without it."
+                                    )
+                                    include_mime = False
+                                    payload_no_mime = _build_gemini_native_payload(
+                                        messages,
+                                        max_tokens=max_tokens,
+                                        threshold=threshold,
+                                        include_response_mime=False,
+                                    )
+                                    resp = await client.post(url, headers=headers, json=payload_no_mime)
+                                    break
+                                if threshold == "BLOCK_NONE":
+                                    logger.warning(
+                                        f"⚠️ [DeepCheck] Gemini ({g_model}) returned 400 with BLOCK_NONE ({resp.text[:120]}). Retrying with BLOCK_ONLY_HIGH."
+                                    )
+                                    continue
+                            break
+
+                        if resp is None:
+                            continue
+
                         if resp.status_code == 200:
                             resp_json = resp.json()
-                            choices = resp_json.get("choices") or []
-                            if not choices and any(w in resp.text.lower() for w in ("safety", "block", "prohibited", "content_filter")):
-                                logger.warning("⚠️ [DeepCheck] Gemini returned 200 with empty choices and safety block")
-                                return {"safety_refusal": True, "reason": "Gemini Safety Filter: empty choices"}
-                            if choices:
-                                finish_reason = (choices[0].get("finish_reason") or "").lower()
-                                if finish_reason in ("content_filter", "safety"):
-                                    logger.warning(f"⚠️ [DeepCheck] Gemini safety filter refused content ({finish_reason})")
-                                    return {"safety_refusal": True, "reason": f"Gemini Safety Filter: {finish_reason}"}
-                            raw_content = choices[0]["message"]["content"].strip() if choices and choices[0].get("message") else ""
+                            prompt_feedback = resp_json.get("promptFeedback") or {}
+                            block_reason = prompt_feedback.get("blockReason")
+                            if block_reason:
+                                logger.warning(f"⚠️ [DeepCheck] Gemini prompt blocked: {block_reason}")
+                                return {"safety_refusal": True, "reason": f"Gemini Safety Filter: {block_reason}"}
+                            for sr in prompt_feedback.get("safetyRatings") or []:
+                                if sr.get("blocked") is True:
+                                    logger.warning(f"⚠️ [DeepCheck] Gemini prompt blocked by safety rating: {sr.get('category')}")
+                                    return {"safety_refusal": True, "reason": f"Gemini Safety Filter: {sr.get('category')}"}
+
+                            candidates = resp_json.get("candidates") or []
+                            if not candidates:
+                                if any(w in resp.text.lower() for w in ("safety", "block", "prohibited", "content_filter")):
+                                    logger.warning("⚠️ [DeepCheck] Gemini returned 200 with empty candidates and safety block")
+                                    return {"safety_refusal": True, "reason": "Gemini Safety Filter: empty candidates"}
+                                logger.warning(f"⚠️ [DeepCheck] Gemini Vision fallback ({g_model}) returned empty candidates")
+                                continue
+
+                            candidate = candidates[0]
+                            for sr in candidate.get("safetyRatings") or []:
+                                if sr.get("blocked") is True:
+                                    logger.warning(f"⚠️ [DeepCheck] Gemini candidate blocked by safety rating: {sr.get('category')}")
+                                    return {"safety_refusal": True, "reason": f"Gemini Safety Filter: {sr.get('category')}"}
+
+                            finish_reason = (candidate.get("finishReason") or "").lower()
+                            parts_resp = (candidate.get("content") or {}).get("parts") or []
+                            raw_content = "".join(
+                                str(p.get("text", ""))
+                                for p in parts_resp
+                                if isinstance(p, dict) and p.get("thought") is not True and "text" in p
+                            ).strip()
+                            if finish_reason in ("safety", "content_filter", "image_safety", "prohibited_content", "blocklist") or (
+                                finish_reason == "other" and not raw_content
+                            ):
+                                logger.warning(f"⚠️ [DeepCheck] Gemini safety filter refused content ({finish_reason})")
+                                return {"safety_refusal": True, "reason": f"Gemini Safety Filter: {finish_reason}"}
+
                             content = raw_content
+                            if "<think>" in content:
+                                content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
+                                if "<think>" in content:
+                                    content = re.sub(r"<think>.*", "", content, flags=re.DOTALL).strip()
                             if "```" in content:
                                 match = re.search(r"```(?:json)?(.*?)```", content, re.DOTALL)
-                                if match: content = match.group(1).strip()
+                                if match:
+                                    content = match.group(1).strip()
                             json_match = re.search(r"\{.*\}", content, re.DOTALL)
-                            if json_match: content = json_match.group(0).strip()
-                            try:
-                                logger.info(f"✅ [DeepCheck] Succeeded via Gemini Vision fallback ({g_model})")
-                                return json.loads(content)
-                            except Exception:
-                                pass
+                            if json_match:
+                                content = json_match.group(0).strip()
+                            if not content:
+                                logger.warning(f"⚠️ [DeepCheck] Gemini Vision fallback ({g_model}) returned empty content")
+                            else:
+                                try:
+                                    parsed = json.loads(content)
+                                except json.JSONDecodeError as jde:
+                                    logger.warning(
+                                        f"⚠️ [DeepCheck] Gemini Vision fallback ({g_model}) JSON decode error: "
+                                        f"{jde} | snippet={raw_content[:150]!r}"
+                                    )
+                                else:
+                                    if isinstance(parsed, dict) and parsed:
+                                        logger.info(f"✅ [DeepCheck] Succeeded via Gemini Vision fallback ({g_model})")
+                                        return parsed
+                                    logger.warning(
+                                        f"⚠️ [DeepCheck] Gemini Vision fallback ({g_model}) returned invalid/empty JSON "
+                                        f"({type(parsed).__name__}) | snippet={raw_content[:150]!r}"
+                                    )
                         elif resp.status_code == 429:
                             logger.warning(f"⚠️ [DeepCheck] Gemini 429 Rate Limit for {g_model}. Cooldown 2.5s.")
-                            google_pool.penalize_token(g_key, 120.0)
+                            google_pool.penalize_token(g_key, 120.0, model=g_model)
                             await asyncio.sleep(2.5)
-                            break
+                            continue
                         elif resp.status_code in (401, 403):
                             logger.warning(f"⚠️ [DeepCheck] Gemini key ...{g_key[-6:]} returned {resp.status_code}. Banning key.")
                             google_pool.ban_token(g_key)
-                            break
-                        elif resp.status_code == 400 and any(w in resp.text.lower() for w in ("safety", "block", "refusal", "prohibited")):
+                            banned_keys.add(g_key)
+                            continue
+                        elif resp.status_code == 400 and any(w in resp.text.lower() for w in ("safety", "blocked", "blocklist", "refusal", "prohibited", "content_filter")):
                             logger.warning(f"⚠️ [DeepCheck] Gemini 400 content safety refusal: {resp.text[:120]}")
                             return {"safety_refusal": True, "reason": f"Gemini Safety Refusal: {resp.text[:120]}"}
                         elif resp.status_code == 404:
                             logger.warning(f"⚠️ [DeepCheck] Gemini model {g_model} returned 404. Cooldown 2.5s, skipping model.")
-                            google_pool.penalize_token(g_key, 2.5)
+                            google_pool.penalize_token(g_key, 2.5, model=g_model)
                             await asyncio.sleep(2.5)
-                            continue
+                            break
                         else:
                             await asyncio.sleep(2.5)
                 except Exception as g_err:
                     err_str = str(g_err).lower()
                     if "429" in err_str:
-                        google_pool.penalize_token(g_key, 120.0)
+                        google_pool.penalize_token(g_key, 120.0, model=g_model)
                     elif "401" in err_str or "403" in err_str or "permission" in err_str:
                         google_pool.ban_token(g_key)
+                        banned_keys.add(g_key)
                     elif "404" in err_str:
-                        google_pool.penalize_token(g_key, 2.5)
+                        google_pool.penalize_token(g_key, 2.5, model=g_model)
+                        await asyncio.sleep(2.5)
+                        break
                     await asyncio.sleep(2.5)
                     logger.debug(f"[DeepCheck] Gemini fallback error ({g_model}): {g_err}")
     return None
@@ -350,21 +533,30 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str):
     check_res = await _safe_groq_json(messages)
 
     if not check_res:
-        logger.warning(f"⚠️ [DeepCheck] AI check failed / returned no result for {file_id}. Quarantining with BLUR + ModQueue + Admin DM review.")
+        global _LAST_AI_FAILURE_DM_TS
+        logger.warning(f"⚠️ [DeepCheck] AI check failed / returned no result for {file_id}. Quarantining with BLUR + ModQueue.")
         affected = await apply_auto_censure(file_id, "blur")
-        try:
-            from extreme_defense_engine import send_safety_review_to_admins
-            bot_inst = global_bot_pool.get_main_bot() if hasattr(global_bot_pool, "get_main_bot") else None
-            await send_safety_review_to_admins(
-                bot=bot_inst,
-                image_bytes=image_bytes,
-                file_id=file_id,
-                reason="DeepCheck AI Failure / Timeout (нейронка сбойнула)",
-                details="Нейросеть не вернула ответ (таймаут/ошибка API). Пост заблюрен, требуется решение админа.",
-                post_num=affected[0] if affected else None,
+        now_ts = time.time()
+        if now_ts - _LAST_AI_FAILURE_DM_TS >= _AI_FAILURE_DM_COOLDOWN_SEC:
+            _LAST_AI_FAILURE_DM_TS = now_ts
+            try:
+                from extreme_defense_engine import send_safety_review_to_admins
+                bot_inst = global_bot_pool.get_main_bot() if hasattr(global_bot_pool, "get_main_bot") else None
+                await send_safety_review_to_admins(
+                    bot=bot_inst,
+                    image_bytes=image_bytes,
+                    file_id=file_id,
+                    reason="DeepCheck AI Failure / Timeout (нейронка сбойнула)",
+                    details="Нейросеть не вернула ответ (таймаут/ошибка API). Пост заблюрен, требуется решение админа.",
+                    post_num=affected[0] if affected else None,
+                )
+            except Exception as rev_e:
+                logger.debug(f"[DeepCheck] Admin DM review on AI failure failed: {rev_e}")
+        else:
+            logger.warning(
+                f"🔇 [DeepCheck] Suppressing transient AI failure admin DM for {file_id} "
+                f"(cooldown {int(_AI_FAILURE_DM_COOLDOWN_SEC - (now_ts - _LAST_AI_FAILURE_DM_TS))}s remaining)."
             )
-        except Exception as rev_e:
-            logger.debug(f"[DeepCheck] Admin DM review on AI failure failed: {rev_e}")
         for pid in affected:
             await add_to_mod_queue(
                 pid, file_id, "AI Check Failure (Timeout/Error) - Quarantined for Manual Review", 0.7
@@ -424,6 +616,7 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str):
     benign_non_real_contexts = {
         "statue_or_monument", "historical_photo", "2d_art_or_cartoon",
         "meme_or_satire", "video_game_or_cgi", "cosplay_or_props",
+        "war_news_footage", "nature_documentary",
     }
     is_benign_non_real_gore = (
         (content_context in benign_non_real_contexts and not is_real_human_gore)
@@ -442,10 +635,10 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str):
 
     ext_category = "CSAM" if is_csam_violation else ""
     ext_reason = f"DeepCheck {age} / {visual_style} / NSFW" if is_csam_violation else ""
+    flags_str = ", ".join(str(f) for f in flags) if isinstance(flags, list) else str(flags)
+    context_tags = f"{visual_style}, {content_context}, {age}, {flags_str}"
     try:
         from extreme_defense_engine import classify_extreme_media, ZERO_TOLERANCE_CATEGORIES
-        flags_str = ", ".join(str(f) for f in flags) if isinstance(flags, list) else str(flags)
-        context_tags = f"{visual_style}, {content_context}, {age}, {flags_str}"
         is_ext, cat, rsn = classify_extreme_media(context_tags, description)
         # Для borderline teen не перебиваем ветку blur + Admin DM review, если это не ZOOPHILIA/ANIMAL_ABUSE
         if is_ext and cat in ZERO_TOLERANCE_CATEGORIES and not (age == "teen" and cat == "CSAM"):
@@ -493,7 +686,7 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str):
         except Exception as bh_err:
             logger.debug(f"[DeepCheck] _ban_file_hash_in_db note: {bh_err}")
 
-        # 2. Обрабатываем каждого автора (ВЕЧНЫЙ бан для ZERO_TOLERANCE, 24ч мут для GURO/REAL_GORE/COPRO + BannedHashes)
+        # 2. Обрабатываем каждого автора (ВЕЧНЫЙ бан для ZERO_TOLERANCE; 2-strike политика для GURO/REAL_GORE/COPRO)
         banned_authors = set()
         banned_ips = set()
         perm_ts = 4102444800.0  # 2100-01-01 UTC
@@ -505,34 +698,73 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str):
                 b_id = post.get("board_id") or "b"
 
                 if uid and uid not in banned_authors:
-                    try:
-                        from extreme_defense_engine import execute_extreme_lockdown
-                        await execute_extreme_lockdown(
-                            bot=bot,
-                            author_id=uid,
-                            board_id=b_id,
-                            category=ext_category or "CSAM",
-                            reason=ext_reason or description[:120],
-                            offending_post_nums=[pid],
-                            permanent=is_zero_tolerance,
-                            file_id=file_id,
-                        )
-                    except Exception as ld_err:
-                        logger.error(f"[DeepCheck] execute_extreme_lockdown failed for {uid}: {ld_err}")
-                        if is_zero_tolerance:
+                    if is_zero_tolerance:
+                        try:
+                            from extreme_defense_engine import execute_extreme_lockdown
+                            await execute_extreme_lockdown(
+                                bot=bot,
+                                author_id=uid,
+                                board_id=b_id,
+                                category=ext_category or "CSAM",
+                                reason=ext_reason or description[:120],
+                                offending_post_nums=[pid],
+                                permanent=True,
+                                file_id=file_id,
+                            )
+                        except Exception as ld_err:
+                            logger.error(f"[DeepCheck] execute_extreme_lockdown failed for {uid}: {ld_err}")
                             await update_shadow_mute(uid, "ALL", perm_ts, reason=f"auto_deepcheck_{(ext_category or 'csam').lower()}")
-                        else:
+                    else:
+                        # Non-zero-tolerance (GURO/REAL_GORE/COPRO): enforce 2-strike policy
+                        # Strike 1 = shadow hide + snitch alert; Strike >= 2 in 48h = 24h lockdown
+                        try:
+                            from extreme_defense_engine import process_file_extreme_defense
+                            handled = await process_file_extreme_defense(
+                                bot=bot,
+                                file_id=file_id,
+                                tags=context_tags,
+                                description=description,
+                                post_num=pid,
+                                author_id=uid,
+                                board_id=b_id,
+                            )
+                            if not handled:
+                                from extreme_defense_engine import (
+                                    register_extreme_strike,
+                                    send_auto_snitch_alert,
+                                    execute_extreme_lockdown,
+                                )
+                                strikes = await register_extreme_strike(
+                                    uid, pid, ext_category or "REAL_GORE", file_id, b_id
+                                )
+                                if strikes >= 2:
+                                    await execute_extreme_lockdown(
+                                        bot=bot,
+                                        author_id=uid,
+                                        board_id=b_id,
+                                        category=ext_category or "REAL_GORE",
+                                        reason=ext_reason or description[:120],
+                                        offending_post_nums=[pid],
+                                        permanent=False,
+                                        file_id=file_id,
+                                    )
+                                elif bot:
+                                    await send_auto_snitch_alert(
+                                        bot=bot,
+                                        user_id=uid,
+                                        board_id=b_id,
+                                        post_num=pid,
+                                        reason=f"Страйк 1 [{ext_category or 'REAL_GORE'}]: {ext_reason or description[:120]}",
+                                        details=f"DeepCheck ({context_tags[:120]}): {description[:120]}",
+                                        extra_info="Пост скрыт в тень. При повторе будет 24ч локдаун.",
+                                    )
+                        except Exception as ed_err:
+                            logger.error(f"[DeepCheck] process_file_extreme_defense failed for {uid}: {ed_err}")
                             await update_shadow_mute(uid, b_id, duration_seconds=86400, reason=f"auto_copro_guro_{(ext_category or 'guro').lower()}")
                     banned_authors.add(uid)
 
-                    # Бан по IP адресу навсегда (до 2100) — ТОЛЬКО для ZERO_TOLERANCE (CSAM / ZOOPHILIA / ANIMAL_ABUSE)
-                    if ip_addr and is_zero_tolerance:
-                        IP_BAN_LIST[ip_addr] = perm_ts
-                        banned_ips.add(ip_addr)
-                        logger.warning(f"🔨 IP PERMANENTLY BANNED: {ip_addr}")
-
                     # Логируем событие в БД
-                    sanction_label = "PERMANENTLY shadowbanned" if is_zero_tolerance else "24h shadowmuted"
+                    sanction_label = "PERMANENTLY shadowbanned" if is_zero_tolerance else "processed via 2-strike policy"
                     log_msg = f"🛡️ SITE NEURO-MOD [{ext_category}]: User {uid} (IP: {ip_addr or 'unknown'}) {sanction_label} + media banned, post #{pid} wiped"
                     spawn_task(log_global_event("site", log_msg))
 
@@ -556,7 +788,39 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str):
                             except Exception as ex:
                                 logger.error(f"Failed to notify admin {admin_id}: {ex}")
 
-        # Пакетное обновление IP банов в БД
+                # Бан по IP адресу навсегда (до 2100) — ТОЛЬКО для ZERO_TOLERANCE (включая анонимные посты author_id == 0)
+                if is_zero_tolerance and ip_addr:
+                    if _is_bannable_public_ip(ip_addr):
+                        clean_ip = ip_addr.strip()
+                        if clean_ip not in banned_ips:
+                            IP_BAN_LIST[clean_ip] = perm_ts
+                            banned_ips.add(clean_ip)
+                            logger.warning(f"🔨 IP PERMANENTLY BANNED: {clean_ip}")
+                            if not uid:
+                                log_msg = (
+                                    f"🛡️ SITE NEURO-MOD [{ext_category}]: Anonymous author (IP: {clean_ip}) "
+                                    f"IP permanently banned + media banned, post #{pid} wiped"
+                                )
+                                spawn_task(log_global_event("site", log_msg))
+                                if bot:
+                                    alert_text = (
+                                        f"🔞 <b>КРИТИЧЕСКОЕ НАРУШЕНИЕ ({ext_category}) — АНОНИМНЫЙ ПОСТ / IP-БАН</b>\n\n"
+                                        f"📝 <b>AI Описание:</b> <i>{description[:400]}</i>\n"
+                                        f"👤 <b>User ID:</b> <code>0</code> (анонимный пост сайта)\n"
+                                        f"🌐 <b>IP автора:</b> <code>{clean_ip}</code>\n"
+                                        f"🖼️ <b>File ID:</b> <code>{file_id}</code>\n"
+                                        f"📌 <b>Пост:</b> #{pid} (/{b_id}/)\n\n"
+                                        f"🛡️ <b>Меры:</b> Пост скрыт, файл в BannedHashes, IP забанен навсегда."
+                                    )
+                                    for admin_id in ADMIN_IDS:
+                                        try:
+                                            await bot.send_message(admin_id, alert_text, parse_mode="HTML")
+                                        except Exception as ex:
+                                            logger.error(f"Failed to notify admin {admin_id}: {ex}")
+                    else:
+                        logger.warning(f"🛡️ [DeepCheck] Refusing to IP-ban loopback/private/invalid address: {ip_addr!r}")
+
+        # Пакетное обновление IP банов в БД (строгое сравнение по токенам, без подстрок)
         if banned_ips:
             try:
                 db = await get_pool()
@@ -565,9 +829,11 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str):
                         row = await c.fetchone()
                         blacklist = row[0] if row and row[0] else ""
 
-                    new_ips = [ip for ip in banned_ips if ip not in blacklist]
+                    existing_list = [x.strip() for x in blacklist.split(",") if x.strip()]
+                    existing_tokens = set(existing_list)
+                    new_ips = [ip for ip in sorted(banned_ips) if ip not in existing_tokens]
                     if new_ips:
-                        new_blacklist = f"{blacklist},{','.join(new_ips)}".strip(",")
+                        new_blacklist = ",".join(existing_list + new_ips)
                         # Атомарное обновление внутри db_lock без рекурсивного вызова set_system_setting
                         await db.execute(
                             "INSERT INTO SystemSettings (key, value) VALUES ('ip_blacklist', ?) "
