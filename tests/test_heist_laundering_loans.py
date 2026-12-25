@@ -964,11 +964,12 @@ async def test_launder_hub_from_photo_message_navigation(isolated_test_db):
     user_id = 8801
     await save_user_active_items(db, user_id, {"dirty_balance": 50_000.0}, "b")
 
-    cb = MagicMock()
-    cb.from_user.id = user_id
+    from aiogram import types
+    cb = MagicMock(spec=types.CallbackQuery)
+    cb.from_user = MagicMock(spec=types.User, id=user_id)
     cb.data = "launder_hub"
     cb.answer = AsyncMock()
-    msg = MagicMock()
+    msg = MagicMock(spec=types.Message)
     msg.photo = [MagicMock()]
     msg.delete = AsyncMock()
     msg.answer = AsyncMock()
@@ -995,11 +996,12 @@ async def test_loan_hub_and_preset_from_photo_message_navigation(isolated_test_d
     await save_user_active_items(db, user_id, {"credit_rating": 100, "loan_owed": 0}, "b")
 
     # 1. Open loan hub from photo banner
-    cb = MagicMock()
-    cb.from_user.id = user_id
+    from aiogram import types
+    cb = MagicMock(spec=types.CallbackQuery)
+    cb.from_user = MagicMock(spec=types.User, id=user_id)
     cb.data = "loan_hub"
     cb.answer = AsyncMock()
-    msg = MagicMock()
+    msg = MagicMock(spec=types.Message)
     msg.photo = [MagicMock()]
     msg.delete = AsyncMock()
     msg.answer = AsyncMock()
@@ -1015,11 +1017,11 @@ async def test_loan_hub_and_preset_from_photo_message_navigation(isolated_test_d
     cb.answer.assert_called_once()
 
     # 2. Take loan preset from photo banner
-    cb_take = MagicMock()
-    cb_take.from_user.id = user_id
+    cb_take = MagicMock(spec=types.CallbackQuery)
+    cb_take.from_user = MagicMock(spec=types.User, id=user_id)
     cb_take.data = "loan_take_500"
     cb_take.answer = AsyncMock()
-    msg_take = MagicMock()
+    msg_take = MagicMock(spec=types.Message)
     msg_take.photo = [MagicMock()]
     msg_take.delete = AsyncMock()
     msg_take.answer = AsyncMock()

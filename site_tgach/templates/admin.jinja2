@@ -958,7 +958,7 @@
         </section>
     </div>
     <script src="/static/js/main.min.js?v={{ static_version }}"></script>
-    <script src="/static/js/admin.js?v=10.1"></script>
+    <script src="/static/js/admin.js?v={{ static_version }}"></script>
     <script>
         function esc(s) {
             if (s === null || s === undefined) return '';
@@ -968,6 +968,13 @@
                 .replace(/>/g, '&gt;')
                 .replace(/"/g, '&quot;')
                 .replace(/'/g, '&#039;');
+        }
+        function safeUrl(raw) {
+            if (raw === null || raw === undefined) return '';
+            const cleaned = String(raw).replace(/[\u0000-\u001f\u007f]/g, '').trim();
+            if (cleaned.startsWith('https://') || cleaned.startsWith('http://')) return cleaned;
+            if (cleaned.startsWith('/') && !cleaned.startsWith('//') && !cleaned.startsWith('/\\')) return cleaned;
+            return '';
         }
         let activityChartInstance = null;
         const AdminFeed = {
@@ -1000,10 +1007,15 @@
                 if (content.length > 150) content = content.substring(0, 150) + '...';
                 const div = document.createElement('div');
                 div.style.cssText = "border-bottom:1px solid #333; padding:4px 0; font-family:monospace; font-size:12px; animation: flash-highlight 1s;";
+                const feedBoard = encodeURIComponent(String(post.board_id || ''));
+                const feedPid = Number(post.id) || 0;
+                const feedHref = post.thread_id
+                    ? `/${feedBoard}/res/${Number(post.thread_id) || 0}.html#post-${feedPid}`
+                    : `/${feedBoard}/#post-${feedPid}`;
                 div.innerHTML = `
-                    <span style="color:#2ecc71">[LIVE ${timeStr}]</span> 
-                    <span style="color:orange">/${post.board_id}/</span> 
-                    <a href="/${post.board_id}/res/0.html#post-${post.id}" target="_blank" style="color:#3498db">#${post.id}</a> 
+                    <span style="color:#2ecc71">[LIVE ${esc(timeStr)}]</span> 
+                    <span style="color:orange">/${esc(post.board_id)}/</span> 
+                    <a href="${esc(feedHref)}" target="_blank" style="color:#3498db">#${feedPid}</a> 
                     <b>(ID: ${esc(post.author_id)})</b>: ${esc(content)}
                 `;
                 
@@ -1234,7 +1246,7 @@
                 const consoleDiv = document.getElementById('log-console');
                 const isAtBottom = consoleDiv.scrollHeight - consoleDiv.scrollTop === consoleDiv.clientHeight;
 
-                consoleDiv.innerHTML = logs.map(l => `<div class="log-entry">${l}</div>`).join('');
+                consoleDiv.innerHTML = logs.map(l => `<div class="log-entry">${esc(l)}</div>`).join('');
                 
                 // Если это первая загрузка или скролл был внизу — мотаем вниз
                 if (!consoleDiv.dataset.loaded || isAtBottom) {
@@ -1257,18 +1269,25 @@
                 }
                 container.innerHTML = reports.map(r => {
                     const text = r.content && r.content.text ? r.content.text.substring(0, 300) : '[Медиа/Пусто]';
-                    const postLink = r.board_id ? `/${r.board_id}/res/${r.post_num}.html#post-${r.post_num}` : '#';
+                    const safeBoard = r.board_id ? String(r.board_id) : '';
+                    const postNum = Number(r.post_num) || 0;
+                    const reportId = Number(r.id) || 0;
+                    const postLink = safeBoard
+                        ? (r.thread_id
+                            ? `/${encodeURIComponent(safeBoard)}/res/${Number(r.thread_id) || 0}.html#post-${postNum}`
+                            : `/${encodeURIComponent(safeBoard)}/#post-${postNum}`)
+                        : '#';
                     const dateStr = new Date(r.created_at * 1000).toLocaleString();
                     return `
                     <div class="report-card" style="background: var(--bg-input); border: 1px solid var(--action-danger); border-left-width: 5px; padding: 15px; border-radius: 4px; box-shadow: 0 2px 5px rgba(0,0,0,0.1);">
                         <div style="display:flex; justify-content:space-between; margin-bottom:10px; border-bottom: 1px solid var(--border-separator); padding-bottom: 5px;">
                             <strong style="color: var(--action-danger); font-size: 1.1em;">${esc(r.category)}</strong>
-                            <span style="color: var(--text-secondary); font-size: 0.9em;">${dateStr}</span>
+                            <span style="color: var(--text-secondary); font-size: 0.9em;">${esc(dateStr)}</span>
                         </div>
                         <div style="margin-bottom: 10px; padding: 10px; background: var(--bg-hover); border-radius: 4px; font-family: monospace; font-size: 0.95em;">
                             <div style="margin-bottom: 5px;">
-                                <b>Пост #${r.post_num}</b> в /${r.board_id}/ 
-                                (<a href="${postLink}" target="_blank">Перейти к посту</a>)
+                                <b>Пост #${postNum}</b> в /${esc(safeBoard)}/ 
+                                (<a href="${esc(postLink)}" target="_blank">Перейти к посту</a>)
                             </div>
                             <div style="opacity: 0.8; max-height: 100px; overflow-y: auto;">${esc(text)}</div>
                         </div>
@@ -1276,12 +1295,21 @@
                             <b>Причина:</b> <span style="color: var(--text-primary);">${esc(r.reason)}</span>
                         </div>
                         <div class="report-actions" style="display:flex; gap: 10px; flex-wrap: wrap; justify-content: flex-end;">
-                            <button class="btn btn-secondary" onclick="AdminAction.dismissReport(${r.id})">✅ Отклонить</button>
-                            <button class="btn btn-secondary" onclick="AdminAction.deleteAndResolve(${r.post_num}, ${r.id})" style="color: orange; border-color: orange;">🗑 Удалить пост</button>
-                            <button class="btn btn-primary" onclick="AdminAction.banAndResolve(${r.post_num}, ${r.id})" style="background-color: #d32f2f; border-color: #d32f2f;">🔨 Бан + Удалить</button>
+                            <button class="btn btn-secondary report-action-btn" data-action="dismiss" data-report-id="${reportId}" data-post-num="${postNum}">✅ Отклонить</button>
+                            <button class="btn btn-secondary report-action-btn" data-action="delete" data-report-id="${reportId}" data-post-num="${postNum}" style="color: orange; border-color: orange;">🗑 Удалить пост</button>
+                            <button class="btn btn-primary report-action-btn" data-action="ban" data-report-id="${reportId}" data-post-num="${postNum}" style="background-color: #d32f2f; border-color: #d32f2f;">🔨 Бан + Удалить</button>
                         </div>
                     </div>`;
                 }).join('');
+                container.onclick = (ev) => {
+                    const btn = ev.target.closest('.report-action-btn');
+                    if (!btn) return;
+                    const rid = Number(btn.dataset.reportId) || 0;
+                    const pnum = Number(btn.dataset.postNum) || 0;
+                    if (btn.dataset.action === 'dismiss') AdminAction.dismissReport(rid);
+                    else if (btn.dataset.action === 'delete') AdminAction.deleteAndResolve(pnum, rid);
+                    else if (btn.dataset.action === 'ban') AdminAction.banAndResolve(pnum, rid);
+                };
             } catch (e) {
                 console.error(e);
                 container.innerHTML = '<p style="color:red; text-align:center;">Ошибка загрузки жалоб.</p>';
@@ -1294,7 +1322,7 @@
             const stream = streamSelect ? streamSelect.value : 'ru';
             const log = document.getElementById('neuro-log');
             if (!board) { alert("Укажите доску!"); return; }
-            log.innerHTML = `⏳ Думаю над постом в /${board}/ [${stream.toUpperCase()}] (${mode})...\n` + log.innerHTML;
+            log.innerHTML = `⏳ Думаю над постом в /${esc(board)}/ [${esc(stream.toUpperCase())}] (${esc(mode)})...\n` + log.innerHTML;
             try {
                 const res = await fetch('/api/admin/force_neuro', {
                     method: 'POST',
@@ -1307,12 +1335,12 @@
                 });
                 const data = await res.json();
                 if (data.status === 'ok') {
-                    log.innerHTML = `<span style="color: #00ff00;">✅ ${data.log}</span>\n----------------\n` + log.innerHTML;
+                    log.innerHTML = `<span style="color: #00ff00;">✅ ${esc(data.log)}</span>\n----------------\n` + log.innerHTML;
                 } else {
-                    log.innerHTML = `<span style="color: red;">❌ Ошибка: ${data.log || data.detail}</span>\n` + log.innerHTML;
+                    log.innerHTML = `<span style="color: red;">❌ Ошибка: ${esc(data.log || data.detail)}</span>\n` + log.innerHTML;
                 }
             } catch(e) {
-                log.innerHTML = `<span style="color: red;">❌ Ошибка сети: ${e}</span>\n` + log.innerHTML;
+                log.innerHTML = `<span style="color: red;">❌ Ошибка сети: ${esc(e)}</span>\n` + log.innerHTML;
             }
         } 
         const AdminAction = {
@@ -1378,33 +1406,46 @@
                     const badgeColor = item.score > 0.9 ? '#ff0000' : '#ff8800';
                     
                     let mediaHtml = '';
-                    if (item.thumb_url) {
+                    const modBoard = String(item.board_id || '');
+                    const modPostNum = Number(item.post_num) || 0;
+                    const modId = Number(item.id) || 0;
+                    const modScore = Math.round((Number(item.score) || 0) * 100);
+                    const modHref = item.thread_id
+                        ? `/${encodeURIComponent(modBoard)}/res/${Number(item.thread_id) || 0}.html#post-${modPostNum}`
+                        : `/${encodeURIComponent(modBoard)}/#post-${modPostNum}`;
+                    const modThumb = safeUrl(item.thumb_url);
+                    if (modThumb) {
                         // Добавляем no-referrer, чтобы админ видел картинку с зеркала
-                        mediaHtml = `<a href="/${item.board_id}/res/${item.post_num}.html" target="_blank"><img src="${item.thumb_url}" referrerpolicy="no-referrer" style="max-width:100%; max-height:200px; border-radius:4px; display:block; margin: 0 auto;"></a>`;
+                        mediaHtml = `<a href="${esc(modHref)}" target="_blank"><img src="${esc(modThumb)}" referrerpolicy="no-referrer" style="max-width:100%; max-height:200px; border-radius:4px; display:block; margin: 0 auto;"></a>`;
                     }
 
                     card.innerHTML = `
                         <div style="position:absolute; top:5px; right:5px; background:${badgeColor}; color:white; padding:2px 6px; border-radius:4px; font-weight:bold; font-size:12px;">
-                            ${item.reason} (${Math.round(item.score*100)}%)
+                            ${esc(item.reason)} (${modScore}%)
                         </div>
                         <div style="margin-bottom:10px;">
-                            <b>/${item.board_id}/ #${item.post_num}</b><br>
-                            <small style="color:#aaa;">ID: ${item.author_id}</small>
+                            <b>/${esc(modBoard)}/ #${modPostNum}</b><br>
+                            <small style="color:#aaa;">ID: ${esc(item.author_id)}</small>
                         </div>
                         <div style="margin-bottom:10px; min-height:100px; background:#000; display:flex; align-items:center; justify-content:center;">
                             ${mediaHtml || '<span style="color:#555">Без медиа</span>'}
                         </div>
                         <div style="font-size:0.9em; margin-bottom:10px; max-height:60px; overflow-y:auto; background:#333; padding:5px;">
-                            ${window.formatTextGlobal(item.content.text) || '<i>(Нет текста)</i>'}
+                            ${window.formatTextGlobal(item.content && item.content.text) || '<i>(Нет текста)</i>'}
                         </div>
                         <div style="display:grid; grid-template-columns: 1fr 1fr 1fr; gap:5px;">
-                            <button class="btn btn-secondary" onclick="decideMod(${item.id}, ${item.post_num}, 'ignore')">Простить</button>
-                            <button class="btn btn-primary" onclick="decideMod(${item.id}, ${item.post_num}, 'delete')" style="background:#e67e22;">Удалить</button>
-                            <button class="btn btn-primary" onclick="decideMod(${item.id}, ${item.post_num}, 'ban')" style="background:#c0392b;">БАН + DEL</button>
+                            <button class="btn btn-secondary mod-decision-btn" data-queue-id="${modId}" data-post-num="${modPostNum}" data-action="ignore">Простить</button>
+                            <button class="btn btn-primary mod-decision-btn" data-queue-id="${modId}" data-post-num="${modPostNum}" data-action="delete" style="background:#e67e22;">Удалить</button>
+                            <button class="btn btn-primary mod-decision-btn" data-queue-id="${modId}" data-post-num="${modPostNum}" data-action="ban" style="background:#c0392b;">БАН + DEL</button>
                         </div>
                     `;
                     grid.appendChild(card);
                 });
+                grid.onclick = (ev) => {
+                    const btn = ev.target.closest('.mod-decision-btn');
+                    if (!btn) return;
+                    decideMod(Number(btn.dataset.queueId) || 0, Number(btn.dataset.postNum) || 0, btn.dataset.action);
+                };
             } catch (e) {
                 grid.innerHTML = '<p style="color:red">Ошибка загрузки</p>';
             }
@@ -1648,18 +1689,25 @@
                 list.forEach(item => {
                     let preview = '<span style="color:#555">Нет превью</span>';
                     if (item.example_file_id) {
-                        preview = `<a href="/files/${item.example_file_id}" target="_blank"><img src="/files/${item.example_file_id}" style="height:50px; width:50px; object-fit:cover; border-radius:4px;" referrerpolicy="no-referrer"></a>`;
+                        const safeFidUrl = esc('/files/' + encodeURIComponent(String(item.example_file_id)));
+                        preview = `<a href="${safeFidUrl}" target="_blank"><img src="${safeFidUrl}" style="height:50px; width:50px; object-fit:cover; border-radius:4px;" referrerpolicy="no-referrer"></a>`;
                     }
+                    const hashVal = String(item.hash_value || '');
                     const tr = document.createElement('tr');
                     tr.style.borderBottom = '1px solid #444';
                     tr.innerHTML = `
                         <td style="padding:5px;">${preview}</td>
-                        <td style="padding:5px;"><span style="font-weight:bold; color:${item.hash_type==='phash'?'#e67e22':'#3498db'}">${item.hash_type}</span><br><span style="font-family:monospace; font-size:0.8em; opacity:0.7">${item.hash_value.substring(0, 15)}...</span></td>
-                        <td style="padding:5px;">${item.reason || '-'}</td>
-                        <td style="padding:5px;"><button class="btn btn-secondary" onclick="unbanHash('${item.hash_value}')" style="font-size:0.8em; padding:2px 8px;">Разбанить</button></td>
+                        <td style="padding:5px;"><span style="font-weight:bold; color:${item.hash_type==='phash'?'#e67e22':'#3498db'}">${esc(item.hash_type)}</span><br><span style="font-family:monospace; font-size:0.8em; opacity:0.7">${esc(hashVal.substring(0, 15))}...</span></td>
+                        <td style="padding:5px;">${esc(item.reason || '-')}</td>
+                        <td style="padding:5px;"><button class="btn btn-secondary unban-hash-btn" data-hash="${esc(hashVal)}" style="font-size:0.8em; padding:2px 8px;">Разбанить</button></td>
                     `;
                     tbody.appendChild(tr);
                 });
+                tbody.onclick = (ev) => {
+                    const btn = ev.target.closest('.unban-hash-btn');
+                    if (!btn) return;
+                    unbanHash(btn.dataset.hash);
+                };
             } catch (e) {
                 tbody.innerHTML = '<tr><td colspan="4" style="color:red; text-align:center;">Ошибка загрузки</td></tr>';
             }
@@ -1786,31 +1834,49 @@
                     container.innerHTML = '<p style="color:gray;">Нет новых заявок.</p>';
                     return;
                 }
-                container.innerHTML = list.map(item => `
+                container.innerHTML = list.map(item => {
+                    const reqUrl = safeUrl(item.url);
+                    const reqId = Number(item.id) || 0;
+                    const reqLinkHtml = reqUrl
+                        ? `<a href="${esc(reqUrl)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent-link); word-break:break-all;">${esc(item.url)}</a>`
+                        : `<span style="color:var(--text-secondary); word-break:break-all;">${esc(item.url)}</span>`;
+                    return `
                     <div class="request-card" style="background:var(--bg-input); padding:15px; border:1px solid var(--border-input); border-radius:4px;">
                         <div style="display:flex; justify-content:space-between; margin-bottom:5px;">
-                            <strong>Юзер #${item.user_id}</strong>
-                            <span style="font-size:0.8em; color:gray;">${new Date(item.created_at*1000).toLocaleString()}</span>
+                            <strong>Юзер #${esc(item.user_id)}</strong>
+                            <span style="font-size:0.8em; color:gray;">${esc(new Date(item.created_at*1000).toLocaleString())}</span>
                         </div>
                         <div style="margin-bottom:10px;">
-                            <a href="${item.url}" target="_blank" style="color:var(--accent-link); word-break:break-all;">${item.url}</a>
+                            ${reqLinkHtml}
                             <br>
-                            Target: <b>/${item.target_board}/</b>
+                            Target: <b>/${esc(item.target_board)}/</b>
                         </div>
                         <div style="background:var(--bg-hover); padding:5px; border-radius:4px; font-style:italic; margin-bottom:10px;">
                             "${esc(item.comment || 'Без комментария')}"
                         </div>
                         <div style="display:flex; gap:10px; align-items:center;">
-                            <select id="stream-select-${item.id}" style="width:auto; padding:5px;">
+                            <select id="stream-select-${reqId}" style="width:auto; padding:5px;">
                                 <option value="ru">RU</option>
                                 <option value="en">EN</option>
                                 <option value="jp">JP</option>
                             </select>
-                            <button class="btn btn-primary btn-small" data-id="${esc(item.id)}" data-url="${esc(item.url)}" data-board="${esc(item.target_board)}" onclick="approveRequest(this.dataset.id, this.dataset.url, this.dataset.board)">✅ Одобрить</button>
-                            <button class="btn btn-secondary btn-small" onclick="rejectRequest(${item.id})" style="color:red;">❌ Отказать</button>
+                            <button class="btn btn-primary btn-small req-approve-btn" data-id="${reqId}" data-url="${esc(reqUrl)}" data-board="${esc(item.target_board)}">✅ Одобрить</button>
+                            <button class="btn btn-secondary btn-small req-reject-btn" data-id="${reqId}" style="color:red;">❌ Отказать</button>
                         </div>
                     </div>
-                `).join('');
+                `;
+                }).join('');
+                container.onclick = (ev) => {
+                    const approveBtn = ev.target.closest('.req-approve-btn');
+                    if (approveBtn) {
+                        approveRequest(Number(approveBtn.dataset.id) || 0, approveBtn.dataset.url, approveBtn.dataset.board);
+                        return;
+                    }
+                    const rejectBtn = ev.target.closest('.req-reject-btn');
+                    if (rejectBtn) {
+                        rejectRequest(Number(rejectBtn.dataset.id) || 0);
+                    }
+                };
             } catch(e) {
                 container.innerHTML = 'Ошибка загрузки';
             }

@@ -56,7 +56,7 @@ async def safe_callback_answer(callback: types.CallbackQuery, *args, **kwargs) -
         ans_mock = getattr(callback, "answer", None)
         if ans_mock and hasattr(ans_mock, "called") and bool(ans_mock.called):
             return True
-        if bool(getattr(callback, "_answered", False)):
+        if getattr(callback, "_answered", False) is True:
             return True
     try:
         from aiogram.exceptions import TelegramBadRequest
@@ -1159,7 +1159,7 @@ async def delete_message_after_delay(message: types.Message, delay: int):
 
 
 async def apply_regular_mute(user_id: int, board_id: str, duration_seconds: int = 1800, reason: str | None = None):
-    """Applies mute in board_data in-memory, SQLite Mutes table, and Users.cursed_until without shortening active mutes."""
+    """Applies regular mute in board_data in-memory and SQLite Mutes table without shortening active mutes or touching Users.cursed_until."""
     from datetime import datetime, timedelta, UTC
     try:
         dur_sec = float(duration_seconds)
@@ -1180,10 +1180,11 @@ async def apply_regular_mute(user_id: int, board_id: str, duration_seconds: int 
                 mem_existing_ts = 0.0
     final_ts = max(mem_existing_ts, now_ts + dur_sec)
     expire_dt = datetime.fromtimestamp(final_ts, tz=UTC)
-    if b_id in board_data and 'mutes' in board_data[b_id]:
-        board_data[b_id]['mutes'][user_id] = expire_dt
+    if b_id in board_data or getattr(board_data, 'default_factory', None) is not None:
+        b_entry = board_data[b_id]
     else:
-        board_data[b_id]['mutes'] = {user_id: expire_dt}
+        b_entry = board_data.setdefault(b_id, {})
+    b_entry.setdefault('mutes', {})[user_id] = expire_dt
     try:
         from common.db_pool import get_pool, db_transaction
         db = await get_pool()
@@ -1201,6 +1202,7 @@ async def apply_regular_mute(user_id: int, board_id: str, duration_seconds: int 
                         db_existing_ts = 0.0
             final_ts = max(final_ts, db_existing_ts)
             expire_dt = datetime.fromtimestamp(final_ts, tz=UTC)
+            b_entry.setdefault('mutes', {})[user_id] = expire_dt
             await db.execute(
                 "DELETE FROM Mutes WHERE user_id = ? AND board_id = ? AND mute_type = 'mute'",
                 (user_id, b_id)
@@ -1215,16 +1217,12 @@ async def apply_regular_mute(user_id: int, board_id: str, duration_seconds: int 
                     "INSERT INTO Mutes (user_id, board_id, mute_type, expires_at) VALUES (?, ?, 'mute', ?)",
                     (user_id, b_id, int(final_ts))
                 )
-            await db.execute(
-                "UPDATE Users SET cursed_until = MAX(COALESCE(cursed_until, 0), ?) WHERE user_id = ? AND board_id = ?",
-                (int(expire_dt.timestamp()), user_id, b_id)
-            )
-    except Exception:
-        pass
+    except Exception as e:
+        logging.getLogger("runtime").warning("apply_regular_mute DB error for user=%s board=%s: %s", user_id, b_id, e)
 
 
 async def remove_regular_mute(user_id: int, board_id: str):
-    """Removes mute from board_data, SQLite Mutes table, and Users.cursed_until."""
+    """Removes regular mute from board_data and SQLite Mutes table without clearing laxative Users.cursed_until."""
     b_id = board_id or 'b'
     if b_id in board_data and 'mutes' in board_data[b_id]:
         board_data[b_id]['mutes'].pop(user_id, None)
@@ -1238,12 +1236,8 @@ async def remove_regular_mute(user_id: int, board_id: str):
                 "DELETE FROM Mutes WHERE user_id = ? AND (board_id = ? OR board_id = 'ALL' OR board_id IS NULL) AND mute_type = 'mute'",
                 (user_id, b_id)
             )
-            await db.execute(
-                "UPDATE Users SET cursed_until = 0 WHERE user_id = ? AND board_id = ?",
-                (user_id, b_id)
-            )
-    except Exception:
-        pass
+    except Exception as e:
+        logging.getLogger("runtime").warning("remove_regular_mute DB error for user=%s board=%s: %s", user_id, b_id, e)
 
 
 async def get_author_id_by_reply(msg: types.Message) -> int | None:
@@ -2391,7 +2385,7 @@ async def resolve_target_user_id(db, target_str: str) -> int | None:
         return None
 
     # 1. Числовой Telegram ID
-    if raw.isdigit() and len(raw) >= 6:
+    if raw.isascii() and raw.isdigit() and len(raw) >= 6:
         try:
             tid = int(raw)
             async with db.execute("SELECT 1 FROM Users WHERE user_id = ? LIMIT 1", (tid,)) as cursor:

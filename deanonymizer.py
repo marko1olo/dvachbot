@@ -63,23 +63,23 @@ DEANON_PROFESSIONS = ["сантехник", "грузчик", "охранник"
                       "переводчик с древне-украинского", "коллектор-любитель", "работник ртом", "работник жопой", "работник хуём", "работник анусом", "работник влагалищем",
                       "инженер по взрывам бавовны", "составитель тредов на Двач", "диванный стратег", "диванный эксперт", "журналист-расследователь", "блогер с ютуба", "стример на Твиче", "стример на Ютубе", "стример на Камвхоре", "стример на Рутюбе",
                       "эксперт по всем вопросам", "блогер, которого никто не смотрит", "застрявший в 2007 году", "пиарщик", "маркетолог", "таргетолог", "копирайтер", "журналист",
-                      "психолог", "психиатр", "врач", "врач-нарколог", "врач-сексолог", "врач-терапевт", "врач-хирург", "личная дырка Абу", "оператор ЦП", "барыга насваем",
+                      "психолог", "психиатр", "врач", "врач-нарколог", "врач-сексолог", "врач-терапевт", "врач-хирург", "личная дырка Абу", "оператор ксерокса в МФЦ", "барыга насваем",
                       "гей шлюха", "трансгендер", "аниматор", "диджей", "бармен", "бармен-пидор", "бариста", "анимешник", "художник"]
-DEANON_FETISHES = ["ножки школьниц", "трусики бабушек", "Школьницы", "Еврейское порно", "Егор Летов", "испражнения в банке", "скат",
+DEANON_FETISHES = ["ножки табуреток", "трусики бабушек", "Студентки на пересдаче", "Еврейское порно", "Егор Летов", "испражнения в банке", "скат",
                    "трупы голубей", "просроченный майонез", "порно 80-х", "анимешные девочки", "классический секс", "держание за руки", "обнимашки",
                    "запах говна", "гнойные прыщи", "фекалии", "Янка Дягилева и сибпанк", "немецкие видео с изнасилованиями",
-                   "использованные тампоны", "аутофелляция", "студентки", "изнасилования", "секс с овцами", "засохшая сперма", "фистинг", "украинское цп", "межрасовое", "межвидовое",
-                   "зоофилия", "негры", "девочки", "мамки", "детское порно", "боллбастинг", "пожилые", "смешные картинки",
+                   "использованные тампоны", "аутофелляция", "студентки", "изнасилования", "секс с овцами", "засохшая сперма", "фистинг", "мемы из одноклассников", "межрасовое", "межвидовое",
+                   "зоофилия", "негры", "девочки", "мамки", "просроченный дошик", "боллбастинг", "пожилые", "смешные картинки",
                    "анальный секс", "классический секс", "мигранты", "азиаты", "евреи", "афроамериканцы", "нюдсы Абу",
-                   "особое влечение к пынеходам", "запах жженой резины", "порно с гоблинами", "секс с рептилоидами", "инопланетянами", "фетиш на фурри", "фетиш на трансгендеров", "фетиш на школьниц",
+                   "особое влечение к пынеходам", "запах жженой резины", "порно с гоблинами", "секс с рептилоидами", "инопланетянами", "фетиш на фурри", "фетиш на трансгендеров", "фетиш на Excel-таблицы",
                    "фетиш на Сталина", "влечение к коммунальным платежам", "тяга к бутылке",
                    "страсть к доносам", "любовь к сосачу", "фетиш на чушпанов",
                    "шизофазия", "фетиш на трупный крахмал", "влечение к биотуалетам", "фетиш на говноедов",
                    "пристрастие к 'Балтике 9'", "фетиш на фурри-костюмы", "влечение к девственницам",
                    "желание стать сервитором", "любовь к запаху краски", "тяга к бдсм-допросам",
                    "фетиш на чистые подъезды", "мечта о службе в ТЦК",
-                   "латиноамериканцы", "индийцы", "китайцы", "японцы", "корейцы", "школьницы на коленках", "моногатари",
-                   "хентай", "фурри", "негры", "девочки", "мамки", "детское порно", "боллбастинг", "шотакон", "лоликон", "Сенгоку Надеко",
+                   "латиноамериканцы", "индийцы", "китайцы", "японцы", "корейцы", "коты на клавиатуре", "моногатари",
+                   "хентай", "фурри", "негры", "девочки", "мамки", "старые баяны с баша", "боллбастинг", "архивы с сажей", "кривые репосты", "Сенгоку Надеко",
                    "пожилые", "анальный секс", "классический", "уринация", "бдсм", "свинг", "соло", "самоотсос",
                    "групп секс", "оргизм", "минет", "фелацио", "кунилингус", "анальный секс", "оргазм"]
 DEANON_DETAILS = [
@@ -96,7 +96,7 @@ DEANON_DETAILS = [
     "не против кому-нибудь отсосать", "лежал в дурке полгода", "пьет антидепрессанты", "его дед был Украинцем",
     "разработчик этого бота", "очень любит смотреть аниме", "является конфоблядью", "участник сво",
     "инвалид по дурке", "член 10 см", "добрый, приятный человек", "стыдистя своего лица", "стыдится своего голоса",
-    "мечтает изнасиловать школьницу", "ему понравились моногатари", "любит анальную мастурбацию",
+    "мечтает украсть тележку из Ашана", "ему понравились моногатари", "любит анальную мастурбацию",
     "латентный пидор", "его отец был чуркой", "он просто забитый чмошник", "является аутистом",
     "кормит кота виагрой", "его мать изнасиловали таджики когда она шла домой",
     "продал почку за коллекцию фигурок аниме", "нюхает пальцы после того как чешет себе промежность",
@@ -161,7 +161,7 @@ DEANON_DETAILS = [
     "он плавает в бассейне с собственной спермой",
     "этот человек бреет анус и яйца",
     "он собирает пердеж в баночки",
-    "считает нормой дрочить на цп",
+    "считает нормой есть дошик сухим",
     "пытался получить модерку на дваче",
     "он курит сушеные грибы",
     "он живет в палатке на балконе",
@@ -173,8 +173,8 @@ DEANON_NAMES_EN = ["John", "Michael", "David", "Chris", "Mike", "James", "Robert
 DEANON_SURNAMES_EN = ["Smith", "Johnson", "Williams", "Brown", "Jones", "Miller", "Davis", "Wilson", "Anderson", "Taylor", "Moore", "Jackson", "White", "Harris", "Martin", "Thompson", "Garcia", "Martinez", "Robinson", "Clark", "Rodriguez", "Lewis", "Lee", "Walker", "Hall", "Allen", "Young", "King", "Wright", "Hill", "Scott", "Green", "Adams", "Baker", "Faggot", "Cuckson", "Biden", "Trump", "Freeman", "Doe"]
 DEANON_CITIES_EN = ["New York", "Los Angeles", "Chicago", "Houston", "Phoenix", "Philadelphia", "San Antonio", "San Diego", "Dallas", "San Jose", "Austin", "Jacksonville", "London", "Birmingham", "Manchester", "Glasgow", "Liverpool", "Bristol", "Sheffield", "Detroit", "Ohio", "Mumbai", "Beijing", "Berlin", "Gary, Indiana", "Compton", "Silent Hill", "Racoon City"]
 DEANON_STREETS_EN = ["Main St", "Elm St", "High St", "Washington St", "Park Ave", "Oak Ave", "Maple St", "2nd St", "3rd St", "Church St", "Broad St", "Center St", "Fake St", "Faggot Alley", "Cuckold Drive", "Retard Rd", "Loser Lane", "Gaylord Ave", "4chan Blvd", "Anon Way"]
-DEANON_PROFESSIONS_EN = ["plumber", "loader", "security guard", "sales manager", "dentist", "mentally ill", "steals grandma's pension", "steals metal", "rubber dildo tester", "electrician", "unemployed", "janitor", "alcoholic", "drug dealer", "call center operator", "fast-food worker", "war veteran", "disabled person", "thief", "pedophile hunter", "handyman", "hikikomori", "NEET", "software developer", "toilet cleaner", "shoplifter at Walmart", "heroin dealer", "Discord mod", "dumpster diver", "bottle collector", "beggar", "pimp", "zoophile", "prostitute", "bot admin", "moderator", "4chan mod", "personal hole of Abu", "CP operator", "vape seller", "gay prostitute", "transgender", "animator", "DJ", "bartender", "faggot-bartender", "barista", "weeb", "artist", "YouTuber"]
-DEANON_FETISHES_EN = ["schoolgirls' feet", "grandmas' panties", "schoolgirls", "scat", "dead pigeons", "expired mayonnaise", "80s porn", "anime girls", "hand-holding", "hugging", "smell of shit", "pustules", "feces", "used tampons", "autofellatio", "college girls", "rape", "sex with sheep", "dried cum", "fisting", "interracial", "interspecies", "zoophilia", "black guys", "girls", "moms", "child porn", "ballbusting", "elderly", "funny pictures", "anal sex", "migrants", "asians", "jews", "african-americans", "Abu's nudes", "hentai", "furry", "shotacon", "lolicon", "watersports", "BDSM", "cuckoldry", "pegging"]
+DEANON_PROFESSIONS_EN = ["plumber", "loader", "security guard", "sales manager", "dentist", "mentally ill", "steals grandma's pension", "steals metal", "rubber dildo tester", "electrician", "unemployed", "janitor", "alcoholic", "drug dealer", "call center operator", "fast-food worker", "war veteran", "disabled person", "thief", "pedophile hunter", "handyman", "hikikomori", "NEET", "software developer", "toilet cleaner", "shoplifter at Walmart", "heroin dealer", "Discord mod", "dumpster diver", "bottle collector", "beggar", "pimp", "zoophile", "prostitute", "bot admin", "moderator", "4chan mod", "personal hole of Abu", "fax machine operator", "vape seller", "gay prostitute", "transgender", "animator", "DJ", "bartender", "faggot-bartender", "barista", "weeb", "artist", "YouTuber"]
+DEANON_FETISHES_EN = ["table legs", "grandmas' panties", "expired energy drinks", "scat", "dead pigeons", "expired mayonnaise", "80s porn", "anime girls", "hand-holding", "hugging", "smell of shit", "pustules", "feces", "used tampons", "autofellatio", "college girls", "rape", "sex with sheep", "dried cum", "fisting", "interracial", "interspecies", "zoophilia", "black guys", "girls", "moms", "2008 rage comics", "ballbusting", "elderly", "funny pictures", "anal sex", "migrants", "asians", "jews", "african-americans", "Abu's nudes", "hentai", "furry", "broken memes", "cringe reposts", "watersports", "BDSM", "cuckoldry", "pegging"]
 DEANON_DETAILS_EN = [
     "hides a criminal past", "sucks off his boss", "pees in the sink",
     "is afraid of the dark", "collects dildos", "has 5 criminal records",
@@ -191,7 +191,7 @@ DEANON_DETAILS_EN = [
     "takes antidepressants", "his grandpa was Ukrainian", "is the developer of this bot",
     "loves watching anime", "is a drama queen", "is a war veteran",
     "is mentally disabled", "has a 4-inch dick", "is a kind, pleasant person",
-    "is ashamed of his face", "is ashamed of his voice", "dreams of raping a schoolgirl",
+    "is ashamed of his face", "is ashamed of his voice", "dreams of stealing a shopping cart from Walmart",
     "is a latent faggot", "his father was a foreigner", "is just a beaten-down loser",
     "feeds his cat viagra", "his mother was raped by migrants on her way home",
     "sold a kidney for an anime figure collection", "sniffs his fingers after scratching his crotch",

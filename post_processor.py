@@ -118,6 +118,7 @@ class NewPostProcessor:
         self.voice_bytes_to_send = None
         self.author_voice_bytes = None
         self.author_results = None
+        self._author_send_timed_out = False
         self.fallback_fetchers = self.content.pop('__fallback_fetcher_tasks', [])
 
     async def _determine_recipients_and_thread(self):
@@ -195,7 +196,14 @@ class NewPostProcessor:
             except Exception:
                 pass
 
-        if apply_transform:
+        is_skip_mode_transform = bool(
+            self.user_id <= 0
+            or self.content.get('is_system_message')
+            or self.content.get('is_game')
+            or self.content.get('is_newspaper')
+            or self.content.get('is_bot_message')
+        )
+        if apply_transform and not is_skip_mode_transform:
             self.author_content = await apply_transform(self.content, self.board_id)
         else:
             self.author_content = self.content.copy()
@@ -218,6 +226,7 @@ class NewPostProcessor:
                         is_flag_ru = False
                         now_ts = int(time.time())
 
+                        # cursed_until is reserved strictly for laxative /curse debuffs (not regular mutes).
                         async with db.execute("SELECT cursed_until, active_items FROM Users WHERE user_id = ?", (self.user_id,)) as c:
                             async for row in c:
                                 if row[0] and now_ts < row[0]:
@@ -570,12 +579,25 @@ class NewPostProcessor:
                             recipients={self.user_id},
                             content=self.author_content,
                             reply_info=self.reply_info_for_author,
+                            keyboard=getattr(self, 'board_keyboard', None),
                             verbose=False
                         ))
+                except (TimeoutError, asyncio.TimeoutError) as ex:
+                    self._author_send_timed_out = True
+                    logger.warning(
+                        "⚠️ [AUTHOR_SEND_TIMEOUT] Retry after TelegramRetryAfter timed out for post #%s user=%s (ambiguous delivery): %s",
+                        self.current_post_num, self.user_id, ex,
+                    )
                 except Exception as ex:
                     logger.warning(f"Retry after TelegramRetryAfter failed for user {self.user_id}: {ex}")
             else:
                 logger.warning(f"TelegramRetryAfter too long ({retry_delay}s) for author {self.user_id}. Falling back to delivery queue.")
+        except (TimeoutError, asyncio.TimeoutError) as e:
+            self._author_send_timed_out = True
+            logger.warning(
+                "⚠️ [AUTHOR_SEND_TIMEOUT] Direct send for post #%s to author %s timed out (ambiguous delivery; skipping blind re-enqueue): %s",
+                self.current_post_num, self.user_id, e,
+            )
         except TelegramBadRequest as e:
             if 'image_url' in self.final_content:
                 await self._execute_fallback_rescue(e)
@@ -643,9 +665,6 @@ class NewPostProcessor:
                     spawn_task(execute_auto_roast(self.board_id, stream_to_pass, bot_for_roast))
                 except Exception as e:
                     print(f"Error triggering auto_roast: {e}")
-
-        if self.author_results and self.author_results[0] and self.author_results[0][1]:
-            await self._process_author_results()
 
     async def _process_author_results(self):
         if not (self.author_results and self.author_results[0] and self.author_results[0][1]):
@@ -731,12 +750,22 @@ class NewPostProcessor:
         t_info = f" (тред: #{self.thread_id})" if self.thread_id else ""
 
         author_delivered = bool(self.author_results and self.author_results[0] and self.author_results[0][1])
+        author_stats = getattr(self.author_results, 'stats', None)
+        author_timed_out = bool(getattr(self, '_author_send_timed_out', False)) or bool(
+            isinstance(author_stats, dict) and author_stats.get('timeouts', 0) > 0
+        )
         if not author_delivered and self.user_id > 0 and not self.is_shadow_muted:
-            self.recipients.add(self.user_id)
-            try:
-                print(f"⚠️ [AUTHOR_DELIVERY_FALLBACK] Пост #{p_num} не был подтверждён автору {self.user_id} напрямую. Автор включён в очередь рассылки.")
-            except Exception:
-                pass
+            if author_timed_out:
+                logger.warning(
+                    "⚠️ [AUTHOR_DELIVERY_SKIP_TIMEOUT_DUP] Пост #%s для автора %s завершился таймаутом (доставка неоднозначна); пропускаем слепое повторное добавление в очередь.",
+                    p_num, self.user_id,
+                )
+            else:
+                self.recipients.add(self.user_id)
+                try:
+                    print(f"⚠️ [AUTHOR_DELIVERY_FALLBACK] Пост #{p_num} не был подтверждён автору {self.user_id} напрямую. Автор включён в очередь рассылки.")
+                except Exception:
+                    pass
 
         recip_count = len(self.recipients) if self.recipients else 0
         try:

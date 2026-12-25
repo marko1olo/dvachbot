@@ -29,6 +29,7 @@ Features:
 """
 
 import asyncio
+import html
 import inspect
 import json
 import logging
@@ -43,6 +44,8 @@ from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from aiogram.exceptions import TelegramBadRequest
 
+from common.db_pool import db_transaction
+from common.task_manager import spawn_task
 from common.criminal_phrases import (
     HEIST_WIN_PHRASES,
     HEIST_LOSE_PHRASES,
@@ -60,40 +63,72 @@ router = heist_loan_router  # Alias for standard router inclusion
 # Active Items & Database Persistence Helpers
 # -----------------------------------------------------------------------------
 
-async def get_user_active_items(db, user_id: int, board_id: str = "b") -> Dict[str, Any]:
+async def _load_user_active_items_strict(
+    db, user_id: int, board_id: str = "b"
+) -> Tuple[bool, Optional[Dict[str, Any]], str]:
     """
-    Safely retrieves and parses user active_items dictionary from database.
+    Loads active_items strictly without silently turning corrupt JSON into {}.
+    Returns: (row_exists, parsed_dict_or_none, status) where status is 'ok', 'missing', or 'corrupt'.
     """
     if db is None:
-        return {}
+        return False, {}, "missing"
     try:
         async with db.execute(
             "SELECT active_items FROM Users WHERE user_id = ? AND board_id = ?",
             (user_id, board_id)
         ) as cur:
             row = await cur.fetchone()
-            if row and row[0]:
-                if isinstance(row[0], dict):
-                    return row[0]
-                return json.loads(row[0])
-            # Fallback across any board
+        if row is None:
             async with db.execute(
-                "SELECT active_items FROM Users WHERE user_id = ? LIMIT 1",
+                "SELECT board_id, active_items FROM Users WHERE user_id = ? LIMIT 1",
                 (user_id,)
             ) as cur2:
                 row2 = await cur2.fetchone()
-                if row2 and row2[0]:
-                    if isinstance(row2[0], dict):
-                        return row2[0]
-                    return json.loads(row2[0])
+            if row2 is None:
+                return False, {}, "missing"
+            raw = row2[1]
+        else:
+            raw = row[0]
+
+        if raw is None or raw == "":
+            return True, {}, "ok"
+        if isinstance(raw, dict):
+            return True, dict(raw), "ok"
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            logger.error(
+                "Malformed active_items JSON (non-dict) for user=%s board=%s",
+                user_id, board_id,
+            )
+            return True, None, "corrupt"
+        return True, parsed, "ok"
     except Exception as e:
-        logger.warning(f"Error loading active_items for user {user_id}: {e}")
+        logger.error(
+            "Error loading/parsing active_items for user=%s board=%s: %s",
+            user_id, board_id, e,
+        )
+        return True, None, "corrupt"
+
+
+async def get_user_active_items(db, user_id: int, board_id: str = "b") -> Dict[str, Any]:
+    """
+    Safely retrieves and parses user active_items dictionary from database.
+    Logs error on malformed JSON instead of hiding corruption silently.
+    """
+    if db is None:
+        return {}
+    exists, data, status = await _load_user_active_items_strict(db, user_id, board_id)
+    if status == "ok" and isinstance(data, dict):
+        return data
+    if status == "corrupt":
+        logger.error("Returning empty dict from get_user_active_items for corrupt row user=%s board=%s", user_id, board_id)
     return {}
 
 
 async def save_user_active_items(db, user_id: int, items_or_board_id: Any, board_id_or_items: Any = None) -> bool:
     """
-    Persists user active_items dictionary to Users table.
+    Persists user active_items dictionary to Users table inside db_transaction (no bare commit).
+    Synchronizes across all sibling board rows for the user to prevent cross-board desync.
     Supports both (db, user_id, active_items, board_id="b") and (db, user_id, board_id, active_items).
     """
     if db is None:
@@ -105,17 +140,20 @@ async def save_user_active_items(db, user_id: int, items_or_board_id: Any, board
         board_id = items_or_board_id
         active_items = board_id_or_items
     else:
-        active_items = items_or_board_id if isinstance(items_or_board_id, dict) else (board_id_or_items if isinstance(board_id_or_items, dict) else {})
-        board_id = str(items_or_board_id) if isinstance(items_or_board_id, str) else (str(board_id_or_items) if board_id_or_items else "b")
+        logger.error("Refusing to save non-dict active_items for user=%s", user_id)
+        return False
 
     try:
         raw_json = json.dumps(active_items, ensure_ascii=False)
-        await db.execute("""
-            INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?)
-            ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items
-        """, (user_id, board_id, raw_json))
-        if hasattr(db, "commit"):
-            await db.commit()
+        async with db_transaction(db):
+            await db.execute("""
+                INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?)
+                ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items
+            """, (user_id, board_id, raw_json))
+            await db.execute(
+                "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id != ?",
+                (raw_json, user_id, board_id)
+            )
         return True
     except Exception as e:
         logger.warning(f"Error saving active_items for user {user_id}: {e}")
@@ -285,14 +323,127 @@ async def _safe_edit_or_replace_message(
 
 
 _USER_FINANCIAL_LOCKS: Dict[int, asyncio.Lock] = {}
+_USER_FINANCIAL_LOCKS_MAX = 1000
 _FINANCIAL_LOCKS_GUARD = asyncio.Lock()
 
+
 async def get_user_financial_lock(user_id: int) -> asyncio.Lock:
-    """Returns or creates a per-user asyncio.Lock for financial operations (loans/laundering)."""
+    """Returns or creates a bounded per-user asyncio.Lock for financial operations (loans/laundering)."""
     async with _FINANCIAL_LOCKS_GUARD:
+        if len(_USER_FINANCIAL_LOCKS) > _USER_FINANCIAL_LOCKS_MAX:
+            stale = [uid for uid, lk in _USER_FINANCIAL_LOCKS.items() if uid != user_id and not lk.locked()]
+            for uid in stale:
+                _USER_FINANCIAL_LOCKS.pop(uid, None)
         if user_id not in _USER_FINANCIAL_LOCKS:
             _USER_FINANCIAL_LOCKS[user_id] = asyncio.Lock()
         return _USER_FINANCIAL_LOCKS[user_id]
+
+
+async def _execute_laundering_core(
+    db,
+    user_id: int,
+    amount_spec: Union[str, int, float],
+    board_id: str,
+    active_items: Dict[str, Any],
+    allow_persist: bool = True,
+) -> Tuple[bool, str, Dict[str, Any]]:
+    dirty_balance = float(active_items.get("dirty_balance", 0.0) or 0.0)
+    if dirty_balance <= 0:
+        return (
+            False,
+            "🧺 <b>ТЕНЕВАЯ ПРАЧЕЧНАЯ АБУ:</b>\n"
+            "У тебя нет меченых шекелей, нищеброд! Сначала иди грабь инкассаторов через <code>/heist</code>, "
+            "потом приходи стирать бабло!",
+            {"dirty_balance": 0.0, "clean": 0, "fee": 0}
+        )
+
+    # Parse requested amount
+    str_spec = str(amount_spec).strip().lower()
+    if str_spec in ("all", "все", "всё", ""):
+        amount_to_launder = int(dirty_balance)
+    elif str_spec == "half":
+        half_amt = int(dirty_balance // 2)
+        amount_to_launder = half_amt if half_amt > 0 else int(dirty_balance)
+    else:
+        try:
+            parsed_f = float(str_spec)
+            if math.isnan(parsed_f) or math.isinf(parsed_f):
+                raise ValueError("Finite amount required")
+            parsed = int(parsed_f)
+            if parsed <= 0:
+                raise ValueError("Positive amount required")
+            amount_to_launder = parsed
+        except (ValueError, TypeError, OverflowError):
+            return (
+                False,
+                "⚠️ Укажи корректную сумму для отмыва! Например: <code>/launder 50000</code> или <code>/launder all</code>.",
+                {"dirty_balance": dirty_balance, "clean": 0, "fee": 0}
+            )
+
+    if amount_to_launder > dirty_balance:
+        return (
+            False,
+            f"❌ У тебя нет столько меченых шекелей! Твой грязный баланс: <b>{int(dirty_balance):,} ₪</b>.",
+            {"dirty_balance": dirty_balance, "clean": 0, "fee": 0}
+        )
+
+    if db is not None and not allow_persist:
+        return (
+            False,
+            "🧺 <b>ТЕНЕВАЯ ПРАЧЕЧНАЯ АБУ:</b>\n"
+            "У тебя нет меченых шекелей, нищеброд! Сначала иди грабь инкассаторов через <code>/heist</code>, "
+            "потом приходи стирать бабло!",
+            {"dirty_balance": 0.0, "clean": 0, "fee": 0}
+        )
+
+    # 30% flat fee, 70% clean
+    fee = int(round(amount_to_launder * 0.30))
+    clean = int(amount_to_launder - fee)
+
+    # Update dirty balance
+    remaining_dirty = max(0.0, dirty_balance - amount_to_launder)
+    active_items["dirty_balance"] = remaining_dirty
+
+    # Persist atomically inside caller's db_transaction
+    if db is not None:
+        saved = await save_user_active_items(db, user_id, active_items, board_id)
+        if not saved:
+            raise RuntimeError("Failed saving active_items during laundering")
+        from common.database import add_user_global_balance, add_to_abu_fund, record_user_transaction
+        await add_user_global_balance(db, user_id, board_id, float(clean))
+        await add_to_abu_fund(
+            db,
+            float(fee),
+            donor_id=user_id,
+            reason="Комиссия теневой прачечной Абу за отмыв бабла"
+        )
+        await record_user_transaction(
+            db,
+            user_id,
+            float(clean),
+            "laundering",
+            f"Отмыто {clean:,} ₪ через прачечную Абу (комиссия: {fee:,} ₪)"
+        )
+
+    washer_flavor = random.choice(LAUNDER_WASHER_PHRASES) if LAUNDER_WASHER_PHRASES else (
+        "🧺 Стиралка 'Малютка' прокрутила твои меченые шекели с белизной! 30% Абу отжал на яхту, остальное чистое!"
+    )
+
+    confirm_text = (
+        "🧺 <b>ТЕНЕВАЯ ПРАЧЕЧНАЯ АБУ:</b>\n"
+        f"{washer_flavor}\n\n"
+        f"30% ({fee:,} ₪) отжато на яхту, {clean:,} ₪ легли в карман чистыми белыми купюрами!\n"
+        f"💰 Остаток меченых шекелей: <b>{int(remaining_dirty):,} ₪</b>"
+    )
+
+    result_data = {
+        "amount_laundered": amount_to_launder,
+        "clean": clean,
+        "fee": fee,
+        "remaining_dirty": remaining_dirty,
+        "washer_flavor": washer_flavor,
+    }
+    return (True, confirm_text, result_data)
 
 
 async def process_money_laundering(
@@ -303,99 +454,49 @@ async def process_money_laundering(
     active_items: Optional[Dict[str, Any]] = None
 ) -> Tuple[bool, str, Dict[str, Any]]:
     """
-    Executes money laundering logic:
-    - 30% laundering fee burned to Abu Yacht Fund
-    - 70% converted to clean shekels into global balance
-    - Deducts from dirty_balance in active_items
+    Executes money laundering logic atomically under per-user lock and db_transaction:
+    - Always loads authoritative active_items from DB when db is provided (never trusts stale dicts).
+    - 30% laundering fee burned to Abu Yacht Fund.
+    - 70% converted to clean shekels into global balance.
+    - Deducts from dirty_balance in active_items atomically with balance credit.
     """
+    b_id = board_id or "b"
     lock = await get_user_financial_lock(user_id)
     async with lock:
-        if active_items is None:
-            active_items = await get_user_active_items(db, user_id, board_id)
-
-        dirty_balance = float(active_items.get("dirty_balance", 0.0))
-        if dirty_balance <= 0:
+        if db is None:
+            return await _execute_laundering_core(
+                None, user_id, amount_spec, b_id,
+                active_items if isinstance(active_items, dict) else {},
+                allow_persist=False,
+            )
+        try:
+            async with db_transaction(db):
+                exists, db_items, status = await _load_user_active_items_strict(db, user_id, b_id)
+                if status == "corrupt":
+                    return (
+                        False,
+                        "⚠️ Ошибка чтения данных профиля. Попробуй позже.",
+                        {"dirty_balance": 0.0, "clean": 0, "fee": 0},
+                    )
+                if exists and db_items is not None:
+                    return await _execute_laundering_core(
+                        db, user_id, amount_spec, b_id, db_items, allow_persist=True
+                    )
+                # No DB row: never mint clean cash from a pre-loaded dict; only validate rejections.
+                if isinstance(active_items, dict):
+                    return await _execute_laundering_core(
+                        db, user_id, amount_spec, b_id, dict(active_items), allow_persist=False
+                    )
+                return await _execute_laundering_core(
+                    db, user_id, amount_spec, b_id, {}, allow_persist=False
+                )
+        except Exception as e:
+            logger.error("Atomic laundering transaction failed for user=%s: %s", user_id, e)
             return (
                 False,
-                "🧺 <b>ТЕНЕВАЯ ПРАЧЕЧНАЯ АБУ:</b>\n"
-                "У тебя нет меченых шекелей, нищеброд! Сначала иди грабь инкассаторов через <code>/heist</code>, "
-                "потом приходи стирать бабло!",
-                {"dirty_balance": 0.0, "clean": 0, "fee": 0}
+                "⚠️ Ошибка при отмыве шекелей. Операция полностью отменена.",
+                {"dirty_balance": 0.0, "clean": 0, "fee": 0},
             )
-
-        # Parse requested amount
-        str_spec = str(amount_spec).strip().lower()
-        if str_spec in ("all", "все", "всё", ""):
-            amount_to_launder = int(dirty_balance)
-        else:
-            try:
-                parsed = int(float(str_spec))
-                if parsed <= 0:
-                    raise ValueError("Positive amount required")
-                amount_to_launder = parsed
-            except ValueError:
-                return (
-                    False,
-                    "⚠️ Укажи корректную сумму для отмыва! Например: <code>/launder 50000</code> или <code>/launder all</code>.",
-                    {"dirty_balance": dirty_balance, "clean": 0, "fee": 0}
-                )
-
-        if amount_to_launder > dirty_balance:
-            return (
-                False,
-                f"❌ У тебя нет столько меченых шекелей! Твой грязный баланс: <b>{int(dirty_balance):,} ₪</b>.",
-                {"dirty_balance": dirty_balance, "clean": 0, "fee": 0}
-            )
-
-        # 30% flat fee, 70% clean
-        fee = int(round(amount_to_launder * 0.30))
-        clean = int(amount_to_launder - fee)
-
-        # Update dirty balance
-        remaining_dirty = max(0.0, dirty_balance - amount_to_launder)
-        active_items["dirty_balance"] = remaining_dirty
-
-        # Persist to DB
-        if db is not None:
-            await save_user_active_items(db, user_id, active_items, board_id)
-            try:
-                from common.database import add_user_global_balance, add_to_abu_fund, record_user_transaction
-                await add_user_global_balance(db, user_id, board_id, float(clean))
-                await add_to_abu_fund(
-                    db,
-                    float(fee),
-                    donor_id=user_id,
-                    reason="Комиссия теневой прачечной Абу за отмыв бабла"
-                )
-                await record_user_transaction(
-                    db,
-                    user_id,
-                    float(clean),
-                    "laundering",
-                    f"Отмыто {clean:,} ₪ через прачечную Абу (комиссия: {fee:,} ₪)"
-                )
-            except Exception as e:
-                logger.error(f"Error in DB financial operations during laundering: {e}")
-
-        washer_flavor = random.choice(LAUNDER_WASHER_PHRASES) if LAUNDER_WASHER_PHRASES else (
-            "🧺 Стиралка 'Малютка' прокрутила твои меченые шекели с белизной! 30% Абу отжал на яхту, остальное чистое!"
-        )
-
-        confirm_text = (
-            "🧺 <b>ТЕНЕВАЯ ПРАЧЕЧНАЯ АБУ:</b>\n"
-            f"{washer_flavor}\n\n"
-            f"30% ({fee:,} ₪) отжато на яхту, {clean:,} ₪ легли в карман чистыми белыми купюрами!\n"
-            f"💰 Остаток меченых шекелей: <b>{int(remaining_dirty):,} ₪</b>"
-        )
-
-        result_data = {
-            "amount_laundered": amount_to_launder,
-            "clean": clean,
-            "fee": fee,
-            "remaining_dirty": remaining_dirty,
-            "washer_flavor": washer_flavor,
-        }
-        return (True, confirm_text, result_data)
 
 
 def build_launder_keyboard() -> InlineKeyboardMarkup:
@@ -440,7 +541,7 @@ def format_launder_menu_text(dirty_balance: float) -> str:
 
 
 @heist_loan_router.message(Command("launder", "отмыть", "стирка"))
-async def cmd_money_laundering(message: Message):
+async def cmd_money_laundering(message: Message, board_id: Optional[str] = None):
     """
     Handler for /launder, /отмыть, /стирка commands.
     If invoked without arguments: shows interactive laundering card with inline buttons.
@@ -458,11 +559,11 @@ async def cmd_money_laundering(message: Message):
     except Exception:
         db = None
 
-    board_id = "b"
+    b_id = board_id or "b"
 
     # If no arguments provided -> Interactive laundering menu
     if len(text_parts) < 2:
-        active_items = await get_user_active_items(db, user_id, board_id)
+        active_items = await get_user_active_items(db, user_id, b_id)
         dirty_balance = float(active_items.get("dirty_balance", 0.0))
         if dirty_balance <= 0:
             await message.reply(
@@ -479,12 +580,12 @@ async def cmd_money_laundering(message: Message):
         return
 
     amount_spec = text_parts[1]
-    success, reply_text, _ = await process_money_laundering(db, user_id, amount_spec, board_id=board_id)
+    success, reply_text, _ = await process_money_laundering(db, user_id, amount_spec, board_id=b_id)
     await message.reply(reply_text, parse_mode="HTML")
 
 
 @heist_loan_router.callback_query(F.data == "launder_hub")
-async def cb_launder_hub(callback: CallbackQuery):
+async def cb_launder_hub(callback: CallbackQuery, board_id: Optional[str] = None):
     """
     Callback for opening/refreshing the laundering menu card.
     If user has 0 dirty balance, shows an informative guide on how to get dirty money.
@@ -501,7 +602,8 @@ async def cb_launder_hub(callback: CallbackQuery):
         except Exception:
             db = None
 
-        active_items = await get_user_active_items(db, user_id, "b")
+        b_id = board_id or "b"
+        active_items = await get_user_active_items(db, user_id, b_id)
         dirty_balance = float(active_items.get("dirty_balance", 0.0))
         from common.bot_helpers import render_menu_transition
 
@@ -547,7 +649,7 @@ async def cb_heist_hub(callback: CallbackQuery):
 
 
 @heist_loan_router.callback_query(F.data == "launder_do_all")
-async def cb_launder_do_all(callback: CallbackQuery):
+async def cb_launder_do_all(callback: CallbackQuery, board_id: Optional[str] = None):
     """
     Handles [🧺 Отмыть всё (30% налог)] callback.
     """
@@ -563,7 +665,8 @@ async def cb_launder_do_all(callback: CallbackQuery):
         except Exception:
             db = None
 
-        success, reply_text, data = await process_money_laundering(db, user_id, "all", board_id="b")
+        b_id = board_id or "b"
+        success, reply_text, data = await process_money_laundering(db, user_id, "all", board_id=b_id)
         if success:
             await safe_callback_answer(callback, f"🧺 Отмыто {data['amount_laundered']:,} ₪!")
         else:
@@ -586,9 +689,10 @@ async def cb_launder_do_all(callback: CallbackQuery):
 
 
 @heist_loan_router.callback_query(F.data == "launder_do_half")
-async def cb_launder_do_half(callback: CallbackQuery):
+async def cb_launder_do_half(callback: CallbackQuery, board_id: Optional[str] = None):
     """
     Handles [🧺 Отмыть 50%] callback.
+    Loads authoritative dirty_balance inside lock + db_transaction (no pre-loaded active_items).
     """
     from common.bot_helpers import safe_callback_answer
     try:
@@ -602,13 +706,8 @@ async def cb_launder_do_half(callback: CallbackQuery):
         except Exception:
             db = None
 
-        active_items = await get_user_active_items(db, user_id, "b")
-        dirty_balance = float(active_items.get("dirty_balance", 0.0))
-        half_amount = int(dirty_balance // 2)
-        if half_amount <= 0 and dirty_balance > 0:
-            half_amount = int(dirty_balance)
-
-        success, reply_text, data = await process_money_laundering(db, user_id, half_amount, board_id="b", active_items=active_items)
+        b_id = board_id or "b"
+        success, reply_text, data = await process_money_laundering(db, user_id, "half", board_id=b_id)
         if success:
             await safe_callback_answer(callback, f"🧺 Отмыто {data['amount_laundered']:,} ₪ (50%)!")
         else:
@@ -743,10 +842,11 @@ def format_heist_lobby_text(lobby: HeistLobby) -> str:
     Renders lobby status announcement in authentic 2ch slang.
     """
     time_left = max(0, int(lobby.expires_at - time.time()))
-    crew_list = ", ".join(f"<b>{name}</b>" for name in lobby.participant_names.values())
+    crew_list = ", ".join(f"<b>{html.escape(str(name))}</b>" for name in lobby.participant_names.values())
+    safe_init = html.escape(str(lobby.initiator_name))
     return (
         "🚨 <b>НАЛЁТ НА ИНКАССАТОРСКИЙ БРОНЕВИК АБУ!</b>\n\n"
-        f"Аноним <b>{lobby.initiator_name}</b> заряжает волыну и собирает банду, чтобы взломать "
+        f"Аноним <b>{safe_init}</b> заряжает волыну и собирает банду, чтобы взломать "
         "бронированный КАМАЗ с шекелями Абу!\n\n"
         "💰 <b>Куш:</b> от 400,000 до 1,000,000 меченых шекелей!\n"
         "👥 <b>Состав банды:</b> от 2 до 4 человек\n"
@@ -839,32 +939,47 @@ async def resolve_heist(
         result_summary["per_member"] = per_member
 
         for uid in crew_ids:
-            u_items = crew_items[uid]
-            u_items["dirty_balance"] = u_items.get("dirty_balance", 0.0) + per_member
-            u_items["wanted_stars"] = u_items.get("wanted_stars", 0) + 2
-            curr_bounty = float(u_items.get("bounty_pool") or u_items.get("bounty") or 0.0)
-            u_items["bounty_pool"] = curr_bounty + 10_000.0
-            u_items["bounty"] = curr_bounty + 10_000.0
             if db is not None:
-                await save_user_active_items(db, uid, u_items, lobby.board_id)
                 try:
-                    from common.database import record_user_transaction
-                    await record_user_transaction(
-                        db,
-                        uid,
-                        float(per_member),
-                        "heist_win",
-                        f"Налёт на броневик Абу: добыча {per_member:,} меченых шекелей"
-                    )
+                    async with db_transaction(db):
+                        exists, u_items_db, status = await _load_user_active_items_strict(db, uid, lobby.board_id)
+                        if status == "corrupt":
+                            logger.error("Skipping heist win save for corrupt active_items user=%s", uid)
+                            continue
+                        u_items = u_items_db if (exists and u_items_db is not None) else crew_items[uid]
+                        u_items["dirty_balance"] = float(u_items.get("dirty_balance", 0.0) or 0.0) + per_member
+                        u_items["wanted_stars"] = int(u_items.get("wanted_stars", 0) or 0) + 2
+                        curr_bounty = float(u_items.get("bounty_pool") or u_items.get("bounty") or 0.0)
+                        u_items["bounty_pool"] = curr_bounty + 10_000.0
+                        u_items["bounty"] = curr_bounty + 10_000.0
+                        await save_user_active_items(db, uid, u_items, lobby.board_id)
+                        from common.database import record_user_transaction
+                        await record_user_transaction(
+                            db,
+                            uid,
+                            float(per_member),
+                            "heist_win",
+                            f"Налёт на броневик Абу: добыча {per_member:,} меченых шекелей"
+                        )
                 except Exception as e:
-                    logger.warning(f"Transaction log failed for {uid}: {e}")
+                    logger.warning(f"Heist win persistence failed for {uid}: {e}")
+            else:
+                u_items = crew_items[uid]
+                u_items["dirty_balance"] = u_items.get("dirty_balance", 0.0) + per_member
+                u_items["wanted_stars"] = u_items.get("wanted_stars", 0) + 2
+                curr_bounty = float(u_items.get("bounty_pool") or u_items.get("bounty") or 0.0)
+                u_items["bounty_pool"] = curr_bounty + 10_000.0
+                u_items["bounty"] = curr_bounty + 10_000.0
 
         win_flavor = random.choice(HEIST_WIN_PHRASES) if HEIST_WIN_PHRASES else (
             "Банда взорвала задние двери броневика к херам! Охрана Абу в ужасе разбежалась, "
             "а пулемёт «Корд» заклинило на третьем выстреле!"
         )
         result_summary["win_phrase"] = win_flavor
-        crew_mentions = ", ".join(f"<b>{lobby.participant_names.get(uid, f'Анон #{uid}')}</b>" for uid in crew_ids)
+        crew_mentions = ", ".join(
+            f"<b>{html.escape(str(lobby.participant_names.get(uid, f'Анон #{uid}')))}</b>"
+            for uid in crew_ids
+        )
         win_text = (
             "💥 <b>НАЛЁТ УСПЕШЕН! БРОНЕВИК РАЗГРОМЛЕН!</b>\n\n"
             f"{win_flavor}\n\n"
@@ -905,24 +1020,28 @@ async def resolve_heist(
                         add_to_abu_fund,
                         record_user_transaction
                     )
-                    bal = await get_user_global_balance(db, uid)
-                    fine_amt = int(round(bal * 0.15))
-                    if fine_amt > 0:
-                        await deduct_user_global_balance(db, uid, lobby.board_id, float(fine_amt))
-                        await add_to_abu_fund(
-                            db,
-                            float(fine_amt),
-                            donor_id=uid,
-                            reason="Штраф за вооруженное нападение на инкассаторов Абу"
-                        )
-                        await record_user_transaction(
-                            db,
-                            uid,
-                            -float(fine_amt),
-                            "heist_fine",
-                            f"Штраф 15% за нападение на броневик Абу: -{fine_amt:,} ₪"
-                        )
-                        confiscated = fine_amt
+                    async with db_transaction(db):
+                        bal = await get_user_global_balance(db, uid)
+                        fine_amt = int(round(bal * 0.15))
+                        if fine_amt > 0:
+                            ok_deduct, _ = await deduct_user_global_balance(db, uid, lobby.board_id, float(fine_amt))
+                            if ok_deduct:
+                                await add_to_abu_fund(
+                                    db,
+                                    float(fine_amt),
+                                    donor_id=uid,
+                                    reason="Штраф за вооруженное нападение на инкассаторов Абу"
+                                )
+                                await record_user_transaction(
+                                    db,
+                                    uid,
+                                    -float(fine_amt),
+                                    "heist_fine",
+                                    f"Штраф 15% за нападение на броневик Абу: -{fine_amt:,} ₪"
+                                )
+                                confiscated = fine_amt
+                            else:
+                                logger.warning("Heist fine debit failed for user=%s fine=%s", uid, fine_amt)
                 except Exception as e:
                     logger.warning(f"Error executing loss confiscation for {uid}: {e}")
             fines_confiscated[uid] = confiscated
@@ -933,7 +1052,10 @@ async def resolve_heist(
         )
         result_summary["lose_phrase"] = lose_flavor
         result_summary["fines"] = fines_confiscated
-        crew_mentions = ", ".join(f"<b>{lobby.participant_names.get(uid, f'Анон #{uid}')}</b>" for uid in crew_ids)
+        crew_mentions = ", ".join(
+            f"<b>{html.escape(str(lobby.participant_names.get(uid, f'Анон #{uid}')))}</b>"
+            for uid in crew_ids
+        )
         lose_text = (
             "💀 <b>ФИАСКО! ОБЛАВА ИНКАССАТОРОВ АБУ!</b>\n\n"
             f"{lose_flavor}\n\n"
@@ -977,7 +1099,7 @@ async def start_lobby_timeout(lobby_id: str, bot: Any):
 
 
 @heist_loan_router.message(Command("heist", "налет", "налёт", "ограбление"))
-async def cmd_start_heist(message: Message):
+async def cmd_start_heist(message: Message, board_id: Optional[str] = None):
     """
     Handler for /heist command. Initiates a 45-second collaborative lobby.
     """
@@ -986,7 +1108,7 @@ async def cmd_start_heist(message: Message):
         return
 
     chat_id = message.chat.id
-    board_id = "b"
+    b_id = board_id or "b"
 
     try:
         from common.db_pool import get_pool
@@ -995,12 +1117,12 @@ async def cmd_start_heist(message: Message):
         db = None
 
     # Check initiator mute status
-    if await check_participant_muted(db, user_id, board_id):
+    if await check_participant_muted(db, user_id, b_id):
         await message.reply("🔇 Ты в муте, чепуха! Рот заклеен, командовать налётом не выйдет.")
         return
 
     # Check initiator isolation
-    if await check_participant_isolated(db, user_id, board_id):
+    if await check_participant_isolated(db, user_id, b_id):
         await message.reply("🧘 Ты сидишь в самоизоляции! Выйди из сычевальни перед тем как грабить броневики.")
         return
 
@@ -1017,7 +1139,7 @@ async def cmd_start_heist(message: Message):
             chat_id=chat_id,
             initiator_id=user_id,
             initiator_name=name,
-            board_id=board_id
+            board_id=b_id
         )
         active_heist_lobbies[lobby_id] = lobby
         chat_active_heist[chat_id] = lobby_id
@@ -1028,7 +1150,7 @@ async def cmd_start_heist(message: Message):
     lobby.message_id = sent_msg.message_id
 
     # Spawn 45s timer
-    lobby.timer_task = asyncio.create_task(start_lobby_timeout(lobby_id, message.bot))
+    lobby.timer_task = spawn_task(start_lobby_timeout(lobby_id, message.bot), name=f"heist_timer_{lobby_id}")
 
 
 @heist_loan_router.callback_query(F.data.startswith("heist_join:"))
@@ -1042,19 +1164,23 @@ async def cb_heist_join(callback: CallbackQuery):
         if not user_id:
             return
 
-        lobby_id = callback.data.split(":", 1)[1]
+        parts = (callback.data or "").split(":", 1)
+        if len(parts) < 2 or not parts[1]:
+            await safe_callback_answer(callback, "Некорректные данные налёта!", show_alert=True)
+            return
+        lobby_id = parts[1]
         async with heist_engine_lock:
             lobby = active_heist_lobbies.get(lobby_id)
             if not lobby or lobby.status != "open":
-                await callback.answer("Налёт уже завершён или отменён!", show_alert=True)
+                await safe_callback_answer(callback, "Налёт уже завершён или отменён!", show_alert=True)
                 return
 
             if user_id in lobby.participants:
-                await callback.answer("Ты уже в банде! Заряжай патроны!", show_alert=True)
+                await safe_callback_answer(callback, "Ты уже в банде! Заряжай патроны!", show_alert=True)
                 return
 
             if len(lobby.participants) >= 4:
-                await callback.answer("Банда уже укомплектована (4/4)! Мест нет!", show_alert=True)
+                await safe_callback_answer(callback, "Банда уже укомплектована (4/4)! Мест нет!", show_alert=True)
                 return
 
         try:
@@ -1064,11 +1190,11 @@ async def cb_heist_join(callback: CallbackQuery):
             db = None
 
         if await check_participant_muted(db, user_id, lobby.board_id):
-            await callback.answer("Ты в муте! Тебя не возьмут на дело.", show_alert=True)
+            await safe_callback_answer(callback, "Ты в муте! Тебя не возьмут на дело.", show_alert=True)
             return
 
         if await check_participant_isolated(db, user_id, lobby.board_id):
-            await callback.answer("Ты в самоизоляции! Сиди дома.", show_alert=True)
+            await safe_callback_answer(callback, "Ты в самоизоляции! Сиди дома.", show_alert=True)
             return
 
         name = callback.from_user.full_name or callback.from_user.first_name or f"Анон #{user_id}"
@@ -1076,7 +1202,7 @@ async def cb_heist_join(callback: CallbackQuery):
 
         async with heist_engine_lock:
             if lobby.status != "open":
-                await callback.answer("Налёт уже стартовал!", show_alert=True)
+                await safe_callback_answer(callback, "Налёт уже стартовал!", show_alert=True)
                 return
             if user_id not in lobby.participants and len(lobby.participants) < 4:
                 lobby.participants.append(user_id)
@@ -1086,13 +1212,13 @@ async def cb_heist_join(callback: CallbackQuery):
                     if lobby.timer_task:
                         lobby.timer_task.cancel()
 
-        await callback.answer("🦹 Ты вступил в банду налётчиков!", show_alert=False)
+        await safe_callback_answer(callback, "🦹 Ты вступил в банду налётчиков!", show_alert=False)
 
         if auto_trigger:
             await resolve_heist(lobby_id=lobby_id, bot=callback.bot)
         else:
             # Update lobby message
-            if callback.message:
+            if callback.message and not isinstance(callback.message, types.InaccessibleMessage):
                 await _safe_edit_or_replace_message(
                     callback.message,
                     format_heist_lobby_text(lobby),
@@ -1112,26 +1238,30 @@ async def cb_heist_start(callback: CallbackQuery):
         user_id = callback.from_user.id if callback.from_user else 0
         if not user_id:
             return
-        lobby_id = callback.data.split(":", 1)[1]
+        parts = (callback.data or "").split(":", 1)
+        if len(parts) < 2 or not parts[1]:
+            await safe_callback_answer(callback, "Некорректные данные налёта!", show_alert=True)
+            return
+        lobby_id = parts[1]
 
         async with heist_engine_lock:
             lobby = active_heist_lobbies.get(lobby_id)
             if not lobby or lobby.status != "open":
-                await callback.answer("Налёт уже стартовал или отменён!", show_alert=True)
+                await safe_callback_answer(callback, "Налёт уже стартовал или отменён!", show_alert=True)
                 return
 
             if user_id != lobby.initiator_id:
-                await callback.answer("Только главарь банды может дать команду на штурм!", show_alert=True)
+                await safe_callback_answer(callback, "Только главарь банды может дать команду на штурм!", show_alert=True)
                 return
 
             if len(lobby.participants) < 2:
-                await callback.answer("Нужно минимум 2 бойца для налёта! Жди подельников!", show_alert=True)
+                await safe_callback_answer(callback, "Нужно минимум 2 бойца для налёта! Жди подельников!", show_alert=True)
                 return
 
             if lobby.timer_task:
                 lobby.timer_task.cancel()
 
-        await callback.answer("🚀 По коням! Начинаем штурм броневика!", show_alert=False)
+        await safe_callback_answer(callback, "🚀 По коням! Начинаем штурм броневика!", show_alert=False)
         await resolve_heist(lobby_id=lobby_id, bot=callback.bot)
     finally:
         await safe_callback_answer(callback)
@@ -1233,29 +1363,17 @@ async def process_borrow_loan(
     current_balance: Optional[float] = None
 ) -> Tuple[bool, str, Dict[str, Any]]:
     """
-    Validates and executes loan issuance from Loan Shark Пахом:
+    Validates and executes loan issuance atomically under lock + single db_transaction:
     - User clean balance must be <= 500 ₪
     - Loan amount must be between 500 ₪ and 5,000 ₪
     - User must not have active unpaid/overdue loan
     - 20% flat interest (owed = 1.20 * amount)
     - 24-hour timer (loan_due_at)
     """
+    b_id = board_id or "b"
     lock = await get_user_financial_lock(user_id)
     async with lock:
-        if active_items is None:
-            active_items = await get_user_active_items(db, user_id, board_id)
-
-        # Check active loan
-        if float(active_items.get("loan_owed", 0.0)) > 0:
-            owed = int(active_items["loan_owed"])
-            return (
-                False,
-                f"❌ Пахом скалится и машет сладким хлебом: <i>«Ты ещё прошлый долг не закрыл, чепушила! "
-                f"Торчишь мне <b>{owed:,} ₪</b>! Сначала верни через <code>/paydebt</code>!»</i>",
-                {"error": "active_loan_exists", "owed": owed}
-            )
-
-        # Check loan range
+        # Check loan range early before touching DB
         if amount < 500 or amount > 5000:
             return (
                 False,
@@ -1264,38 +1382,41 @@ async def process_borrow_loan(
                 {"error": "invalid_amount"}
             )
 
-        # Check clean balance
-        if current_balance is None:
-            try:
-                from common.database import get_user_global_balance
-                current_balance = await get_user_global_balance(db, user_id)
-            except Exception:
-                current_balance = 0.0
+        async def _borrow_inner(items: Dict[str, Any], bal_val: float) -> Tuple[bool, str, Dict[str, Any]]:
+            if float(items.get("loan_owed", 0.0) or 0.0) > 0:
+                owed_existing = int(items["loan_owed"])
+                return (
+                    False,
+                    f"❌ Пахом скалится и машет сладким хлебом: <i>«Ты ещё прошлый долг не закрыл, чепушила! "
+                    f"Торчишь мне <b>{owed_existing:,} ₪</b>! Сначала верни через <code>/paydebt</code>!»</i>",
+                    {"error": "active_loan_exists", "owed": owed_existing}
+                )
 
-        if current_balance > 500.0:
-            return (
-                False,
-                f"❌ Пахом ощупывает твои карманы: <i>«У тебя на руках аж <b>{int(current_balance):,} ₪</b>, олигарх мамкин! "
-                "Быстрошекель выдаётся только нищим сычам с балансом до 500 ₪! Пшёл вон!»</i>",
-                {"error": "balance_too_high", "balance": current_balance}
-            )
+            if bal_val > 500.0:
+                return (
+                    False,
+                    f"❌ Пахом ощупывает твои карманы: <i>«У тебя на руках аж <b>{int(bal_val):,} ₪</b>, олигарх мамкин! "
+                    "Быстрошекель выдаётся только нищим сычам с балансом до 500 ₪! Пшёл вон!»</i>",
+                    {"error": "balance_too_high", "balance": bal_val}
+                )
 
-        now = time.time()
-        due_at = now + 86400.0  # 24 hours
-        owed = int(round(amount * 1.20))
+            now = time.time()
+            due_at = now + 86400.0  # 24 hours
+            owed = int(round(amount * 1.20))
 
-        active_items["loan_amount"] = amount
-        active_items["loan_owed"] = owed
-        active_items["loan_taken_at"] = now
-        active_items["loan_due_at"] = due_at
-        active_items["has_active_loan"] = True
-        active_items["is_defaulter"] = False
+            items["loan_amount"] = amount
+            items["loan_owed"] = owed
+            items["loan_taken_at"] = now
+            items["loan_due_at"] = due_at
+            items["has_active_loan"] = True
+            items["is_defaulter"] = False
 
-        if db is not None:
-            await save_user_active_items(db, user_id, active_items, board_id)
-            try:
+            if db is not None:
+                saved = await save_user_active_items(db, user_id, items, b_id)
+                if not saved:
+                    raise RuntimeError("Failed saving active_items during loan borrow")
                 from common.database import add_user_global_balance, record_user_transaction
-                await add_user_global_balance(db, user_id, board_id, float(amount))
+                await add_user_global_balance(db, user_id, b_id, float(amount))
                 await record_user_transaction(
                     db,
                     user_id,
@@ -1303,23 +1424,43 @@ async def process_borrow_loan(
                     "loan_borrow",
                     f"Микрозайм в «Быстрошекеле Пахома» +{amount:,} ₪ (к возврату: {owed:,} ₪)"
                 )
-            except Exception as e:
-                logger.error(f"Error updating balance on loan issuance: {e}")
 
-        contract_text = (
-            "🪙 <b>БЫСТРОШЕКЕЛЬ ПАХОМА:</b>\n"
-            f"Пахом отсчитал тебе <b>{amount:,} ₪</b> со словами:\n"
-            f"<i>«Братишка, покушать принёс! Через 24 часа вернёшь <b>{owed:,} ₪</b> (+20%). "
-            "Не вернёшь — включу счётчик, пошлю коллекторов и заберу 75% твоей зарплаты!»</i>\n\n"
-            "⏳ <b>Срок возврата:</b> 24 часа\n"
-            "💳 <b>Команда для возврата:</b> <code>/paydebt</code>"
-        )
+            contract_text = (
+                "🪙 <b>БЫСТРОШЕКЕЛЬ ПАХОМА:</b>\n"
+                f"Пахом отсчитал тебе <b>{amount:,} ₪</b> со словами:\n"
+                f"<i>«Братишка, покушать принёс! Через 24 часа вернёшь <b>{owed:,} ₪</b> (+20%). "
+                "Не вернёшь — включу счётчик, пошлю коллекторов и заберу 75% твоей зарплаты!»</i>\n\n"
+                "⏳ <b>Срок возврата:</b> 24 часа\n"
+                "💳 <b>Команда для возврата:</b> <code>/paydebt</code>"
+            )
+            return (True, contract_text, {"amount": amount, "owed": owed, "due_at": due_at})
 
-        return (
-            True,
-            contract_text,
-            {"amount": amount, "owed": owed, "due_at": due_at}
-        )
+        if db is None:
+            return await _borrow_inner(
+                active_items if isinstance(active_items, dict) else {},
+                float(current_balance) if current_balance is not None else 0.0,
+            )
+
+        try:
+            async with db_transaction(db):
+                exists, db_items, status = await _load_user_active_items_strict(db, user_id, b_id)
+                if status == "corrupt":
+                    return (
+                        False,
+                        "⚠️ Ошибка чтения данных профиля. Попробуй позже.",
+                        {"error": "corrupt_profile"},
+                    )
+                items = db_items if (exists and db_items is not None) else (active_items if isinstance(active_items, dict) else {})
+                from common.database import get_user_global_balance
+                bal_val = await get_user_global_balance(db, user_id)
+                return await _borrow_inner(items, float(bal_val))
+        except Exception as e:
+            logger.error("Atomic borrow loan failed for user=%s: %s", user_id, e)
+            return (
+                False,
+                "⚠️ Ошибка при оформлении займа. Операция отменена.",
+                {"error": "db_error"},
+            )
 
 
 async def process_repay_debt(
@@ -1330,53 +1471,97 @@ async def process_repay_debt(
     current_balance: Optional[float] = None
 ) -> Tuple[bool, str, Dict[str, Any]]:
     """
-    Repays active loan in full:
-    - Deducts owed amount from clean global balance
-    - Clears loan debt in active_items
-    - Increases credit rating
+    Repays active loan in full atomically inside lock + single db_transaction:
+    - Verifies and deducts owed amount from clean global balance FIRST.
+    - Clears loan debt and increases credit rating ONLY after debit succeeds.
     """
+    b_id = board_id or "b"
     lock = await get_user_financial_lock(user_id)
     async with lock:
-        if active_items is None:
-            active_items = await get_user_active_items(db, user_id, board_id)
-
-        owed = float(active_items.get("loan_owed", 0.0))
-        if owed <= 0:
-            return (
-                False,
-                "🤝 Пахом машет рукой: <i>«Ты мне ничего не должен, братишка! Отдыхай пока!»</i>",
-                {"error": "no_active_debt"}
+        if db is None:
+            items = active_items if isinstance(active_items, dict) else {}
+            owed = float(items.get("loan_owed", 0.0) or 0.0)
+            if owed <= 0:
+                return (
+                    False,
+                    "🤝 Пахом машет рукой: <i>«Ты мне ничего не должен, братишка! Отдыхай пока!»</i>",
+                    {"error": "no_active_debt"}
+                )
+            int_owed = int(round(owed))
+            bal_val = float(current_balance) if current_balance is not None else 0.0
+            if bal_val < int_owed:
+                return (
+                    False,
+                    f"❌ У тебя недостаточно шекелей для возврата долга! Нужно <b>{int_owed:,} ₪</b>, "
+                    f"а у тебя на руках всего <b>{int(bal_val):,} ₪</b>. Иди работай на <code>/work</code> или грабь броневик!",
+                    {"error": "insufficient_balance", "owed": int_owed, "balance": bal_val}
+                )
+            items["loan_amount"] = 0
+            items["loan_owed"] = 0
+            items["loan_due_at"] = 0
+            items["has_active_loan"] = False
+            items["is_defaulter"] = False
+            items["credit_rating"] = items.get("credit_rating", 100) + 10
+            repay_text = (
+                "🤝 <b>ПАХОМ ДОВОЛЕН:</b>\n"
+                f"Ты вернул долг <b>{int_owed:,} ₪</b>! Пахом убирает сладкий хлеб:\n"
+                "<i>«Красава, братишка, уважил старика. Кредитный рейтинг вырос (+10)! Всегда рады в 'Быстрошекеле'!»</i>"
             )
+            return (True, repay_text, {"repaid": int_owed, "credit_rating": items["credit_rating"]})
 
-        int_owed = int(round(owed))
-        if current_balance is None:
-            try:
-                from common.database import get_user_global_balance
-                current_balance = await get_user_global_balance(db, user_id)
-            except Exception:
-                current_balance = 0.0
+        try:
+            async with db_transaction(db):
+                exists, db_items, status = await _load_user_active_items_strict(db, user_id, b_id)
+                if status == "corrupt":
+                    return (
+                        False,
+                        "⚠️ Ошибка чтения данных профиля. Попробуй позже.",
+                        {"error": "corrupt_profile"},
+                    )
+                items = db_items if (exists and db_items is not None) else {}
+                owed = float(items.get("loan_owed", 0.0) or 0.0)
+                if owed <= 0:
+                    return (
+                        False,
+                        "🤝 Пахом машет рукой: <i>«Ты мне ничего не должен, братишка! Отдыхай пока!»</i>",
+                        {"error": "no_active_debt"}
+                    )
 
-        if current_balance < int_owed:
-            return (
-                False,
-                f"❌ У тебя недостаточно шекелей для возврата долга! Нужно <b>{int_owed:,} ₪</b>, "
-                f"а у тебя на руках всего <b>{int(current_balance):,} ₪</b>. Иди работай на <code>/work</code> или грабь броневик!",
-                {"error": "insufficient_balance", "owed": int_owed, "balance": current_balance}
-            )
+                int_owed = int(round(owed))
+                from common.database import (
+                    get_user_global_balance,
+                    deduct_user_global_balance,
+                    record_user_transaction,
+                )
+                bal_val = await get_user_global_balance(db, user_id)
+                if bal_val < int_owed:
+                    return (
+                        False,
+                        f"❌ У тебя недостаточно шекелей для возврата долга! Нужно <b>{int_owed:,} ₪</b>, "
+                        f"а у тебя на руках всего <b>{int(bal_val):,} ₪</b>. Иди работай на <code>/work</code> или грабь броневик!",
+                        {"error": "insufficient_balance", "owed": int_owed, "balance": bal_val}
+                    )
 
-        # Clear debt & increase credit rating
-        active_items["loan_amount"] = 0
-        active_items["loan_owed"] = 0
-        active_items["loan_due_at"] = 0
-        active_items["has_active_loan"] = False
-        active_items["is_defaulter"] = False
-        active_items["credit_rating"] = active_items.get("credit_rating", 100) + 10
+                # Debit FIRST and verify success before clearing debt or granting +10 rating
+                ok_deduct, bal_after = await deduct_user_global_balance(db, user_id, b_id, float(int_owed))
+                if not ok_deduct:
+                    return (
+                        False,
+                        f"❌ У тебя недостаточно шекелей для возврата долга! Нужно <b>{int_owed:,} ₪</b>, "
+                        f"а у тебя на руках всего <b>{int(bal_after):,} ₪</b>. Иди работай на <code>/work</code> или грабь броневик!",
+                        {"error": "insufficient_balance", "owed": int_owed, "balance": bal_after}
+                    )
 
-        if db is not None:
-            await save_user_active_items(db, user_id, active_items, board_id)
-            try:
-                from common.database import deduct_user_global_balance, record_user_transaction
-                await deduct_user_global_balance(db, user_id, board_id, float(int_owed))
+                items["loan_amount"] = 0
+                items["loan_owed"] = 0
+                items["loan_due_at"] = 0
+                items["has_active_loan"] = False
+                items["is_defaulter"] = False
+                items["credit_rating"] = int(items.get("credit_rating", 100) or 100) + 10
+
+                saved = await save_user_active_items(db, user_id, items, b_id)
+                if not saved:
+                    raise RuntimeError("Failed saving active_items during loan repayment")
                 await record_user_transaction(
                     db,
                     user_id,
@@ -1384,20 +1569,24 @@ async def process_repay_debt(
                     "loan_repay",
                     f"Возврат займа Пахому: -{int_owed:,} ₪"
                 )
-            except Exception as e:
-                logger.error(f"Error deducting loan repayment balance: {e}")
 
-        repay_text = (
-            "🤝 <b>ПАХОМ ДОВОЛЕН:</b>\n"
-            f"Ты вернул долг <b>{int_owed:,} ₪</b>! Пахом убирает сладкий хлеб:\n"
-            "<i>«Красава, братишка, уважил старика. Кредитный рейтинг вырос (+10)! Всегда рады в 'Быстрошекеле'!»</i>"
-        )
-
-        return (
-            True,
-            repay_text,
-            {"repaid": int_owed, "credit_rating": active_items["credit_rating"]}
-        )
+                repay_text = (
+                    "🤝 <b>ПАХОМ ДОВОЛЕН:</b>\n"
+                    f"Ты вернул долг <b>{int_owed:,} ₪</b>! Пахом убирает сладкий хлеб:\n"
+                    "<i>«Красава, братишка, уважил старика. Кредитный рейтинг вырос (+10)! Всегда рады в 'Быстрошекеле'!»</i>"
+                )
+                return (
+                    True,
+                    repay_text,
+                    {"repaid": int_owed, "credit_rating": items["credit_rating"]}
+                )
+        except Exception as e:
+            logger.error("Atomic loan repayment failed for user=%s: %s", user_id, e)
+            return (
+                False,
+                "⚠️ Ошибка при погашении долга. Операция полностью отменена.",
+                {"error": "db_error"},
+            )
 
 
 def build_loan_keyboard() -> InlineKeyboardMarkup:
@@ -1477,7 +1666,7 @@ def format_loan_menu_text(active_items: Dict[str, Any], clean_balance: float = 0
 
 
 @heist_loan_router.message(Command("loan", "заем", "займ", "долг"))
-async def cmd_loan(message: Message):
+async def cmd_loan(message: Message, board_id: Optional[str] = None):
     """
     Handler for /loan, /заем, /займ, /долг commands.
     If invoked without arguments: shows interactive loan menu with preset borrowing buttons.
@@ -1493,12 +1682,12 @@ async def cmd_loan(message: Message):
     except Exception:
         db = None
 
-    board_id = "b"
+    b_id = board_id or "b"
     text_parts = message.text.strip().split() if message.text else []
 
     # If no amount argument specified -> Show interactive rich card menu
     if len(text_parts) < 2:
-        active_items = await get_user_active_items(db, user_id, board_id)
+        active_items = await get_user_active_items(db, user_id, b_id)
         current_bal = 0.0
         if db is not None:
             try:
@@ -1517,7 +1706,7 @@ async def cmd_loan(message: Message):
         await message.reply("⚠️ Укажи целое число шекелей! Например: <code>/loan 1000</code>.", parse_mode="HTML")
         return
 
-    success, reply_text, _ = await process_borrow_loan(db, user_id, amount, board_id=board_id)
+    success, reply_text, _ = await process_borrow_loan(db, user_id, amount, board_id=b_id)
     nav_kb = InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(text="💳 Погасить долг (/paydebt)", callback_data="loan_paydebt_full"),
@@ -1528,7 +1717,7 @@ async def cmd_loan(message: Message):
 
 
 @heist_loan_router.callback_query(F.data == "loan_hub")
-async def cb_loan_hub(callback: CallbackQuery):
+async def cb_loan_hub(callback: CallbackQuery, board_id: Optional[str] = None):
     """
     Callback for opening/refreshing the loan hub menu.
     """
@@ -1544,7 +1733,8 @@ async def cb_loan_hub(callback: CallbackQuery):
         except Exception:
             db = None
 
-        active_items = await get_user_active_items(db, user_id, "b")
+        b_id = board_id or "b"
+        active_items = await get_user_active_items(db, user_id, b_id)
         current_bal = 0.0
         if db is not None:
             try:
@@ -1562,7 +1752,7 @@ async def cb_loan_hub(callback: CallbackQuery):
 
 
 @heist_loan_router.callback_query(F.data.in_({"loan_take_500", "loan_take_1000", "loan_take_2500", "loan_take_5000"}))
-async def cb_loan_take_preset(callback: CallbackQuery):
+async def cb_loan_take_preset(callback: CallbackQuery, board_id: Optional[str] = None):
     """
     Handles callbacks: loan_take_500, loan_take_1000, loan_take_2500, loan_take_5000.
     """
@@ -1586,7 +1776,8 @@ async def cb_loan_take_preset(callback: CallbackQuery):
         except Exception:
             db = None
 
-        success, reply_text, _ = await process_borrow_loan(db, user_id, amount, board_id="b")
+        b_id = board_id or "b"
+        success, reply_text, _ = await process_borrow_loan(db, user_id, amount, board_id=b_id)
         if success:
             await safe_callback_answer(callback, f"🪙 Займ {amount:,} ₪ оформлен!", show_alert=False)
         else:
@@ -1608,7 +1799,7 @@ async def cb_loan_take_preset(callback: CallbackQuery):
 
 
 @heist_loan_router.callback_query(F.data == "loan_paydebt_full")
-async def cb_loan_paydebt_full(callback: CallbackQuery):
+async def cb_loan_paydebt_full(callback: CallbackQuery, board_id: Optional[str] = None):
     """
     Handles callback: loan_paydebt_full.
     """
@@ -1624,7 +1815,8 @@ async def cb_loan_paydebt_full(callback: CallbackQuery):
         except Exception:
             db = None
 
-        success, reply_text, _ = await process_repay_debt(db, user_id, board_id="b")
+        b_id = board_id or "b"
+        success, reply_text, _ = await process_repay_debt(db, user_id, board_id=b_id)
         if success:
             await safe_callback_answer(callback, "🤝 Долг полностью погашен!", show_alert=False)
         else:
@@ -1646,7 +1838,7 @@ async def cb_loan_paydebt_full(callback: CallbackQuery):
 
 
 @heist_loan_router.message(Command("paydebt", "вернуть"))
-async def cmd_paydebt(message: Message):
+async def cmd_paydebt(message: Message, board_id: Optional[str] = None):
     """
     Handler for /paydebt and /вернуть.
     """
@@ -1660,7 +1852,8 @@ async def cmd_paydebt(message: Message):
     except Exception:
         db = None
 
-    success, reply_text, _ = await process_repay_debt(db, user_id, board_id="b")
+    b_id = board_id or "b"
+    success, reply_text, _ = await process_repay_debt(db, user_id, board_id=b_id)
     nav_kb = InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(text="◀️ Назад в Быстрошекель", callback_data="loan_hub"),

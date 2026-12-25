@@ -164,13 +164,15 @@ def clean_html_for_tg(text: str) -> str:
 
     def _stash_code(m: re.Match) -> str:
         idx = len(code_placeholders)
-        code_placeholders.append(f'<code>{m.group(1)}</code>')
+        code_placeholders.append(f'<code>{html.escape(m.group(1), quote=False)}</code>')
         return f'\x00TG_CODE_{idx}\x00'
 
     text = re.sub(r'`(.*?)`', _stash_code, text)
 
-    # Markdown -> HTML
-    text = re.sub(r'\*\*(.*?)\*\*', r'<b>\1</b>', text)
+    # Markdown -> HTML (DOTALL: multi-paragraph **bold** sections in LLM
+    # markdown output must convert too, otherwise literal ** leaks into
+    # Telegraph pages)
+    text = re.sub(r'\*\*(.*?)\*\*', r'<b>\1</b>', text, flags=re.DOTALL)
     text = re.sub(r'(?<!\*)\*([^\*\n]+)\*(?!\*)', r'<i>\1</i>', text)
 
     for idx, code_html in enumerate(code_placeholders):
@@ -182,7 +184,11 @@ def clean_html_for_tg(text: str) -> str:
     text = re.sub(r'</?p\s*[^>]*>', '\n\n', text, flags=re.IGNORECASE)
     text = re.sub(r'<hr\s*/?>', '\n', text, flags=re.IGNORECASE)
     text = re.sub(r'</?h[1-6]\s*[^>]*>', '\n', text, flags=re.IGNORECASE)
-    text = re.sub(r'</?(?:li|dt|dd|tr|td|th)\s*[^>]*>', '\n', text, flags=re.IGNORECASE)
+    text = re.sub(r'[ \t]*</(?:td|th)\s*>\s*<(?:td|th)\s*[^>]*>[ \t]*', ' | ', text, flags=re.IGNORECASE)
+    text = re.sub(r'[ \t]*</?(?:td|th)\s*[^>]*>[ \t]*', '', text, flags=re.IGNORECASE)
+    text = re.sub(r'\s*</tr\s*>\s*<tr\s*[^>]*>\s*', '\n', text, flags=re.IGNORECASE)
+    text = re.sub(r'[ \t]*\r?\n?[ \t]*</?tr\s*[^>]*>[ \t]*\r?\n?[ \t]*', '\n', text, flags=re.IGNORECASE)
+    text = re.sub(r'</?(?:li|dt|dd)\s*[^>]*>', '\n', text, flags=re.IGNORECASE)
     text = re.sub(r'</?(?:div|section|article|header|footer|main|nav|aside|span|em|strong|ul|ol|table|thead|tbody|tfoot|figure|figcaption)\s*[^>]*>', '', text, flags=re.IGNORECASE)
 
     # Strip ALL remaining non-allowed tags completely

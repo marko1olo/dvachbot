@@ -18,7 +18,10 @@ BOT_USERNAME = "dvach_chatbot"
 
 # Хелпер для безопасного получения ID каналов
 def parse_channel_id(val):
-    return int(val) if val and val.strip().lstrip('-').isdigit() else None
+    if not val:
+        return None
+    s = val.strip().removeprefix('-')
+    return int(val.strip()) if s.isascii() and s.isdigit() else None
 SHADOW_CHANNEL_ID = parse_channel_id(os.getenv("SHADOW_CHANNEL_ID"))
 FILE_STORAGE_CHANNEL_ID = parse_channel_id(os.getenv("FILE_STORAGE_CHANNEL_ID"))
 THREAD_MEDIA_CHANNEL_ID = parse_channel_id(os.getenv("THREAD_MEDIA_CHANNEL_ID"))
@@ -29,7 +32,7 @@ def parse_token(val):
 
 # Хелпер для админов
 def parse_admins(raw):
-    return {int(y) for x in raw.split(",") if (y := x.strip()).isdigit()}
+    return {int(y) for x in raw.split(",") if (y := x.strip()).isascii() and y.isdigit()}
 
 BOARD_CONFIG = {
     # === ОСНОВА (popular) ===

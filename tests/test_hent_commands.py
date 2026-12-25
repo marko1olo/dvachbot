@@ -11,10 +11,10 @@ import site_tgach.main as site_main
 
 
 def test_anime_keys_ordering():
-    """Ensure longer command variants appear before shorter prefixes."""
+    """Ensure longer command variants appear before shorter prefixes and minor keys stay removed."""
     assert _ANIME_KEYS_SORTED.index("hentai") < _ANIME_KEYS_SORTED.index("hent")
-    assert _ANIME_KEYS_SORTED.index("lolicon") < _ANIME_KEYS_SORTED.index("loli")
-    assert _ANIME_KEYS_SORTED.index("лоликон") < _ANIME_KEYS_SORTED.index("лоли")
+    for removed in ("loli", "lolicon", "лоли", "лоликон"):
+        assert removed not in _ANIME_KEYS_SORTED
 
 
 @pytest.mark.parametrize(
@@ -33,9 +33,6 @@ def test_anime_keys_ordering():
         ("/hentai 5 cool art", "hentai", 5, "cool art"),
         ("/hentai cool art", "hentai", 1, "cool art"),
         ("/hent 3 cool art", "hent", 3, "cool art"),
-        ("/lolicon 5", "lolicon", 5, ""),
-        ("/loli 5", "loli", 5, ""),
-        ("/лоликон 2", "лоликон", 2, ""),
     ],
 )
 def test_main_anime_stack_matching_and_caption(text, expected_cmd, expected_count, expected_caption):

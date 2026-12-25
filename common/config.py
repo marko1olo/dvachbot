@@ -205,7 +205,7 @@ CIS_COUNTRY_CODES = {'RU', 'UA', 'BY', 'KZ', 'KG', 'TJ', 'UZ', 'AM', 'AZ', 'MD',
 # Получение списка ID админов из .env (переменная ADMINS)
 # Превращаем строку "123,456" в множество {123, 456}
 admin_env = os.getenv("ADMINS", "")
-ADMIN_IDS = {int(x.strip()) for x in admin_env.split(",") if x.strip().isdigit()}
+ADMIN_IDS = {int(s) for x in admin_env.split(",") if (s := x.strip()).isascii() and s.isdigit()}
 
 SITE_PUBLIC_BASE_URL = os.getenv("SITE_PUBLIC_BASE_URL", "https://tgach.top").rstrip("/")
 AGENTROUTER_BASE_URL = os.getenv("AGENTROUTER_BASE_URL", "https://agentrouter.org/v1")

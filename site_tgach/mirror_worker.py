@@ -589,8 +589,10 @@ async def _process_single_task(task):
 
         finally:
             if os.path.exists(lpath):
-                try: os.remove(lpath)
-                except Exception: pass
+                try:
+                    os.remove(lpath)
+                except Exception as rm_err:
+                    logger.debug(f"Temp mirror file cleanup failed for {lpath}: {rm_err}")
 
         if success_link:
             await add_file_mirror(file_id, actual_mirror_type, success_link)

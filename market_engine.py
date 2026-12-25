@@ -30,6 +30,36 @@ from wardrobe_engine import CLOTHING_CATALOG
 
 logger = logging.getLogger("market_engine")
 
+
+class _MarketTxAbort(Exception):
+    """Sentinel raised inside db_transaction to guarantee rollback on business-rule/rowcount failure."""
+
+    def __init__(self, result: Any):
+        super().__init__("market tx aborted")
+        self.result = result
+
+
+def _is_ascii_digits(val: str) -> bool:
+    return bool(val) and val.isascii() and val.isdigit()
+
+
+def _safe_ts(val: Any) -> int:
+    if val is None or isinstance(val, bool):
+        return 0
+    if isinstance(val, (int, float)):
+        if isinstance(val, float) and (math.isnan(val) or math.isinf(val)):
+            return 0
+        return int(val)
+    if isinstance(val, str):
+        try:
+            f = float(val.strip())
+            if math.isnan(f) or math.isinf(f):
+                return 0
+            return int(f)
+        except (ValueError, TypeError, OverflowError):
+            return 0
+    return 0
+
 market_router = Router(name="market_router")
 router = market_router  # Alias for backward compatibility
 
@@ -204,7 +234,7 @@ def parse_market_price(price_input: Any) -> Optional[float]:
     - Отклоняет: None, '', 'abc', 'nan', 'inf', '-inf', отрицательные числа, 0, < 1.0, > 100 000 000.
     Возвращает float >= 1.0 (округленный до 2 знаков) или None при некорректном вводе.
     """
-    if price_input is None:
+    if price_input is None or isinstance(price_input, bool):
         return None
 
     if isinstance(price_input, (int, float)):
@@ -264,24 +294,11 @@ def find_item_by_name_or_id(query: str) -> Optional[Tuple[str, str, str]]:
     if clean in LOOTBOXES_CATALOG:
         return LOOTBOXES_CATALOG[clean]["id"], "lootbox", LOOTBOXES_CATALOG[clean]["name"]
 
-    # Partial / substring match
-    for k, v in WEAPONS_CATALOG.items():
-        if clean in k.lower() or clean in v["name"].lower():
-            return v["id"], "weapon", v["name"]
+    # Avoid matching arbitrary items on empty or 1-char substrings
+    if len(clean) < 2:
+        return None
 
-    for k, v in CLOTHING_CATALOG.items():
-        if clean in k.lower() or clean in v["name"].lower():
-            return k, "clothing", v["name"]
-
-    for k, v in PHARMA_CATALOG.items():
-        if clean in k.lower() or clean in v["name"].lower():
-            return v["id"], "pharma", v["name"]
-
-    for k, v in LOOTBOXES_CATALOG.items():
-        if clean in k.lower() or clean in v["name"].lower():
-            return v["id"], "lootbox", v["name"]
-
-    # Fuzzy matches
+    # Fuzzy aliases first (exact match or alias substring for >= 2 chars)
     fuzzy_map = {
         "заточка": ("knife", "weapon", "🔪 Заточка"),
         "нож": ("knife", "weapon", "🔪 Заточка"),
@@ -313,9 +330,35 @@ def find_item_by_name_or_id(query: str) -> Optional[Tuple[str, str, str]]:
         "сейф олигарха": ("lootbox_whale", "lootbox", "🐋 Сейф Олигарха"),
         "whale": ("lootbox_whale", "lootbox", "🐋 Сейф Олигарха"),
     }
-    for alias in sorted(fuzzy_map.keys(), key=len, reverse=True):
-        if alias in clean:
-            return fuzzy_map[alias]
+    clean_spaces = query.lower().strip()
+    if clean_spaces in fuzzy_map:
+        return fuzzy_map[clean_spaces]
+    if clean in fuzzy_map:
+        return fuzzy_map[clean]
+
+    # Prefix match across catalogs before falling back to substring
+    catalog_sources = (
+        (WEAPONS_CATALOG, "weapon", True),
+        (CLOTHING_CATALOG, "clothing", False),
+        (PHARMA_CATALOG, "pharma", True),
+        (LOOTBOXES_CATALOG, "lootbox", True),
+    )
+    for catalog, c_type, use_v_id in catalog_sources:
+        for k, v in catalog.items():
+            name_words = [w.strip(".,:;!?()[]{}\"'") for w in v["name"].lower().split()]
+            if k.lower().startswith(clean) or any(w.startswith(clean_spaces) for w in name_words if w):
+                return (v["id"] if use_v_id else k), c_type, v["name"]
+
+    # Substring match only for sufficiently specific queries (>= 3 chars)
+    if len(clean) >= 3:
+        for catalog, c_type, use_v_id in catalog_sources:
+            for k, v in catalog.items():
+                if clean in k.lower() or clean_spaces in v["name"].lower():
+                    return (v["id"] if use_v_id else k), c_type, v["name"]
+
+        for alias in sorted(fuzzy_map.keys(), key=len, reverse=True):
+            if alias in clean_spaces or alias in clean:
+                return fuzzy_map[alias]
 
     return None
 
@@ -611,14 +654,17 @@ def restore_item_to_active_items(active_items: Dict[str, Any], item_id: str, ite
         elif clean_id in ("shield", "shield_gun"):
             exp_ts = item_data.get("expires_at")
             if exp_ts is not None:
-                if now < exp_ts:
-                    active_items["shield_until"] = exp_ts
-                    active_items["reflect_shield_until"] = exp_ts
+                exp_ts_int = _safe_ts(exp_ts)
+                if now < exp_ts_int:
+                    cur_exp = max(_safe_ts(active_items.get("shield_until")), _safe_ts(active_items.get("reflect_shield_until")))
+                    new_exp = max(cur_exp, exp_ts_int)
+                    active_items["shield_until"] = new_exp
+                    active_items["reflect_shield_until"] = new_exp
                     active_items["shield_gun"] = True
                     active_items["shield"] = True
             else:
                 rem_sec = item_data.get("remaining_seconds", 86400)
-                cur_exp = max(active_items.get("shield_until", 0), active_items.get("reflect_shield_until", 0))
+                cur_exp = max(_safe_ts(active_items.get("shield_until")), _safe_ts(active_items.get("reflect_shield_until")))
                 base = max(cur_exp, now)
                 active_items["shield_until"] = base + rem_sec
                 active_items["reflect_shield_until"] = base + rem_sec
@@ -630,13 +676,16 @@ def restore_item_to_active_items(active_items: Dict[str, Any], item_id: str, ite
         elif clean_id in ("tinfoil", "tinfoil_hat"):
             exp_ts = item_data.get("expires_at")
             if exp_ts is not None:
-                if now < exp_ts:
-                    active_items["tinfoil_until"] = exp_ts
-                    active_items["tinfoil_hat"] = exp_ts
+                exp_ts_int = _safe_ts(exp_ts)
+                if now < exp_ts_int:
+                    cur_exp = max(_safe_ts(active_items.get("tinfoil_until")), _safe_ts(active_items.get("tinfoil_hat")))
+                    new_exp = max(cur_exp, exp_ts_int)
+                    active_items["tinfoil_until"] = new_exp
+                    active_items["tinfoil_hat"] = new_exp
                     active_items["owned_hat_tinfoil"] = True
             else:
                 rem_sec = item_data.get("remaining_seconds", 21600)
-                cur_exp = max(active_items.get("tinfoil_until", 0), active_items.get("tinfoil_hat", 0))
+                cur_exp = max(_safe_ts(active_items.get("tinfoil_until")), _safe_ts(active_items.get("tinfoil_hat")))
                 base = max(cur_exp, now)
                 active_items["tinfoil_until"] = base + rem_sec
                 active_items["tinfoil_hat"] = base + rem_sec
@@ -757,46 +806,70 @@ async def cancel_market_listing(
     await ensure_market_schema(db)
     b_id = board_id or "b"
 
-    async with db_transaction(db):
-        async with db.execute(
-            "SELECT id, seller_id, seller_board_id, item_id, item_type, item_name, item_data, price, status "
-            "FROM MarketListings WHERE id = ?",
-            (lot_id,)
-        ) as c:
-            row = await c.fetchone()
-
-        if not row:
-            return False, None, "Лот не найден на Базаре."
-
-        l_id, s_id, s_board, item_id, item_type, item_name, raw_data, price, status = row
-
-        if s_id != user_id:
-            return False, None, "Вы не являетесь владельцем этого лота."
-
-        if status not in ("active", "expired"):
-            return False, None, f"Лот уже не активен (текущий статус: {status})."
-
-        item_data = {}
-        if raw_data:
-            try:
-                item_data = json.loads(raw_data)
-            except Exception:
-                pass
-
-        now = time.time()
-        # Check if item expired while listed on Bazar
-        is_expired = False
-        if item_data.get("expires_at") and not item_data.get("is_permanent"):
-            if now >= item_data["expires_at"]:
-                is_expired = True
-
-        if is_expired:
+    try:
+        async with db_transaction(db):
             async with db.execute(
-                "UPDATE MarketListings SET status = 'expired', cancelled_at = ? WHERE id = ? AND status = 'active'",
+                "SELECT id, seller_id, seller_board_id, item_id, item_type, item_name, item_data, price, status "
+                "FROM MarketListings WHERE id = ?",
+                (lot_id,)
+            ) as c:
+                row = await c.fetchone()
+
+            if not row:
+                return False, None, "Лот не найден на Базаре."
+
+            l_id, s_id, s_board, item_id, item_type, item_name, raw_data, price, status = row
+
+            if s_id != user_id:
+                return False, None, "Вы не являетесь владельцем этого лота."
+
+            if status not in ("active", "expired"):
+                return False, None, f"Лот уже не активен (текущий статус: {status})."
+
+            item_data = {}
+            if raw_data:
+                try:
+                    item_data = json.loads(raw_data)
+                except Exception:
+                    pass
+
+            now = time.time()
+            # Check if item expired while listed on Bazar
+            is_expired = False
+            if item_data.get("expires_at") and not item_data.get("is_permanent"):
+                if now >= item_data["expires_at"]:
+                    is_expired = True
+
+            if is_expired:
+                async with db.execute(
+                    "UPDATE MarketListings SET status = 'expired', cancelled_at = ? WHERE id = ? AND status = 'active'",
+                    (now, lot_id)
+                ) as cur_exp:
+                    if getattr(cur_exp, "rowcount", 0) != 1:
+                        raise _MarketTxAbort((False, None, "Лот уже не активен."))
+                item_dict = {
+                    "lot_id": lot_id,
+                    "item_id": item_id,
+                    "item_type": item_type,
+                    "item_name": item_name,
+                    "item_data": item_data,
+                    "price": price,
+                    "expired": True,
+                }
+                return True, item_dict, "Срок действия предмета истёк, пока он находился на Базаре."
+
+            # Claim status transition FIRST so rowcount != 1 aborts and rolls back cleanly
+            async with db.execute(
+                "UPDATE MarketListings SET status = 'cancelled', cancelled_at = ? WHERE id = ? AND status IN ('active', 'expired')",
                 (now, lot_id)
-            ) as cur_exp:
-                if getattr(cur_exp, "rowcount", 0) == 0:
-                    return False, None, "Лот уже не активен."
+            ) as cur_upd:
+                if getattr(cur_upd, "rowcount", 0) != 1:
+                    raise _MarketTxAbort((False, None, "Лот уже не активен."))
+
+            active_items = await _load_user_active_items_for_update(db, user_id, s_board or b_id)
+            active_items = restore_item_to_active_items(active_items, item_id, item_type, item_data, is_seller_cancel=True)
+            await _save_user_active_items(db, user_id, s_board or b_id, active_items)
+
             item_dict = {
                 "lot_id": lot_id,
                 "item_id": item_id,
@@ -804,31 +877,11 @@ async def cancel_market_listing(
                 "item_name": item_name,
                 "item_data": item_data,
                 "price": price,
-                "expired": True,
             }
-            return True, item_dict, "Срок действия предмета истёк, пока он находился на Базаре."
 
-        active_items = await _load_user_active_items_for_update(db, user_id, s_board or b_id)
-        active_items = restore_item_to_active_items(active_items, item_id, item_type, item_data, is_seller_cancel=True)
-        await _save_user_active_items(db, user_id, s_board or b_id, active_items)
-
-        async with db.execute(
-            "UPDATE MarketListings SET status = 'cancelled', cancelled_at = ? WHERE id = ? AND status IN ('active', 'expired')",
-            (now, lot_id)
-        ) as cur_upd:
-            if getattr(cur_upd, "rowcount", 0) == 0:
-                return False, None, "Лот уже не активен."
-
-        item_dict = {
-            "lot_id": lot_id,
-            "item_id": item_id,
-            "item_type": item_type,
-            "item_name": item_name,
-            "item_data": item_data,
-            "price": price,
-        }
-
-        return True, item_dict, ""
+            return True, item_dict, ""
+    except _MarketTxAbort as abort:
+        return abort.result
 
 
 async def buy_market_listing(
@@ -850,82 +903,89 @@ async def buy_market_listing(
     await ensure_market_schema(db)
     b_id = buyer_board_id or "b"
 
-    async with db_transaction(db):
-        async with db.execute(
-            "SELECT id, seller_id, seller_board_id, item_id, item_type, item_name, item_data, price, status "
-            "FROM MarketListings WHERE id = ?",
-            (lot_id,)
-        ) as c:
-            row = await c.fetchone()
+    try:
+        async with db_transaction(db):
+            async with db.execute(
+                "SELECT id, seller_id, seller_board_id, item_id, item_type, item_name, item_data, price, status "
+                "FROM MarketListings WHERE id = ?",
+                (lot_id,)
+            ) as c:
+                row = await c.fetchone()
 
-        if not row:
-            return False, 0, 0.0, 0.0, 0.0, None, "Лот не найден на Базаре."
+            if not row:
+                return False, 0, 0.0, 0.0, 0.0, None, "Лот не найден на Базаре."
 
-        l_id, seller_id, seller_board_id, item_id, item_type, item_name, raw_data, price, status = row
+            l_id, seller_id, seller_board_id, item_id, item_type, item_name, raw_data, price, status = row
 
-        if status != "active":
-            return False, 0, 0.0, 0.0, 0.0, None, "Этот лот уже продан или снят с продажи."
-
-        if seller_id == buyer_id:
-            return False, 0, 0.0, 0.0, 0.0, None, "Нельзя покупать свой собственный лот, хитрец."
-
-        item_data = {}
-        if raw_data:
-            try:
-                item_data = json.loads(raw_data)
-            except Exception:
-                pass
-
-        now = time.time()
-        # Verify item has not expired while sitting on the shelf
-        if item_data.get("expires_at") and not item_data.get("is_permanent"):
-            if now >= item_data["expires_at"]:
-                await db.execute("UPDATE MarketListings SET status = 'expired' WHERE id = ?", (lot_id,))
-                return False, 0, 0.0, 0.0, 0.0, None, "Срок действия этого предмета уже истёк. Лот снят с продажи."
-
-        price = float(price)
-
-        ok, _ = await deduct_user_global_balance(db, buyer_id, b_id, price)
-        if not ok:
-            cur_bal = await get_user_global_balance(db, buyer_id)
-            return False, 0, 0.0, 0.0, 0.0, None, f"Недостаточно шекелей в кошельке (баланс: {cur_bal:,.2f} ₪, требуется: {price:,.2f} ₪). Пополни баланс или заработай на /work!"
-
-        raw_fee = price * 0.05
-        fee = max(1.0, round(raw_fee, 2)) if price >= 1.0 else round(raw_fee, 2)
-        if fee > price:
-            fee = price
-        payout = round(price - fee, 2)
-
-        await add_user_global_balance(db, seller_id, seller_board_id or "b", payout)
-        if fee > 0:
-            await add_to_abu_fund(db, fee, donor_id=seller_id, reason=f"Комиссия Базара: лот #{lot_id} ({item_name})")
-
-        buyer_items = await _load_user_active_items_for_update(db, buyer_id, b_id)
-        buyer_items = restore_item_to_active_items(buyer_items, item_id, item_type, item_data)
-        await _save_user_active_items(db, buyer_id, b_id, buyer_items)
-
-        async with db.execute(
-            "UPDATE MarketListings SET status = 'sold', buyer_id = ?, buyer_board_id = ?, sold_at = ? WHERE id = ? AND status = 'active'",
-            (buyer_id, b_id, now, lot_id)
-        ) as cur_upd:
-            if getattr(cur_upd, "rowcount", 0) == 0:
+            if status != "active":
                 return False, 0, 0.0, 0.0, 0.0, None, "Этот лот уже продан или снят с продажи."
 
-        await record_user_transaction(db, buyer_id, -price, "shop", f"Покупка на Базаре: {item_name} (лот #{lot_id})")
-        await record_user_transaction(db, seller_id, payout, "market", f"Продажа на Базаре: {item_name} (лот #{lot_id}, -5% налог Абу)")
+            if seller_id == buyer_id:
+                return False, 0, 0.0, 0.0, 0.0, None, "Нельзя покупать свой собственный лот, хитрец."
 
-        item_dict = {
-            "lot_id": lot_id,
-            "item_id": item_id,
-            "item_type": item_type,
-            "item_name": item_name,
-            "item_data": item_data,
-            "price": price,
-            "fee": fee,
-            "payout": payout,
-        }
+            item_data = {}
+            if raw_data:
+                try:
+                    item_data = json.loads(raw_data)
+                except Exception:
+                    pass
 
-        return True, seller_id, price, payout, fee, item_dict, ""
+            now = time.time()
+            # Verify item has not expired while sitting on the shelf
+            if item_data.get("expires_at") and not item_data.get("is_permanent"):
+                if now >= item_data["expires_at"]:
+                    await db.execute("UPDATE MarketListings SET status = 'expired' WHERE id = ? AND status = 'active'", (lot_id,))
+                    return False, 0, 0.0, 0.0, 0.0, None, "Срок действия этого предмета уже истёк. Лот снят с продажи."
+
+            # Claim status transition FIRST so rowcount != 1 aborts and rolls back ALL mutations
+            async with db.execute(
+                "UPDATE MarketListings SET status = 'sold', buyer_id = ?, buyer_board_id = ?, sold_at = ? WHERE id = ? AND status = 'active'",
+                (buyer_id, b_id, now, lot_id)
+            ) as cur_upd:
+                if getattr(cur_upd, "rowcount", 0) != 1:
+                    raise _MarketTxAbort((False, 0, 0.0, 0.0, 0.0, None, "Этот лот уже продан или снят с продажи."))
+
+            price = float(price)
+
+            ok, _ = await deduct_user_global_balance(db, buyer_id, b_id, price)
+            if not ok:
+                cur_bal = await get_user_global_balance(db, buyer_id)
+                raise _MarketTxAbort((
+                    False, 0, 0.0, 0.0, 0.0, None,
+                    f"Недостаточно шекелей в кошельке (баланс: {cur_bal:,.2f} ₪, требуется: {price:,.2f} ₪). Пополни баланс или заработай на /work!"
+                ))
+
+            raw_fee = price * 0.05
+            fee = max(1.0, round(raw_fee, 2)) if price >= 1.0 else round(raw_fee, 2)
+            if fee > price:
+                fee = price
+            payout = round(price - fee, 2)
+
+            await add_user_global_balance(db, seller_id, seller_board_id or "b", payout)
+            if fee > 0:
+                await add_to_abu_fund(db, fee, donor_id=seller_id, reason=f"Комиссия Базара: лот #{lot_id} ({item_name})")
+
+            buyer_items = await _load_user_active_items_for_update(db, buyer_id, b_id)
+            buyer_items = restore_item_to_active_items(buyer_items, item_id, item_type, item_data)
+            await _save_user_active_items(db, buyer_id, b_id, buyer_items)
+
+            await record_user_transaction(db, buyer_id, -price, "shop", f"Покупка на Базаре: {item_name} (лот #{lot_id})")
+            await record_user_transaction(db, seller_id, payout, "market", f"Продажа на Базаре: {item_name} (лот #{lot_id}, -5% налог Абу)")
+
+            item_dict = {
+                "lot_id": lot_id,
+                "item_id": item_id,
+                "item_type": item_type,
+                "item_name": item_name,
+                "item_data": item_data,
+                "price": price,
+                "fee": fee,
+                "payout": payout,
+            }
+
+            return True, seller_id, price, payout, fee, item_dict, ""
+    except _MarketTxAbort as abort:
+        return abort.result
 
 
 async def expire_stale_market_listings(
@@ -1055,10 +1115,16 @@ async def get_market_catalog(
                 except Exception:
                     pass
         if expired_ids:
-            placeholders = ",".join("?" for _ in expired_ids)
-            await db.execute(f"UPDATE MarketListings SET status = 'expired' WHERE id IN ({placeholders})", tuple(expired_ids))
-    except Exception:
-        pass
+            async with db_transaction(db):
+                for i in range(0, len(expired_ids), 500):
+                    chunk = expired_ids[i:i + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    await db.execute(
+                        f"UPDATE MarketListings SET status = 'expired' WHERE id IN ({placeholders}) AND status = 'active'",
+                        tuple(chunk),
+                    )
+    except Exception as e:
+        logger.warning("Failed auto-delisting expired market lots: %s", e)
 
     page = max(1, page)
     per_page = max(1, min(per_page, 20))
@@ -1254,9 +1320,10 @@ async def notify_seller_lot_sold(
     if not bot or not seller_id:
         return False
 
+    safe_item_name = html.escape(str(item_name))
     msg_text = (
         f"🛒 <b>ТВОЙ ЛОТ ПРОДАН НА БАЗАРЕ!</b>\n\n"
-        f"📦 <b>Товар:</b> <b>{item_name}</b>\n"
+        f"📦 <b>Товар:</b> <b>{safe_item_name}</b>\n"
         f"💰 <b>Цена продажи:</b> <code>{price:,.2f} ₪</code>\n"
         f"💸 <b>Налог Абу (5%):</b> <code>-{fee:,.2f} ₪</code>\n"
         f"💵 <b>Зачислено на баланс:</b> <code>+{payout:,.2f} ₪</code>\n\n"
@@ -1307,7 +1374,7 @@ def build_my_lots_kb(items: List[Dict[str, Any]], page: int, total_pages: int) -
     """Генерирует клавиатуру управления своими лотами с пагинацией."""
     kb_rows: List[List[InlineKeyboardButton]] = []
     for lot in items:
-        lot_name = html.escape(lot['item_name'])[:14]
+        lot_name = str(lot['item_name'])[:14]
         kb_rows.append([
             InlineKeyboardButton(
                 text=f"❌ Снять #{lot['id']} ({lot_name})",
@@ -1496,28 +1563,28 @@ async def cmd_market(message: types.Message, board_id: str | None = None, stream
     page = 1
     if raw_args:
         first = raw_args[0].lower().strip()
-        if first.isdigit():
+        if _is_ascii_digits(first):
             page = int(first)
             category = "all"
         elif first in ("all", "все", "всё"):
             category = "all"
-            if len(raw_args) > 1 and raw_args[1].isdigit():
+            if len(raw_args) > 1 and _is_ascii_digits(raw_args[1]):
                 page = int(raw_args[1])
         elif first in ("weapon", "weapons", "оружие", "пушки"):
             category = "weapon"
-            if len(raw_args) > 1 and raw_args[1].isdigit():
+            if len(raw_args) > 1 and _is_ascii_digits(raw_args[1]):
                 page = int(raw_args[1])
         elif first in ("clothing", "clothes", "шмот", "одежда", "гардероб"):
             category = "clothing"
-            if len(raw_args) > 1 and raw_args[1].isdigit():
+            if len(raw_args) > 1 and _is_ascii_digits(raw_args[1]):
                 page = int(raw_args[1])
         elif first in ("pharma", "drugs", "аптека", "фарма"):
             category = "pharma"
-            if len(raw_args) > 1 and raw_args[1].isdigit():
+            if len(raw_args) > 1 and _is_ascii_digits(raw_args[1]):
                 page = int(raw_args[1])
         elif first in ("lootbox", "lootboxes", "boxes", "кейсы", "боксы", "лутбоксы"):
             category = "lootbox"
-            if len(raw_args) > 1 and raw_args[1].isdigit():
+            if len(raw_args) > 1 and _is_ascii_digits(raw_args[1]):
                 page = int(raw_args[1])
         elif first in ("my", "мои", "mylots", "мои_лоты"):
             return await cmd_my_lots(message, board_id=board_id)
@@ -1538,7 +1605,7 @@ async def cmd_market(message: types.Message, board_id: str | None = None, stream
             for it in items:
                 p_str = f"{int(it['price']):,} ₪" if it['price'].is_integer() else f"{it['price']:,.2f} ₪"
                 is_own = " <i>(твой лот)</i>" if it["seller_id"] == user_id else ""
-                lines.append(f"• <b>{it['item_name']}</b> — <code>{p_str}</code>{is_own}")
+                lines.append(f"• <b>{html.escape(str(it['item_name']))}</b> — <code>{p_str}</code>{is_own}")
         text = "\n".join(lines)
         kb = build_market_catalog_kb(category, "price_asc", page, total_pages, items)
         await _render_market_view(message, text, kb, category="market")
@@ -1729,7 +1796,7 @@ async def cb_market_cat(callback: types.CallbackQuery, board_id: str | None = No
             parts = raw.split(":")
             category = parts[1] if len(parts) > 1 else "all"
             sort_order = parts[2] if len(parts) > 2 else "price_asc"
-            page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 1
+            page = int(parts[3]) if len(parts) > 3 and _is_ascii_digits(parts[3]) else 1
         else:
             category = raw.replace("market_cat_", "")
             sort_order = "price_asc"
@@ -1774,16 +1841,16 @@ async def cb_market_lot(callback: types.CallbackQuery, board_id: str | None = No
         user_id = callback.from_user.id
         parts = callback.data.split(":")
         raw_id = parts[1] if len(parts) > 1 else ""
-        lot_id = int(raw_id) if raw_id.isdigit() else 0
+        lot_id = int(raw_id) if _is_ascii_digits(raw_id) else 0
         category = parts[2] if len(parts) > 2 else ""
         sort_order = parts[3] if len(parts) > 3 else "price_asc"
-        page = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 1
+        page = int(parts[4]) if len(parts) > 4 and _is_ascii_digits(parts[4]) else 1
 
         db = await get_pool()
         lot = await get_market_listing(db, lot_id)
 
         if not lot or lot["status"] != "active":
-            await callback.answer("❌ Этот лот уже продан или снят с продажи.", show_alert=True)
+            await safe_callback_answer(callback, "❌ Этот лот уже продан или снят с продажи.", show_alert=True)
             return
 
         price = lot["price"]
@@ -1849,7 +1916,7 @@ async def cb_market_buy(callback: types.CallbackQuery, board_id: str | None = No
         buyer_id = callback.from_user.id
         raw = callback.data
         raw_id = raw.split(":", 1)[1] if ":" in raw else raw.replace("market_buy_", "")
-        lot_id = int(raw_id) if raw_id.isdigit() else 0
+        lot_id = int(raw_id) if _is_ascii_digits(raw_id) else 0
 
         db = await get_pool()
 
@@ -1857,14 +1924,27 @@ async def cb_market_buy(callback: types.CallbackQuery, board_id: str | None = No
         from common.database import is_shadow_muted as check_db_shadow_muted
         from common.bot_helpers import check_user_is_muted
         if await check_db_shadow_muted(buyer_id, b_id, db=db) or await check_user_is_muted(db, buyer_id, b_id):
-            await callback.answer("🔇 Замученным нельзя покупать на базаре.", show_alert=True)
+            await safe_callback_answer(callback, "🔇 Замученным нельзя покупать на базаре.", show_alert=True)
             return
+
+        # Розыск 5★
+        try:
+            from common.bot_helpers import _get_user_active_items
+            b_items = await _get_user_active_items(db, buyer_id, b_id)
+            if int(b_items.get("wanted_stars", 0) or 0) >= 5:
+                await safe_callback_answer(
+                    callback,
+                    "🚨 Вы в федеральном розыске (5★)! Покупки на Базаре заблокированы полицией.",
+                    show_alert=True,
+                )
+                return
+        except Exception as e:
+            logger.warning(f"Error checking wanted status in cb_market_buy: {e}")
 
         ok, seller_id, price, payout, fee, item_dict, err = await buy_market_listing(db, lot_id, buyer_id, b_id)
 
         if not ok:
-            err_msg = html.escape(str(err or "Ошибка покупки"))
-            await callback.answer(f"❌ {err_msg}"[:199], show_alert=True)
+            await safe_callback_answer(callback, f"❌ {str(err or 'Ошибка покупки')}"[:195], show_alert=True)
             return
 
         # Отправляем уведомление продавцу
@@ -1886,7 +1966,7 @@ async def cb_market_buy(callback: types.CallbackQuery, board_id: str | None = No
             [InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main")],
         ])
         await _render_market_view(callback, text, kb, category="market")
-        await callback.answer("✅ Предмет успешно куплен!", show_alert=False)
+        await safe_callback_answer(callback, "✅ Предмет успешно куплен!", show_alert=False)
     finally:
         await safe_callback_answer(callback)
 
@@ -1922,7 +2002,7 @@ async def cmd_buy_market(message: types.Message, board_id: str | None = None, st
         logger.warning(f"Error checking wanted status in cmd_buy_market: {e}")
 
     parts = (message.text or "").split()[1:]
-    if not parts or not parts[0].isdigit():
+    if not parts or not _is_ascii_digits(parts[0]):
         await message.answer(
             "⚠️ <b>Укажи номер лота для покупки!</b>\n"
             "Пример: <code>/buy_market 12</code>\n\n"
@@ -1966,7 +2046,7 @@ async def cmd_cancel_market(message: types.Message, board_id: str | None = None,
     db = await get_pool()
 
     parts = (message.text or "").split()[1:]
-    if not parts or not parts[0].isdigit():
+    if not parts or not _is_ascii_digits(parts[0]):
         await message.answer(
             "⚠️ <b>Укажи номер лота для снятия!</b>\n"
             "Пример: <code>/cancel_market 12</code>\n\n"
@@ -2002,7 +2082,7 @@ async def cmd_my_lots(message: types.Message, board_id: str | None = None):
     db = await get_pool()
 
     parts = (message.text or "").split()[1:]
-    page = int(parts[0]) if parts and parts[0].isdigit() else 1
+    page = int(parts[0]) if parts and _is_ascii_digits(parts[0]) else 1
 
     items, total_pages, total_count = await get_user_listings(db, user_id, status="active", page=page, per_page=5)
 
@@ -2044,7 +2124,7 @@ async def cb_market_my_lots(callback: types.CallbackQuery, board_id: str | None 
         page = 1
         if ":" in raw:
             p_str = raw.split(":", 1)[1]
-            if p_str.isdigit():
+            if _is_ascii_digits(p_str):
                 page = int(p_str)
 
         items, total_pages, total_count = await get_user_listings(db, user_id, status="active", page=page, per_page=5)
@@ -2087,14 +2167,13 @@ async def cb_market_cancel(callback: types.CallbackQuery, board_id: str | None =
         user_id = callback.from_user.id
         raw = callback.data
         raw_id = raw.split(":", 1)[1] if ":" in raw else raw.replace("market_cancel_", "")
-        lot_id = int(raw_id) if raw_id.isdigit() else 0
+        lot_id = int(raw_id) if _is_ascii_digits(raw_id) else 0
 
         db = await get_pool()
         ok, item_dict, err = await cancel_market_listing(db, lot_id, user_id, b_id)
 
         if not ok:
-            err_msg = html.escape(str(err or "Ошибка снятия"))
-            await callback.answer(f"❌ {err_msg}"[:199], show_alert=True)
+            await safe_callback_answer(callback, f"❌ {str(err or 'Ошибка снятия')}"[:195], show_alert=True)
             return
 
         item_name = item_dict.get("item_name", "Предмет") if item_dict else "Предмет"
@@ -2109,7 +2188,7 @@ async def cb_market_cancel(callback: types.CallbackQuery, board_id: str | None =
             [InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main")],
         ])
         await _render_market_view(callback, text, kb, category="market", prefer_banner=False)
-        await callback.answer("✅ Лот снят с продажи", show_alert=False)
+        await safe_callback_answer(callback, "✅ Лот снят с продажи", show_alert=False)
     finally:
         await safe_callback_answer(callback)
 
@@ -2129,7 +2208,7 @@ async def cb_market_sell_menu(callback: types.CallbackQuery, board_id: str | Non
         page = 1
         if ":" in raw:
             p_str = raw.split(":", 1)[1]
-            if p_str.isdigit():
+            if _is_ascii_digits(p_str):
                 page = int(p_str)
 
         if not sellable:
@@ -2159,8 +2238,7 @@ async def cb_market_sell_menu(callback: types.CallbackQuery, board_id: str | Non
         )
         buttons: List[List[InlineKeyboardButton]] = []
         for s_id, s_type, s_name in page_items:
-            safe_item_name = html.escape(s_name)
-            buttons.append([InlineKeyboardButton(text=f"🏷 {safe_item_name}", callback_data=f"market_sell_item:{s_id}")])
+            buttons.append([InlineKeyboardButton(text=f"🏷 {s_name}", callback_data=f"market_sell_item:{s_id}")])
 
         if total_pages > 1:
             nav_row: List[InlineKeyboardButton] = []
@@ -2195,7 +2273,7 @@ async def cb_market_sell_item(callback: types.CallbackQuery, board_id: str | Non
             f"🏷 <b>ВЫСТАВЛЕНИЕ НА ПРОДАЖУ: {safe_name}</b>\n\n"
             f"Выбери готовую цену из кнопок ниже или отправь в чат точную сумму:\n"
             f"<code>/sell {item_id} [цена]</code>\n\n"
-            f"<i>Налог Абу 5% будет удержан с покупателя при покупке.</i>"
+            f"<i>Налог Абу 5% будет удержан с продавца при покупке.</i>"
         )
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [
@@ -2226,21 +2304,42 @@ async def cb_market_do_sell(callback: types.CallbackQuery, board_id: str | None 
         user_id = callback.from_user.id
         parts = callback.data.split(":")
         if len(parts) != 3:
-            await callback.answer("❌ Некорректный формат данных лота.", show_alert=True)
+            await safe_callback_answer(callback, "❌ Некорректный формат данных лота.", show_alert=True)
             return
 
         item_id = parts[1]
         price = parse_market_price(parts[2])
         if price is None:
-            await callback.answer("❌ Некорректная цена.", show_alert=True)
+            await safe_callback_answer(callback, "❌ Некорректная цена.", show_alert=True)
             return
 
         db = await get_pool()
+
+        # Мут-гард: замученным нельзя выставлять лоты
+        from common.database import is_shadow_muted as check_db_shadow_muted
+        from common.bot_helpers import check_user_is_muted
+        if await check_db_shadow_muted(user_id, b_id, db=db) or await check_user_is_muted(db, user_id, b_id):
+            await safe_callback_answer(callback, "🔇 Замученным нельзя торговать на базаре.", show_alert=True)
+            return
+
+        # Розыск 5★
+        try:
+            from common.bot_helpers import _get_user_active_items
+            s_items = await _get_user_active_items(db, user_id, b_id)
+            if int(s_items.get("wanted_stars", 0) or 0) >= 5:
+                await safe_callback_answer(
+                    callback,
+                    "🚨 Вы в федеральном розыске (5★)! Выставление лотов заблокировано полицией.",
+                    show_alert=True,
+                )
+                return
+        except Exception as e:
+            logger.warning(f"Error checking wanted status in cb_market_do_sell: {e}")
+
         ok, listing, err = await create_market_listing(db, user_id, b_id, item_id, price)
 
         if not ok:
-            err_msg = html.escape(str(err or "Ошибка выставления"))
-            await callback.answer(f"❌ {err_msg}"[:199], show_alert=True)
+            await safe_callback_answer(callback, f"❌ {str(err or 'Ошибка выставления')}"[:195], show_alert=True)
             return
 
         item_name = listing["item_name"]
@@ -2261,6 +2360,6 @@ async def cb_market_do_sell(callback: types.CallbackQuery, board_id: str | None 
             [InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main")],
         ])
         await _render_market_view(callback, text, kb, category="market")
-        await callback.answer("✅ Лот успешно выставлен!", show_alert=False)
+        await safe_callback_answer(callback, "✅ Лот успешно выставлен!", show_alert=False)
     finally:
         await safe_callback_answer(callback)

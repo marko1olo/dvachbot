@@ -5,7 +5,8 @@ import re
 import os
 import ssl
 import sys
-from urllib.parse import urlparse, urlunparse, quote, unquote
+from urllib.parse import urlparse, urlunparse, quote, quote_plus, unquote, urljoin
+import ipaddress
 import aiohttp
 import socket
 from dotenv import load_dotenv
@@ -18,9 +19,50 @@ import hashlib
 
 # Pre-built SSL context: avoids blocking ssl.create_default_context() →
 # _load_windows_store_certs() inside the asyncio event loop on every request.
-_NO_VERIFY_SSL = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-_NO_VERIFY_SSL.check_hostname = False
-_NO_VERIFY_SSL.verify_mode = ssl.CERT_NONE
+_DEFAULT_SSL_CONTEXT = ssl.create_default_context()
+
+
+def _is_safe_redirect_url(raw_url: str) -> bool:
+    """Validate redirect target URL: http(s) only, no loopback/private/link-local/metadata IPs."""
+    if not raw_url or not isinstance(raw_url, str):
+        return False
+    try:
+        parsed = urlparse(raw_url.strip())
+    except Exception:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    if (
+        host == "localhost"
+        or host.endswith(".localhost")
+        or host == "metadata.google.internal"
+        or host.endswith(".local")
+        or host.endswith(".internal")
+    ):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        # Catch shorthand IPv4 notations like 127.1, 0x7f000001, 2130706433 without DNS I/O
+        try:
+            ip = ipaddress.IPv4Address(socket.inet_aton(host))
+        except OSError:
+            return True
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    ):
+        return False
+    return True
 
 def classify_media_url(url: Optional[str]) -> str:
     """Classify Booru media URLs for Telegram dispatch.
@@ -76,23 +118,37 @@ async def _update_proxy_state_on_failure():
 
 load_dotenv()
 
+_PROXY_PROBE_TTL_SEC = 60.0
+_PROXY_PROBE_CACHE: Dict[str, Any] = {"ts": 0.0, "url": None, "initialized": False}
+
+
 def get_dynamic_proxy_url():
     """
     Сканирует порты Hiddify/V2Ray.
     Если порты закрыты — возвращает None (режим Direct/OpenVPN).
+    Результат кэшируется на 60 секунд, чтобы не блокировать sync-вызовы сокет-пробами.
     """
+    now = time.monotonic()
+    if _PROXY_PROBE_CACHE["initialized"] and (now - _PROXY_PROBE_CACHE["ts"]) < _PROXY_PROBE_TTL_SEC:
+        return _PROXY_PROBE_CACHE["url"]
+
     # 2334/12334 - Hiddify/Nekobox, 2080/1080 - V2Ray/Socks, 7890 - Clash
     PORTS = [2334, 12334, 2080, 1080, 7890]
+    found_url = None
 
     for port in PORTS:
         try:
             # Быстрый пинг порта (0.1с)
             with socket.create_connection(("127.0.0.1", port), timeout=0.1):
-                return f"http://127.0.0.1:{port}"
+                found_url = f"http://127.0.0.1:{port}"
+                break
         except OSError:
             continue
 
-    return None
+    _PROXY_PROBE_CACHE["ts"] = now
+    _PROXY_PROBE_CACHE["url"] = found_url
+    _PROXY_PROBE_CACHE["initialized"] = True
+    return found_url
 
 # --- НОВЫЙ СУЩЕСТВЕННО РАСШИРЕННЫЙ СЛОВАРЬ ПЕРЕВОДОВ ---
 JAPANESE_WORD_REPLACEMENTS = {
@@ -1667,13 +1723,15 @@ AIBOORU_NEGATIVE_TAGS = [
 ]
 
 ANIME_HARD_BLOCKED_TAGS = {
-    "shota", "shotacon", "cub",
+    "loli", "lolicon", "shota", "shotacon", "cub",
     "underage", "minor", "minors", "child", "children", "kid", "kids",
-    "toddler", "baby", "little_girl", "little_boy", "elementary_school_student",
+    "toddler", "baby", "infant", "preteen", "little_girl", "little_boy",
+    "elementary_school_student",
 }
 ANIME_HARD_BLOCKED_PREFIXES = ("shota", "shotacon")
 LOLI_IMAGE_NEGATIVE_TAGS = [
-    "-shota", "-shotacon", "-1boy", "-2boys", "-boy", "-male",
+    "-loli", "-lolicon", "-shota", "-shotacon", "-cub", "-child", "-toddler", "-underage", "-minor",
+    "-1boy", "-2boys", "-boy", "-male",
     "-penis", "-futanari", "-rating:e", "-explicit",
     "-lowres", "-sketch", "-comic", "-monochrome", "-bad_anatomy", "-screencap",
 ]
@@ -1777,18 +1835,18 @@ async def init_anime_dedup_cache():
                     );
                 """)
                 await conn.execute("CREATE INDEX IF NOT EXISTS idx_served_anime_time ON ServedAnimeMedia(served_at);")
-        async with conn.execute(
-            "SELECT media_hash, url FROM ServedAnimeMedia ORDER BY served_at DESC LIMIT ?",
-            (_MAX_RECENT_SERVED,)
-        ) as cursor:
-            rows = await cursor.fetchall()
-            for h, u in rows:
-                if h and h not in _RECENT_SERVED_HASHES_SET:
-                    _RECENT_SERVED_HASHES.append(h)
-                    _RECENT_SERVED_HASHES_SET.add(h)
-                if u and u not in _RECENT_SERVED_URLS_SET:
-                    _RECENT_SERVED_URLS.append(u)
-                    _RECENT_SERVED_URLS_SET.add(u)
+            async with conn.execute(
+                "SELECT media_hash, url FROM ServedAnimeMedia ORDER BY served_at DESC LIMIT ?",
+                (_MAX_RECENT_SERVED,)
+            ) as cursor:
+                rows = await cursor.fetchall()
+        for h, u in rows:
+            if h and h not in _RECENT_SERVED_HASHES_SET:
+                _RECENT_SERVED_HASHES.append(h)
+                _RECENT_SERVED_HASHES_SET.add(h)
+            if u and u not in _RECENT_SERVED_URLS_SET:
+                _RECENT_SERVED_URLS.append(u)
+                _RECENT_SERVED_URLS_SET.add(u)
         print(f"✅ [ANIME_DEDUP] Кэш дедупликации загружен: {len(_RECENT_SERVED_HASHES_SET)} хешей, {len(_RECENT_SERVED_URLS_SET)} URL")
     except Exception as e:
         print(f"⚠️ [ANIME_DEDUP] Ошибка загрузки кэша ServedAnimeMedia: {e}")
@@ -1820,7 +1878,7 @@ def _post_is_too_old(post: dict, api_type: str = "") -> bool:
             if created_at < BOORU_MIN_TIMESTAMP:
                 return True
         elif isinstance(created_at, str):
-            if created_at.isdigit():
+            if created_at.isascii() and created_at.isdigit():
                 if int(created_at) < BOORU_MIN_TIMESTAMP:
                     return True
             else:
@@ -1867,7 +1925,14 @@ def _post_has_blocked_tags(post: Dict) -> bool:
         value = post.get(key)
         if isinstance(value, str):
             tag_values.extend(re.split(r"[\s,]+", value))
-        elif isinstance(value, list):
+        elif isinstance(value, dict):
+            # e621 encodes tags as {category: [tag1, tag2, ...]}
+            for group in value.values():
+                if isinstance(group, str):
+                    tag_values.extend(re.split(r"[\s,]+", group))
+                elif isinstance(group, (list, tuple, set)):
+                    tag_values.extend(group)
+        elif isinstance(value, (list, tuple, set)):
             tag_values.extend(value)
     return any(_tag_token_is_blocked(token) for token in tag_values if token)
 
@@ -2120,7 +2185,7 @@ def to_kana(text: str, kana_map: dict) -> str:
     """
     Транслитерирует одно слово. Больше не использует re.findall для оптимизации.
     """
-    if text.isdigit():
+    if text.isascii() and text.isdigit():
         return convert_number(text)
     elif re.match(r'^[a-zA-Zа-яА-ЯёЁ-]+$', text):
         return transliterate_word(text, kana_map)
@@ -2131,7 +2196,7 @@ async def _fetch_image_from_apis(api_definitions: List[Dict], fail_message: str,
     session_timeout = float(os.getenv("BOT_ANIME_API_SESSION_TIMEOUT_SEC", str(timeout)))
     per_api_timeout = float(os.getenv("BOT_ANIME_SINGLE_API_TIMEOUT_SEC", "8"))
     current_proxy = None
-    ssl_context = _NO_VERIFY_SSL
+    ssl_context = _DEFAULT_SSL_CONTEXT
 
     headers = {
         "User-Agent": "DvachBot/2.0 (imageboard telegram bot; contact: admin@tgach.top)"
@@ -2260,15 +2325,19 @@ async def fetch_waifu_im(session, headers, tags: List[str], is_nsfw: bool, proxy
     except Exception: return None
 
 async def fetch_pic_re(session, headers, proxy=None, **kwargs) -> Optional[str]:
-    """Fetch high-res random anime artwork from pic.re."""
+    """Fetch high-res random anime artwork from pic.re with redirect SSRF validation."""
     url = "https://pic.re/image"
     try:
         async with session.get(url, headers=headers, proxy=proxy, timeout=aiohttp.ClientTimeout(total=8), allow_redirects=False) as resp:
             if resp.status in (301, 302, 303, 307, 308):
                 loc = resp.headers.get("Location")
-                if loc: return loc
+                if not loc:
+                    return None
+                candidate = urljoin(url, loc.strip())
+                return candidate if _is_safe_redirect_url(candidate) else None
             if resp.status == 200:
-                return str(resp.url)
+                candidate = str(resp.url)
+                return candidate if _is_safe_redirect_url(candidate) else None
     except Exception:
         return None
     return None
@@ -2672,28 +2741,8 @@ async def get_monogatari_image() -> Optional[str]:
     return await _fetch_image_from_apis(apis, "Все Monogatari API не смогли предоставить изображение.")
 
 async def get_loli_image() -> Optional[str]:
-    """Legacy /loli image command: loli tag, non-explicit ratings, no shota."""
-    loli_query = "loli score:>5"
-    apis = [
-        # Safebooru (Fast SFW Loli, millions of safe artworks)
-        {"source": "safebooru", "fetch_func": _fetch_from_booru_api, "params": {"booru_params": BooruAPIParams(**{"api_type": "safebooru", "base_tags": "loli", "rating_tag": ""})}},
-        # Gelbooru (Questionable rating, quality score filter)
-        {"source": "gelbooru", "fetch_func": _fetch_from_booru_api, "params": {"booru_params": BooruAPIParams(**{"api_type": "gelbooru", "base_tags": loli_query, "rating_tag": "rating:questionable"})}},
-        # Danbooru — max 2 tags strictly to avoid HTTP 422
-        {"source": "danbooru", "fetch_func": _fetch_from_booru_api, "params": {"booru_params": BooruAPIParams(**{"api_type": "danbooru", "base_tags": "loli", "rating_tag": "rating:s", "apply_negative_tags": False})}},
-        # Aibooru
-        {"source": "aibooru", "fetch_func": _fetch_from_booru_api, "params": {"booru_params": BooruAPIParams(**{"api_type": "aibooru", "base_tags": "loli", "rating_tag": "rating:questionable", "apply_negative_tags": False})}},
-        # Konachan.net (Fast reliable SFW Moebooru mirror)
-        {"source": "konachan_net", "fetch_func": _fetch_from_yandere_paginated, "params": {"base_tags": "loli", "rating_tag": "rating:s", "max_page": 40, "site_url": "https://konachan.net/post.json", "negative_tags": LOLI_IMAGE_NEGATIVE_TAGS}},
-        {"source": "konachan_net", "fetch_func": _fetch_from_yandere_paginated, "params": {"base_tags": "loli", "rating_tag": "rating:q", "max_page": 40, "site_url": "https://konachan.net/post.json", "negative_tags": LOLI_IMAGE_NEGATIVE_TAGS}},
-        # Yande.re (Safe and Questionable)
-        {"source": "yande.re", "fetch_func": _fetch_from_yandere_paginated, "params": {"base_tags": "loli", "rating_tag": "rating:s", "max_page": 200, "site_url": "https://yande.re/post.json", "negative_tags": LOLI_IMAGE_NEGATIVE_TAGS}},
-        {"source": "yande.re", "fetch_func": _fetch_from_yandere_paginated, "params": {"base_tags": "loli", "rating_tag": "rating:q", "max_page": 200, "site_url": "https://yande.re/post.json", "negative_tags": LOLI_IMAGE_NEGATIVE_TAGS}},
-        # Konachan.com
-        {"source": "konachan", "fetch_func": _fetch_from_yandere_paginated, "params": {"base_tags": "loli", "rating_tag": "rating:s", "max_page": 40, "site_url": "https://konachan.com/post.json", "negative_tags": LOLI_IMAGE_NEGATIVE_TAGS}},
-        {"source": "konachan", "fetch_func": _fetch_from_yandere_paginated, "params": {"base_tags": "loli", "rating_tag": "rating:q", "max_page": 40, "site_url": "https://konachan.com/post.json", "negative_tags": LOLI_IMAGE_NEGATIVE_TAGS}},
-    ]
-    return await _fetch_image_from_apis(apis, "Loli anime APIs failed to provide an image.")
+    """Disabled for safety: refuses loli/questionable/explicit minor-tagged fetches."""
+    return None
 
 async def _fetch_from_e621(session, headers, tags: str, proxy=None, **kwargs) -> Optional[str]:
     """Fetch from e621.net. Requires descriptive User-Agent."""
@@ -2719,16 +2768,23 @@ async def _fetch_from_e621(session, headers, tags: str, proxy=None, **kwargs) ->
                 return None
             valid_posts = []
             for p in posts:
-                file_info = p.get('file', {})
+                if not isinstance(p, dict):
+                    continue
+                if _post_has_blocked_tags(p) or _post_is_too_old(p, 'e621'):
+                    continue
+                file_info = p.get('file') or {}
+                if not isinstance(file_info, dict):
+                    continue
                 ext = file_info.get('ext', '')
                 if ext not in ('jpg', 'jpeg', 'png', 'gif'):
                     continue
                 url = file_info.get('url')
                 if not url:
                     continue
-                if is_image_recent(url=url, content_hash=file_info.get('md5') or ""):
+                content_hash = file_info.get('md5') or ""
+                if is_image_recent(url=url, content_hash=content_hash):
                     continue
-                valid_posts.append((url, file_info.get('md5') or ""))
+                valid_posts.append((url, content_hash))
             if not valid_posts:
                 return None
             chosen_url, chosen_md5 = random.choice(valid_posts)
@@ -2964,33 +3020,85 @@ async def _process_fallback_api_response(api_source: str, response: Any) -> Opti
 from anime_events_data import ANIME_EVENTS, LOLI_EVENTS
 
 async def get_event_anime_images(is_nsfw: bool, is_loli: bool = False, count: int = 5) -> list[str]:
-    """Fetch event anime images from Gelbooru with Danbooru fallback.
-    Requests (count*2) raw URLs to have buffer after filtering unsupported formats.
-    Filters out .webm and other unsupported media before returning.
-    Falls back to Danbooru if Gelbooru returns 0 results.
-    Returns list of up to `count` supported media URLs (photo/video/animation only).
+    """Fetch event anime images from Gelbooru with Danbooru/Safebooru/Yande.re fallbacks.
+    Strictly rejects NSFW queries when is_loli=True and enforces SFW-only general rating.
+    Applies blocked-tag, age (>=2012), media-type, and dedup filters across every source.
     """
-    import random
-    import aiohttp
-    pool = LOLI_EVENTS if is_loli else ANIME_EVENTS
-    event = random.choice(pool)
-    base_tags = event['nsfw_tags'] if is_nsfw else event['sfw_tags']
-    rating_tag = 'rating:explicit' if is_nsfw else 'rating:questionable'
+    if is_loli and is_nsfw:
+        return []
+    if count <= 0:
+        return []
 
-    neg = " ".join(_merge_negative_tags(GELBOORU_NEGATIVE_TAGS))
+    pool = LOLI_EVENTS if is_loli else ANIME_EVENTS
+    if not pool:
+        return []
+    event = random.choice(pool)
+    enforce_sfw = is_loli or bool(event.get('sfw_only'))
+    if enforce_sfw and is_nsfw:
+        return []
+
+    base_tags = (event.get('sfw_tags') or "") if enforce_sfw else (event['nsfw_tags'] if is_nsfw else event['sfw_tags'])
+    base_tags = base_tags.strip()
+    if not base_tags:
+        return []
+
+    if enforce_sfw:
+        rating_tag = 'rating:general'
+        neg_source = GELBOORU_NEGATIVE_TAGS
+        db_rating = 'g'
+        yande_rating = 'rating:s'
+    elif is_nsfw:
+        rating_tag = 'rating:explicit'
+        neg_source = GELBOORU_NSFW_NEGATIVE_TAGS
+        db_rating = 'e'
+        yande_rating = 'rating:e'
+    else:
+        rating_tag = 'rating:questionable'
+        neg_source = GELBOORU_NEGATIVE_TAGS
+        db_rating = 'q'
+        yande_rating = 'rating:s'
+
+    neg = " ".join(_merge_negative_tags(neg_source))
     tags_query = f"{base_tags} {rating_tag} {neg} score:>30 sort:random".strip()
     config = BOORU_API_CONFIGS['gelbooru']
 
-    params = {
+    params: Dict[str, Any] = {
         'page': 'dapi', 's': 'post', 'q': 'index', 'json': '1', 'limit': str(count * 2),
-        'tags': tags_query, 'api_key': config.get('key'), 'user_id': config.get('user')
+        'tags': tags_query,
     }
+    api_key = config.get('key')
+    user_id = config.get('user')
+    if isinstance(api_key, str) and api_key.strip():
+        params['api_key'] = api_key.strip()
+    if isinstance(user_id, str) and user_id.strip():
+        params['user_id'] = user_id.strip()
 
-    raw_urls = []
+    accepted: list[tuple[str, str]] = []
+    seen_urls: set[str] = set()
+    seen_hashes: set[str] = set()
+
+    def _accept_post(p: Any, api_type: str) -> None:
+        if not isinstance(p, dict):
+            return
+        if _post_has_blocked_tags(p) or _post_is_too_old(p, api_type):
+            return
+        url = _extract_booru_post_url(p, api_type)
+        if not url or classify_media_url(url) not in ('photo', 'video', 'animation'):
+            return
+        content_hash = str(p.get('hash') or p.get('md5') or "")
+        if url in seen_urls or (content_hash and content_hash in seen_hashes):
+            return
+        if is_image_recent(url=url, content_hash=content_hash):
+            return
+        seen_urls.add(url)
+        if content_hash:
+            seen_hashes.add(content_hash)
+        accepted.append((url, content_hash))
+
     evt_headers = {"User-Agent": "DvachBot/2.0 (imageboard telegram bot; contact: admin@tgach.top)"}
     try:
         async with aiohttp.ClientSession(
-            connector=aiohttp.TCPConnector(ssl=_NO_VERIFY_SSL),
+            connector=aiohttp.TCPConnector(ssl=_DEFAULT_SSL_CONTEXT),
             connector_owner=True,
             timeout=aiohttp.ClientTimeout(total=10)
         ) as session:
@@ -3001,41 +3109,35 @@ async def get_event_anime_images(is_nsfw: bool, is_loli: bool = False, count: in
                         posts = data.get('post', []) if isinstance(data, dict) else []
                         if isinstance(posts, list):
                             for p in posts:
-                                if not isinstance(p, dict):
-                                    continue
-                                url = p.get('file_url') or p.get('large_file_url')
-                                if url:
-                                    raw_urls.append(url)
+                                _accept_post(p, 'gelbooru')
             except Exception as e:
                 print(f"[events] Gelbooru failed for '{base_tags}': {e}")
 
-            # Danbooru fallback when Gelbooru returns nothing useful
-            if len(raw_urls) < count:
+            # Danbooru fallback when Gelbooru returns nothing useful (strict <= 2 tags)
+            if len(accepted) < count:
                 try:
-                    db_rating = 'e' if is_nsfw else 'q'
+                    db_primary = base_tags.split()[0]
                     db_params = {
-                        'tags': f"{base_tags} rating:{db_rating} order:random",
-                        'limit': str(count * 2)
+                        'tags': f"{db_primary} rating:{db_rating}",
+                        'random': 'true',
+                        'limit': str(count * 2),
                     }
                     async with session.get("https://danbooru.donmai.us/posts.json", params=db_params, headers=evt_headers) as resp:
                         if resp.status == 200:
                             posts = await resp.json()
                             if isinstance(posts, list):
                                 for p in posts:
-                                    if not isinstance(p, dict):
-                                        continue
-                                    url = p.get('file_url') or p.get('large_file_url')
-                                    if url:
-                                        raw_urls.append(url)
+                                    _accept_post(p, 'danbooru')
                 except Exception as e:
                     print(f"[events] Danbooru fallback failed for '{base_tags}': {e}")
 
             # Safebooru fallback for reliable SFW / Character images
-            if len(raw_urls) < count:
+            if len(accepted) < count:
                 try:
                     safe_tag = base_tags.split()[0] if base_tags else "1girl"
+                    escaped_safe_tag = quote_plus(safe_tag)
                     async with session.get(
-                        f"https://safebooru.org/index.php?page=dapi&s=post&q=index&json=1&limit={count * 2}&tags={safe_tag}",
+                        f"https://safebooru.org/index.php?page=dapi&s=post&q=index&json=1&limit={count * 2}&tags={escaped_safe_tag}",
                         headers=evt_headers,
                         timeout=aiohttp.ClientTimeout(total=8)
                     ) as resp:
@@ -3043,36 +3145,33 @@ async def get_event_anime_images(is_nsfw: bool, is_loli: bool = False, count: in
                             posts = await resp.json()
                             if isinstance(posts, list):
                                 for p in posts:
-                                    d, img = p.get('directory'), p.get('image')
-                                    if d and img:
-                                        raw_urls.append(f"https://safebooru.org/images/{d}/{img}")
+                                    _accept_post(p, 'safebooru')
                 except Exception as e:
                     print(f"[events] Safebooru fallback failed: {e}")
 
-            # Yande.re fallback
-            if len(raw_urls) < count:
+            # Yande.re fallback (respects base_tags and passes headers)
+            if len(accepted) < count:
                 try:
-                    r_tag = "rating:e" if is_nsfw else "rating:s"
+                    y_primary = base_tags.split()[0]
+                    y_params = {'limit': str(count * 2), 'tags': f"{y_primary} {yande_rating}".strip()}
                     async with session.get(
-                        f"https://yande.re/post.json?limit={count * 2}&tags={r_tag}",
+                        "https://yande.re/post.json",
+                        params=y_params,
+                        headers=evt_headers,
                         timeout=aiohttp.ClientTimeout(total=8)
                     ) as resp:
                         if resp.status == 200:
                             posts = await resp.json()
                             if isinstance(posts, list):
                                 for p in posts:
-                                    u = p.get('sample_url') or p.get('jpeg_url') or p.get('file_url')
-                                    if u: raw_urls.append(u)
+                                    _accept_post(p, 'yande.re')
                 except Exception as e:
                     print(f"[events] Yande.re fallback failed: {e}")
     except Exception as e:
         print(f"[events] Shared booru session error: {e}")
 
-    # Filter: only supported Telegram media types — drop .webm and unknown formats
-    urls = [
-        u for u in raw_urls
-        if classify_media_url(u) in ('photo', 'video', 'animation')
-    ][:count]
-
-    return urls
+    selected = accepted[:count]
+    for url, content_hash in selected:
+        record_served_image(url=url, content_hash=content_hash, category="event")
+    return [url for url, _ in selected]
 

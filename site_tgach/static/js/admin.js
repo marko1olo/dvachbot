@@ -376,15 +376,26 @@ const AdminManager = {
                 container.innerHTML = '<p style="color:gray;">Активных ловушек нет.</p>';
                 return;
             }
+            const esc = (txt) => String(txt == null ? '' : txt)
+                .replace(/&/g, "&amp;")
+                .replace(/</g, "&lt;")
+                .replace(/>/g, "&gt;")
+                .replace(/"/g, "&quot;")
+                .replace(/'/g, "&#039;");
             container.innerHTML = traps.map(t => `
                 <div style="background:var(--bg-input); padding:10px; border-radius:4px; margin-bottom:5px; display:flex; justify-content:space-between; align-items:center; border-left: 4px solid #e74c3c;">
                     <div>
-                        <b>${t.ip}</b> <span style="color:#aaa; font-size:0.85em; margin-left:10px;">[Mode: ${t.mode.toUpperCase()}]</span>
-                        <br><small style="color:var(--text-secondary)">Осталось: ${Math.round(t.remaining / 60)} мин.</small>
+                        <b>${esc(t.ip)}</b> <span style="color:#aaa; font-size:0.85em; margin-left:10px;">[Mode: ${esc(String(t.mode || '').toUpperCase())}]</span>
+                        <br><small style="color:var(--text-secondary)">Осталось: ${Math.round((Number(t.remaining) || 0) / 60)} мин.</small>
                     </div>
-                    <button class="btn btn-secondary btn-small" onclick="AdminManager.clearFirewall('${t.ip}')" style="color:orange; border-color:orange;">Выпустить</button>
+                    <button class="btn btn-secondary btn-small clear-firewall-btn" data-ip="${esc(t.ip)}" style="color:orange; border-color:orange;">Выпустить</button>
                 </div>
             `).join('');
+            container.onclick = (ev) => {
+                const btn = ev.target.closest('.clear-firewall-btn');
+                if (!btn) return;
+                this.clearFirewall(btn.dataset.ip);
+            };
         } catch (e) { container.innerHTML = '<p style="color:red;">Ошибка загрузки списка.</p>'; }
     },
     async clearFirewall(ip) {

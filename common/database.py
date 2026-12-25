@@ -3543,7 +3543,7 @@ async def get_post_by_num(post_num: int) -> Optional[Dict[str, Any]]:
     except Exception:
         return None
 
-async def get_thread_op_by_post_num(post_num: int) -> Optional[int]:
+async def get_thread_op_by_post_num(post_num: int, raise_on_db_error: bool = False) -> Optional[int]:
     from common.db_pool import get_pool
     try:
         async with asyncio.timeout(5.0):
@@ -3573,7 +3573,19 @@ async def get_thread_op_by_post_num(post_num: int) -> Optional[int]:
                     except (ValueError, TypeError):
                         return int(t_row[1]) if t_row[1] else post_num
             return None
-    except Exception:
+    except (asyncio.TimeoutError, sqlite3.OperationalError, aiosqlite.Error) as e:
+        logging.getLogger("database").warning(
+            "get_thread_op_by_post_num(%s) DB error: %s: %s", post_num, type(e).__name__, e
+        )
+        if raise_on_db_error:
+            raise
+        return None
+    except Exception as e:
+        logging.getLogger("database").error(
+            "get_thread_op_by_post_num(%s) unexpected error: %s: %s", post_num, type(e).__name__, e, exc_info=True
+        )
+        if raise_on_db_error:
+            raise
         return None
 async def get_post_count_in_thread(thread_op_num: int) -> int:
     from common.db_pool import get_pool, db_lock
@@ -7180,53 +7192,150 @@ async def get_banned_files_list(limit: int = 100) -> list[dict]:
     except Exception as e:
         print(f"Error getting banned files: {e}")
         return []
-async def register_media_repost(board_id: str, file_unique_id: str, post_num: int | None = None) -> int:
+async def register_media_repost(
+    board_id: str,
+    file_unique_id: str,
+    post_num: int | None = None,
+    *,
+    file_id: str | None = None,
+    sha256: str | None = None,
+    increment: bool = True,
+) -> int:
     """
     Отмечает публикацию медиа и возвращает, какой это по счёту раз на доске.
 
-    1 — файл видят впервые, 2+ — баян. Работает на file_unique_id, который
-    Telegram кладёт прямо в апдейт: ни скачивания, ни хеширования, один
-    индексированный upsert по первичному ключу.
-
-    Защищён через db_lock от конфликтов с транзакциями create_post и параллельной записью.
-    При любой ошибке или таймауте тихо возвращает 1: баян — украшение, оно не должно мешать
-    публикации поста.
+    1 — файл видят впервые, 2+ — баян. Основной ключ — file_unique_id из
+    апдейта Telegram; при наличии sha256 или совпадении file_id в индексированном
+    FileRegistry выполняется безопасный fallback-учёт по sha256:<hash>.
+    При increment=False только проставляет first_post_num, не увеличивая счётчик.
     """
-    if not board_id or not file_unique_id:
+    effective_key = file_unique_id or (f"sha256:{sha256}" if sha256 else "")
+    if not board_id or not effective_key:
         return 1
     from common.db_pool import get_pool, db_transaction
 
+    db_logger = logging.getLogger("database")
     upsert = """
         INSERT INTO MediaReposts (board_id, file_unique_id, times, first_post_num, first_seen)
         VALUES (?, ?, 1, ?, ?)
         ON CONFLICT(board_id, file_unique_id)
-        DO UPDATE SET times = times + 1
+        DO UPDATE SET times = times + 1,
+                      first_post_num = COALESCE(MediaReposts.first_post_num, excluded.first_post_num)
     """
-    params = (board_id, file_unique_id, post_num, time.time())
+
+    async def _upsert_key(db, key: str, ts: float) -> int:
+        params = (board_id, key, post_num, ts)
+        try:
+            async with db.execute(upsert + " RETURNING times", params) as cursor:
+                row = await cursor.fetchone()
+            if row and row[0] is not None:
+                return int(row[0])
+        except Exception:
+            await db.execute(upsert, params)
+            async with db.execute(
+                "SELECT times FROM MediaReposts WHERE board_id = ? AND file_unique_id = ?",
+                (board_id, key),
+            ) as cursor:
+                row = await cursor.fetchone()
+            if row and row[0] is not None:
+                return int(row[0])
+        return 1
+
+    async def _resolve_sha(db) -> str | None:
+        if sha256:
+            return sha256
+        if not file_id:
+            return None
+        try:
+            async with db.execute(
+                "SELECT sha256 FROM FileRegistry WHERE file_id = ? LIMIT 1",
+                (file_id,),
+            ) as cursor:
+                row = await cursor.fetchone()
+            if row and row[0]:
+                return str(row[0])
+        except Exception as lookup_err:
+            db_logger.debug("[REPOST] FileRegistry sha256 lookup skipped (%s): %s", type(lookup_err).__name__, lookup_err)
+        return None
+
     try:
         async with asyncio.timeout(5.0):
             db = await get_pool()
             if not db or not getattr(db, "_running", True):
                 return 1
+            now_ts = time.time()
             async with db_transaction(db, immediate=True):
-                try:
-                    async with db.execute(upsert + " RETURNING times", params) as cursor:
-                        row = await cursor.fetchone()
-                    if row and row[0] is not None:
-                        return int(row[0])
-                except Exception:
-                    await db.execute(upsert, params)
+                if not increment:
+                    if post_num is not None:
+                        await db.execute(
+                            "UPDATE MediaReposts SET first_post_num = COALESCE(first_post_num, ?) WHERE board_id = ? AND file_unique_id = ?",
+                            (post_num, board_id, effective_key),
+                        )
                     async with db.execute(
                         "SELECT times FROM MediaReposts WHERE board_id = ? AND file_unique_id = ?",
-                        (board_id, file_unique_id),
+                        (board_id, effective_key),
                     ) as cursor:
                         row = await cursor.fetchone()
-                    if row and row[0] is not None:
-                        return int(row[0])
-        return 1
+                    primary_times = int(row[0]) if row and row[0] is not None else 1
+                    resolved_sha = await _resolve_sha(db)
+                    if resolved_sha and post_num is not None:
+                        sha_key = f"sha256:{resolved_sha}"
+                        if sha_key != effective_key:
+                            await db.execute(
+                                "UPDATE MediaReposts SET first_post_num = COALESCE(first_post_num, ?) WHERE board_id = ? AND file_unique_id = ?",
+                                (post_num, board_id, sha_key),
+                            )
+                    return primary_times
+
+                primary_times = await _upsert_key(db, effective_key, now_ts)
+                resolved_sha = await _resolve_sha(db)
+                if resolved_sha:
+                    sha_key = f"sha256:{resolved_sha}"
+                    if sha_key != effective_key:
+                        sha_times = await _upsert_key(db, sha_key, now_ts)
+                        return max(primary_times, sha_times)
+                return primary_times
     except Exception as e:
-        logging.getLogger("database").debug(f"[REPOST] Учёт баяна пропущен ({type(e).__name__}): {e}")
+        db_logger.warning("[REPOST] Учёт баяна пропущен (%s): %s", type(e).__name__, e)
         return 1
+
+
+async def register_media_reposts_batch(
+    board_id: str,
+    file_unique_ids: list[str],
+    post_num: int | None = None,
+) -> int:
+    """Batch-registers individual media unique IDs in a single transaction (used for album items)."""
+    if not board_id or not file_unique_ids:
+        return 0
+    unique_keys = list(dict.fromkeys(uid for uid in file_unique_ids if uid))
+    if not unique_keys:
+        return 0
+    from common.db_pool import get_pool, db_transaction
+
+    db_logger = logging.getLogger("database")
+    upsert = """
+        INSERT INTO MediaReposts (board_id, file_unique_id, times, first_post_num, first_seen)
+        VALUES (?, ?, 1, ?, ?)
+        ON CONFLICT(board_id, file_unique_id)
+        DO UPDATE SET times = times + 1,
+                      first_post_num = COALESCE(MediaReposts.first_post_num, excluded.first_post_num)
+    """
+    try:
+        async with asyncio.timeout(5.0):
+            db = await get_pool()
+            if not db or not getattr(db, "_running", True):
+                return 0
+            now_ts = time.time()
+            async with db_transaction(db, immediate=True):
+                await db.executemany(
+                    upsert,
+                    [(board_id, key, post_num, now_ts) for key in unique_keys],
+                )
+        return len(unique_keys)
+    except Exception as e:
+        db_logger.warning("[REPOST] Пакетный учёт баянов альбома пропущен (%s): %s", type(e).__name__, e)
+        return 0
 
 
 
@@ -10331,7 +10440,7 @@ async def get_user_id_by_referral_code(db, code: str) -> Optional[int]:
     if not code:
         return None
     code_str = str(code).strip()
-    if code_str.isdigit() and len(code_str) >= 7:
+    if code_str.isascii() and code_str.isdigit() and len(code_str) >= 7:
         return int(code_str)
 
     if getattr(db_lock, "is_owned_by_current_task", lambda: False)():
@@ -11882,7 +11991,7 @@ async def get_all_channel_copies_bulk(
             pub_cid = pub_row["channel_id"] if pub_row else 0
             if not pub_cid:
                 val = await get_system_setting("active_public_archive_channel_id")
-                if val and val.lstrip("-").isdigit():
+                if val and (stripped_val := val.removeprefix("-")).isascii() and stripped_val.isdigit():
                     pub_cid = int(val)
             if pub_cid:
                 for chunk in iter_sql_chunks(clean_nums, chunk_size=400):

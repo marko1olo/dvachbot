@@ -329,14 +329,17 @@ async def atomic_claim_achievement_reward(
     db,
     user_id: int,
     board_id: str,
-    ach_id: str
+    ach_id: str,
+    eligible: bool = True,
 ) -> Tuple[bool, int, Optional[Dict[str, Any]]]:
     """
     Safely and atomically verifies eligibility, marks achievement as claimed,
     and credits reward_cash to the user balance in SQLite inside a transaction.
-    Guarantees zero double-payouts under concurrent requests.
+    Guarantees zero double-payouts under concurrent requests or across boards.
     Returns: (was_claimed_now: bool, reward_amount: int, ach_info: Optional[Dict])
     """
+    if not eligible:
+        return False, 0, None
     if not ach_id or ach_id not in ACHIEVEMENTS_CATALOG:
         return False, 0, None
     if not user_id or user_id <= 0:
@@ -352,23 +355,68 @@ async def atomic_claim_achievement_reward(
         from common.db_pool import db_transaction
         async with db_transaction(db):
             async with db.execute(
-                "SELECT active_items FROM Users WHERE user_id = ? AND board_id = ?",
-                (user_id, board_id)
+                "SELECT board_id, active_items FROM Users WHERE user_id = ?",
+                (user_id,)
             ) as cur:
-                row = await cur.fetchone()
+                rows = await cur.fetchall()
 
-            if not row:
+            if not rows:
                 return False, 0, None
 
-            raw_items = row[0]
-            items = {}
-            if raw_items:
-                try:
-                    items = json.loads(raw_items) if isinstance(raw_items, str) else dict(raw_items)
-                except Exception:
-                    items = {}
+            target_row_found = False
+            target_items: Dict[str, Any] = {}
+            merged_unlocked: List[str] = []
+            merged_claimed: List[str] = []
+            unlocked_seen: Set[str] = set()
+            claimed_seen: Set[str] = set()
+            other_board_items: List[Tuple[str, Dict[str, Any]]] = []
 
-            unlocked, ach_info = check_and_unlock_achievement(items, ach_id)
+            for r_board, raw_items in rows:
+                parsed: Dict[str, Any] = {}
+                if raw_items:
+                    try:
+                        raw_parsed = json.loads(raw_items) if isinstance(raw_items, str) else raw_items
+                        if not isinstance(raw_parsed, dict):
+                            raise ValueError("active_items JSON is not a dict")
+                        parsed = dict(raw_parsed)
+                    except Exception as e:
+                        logger.error(
+                            "Malformed active_items JSON for user=%s board=%s during achievement claim: %s",
+                            user_id, r_board, e,
+                        )
+                        return False, 0, None
+
+                for field_key, out_list, seen_set in (
+                    ("unlocked_achievements", merged_unlocked, unlocked_seen),
+                    ("claimed_achievement_rewards", merged_claimed, claimed_seen),
+                ):
+                    raw_val = parsed.get(field_key)
+                    if isinstance(raw_val, (list, set, tuple)):
+                        vals = list(raw_val)
+                    elif isinstance(raw_val, str) and raw_val:
+                        vals = [raw_val]
+                    else:
+                        vals = []
+                    for v in vals:
+                        if isinstance(v, str) and v and v not in seen_set:
+                            seen_set.add(v)
+                            out_list.append(v)
+
+                if r_board == board_id:
+                    target_row_found = True
+                    target_items = parsed
+                else:
+                    other_board_items.append((r_board, parsed))
+
+            if not target_row_found:
+                return False, 0, None
+
+            if ach_id in unlocked_seen or ach_id in claimed_seen:
+                return False, 0, None
+
+            target_items["unlocked_achievements"] = list(merged_unlocked)
+            target_items["claimed_achievement_rewards"] = list(merged_claimed)
+            unlocked, ach_info = check_and_unlock_achievement(target_items, ach_id)
             if not unlocked or not ach_info:
                 return False, 0, None
 
@@ -377,17 +425,30 @@ async def atomic_claim_achievement_reward(
             # Atomic DB update: save active_items and credit reward_cash
             await db.execute(
                 "UPDATE Users SET active_items = ?, balance = balance + ? WHERE user_id = ? AND board_id = ?",
-                (json.dumps(items), reward, user_id, board_id)
+                (json.dumps(target_items, ensure_ascii=False), reward, user_id, board_id)
             )
+            # Persist merged unlocked/claimed registries across sibling board rows to prevent cross-board re-claim
+            for ob_id, ob_items in other_board_items:
+                ob_items["unlocked_achievements"] = list(target_items["unlocked_achievements"])
+                ob_items["claimed_achievement_rewards"] = list(target_items["claimed_achievement_rewards"])
+                await db.execute(
+                    "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                    (json.dumps(ob_items, ensure_ascii=False), user_id, ob_id)
+                )
 
             # Record ledger transaction if reward > 0
             if reward > 0:
                 try:
                     from common.database import record_user_transaction
-                    await record_user_transaction(
+                    tx_id = await record_user_transaction(
                         db, user_id, reward, 'achievement',
                         f"Награда за ачивку: {ach_info.get('name', ach_id)}"
                     )
+                    if tx_id is None:
+                        logger.warning(
+                            "Achievement tx ledger insert returned None for user=%s ach=%s reward=%s",
+                            user_id, ach_id, reward,
+                        )
                 except Exception as e:
                     logger.warning(f"Failed to record achievement tx: {e}")
 
@@ -409,8 +470,8 @@ def get_user_achievements(active_items: Optional[Dict[str, Any]]) -> List[Dict[s
         import wardrobe_engine
         wardrobe_engine.check_wardrobe_set_achievements(active_items)
         wardrobe_engine.check_wardrobe_collection_achievements(active_items)
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning(f"Failed retroactive wardrobe achievement check: {e}")
 
     raw_unlocked = active_items.get("unlocked_achievements", [])
     if isinstance(raw_unlocked, list):

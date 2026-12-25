@@ -437,7 +437,7 @@ def is_safe_url(url: str, allowed_domains: set[str] | None = None) -> bool:
                 return False
 
         # Numeric / Hex representation check (e.g. http://2130706433/ or http://0x7f000001/)
-        if hostname.isdigit():
+        if hostname.isascii() and hostname.isdigit():
             try:
                 ip_int = int(hostname)
                 if 0 <= ip_int <= 0xFFFFFFFF:

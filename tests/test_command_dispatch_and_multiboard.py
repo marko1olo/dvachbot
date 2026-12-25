@@ -122,13 +122,29 @@ class TestCommandDispatch(unittest.IsolatedAsyncioTestCase):
             )
             """
         )
+        await self.db_conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS Posts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                author_id INTEGER,
+                board_id TEXT,
+                timestamp REAL,
+                is_shadow INTEGER DEFAULT 0
+            )
+            """
+        )
         await self.db_conn.commit()
 
-        # Seed test user
+        # Seed test user and recent non-shadow posts for votemute quorum eligibility
         self.user_id = 777001
+        now_ts = time.time()
         await self.db_conn.execute(
             "INSERT INTO Users (user_id, board_id, balance, active_items) VALUES (?, 'b', 5000, '{}')",
             (self.user_id,)
+        )
+        await self.db_conn.executemany(
+            "INSERT INTO Posts (author_id, board_id, timestamp, is_shadow) VALUES (?, 'b', ?, 0)",
+            [(self.user_id, now_ts - i * 60) for i in range(5)],
         )
         await self.db_conn.commit()
 
@@ -208,10 +224,31 @@ class TestCommandDispatch(unittest.IsolatedAsyncioTestCase):
             await main.setup_bot_commands({"b": mock_bot})
             self.assertTrue(mock_bot.set_my_commands.called)
 
+            self.assertEqual(len(mock_bot.set_my_commands.call_args_list), 5)
+
             user_cmd_call = mock_bot.set_my_commands.call_args_list[0][0][0]
-            admin_cmd_call = mock_bot.set_my_commands.call_args_list[1][0][0]
+            user_scope = mock_bot.set_my_commands.call_args_list[0].kwargs.get("scope")
+            group_cmd_call = mock_bot.set_my_commands.call_args_list[1][0][0]
+            group_scope = mock_bot.set_my_commands.call_args_list[1].kwargs.get("scope")
+            group_admin_cmd_call = mock_bot.set_my_commands.call_args_list[2][0][0]
+            group_admin_scope = mock_bot.set_my_commands.call_args_list[2].kwargs.get("scope")
+            default_cmd_call = mock_bot.set_my_commands.call_args_list[3][0][0]
+            default_scope = mock_bot.set_my_commands.call_args_list[3].kwargs.get("scope")
+            admin_cmd_call = mock_bot.set_my_commands.call_args_list[4][0][0]
+            admin_scope = mock_bot.set_my_commands.call_args_list[4].kwargs.get("scope")
+
+            self.assertIsInstance(user_scope, types.BotCommandScopeAllPrivateChats)
+            self.assertIsInstance(group_scope, types.BotCommandScopeAllGroupChats)
+            self.assertIsInstance(group_admin_scope, types.BotCommandScopeAllChatAdministrators)
+            self.assertIsInstance(default_scope, types.BotCommandScopeDefault)
+            self.assertIsInstance(admin_scope, types.BotCommandScopeChat)
+            self.assertEqual(admin_scope.chat_id, 111222)
 
             self.assertGreaterEqual(len(user_cmd_call), 95)
+            self.assertGreaterEqual(len(group_cmd_call), 15)
+            self.assertLessEqual(len(group_cmd_call), 25)
+            self.assertIn("ban", [cmd.command for cmd in group_admin_cmd_call])
+            self.assertEqual(len(default_cmd_call), len(user_cmd_call))
             self.assertGreaterEqual(len(admin_cmd_call), 99)
             self.assertTrue(len(user_cmd_call) <= 100)
             self.assertTrue(len(admin_cmd_call) <= 110)
@@ -315,8 +352,10 @@ class TestCommandDispatch(unittest.IsolatedAsyncioTestCase):
     async def test_dispatch_duel_rr(self):
         # 1. Dispatch with no args shows interactive rules
         msg_help = create_mock_message(user_id=self.user_id, text="/duel_rr")
-        with patch("russian_roulette_pvp.get_pool", return_value=self.db_conn):
+        with patch("russian_roulette_pvp.get_pool", return_value=self.db_conn), \
+             patch("banner_manager.send_banner_message", new_callable=AsyncMock, return_value=False) as mock_banner:
             await russian_roulette_pvp.cmd_russian_roulette(msg_help, board_id="b", stream="ru")
+            self.assertTrue(mock_banner.called)
         self.assertTrue(msg_help.answer.called)
 
         self.assertIn("РУССКАЯ РУЛЕТКА", msg_help.answer.call_args[0][0])
@@ -340,8 +379,10 @@ class TestCommandDispatch(unittest.IsolatedAsyncioTestCase):
         with patch("russian_roulette_pvp.get_pool", return_value=self.db_conn), \
              patch("russian_roulette_pvp.get_user_global_balance", return_value=5000), \
              patch("russian_roulette_pvp.create_rr_challenge", new_callable=AsyncMock, return_value=(True, "OK", "rr_123")), \
+             patch("banner_manager.send_banner_message", new_callable=AsyncMock, return_value=False) as mock_banner_bet, \
              patch.dict(russian_roulette_pvp.active_rr_games, {"rr_123": fake_rr}):
             await russian_roulette_pvp.cmd_russian_roulette(msg_bet, board_id="b", stream="ru")
+            self.assertTrue(mock_banner_bet.called)
             self.assertTrue(msg_bet.answer.called)
 
     # 7. /votemute command dispatch

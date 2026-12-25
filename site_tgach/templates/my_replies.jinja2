@@ -165,36 +165,46 @@
                     return;
                 }
 
+                const escAttr = (s) => String(s == null ? '' : s)
+                    .replace(/&/g, "&amp;")
+                    .replace(/</g, "&lt;")
+                    .replace(/>/g, "&gt;")
+                    .replace(/"/g, "&quot;")
+                    .replace(/'/g, "&#039;");
+
                 container.innerHTML = list.map(item => {
                     const date = new Date(item.created_at * 1000).toLocaleString();
-                    const link = `/${item.board_id}/res/${item.thread_id}.html#post-${item.post_num}`;
+                    const boardEnc = encodeURIComponent(String(item.board_id || ''));
+                    const postNum = Number(item.post_num) || 0;
+                    const link = item.thread_id
+                        ? `/${boardEnc}/res/${Number(item.thread_id) || 0}.html#post-${postNum}`
+                        : `/${boardEnc}/#post-${postNum}`;
                     const unreadClass = item.is_read ? '' : 'unread';
                     const fileIcon = item.has_file ? '📎 ' : '';
-                    let preview = item.preview || '';
-                    preview = preview.replace(/&/g, "&amp;")
-                        .replace(/</g, "&lt;")
-                        .replace(/>/g, "&gt;")
-                        .replace(/"/g, "&quot;")
-                        .replace(/'/g, "&#039;");
-                        
+                    let preview = escAttr(item.preview || '');
                     if (!preview) preview = '<i>(Без текста)</i>';
 
                     return `
-                    <a href="${link}" class="reply-card ${unreadClass}" onclick="handleReplyClick(event, ${item.id}, '${link}')">
+                    <a href="${escAttr(link)}" class="reply-card ${unreadClass}" data-reply-id="${Number(item.id) || 0}" data-url="${escAttr(link)}">
                         <div class="reply-header">
-                            <span class="reply-board-badge">/${item.board_id}/</span>
-                            <span>#${item.post_num}</span>
-                            <span style="margin-left:auto;">${date}</span>
+                            <span class="reply-board-badge">/${escAttr(item.board_id)}/</span>
+                            <span>#${postNum}</span>
+                            <span style="margin-left:auto;">${escAttr(date)}</span>
                         </div>
                         <div class="reply-content">
                             ${fileIcon}${preview}
                         </div>
                         <div class="reply-context">
-                            В ответ на ваш пост >>${item.parent_num}
+                            В ответ на ваш пост >>${escAttr(item.parent_num)}
                         </div>
                     </a>
                     `;
                 }).join('');
+                container.onclick = (ev) => {
+                    const card = ev.target.closest('.reply-card');
+                    if (!card) return;
+                    handleReplyClick(ev, Number(card.dataset.replyId) || 0, card.dataset.url);
+                };
 
             } catch (e) {
                 container.innerHTML = `<div style="color:red; text-align:center; padding:20px;">

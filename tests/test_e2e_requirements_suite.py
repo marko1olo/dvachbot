@@ -459,7 +459,7 @@ class TestR3BMascotPointerEvents:
     def test_mascot_wrapper_in_chat_template(self):
         """Chat page includes mascot or mascot container hooks."""
         content = read_file_content("site_tgach/templates/chat.jinja2")
-        assert "style.css" in content
+        assert "style.min.css" in content
 
 
 # ----------------------------------------------------------------------------
@@ -699,7 +699,7 @@ class TestTier3CrossFeatureCombinations:
         # 2. Form disabled for guests (R4)
         assert 'pointer-events: none' in html
         # 3. CSS link present for mascot layering (R3)
-        assert "style.css" in html
+        assert "style.min.css" in html
 
     @pytest.mark.asyncio
     async def test_video_file_with_skip_parameter_falls_back_to_telegram(self):

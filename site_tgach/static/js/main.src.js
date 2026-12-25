@@ -368,7 +368,7 @@ window.formatTextGlobal = (text, opId = null, boardId = null, threadId = null) =
             const label = isOp ? `&gt;&gt;${num} (OP)` : `&gt;&gt;${num}`;
             const tId = threadId || opId;
             const isThreadPage = tId && location.pathname.includes(`/res/${tId}.html`);
-            const href = isThreadPage ? `#post-${num}` : `/${boardId || 'b'}/res/${tId || num}.html#post-${num}`;
+            const href = isThreadPage ? `#post-${num}` : (tId ? `/${boardId || 'b'}/res/${tId}.html#post-${num}` : `/${boardId || 'b'}/#post-${num}`);
             
             return `<a href="${href}" class="post-link" data-post-num="${num}">${label}</a>`;
         }
@@ -891,7 +891,7 @@ const StealthEditor = {
                 data.content.files.forEach((f, index) => {
                     const wrapper = document.createElement('label');
                     wrapper.style.cssText = 'position: relative; display: inline-block; width: 60px; height: 60px; margin: 2px; cursor: pointer; border: 1px solid transparent;';
-                    const thumbUrl = (f.thumbnail_file_id ? `/files/${f.thumbnail_file_id}` : (f.original_file_id ? `/files/${f.original_file_id}` : (f.thumbnail_url || f.original_url)));
+                    const thumbUrl = (f.thumbnail_url || (f.thumbnail_file_id ? `/files/${f.thumbnail_file_id}` : (f.original_url || (f.original_file_id ? `/files/${f.original_file_id}` : ''))));
                     const checkbox = document.createElement('input');
                     checkbox.type = 'checkbox';
                     checkbox.value = index;
@@ -1452,7 +1452,7 @@ const MediaStreamManager = {
         }
     },
     loadVideoWithRetry(videoEl, item, attempt = 0) {
-        const itemOrigUrl = (item.file.original_file_id ? `/files/${item.file.original_file_id}` : item.file.original_url);
+        const itemOrigUrl = (item.file.original_url || (item.file.original_file_id ? `/files/${item.file.original_file_id}` : ''));
         const sources = item.file.sources || [itemOrigUrl];
         videoEl.onerror = () => {
             if (attempt + 1 < sources.length) {
@@ -1508,7 +1508,7 @@ const MediaStreamManager = {
         container.innerHTML = '';
         let el;
         const isVideo = ['video', 'gif', 'animation', 'video_note'].includes(item.file.type);
-        const url = (item.file.original_file_id ? `/files/${item.file.original_file_id}` : item.file.original_url);
+        const url = (item.file.original_url || (item.file.original_file_id ? `/files/${item.file.original_file_id}` : ''));
         if (isVideo) {
             el = document.createElement('video');
             el.referrerPolicy = "no-referrer";
@@ -1543,7 +1543,7 @@ const MediaStreamManager = {
             [1, 2].forEach(offset => {
                 const nextItem = this.playlist[index + offset];
                 if (nextItem) {
-                    const nextUrl = nextItem.file.original_file_id ? `/files/${nextItem.file.original_file_id}` : nextItem.file.original_url;
+                    const nextUrl = nextItem.file.original_url || (nextItem.file.original_file_id ? `/files/${nextItem.file.original_file_id}` : '');
                     const isNextVid = ['video', 'gif', 'animation', 'video_note'].includes(nextItem.file.type);
                     if (isNextVid) {
                         const v = document.createElement('video');
@@ -1615,7 +1615,7 @@ const MediaStreamManager = {
         const originalText = btn.textContent;
         btn.textContent = '⏳';
         btn.style.pointerEvents = 'none';
-        const targetDownloadUrl = item.file.original_file_id ? `/files/${item.file.original_file_id}` : item.file.original_url;
+        const targetDownloadUrl = item.file.original_url || (item.file.original_file_id ? `/files/${item.file.original_file_id}` : '');
         try {
             const response = await fetch(targetDownloadUrl);
             if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
@@ -1663,7 +1663,7 @@ const MediaStreamManager = {
         const item = this.playlist[this.currentIndex];
         if (!item || !item.file) return;
         let fileId = item.file.original_file_id;
-        const targetItemUrl = item.file.original_file_id ? `/files/${item.file.original_file_id}` : item.file.original_url;
+        const targetItemUrl = item.file.original_url || (item.file.original_file_id ? `/files/${item.file.original_file_id}` : '');
         if (!fileId && targetItemUrl) {
             try {
                 const filename = targetItemUrl.split('/').pop().split('?')[0];
@@ -11719,23 +11719,25 @@ const PostRenderer = {
         const urlParams = new URLSearchParams(window.location.search);
         if (location.pathname.includes('/overboard/') && urlParams.get('view') === 'posts' && data.thread_id) {
              const rawTitle = data.thread_title || 'Тред';
-             const cleanTitle = rawTitle.replace(/<[^>]+>/g, '').substring(0, 30);
+             const cleanTitle = esc(rawTitle.replace(/<[^>]+>/g, '').substring(0, 30));
              
              contextLink = `
                 <span class="post-context" style="font-size: 0.85em; color: var(--text-secondary); margin-left: 8px; max-width: 200px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: inline-block; vertical-align: bottom;">
-                    &larr; <a href="/${data.board_id}/res/${data.thread_id}.html" class="auto-link" style="font-weight: bold;">${cleanTitle}</a>
+                    &larr; <a href="/${esc(data.board_id)}/res/${esc(data.thread_id)}.html" class="auto-link" style="font-weight: bold;">${cleanTitle}</a>
                 </span>`;
         }
         let hrefUrl = "";
-        const tId = data.thread_id || data.id;
+        const tId = data.thread_id;
         const bId = data.board_id || document.body.dataset.currentBoard || 'b';
         
         const isThreadPage = location.pathname.includes('/res/');
         
-        if (isThreadPage && String(tId) === location.pathname.split('/').pop().replace('.html','')) {
+        if (isThreadPage && tId && String(tId) === location.pathname.split('/').pop().replace('.html','')) {
             hrefUrl = `#post-${data.id}`;
-        } else {
+        } else if (tId) {
             hrefUrl = `/${bId}/res/${tId}.html#post-${data.id}`;
+        } else {
+            hrefUrl = `/${bId}/#post-${data.id}`;
         }
         
         const link = `<a href="${hrefUrl}" class="post-num-link" data-post-num="${data.id}">#${data.id}</a>`;
@@ -11750,9 +11752,12 @@ const PostRenderer = {
                     [ ${pCount} / ${aCount} ${t('anons_count')} ]
                 </span>
             `;
-            threadLink = `${statsHtml} <a href="/${data.board_id}/res/${data.thread_id||data.id}.html" class="thread-link-btn">[${t('thread_link')}]</a>`;
+            const boardThreadHref = data.thread_id
+                ? `/${data.board_id}/res/${data.thread_id}.html`
+                : (data.is_op_post ? `/${data.board_id}/res/${data.id}.html` : `/${data.board_id}/#post-${data.id}`);
+            threadLink = `${statsHtml} <a href="${boardThreadHref}" class="thread-link-btn">[${t('thread_link')}]</a>`;
             const label = t('btn_goto_thread', '[ В тред ]');
-            openThreadBtn = `<a href="/${data.board_id}/res/${data.id}.html" class="post-header-link">${label}</a>`;
+            openThreadBtn = `<a href="${boardThreadHref}" class="post-header-link">${label}</a>`;
         }
         let opTools = '';
         const isOp = data.is_op_post || (String(data.id) === String(data.thread_id));
@@ -11780,9 +11785,9 @@ const PostRenderer = {
                         mirrorAttrs += ` data-mirror-${type}="${esc(f._mirrors[type])}"`;
                     }
                 }
-                const url = (f.original_file_id ? `/files/${f.original_file_id}` : f.original_url) || "";
+                const url = (f.original_url || (f.original_file_id ? `/files/${f.original_file_id}` : '')) || "";
                 const origUrl = f.original_url || "";
-                let thumbCandidate = (f.thumbnail_file_id ? `/files/${f.thumbnail_file_id}` : (f.original_file_id ? `/files/${f.original_file_id}` : (f.thumbnail_url || f.original_url))) || null;
+                let thumbCandidate = (f.thumbnail_url || (f.thumbnail_file_id ? `/files/${f.thumbnail_file_id}` : (f.original_url || (f.original_file_id ? `/files/${f.original_file_id}` : null)))) || null;
 
                 const isFailedMedia = typeof FailedMediaCache !== 'undefined' && (
                     (url && FailedMediaCache.isFailed(url)) ||
@@ -13619,7 +13624,9 @@ const ImageRouletteManager = {
         }
         this.img.src = this._sourceList[0] || '';
         if (this.metaEl) this.metaEl.textContent = `/${data.board_id}/ #${data.post_id}`;
-        const threadUrl = `/${data.board_id}/res/${data.thread_id}.html#post-${data.post_id}`;
+        const threadUrl = data.thread_id
+            ? `/${data.board_id}/res/${data.thread_id}.html#post-${data.post_id}`
+            : `/${data.board_id}/#post-${data.post_id}`;
         if (this.linkBtn) {
             this.linkBtn.href = threadUrl;
         }
@@ -14399,21 +14406,24 @@ const SystemDock = {
             
             html += replies.map(r => {
                 const date = new Date(r.created_at * 1000).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'});
-                const link = `/${r.board_id}/res/${r.thread_id}.html#post-${r.post_num}`;
+                const link = r.thread_id
+                    ? `/${encodeURIComponent(String(r.board_id || ''))}/res/${Number(r.thread_id) || 0}.html#post-${Number(r.post_num) || 0}`
+                    : `/${encodeURIComponent(String(r.board_id || ''))}/#post-${Number(r.post_num) || 0}`;
                 const unreadClass = r.is_read ? '' : 'unread';
                 const fileIcon = r.has_file ? '📎 ' : '';
-                const safePreview = r.preview
+                const escDock = (s) => String(s == null ? '' : s)
                     .replace(/&/g, "&amp;")
                     .replace(/</g, "&lt;")
                     .replace(/>/g, "&gt;")
                     .replace(/"/g, "&quot;")
                     .replace(/'/g, "&#039;");
+                const safePreview = escDock(r.preview);
                 
                 return `
-                <a href="${link}" class="reply-item ${unreadClass}" onclick="SystemDock.handleReplyClick(event, ${r.id}, '${link}')">
+                <a href="${escDock(link)}" class="reply-item ${unreadClass}" data-reply-id="${Number(r.id) || 0}" data-url="${escDock(link)}">
                     <div class="reply-meta">
-                        <span>/${r.board_id}/ >>${r.parent_num}</span>
-                        <span>${date}</span>
+                        <span>/${escDock(r.board_id)}/ >>${escDock(r.parent_num)}</span>
+                        <span>${escDock(date)}</span>
                     </div>
                     <div class="reply-preview-text">
                         ${fileIcon}${safePreview}
@@ -14422,6 +14432,11 @@ const SystemDock = {
             }).join('');
             
             container.innerHTML = html;
+            container.onclick = (ev) => {
+                const item = ev.target.closest('.reply-item');
+                if (!item) return;
+                SystemDock.handleReplyClick(ev, Number(item.dataset.replyId) || 0, item.dataset.url);
+            };
         } catch (e) {
             container.innerHTML = `<div class="dock-empty-state" style="color:red">${t('stash_load_error', 'Ошибка загрузки')}</div>`;
         }
@@ -14724,8 +14739,11 @@ const SystemDock = {
                     preview = 'Без текста';
                 }
                 const date = new Date(p.timestamp * 1000).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'});
+                const postHref = p.thread_id
+                    ? `/${p.board_id}/res/${p.thread_id}.html#post-${p.id}`
+                    : `/${p.board_id}/#post-${p.id}`;
                 return `
-                <a href="/${p.board_id}/res/${p.thread_id || p.id}.html#post-${p.id}" class="dock-list-item" style="border-left: 3px solid var(--accent-primary);">
+                <a href="${postHref}" class="dock-list-item" style="border-left: 3px solid var(--accent-primary);">
                     <div style="display:flex; justify-content:space-between; font-size:0.8em; color:var(--text-secondary); margin-bottom:2px;">
                         <span>/${p.board_id}/ #${p.id}</span>
                         <span>${date}</span>
@@ -14799,7 +14817,7 @@ const TagSearchManager = {
                 
                 const image = document.createElement('img');
                 image.className = 'post-image lazy-load';
-                image.dataset.src = (img.thumbnail_file_id ? `/files/${img.thumbnail_file_id}` : (img.original_file_id ? `/files/${img.original_file_id}` : (img.thumbnail_url || img.original_url)));
+                image.dataset.src = img.thumbnail_url || (img.thumbnail_file_id ? `/files/${img.thumbnail_file_id}` : (img.original_url || (img.original_file_id ? `/files/${img.original_file_id}` : '')));
                 image.src = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
                 
                 link.appendChild(image);

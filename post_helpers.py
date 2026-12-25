@@ -1946,7 +1946,7 @@ def _get_random_header_prefix(lang: str = 'ru') -> str:
     if rand_prefix < 0.158: return "Оператор - "
     if rand_prefix < 0.160: return "### ОБОССАННЫЙ ### "
     if rand_prefix < 0.162: return "### БИОМУСОР ### "
-    if rand_prefix < 0.164: return "Лоли - "
+    if rand_prefix < 0.164: return "Ньюфаг - "
     if rand_prefix < 0.166: return "Кошкодевочка - "
     if rand_prefix < 0.168: return "Свиноёб - "
     if rand_prefix < 0.170: return "Ариец - "

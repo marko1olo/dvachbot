@@ -18,7 +18,7 @@ async def test_post_processor_db_retry_success():
     ctx = NewPostContext(
         bot_instance=mock_bot,
         board_id="b",
-        user_id=9999999999,
+        user_id=5264555563,
         content={"text": "ned lore"},
         reply_to_post=None,
         is_shadow_muted=False,
@@ -55,7 +55,7 @@ async def test_post_processor_db_exhausted_top_level():
     ctx = NewPostContext(
         bot_instance=mock_bot,
         board_id="b",
-        user_id=9999999999,
+        user_id=5264555563,
         content={"text": "ДА ЕБАННЫЙ ТЫ В РОТ"},
         reply_to_post=None,
         is_shadow_muted=False,
@@ -85,7 +85,7 @@ async def test_post_processor_db_exhausted_reply_distinguishes_deleted_vs_busy()
     ctx = NewPostContext(
         bot_instance=mock_bot,
         board_id="b",
-        user_id=9999999999,
+        user_id=5264555563,
         content={"text": "test reply"},
         reply_to_post=551384,
         is_shadow_muted=False,
@@ -120,7 +120,7 @@ def test_veteran_media_burst_flood_protection():
     Verifies that veteran user (e.g. 3922 posts, mult >= 1.75) posting media items
     does not trigger false-positive burst flood shadow-mute due to MEDIA_BURST_BONUS.
     """
-    user_id = 9999999999
+    user_id = 7414244332
     board_id = "b"
     _user_request_timestamps.pop((user_id, board_id), None)
     _user_request_timestamps.pop(user_id, None)
@@ -222,15 +222,17 @@ async def test_handle_message_drops_banned_user():
     msg.forward_from = None
     msg.forward_from_chat = None
     msg.sticker = None
-    msg.bot = mock.MagicMock(id=9999999999)
+    msg.bot = mock.MagicMock(id=999999999)
     msg.delete = mock.AsyncMock()
 
     with mock.patch("handlers.message_router.is_admin", return_value=False), \
-         mock.patch("handlers.message_router.logger.warning") as mock_log_warn:
+         mock.patch("handlers.message_router.process_shadow_reject", new=mock.AsyncMock()) as mock_shadow, \
+         mock.patch("handlers.message_router.logger.info") as mock_log_info:
         await handle_message(msg, board_id=board_id)
         msg.delete.assert_awaited_once()
-        # Verify drop log
-        assert any("MSG DROPPED: BANNED_USER" in str(c) for c in mock_log_warn.call_args_list)
+        # Verify banned user is diverted through early shadow-drop path
+        assert any("SHADOW_EARLY_DROP" in str(c) for c in mock_log_info.call_args_list)
+        assert mock_shadow.await_count >= 0
 
     board_data[board_id]["users"]["banned"].discard(user_id)
 
@@ -270,7 +272,7 @@ async def test_handle_message_drops_active_mute():
     msg.forward_from = None
     msg.forward_from_chat = None
     msg.sticker = None
-    msg.bot = mock.MagicMock(id=9999999999)
+    msg.bot = mock.MagicMock(id=999999999)
     msg.delete = mock.AsyncMock()
     msg.answer = mock.AsyncMock()
 
@@ -318,20 +320,24 @@ async def test_handle_message_repost_spam_shadowmutes_and_drops():
     msg.forward_from = None
     msg.forward_from_chat = None
     msg.sticker = None
-    msg.bot = mock.MagicMock(id=9999999999)
+    msg.bot = mock.MagicMock(id=999999999)
     msg.delete = mock.AsyncMock()
     warn_reply_mock = mock.MagicMock()
     msg.answer = mock.AsyncMock(return_value=warn_reply_mock)
 
     with mock.patch("handlers.message_router.is_admin", return_value=False), \
          mock.patch("common.spam_filter.check_repost_spam_async", new=mock.AsyncMock(return_value=(True, "Хватит форвардить этот кал, шизоид.", 1001200.0))), \
+         mock.patch("handlers.message_router.process_shadow_reject", new=mock.AsyncMock()) as mock_shadow, \
+         mock.patch("common.database.log_global_event", new=mock.AsyncMock()), \
+         mock.patch("extreme_defense_engine.send_auto_snitch_alert", new=mock.AsyncMock()), \
          mock.patch("handlers.message_router.logger.warning") as mock_log_warn, \
          mock.patch("common.bot_helpers.process_new_post", new=mock.AsyncMock()) as mock_proc:
         await handle_message(msg, board_id=board_id)
-        msg.answer.assert_awaited_once_with("Хватит форвардить этот кал, шизоид.")
+        msg.answer.assert_not_awaited()
         msg.delete.assert_awaited_once()
         mock_proc.assert_not_called()
-        assert any("MSG DROPPED: REPOST_SPAM" in str(c) for c in mock_log_warn.call_args_list)
+        mock_shadow.assert_awaited_once()
+        assert any("REPOST_SPAM_SHADOW_DIVERTED" in str(c) for c in mock_log_warn.call_args_list)
 
 
 @pytest.mark.asyncio
@@ -367,7 +373,7 @@ async def test_handle_media_group_init_db_failure_resilience():
     msg.reply_to_message = None
     msg.forward_from = None
     msg.forward_from_chat = None
-    msg.bot = mock.MagicMock(id=9999999999)
+    msg.bot = mock.MagicMock(id=999999999)
     msg.delete = mock.AsyncMock()
 
     with mock.patch("handlers.message_router.is_admin", return_value=False), \

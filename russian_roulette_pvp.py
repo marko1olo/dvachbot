@@ -13,6 +13,7 @@ Features & Mechanics:
 8. Background Watchdog: Proactively times out idle games and resolves bets/mutes automatically.
 """
 
+from collections import OrderedDict
 import re
 import time
 import json
@@ -38,10 +39,64 @@ from common.database import (
     apply_regular_mute
 )
 from common.anon_identity import get_anon_id
+from common.bot_helpers import safe_callback_answer
 from common.task_manager import spawn_task
 
 logger = logging.getLogger("runtime")
 runtime_logger = logger
+
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_CANCELLED_RR_MAX = 1000
+
+
+def _strip_html(text: str) -> str:
+    return _HTML_TAG_RE.sub("", str(text or ""))
+
+
+def _is_ascii_digits(val: str) -> bool:
+    return bool(val) and val.isascii() and val.isdigit()
+
+
+def _record_cancelled_rr(game_id: str) -> None:
+    _cancelled_rr_games[game_id] = time.time()
+    _cancelled_rr_games.move_to_end(game_id)
+    while len(_cancelled_rr_games) > _CANCELLED_RR_MAX:
+        _cancelled_rr_games.popitem(last=False)
+
+
+def _resolve_rr_board_id(board_id: Optional[str]) -> str:
+    if board_id:
+        s = str(board_id).strip()
+        if s and not _is_ascii_digits(s.lstrip("-")):
+            return s
+    return "b"
+
+
+def _parse_rr_bet_arg(raw: str, balance: float) -> Optional[int]:
+    arg = str(raw or "").lower().strip().replace(" ", "").replace(",", ".")
+    for sfx in ("₪", "шекелей", "шекеля", "шекель", "рублей", "рубля", "руб", "р", "rub", "$", "usd"):
+        if arg.endswith(sfx):
+            arg = arg[:-len(sfx)].strip()
+            break
+    if arg in ("all", "вабанк", "ва-банк", "всё", "все", "макс", "max"):
+        return int(balance)
+    mult = 1
+    if arg.endswith(("kk", "кк")):
+        mult = 1_000_000
+        arg = arg[:-2]
+    elif arg.endswith(("k", "к")):
+        mult = 1_000
+        arg = arg[:-1]
+    elif arg.endswith(("m", "м")):
+        mult = 1_000_000
+        arg = arg[:-1]
+    try:
+        val = float(arg) * mult
+        if not math.isnan(val) and not math.isinf(val) and val > 0 and val.is_integer():
+            return int(val)
+    except (ValueError, TypeError, OverflowError):
+        pass
+    return None
 
 # -----------------------------------------------------------------------------
 # Configuration Constants
@@ -58,7 +113,7 @@ RR_RAKE_PERCENT = 0.05  # 5% to Abu's Fund
 active_rr_games: Dict[str, Dict[str, Any]] = {}
 user_active_rr_game: Dict[int, str] = {}
 rr_lock = asyncio.Lock()
-_cancelled_rr_games: Dict[str, float] = {}
+_cancelled_rr_games: "OrderedDict[str, float]" = OrderedDict()
 
 
 def check_user_active_in_any_game(user_id: int, current_game_id: Optional[str] = None) -> Optional[str]:
@@ -978,52 +1033,63 @@ async def accept_rr_challenge(game_id: str, acceptor_id: int, bot: Any = None) -
         async with rr_lock: _rr_cancel()
         return False, "🔇 Создатель дуэли находится в муте. Игра отменена.", None
 
+    cancel_reason = ""
+    bal_a = 0.0
     async with db_lock:
         async with db_transaction(db):
             bal_c = await get_user_global_balance(db, challenger_id)
             bal_a = await get_user_global_balance(db, acceptor_id)
             if bal_c < bet:
-                async with rr_lock: _rr_rollback()
-                return False, "❌ У создателя вызова не хватает шекелей на балансе!", None
-            if bal_a < bet:
-                async with rr_lock: _rr_rollback()
-                return False, f"❌ У тебя не хватает шекелей! Ставка: <b>{bet:,} ₪</b>, баланс: <b>{int(bal_a):,} ₪</b>.", None
+                cancel_reason = "challenger_balance"
+            elif bal_a < bet:
+                cancel_reason = "acceptor_balance"
+            else:
+                ok_c, _ = await deduct_user_global_balance(db, challenger_id, board_id, bet)
+                ok_a, _ = await deduct_user_global_balance(db, acceptor_id, board_id, bet)
+                if not ok_c or not ok_a:
+                    if ok_c:
+                        await add_user_global_balance(db, challenger_id, board_id, bet)
+                    if ok_a:
+                        await add_user_global_balance(db, acceptor_id, board_id, bet)
+                    cancel_reason = "deduct_failed"
+                else:
+                    await record_user_transaction(db, challenger_id, -bet, 'rr_pvp', f'Ставка в Русской Рулетке #{game_id}')
+                    await record_user_transaction(db, acceptor_id, -bet, 'rr_pvp', f'Ставка в Русской Рулетке #{game_id}')
 
-            ok_c, _ = await deduct_user_global_balance(db, challenger_id, board_id, bet)
-            ok_a, _ = await deduct_user_global_balance(db, acceptor_id, board_id, bet)
-            if not ok_c or not ok_a:
-                # Refund if partial failure
-                if ok_c:
-                    await add_user_global_balance(db, challenger_id, board_id, bet)
-                if ok_a:
-                    await add_user_global_balance(db, acceptor_id, board_id, bet)
-                async with rr_lock: _rr_rollback()
-                return False, "❌ Ошибка списания ставки. Баланс изменился.", None
+    if cancel_reason:
+        async with rr_lock:
+            _rr_rollback()
+        if cancel_reason == "challenger_balance":
+            return False, "❌ У создателя вызова не хватает шекелей на балансе!", None
+        if cancel_reason == "acceptor_balance":
+            return False, f"❌ У тебя не хватает шекелей! Ставка: <b>{bet:,} ₪</b>, баланс: <b>{int(bal_a):,} ₪</b>.", None
+        return False, "❌ Ошибка списания ставки. Баланс изменился.", None
 
-            await record_user_transaction(db, challenger_id, -bet, 'rr_pvp', f'Ставка в Русской Рулетке #{game_id}')
-            await record_user_transaction(db, acceptor_id, -bet, 'rr_pvp', f'Ставка в Русской Рулетке #{game_id}')
-
+    need_cancel_refund = False
     async with rr_lock:
         if game.get("state") == "cancelled" or game.get("cancel_requested") or game_id in _cancelled_rr_games:
-            # Creator cancelled during DB deduction!
-            async with db_lock:
-                async with db_transaction(db):
-                    await add_user_global_balance(db, challenger_id, board_id, bet)
-                    await add_user_global_balance(db, acceptor_id, board_id, bet)
-                    await record_user_transaction(db, challenger_id, bet, 'rr_pvp', f'Возврат ставки: дуэль #{game_id} отозвана создателем')
-                    await record_user_transaction(db, acceptor_id, bet, 'rr_pvp', f'Возврат ставки: дуэль #{game_id} отозвана создателем')
+            # Creator cancelled during DB deduction! Refund OUTSIDE rr_lock.
             if user_active_rr_game.get(acceptor_id) == game_id:
                 user_active_rr_game.pop(acceptor_id, None)
-            return False, "❌ Дуэль была отозвана создателем.", None
+            need_cancel_refund = True
+        else:
+            game["acceptor_id"] = acceptor_id
+            game["state"] = "playing"
+            # 50/50 starting player
+            first_player = random.choice([challenger_id, acceptor_id])
+            game["turn"] = first_player
+            game["turn_deadline_ts"] = time.time() + RR_TURN_TIMEOUT_SEC
+            game["last_action_ts"] = time.time()
+            user_active_rr_game[acceptor_id] = game_id
 
-        game["acceptor_id"] = acceptor_id
-        game["state"] = "playing"
-        # 50/50 starting player
-        first_player = random.choice([challenger_id, acceptor_id])
-        game["turn"] = first_player
-        game["turn_deadline_ts"] = time.time() + RR_TURN_TIMEOUT_SEC
-        game["last_action_ts"] = time.time()
-        user_active_rr_game[acceptor_id] = game_id
+    if need_cancel_refund:
+        async with db_lock:
+            async with db_transaction(db):
+                await add_user_global_balance(db, challenger_id, board_id, bet)
+                await add_user_global_balance(db, acceptor_id, board_id, bet)
+                await record_user_transaction(db, challenger_id, bet, 'rr_pvp', f'Возврат ставки: дуэль #{game_id} отозвана создателем')
+                await record_user_transaction(db, acceptor_id, bet, 'rr_pvp', f'Возврат ставки: дуэль #{game_id} отозвана создателем')
+        return False, "❌ Дуэль была отозвана создателем.", None
 
     # Dual-Channel Fanout: notify challenger in PM that challenge was accepted
     if bot and challenger_id:
@@ -1032,7 +1098,7 @@ async def accept_rr_challenge(game_id: str, acceptor_id: int, bot: Any = None) -
             f"Анон <b>[{get_anon_id(acceptor_id)}]</b> принял твой вызов на смертельную дуэль (ставка <code>{bet:,} ₪</code>)!\n"
             f"Револьвер заряжен."
         )
-        asyncio.create_task(send_pvp_direct_notification(bot, challenger_id, acc_dm))
+        spawn_task(send_pvp_direct_notification(bot, challenger_id, acc_dm), name="pvp_notify_rr_accepted")
 
     return True, "✅ Дуэль началась!", game
 
@@ -1056,7 +1122,7 @@ async def decline_or_cancel_rr_challenge(game_id: str, user_id: int, bot=None) -
         if game["state"] != "pending":
             if game["state"] == "accepting" and user_id == ch_id:
                 # Creator cancelled while acceptor transaction is in flight!
-                _cancelled_rr_games[game_id] = time.time()
+                _record_cancelled_rr(game_id)
                 game["finished"] = True
                 game["state"] = "cancelled"
                 game["cancel_requested"] = True
@@ -1069,7 +1135,7 @@ async def decline_or_cancel_rr_challenge(game_id: str, user_id: int, bot=None) -
                 return True, "❌ Вызов на дуэль отменен создателем."
             return False, "❌ Нельзя отменить уже начавшуюся дуэль."
 
-        _cancelled_rr_games[game_id] = time.time()
+        _record_cancelled_rr(game_id)
         game["finished"] = True
         game["state"] = "cancelled"
         game["finished_ts"] = time.time()
@@ -1087,7 +1153,7 @@ async def decline_or_cancel_rr_challenge(game_id: str, user_id: int, bot=None) -
                 f"⚔️ <b>ВЫЗОВ В РУССКУЮ РУЛЕТКУ ОТКЛОНЕН</b>\n\n"
                 f"Анон [{get_anon_id(user_id)}] отклонил твой вызов на дуэль."
             )
-            asyncio.create_task(send_pvp_direct_notification(bot, ch_id, dec_dm))
+            spawn_task(send_pvp_direct_notification(bot, ch_id, dec_dm), name="pvp_notify_rr_declined")
         return True, f"❌ Вызов на дуэль отклонен Аноном [{get_anon_id(user_id)}]."
 
 
@@ -1314,11 +1380,11 @@ async def _finish_rr_game(
             )
 
         if winner_id:
-            asyncio.create_task(send_pvp_direct_notification(bot, winner_id, win_notify_text))
+            spawn_task(send_pvp_direct_notification(bot, winner_id, win_notify_text), name="pvp_notify_rr_win")
         if loser_id:
-            asyncio.create_task(send_pvp_direct_notification(bot, loser_id, lose_notify_text))
+            spawn_task(send_pvp_direct_notification(bot, loser_id, lose_notify_text), name="pvp_notify_rr_lose")
 
-        asyncio.create_task(broadcast_game_announcement(bot, board_id, announcement))
+        spawn_task(broadcast_game_announcement(bot, board_id, announcement), name="rr_bcast_finish")
 
     return True, "Дуэль завершена.", game
 
@@ -1331,12 +1397,14 @@ async def rr_watchdog_step(bot=None):
     """
     Single iteration step of background watchdog checking expired turns,
     updating countdowns dynamically, cleaning expired/muted challenges, and preventing RAM leaks.
+    Snapshots under rr_lock and performs all DB I/O strictly outside rr_lock.
     """
     now = time.time()
     expired_games = []
     expired_pending = []
     muted_pending = []
     live_tick_games = []
+    pending_snapshots = []
 
     async with rr_lock:
         for gid, game in list(active_rr_games.items()):
@@ -1360,18 +1428,29 @@ async def rr_watchdog_step(bot=None):
                         game["last_tick_ts"] = now
                         live_tick_games.append(gid)
             elif game["state"] == "pending":
-                ch_id = game["challenger_id"]
-                tgt_id = game.get("target_id")
-                # Check if challenger was muted during waiting
-                try:
-                    db = await get_pool()
-                    from common.database import is_shadow_muted as check_db_shadow_muted
-                    from common.bot_helpers import check_user_is_muted
-                    is_ch_muted = await check_db_shadow_muted(ch_id, game.get("board_id", "b"), db=db) or await check_user_is_muted(db, ch_id, game.get("board_id", "b"))
-                except Exception:
-                    is_ch_muted = False
+                pending_snapshots.append((
+                    gid,
+                    game["challenger_id"],
+                    game.get("target_id"),
+                    game.get("board_id", "b"),
+                    game.get("created_ts", now),
+                    bool(game.get("escrowed")),
+                    game.get("bet", 0),
+                ))
 
-                if is_ch_muted:
+    for gid, ch_id, tgt_id, b_id, created_ts, escrowed, bet in pending_snapshots:
+        try:
+            db = await get_pool()
+            from common.database import is_shadow_muted as check_db_shadow_muted
+            from common.bot_helpers import check_user_is_muted
+            is_ch_muted = await check_db_shadow_muted(ch_id, b_id, db=db) or await check_user_is_muted(db, ch_id, b_id)
+        except Exception:
+            is_ch_muted = False
+
+        if is_ch_muted:
+            async with rr_lock:
+                game = active_rr_games.get(gid)
+                if game and game.get("state") == "pending" and not game.get("finished"):
                     game["finished"] = True
                     game["state"] = "cancelled"
                     game["finished_ts"] = now
@@ -1380,29 +1459,34 @@ async def rr_watchdog_step(bot=None):
                     if tgt_id and user_active_rr_game.get(tgt_id) == gid:
                         user_active_rr_game.pop(tgt_id, None)
                     muted_pending.append(gid)
-                elif now > (game["created_ts"] + RR_CHALLENGE_TIMEOUT_SEC):
-                    # Expire unaccepted challenge
+        elif now > (created_ts + RR_CHALLENGE_TIMEOUT_SEC):
+            should_refund = False
+            async with rr_lock:
+                game = active_rr_games.get(gid)
+                if game and game.get("state") == "pending" and not game.get("finished"):
                     game["finished"] = True
                     game["state"] = "expired"
                     game["finished_ts"] = now
-                    if game.get("escrowed") and ch_id and game.get("bet", 0) > 0:
-                        try:
-                            db_inst = await get_pool()
-                            async with db_lock:
-                                async with db_transaction(db_inst):
-                                    await add_user_global_balance(db_inst, ch_id, game.get("board_id", "b"), game["bet"])
-                                    await record_user_transaction(db_inst, ch_id, game["bet"], 'rr_pvp', f'Возврат ставки: таймаут вызова #{gid}')
-                        except Exception as ex_ref:
-                            logger.error(f"[RR] timeout refund error: {ex_ref}")
+                    should_refund = bool(game.get("escrowed") and ch_id and bet > 0)
                     if user_active_rr_game.get(ch_id) == gid:
                         user_active_rr_game.pop(ch_id, None)
                     if tgt_id and user_active_rr_game.get(tgt_id) == gid:
                         user_active_rr_game.pop(tgt_id, None)
                     expired_pending.append(gid)
+            if should_refund:
+                try:
+                    db_inst = await get_pool()
+                    async with db_lock:
+                        async with db_transaction(db_inst):
+                            await add_user_global_balance(db_inst, ch_id, b_id, bet)
+                            await record_user_transaction(db_inst, ch_id, bet, 'rr_pvp', f'Возврат ставки: таймаут вызова #{gid}')
+                except Exception as ex_ref:
+                    logger.error(f"[RR] timeout refund error: {ex_ref}")
 
     # 1. Update live countdown timer in playing games for BOTH players
     for gid in live_tick_games:
-        game = active_rr_games.get(gid)
+        async with rr_lock:
+            game = active_rr_games.get(gid)
         if not game or game.get("finished"):
             continue
         if bot:
@@ -1410,18 +1494,20 @@ async def rr_watchdog_step(bot=None):
 
     # 2. Finish expired turn games (timeout forfeit) for BOTH players
     for gid in expired_games:
-        game = active_rr_games.get(gid)
-        if not game or game.get("finished"):
-            continue
-        loser_id = game["turn"]
-        winner_id = game["acceptor_id"] if loser_id == game["challenger_id"] else game["challenger_id"]
+        async with rr_lock:
+            game = active_rr_games.get(gid)
+            if not game or game.get("finished"):
+                continue
+            loser_id = game["turn"]
+            winner_id = game["acceptor_id"] if loser_id == game["challenger_id"] else game["challenger_id"]
         _, _, fin_game = await _finish_rr_game(gid, winner_id, loser_id, reason="timeout", bot=bot)
         if bot and fin_game:
             await sync_rr_screens(bot, fin_game)
 
     # 3. Clean and edit expired pending challenges
     for gid in expired_pending:
-        game = active_rr_games.get(gid)
+        async with rr_lock:
+            game = active_rr_games.get(gid)
         if not game:
             continue
         expired_text = (
@@ -1525,8 +1611,11 @@ async def cmd_rr_shorthand(message: types.Message, board_id: str | None = None, 
         return
     amt = m.group(1)
     rest = m.group(2)
-    message.text = f"/rr {amt}" + (f" {rest}" if rest else "")
-    return await cmd_russian_roulette(message, board_id=board_id, stream=stream)
+    new_text = f"/rr {amt}" + (f" {rest}" if rest else "")
+    cloned = message.model_copy(update={"text": new_text}) if hasattr(message, "model_copy") else message
+    if not hasattr(message, "model_copy"):
+        cloned.text = new_text
+    return await cmd_russian_roulette(cloned, board_id=board_id, stream=stream)
 
 
 @rr_router.message(Command("duel_rr", "rr", "roulette_pvp", "pvp_roulette", "рулетка_пвп", "дуэль_рулетка", ignore_case=True, ignore_mention=True))
@@ -1538,8 +1627,7 @@ async def cmd_russian_roulette(message: types.Message, board_id: str | None = No
     - /rr decline : Declines/cancels active challenge
     - /rr help : Shows help rules
     """
-    if not board_id:
-        board_id = "b"
+    board_id = _resolve_rr_board_id(board_id)
 
     user_id = message.from_user.id
     args = (message.text or message.caption or "").split()[1:]
@@ -1569,7 +1657,7 @@ async def cmd_russian_roulette(message: types.Message, board_id: str | None = No
     db = await get_pool()
     from common.database import is_shadow_muted as check_db_shadow_muted
     from common.bot_helpers import check_user_is_muted
-    if await check_db_shadow_muted(user_id, board_id) or await check_user_is_muted(db, user_id, board_id):
+    if await check_db_shadow_muted(user_id, board_id, db=db) or await check_user_is_muted(db, user_id, board_id):
         await message.answer("🔇 Замученным нельзя играть в Русскую Рулетку.")
         return
 
@@ -1600,7 +1688,7 @@ async def cmd_russian_roulette(message: types.Message, board_id: str | None = No
         found_gid = None
         async with rr_lock:
             for gid, g in list(active_rr_games.items()):
-                if g["board_id"] == board_id and g["state"] == "pending":
+                if g["board_id"] == board_id and g["state"] == "pending" and g.get("challenger_id") != user_id:
                     if g.get("target_id") is None or g["target_id"] == user_id:
                         found_gid = gid
                         break
@@ -1646,10 +1734,10 @@ async def cmd_russian_roulette(message: types.Message, board_id: str | None = No
     if target_id == user_id:
         target_id = None
 
-    if not args or not (args[0].isdigit() or args[0].lower() in ("all", "вабанк", "ва-банк", "всё", "все")):
-        db = await get_pool()
-        async with db_lock:
-            balance = await get_user_global_balance(db, user_id)
+    async with db_lock:
+        balance = await get_user_global_balance(db, user_id)
+    bet = _parse_rr_bet_arg(args[0], balance) if args else None
+    if bet is None:
         default_bet = 100 if balance >= 100 else (50 if balance >= 50 else MIN_RR_BET)
         lobby_text = format_rr_lobby_message(balance=int(balance), bet=default_bet, target_id=target_id)
         lobby_kb = get_rr_lobby_keyboard(bet=default_bet, balance=int(balance), target_id=target_id)
@@ -1665,20 +1753,6 @@ async def cmd_russian_roulette(message: types.Message, board_id: str | None = No
         if not sent:
             await message.answer(lobby_text, reply_markup=lobby_kb, parse_mode="HTML")
         return
-
-    # CREATE CHALLENGE
-    raw_arg = args[0].lower().replace("к", "000").replace("k", "000").replace("м", "000000").replace("m", "000000")
-    if raw_arg in ("all", "вабанк", "ва-банк", "всё", "все"):
-        db = await get_pool()
-        async with db_lock:
-            balance = await get_user_global_balance(db, user_id)
-        bet = int(balance)
-    else:
-        try:
-            bet = int(raw_arg)
-        except ValueError:
-            await message.answer("❌ Неверная сумма ставки. Пример: <code>/rr 500</code>", parse_mode="HTML")
-            return
 
     ok, err_text, game_id = await create_rr_challenge(board_id, user_id, bet, target_id=target_id)
     if not ok:
@@ -1731,19 +1805,18 @@ async def cmd_russian_roulette(message: types.Message, board_id: str | None = No
             )
         except Exception:
             pass
-    import asyncio
-    asyncio.create_task(_do_broadcast())
+    spawn_task(_do_broadcast(), name=f"rr_bcast_{game_id}")
     # Пуш-уведомление об открытом столе рулетки в ЛС (только при открытом вызове)
     if target_id is None:
         try:
             from event_push_engine import push_rr_open
-            asyncio.create_task(push_rr_open(
+            spawn_task(push_rr_open(
                 bot=message.bot,
                 board_id=board_id,
                 challenger_anon_id=get_anon_id(user_id),
                 bet=bet,
                 exclude_uid=user_id,
-            ))
+            ), name=f"rr_push_open_{game_id}")
         except Exception:
             pass
 
@@ -1754,80 +1827,106 @@ async def cmd_russian_roulette(message: types.Message, board_id: str | None = No
 @rr_router.callback_query(F.data.startswith("rr:lobby:"))
 async def cb_rr_lobby(callback: types.CallbackQuery, board_id: str | None = None):
     """Updates selected bet preset in Russian Roulette lobby."""
-    parts = callback.data.split(":")
+    parts = (callback.data or "").split(":")
     user_id = callback.from_user.id
-    target_id = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() and int(parts[3]) > 0 else None
+    target_id = int(parts[3]) if len(parts) > 3 and _is_ascii_digits(parts[3]) and int(parts[3]) > 0 else None
 
     db = await get_pool()
     async with db_lock:
         balance = await get_user_global_balance(db, user_id)
 
+    # Extract currently selected bet from existing lobby button (rr:create:<bet>:<target>) when scaling half/double
+    current_bet = 100
+    msg_obj = callback.message if isinstance(callback.message, types.Message) else None
+    rm = getattr(msg_obj, "reply_markup", None) if msg_obj else None
+    if rm and getattr(rm, "inline_keyboard", None):
+        for row in rm.inline_keyboard:
+            for btn in row:
+                cb_d = getattr(btn, "callback_data", "") or ""
+                if cb_d.startswith("rr:create:"):
+                    c_parts = cb_d.split(":")
+                    if len(c_parts) > 2 and _is_ascii_digits(c_parts[2]):
+                        current_bet = int(c_parts[2])
+                    break
+
     bet_str = parts[2] if len(parts) > 2 else "100"
-    if bet_str.isdigit():
+    if _is_ascii_digits(bet_str):
         bet = int(bet_str)
     elif bet_str == "half":
-        bet = max(MIN_RR_BET, 100 // 2)
+        bet = max(MIN_RR_BET, current_bet // 2)
     elif bet_str == "double":
-        bet = 200
+        bet = current_bet * 2
     elif bet_str == "max":
         bet = int(balance)
     else:
-        bet = 100
+        bet = current_bet
 
     bet = max(MIN_RR_BET, min(MAX_RR_BET, min(int(balance), bet) if balance >= MIN_RR_BET else MIN_RR_BET))
 
     text = format_rr_lobby_message(balance=int(balance), bet=bet, target_id=target_id)
     kb = get_rr_lobby_keyboard(bet=bet, balance=int(balance), target_id=target_id)
-    try:
-        await callback.message.edit_caption(caption=text, reply_markup=kb, parse_mode="HTML")
-    except Exception:
+    if msg_obj:
         try:
-            await callback.message.edit_text(text=text, reply_markup=kb, parse_mode="HTML")
+            await msg_obj.edit_caption(caption=text, reply_markup=kb, parse_mode="HTML")
         except Exception:
-            pass
-    await callback.answer()
+            try:
+                await msg_obj.edit_text(text=text, reply_markup=kb, parse_mode="HTML")
+            except Exception:
+                pass
+    await safe_callback_answer(callback)
 
 
 @rr_router.callback_query(F.data.startswith("rr:create:"))
 async def cb_rr_create(callback: types.CallbackQuery, board_id: str | None = None):
     """Creates challenge from Russian Roulette lobby button."""
-    if not board_id:
-        board_id = getattr(callback.message.chat, 'id', 'b')
-        board_id = str(board_id)
+    board_id = _resolve_rr_board_id(board_id)
 
-    parts = callback.data.split(":")
+    parts = (callback.data or "").split(":")
     user_id = callback.from_user.id
-    bet = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 100
-    target_id = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() and int(parts[3]) > 0 else None
+    bet = int(parts[2]) if len(parts) > 2 and _is_ascii_digits(parts[2]) else 100
+    target_id = int(parts[3]) if len(parts) > 3 and _is_ascii_digits(parts[3]) and int(parts[3]) > 0 else None
 
     ok, err_text, game_id = await create_rr_challenge(board_id, user_id, bet, target_id=target_id)
     if not ok:
-        await callback.answer(err_text, show_alert=True)
+        await safe_callback_answer(callback, _strip_html(err_text), show_alert=True)
         return
 
-    await callback.answer("💀 Вызов на Русскую Рулетку создан!")
-    game = active_rr_games[game_id]
+    await safe_callback_answer(callback, "💀 Вызов на Русскую Рулетку создан!")
+    async with rr_lock:
+        game = active_rr_games.get(game_id)
+    if not game:
+        return
     card_text = format_rr_challenge_message(game)
     kb = get_rr_challenge_keyboard(game_id, bet)
 
+    msg_obj = callback.message if isinstance(callback.message, types.Message) else None
     sent = None
-    try:
-        sent = await callback.message.edit_caption(caption=card_text, reply_markup=kb, parse_mode="HTML")
-    except Exception:
+    if msg_obj:
         try:
-            sent = await callback.message.edit_text(text=card_text, reply_markup=kb, parse_mode="HTML")
+            res = await msg_obj.edit_caption(caption=card_text, reply_markup=kb, parse_mode="HTML")
+            if res and not isinstance(res, bool) and hasattr(res, "chat") and hasattr(res, "message_id"):
+                sent = res
+            elif res is True:
+                sent = msg_obj
         except Exception:
-            from banner_manager import send_banner_message
-            sent = await send_banner_message(
-                bot=callback.bot,
-                chat_id=callback.message.chat.id,
-                caption=card_text,
-                reply_markup=kb,
-                category="russian_roulette",
-                parse_mode="HTML"
-            )
-            if not sent:
-                sent = await callback.message.answer(card_text, reply_markup=kb, parse_mode="HTML")
+            try:
+                res = await msg_obj.edit_text(text=card_text, reply_markup=kb, parse_mode="HTML")
+                if res and not isinstance(res, bool) and hasattr(res, "chat") and hasattr(res, "message_id"):
+                    sent = res
+                elif res is True:
+                    sent = msg_obj
+            except Exception:
+                from banner_manager import send_banner_message
+                sent = await send_banner_message(
+                    bot=callback.bot,
+                    chat_id=msg_obj.chat.id,
+                    caption=card_text,
+                    reply_markup=kb,
+                    category="russian_roulette",
+                    parse_mode="HTML"
+                )
+                if not sent:
+                    sent = await msg_obj.answer(card_text, reply_markup=kb, parse_mode="HTML")
 
     if sent:
         async with rr_lock:
@@ -1860,15 +1959,14 @@ async def cb_rr_create(callback: types.CallbackQuery, board_id: str | None = Non
             )
         except Exception:
             pass
-    import asyncio
-    asyncio.create_task(_do_broadcast())
+    spawn_task(_do_broadcast(), name=f"rr_bcast_cb_{game_id}")
 
 @rr_router.callback_query(F.data.startswith("rr_accept:"))
 async def cb_rr_accept(callback: types.CallbackQuery, board_id: str | None = None):
     """Callback when a player accepts the Russian Roulette challenge."""
-    parts = callback.data.split(":")
-    if len(parts) < 2:
-        await callback.answer("Ошибка данных", show_alert=True)
+    parts = (callback.data or "").split(":")
+    if len(parts) < 2 or not parts[1]:
+        await safe_callback_answer(callback, "Ошибка данных", show_alert=True)
         return
 
     game_id = parts[1]
@@ -1877,63 +1975,67 @@ async def cb_rr_accept(callback: types.CallbackQuery, board_id: str | None = Non
     ok, msg, game = await accept_rr_challenge(game_id, user_id, bot=callback.bot)
     if not ok:
         runtime_logger.warning(f"[RR] accept FAILED gid={game_id} uid={user_id}: {msg}")
-        await callback.answer(msg, show_alert=True)
+        await safe_callback_answer(callback, _strip_html(msg), show_alert=True)
         return
 
     # Transition screens: neutralize old cards & send fresh interactive game banner down to chat
-    opp_chat_id = callback.message.chat.id if callback.message else None
-    opp_msg_id = callback.message.message_id if callback.message else None
+    msg_obj = callback.message if isinstance(callback.message, types.Message) else None
+    opp_chat_id = msg_obj.chat.id if msg_obj else None
+    opp_msg_id = msg_obj.message_id if msg_obj else None
     await start_active_rr_game_screens(
         bot=callback.bot,
         game=game,
         opponent_chat_id=opp_chat_id,
         opponent_msg_id=opp_msg_id
     )
-    await callback.answer("⚔️ Дуэль началась! Стреляй, если твой ход!", show_alert=False)
+    await safe_callback_answer(callback, "⚔️ Дуэль началась! Стреляй, если твой ход!", show_alert=False)
 
 
 @rr_router.callback_query(F.data.startswith("rr_decline:"))
 async def cb_rr_decline(callback: types.CallbackQuery):
     """Callback when challenge is declined or cancelled."""
-    parts = callback.data.split(":")
-    if len(parts) < 2:
-        await callback.answer("Ошибка данных", show_alert=True)
+    parts = (callback.data or "").split(":")
+    if len(parts) < 2 or not parts[1]:
+        await safe_callback_answer(callback, "Ошибка данных", show_alert=True)
         return
 
     game_id = parts[1]
     user_id = callback.from_user.id
 
-    game = active_rr_games.get(game_id)
-    bcast_msgs = list(game.get("broadcast_msgs", [])) if game else []
+    async with rr_lock:
+        game = active_rr_games.get(game_id)
+        bcast_msgs = list(game.get("broadcast_msgs", [])) if game else []
 
     ok, res_text = await decline_or_cancel_rr_challenge(game_id, user_id, bot=callback.bot)
     if not ok:
-        await callback.answer(res_text, show_alert=True)
+        await safe_callback_answer(callback, _strip_html(res_text), show_alert=True)
         return
 
     cancel_text = f"⚔️ <b>{res_text}</b>"
-    await safe_edit_callback_message(callback, cancel_text, reply_markup=None)
+    msg_obj = callback.message if isinstance(callback.message, types.Message) else None
+    if msg_obj:
+        await safe_edit_callback_message(callback, cancel_text, reply_markup=None)
 
     for chat_id, msg_id in bcast_msgs:
-        if callback.message and chat_id == callback.message.chat.id and msg_id == callback.message.message_id:
+        if msg_obj and chat_id == msg_obj.chat.id and msg_id == msg_obj.message_id:
             continue
         await safe_edit_rr_message(callback.bot, chat_id, msg_id, cancel_text, reply_markup=None)
 
-    await callback.answer(res_text)
+    await safe_callback_answer(callback, _strip_html(res_text))
 
 
 @rr_router.callback_query(F.data.startswith("rr_wait:"))
 async def cb_rr_wait(callback: types.CallbackQuery):
     """Alert when player taps wait button out of their turn."""
-    await callback.answer("⏳ Сейчас не твой ход! Соперник держит револьвер у виска.", show_alert=True)
+    await safe_callback_answer(callback, "⏳ Сейчас не твой ход! Соперник держит револьвер у виска.", show_alert=True)
 
 
 @rr_router.callback_query(F.data.startswith("rr_shoot:"))
 async def cb_rr_shoot(callback: types.CallbackQuery):
     """Callback when player pulls the trigger."""
-    parts = callback.data.split(":")
-    if len(parts) < 2:
-        await callback.answer("Ошибка данных", show_alert=True)
+    parts = (callback.data or "").split(":")
+    if len(parts) < 2 or not parts[1]:
+        await safe_callback_answer(callback, "Ошибка данных", show_alert=True)
         return
 
     game_id = parts[1]
@@ -1941,14 +2043,14 @@ async def cb_rr_shoot(callback: types.CallbackQuery):
 
     ok, action_text, game = await pull_rr_trigger(game_id, user_id, bot=callback.bot)
     if not ok:
-        await callback.answer(action_text, show_alert=True)
+        await safe_callback_answer(callback, _strip_html(action_text), show_alert=True)
         return
 
     is_finished = game.get("finished", False)
     if is_finished:
-        await callback.answer("💥 ВЫСТРЕЛ!", show_alert=True)
+        await safe_callback_answer(callback, "💥 ВЫСТРЕЛ!", show_alert=True)
     else:
-        await callback.answer("💨 ЩЁЛК! Пустая камора!")
+        await safe_callback_answer(callback, "💨 ЩЁЛК! Пустая камора!")
 
     await sync_rr_screens(callback.bot, game, last_action_text=action_text)
 
@@ -1956,9 +2058,9 @@ async def cb_rr_shoot(callback: types.CallbackQuery):
 @rr_router.callback_query(F.data.startswith("rr_surrender:"))
 async def cb_rr_surrender(callback: types.CallbackQuery):
     """Callback when player voluntarily surrenders."""
-    parts = callback.data.split(":")
-    if len(parts) < 2:
-        await callback.answer("Ошибка данных", show_alert=True)
+    parts = (callback.data or "").split(":")
+    if len(parts) < 2 or not parts[1]:
+        await safe_callback_answer(callback, "Ошибка данных", show_alert=True)
         return
 
     game_id = parts[1]
@@ -1966,24 +2068,25 @@ async def cb_rr_surrender(callback: types.CallbackQuery):
 
     ok, res_text, game = await surrender_rr_game(game_id, user_id, bot=callback.bot)
     if not ok:
-        await callback.answer(res_text, show_alert=True)
+        await safe_callback_answer(callback, _strip_html(res_text), show_alert=True)
         return
 
-    await callback.answer("🏳️ Ты сдался и получаешь мут на 30 минут!", show_alert=True)
+    await safe_callback_answer(callback, "🏳️ Ты сдался и получаешь мут на 30 минут!", show_alert=True)
     await sync_rr_screens(callback.bot, game)
 
 
 @rr_router.callback_query(F.data.startswith("rr_refresh:"))
 async def cb_rr_refresh(callback: types.CallbackQuery):
     """Refreshes remaining turn time and duel status."""
-    parts = callback.data.split(":")
-    if len(parts) < 2:
-        await callback.answer("Ошибка", show_alert=False)
+    parts = (callback.data or "").split(":")
+    if len(parts) < 2 or not parts[1]:
+        await safe_callback_answer(callback, "Ошибка", show_alert=False)
         return
     game_id = parts[1]
-    game = active_rr_games.get(game_id)
+    async with rr_lock:
+        game = active_rr_games.get(game_id)
     if not game:
-        await callback.answer("Дуэль завершена", show_alert=False)
+        await safe_callback_answer(callback, "Дуэль завершена", show_alert=False)
         return
 
     p1 = game.get("challenger_id")
@@ -1997,20 +2100,21 @@ async def cb_rr_refresh(callback: types.CallbackQuery):
     turn_anon = get_anon_id(turn) if turn else None
     is_my_turn = (callback.from_user.id == turn)
 
-    await safe_edit_callback_message(
-        callback,
-        text=format_rr_game_message(game),
-        reply_markup=get_rr_game_keyboard(
-            game_id,
-            is_finished=game.get("finished", False),
-            is_my_turn=is_my_turn,
-            is_shared_chat=is_shared,
-            turn_anon=turn_anon
+    if isinstance(callback.message, types.Message):
+        await safe_edit_callback_message(
+            callback,
+            text=format_rr_game_message(game),
+            reply_markup=get_rr_game_keyboard(
+                game_id,
+                is_finished=game.get("finished", False),
+                is_my_turn=is_my_turn,
+                is_shared_chat=is_shared,
+                turn_anon=turn_anon
+            )
         )
-    )
     rem = max(0, int(game.get("turn_deadline_ts", 0) - time.time()))
     turn_str = "Твой ход!" if is_my_turn else f"Ход: [{turn_anon}]"
-    await callback.answer(f"⏳ Осталось: {rem}с ({turn_str})", show_alert=False)
+    await safe_callback_answer(callback, f"⏳ Осталось: {rem}с ({turn_str})", show_alert=False)
 
 
 cmd_duel_rr = cmd_russian_roulette

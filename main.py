@@ -184,7 +184,6 @@ from text_assets import (
     ANIME_CMD_SUCCESS_PHRASES, ANIME_CMD_SUCCESS_PHRASES_EN, ANIME_CMD_SUCCESS_PHRASES_JP,
     FAP_SUCCESS_PHRASES, FAP_SUCCESS_PHRASES_EN, FAP_SUCCESS_PHRASES_JP,
     GATARI_SUCCESS_PHRASES, GATARI_SUCCESS_PHRASES_EN, GATARI_SUCCESS_PHRASES_JP,
-    LOLI_SUCCESS_PHRASES, LOLI_SUCCESS_PHRASES_EN, LOLI_SUCCESS_PHRASES_JP,
     FURRY_SUCCESS_PHRASES, FURRY_SUCCESS_PHRASES_EN, FURRY_SUCCESS_PHRASES_JP,
     DEANON_COOLDOWN_PHRASES,
     MOTIVATIONAL_MESSAGES, MOTIVATIONAL_MESSAGES_EN, MOTIVATIONAL_MESSAGES_JP,
@@ -282,7 +281,7 @@ from help_text import (
 )
 from japanese_translator import (
     anime_transform, get_monogatari_image,
-    get_nsfw_anime_image, get_loli_image, get_furry_image, get_event_anime_images, classify_media_url,
+    get_nsfw_anime_image, get_furry_image, get_event_anime_images, classify_media_url,
     get_random_anime_image, init_anime_dedup_cache
 )
 from summarize import summarize_text_with_hf, create_telegraph_page_async, is_gemini_service_refusal
@@ -334,25 +333,6 @@ ANIME_COMMAND_MAP = {
     "Monogatari": get_monogatari_image,
     "MONOGATARI": get_monogatari_image,
     "Gatari": get_monogatari_image,
-    "loli": get_loli_image,
-    "lolicon": get_loli_image,
-    "lolis": get_loli_image,
-    "Loli": get_loli_image,
-    "Lolicon": get_loli_image,
-    "Lolis": get_loli_image,
-    "LOLI": get_loli_image,
-    "LOLICON": get_loli_image,
-    "LOLIS": get_loli_image,
-    "lol1": get_loli_image,
-    "lolico": get_loli_image,
-    "Lol1": get_loli_image,
-    "Lolico": get_loli_image,
-    "LOL1": get_loli_image,
-    "LOLICO": get_loli_image,
-    "лоли": get_loli_image,
-    "лоликон": get_loli_image,
-    "дщдш": get_loli_image,
-    "дщдшсщт": get_loli_image,
     "furry": get_furry_image,
     "Furry": get_furry_image,
     "FURRY": get_furry_image,
@@ -3262,13 +3242,39 @@ class NewPostParams:
 
 
 class ModeTransformer:
-    def __init__(self, content: dict, board_id: str):
+    _RE_HTML_TAG_OR_SPACE = re.compile(r'(<[^>]+>|\s+)')
+    _RE_HTML_TAG_NAME = re.compile(r'^<\s*(/?)\s*([a-zA-Z0-9_-]+)(?:\s|>|$)')
+    _RE_SAFE_HTML_TAG = re.compile(
+        r'(</?(?:b|i|u|s|code|pre|blockquote|tg-spoiler|tg-emoji|em|strong)\b[^>]*>|'
+        r'<\s*a\s+[^>]*href=["\'](?:https?://|tg://)[^"\']+["\'][^>]*>|'
+        r'</\s*a\s*>)',
+        flags=re.IGNORECASE,
+    )
+    _RE_URL_TOKEN = re.compile(r'(?:https?://|tg://|www\.)', re.IGNORECASE)
+    _RE_ENTITY_ONLY = re.compile(r'^(?:&[a-zA-Z0-9#]+;)+$')
+    _RE_ENTITY_SPLIT = re.compile(r'(&[a-zA-Z0-9#]+;)')
+    _RE_NUMBER_TOKEN = re.compile(r'^[#₽₪$€£¥+-]*\d[\d.,:/+%-]*[₽₪$€£¥%]*$')
+    _PROTECTED_HTML_TAGS = frozenset({'a', 'code', 'pre'})
+
+    def __init__(
+        self,
+        content: dict,
+        board_id: str,
+        *,
+        is_system_message: bool = False,
+        is_game: bool = False,
+        is_newspaper: bool = False,
+    ):
         self.content = content
         self.board_id = board_id
         self.b_data = board_data[board_id]
         self.modified_content = content.copy()
+        self.is_system_message = bool(is_system_message or self.modified_content.get('is_system_message'))
+        self.is_game = bool(is_game or self.modified_content.get('is_game'))
+        self.is_newspaper = bool(is_newspaper or self.modified_content.get('is_newspaper'))
         self.active_mode_key = next((mode for mode in MODE_FLAGS if self.b_data.get(mode)), None)
         self.text_key = None
+        self.raw_text = ""
         self.plain_text = ""
         self.allow_visual = False
 
@@ -3300,6 +3306,103 @@ class ModeTransformer:
         else:
             self.header = f"Пост /{self.board_id}/"
 
+    def _is_protected_post(
+        self,
+        is_system_message: bool = False,
+        is_game: bool = False,
+        is_newspaper: bool = False,
+    ) -> bool:
+        return bool(
+            is_system_message
+            or is_game
+            or is_newspaper
+            or self.is_system_message
+            or self.is_game
+            or self.is_newspaper
+            or self.modified_content.get('is_system_message')
+            or self.modified_content.get('is_game')
+            or self.modified_content.get('is_newspaper')
+        )
+
+    @classmethod
+    def _is_protected_suka_token(cls, token: str) -> bool:
+        if not token or token.isspace():
+            return True
+        if token.startswith('<') and token.endswith('>'):
+            return True
+        if cls._RE_ENTITY_ONLY.fullmatch(token):
+            return True
+        if cls._RE_URL_TOKEN.search(token):
+            return True
+        core_left = token.lstrip('([{"\'«„“—–-')
+        if (
+            core_left.startswith('>>')
+            or core_left.startswith('&gt;&gt;')
+            or core_left.startswith('@')
+            or core_left.startswith('/')
+        ):
+            return True
+        num_core = token.strip('()[]{}"\'«»„“.,!?;:—–-')
+        if not num_core or cls._RE_NUMBER_TOKEN.fullmatch(num_core) or any(ch.isdigit() for ch in num_core):
+            return True
+        return False
+
+    @classmethod
+    def _suka_blyat_transform(cls, text: str) -> str:
+        if not text:
+            return text
+        parts = cls._RE_HTML_TAG_OR_SPACE.split(text)
+        protected_depth: dict[str, int] = {}
+        out: list[str] = []
+        for part in parts:
+            if not part:
+                continue
+            if part.startswith('<') and part.endswith('>'):
+                tag_match = cls._RE_HTML_TAG_NAME.match(part)
+                if tag_match:
+                    is_close = bool(tag_match.group(1))
+                    tag_name = tag_match.group(2).lower()
+                    if tag_name in cls._PROTECTED_HTML_TAGS:
+                        if is_close:
+                            protected_depth[tag_name] = max(0, protected_depth.get(tag_name, 0) - 1)
+                        elif not part.rstrip().endswith('/>'):
+                            protected_depth[tag_name] = protected_depth.get(tag_name, 0) + 1
+                out.append(part)
+                continue
+            if part.isspace() or any(depth > 0 for depth in protected_depth.values()):
+                out.append(part)
+                continue
+            if cls._is_protected_suka_token(part):
+                out.append(part)
+                continue
+            if random.random() < 0.3:
+                out.append(random.choice(MAT_WORDS))
+            else:
+                out.append(part)
+        return ''.join(out)
+
+    @classmethod
+    def _transform_anime_preserving_html(cls, text: str, transform_fn) -> str:
+        if not text:
+            return text
+        parts = cls._RE_SAFE_HTML_TAG.split(text)
+        out: list[str] = []
+        for part in parts:
+            if not part:
+                continue
+            if cls._RE_SAFE_HTML_TAG.fullmatch(part):
+                out.append(part)
+                continue
+            sub_parts = cls._RE_ENTITY_SPLIT.split(part)
+            for sub in sub_parts:
+                if not sub:
+                    continue
+                if cls._RE_ENTITY_SPLIT.fullmatch(sub):
+                    out.append(sub)
+                else:
+                    out.append(escape_html(transform_fn(sub)))
+        return ''.join(out)
+
     def _check_active_mode(self) -> bool:
         return any(self.b_data.get(mode) for mode in MODE_FLAGS)
 
@@ -3307,7 +3410,8 @@ class ModeTransformer:
         self.text_key = ('text' if 'text' in self.modified_content and self.modified_content['text'] else ('caption' if 'caption' in self.modified_content and self.modified_content['caption'] else None))
         if not self.text_key:
             return False
-        self.plain_text = clean_html_tags(self.modified_content.get(self.text_key, '')) or ""
+        self.raw_text = self.modified_content.get(self.text_key, '') or ""
+        self.plain_text = clean_html_tags(self.raw_text) or ""
 
         # Extract reply_to from text if not already identified
         if not self.reply_to_post and self.plain_text:
@@ -3385,24 +3489,25 @@ class ModeTransformer:
 
     async def _apply_residual_modes(self):
         loop = asyncio.get_running_loop()
-        transformed_text = self.plain_text
+        transformed_text = self.raw_text
         if self.b_data.get('zaputin_mode'):
-            transformed_text = await loop.run_in_executor(None, zaputin_transform, transformed_text)
+            transformed_text = await loop.run_in_executor(None, zaputin_transform, self.plain_text)
         elif self.b_data.get('suka_blyat_mode'):
-            words = transformed_text.split()
-            for i in range(len(words)):
-                if random.random() < 0.3: words[i] = random.choice(MAT_WORDS)
-            transformed_text = ' '.join(words)
+            transformed_text = self._suka_blyat_transform(transformed_text)
         self.modified_content[self.text_key] = transformed_text
-        self.plain_text = transformed_text
+        self.plain_text = clean_html_tags(transformed_text) or ""
 
     async def _apply_anime_mode(self):
         loop = asyncio.get_running_loop()
         if self.b_data.get('anime_mode'):
             current_text = self.modified_content.get(self.text_key, '')
-            transformed_plain_text = await loop.run_in_executor(None, anime_transform, current_text)
-            transformed_plain_text = await _maybe_punch_up_text(transformed_plain_text, 'anime_mode', self.board_id)
-            self.modified_content[self.text_key] = escape_html(transformed_plain_text)
+            transformed_html = await loop.run_in_executor(
+                None,
+                self._transform_anime_preserving_html,
+                current_text,
+                anime_transform,
+            )
+            self.modified_content[self.text_key] = await _maybe_punch_up_text(transformed_html, 'anime_mode', self.board_id)
 
             if self.modified_content.get('type') == 'text' and random.random() < 0.33:
                 from japanese_translator import get_random_anime_image, get_monogatari_image
@@ -3431,7 +3536,19 @@ class ModeTransformer:
             if current_text:
                 self.modified_content[self.text_key] = await _maybe_punch_up_text(current_text, self.active_mode_key, self.board_id)
 
-    async def apply(self) -> dict:
+    async def apply(
+        self,
+        *,
+        is_system_message: bool = False,
+        is_game: bool = False,
+        is_newspaper: bool = False,
+    ) -> dict:
+        if self._is_protected_post(
+            is_system_message=is_system_message,
+            is_game=is_game,
+            is_newspaper=is_newspaper,
+        ):
+            return self.modified_content
         if not self._check_active_mode():
             return self.modified_content
         if not self._determine_text_key():
@@ -3449,13 +3566,26 @@ class ModeTransformer:
 
         return self.modified_content
 
-async def _apply_mode_transformations(content: dict, board_id: str) -> dict:
+async def _apply_mode_transformations(
+    content: dict,
+    board_id: str,
+    *,
+    is_system_message: bool = False,
+    is_game: bool = False,
+    is_newspaper: bool = False,
+) -> dict:
     """
     (ИСПРАВЛЕННАЯ ВЕРСИЯ 5.0)
     Унифицированный диспетчер трансформаций.
     Гарантирует Enterprise-логику: визуальные шаблоны только для текстовых постов.
     """
-    transformer = ModeTransformer(content, board_id)
+    transformer = ModeTransformer(
+        content,
+        board_id,
+        is_system_message=is_system_message,
+        is_game=is_game,
+        is_newspaper=is_newspaper,
+    )
     return await transformer.apply()
 
 async def admin_action_sync_worker():
@@ -19645,7 +19775,7 @@ class StackedAnimeHandler:
 
         final_caption = self._generate_caption(command_counts)
 
-        is_loli_cmd = 'loli' in command_counts
+        is_loli_cmd = False
         await _process_stacked_anime_command(
             message=self.message,
             board_id=self.board_id,
@@ -19773,7 +19903,6 @@ class StackedAnimeHandler:
         canonical_map = {
             **{k: 'fap' for k in ["fap", "hent", "hentai", "hentay", "nsfw", "ecchi", "ero", "FAP", "HENT", "HENTAI", "HENTAY", "NSFW", "ECCHI", "ERO"]},
             **{k: 'gatari' for k in ["gatari", "monogatari", "GATARI", "MONOGATARI"]},
-            **{k: 'loli' for k in ["loli", "lolicon", "lolis", "LOLI", "LOLICON", "LOLIS", "лоли", "лоликон", "дщдш", "дщдшсщт", "Лоли", "Лоликон", "ЛОЛИ", "ЛОЛИКОН"]},
             **{k: 'furry' for k in ["furry", "фурри", "furri", "Furry", "Фурри", "FURRY", "ФУРРИ", "Furri"]},
             **{k: 'waifu' for k in ["waifu", "вайфу", "art", "арт", "animepic", "анимепик", "Waifu", "Вайфу", "Art", "Арт", "Animepic", "WAIFU", "ВАЙФУ", "ART", "АРТ"]},
         }
@@ -19825,10 +19954,6 @@ class StackedAnimeHandler:
                 if self.lang == 'en': phrase_list = GATARI_SUCCESS_PHRASES_EN
                 elif self.lang == 'jp': phrase_list = GATARI_SUCCESS_PHRASES_JP
                 else: phrase_list = GATARI_SUCCESS_PHRASES
-            elif chosen_category == 'loli':
-                if self.lang == 'en': phrase_list = LOLI_SUCCESS_PHRASES_EN
-                elif self.lang == 'jp': phrase_list = LOLI_SUCCESS_PHRASES_JP
-                else: phrase_list = LOLI_SUCCESS_PHRASES
             elif chosen_category == 'furry':
                 if self.lang == 'en': phrase_list = FURRY_SUCCESS_PHRASES_EN
                 elif self.lang == 'jp': phrase_list = FURRY_SUCCESS_PHRASES_JP
@@ -19853,6 +19978,19 @@ async def handle_stacked_anime_commands(message: types.Message, board_id: str | 
 
     handler = StackedAnimeHandler(message, board_id, stream)
     await handler.process()
+
+@dp.message(F.text.regexp(r"(?i)^/(?:lolicon|lolis|lolico|loli|lol1|лоликон|лоли|дщдшсщт|дщдш)(?:@\w+)?\d*(?=\s|$)"))
+async def handle_disabled_loli_command(message: types.Message, board_id: str | None = None, stream: str = 'ru'):
+    """Refuse disabled /loli commands cleanly without fetching images or awarding rewards."""
+    runtime_logger.info("loli_command_blocked user_id=%s board_id=%s", getattr(message.from_user, "id", None), board_id)
+    try:
+        await message.delete()
+    except TelegramBadRequest:
+        pass
+    try:
+        await message.answer("⛔ Эта команда отключена правилами безопасности.", parse_mode="HTML")
+    except Exception as err:
+        runtime_logger.warning(f"Could not send disabled command notice: {err}")
 
 @dp.message(Command("debug_memory"))
 async def cmd_debug_memory(message: types.Message, board_id: str | None, stream: str = 'ru'):
@@ -22742,6 +22880,9 @@ async def _handle_quick_menu_admin(callback, lang: str):
     await callback.message.answer(msg_text, reply_markup=kb)
 
 async def _handle_quick_menu_anime(callback, board_id: str, action: str, lang: str):
+    if action == "loli":
+        await safe_callback_answer(callback, "⛔ Этот раздел отключён правилами безопасности.", show_alert=True)
+        return
     user_id = callback.from_user.id
     count = random.randint(1, 2)
     current_time = time.time()
@@ -22761,7 +22902,7 @@ async def _handle_quick_menu_anime(callback, board_id: str, action: str, lang: s
     user_hourly_image_count[user_id] += count
 
     fetcher_tasks = []
-    fetcher_func = ANIME_COMMAND_MAP["loli"] if action == "loli" else ANIME_COMMAND_MAP["fap"]
+    fetcher_func = ANIME_COMMAND_MAP["fap"]
     for _ in range(count):
         fetcher_tasks.append(fetcher_func)
 
@@ -23662,7 +23803,6 @@ def get_quick_menu_keyboard(board_id: str, stream: str = 'ru') -> InlineKeyboard
         btn_drop = "💸 Drop"
         btn_roll = "🎲 Roll 0-100"
         btn_hent = "🔞 Hentai"
-        btn_loli = "🍭 Loli"
         btn_rates = "📈 Rates"
         btn_stats = "📊 Stats"
         btn_personal = "⚙️ Settings"
@@ -23682,7 +23822,6 @@ def get_quick_menu_keyboard(board_id: str, stream: str = 'ru') -> InlineKeyboard
         btn_drop = "💸 ドロップ"
         btn_roll = "🎲 ロール"
         btn_hent = "🔞 ヘンタイ"
-        btn_loli = "🍭 ロリ"
         btn_rates = "📈 相場"
         btn_stats = "📊 統計"
         btn_personal = "⚙️ 設定"
@@ -23702,7 +23841,6 @@ def get_quick_menu_keyboard(board_id: str, stream: str = 'ru') -> InlineKeyboard
         btn_drop = "💸 Дроп шекелей"
         btn_roll = "🎲 Ролл 0-100"
         btn_hent = "🔞 Хентай"
-        btn_loli = "🍭 Лоли"
         btn_rates = "📈 Курсы валют"
         btn_stats = "📊 Статистика"
         btn_personal = "⚙️ Настройки"
@@ -23718,7 +23856,7 @@ def get_quick_menu_keyboard(board_id: str, stream: str = 'ru') -> InlineKeyboard
         [InlineKeyboardButton(text=btn_shop, callback_data="menu_shop"), InlineKeyboardButton(text=btn_inv, callback_data="menu_inv")],
         [InlineKeyboardButton(text=btn_profile, callback_data="menu_profile"), InlineKeyboardButton(text=btn_threads, callback_data="menu_threads")],
         [InlineKeyboardButton(text=btn_drop, callback_data="cas:menu:drop"), InlineKeyboardButton(text=btn_roll, callback_data="menu_roll")],
-        [InlineKeyboardButton(text=btn_hent, callback_data="menu_hent"), InlineKeyboardButton(text=btn_loli, callback_data="menu_loli")],
+        [InlineKeyboardButton(text=btn_hent, callback_data="menu_hent")],
         [InlineKeyboardButton(text=btn_rates, callback_data="menu_rates"), InlineKeyboardButton(text=btn_stats, callback_data="menu_stats")],
         [InlineKeyboardButton(text=btn_banners, callback_data="menu_banners"), InlineKeyboardButton(text=btn_token, callback_data="menu_token")],
         [InlineKeyboardButton(text=btn_personal, callback_data="menu_personal"), InlineKeyboardButton(text=btn_invite, callback_data="menu_invite")],
@@ -27541,244 +27679,20 @@ async def _process_loli_reward_and_risk(
     user_id: int,
     pic_count: int
 ) -> None:
-    """
-    Механика рулетки и наград за команду /loli (1-10 пикч) не чаще 1 раза в час:
-    - 1-2 пикчи: +15 ₪ (риск 0%)
-    - 3-5 пикч: +50 ₪ (риск 15%, штраф 30 ₪)
-    - 6-8 пикч: +120 ₪ (риск 30%, штраф 100 ₪)
-    - 9-10 пикч: +250 ₪ ДЖЕКПОТ (риск 50%, штраф 200 ₪)
-    - Ксива полковника: 100% спасение от облавы и штрафа!
-    - Объяснительная: инлайн-кнопка при облаве с шансом вернуть 50% штрафа.
-    """
-    if not user_id or user_id <= 0:
-        return
-
-    now = time.time()
-    last_reward = USER_LOLI_REWARD_COOLDOWN.get(user_id, 0.0)
-    if now - last_reward < LOLI_REWARD_COOLDOWN_SEC:
-        return
-
-    USER_LOLI_REWARD_COOLDOWN[user_id] = now
-    count = min(10, max(1, pic_count))
-    db = await get_pool()
-
-    if count <= 2:
-        reward = 15.0
-        risk_pct = 0.0
-        fine = 0.0
-    elif count <= 5:
-        reward = 50.0
-        risk_pct = 0.15
-        fine = 30.0
-    elif count <= 8:
-        reward = 120.0
-        risk_pct = 0.30
-        fine = 100.0
-    else:  # 9-10
-        reward = 250.0
-        risk_pct = 0.50
-        fine = 200.0
-
-    is_busted = (risk_pct > 0.0 and random.random() < risk_pct)
-
-    if is_busted:
-        active_items = await _get_user_active_items(db, user_id, board_id)
-        ksiva_charges = active_items.get("ksiva_polkovnik", 0)
-        if ksiva_charges > 0:
-            active_items["ksiva_polkovnik"] = ksiva_charges - 1
-            async with db_transaction(db):
-                await db.execute(
-                    "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-                    (json.dumps(active_items), user_id, board_id)
-                )
-            new_bal = await add_user_global_balance(db, user_id, board_id, reward)
-            await record_user_transaction(db, user_id, reward, "admin", "Награда /loli (ксива полковника)")
-            text = (
-                f"🎖️ <b>ТОЛЬКО ДЛЯ СЛУЖЕБНОГО ПОЛЬЗОВАНИЯ!</b>\n\n"
-                f"Товарищ майор нагрянул с облавой на <b>{count} лолей</b>, но ты небрежно бросил на стол <b>Ксиву полковника юстиции</b>!\n"
-                f"🫡 Майор побелел, вытянулся в струнку, отдал честь и поспешно ретировался.\n"
-                f"💵 Награда от Абу начислена в полном объеме: <code>+{reward:,.0f} ₪</code>!\n"
-                f"💰 Твой баланс: <code>{new_bal:,.2f} ₪</code> <i>(осталось ксив: {ksiva_charges - 1} шт)</i>\n"
-                f"<i>⏳ Следующая награда через 1 час.</i>"
-            )
-            try:
-                await message.answer(text, parse_mode="HTML")
-            except Exception as err:
-                runtime_logger.warning(f"Could not send loli reward notice: {err}")
-            return
-
-        current_bal = await get_user_global_balance(db, user_id)
-        actual_fine = min(fine, max(0.0, current_bal))
-        if actual_fine > 0:
-            _, new_bal = await deduct_user_global_balance(db, user_id, board_id, actual_fine)
-            await add_to_abu_fund(db, actual_fine, donor_id=user_id, reason=f"Штраф майора за /loli ({count} шт)")
-            await record_user_transaction(
-                db, user_id, -actual_fine, "police",
-                f"Штраф за облаву /loli ({count} шт)"
-            )
-        else:
-            new_bal = 0.0
-
-        bust_id = f"{user_id}_{int(now)}"
-        LOLI_BUST_STATE[bust_id] = {
-            "user_id": user_id,
-            "board_id": board_id,
-            "count": count,
-            "fine": fine,
-            "actual_fine": actual_fine,
-            "created_at": now,
-        }
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="📝 Написать объяснительную майору", callback_data=f"loli_explain:{bust_id}")]
-        ])
-
-        fine_str = f"-{actual_fine:,.0f} ₪" if actual_fine > 0 else "0 ₪ (с голодранца взять нечего)"
-        if count >= 9:
-            text = (
-                f"🚓 <b>ПАТИВАН У ПОДЪЕЗДА!</b>\n\n"
-                f"Анон позарился на максимальный пак из <b>{count} лолей</b>, но попал под 50% облаву!\n"
-                f"💸 Награда аннулирована, удержан штраф: <code>{fine_str}</code> в Фонд Абу.\n"
-                f"💰 Твой баланс: <code>{new_bal:,.2f} ₪</code>\n"
-                f"<i>(Жадность фраера сгубила. Можешь попробовать написать объяснительную!)</i>"
-            )
-        elif count >= 6:
-            text = (
-                f"🚨 <b>ОБЛАВА ОБЭП!</b>\n\n"
-                f"Слишком много лолей ({count} шт)! Нагрянула внезапная проверка.\n"
-                f"💸 Списан штраф за жадность: <code>{fine_str}</code> в Фонд Абу.\n"
-                f"💰 Твой баланс: <code>{new_bal:,.2f} ₪</code>\n"
-                f"<i>(Можешь попробовать написать объяснительную майору!)</i>"
-            )
-        else:
-            text = (
-                f"👮‍♂️ <b>ВНИМАНИЕ: ТОВАРИЩ МАЙОР!</b>\n\n"
-                f"Зафиксирована подозрительная активность на {count} лолей (риск 15%).\n"
-                f"💸 Штраф за интерес: <code>{fine_str}</code> в Фонд Абу.\n"
-                f"💰 Твой баланс: <code>{new_bal:,.2f} ₪</code>\n"
-                f"<i>(Можешь попробовать написать объяснительную майору!)</i>"
-            )
-        try:
-            await message.answer(text, parse_mode="HTML", reply_markup=kb)
-        except Exception as err:
-            runtime_logger.warning(f"Could not send loli reward notice: {err}")
-        return
-    else:
-        new_bal = await add_user_global_balance(db, user_id, board_id, reward)
-        await record_user_transaction(
-            db, user_id, reward, "admin",
-            f"Награда за /loli ({count} шт)"
-        )
-        if count >= 9:
-            text = (
-                f"🔥 <b>ДЖЕКПОТ ОТ АБУ!</b> 🍭\n\n"
-                f"Ты рискнул на полный пак из <b>{count} лолей</b> (риск облавы был 50%) и победил!\n"
-                f"💵 Награда от Абу: <code>+{reward:,.0f} ₪</code>!\n"
-                f"💰 Твой баланс: <code>{new_bal:,.2f} ₪</code>\n"
-                f"<i>⏳ Следующая награда будет доступна через 1 час.</i>"
-            )
-        elif count >= 6:
-            text = (
-                f"🎉 <b>ЖАДНО, НО ПРОКАТИЛО!</b> 🍭\n\n"
-                f"Абу оценил коллекцию из {count} лолей и выдал солидный куш!\n"
-                f"💵 Начислено: <code>+{reward:,.0f} ₪</code>\n"
-                f"💰 Твой баланс: <code>{new_bal:,.2f} ₪</code>\n"
-                f"<i>⏳ Следующая награда будет доступна через 1 час.</i>"
-            )
-        elif count >= 3:
-            text = (
-                f"🍭 <b>НАГРАДА ОТ АБУ</b>\n\n"
-                f"Отличная подборка из {count} лолей!\n"
-                f"💵 Начислено: <code>+{reward:,.0f} ₪</code>\n"
-                f"💰 Твой баланс: <code>{new_bal:,.2f} ₪</code>\n"
-                f"<i>⏳ Следующая награда будет доступна через 1 час.</i>"
-            )
-        else:
-            text = (
-                f"🍭 <b>СКРОМНОСТЬ ВОЗНАГРАЖДЕНА</b>\n\n"
-                f"Абу похвалил анона за скромный запрос ({count} шт, риск 0%)!\n"
-                f"💵 На карманные расходы: <code>+{reward:,.0f} ₪</code>\n"
-                f"💰 Твой баланс: <code>{new_bal:,.2f} ₪</code>\n"
-                f"<i>⏳ Следующая награда будет доступна через 1 час.</i>"
-            )
-
+    """Disabled: /loli rewards and questionable/explicit minor-character content are prohibited."""
+    runtime_logger.info("loli_reward_blocked user_id=%s board_id=%s count=%s", user_id, board_id, pic_count)
     try:
-        await message.answer(text, parse_mode="HTML")
+        await message.answer("⛔ Команда /loli отключена правилами безопасности.", parse_mode="HTML")
     except Exception as err:
-        runtime_logger.warning(f"Could not send loli reward notice: {err}")
+        runtime_logger.warning(f"Could not send loli disabled notice: {err}")
+    return
 
 @dp.callback_query(F.data.startswith("loli_explain:"))
 async def cb_loli_explain(callback: types.CallbackQuery, board_id: str | None):
-    bust_id = callback.data.split(":", 1)[1]
-    bust = LOLI_BUST_STATE.get(bust_id)
-    if not bust:
-        await callback.answer("Дело уже закрыто и сдано в архив! Объяснительную писать поздно.", show_alert=True)
-        return
-    if callback.from_user.id != bust["user_id"]:
-        await callback.answer("Это не твоё уголовное дело! Не суй нос в чужие протоколы.", show_alert=True)
-        return
-
+    bust_id = callback.data.split(":", 1)[1] if callback.data and ":" in callback.data else ""
     LOLI_BUST_STATE.pop(bust_id, None)
-    user_id = bust["user_id"]
-    target_board = bust["board_id"] or board_id or "b"
-    actual_fine = bust["actual_fine"]
-    chosen_text = random.choice(LOLI_EXPLANATION_TEXTS)
-    db = await get_pool()
-
-    is_mercy = random.random() < 0.25
-
-    if is_mercy:
-        refund = round(actual_fine * 0.5, 2)
-        if refund > 0:
-            new_bal = await add_user_global_balance(db, user_id, target_board, refund)
-            await deduct_from_abu_fund(db, refund, reason=f"Возврат 50% штрафа по объяснительной user={user_id}")
-            await record_user_transaction(db, user_id, refund, "police", "Возврат 50% штрафа по объяснительной")
-
-            dm_text = (
-                f"👮‍♂️ <b>ВОЗВРАТ 50% ШТРАФА ПО ОБЪЯСНИТЕЛЬНОЙ</b>\n\n"
-                f"Товарищ майор принял твою объяснительную и вернул половину штрафа!\n"
-                f"💰 Возвращено на баланс: <b>+{refund:,.0f} ₪</b>\n"
-                f"💳 Текущий баланс: <b>{new_bal:,.2f} ₪</b>"
-            )
-            spawn_task(send_pvp_direct_notification(callback.bot, user_id, dm_text), name="pvp_notify_mayor_callback")
-        else:
-            new_bal = await get_user_global_balance(db, user_id)
-
-        result_text = (
-            f"📝 <b>ОБЪЯСНИТЕЛЬНАЯ ПРИНЯТА К СВЕДЕНИЮ</b>\n\n"
-            f"<i>«{chosen_text}»</i>\n\n"
-            f"🥹 <b>РЕШЕНИЕ МАЙОРА:</b>\n"
-            f"Товарищ майор вытер скупую мужскую слезу, глубоко вздохнул и постановил:\n"
-            f"<i>«Чёрт с тобой, анон. Видно, что дурак, но не со зла. Половину штрафа возвращаю, но чтоб больше на глаза не попадался!»</i>\n\n"
-            f"💸 Возвращено на баланс: <code>+{refund:,.0f} ₪</code>\n"
-            f"💰 Твой баланс: <code>{new_bal:,.2f} ₪</code>"
-        )
-    else:
-        extra_fine = 20.0
-        cur_bal = await get_user_global_balance(db, user_id)
-        act_extra = min(extra_fine, max(0.0, cur_bal))
-        if act_extra > 0:
-            _, new_bal = await deduct_user_global_balance(db, user_id, target_board, act_extra)
-            await add_to_abu_fund(db, act_extra, donor_id=user_id, reason="Штраф за дачу ложных показаний майору")
-            await record_user_transaction(db, user_id, -act_extra, "police", "Штраф за ложные показания")
-        else:
-            new_bal = 0.0
-
-        extra_str = f"-{act_extra:,.0f} ₪" if act_extra > 0 else "0 ₪ (с голодранца взять нечего)"
-        result_text = (
-            f"📝 <b>ОБЪЯСНИТЕЛЬНАЯ ОТКЛОНЕНА</b>\n\n"
-            f"<i>«{chosen_text}»</i>\n\n"
-            f"🚨 <b>РЕШЕНИЕ МАЙОРА:</b>\n"
-            f"Товарищ майор скомкал листок и со всей дури хлопнул папкой по столу:\n"
-            f"<i>«Ты кого наебать пытаешься, сыч?! За попытку дачи заведомо ложных показаний накидываю ещё 20 ₪ сверху в доход государства!»</i>\n\n"
-            f"💸 Дополнительный штраф: <code>{extra_str}</code> в Фонд Абу.\n"
-            f"💰 Твой баланс: <code>{new_bal:,.2f} ₪</code>"
-        )
-
-    try:
-        await callback.message.edit_text(result_text, parse_mode="HTML")
-    except Exception:
-        await callback.message.answer(result_text, parse_mode="HTML")
-    await callback.answer()
+    await callback.answer("⛔ Команда /loli отключена правилами безопасности.", show_alert=True)
+    return
 
 # --- ДОПРОС В ОТДЕЛЕ К ---
 USER_DOPROS_COOLDOWN: dict[int, float] = {}
@@ -28132,14 +28046,10 @@ async def _process_stacked_anime_command(
             requested_count=len(fetcher_tasks),
         )
 
-        # --- LOLI HOURLY RISK-REWARD EVENT ---
-        if is_loli:
-            spawn_task(_process_loli_reward_and_risk(message, board_id, user_id, len(successful_downloads)))
-
         # --- EVENT / WAIFU BONUS DROP LOGIC ---
         if random.random() < 0.15:
             is_nsfw_board = board_id in ['b', 'h', 'a']
-            event_urls = await get_event_anime_images(is_nsfw=is_nsfw_board, is_loli=is_loli, count=5)
+            event_urls = await get_event_anime_images(is_nsfw=is_nsfw_board, is_loli=False, count=5)
             if event_urls:
                 from aiogram.types import InputMediaPhoto, InputMediaVideo
                 waifu_drop_caption = (
@@ -33012,8 +32922,8 @@ async def initialize_bots() -> tuple[dict[str, Bot], AiohttpSession]:
     )
     complex_timeout = aiohttp.ClientTimeout(
         total=45,
-        connect=20,
-        sock_connect=20,
+        connect=8,
+        sock_connect=8,
         sock_read=30
     )
     _proxy_url = os.getenv("HTTPS_PROXY") or os.getenv("HTTP_PROXY") or os.getenv("PROXY_URL") or None

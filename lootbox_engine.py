@@ -12,11 +12,52 @@ Includes strict duplicate cashback caps, fixed scrap recycling, bundle caps, and
 import random
 import time
 import asyncio
+import logging
 import math
 import json
 from contextlib import asynccontextmanager
 from typing import Tuple, Dict, Any, Optional, List
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+
+logger = logging.getLogger("runtime")
+
+
+def _safe_ts(val: Any) -> int:
+    """Safely coerces legacy timestamp values (None, str, float, int) to int; rejects bool/NaN/Inf."""
+    if val is None or isinstance(val, bool):
+        return 0
+    if isinstance(val, (int, float)):
+        if isinstance(val, float) and (math.isnan(val) or math.isinf(val)):
+            return 0
+        return int(val)
+    if isinstance(val, str):
+        try:
+            f = float(val.strip())
+            if math.isnan(f) or math.isinf(f):
+                return 0
+            return int(f)
+        except (ValueError, TypeError, OverflowError):
+            return 0
+    return 0
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    """Safely coerces integer counters from legacy active_items values."""
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, (int, float)):
+        if isinstance(val, float) and (math.isnan(val) or math.isinf(val)):
+            return default
+        return int(val)
+    if isinstance(val, str):
+        try:
+            f = float(val.strip())
+            if math.isnan(f) or math.isinf(f):
+                return default
+            return int(f)
+        except (ValueError, TypeError, OverflowError):
+            return default
+    return default
 
 
 def _sanitize_active_items(active_items: Any) -> Dict[str, Any]:
@@ -432,7 +473,7 @@ def roll_gold_safe(active_items: Optional[Dict[str, Any]] = None) -> Tuple[str, 
     """
     Rolls a 500 ₪ Premium Gold Safe.
     Nominal RTP ~59.4% <= 60%, Cash RTP ~21.2% <= 25% (avg cash <= 110 ₪).
-    - Tier 4 Jackpot (5% chance): 35% 1500 ₪, 30% Partyvan + Tinfoil 12h, 30% Golden Tinfoil Hat [Perm], 5% 3000 ₪ + [Золотой Кит] title (30d).
+    - Tier 4 Jackpot (5% chance): 35% 1500 ₪, 30% Partyvan + Tinfoil 12h, 30% Golden Tinfoil Hat [Perm], 5% 3000 ₪ + [Золотой Кит] title (1d).
     - Tier 3 Apparel (30% chance): 10% perm, 90% 30d.
     - Tier 2 Combat kit (30% chance): Shield 6h + (knife or pepperspray) + pills, bundle_type="combat_kit".
     - Tier 1 Premium junk (35% chance): avg 90 ₪.
@@ -681,9 +722,10 @@ def apply_lootbox_reward(
         if has_tinfoil:
             added_sec = 6 * 3600
             for tk in ("tinfoil_hat", "tinfoil_until"):
-                if tk in payload and isinstance(payload[tk], (int, float)) and payload[tk] > now:
-                    added_sec = max(added_sec, int(payload[tk] - now))
-            cur_exp = max(active_items.get("tinfoil_hat", 0), active_items.get("tinfoil_until", 0))
+                tk_val = _safe_ts(payload.get(tk))
+                if tk_val > now:
+                    added_sec = max(added_sec, tk_val - now)
+            cur_exp = max(_safe_ts(active_items.get("tinfoil_hat")), _safe_ts(active_items.get("tinfoil_until")))
             base = cur_exp if cur_exp > now else now
             new_exp = min(base + added_sec, max_protection_cap)
             active_items["tinfoil_hat"] = new_exp
@@ -698,9 +740,10 @@ def apply_lootbox_reward(
         if has_shield:
             added_sec = 6 * 3600
             for sk in ("reflect_shield_until", "shield_until"):
-                if sk in payload and isinstance(payload[sk], (int, float)) and payload[sk] > now:
-                    added_sec = max(added_sec, int(payload[sk] - now))
-            cur_exp = max(active_items.get("reflect_shield_until", 0), active_items.get("shield_until", 0))
+                sk_val = _safe_ts(payload.get(sk))
+                if sk_val > now:
+                    added_sec = max(added_sec, sk_val - now)
+            cur_exp = max(_safe_ts(active_items.get("reflect_shield_until")), _safe_ts(active_items.get("shield_until")))
             base = cur_exp if cur_exp > now else now
             new_exp = min(base + added_sec, max_protection_cap)
             active_items["reflect_shield_until"] = new_exp
@@ -746,8 +789,14 @@ def apply_lootbox_reward(
 
     # Ensure any preexisting bloated protection duration is capped to 7 days
     for prot_key in ("shield_until", "reflect_shield_until", "tinfoil_until", "tinfoil_hat", "janitor_until"):
-        if active_items.get(prot_key, 0) > max_protection_cap:
+        raw_prot = active_items.get(prot_key)
+        if raw_prot is None:
+            continue
+        prot_ts = _safe_ts(raw_prot)
+        if prot_ts > max_protection_cap:
             active_items[prot_key] = max_protection_cap
+        elif not isinstance(raw_prot, (int, float)) or isinstance(raw_prot, bool):
+            active_items[prot_key] = prot_ts
 
     # 5. Pity System Tracking (Guarantee after 10 openings without wearable item)
     if is_wearable_reward(payload):
@@ -756,7 +805,7 @@ def apply_lootbox_reward(
             pity_note = "🛡️ <b>Сработала защита от невезения (Гарант 10):</b> получен гарантированный предмет гардероба!"
             recycle_msg = (recycle_msg + "\n" + pity_note) if recycle_msg else pity_note
     else:
-        active_items["lootbox_pity_counter"] = active_items.get("lootbox_pity_counter", 0) + 1
+        active_items["lootbox_pity_counter"] = _safe_int(active_items.get("lootbox_pity_counter"), 0) + 1
 
     return active_items, final_cash, recycle_msg
 
@@ -778,7 +827,8 @@ LOOTBOX_PRICES = {
     "whale_safe": 50000,
 }
 
-LOOTBOX_ABU_BURN_RATE = 0.50  # 50% сжигается в Фонд Абу
+LOOTBOX_ABU_BURN_RATE = 0.50  # 50% сжигается в Фонд Абу (trash/gold)
+WHALE_LOOTBOX_ABU_BURN_RATE = 0.70  # 70% сжигается в Фонд Абу (whale safe)
 
 
 def get_lootbox_price(case_type: str) -> int:
@@ -787,19 +837,27 @@ def get_lootbox_price(case_type: str) -> int:
     return LOOTBOX_PRICES.get(key, LOOTBOX_PRICES.get(case_type, 150))
 
 
+def get_lootbox_burn_rate(case_type: str) -> float:
+    """Возвращает долю сжигания в Фонд Абу: 70% для whale, 50% для trash/gold."""
+    key = normalize_lootbox_key(case_type)
+    return WHALE_LOOTBOX_ABU_BURN_RATE if key == "lootbox_whale" else LOOTBOX_ABU_BURN_RATE
+
+
 def calculate_abu_burn_amount(case_type: str, custom_price: Optional[int] = None) -> float:
-    """Вычисляет сумму сжигания в Фонд Абу (50% от стоимости покупки кейса)."""
+    """Вычисляет сумму сжигания в Фонд Абу (50% для trash/gold, 70% для whale)."""
     price = custom_price if custom_price is not None else get_lootbox_price(case_type)
-    return round(price * LOOTBOX_ABU_BURN_RATE, 2)
+    return round(price * get_lootbox_burn_rate(case_type), 2)
 
 
 async def burn_lootbox_to_abu(db, case_type: str, donor_id: int = 0, custom_price: Optional[int] = None) -> float:
     """
-    Сжигает 50% от стоимости покупки кейса в Фонд Яхты Абу (GlobalStats['abu_yacht_fund']).
+    Сжигает долю от стоимости покупки кейса в Фонд Яхты Абу (GlobalStats['abu_yacht_fund']):
+    50% для trash/gold, 70% для whale.
     """
     from common.database import add_to_abu_fund
+    rate = get_lootbox_burn_rate(case_type)
     burn_amount = calculate_abu_burn_amount(case_type, custom_price=custom_price)
-    reason = f"Сжигание 50% от покупки кейса {case_type}"
+    reason = f"Сжигание {int(round(rate * 100))}% от покупки кейса {case_type}"
     return await add_to_abu_fund(db, burn_amount, donor_id=donor_id, reason=reason)
 
 
@@ -871,8 +929,8 @@ async def record_lootbox_purchase_persistent(db, user_id: int, case_type: str, b
     if burn_to_abu and db is not None:
         try:
             await burn_lootbox_to_abu(db, case_type, donor_id=user_id)
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning("burn_lootbox_to_abu failed for user=%s case=%s: %s", user_id, case_type, e)
     key = normalize_lootbox_key(case_type)
     return await shared_state.record_shop_purchase_async(db, user_id, key)
 
@@ -932,9 +990,19 @@ class LootboxInFlightError(Exception):
     pass
 
 
+_USER_LOOTBOX_LOCKS_MAX = 1000
+
+
 async def get_user_lootbox_lock(user_id: int) -> asyncio.Lock:
     """Возвращает или создает per-user asyncio.Lock для сериализации открытия лутбоксов."""
     async with _lootbox_meta_lock:
+        if len(_user_lootbox_locks) > _USER_LOOTBOX_LOCKS_MAX:
+            stale_keys = [
+                uid for uid, lk in _user_lootbox_locks.items()
+                if uid != user_id and not lk.locked() and uid not in _lootbox_inflight
+            ]
+            for uid in stale_keys:
+                _user_lootbox_locks.pop(uid, None)
         if user_id not in _user_lootbox_locks:
             _user_lootbox_locks[user_id] = asyncio.Lock()
         return _user_lootbox_locks[user_id]

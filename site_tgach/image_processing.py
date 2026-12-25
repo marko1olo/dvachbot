@@ -142,6 +142,9 @@ def is_valid_media_magic(data: bytes, ext: str = "") -> bool:
     # WAV: RIFF....WAVE
     if data[:4] == b"RIFF" and len(data) >= 12 and data[8:12] == b"WAVE":
         return True
+    # FLAC: fLaC
+    if data[:4] == b"fLaC":
+        return True
     return False
 def clean_tags_string(text: str | None) -> str | None:
     if not text: return None
@@ -305,10 +308,16 @@ async def process_and_upload_image(
     sha256_hash = None
     dedup_result = None
 
-    if is_image_mime or len(contents) <= HASH_LIMIT:
-        loop = asyncio.get_running_loop()
-        sha256_hash = await loop.run_in_executor(None, lambda: hashlib.sha256(contents).hexdigest())
-        dedup_result = await check_file_deduplication(sha256_hash)
+    def _sha256_hex_chunked(data: bytes) -> str:
+        hasher = hashlib.sha256()
+        view = memoryview(data)
+        chunk_size = 1024 * 1024
+        for offset in range(0, len(view), chunk_size):
+            hasher.update(view[offset : offset + chunk_size])
+        return hasher.hexdigest()
+
+    sha256_hash = await asyncio.to_thread(_sha256_hex_chunked, contents)
+    dedup_result = await check_file_deduplication(sha256_hash)
 
     if dedup_result:
         if dedup_result.get("banned"):
@@ -727,6 +736,7 @@ async def _upload_mirrors_task(bot: Bot, file_id: str, file_bytes: bytes, filena
             await add_to_hf_queue(file_id)
 
         try:
+            tg_url = None
             file_info = await bot.get_file(file_id)
             file_path = getattr(file_info, "file_path", None)
 
@@ -742,13 +752,16 @@ async def _upload_mirrors_task(bot: Bot, file_id: str, file_bytes: bytes, filena
                 from common.database import add_to_mirror_queue
                 await add_to_mirror_queue(file_id, 'catbox')
 
-            if is_0x0_available():
+            if tg_url and is_0x0_available():
                 zeroxzero_link = await upload_url_to_0x0(tg_url)
                 if zeroxzero_link:
                     await add_file_mirror(file_id, '0x0', zeroxzero_link)
                 elif is_0x0_available():
                     from common.database import add_to_mirror_queue
                     await add_to_mirror_queue(file_id, '0x0')
+            elif is_0x0_available():
+                from common.database import add_to_mirror_queue
+                await add_to_mirror_queue(file_id, '0x0')
 
         except Exception:
             from common.database import add_to_mirror_queue

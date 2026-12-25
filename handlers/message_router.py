@@ -2528,12 +2528,14 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
         # Предварительно извлекаем данные о медиа, если они есть
         media_type = message.content_type if message.content_type != 'text' else None
         media_file_id = None
+        media_unique_id = None
         media_meta = {}
         if media_type:
             file_obj = getattr(message, media_type)
             if isinstance(file_obj, list):
                 file_obj = file_obj[-1]
             media_file_id = file_obj.file_id
+            media_unique_id = getattr(file_obj, 'file_unique_id', None)
             file_name = getattr(file_obj, 'file_name', None)
             mime_type = getattr(file_obj, 'mime_type', None)
             if file_name:
@@ -2541,6 +2543,9 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
             if mime_type:
                 media_meta['mime_type'] = mime_type
 
+        multi_repost_count = 1
+        multi_repost_registered = False
+        multi_repost_backfilled = False
         missing_targets = []
         sent_media_in_multi = False
         for i, (post_num_to_reply, text_chunk) in enumerate(multi_reply_blocks):
@@ -2557,10 +2562,12 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
             formatted_chunk = RE_REPLY_QUOTE_FORMAT.sub(replacer, sanitize_html(text_chunk))
 
             # Прикрепляем медиа к первому валидному посту в цепочке ответов, остальные — текст
+            attached_media_here = False
             if not sent_media_in_multi and media_type:
                 content = {'type': media_type, 'file_id': media_file_id, 'caption': formatted_chunk}
                 content.update(media_meta)
                 sent_media_in_multi = True
+                attached_media_here = True
             else:
                 content = {'type': 'text', 'text': formatted_chunk}
             quote_info = await build_quick_quote_info(post_num_to_reply)
@@ -2577,6 +2584,13 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
                     spawn_task(check_and_send_contextual_reply(message.bot, user_id, text_chunk, board_id, stream=stream))
             elif not chunk_shadow_muted and text_chunk:
                 spawn_task(check_and_send_contextual_reply(message.bot, user_id, text_chunk, board_id, stream=stream))
+
+            if attached_media_here and media_unique_id and not chunk_shadow_muted and not multi_repost_registered:
+                from common.database import register_media_repost
+                multi_repost_count = await register_media_repost(board_id, media_unique_id, file_id=media_file_id)
+                multi_repost_registered = True
+                if multi_repost_count > 1:
+                    content['repost_count'] = multi_repost_count
 
             if chunk_shadow_muted:
                 logger.info(f"👻 [MULTI_REPLY: SHADOW_MUTE] user={user_id} board={board_id} reply_to={post_num_to_reply}")
@@ -2609,6 +2623,16 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
                 if not post_num:
                     logger.error(f"❌ [MULTI_REPLY: PROCESS_NEW_POST_FAILED] user={user_id} board={board_id} reply_to={post_num_to_reply}")
                 if post_num:
+                    if multi_repost_registered and not multi_repost_backfilled and media_unique_id:
+                        from common.database import register_media_repost
+                        await register_media_repost(
+                            board_id,
+                            media_unique_id,
+                            post_num=post_num,
+                            file_id=media_file_id,
+                            increment=False,
+                        )
+                        multi_repost_backfilled = True
                     if text_chunk and board_id != 'trash' and user_id > 0 and not getattr(message.from_user, 'is_bot', False):
                         spawn_task(trigger_cyberchad_with_rate_limit(
                             message.bot, board_id, user_id, text_chunk,
@@ -2823,7 +2847,7 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
     # Баян. Шэдоу-мут не считаем: пост никто не увидит, и счётчик бы врал.
     if _media_unique_id and not is_shadow_muted:
         from common.database import register_media_repost
-        _times = await register_media_repost(board_id, _media_unique_id)
+        _times = await register_media_repost(board_id, _media_unique_id, file_id=content.get('file_id'))
         if _times > 1:
             content['repost_count'] = _times
 
@@ -2855,6 +2879,15 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
             reply_to_message_id=message.reply_to_message.message_id if message.reply_to_message else None,
             chat_type=getattr(message.chat, 'type', 'private') or 'private'
         ))
+        if post_num and _media_unique_id:
+            from common.database import register_media_repost
+            await register_media_repost(
+                board_id,
+                _media_unique_id,
+                post_num=post_num,
+                file_id=content.get('file_id'),
+                increment=False,
+            )
         if not post_num:
             logger.error(
                 f"❌ [MSG DROPPED: PROCESS_NEW_POST_RETURNED_NONE] user={user_id} board={board_id} "
@@ -3470,7 +3503,7 @@ async def handle_media_group_init(message: Message, board_id: str | None, stream
         return
     b_data = board_data.get(board_id)
     if not b_data:
-        return False
+        return None
     if not is_admin(user_id, board_id):
         # Shadow mute — silent drop (resilient to DB lock/timeouts)
         if is_user_in_memory_shadow_muted(user_id, board_id):
@@ -3621,12 +3654,19 @@ async def handle_media_group_init(message: Message, board_id: str | None, stream
     else:
         if 'init_event' in group:
             try:
-                await asyncio.wait_for(group['init_event'].wait(), timeout=5.0)
+                await asyncio.wait_for(group['init_event'].wait(), timeout=15.0)
             except asyncio.TimeoutError:
-                logger.warning(f"⚠️ Таймаут ожидания инициализации для media_group {media_group_key}")
+                logger.warning(
+                    "⚠️ Таймаут ожидания инициализации (15s) для media_group %s (board=%s, user=%s, msg_id=%s); элемент пропущен",
+                    media_group_key, board_id, user_id, message.message_id,
+                )
                 return
         group = current_media_groups.get(media_group_key)
         if not group or group.get('is_initializing'):
+            logger.warning(
+                "⚠️ media_group %s недоступна после ожидания инициализации (board=%s, user=%s, msg_id=%s); элемент пропущен",
+                media_group_key, board_id, user_id, message.message_id,
+            )
             return
         # Если ответ/подпись пришли на втором или последующем элементе альбома (out-of-order / 2nd photo caption)
         if group.get('reply_to_post') is None and message.reply_to_message:

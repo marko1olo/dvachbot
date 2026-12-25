@@ -6,6 +6,7 @@ import mimetypes
 import re
 import random
 import logging
+import time
 from datetime import datetime, timezone
 import aiohttp
 from aiogram import Bot
@@ -50,6 +51,24 @@ _DEFAULT_MIRROR_CHANNELS_SNAPSHOT: list[int] = [int(c) for c in (MIRROR_CHANNELS
 _LAST_SYNCED_MIRROR_CHANNELS: list[int] | None = None
 _DEFAULT_ARCHIVE_CHANNEL_ID_SNAPSHOT: int = int(ARCHIVE_CHANNEL_ID or 0)
 _LAST_SYNCED_ARCHIVE_CHANNEL_ID: int | None = None
+_LAST_MISSING_ARCHIVE_WARN_TS: float = 0.0
+
+
+def _resolve_fallback_news_channel_id(banned_ids: set[int] | None = None) -> int:
+    """Returns explicitly configured NEWS_CHANNEL_ID if active and distinct from banned/dead channels."""
+    raw = os.getenv("NEWS_CHANNEL_ID", "").strip()
+    if raw:
+        stripped = raw.removeprefix("-")
+        if not (stripped.isascii() and stripped.isdigit()):
+            return 0
+        cid = int(raw)
+    else:
+        cid = int(getattr(shared_state, "NEWS_CHANNEL_ID", 0) or 0)
+    if not cid or cid in _INACCESSIBLE_CHANNELS or cid in DEAD_ARCHIVE_CHANNEL_IDS:
+        return 0
+    if banned_ids and cid in banned_ids:
+        return 0
+    return cid
 
 
 def _mark_bot_channel_inaccessible(bot: Any, channel_id: int, err: Exception | str) -> None:
@@ -215,6 +234,14 @@ async def _resolve_public_archive_channel_id() -> int:
 
     all_db_rows = await list_archive_channels()
     if all_db_rows:
+        global _LAST_MISSING_ARCHIVE_WARN_TS
+        now_t = time.monotonic()
+        if now_t - _LAST_MISSING_ARCHIVE_WARN_TS >= 60.0:
+            _LAST_MISSING_ARCHIVE_WARN_TS = now_t
+            logger.warning(
+                "No active public_open archive channel in ArchiveChannels (total=%d; all banned/disabled/inaccessible).",
+                len(all_db_rows),
+            )
         return 0
 
     if cur_pub and cur_pub not in _INACCESSIBLE_CHANNELS and cur_pub not in DEAD_ARCHIVE_CHANNEL_IDS:
@@ -1460,8 +1487,28 @@ async def post_special_num_to_channel(bots: dict[str, Bot], board_id: str, post_
         and (_LAST_SYNCED_ARCHIVE_CHANNEL_ID is None or cur_pub != _LAST_SYNCED_ARCHIVE_CHANNEL_ID)
     )
     target_channel_id = await _resolve_public_archive_channel_id()
+    using_news_fallback = False
     if not target_channel_id or target_channel_id in _INACCESSIBLE_CHANNELS:
-        return
+        banned_ids: set[int] = set()
+        try:
+            banned_rows = await list_archive_channels(status="banned")
+            banned_ids = {int(r["channel_id"]) for r in banned_rows}
+        except Exception:
+            pass
+        fallback_news_id = _resolve_fallback_news_channel_id(banned_ids)
+        if fallback_news_id and fallback_news_id != target_channel_id:
+            logger.warning(
+                "No active ARCHIVE_CHANNEL_ID for special post #%s; falling back to NEWS_CHANNEL_ID=%s.",
+                post_num, fallback_news_id,
+            )
+            target_channel_id = fallback_news_id
+            using_news_fallback = True
+        else:
+            logger.warning(
+                "Skipping special post #%s (level=%s, board=%s): no active ARCHIVE_CHANNEL_ID or fallback NEWS_CHANNEL_ID available.",
+                post_num, level, board_id,
+            )
+            return
     try:
         candidate_bots = _collect_archive_candidate_bots(
             bots=bots, board_id=board_id, prefer_archive_bot=False
@@ -1532,7 +1579,7 @@ async def post_special_num_to_channel(bots: dict[str, Bot], board_id: str, post_
                                 await add_channel_copy(post_num, chan_id, sent_msg.message_id)
                             except Exception:
                                 pass
-                            if not externally_patched:
+                            if not externally_patched and not using_news_fallback:
                                 await record_archive_channel_success(chan_id)
                             print(f"✅ Уведомление о счастливом посте #{post_num} ({label}) отправлено в канал {chan_id}.")
                             return True
@@ -1553,7 +1600,7 @@ async def post_special_num_to_channel(bots: dict[str, Bot], board_id: str, post_
                                         await add_channel_copy(post_num, chan_id, sent_msg.message_id)
                                     except Exception:
                                         pass
-                                    if not externally_patched:
+                                    if not externally_patched and not using_news_fallback:
                                         await record_archive_channel_success(chan_id)
                                     return True
                             except Exception as ex_text:
@@ -1581,7 +1628,7 @@ async def post_special_num_to_channel(bots: dict[str, Bot], board_id: str, post_
             (_get_bot_key(b), target_channel_id) in _BOT_INACCESSIBLE_CHANNELS
             for b in candidate_bots
         )
-        if all_inaccessible and not externally_patched:
+        if all_inaccessible and not externally_patched and not using_news_fallback:
             failover_res = await handle_archive_channel_all_bots_failed(
                 target_channel_id,
                 _LAST_CHANNEL_ERRORS.get(target_channel_id, "all bots inaccessible"),
@@ -1593,6 +1640,11 @@ async def post_special_num_to_channel(bots: dict[str, Bot], board_id: str, post_
                 await _send_special_to_chan(int(new_pub_id))
         elif all_inaccessible:
             _INACCESSIBLE_CHANNELS.add(target_channel_id)
+            if using_news_fallback:
+                logger.warning(
+                    "Fallback NEWS_CHANNEL_ID=%s is inaccessible for all bots; caching as inaccessible.",
+                    target_channel_id,
+                )
     except Exception as e:
         import traceback
         print(f"⛔ Не удалось отправить счастливый пост #{post_num} в канал: {e}\n{traceback.format_exc()}")

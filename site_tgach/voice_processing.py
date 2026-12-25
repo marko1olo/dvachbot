@@ -1,14 +1,55 @@
 from common.task_manager import spawn_task
 import hashlib
 import logging
+import os
+import re
 from aiogram import Bot
 from aiogram.types import BufferedInputFile
 from fastapi import UploadFile, HTTPException
 from common.database import check_file_deduplication, register_new_file
 # Импортируем нашу прокачанную функцию с "Двойным ударом"
-from site_tgach.image_processing import _upload_mirrors_task
+from site_tgach.image_processing import _upload_mirrors_task, is_valid_media_magic
 
 logger = logging.getLogger("voice_processing")
+
+ALLOWED_VOICE_EXTENSIONS = frozenset({
+    ".ogg", ".oga", ".opus", ".mp3", ".wav", ".m4a", ".aac", ".flac", ".webm",
+})
+ALLOWED_VOICE_MIME_TYPES = frozenset({
+    "",
+    "application/octet-stream",
+    "audio/ogg",
+    "application/ogg",
+    "audio/opus",
+    "audio/mpeg",
+    "audio/mp3",
+    "audio/wav",
+    "audio/x-wav",
+    "audio/wave",
+    "audio/mp4",
+    "audio/m4a",
+    "audio/x-m4a",
+    "audio/aac",
+    "audio/x-aac",
+    "audio/flac",
+    "audio/x-flac",
+    "audio/webm",
+    "video/webm",
+})
+
+
+def _sanitize_voice_filename(raw_name: str | None) -> tuple[str, str]:
+    base = os.path.basename((raw_name or "voice.ogg").replace("\\", "/")).strip()
+    if not base:
+        base = "voice.ogg"
+    name_part, ext_part = os.path.splitext(base)
+    ext = ext_part.lower()
+    if ext not in ALLOWED_VOICE_EXTENSIONS:
+        raise HTTPException(status_code=400, detail="Unsupported audio file extension")
+    safe_stem = re.sub(r"[^a-zA-Z0-9._-]", "_", name_part)
+    safe_stem = re.sub(r"_+", "_", safe_stem).strip("._-")[:50] or "voice"
+    return f"{safe_stem}{ext}", ext
+
 
 async def process_and_upload_voice(
     file: UploadFile,
@@ -19,11 +60,16 @@ async def process_and_upload_voice(
     """
     Загружает аудиофайл с дедупликацией и надежным зеркалированием.
     """
+    filename, ext = _sanitize_voice_filename(file.filename)
+    raw_ct = (getattr(file, "content_type", None) or "").split(";", 1)[0].strip().lower()
+    if raw_ct not in ALLOWED_VOICE_MIME_TYPES:
+        raise HTTPException(status_code=400, detail="Unsupported audio MIME type")
+
     file_size = 0
     if hasattr(file, 'size') and file.size:
         file_size = file.size
     else:
-        await file.seek(0, 2)
+        file.file.seek(0, 2)
         file_size = file.file.tell()
         await file.seek(0)
 
@@ -31,7 +77,10 @@ async def process_and_upload_voice(
         raise HTTPException(status_code=413, detail="File too large")
 
     file_content = await file.read()
-    filename = file.filename or "voice.ogg"
+    if len(file_content) > max_size_bytes:
+        raise HTTPException(status_code=413, detail="File too large")
+    if not is_valid_media_magic(file_content, ext):
+        raise HTTPException(status_code=400, detail="Invalid audio file content")
 
     # 1. Проверка дубликатов (SHA256)
     sha256_hash = hashlib.sha256(file_content).hexdigest()

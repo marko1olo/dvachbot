@@ -86,12 +86,14 @@ async def test_register_media_repost_concurrent_with_create_post(isolated_test_d
 async def test_register_media_repost_silent_fallback_on_error(isolated_test_db, caplog):
     """
     Verifies that on database errors or timeouts, register_media_repost
-    gracefully and silently returns 1 without noisy warnings.
+    gracefully returns 1 and emits a WARNING instead of silently swallowing errors.
     """
-    with patch("common.db_pool.get_pool", side_effect=RuntimeError("Simulated DB connection failure")):
-        res = await register_media_repost("b", "test_file_error")
-        assert res == 1
+    with caplog.at_level("WARNING"):
+        with patch("common.db_pool.get_pool", side_effect=RuntimeError("Simulated DB connection failure")):
+            res = await register_media_repost("b", "test_file_error")
+            assert res == 1
 
-    # Ensure no WARNING or ERROR was logged
-    for record in caplog.records:
-        assert record.levelname not in ("WARNING", "ERROR"), f"Unexpected noisy log: {record.message}"
+    assert any(
+        record.levelname == "WARNING" and "[REPOST]" in record.message
+        for record in caplog.records
+    ), f"Expected WARNING log for DB failure, got: {[r.message for r in caplog.records]}"

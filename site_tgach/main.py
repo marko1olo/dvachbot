@@ -1,5 +1,5 @@
 import urllib.parse
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 from aiogram.exceptions import TelegramRetryAfter, TelegramForbiddenError, TelegramBadRequest
 from common.database import update_thread_last_updated, create_board, approve_board, delete_board
 import sys
@@ -116,7 +116,6 @@ try:
         get_random_anime_image,
         get_monogatari_image,
         get_nsfw_anime_image,
-        get_loli_image,
         get_furry_image,
     )
 except ImportError:
@@ -898,6 +897,10 @@ def _build_proxy_media_headers_and_disposition(
             value = resp.headers.get(header_name)
             if value:
                 headers[header_name] = value
+    elif resp.status == 200:
+        value = resp.headers.get("Content-Length")
+        if value:
+            headers["Content-Length"] = value
 
     base_fallback = os.path.basename((fallback_path or "").split("?", 1)[0])
     safe_filename = sanitize_header_filename(filename or base_fallback)
@@ -1620,15 +1623,6 @@ ANIME_COMMAND_MAP = {
     "Monogatari": get_monogatari_image,
     "MONOGATARI": get_monogatari_image,
     "Gatari": get_monogatari_image,
-    "loli": get_loli_image,
-    "lolicon": get_loli_image,
-    "lolis": get_loli_image,
-    "Loli": get_loli_image,
-    "Lolicon": get_loli_image,
-    "Lolis": get_loli_image,
-    "LOLI": get_loli_image,
-    "LOLICON": get_loli_image,
-    "LOLIS": get_loli_image,
     "furry": get_furry_image,
     "Furry": get_furry_image,
     "FURRY": get_furry_image,
@@ -1733,7 +1727,7 @@ async def _download_image_with_proxy(
     try:
         from japanese_translator import get_dynamic_proxy_url
 
-        current_proxy = get_dynamic_proxy_url()
+        current_proxy = await asyncio.to_thread(get_dynamic_proxy_url)
     except ImportError:
         import traceback; traceback.print_exc()
     timeout_config = aiohttp.ClientTimeout(
@@ -2644,7 +2638,7 @@ app = FastAPI(
     redoc_url=None,
 )
 from starlette.types import ASGIApp, Receive, Scope, Send
-from starlette.responses import Response
+from starlette.responses import PlainTextResponse, Response
 
 
 @app.middleware("http")
@@ -2883,8 +2877,9 @@ def is_bot_by_headers(request: Request) -> bool:
     # Боты-скрейперы обычно запрашивают /api/ напрямую без этого заголовка.
     # Мы не трогаем /static/, но проверяем /api/
     if path.startswith("/api/") and not referer:
-        # Исключаем системные проверки или вебхуки, если они есть (в данном проекте их нет)
-        return True
+        sec_fetch_site = request.headers.get("sec-fetch-site", "").lower()
+        if sec_fetch_site not in ("same-origin", "same-site"):
+            return True
 
     # 4. Проверка на 'живого человека'
     # Браузер любого анона (даже с включенным VPN) передает язык (accept-language).
@@ -3000,7 +2995,19 @@ async def ddos_guard_middleware(request: Request, call_next):
 
         # Авто-очистка трекера при переполнении (защита RAM)
         if len(REQUEST_FLOOD_TRACKER) > 10000:
-            REQUEST_FLOOD_TRACKER.clear()
+            expired_keys = [
+                k for k, ts_list in list(REQUEST_FLOOD_TRACKER.items())
+                if not ts_list or now - ts_list[-1] >= 5
+            ]
+            for k in expired_keys:
+                REQUEST_FLOOD_TRACKER.pop(k, None)
+            if len(REQUEST_FLOOD_TRACKER) > 10000:
+                oldest_keys = sorted(
+                    REQUEST_FLOOD_TRACKER.keys(),
+                    key=lambda k: REQUEST_FLOOD_TRACKER[k][-1] if REQUEST_FLOOD_TRACKER[k] else 0.0,
+                )
+                for k in oldest_keys[: len(oldest_keys) // 5]:
+                    REQUEST_FLOOD_TRACKER.pop(k, None)
 
         history = REQUEST_FLOOD_TRACKER[flood_key]
         REQUEST_FLOOD_TRACKER[flood_key] = [t for t in history if now - t < 5]
@@ -3124,7 +3131,7 @@ app.mount(
     name="static",
 )
 templates = Jinja2Templates(directory=os.path.join(site_root, "templates"))
-templates.env.globals["static_version"] = "10.5"
+templates.env.globals["static_version"] = "10.6"
 app.state.templates = templates
 
 from site_tgach.stats_api import router as stats_v2_router
@@ -3546,12 +3553,18 @@ async def language_middleware(request: Request, call_next):
         request.state.t = get_t("ru")
         request.state.stream = "ru"
         request.state.site_name = "ТГАЧ"
-    if request.url.path.startswith("/ws/") or request.url.path.startswith("/static/"):
+    if request.url.path.startswith("/static/"):
         try:
             return await call_next(request)
         except Exception as e:
-            logger.warning("⚠️ WebSocket/Static request exception", exc_info=e)
-            return Response("OK", status_code=200)
+            logger.warning("⚠️ Static request exception", exc_info=e)
+            return PlainTextResponse("Internal Server Error", status_code=500)
+    if request.url.path.startswith("/ws/"):
+        try:
+            return await call_next(request)
+        except Exception as e:
+            logger.warning("⚠️ WebSocket request exception", exc_info=e)
+            return PlainTextResponse("Internal Server Error", status_code=500)
     try:
         response = await call_next(request)
         return response
@@ -3922,13 +3935,17 @@ def _apply_bbcode_and_effects(text: str) -> str:
     quot = chr(38) + "quot;"
 
     def _safe_a_replacer(match):
-        raw_url = match.group(1).strip()
+        raw_url = html.unescape(match.group(1).strip())
         anchor_text = match.group(2)
         clean_url = "".join(c for c in raw_url if ord(c) >= 32 and ord(c) != 127).strip()
         scheme_prefix = clean_url.split(":", 1)[0].lower() if ":" in clean_url else ""
         if scheme_prefix in ("javascript", "data", "vbscript", "blob", "file", "about"):
             return anchor_text
-        if not (clean_url.startswith("http://") or clean_url.startswith("https://") or clean_url.startswith("/")):
+        if not (
+            clean_url.startswith("http://")
+            or clean_url.startswith("https://")
+            or (clean_url.startswith("/") and not clean_url.startswith(("//", "/\\")))
+        ):
             return anchor_text
         safe_url = html.escape(clean_url, quote=True)
         return f'<a href="{safe_url}" target="_blank" rel="noopener noreferrer" class="post-inline-link">{anchor_text}</a>'
@@ -6510,11 +6527,11 @@ async def api_captcha_generate(request: Request):
             "Степан Бандера",
             "Гомосексуализм",
             "Две вагины",
-            "Цп в лс",
+            "Аниме в лс",
             "Я русский",
             "Я хохол",
             "Труп бомжа",
-            "Я люблю лоликон",
+            "Я люблю пельмени",
             "Прости меня",
             "Кадыров пидор",
             "Аллах акбар",
@@ -6522,7 +6539,7 @@ async def api_captcha_generate(request: Request):
             "Есть одна тян",
             "Гомонигры",
             "Донт вейв",
-            "Лоликон",
+            "Гигачад",
             "Швайнокарась",
             "Контрнахрюк",
             "Опущенный",
@@ -11269,20 +11286,50 @@ def _get_shared_aiohttp_session() -> aiohttp.ClientSession:
 
 
 
-async def _fetch_telegram_path(file_id: str, bot_token: str, bot_id: int | None = None) -> str | None:
+_PERMANENT_TG_FILE_ERROR_PATTERNS = (
+    "wrong file_id",
+    "invalid file_id",
+    "file_id_invalid",
+    "file is too big",
+    "too big",
+    "unavailable",
+    "file not found",
+)
+
+
+def _is_permanent_tg_file_error(status: int, description: str = "") -> bool:
+    if status == 404:
+        return True
+    if status == 400:
+        desc = (description or "").lower()
+        return any(p in desc for p in _PERMANENT_TG_FILE_ERROR_PATTERNS)
+    return False
+
+
+async def _fetch_telegram_path_result(
+    file_id: str, bot_token: str, bot_id: int | None = None
+) -> tuple[str | None, bool]:
+    """Fetch Telegram file_path returning (file_path, is_permanent_not_found).
+
+    Transient errors (429 FLOOD_WAIT, 5xx, timeouts, network errors) return
+    (None, False) so callers must NOT negative-cache the file as permanently dead.
+    """
+    saw_transient = False
+
     if bot_id and global_bot_pool:
         bot = global_bot_pool.get_bot_by_id(bot_id)
         if bot:
             try:
                 tg_file = await asyncio.wait_for(bot.get_file(file_id), timeout=4.0)
                 if tg_file and tg_file.file_path:
-                    return tg_file.file_path
+                    return tg_file.file_path, False
+                saw_transient = True
             except TelegramBadRequest as e:
-                err_text = str(e).lower()
-                if "wrong file_id" in err_text or "unavailable" in err_text or "too big" in err_text:
-                    return None
+                if _is_permanent_tg_file_error(400, str(e)):
+                    return None, True
+                saw_transient = True
             except Exception:
-                pass
+                saw_transient = True
 
     global GLOBAL_HTTP_SESSION
     if GLOBAL_HTTP_SESSION is None or GLOBAL_HTTP_SESSION.closed:
@@ -11300,14 +11347,20 @@ async def _fetch_telegram_path(file_id: str, bot_token: str, bot_id: int | None 
                 if resp.status == 200:
                     data = await resp.json()
                     if data.get("ok"):
-                        return data["result"]["file_path"]
+                        return data["result"]["file_path"], False
+                    saw_transient = True
+                elif resp.status == 404:
+                    return None, True
                 elif resp.status == 400:
                     data = await resp.json()
-                    desc = str(data.get("description", "")).lower()
-                    if "wrong file_id" in desc or "unavailable" in desc or "too big" in desc:
-                        return None
+                    desc = str(data.get("description", ""))
+                    if _is_permanent_tg_file_error(400, desc):
+                        return None, True
+                    saw_transient = True
+                else:
+                    saw_transient = True
         except Exception:
-            pass
+            saw_transient = True
 
         if PROXY_URL:
             try:
@@ -11323,9 +11376,18 @@ async def _fetch_telegram_path(file_id: str, bot_token: str, bot_id: int | None 
                             if resp.status == 200:
                                 data = await resp.json()
                                 if data.get("ok"):
-                                    return data["result"]["file_path"]
+                                    return data["result"]["file_path"], False
+                                saw_transient = True
+                            elif resp.status == 404:
+                                return None, True
                             elif resp.status == 400:
-                                return None
+                                data = await resp.json()
+                                desc = str(data.get("description", ""))
+                                if _is_permanent_tg_file_error(400, desc):
+                                    return None, True
+                                saw_transient = True
+                            else:
+                                saw_transient = True
                 else:
                     async with GLOBAL_HTTP_SESSION.get(
                         url, proxy=PROXY_URL, timeout=proxy_timeout
@@ -11333,13 +11395,27 @@ async def _fetch_telegram_path(file_id: str, bot_token: str, bot_id: int | None 
                         if resp.status == 200:
                             data = await resp.json()
                             if data.get("ok"):
-                                return data["result"]["file_path"]
+                                return data["result"]["file_path"], False
+                            saw_transient = True
+                        elif resp.status == 404:
+                            return None, True
                         elif resp.status == 400:
-                            return None
+                            data = await resp.json()
+                            desc = str(data.get("description", ""))
+                            if _is_permanent_tg_file_error(400, desc):
+                                return None, True
+                            saw_transient = True
+                        else:
+                            saw_transient = True
             except Exception:
-                pass
+                saw_transient = True
 
-    return None
+    return None, (not saw_transient)
+
+
+async def _fetch_telegram_path(file_id: str, bot_token: str, bot_id: int | None = None) -> str | None:
+    path, _is_perm = await _fetch_telegram_path_result(file_id, bot_token, bot_id=bot_id)
+    return path
 
 
 def _bot_id_from_token(token: str | None) -> int | None:
@@ -11424,6 +11500,9 @@ async def get_cached_file_path(
     # ПРАВКА: Пытаемся получить владельца несколько раз, если база занята
     owner_id = await get_file_owner_id(file_id)
     tried_tokens = set()
+    tried_count = 0
+    perm_not_found_count = 0
+    saw_transient_error = False
 
     # ПРАВКА: Функция-хелпер для сохранения успеха
     async def save_success(path, token, bot_id=None):
@@ -11439,18 +11518,28 @@ async def get_cached_file_path(
             owner_id, allow_protected_tokens=allow_protected_tokens
         )
         if owner_token:
-            path = await _fetch_telegram_path(file_id, owner_token, bot_id=owner_id)
+            path, is_perm = await _fetch_telegram_path_result(file_id, owner_token, bot_id=owner_id)
             if path:
                 return await save_success(path, owner_token, owner_id)
+            tried_count += 1
+            if is_perm:
+                perm_not_found_count += 1
+            else:
+                saw_transient_error = True
             tried_tokens.add(owner_token)
 
     # Пробуем основного бота
     if global_bot_pool:
         main_bot = global_bot_pool.get_main_bot()
         if main_bot and main_bot.token not in tried_tokens:
-            path = await _fetch_telegram_path(file_id, main_bot.token, bot_id=main_bot.id)
+            path, is_perm = await _fetch_telegram_path_result(file_id, main_bot.token, bot_id=main_bot.id)
             if path:
                 return await save_success(path, main_bot.token, main_bot.id)
+            tried_count += 1
+            if is_perm:
+                perm_not_found_count += 1
+            else:
+                saw_transient_error = True
             tried_tokens.add(main_bot.token)
 
     # Historical bot media often lacks FileOwners rows. Probe the whole pool in
@@ -11458,6 +11547,7 @@ async def get_cached_file_path(
     if global_bot_pool:
 
         async def try_bot_batch(bot_tokens, batch_size: int = 4):
+            nonlocal tried_count, perm_not_found_count, saw_transient_error
             candidates = []
             for bot_id, token in bot_tokens:
                 if not token or token in tried_tokens:
@@ -11467,12 +11557,11 @@ async def get_cached_file_path(
 
             async def fetch_with_bot(bot_id, token):
                 try:
-                    path = await _fetch_telegram_path(file_id, token, bot_id=bot_id)
-                    if path:
-                        return path, token, bot_id
+                    path, is_perm = await _fetch_telegram_path_result(file_id, token, bot_id=bot_id)
+                    return path, token, bot_id, is_perm
                 except Exception:
                     import traceback; traceback.print_exc()
-                return None
+                    return None, token, bot_id, False
 
             for start in range(0, len(candidates), batch_size):
                 tasks = [
@@ -11483,15 +11572,22 @@ async def get_cached_file_path(
                     done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                     for task in done:
                         try:
-                            result = task.result()
-                            if result:
+                            path, token, bot_id, is_perm = task.result()
+                            if path:
                                 for p in pending:
                                     if not p.done():
                                         p.cancel()
                                 if pending:
                                     await asyncio.gather(*pending, return_exceptions=True)
-                                return await save_success(*result)
+                                return await save_success(path, token, bot_id)
+                            tried_count += 1
+                            if is_perm:
+                                perm_not_found_count += 1
+                            else:
+                                saw_transient_error = True
                         except Exception:
+                            tried_count += 1
+                            saw_transient_error = True
                             import traceback; traceback.print_exc()
                     tasks = list(pending)
             return None
@@ -11509,7 +11605,12 @@ async def get_cached_file_path(
 
         if result:
             return result
-        if all_bot_tokens:
+        if (
+            all_bot_tokens
+            and tried_count > 0
+            and not saw_transient_error
+            and perm_not_found_count == tried_count
+        ):
             _mark_random_dead_file(file_id)
             if backend:
                 try:
@@ -11651,27 +11752,42 @@ async def _proxy_protected_telegram_file(
         sock_read=None,
         total=None,
     )
-    try:
-        request_headers = {}
-        if request:
-            range_header = request.headers.get("range")
-            if range_header:
-                request_headers["Range"] = range_header
-        resp = await session.get(url, headers=request_headers, timeout=stream_timeout, allow_redirects=False)
-        if resp.status not in (200, 206) and PROXY_URL:
-            resp.release()
-            resp = await session.get(url, headers=request_headers, proxy=PROXY_URL, timeout=stream_timeout, allow_redirects=False)
-    except Exception:
-        if PROXY_URL:
-            try:
-                resp = await session.get(url, headers=request_headers, proxy=PROXY_URL, timeout=stream_timeout, allow_redirects=False)
-            except Exception:
-                raise HTTPException(status_code=404, detail="File unavailable.")
-        else:
+    request_headers = {}
+    if request:
+        range_header = request.headers.get("range")
+        if range_header:
+            request_headers["Range"] = range_header
+
+    async def _fetch_tg_upstream(hdrs: dict[str, str]):
+        try:
+            r = await session.get(url, headers=hdrs, timeout=stream_timeout, allow_redirects=False)
+            if r.status not in (200, 206, 400, 416) and PROXY_URL:
+                r.release()
+                r = await session.get(url, headers=hdrs, proxy=PROXY_URL, timeout=stream_timeout, allow_redirects=False)
+            return r
+        except Exception:
+            if PROXY_URL:
+                try:
+                    return await session.get(url, headers=hdrs, proxy=PROXY_URL, timeout=stream_timeout, allow_redirects=False)
+                except Exception:
+                    raise HTTPException(status_code=404, detail="File unavailable.")
             raise HTTPException(status_code=404, detail="File unavailable.")
 
-    if resp.status not in (200, 206):
+    resp = await _fetch_tg_upstream(request_headers)
+    if resp.status in (400, 416) and "Range" in request_headers:
         resp.release()
+        request_headers_no_range = {k: v for k, v in request_headers.items() if k != "Range"}
+        resp = await _fetch_tg_upstream(request_headers_no_range)
+
+    if resp.status not in (200, 206):
+        status = resp.status
+        resp.release()
+        if status == 416:
+            raise HTTPException(status_code=416, detail="Range not satisfiable.")
+        if status == 429:
+            raise HTTPException(status_code=503, detail="File upstream temporarily unavailable.")
+        if 500 <= status < 600:
+            raise HTTPException(status_code=502, detail="File upstream temporarily unavailable.")
         raise HTTPException(status_code=404, detail="File unavailable.")
 
     closed = False
@@ -11786,34 +11902,72 @@ async def _proxy_external_url(
     if is_catbox and _is_catbox_circuit_open():
         raise HTTPException(status_code=503, detail="Catbox upstream temporarily unavailable.")
     session = _get_shared_aiohttp_session()
-    try:
-        request_headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
-        }
-        if request:
-            range_header = request.headers.get("range")
-            if range_header:
-                request_headers["Range"] = range_header
-        stream_timeout = aiohttp.ClientTimeout(
-            connect=6.0,
-            sock_connect=6.0,
-            sock_read=15.0,
-            total=25.0,
-        )
-        resp = await session.get(url, headers=request_headers, timeout=stream_timeout, allow_redirects=False)
-    except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError) as e:
-        if is_catbox:
-            _record_catbox_proxy_failure()
-        logger.warning(f"Proxy external file upstream unavailable ({url[:80]}): {e}")
-        raise HTTPException(status_code=404, detail="File unavailable.")
-    except Exception as e:
-        logger.error(f"Proxy external file unexpected error ({url[:80]}): {e}", exc_info=True)
-        raise HTTPException(status_code=404, detail="File unavailable.")
+    request_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+    }
+    if request:
+        range_header = request.headers.get("range")
+        if range_header:
+            request_headers["Range"] = range_header
+    stream_timeout = aiohttp.ClientTimeout(
+        connect=6.0,
+        sock_connect=6.0,
+        sock_read=15.0,
+        total=25.0,
+    )
+    current_url = url
+    resp = None
+    retried_no_range = False
+    hops = 0
+    while True:
+        try:
+            resp = await session.get(
+                current_url,
+                headers=request_headers,
+                timeout=stream_timeout,
+                allow_redirects=False,
+            )
+        except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError) as e:
+            if is_catbox:
+                _record_catbox_proxy_failure()
+            logger.warning(f"Proxy external file upstream unavailable ({current_url[:80]}): {e}")
+            raise HTTPException(status_code=404, detail="File unavailable.")
+        except Exception as e:
+            logger.error(f"Proxy external file unexpected error ({current_url[:80]}): {e}", exc_info=True)
+            raise HTTPException(status_code=404, detail="File unavailable.")
+
+        if resp.status in (301, 302, 303, 307, 308):
+            location = resp.headers.get("Location") or resp.headers.get("location")
+            resp.release()
+            hops += 1
+            if not location or hops > 5:
+                raise HTTPException(status_code=502, detail="Too many redirects or missing Location.")
+            next_url = urljoin(current_url, str(location).strip())
+            if not is_safe_url(next_url):
+                logger.warning(f"🛡️ SSRF BLOCKED external proxy redirect: {next_url[:120]}")
+                raise HTTPException(status_code=404, detail="File unavailable.")
+            current_url = next_url
+            continue
+
+        if resp.status in (400, 416) and "Range" in request_headers and not retried_no_range:
+            resp.release()
+            retried_no_range = True
+            request_headers = {k: v for k, v in request_headers.items() if k != "Range"}
+            continue
+
+        break
 
     if resp.status not in (200, 206):
-        if is_catbox and resp.status in (502, 503, 504):
+        status = resp.status
+        if is_catbox and status in (502, 503, 504):
             _record_catbox_proxy_failure()
         resp.release()
+        if status == 416:
+            raise HTTPException(status_code=416, detail="Range not satisfiable.")
+        if status == 429:
+            raise HTTPException(status_code=503, detail="File upstream temporarily unavailable.")
+        if 500 <= status < 600:
+            raise HTTPException(status_code=502, detail="File upstream temporarily unavailable.")
         raise HTTPException(status_code=404, detail="File unavailable.")
     if is_catbox:
         _record_catbox_proxy_success()
@@ -11830,14 +11984,14 @@ async def _proxy_external_url(
     try:
         media_type = _infer_media_type(
             file_id=None,
-            file_path=url,
+            file_path=current_url,
             filename=filename,
             header_type=resp.headers.get("Content-Type"),
             default_type="application/octet-stream",
         )
         headers = _build_proxy_media_headers_and_disposition(
             resp=resp,
-            fallback_path=url,
+            fallback_path=current_url,
             filename=filename,
             media_type=media_type,
             cache_control="public, max-age=86400",
@@ -11907,14 +12061,32 @@ async def check_url_alive(url: str) -> bool:
         if now - ts < 600:
             return is_alive
     try:
-        async with httpx.AsyncClient(timeout=1.5, verify=False, follow_redirects=True) as client:
-            resp = await client.head(url)
-            if resp.status_code in (405, 501):
-                resp = await client.get(url, headers={"Range": "bytes=0-0"})
-            ct = _normalize_media_type(resp.headers.get("Content-Type"))
-            is_alive = resp.status_code in (200, 206) and not ct.startswith("text/html")
-            URL_STATUS_CACHE[url] = (is_alive, now)
-            return is_alive
+        current_url = url
+        is_alive = False
+        async with httpx.AsyncClient(timeout=1.5, verify=True, follow_redirects=False) as client:
+            for _ in range(5):
+                if not is_safe_url(current_url):
+                    is_alive = False
+                    break
+                resp = await client.head(current_url)
+                if resp.status_code in (405, 501):
+                    resp = await client.get(current_url, headers={"Range": "bytes=0-0"})
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    location = resp.headers.get("Location") or resp.headers.get("location")
+                    if not location:
+                        is_alive = False
+                        break
+                    next_url = urljoin(current_url, location.strip())
+                    if not is_safe_url(next_url):
+                        is_alive = False
+                        break
+                    current_url = next_url
+                    continue
+                ct = _normalize_media_type(resp.headers.get("Content-Type"))
+                is_alive = resp.status_code in (200, 206) and not ct.startswith("text/html")
+                break
+        URL_STATUS_CACHE[url] = (is_alive, now)
+        return is_alive
     except Exception:
         URL_STATUS_CACHE[url] = (False, now)
         return False
@@ -12034,8 +12206,10 @@ async def _serve_telegram_file(
 ):
     # Очистка file_id от лишних слешей и сегментов пути
     file_id = file_id.lstrip("/")
-    if not file_id or _is_random_dead_file(file_id):
+    if not file_id:
         raise HTTPException(status_code=404, detail="File unavailable.")
+    # Do NOT short-circuit on _is_random_dead_file(file_id) before checking FileMirrors!
+    is_dead_tg_cached = _is_random_dead_file(file_id)
 
     if visited_fids is None:
         visited_fids = set()
@@ -12296,8 +12470,8 @@ async def _serve_telegram_file(
         if has_valid_mirror:
             break
 
-        # 2. Если файл новый (нет в кэше зеркал), пробуем Telegram СРАЗУ (если telegram не в skipped_types)
-        if "telegram" not in skipped_types:
+        # 2. Если файл новый (нет в кэше зеркал), пробуем Telegram СРАЗУ (если telegram не в skipped_types и не в dead cache)
+        if "telegram" not in skipped_types and not is_dead_tg_cached:
             cached_path_info = await get_cached_file_path(file_id, allow_protected_tokens=True)
             if cached_path_info:
                 break
@@ -12353,7 +12527,7 @@ async def _serve_telegram_file(
             )
 
     # 4. Telegram Direct
-    if "telegram" not in skipped_types:
+    if "telegram" not in skipped_types and not is_dead_tg_cached:
         info = await get_cached_file_path(file_id, allow_protected_tokens=True)
         if info:
             path, token = info
@@ -12454,10 +12628,14 @@ async def _serve_telegram_file(
             return await _serve_telegram_file(thumb_fid, request, filename, skip, visited_fids=visited_fids)
 
 
-    # Если совсем всё плохо
-    _mark_random_dead_file(file_id)
-    if shadow_file_id:
-        _mark_random_dead_file(shadow_file_id)
+    # Если совсем всё плохо (не отравляем dead cache при наличии внешних зеркал)
+    has_any_external_mirror = any(
+        (r2_link, freeimage_link, imgbb_link, pixhost_link, catbox_link, zeroxzero_link)
+    )
+    if not has_any_external_mirror:
+        _mark_random_dead_file(file_id)
+        if shadow_file_id:
+            _mark_random_dead_file(shadow_file_id)
     raise HTTPException(status_code=404, detail="File unavailable.")
 
 

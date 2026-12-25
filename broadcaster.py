@@ -3,7 +3,7 @@ import shared_state
 import asyncio
 import json
 import time
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, InputMediaPhoto, InputMediaVideo, InputMediaDocument, InputMediaAudio, BufferedInputFile, LinkPreviewOptions
 from aiogram.exceptions import TelegramRetryAfter, TelegramForbiddenError, TelegramNetworkError, TelegramBadRequest, TelegramServerError
 import aiohttp
@@ -214,9 +214,46 @@ def _phase_time_budget_sec(delivery_phase: str) -> float:
         return PASSIVE_PHASE_BUDGET_SEC
     return 0.0
 
+_RECENT_TIMEOUT_MAX = 2000
+_RECENT_TIMEOUT_TTL_SEC = 300.0
+_RECENT_TIMEOUT_UIDS: OrderedDict[int, float] = OrderedDict()
+_MAX_TIMEOUT_RETRIES = 2
+
+
+def _record_recent_timeout_uid(uid: int) -> None:
+    now_t = time.monotonic()
+    _RECENT_TIMEOUT_UIDS[uid] = now_t
+    _RECENT_TIMEOUT_UIDS.move_to_end(uid)
+    while len(_RECENT_TIMEOUT_UIDS) > _RECENT_TIMEOUT_MAX:
+        _RECENT_TIMEOUT_UIDS.popitem(last=False)
+
+
+def _deprioritize_recent_timeouts(uids: list[int]) -> list[int]:
+    if not uids or not _RECENT_TIMEOUT_UIDS:
+        return uids
+    now_t = time.monotonic()
+    healthy: list[int] = []
+    stalled: list[int] = []
+    expired: list[int] = []
+    for uid in uids:
+        ts = _RECENT_TIMEOUT_UIDS.get(uid)
+        if ts is None:
+            healthy.append(uid)
+        elif now_t - ts > _RECENT_TIMEOUT_TTL_SEC:
+            expired.append(uid)
+            healthy.append(uid)
+        else:
+            stalled.append(uid)
+    for uid in expired:
+        _RECENT_TIMEOUT_UIDS.pop(uid, None)
+    return healthy + stalled if stalled else uids
+
+
 def _order_recipients_for_delivery(board_id: str, recipients) -> tuple[list[int], int, int]:
     from delivery_manager import _split_recipients_for_delivery
     priority, passive = _split_recipients_for_delivery(board_id, recipients)
+    priority = _deprioritize_recent_timeouts(list(priority))
+    passive = _deprioritize_recent_timeouts(list(passive))
     if not priority:
         return passive, 0, len(passive)
     return priority + passive, len(priority), len(passive)
@@ -894,11 +931,14 @@ class MessageBroadcaster:
                         self.blocked_users.add(uid)
                         self.stats['blocks'] += 1
                     elif isinstance(res, (TelegramNetworkError, asyncio.TimeoutError, aiohttp.ClientError, ConnectionResetError, OSError)):
-                        if isinstance(res, asyncio.TimeoutError):
+                        is_timeout = isinstance(res, asyncio.TimeoutError)
+                        if is_timeout:
                             self.stats['timeouts'] += 1
                             chunk_timeouts += 1
+                            _record_recent_timeout_uid(uid)
+                        retry_limit = min(_MAX_TIMEOUT_RETRIES, DELIVERY_MAX_RECIPIENT_RETRIES) if is_timeout else DELIVERY_MAX_RECIPIENT_RETRIES
                         recipient_retry_counts[uid] += 1
-                        if recipient_retry_counts[uid] <= DELIVERY_MAX_RECIPIENT_RETRIES:
+                        if recipient_retry_counts[uid] <= retry_limit:
                             queue.append(uid)
                             self.stats['retries'] += 1
                         else:
@@ -912,6 +952,7 @@ class MessageBroadcaster:
                                         "phase": self.delivery_phase,
                                         "uid": uid,
                                         "retries": recipient_retry_counts[uid],
+                                        "retry_limit": retry_limit,
                                         "reason": type(res).__name__,
                                     },
                                     ensure_ascii=False,
@@ -1066,10 +1107,16 @@ class MessageBroadcaster:
         metrics_dict = getattr(main, "delivery_metrics", None)
         if metrics_dict is not None and self.board_id in metrics_dict:
             metrics_dict[self.board_id].append(delivery_record)
-        runtime_logger.debug(
-            "delivery_result %s",
-            json.dumps(delivery_record, ensure_ascii=False, separators=(",", ":")),
-        )
+        if self.stats["timeouts"] > 0:
+            runtime_logger.info(
+                "delivery_result %s",
+                json.dumps(delivery_record, ensure_ascii=False, separators=(",", ":")),
+            )
+        else:
+            runtime_logger.debug(
+                "delivery_result %s",
+                json.dumps(delivery_record, ensure_ascii=False, separators=(",", ":")),
+            )
         if time_taken >= DELIVERY_SLOW_PHASE_SEC or (queue_total_sec is not None and queue_total_sec >= DELIVERY_SLOW_PHASE_SEC):
             runtime_logger.debug(
                 "delivery_slow %s",
@@ -1205,6 +1252,7 @@ class MessageBroadcaster:
                 timeout=timeout_sec,
             )
         except asyncio.TimeoutError as exc:
+            _record_recent_timeout_uid(uid)
             runtime_logger.warning(
                 "delivery_recipient_timeout %s",
                 json.dumps(

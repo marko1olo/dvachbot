@@ -11,6 +11,7 @@ Features:
 - Deep integration into /casino, /duel, and /help menus with interactive inline lobbies.
 """
 
+from collections import OrderedDict
 import time
 import re
 import asyncio
@@ -33,7 +34,34 @@ from common.database import (
     record_user_transaction
 )
 from common.anon_identity import get_anon_id
+from common.bot_helpers import safe_callback_answer
 from common.task_manager import spawn_task
+
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_CANCELLED_DICE_MAX = 1000
+
+
+def _strip_html(text: str) -> str:
+    return _HTML_TAG_RE.sub("", str(text or ""))
+
+
+def _is_ascii_digits(val: str) -> bool:
+    return bool(val) and val.isascii() and val.isdigit()
+
+
+def _record_cancelled_dice(game_id: str) -> None:
+    _cancelled_dice_games[game_id] = time.time()
+    _cancelled_dice_games.move_to_end(game_id)
+    while len(_cancelled_dice_games) > _CANCELLED_DICE_MAX:
+        _cancelled_dice_games.popitem(last=False)
+
+
+def _resolve_dice_board_id(board_id: Optional[str]) -> str:
+    if board_id:
+        s = str(board_id).strip()
+        if s and not _is_ascii_digits(s.lstrip("-")):
+            return s
+    return "b"
 
 # -----------------------------------------------------------------------------
 # Configuration Constants
@@ -66,7 +94,7 @@ user_active_dice_game: Dict[int, str] = {}
 user_last_dice_created: Dict[int, float] = {}
 pair_last_dice_duel: Dict[Tuple[int, int], float] = {}
 dice_engine_lock = asyncio.Lock()
-_cancelled_dice_games: Dict[str, float] = {}
+_cancelled_dice_games: "OrderedDict[str, float]" = OrderedDict()
 
 
 def check_user_active_in_any_game(user_id: int, current_game_id: Optional[str] = None) -> Optional[str]:
@@ -625,66 +653,80 @@ async def accept_dice_challenge(
         async with dice_engine_lock: _cancel_game()
         return False, "🔇 Создатель дуэли находится в муте. Игра отменена.", None
 
+    need_cancel_refund = False
     async with db_lock:
         async with db_transaction(db):
             bal_c = await get_user_global_balance(db, challenger_id)
             bal_a = await get_user_global_balance(db, acceptor_id)
 
             if bal_c < bet:
-                async with dice_engine_lock: _cancel_game()
-                return False, "❌ У создателя вызова уже не хватает шекелей на балансе! Вызов отменен.", None
-            if bal_a < bet:
-                async with dice_engine_lock: _rollback_state()
-                return False, f"❌ У тебя не хватает шекелей! Ставка: <b>{bet:,} ₪</b>, твой баланс: <b>{int(bal_a):,} ₪</b>.", None
+                need_cancel_refund = False
+                cancel_reason = "challenger_balance"
+                ok_c = ok_a = False
+            elif bal_a < bet:
+                cancel_reason = "acceptor_balance"
+                ok_c = ok_a = False
+            elif bet > bal_c * MAX_DICE_BET_RATIO:
+                cancel_reason = "challenger_ratio"
+                ok_c = ok_a = False
+            elif bet > bal_a * MAX_DICE_BET_RATIO:
+                cancel_reason = "acceptor_ratio"
+                ok_c = ok_a = False
+            else:
+                cancel_reason = ""
+                # Atomic Escrow deduction with safe rollback
+                ok_c, _ = await deduct_user_global_balance(db, challenger_id, board_id, bet)
+                ok_a, _ = await deduct_user_global_balance(db, acceptor_id, board_id, bet)
 
-            # Stakes sanity: bet cannot exceed 50% of creator or acceptor balance
-            if bet > bal_c * MAX_DICE_BET_RATIO:
-                async with dice_engine_lock: _cancel_game()
-                return False, "❌ У создателя вызова ставка теперь превышает 50% от его баланса! Вызов отменен.", None
-            if bet > bal_a * MAX_DICE_BET_RATIO:
-                max_allowed_a = int(bal_a * MAX_DICE_BET_RATIO)
-                async with dice_engine_lock: _rollback_state()
-                return False, f"❌ Ставка превышает 50% от твоего баланса (максимум: <b>{max_allowed_a:,} ₪</b> при балансе {int(bal_a):,} ₪).", None
+                if not (ok_c and ok_a):
+                    if ok_c:
+                        await add_user_global_balance(db, challenger_id, board_id, bet)
+                    if ok_a:
+                        await add_user_global_balance(db, acceptor_id, board_id, bet)
+                    cancel_reason = "deduct_failed"
+                else:
+                    await record_user_transaction(db, challenger_id, -bet, 'dice_duel', f'Ставка в Дайс-Дуэль #{game_id}')
+                    await record_user_transaction(db, acceptor_id, -bet, 'dice_duel', f'Ставка в Дайс-Дуэль #{game_id}')
 
-            # Atomic Escrow deduction with safe rollback
-            ok_c, _ = await deduct_user_global_balance(db, challenger_id, board_id, bet)
-            ok_a, _ = await deduct_user_global_balance(db, acceptor_id, board_id, bet)
-
-            if not (ok_c and ok_a):
-                if ok_c:
-                    await add_user_global_balance(db, challenger_id, board_id, bet)
-                if ok_a:
-                    await add_user_global_balance(db, acceptor_id, board_id, bet)
-                async with dice_engine_lock:
-                    if not ok_c:
-                        _cancel_game()
-                    else:
-                        _rollback_state()
-                return False, "❌ Ошибка списания средств. У одного из игроков изменился баланс.", None
-
-            await record_user_transaction(db, challenger_id, -bet, 'dice_duel', f'Ставка в Дайс-Дуэль #{game_id}')
-            await record_user_transaction(db, acceptor_id, -bet, 'dice_duel', f'Ставка в Дайс-Дуэль #{game_id}')
+    if cancel_reason:
+        async with dice_engine_lock:
+            if cancel_reason in ("challenger_balance", "challenger_ratio") or (cancel_reason == "deduct_failed" and not ok_c):
+                _cancel_game()
+            else:
+                _rollback_state()
+        if cancel_reason == "challenger_balance":
+            return False, "❌ У создателя вызова уже не хватает шекелей на балансе! Вызов отменен.", None
+        if cancel_reason == "acceptor_balance":
+            return False, f"❌ У тебя не хватает шекелей! Ставка: <b>{bet:,} ₪</b>, твой баланс: <b>{int(bal_a):,} ₪</b>.", None
+        if cancel_reason == "challenger_ratio":
+            return False, "❌ У создателя вызова ставка теперь превышает 50% от его баланса! Вызов отменен.", None
+        if cancel_reason == "acceptor_ratio":
+            max_allowed_a = int(bal_a * MAX_DICE_BET_RATIO)
+            return False, f"❌ Ставка превышает 50% от твоего баланса (максимум: <b>{max_allowed_a:,} ₪</b> при балансе {int(bal_a):,} ₪).", None
+        return False, "❌ Ошибка списания средств. У одного из игроков изменился баланс.", None
 
     async with dice_engine_lock:
         if game.get("state") == "cancelled" or game.get("cancel_requested") or game_id in _cancelled_dice_games:
-            # Creator cancelled concurrently during DB transaction!
-            # Atomic escrow rollback for both players:
-            async with db_lock:
-                async with db_transaction(db):
-                    await add_user_global_balance(db, challenger_id, board_id, bet)
-                    await add_user_global_balance(db, acceptor_id, board_id, bet)
-                    await record_user_transaction(db, challenger_id, bet, 'dice_duel', f'Возврат ставки: дуэль #{game_id} отозвана создателем')
-                    await record_user_transaction(db, acceptor_id, bet, 'dice_duel', f'Возврат ставки: дуэль #{game_id} отозвана создателем')
+            # Creator cancelled concurrently during DB transaction! Refund OUTSIDE dice_engine_lock.
             if user_active_dice_game.get(acceptor_id) == game_id:
                 user_active_dice_game.pop(acceptor_id, None)
-            return False, "❌ Дуэль была отозвана создателем.", None
+            need_cancel_refund = True
+        else:
+            game["player_2"] = acceptor_id
+            game["state"] = "playing"
+            # First turn is randomized
+            game["current_turn"] = challenger_id if secrets.randbelow(2) == 0 else acceptor_id
+            game["turn_deadline_ts"] = time.time() + DICE_TURN_TIMEOUT_SEC
+            user_active_dice_game[acceptor_id] = game_id
 
-        game["player_2"] = acceptor_id
-        game["state"] = "playing"
-        # First turn is randomized
-        game["current_turn"] = challenger_id if secrets.randbelow(2) == 0 else acceptor_id
-        game["turn_deadline_ts"] = time.time() + DICE_TURN_TIMEOUT_SEC
-        user_active_dice_game[acceptor_id] = game_id
+    if need_cancel_refund:
+        async with db_lock:
+            async with db_transaction(db):
+                await add_user_global_balance(db, challenger_id, board_id, bet)
+                await add_user_global_balance(db, acceptor_id, board_id, bet)
+                await record_user_transaction(db, challenger_id, bet, 'dice_duel', f'Возврат ставки: дуэль #{game_id} отозвана создателем')
+                await record_user_transaction(db, acceptor_id, bet, 'dice_duel', f'Возврат ставки: дуэль #{game_id} отозвана создателем')
+        return False, "❌ Дуэль была отозвана создателем.", None
 
     # Dual-Channel Fanout: notify challenger in PM that challenge was accepted
     if bot and challenger_id:
@@ -693,7 +735,7 @@ async def accept_dice_challenge(
             f"Анон <b>[{get_anon_id(acceptor_id)}]</b> принял твой вызов на кости (ставка <code>{bet:,} ₪</code>)!\n"
             f"Партия началась."
         )
-        asyncio.create_task(send_pvp_direct_notification(bot, challenger_id, acc_dm))
+        spawn_task(send_pvp_direct_notification(bot, challenger_id, acc_dm), name="pvp_notify_dice_accepted")
 
     return True, "✅ Вызов принят! Кости на столе!", game
 
@@ -718,7 +760,7 @@ async def cancel_dice_challenge(
         if game["state"] != "pending":
             if game["state"] == "accepting" and user_id == p1:
                 # Creator cancelled while acceptor transaction is in flight!
-                _cancelled_dice_games[game_id] = time.time()
+                _record_cancelled_dice(game_id)
                 game["state"] = "cancelled"
                 game["cancel_requested"] = True
                 game["finished"] = True
@@ -730,7 +772,7 @@ async def cancel_dice_challenge(
                 return True, "🗑 Вызов успешно отменен."
             return False, "❌ Нельзя отменить уже начавшуюся дуэль!"
 
-        _cancelled_dice_games[game_id] = time.time()
+        _record_cancelled_dice(game_id)
         game["state"] = "cancelled"
         game["finished"] = True
         game["finished_ts"] = time.time()
@@ -747,7 +789,7 @@ async def cancel_dice_challenge(
                 f"⚔️ <b>ВЫЗОВ НА PvP ДАЙС-ДУЭЛЬ ОТКЛОНЕН</b>\n\n"
                 f"Анон [{get_anon_id(user_id)}] отклонил твой вызов на кости."
             )
-            asyncio.create_task(send_pvp_direct_notification(bot, p1, dec_dm))
+            spawn_task(send_pvp_direct_notification(bot, p1, dec_dm), name="pvp_notify_dice_declined")
         return True, f"❌ Вызов на дуэль отклонен Аноном [{get_anon_id(user_id)}]."
 
 
@@ -935,15 +977,15 @@ async def _finish_dice_game(
             f"💰 Твоя ставка возвращена: <b>+{refund_amt:,} ₪</b>."
         )
         if bot:
-            asyncio.create_task(send_pvp_direct_notification(bot, p1, draw_notify_p1))
+            spawn_task(send_pvp_direct_notification(bot, p1, draw_notify_p1), name="pvp_notify_dice_draw_p1")
             if p2:
-                asyncio.create_task(send_pvp_direct_notification(bot, p2, draw_notify_p2))
+                spawn_task(send_pvp_direct_notification(bot, p2, draw_notify_p2), name="pvp_notify_dice_draw_p2")
 
         announcement = random.choice(DICE_DRAW_ANNOUNCEMENTS).format(
             p1_anon=p1_anon_ann, p2_anon=p2_anon_ann, bet=bet, refund_amt=refund_amt
         )
         if bot:
-            asyncio.create_task(broadcast_dice_announcement(bot, board_id, announcement))
+            spawn_task(broadcast_dice_announcement(bot, board_id, announcement), name="dice_bcast_draw")
             await sync_dice_screens(bot, game)
         return True, "🤝 Ничья в дайс-дуэли!", game
 
@@ -986,7 +1028,7 @@ async def _finish_dice_game(
                     f"💰 Твой чистый выигрыш: <b>+{win_payout:,} ₪</b> зачислен на баланс!\n"
                     f"🏛️ Сбор борды (5%): {rake:,} ₪ сожжено в Фонд Абу"
                 )
-                asyncio.create_task(send_pvp_direct_notification(bot, winner_id, win_notify_text))
+                spawn_task(send_pvp_direct_notification(bot, winner_id, win_notify_text), name="pvp_notify_dice_win")
             if loser_id:
                 if reason == "timeout":
                     lose_reason_str = "Таймаут броска (120 сек)"
@@ -1000,7 +1042,7 @@ async def _finish_dice_game(
                     f"Причина: {lose_reason_str}.\n"
                     f"💸 Списано: <b>-{bet:,} ₪</b>."
                 )
-                asyncio.create_task(send_pvp_direct_notification(bot, loser_id, lose_notify_text))
+                spawn_task(send_pvp_direct_notification(bot, loser_id, lose_notify_text), name="pvp_notify_dice_lose")
 
         if reason == "timeout":
             announcement = random.choice(DICE_TIMEOUT_ANNOUNCEMENTS).format(
@@ -1026,11 +1068,11 @@ async def _finish_dice_game(
         if bot:
             dice_mult = round(win_payout / max(1, bet), 2)
             if win_payout >= 100000 and dice_mult >= 5.0:
-                asyncio.create_task(broadcast_dice_announcement(bot, board_id, announcement))
+                spawn_task(broadcast_dice_announcement(bot, board_id, announcement), name="dice_bcast_win")
             if win_payout >= 300000 and winner_id:
                 try:
                     from news_channel_publisher import publish_casino_jackpot_news
-                    asyncio.create_task(publish_casino_jackpot_news(
+                    spawn_task(publish_casino_jackpot_news(
                         bot=bot,
                         user_id=winner_id,
                         game_type="dice",
@@ -1039,7 +1081,7 @@ async def _finish_dice_game(
                         multiplier=dice_mult,
                         symbols=f"{w_vis} vs {l_vis}",
                         board_id=board_id
-                    ))
+                    ), name="dice_jackpot_news")
                 except Exception:
                     pass
             await sync_dice_screens(bot, game)
@@ -1398,12 +1440,14 @@ async def dice_watchdog_step(bot=None):
     """
     Single iteration step of background watchdog checking expired dice turns,
     updating live countdowns dynamically, cleaning expired/muted challenges, and preventing RAM leaks.
+    Snapshots under dice_engine_lock and performs all DB I/O strictly outside the engine lock.
     """
     now = time.time()
     expired_games = []
     expired_pending = []
     muted_pending = []
     live_tick_games = []
+    pending_snapshots = []
 
     async with dice_engine_lock:
         for gid, game in list(active_dice_games.items()):
@@ -1427,18 +1471,30 @@ async def dice_watchdog_step(bot=None):
                         game["last_tick_ts"] = now
                         live_tick_games.append(gid)
             elif game["state"] == "pending":
-                ch_id = game["player_1"]
-                tgt_id = game.get("target_id")
-                # Check if challenger was muted during waiting
-                try:
-                    db = await get_pool()
-                    from common.database import is_shadow_muted as check_db_shadow_muted
-                    from common.bot_helpers import check_user_is_muted
-                    is_ch_muted = await check_db_shadow_muted(ch_id, game.get("board_id", "b"), db=db) or await check_user_is_muted(db, ch_id, game.get("board_id", "b"))
-                except Exception:
-                    is_ch_muted = False
+                pending_snapshots.append((
+                    gid,
+                    game["player_1"],
+                    game.get("target_id"),
+                    game.get("board_id", "b"),
+                    game.get("created_ts", now),
+                    bool(game.get("escrowed")),
+                    game.get("bet", 0),
+                ))
 
-                if is_ch_muted:
+    # Perform DB mute checks and timeout refunds strictly OUTSIDE dice_engine_lock
+    for gid, ch_id, tgt_id, b_id, created_ts, escrowed, bet in pending_snapshots:
+        try:
+            db = await get_pool()
+            from common.database import is_shadow_muted as check_db_shadow_muted
+            from common.bot_helpers import check_user_is_muted
+            is_ch_muted = await check_db_shadow_muted(ch_id, b_id, db=db) or await check_user_is_muted(db, ch_id, b_id)
+        except Exception:
+            is_ch_muted = False
+
+        if is_ch_muted:
+            async with dice_engine_lock:
+                game = active_dice_games.get(gid)
+                if game and game.get("state") == "pending" and not game.get("finished"):
                     game["finished"] = True
                     game["state"] = "cancelled"
                     game["finished_ts"] = now
@@ -1447,25 +1503,29 @@ async def dice_watchdog_step(bot=None):
                     if tgt_id and user_active_dice_game.get(tgt_id) == gid:
                         user_active_dice_game.pop(tgt_id, None)
                     muted_pending.append(gid)
-                elif now > (game["created_ts"] + DICE_CHALLENGE_TIMEOUT_SEC):
-                    # Expire unaccepted challenge
+        elif now > (created_ts + DICE_CHALLENGE_TIMEOUT_SEC):
+            should_refund = False
+            async with dice_engine_lock:
+                game = active_dice_games.get(gid)
+                if game and game.get("state") == "pending" and not game.get("finished"):
                     game["finished"] = True
                     game["state"] = "expired"
                     game["finished_ts"] = now
-                    if game.get("escrowed") and ch_id and game.get("bet", 0) > 0:
-                        try:
-                            db_inst = await get_pool()
-                            async with db_lock:
-                                async with db_transaction(db_inst):
-                                    await add_user_global_balance(db_inst, ch_id, game.get("board_id", "b"), game["bet"])
-                                    await record_user_transaction(db_inst, ch_id, game["bet"], 'dice_duel', f'Возврат ставки: таймаут вызова #{gid}')
-                        except Exception as ex_ref:
-                            shared_state.runtime_logger.error(f"[DiceDuel] timeout refund error: {ex_ref}")
+                    should_refund = bool(game.get("escrowed") and ch_id and bet > 0)
                     if user_active_dice_game.get(ch_id) == gid:
                         user_active_dice_game.pop(ch_id, None)
                     if tgt_id and user_active_dice_game.get(tgt_id) == gid:
                         user_active_dice_game.pop(tgt_id, None)
                     expired_pending.append(gid)
+            if should_refund:
+                try:
+                    db_inst = await get_pool()
+                    async with db_lock:
+                        async with db_transaction(db_inst):
+                            await add_user_global_balance(db_inst, ch_id, b_id, bet)
+                            await record_user_transaction(db_inst, ch_id, bet, 'dice_duel', f'Возврат ставки: таймаут вызова #{gid}')
+                except Exception as ex_ref:
+                    shared_state.runtime_logger.error(f"[DiceDuel] timeout refund error: {ex_ref}")
 
     # 1. Live countdown updates (playing)
     for gid in live_tick_games:
@@ -1588,14 +1648,15 @@ def register_dice_duel_handlers(dp: Any):
             return
         amt = m.group(1)
         rest = m.group(2)
-        message.text = f"/dice {amt}" + (f" {rest}" if rest else "")
-        return await cmd_dice_duel_entry(message, board_id=board_id, stream=stream)
+        new_text = f"/dice {amt}" + (f" {rest}" if rest else "")
+        cloned = message.model_copy(update={"text": new_text}) if hasattr(message, "model_copy") else message
+        if not hasattr(message, "model_copy"):
+            cloned.text = new_text
+        return await cmd_dice_duel_entry(cloned, board_id=board_id, stream=stream)
 
     @dp.message(Command("dice", "dice_duel", "diceduel", "дайс_дуэль", "кости_дуэль", "дайсдуэль", "костидуэль", "dices", "дайс", "дайсы", "кости", ignore_case=True, ignore_mention=True))
     async def cmd_dice_duel_entry(message: Message, board_id: str | None = None, stream: str = 'ru'):
-        if not board_id:
-            board_id = getattr(message.chat, 'id', 'b')
-            board_id = str(board_id)
+        board_id = _resolve_dice_board_id(board_id)
 
         user_id = message.from_user.id
         raw_text = message.text or message.caption or ""
@@ -1739,8 +1800,7 @@ def register_dice_duel_handlers(dp: Any):
                 )
             except Exception:
                 pass
-        import asyncio
-        asyncio.create_task(_do_broadcast())
+        spawn_task(_do_broadcast(), name=f"dice_bcast_{game_id}")
 
     async def handle_dice_accept_command(message: Message, board_id: str):
         user_id = message.from_user.id
@@ -1803,18 +1863,19 @@ def register_dice_duel_handlers(dp: Any):
             shared_state.runtime_logger.warning(
                 f"[DiceDuel] accept FAILED gid={game_id} uid={user_id}: {msg_text}"
             )
-            await callback.answer(msg_text, show_alert=True)
+            await safe_callback_answer(callback, _strip_html(msg_text), show_alert=True)
             return
 
-        opp_chat_id = callback.message.chat.id if callback.message else None
-        opp_msg_id = callback.message.message_id if callback.message else None
+        msg_obj = callback.message if isinstance(callback.message, Message) else None
+        opp_chat_id = msg_obj.chat.id if msg_obj else None
+        opp_msg_id = msg_obj.message_id if msg_obj else None
         await start_active_dice_game_screens(
             bot=callback.bot,
             game=game,
             opponent_chat_id=opp_chat_id,
             opponent_msg_id=opp_msg_id
         )
-        await callback.answer("⚔️ Вызов принят! Свежие кости отправлены вниз чата ⬇️")
+        await safe_callback_answer(callback, "⚔️ Вызов принят! Свежие кости отправлены вниз чата ⬇️")
 
     @dp.callback_query(F.data.startswith("dice_decline:") | F.data.startswith("dice_cancel:"))
     async def cb_dice_decline(callback: CallbackQuery):
@@ -1824,26 +1885,28 @@ def register_dice_duel_handlers(dp: Any):
         async with dice_engine_lock:
             game = active_dice_games.get(game_id)
             if not game:
-                await callback.answer("❌ Игра уже неактивна.", show_alert=True)
+                await safe_callback_answer(callback, "❌ Игра уже неактивна.", show_alert=True)
                 return
 
             if user_id != game["player_1"] and (not game.get("target_id") or user_id != game.get("target_id")):
-                await callback.answer("❌ Ты не можешь отменить чужой вызов!", show_alert=True)
+                await safe_callback_answer(callback, "❌ Ты не можешь отменить чужой вызов!", show_alert=True)
                 return
             bcast_list = list(game.get("broadcast_msgs", []))
 
         ok, msg = await cancel_dice_challenge(game_id, user_id, bot=callback.bot)
         cancel_text = "🗑 <b>Вызов на кости отменен.</b>"
-        await safe_edit_callback_message(callback, cancel_text, reply_markup=None)
+        msg_obj = callback.message if isinstance(callback.message, Message) else None
+        if msg_obj:
+            await safe_edit_callback_message(callback, cancel_text, reply_markup=None)
         for chat_id, msg_id in bcast_list:
-            if callback.message and chat_id == callback.message.chat.id and msg_id == callback.message.message_id:
+            if msg_obj and chat_id == msg_obj.chat.id and msg_id == msg_obj.message_id:
                 continue
             await safe_edit_dice_message(callback.bot, chat_id, msg_id, cancel_text, reply_markup=None)
-        await callback.answer(msg)
+        await safe_callback_answer(callback, _strip_html(msg))
 
     @dp.callback_query(F.data.startswith("dice_wait:"))
     async def cb_dice_wait(callback: CallbackQuery):
-        await callback.answer("⏳ Сейчас ход соперника! Жди пока он бросит кости.", show_alert=False)
+        await safe_callback_answer(callback, "⏳ Сейчас ход соперника! Жди пока он бросит кости.", show_alert=False)
 
     @dp.callback_query(F.data.startswith("dice_roll:"))
     async def cb_dice_roll(callback: CallbackQuery):
@@ -1853,40 +1916,43 @@ def register_dice_duel_handlers(dp: Any):
         async with dice_engine_lock:
             game = active_dice_games.get(game_id)
             if not game:
-                await callback.answer("❌ Игра не найдена.", show_alert=True)
+                await safe_callback_answer(callback, "❌ Игра не найдена.", show_alert=True)
                 return
             if game.get("finished"):
-                await callback.answer("❌ Игра уже завершена.", show_alert=True)
+                await safe_callback_answer(callback, "❌ Игра уже завершена.", show_alert=True)
                 return
             if game.get("state") != "playing":
                 if game.get("state") == "rolling":
-                    await callback.answer("⏳ Кости уже бросаются...", show_alert=False)
+                    await safe_callback_answer(callback, "⏳ Кости уже бросаются...", show_alert=False)
                 elif game.get("state") == "resolving":
-                    await callback.answer("⏳ Раунд завершается...", show_alert=False)
+                    await safe_callback_answer(callback, "⏳ Раунд завершается...", show_alert=False)
                 else:
-                    await callback.answer("❌ Сейчас нельзя бросить кости.", show_alert=True)
+                    await safe_callback_answer(callback, "❌ Сейчас нельзя бросить кости.", show_alert=True)
                 return
             if user_id not in (game["player_1"], game["player_2"]):
-                await callback.answer("❌ Ты не участвуешь в этой дуэли!", show_alert=True)
+                await safe_callback_answer(callback, "❌ Ты не участвуешь в этой дуэли!", show_alert=True)
                 return
             if user_id != game.get("current_turn"):
-                await callback.answer("⏳ Сейчас не твой ход!", show_alert=True)
+                await safe_callback_answer(callback, "⏳ Сейчас не твой ход!", show_alert=True)
                 return
 
             # Atomically lock this roll by transitioning to rolling
             game["state"] = "rolling"
 
-        # Visual roll animation frames
+        # Visual roll animation frames (caption-aware for photo banners)
+        msg_obj = callback.message if isinstance(callback.message, Message) else None
         anim_frames = ["🎲 <i>Трясем стакан с костями...</i>", "🌀 <i>Кости крутятся на сукне...</i>"]
-        for f_text in anim_frames:
-            try:
-                await callback.message.edit_text(
-                    format_dice_game_message(game) + f"\n\n{f_text}",
-                    parse_mode="HTML"
-                )
-                await asyncio.sleep(0.4)
-            except Exception:
-                pass
+        if msg_obj:
+            for f_text in anim_frames:
+                try:
+                    frame_body = format_dice_game_message(game) + f"\n\n{f_text}"
+                    if getattr(msg_obj, "photo", None):
+                        await msg_obj.edit_caption(caption=frame_body, parse_mode="HTML")
+                    else:
+                        await msg_obj.edit_text(frame_body, parse_mode="HTML")
+                    await asyncio.sleep(0.4)
+                except Exception:
+                    pass
 
         try:
             ok, msg_text, updated_game = await execute_player_roll(game_id, user_id, callback.bot)
@@ -1896,7 +1962,7 @@ def register_dice_duel_handlers(dp: Any):
                 if g and g.get("state") == "rolling":
                     g["state"] = "playing"
             shared_state.runtime_logger.error(f"[DiceDuel] execute_player_roll crashed: {e}")
-            await callback.answer("❌ Ошибка при броске костей. Попробуй ещё раз.", show_alert=True)
+            await safe_callback_answer(callback, "❌ Ошибка при броске костей. Попробуй ещё раз.", show_alert=True)
             return
 
         if not ok:
@@ -1904,10 +1970,10 @@ def register_dice_duel_handlers(dp: Any):
                 g = active_dice_games.get(game_id)
                 if g and g.get("state") == "rolling":
                     g["state"] = "playing"
-            await callback.answer(msg_text, show_alert=True)
+            await safe_callback_answer(callback, _strip_html(msg_text), show_alert=True)
             return
 
-        await callback.answer("🎲 Бросок сделан!")
+        await safe_callback_answer(callback, "🎲 Бросок сделан!")
         await sync_dice_screens(callback.bot, updated_game)
 
     @dp.callback_query(F.data.startswith("dice_surrender:"))
@@ -1918,20 +1984,20 @@ def register_dice_duel_handlers(dp: Any):
         async with dice_engine_lock:
             game = active_dice_games.get(game_id)
             if not game or game.get("finished"):
-                await callback.answer("❌ Игра уже завершена.", show_alert=True)
+                await safe_callback_answer(callback, "❌ Игра уже завершена.", show_alert=True)
                 return
             if user_id not in (game["player_1"], game["player_2"]):
-                await callback.answer("❌ Ты не игрок этой партии.", show_alert=True)
+                await safe_callback_answer(callback, "❌ Ты не игрок этой партии.", show_alert=True)
                 return
 
             winner_id = game["player_2"] if user_id == game["player_1"] else game["player_1"]
 
         ok, msg, res_game = await _finish_dice_game(game_id, winner_id, user_id, "surrender", callback.bot)
         if not ok:
-            await callback.answer("❌ Игра уже завершена.", show_alert=True)
+            await safe_callback_answer(callback, "❌ Игра уже завершена.", show_alert=True)
             return
 
-        await callback.answer("🏳️ Ты сдался.")
+        await safe_callback_answer(callback, "🏳️ Ты сдался.")
 
     @dp.callback_query(F.data.startswith("dice_refresh:"))
     async def cb_dice_refresh(callback: CallbackQuery):
@@ -1940,7 +2006,7 @@ def register_dice_duel_handlers(dp: Any):
         async with dice_engine_lock:
             game = active_dice_games.get(game_id)
         if not game:
-            await callback.answer("Дуэль завершена", show_alert=False)
+            await safe_callback_answer(callback, "Дуэль завершена", show_alert=False)
             return
 
         p1 = game.get("player_1")
@@ -1965,14 +2031,15 @@ def register_dice_duel_handlers(dp: Any):
                 turn_anon=turn_anon
             )
 
-        await safe_edit_callback_message(
-            callback,
-            text=format_dice_game_message(game),
-            reply_markup=kb
-        )
+        if isinstance(callback.message, Message):
+            await safe_edit_callback_message(
+                callback,
+                text=format_dice_game_message(game),
+                reply_markup=kb
+            )
         rem = max(0, int(game.get("turn_deadline_ts", 0) - time.time()))
         turn_str = "Твой ход!" if is_my_turn else f"Ход: [{turn_anon}]"
-        await callback.answer(f"⏳ Осталось: {rem}с ({turn_str})", show_alert=False)
+        await safe_callback_answer(callback, f"⏳ Осталось: {rem}с ({turn_str})", show_alert=False)
 
     @dp.callback_query(F.data.startswith("dice_rematch:"))
     async def cb_dice_rematch(callback: CallbackQuery):
@@ -1982,11 +2049,11 @@ def register_dice_duel_handlers(dp: Any):
         async with dice_engine_lock:
             old_game = active_dice_games.get(game_id)
             if not old_game:
-                await callback.answer("❌ Данные прошлой дуэли не найдены.", show_alert=True)
+                await safe_callback_answer(callback, "❌ Данные прошлой дуэли не найдены.", show_alert=True)
                 return
 
             if user_id not in (old_game["player_1"], old_game.get("player_2")):
-                await callback.answer("❌ Ты не участвовал в этой дуэли!", show_alert=True)
+                await safe_callback_answer(callback, "❌ Ты не участвовал в этой дуэли!", show_alert=True)
                 return
 
             bet = old_game["bet"]
@@ -2002,10 +2069,10 @@ def register_dice_duel_handlers(dp: Any):
             num_dice=num_dice
         )
         if not ok:
-            await callback.answer(err_or_msg, show_alert=True)
+            await safe_callback_answer(callback, _strip_html(err_or_msg), show_alert=True)
             return
 
-        await callback.answer("⚔️ Вызов на реванш создан!")
+        await safe_callback_answer(callback, "⚔️ Вызов на реванш создан!")
         async with dice_engine_lock:
             new_game = active_dice_games.get(new_game_id)
             if not new_game:
@@ -2013,8 +2080,11 @@ def register_dice_duel_handlers(dp: Any):
             msg_text = format_dice_game_message(new_game)
             kb = get_dice_challenge_keyboard(new_game_id)
 
+        msg_obj = callback.message if isinstance(callback.message, Message) else None
+        if not msg_obj:
+            return
         try:
-            sent_msg = await callback.message.answer(msg_text, reply_markup=kb, parse_mode="HTML")
+            sent_msg = await msg_obj.answer(msg_text, reply_markup=kb, parse_mode="HTML")
             async with dice_engine_lock:
                 if new_game_id in active_dice_games:
                     g = active_dice_games[new_game_id]
@@ -2041,9 +2111,9 @@ def register_dice_duel_handlers(dp: Any):
     @dp.callback_query(F.data.startswith("dice_lobby_bet:"))
     async def cb_dice_lobby_bet(callback: CallbackQuery):
         # Format: dice_lobby_bet:<bet>:<target_id>
-        parts = callback.data.split(":")
-        bet = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 100
-        target_id = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() and int(parts[2]) > 0 else 0
+        parts = (callback.data or "").split(":")
+        bet = int(parts[1]) if len(parts) > 1 and _is_ascii_digits(parts[1]) else 100
+        target_id = int(parts[2]) if len(parts) > 2 and _is_ascii_digits(parts[2]) and int(parts[2]) > 0 else 0
         user_id = callback.from_user.id
 
         db = await get_pool()
@@ -2054,45 +2124,47 @@ def register_dice_duel_handlers(dp: Any):
         bet = max(MIN_DICE_BET, min(max_allowed, bet))
         lobby_kb = get_dice_lobby_keyboard(balance=int(user_bal), current_bet=bet, target_id=target_id)
         target_str = f"🎯 <b>Цель:</b> Анон <code>[{get_anon_id(target_id)}]</code>\n" if target_id else ""
-        try:
-            await callback.message.edit_text(
-                f"🎲 <b>PvP КОСТИ / ДАЙС-ДУЭЛЬ НА ШЕКЕЛИ</b>\n\n"
-                f"💳 <b>Твой баланс:</b> <code>{int(user_bal):,} ₪</code>\n"
-                f"💰 <b>Ставка:</b> <code>{bet:,} ₪</code>\n"
-                f"{target_str}\n"
-                f"Выбери ставку и режим броска:",
-                reply_markup=lobby_kb,
-                parse_mode="HTML"
-            )
-        except Exception:
-            pass
-        try: await callback.answer()
-        except Exception: pass
+        msg_obj = callback.message if isinstance(callback.message, Message) else None
+        if msg_obj:
+            try:
+                body = (
+                    f"🎲 <b>PvP КОСТИ / ДАЙС-ДУЭЛЬ НА ШЕКЕЛИ</b>\n\n"
+                    f"💳 <b>Твой баланс:</b> <code>{int(user_bal):,} ₪</code>\n"
+                    f"💰 <b>Ставка:</b> <code>{bet:,} ₪</code>\n"
+                    f"{target_str}\n"
+                    f"Выбери ставку и режим броска:"
+                )
+                if getattr(msg_obj, "photo", None):
+                    await msg_obj.edit_caption(caption=body, reply_markup=lobby_kb, parse_mode="HTML")
+                else:
+                    await msg_obj.edit_text(body, reply_markup=lobby_kb, parse_mode="HTML")
+            except Exception:
+                pass
+        await safe_callback_answer(callback)
 
     @dp.callback_query(F.data.startswith("dice_create_fast:"))
-    async def cb_dice_create_fast(callback: CallbackQuery):
+    async def cb_dice_create_fast(callback: CallbackQuery, board_id: str | None = None):
         # Format: dice_create_fast:<mode>:<bet>:<target_id>
-        parts = callback.data.split(":")
+        parts = (callback.data or "").split(":")
         mode_str = parts[1] if len(parts) > 1 else "2d6"
         num_dice = 3 if mode_str == "3d6" else 2
-        bet = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 100
-        target_id = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() and int(parts[3]) > 0 else None
+        bet = int(parts[2]) if len(parts) > 2 and _is_ascii_digits(parts[2]) else 100
+        target_id = int(parts[3]) if len(parts) > 3 and _is_ascii_digits(parts[3]) and int(parts[3]) > 0 else None
         user_id = callback.from_user.id
-        board_id = getattr(callback.message.chat, 'id', 'b')
-        board_id = str(board_id)
+        resolved_board = _resolve_dice_board_id(board_id)
 
         ok, err_or_msg, game_id = await create_dice_challenge(
-            board_id=board_id,
+            board_id=resolved_board,
             challenger_id=user_id,
             bet=bet,
             target_id=target_id,
             num_dice=num_dice
         )
         if not ok:
-            await callback.answer(err_or_msg, show_alert=True)
+            await safe_callback_answer(callback, _strip_html(err_or_msg), show_alert=True)
             return
 
-        await callback.answer("✅ Вызов создан!")
+        await safe_callback_answer(callback, "✅ Вызов создан!")
         async with dice_engine_lock:
             game = active_dice_games.get(game_id)
             if not game:
@@ -2100,8 +2172,11 @@ def register_dice_duel_handlers(dp: Any):
             msg_text = format_dice_game_message(game)
             kb = get_dice_challenge_keyboard(game_id)
 
+        msg_obj = callback.message if isinstance(callback.message, Message) else None
+        if not msg_obj:
+            return
         try:
-            sent_msg = await callback.message.answer(msg_text, reply_markup=kb, parse_mode="HTML")
+            sent_msg = await msg_obj.answer(msg_text, reply_markup=kb, parse_mode="HTML")
             async with dice_engine_lock:
                 if game_id in active_dice_games:
                     g = active_dice_games[game_id]
@@ -2118,7 +2193,7 @@ def register_dice_duel_handlers(dp: Any):
                     if target_id is not None:
                         active_users = [target_id]
                     else:
-                        active_users = list(_board_data.get(board_id, {}).get('users', {}).get('active', []))
+                        active_users = list(_board_data.get(resolved_board, {}).get('users', {}).get('active', []))
                     async def _on_sent(uid, mid):
                         async with dice_engine_lock:
                             if game_id in active_dice_games:
@@ -2135,8 +2210,7 @@ def register_dice_duel_handlers(dp: Any):
                     )
                 except Exception:
                     pass
-            import asyncio
-            asyncio.create_task(_do_broadcast())
+            spawn_task(_do_broadcast(), name=f"dice_bcast_fast_{game_id}")
         except Exception:
             pass
 

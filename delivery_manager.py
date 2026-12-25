@@ -1949,6 +1949,7 @@ async def complete_media_group_after_delay(media_group_key: str, bot_instance: B
         # старая картинка. И это одна строка в БД на альбом, а не N.
         if album_unique_ids:
             import hashlib
+            group['album_unique_ids'] = list(dict.fromkeys(album_unique_ids))
             group['album_unique_key'] = hashlib.sha256(
                 "|".join(sorted(album_unique_ids)).encode('utf-8')
             ).hexdigest()
@@ -2014,7 +2015,7 @@ async def process_complete_media_group(media_group_key: str, group: dict, bot_in
     user_id = group['author_id']
     board_id = group['board_id']
     stream = group.get('stream', 'ru')
-    b_data = board_data[board_id]
+    b_data = board_data.get(board_id, {})
     from common.database import is_shadow_muted as check_db_shadow_muted
     is_shadow_muted = (not is_admin(user_id, board_id) and
                        ((user_id in b_data.get('shadow_mutes', {}) and
@@ -2076,9 +2077,16 @@ async def process_complete_media_group(media_group_key: str, group: dict, bot_in
     # Баян по альбому. Шэдоу-мут не считаем: пост никто не увидит, счётчик врал бы.
     album_repost_count = 0
     album_key = group.get('album_unique_key')
+    album_unique_ids = group.get('album_unique_ids') or []
     if album_key and not is_shadow_muted:
         from common.database import register_media_repost
         album_repost_count = await register_media_repost(board_id, album_key)
+
+    if is_large_group:
+        runtime_logger.info(
+            "📦 [MEDIAGRP] Splitting album %s (%d items) into %d ordered chunks (board=%s, user=%s)",
+            media_group_key, len(all_media), len(media_chunks), board_id, user_id,
+        )
 
     for i, chunk in enumerate(media_chunks):
         if not chunk: continue
@@ -2110,7 +2118,8 @@ async def process_complete_media_group(media_group_key: str, group: dict, bot_in
                 reply_to_post=reply_to_post,
                 stream=stream
             ))
-            if is_large_group: await asyncio.sleep(1)
+            if is_large_group and i < len(media_chunks) - 1:
+                await asyncio.sleep(1.5)
             continue
         post_num = await process_new_post(shared_state.NewPostParams(
             bot_instance=bot_instance,
@@ -2124,8 +2133,19 @@ async def process_complete_media_group(media_group_key: str, group: dict, bot_in
         ))
         if i == 0:
             first_post_num = post_num
-        if is_large_group:
-            await asyncio.sleep(1)
+            if first_post_num and not is_shadow_muted:
+                if album_key:
+                    from common.database import register_media_repost
+                    await register_media_repost(board_id, album_key, post_num=first_post_num, increment=False)
+                if album_unique_ids:
+                    from common.database import register_media_reposts_batch
+                    await register_media_reposts_batch(board_id, album_unique_ids, post_num=first_post_num)
+        if is_large_group and i < len(media_chunks) - 1:
+            runtime_logger.debug(
+                "📦 [MEDIAGRP] Sent chunk %d/%d (post_num=%s) for album %s",
+                i + 1, len(media_chunks), post_num, media_group_key,
+            )
+            await asyncio.sleep(1.5)
 
     if send_caption_separately and original_caption:
         text_content = {'type': 'text', 'text': original_caption}
