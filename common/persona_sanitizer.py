@@ -311,6 +311,37 @@ def scrub_modern_slang(text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# 5b. Overused dead-cliché detector (verified from 7d live DB audit of 244 replies)
+# ---------------------------------------------------------------------------
+DEAD_CLICHE_RE = re.compile(
+    r"(?i)(?:"
+    r"предсмертн\w*\s+хрип\w*\s+дохл\w*\s+крыс|"
+    r"выблева\w*\s+завтрак|"
+    r"вызыва\w*\s+(?:только|лишь)?\s*рвотн\w*\s+рефлекс|"
+    r"слушать\s+этот\s+(?:скул|вой|визг|поток|понос).{0,25}себя\s+не\s+уважать|"
+    r"жизнь\s+проходит\s+мимо|"
+    r"ути\s+боз[еи]\s+мой|"
+    r"складыва\w*\s+(?:свои\s+)?обслюнявленн\w*\s+кубик|"
+    r"обои\s+(?:с\s+бабочками|в\s+цветах)|"
+    r"потрога\w*\s+траву|"
+    r"сидите\s+тут,?\s+(?:обсасыва|обмазыва|дрочит)|"
+    r"сидят\s+тут,?\s+(?:обсасыва|обмазыва|дрочит)|"
+    r"сгинь\s+в\s+небыти[ея]|"
+    r"ты,?\s+выкидыш\s+пьян\w*\s+акушерк|"
+    r"малыш\s+мой\s+лучезарн|"
+    r"солнышко,?\s+скоро\s+тебя\s+научат"
+    r")"
+)
+
+
+def has_dead_cliche(text: str | None) -> bool:
+    """Flags exhausted NPC phrases found repeatedly in the 7-day DB audit."""
+    if not text or not isinstance(text, str):
+        return False
+    return bool(DEAD_CLICHE_RE.search(text))
+
+
+# ---------------------------------------------------------------------------
 # 6. Dice-stem anti-repeat (ported from stomchat proactive_outreach.py)
 # ---------------------------------------------------------------------------
 _STOP_WORDS: frozenset[str] = frozenset({

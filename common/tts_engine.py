@@ -865,7 +865,7 @@ def get_preset(key_or_name: Optional[str | CyberchadPreset] = None) -> Cyberchad
 # ==============================================================================
 # TEXT SANITIZATION & NORMALIZATION
 # ==============================================================================
-def clean_tts_text(text: str) -> str:
+def clean_tts_text(text: str, max_chars: int = 1000) -> str:
     """
     Cleans text of HTML tags, extra whitespace, emojis, and limits length.
     Adversarially strips leaked JSON structures, keys, and formatting.
@@ -959,8 +959,15 @@ def clean_tts_text(text: str) -> str:
     # If text is not speakable (fewer than 2 letters/digits or only symbols), return empty string
     if not is_speakable_tts_text(clean):
         return ""
-    if len(clean) > 1000:
-        clean = clean[:1000] + "..."
+    if max_chars > 0 and len(clean) > max_chars:
+        cut = clean[:max_chars]
+        ws_idx = cut.rfind(" ")
+        if ws_idx >= max(1, max_chars // 2):
+            cut = cut[:ws_idx]
+        trimmed = cut.rstrip(" ,;:-—.")
+        if not trimmed:
+            trimmed = clean[:max_chars]
+        clean = trimmed + "..."
     return clean
 
 
@@ -1003,6 +1010,7 @@ async def synthesize_cyberchad_voice_with_meta(
     allow_female_fallback: bool = True,
     preferred_model: Optional[str] = None,
     rotate_models: bool = True,
+    max_tts_chars: int = 1000,
 ) -> Tuple[Optional[bytes], CyberchadPreset]:
     """
     Synthesizes speech from text using Edge-TTS with DSP modulation and multi-tier cascading fallbacks,
@@ -1048,7 +1056,7 @@ async def synthesize_cyberchad_voice_with_meta(
     if not text or not str(text).strip():
         return None, active_preset
 
-    clean_text = clean_tts_text(text)
+    clean_text = clean_tts_text(text, max_chars=max_tts_chars)
     if not is_speakable_tts_text(clean_text):
         # Input was non-empty (e.g. emoji spam or unpronounceable symbols from LLM or user)
         # Substitute canonical Cyberchad roast instead of crashing Edge-TTS with NoAudioReceived or hanging
@@ -1341,6 +1349,7 @@ async def synthesize_cyberchad_voice(
     allow_female_fallback: bool = True,
     preferred_model: Optional[str] = None,
     rotate_models: bool = True,
+    max_tts_chars: int = 1000,
 ) -> Optional[bytes]:
     """
     Synthesizes speech from text using local Piper / Edge-TTS with crisp male DSP modulation.
@@ -1354,6 +1363,7 @@ async def synthesize_cyberchad_voice(
     :param allow_female_fallback: Allow gTTS/female fallback (modulated with CYBERCHAD_GTTS_FALLBACK_FILTER).
     :param preferred_model: Preferred Piper ONNX model filename (falls back gracefully if absent).
     :param rotate_models: Rotate across installed male Piper models when preferred_model is None.
+    :param max_tts_chars: Maximum cleaned character length passed to TTS synthesis.
     :return: Audio bytes (OGG Opus / MP3) or None.
     """
     audio_bytes, _ = await synthesize_cyberchad_voice_with_meta(
@@ -1365,5 +1375,6 @@ async def synthesize_cyberchad_voice(
         allow_female_fallback=allow_female_fallback,
         preferred_model=preferred_model,
         rotate_models=rotate_models,
+        max_tts_chars=max_tts_chars,
     )
     return audio_bytes

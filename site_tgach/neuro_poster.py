@@ -651,7 +651,7 @@ class NeuroManager:
 
         try:
             from summarize import summarize_text_with_hf
-            result = await summarize_text_with_hf(system_msg, text_dump)
+            result = await summarize_text_with_hf(system_msg, text_dump, output_format="bbcode")
             if result and "Нейронка сдохла" not in result:
                 cleaned, status = sanitize_persona_output(
                     result,

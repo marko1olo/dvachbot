@@ -90,7 +90,7 @@ async def test_check_board_inactivity_insufficient_content():
 @pytest.mark.asyncio
 async def test_check_board_inactivity_quiet_window_confirmed():
     """Test that auto-summary triggers when chat has been quiet >= 30m and has >= 10 posts."""
-    now_ts = time.time()
+    now_ts = 1700046000.0  # 11:00 UTC / 14:00 MSK (outside quiet hours 00:00-09:00 MSK)
     last_summary_ts = now_ts - (9 * 3600)  # 9 hours ago
 
     # Last post 45 minutes ago, and 12 text posts accumulated in the last 9 hours
@@ -103,7 +103,8 @@ async def test_check_board_inactivity_quiet_window_confirmed():
             "content": {"text": f"Meaningful discussion point #{i} regarding the topic"}
         }
 
-    with patch.object(main, "messages_storage", test_storage):
+    with patch.object(main, "messages_storage", test_storage), \
+         patch("time.time", return_value=now_ts):
         can_run, reason = await main._check_board_inactivity_for_auto_summary("b", last_summary_ts)
         assert can_run is True
         assert "quiet_window_confirmed" in reason
@@ -153,7 +154,6 @@ async def test_board_motivation_eligibility():
     assert await main._is_board_eligible_for_motivation("bunker") is False
 
     # Mock aiosqlite connection returned by get_pool()
-    from unittest.mock import MagicMock
     mock_cursor = AsyncMock()
     mock_cursor.fetchone = AsyncMock(return_value=[5])
     mock_cursor.__aenter__.return_value = mock_cursor

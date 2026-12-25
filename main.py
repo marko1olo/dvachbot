@@ -2499,7 +2499,156 @@ def _fast_storage_ts(val) -> float:
         return float(val)
     return normalize_storage_timestamp(val)
 
-async def get_board_chunk(board_id: str, hours: int = 6, thread_id: str | None = None, lang: str | None = None) -> str:
+_CONTENT_TYPE_TOKEN_RE = re.compile(r'\[ContentType\.[A-Z0-9_]+\]', re.IGNORECASE)
+_SUMMARY_POST_LINE_RE = re.compile(r'^#(\d+)\s+', re.MULTILINE)
+_SUMMARY_REPLY_EDGE_RE = re.compile(r'↪#(\d+)')
+_AUDIO_MSG_TYPES = frozenset({'voice', 'video_note', 'audio'})
+_EMPTY_MEDIA_TOKENS = frozenset({
+    '[sticker]', '[photo]', '[animation]', '[video]', '[document]',
+    '[media_group]', '[voice]', '[video_note]', '[audio]',
+})
+_SUMMARY_DB_CHUNK_SIZE = 500
+
+
+def _norm_msg_type(raw_type: Any) -> str:
+    if not raw_type:
+        return 'text'
+    return str(raw_type).split('.')[-1].strip().lower()
+
+
+def _parse_reaction_uid(uid_key: Any) -> int | None:
+    if isinstance(uid_key, bool):
+        return None
+    if isinstance(uid_key, int):
+        return uid_key
+    if isinstance(uid_key, str) and uid_key.lstrip('-').isdecimal():
+        try:
+            return int(uid_key)
+        except ValueError:
+            return None
+    return None
+
+
+def _extract_human_reaction_summary(post: dict, content: dict | None = None) -> tuple[str, int]:
+    """
+    Returns (compact_display, total_count) of reactions excluding mimicry UIDs
+    (770100001..770199999) and AI/system UIDs.
+    """
+    from collections import Counter
+    from common.cyberchad_coordinator import AI_AUTHOR_IDS, is_mimicry_uid
+
+    c = content if isinstance(content, dict) else (post.get('content') if isinstance(post.get('content'), dict) else {})
+    reactions_data = post.get('reactions')
+    if not reactions_data and isinstance(c, dict):
+        reactions_data = c.get('reactions')
+    if not isinstance(reactions_data, dict):
+        return "", 0
+
+    emoji_counts: Counter = Counter()
+    users_map = reactions_data.get('users')
+    if isinstance(users_map, dict) and users_map:
+        for uid_key, user_emojis in users_map.items():
+            uid = _parse_reaction_uid(uid_key)
+            if uid is not None and (uid <= 0 or is_mimicry_uid(uid) or uid in AI_AUTHOR_IDS):
+                continue
+            if isinstance(user_emojis, (list, tuple, set)):
+                for emo in user_emojis:
+                    if emo and isinstance(emo, str):
+                        emoji_counts[emo] += 1
+    else:
+        for group_key in ('positive', 'neutral', 'negative'):
+            grp = reactions_data.get(group_key)
+            if isinstance(grp, (list, tuple)):
+                for emo in grp:
+                    if emo and isinstance(emo, str):
+                        emoji_counts[emo] += 1
+
+    if not emoji_counts:
+        return "", 0
+    total = sum(emoji_counts.values())
+    top_parts = [f"{emo}{cnt}" for emo, cnt in emoji_counts.most_common(4)]
+    return " ".join(top_parts), total
+
+
+def _extract_chunk_post_nums(chunk: str) -> set[int]:
+    """Extract valid post numbers embedded in an enriched chunk."""
+    valid: set[int] = set()
+    if not chunk:
+        return valid
+    for m in _SUMMARY_POST_LINE_RE.finditer(chunk):
+        try:
+            valid.add(int(m.group(1)))
+        except ValueError:
+            pass
+    for m in _SUMMARY_REPLY_EDGE_RE.finditer(chunk):
+        try:
+            valid.add(int(m.group(1)))
+        except ValueError:
+            pass
+    return valid
+
+
+def _strip_hallucinated_post_refs(text: str, valid_post_nums: set[int]) -> str:
+    """Strip/unlink >>post_num citations that are NOT present in valid_post_nums."""
+    if not text:
+        return ""
+    if not valid_post_nums:
+        return text
+
+    def _replace_anchor(match: re.Match) -> str:
+        num = int(match.group(1))
+        return match.group(0) if num in valid_post_nums else ""
+
+    def _replace_ref(match: re.Match) -> str:
+        num = int(match.group(1))
+        return match.group(0) if num in valid_post_nums else ""
+
+    cleaned = re.sub(
+        r'<a\b[^>]*>\s*(?:&gt;&gt;|>>)(\d+)\s*</a>',
+        _replace_anchor,
+        text,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r'(?:&gt;&gt;|>>)(\d+)', _replace_ref, cleaned)
+    # Clean leftover empty parens / spacing around removed citations
+    cleaned = re.sub(r'\(\s*[,;:\-–—]*\s*\)', '', cleaned)
+    cleaned = re.sub(r'[ \t]{2,}', ' ', cleaned)
+    cleaned = re.sub(r' +([,.:;!?])', r'\1', cleaned)
+    return cleaned.strip()
+
+
+def _format_in_chat_chronicle(
+    header_html: str,
+    body_html: str,
+    *,
+    footer_html: str = "",
+    max_body_utf16: int = 2400,
+) -> str:
+    """
+    Build a crisp 1-screen Telegram chronicle with <blockquote expandable> for longer bodies
+    while preserving <tg-spoiler> and all balanced HTML tags.
+    """
+    from summarize import sanitize_summary_html, safe_truncate_telegram_html
+
+    safe_body = sanitize_summary_html(body_html, max_utf16=max_body_utf16).strip()
+    if not safe_body:
+        return ""
+    if "<blockquote" not in safe_body.lower() and (len(safe_body) >= 320 or safe_body.count("\n") >= 2):
+        safe_body = f"<blockquote expandable>{safe_body}</blockquote>"
+    parts = [p for p in (header_html.strip(), safe_body, footer_html.strip()) if p]
+    combined = "\n\n".join(parts)
+    return safe_truncate_telegram_html(combined, max_utf16=4000)
+
+
+async def _build_board_chunk_with_meta(
+    board_id: str,
+    hours: int = 6,
+    thread_id: str | None = None,
+    lang: str | None = None,
+) -> tuple[str, set[int]]:
+    from common.cyberchad_coordinator import is_mimicry_uid
+    from common.board_lore import detect_recurring_thread_memes, format_board_lore_block
+
     now_ts = time.time()
     time_threshold_ts = now_ts - (hours * 3600)
     stream_lang = lang or ('en' if board_id == 'int' else 'ru')
@@ -2509,93 +2658,201 @@ async def get_board_chunk(board_id: str, hours: int = 6, thread_id: str | None =
             b_data = board_data.get(board_id, {})
             thread_info = get_thread_info(board_id, thread_id) if 'get_thread_info' in globals() else b_data.get('threads_data', {}).get(thread_id)
             if not thread_info:
-                return ""
+                return "", set()
             thread_post_nums = set(thread_info.get('posts', []))
             post_tuples = []
             for p_num, p in messages_storage.items():
                 if p_num in thread_post_nums:
-                    post_tuples.append((_fast_storage_ts(p.get('timestamp')), p))
+                    post_tuples.append((_fast_storage_ts(p.get('timestamp')), p_num, p))
             post_tuples.sort(key=operator.itemgetter(0))
-            post_iterator = [p for _, p in post_tuples]
+            post_iterator = [(p_num, p) for _, p_num, p in post_tuples]
         else:
             board_posts = []
-            for p in messages_storage.values():
-                if p.get('board_id') == board_id and p.get('author_id') != 0:
-                    board_posts.append((_fast_storage_ts(p.get('timestamp')), p))
+            for p_num, p in messages_storage.items():
+                if not isinstance(p, dict):
+                    continue
+                aid = p.get('author_id')
+                if p.get('board_id') == board_id and aid != 0 and not is_mimicry_uid(aid):
+                    board_posts.append((_fast_storage_ts(p.get('timestamp')), p_num, p))
             board_posts.sort(key=operator.itemgetter(0))
 
-            posts_in_window = [p for ts, p in board_posts if ts >= time_threshold_ts]
+            # Strictly respect requested hours window — NO multi-day [-30:] bleed!
+            posts_in_window = [(p_num, p) for ts, p_num, p in board_posts if ts >= time_threshold_ts]
+            if not posts_in_window:
+                return "", set()
             if len(posts_in_window) > 200:
                 post_iterator = posts_in_window[-200:]
-            elif len(posts_in_window) >= 10:
-                post_iterator = posts_in_window
             else:
-                # If board had very low activity in window, take at most 30 recent posts to avoid old days bleed
-                fallback_recent = [p for _, p in board_posts[-30:]]
-                post_iterator = posts_in_window if len(posts_in_window) >= len(fallback_recent) else fallback_recent
+                post_iterator = posts_in_window
 
-    # Batch-fetch media tags & descriptions for all image posts in post_iterator
-    missing_file_ids = None
-    for post in post_iterator:
+    # Collect visual media file_ids (FileRegistry) and audio/voice file_ids (VoiceTranscriptions)
+    missing_file_ids: list[str] = []
+    audio_file_ids: list[str] = []
+    for _pnum, post in post_iterator:
         c = post.get('content')
-        if isinstance(c, dict):
-            fid = c.get('file_id')
-            if fid and isinstance(fid, str) and fid not in _MEDIA_DESC_CACHE:
-                if missing_file_ids is None:
-                    missing_file_ids = []
+        if not isinstance(c, dict):
+            continue
+        m_type = _norm_msg_type(c.get('type', 'text'))
+        fid = c.get('file_id')
+        if fid and isinstance(fid, str):
+            if m_type in _AUDIO_MSG_TYPES:
+                audio_file_ids.append(fid)
+            elif fid not in _MEDIA_DESC_CACHE:
                 missing_file_ids.append(fid)
-            elif not fid and c.get('media'):
-                for m in c.get('media', []):
-                    if isinstance(m, dict):
-                        mfid = m.get('file_id')
-                        if mfid and isinstance(mfid, str) and mfid not in _MEDIA_DESC_CACHE:
-                            if missing_file_ids is None:
-                                missing_file_ids = []
-                            missing_file_ids.append(mfid)
+        media_list = c.get('media')
+        if isinstance(media_list, list):
+            for m in media_list:
+                if not isinstance(m, dict):
+                    continue
+                mfid = m.get('file_id')
+                if not mfid or not isinstance(mfid, str):
+                    continue
+                item_type = _norm_msg_type(m.get('type', 'photo'))
+                if item_type in _AUDIO_MSG_TYPES:
+                    audio_file_ids.append(mfid)
+                elif mfid not in _MEDIA_DESC_CACHE:
+                    missing_file_ids.append(mfid)
 
-    if missing_file_ids:
-        missing_file_ids = list(dict.fromkeys(missing_file_ids))
+    voice_transcriptions_map: dict[str, str] = {}
+    if missing_file_ids or audio_file_ids:
         try:
             from common.database import get_pool
             db = await get_pool()
-            placeholders = ",".join("?" for _ in missing_file_ids)
-            async with db.execute(
-                f"SELECT file_id, tags, description FROM FileRegistry WHERE file_id IN ({placeholders})",
-                tuple(missing_file_ids)
-            ) as cursor:
-                found_fids = set()
-                for row in await cursor.fetchall():
-                    fid_val = row[0]
-                    meta = {'tags': row[1] or '', 'description': row[2] or ''}
-                    _format_media_context(meta)
-                    _MEDIA_DESC_CACHE[fid_val] = meta
-                    found_fids.add(fid_val)
-                for fid_val in missing_file_ids:
+
+            if missing_file_ids:
+                dedup_fids = list(dict.fromkeys(missing_file_ids))
+                found_fids: set[str] = set()
+                for i in range(0, len(dedup_fids), _SUMMARY_DB_CHUNK_SIZE):
+                    batch = dedup_fids[i:i + _SUMMARY_DB_CHUNK_SIZE]
+                    placeholders = ",".join("?" for _ in batch)
+                    async with db.execute(
+                        f"SELECT file_id, tags, description FROM FileRegistry WHERE file_id IN ({placeholders})",
+                        tuple(batch),
+                    ) as cursor:
+                        for row in await cursor.fetchall():
+                            fid_val = row[0]
+                            meta = {'tags': row[1] or '', 'description': row[2] or ''}
+                            _format_media_context(meta)
+                            _MEDIA_DESC_CACHE[fid_val] = meta
+                            found_fids.add(fid_val)
+                for fid_val in dedup_fids:
                     if fid_val not in found_fids:
                         _MEDIA_DESC_CACHE[fid_val] = {'tags': '', 'description': '', 'formatted': None}
-        except Exception as meta_err:
-            logger.debug(f"[summarize] Media meta batch load error: {meta_err}")
 
-    lines = []
-    for post in post_iterator:
+            if audio_file_ids:
+                dedup_afids = list(dict.fromkeys(audio_file_ids))
+                for i in range(0, len(dedup_afids), _SUMMARY_DB_CHUNK_SIZE):
+                    batch = dedup_afids[i:i + _SUMMARY_DB_CHUNK_SIZE]
+                    v_placeholders = ",".join("?" for _ in batch)
+                    async with db.execute(
+                        f"SELECT file_id, transcription FROM VoiceTranscriptions WHERE file_id IN ({v_placeholders})",
+                        tuple(batch),
+                    ) as cursor:
+                        for row in await cursor.fetchall():
+                            if row[1] and isinstance(row[1], str) and row[1].strip():
+                                voice_transcriptions_map[row[0]] = row[1].strip()
+        except Exception as meta_err:
+            logger.debug(f"[summarize] Media/voice batch load error: {meta_err}")
+
+    def _voice_label(msg_type_norm: str, tr_text: str) -> str:
+        clean_tr = _CONTENT_TYPE_TOKEN_RE.sub('', tr_text)
+        clean_tr = re.sub(r'\[/?(SYSTEM|ASSISTANT|USER)\]', '', clean_tr, flags=re.IGNORECASE)
+        clean_tr = clean_tr.replace("<|im_start|>", "").replace("<|im_end|>", "").replace("<|endoftext|>", "")
+        clean_tr = re.sub(r'\s+', ' ', clean_tr).strip()
+        if len(clean_tr) > 400:
+            clean_tr = clean_tr[:397].rstrip() + "..."
+        if not clean_tr:
+            return ""
+        if msg_type_norm == 'video_note':
+            if stream_lang == 'en':
+                return f'[Video note: "{clean_tr}"]'
+            if stream_lang == 'jp':
+                return f'[ビデオメッセージ: 「{clean_tr}」]'
+            return f'[Кружочек: «{clean_tr}»]'
+        if stream_lang == 'en':
+            return f'[Voice: "{clean_tr}"]'
+        if stream_lang == 'jp':
+            return f'[ボイス: 「{clean_tr}」]'
+        return f'[Голосовое: «{clean_tr}»]'
+
+    lines: list[str] = []
+    valid_post_nums: set[int] = set()
+    author_text_pairs: list[tuple[int, str]] = []
+
+    for p_num, post in post_iterator:
         try:
             content = post.get('content')
             if not isinstance(content, dict):
                 continue
 
-            msg_type = content.get('type', 'text')
+            msg_type = _norm_msg_type(content.get('type', 'text'))
+            fid = content.get('file_id')
+            media_meta = _MEDIA_DESC_CACHE.get(fid) if (fid and isinstance(fid, str) and msg_type not in _AUDIO_MSG_TYPES) else None
 
-            text = _format_post_text(content, msg_type, media_meta=None)
+            text = _format_post_text(content, msg_type, media_meta=media_meta)
+
+            # Enrich media_group albums with cached descriptions from media[] items
+            album_notes: list[str] = []
+            media_list = content.get('media')
+            if isinstance(media_list, list) and media_list:
+                seen_notes: set[str] = set()
+                for m in media_list[:4]:
+                    if not isinstance(m, dict):
+                        continue
+                    mfid = m.get('file_id')
+                    if not mfid or not isinstance(mfid, str):
+                        continue
+                    item_type = _norm_msg_type(m.get('type', 'photo'))
+                    if item_type in _AUDIO_MSG_TYPES:
+                        tr_val = voice_transcriptions_map.get(mfid) or m.get('transcription')
+                        if tr_val and isinstance(tr_val, str):
+                            lbl = _voice_label(item_type, tr_val)
+                            if lbl and lbl not in seen_notes:
+                                album_notes.append(lbl)
+                                seen_notes.add(lbl)
+                    else:
+                        m_meta = _MEDIA_DESC_CACHE.get(mfid)
+                        if m_meta:
+                            ann = m_meta.get('formatted')
+                            if ann is None and ('description' in m_meta or 'tags' in m_meta):
+                                ann = _format_media_context(m_meta)
+                            if ann and ann not in seen_notes:
+                                album_notes.append(ann)
+                                seen_notes.add(ann)
+            if album_notes:
+                album_prefix = " ".join(album_notes)
+                if not text or text.strip().lower() in _EMPTY_MEDIA_TOKENS:
+                    text = album_prefix
+                elif album_prefix not in text:
+                    text = f"{album_prefix} {text}"
+
+            # Attach voice / video_note transcriptions
+            if msg_type in _AUDIO_MSG_TYPES:
+                tr_val = None
+                if fid and isinstance(fid, str):
+                    tr_val = voice_transcriptions_map.get(fid)
+                if not tr_val:
+                    tr_val = content.get('transcription')
+                if tr_val and isinstance(tr_val, str):
+                    v_lbl = _voice_label(msg_type, tr_val)
+                    if v_lbl:
+                        if not text or text.strip().lower() in _EMPTY_MEDIA_TOKENS:
+                            text = v_lbl
+                        elif v_lbl not in text:
+                            text = f"{v_lbl} {text}"
+
             if not text:
                 continue
 
-            # Sanitize system instruction injection markers from untrusted user posts
+            # Strip literal [ContentType.*] tokens & prompt-injection markers
+            text = _CONTENT_TYPE_TOKEN_RE.sub('', text)
             text = re.sub(r'\[/?(SYSTEM|ASSISTANT|USER)\]', '', text, flags=re.IGNORECASE)
             text = text.replace("<|im_start|>", "").replace("<|im_end|>", "").replace("<|endoftext|>", "")
+            text = re.sub(r'[ \t]{2,}', ' ', text).strip()
 
             # Filter out command spam and bare empty media markers
             text_lower = text.strip().lower()
-            if text_lower in ('[sticker]', '[photo]', '[animation]', '[video]', '[document]', '[media_group]'):
+            if not text_lower or text_lower in _EMPTY_MEDIA_TOKENS:
                 continue
             if text_lower.startswith('/') and len(text_lower.split()) <= 2:
                 cmd = text_lower.split()[0].lstrip('/')
@@ -2607,26 +2864,48 @@ async def get_board_chunk(board_id: str, hours: int = 6, thread_id: str | None =
                 ):
                     continue
 
+            author_id = post.get('author_id')
             name = content.get('username') or content.get('name') or content.get('author_name')
             if not name:
-                author_id = post.get('author_id')
                 if author_id and author_id != 0:
                     name = _get_cached_anon_name(author_id, stream_lang)
                 else:
                     name = "Anon" if stream_lang == 'en' else ("名無し" if stream_lang == 'jp' else "Анон")
 
+            pnum_int = p_num if (isinstance(p_num, int) and not isinstance(p_num, bool) and p_num > 0) else None
+            if pnum_int is None:
+                raw_pn = post.get('post_num')
+                if isinstance(raw_pn, int) and not isinstance(raw_pn, bool) and raw_pn > 0:
+                    pnum_int = raw_pn
+
+            meta_bits: list[str] = []
             reply_to = content.get('reply_to_post') or post.get('reply_to_post_num')
             if reply_to:
-                if stream_lang == 'en':
-                    lines.append(f"{name} (reply to #{reply_to}): {text}")
-                elif stream_lang == 'jp':
-                    lines.append(f"{name} (>>{reply_to}): {text}")
-                else:
-                    lines.append(f"{name} (Ответ на #{reply_to}): {text}")
+                meta_bits.append(f"↪#{reply_to}")
+            rx_str, _rx_total = _extract_human_reaction_summary(post, content)
+            if rx_str:
+                meta_bits.append(rx_str)
+
+            prefix = f"#{pnum_int} {name}" if pnum_int is not None else name
+            if meta_bits:
+                lines.append(f"{prefix} ({', '.join(meta_bits)}): {text}")
             else:
-                lines.append(f"{name}: {text}")
+                lines.append(f"{prefix}: {text}")
+
+            if pnum_int is not None:
+                valid_post_nums.add(pnum_int)
+            if isinstance(author_id, int) and not isinstance(author_id, bool) and author_id > 0 and not is_mimicry_uid(author_id):
+                author_text_pairs.append((author_id, text))
         except Exception as e:
             logger.warning(f"[summarize] Error while chunking post: {e}")
+
+    if not lines:
+        return "", set()
+
+    meme_words = detect_recurring_thread_memes(author_text_pairs)
+    lore_block = format_board_lore_block(board_id, meme_words=meme_words)
+    lore_overhead = len(lore_block) if lore_block else 0
+    budget = max(1000, 35000 - lore_overhead)
 
     # For threads, guarantee OP post (lines[0]) is preserved at the head of the chunk
     if thread_id and lines:
@@ -2641,14 +2920,13 @@ async def get_board_chunk(board_id: str, hours: int = 6, thread_id: str | None =
             if '\n\n' in line_clean:
                 line_clean = RE_MULTI_NEWLINES.sub('\n', line_clean)
             line_len = len(line_clean)
-            if total_len + line_len + 1 > 35000:
+            if total_len + line_len + 1 > budget:
                 break
             limited_lines.append(line_clean)
             total_len += line_len + 1
         limited_lines.reverse()
         limited_lines.insert(0, op_line)
     else:
-        # Standard board chunking from newest to oldest
         total_len = 0
         limited_lines = []
         for line in reversed(lines):
@@ -2658,16 +2936,24 @@ async def get_board_chunk(board_id: str, hours: int = 6, thread_id: str | None =
             if '\n\n' in line_clean:
                 line_clean = RE_MULTI_NEWLINES.sub('\n', line_clean)
             line_len = len(line_clean)
-            if total_len + line_len + 1 > 35000:
+            if total_len + line_len + 1 > budget:
                 break
             limited_lines.append(line_clean)
             total_len += line_len + 1
         limited_lines.reverse()
-    cleaned_chunk = "\n".join(limited_lines)
+
+    body_chunk = "\n".join(limited_lines)
+    cleaned_chunk = f"{lore_block}{body_chunk}" if lore_block else body_chunk
+    final_post_nums = _extract_chunk_post_nums(body_chunk) or valid_post_nums
 
     context_name = f"thread {thread_id}" if thread_id else f"board {board_id}"
-    logger.debug(f"[summarize] Chunk for {context_name} built, len={len(cleaned_chunk)}")
-    return cleaned_chunk
+    logger.debug(f"[summarize] Chunk for {context_name} built, len={len(cleaned_chunk)}, posts={len(final_post_nums)}")
+    return cleaned_chunk, final_post_nums
+
+
+async def get_board_chunk(board_id: str, hours: int = 6, thread_id: str | None = None, lang: str | None = None) -> str:
+    chunk, _valid_post_nums = await _build_board_chunk_with_meta(board_id, hours=hours, thread_id=thread_id, lang=lang)
+    return chunk
 from typing import Optional
 
 def _get_msg_content_and_type(msg: Message) -> Tuple[Optional[str], Optional[str]]:
@@ -20139,15 +20425,13 @@ async def cmd_roast(message: types.Message, board_id: str | None, stream: str = 
         await message.reply("💤 Мало постов для прожарки" if lang == 'ru' else "💤 Not enough posts")
         return
 
+    # Reuse enriched board chunk (real anon IDs, #post_num, reply edges, human reactions, Vision, voice transcriptions, lore)
+    chunk, valid_post_nums = await _build_board_chunk_with_meta(board_id, hours=2, lang=lang)
+    if not chunk or len(chunk.strip()) < 10:
+        await message.reply("💤 Мало постов для прожарки" if lang == 'ru' else "💤 Not enough posts")
+        return
+
     b_data['last_roast_time'] = now_ts
-
-    chunk_parts = []
-    for p in msgs:
-        text = p.get('content', {}).get('text', '') if isinstance(p.get('content'), dict) else ''
-        if text:
-            chunk_parts.append(f"[Anon]: {text}")
-
-    chunk = " | ".join(chunk_parts)
 
     if lang == 'en':
         prompt = random.choice(ROAST_PROMPTS_EN)
@@ -20170,12 +20454,14 @@ async def cmd_roast(message: types.Message, board_id: str | None, stream: str = 
             scrub_modern_slang,
             strip_reasoning_and_markup,
         )
+        from summarize import sanitize_summary_html
         summary = strip_reasoning_and_markup(clean_ai_thinking(summary))
         if is_llm_refusal(summary, strict_short=True) or is_unsafe_persona_output(summary):
             summary = ""
         elif lang == 'ru':
             summary = scrub_modern_slang(summary)
-        summary = clean_html_for_tg(summary)
+        summary = _strip_hallucinated_post_refs(summary, valid_post_nums)
+        summary = sanitize_summary_html(summary, max_utf16=3800)
     except Exception as e:
         print(f"[roast] Error: {e}")
         from troll_phrases import get_random_troll_phrase
@@ -20239,13 +20525,13 @@ async def _get_summarize_prompt_and_chunk(board_id: str, thread_id: str | None, 
             is_blat = True
             is_warhammer = False
         else:
-            # Random prompt selection in normal mode:
-            # 15% Warhammer Summary, 40% Blat Summary, 45% Classic Summary
+            # Normal mode: 85% rotating editorial lenses (8 styles, zero repeat),
+            # rare classic Warhammer (7%) and Blat (8%) modes for flavor
             roll = random.random()
-            if roll < 0.15:
+            if roll < 0.07:
                 is_warhammer = True
                 is_blat = False
-            elif roll < 0.55:
+            elif roll < 0.15:
                 is_blat = True
                 is_warhammer = False
             else:
@@ -20447,20 +20733,15 @@ async def _get_summarize_prompt_and_chunk(board_id: str, thread_id: str | None, 
         else:
             prompt = random.choice([
                 # Short style
-                f"Ты — токсичный битард с Двача. Выдай ультра-короткую, циничную прожарку (1-2 предложения) за последние 6 часов обсуждения в треде «{escape_html(thread_info.get('title', ''))}». Опиши только самый главный обосрач или тему. Пиши нагло, со сленгом. Output ONLY plain text or basic HTML. DO NOT use Markdown.",
+                f"Ты — едкий битард с Двача. Выдай ультра-короткую, циничную прожарку (1-2 предложения) за последние 6 часов обсуждения в треде «{escape_html(thread_info.get('title', ''))}». Опиши только самый главный обосрач или тему. Пиши нагло, без штампов. Output ONLY plain text or basic HTML. DO NOT use Markdown.",
                 # Long style
-                f"Ты — поехавший летописец-архивариус Двача. Твоя задача — составить ебануто длинный, подробнейший и глубокий отчет о спорах в треде «{escape_html(thread_info.get('title', ''))}». Пиши очень подробно, расписывай каждую замеченную тему обсуждения (даже мелкую), выдели участников по их ID (например, Анон #1234, Анон #5678) и покажи детальную хронологию их споров с цитатами и едким анализом. Твой отчет должен быть структурированным, с разметкой подзаголовков (используй <b>, <i>, <u>, <s> для форматирования) и состоять из огромного лонгрида (не менее 6-8 крупных, содержательных абзацев с подробностями). Пиши нагло, используй двачерский сленг и мат. Output ONLY plain text or basic HTML (<b>, <i>, <u>, <s>, <code>, <pre>). DO NOT use Markdown. DO NOT use unclosed HTML tags.",
+                f"Ты — архивариус Двача. Составь подробный, едкий разбор споров в треде «{escape_html(thread_info.get('title', ''))}». Опиши каждую замеченную тему, выдели участников по их ID (например, Анон [abc123]) и покажи хронологию споров с цитатами и #post_num. Используй HTML (<b>, <i>, <u>, <s>, <code>, <pre>), минимум 6-8 содержательных абзацев. Пиши прямо, со сленгом и матом к месту. Output ONLY plain text or basic HTML. DO NOT use Markdown. DO NOT use unclosed HTML tags.",
                 # Medium style
-                f"Ты — Анон с имиджборды (Двач). Твоя задача: написать подробный, циничный и едкий разбор треда «{escape_html(thread_info.get('title', ''))}». Детально опиши главные темы спора, кто какую позицию отстаивал, кто сильнее всего сгорел или обосрался. Пиши грязно, используй сленг, мат, будь веселым, токсичным и циничным ублюдком. Оформи структурированный разбор с забавными подзаголовками, подробно раскрывая суть. Output ONLY plain text or basic HTML (<b>, <i>, <u>, <s>, <code>, <pre>). DO NOT use Markdown. DO NOT use unclosed HTML tags."
+                f"Ты — Анон с имиджборды (Двач). Напиши плотный, циничный и едкий разбор треда «{escape_html(thread_info.get('title', ''))}». Выдели главные темы, позиции и самый громкий провал с точными #post_num. Используй HTML (<b>, <i>, <u>, <s>, <code>, <pre>). Пиши грязно, с иронией и матом к месту. Output ONLY plain text or basic HTML. DO NOT use Markdown. DO NOT use unclosed HTML tags."
             ])
-            if random.random() < 0.5:
-                thread_mood = random.choice([
-                    "ТВОЙ СТИЛЬ В ЭТОМ САММАРИ: Циничный патологоанатом борды. Спокойный, брезгливый разбор деградации участников треда, словно вскрытие биомассы на холодном столе.",
-                    "ТВОЙ СТИЛЬ В ЭТОМ САММАРИ: Пресыщенный уставший архивариус. Тебе до зевоты скучны эти однотипные споры, опиши их с ленивой насмешкой олдфага над мышиной возней.",
-                    "ТВОЙ СТИЛЬ В ЭТОМ САММАРИ: Шизо-параноидальный конспиролог. Ищи во всех спорах треда тайные смыслы, скрытую работу спецслужб, влияние масонов и эксперименты санитаров.",
-                    "ТВОЙ СТИЛЬ В ЭТОМ САММАРИ: Беспощадный токсичный стендапер. Смакуй самые эпичные обосрачи, цитируй перлы участников и выставляй их на всеобщее посмешище."
-                ])
-                prompt += f"\n\n=== [ЭМОЦИОНАЛЬНЫЙ ОТТЕНОК САММАРИ ТРЕДА] ===\n{thread_mood}\n"
+            from summarize import pick_summary_lens
+            _thread_lens = pick_summary_lens(board_id)
+            prompt += f"\n\n=== [ЛИНЗА РАЗБОРА: {_thread_lens['name']}] ===\n{_thread_lens['prompt']}\n"
             info_text = "За последние 6 часов в треде"
         chunk = await get_board_chunk(board_id, thread_id=thread_id, lang=lang)
     else:
@@ -20472,16 +20753,15 @@ async def _get_summarize_prompt_and_chunk(board_id: str, thread_id: str | None, 
             prompt = random.choice(SUMMARIZE_PROMPTS_BOARD_JP)
             info_text = "板での過去6時間の間に"
         else:
-            all_ru_prompts = SUMMARIZE_PROMPTS_BOARD_SHORT + SUMMARIZE_PROMPTS_BOARD + SUMMARIZE_PROMPTS_BOARD_LONG
-            prompt = random.choice(all_ru_prompts)
-            if random.random() < 0.5:
-                board_mood = random.choice([
-                    "ТВОЙ СТИЛЬ В ЭТОМ САММАРИ: Циничный патологоанатом борды. Спокойный, брезгливый разбор деградации доски, словно вскрытие биомассы на холодном столе.",
-                    "ТВОЙ СТИЛЬ В ЭТОМ САММАРИ: Пресыщенный уставший наблюдатель. Тебе до зевоты скучна эта однотипная возня, опиши её с ленивой насмешкой олдфага над мышиной возней.",
-                    "ТВОЙ СТИЛЬ В ЭТОМ САММАРИ: Шизо-параноидальный конспиролог. Ищи во всех темах тайные смыслы, скрытую работу спецслужб, влияние масонов и эксперименты санитаров.",
-                    "ТВОЙ СТИЛЬ В ЭТОМ САММАРИ: Беспощадный токсичный стендапер. Смакуй самые эпичные обосрачи, цитируй перлы участников и выставляй их на всеобщее посмешище."
-                ])
-                prompt += f"\n\n=== [ЭМОЦИОНАЛЬНЫЙ ОТТЕНОК САММАРИ ДОСКИ] ===\n{board_mood}\n"
+            from summarize import pick_summary_lens
+            _board_lens = pick_summary_lens(board_id)
+            if paragraph_count is not None and paragraph_count <= 2:
+                base_ru_prompt = random.choice(SUMMARIZE_PROMPTS_BOARD_SHORT)
+            elif paragraph_count is not None and paragraph_count >= 7:
+                base_ru_prompt = random.choice(SUMMARIZE_PROMPTS_BOARD_LONG)
+            else:
+                base_ru_prompt = random.choice(SUMMARIZE_PROMPTS_BOARD)
+            prompt = f"{_board_lens['prompt']}\n\n=== [ДОП. ОРИЕНТИР ФОРМАТА] ===\n{base_ru_prompt}"
             info_text = f"За последние 6 часов на доске /{board_id}/"
         chunk = await get_board_chunk(board_id, hours=6, lang=lang)
 
@@ -20500,12 +20780,12 @@ def _get_summarize_status_text(lang: str, length_choice: str, paragraph_count: i
     if lang == 'en':
         if length_choice == 'short':
             status_text = f"⏳ Generating a quick summary ({paragraph_count} paragraph{'s' if paragraph_count > 1 else ''})..."
-        elif paragraph_count >= 6:
-            status_text = f"⏳ Preparing a detailed long-read for Telegraph ({paragraph_count} paragraphs)..."
+        elif paragraph_count >= 7:
+            status_text = f"⏳ Preparing chronicle + Telegraph longread ({paragraph_count} paragraphs)..."
         else:
-            status_text = f"⏳ Generating summary, please wait ~30 seconds ({paragraph_count} paragraphs)..."
+            status_text = f"⏳ Generating in-chat summary ({paragraph_count} paragraphs)..."
     elif lang == 'jp':
-        status_text = f"⏳ サマリーを生成中 ({paragraph_count}段落)、30秒ほどお待ちください..."
+        status_text = f"⏳ サマリーを生成中 ({paragraph_count}段落)..."
     else:
         # Russian plural endings: 1 абзац, 2-4 абзаца, 5+ абзацев
         if paragraph_count % 10 == 1 and paragraph_count % 100 != 11:
@@ -20517,10 +20797,10 @@ def _get_summarize_status_text(lang: str, length_choice: str, paragraph_count: i
 
         if length_choice == 'short':
             status_text = f"⏳ Генерирую быстрое саммари ({paragraph_count} {p_word})..."
-        elif paragraph_count >= 6:
-            status_text = f"⏳ Готовлю ебануто длинный лонгрид для Telegraph ({paragraph_count} {p_word})..."
+        elif paragraph_count >= 7:
+            status_text = f"⏳ Готовлю хронику и лонгрид ({paragraph_count} {p_word})..."
         else:
-            status_text = f"⏳ Генерирую среднее саммари ({paragraph_count} {p_word})..."
+            status_text = f"⏳ Генерирую саммари ({paragraph_count} {p_word})..."
 
     return status_text
 
@@ -20564,16 +20844,16 @@ def _parse_summarize_args(text: str | None) -> tuple[int | None, str, str, str]:
                 elif arg in ['groq', 'грок', 'free', 'шара']:
                     model_preference = 'groq'
 
-    # If neither paragraph_count nor chosen_tier is specified, pick a random tier (no 'short')
+    # Default to crisp 1-screen medium chronicle; save long/huge for explicit requests
     if paragraph_count is None and chosen_tier is None:
-        chosen_tier = random.choice(['medium', 'long', 'extra_long', 'huge'])
+        chosen_tier = 'medium'
 
     # Map tier to paragraph count range if not explicitly set
     if paragraph_count is None:
         if chosen_tier == 'short':
             paragraph_count = random.randint(1, 2)
         elif chosen_tier == 'medium':
-            paragraph_count = random.randint(5, 7)
+            paragraph_count = random.randint(2, 4)
         elif chosen_tier == 'long':
             paragraph_count = random.randint(7, 9)
         elif chosen_tier == 'extra_long':
@@ -20601,6 +20881,32 @@ async def cmd_summarize(message: types.Message, board_id: str | None, stream: st
     user_id = message.from_user.id
     is_user_admin = is_admin(user_id, board_id)
     lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
+
+    # Resolve thread context BEFORE cooldown cache lookup so cache matches exact (board_id, thread_id)
+    thread_id = None
+    thread_info = {}
+
+    board_name = escape_html(BOARD_CONFIG[board_id]['name'])
+    if lang == 'en':
+        context_name = f"board {board_name}"
+    elif lang == 'jp':
+        context_name = f"板 {board_name}"
+    else:
+        context_name = f"борды {board_name}"
+
+    if board_id in THREAD_BOARDS:
+        user_location = b_data.get('user_state', {}).get(user_id, {}).get('location', 'main')
+        if user_location != 'main':
+            thread_id = user_location
+            thread_info = get_thread_info(board_id, thread_id)
+            thread_title = thread_info.get('title', '...')
+            if lang == 'en':
+                context_name = f"thread \"{thread_title}\""
+            elif lang == 'jp':
+                context_name = f"スレッド「{thread_title}」"
+            else:
+                context_name = f"треда «{thread_title}»"
+
     now_ts = time.time()
     # Выделенного лока у /summarize нет, поэтому storage_lock оставлен, но сжат
     # до самого решения: раньше внутри него шли два сетевых вызова Telegram.
@@ -20613,12 +20919,14 @@ async def cmd_summarize(message: types.Message, board_id: str | None, stream: st
         else:
             b_data['last_summarize_time'] = time.time()
     if on_cooldown:
-        # Check if there is a recent summary in cache to provide value without spamming the board
+        # Match exact (board_id, thread_id) and pick the NEWEST cached summary
+        expected_prefix = f"{board_id}:{thread_id or 'main'}:"
+        best_ts = -1.0
         recent_cached_text = None
         for k, (c_ts, c_text) in _SUMMARY_CACHE.items():
-            if k.startswith(f"{board_id}:") and (now_ts - c_ts < 7200):
+            if k.startswith(expected_prefix) and (now_ts - c_ts < 7200) and c_ts > best_ts:
+                best_ts = c_ts
                 recent_cached_text = c_text
-                break
         if recent_cached_text:
             mins_rem = int(remaining // 60)
             secs_rem = int(remaining % 60)
@@ -20637,48 +20945,26 @@ async def cmd_summarize(message: types.Message, board_id: str | None, stream: st
             await message.delete()
         except Exception as e:
             logger.error("Failed to delete message: %s", e, exc_info=True)
-            pass
         return
-    thread_id = None
-    thread_info = {}
-
-    board_name = escape_html(BOARD_CONFIG[board_id]['name'])
-    if lang == 'en':
-        context_name = f"board {board_name}"
-    elif lang == 'jp':
-        context_name = f"板 {board_name}"
-    else:
-        context_name = f"доски {board_name}"
-
-    if board_id in THREAD_BOARDS:
-        user_location = b_data.get('user_state', {}).get(user_id, {}).get('location', 'main')
-        if user_location != 'main':
-            thread_id = user_location
-            thread_info = get_thread_info(board_id, thread_id)
-            thread_title = thread_info.get('title', '...')
-            if lang == 'en':
-                context_name = f"thread \"{thread_title}\""
-            elif lang == 'jp':
-                context_name = f"スレッド「{thread_title}」"
-            else:
-                context_name = f"треда «{thread_title}»"
 
     paragraph_count, length_choice, model_preference, chosen_tier = _parse_summarize_args(message.text or message.caption or "")
 
     # Детекция блатного и вархаммер режимов
     is_blat = None
     is_warhammer = None
-    if message.text:
-        txt_l = (message.text or message.caption or "").lower()
+    raw_cmd_text = message.text or message.caption or ""
+    if raw_cmd_text:
+        txt_l = raw_cmd_text.lower()
         if any(term in txt_l for term in ['blat', 'блат', 'гоп', 'гопник', 'пацанский', 'ауе', 'ауешка', 'patsan']):
             is_blat = True
         elif any(term in txt_l for term in ['wh40k', 'waha', 'warhammer', 'вархаммер', 'инквизиция']):
             is_warhammer = True
 
-    # Generate prompt and retrieve chat chunk
+    # Generate prompt and retrieve enriched chat chunk
     prompt, info_text, chunk, is_blat, is_warhammer = await _get_summarize_prompt_and_chunk(
         board_id, thread_id, thread_info, lang, paragraph_count, is_blat=is_blat, is_warhammer=is_warhammer
     )
+    valid_post_nums = _extract_chunk_post_nums(chunk)
 
     import hashlib
     chunk_hash = hashlib.sha256(chunk.encode('utf-8')).hexdigest()[:16] if chunk else ""
@@ -20711,20 +20997,35 @@ async def cmd_summarize(message: types.Message, board_id: str | None, stream: st
     except Exception:
         pass
 
+    from summarize import sanitize_summary_html
+    from common.persona_sanitizer import is_llm_refusal, is_unsafe_persona_output, scrub_modern_slang, strip_reasoning_and_markup
+
+    used_extractive = False
     try:
-        summary = await summarize_text_with_hf(prompt, chunk, model_preference=model_preference)
-        summary = clean_ai_thinking(summary)
-        summary = clean_html_for_tg(summary)
+        raw_out = await summarize_text_with_hf(prompt, chunk, model_preference=model_preference)
+        raw_out = strip_reasoning_and_markup(clean_ai_thinking(raw_out))
+        if is_llm_refusal(raw_out, strict_short=True) or is_unsafe_persona_output(raw_out):
+            summary = ""
+        else:
+            if lang == 'ru':
+                raw_out = scrub_modern_slang(raw_out)
+            raw_out = _strip_hallucinated_post_refs(raw_out, valid_post_nums)
+            summary = sanitize_summary_html(raw_out)
     except Exception as e:
         print(f"[summarize] Error during HF summarize: {e}")
         summary = None
 
-    if not summary or summary.startswith('Нейронка сдохла') or len(summary.strip()) < 200:
+    if not summary or summary.startswith('Нейронка сдохла') or len(summary.strip()) < 160:
         print("[summarize] Summary failed/empty/truncated, activating extractive fallback...")
         try:
             from common.extractive_summary import generate_extractive_summary
-            summary = generate_extractive_summary(chunk, prompt, lang=lang, paragraph_count=paragraph_count, board_id=board_id, context_name=context_name)
-            summary = clean_html_for_tg(summary)
+            summary = generate_extractive_summary(
+                chunk, prompt, lang=lang, paragraph_count=paragraph_count,
+                board_id=board_id, context_name=context_name, include_header=False,
+            )
+            summary = _strip_hallucinated_post_refs(summary, valid_post_nums)
+            summary = sanitize_summary_html(summary)
+            used_extractive = True
         except Exception as fb_err:
             print(f"[summarize] Extractive fallback error: {fb_err}")
             summary = None
@@ -20740,104 +21041,61 @@ async def cmd_summarize(message: types.Message, board_id: str | None, stream: st
         await message.answer(err_msg)
         return
 
-    should_use_telegraph = (is_blat or is_warhammer or paragraph_count >= 5 or len(summary) >= 900)
+    date_str = datetime.now().strftime('%d.%m.%Y %H:%M')
+    if is_warhammer:
+        header_html = f"⚙️ <b>Вокс-досье {context_name} ({date_str})</b> ⚙️"
+        footer_html = "" if used_extractive else "<i>Хвала Омниссии!</i>"
+        title = f"Досье Инквизиции Ордо Маллеус - {date_str}"
+        author_name = "Инквизитор Ордо Маллеус"
+    elif is_blat:
+        header_html = f"♠️ <b>Расклад по хате ({context_name}, {date_str})</b> ♠️"
+        footer_html = "" if (used_extractive or "Малява составлена Смотрящим" in summary) else "<i><b>♠️ Малява составлена Смотрящим.</b></i>"
+        title = f"Воровской прогон из Кибер-Хаты - {date_str}"
+        author_name = "Кибер-Смотрящий"
+    elif lang == 'en':
+        header_html = f"📝 <b>Summary of {context_name}</b>"
+        footer_html = ""
+        title = f"Summary of {context_name} - {date_str}"
+        author_name = "TGACH"
+    elif lang == 'jp':
+        header_html = f"📝 <b>{context_name} の要約</b>"
+        footer_html = ""
+        title = f"{context_name} の要約 - {date_str}"
+        author_name = "TGACH"
+    else:
+        header_html = f"☕️ <b>Саммари {context_name}</b>"
+        footer_html = ""
+        title = f"Саммари {context_name} - {date_str}"
+        author_name = "ТГАЧ"
+
+    # Optional secondary Telegraph URL button ONLY when long/huge requested or body > 1800 chars
+    want_telegraph_button = (len(summary) > 1800) or (chosen_tier in ('long', 'extra_long', 'huge'))
     telegraph_url = None
-
-    if should_use_telegraph:
-        date_str = datetime.now().strftime('%d.%m.%Y %H:%M')
-        if is_warhammer:
-            title = f"Досье Инквизиции Ордо Маллеус - {date_str}"
-            author_name = "Инквизитор Ордо Маллеус"
-        elif is_blat:
-            title = f"Воровской прогон из Кибер-Хаты - {date_str}"
-            author_name = "Кибер-Смотрящий"
-        elif lang == 'en':
-            title = f"Summary of {context_name} - {date_str}"
-            author_name = "TGACH"
-        elif lang == 'jp':
-            title = f"{context_name} の要約 - {date_str}"
-            author_name = "TGACH"
-        else:
-            title = f"Саммари {context_name} - {date_str}"
-            author_name = "ТГАЧ"
-
+    telegraph_keyboard = None
+    if want_telegraph_button:
         telegraph_url = await create_telegraph_page_async(title, summary, author=author_name)
-
         if telegraph_url:
-            if is_warhammer:
-                summary = (
-                    f"⚔️ <b>СВЯЩЕННОЕ ДОСЬЕ ИНКВИЗИЦИИ ({date_str})</b> ⚔️\n\n"
-                    f"Лорд-Инквизитор Ордо Маллеус завершил расследование ереси в секторе /{board_id}/.\n\n"
-                    f"🔰 <b>Выявленные еретики и ксеносы</b>\n🔥 <b>Оценка индекса Экстерминатуса</b>\n📜 <b>Указы и Мысли Дня</b>\n\n"
-                    f"👉 <b><a href='{telegraph_url}'>Вскрыть Досье Инквизиции на Telegraph</a></b>\n\n"
-                    f"🔗 {telegraph_url}"
-                )
-            elif is_blat:
-                intros = [
-                    "⚡️ Вечер в хату, босота! Пока вы спали, я тут свежие малявы почитал.",
-                    "☕️ Часик в радость, чифир в сладость! Накатал вам прогон за сегодня.",
-                    "👀 Зенки протрите, фраера. Смотрящий раскидал по понятиям кто есть кто в чате.",
-                    "🎩 Расклад по хате готов. Осторожно, много опущенных пассажиров.",
-                    "🔪 Отделил ровных пацанов от петушни. Весь расклад по ссылке."
-                ]
-                bullet_sets = [
-                    "🔥 <b>Кого сегодня определяли у параши</b>\n🔪 <b>Предъявы за гнилые вбросы</b>\n🛠 <b>Базар за движуху</b>",
-                    "🛑 <b>Разбор косяков и кидалова</b>\n🤡 <b>Клоуны дня и их высеры</b>\n⚔️ <b>Аргументы из горячих холиваров</b>",
-                    "💰 <b>Инсайды по шекелям и общаку</b>\n📸 <b>Шмон по скринам</b>\n🧠 <b>Советы от ровных бродяг</b>"
-                ]
-                ctas = [
-                    "👉 <b><a href='{url}'>Читать воровской прогон</a></b>",
-                    "📖 <b><a href='{url}'>Вскрыть маляву</a></b>",
-                    "⚡️ <b><a href='{url}'>Пробить пассажиров</a></b>"
-                ]
-                summary = (
-                    f"♠️ <b>Свежий расклад по чату ({date_str})</b>\n\n"
-                    f"{random.choice(intros)}\n\n"
-                    f"{random.choice(bullet_sets)}\n\n"
-                    f"{random.choice(ctas).format(url=telegraph_url)}\n\n"
-                    f"🔗 {telegraph_url}"
-                )
-            elif lang == 'en':
-                summary = f"📝 <b>DETAILED SUMMARY ({context_name})</b>\n\nToo long to post here! Published on Telegraph:\n📖 <b><a href=\"{telegraph_url}\">Read on Telegraph</a></b>\n\n🔗 {telegraph_url}"
-            elif lang == 'jp':
-                summary = f"📝 <b>詳細な要約 ({context_name})</b>\n\nTelegraphに投稿しました：\n📖 <b><a href=\"{telegraph_url}\">Telegraphで読む</a></b>\n\n🔗 {telegraph_url}"
-            else:
-                summary = f"📝 <b>ЕБАНУТЫЙ ЛОНГРИД ({context_name})</b>\n\nНе осилил прочитать чат? Старый анон расписал всё по полочкам:\n📖 <b><a href=\"{telegraph_url}\">Читать на Telegraph</a></b>\n\n🔗 {telegraph_url}"
-        else:
-            print("[summarize] Telegraph creation failed, falling back to direct message")
-            summary = _tg_safe_truncate(summary, max_utf16=3500)
-
-    if cache_key and summary and not summary.startswith('Нейронка сдохла'):
-        _SUMMARY_CACHE[cache_key] = (time.time(), summary)
-    else:
-        if is_blat:
-            signet = (
-                "\n\n<i><b>♠️ Малява составлена Смотрящим.</b>\n"
-                "Жизнь ворам, хуй мусорам! АУЕ!</i>"
+            btn_label = "📜 Full longread" if lang == 'en' else ("📜 全文を読む" if lang == 'jp' else "📜 Полный лонгрид")
+            telegraph_keyboard = InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text=btn_label, url=telegraph_url)]]
             )
-            if "Малява составлена Смотрящим" not in summary:
-                # Truncate body first, then append signet so footer is always visible
-                summary = _tg_safe_truncate(summary, max_utf16=3000)
-                summary += signet
-        else:
-            summary = _tg_safe_truncate(summary, max_utf16=3500)
 
-    logger.debug(f"[summarize] Final summary length: {len(summary)}")
+    # ALWAYS keep the actual sharp chronicle right inside Telegram (<blockquote expandable>)!
+    post_text = _format_in_chat_chronicle(
+        header_html,
+        summary,
+        footer_html=footer_html,
+        max_body_utf16=2400,
+    )
+    if not post_text:
+        await message.answer("Не удалось сделать саммари. Попробуй позже." if lang == 'ru' else "Could not generate summary.")
+        return
+
+    if cache_key and not summary.startswith('Нейронка сдохла'):
+        _SUMMARY_CACHE[cache_key] = (time.time(), post_text)
+
+    logger.debug(f"[summarize] Final in-chat summary length: {len(post_text)}, telegraph_btn={bool(telegraph_url)}")
     now_dt = datetime.now(UTC)
-
-    if should_use_telegraph and telegraph_url:
-        post_text = summary
-    else:
-        if is_blat:
-            post_text = summary
-        elif lang == 'en':
-            post_text = f"Summary of {context_name}:\n\n{summary}"
-        elif lang == 'jp':
-            post_text = f"{context_name} の要約:\n\n{summary}"
-        else:
-            post_text = f"Саммари {context_name}:\n\n{summary}"
-        # Final safety clamp on post_text
-        post_text = _tg_safe_truncate(post_text, max_utf16=4000)
 
     content = {
         'type': 'text',
@@ -20872,10 +21130,13 @@ async def cmd_summarize(message: types.Message, board_id: str | None, stream: st
                 'author_id': 0, 'timestamp': now_dt, 'content': content,
                 'board_id': board_id, 'thread_id': thread_id
             }
-        await enqueue_board_message(board_id, {
+        enqueue_payload = {
             "recipients": recipients, "content": content, "post_num": pnum,
             "board_id": board_id, "thread_id": thread_id
-        })
+        }
+        if telegraph_keyboard is not None:
+            enqueue_payload["keyboard"] = telegraph_keyboard
+        await enqueue_board_message(board_id, enqueue_payload)
     else:
         await delete_post_by_num(pnum)
         if lang == 'en':
@@ -31523,58 +31784,238 @@ async def _run_background_task(task_factory: Callable[[], Awaitable[Any]], task_
         print(f"🔁 Перезапуск задачи '{task_name}' через {current_delay} секунд...")
         await asyncio.sleep(current_delay)
 
-async def _check_board_inactivity_for_auto_summary(board_id: str, last_summary_ts: float) -> tuple[bool, str]:
+_AUTO_SUMMARY_COOLDOWN_SEC: float = 21600.0  # hard 6h cooldown
+_AUTO_SUMMARY_QUIET_GAP_SEC: float = 1500.0  # strict 25m pause since last human message
+_AUTO_SUMMARY_MAX_PER_DAY: int = 2
+_AUTO_SUMMARY_BURST_WINDOW_SEC: float = 21600.0  # 6h drama-peak lookback window
+_AUTO_SUMMARY_QUIET_HOURS_MSK: tuple[int, int] = (0, 9)  # 00:00-09:00 MSK
+_LAST_DRAMA_PEAK_META: dict[str, dict[str, Any]] = {}
+
+
+def _get_auto_summary_daily_runs(board_id: str, now_ts: float) -> list[float]:
+    """Return timestamps of auto-chronicles published on board_id during current MSK calendar day."""
+    st = _load_auto_summary_state()
+    daily_map = st.get("_daily")
+    if not isinstance(daily_map, dict):
+        return []
+    raw_list = daily_map.get(board_id, [])
+    if not isinstance(raw_list, list):
+        return []
+    today_msk = (datetime.fromtimestamp(now_ts, tz=UTC) + timedelta(hours=3)).date()
+    today_runs: list[float] = []
+    for item in raw_list:
+        try:
+            ts_val = float(item)
+        except (TypeError, ValueError):
+            continue
+        if (datetime.fromtimestamp(ts_val, tz=UTC) + timedelta(hours=3)).date() == today_msk:
+            today_runs.append(ts_val)
+    return today_runs
+
+
+def _record_auto_summary_daily_run(board_id: str, ts: float) -> None:
+    """Persist daily auto-chronicle timestamp under '_daily' without altering float board keys."""
+    try:
+        st = _load_auto_summary_state()
+        daily_map = st.get("_daily")
+        if not isinstance(daily_map, dict):
+            daily_map = {}
+        raw_list = daily_map.get(board_id, [])
+        if not isinstance(raw_list, list):
+            raw_list = []
+        today_msk = (datetime.fromtimestamp(ts, tz=UTC) + timedelta(hours=3)).date()
+        kept = [
+            float(x) for x in raw_list
+            if isinstance(x, (int, float))
+            and (datetime.fromtimestamp(float(x), tz=UTC) + timedelta(hours=3)).date() == today_msk
+        ]
+        kept.append(float(ts))
+        daily_map[board_id] = kept
+        st["_daily"] = daily_map
+        _save_auto_summary_state(st)
+    except Exception:
+        pass
+
+
+def _compute_peak_window_label_msk(human_entries: list[tuple[float, dict[str, Any]]]) -> tuple[float, float, str]:
+    """Find densest <=2h burst window among 6h human posts and format as 'HH:MM–HH:MM' MSK."""
+    if not human_entries:
+        return 0.0, 0.0, ""
+    if (human_entries[-1][0] - human_entries[0][0]) <= 7200.0:
+        start_ts, end_ts = human_entries[0][0], human_entries[-1][0]
+    else:
+        best_score = -1.0
+        start_ts, end_ts = human_entries[0][0], human_entries[-1][0]
+        n = len(human_entries)
+        j = 0
+        for i in range(n):
+            win_start = human_entries[i][0]
+            if j < i:
+                j = i
+            while j < n and human_entries[j][0] - win_start <= 7200.0:
+                j += 1
+            slice_items = human_entries[i:j]
+            authors = {p.get('author_id') for _, p in slice_items}
+            replies = sum(
+                1 for _, p in slice_items
+                if (p.get('content', {}) if isinstance(p.get('content'), dict) else {}).get('reply_to_post')
+                or p.get('reply_to_post_num')
+            )
+            rx_total = sum(
+                _extract_human_reaction_summary(p, p.get('content') if isinstance(p.get('content'), dict) else None)[1]
+                for _, p in slice_items
+            )
+            w_score = len(slice_items) + 2.0 * len(authors) + 1.5 * replies + 2.0 * rx_total
+            if w_score >= best_score:
+                best_score = w_score
+                start_ts = slice_items[0][0]
+                end_ts = slice_items[-1][0]
+
+    s_msk = datetime.fromtimestamp(start_ts, tz=UTC) + timedelta(hours=3)
+    e_msk = datetime.fromtimestamp(end_ts, tz=UTC) + timedelta(hours=3)
+    s_str = s_msk.strftime('%H:%M')
+    e_str = e_msk.strftime('%H:%M')
+    return start_ts, end_ts, (f"{s_str}–{e_str}" if s_str != e_str else e_str)
+
+
+async def _detect_board_drama_peak(
+    board_id: str,
+    last_summary_ts: float,
+    now_ts: float | None = None,
+) -> tuple[bool, str, dict[str, Any]]:
     """
-    Проверяет, что доска находится в состоянии затишья (неактивности) И накопила
-    достаточно новых сообщений с момента прошлого саммари для генерации выжимки.
-    Инварианты:
-    - Минимальный интервал: 8-10 часов (не чаще раза в 8-10ч).
-    - Окно тишины: последнее сообщение от пользователя >= 30 минут назад (не перебивать активный диалог).
-    - Достаточность контента: >= 10 содержательных постов от пользователей с момента последнего саммари.
+    Human-only Drama-Peak detector for periodic_board_summary.
+    Excludes AI-authored posts and mimicry UIDs (770100001..770199999).
+    Enforces:
+    - Hard cooldown >= 6h
+    - Quiet hours 00:00–09:00 MSK
+    - Max 2 auto-chronicles / day / board (MSK day)
+    - Real burst in last 6h (scaled lower for /sex/: >=4 humans or >=12 posts; /b/ & others: >=10 humans or >=35 posts)
+    - Strict cooldown >= 25m since last human message (NO posts_last_hour > 2 bypass!)
     """
-    now_ts = time.time()
-    if last_summary_ts > 0 and (now_ts - last_summary_ts < 28800.0):
-        remaining = 28800.0 - (now_ts - last_summary_ts)
-        return False, f"cooldown_active (remaining {int(remaining)}s / {int(remaining // 3600)}h)"
+    from common.cyberchad_coordinator import is_ai_authored_post, is_mimicry_uid
+
+    ts_now = time.time() if now_ts is None else float(now_ts)
+    msk_dt = datetime.fromtimestamp(ts_now, tz=UTC) + timedelta(hours=3)
+    meta: dict[str, Any] = {
+        'score': 0.0,
+        'posts': 0,
+        'unique_authors': 0,
+        'reply_edges': 0,
+        'human_reactions': 0,
+        'voice_posts': 0,
+        'peak_start_ts': 0.0,
+        'peak_end_ts': 0.0,
+        'peak_label': '',
+        'daily_count': 0,
+    }
+
+    if last_summary_ts > 0 and (ts_now - last_summary_ts < _AUTO_SUMMARY_COOLDOWN_SEC):
+        remaining = _AUTO_SUMMARY_COOLDOWN_SEC - (ts_now - last_summary_ts)
+        return False, f"cooldown_active (remaining {int(remaining)}s / {remaining / 3600:.1f}h)", meta
+
+    if _AUTO_SUMMARY_QUIET_HOURS_MSK[0] <= msk_dt.hour < _AUTO_SUMMARY_QUIET_HOURS_MSK[1]:
+        return False, f"quiet_hours_msk ({msk_dt.strftime('%H:%M')} MSK)", meta
+
+    daily_runs = _get_auto_summary_daily_runs(board_id, ts_now)
+    meta['daily_count'] = len(daily_runs)
+    if len(daily_runs) >= _AUTO_SUMMARY_MAX_PER_DAY:
+        return False, f"daily_cap_reached ({len(daily_runs)}/{_AUTO_SUMMARY_MAX_PER_DAY})", meta
 
     async with storage_lock:
-        board_posts = []
+        human_posts: list[tuple[float, dict[str, Any]]] = []
         for p in messages_storage.values():
-            if isinstance(p, dict) and p.get('board_id') == board_id and p.get('author_id') != 0:
-                ts = _fast_storage_ts(p.get('timestamp'))
-                board_posts.append((ts, p))
-        board_posts.sort(key=operator.itemgetter(0))
+            if not isinstance(p, dict) or p.get('board_id') != board_id:
+                continue
+            aid = p.get('author_id')
+            if isinstance(aid, bool) or not isinstance(aid, int) or aid <= 0:
+                continue
+            if is_mimicry_uid(aid) or is_ai_authored_post(p):
+                continue
+            pts = _fast_storage_ts(p.get('timestamp'))
+            human_posts.append((pts, p))
+        human_posts.sort(key=operator.itemgetter(0))
 
-    if not board_posts:
-        return False, "no_posts_found"
+    if not human_posts:
+        return False, "no_posts_found", meta
 
-    latest_ts = board_posts[-1][0]
-    time_since_last_post = now_ts - latest_ts
+    latest_ts = human_posts[-1][0]
+    time_since_last_post = ts_now - latest_ts
+    # Strict cool-down since last human message — NO posts_last_hour > 2 bypass!
+    if time_since_last_post < _AUTO_SUMMARY_QUIET_GAP_SEC:
+        return (
+            False,
+            f"chat_currently_active (latest human post {max(0, int(time_since_last_post // 60))}m ago, need >=25m quiet)",
+            meta,
+        )
 
-    # Если пользователи прямо сейчас активно общаются (сообщение < 30 мин назад и > 2 сообщений за час), не перебиваем!
-    if time_since_last_post < 1800.0:
-        posts_last_hour = sum(1 for ts, _ in board_posts if ts >= now_ts - 3600.0)
-        if posts_last_hour > 2:
-            return False, f"chat_currently_active ({posts_last_hour} posts in last hour, latest {int(time_since_last_post)}s ago)"
+    window_floor = max(last_summary_ts, ts_now - _AUTO_SUMMARY_BURST_WINDOW_SEC) if last_summary_ts > 0 else (ts_now - _AUTO_SUMMARY_BURST_WINDOW_SEC)
+    burst_posts = [(pts, p) for pts, p in human_posts if window_floor <= pts <= ts_now]
 
-    # Считаем содержательные посты с момента последнего саммари (или за последние 12 часов)
-    threshold = max(last_summary_ts, now_ts - 12 * 3600) if last_summary_ts > 0 else (now_ts - 8 * 3600)
-    new_posts = [p for ts, p in board_posts if ts >= threshold]
-
-    text_posts_count = 0
+    unique_authors: set[int] = set()
+    reply_edges = 0
+    human_reactions = 0
+    voice_posts = 0
     total_chars = 0
-    for p in new_posts:
-        c = p.get('content')
-        if isinstance(c, dict):
-            t = (c.get('text') or c.get('caption') or '').strip()
-            if t:
-                text_posts_count += 1
-                total_chars += len(t)
 
-    if text_posts_count < 10 or total_chars < 250:
-        return False, f"insufficient_new_content ({text_posts_count} text posts, {total_chars} chars since last summary)"
+    for _pts, p in burst_posts:
+        aid = p.get('author_id')
+        if isinstance(aid, int) and aid > 0:
+            unique_authors.add(aid)
+        c = p.get('content') if isinstance(p.get('content'), dict) else {}
+        if c.get('reply_to_post') or p.get('reply_to_post_num'):
+            reply_edges += 1
+        _rx_str, rx_cnt = _extract_human_reaction_summary(p, c)
+        human_reactions += rx_cnt
+        if _norm_msg_type(c.get('type', 'text')) in _AUDIO_MSG_TYPES:
+            voice_posts += 1
+        t = (c.get('text') or c.get('caption') or '').strip()
+        total_chars += len(t)
 
-    return True, f"quiet_window_confirmed (latest post {int(time_since_last_post // 60)}m ago, {text_posts_count} posts accumulated)"
+    post_count = len(burst_posts)
+    author_count = len(unique_authors)
+    score = post_count + 2.0 * author_count + 1.5 * reply_edges + 2.0 * human_reactions + 1.5 * voice_posts
+    peak_start_ts, peak_end_ts, peak_label = _compute_peak_window_label_msk(burst_posts)
+
+    meta.update({
+        'score': round(score, 2),
+        'posts': post_count,
+        'unique_authors': author_count,
+        'reply_edges': reply_edges,
+        'human_reactions': human_reactions,
+        'voice_posts': voice_posts,
+        'peak_start_ts': peak_start_ts,
+        'peak_end_ts': peak_end_ts,
+        'peak_label': peak_label,
+    })
+
+    if board_id == 'sex':
+        min_authors, min_posts, min_chars = 4, 12, 120
+    else:
+        min_authors, min_posts, min_chars = 10, 35, 200
+
+    burst_ok = (author_count >= min_authors) or (post_count >= min_posts)
+    content_ok = (total_chars >= min_chars) or (voice_posts >= 1)
+    if not burst_ok or not content_ok:
+        return (
+            False,
+            f"insufficient_new_content (posts={post_count}/{min_posts}, authors={author_count}/{min_authors}, score={score:.1f})",
+            meta,
+        )
+
+    return (
+        True,
+        f"drama_peak_cooled / quiet_window_confirmed (peak {peak_label} MSK, latest {int(time_since_last_post // 60)}m ago, score={score:.1f}, posts={post_count}, authors={author_count})",
+        meta,
+    )
+
+
+async def _check_board_inactivity_for_auto_summary(board_id: str, last_summary_ts: float) -> tuple[bool, str]:
+    """Drama-Peak gate wrapper preserving (bool, str) contract for callers/tests."""
+    can_run, reason, meta = await _detect_board_drama_peak(board_id, last_summary_ts)
+    if can_run:
+        _LAST_DRAMA_PEAK_META[board_id] = meta
+    return can_run, reason
 
 
 
@@ -31594,9 +32035,10 @@ async def _get_eligible_auto_summary_boards() -> list[str]:
 
 async def periodic_board_summary():
     """
-    Автоматическое саммари для активных досок (например, /b/, /sex/ и досок с >= 15 постами за 7 дней),
-    которое публикуется НЕ чаще раза в 8-10 часов на доску и СТРОГО при неактивности
-    (в окно затишья >= 30 минут, когда накопилось достаточно новых сообщений).
+    Автоматическая хроника пика активности для активных борд (/b/, /sex/ и борд с >= 15 постами за 7 дней):
+    - Жёсткий кулдаун >= 6ч, тихие часы 00:00–09:00 MSK, макс 2 хроники в день на борду.
+    - Строгое остывание >= 25 минут после последнего сообщения живого человека.
+    - Постит острую выжимку прямо в Telegram (<blockquote expandable>), Telegraph — только вторичная кнопка.
     """
     import random
     from datetime import datetime, timezone
@@ -31604,7 +32046,7 @@ async def periodic_board_summary():
     # Пауза при старте бота для завершения инициализации
     await asyncio.sleep(random.randint(60, 120))
 
-    target_min_interval = 28800.0
+    target_min_interval = _AUTO_SUMMARY_COOLDOWN_SEC
     while True:
         try:
             eligible_boards = await _get_eligible_auto_summary_boards()
@@ -31620,28 +32062,31 @@ async def periodic_board_summary():
             for board_id in eligible_boards:
                 last_ts = _get_last_auto_summary_time(board_id)
 
-                # 1. Проверяем минимальный интервал: 8 часов (28800 сек)
+                # 1. Проверяем минимальный интервал: 6 часов (21600 сек)
                 elapsed = now_ts - last_ts
                 if elapsed < target_min_interval and last_ts > 0:
                     remaining = max(60.0, target_min_interval - elapsed)
                     min_cooldown_remaining = min(min_cooldown_remaining, remaining)
-                    logger.info(f"⏳ [PERIODIC SUMMARY] /{board_id}/ cooldown: прошло {elapsed/3600:.1f}ч из 8ч.")
+                    logger.info(f"⏳ [PERIODIC SUMMARY] /{board_id}/ cooldown: прошло {elapsed/3600:.1f}ч из 6ч.")
                     continue
 
                 if board_id not in board_data:
                     continue
 
-                # 2. Проверяем неактивность (затишье) и достаточность накопленного контента
+                # 2. Проверяем Drama-Peak (живые авторы, остывание >= 25м, дневной лимит <= 2, не 00-09 MSK)
                 can_summarize, reason = await _check_board_inactivity_for_auto_summary(board_id, last_ts)
                 if not can_summarize:
                     logger.info(f"ℹ️ [PERIODIC SUMMARY] Пропуск авто-саммари для /{board_id}/: {reason}.")
                     needs_short_recheck = True
                     continue
 
-                logger.info(f"📝 [PERIODIC SUMMARY] Условия выполнены для /{board_id}/ ({reason}). Начинаю генерацию авто-саммари...")
+                peak_meta = _LAST_DRAMA_PEAK_META.get(board_id) or {}
+                peak_label = peak_meta.get('peak_label') or (datetime.fromtimestamp(now_ts, tz=UTC) + timedelta(hours=3)).strftime('%H:%M')
 
-                # Автосаммари: 5-7 абзацев для полноценного прогона
-                auto_paragraph_count = random.randint(5, 7)
+                logger.info(f"📝 [PERIODIC SUMMARY] Условия выполнены для /{board_id}/ ({reason}). Начинаю генерацию хроники пика {peak_label}...")
+
+                # Автохроника: 3-4 плотных абзаца под 1 экран
+                auto_paragraph_count = random.randint(3, 4)
                 prompt, info_text, chunk, is_blat, is_warhammer = await _get_summarize_prompt_and_chunk(board_id, None, {}, 'ru', auto_paragraph_count)
 
                 if not chunk or len(chunk) < 200:
@@ -31649,16 +32094,32 @@ async def periodic_board_summary():
                     needs_short_recheck = True
                     continue
 
-                logger.info(f"📝 [PERIODIC SUMMARY] /{board_id}/ paragraphs={auto_paragraph_count} blat={is_blat} warhammer={is_warhammer} chunk_len={len(chunk)} chars")
-                summary = await summarize_text_with_hf(prompt, chunk)
-                summary = clean_html_for_tg(summary)
+                valid_post_nums = _extract_chunk_post_nums(chunk)
+                from summarize import sanitize_summary_html
+                from common.persona_sanitizer import is_llm_refusal, is_unsafe_persona_output, scrub_modern_slang, strip_reasoning_and_markup
 
-                if not summary or summary.startswith('Нейронка сдохла') or len(summary.strip()) < 400:
+                logger.info(f"📝 [PERIODIC SUMMARY] /{board_id}/ paragraphs={auto_paragraph_count} blat={is_blat} warhammer={is_warhammer} chunk_len={len(chunk)} chars")
+                raw_summary = await summarize_text_with_hf(prompt, chunk)
+                raw_summary = strip_reasoning_and_markup(clean_ai_thinking(raw_summary))
+                if is_llm_refusal(raw_summary, strict_short=True) or is_unsafe_persona_output(raw_summary):
+                    summary = ""
+                else:
+                    raw_summary = scrub_modern_slang(raw_summary)
+                    raw_summary = _strip_hallucinated_post_refs(raw_summary, valid_post_nums)
+                    summary = sanitize_summary_html(raw_summary)
+
+                used_extractive = False
+                if not summary or summary.startswith('Нейронка сдохла') or len(summary.strip()) < 220:
                     logger.warning(f"⚠️ [PERIODIC SUMMARY] /{board_id}/ LLM недоступна/обрезана, extractive fallback...")
                     try:
                         from common.extractive_summary import generate_extractive_summary
-                        summary = generate_extractive_summary(chunk, prompt, lang='ru', paragraph_count=auto_paragraph_count, board_id=board_id)
-                        summary = clean_html_for_tg(summary)
+                        summary = generate_extractive_summary(
+                            chunk, prompt, lang='ru', paragraph_count=auto_paragraph_count,
+                            board_id=board_id, include_header=False,
+                        )
+                        summary = _strip_hallucinated_post_refs(summary, valid_post_nums)
+                        summary = sanitize_summary_html(summary)
+                        used_extractive = True
                     except Exception as fb_err:
                         logger.error(f"❌ [PERIODIC SUMMARY] Extractive fallback error for /{board_id}/: {fb_err}")
 
@@ -31670,54 +32131,40 @@ async def periodic_board_summary():
                 date_str = datetime.now().strftime('%d.%m %H:%M')
 
                 if is_warhammer:
-                    title = f"Священный Вокс-Отчет доски /{board_id}/ - {date_str}"
+                    title = f"Вокс-депеша борды /{board_id}/ ({peak_label}) - {date_str}"
                     author_name = "Техножрец Омниссии"
+                    header_html = f"⚙️ <b>Вокс-депеша /{board_id}/ ({peak_label} MSK)</b> ⚙️"
+                    footer_html = "" if used_extractive else "<i>⚙️ Запись заверена сервитором Адептус Механикус. Хвала Омниссии!</i>"
                 elif is_blat:
-                    title = f"Воровской прогон из Кибер-Хаты - {date_str}"
+                    title = f"Расклад по хате /{board_id}/ ({peak_label}) - {date_str}"
                     author_name = "Кибер-Смотрящий"
+                    header_html = f"♠️ <b>Расклад по хате /{board_id}/ ({peak_label} MSK)</b> ♠️"
+                    footer_html = "" if used_extractive else "<i>♠️ Малява составлена Смотрящим.</i>"
                 else:
-                    title = f"Саммари доски /{board_id}/ - {date_str}"
+                    title = f"Хроника борды /{board_id}/ ({peak_label}) - {date_str}"
                     author_name = "ТГАЧ"
+                    header_html = f"☕️ <b>Хроника пика /{board_id}/ ({peak_label} MSK)</b> ☕️"
+                    footer_html = ""
 
-                telegraph_url = await create_telegraph_page_async(title, summary, author=author_name)
+                # Telegraph ONLY as optional secondary button for long reads (>1800 chars)
+                telegraph_url = None
+                telegraph_keyboard = None
+                if len(summary) > 1800:
+                    telegraph_url = await create_telegraph_page_async(title, summary, author=author_name)
+                    if telegraph_url:
+                        telegraph_keyboard = InlineKeyboardMarkup(
+                            inline_keyboard=[[InlineKeyboardButton(text="📜 Полный лонгрид", url=telegraph_url)]]
+                        )
 
-                if telegraph_url:
-                    if is_warhammer:
-                        final_text = (
-                            f"⚙️ <b>Вокс-депеша Механикус</b> ⚙️\n\n"
-                            f"Священный сервитор обработал инфо-потоки сектора /{board_id}/:\n"
-                            f"📖 <b><a href='{telegraph_url}'>Вскрыть дата-свиток на Telegraph</a></b>\n\n"
-                            f"🔗 {telegraph_url}"
-                        )
-                    elif is_blat:
-                        final_text = (
-                            f"♠️ <b>Свежий расклад по палате</b> ♠️\n\n"
-                            f"Кибер-Смотрящий раскидал по понятиям, что произошло за последние часы:\n"
-                            f"📖 <b><a href='{telegraph_url}'>Вскрыть маляву на Telegraph</a></b>\n\n"
-                            f"🔗 {telegraph_url}"
-                        )
-                    else:
-                        final_text = (
-                            f"☕️ <b>Авто-саммари палаты</b> ☕️\n\n"
-                            f"Пока вы спали, в палате произошло следующее:\n"
-                            f"📖 <b><a href='{telegraph_url}'>Читать выжимку на Telegraph</a></b>\n\n"
-                            f"🔗 {telegraph_url}"
-                        )
-                else:
-                    if is_warhammer:
-                        signet = "\n\n<i><b>⚙️ Запись заверена сервитором Адептус Механикус.</b>\nХвала Омниссии!</i>"
-                        summary_truncated = _tg_safe_truncate(summary, max_utf16=3000)
-                        final_text = f"⚙️ <b>Вокс-депеша /{board_id}/</b> ⚙️\n\n{summary_truncated}{signet}"
-                    elif is_blat:
-                        signet = (
-                            "\n\n<i><b>♠️ Малява составлена Смотрящим.</b>\n"
-                            "Жизнь ворам, хуй мусорам! АУЕ!</i>"
-                        )
-                        summary_truncated = _tg_safe_truncate(summary, max_utf16=3000)
-                        final_text = f"♠️ <b>Расклад по палате</b> ♠️\n\n{summary_truncated}{signet}"
-                    else:
-                        summary_truncated = _tg_safe_truncate(summary, max_utf16=3400)
-                        final_text = f"☕️ <b>Авто-саммари палаты</b> ☕️\n\n{summary_truncated}"
+                final_text = _format_in_chat_chronicle(
+                    header_html,
+                    summary,
+                    footer_html=footer_html,
+                    max_body_utf16=2400,
+                )
+                if not final_text:
+                    needs_short_recheck = True
+                    continue
 
                 # Постим прямо в борду как системное сообщение
                 b_data = board_data[board_id]
@@ -31730,10 +32177,7 @@ async def periodic_board_summary():
                 target_bot = GLOBAL_BOTS.get(board_id) or shared_state.GLOBAL_BOTS.get(board_id) or GLOBAL_BOTS.get('b')
                 b_bot_id = getattr(target_bot, "id", None)
                 fname, fid, img_bytes = get_banner_delivery_payload(category="summary", bot_id=b_bot_id)
-                # Для Telegraph ВСЕГДА используем type: 'text', чтобы Telegram автоматически развернул Instant View веб-превью статьи
-                is_photo = False if telegraph_url else bool(fid or img_bytes)
-                if is_photo and len(final_text) > 1024:
-                    is_photo = False
+                is_photo = bool(fid or img_bytes) and len(final_text) <= 1024
 
                 media_type = ('video' if is_video_banner(fname) else 'photo') if is_photo else 'text'
                 content_obj = {
@@ -31759,18 +32203,22 @@ async def periodic_board_summary():
                             'board_id': board_id
                         }
 
-                    await enqueue_board_message(board_id, {
+                    enqueue_payload = {
                         "recipients": recipients,
                         "content": content_obj,
                         "post_num": pnum,
                         "board_id": board_id
-                    })
+                    }
+                    if telegraph_keyboard is not None:
+                        enqueue_payload["keyboard"] = telegraph_keyboard
+                    await enqueue_board_message(board_id, enqueue_payload)
 
                 pub_ts = time.time()
                 _set_last_auto_summary_time(board_id, pub_ts)
+                _record_auto_summary_daily_run(board_id, pub_ts)
                 b_data['last_summarize_time'] = pub_ts
                 published_any = True
-                logger.info(f"✅ [PERIODIC SUMMARY] Авто-саммари успешно опубликовано в /{board_id}/ (post_num={pnum}).")
+                logger.info(f"✅ [PERIODIC SUMMARY] Хроника пика ({peak_label}) опубликована в /{board_id}/ (post_num={pnum}, telegraph_btn={bool(telegraph_url)}).")
 
             if published_any or needs_short_recheck:
                 wait_sec = random.randint(900, 1800)

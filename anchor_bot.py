@@ -13,6 +13,7 @@ Trigger logic (per board):
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import random
 import re
@@ -20,8 +21,21 @@ import time
 from collections import defaultdict, deque
 from typing import TYPE_CHECKING, Any, Union
 
+from common.board_lore import format_board_lore_block
+from common.cyberchad_coordinator import (
+    AI_AUTHOR_IDS,
+    EXCLUDED_BOARDS,
+    can_fire_spontaneous,
+    check_specificity_gate,
+    is_ai_authored_post,
+    is_mimicry_uid,
+    is_target_worthy_for_spontaneous,
+    record_spontaneous_fired,
+    trim_sniper_voice_text,
+)
 from common.persona_memory import (
     get_recent_persona_outputs,
+    record_anon_interaction,
     record_recent_persona_output,
 )
 from common.persona_roster import (
@@ -33,10 +47,12 @@ from common.persona_roster import (
 )
 from common.persona_sanitizer import (
     build_length_mirror_hint,
+    has_dead_cliche,
     is_llm_refusal,
     is_similar_recent_output,
     pick_non_repeating_fallback,
     sanitize_persona_output,
+    strip_reasoning_and_markup,
 )
 
 if TYPE_CHECKING:
@@ -51,6 +67,24 @@ MAX_PER_HOUR: int = 2             # hard cap: max posts per board per hour (tune
 CONTEXT_WINDOW: int = 15          # how many recent messages to sample for context
 ANCHOR_TTS_TIMEOUT_SEC: float = 92.0  # > Edge 4-tier male (55.2s) + Piper (15s) + gTTS (12s) + FFmpeg DSP (8s)
 ANCHOR_CAPTION_MAX_LEN: int = 80   # short crisp persona header (<80 chars, matches broadcaster.py)
+ANCHOR_MAX_WORDS: int = 28
+ANCHOR_MAX_CHARS: int = 220
+ANCHOR_MAX_TTS_CHARS: int = 320
+
+_AI_SENDER_TITLES: frozenset[str] = frozenset(
+    {"киберчед", "cyberchad", "анкор", "anchor"}
+    | {spec.title.lower() for spec in PERSONA_ROSTER.values()}
+)
+_CTX_BLOCK_HEADER_RE = re.compile(r"^===\s*\[([^\]]+)\]")
+_CTX_POST_LINE_RE = re.compile(
+    r"^(?:[•\-*]\s*)?>>(\d+)\s+(.+?)(?:\s+\[в ответ на >>\d+\])?:\s*(.+)$"
+)
+_CTX_POST_NO_SENDER_RE = re.compile(r"^(?:[•\-*]\s*)?>>(\d+):\s*(.+)$")
+_CTX_PAST_OUTPUT_RE = re.compile(r"^(?:[•\-*]\s*)?#\d+:\s*(.+)$")
+_MEDIA_DESC_HINT_RE = re.compile(
+    r"\[(?:фото|картинк|изображен|видео|кружочек|голосовое|описани|стикер|анимац)",
+    re.IGNORECASE,
+)
 
 # Distinct male Piper voice model hints per character (auto-falls back if a model is absent)
 PERSONA_PREFERRED_MODELS: dict[str, tuple[str | None, ...]] = {
@@ -119,26 +153,40 @@ def _prune_hourly(board_id: str, now: float) -> None:
         dq.popleft()
 
 
-def _record_anchor_success(board_id: str, now: float | None = None) -> None:
-    """Commits counter reset, cooldown timestamp, and hourly cap only after a successful post."""
+def _record_anchor_success(
+    board_id: str,
+    now: float | None = None,
+    *,
+    target_author_id: int | None = None,
+) -> None:
+    """Commits counter reset, cooldown timestamp, hourly cap, and shared coordinator budget after a real post."""
     ts = time.time() if now is None else now
     _prune_hourly(board_id, ts)
     _msg_counter[board_id] = 0
     _last_anchor_ts[board_id] = ts
     _hourly_count[board_id].append(ts)
+    record_spontaneous_fired(board_id, target_author_id, now=ts)
 
 
 def anchor_tick(board_id: str) -> bool:
     """
     Called on every new non-system post. Returns True when The Anchor should fire.
-    Counter reset, cooldown, and hourly cap are committed strictly when fire_anchor_post() succeeds.
+    Routes through the shared per-board spontaneous budget (excludes 'trash').
+    Counter reset, cooldown, hourly cap, and coordinator budget are committed strictly when fire_anchor_post() succeeds.
     An in-flight marker prevents duplicate concurrent spawns while a post is generating.
     """
+    if not board_id or board_id in EXCLUDED_BOARDS:
+        return False
+
     _msg_counter[board_id] += 1
     now = time.time()
 
     in_flight_since = _in_flight_ts.get(board_id)
     if in_flight_since is not None and (now - in_flight_since) < _IN_FLIGHT_MAX_SEC:
+        return False
+
+    allowed, _reason = can_fire_spontaneous(board_id, enforce_same_anon=False, now=now)
+    if not allowed:
         return False
 
     time_since_last = now - _last_anchor_ts[board_id]
@@ -209,11 +257,21 @@ async def _seed_recent_outputs_from_db(board_id: str, *, db=None) -> int:
     return seeded
 
 
-def _filter_context_lines(
+def _is_ai_sender_label(sender: str) -> bool:
+    low = sender.strip().lower()
+    if low in _AI_SENDER_TITLES:
+        return True
+    return any(low.startswith(title) for title in _AI_SENDER_TITLES)
+
+
+def _extract_context_data(
     messages: Union[list[str], str],
     recent_outputs: list[str] | None = None,
-) -> list[str]:
-    """Removes system announcements, /market & /auction ads, rate-limit notices, and Anchor's own lines."""
+) -> dict[str, Any]:
+    """
+    Extracts clean human thread lines, valid targetable `>>post_num` candidates,
+    and any past AI outputs from either `build_cyberchad_context(...)` or raw list/str input.
+    """
     raw_lines = messages.splitlines() if isinstance(messages, str) else list(messages or [])
     recent_norms = {
         re.sub(r"\s+", " ", r.strip().lower())
@@ -227,13 +285,99 @@ def _filter_context_lines(
     except Exception:
         is_rate_limit_fn = None
 
-    kept: list[str] = []
+    section = "raw"
+    saw_post_ids = False
+    display_lines: list[str] = []
+    worthy_candidates: dict[int, str] = {}
+    extra_recent_outputs: list[str] = []
+
     for item in raw_lines:
         if not isinstance(item, str):
             continue
         line = item.strip()
         if not line:
             continue
+
+        hdr = _CTX_BLOCK_HEADER_RE.match(line)
+        if hdr:
+            hdr_low = hdr.group(1).lower()
+            if "блок 3" in hdr_low:
+                section = "block3"
+            elif "блок 5" in hdr_low:
+                section = "block5"
+            else:
+                section = "skip"
+            continue
+
+        if section == "skip":
+            continue
+
+        if section == "block5":
+            if line.startswith("("):
+                continue
+            m_past = _CTX_PAST_OUTPUT_RE.match(line)
+            if m_past:
+                past_txt = m_past.group(1).strip()
+                if len(past_txt) >= 10:
+                    extra_recent_outputs.append(past_txt)
+            continue
+
+        m_post = _CTX_POST_LINE_RE.match(line)
+        if m_post:
+            saw_post_ids = True
+            pnum = int(m_post.group(1))
+            sender = m_post.group(2).strip()
+            body = m_post.group(3).strip()
+            if _is_ai_sender_label(sender):
+                continue
+            body_low = body.lower()
+            if any(marker in body_low for marker in _SYSTEM_NOISE_MARKERS):
+                continue
+            if is_rate_limit_fn is not None:
+                try:
+                    if is_rate_limit_fn({"text": body}):
+                        continue
+                except Exception:
+                    pass
+            norm_b = re.sub(r"\s+", " ", body_low)
+            if norm_b in recent_norms or any(rn[:40] in norm_b for rn in recent_norms if len(rn) >= 40):
+                continue
+            has_media = bool(_MEDIA_DESC_HINT_RE.search(body))
+            worthy, _ = is_target_worthy_for_spontaneous(body, has_media_desc=has_media)
+            if not worthy:
+                continue
+            worthy_candidates[pnum] = body
+            display_lines.append(f">>{pnum} {sender}: {body[:300]}")
+            continue
+
+        m_short = _CTX_POST_NO_SENDER_RE.match(line)
+        if m_short:
+            saw_post_ids = True
+            pnum = int(m_short.group(1))
+            body = m_short.group(2).strip()
+            body_low = body.lower()
+            if any(marker in body_low for marker in _SYSTEM_NOISE_MARKERS):
+                continue
+            if is_rate_limit_fn is not None:
+                try:
+                    if is_rate_limit_fn({"text": body}):
+                        continue
+                except Exception:
+                    pass
+            norm_b = re.sub(r"\s+", " ", body_low)
+            if norm_b in recent_norms or any(rn[:40] in norm_b for rn in recent_norms if len(rn) >= 40):
+                continue
+            has_media = bool(_MEDIA_DESC_HINT_RE.search(body))
+            worthy, _ = is_target_worthy_for_spontaneous(body, has_media_desc=has_media)
+            if not worthy:
+                continue
+            worthy_candidates[pnum] = body
+            display_lines.append(f">>{pnum}: {body[:300]}")
+            continue
+
+        if section == "block3":
+            continue
+
         low = line.lower()
         if any(marker in low for marker in _SYSTEM_NOISE_MARKERS):
             continue
@@ -246,8 +390,22 @@ def _filter_context_lines(
         norm = re.sub(r"\s+", " ", low)
         if norm in recent_norms or any(rn[:40] in norm for rn in recent_norms if len(rn) >= 40):
             continue
-        kept.append(line)
-    return kept
+        display_lines.append(line)
+
+    return {
+        "display_lines": display_lines,
+        "worthy_candidates": worthy_candidates,
+        "extra_recent_outputs": extra_recent_outputs,
+        "saw_post_ids": saw_post_ids,
+    }
+
+
+def _filter_context_lines(
+    messages: Union[list[str], str],
+    recent_outputs: list[str] | None = None,
+) -> list[str]:
+    """Removes system announcements, /market & /auction ads, rate-limit notices, and Anchor's own lines."""
+    return _extract_context_data(messages, recent_outputs=recent_outputs)["display_lines"]
 
 
 def _build_anchor_prompt(
@@ -255,20 +413,43 @@ def _build_anchor_prompt(
     *,
     persona: PersonaSpec | None = None,
     recent_outputs: list[str] | None = None,
+    board_id: str | None = None,
+    context_data: dict[str, Any] | None = None,
 ) -> str:
-    filtered = _filter_context_lines(messages, recent_outputs=recent_outputs)
-    if not filtered:
+    ctx = context_data if context_data is not None else _extract_context_data(messages, recent_outputs=recent_outputs)
+    tail: list[str] = ctx["display_lines"][-CONTEXT_WINDOW:]
+    tail_nums = {
+        int(m.group(1))
+        for line in tail
+        if (m := re.match(r"^>>(\d+)\b", line))
+    }
+    worthy_candidates: dict[int, str] = {
+        pnum: txt
+        for pnum, txt in ctx["worthy_candidates"].items()
+        if pnum in tail_nums
+    }
+    combined_recent = list(recent_outputs or []) + [
+        r for r in ctx.get("extra_recent_outputs", []) if r not in (recent_outputs or [])
+    ]
+
+    if not tail:
         context = "В треде тихо. Отпусти короткую язвительную реплику в своём стиле."
         target_sample = ""
     else:
-        tail = filtered[-CONTEXT_WINDOW:]
         context = "\n".join(f"• {m[:300]}" for m in tail)
-        target_sample = tail[-1] if tail else ""
+        target_sample = tail[-1]
+
+    lore_block = ""
+    if board_id:
+        try:
+            lore_block = format_board_lore_block(board_id, max_items=3)
+        except Exception:
+            lore_block = ""
 
     length_hint = build_length_mirror_hint(target_sample)
     recent_block = ""
-    if recent_outputs:
-        recent_lines = [r.strip()[:180] for r in recent_outputs[-6:] if r and r.strip()]
+    if combined_recent:
+        recent_lines = [r.strip()[:180] for r in combined_recent[-6:] if r and r.strip()]
         if recent_lines:
             formatted_recent = "\n".join(f"- {line}" for line in recent_lines)
             recent_block = (
@@ -278,21 +459,142 @@ def _build_anchor_prompt(
             )
 
     persona_line = f"Ты сейчас в образе: {persona.title}." if persona else ""
+    lore_section = f"\n\n{lore_block.rstrip()}" if lore_block else ""
+    if worthy_candidates:
+        id_list = ", ".join(str(n) for n in sorted(worthy_candidates))
+        task_block = (
+            f"{persona_line} {length_hint} "
+            "Выбери ОДИН самый живой, смешной или тупой пост из списка выше (по его точному номеру >>N) "
+            "и ответь точно на его конкретные слова или детали — 1-2 коротких хлёстких предложения (строго до 25 слов, максимум 200 символов). "
+            "Без морали, без пересказа и без шаблонных заходов.\n\n"
+            f"Допустимые target_post_num: [{id_list}]\n"
+            "Ответь СТРОГО одним JSON-объектом без markdown-обёрток:\n"
+            '{"reply": true, "target_post_num": <число из списка выше>, "text": "<текст под озвучку>"}\n'
+            "Если ни один пост не тянет на меткий укол, верни:\n"
+            '{"reply": false, "target_post_num": null, "text": ""}'
+        )
+    else:
+        task_block = (
+            f"{persona_line} {length_hint} "
+            "Отреагируй точно на конкретные слова или ситуацию из треда, смешно и хлёстко, строго в характере "
+            "(1-2 коротких предложения, до 25 слов / 200 символов). "
+            "Без морали, без пересказа и без шаблонных заходов.\n\n"
+            "ТВОЙ ОТВЕТ (только чистый текст реплики под озвучку):"
+        )
+
     return (
         f"=== ПОСЛЕДНИЕ СООБЩЕНИЯ В ТРЕДЕ ===\n{context}"
+        f"{lore_section}"
         f"{recent_block}\n\n"
         "=== ЗАДАЧА ===\n"
-        f"{persona_line} {length_hint} "
-        "Отреагируй точно на конкретные слова или ситуацию из треда, смешно и хлёстко, строго в характере. "
-        "Без морали, без пересказа и без шаблонных заходов.\n\n"
-        "ТВОЙ ОТВЕТ (только чистый текст реплики под озвучку):"
+        f"{task_block}"
     )
 
 
-def _format_anchor_caption(spec: PersonaSpec, reply_text: str) -> str:
+def _coerce_bool_value(val: Any, default: bool = False) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("false", "0", "no", "off", ""):
+            return False
+        if low in ("true", "1", "yes", "on"):
+            return True
+    return bool(val)
+
+
+def _coerce_post_num(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val if val > 0 else None
+    if isinstance(val, str):
+        s = val.strip().lstrip(">").lstrip("#").strip()
+        if s.isdecimal():
+            n = int(s)
+            return n if n > 0 else None
+    return None
+
+
+def parse_anchor_response(
+    raw: str | None,
+    valid_post_nums: set[int] | None = None,
+    *,
+    require_target_id: bool = False,
+) -> dict[str, Any]:
+    """
+    Parses Anchor JSON (`{"reply": true, "target_post_num": 123456, "text": "..."}`),
+    strictly rejecting hallucinated or missing post IDs when context carries IDs.
+    Allows plain-text fallback ONLY when `require_target_id=False` and no IDs are present.
+    """
+    if not raw or not isinstance(raw, str) or "Нейронка" in raw:
+        return {"reply": False, "target_post_num": None, "text": "", "reason": "llm_error"}
+
+    clean_raw = strip_reasoning_and_markup(raw)
+    if not clean_raw:
+        return {"reply": False, "target_post_num": None, "text": "", "reason": "empty"}
+
+    allowed_ids = valid_post_nums or set()
+    must_match_id = bool(require_target_id or allowed_ids)
+
+    json_candidate: str | None = None
+    m_fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", clean_raw, re.DOTALL | re.IGNORECASE)
+    if m_fence:
+        json_candidate = m_fence.group(1).strip()
+    else:
+        m_brace = re.search(r"(\{[\s\S]*\})", clean_raw)
+        if m_brace:
+            json_candidate = m_brace.group(1).strip()
+
+    if json_candidate:
+        try:
+            parsed = json.loads(json_candidate)
+        except Exception:
+            parsed = None
+        if isinstance(parsed, dict):
+            text_val = str(parsed.get("text") or "").strip()
+            reply_raw = parsed.get("reply")
+            reply_flag = bool(text_val) if reply_raw is None else _coerce_bool_value(reply_raw, default=False)
+            if not reply_flag:
+                return {"reply": False, "target_post_num": None, "text": "", "reason": "model_declined"}
+            picked_num = _coerce_post_num(parsed.get("target_post_num"))
+            if must_match_id:
+                if picked_num is None:
+                    return {"reply": False, "target_post_num": None, "text": "", "reason": "missing_target_id"}
+                if picked_num not in allowed_ids:
+                    return {"reply": False, "target_post_num": None, "text": "", "reason": "hallucinated_target_id"}
+            else:
+                picked_num = None
+            if not text_val:
+                return {"reply": False, "target_post_num": None, "text": "", "reason": "empty"}
+            return {"reply": True, "target_post_num": picked_num, "text": text_val, "reason": "ok"}
+
+    if re.search(r'"(?:reply|target_post_num|text)"\s*:', clean_raw, re.IGNORECASE):
+        if re.search(r'"reply"\s*:\s*false', clean_raw, re.IGNORECASE):
+            return {"reply": False, "target_post_num": None, "text": "", "reason": "model_declined"}
+        return {"reply": False, "target_post_num": None, "text": "", "reason": "malformed_json"}
+
+    if must_match_id:
+        return {"reply": False, "target_post_num": None, "text": "", "reason": "missing_target_id"}
+    return {"reply": True, "target_post_num": None, "text": clean_raw, "reason": "ok_plain"}
+
+
+def _format_anchor_caption(
+    spec: PersonaSpec,
+    reply_text: str,
+    *,
+    reply_to_post: int | None = None,
+) -> str:
     """Returns short crisp persona caption (<80 chars, NO <tg-spoiler> per broadcaster contract)."""
     _ = reply_text  # full transcript stays in content['roast_text']
-    return spec.caption.strip()[:ANCHOR_CAPTION_MAX_LEN]
+    base = spec.caption.replace("<tg-spoiler>", "").replace("</tg-spoiler>", "").strip()
+    if reply_to_post and isinstance(reply_to_post, int) and reply_to_post > 0:
+        suffix = f" (>>{reply_to_post})"
+        max_base = max(1, ANCHOR_CAPTION_MAX_LEN - len(suffix) - 1)
+        return f"{base[:max_base].rstrip()}{suffix}"
+    return base[: ANCHOR_CAPTION_MAX_LEN - 1].rstrip()
 
 
 def _validate_and_sanitize_candidate(
@@ -310,11 +612,135 @@ def _validate_and_sanitize_candidate(
     )
     if status != "ok":
         return "", status
+    if has_dead_cliche(cleaned):
+        return "", "dead_cliche"
     if len(cleaned) < 5:
         return "", "too_short"
     if is_similar_recent_output(cleaned, recent_outputs):
         return "", "duplicate"
     return cleaned, "ok"
+
+
+async def generate_anchor_decision(
+    context_messages: Union[list[str], str],
+    *,
+    board_id: str = "b",
+    persona: PersonaSpec | None = None,
+    recent_outputs: list[str] | None = None,
+    require_target_id: bool | None = None,
+) -> dict[str, Any]:
+    """
+    Target-aware Anchor generator with Smart Silence:
+    returns {"reply": False, ...} on failure, model decline, refusal/meta/unsafe leak,
+    hallucinated/missing target_post_num, duplicate, or generic soup failing specificity gate.
+    """
+    spec = persona or pick_anchor_persona(board_id)
+    base_recent = list(recent_outputs) if recent_outputs is not None else get_recent_persona_outputs(board_id)
+    ctx_data = _extract_context_data(context_messages, recent_outputs=base_recent)
+    tail_lines: list[str] = ctx_data["display_lines"][-CONTEXT_WINDOW:]
+    tail_nums = {
+        int(m.group(1))
+        for line in tail_lines
+        if (m := re.match(r"^>>(\d+)\b", line))
+    }
+    worthy_candidates: dict[int, str] = {
+        pnum: txt
+        for pnum, txt in ctx_data["worthy_candidates"].items()
+        if pnum in tail_nums
+    }
+    if ctx_data.get("saw_post_ids") and not worthy_candidates:
+        return {"reply": False, "target_post_num": None, "target_text": "", "text": "", "reason": "no_worthy_targets"}
+
+    ctx_for_prompt = {
+        **ctx_data,
+        "display_lines": tail_lines,
+        "worthy_candidates": worthy_candidates,
+    }
+    combined_recent = list(base_recent) + [
+        r for r in ctx_data.get("extra_recent_outputs", []) if r not in base_recent
+    ]
+    valid_ids = set(worthy_candidates.keys())
+    must_match_id = bool(valid_ids) if require_target_id is None else bool(require_target_id)
+    context_text = " ".join(tail_lines)
+
+    def _eval_raw(raw_out: str | None) -> tuple[dict[str, Any], str]:
+        parsed = parse_anchor_response(
+            raw_out,
+            valid_post_nums=valid_ids,
+            require_target_id=must_match_id,
+        )
+        if not parsed["reply"]:
+            return parsed, str(parsed["reason"])
+        cleaned, status = _validate_and_sanitize_candidate(parsed["text"], combined_recent)
+        if status != "ok":
+            return parsed, status
+        picked = parsed["target_post_num"]
+        target_text = worthy_candidates.get(picked, "") if picked is not None else ""
+        gate_target = target_text if target_text else context_text
+        if not check_specificity_gate(cleaned, gate_target, context_text):
+            return parsed, "failed_specificity"
+        trimmed = trim_sniper_voice_text(
+            cleaned,
+            max_words=ANCHOR_MAX_WORDS,
+            max_chars=ANCHOR_MAX_CHARS,
+        )
+        if len(trimmed) < 10:
+            return parsed, "too_short"
+        if is_similar_recent_output(trimmed, combined_recent):
+            return parsed, "duplicate"
+        if not check_specificity_gate(trimmed, gate_target, context_text):
+            return parsed, "failed_specificity_after_trim"
+        return {
+            "reply": True,
+            "target_post_num": picked,
+            "target_text": target_text,
+            "text": trimmed,
+            "reason": "ok",
+        }, "ok"
+
+    try:
+        from summarize import summarize_text_with_hf
+
+        prompt = spec.system_prompt
+        user_text = _build_anchor_prompt(
+            context_messages,
+            persona=spec,
+            recent_outputs=combined_recent,
+            board_id=board_id,
+            context_data=ctx_for_prompt,
+        )
+
+        raw_primary = await summarize_text_with_hf(
+            prompt=prompt,
+            text_dump=user_text,
+            model_preference="persona",
+        )
+        decision, status = _eval_raw(raw_primary)
+        if status == "ok":
+            return decision
+        if status == "model_declined":
+            print(f"[Anchor:{spec.persona_id}] Primary model declined to reply (smart silence).", flush=True)
+            return {"reply": False, "target_post_num": None, "target_text": "", "text": "", "reason": "model_declined"}
+
+        print(
+            f"[Anchor:{spec.persona_id}] Primary output rejected ({status}). Retrying Groq Llama.",
+            flush=True,
+        )
+        raw_fallback = await summarize_text_with_hf(
+            prompt=prompt,
+            text_dump=user_text,
+            model_preference="llama",
+        )
+        decision, status = _eval_raw(raw_fallback)
+        if status == "ok":
+            return decision
+
+        print(f"[Anchor:{spec.persona_id}] Smart silence: fallback LLM rejected ({status}).", flush=True)
+        return {"reply": False, "target_post_num": None, "target_text": "", "text": "", "reason": status}
+
+    except Exception as e:
+        print(f"[Anchor:{spec.persona_id}] Smart silence: LLM generation failed: {e}.", flush=True)
+        return {"reply": False, "target_post_num": None, "target_text": "", "text": "", "reason": "llm_exception"}
 
 
 async def generate_anchor_reply(
@@ -323,14 +749,24 @@ async def generate_anchor_reply(
     board_id: str = "b",
     persona: PersonaSpec | None = None,
     recent_outputs: list[str] | None = None,
+    allow_canned_fallback: bool = True,
 ) -> str | None:
+    """
+    Backward-compatible string helper for direct callers/unit tests.
+    `fire_anchor_post()` uses `generate_anchor_decision()` with Smart Silence (no canned soup).
+    """
     spec = persona or pick_anchor_persona(board_id)
     recent = list(recent_outputs) if recent_outputs is not None else get_recent_persona_outputs(board_id)
     try:
         from summarize import summarize_text_with_hf
 
         prompt = spec.system_prompt
-        user_text = _build_anchor_prompt(context_messages, persona=spec, recent_outputs=recent)
+        user_text = _build_anchor_prompt(
+            context_messages,
+            persona=spec,
+            recent_outputs=recent,
+            board_id=board_id,
+        )
 
         # 1. Try Primary LLM (Gemini Persona)
         raw_primary = await summarize_text_with_hf(
@@ -338,7 +774,12 @@ async def generate_anchor_reply(
             text_dump=user_text,
             model_preference="persona",
         )
-        reply, status = _validate_and_sanitize_candidate(raw_primary, recent)
+        parsed_p = parse_anchor_response(raw_primary, valid_post_nums=None, require_target_id=False)
+        reply, status = (
+            _validate_and_sanitize_candidate(parsed_p["text"], recent)
+            if parsed_p["reply"]
+            else ("", str(parsed_p["reason"]))
+        )
 
         # 2. Retry once with Groq Llama on failure, refusal, meta/unsafe leak, or repeat
         if status != "ok":
@@ -351,10 +792,17 @@ async def generate_anchor_reply(
                 text_dump=user_text,
                 model_preference="llama",
             )
-            reply, status = _validate_and_sanitize_candidate(raw_fallback, recent)
+            parsed_f = parse_anchor_response(raw_fallback, valid_post_nums=None, require_target_id=False)
+            reply, status = (
+                _validate_and_sanitize_candidate(parsed_f["text"], recent)
+                if parsed_f["reply"]
+                else ("", str(parsed_f["reason"]))
+            )
 
-        # 3. Deterministic non-repeating in-character fallback
+        # 3. Deterministic non-repeating in-character fallback (direct helper callers only)
         if status != "ok":
+            if not allow_canned_fallback:
+                return None
             print(
                 f"[Anchor:{spec.persona_id}] Fallback LLM rejected ({status}). Using non-repeating cast line.",
                 flush=True,
@@ -363,21 +811,125 @@ async def generate_anchor_reply(
 
         if len(reply) > 600:
             reply = reply[:597] + "..."
-        return reply if reply else pick_non_repeating_fallback(spec.fallback_lines, recent)
+        if reply:
+            return reply
+        return pick_non_repeating_fallback(spec.fallback_lines, recent) if allow_canned_fallback else None
 
     except Exception as e:
+        if not allow_canned_fallback:
+            return None
         print(f"[Anchor:{spec.persona_id}] LLM generation failed: {e}. Using non-repeating cast line.", flush=True)
         return pick_non_repeating_fallback(spec.fallback_lines, recent)
 
 
+_ORIG_GENERATE_ANCHOR_REPLY = generate_anchor_reply
+
+
+async def _resolve_target_post_meta(
+    board_id: str,
+    post_num: int | None,
+    *,
+    in_test_env: bool = False,
+) -> tuple[int | None, str, bool]:
+    """Resolves (author_id, own_text, is_ai) for a chosen target_post_num without mutating DB."""
+    if not post_num or post_num <= 0:
+        return None, "", False
+    post_data: dict[str, Any] | None = None
+    try:
+        import shared_state
+        cand = shared_state.messages_storage.get(post_num)
+        if isinstance(cand, dict) and (not cand.get("board_id") or cand.get("board_id") == board_id):
+            post_data = cand
+    except Exception:
+        post_data = None
+
+    if post_data is None and not in_test_env:
+        try:
+            from common.db_pool import get_pool
+            db = await get_pool()
+            async with db.execute(
+                "SELECT author_id, text_content, content FROM Posts WHERE board_id = ? AND post_num = ? LIMIT 1",
+                (board_id, post_num),
+            ) as cur:
+                row = await cur.fetchone()
+            if row:
+                raw_c = row[2]
+                try:
+                    parsed_c = json.loads(raw_c) if isinstance(raw_c, str) and raw_c else {}
+                except Exception:
+                    parsed_c = {}
+                post_data = {
+                    "board_id": board_id,
+                    "author_id": row[0],
+                    "text_content": row[1] or "",
+                    "content": parsed_c if isinstance(parsed_c, dict) else {},
+                }
+        except Exception as exc:
+            print(f"[Anchor] target meta lookup skipped for >>{post_num}: {exc}", flush=True)
+
+    if not isinstance(post_data, dict):
+        return None, "", False
+
+    raw_c = post_data.get("content")
+    if isinstance(raw_c, dict):
+        c_dict = raw_c
+    elif isinstance(raw_c, str):
+        try:
+            parsed = json.loads(raw_c)
+            c_dict = parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            c_dict = {}
+    else:
+        c_dict = {}
+
+    is_ai = is_ai_authored_post(post_data, c_dict)
+    raw_aid = post_data.get("author_id")
+    if raw_aid is None:
+        raw_aid = post_data.get("user_id")
+    author_id = raw_aid if (isinstance(raw_aid, int) and not isinstance(raw_aid, bool)) else None
+    own_text = str(
+        c_dict.get("text")
+        or c_dict.get("caption")
+        or c_dict.get("transcription")
+        or post_data.get("text_content")
+        or post_data.get("text")
+        or ""
+    ).strip()
+    return author_id, own_text, is_ai
+
+
 async def trigger_anchor_post(bot: "Bot", board_id: str, stream: str) -> bool:
     """
-    Convenience helper called from main.py message handlers when anchor_tick(board_id) is True.
-    Fetches the board atmosphere context and triggers fire_anchor_post.
+    Convenience helper called from message handlers when anchor_tick(board_id) is True.
+    Prefers `ai_manager.build_cyberchad_context(board_id, limit_board=20, limit_author=0, limit_chad=6)`,
+    falling back to `build_board_atmosphere_context` only if unavailable.
     """
     try:
-        import __main__ as _main
-        atmosphere = await _main.build_board_atmosphere_context(board_id, limit=15)
+        allowed, reason = can_fire_spontaneous(board_id, enforce_same_anon=False)
+        if not allowed:
+            print(f"[Anchor] trigger_anchor_post skipped on '{board_id}' ({reason})", flush=True)
+            return False
+
+        atmosphere: Union[list[str], str] = ""
+        try:
+            import ai_manager
+            ctx_builder = getattr(ai_manager, "build_cyberchad_context", None)
+            if callable(ctx_builder):
+                atmosphere = await ctx_builder(board_id, limit_board=20, limit_author=0, limit_chad=6)
+        except Exception as ctx_err:
+            print(f"[Anchor] build_cyberchad_context unavailable for '{board_id}': {ctx_err}", flush=True)
+            atmosphere = ""
+
+        if not atmosphere or (isinstance(atmosphere, str) and not atmosphere.strip()):
+            import __main__ as _main
+            legacy_builder = getattr(_main, "build_board_atmosphere_context", None)
+            if callable(legacy_builder):
+                atmosphere = await legacy_builder(board_id, limit=15)
+
+        if not atmosphere or (isinstance(atmosphere, str) and not atmosphere.strip()):
+            print(f"[Anchor] No usable context for '{board_id}' (smart silence).", flush=True)
+            return False
+
         return await fire_anchor_post(bot, board_id, stream, atmosphere)
     except Exception as e:
         print(f"[Anchor] trigger_anchor_post error: {e}", flush=True)
@@ -395,6 +947,11 @@ async def fire_anchor_post(
     persona: PersonaSpec | None = None,
 ) -> bool:
     try:
+        allowed, reason = can_fire_spontaneous(board_id, enforce_same_anon=False, now=time.time())
+        if not allowed:
+            print(f"[Anchor] Smart silence: board '{board_id}' blocked by coordinator ({reason})", flush=True)
+            return False
+
         spec = persona or pick_anchor_persona(board_id)
         in_test_env = bool(os.environ.get("PYTEST_CURRENT_TEST"))
         recent = get_recent_persona_outputs(board_id)
@@ -411,39 +968,107 @@ async def fire_anchor_post(
         if not in_test_env:
             await asyncio.sleep(random.uniform(5.0, 20.0))
 
-        reply_text = await generate_anchor_reply(
-            recent_messages,
-            board_id=board_id,
-            persona=spec,
-            recent_outputs=recent,
-        )
-        if not reply_text:
-            print(f"[Anchor:{spec.persona_id}] Generation returned nothing for board '{board_id}'", flush=True)
-            return False
+        picked_post_num: int | None = None
+        picked_target_text = ""
+        ctx_data = _extract_context_data(recent_messages, recent_outputs=recent)
+        tail_lines = ctx_data["display_lines"][-CONTEXT_WINDOW:]
+        context_text = " ".join(tail_lines)
+        combined_recent = list(recent) + [
+            r for r in ctx_data.get("extra_recent_outputs", []) if r not in recent
+        ]
 
-        # Second safety net before TTS: catch late refusal, unsafe line, meta leak, slang, or duplicate
-        sanitized, status = sanitize_persona_output(
-            reply_text,
-            fallback_pool=spec.fallback_lines,
-            recent_outputs=recent,
-            strip_slang=True,
-            check_safety=True,
-        )
-        if status != "ok" or not sanitized or is_similar_recent_output(sanitized, recent):
-            print(
-                f"[Anchor:{spec.persona_id}] Late guard replaced output ({status if status != 'ok' else 'duplicate'}).",
-                flush=True,
+        if generate_anchor_reply is not _ORIG_GENERATE_ANCHOR_REPLY:
+            raw_reply = await generate_anchor_reply(
+                recent_messages,
+                board_id=board_id,
+                persona=spec,
+                recent_outputs=recent,
             )
-            reply_text = pick_non_repeating_fallback(spec.fallback_lines, recent)
+            if not raw_reply:
+                print(f"[Anchor:{spec.persona_id}] Smart silence: generation returned nothing for '{board_id}'", flush=True)
+                return False
+            sanitized, status = _validate_and_sanitize_candidate(raw_reply, combined_recent)
+            if status != "ok" or not sanitized:
+                print(f"[Anchor:{spec.persona_id}] Smart silence: late guard aborted ({status}).", flush=True)
+                return False
+            if not check_specificity_gate(sanitized, context_text, context_text):
+                print(f"[Anchor:{spec.persona_id}] Smart silence: generic output failed specificity gate.", flush=True)
+                return False
+            reply_text = trim_sniper_voice_text(
+                sanitized,
+                max_words=ANCHOR_MAX_WORDS,
+                max_chars=ANCHOR_MAX_CHARS,
+            )
+            if len(reply_text) < 10 or is_similar_recent_output(reply_text, combined_recent):
+                print(f"[Anchor:{spec.persona_id}] Smart silence: trimmed output too short/duplicate.", flush=True)
+                return False
+            if not check_specificity_gate(reply_text, context_text, context_text):
+                print(f"[Anchor:{spec.persona_id}] Smart silence: trimmed output failed specificity gate.", flush=True)
+                return False
         else:
-            reply_text = sanitized
+            decision = await generate_anchor_decision(
+                recent_messages,
+                board_id=board_id,
+                persona=spec,
+                recent_outputs=recent,
+            )
+            if not decision.get("reply") or not decision.get("text"):
+                print(
+                    f"[Anchor:{spec.persona_id}] Smart silence on '{board_id}' ({decision.get('reason', 'skipped')})",
+                    flush=True,
+                )
+                return False
+            picked_post_num = decision.get("target_post_num")
+            picked_target_text = str(decision.get("target_text") or "")
+            sanitized, status = _validate_and_sanitize_candidate(decision["text"], combined_recent)
+            if status != "ok" or not sanitized:
+                print(f"[Anchor:{spec.persona_id}] Smart silence: late guard aborted ({status}).", flush=True)
+                return False
+            gate_target = picked_target_text if picked_target_text else context_text
+            if not check_specificity_gate(sanitized, gate_target, context_text):
+                print(f"[Anchor:{spec.persona_id}] Smart silence: generic output failed specificity gate.", flush=True)
+                return False
+            reply_text = trim_sniper_voice_text(
+                sanitized,
+                max_words=ANCHOR_MAX_WORDS,
+                max_chars=ANCHOR_MAX_CHARS,
+            )
+            if len(reply_text) < 10 or is_similar_recent_output(reply_text, combined_recent):
+                print(f"[Anchor:{spec.persona_id}] Smart silence: trimmed output too short/duplicate.", flush=True)
+                return False
+            if not check_specificity_gate(reply_text, gate_target, context_text):
+                print(f"[Anchor:{spec.persona_id}] Smart silence: trimmed output failed specificity gate.", flush=True)
+                return False
+
+        picked_author_id: int | None = None
+        resolved_target_text = ""
+        picked_is_ai = False
+        if picked_post_num:
+            picked_author_id, resolved_target_text, picked_is_ai = await _resolve_target_post_meta(
+                board_id, picked_post_num, in_test_env=in_test_env
+            )
+            if picked_is_ai:
+                print(f"[Anchor:{spec.persona_id}] Smart silence: target >>{picked_post_num} is AI-authored.", flush=True)
+                return False
+            if picked_author_id and picked_author_id > 0:
+                u_ok, u_reason = can_fire_spontaneous(
+                    board_id,
+                    target_user_id=picked_author_id,
+                    now=time.time(),
+                )
+                if not u_ok:
+                    print(
+                        f"[Anchor:{spec.persona_id}] Smart silence: target >>{picked_post_num} blocked ({u_reason}).",
+                        flush=True,
+                    )
+                    return False
 
         preset_key = pick_voice_preset_for_persona(spec.persona_id)
         model_choices = PERSONA_PREFERRED_MODELS.get(spec.persona_id, (None,))
         preferred_model = random.choice(model_choices)
         print(
-            f"[Anchor:{spec.persona_id}] Posting (preset={preset_key}, model={preferred_model or 'rotate'}): "
-            f"'{reply_text[:80]}...' on {board_id}",
+            f"[Anchor:{spec.persona_id}] Posting (preset={preset_key}, model={preferred_model or 'rotate'}, "
+            f"reply_to={picked_post_num}): '{reply_text[:80]}...' on {board_id}",
             flush=True,
         )
 
@@ -458,6 +1083,7 @@ async def fire_anchor_post(
                     timeout=45.0,
                     allow_female_fallback=False,
                     preferred_model=preferred_model,
+                    max_tts_chars=ANCHOR_MAX_TTS_CHARS,
                 ),
                 timeout=ANCHOR_TTS_TIMEOUT_SEC,
             )
@@ -471,7 +1097,6 @@ async def fire_anchor_post(
             )
             return False
 
-        in_test_env = bool(os.environ.get("PYTEST_CURRENT_TEST"))
         min_voice_size = 1 if in_test_env else 2500
         if not voice_bytes or len(voice_bytes) < min_voice_size:
             print(
@@ -481,10 +1106,10 @@ async def fire_anchor_post(
             )
             return False
 
-        content = {
+        content: dict[str, Any] = {
             'type': 'voice',
             'voice_bytes': voice_bytes,
-            'caption': _format_anchor_caption(spec, reply_text),
+            'caption': _format_anchor_caption(spec, reply_text, reply_to_post=picked_post_num),
             'roast_text': reply_text,
             'persona_id': spec.persona_id,
             'persona_title': spec.title,
@@ -495,6 +1120,9 @@ async def fire_anchor_post(
             'is_cyberchad': True,  # kept True so reaction_mimicry_worker / message_router allow reactions; persona_id carries identity
             'archive_allowed': True,
         }
+        if picked_post_num:
+            content['reply_to'] = picked_post_num
+
         from common.bot_helpers import process_new_post
         import shared_state
 
@@ -503,13 +1131,34 @@ async def fire_anchor_post(
             board_id=board_id,
             user_id=0,
             content=content,
-            reply_to_post=None,
+            reply_to_post=picked_post_num,
             is_shadow_muted=False,
             stream=stream,
         ))
-        _record_anchor_success(board_id)
+        _record_anchor_success(board_id, target_author_id=picked_author_id)
         record_recent_persona_output(board_id, reply_text)
-        print(f"[Anchor:{spec.persona_id}] Voice post submitted on board '{board_id}'", flush=True)
+
+        mem_text = resolved_target_text or picked_target_text
+        if (
+            picked_post_num
+            and picked_author_id is not None
+            and picked_author_id > 0
+            and picked_author_id not in AI_AUTHOR_IDS
+            and not is_mimicry_uid(picked_author_id)
+            and not picked_is_ai
+            and mem_text
+        ):
+            try:
+                await record_anon_interaction(
+                    board_id,
+                    picked_author_id,
+                    mem_text,
+                    persona_id=spec.persona_id,
+                )
+            except Exception as mem_err:
+                print(f"[Anchor:{spec.persona_id}] PersonaMemory record skipped: {mem_err}", flush=True)
+
+        print(f"[Anchor:{spec.persona_id}] Voice post submitted on board '{board_id}' (reply_to={picked_post_num})", flush=True)
         return True
 
     except Exception as e:

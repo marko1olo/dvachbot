@@ -28,14 +28,24 @@ from ai_manager import (
 
 @pytest.fixture(autouse=True)
 def reset_cyberchad_trackers():
+    from ai_manager import _LAST_USER_ROAST_TS
+    from common.cyberchad_coordinator import clear_coordinator_state
+    from common.persona_memory import clear_memory_cache
+
+    clear_coordinator_state()
+    clear_memory_cache()
     _BOARD_FIGHT_TRACKER.clear()
     _LAST_SPONTANEOUS_CYBERCHAD_INTERVENTION.clear()
     _LAST_DIRECT_ROAST_USER_TS.clear()
+    _LAST_USER_ROAST_TS.clear()
     shared_state.messages_storage.clear()
     yield
+    clear_coordinator_state()
+    clear_memory_cache()
     _BOARD_FIGHT_TRACKER.clear()
     _LAST_SPONTANEOUS_CYBERCHAD_INTERVENTION.clear()
     _LAST_DIRECT_ROAST_USER_TS.clear()
+    _LAST_USER_ROAST_TS.clear()
     shared_state.messages_storage.clear()
 
 
@@ -50,7 +60,7 @@ class TestCyberchadSpontaneousInterventions:
         self, mock_process_post, mock_summarize, mock_synth_meta
     ):
         mock_bot = AsyncMock()
-        mock_summarize.return_value = "Хватит кукарекать, омежки. Завалите ебальники."
+        mock_summarize.return_value = "Чухан ебаный, хватит кукарекать и завали ебальник."
         mock_synth_meta.return_value = (b"MOCK_FIGHT_OGG", CYBERCHAD_PRESETS["classic"])
 
         t0 = 1000000.0
@@ -81,16 +91,16 @@ class TestCyberchadSpontaneousInterventions:
         # Must NOT trigger because 1800s < 3600s
         assert mock_process_post.call_count == 0
 
-        # Now test at 3601s (after 1 hour)
+        # Now test at 3601s (after 1 hour) with fresh user 202 (avoids 2h same-anon anti-harassment cooldown)
         t2 = t0 + 3601.0
         _BOARD_FIGHT_TRACKER.clear()
         mock_process_post.reset_mock()
 
         with patch("time.time", return_value=t2):
-            await register_post_and_maybe_trigger_cyberchad_intervention(mock_bot, "b", 101, ">>300 ты клоун и чмо", post_num=301)
-            await register_post_and_maybe_trigger_cyberchad_intervention(mock_bot, "b", 102, ">>301 сам долбоеб соси хуй", post_num=302)
-            await register_post_and_maybe_trigger_cyberchad_intervention(mock_bot, "b", 101, ">>302 уебок завали пасть", post_num=303)
-            await register_post_and_maybe_trigger_cyberchad_intervention(mock_bot, "b", 102, ">>303 чухан ебаный", post_num=304)
+            await register_post_and_maybe_trigger_cyberchad_intervention(mock_bot, "b", 201, ">>300 ты клоун и чмо", post_num=301)
+            await register_post_and_maybe_trigger_cyberchad_intervention(mock_bot, "b", 202, ">>301 сам долбоеб соси хуй", post_num=302)
+            await register_post_and_maybe_trigger_cyberchad_intervention(mock_bot, "b", 201, ">>302 уебок завали пасть", post_num=303)
+            await register_post_and_maybe_trigger_cyberchad_intervention(mock_bot, "b", 202, ">>303 чухан ебаный", post_num=304)
 
         # Must trigger because 3601 >= 3600s
         assert mock_process_post.call_count == 1
@@ -104,7 +114,7 @@ class TestCyberchadSpontaneousInterventions:
         self, mock_process_post, mock_summarize, mock_synth_meta
     ):
         mock_bot = AsyncMock()
-        mock_summarize.return_value = "Размазал обоих клоунов по стенке."
+        mock_summarize.return_value = "Чухан ебаный, размазал обоих по стенке."
         mock_synth_meta.return_value = (b"CYBERCHAD_PURE_VOICE_BYTES", CYBERCHAD_PRESETS["heavy_bass"])
 
         now = 1000000.0

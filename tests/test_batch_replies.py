@@ -64,9 +64,9 @@ class TestBatchReplies(unittest.IsolatedAsyncioTestCase):
         from common.anon_identity import get_anon_id
         aid1 = get_anon_id(67890, stream='ru')
         aid2 = get_anon_id(11111, stream='ru')
-        self.assertIn("Anon1: First post text", chunk)
-        self.assertIn(f"Анон [{aid1}] (Ответ на #100): Reply text", chunk)
-        self.assertIn(f"Анон [{aid2}] (Ответ на #100): Another reply", chunk)
+        self.assertIn("#100 Anon1: First post text", chunk)
+        self.assertIn(f"#101 Анон [{aid1}] (↪#100): Reply text", chunk)
+        self.assertIn(f"#102 Анон [{aid2}] (↪#100): Another reply", chunk)
 
     async def test_get_board_chunk_includes_replies_en(self):
         from common.anon_identity import get_anon_id
@@ -94,8 +94,8 @@ class TestBatchReplies(unittest.IsolatedAsyncioTestCase):
 
         chunk = await main.get_board_chunk('int', hours=1)
         aid_en = get_anon_id(88888, stream='en')
-        self.assertIn("AnonInt: Hello world", chunk)
-        self.assertIn(f"Anon [{aid_en}] (reply to #200): Reply hello", chunk)
+        self.assertIn("#200 AnonInt: Hello world", chunk)
+        self.assertIn(f"#201 Anon [{aid_en}] (↪#200): Reply hello", chunk)
 
 
 if __name__ == '__main__':

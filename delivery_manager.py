@@ -2184,7 +2184,30 @@ async def process_complete_media_group(media_group_key: str, group: dict, bot_in
             if m.get('type') == 'photo' and m.get('file_id'):
                 first_photo_id = m['file_id']
                 break
-        is_reply_to_bot = group.get('reply_to_post') is not None
+        from common.cyberchad_coordinator import (
+            can_fire_spontaneous,
+            is_ai_authored_post,
+            is_target_worthy_for_spontaneous,
+        )
+
+        reply_to_post_num = group.get('reply_to_post')
+        is_reply_to_bot = False
+        if reply_to_post_num:
+            parent_data = None
+            async with storage_lock:
+                parent_data = messages_storage.get(reply_to_post_num)
+            if not parent_data:
+                try:
+                    from common.database import get_post_by_num
+                    parent_data = await get_post_by_num(reply_to_post_num)
+                except Exception as _parent_err:
+                    runtime_logger.debug(
+                        "Failed to resolve album parent post %s for AI-author check: %s",
+                        reply_to_post_num, _parent_err,
+                    )
+            is_reply_to_bot = is_ai_authored_post(parent_data)
+
+        is_pure_audio_album = bool(audio_msgs and len(audio_msgs) == len(raw_msgs))
         should_reply = False
         if is_reply_to_bot:
             now_t = time.time()
@@ -2194,28 +2217,31 @@ async def process_complete_media_group(media_group_key: str, group: dict, bot_in
                 if (now_t - last_user_t >= 45.0) and (random.random() < 0.35):
                     should_reply = True
                     dialogue_dict[user_id] = now_t
-        elif user_id in b_data.get('persona_favorites', {}):
-            now_t_fav = time.time()
-            board_ts_dict = getattr(main, '_last_persona_board_ts', None)
-            if board_ts_dict is not None and (now_t_fav - board_ts_dict.get(board_id, 0) >= 90.0) and random.random() < 0.08:
-                should_reply = True
-        else:
-            # Глобальный пассивный тригер: 4% на любой пост на борде
-            now_t_glob = time.time()
-            board_ts_dict = getattr(main, '_last_persona_board_ts', None)
-            if board_ts_dict is not None and (now_t_glob - board_ts_dict.get(board_id, 0) >= 120.0) and random.random() < 0.04:
-                should_reply = True
+        elif not is_user_bot and (not is_pure_audio_album or original_caption):
+            album_worthy, _ = is_target_worthy_for_spontaneous(original_caption, has_media_desc=False)
+            if album_worthy and can_fire_spontaneous(board_id, user_id)[0]:
+                if user_id in b_data.get('persona_favorites', {}):
+                    now_t_fav = time.time()
+                    board_ts_dict = getattr(main, '_last_persona_board_ts', None)
+                    # Фавориты Чеда (альбом): 1.2%
+                    if board_ts_dict is not None and (now_t_fav - board_ts_dict.get(board_id, 0) >= 90.0) and random.random() < 0.012:
+                        should_reply = True
+                else:
+                    # Глобальный пассивный тригер (альбом): 0.6%
+                    now_t_glob = time.time()
+                    board_ts_dict = getattr(main, '_last_persona_board_ts', None)
+                    if board_ts_dict is not None and (now_t_glob - board_ts_dict.get(board_id, 0) >= 120.0) and random.random() < 0.006:
+                        should_reply = True
 
-        is_pure_audio_album = bool(audio_msgs and len(audio_msgs) == len(raw_msgs))
         if should_reply and not (is_pure_audio_album and not original_caption):
             if hasattr(main, '_last_persona_board_ts'):
                 main._last_persona_board_ts[board_id] = time.time()  # заблокировать до spawn чтобы не было race condition
             text_chunk = original_caption or "[альбом изображений]"
             if hasattr(main, 'schedule_persona_reply'):
                 spawn_task(main.schedule_persona_reply(bot_instance, board_id, first_post_num, text_chunk, stream, is_admin_trigger=False, photo_file_id=first_photo_id, is_dialogue=is_reply_to_bot))
-            # --- THE ANCHOR (Мудрый Чед) ---
+        # --- THE ANCHOR (Мудрый Чед) ---
         from anchor_bot import anchor_tick, trigger_anchor_post
-        if anchor_tick(board_id):
+        if board_id != 'trash' and can_fire_spontaneous(board_id)[0] and anchor_tick(board_id):
             spawn_task(trigger_anchor_post(bot_instance, board_id, stream))
 
 async def thread_notifier():

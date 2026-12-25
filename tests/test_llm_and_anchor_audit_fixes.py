@@ -251,7 +251,9 @@ def test_refusal_detection_catches_logged_en_and_ru_refusals(refusal_text):
     assert anchor_bot.is_gemini_service_refusal(refusal_text) is True
     cleaned = tts_engine.clean_tts_text(refusal_text)
     assert cleaned != refusal_text
-    assert cleaned in all_persona_fallback_lines()
+    # clean_tts_text applies phonetic expansion (e.g. '5G' -> 'пять джи') AFTER picking a fallback line
+    phonetic_pool = {tts_engine.clean_tts_text(line) for line in all_persona_fallback_lines()}
+    assert cleaned in phonetic_pool
 
 
 @pytest.mark.parametrize("banter_text", [
@@ -347,6 +349,9 @@ async def test_gtts_timeout_fails_cleanly_without_hanging():
 
 @pytest.mark.asyncio
 async def test_anchor_fire_post_uses_aligned_timeout_and_blocks_late_refusal():
+    from common.cyberchad_coordinator import clear_coordinator_state
+
+    clear_coordinator_state()
     mock_bot = AsyncMock()
     captured: dict[str, object] = {}
 
@@ -360,7 +365,7 @@ async def test_anchor_fire_post_uses_aligned_timeout_and_blocks_late_refusal():
          patch("common.bot_helpers.process_new_post", new_callable=AsyncMock) as mock_process:
         ok = await anchor_bot.fire_anchor_post(mock_bot, "b", "ru", ["контекст"])
 
-    assert ok is True
-    assert captured["text"] in anchor_bot.ANCHOR_FALLBACK_ROASTS
-    assert captured["timeout"] == 45.0
-    assert mock_process.call_count == 1
+    # Wave 11 Smart Silence: late refusal on uninvited Anchor tick aborts silently (never leaks refusal or canned soup!)
+    assert ok is False
+    assert mock_process.call_count == 0
+    assert captured == {}

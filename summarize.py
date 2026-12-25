@@ -7,6 +7,7 @@ import httpx
 import logging
 import asyncio
 import time
+from collections import deque
 from html.parser import HTMLParser
 from openai import AsyncOpenAI
 from common.token_pool import groq_pool, google_pool, agentrouter_pool
@@ -141,18 +142,35 @@ def _filter_keys_for_model(provider: str, model_name: str, keys: list[str], now_
     return active
 
 
+_CONTENT_TYPE_TAG_RE = re.compile(r'\[ContentType\.[A-Za-z0-9_]+\]\s*', re.IGNORECASE)
+
 _MEDIA_ONLY_LINE_RE = re.compile(
     r'^(?:[^:\n]{1,60}(?:\([^)]*\))?\s*:\s*)?'
     r'(?:\[(?:photo|sticker|video|animation|gif|voice|audio|document|media_group|video_note|'
-    r'фото|стикер|видео|анимация|гифка|голосовое|аудио|документ|кружок|медиа)\]\s*)+$',
+    r'фото|стикер|видео|анимация|гифка|голосовое|аудио|документ|кружок|медиа|'
+    r'contenttype\.(?!text\b)[a-z0-9_]+)\]\s*)+$',
     re.IGNORECASE,
 )
 
 _MEDIA_TOKEN_RE = re.compile(
     r'\[(photo|sticker|video|animation|gif|voice|audio|document|media_group|video_note|'
-    r'фото|стикер|видео|анимация|гифка|голосовое|аудио|документ|кружок|медиа)\]',
+    r'фото|стикер|видео|анимация|гифка|голосовое|аудио|документ|кружок|медиа|'
+    r'contenttype\.(?!text\b)[a-z0-9_]+)\]',
     re.IGNORECASE,
 )
+
+
+def strip_content_type_tags(text_dump: str) -> str:
+    """Strips leaked aiogram [ContentType.*] enum tokens from thread/chat dumps."""
+    if not text_dump or "contenttype." not in text_dump.lower():
+        return text_dump
+    cleaned_lines: list[str] = []
+    for ln in text_dump.splitlines():
+        if "contenttype." in ln.lower():
+            ln = _CONTENT_TYPE_TAG_RE.sub("", ln)
+            ln = re.sub(r'[ \t]{2,}', ' ', ln).strip()
+        cleaned_lines.append(ln)
+    return "\n".join(cleaned_lines)
 
 
 def is_media_only_dump(text_dump: str) -> bool:
@@ -165,8 +183,10 @@ def is_media_only_dump(text_dump: str) -> bool:
     return all(_MEDIA_ONLY_LINE_RE.match(ln) for ln in lines)
 
 
-def summarize_media_only_dump(text_dump: str) -> str:
+def summarize_media_only_dump(text_dump: str, output_format: str = "html") -> str:
     """Generates an accurate, non-hallucinated summary for media-only threads/dumps."""
+    fmt = (output_format or "html").strip().lower()
+    open_b, close_b = ("[b]", "[/b]") if fmt == "bbcode" else ("<b>", "</b>")
     counts: dict[str, int] = {}
     label_map = {
         "photo": "фото", "фото": "фото",
@@ -179,12 +199,184 @@ def summarize_media_only_dump(text_dump: str) -> str:
         "media_group": "альбомов", "медиа": "медиа",
     }
     for m in _MEDIA_TOKEN_RE.finditer(text_dump or ""):
-        lbl = label_map.get(m.group(1).lower(), "медиа")
+        token = m.group(1).lower()
+        if token.startswith("contenttype."):
+            token = token.split(".", 1)[1]
+        lbl = label_map.get(token, "медиа")
         counts[lbl] = counts.get(lbl, 0) + 1
     if not counts:
-        return "🖼 <b>Медиа-тред:</b> текстовых сообщений нет, только вложения."
+        return f"🖼 {open_b}Медиа-тред:{close_b} текстовых сообщений нет, только вложения."
     parts = ", ".join(f"{k}: {v}" for k, v in counts.items())
-    return f"🖼 <b>Медиа-тред без текста:</b> в подборке только вложения ({parts})."
+    return f"🖼 {open_b}Медиа-тред без текста:{close_b} в подборке только вложения ({parts})."
+
+
+_LENS_STRUCTURE_CONTRACT = (
+    "Не пересказывай посты по порядку — дай свежий разбор под своим углом, без канцелярита и повторов. "
+    "Формат HTML (только теги Telegram): "
+    "первая строка ⚡ <b>Заголовок</b> (конкретный, под суть лога); "
+    "далее 2–3 острых столкновения с реальными номерами >>post_num из лога (не выдумывай номера) "
+    "и одна лучшая живая цитата; "
+    "в конце блок <blockquote expandable> с деталями, раскладом сил и сухим вердиктом.</blockquote>"
+)
+
+SUMMARY_LENSES: tuple[dict[str, str | float], ...] = (
+    {
+        "key": "tabloid",
+        "name": "Таблоид-хроникёр",
+        "weight": 0.24,
+        "prompt": (
+            "Ты — едкий таблоид-хроникёр борды. Собери острую газетную сводку споров по логу: "
+            "вытащи главный скандал, кто подлил масла в огонь и чей аргумент громче всех лопнул. "
+            "Пиши хлестко, разговорно, мат строго к месту, без нравоучений. "
+            + _LENS_STRUCTURE_CONTRACT
+        ),
+    },
+    {
+        "key": "court",
+        "name": "Циничный суд присяжных",
+        "weight": 0.14,
+        "prompt": (
+            "Ты — циничный секретарь суда присяжных. Сделай разбор лога как судебное слушание: "
+            "какое обвинение выдвинули, кто провалил защиту, какие реплики пошли в дело как вещдоки "
+            "и какой приговор вынес тред. Сухо, язвительно, по фактам. "
+            + _LENS_STRUCTURE_CONTRACT
+        ),
+    },
+    {
+        "key": "sport",
+        "name": "Спорт-комментатор срача",
+        "weight": 0.14,
+        "prompt": (
+            "Ты — азартный спорт-комментатор срача. Проведи разбор и сводку лога как репортаж с ринга: "
+            "кто открыл счёт, кто пропустил контратаку, где случился фол и кто остался стоять в финальном раунде. "
+            "Темп бодрый, без штампов и воды. "
+            + _LENS_STRUCTURE_CONTRACT
+        ),
+    },
+    {
+        "key": "pathologist",
+        "name": "Патологоанатом логики",
+        "weight": 0.14,
+        "prompt": (
+            "Ты — холодный патологоанатом логики. Сделай анатомический разбор и сводку переписки: "
+            "вскрой подмену понятий, покажи, где треснула цепочка доводов и какой тезис умер прямо на столе. "
+            "Тон спокойный, брезгливый, точный. "
+            + _LENS_STRUCTURE_CONTRACT
+        ),
+    },
+    {
+        "key": "staff",
+        "name": "Сухая штабная сводка",
+        "weight": 0.10,
+        "prompt": (
+            "Ты — дежурный офицер аналитического отдела. Составь сжатую штабную сводку по логу: "
+            "диспозиция сторон, главные очаги перестрелки тезисами, потери в аргументации и итоговая оценка обстановки. "
+            "Никакой лирики, только суть и цифры. "
+            + _LENS_STRUCTURE_CONTRACT
+        ),
+    },
+    {
+        "key": "bartender",
+        "name": "Усталый бармен в 4 утра",
+        "weight": 0.10,
+        "prompt": (
+            "Ты — усталый бармен в 4 утра, протирающий стойку и слушавший весь этот шум. "
+            "Дай короткий живой разбор и сводку разговора: кто зря повышал голос, где проскочила дельная мысль "
+            "и почему под закрытие смены всё свелось к вечному спору. Без пафоса, с тихой иронией. "
+            + _LENS_STRUCTURE_CONTRACT
+        ),
+    },
+    {
+        "key": "inquisitor",
+        "name": "Инквизитор протокола",
+        "weight": 0.07,
+        "prompt": (
+            "Ты — мрачный архивный инквизитор борды. Оформи разбор и сводку лога как краткий протокол дознания: "
+            "какая крамола спровоцировала перепалку, кто не выдержал проверки фактами и какая резолюция легла в папку. "
+            "Лёгкая готическая сухость без тяжелого косплея. "
+            + _LENS_STRUCTURE_CONTRACT
+        ),
+    },
+    {
+        "key": "overseer",
+        "name": "Бывалый смотритель двора",
+        "weight": 0.07,
+        "prompt": (
+            "Ты — бывалый смотритель двора, видевший не одну перепалку. Сделай честный разбор и сводку лога: "
+            "кто мутил воду на пустом месте, кто отстоял слово и на чём в итоге порешали. "
+            "Простая уличная прямота без дешёвой показухи и канцелярита. "
+            + _LENS_STRUCTURE_CONTRACT
+        ),
+    },
+)
+
+_SUMMARY_LENS_BY_KEY: dict[str, dict[str, str | float]] = {
+    str(lens["key"]): lens for lens in SUMMARY_LENSES
+}
+_RECENT_SUMMARY_LENSES: dict[str, deque[str]] = {}
+_RECENT_LENSES_MAX_BOARDS = 128
+
+
+def pick_summary_lens(
+    board_id: str,
+    recent_lenses: deque[str] | list[str] | tuple[str, ...] | None = None,
+) -> dict[str, str | float]:
+    """
+    Picks one of 8 rotating editorial summary lenses using weighted sampling
+    while guaranteeing the same lens is never chosen twice in a row.
+    """
+    board_key = (board_id or "default").strip().lower() or "default"
+    if recent_lenses is None:
+        if len(_RECENT_SUMMARY_LENSES) >= _RECENT_LENSES_MAX_BOARDS and board_key not in _RECENT_SUMMARY_LENSES:
+            oldest_key = next(iter(_RECENT_SUMMARY_LENSES))
+            _RECENT_SUMMARY_LENSES.pop(oldest_key, None)
+        history_deque = _RECENT_SUMMARY_LENSES.setdefault(board_key, deque(maxlen=3))
+        history_keys = list(history_deque)
+    else:
+        history_deque = None
+        history_keys = [
+            str(item["key"]) if isinstance(item, dict) and "key" in item else str(item)
+            for item in recent_lenses
+            if item
+        ]
+
+    last_key = history_keys[-1] if history_keys else None
+    recent_set = set(history_keys[-2:])
+
+    candidates = [lens for lens in SUMMARY_LENSES if str(lens["key"]) not in recent_set]
+    if not candidates:
+        candidates = [lens for lens in SUMMARY_LENSES if str(lens["key"]) != last_key]
+    if not candidates:
+        candidates = list(SUMMARY_LENSES)
+
+    weights = [float(lens["weight"]) for lens in candidates]
+    chosen = random.choices(candidates, weights=weights, k=1)[0]
+    if history_deque is not None:
+        history_deque.append(str(chosen["key"]))
+    return dict(chosen)
+
+
+def _cap_system_instruction(base_prompt: str, extra_rules: str, max_chars: int = 8000) -> str:
+    """
+    Caps system prompt length to max_chars by truncating the middle of base_prompt
+    while ALWAYS preserving extra_rules (format & grounding constraints) verbatim.
+    """
+    full = base_prompt + extra_rules
+    if max_chars <= 0 or len(full) <= max_chars:
+        return full
+    if len(extra_rules) >= max_chars:
+        return extra_rules[:max_chars]
+    avail = max_chars - len(extra_rules)
+    if avail <= 120:
+        return base_prompt[:avail] + extra_rules
+    marker = "\n[...]\n"
+    inner_budget = avail - len(marker)
+    head_len = int(inner_budget * 0.65)
+    tail_len = inner_budget - head_len
+    trimmed_base = base_prompt[:head_len].rstrip() + marker + base_prompt[-tail_len:].lstrip()
+    if len(trimmed_base) + len(extra_rules) > max_chars:
+        trimmed_base = base_prompt[:avail]
+    return trimmed_base + extra_rules
 
 
 def compress_thread_dump(text_dump: str, max_chars: int) -> str:
@@ -306,16 +498,19 @@ def _clean_model_output(raw_text: str) -> str:
     return clean_ai_thinking(strip_reasoning_and_markup(raw_text))
 
 
-def sanitize_summary_html(text: str, max_utf16: int | None = None) -> str:
+def sanitize_summary_html(text: str, max_utf16: int | None = None, output_format: str = "html") -> str:
     """
     Normalizes LLM summary output into Telegram-parseable HTML while preserving
     <blockquote>, <blockquote expandable>, <tg-spoiler>, <b>, <i>, <u>, <s>, <code>, <pre>, <a>.
+    When output_format="bbcode", only reasoning/DSML markup is stripped so BBCode tags stay intact.
     """
     if not text:
         return ""
     text = strip_reasoning_and_markup(text)
     if not text:
         return ""
+    if (output_format or "html").strip().lower() == "bbcode":
+        return text
     from common.html_utils import balance_html_tags
     # Preserve tg-spoiler across clean_html_for_tg (which uses [a-zA-Z]+ in its tag balancer)
     placeholder_open = "\u2063TGSPOILEROPEN\u2063"
@@ -630,13 +825,19 @@ async def _call_gemini_native_rest(
 call_gemini_rest = _call_gemini_native_rest
 
 
-async def dispatch_llm_completion(prompt: str, text_dump: str, model_preference: str | None = None) -> str:
+async def dispatch_llm_completion(
+    prompt: str,
+    text_dump: str,
+    model_preference: str | None = None,
+    output_format: str = "html",
+) -> str:
     """
     Dispatch LLM completion using a cascade of OpenAI-compatible endpoints (Google Gemini & Groq).
     Supports choosing model/provider preference: persona, fast, gemini, qwen, llama, or default.
     Prioritizes high-throughput Gemini models with Groq Qwen failover.
     Automatically activates extractive summary fallback if all LLMs are down/rate-limited.
     """
+    fmt = (output_format or "html").strip().lower()
     # Guard against completely empty or whitespace-only dumps (saves wasted token calls)
     if not text_dump or not text_dump.strip():
         logger.warning("⚠️ dispatch_llm_completion received empty text_dump. Skipping LLM call.")
@@ -644,12 +845,12 @@ async def dispatch_llm_completion(prompt: str, text_dump: str, model_preference:
 
     if model_preference not in ("persona", "persona_gemini") and is_media_only_dump(text_dump):
         logger.info("🖼️ dispatch_llm_completion detected media-only dump without text. Returning concise media summary.")
-        return summarize_media_only_dump(text_dump)
+        return summarize_media_only_dump(text_dump, output_format=fmt)
 
     in_test = bool(os.environ.get("PYTEST_CURRENT_TEST"))
     cache_key = None
     if not in_test:
-        cache_key = hashlib.sha256(f"{model_preference or 'default'}:{prompt.strip()}:{text_dump.strip()}".encode("utf-8")).hexdigest()
+        cache_key = hashlib.sha256(f"{model_preference or 'default'}:{fmt}:{prompt.strip()}:{text_dump.strip()}".encode("utf-8")).hexdigest()
         now_ts = time.time()
         if cache_key in _SUMMARY_CACHE:
             cached_val, expires_at = _SUMMARY_CACHE[cache_key]
@@ -698,9 +899,15 @@ async def dispatch_llm_completion(prompt: str, text_dump: str, model_preference:
                     if time.time() < c_exp:
                         raw_res = c_val
                         return raw_res
-                raw_res = await _summarize_inner(prompt, text_dump, None, model_preference)
+                if fmt == "html":
+                    raw_res = await _summarize_inner(prompt, text_dump, None, model_preference)
+                else:
+                    raw_res = await _summarize_inner(prompt, text_dump, None, model_preference, output_format=fmt)
         else:
-            raw_res = await _summarize_inner(prompt, text_dump, None, model_preference)
+            if fmt == "html":
+                raw_res = await _summarize_inner(prompt, text_dump, None, model_preference)
+            else:
+                raw_res = await _summarize_inner(prompt, text_dump, None, model_preference, output_format=fmt)
 
         if raw_res and is_gemini_service_refusal(raw_res):
             logger.warning(f"⚠️ summarize_text_with_hf: Gemini service refusal filtered: '{raw_res[:80]}...'")
@@ -814,7 +1021,17 @@ def _get_provider_pool(provider: str):
     return None
 
 
-async def _summarize_inner(prompt: str, text_dump: str, hf_token: str | None = None, model_preference: str | None = None) -> str:
+async def _summarize_inner(
+    prompt: str,
+    text_dump: str,
+    hf_token: str | None = None,
+    model_preference: str | None = None,
+    output_format: str = "html",
+) -> str:
+    fmt = (output_format or "html").strip().lower()
+    text_dump = strip_content_type_tags(text_dump)
+    if not text_dump or not text_dump.strip():
+        return ""
     if model_preference in ("persona", "persona_gemini"):
         # Rebalanced toward healthy flash-lite tiers (0 ReadTimeouts in logs vs 517 on 3.5/3.6/3.7-flash).
         # Degraded heavy flash models remain in the cascade as secondary fallbacks.
@@ -952,16 +1169,24 @@ async def _summarize_inner(prompt: str, text_dump: str, hf_token: str | None = N
         )
     )
 
+    extra_rules = ""
     if model_preference not in ("persona", "persona_gemini") and not is_json_prompt:
-        extra_rules = (
-            "\n\nCRITICAL OUTPUT FORMAT RULES:\n"
-            "ALLOWED tags (ONLY these): <b>, <i>, <u>, <s>, <code>, <pre>, <blockquote>, <blockquote expandable>, <tg-spoiler>, <a href=\"...\">.\n"
-            "FORBIDDEN tags (NEVER use): <p>, <div>, <span>, <br>, <hr>, <h1>, <h2>, <h3>, <h4>, <h5>, <h6>, <ul>, <ol>, <li>, <table>, <tr>, <td>, <th>, <em>, <strong>, <section>, <article>, and ANY other HTML tag not listed above.\n"
-            "FORBIDDEN formatting: Never use Markdown (no **bold**, no *italic*, no # headings, no - lists, no * lists).\n"
-            "Separate paragraphs with a blank line (two newlines), NOT with <p> tags.\n"
-            "For bullet lists use • character with a newline, NOT <ul>/<li> tags.\n"
-            "Always close every HTML tag you open. Output must be parseable by Telegram Bot API HTML parser."
-        )
+        if fmt == "bbcode":
+            extra_rules = (
+                "\n\nOUTPUT FORMAT RULES (BBCode):\n"
+                "Use BBCode formatting ([b]bold[/b], [i]italic[/i]) and '>' at the start of a line for greentext.\n"
+                "Do NOT output HTML tags or Markdown formatting."
+            )
+        else:
+            extra_rules = (
+                "\n\nCRITICAL OUTPUT FORMAT RULES:\n"
+                "ALLOWED tags (ONLY these): <b>, <i>, <u>, <s>, <code>, <pre>, <blockquote>, <blockquote expandable>, <tg-spoiler>, <a href=\"...\">.\n"
+                "FORBIDDEN tags (NEVER use): <p>, <div>, <span>, <br>, <hr>, <h1>, <h2>, <h3>, <h4>, <h5>, <h6>, <ul>, <ol>, <li>, <table>, <tr>, <td>, <th>, <em>, <strong>, <section>, <article>, and ANY other HTML tag not listed above.\n"
+                "FORBIDDEN formatting: Never use Markdown (no **bold**, no *italic*, no # headings, no - lists, no * lists).\n"
+                "Separate paragraphs with a blank line (two newlines), NOT with <p> tags.\n"
+                "For bullet lists use • character with a newline, NOT <ul>/<li> tags.\n"
+                "Always close every HTML tag you open. Output must be parseable by Telegram Bot API HTML parser."
+            )
         if is_summary_prompt:
             extra_rules += (
                 "\n\nCONTENT & GROUNDING RULES:\n"
@@ -1055,7 +1280,7 @@ async def _summarize_inner(prompt: str, text_dump: str, hf_token: str | None = N
                     effective_dump = compress_thread_dump(effective_dump, 10000)
             else:
                 if len(effective_sys) > 8000:
-                    effective_sys = effective_sys[:8000]
+                    effective_sys = _cap_system_instruction(prompt, extra_rules, max_chars=8000)
                 if len(effective_dump) > 15000:
                     effective_dump = compress_thread_dump(effective_dump, 15000)
         elif provider == "gemini":

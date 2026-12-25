@@ -24,6 +24,9 @@ from common.persona_sanitizer import is_llm_refusal
 
 @pytest.fixture(autouse=True)
 def reset_anchor_and_tts_state():
+    from common.cyberchad_coordinator import clear_coordinator_state
+
+    clear_coordinator_state()
     anchor_bot._msg_counter.clear()
     anchor_bot._last_anchor_ts.clear()
     anchor_bot._hourly_count.clear()
@@ -35,6 +38,7 @@ def reset_anchor_and_tts_state():
     tts_engine._edge_tts_cooldown_until = 0.0
     tts_engine.clear_tts_cache()
     yield
+    clear_coordinator_state()
     anchor_bot._msg_counter.clear()
     anchor_bot._last_anchor_ts.clear()
     anchor_bot._hourly_count.clear()
@@ -77,30 +81,30 @@ class TestAnchorAntiFloodAndExports:
             anchor_bot._in_flight_ts.pop("b", None)
             anchor_bot._record_anchor_success("b", now=base)
 
-        # Too soon (1799s < 1800s) even after 100 messages
+        # Too soon (1799s < 2400s shared coordinator cooldown) even after 100 messages
         with patch("anchor_bot.time.time", return_value=base + 1799.0):
             for _ in range(100):
                 assert anchor_bot.anchor_tick("b") is False
 
-        # At 1800s with >=100 msgs, count trigger fires (2nd post in hour)
-        with patch("anchor_bot.time.time", return_value=base + 1800.0):
+        # At 2401s with >=100 msgs, shared coordinator allows 2nd post in hour
+        with patch("anchor_bot.time.time", return_value=base + 2401.0):
             assert anchor_bot.anchor_tick("b") is True
             anchor_bot._in_flight_ts.pop("b", None)
-            anchor_bot._record_anchor_success("b", now=base + 1800.0)
+            anchor_bot._record_anchor_success("b", now=base + 2401.0)
 
         # Hourly cap MAX_PER_HOUR=2 blocks 3rd post at base + 3590s even after 95 msgs
         with patch("anchor_bot.time.time", return_value=base + 3590.0):
             for _ in range(95):
                 assert anchor_bot.anchor_tick("b") is False
 
-        # After 1st post expires (>3600s) AND >= 1800s since 2nd post, 3rd post is allowed
-        with patch("anchor_bot.time.time", return_value=base + 3601.0):
+        # After 1st post expires (>3600s) AND >= 2400s since 2nd post, 3rd post is allowed
+        with patch("anchor_bot.time.time", return_value=base + 4802.0):
             assert anchor_bot.anchor_tick("b") is True
             anchor_bot._in_flight_ts.pop("b", None)
-            anchor_bot._record_anchor_success("b", now=base + 3601.0)
+            anchor_bot._record_anchor_success("b", now=base + 4802.0)
 
         # Quiet steady-flow trigger: >= 2 * MIN_INTERVAL_SEC (3600s) and >= 10 messages (fewer than 90)
-        with patch("anchor_bot.time.time", return_value=base + 7201.0):
+        with patch("anchor_bot.time.time", return_value=base + 8403.0):
             for _ in range(9):
                 assert anchor_bot.anchor_tick("b") is False
             assert anchor_bot.anchor_tick("b") is True
@@ -231,14 +235,15 @@ class TestAnchorPromptFilteringAndAntiRepeat:
 
         with patch("anchor_bot.generate_anchor_reply", new_callable=AsyncMock, return_value=dup_line), \
              patch("common.tts_engine.synthesize_cyberchad_voice_with_meta", side_effect=fake_synth), \
-             patch("common.bot_helpers.process_new_post", new_callable=AsyncMock):
+             patch("common.bot_helpers.process_new_post", new_callable=AsyncMock) as mock_post:
             ok = await anchor_bot.fire_anchor_post(
                 AsyncMock(), "b", "ru", ["проверка"], persona=spec
             )
 
-        assert ok is True
-        assert captured_text[0] in spec.fallback_lines
-        assert captured_text[0] != dup_line
+        # Wave 11 Smart Silence: uninvited duplicate aborts silently (no canned fallback spam)
+        assert ok is False
+        assert mock_post.call_count == 0
+        assert captured_text == []
 
     @pytest.mark.asyncio
     async def test_seed_recent_outputs_from_isolated_db(self, isolated_test_db):
@@ -270,14 +275,15 @@ class TestAnchorPromptFilteringAndAntiRepeat:
 
 class TestWave9TtsCrispnessAndThreeModelRotation:
     def test_clean_tts_text_uses_ssot_refusal_and_expands_acronyms(self):
+        phonetic_pool = {tts_engine.clean_tts_text(x) for x in all_persona_fallback_lines()}
         refusal = "I’m sorry, but I can’t adopt a persona to generate profanity."
         cleaned_ref = tts_engine.clean_tts_text(refusal)
         assert "гуманный выбор" not in cleaned_ref
-        assert cleaned_ref in all_persona_fallback_lines()
+        assert cleaned_ref in phonetic_pool
 
         # Consecutive refusal replacements do not loop the same line
         second_ref = tts_engine.clean_tts_text("Я не могу генерировать оскорбительные высказывания.")
-        assert second_ref in all_persona_fallback_lines()
+        assert second_ref in phonetic_pool
         assert second_ref != cleaned_ref
 
         acronyms = tts_engine.clean_tts_text("На /b/ сигнал 5G проверяет ОБЭП и ПНД, IQ ниже FPS, смени IP и VPN.")

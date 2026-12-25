@@ -1108,9 +1108,20 @@ async def execute_auto_roast(board_id: str, stream: str = 'ru', bot_instance=Non
     if not b_data: return
     now_ts = time.time()
 
+    from common.cyberchad_coordinator import (
+        can_fire_spontaneous,
+        record_spontaneous_fired,
+        trim_sniper_voice_text,
+    )
+    from common.persona_memory import record_recent_persona_output
+    from common.persona_sanitizer import sanitize_persona_output
+
     async with storage_lock:
         last_usage = b_data.get('last_auto_roast_time', 0)
         if now_ts - last_usage < ROAST_COOLDOWN:
+            return
+        allowed, _skip_reason = can_fire_spontaneous(board_id, now=now_ts)
+        if not allowed:
             return
         b_data['last_auto_roast_time'] = now_ts
 
@@ -1119,7 +1130,6 @@ async def execute_auto_roast(board_id: str, stream: str = 'ru', bot_instance=Non
             build_cyberchad_context,
             CYBERCHAD_SYSTEM_JSON_PROMPT,
             parse_cyberchad_response,
-            sanitize_cyberchad_output,
             _record_cyberchad_output,
         )
         from common.tts_engine import synthesize_cyberchad_voice_with_meta
@@ -1147,7 +1157,7 @@ async def execute_auto_roast(board_id: str, stream: str = 'ru', bot_instance=Non
             print("⚠️ [Auto-Roast] Провайдер нейросети сдох или вернул ошибку. Отмена.")
             return
 
-        parsed = parse_cyberchad_response(raw)
+        parsed = parse_cyberchad_response(raw, board_id=board_id, allow_fallback=False)
         if not parsed.get("reply", True):
             print(f"ℹ️ [Auto-Roast] Киберчед отказался от интервенции (reply=False): {parsed.get('reason_if_skipped', 'не указана')}")
             return
@@ -1155,7 +1165,17 @@ async def execute_auto_roast(board_id: str, stream: str = 'ru', bot_instance=Non
         roast_text = (parsed.get("text") or "").strip()
         if not roast_text or len(roast_text) < 5:
             return
-        roast_text, _ = sanitize_cyberchad_output(roast_text)
+        roast_text, san_status = sanitize_persona_output(
+            roast_text,
+            strip_slang=True,
+            check_safety=True,
+        )
+        if san_status != "ok" or not roast_text or len(roast_text) < 5:
+            print(f"🛡️ [Auto-Roast] Вывод отклонён санитайзером (status={san_status}). Тихая отмена.")
+            return
+        roast_text = trim_sniper_voice_text(roast_text, max_words=28, max_chars=220)
+        if not roast_text or len(roast_text) < 5:
+            return
 
         if parsed.get("generate_image"):
             print(f"🎨 [Auto-Roast] Запрошена генерация изображения: '{parsed.get('image_prompt')}'")
@@ -1218,6 +1238,8 @@ async def execute_auto_roast(board_id: str, stream: str = 'ru', bot_instance=Non
                 'board_id': board_id
             })
             _record_cyberchad_output(roast_text)
+            record_recent_persona_output(board_id, roast_text)
+            record_spontaneous_fired(board_id)
             print(f"✅ [Auto-Roast] Киберчед успешно опубликовал пост #{pnum} на /{board_id}/ (voice={bool(voice_bytes)}).")
     except Exception as e:
         print(f"[auto-roast] Error: {e}")

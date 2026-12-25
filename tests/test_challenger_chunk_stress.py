@@ -381,7 +381,8 @@ class TestChallengerChunkStress(unittest.IsolatedAsyncioTestCase):
             chunk1 = await main.get_board_chunk('b', hours=1)
 
         assert mock_db.execute.call_count == 1
-        assert "[photo]" in chunk1
+        # Wave 11 strips bare empty [photo] markers without caption/Vision description
+        assert "[photo]" not in chunk1
         assert "Ghost caption" in chunk1
 
         # Second call: verify no DB query is triggered
@@ -446,9 +447,16 @@ class TestChallengerChunkStress(unittest.IsolatedAsyncioTestCase):
         chunk = await main.get_board_chunk('b', hours=1)
         assert len(chunk) <= 35000
         lines = chunk.split('\n')
-        # All lines should be intact (no truncated mid-sentence / mid-line cuts)
+        # All post lines (outside optional BoardLore block) should be intact
         for line in lines:
-            assert line.startswith("Анон [") or line.startswith("Anon [") or line.startswith("HEADER_")
+            if not line or line.startswith("=== [") or line.startswith("• ") or line.startswith("- "):
+                continue
+            assert (
+                line.startswith("#")
+                or line.startswith("Анон [")
+                or line.startswith("Anon [")
+                or line.startswith("HEADER_")
+            ), f"Unexpected line in chunk: {line!r}"
             assert len(line) > 0
 
     async def test_boundary_adversarial_malformed_inputs(self):

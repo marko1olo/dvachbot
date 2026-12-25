@@ -641,7 +641,10 @@ class NewPostProcessor:
 
             chain_depth = 0
             reply_to = self.final_content.get('reply_to_post')
+            if reply_to is None:
+                reply_to = getattr(self, 'reply_to_post', None)
             if reply_to:
+                content_for_ram.setdefault('reply_to_post', reply_to)
                 parent_data = messages_storage.get(reply_to)
                 if parent_data:
                     chain_depth = parent_data.get('chain_depth', 0) + 1
@@ -651,7 +654,9 @@ class NewPostProcessor:
                 'content': content_for_ram,
                 'author_message_id': None, 'board_id': self.board_id, 'thread_id': self.thread_id,
                 'referenced_thread_id': getattr(self, 'referenced_thread_id', None),
-                'chain_depth': chain_depth
+                'chain_depth': chain_depth,
+                'reply_to_post_num': reply_to,
+                'reply_to': reply_to,
             }
             if MAX_MESSAGES_IN_MEMORY > 0:
                 _trim_messages_storage_unlocked(MAX_MESSAGES_IN_MEMORY)

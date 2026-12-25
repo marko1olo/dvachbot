@@ -309,6 +309,9 @@ async def test_transcribe_voice_skips_self_harm_ambient_loop_and_cooldown(reset_
 
 @pytest.mark.asyncio
 async def test_execute_auto_roast_sanitizes_and_records_output(reset_cyberchad_wave4_state):
+    from common.cyberchad_coordinator import clear_coordinator_state
+
+    clear_coordinator_state()
     unsafe_json = json.dumps({"reply": True, "text": "Сдохни в муках, я вычислю по айпи!"})
     shared_state.board_data["b"] = {
         "users": {"active": {10}, "banned": set()},
@@ -323,10 +326,8 @@ async def test_execute_auto_roast_sanitizes_and_records_output(reset_cyberchad_w
          patch("post_helpers.enqueue_board_message", new=AsyncMock()) as mock_enq:
         await post_helpers.execute_auto_roast("b", stream="ru")
 
-    assert mock_enq.called
-    published_text = mock_enq.call_args.args[1]["content"]["roast_text"]
-    assert published_text in ai_manager.CYBERCHAD_SAFETY_FALLBACK_ROASTS
-    assert ai_manager._is_recent_cyberchad_output(published_text) is True
+    # Wave 11 Smart Silence: unsafe uninvited auto-roast aborts silently (no canned fallback spam)
+    assert not mock_enq.called
 
 
 # =============================================================================

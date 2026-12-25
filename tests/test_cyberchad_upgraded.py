@@ -462,10 +462,13 @@ class TestCyberchadMoodFlavors:
     def test_mood_flavors_registry_validity(self):
         assert len(CHAD_MOOD_FLAVORS) >= 5
         expected_moods = {
-            "cold_cynic", "manic_rage", "bored_alpha", "schizo_paranoid",
-            "philosophical_nihilist", "condescending_patron", "toxic_investigator"
+            "cold_scalpel", "dark_ironist", "street_brawler", "fed_up_bouncer",
+            "sarcastic_snob", "hell_fact_checker", "bored_alpha", "philosophical_nihilist",
         }
         assert expected_moods.issubset(set(CHAD_MOOD_FLAVORS.keys()))
+        # Ensure stale/identity-bleeding moods stay removed
+        assert "schizo_paranoid" not in CHAD_MOOD_FLAVORS
+        assert "condescending_patron" not in CHAD_MOOD_FLAVORS
 
         for mood_id, data in CHAD_MOOD_FLAVORS.items():
             assert data["id"] == mood_id
@@ -507,15 +510,15 @@ class TestCyberchadMoodFlavors:
         assert m["title"] == "Усталое пресыщение"
 
     def test_select_cyberchad_mood_context_bias(self):
-        # Test whining text triggers cold_cynic or bored_alpha
+        # Test whining text triggers cold_scalpel or bored_alpha
         whining_text = "почему меня все обижают, за что разбаньте пожалуйста плачу"
         results = [select_cyberchad_mood(board_id=f"bias_test_{i}", target_text=whining_text)["id"] for i in range(20)]
-        assert any(r in ("cold_cynic", "bored_alpha") for r in results)
+        assert any(r in ("cold_scalpel", "bored_alpha") for r in results)
 
-        # Test conspiracy text triggers schizo_paranoid
+        # Conspiracy text must NOT bleed bunker_schizo into Cyberchad moods
         conspiracy_text = "масоны и санитары ставят опыты 5g чипы слежка госдеп"
-        results_schizo = [select_cyberchad_mood(board_id=f"bias_schizo_{i}", target_text=conspiracy_text)["id"] for i in range(20)]
-        assert "schizo_paranoid" in results_schizo
+        results_consp = [select_cyberchad_mood(board_id=f"bias_schizo_{i}", target_text=conspiracy_text)["id"] for i in range(20)]
+        assert "schizo_paranoid" not in results_consp
 
     @pytest.mark.asyncio
     async def test_build_cyberchad_context_with_mood_injection(self):
@@ -534,9 +537,9 @@ class TestCyberchadMoodFlavors:
             mood_flavor="philosophical_nihilist"
         )
 
-        # Verify Block 0 with mood is injected
-        assert "=== [БЛОК 0: ТВОЁ ТЕКУЩЕЕ НАСТРОЕНИЕ (ЭМОЦИОНАЛЬНЫЙ ФОКУС): «ТОКСИЧНЫЙ НИГИЛИСТ»] ===" in context
-        assert "ТОКСИЧНЫЙ ЭКЗИСТЕНЦИАЛЬНЫЙ НИГИЛИЗМ" in context
+        # Verify Block 0 with mood is injected (Wave 11: scrubbed old 'ТОКСИЧНЫЙ' label)
+        assert "=== [БЛОК 0: ТВОЁ ТЕКУЩЕЕ НАСТРОЕНИЕ (ЭМОЦИОНАЛЬНЫЙ ФОКУС):" in context
+        assert "ХОЛОДНЫЙ НИГИЛИЗМ" in context
         # Verify subsequent blocks 1-5 remain intact
         assert "=== [БЛОК 1: ЦЕЛЕВОЕ СООБЩЕНИЕ ДЛЯ ОТВЕТА (ЦЕЛЬ)] ===" in context
         assert "какой смысл в этом чате" in context

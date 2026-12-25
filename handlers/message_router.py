@@ -528,6 +528,11 @@ async def is_rate_limit_rejection_target(reply_to_post: int | None, target_post_
 
 
 from common.persona_roster import PERSONA_ROSTER, detect_requested_persona
+from common.cyberchad_coordinator import (
+    can_fire_spontaneous,
+    is_ai_authored_post,
+    is_target_worthy_for_spontaneous,
+)
 
 _INLINE_RE_FLAG_PREFIX = re.compile(r"^\(\?[aiLmsux]+\)")
 CYBERCHAD_DIRECT_TRIGGER_REGEX = re.compile(
@@ -567,31 +572,8 @@ async def _is_direct_cyberchad_trigger(text: str | None, reply_to_post: int | No
                     except Exception:
                         c_dict = {'text': c_dict}
 
-                author = target_post_data.get("author_id")
-                if author is None:
-                    author = target_post_data.get("author")
-                if author in (0, 1488148800) or target_post_data.get("user_id") in (0, 1488148800):
+                if is_ai_authored_post(target_post_data, c_dict if isinstance(c_dict, dict) else None):
                     return True
-                if (
-                    target_post_data.get("is_ai_roast")
-                    or target_post_data.get("is_ai")
-                    or target_post_data.get("is_ai_persona")
-                    or target_post_data.get("is_cyberchad")
-                    or target_post_data.get("is_anchor")
-                    or bool(target_post_data.get("persona_id"))
-                ):
-                    return True
-                if isinstance(c_dict, dict):
-                    if (
-                        c_dict.get("is_ai_roast")
-                        or c_dict.get("is_ai")
-                        or c_dict.get("is_ai_persona")
-                        or c_dict.get("is_cyberchad")
-                        or c_dict.get("is_anchor")
-                        or bool(c_dict.get("persona_id"))
-                        or "киберчед" in str(c_dict).lower()
-                    ):
-                        return True
         except Exception as e:
             logger.debug(f"[CyberchadRateLimit] Error checking target post {reply_to_post}: {e}")
 
@@ -2686,6 +2668,9 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
         multi_repost_backfilled = False
         missing_targets = []
         sent_media_in_multi = False
+        multi_cyberchad_triggered = False
+        multi_persona_triggered = False
+        multi_anchor_ticked = False
         for i, (post_num_to_reply, text_chunk) in enumerate(multi_reply_blocks):
             # Проверяем существование поста (сначала в RAM, потом в БД)
             post_exists = post_num_to_reply in messages_storage
@@ -2771,32 +2756,44 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
                             increment=False,
                         )
                         multi_repost_backfilled = True
-                    if text_chunk and board_id != 'trash' and user_id > 0 and not getattr(message.from_user, 'is_bot', False):
+                    if (
+                        not multi_cyberchad_triggered
+                        and text_chunk
+                        and board_id != 'trash'
+                        and user_id > 0
+                        and not getattr(message.from_user, 'is_bot', False)
+                    ):
+                        multi_cyberchad_triggered = True
                         spawn_task(trigger_cyberchad_with_rate_limit(
                             message.bot, board_id, user_id, text_chunk,
                             post_num=post_num, reply_to_post=post_num_to_reply, stream=stream
                         ))
                     should_reply = False
-                    if not is_reply_to_bot:
-                        if _is_persona_favorite(b_data, user_id):
-                            now_t_fav = time.time()
-                            # Фавориты Чеда (multi-reply): 1.5%
-                            if (now_t_fav - last_persona_board_ts.get(board_id, 0) >= 120.0) and text_chunk and len(text_chunk) > 5 and random.random() < 0.015:
-                                should_reply = True
-                        else:
-                            # Глобальный пассивный тригер: 0.8%
-                            now_t_glob = time.time()
-                            if (now_t_glob - last_persona_board_ts.get(board_id, 0) >= 180.0) and text_chunk and len(text_chunk) > 5 and random.random() < 0.008:
-                                should_reply = True
+                    if not multi_persona_triggered and not is_reply_to_bot:
+                        chunk_worthy, _ = is_target_worthy_for_spontaneous(text_chunk, has_media_desc=False)
+                        if chunk_worthy and can_fire_spontaneous(board_id, user_id)[0]:
+                            if _is_persona_favorite(b_data, user_id):
+                                now_t_fav = time.time()
+                                # Фавориты Чеда (multi-reply): 1.5%
+                                if (now_t_fav - last_persona_board_ts.get(board_id, 0) >= 120.0) and random.random() < 0.015:
+                                    should_reply = True
+                            else:
+                                # Глобальный пассивный тригер: 0.8%
+                                now_t_glob = time.time()
+                                if (now_t_glob - last_persona_board_ts.get(board_id, 0) >= 180.0) and random.random() < 0.008:
+                                    should_reply = True
                     if should_reply:
+                        multi_persona_triggered = True
                         last_persona_board_ts[board_id] = time.time()  # race guard
                         text_payload = text_chunk or f"[{message.content_type}]"
                         photo_id = message.photo[-1].file_id if getattr(message, 'photo', None) else None
                         spawn_task(schedule_persona_reply(message.bot, board_id, post_num, text_payload, stream, is_admin_trigger=False, photo_file_id=photo_id, is_dialogue=False))
                     # --- THE ANCHOR (Мудрый Чед) ---
-                    from anchor_bot import anchor_tick, trigger_anchor_post
-                    if anchor_tick(board_id):
-                        spawn_task(trigger_anchor_post(message.bot, board_id, stream))
+                    if not multi_anchor_ticked:
+                        multi_anchor_ticked = True
+                        from anchor_bot import anchor_tick, trigger_anchor_post
+                        if board_id != 'trash' and can_fire_spontaneous(board_id)[0] and anchor_tick(board_id):
+                            spawn_task(trigger_anchor_post(message.bot, board_id, stream))
             await asyncio.sleep(0.33)
 
         if missing_targets and not is_shadow_muted and getattr(getattr(message, 'chat', None), 'type', None) == 'private':
@@ -3072,25 +3069,31 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
                 return None
             photo_id = extract_msg_media_file_id(message) or extract_msg_media_file_id(message.reply_to_message)
             if not is_reply_to_bot:
-                if _is_persona_favorite(b_data, user_id):
-                    text_clean = message.text or message.caption or ("[фотография]" if photo_id else None)
-                    now_t_fav = time.time()
-                    # Фавориты Чеда: шанс 1.5%, кулдаун 180 секунд
-                    if (now_t_fav - last_persona_board_ts.get(board_id, 0) >= 180.0) and text_clean and len(text_clean) >= 4 and random.random() < 0.015:
-                        should_reply = True
-                else:
-                    # Глобальный пассивный тригер: шанс 0.8%, кулдаун 240 секунд
-                    text_clean2 = message.text or message.caption or None
-                    now_t_glob = time.time()
-                    if (now_t_glob - last_persona_board_ts.get(board_id, 0) >= 240.0) and text_clean2 and len(text_clean2) >= 4 and random.random() < 0.008:
-                        should_reply = True
+                raw_passive_text = message.text or message.caption or ""
+                has_media_desc = bool(
+                    content.get('image_description')
+                    or content.get('media_description')
+                    or content.get('vision_desc')
+                )
+                target_worthy, _ = is_target_worthy_for_spontaneous(raw_passive_text, has_media_desc=has_media_desc)
+                if target_worthy and can_fire_spontaneous(board_id, user_id)[0]:
+                    if _is_persona_favorite(b_data, user_id):
+                        now_t_fav = time.time()
+                        # Фавориты Чеда: шанс 1.5%, кулдаун 180 секунд
+                        if (now_t_fav - last_persona_board_ts.get(board_id, 0) >= 180.0) and random.random() < 0.015:
+                            should_reply = True
+                    else:
+                        # Глобальный пассивный тригер: шанс 0.8%, кулдаун 240 секунд
+                        now_t_glob = time.time()
+                        if (now_t_glob - last_persona_board_ts.get(board_id, 0) >= 240.0) and random.random() < 0.008:
+                            should_reply = True
             if should_reply:
                 last_persona_board_ts[board_id] = time.time()  # race guard
                 text_chunk = message.text or message.caption or f"[{message.content_type}]"
                 spawn_task(schedule_persona_reply(message.bot, board_id, post_num, text_chunk, stream, is_admin_trigger=False, photo_file_id=photo_id, is_dialogue=False))
             # --- THE ANCHOR (Мудрый Чед) ---
             from anchor_bot import anchor_tick, trigger_anchor_post
-            if anchor_tick(board_id):
+            if board_id != 'trash' and can_fire_spontaneous(board_id)[0] and anchor_tick(board_id):
                 spawn_task(trigger_anchor_post(message.bot, board_id, stream))
 
 async def check_spam(user_id: int, msg: Message, board_id: str) -> bool:

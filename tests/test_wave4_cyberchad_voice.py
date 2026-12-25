@@ -92,9 +92,13 @@ def _measure_f0_yin(x: np.ndarray, sr: int = 24000, fmin: float = 55.0, fmax: fl
 
 @pytest.fixture(autouse=True)
 def reset_state():
+    from common.cyberchad_coordinator import clear_coordinator_state
+
+    clear_coordinator_state()
     tts_engine._edge_tts_cooldown_until = 0.0
     tts_engine.clear_tts_cache()
     yield
+    clear_coordinator_state()
     tts_engine._edge_tts_cooldown_until = 0.0
     tts_engine.clear_tts_cache()
 

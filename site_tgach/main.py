@@ -4136,31 +4136,154 @@ def format_post_text(text: str) -> str:
 from site_tgach.html_sanitizer import sanitize_html
 
 
-def optimize_thread_context(op_post: dict, replies: list, max_posts: int = 40) -> str:
+def _extract_post_file_ids(post: dict) -> list[str]:
+    """Collects file_id candidates from a post dict for media/voice context lookups."""
+    if not isinstance(post, dict):
+        return []
+    content = post.get("content") or {}
+    if not isinstance(content, dict):
+        return []
+    fids: list[str] = []
+    for key in ("original_file_id", "file_id", "voice_file_id", "audio_file_id"):
+        val = content.get(key)
+        if val:
+            fids.append(str(val))
+    voice_obj = content.get("voice")
+    if isinstance(voice_obj, dict):
+        for key in ("file_id", "original_file_id"):
+            val = voice_obj.get(key)
+            if val:
+                fids.append(str(val))
+    files = content.get("files")
+    if isinstance(files, list):
+        for f_obj in files:
+            if not isinstance(f_obj, dict):
+                continue
+            for key in ("original_file_id", "file_id"):
+                val = f_obj.get(key)
+                if val:
+                    fids.append(str(val))
+    return list(dict.fromkeys(fids))
+
+
+def optimize_thread_context(
+    op_post: dict,
+    replies: list,
+    max_posts: int = 40,
+    media_descriptions: dict[str, str] | None = None,
+    voice_transcriptions: dict[str, str] | None = None,
+) -> str:
     """
     Превращает тред в компактную строку для нейронки.
     Экономит токены: убирает HTML, обрезает длинные тексты, склеивает через разделитель.
+    При наличии метаданных добавляет >>post_num, короткий anon-hash, reply_to,
+    описания медиа из FileRegistry и расшифровки голосовых из VoiceTranscriptions.
     """
 
-    def clean(text):
+    def clean(text, limit: int = 200):
         if not text:
             return ""
+        text = re.sub(r"\[ContentType\.[A-Za-z0-9_]+\]\s*", "", str(text), flags=re.IGNORECASE)
         text = re.sub(r"<[^>]+>", " ", text)
         text = re.sub(r"http\S+", "[link]", text)
         text = re.sub(r"\s+", " ", text).strip()
-        return text[:200]
+        return text[:limit]
+
+    thread_salt = str(op_post.get("post_num") or op_post.get("id") or "thread") if isinstance(op_post, dict) else "thread"
+
+    def _short_anon(post: dict) -> str:
+        raw_author = (
+            post.get("anon_hash")
+            or post.get("author_hash")
+            or post.get("poster_id")
+            or post.get("author_id")
+        )
+        if not raw_author:
+            return ""
+        return hashlib.sha256(f"ctx:{thread_salt}:{raw_author}:{SECRET_KEY}".encode("utf-8")).hexdigest()[:6]
+
+    def _attachments_note(post: dict) -> list[str]:
+        notes: list[str] = []
+        seen: set[str] = set()
+        content = post.get("content") or {}
+        if not isinstance(content, dict):
+            return notes
+
+        def _add_note(kind: str, raw_val):
+            cleaned_val = clean(raw_val, limit=120)
+            if not cleaned_val:
+                return
+            tag = f"[{kind}: {cleaned_val}]"
+            if tag not in seen:
+                seen.add(tag)
+                notes.append(tag)
+
+        for key in ("media_description", "description"):
+            if content.get(key):
+                _add_note("media", content.get(key))
+        for key in ("voice_transcription", "transcription"):
+            if content.get(key):
+                _add_note("voice", content.get(key))
+        voice_obj = content.get("voice")
+        if isinstance(voice_obj, dict) and voice_obj.get("transcription"):
+            _add_note("voice", voice_obj.get("transcription"))
+        files = content.get("files")
+        if isinstance(files, list):
+            for f_obj in files:
+                if not isinstance(f_obj, dict):
+                    continue
+                if f_obj.get("description"):
+                    _add_note("media", f_obj.get("description"))
+                if f_obj.get("voice_transcription") or f_obj.get("transcription"):
+                    _add_note("voice", f_obj.get("voice_transcription") or f_obj.get("transcription"))
+
+        if media_descriptions or voice_transcriptions:
+            for fid in _extract_post_file_ids(post):
+                if media_descriptions and media_descriptions.get(fid):
+                    _add_note("media", media_descriptions[fid])
+                if voice_transcriptions and voice_transcriptions.get(fid):
+                    _add_note("voice", voice_transcriptions[fid])
+        return notes
+
+    def _format_entry(post: dict, is_op: bool = False) -> str:
+        if not isinstance(post, dict):
+            return ""
+        content = post.get("content") or {}
+        raw_text = content.get("text") if isinstance(content, dict) else ""
+        cleaned_text = clean(raw_text, limit=200)
+        attach_notes = _attachments_note(post)
+        if not cleaned_text and not attach_notes:
+            return ""
+        body_parts = [p for p in ([cleaned_text] + attach_notes) if p]
+        body = " ".join(body_parts)
+
+        post_num = post.get("post_num") or post.get("id")
+        anon_tag = _short_anon(post)
+        reply_to = post.get("reply_to_post_num") or post.get("reply_to")
+
+        meta: list[str] = []
+        if is_op:
+            meta.append("OP")
+        if post_num:
+            meta.append(f">>{post_num}")
+        if anon_tag:
+            meta.append(f"[{anon_tag}]")
+        if not is_op and reply_to:
+            meta.append(f"-> >>{reply_to}")
+
+        if meta:
+            return f"{' '.join(meta)}: {body}"
+        return body
 
     buffer = []
-    op_text = op_post.get("content", {}).get("text") or ""
-    if op_text:
-        buffer.append(f"OP: {clean(op_text)[:300]}")
+    op_entry = _format_entry(op_post, is_op=True)
+    if op_entry:
+        buffer.append(op_entry)
     target_replies = replies[-max_posts:]
     for r in target_replies:
-        txt = r.get("content", {}).get("text") or ""
-        if txt:
-            cleaned = clean(txt)
-            if cleaned:
-                buffer.append(cleaned)
+        entry = _format_entry(r, is_op=False)
+        if entry:
+            buffer.append(entry)
     return " | ".join(buffer)
 
 
@@ -10650,7 +10773,44 @@ async def api_thread_summary(thread_id: int, request: Request):
     if not thread_data:
         raise HTTPException(404, "Thread not found")
     op_post, replies = thread_data
-    optimized_text = optimize_thread_context(op_post, replies, max_posts=60)
+    media_descs: dict[str, str] = {}
+    voice_trans: dict[str, str] = {}
+    ctx_fids: list[str] = []
+    for _p in [op_post] + list(replies[-60:]):
+        ctx_fids.extend(_extract_post_file_ids(_p))
+    ctx_fids = list(dict.fromkeys(ctx_fids))
+    if ctx_fids:
+        try:
+            async with get_db_connection() as conn:
+                for _i in range(0, len(ctx_fids), 500):
+                    _chunk = ctx_fids[_i : _i + 500]
+                    _ph = ",".join("?" for _ in _chunk)
+                    async with conn.execute(
+                        f"SELECT file_id, description FROM FileRegistry "
+                        f"WHERE file_id IN ({_ph}) AND description IS NOT NULL AND description != ''",
+                        _chunk,
+                    ) as cur:
+                        async for row in cur:
+                            if row[0] and row[1]:
+                                media_descs[str(row[0])] = str(row[1])
+                    async with conn.execute(
+                        f"SELECT file_id, transcription FROM VoiceTranscriptions "
+                        f"WHERE file_id IN ({_ph}) AND transcription IS NOT NULL AND transcription != ''",
+                        _chunk,
+                    ) as cur:
+                        async for row in cur:
+                            if row[0] and row[1]:
+                                voice_trans[str(row[0])] = str(row[1])
+        except Exception as ctx_err:
+            logger.debug(f"Summary context media/voice enrichment failed for #{thread_id}: {ctx_err}")
+
+    optimized_text = optimize_thread_context(
+        op_post,
+        replies,
+        max_posts=60,
+        media_descriptions=media_descs or None,
+        voice_transcriptions=voice_trans or None,
+    )
     if len(optimized_text) < 50:
         return {"summary": "Тред слишком короткий, тут нехуй анализировать."}
     stream = getattr(request.state, "stream", "ru")
