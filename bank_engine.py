@@ -31,6 +31,22 @@ from common.database import (
 
 logger = logging.getLogger("bank_engine")
 
+def _strip_html_tags(text: Any) -> str:
+    """Strips HTML tags for plain-text Telegram callback alerts."""
+    return re.sub(r"<[^>]+>", "", str(text or ""))
+
+
+def _format_bank_html_err(err: Any, fallback: str = "ошибка операции") -> str:
+    """Keeps trusted bank HTML markup while escaping arbitrary untrusted strings."""
+    raw = str(err or fallback)
+    if any(tag in raw for tag in ("<b>", "</b>", "<code>", "</code>", "<i>", "</i>")):
+        escaped = html.escape(raw)
+        for tag in ("b", "code", "i"):
+            escaped = escaped.replace(f"&lt;{tag}&gt;", f"<{tag}>").replace(f"&lt;/{tag}&gt;", f"</{tag}>")
+        return escaped
+    return html.escape(raw)
+
+
 bank_router = Router(name="bank_router")
 router = bank_router  # Alias for backward compatibility
 
@@ -1375,7 +1391,7 @@ async def cmd_deposit(message: types.Message, board_id: str | None = None, strea
         ok, dep, err = await create_bank_deposit(db, user_id, b_id, canon_tier, amount)
 
         if not ok:
-            await message.answer(f"❌ Ошибка открытия вклада: {html.escape(err)}", parse_mode="HTML")
+            await message.answer(f"❌ Ошибка открытия вклада: {_format_bank_html_err(err, 'Ошибка открытия вклада')}", parse_mode="HTML")
             return
 
         tier_info = BANK_TIERS[canon_tier]
@@ -1482,7 +1498,7 @@ async def cmd_withdraw(message: types.Message, board_id: str | None = None, stre
                 last_err = err
 
         if withdrawn_cnt == 0:
-            err_msg = html.escape(str(last_err or "ошибка списания"))
+            err_msg = _format_bank_html_err(last_err, "ошибка списания")
             await message.answer(f"❌ Не удалось снять вклады: {err_msg}", parse_mode="HTML")
             return
 
@@ -1576,7 +1592,7 @@ async def cmd_withdraw(message: types.Message, board_id: str | None = None, stre
         # Штатный вывод
         ok, payout, principal, interest, fee, is_default, err = await withdraw_bank_deposit(db, deposit_id, user_id, b_id)
         if not ok:
-            await message.answer(f"❌ Ошибка вывода: {html.escape(err)}", parse_mode="HTML")
+            await message.answer(f"❌ Ошибка вывода: {_format_bank_html_err(err, 'Ошибка вывода')}", parse_mode="HTML")
             return
 
         resp = (
@@ -1742,6 +1758,34 @@ async def cb_bank_do_deposit(callback: types.CallbackQuery, board_id: str | None
         user_id = callback.from_user.id
         raw = callback.data or ""
 
+        db = await get_pool()
+        from common.database import is_shadow_muted as check_db_shadow_muted
+        from common.bot_helpers import check_user_is_muted
+        if await check_db_shadow_muted(user_id, b_id, db=db):
+            await safe_callback_answer(callback)
+            answered = True
+            return
+        if await check_user_is_muted(db, user_id, b_id):
+            await safe_callback_answer(callback, "⛔ Операция отклонена: Вы находитесь в муте!", show_alert=True)
+            answered = True
+            return
+        try:
+            async with db.execute(
+                "SELECT MAX(COALESCE(is_isolated, 0)) FROM Users WHERE user_id = ?",
+                (user_id,),
+            ) as iso_c:
+                iso_row = await iso_c.fetchone()
+                if iso_row and iso_row[0]:
+                    await safe_callback_answer(
+                        callback,
+                        "🧘 Вы находитесь в режиме самоизоляции. Операция заблокирована.",
+                        show_alert=True,
+                    )
+                    answered = True
+                    return
+        except Exception:
+            pass
+
         is_wallet_preset = False
         if ":" in raw:
             parts = raw.split(":")
@@ -1766,8 +1810,7 @@ async def cb_bank_do_deposit(callback: types.CallbackQuery, board_id: str | None
                 return
             tier_id = parts[0]
             amt_str = parts[1]
-            db_temp = await get_pool()
-            w_bal = await get_user_global_balance(db_temp, user_id)
+            w_bal = await get_user_global_balance(db, user_id)
             if amt_str in ("all", "все"):
                 is_wallet_preset = True
                 amount = math.floor(w_bal * 100.0) / 100.0
@@ -1794,7 +1837,6 @@ async def cb_bank_do_deposit(callback: types.CallbackQuery, board_id: str | None
             answered = True
             return
 
-        db = await get_pool()
         ok, dep, err = await create_bank_deposit(db, user_id, b_id, tier_id, amount)
 
         if not ok:
@@ -1925,7 +1967,7 @@ async def cb_bank_withdraw_all_ready(callback: types.CallbackQuery, board_id: st
                 last_err = err
 
         if withdrawn_cnt == 0:
-            err_msg = html.escape(str(last_err or "ошибка списания"))
+            err_msg = _strip_html_tags(last_err or "ошибка списания")
             await safe_callback_answer(callback, f"❌ Не удалось снять вклады: {err_msg}", show_alert=True)
             answered = True
         else:
@@ -2002,7 +2044,7 @@ async def cb_bank_withdraw_sel(callback: types.CallbackQuery, board_id: str | No
         # Разблокированный депозит — выводим
         ok, payout, principal, interest, fee, is_default, err = await withdraw_bank_deposit(db, dep_id, user_id, b_id)
         if not ok:
-            err_msg = html.escape(str(err or "Ошибка вывода"))
+            err_msg = _strip_html_tags(err or "Ошибка вывода")
             await safe_callback_answer(callback, f"❌ {err_msg}", show_alert=True)
             answered = True
             return
@@ -2061,7 +2103,7 @@ async def cb_bank_withdraw_confirm(callback: types.CallbackQuery, board_id: str 
         )
 
         if not ok:
-            err_msg = html.escape(str(err or "Ошибка досрочного вывода"))
+            err_msg = _strip_html_tags(err or "Ошибка досрочного вывода")
             await safe_callback_answer(callback, f"❌ {err_msg}", show_alert=True)
             answered = True
             return

@@ -119,22 +119,19 @@ async def test_cmd_wipe_resolution_and_apriori_shadowmute(isolated_test_db):
     with patch("admin_manager.is_admin", return_value=True):
         await cmd_wipe(message, board_id=test_board)
 
-    # Verify author received shadowmute for 1 hour
+    # Verify author was NOT shadowmuted prior to confirmation (Wave 6 fix)
     async with db.execute(
         "SELECT user_id, board_id, mute_type, expires_at, reason FROM Mutes WHERE user_id = ? AND board_id = ?",
         (test_author_id, test_board)
     ) as cursor:
         row = await cursor.fetchone()
 
-    assert row is not None, "Target author should have been shadowmuted immediately upon /wipe"
-    assert row[0] == test_author_id
-    assert row[2] == "shadow"
-    assert row[3] > time.time() + 3500
-    assert row[4] == "wipe"
+    assert row is None, "Target author must NOT be shadowmuted before /wipe confirmation"
 
     # Verify bot answered with confirmation prompt
     assert message.answer.called
     answer_text = message.answer.call_args[0][0]
     assert "⚠️" in answer_text
-    assert str(test_author_id) in answer_text
-    assert "теневой мут на 1ч" in answer_text
+    assert "Анон-ID:" in answer_text
+    assert "После подтверждения" in answer_text
+    assert str(test_author_id) not in answer_text

@@ -46,8 +46,10 @@ async def generate_rss(board_id: str, request):
         query = """
             SELECT p.post_num, p.content, p.timestamp 
             FROM Posts p
-            JOIN Threads t ON CAST(p.post_num AS TEXT) = t.thread_id
-            WHERE p.board_id = ? 
+            JOIN Threads t ON t.thread_id = CAST(p.post_num AS TEXT)
+            WHERE p.board_id = ?
+              AND COALESCE(p.is_shadow, 0) = 0
+              AND COALESCE(t.is_archived, 0) = 0
             ORDER BY p.timestamp DESC LIMIT 20
         """
         async with db.execute(query, (board_id,)) as cursor:

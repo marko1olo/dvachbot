@@ -33,6 +33,7 @@ Architecture & Mechanics:
 from __future__ import annotations
 
 import asyncio
+import html
 import inspect
 import json
 import logging
@@ -844,6 +845,77 @@ def apply_wanted_decay(active_items: Dict[str, Any], current_ts: Optional[float]
     return True
 
 
+async def _is_criminal_caller_blocked(
+    db: Any,
+    message: types.Message,
+    user_id: int,
+    board_id: str,
+    *,
+    allow_arrest_escape: bool = False,
+) -> bool:
+    """Checks shadow-mute (silent), regular mute, and cross-board self-isolation."""
+    from common.database import is_shadow_muted as _is_sm
+    from common.bot_helpers import check_user_is_muted
+
+    if await _is_sm(user_id, board_id, db=db):
+        return True
+
+    is_muted = await check_user_is_muted(db, user_id, board_id)
+    if is_muted and allow_arrest_escape:
+        # Allow users serving an arrest sentence ('arrest' mute only) to invoke escape commands
+        has_non_arrest_mute = False
+        now_ts = time.time()
+        try:
+            async with db.execute(
+                "SELECT 1 FROM Mutes WHERE user_id = ? AND (board_id = ? OR board_id = 'ALL' OR board_id IS NULL) "
+                "AND (mute_type IS NULL OR (LOWER(mute_type) != 'arrest' AND LOWER(mute_type) NOT LIKE '%shadow%')) "
+                "AND expires_at > ? LIMIT 1",
+                (user_id, board_id, now_ts),
+            ) as mc:
+                row = await mc.fetchone()
+                has_non_arrest_mute = bool(row)
+        except Exception:
+            has_non_arrest_mute = True
+        if not has_non_arrest_mute:
+            try:
+                from datetime import datetime, UTC
+                from shared_state import board_data as _bdata
+                now_dt = datetime.now(UTC)
+                b_m = _bdata.get(board_id, {}).get("mutes", {})
+                a_m = _bdata.get("ALL", {}).get("mutes", {})
+                in_ram_mute = bool(
+                    (b_m.get(user_id) and b_m[user_id] > now_dt)
+                    or (a_m.get(user_id) and a_m[user_id] > now_dt)
+                )
+            except Exception:
+                in_ram_mute = False
+            if in_ram_mute:
+                has_non_arrest_mute = True
+        if not has_non_arrest_mute:
+            is_muted = False
+
+    if is_muted:
+        await message.answer("⛔ <b>Операция отклонена:</b> Вы находитесь в муте!", parse_mode="HTML")
+        return True
+
+    try:
+        async with db.execute(
+            "SELECT MAX(COALESCE(is_isolated, 0)) FROM Users WHERE user_id = ?",
+            (user_id,),
+        ) as iso_c:
+            iso_row = await iso_c.fetchone()
+            if iso_row and iso_row[0]:
+                await message.answer(
+                    "🧘 Вы находитесь в режиме самоизоляции. Криминальные операции заблокированы.",
+                    parse_mode="HTML",
+                )
+                return True
+    except Exception:
+        pass
+
+    return False
+
+
 async def check_and_release_sentence_served(
     db: Any,
     user_id: int,
@@ -855,6 +927,8 @@ async def check_and_release_sentence_served(
     Проверяет отбытие срока ареста (КПЗ / мута). Если таймер отсидки истёк,
     полностью снимает розыск и размораживает банковские счета.
     """
+    from common.db_pool import db_transaction
+
     now = float(current_ts) if current_ts is not None else time.time()
     try:
         async with db.execute(
@@ -865,16 +939,15 @@ async def check_and_release_sentence_served(
         if row:
             exp = float(row[0])
             if now >= exp:
-                await db.execute(
-                    "DELETE FROM Mutes WHERE user_id = ? AND (mute_type = 'arrest' OR reason LIKE '%арест%' OR reason LIKE '%Арест%') AND expires_at <= ?",
-                    (user_id, now)
-                )
-                if hasattr(db, "commit"):
-                    await db.commit()
-                items = active_items if active_items is not None else await load_user_active_items(db, user_id, board_id)
-                clear_wanted_status(items)
-                await sync_user_criminal_status(db, user_id, items)
-                await save_user_active_items(db, user_id, board_id, items)
+                async with db_transaction(db):
+                    await db.execute(
+                        "DELETE FROM Mutes WHERE user_id = ? AND (mute_type = 'arrest' OR reason LIKE '%арест%' OR reason LIKE '%Арест%') AND expires_at <= ?",
+                        (user_id, now)
+                    )
+                    items = active_items if active_items is not None else await load_user_active_items(db, user_id, board_id)
+                    clear_wanted_status(items)
+                    await sync_user_criminal_status(db, user_id, items)
+                    await save_user_active_items(db, user_id, board_id, items)
                 return True
     except Exception as e:
         logger.warning(f"Error checking sentence served for {user_id}: {e}")
@@ -915,29 +988,40 @@ async def sync_user_criminal_status(db: Any, user_id: int, active_items: Dict[st
     lawyer_cnt = int(active_items.get("lawyer", 0) or 0)
     wanted_up = float(active_items.get("wanted_updated_at", 0.0) or 0.0)
 
-    try:
-        async with db.execute("SELECT board_id, active_items FROM Users WHERE user_id = ?", (user_id,)) as cur:
-            user_rows = await cur.fetchall()
+    from common.db_pool import db_transaction
 
-        if user_rows:
-            for b_row_id, a_str in user_rows:
-                b_data = json.loads(a_str) if a_str else {}
-                b_data["wanted_stars"] = stars
-                b_data["bounty_pool"] = bounty
-                b_data["bounty"] = bounty
-                b_data["dirty_balance"] = dirty
-                b_data["bribe_envelope"] = envelopes
-                b_data["bribe"] = shop_bribes
-                b_data["fake_passport"] = fake_pass
-                b_data["lawyer"] = lawyer_cnt
-                if wanted_up > 0:
-                    b_data["wanted_updated_at"] = wanted_up
-                await db.execute(
-                    "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-                    (json.dumps(b_data, ensure_ascii=False), user_id, b_row_id),
-                )
-            if hasattr(db, "commit"):
-                await db.commit()
+    try:
+        async with db_transaction(db):
+            async with db.execute("SELECT board_id, active_items FROM Users WHERE user_id = ?", (user_id,)) as cur:
+                user_rows = await cur.fetchall()
+
+            if user_rows:
+                for b_row_id, a_str in user_rows:
+                    if a_str:
+                        try:
+                            parsed = json.loads(a_str)
+                            b_data = parsed if isinstance(parsed, dict) else {}
+                        except (json.JSONDecodeError, TypeError, ValueError) as je:
+                            logger.error(
+                                f"[sync_user_criminal_status] Corrupt active_items JSON for user {user_id} board {b_row_id}: {je}"
+                            )
+                            continue
+                    else:
+                        b_data = {}
+                    b_data["wanted_stars"] = stars
+                    b_data["bounty_pool"] = bounty
+                    b_data["bounty"] = bounty
+                    b_data["dirty_balance"] = dirty
+                    b_data["bribe_envelope"] = envelopes
+                    b_data["bribe"] = shop_bribes
+                    b_data["fake_passport"] = fake_pass
+                    b_data["lawyer"] = lawyer_cnt
+                    if wanted_up > 0:
+                        b_data["wanted_updated_at"] = wanted_up
+                    await db.execute(
+                        "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                        (json.dumps(b_data, ensure_ascii=False), user_id, b_row_id),
+                    )
     except Exception as e:
         logger.warning(f"[sync_user_criminal_status] Multi-board sync error for {user_id}: {e}")
 
@@ -998,15 +1082,16 @@ async def save_user_active_items(db: Any, user_id: int, board_id_or_items: Any, 
         active_items = board_id_or_items if isinstance(board_id_or_items, dict) else (items_or_board_id if isinstance(items_or_board_id, dict) else {})
         board_id = str(board_id_or_items) if isinstance(board_id_or_items, str) else (str(items_or_board_id) if items_or_board_id else "b")
 
+    from common.db_pool import db_transaction
+
     serialized = json.dumps(active_items, ensure_ascii=False)
     try:
-        await db.execute(
-            "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
-            "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
-            (user_id, board_id, serialized),
-        )
-        if hasattr(db, "commit"):
-            await db.commit()
+        async with db_transaction(db):
+            await db.execute(
+                "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
+                "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
+                (user_id, board_id, serialized),
+            )
     except Exception as e:
         logger.error(f"[CRIMINAL] Error persisting active_items for {user_id}: {e}")
 
@@ -1293,211 +1378,251 @@ async def execute_pickpocket(
     - Fail is LOUD in public chat: [Крыса] status for 2 hours + 2,000 ₪ penalty to victim.
     """
     now = time.time()
+    if thief_id == victim_id:
+        return False, "🤡 Ты пытаешься обчистить сам себя? Ебать ты гений, позвони в дурку.", {"self_target": True}
+
     thief_tag = format_anon_id(thief_id)
     victim_tag = format_anon_id(victim_id)
 
-    thief_items = await load_user_active_items(db, thief_id, board_id)
-    thief_profile = get_criminal_profile(thief_items)
-
-    # 1. Lockpick requirement
-    if thief_profile["lockpick"] < 1:
-        msg = (
-            f"🗝️ <b>НЕТ ОТМЫЧКИ!</b>\n"
-            f"Чтобы ювелирно подрезать кошелёк в толпе, нужна воровская отмычка.\n"
-            f"Загляни на подпольный Даркнет: <code>/darknet</code> (цена: 400 ₪)."
-        )
-        return False, msg, {"no_lockpick": True}
-
-    # 2. Victim Beginner Protection & Isolation checks
     from common.database import (
         add_user_global_balance,
         deduct_user_global_balance,
         get_user_global_balance,
         record_user_transaction,
     )
+    from common.db_pool import db_transaction
 
-    async with db.execute(
-        "SELECT posts_count, COALESCE(is_isolated, 0) FROM Users WHERE user_id = ? AND board_id = ?",
-        (victim_id, board_id),
-    ) as cursor:
-        row = await cursor.fetchone()
+    async with db_transaction(db):
+        thief_items = await load_user_active_items(db, thief_id, board_id)
+        thief_profile = get_criminal_profile(thief_items)
 
-    posts_count = int(row[0] or 0) if row else 0
-    is_isolated = bool(row[1] or 0) if row else False
+        # 1. Lockpick requirement
+        if thief_profile["lockpick"] < 1:
+            msg = (
+                f"🗝️ <b>НЕТ ОТМЫЧКИ!</b>\n"
+                f"Чтобы ювелирно подрезать кошелёк в толпе, нужна воровская отмычка.\n"
+                f"Загляни на подпольный Даркнет: <code>/darknet</code> (цена: 400 ₪)."
+            )
+            return False, msg, {"no_lockpick": True}
 
-    # Check shared_state isolation fallback
-    try:
-        import shared_state
-        if shared_state.board_data.get(board_id, {}).get("user_settings", {}).get(victim_id, {}).get("is_isolated"):
-            is_isolated = True
-    except Exception:
-        pass
+        # 2. Victim Beginner Protection & Isolation checks
+        async with db.execute(
+            "SELECT posts_count, COALESCE(is_isolated, 0) FROM Users WHERE user_id = ? AND board_id = ?",
+            (victim_id, board_id),
+        ) as cursor:
+            row = await cursor.fetchone()
 
-    if posts_count < 15:
-        msg = (
-            f"🐣 <b>ЗАЩИТА НЬЮФАГА!</b>\n"
-            f"У анона [<code>{victim_tag}</code>] меньше 15 постов в тредах.\n"
-            f"Трогать свежих ньюфагов западло даже для дворовых щипачей! Отмычка спасена."
-        )
-        return False, msg, {"beginner_protected": True}
+        posts_count = int(row[0] or 0) if row else 0
+        is_isolated = bool(row[1] or 0) if row else False
 
-    if is_isolated:
-        msg = (
-            f"🧘 <b>ЦЕЛЬ В САМОИЗОЛЯЦИИ!</b>\n"
-            f"Анон [<code>{victim_tag}</code>] заперся в бункере и ни с кем не контактирует.\n"
-            f"Карманнику сюда не подлезть! Отмычка сохранена."
-        )
-        return False, msg, {"isolated": True}
+        # Cross-board isolation check
+        if not is_isolated:
+            try:
+                async with db.execute(
+                    "SELECT MAX(COALESCE(is_isolated, 0)) FROM Users WHERE user_id = ?",
+                    (victim_id,),
+                ) as iso_c:
+                    iso_row = await iso_c.fetchone()
+                    if iso_row and iso_row[0]:
+                        is_isolated = True
+            except Exception:
+                pass
 
-    victim_balance = await get_user_global_balance(db, victim_id)
-    if victim_balance <= 0:
-        msg = (
-            f"🪹 <b>У ЖЕРТВЫ ПУСТО!</b>\n"
-            f"В карманах анона [<code>{victim_tag}</code>] только дырки и дохлая моль.\n"
-            f"Срезать нечего! Отмычка сохранена."
-        )
-        return False, msg, {"empty_wallet": True}
+        # Check shared_state isolation fallback
+        try:
+            import shared_state
+            if shared_state.board_data.get(board_id, {}).get("user_settings", {}).get(victim_id, {}).get("is_isolated"):
+                is_isolated = True
+        except Exception:
+            pass
 
-    # Consume 1 lockpick
-    thief_items["lockpick"] = thief_profile["lockpick"] - 1
+        if posts_count < 15:
+            msg = (
+                f"🐣 <b>ЗАЩИТА НЬЮФАГА!</b>\n"
+                f"У анона [<code>{victim_tag}</code>] меньше 15 постов в тредах.\n"
+                f"Трогать свежих ньюфагов западло даже для дворовых щипачей! Отмычка спасена."
+            )
+            return False, msg, {"beginner_protected": True}
 
-    # 3. Defensive Traps Check: Pepperspray Defense & Chloroform Neutralization
-    victim_items = await load_user_active_items(db, victim_id, board_id)
-    has_pepperspray = bool(victim_items.get("pepperspray_gun") or (int(victim_items.get("pepperspray", 0) or 0) > 0))
-    is_victim_chloroformed = float(victim_items.get("chloroformed_until", 0.0) or 0.0) > now
+        if is_isolated:
+            msg = (
+                f"🧘 <b>ЦЕЛЬ В САМОИЗОЛЯЦИИ!</b>\n"
+                f"Анон [<code>{victim_tag}</code>] заперся в бункере и ни с кем не контактирует.\n"
+                f"Карманнику сюда не подлезть! Отмычка сохранена."
+            )
+            return False, msg, {"isolated": True}
 
-    if has_pepperspray and not is_victim_chloroformed:
-        # Pepperspray triggers! Disables trap on victim, blinds thief
-        if victim_items.get("pepperspray_gun"):
-            victim_items["pepperspray_gun"] = False
-        elif int(victim_items.get("pepperspray", 0) or 0) > 0:
-            victim_items["pepperspray"] = max(0, int(victim_items.get("pepperspray", 0)) - 1)
+        victim_balance = await get_user_global_balance(db, victim_id)
+        if victim_balance <= 0:
+            msg = (
+                f"🪹 <b>У ЖЕРТВЫ ПУСТО!</b>\n"
+                f"В карманах анона [<code>{victim_tag}</code>] только дырки и дохлая моль.\n"
+                f"Срезать нечего! Отмычка сохранена."
+            )
+            return False, msg, {"empty_wallet": True}
 
-        thief_items["peppersprayed_until"] = now + 1800.0  # 30 min blind debuff
-        thief_items["rat_until"] = now + RAT_STATUS_DURATION_SEC
-        penalty = PICKPOCKET_FAIL_PENALTY
+        # Consume 1 lockpick
+        thief_items["lockpick"] = thief_profile["lockpick"] - 1
 
-        await deduct_user_global_balance(db, thief_id, board_id, penalty)
-        await add_user_global_balance(db, victim_id, board_id, penalty)
+        # 3. Defensive Traps Check: Pepperspray Defense & Chloroform Neutralization
+        victim_items = await load_user_active_items(db, victim_id, board_id)
+        has_pepperspray = bool(victim_items.get("pepperspray_gun") or (int(victim_items.get("pepperspray", 0) or 0) > 0))
+        is_victim_chloroformed = float(victim_items.get("chloroformed_until", 0.0) or 0.0) > now
 
-        await save_user_active_items(db, thief_id, board_id, thief_items)
-        await save_user_active_items(db, victim_id, board_id, victim_items)
-        await record_user_transaction(
-            db, thief_id, -penalty, "pickpocket_penalty", f"Штраф за попадание под перцовку жертвы [{victim_tag}]"
-        )
-        await record_user_transaction(
-            db, victim_id, penalty, "pickpocket_compensation", f"Компенсация от карманника [{thief_tag}] за перцовку"
-        )
+        if has_pepperspray and not is_victim_chloroformed:
+            # Pepperspray triggers! Disables trap on victim, blinds thief
+            if victim_items.get("pepperspray_gun"):
+                victim_items["pepperspray_gun"] = False
+            elif int(victim_items.get("pepperspray", 0) or 0) > 0:
+                victim_items["pepperspray"] = max(0, int(victim_items.get("pepperspray", 0)) - 1)
 
-        pepper_text = (
-            f"🧯 <b>ПЕРЦОВАЯ СТРУЯ В ЕБЛО! САМООБОРОНА СРАБОТАЛА!</b>\n"
-            f"Анон [<code>{thief_tag}</code>] попытался подрезать кошелек у анона [<code>{victim_tag}</code>], "
-            f"но нарвался на боевой перцовый баллончик «Шпага»!\n\n"
-            f"😵 Вор ослеплён едким газом на <b>30 минут</b>!\n"
-            f"🏷️ Статус: <b>[Крыса]</b> на 2 часа!\n"
-            f"💸 Компенсация: <b>{penalty:,.0f} ₪</b> выплачено бдительной жертве!\n"
-            f"🗝️ Отмычка сломана о замок!"
-        )
-        return False, pepper_text, {
-            "caught": True,
-            "peppersprayed": True,
-            "penalty": penalty,
-            "rat_until": thief_items["rat_until"],
-            "peppersprayed_until": thief_items["peppersprayed_until"],
-            "lockpicks_left": thief_items["lockpick"],
-        }
+            thief_items["peppersprayed_until"] = now + 1800.0  # 30 min blind debuff
+            thief_items["rat_until"] = now + RAT_STATUS_DURATION_SEC
+            penalty = PICKPOCKET_FAIL_PENALTY
 
-    # 4. Dynamic Success Rate based on Target Sanity & Master Key
-    target_sanity = get_target_sanity_score(victim_items)
-    sanity_bonus = max(0.0, min(0.20, (50 - target_sanity) * 0.005)) if target_sanity < 50 else 0.0
-
-    has_master_key = int(thief_profile.get("master_key", 0) or 0) > 0 or int(thief_items.get("master_key", 0) or 0) > 0
-    master_key_bonus = 0.20 if has_master_key else 0.0
-    effective_success_rate = PICKPOCKET_BASE_SUCCESS + sanity_bonus + master_key_bonus
-
-    if roll is None:
-        roll = random.random()
-
-    if roll < effective_success_rate:  # SUCCESS (SILENT)
-        if pct is None:
-            pct = random.uniform(PICKPOCKET_MIN_PCT, PICKPOCKET_MAX_PCT)
-        raw_stolen = round(victim_balance * pct, 2)
-        stolen = min(raw_stolen, PICKPOCKET_MAX_CAP)
-        stolen = max(1.0, min(stolen, victim_balance))
-
-        # Atomic balance & criminal ledger updates
-        ok_victim, _ = await deduct_user_global_balance(db, victim_id, board_id, stolen)
-        if ok_victim:
-            add_dirty_shekels(thief_items, stolen)
-            new_stars, new_bounty = add_wanted_stars(thief_items, stars=1, bounty=BOUNTY_PER_STAR)
+            thief_balance = await get_user_global_balance(db, thief_id)
+            actual_penalty = min(penalty, max(0.0, thief_balance))
+            paid_penalty = 0.0
+            if actual_penalty > 0:
+                ok_pen, _ = await deduct_user_global_balance(db, thief_id, board_id, actual_penalty)
+                if ok_pen:
+                    paid_penalty = actual_penalty
+                    await add_user_global_balance(db, victim_id, board_id, paid_penalty)
+                    await record_user_transaction(
+                        db, thief_id, -paid_penalty, "pickpocket_penalty", f"Штраф за попадание под перцовку жертвы [{victim_tag}]"
+                    )
+                    await record_user_transaction(
+                        db, victim_id, paid_penalty, "pickpocket_compensation", f"Компенсация от карманника [{thief_tag}] за перцовку"
+                    )
 
             await save_user_active_items(db, thief_id, board_id, thief_items)
-            await sync_user_criminal_status(db, thief_id, thief_items)
-            await record_user_transaction(
-                db, victim_id, -stolen, "theft_victim", f"Срез кошелька карманником [{thief_tag}]"
-            )
-            await record_user_transaction(
-                db, thief_id, stolen, "theft_dirty", f"Успешный карманный срез у анона [{victim_tag}]"
-            )
+            await save_user_active_items(db, victim_id, board_id, victim_items)
 
-            silent_phrase = random.choice(PICKPOCKET_SILENT_SUCCESS_PHRASES)
-            crowbar_note = "\n🗝️ <i>Медвежатницкая монтировка помогла обойти замки! (+20% шанс)</i>" if has_master_key else ""
-            dm_text = (
-                f"🤫 <b>ТИХИЙ КАРМАННЫЙ КРАЖ!</b>\n"
-                f"<i>«{silent_phrase}»</i>\n\n"
-                f"Ты ювелирно подрезал кошелёк у анона [<code>{victim_tag}</code>] в толпе треда!{crowbar_note}\n\n"
-                f"💰 Срезано грязных шекелей: <b>+{stolen:,.2f} ₪</b>\n"
-                f"⭐ Твой розыск: <b>{new_stars}★</b> (Баунти за твою голову: <code>{new_bounty:,.2f} ₪</code>)\n"
-                f"🗝️ Осталось отмычек: <b>{thief_items['lockpick']}</b>\n\n"
-                f"⚠️ <i>Шекели помечены как грязные! Отмывай их через синдикат или бойся дружинников!</i>"
+            comp_line = (
+                f"💸 Компенсация: <b>{paid_penalty:,.0f} ₪</b> выплачено бдительной жертве!\n"
+                if paid_penalty > 0
+                else "💸 Компенсация: <b>0 ₪</b> (вор оказался гол как сокол).\n"
             )
-            return True, dm_text, {
-                "silent": True,
-                "stolen": stolen,
-                "stars": new_stars,
-                "bounty": new_bounty,
-                "dirty_balance": thief_items.get("dirty_balance", 0.0),
+            pepper_text = (
+                f"🧯 <b>ПЕРЦОВАЯ СТРУЯ В ЕБЛО! САМООБОРОНА СРАБОТАЛА!</b>\n"
+                f"Анон [<code>{thief_tag}</code>] попытался подрезать кошелек у анона [<code>{victim_tag}</code>], "
+                f"но нарвался на боевой перцовый баллончик «Шпага»!\n\n"
+                f"😵 Вор ослеплён едким газом на <b>30 минут</b>!\n"
+                f"🏷️ Статус: <b>[Крыса]</b> на 2 часа!\n"
+                f"{comp_line}"
+                f"🗝️ Отмычка сломана о замок!"
+            )
+            return False, pepper_text, {
+                "caught": True,
+                "peppersprayed": True,
+                "penalty": paid_penalty,
+                "rat_until": thief_items["rat_until"],
+                "peppersprayed_until": thief_items["peppersprayed_until"],
                 "lockpicks_left": thief_items["lockpick"],
-                "has_master_key": has_master_key,
-                "master_key_bonus": master_key_bonus,
-                "effective_success_rate": effective_success_rate,
             }
-        else:
+
+        # 4. Dynamic Success Rate based on Target Sanity & Master Key
+        target_sanity = get_target_sanity_score(victim_items)
+        sanity_bonus = max(0.0, min(0.20, (50 - target_sanity) * 0.005)) if target_sanity < 50 else 0.0
+
+        has_master_key = int(thief_profile.get("master_key", 0) or 0) > 0 or int(thief_items.get("master_key", 0) or 0) > 0
+        master_key_bonus = 0.20 if has_master_key else 0.0
+        effective_success_rate = PICKPOCKET_BASE_SUCCESS + sanity_bonus + master_key_bonus
+
+        if roll is None:
+            roll = random.random()
+
+        if roll < effective_success_rate:  # SUCCESS (SILENT)
+            if pct is None:
+                pct = random.uniform(PICKPOCKET_MIN_PCT, PICKPOCKET_MAX_PCT)
+            raw_stolen = round(victim_balance * pct, 2)
+            stolen = min(raw_stolen, PICKPOCKET_MAX_CAP)
+            stolen = max(1.0, min(stolen, victim_balance))
+
+            # Atomic balance & criminal ledger updates
+            ok_victim, _ = await deduct_user_global_balance(db, victim_id, board_id, stolen)
+            if ok_victim:
+                add_dirty_shekels(thief_items, stolen)
+                new_stars, new_bounty = add_wanted_stars(thief_items, stars=1, bounty=BOUNTY_PER_STAR)
+
+                await save_user_active_items(db, thief_id, board_id, thief_items)
+                await sync_user_criminal_status(db, thief_id, thief_items)
+                await record_user_transaction(
+                    db, victim_id, -stolen, "theft_victim", f"Срез кошелька карманником [{thief_tag}]"
+                )
+                await record_user_transaction(
+                    db, thief_id, stolen, "theft_dirty", f"Успешный карманный срез у анона [{victim_tag}]"
+                )
+
+                silent_phrase = random.choice(PICKPOCKET_SILENT_SUCCESS_PHRASES)
+                crowbar_note = "\n🗝️ <i>Медвежатницкая монтировка помогла обойти замки! (+20% шанс)</i>" if has_master_key else ""
+                dm_text = (
+                    f"🤫 <b>ТИХИЙ КАРМАННЫЙ КРАЖ!</b>\n"
+                    f"<i>«{silent_phrase}»</i>\n\n"
+                    f"Ты ювелирно подрезал кошелёк у анона [<code>{victim_tag}</code>] в толпе треда!{crowbar_note}\n\n"
+                    f"💰 Срезано грязных шекелей: <b>+{stolen:,.2f} ₪</b>\n"
+                    f"⭐ Твой розыск: <b>{new_stars}★</b> (Баунти за твою голову: <code>{new_bounty:,.2f} ₪</code>)\n"
+                    f"🗝️ Осталось отмычек: <b>{thief_items['lockpick']}</b>\n\n"
+                    f"⚠️ <i>Шекели помечены как грязные! Отмывай их через синдикат или бойся дружинников!</i>"
+                )
+                return True, dm_text, {
+                    "silent": True,
+                    "stolen": stolen,
+                    "stars": new_stars,
+                    "bounty": new_bounty,
+                    "dirty_balance": thief_items.get("dirty_balance", 0.0),
+                    "lockpicks_left": thief_items["lockpick"],
+                    "has_master_key": has_master_key,
+                    "master_key_bonus": master_key_bonus,
+                    "effective_success_rate": effective_success_rate,
+                }
+            else:
+                await save_user_active_items(db, thief_id, board_id, thief_items)
+                return False, "❌ Ошибка вывода средств из кармана жертвы.", {}
+
+        else:  # FAIL (LOUD)
+            thief_items["rat_until"] = now + RAT_STATUS_DURATION_SEC
+            penalty = PICKPOCKET_FAIL_PENALTY
+
+            # Penalize thief, compensate victim strictly from actually deducted funds
+            thief_balance = await get_user_global_balance(db, thief_id)
+            actual_penalty = min(penalty, max(0.0, thief_balance))
+            paid_penalty = 0.0
+            if actual_penalty > 0:
+                ok_pen, _ = await deduct_user_global_balance(db, thief_id, board_id, actual_penalty)
+                if ok_pen:
+                    paid_penalty = actual_penalty
+                    await add_user_global_balance(db, victim_id, board_id, paid_penalty)
+                    await record_user_transaction(
+                        db, thief_id, -paid_penalty, "pickpocket_penalty", f"Штраф за провал карманной кражи у [{victim_tag}]"
+                    )
+                    await record_user_transaction(
+                        db, victim_id, paid_penalty, "pickpocket_compensation", f"Компенсация от пойманного карманника [{thief_tag}]"
+                    )
+
             await save_user_active_items(db, thief_id, board_id, thief_items)
-            return False, "❌ Ошибка вывода средств из кармана жертвы.", {}
 
-    else:  # FAIL (LOUD)
-        thief_items["rat_until"] = now + RAT_STATUS_DURATION_SEC
-        penalty = PICKPOCKET_FAIL_PENALTY
-
-        # Penalize thief, compensate victim
-        await deduct_user_global_balance(db, thief_id, board_id, penalty)
-        await add_user_global_balance(db, victim_id, board_id, penalty)
-
-        await save_user_active_items(db, thief_id, board_id, thief_items)
-        await record_user_transaction(
-            db, thief_id, -penalty, "pickpocket_penalty", f"Штраф за провал карманной кражи у [{victim_tag}]"
-        )
-        await record_user_transaction(
-            db, victim_id, penalty, "pickpocket_compensation", f"Компенсация от пойманного карманника [{thief_tag}]"
-        )
-
-        fail_phrase = random.choice(PICKPOCKET_LOUD_FAIL_PHRASES)
-        loud_text = (
-            f"🐀 <b>КРЫСА ПОЙМАНА С ПОЛИЧНЫМ!</b>\n"
-            f"<i>«{fail_phrase}»</i>\n\n"
-            f"Анон [<code>{thief_tag}</code>] пытался втихаря срезать кошелек у анона [<code>{victim_tag}</code>], "
-            f"но обосрался на весь тред и застрял пальцами в чужом кармане!\n\n"
-            f"🏷️ Статус: <b>[Крыса]</b> на 2 часа!\n"
-            f"💸 Штраф на месте: <b>{penalty:,.0f} ₪</b> выплачено жертве за моральный ущерб!\n"
-            f"🗝️ Отмычка сломана о замок!"
-        )
-        return False, loud_text, {
-            "caught": True,
-            "penalty": penalty,
-            "rat_until": thief_items["rat_until"],
-            "lockpicks_left": thief_items["lockpick"],
-        }
+            fail_phrase = random.choice(PICKPOCKET_LOUD_FAIL_PHRASES)
+            pen_line = (
+                f"💸 Штраф на месте: <b>{paid_penalty:,.0f} ₪</b> выплачено жертве за моральный ущерб!\n"
+                if paid_penalty > 0
+                else "💸 Штраф на месте: <b>0 ₪</b> (у вора пустые карманы).\n"
+            )
+            loud_text = (
+                f"🐀 <b>КРЫСА ПОЙМАНА С ПОЛИЧНЫМ!</b>\n"
+                f"<i>«{fail_phrase}»</i>\n\n"
+                f"Анон [<code>{thief_tag}</code>] пытался втихаря срезать кошелек у анона [<code>{victim_tag}</code>], "
+                f"но обосрался на весь тред и застрял пальцами в чужом кармане!\n\n"
+                f"🏷️ Статус: <b>[Крыса]</b> на 2 часа!\n"
+                f"{pen_line}"
+                f"🗝️ Отмычка сломана о замок!"
+            )
+            return False, loud_text, {
+                "caught": True,
+                "penalty": paid_penalty,
+                "rat_until": thief_items["rat_until"],
+                "lockpicks_left": thief_items["lockpick"],
+            }
 
 
 # -----------------------------------------------------------------------------
@@ -1521,132 +1646,143 @@ async def execute_arrest(
     - Confiscates criminal's заточки and lockpicks. Stars reset to 0.
     """
     now = time.time()
+    if officer_id == criminal_id:
+        return False, "🤡 Ты решил надеть наручники на самого себя? Вызывайте санитаров!", {"self_target": True}
+
     officer_tag = format_anon_id(officer_id)
     criminal_tag = format_anon_id(criminal_id)
-
-    officer_items = await load_user_active_items(db, officer_id, board_id)
-
-    # Authority inspection
-    has_druzhinnik = (
-        float(officer_items.get("badge_druzhinnik_expires", 0.0) or 0.0) > now
-        or bool(officer_items.get("badge_druzhinnik"))
-    )
-    has_ksiva = int(officer_items.get("ksiva_polkovnik", 0) or 0) > 0
-    fake_raw = officer_items.get("fake_ksiva", 0)
-    has_fake = (int(fake_raw or 0) > 0) if not isinstance(fake_raw, bool) else fake_raw
-
-    if not (has_druzhinnik or has_ksiva or has_fake):
-        msg = (
-            f"🚫 <b>ТЫ КТО ТАКОЙ, ЧУХАН?!</b>\n"
-            f"У тебя нет ни жетона дружинника, ни ксивы полковника! Кого ты задерживать собрался?\n"
-            f"Пиздуй в <code>/shop</code> за жетоном или на <code>/darknet</code> за палёной ксивой!"
-        )
-        return False, msg, {"unauthorized": True}
-
-    criminal_items = await load_user_active_items(db, criminal_id, board_id)
-    criminal_profile = get_criminal_profile(criminal_items)
-
-    if criminal_profile["wanted_stars"] < 1:
-        msg = (
-            f"🕊️ <b>ЧИСТ ПЕРЕД ЗАКОНОМ!</b>\n"
-            f"У анона [<code>{criminal_tag}</code>] нет активных звёзд розыска (0★).\n"
-            f"Дружинникам запрещено вязать законопослушных сычей!"
-        )
-        return False, msg, {"not_wanted": True}
-
-    # Fake Ksiva backfire risk check (only if officer lacks legit authority)
-    is_using_fake = has_fake and not (has_druzhinnik or has_ksiva)
-    if is_using_fake:
-        # Consume 1 fake ksiva
-        if isinstance(officer_items.get("fake_ksiva"), int):
-            officer_items["fake_ksiva"] = max(0, officer_items["fake_ksiva"] - 1)
-        else:
-            officer_items["fake_ksiva"] = 0
-
-        if fake_roll is None:
-            fake_roll = random.random()
-
-        if fake_roll < FAKE_KSIVA_BACKFIRE_CHANCE:  # 35% BACKFIRE
-            from common.database import (
-                add_to_abu_fund,
-                apply_regular_mute,
-                deduct_user_global_balance,
-                record_user_transaction,
-            )
-
-            # 1. Apply mute first (to ensure its internal transaction doesn't rollback pending queries)
-            await apply_regular_mute(
-                officer_id, board_id, FAKE_KSIVA_MUTE_SEC, reason="Попытка фальшивого ареста по палёной ксиве"
-            )
-
-            # 2. Fine caller and send proceeds to Abu Yacht Fund
-            await deduct_user_global_balance(db, officer_id, board_id, FAKE_KSIVA_FINE)
-            await add_to_abu_fund(db, FAKE_KSIVA_FINE, donor_id=officer_id, reason="fake_ksiva_fine")
-
-            # 3. Persist active_items and record transaction
-            await save_user_active_items(db, officer_id, board_id, officer_items)
-            await record_user_transaction(
-                db, officer_id, -FAKE_KSIVA_FINE, "fake_ksiva_fine", "Штраф за использование палёной ксивы"
-            )
-
-            backfire_text = (
-                f"🚨 <b>ПАЛЁНАЯ КСИВА! Майор раскусил подделку!</b>\n"
-                f"Анон [<code>{officer_tag}</code>] попытался задержать преступника по картонному удостоверению из перехода!\n"
-                f"<i>«Ты кому эту туалетную бумагу суешь, щегол?! В дежурку его!»</i>\n\n"
-                f"⚖️ <b>Приговор фальшивомонетчику:</b>\n"
-                f"💸 Штраф: <b>{FAKE_KSIVA_FINE:,.0f} ₪</b> списано в Фонд Яхты Абу!\n"
-                f"🔇 Мут: <b>30 минут</b> на бутылке правосудия!\n"
-                f"🪪 Палёная ксива изъята и публично сожжена!"
-            )
-            return False, backfire_text, {
-                "backfire": True,
-                "fine": FAKE_KSIVA_FINE,
-                "mute_sec": FAKE_KSIVA_MUTE_SEC,
-            }
-
-    # Legit arrest execution
-    stars = criminal_profile["wanted_stars"]
-    bounty = criminal_profile["bounty_pool"]
-    jail_minutes = min(MAX_ARREST_MUTE_MINUTES, stars * 15)
 
     from common.database import (
         add_to_abu_fund,
         add_user_global_balance,
         apply_regular_mute,
+        deduct_user_global_balance,
+        get_user_global_balance,
         record_user_transaction,
     )
+    from common.db_pool import db_transaction
 
-    # 1. Mute criminal
-    await apply_regular_mute(
-        criminal_id, board_id, jail_minutes * 60, reason=f"Арест дружинниками ({stars}★ розыска)"
-    )
+    async with db_transaction(db):
+        officer_items = await load_user_active_items(db, officer_id, board_id)
 
-    # 2. Split bounty payout
-    officer_payout = round(bounty * BOUNTY_OFFICER_SHARE, 2)
-    abu_burn = round(bounty * BOUNTY_ABU_SHARE, 2)
-
-    if officer_payout > 0:
-        await add_user_global_balance(db, officer_id, board_id, officer_payout)
-        await record_user_transaction(
-            db, officer_id, officer_payout, "bounty_reward", f"Награда за поимку преступника [{criminal_tag}] ({stars}★)"
+        # Authority inspection
+        has_druzhinnik = (
+            float(officer_items.get("badge_druzhinnik_expires", 0.0) or 0.0) > now
+            or bool(officer_items.get("badge_druzhinnik"))
         )
-    if abu_burn > 0:
-        await add_to_abu_fund(db, abu_burn, donor_id=criminal_id, reason=f"bounty_burn_{criminal_id}")
+        has_ksiva = int(officer_items.get("ksiva_polkovnik", 0) or 0) > 0
+        fake_raw = officer_items.get("fake_ksiva", 0)
+        has_fake = (int(fake_raw or 0) > 0) if not isinstance(fake_raw, bool) else fake_raw
 
-    # 3. Confiscate criminal inventory (lockpicks & zatochki)
-    criminal_items["lockpick"] = 0
-    criminal_items["knife"] = 0
-    criminal_items["knife_gun"] = False
-    criminal_items["zatochka"] = 0
-    criminal_items["shank"] = 0
+        if not (has_druzhinnik or has_ksiva or has_fake):
+            msg = (
+                f"🚫 <b>ТЫ КТО ТАКОЙ, ЧУХАН?!</b>\n"
+                f"У тебя нет ни жетона дружинника, ни ксивы полковника! Кого ты задерживать собрался?\n"
+                f"Пиздуй в <code>/shop</code> за жетоном или на <code>/darknet</code> за палёной ксивой!"
+            )
+            return False, msg, {"unauthorized": True}
 
-    # 4. Clear wanted status
-    clear_wanted_status(criminal_items)
+        criminal_items = await load_user_active_items(db, criminal_id, board_id)
+        criminal_profile = get_criminal_profile(criminal_items)
 
-    await save_user_active_items(db, criminal_id, board_id, criminal_items)
-    await sync_user_criminal_status(db, criminal_id, criminal_items)
-    await save_user_active_items(db, officer_id, board_id, officer_items)
-    await sync_user_criminal_status(db, officer_id, officer_items)
+        if criminal_profile["wanted_stars"] < 1:
+            msg = (
+                f"🕊️ <b>ЧИСТ ПЕРЕД ЗАКОНОМ!</b>\n"
+                f"У анона [<code>{criminal_tag}</code>] нет активных звёзд розыска (0★).\n"
+                f"Дружинникам запрещено вязать законопослушных сычей!"
+            )
+            return False, msg, {"not_wanted": True}
+
+        # Fake Ksiva backfire risk check (only if officer lacks legit authority)
+        is_using_fake = has_fake and not (has_druzhinnik or has_ksiva)
+        if is_using_fake:
+            # Consume 1 fake ksiva
+            if isinstance(officer_items.get("fake_ksiva"), int):
+                officer_items["fake_ksiva"] = max(0, officer_items["fake_ksiva"] - 1)
+            else:
+                officer_items["fake_ksiva"] = 0
+
+            if fake_roll is None:
+                fake_roll = random.random()
+
+            if fake_roll < FAKE_KSIVA_BACKFIRE_CHANCE:  # 35% BACKFIRE
+                # 1. Apply mute (nests cleanly via SAVEPOINT if same DB connection)
+                await apply_regular_mute(
+                    officer_id, board_id, FAKE_KSIVA_MUTE_SEC, reason="Попытка фальшивого ареста по палёной ксиве"
+                )
+
+                # 2. Fine caller and send ONLY actually deducted proceeds to Abu Yacht Fund
+                officer_bal = await get_user_global_balance(db, officer_id)
+                actual_fine = min(FAKE_KSIVA_FINE, max(0.0, officer_bal))
+                paid_fine = 0.0
+                if actual_fine > 0:
+                    ok_fine, _ = await deduct_user_global_balance(db, officer_id, board_id, actual_fine)
+                    if ok_fine:
+                        paid_fine = actual_fine
+                        await add_to_abu_fund(db, paid_fine, donor_id=officer_id, reason="fake_ksiva_fine")
+                        await record_user_transaction(
+                            db, officer_id, -paid_fine, "fake_ksiva_fine", "Штраф за использование палёной ксивы"
+                        )
+
+                # 3. Persist active_items
+                await save_user_active_items(db, officer_id, board_id, officer_items)
+
+                fine_line = (
+                    f"💸 Штраф: <b>{paid_fine:,.0f} ₪</b> списано в Фонд Яхты Абу!\n"
+                    if paid_fine > 0
+                    else "💸 Штраф: <b>0 ₪</b> (на балансе пусто, в фонд ничего не зачислено).\n"
+                )
+                backfire_text = (
+                    f"🚨 <b>ПАЛЁНАЯ КСИВА! Майор раскусил подделку!</b>\n"
+                    f"Анон [<code>{officer_tag}</code>] попытался задержать преступника по картонному удостоверению из перехода!\n"
+                    f"<i>«Ты кому эту туалетную бумагу суешь, щегол?! В дежурку его!»</i>\n\n"
+                    f"⚖️ <b>Приговор фальшивомонетчику:</b>\n"
+                    f"{fine_line}"
+                    f"🔇 Мут: <b>30 минут</b> на бутылке правосудия!\n"
+                    f"🪪 Палёная ксива изъята и публично сожжена!"
+                )
+                return False, backfire_text, {
+                    "backfire": True,
+                    "fine": paid_fine,
+                    "mute_sec": FAKE_KSIVA_MUTE_SEC,
+                }
+
+        # Legit arrest execution
+        stars = criminal_profile["wanted_stars"]
+        bounty = criminal_profile["bounty_pool"]
+        jail_minutes = min(MAX_ARREST_MUTE_MINUTES, stars * 15)
+
+        # 1. Mute criminal
+        await apply_regular_mute(
+            criminal_id, board_id, jail_minutes * 60, reason=f"Арест дружинниками ({stars}★ розыска)"
+        )
+
+        # 2. Split bounty payout
+        officer_payout = round(bounty * BOUNTY_OFFICER_SHARE, 2)
+        abu_burn = round(bounty * BOUNTY_ABU_SHARE, 2)
+
+        if officer_payout > 0:
+            await add_user_global_balance(db, officer_id, board_id, officer_payout)
+            await record_user_transaction(
+                db, officer_id, officer_payout, "bounty_reward", f"Награда за поимку преступника [{criminal_tag}] ({stars}★)"
+            )
+        if abu_burn > 0:
+            await add_to_abu_fund(db, abu_burn, donor_id=criminal_id, reason=f"bounty_burn_{criminal_id}")
+
+        # 3. Confiscate criminal inventory (lockpicks & zatochki)
+        criminal_items["lockpick"] = 0
+        criminal_items["knife"] = 0
+        criminal_items["knife_gun"] = False
+        criminal_items["zatochka"] = 0
+        criminal_items["shank"] = 0
+
+        # 4. Clear wanted status
+        clear_wanted_status(criminal_items)
+
+        await save_user_active_items(db, criminal_id, board_id, criminal_items)
+        await sync_user_criminal_status(db, criminal_id, criminal_items)
+        await save_user_active_items(db, officer_id, board_id, officer_items)
+        await sync_user_criminal_status(db, officer_id, officer_items)
 
     druzhina_phrase = random.choice(ARREST_DRUZHINA_PHRASES)
     arrest_msg = (
@@ -1689,7 +1825,7 @@ async def handle_darknet_item_buy(
     if not canonical_id or canonical_id not in DARKNET_CATALOG:
         return (
             False,
-            f"❌ Неизвестный товар Даркнета: <code>{item_id}</code>.\n"
+            f"❌ Неизвестный товар Даркнета: <code>{html.escape(str(item_id))}</code>.\n"
             f"Доступный ассортимент: <code>lockpick</code> (отмычка), <code>fake_ksiva</code> (палёная ксива), "
             f"<code>jammer</code> (глушилка), <code>master_key</code> (монтировка), <code>bribe_envelope</code> (взятка), "
             f"<code>chloroform</code> (хлороформ).",
@@ -1787,14 +1923,12 @@ async def handle_darknet_item_buy(
                 extra_note = f"\n⚖️ <b>Адвокат обжаловал арест: -{drop}★ розыска! Текущий уровень: {new_s}★.</b>"
                 if curr_stars >= 5 and new_s < 5:
                     extra_note += "\n🔓 <b>Банковские счета разблокированы!</b>"
-            # Снимаем арест в Mutes если был
+            # Снимаем арест в Mutes если был (внутри активной db_transaction, без raw commit)
             try:
                 await db.execute(
                     "DELETE FROM Mutes WHERE user_id = ? AND (mute_type = 'arrest' OR reason LIKE '%арест%' OR reason LIKE '%Арест%')",
                     (user_id,)
                 )
-                if hasattr(db, "commit"):
-                    await db.commit()
             except Exception:
                 pass
 
@@ -1829,6 +1963,11 @@ async def cmd_scout(message: types.Message, board_id: Optional[str] = None):
     if not board_id:
         board_id = getattr(message, "board_id", None) or "b"
 
+    from common.db_pool import get_pool
+    db = await get_pool()
+    if await _is_criminal_caller_blocked(db, message, user_id, board_id):
+        return
+
     target_id = await safe_resolve_target(message)
     if not target_id:
         await message.answer(
@@ -1844,9 +1983,6 @@ async def cmd_scout(message: types.Message, board_id: Optional[str] = None):
             parse_mode="HTML",
         )
         return
-
-    from common.db_pool import get_pool
-    db = await get_pool()
 
     _, report, _ = await execute_scout(db, user_id, target_id, board_id)
     await message.answer(report, parse_mode="HTML")
@@ -1864,6 +2000,11 @@ async def cmd_pickpocket(message: types.Message, board_id: Optional[str] = None)
     if not board_id:
         board_id = getattr(message, "board_id", None) or "b"
 
+    from common.db_pool import get_pool
+    db = await get_pool()
+    if await _is_criminal_caller_blocked(db, message, user_id, board_id):
+        return
+
     target_id = await safe_resolve_target(message)
     if not target_id:
         await message.answer(
@@ -1879,9 +2020,6 @@ async def cmd_pickpocket(message: types.Message, board_id: Optional[str] = None)
             parse_mode="HTML",
         )
         return
-
-    from common.db_pool import get_pool
-    db = await get_pool()
 
     is_success, reply_text, meta = await execute_pickpocket(db, user_id, target_id, board_id)
 
@@ -1944,6 +2082,11 @@ async def cmd_arrest(message: types.Message, board_id: Optional[str] = None):
     if not board_id:
         board_id = getattr(message, "board_id", None) or "b"
 
+    from common.db_pool import get_pool
+    db = await get_pool()
+    if await _is_criminal_caller_blocked(db, message, user_id, board_id):
+        return
+
     target_id = await safe_resolve_target(message)
     if not target_id:
         await message.answer(
@@ -1959,9 +2102,6 @@ async def cmd_arrest(message: types.Message, board_id: Optional[str] = None):
             parse_mode="HTML",
         )
         return
-
-    from common.db_pool import get_pool
-    db = await get_pool()
 
     ok_arrest, result_text, res_arrest = await execute_arrest(db, user_id, target_id, board_id)
     await message.answer(result_text, parse_mode="HTML")
@@ -2086,20 +2226,21 @@ async def cmd_darknet(message: types.Message, board_id: Optional[str] = None):
     if not board_id:
         board_id = getattr(message, "board_id", None) or "b"
 
+    from common.db_pool import get_pool
+    db = await get_pool()
+    if await _is_criminal_caller_blocked(db, message, user_id, board_id):
+        return
+
     raw_text = getattr(message, "text", None) or getattr(message, "caption", None) or ""
     parts = raw_text.strip().split()
     if len(parts) >= 2:
         arg_start = 2 if parts[1].lower() in ("buy", "купить", "взять", "заказать", "приобрести") else 1
         query_item = " ".join(parts[arg_start:]).strip()
         if query_item:
-            from common.db_pool import get_pool
-            db = await get_pool()
             _, reply_text, _ = await handle_darknet_item_buy(db, user_id, board_id, query_item)
             await message.answer(reply_text, parse_mode="HTML")
             return
 
-    from common.db_pool import get_pool
-    db = await get_pool()
     from common.database import get_user_global_balance
     bal = await get_user_global_balance(db, user_id)
     items = await load_user_active_items(db, user_id, board_id)
@@ -2370,6 +2511,11 @@ async def cmd_buy_darknet(message: types.Message, board_id: Optional[str] = None
     if not board_id:
         board_id = getattr(message, "board_id", None) or "b"
 
+    from common.db_pool import get_pool
+    db = await get_pool()
+    if await _is_criminal_caller_blocked(db, message, user_id, board_id):
+        return
+
     parts = message.text.strip().split() if message.text else []
     if len(parts) < 2:
         help_msg = (
@@ -2396,9 +2542,6 @@ async def cmd_buy_darknet(message: types.Message, board_id: Optional[str] = None
         return
 
     raw_item = " ".join(parts[1:]).strip()
-    from common.db_pool import get_pool
-    db = await get_pool()
-
     _, reply_text, _ = await handle_darknet_item_buy(db, user_id, board_id, raw_item)
     await message.answer(reply_text, parse_mode="HTML")
 
@@ -2421,144 +2564,146 @@ async def execute_bribe_cop(
     3) Прямую оплату наличными шекелями (динамический прайс), предотвращая софтлок при заблокированном банке.
     4) Синхронизацию статуса розыска по всем бордам в Users.
     """
-    user_items = await load_user_active_items(db, user_id, board_id)
-    profile = get_criminal_profile(user_items)
-    stars = profile["wanted_stars"]
-
-    envelopes = int(user_items.get("bribe_envelope", 0) or 0)
-    shop_bribes = int(user_items.get("bribe", 0) or 0)
-
     from common.database import (
         get_user_global_balance,
         deduct_user_global_balance,
         record_user_transaction,
         add_to_abu_fund,
     )
-    balance = await get_user_global_balance(db, user_id)
+    from common.db_pool import db_transaction
 
-    if stars < 1:
-        msg = (
-            "🕊️ <b>ЧИСТ ПЕРЕД ЗАКОНОМ!</b>\n"
-            "У тебя нет активных звёзд розыска (0★)! Некому и незачем совать взятку."
-        )
-        return False, msg, {"not_wanted": True}
+    async with db_transaction(db):
+        user_items = await load_user_active_items(db, user_id, board_id)
+        profile = get_criminal_profile(user_items)
+        stars = profile["wanted_stars"]
 
-    stars_to_clear = stars if clear_all else 1
+        envelopes = int(user_items.get("bribe_envelope", 0) or 0)
+        shop_bribes = int(user_items.get("bribe", 0) or 0)
+        balance = await get_user_global_balance(db, user_id)
 
-    payment_method = None
-    cost_paid = 0.0
-
-    if envelopes >= 1:
-        # Приоритет 1: Конверт со взяткой
-        if clear_all:
-            envelopes_used = min(envelopes, stars_to_clear)
-            user_items["bribe_envelope"] = envelopes - envelopes_used
-            stars_to_clear = envelopes_used
-            fluff = f"Майор сгреб {envelopes_used} конвертов со взяткой и пустил уголовные дела под шредер!"
-            payment_info = f"✉️ Использовано конвертов со взяткой: <b>{envelopes_used} шт.</b> (осталось: <b>{user_items['bribe_envelope']}</b>)"
-        else:
-            user_items["bribe_envelope"] = envelopes - 1
-            fluff = "Майор ловким движением руки смахнул пухлый конверт в ящик стола и «случайно» пролил кофе на твое уголовное дело!"
-            payment_info = f"✉️ Использован 1 конверт со взяткой (осталось: <b>{user_items['bribe_envelope']}</b>)"
-        payment_method = "bribe_envelope"
-
-    elif shop_bribes >= 1:
-        # Приоритет 2: Магазинная индульгенция из /shop
-        if clear_all:
-            bribes_used = min(shop_bribes, stars_to_clear)
-            user_items["bribe"] = shop_bribes - bribes_used
-            stars_to_clear = bribes_used
-            fluff = f"Следователь скептически повертел в руках магазинные индульгенции ({bribes_used} шт.): <i>«Ладно, на первый раз сойдёт, сыч!»</i>"
-            payment_info = f"📜 Использовано магазинных индульгенций: <b>{bribes_used} шт.</b> (осталось: <b>{user_items['bribe']}</b>)"
-        else:
-            user_items["bribe"] = shop_bribes - 1
-            fluff = "Следователь скептически повертел в руках простую магазинную индульгенцию: <i>«Ладно, на первый раз сойдёт, сыч!»</i>"
-            payment_info = f"📜 Использована магазинная индульгенция (осталось: <b>{user_items['bribe']}</b>)"
-        payment_method = "shop_bribe"
-
-    else:
-        # Приоритет 3: Прямая оплата шекелями (скидка 10% за опт при /bribe_cop all или >1★)
-        price_per_star = get_darknet_item_price("bribe_envelope", balance)
-        total_cost = float(price_per_star * stars_to_clear)
-        if clear_all or stars_to_clear > 1:
-            total_cost = round(total_cost * 0.90, 2)  # Скидка 10% за оптовый сброс
-
-        bank_withdrawn_sum = 0.0
-        used_deposits = []
-        if balance < total_cost:
-            # Спец-исключение для снятия блокировки: списание из депозитов Банка Абу (ликвидация deadlock)
-            try:
-                from bank_engine import get_user_bank_summary, withdraw_bank_deposit
-                _, _, deposits = await get_user_bank_summary(db, user_id)
-                active_deps = [d for d in deposits if d.get("status") == "active"]
-                # Сначала используем разблокированные, затем остальные
-                active_deps.sort(key=lambda d: 0 if not d.get("is_locked") else 1)
-                needed = total_cost - balance
-
-                for dep in active_deps:
-                    if bank_withdrawn_sum >= needed:
-                        break
-                    ok_wd, payout, princ, interest, fee, is_def, err = await withdraw_bank_deposit(
-                        db, dep["id"], user_id, board_id, force_early=True, allow_bribe_bypass=True
-                    )
-                    if ok_wd and payout > 0:
-                        bank_withdrawn_sum += payout
-                        used_deposits.append(dep["id"])
-
-                if bank_withdrawn_sum > 0:
-                    balance = await get_user_global_balance(db, user_id)
-            except Exception as e:
-                logger.warning(f"Failed to withdraw from bank for bribe: {e}")
-
-        if balance < total_cost:
-            missing = total_cost - balance
+        if stars < 1:
             msg = (
-                "✉️ <b>НЕТ КОНВЕРТА С ВЗЯТКОЙ!</b>\n"
-                "У тебя нет конверта для следователя, а шекелей в кошельке и на счетах Банка не хватает!\n"
-                f"Майор требует за закрытие дела: <b>{total_cost:,.0f} ₪</b>.\n"
-                f"💵 Твой баланс: <code>{balance:,.2f} ₪</code>.\n"
-                f"❗ Не хватает: <b>{missing:,.2f} ₪</b>.\n\n"
-                "💡 <i>Как решить проблему:</i>\n"
-                "• Заработай шекели на сменах: <code>/work</code>\n"
-                "• Нанять адвоката для апелляции: <code>/lawyer</code>\n"
-                "• Сменить документы: <code>/fake_passport</code> или в <code>/darknet</code>\n"
-                "• Сдаться с повинной и отсидеть короткий срок: <code>/surrender</code>\n"
-                "• Или подождать 30 минут — звёзды розыска спадают автоматически по таймеру!"
+                "🕊️ <b>ЧИСТ ПЕРЕД ЗАКОНОМ!</b>\n"
+                "У тебя нет активных звёзд розыска (0★)! Некому и незачем совать взятку."
             )
-            return False, msg, {"no_envelope": True, "insufficient_funds": True, "required": total_cost, "balance": balance, "missing": missing}
+            return False, msg, {"not_wanted": True}
 
-        ok_ded, _ = await deduct_user_global_balance(db, user_id, board_id, total_cost)
-        if not ok_ded:
-            return False, "❌ Ошибка списания средств на взятку следователю.", {}
+        stars_to_clear = stars if clear_all else 1
 
-        cost_paid = total_cost
-        payment_method = "shekels_bank" if bank_withdrawn_sum > 0 else "shekels"
-        if bank_withdrawn_sum > 0:
-            fluff = f"Майор провёл безналичный транзит со счёта Банка Абу (вклады #{', #'.join(map(str, used_deposits))}) на сумму <b>{total_cost:,.0f} ₪</b> и сжёг постановление!"
-            payment_info = f"🏦 Оплачено через транзитный счёт Банка Абу: <b>{total_cost:,.0f} ₪</b> (сняты арестованные средства)"
+        payment_method = None
+        cost_paid = 0.0
+
+        if envelopes >= 1:
+            # Приоритет 1: Конверт со взяткой
+            if clear_all:
+                envelopes_used = min(envelopes, stars_to_clear)
+                user_items["bribe_envelope"] = envelopes - envelopes_used
+                stars_to_clear = envelopes_used
+                fluff = f"Майор сгреб {envelopes_used} конвертов со взяткой и пустил уголовные дела под шредер!"
+                payment_info = f"✉️ Использовано конвертов со взяткой: <b>{envelopes_used} шт.</b> (осталось: <b>{user_items['bribe_envelope']}</b>)"
+            else:
+                user_items["bribe_envelope"] = envelopes - 1
+                fluff = "Майор ловким движением руки смахнул пухлый конверт в ящик стола и «случайно» пролил кофе на твое уголовное дело!"
+                payment_info = f"✉️ Использован 1 конверт со взяткой (осталось: <b>{user_items['bribe_envelope']}</b>)"
+            payment_method = "bribe_envelope"
+
+        elif shop_bribes >= 1:
+            # Приоритет 2: Магазинная индульгенция из /shop
+            if clear_all:
+                bribes_used = min(shop_bribes, stars_to_clear)
+                user_items["bribe"] = shop_bribes - bribes_used
+                stars_to_clear = bribes_used
+                fluff = f"Следователь скептически повертел в руках магазинные индульгенции ({bribes_used} шт.): <i>«Ладно, на первый раз сойдёт, сыч!»</i>"
+                payment_info = f"📜 Использовано магазинных индульгенций: <b>{bribes_used} шт.</b> (осталось: <b>{user_items['bribe']}</b>)"
+            else:
+                user_items["bribe"] = shop_bribes - 1
+                fluff = "Следователь скептически повертел в руках простую магазинную индульгенцию: <i>«Ладно, на первый раз сойдёт, сыч!»</i>"
+                payment_info = f"📜 Использована магазинная индульгенция (осталось: <b>{user_items['bribe']}</b>)"
+            payment_method = "shop_bribe"
+
         else:
-            fluff = f"Майор пересчитал пачку хрустящих купюр (<b>{total_cost:,.0f} ₪</b>) под столом, удовлетворённо крякнул и сжёг протокол!"
-            discount_note = " <i>(с учетом оптовой скидки 10%)</i>" if (clear_all or stars_to_clear > 1) else ""
-            payment_info = f"💵 Оплачено шекелями: <b>{total_cost:,.0f} ₪</b>{discount_note} (списано из кошелька)"
+            # Приоритет 3: Прямая оплата шекелями (скидка 10% за опт при /bribe_cop all или >1★)
+            price_per_star = get_darknet_item_price("bribe_envelope", balance)
+            total_cost = float(price_per_star * stars_to_clear)
+            if clear_all or stars_to_clear > 1:
+                total_cost = round(total_cost * 0.90, 2)  # Скидка 10% за оптовый сброс
 
-        # Откат 50% в Фонд Яхты Абу
-        abu_kickback = round(total_cost * 0.50, 2)
-        await add_to_abu_fund(db, abu_kickback, donor_id=user_id, reason="bribe_cop_kickback")
-        await record_user_transaction(
-            db, user_id, -total_cost, "bribe_cop", f"Дача взятки следователю: -{stars_to_clear}★ (осталось {max(0, stars - stars_to_clear)}★)"
-        )
+            bank_withdrawn_sum = 0.0
+            used_deposits = []
+            if balance < total_cost:
+                # Спец-исключение для снятия блокировки: списание из депозитов Банка Абу (ликвидация deadlock)
+                try:
+                    from bank_engine import get_user_bank_summary, withdraw_bank_deposit
+                    _, _, deposits = await get_user_bank_summary(db, user_id)
+                    active_deps = [d for d in deposits if d.get("status") == "active"]
+                    # Сначала используем разблокированные, затем остальные
+                    active_deps.sort(key=lambda d: 0 if not d.get("is_locked") else 1)
+                    needed = total_cost - balance
 
-    new_stars = max(0, stars - stars_to_clear)
-    curr_bounty = profile["bounty_pool"]
-    new_bounty = 0.0 if new_stars == 0 else max(0.0, round(curr_bounty - (BOUNTY_PER_STAR * stars_to_clear), 2))
+                    for dep in active_deps:
+                        if bank_withdrawn_sum >= needed:
+                            break
+                        ok_wd, payout, princ, interest, fee, is_def, err = await withdraw_bank_deposit(
+                            db, dep["id"], user_id, board_id, force_early=True, allow_bribe_bypass=True
+                        )
+                        if ok_wd and payout > 0:
+                            bank_withdrawn_sum += payout
+                            used_deposits.append(dep["id"])
 
-    user_items["wanted_stars"] = new_stars
-    user_items["bounty_pool"] = new_bounty
-    user_items["bounty"] = new_bounty
+                    if bank_withdrawn_sum > 0:
+                        balance = await get_user_global_balance(db, user_id)
+                except Exception as e:
+                    logger.warning(f"Failed to withdraw from bank for bribe: {e}")
 
-    # Кросс-бордовая атомарная синхронизация по всем строкам Users
-    await sync_user_criminal_status(db, user_id, user_items)
-    await save_user_active_items(db, user_id, board_id, user_items)
+            if balance < total_cost:
+                missing = total_cost - balance
+                msg = (
+                    "✉️ <b>НЕТ КОНВЕРТА С ВЗЯТКОЙ!</b>\n"
+                    "У тебя нет конверта для следователя, а шекелей в кошельке и на счетах Банка не хватает!\n"
+                    f"Майор требует за закрытие дела: <b>{total_cost:,.0f} ₪</b>.\n"
+                    f"💵 Твой баланс: <code>{balance:,.2f} ₪</code>.\n"
+                    f"❗ Не хватает: <b>{missing:,.2f} ₪</b>.\n\n"
+                    "💡 <i>Как решить проблему:</i>\n"
+                    "• Заработай шекели на сменах: <code>/work</code>\n"
+                    "• Нанять адвоката для апелляции: <code>/lawyer</code>\n"
+                    "• Сменить документы: <code>/fake_passport</code> или в <code>/darknet</code>\n"
+                    "• Сдаться с повинной и отсидеть короткий срок: <code>/surrender</code>\n"
+                    "• Или подождать 30 минут — звёзды розыска спадают автоматически по таймеру!"
+                )
+                return False, msg, {"no_envelope": True, "insufficient_funds": True, "required": total_cost, "balance": balance, "missing": missing}
+
+            ok_ded, _ = await deduct_user_global_balance(db, user_id, board_id, total_cost)
+            if not ok_ded:
+                return False, "❌ Ошибка списания средств на взятку следователю.", {}
+
+            cost_paid = total_cost
+            payment_method = "shekels_bank" if bank_withdrawn_sum > 0 else "shekels"
+            if bank_withdrawn_sum > 0:
+                fluff = f"Майор провёл безналичный транзит со счёта Банка Абу (вклады #{', #'.join(map(str, used_deposits))}) на сумму <b>{total_cost:,.0f} ₪</b> и сжёг постановление!"
+                payment_info = f"🏦 Оплачено через транзитный счёт Банка Абу: <b>{total_cost:,.0f} ₪</b> (сняты арестованные средства)"
+            else:
+                fluff = f"Майор пересчитал пачку хрустящих купюр (<b>{total_cost:,.0f} ₪</b>) под столом, удовлетворённо крякнул и сжёг протокол!"
+                discount_note = " <i>(с учетом оптовой скидки 10%)</i>" if (clear_all or stars_to_clear > 1) else ""
+                payment_info = f"💵 Оплачено шекелями: <b>{total_cost:,.0f} ₪</b>{discount_note} (списано из кошелька)"
+
+            # Откат 50% в Фонд Яхты Абу
+            abu_kickback = round(total_cost * 0.50, 2)
+            await add_to_abu_fund(db, abu_kickback, donor_id=user_id, reason="bribe_cop_kickback")
+            await record_user_transaction(
+                db, user_id, -total_cost, "bribe_cop", f"Дача взятки следователю: -{stars_to_clear}★ (осталось {max(0, stars - stars_to_clear)}★)"
+            )
+
+        new_stars = max(0, stars - stars_to_clear)
+        curr_bounty = profile["bounty_pool"]
+        new_bounty = 0.0 if new_stars == 0 else max(0.0, round(curr_bounty - (BOUNTY_PER_STAR * stars_to_clear), 2))
+
+        user_items["wanted_stars"] = new_stars
+        user_items["bounty_pool"] = new_bounty
+        user_items["bounty"] = new_bounty
+
+        # Кросс-бордовая атомарная синхронизация по всем строкам Users
+        await sync_user_criminal_status(db, user_id, user_items)
+        await save_user_active_items(db, user_id, board_id, user_items)
 
     bank_unlock_text = ""
     if stars >= 5 and new_stars < 5:
@@ -2618,12 +2763,14 @@ async def cmd_bribe_cop(message: types.Message, board_id: Optional[str] = None):
     if not board_id:
         board_id = getattr(message, "board_id", None) or "b"
 
+    from common.db_pool import get_pool
+    db = await get_pool()
+    if await _is_criminal_caller_blocked(db, message, user_id, board_id, allow_arrest_escape=True):
+        return
+
     raw_text = getattr(message, "text", None) or getattr(message, "caption", None) or ""
     parts = raw_text.strip().split()
     clear_all = len(parts) >= 2 and parts[1].lower() in ("all", "все", "всё", "полностью", "clear")
-
-    from common.db_pool import get_pool
-    db = await get_pool()
 
     _, reply_text, _ = await execute_bribe_cop(db, user_id, board_id, clear_all=clear_all)
     await message.answer(reply_text, parse_mode="HTML")
@@ -2722,9 +2869,9 @@ async def format_jail_board(db: Any, caller_id: Optional[int] = None) -> str:
 
     if caller_jail:
         rem_m = int(max(1, (caller_jail[0] - now_ts) // 60))
-        reason = caller_jail[1] or "Без статьи"
+        reason = html.escape(str(caller_jail[1] or "Без статьи")[:40])
         lines.append("⚠️ <b>ТЫ НАХОДИШЬСЯ ПОД АРЕСТОМ!</b>")
-        lines.append(f"⏳ Срок: <b>{rem_m} мин.</b> | Статья: <i>{reason[:40]}</i>")
+        lines.append(f"⏳ Срок: <b>{rem_m} мин.</b> | Статья: <i>{reason}</i>")
         lines.append("🕊️ Досрочный размут: <code>/bribe</code> (индульгенция).\n")
 
     if not inmates:
@@ -2734,7 +2881,7 @@ async def format_jail_board(db: Any, caller_id: Optional[int] = None) -> str:
         for idx, (i_id, exp_at, r_text) in enumerate(inmates, 1):
             i_tag = format_anon_id(i_id)
             rem_m = int(max(1, (exp_at - now_ts) // 60))
-            clean_reason = (r_text or "Без статьи")[:30]
+            clean_reason = html.escape(str(r_text or "Без статьи")[:30])
             lines.append(f"<b>{idx}.</b> [<code>{i_tag}</code>] — <b>{rem_m} мин.</b> (<i>{clean_reason}</i>)")
 
     lines.append("\n👮 <i>Посадить преступника в КПЗ: <code>/arrest</code> [Reply].</i>")
@@ -2840,6 +2987,11 @@ async def cmd_chloroform(message: types.Message, board_id: Optional[str] = None)
     if not board_id:
         board_id = getattr(message, "board_id", None) or "b"
 
+    from common.db_pool import get_pool
+    db = await get_pool()
+    if await _is_criminal_caller_blocked(db, message, user_id, board_id):
+        return
+
     target_id = await safe_resolve_target(message)
     if not target_id:
         await message.answer(
@@ -2848,9 +3000,6 @@ async def cmd_chloroform(message: types.Message, board_id: Optional[str] = None)
             parse_mode="HTML",
         )
         return
-
-    from common.db_pool import get_pool
-    db = await get_pool()
 
     ok_chlor, reply_text, _ = await execute_chloroform(db, user_id, target_id, board_id)
     await message.answer(reply_text, parse_mode="HTML")
@@ -2894,6 +3043,8 @@ async def cmd_fake_passport(message: types.Message, board_id: Optional[str] = No
 
     from common.db_pool import get_pool
     db = await get_pool()
+    if await _is_criminal_caller_blocked(db, message, user_id, board_id, allow_arrest_escape=True):
+        return
 
     items = await load_user_active_items(db, user_id, board_id)
     pass_cnt = int(items.get("fake_passport", 0) or 0)
@@ -2942,32 +3093,33 @@ async def cmd_lawyer(message: types.Message, board_id: Optional[str] = None):
     if not board_id:
         board_id = getattr(message, "board_id", None) or "b"
 
-    from common.db_pool import get_pool
+    from common.db_pool import db_transaction, get_pool
     db = await get_pool()
+    if await _is_criminal_caller_blocked(db, message, user_id, board_id, allow_arrest_escape=True):
+        return
 
     items = await load_user_active_items(db, user_id, board_id)
     lawyer_cnt = int(items.get("lawyer", 0) or 0)
     stars = int(items.get("wanted_stars", 0) or 0)
 
     if lawyer_cnt >= 1:
-        items["lawyer"] = lawyer_cnt - 1
-        stars_dropped = min(3, stars)
-        new_stars = max(0, stars - stars_dropped)
-        curr_bounty = float(items.get("bounty_pool") or 0.0)
-        new_bounty = max(0.0, round(curr_bounty * (new_stars / stars), 2)) if stars > 0 and new_stars > 0 else 0.0
-        items["wanted_stars"] = new_stars
-        items["bounty_pool"] = new_bounty
-        items["bounty"] = new_bounty
-        await sync_user_criminal_status(db, user_id, items)
-        await save_user_active_items(db, user_id, board_id, items)
+        async with db_transaction(db):
+            items["lawyer"] = lawyer_cnt - 1
+            stars_dropped = min(3, stars)
+            new_stars = max(0, stars - stars_dropped)
+            curr_bounty = float(items.get("bounty_pool") or 0.0)
+            new_bounty = max(0.0, round(curr_bounty * (new_stars / stars), 2)) if stars > 0 and new_stars > 0 else 0.0
+            items["wanted_stars"] = new_stars
+            items["bounty_pool"] = new_bounty
+            items["bounty"] = new_bounty
+            await sync_user_criminal_status(db, user_id, items)
+            await save_user_active_items(db, user_id, board_id, items)
 
-        # Снимаем арест в Mutes, если был
-        try:
-            await db.execute("DELETE FROM Mutes WHERE user_id = ? AND reason LIKE '%Арест%'", (user_id,))
-            if hasattr(db, "commit"):
-                await db.commit()
-        except Exception:
-            pass
+            # Снимаем арест в Mutes, если был
+            try:
+                await db.execute("DELETE FROM Mutes WHERE user_id = ? AND reason LIKE '%Арест%'", (user_id,))
+            except Exception:
+                pass
 
         unlock_msg = "\n🔓 <b>Банковские счета и переводы разблокированы!</b>" if (stars >= 5 and new_stars < 5) else ""
         await message.answer(
@@ -3008,8 +3160,10 @@ async def cmd_surrender(message: types.Message, board_id: Optional[str] = None):
     if not board_id:
         board_id = getattr(message, "board_id", None) or "b"
 
-    from common.db_pool import get_pool
+    from common.db_pool import db_transaction, get_pool
     db = await get_pool()
+    if await _is_criminal_caller_blocked(db, message, user_id, board_id, allow_arrest_escape=True):
+        return
 
     items = await load_user_active_items(db, user_id, board_id)
     stars = int(items.get("wanted_stars", 0) or 0)
@@ -3019,25 +3173,42 @@ async def cmd_surrender(message: types.Message, board_id: Optional[str] = None):
         return
 
     jail_minutes = min(45, max(10, stars * 10))
-    clear_wanted_status(items)
-    await sync_user_criminal_status(db, user_id, items)
-    await save_user_active_items(db, user_id, board_id, items)
-
-    # Ставим мут ареста
     now = time.time()
     exp_ts = now + (jail_minutes * 60)
-    try:
-        await db.execute(
-            """
-            INSERT OR REPLACE INTO Mutes (user_id, board_id, mute_type, expires_at, reason)
-            VALUES (?, ?, 'arrest', ?, ?)
-            """,
-            (user_id, board_id, exp_ts, f"Арест дружинниками (явка с повинной, было {stars}★)")
-        )
-        if hasattr(db, "commit"):
-            await db.commit()
-    except Exception as e:
-        logger.warning(f"Error setting surrender mute: {e}")
+    reason_text = f"Арест дружинниками (явка с повинной, было {stars}★)"
+
+    async with db_transaction(db):
+        clear_wanted_status(items)
+        await sync_user_criminal_status(db, user_id, items)
+        await save_user_active_items(db, user_id, board_id, items)
+
+        # Ставим мут ареста без дубликатов (thread_id='' для PK в Mutes + DELETE старого arrest)
+        try:
+            await db.execute(
+                "DELETE FROM Mutes WHERE user_id = ? AND board_id = ? AND mute_type = 'arrest'",
+                (user_id, board_id),
+            )
+            try:
+                await db.execute(
+                    """
+                    INSERT OR REPLACE INTO Mutes (user_id, board_id, mute_type, thread_id, expires_at, reason)
+                    VALUES (?, ?, 'arrest', '', ?, ?)
+                    """,
+                    (user_id, board_id, exp_ts, reason_text),
+                )
+            except Exception as col_err:
+                if "no column named thread_id" in str(col_err).lower():
+                    await db.execute(
+                        """
+                        INSERT OR REPLACE INTO Mutes (user_id, board_id, mute_type, expires_at, reason)
+                        VALUES (?, ?, 'arrest', ?, ?)
+                        """,
+                        (user_id, board_id, exp_ts, reason_text),
+                    )
+                else:
+                    raise
+        except Exception as e:
+            logger.warning(f"Error setting surrender mute: {e}")
 
     await message.answer(
         f"🏛️ <b>ЯВКА С ПОВИННОЙ ОФОРМЛЕНА!</b>\n\n"

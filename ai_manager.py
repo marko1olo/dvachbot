@@ -1280,7 +1280,7 @@ def extract_music_metadata(message: Message) -> dict:
 
         dur = getattr(audio, 'duration', 0)
         try:
-            duration = int(dur) if isinstance(dur, (int, float)) or (isinstance(dur, str) and dur.isdigit()) else 0
+            duration = int(dur) if isinstance(dur, (int, float)) or (isinstance(dur, str) and dur.isascii() and dur.isdecimal()) else 0
         except Exception:
             duration = 0
 

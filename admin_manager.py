@@ -311,9 +311,9 @@ async def cmd_reactions(message: types.Message, board_id: str | None, stream: st
         return
     lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
     if not message.reply_to_message:
-        if lang == 'en': msg = "Reply to a message to use this: <code>/sdel</code>"
-        elif lang == 'jp': msg = "返信して使ってください: <code>/sdel</code>"
-        else: msg = "⚠️ Ответьте на сообщение, которое хотите тихо удалить: <code>/sdel</code>"
+        if lang == 'en': msg = "Reply to a message to use this: <code>/reactions</code>"
+        elif lang == 'jp': msg = "返信して使ってください: <code>/reactions</code>"
+        else: msg = "⚠️ Ответьте на сообщение, чтобы посмотреть реакции: <code>/reactions</code>"
         await message.answer(msg, parse_mode="HTML")
         try: await message.delete()
         except TelegramBadRequest: pass
@@ -1031,7 +1031,7 @@ async def cmd_wipe(message: types.Message, board_id: str | None, stream: str = '
         if command_args: duration_str = command_args[0]
     elif command_args:
         raw_target = command_args[0].lstrip('#').strip()
-        if raw_target.isdigit():
+        if raw_target.isascii() and raw_target.isdecimal():
             val = int(raw_target)
             db_p = await get_post_by_num(val)
             if db_p and 'author_id' in db_p:
@@ -1055,24 +1055,15 @@ async def cmd_wipe(message: types.Message, board_id: str | None, stream: str = '
     duration_str = duration_str.lower().replace(" ", "")
     if duration_str in ["all", "все", "всё", "весь"]:
         minutes = 525600  # 1 year
-    elif duration_str.endswith("m") and duration_str[:-1].isdigit():
+    elif duration_str.endswith("m") and duration_str[:-1].isascii() and duration_str[:-1].isdecimal():
         minutes = int(duration_str[:-1])
-    elif duration_str.endswith("h") and duration_str[:-1].isdigit():
+    elif duration_str.endswith("h") and duration_str[:-1].isascii() and duration_str[:-1].isdecimal():
         minutes = int(duration_str[:-1]) * 60
-    elif duration_str.endswith("d") and duration_str[:-1].isdigit():
+    elif duration_str.endswith("d") and duration_str[:-1].isascii() and duration_str[:-1].isdecimal():
         minutes = int(duration_str[:-1]) * 60 * 24
     else:
         try: minutes = int(duration_str)
         except Exception: minutes = 60
-
-    # A PRIORI SHADOWMUTE: give shadowmute for at least 1 hour (3600 seconds) with reason='wipe'
-    smute_seconds = max(3600, minutes * 60)
-    try:
-        from common.database import update_shadow_mute
-        await update_shadow_mute(user_id=target_id, board_id=board_id, duration_seconds=smute_seconds, reason='wipe')
-        await log_global_event('bot', f"👻 WIPE SHADOWMUTE: Автору {target_id} выдан шедоумут на {smute_seconds}с на /{board_id}/ (авто при /wipe)")
-    except Exception as e:
-        print(f"⚠️ Failed to apply a priori shadowmute on wipe: {e}")
 
     anon_name = generate_anon_name(target_id)
     time_label = f"{minutes} минут" if minutes < 60 else (f"{minutes//60}ч" if minutes < 1440 else (f"{minutes//1440}д" if minutes < 500000 else "за ВСЁ время"))
@@ -1082,7 +1073,7 @@ async def cmd_wipe(message: types.Message, board_id: str | None, stream: str = '
             InlineKeyboardButton(text="❌ Отмена", callback_data="admin_action:cancel:0:0:0")
         ]
     ])
-    await message.answer(f"⚠️ Вы уверены, что хотите вайпнуть посты <b>{anon_name}</b> (Анон-ID: <code>[{get_anon_id(target_id)}]</code>) на /{board_id}/ {time_label}?\n<i>(Автору уже выдан теневой мут на 1ч)</i>", parse_mode="HTML", reply_markup=kb)
+    await message.answer(f"⚠️ Вы уверены, что хотите вайпнуть посты <b>{anon_name}</b> (Анон-ID: <code>[{get_anon_id(target_id)}]</code>) на /{board_id}/ {time_label}?\n<i>(После подтверждения автору будет выдан теневой мут минимум на 1ч)</i>", parse_mode="HTML", reply_markup=kb)
     try: await message.delete()
     except Exception: pass
 
@@ -1143,7 +1134,7 @@ async def on_admin_action(callback: types.CallbackQuery):
         await callback.answer("Баним...")
         await execute_ban(callback.bot, callback.message, target_id, board_id, admin_id)
     elif action == "wipe":
-        if len(parts) < 5 or not parts[4].isdigit():
+        if len(parts) < 5 or not (parts[4].isascii() and parts[4].isdecimal()):
             await callback.answer("Ошибка: не указано время вайпа")
             return
         minutes = int(parts[4])
@@ -1877,7 +1868,8 @@ async def cmd_del(message: types.Message, board_id: str | None, stream: str = 'r
         err = "Post not found." if lang == 'en' else               ("投稿が見つかりません。" if lang == 'jp' else                "Не нашёл этот пост (возможно, он слишком старый или удалён).")
         await message.answer(err)
         return
-    if is_janitor:
+    deleted_count = await delete_single_post(post_num, message.bot)
+    if is_janitor and deleted_count > 0:
         import json
         if not db:
             db = await get_pool()
@@ -1895,7 +1887,6 @@ async def cmd_del(message: types.Message, board_id: str | None, stream: str = 'r
             )
             await sync_janitor_state(db, user_id, active_items)
             await db.commit()
-    deleted_count = await delete_single_post(post_num, message.bot)
     role_str = "Админ" if admin_status else "Дворник"
     await log_global_event('bot', f"🗑️ DEL: {role_str} {user_id} удалил пост #{post_num} на /{board_id}/ (и {deleted_count} копий)")
     if is_janitor and deleted_count > 0:
@@ -1974,6 +1965,9 @@ async def process_admin_menu(callback: types.CallbackQuery, board_id: str | None
         is_lockdown = b_data.get('lockdown', False)
         # toggle it
         new_val = not is_lockdown
+        for _bd in board_data.values():
+            if isinstance(_bd, dict):
+                _bd['lockdown'] = new_val
         b_data['lockdown'] = new_val
         await set_system_setting('lockdown_enabled', "true" if new_val else "false")
 
@@ -2043,7 +2037,6 @@ def _build_archive_status_keyboard(status_data: dict, board_id: str) -> InlineKe
 
 
 @archive_admin_router.message(Command("archive"))
-@router.message(Command("archive"))
 async def cmd_archive_manage(message: types.Message, board_id: str | None, stream: str = 'ru'):
     from common.config import ADMIN_IDS, ARCHIVE_CHANNEL_ROLES
     from archive_manager import (
@@ -2170,7 +2163,7 @@ async def cmd_archive_manage(message: types.Message, board_id: str | None, strea
 
     if sub in ("wipe_post", "wipe"):
         target_pnum = None
-        if len(args) >= 3 and args[2].lstrip("#").isdigit():
+        if len(args) >= 3 and args[2].lstrip("#").isascii() and args[2].lstrip("#").isdecimal():
             target_pnum = int(args[2].lstrip("#"))
         elif message.reply_to_message:
             info = await get_post_info_by_copy(message.chat.id, message.reply_to_message.message_id)
@@ -2204,7 +2197,6 @@ async def cmd_archive_manage(message: types.Message, board_id: str | None, strea
 
 
 @archive_admin_router.callback_query(F.data.startswith("admin_archive:"))
-@router.callback_query(F.data.startswith("admin_archive:"))
 async def on_admin_archive_callback(callback: types.CallbackQuery):
     from common.config import ADMIN_IDS
     from archive_manager import get_archive_cluster_status, promote_archive_channel_and_sync

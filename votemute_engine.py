@@ -18,6 +18,7 @@ Key Features:
 
 import time
 import asyncio
+import html
 import json
 import logging
 import random
@@ -32,6 +33,7 @@ from aiogram.exceptions import TelegramBadRequest
 from common.db_pool import get_pool, db_transaction, LazyLock
 from common.anon_identity import get_anon_id
 from common.bot_helpers import safe_callback_answer
+from common.task_manager import spawn_task
 
 logger = logging.getLogger("runtime")
 
@@ -269,7 +271,7 @@ def clean_expired_votemutes():
     try:
         loop = asyncio.get_running_loop()
         if loop and loop.is_running():
-            loop.create_task(sweep_expired_votemutes())
+            spawn_task(sweep_expired_votemutes())
     except (RuntimeError, Exception):
         pass
 
@@ -745,6 +747,8 @@ async def start_or_add_vote(
 
     now = time.time()
     is_new_session = False
+    iron_mute_args = None
+    vote_result: Optional[VoteResult] = None
 
     async with votemute_lock:
         async with db_transaction(db):
@@ -899,15 +903,19 @@ async def start_or_add_vote(
             if yes_votes >= VOTES_REQUIRED and not vm_mem.get("executed"):
                 vm_mem["executed"] = True
                 await db.execute("UPDATE Votemutes SET status = 'executed' WHERE vote_id = ?", (vote_id,))
-                asyncio.create_task(_apply_unbribable_iron_mute(board_id, target_id, session_post_num, bot))
-                return VoteResult(True, "⚖️ ГОЛОС ПРИНЯТ! ПОРОГ ДОСТИГНУТ: ШИЗ ОТПРАВЛЯЕТСЯ В ЖЕЛЕЗНЫЙ МУТ НА 30 МИНУТ!", yes_votes, True, is_new=is_new_session)
-
-            if no_votes >= VOTES_REQUIRED and not vm_mem.get("rejected"):
+                iron_mute_args = (board_id, target_id, session_post_num, bot)
+                vote_result = VoteResult(True, "⚖️ ГОЛОС ПРИНЯТ! ПОРОГ ДОСТИГНУТ: ШИЗ ОТПРАВЛЯЕТСЯ В ЖЕЛЕЗНЫЙ МУТ НА 30 МИНУТ!", yes_votes, True, is_new=is_new_session)
+            elif no_votes >= VOTES_REQUIRED and not vm_mem.get("rejected"):
                 vm_mem["rejected"] = True
                 await db.execute("UPDATE Votemutes SET status = 'rejected' WHERE vote_id = ?", (vote_id,))
-                return VoteResult(True, "🕊️ ГОЛОС ПРИНЯТ! АНОН ОПРАВДАН НАРОДОМ: ДЕЛО ЗАКРЫТО!", yes_votes, False, is_new=is_new_session)
+                vote_result = VoteResult(True, "🕊️ ГОЛОС ПРИНЯТ! АНОН ОПРАВДАН НАРОДОМ: ДЕЛО ЗАКРЫТО!", yes_votes, False, is_new=is_new_session)
+            else:
+                vote_result = VoteResult(True, resp_msg, yes_votes, False, is_new=is_new_session)
 
-            return VoteResult(True, resp_msg, yes_votes, False, is_new=is_new_session)
+    if iron_mute_args is not None:
+        spawn_task(_apply_unbribable_iron_mute(*iron_mute_args))
+
+    return vote_result
 
 
 async def _apply_unbribable_iron_mute(board_id: str, target_id: int, post_num: int, bot=None):
@@ -978,18 +986,18 @@ async def _apply_unbribable_iron_mute(board_id: str, target_id: int, post_num: i
     )
 
     if bot:
-        asyncio.create_task(broadcast_votemute_announcement(bot, board_id, announcement, reply_to_post=post_num))
+        spawn_task(broadcast_votemute_announcement(bot, board_id, announcement, reply_to_post=post_num))
 
     # 4. Log to GlobalLogs and alert admins via Auto-Snitch
     try:
         from common.database import log_global_event
         from extreme_defense_engine import send_auto_snitch_alert
-        asyncio.create_task(log_global_event(
+        spawn_task(log_global_event(
             'bot',
             f"🗳️ VOTEMUTE: Народный мут 30 мин юзера {target_id} на /{board_id}/ (пост #{post_num})"
         ))
         if bot:
-            asyncio.create_task(send_auto_snitch_alert(
+            spawn_task(send_auto_snitch_alert(
                 bot=bot,
                 user_id=target_id,
                 board_id=board_id,
@@ -1297,7 +1305,7 @@ async def cmd_votemute(message: types.Message, board_id: Optional[str] = None):
         if ok:
             status_note = "✅ <b>Твой голос 'ЗА' добавлен в активный вотум!</b>"
         else:
-            status_note = f"⚠️ <i>{msg}</i>"
+            status_note = f"⚠️ <i>{html.escape(str(msg))}</i>"
 
         target_reply_id = message.reply_to_message.message_id if message.reply_to_message else None
         await message.answer(
@@ -1676,7 +1684,7 @@ async def callback_votemute_vote(callback: types.CallbackQuery, board_id: Option
 
     # Synchronize all other broadcast cards in background
     if callback.bot:
-        asyncio.create_task(_sync_all_votemute_cards(callback.bot, vm_key, target_id, post_num, skip_msg=skip_pair))
+        spawn_task(_sync_all_votemute_cards(callback.bot, vm_key, target_id, post_num, skip_msg=skip_pair))
 
 
 @votemute_router.callback_query(F.data.startswith("vm_info:"))
@@ -1718,4 +1726,5 @@ async def callback_menu_votemute(callback: types.CallbackQuery):
     try:
         await callback.message.edit_text(info_text, reply_markup=kb, parse_mode="HTML")
     except Exception:
-        await safe_callback_answer(callback)
+        pass
+    await safe_callback_answer(callback)

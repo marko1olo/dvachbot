@@ -42,11 +42,11 @@ cmd_rob и cmd_curse ИМЕННО ОТСЮДА. Они проходят, нич�
 Состояние отслеживается проверкой handlers в tools/selfcheck.py.
 """
 
+import html
 import json
 import time
 import random
 import re
-import httpx
 from typing import Tuple
 import os
 import logging
@@ -230,15 +230,40 @@ def record_flash_ultra_use(active_items: dict, now: float = None, user_id: int |
 
 
 @economy_router.callback_query(F.data.in_({
-    "work_bottles", "work_dumpster", "work_flyers", "work_overtime", "work_sell_mother"
+    "work_bottles", "work_dumpster", "work_flyers", "work_overtime", "work_sell_mother", "work_microloan"
 }))
-async def cb_work_action(callback: types.CallbackQuery, board_id: str | None = None):
+async def cb_work_action(callback: types.CallbackQuery, board_id: str | None = None, original_user_id: int | None = None):
+    from common.bot_helpers import check_menu_owner, check_user_is_muted, safe_callback_answer
+    from common.database import is_shadow_muted as _is_sm_work
+
+    if not check_menu_owner(callback, original_user_id=original_user_id):
+        await safe_callback_answer(callback, "⛔ Это чужое меню! Открой своё через команду", show_alert=True)
+        return
+
     board_id = board_id or "b"
     user_id = callback.from_user.id
     action = callback.data.replace("work_", "")
 
     ans_text = ""
     db = await get_pool()
+    if await _is_sm_work(user_id, board_id, db=db):
+        await safe_callback_answer(callback)
+        return
+    if await check_user_is_muted(db, user_id, board_id):
+        await safe_callback_answer(callback, "⛔ Операция отклонена: Вы находитесь в муте!", show_alert=True)
+        return
+    try:
+        async with db.execute(
+            "SELECT MAX(COALESCE(is_isolated, 0)) FROM Users WHERE user_id = ?",
+            (user_id,),
+        ) as iso_c:
+            iso_row = await iso_c.fetchone()
+            if iso_row and iso_row[0]:
+                await safe_callback_answer(callback, "🧘 Вы находитесь в режиме самоизоляции.", show_alert=True)
+                return
+    except Exception:
+        pass
+
     now = int(time.time())
 
     from common.work_engine import is_night_shift_active, WORK_VACANCIES
@@ -506,10 +531,35 @@ async def cb_work_quests(callback: types.CallbackQuery, board_id: str | None = N
 
 
 @economy_router.callback_query(F.data == "work_claim_quests")
-async def cb_work_claim_quests(callback: types.CallbackQuery, board_id: str | None = None):
+async def cb_work_claim_quests(callback: types.CallbackQuery, board_id: str | None = None, original_user_id: int | None = None):
+    from common.bot_helpers import check_menu_owner, check_user_is_muted, safe_callback_answer
+    from common.database import is_shadow_muted as _is_sm_q
+
+    if not check_menu_owner(callback, original_user_id=original_user_id):
+        await safe_callback_answer(callback, "⛔ Это чужое меню! Открой своё через команду", show_alert=True)
+        return
+
     board_id = board_id or "b"
     user_id = callback.from_user.id
     db = await get_pool()
+    if await _is_sm_q(user_id, board_id, db=db):
+        await safe_callback_answer(callback)
+        return
+    if await check_user_is_muted(db, user_id, board_id):
+        await safe_callback_answer(callback, "⛔ Операция отклонена: Вы находитесь в муте!", show_alert=True)
+        return
+    try:
+        async with db.execute(
+            "SELECT MAX(COALESCE(is_isolated, 0)) FROM Users WHERE user_id = ?",
+            (user_id,),
+        ) as iso_c:
+            iso_row = await iso_c.fetchone()
+            if iso_row and iso_row[0]:
+                await safe_callback_answer(callback, "🧘 Вы находитесь в режиме самоизоляции.", show_alert=True)
+                return
+    except Exception:
+        pass
+
     ans_text = ""
     async with db_transaction(db):
         from common.bot_helpers import _get_user_active_items
@@ -697,20 +747,26 @@ async def cmd_heist(message: types.Message, board_id: str | None = None):
                 "temperature": 0.7
             }
             try:
-                async with httpx.AsyncClient(timeout=8.0) as client:
-                    resp = await client.post("https://api.groq.com/openai/v1/chat/completions", headers=headers, json=data)
-                    if resp.status_code == 200:
-                        raw_json = resp.json()["choices"][0]["message"]["content"].strip()
-                        if "<think>" in raw_json:
-                            raw_json = re.sub(r'<think>.*?</think>', '', raw_json, flags=re.DOTALL).strip()
-                        if "```" in raw_json:
-                            match = re.search(r"```(?:json)?(.*?)```", raw_json, re.DOTALL)
-                            if match:
-                                raw_json = match.group(1).strip()
-                        json_match = re.search(r"\{.*\}", raw_json, re.DOTALL)
-                        if json_match:
-                            raw_json = json_match.group(0).strip()
-                        result = json.loads(raw_json)
+                from summarize import get_shared_http_client
+                client = get_shared_http_client()
+                resp = await client.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers=headers,
+                    json=data,
+                    timeout=8.0,
+                )
+                if resp.status_code == 200:
+                    raw_json = resp.json()["choices"][0]["message"]["content"].strip()
+                    if "<think>" in raw_json:
+                        raw_json = re.sub(r'<think>.*?</think>', '', raw_json, flags=re.DOTALL).strip()
+                    if "```" in raw_json:
+                        match = re.search(r"```(?:json)?(.*?)```", raw_json, re.DOTALL)
+                        if match:
+                            raw_json = match.group(1).strip()
+                    json_match = re.search(r"\{.*\}", raw_json, re.DOTALL)
+                    if json_match:
+                        raw_json = json_match.group(0).strip()
+                    result = json.loads(raw_json)
             except Exception as e:
                 logger.warning(f"⚠️ [Economy] Groq rob judge request failed: {e}")
 
@@ -719,6 +775,7 @@ async def cmd_heist(message: types.Message, board_id: str | None = None):
 
         score = float(result.get("score", 0.0))
         narrative = str(result.get("narrative", "Что-то пошло не так."))
+        safe_narrative = html.escape(narrative)
 
         if score > 0.7:
             stolen = 0
@@ -757,18 +814,19 @@ async def cmd_heist(message: types.Message, board_id: str | None = None):
                     pass
 
             if stolen > 0:
-                await message.reply(f"✅ <b>УСПЕХ! (Оценка ИИ: {int(score*100)}/100)</b>\n<i>{narrative}</i>\n\n💸 Ты виртуозно украл <b>{stolen} ₪</b>!", parse_mode="HTML")
+                await message.reply(f"✅ <b>УСПЕХ! (Оценка ИИ: {int(score*100)}/100)</b>\n<i>{safe_narrative}</i>\n\n💸 Ты виртуозно украл <b>{stolen} ₪</b>!", parse_mode="HTML")
             else:
-                await message.reply(f"✅ <b>УСПЕХ! (Оценка ИИ: {int(score*100)}/100)</b>\n<i>{narrative}</i>\n\n💸 Но карманы жертвы оказались пусты.", parse_mode="HTML")
+                await message.reply(f"✅ <b>УСПЕХ! (Оценка ИИ: {int(score*100)}/100)</b>\n<i>{safe_narrative}</i>\n\n💸 Но карманы жертвы оказались пусты.", parse_mode="HTML")
         else:
             # Пативэн
             import main
             if hasattr(main, 'apply_regular_mute'):
                 await main.apply_regular_mute(user_id, board_id, 1800)
-            await message.reply(f"❌ <b>ПРОВАЛ! (Оценка ИИ: {int(score*100)}/100)</b>\n<i>{narrative}</i>\n\n🚓 План оказался тупым. За тобой выехал Пативэн (мут на 30 мин)!", parse_mode="HTML")
+            await message.reply(f"❌ <b>ПРОВАЛ! (Оценка ИИ: {int(score*100)}/100)</b>\n<i>{safe_narrative}</i>\n\n🚓 План оказался тупым. За тобой выехал Пативэн (мут на 30 мин)!", parse_mode="HTML")
 
     except Exception as e:
-        await message.reply(f"❌ Ошибка при ограблении: {e}")
+        logger.warning(f"[cmd_heist] Error during heist: {e}", exc_info=True)
+        await message.reply("❌ Ошибка при ограблении. Попробуй позже.")
 
 
 # Note: Active /partyvan handler is registered on main.dp with full board announcements & protections

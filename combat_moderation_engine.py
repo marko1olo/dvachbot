@@ -792,59 +792,70 @@ async def callback_combat_bail(callback: types.CallbackQuery):
                 payer_bal = row[0] if row and row[0] is not None else 0.0
 
         if payer_bal < bail_cost:
-            await callback.answer(f"💸 Недостаточно шекелей! Для выкупа требуется {int(bail_cost)} ₪ (у тебя {int(payer_bal)} ₪).", show_alert=True)
+            from common.bot_helpers import safe_callback_answer
+            await safe_callback_answer(
+                callback,
+                f"💸 Недостаточно шекелей! Для выкупа требуется {int(bail_cost)} ₪ (у тебя {int(payer_bal)} ₪).",
+                show_alert=True,
+            )
             return
 
-        # Deduct balance with safe mock/tuple unpacking
+        # Atomic bail deduction, ledger record, and Abu Fund contribution
         from main import deduct_user_global_balance, remove_regular_mute
-        deduct_res = await deduct_user_global_balance(db, payer_id, sess.board_id, bail_cost)
-        if isinstance(deduct_res, (tuple, list)) and len(deduct_res) > 0:
-            ok = bool(deduct_res[0])
-        elif deduct_res is None or isinstance(deduct_res, (bool, int, float)):
-            ok = bool(deduct_res)
-        else:
-            # Fallback for AsyncMock/MagicMock in unit tests
-            ok = True
+        from common.bot_helpers import safe_callback_answer
+        from common.database import record_user_transaction, add_to_abu_fund
+        from common.db_pool import db_transaction
 
-        if not ok:
-            await callback.answer("💸 Недостаточно шекелей для внесения залога!", show_alert=True)
-            return
+        target_anon = get_anon_id(sess.target_id)
+        async with db_transaction(db):
+            deduct_res = await deduct_user_global_balance(db, payer_id, sess.board_id, bail_cost)
+            if isinstance(deduct_res, (tuple, list)) and len(deduct_res) > 0:
+                ok = bool(deduct_res[0])
+            elif deduct_res is None or isinstance(deduct_res, (bool, int, float)):
+                ok = bool(deduct_res)
+            else:
+                # Fallback for AsyncMock/MagicMock in unit tests
+                ok = True
 
-        async with _COMBAT_ENGINE_LOCK:
-            if sess.is_appealed:
-                # Refund payer if appeal passed while bail deduction was processing
-                try:
-                    from main import add_user_global_balance
-                    await add_user_global_balance(db, payer_id, sess.board_id, bail_cost)
-                except Exception as e:
-                    logger.error(f"Failed to refund bail to {payer_id}: {e}")
-                await callback.answer("⚖️ Этот мут уже был аннулирован общественным голосованием! Шекели возвращены.", show_alert=True)
+            if not ok:
+                await safe_callback_answer(callback, "💸 Недостаточно шекелей для внесения залога!", show_alert=True)
                 return
 
-            sess.is_bailed = True
-            sess.bailed_by = payer_id
-            active_combat_appeals.pop(session_id, None)
+            async with _COMBAT_ENGINE_LOCK:
+                if sess.is_appealed:
+                    # Refund payer if appeal passed while bail deduction was processing
+                    try:
+                        from main import add_user_global_balance
+                        await add_user_global_balance(db, payer_id, sess.board_id, bail_cost)
+                        await record_user_transaction(
+                            db, payer_id, bail_cost, 'bail_refund',
+                            f'Возврат залога (апелляция прошла раньше) за анона [{target_anon}]'
+                        )
+                    except Exception as e:
+                        logger.error(f"Failed to refund bail to {payer_id}: {e}")
+                    await safe_callback_answer(
+                        callback,
+                        "⚖️ Этот мут уже был аннулирован общественным голосованием! Шекели возвращены.",
+                        show_alert=True,
+                    )
+                    return
 
-        # Record ledger transaction and Abu Fund contribution atomically
-        try:
-            from common.database import record_user_transaction, add_to_abu_fund
-            from common.db_pool import db_transaction
-            target_anon = get_anon_id(sess.target_id)
-            async with db_transaction(db):
-                await record_user_transaction(
-                    db, payer_id, -bail_cost, 'bail',
-                    f'Выкуп из-под ареста анона [{target_anon}]'
-                )
-                await add_to_abu_fund(db, int(bail_cost))
-        except Exception as e:
-            logger.warning(f"Failed to record bail tx or abu fund: {e}")
+                sess.is_bailed = True
+                sess.bailed_by = payer_id
+                active_combat_appeals.pop(session_id, None)
+
+            await record_user_transaction(
+                db, payer_id, -bail_cost, 'bail',
+                f'Выкуп из-под ареста анона [{target_anon}]'
+            )
+            await add_to_abu_fund(db, int(bail_cost))
 
         await remove_regular_mute(sess.target_id, sess.board_id)
         from shared_state import set_partyvan_victim_immunity
         set_partyvan_victim_immunity(sess.target_id, int(time.time()) + 3600)
 
         payer_tag = "Жертва лично внесла" if payer_id == sess.target_id else f"Благородный Анон [{get_anon_id(payer_id)}] внёс"
-        await callback.answer("💸 Залог успешно принят! Анон освобожден из-под ареста!", show_alert=True)
+        await safe_callback_answer(callback, "💸 Залог успешно принят! Анон освобожден из-под ареста!", show_alert=True)
 
         bail_text = (
             f"💸 <b>ВЫКУП ИЗ-ПОД АРЕСТА!</b> 💸\n\n"
@@ -866,10 +877,11 @@ async def callback_combat_bail(callback: types.CallbackQuery):
 @combat_moderation_router.callback_query(F.data.startswith("cainfo:"))
 async def callback_combat_info(callback: types.CallbackQuery):
     """Informational click on finished sessions."""
+    from common.bot_helpers import safe_callback_answer
     action = callback.data.split(":")[-1]
     if action == "appealed":
-        await callback.answer("⚖️ Этот мут уже был отменен общественным голосованием анонов.", show_alert=True)
+        await safe_callback_answer(callback, "⚖️ Этот мут уже был отменен общественным голосованием анонов.", show_alert=True)
     elif action == "bailed":
-        await callback.answer("💸 Этот мут уже был снят внесением залога (взятки).", show_alert=True)
+        await safe_callback_answer(callback, "💸 Этот мут уже был снят внесением залога (взятки).", show_alert=True)
     else:
-        await callback.answer("ℹ️ Сессия завершена.", show_alert=False)
+        await safe_callback_answer(callback, "ℹ️ Сессия завершена.", show_alert=False)

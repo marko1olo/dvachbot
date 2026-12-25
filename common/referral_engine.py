@@ -121,7 +121,7 @@ async def resolve_referral_code(db, code_or_payload: str) -> Optional[int]:
         logger.warning(f"Error querying ReferralAliases: {e}")
 
     # Legacy numeric fallback (if >= 7 digits)
-    if raw.isascii() and raw.isdigit() and len(raw) >= 7:
+    if raw.isascii() and raw.isdecimal() and len(raw) >= 7:
         return int(raw)
 
     return None

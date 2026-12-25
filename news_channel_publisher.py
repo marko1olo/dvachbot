@@ -11,6 +11,7 @@
 """
 
 import os
+import html
 import random
 import logging
 import asyncio
@@ -32,6 +33,22 @@ from common.anon_identity import get_anon_id
 import shared_state
 
 logger = logging.getLogger("news_publisher")
+
+_IN_FLIGHT_BEST_POSTS: set[int] = set()
+
+
+def _build_media_group(resolved_items: list[tuple[str, object]], caption: str):
+    builder = MediaGroupBuilder(caption=caption)
+    for m_type, src in resolved_items:
+        if m_type in ('video', 'animation'):
+            builder.add_video(media=src)
+        elif m_type == 'audio':
+            builder.add_audio(media=src)
+        elif m_type == 'document':
+            builder.add_document(media=src)
+        else:
+            builder.add_photo(media=src)
+    return builder.build()
 
 def get_target_channels() -> tuple[int, int]:
     """
@@ -86,87 +103,137 @@ async def send_channel_content(
     else:
         caption = full_text[:4090] + "..." if len(full_text) > 4096 else full_text
 
-    common_args = {
-        "chat_id": channel_id,
-        "caption": caption,
-        "parse_mode": "HTML"
-    }
+    resolved_group_items: list[tuple[str, object]] = []
+    file_id = None
+    media_src = None
 
-    try:
-        # 1. Альбомы (Media Group)
-        if ct_str == 'media_group':
-            media_list = content.get('media', []) or content.get('files', [])
-            if media_list and isinstance(media_list, list):
-                builder = MediaGroupBuilder(caption=caption)
-                for idx, m_item in enumerate(media_list[:10]):
-                    fid = m_item.get('file_id') or m_item.get('tg_file_id') if isinstance(m_item, dict) else m_item
-                    m_type = m_item.get('type', 'photo') if isinstance(m_item, dict) else 'photo'
-                    src = await _resolve_channel_media_source(bot, fid, m_item if isinstance(m_item, dict) else {})
-                    if m_type == 'video':
-                        builder.add_video(media=src)
-                    elif m_type == 'audio':
-                        builder.add_audio(media=src)
-                    elif m_type == 'document':
-                        builder.add_document(media=src)
-                    else:
-                        builder.add_photo(media=src)
-
-                group_items = builder.build()
-                if group_items:
-                    res = await bot.send_media_group(chat_id=channel_id, media=group_items)
-                    return res[0].message_id if res else None
-
-        # 2. Одиночные медиа
+    # Предварительное разрешение медиаисточника (используется и в ретрае, и в plain-text fallback)
+    if ct_str == 'media_group':
+        media_list = content.get('media', []) or content.get('files', [])
+        if media_list and isinstance(media_list, list):
+            for m_item in media_list[:10]:
+                fid = m_item.get('file_id') or m_item.get('tg_file_id') if isinstance(m_item, dict) else m_item
+                raw_type = m_item.get('type', 'photo') if isinstance(m_item, dict) else 'photo'
+                m_type = str(raw_type).split('.')[-1].lower()
+                if m_type in ('voice', 'video_note', 'sticker'):
+                    m_type = 'document'
+                src = await _resolve_channel_media_source(bot, fid, m_item if isinstance(m_item, dict) else {})
+                if src:
+                    resolved_group_items.append((m_type, src))
+    else:
         file_id = content.get('file_id')
         if not file_id and content.get('files'):
             files = content.get('files')
             if isinstance(files, list) and files:
                 file_id = files[0].get('file_id') or files[0].get('tg_file_id') if isinstance(files[0], dict) else files[0]
-
         if file_id:
             media_src = await _resolve_channel_media_source(bot, file_id, content)
+
+    async def _send_caption_reply(reply_to_id: int) -> None:
+        if not caption:
+            return
+        try:
+            await bot.send_message(
+                chat_id=channel_id,
+                text=caption,
+                parse_mode="HTML",
+                reply_to_message_id=reply_to_id,
+                disable_web_page_preview=False,
+            )
+        except TelegramBadRequest as cap_err:
+            if "can't parse entities" in str(cap_err).lower() or "find end tag" in str(cap_err).lower():
+                await bot.send_message(
+                    chat_id=channel_id,
+                    text=clean_html_tags(caption),
+                    reply_to_message_id=reply_to_id,
+                )
+            else:
+                logger.warning(f"Failed to send caption reply for {ct_str} to channel {channel_id}: {cap_err}")
+
+    async def _send_with_media(use_plain_text: bool = False) -> Optional[int]:
+        effective_caption = clean_html_tags(caption) if use_plain_text else caption
+        args = {
+            "chat_id": channel_id,
+            "caption": effective_caption,
+        }
+        if not use_plain_text:
+            args["parse_mode"] = "HTML"
+
+        # 1. Альбомы (Media Group)
+        if ct_str == 'media_group' and resolved_group_items:
+            group_items = _build_media_group(resolved_group_items, effective_caption)
+            if group_items:
+                res = await bot.send_media_group(chat_id=channel_id, media=group_items)
+                return res[0].message_id if res else None
+
+        # 2. Одиночные медиа
+        if media_src:
             if ct_str == 'photo':
-                res = await bot.send_photo(photo=media_src, **common_args)
+                res = await bot.send_photo(photo=media_src, **args)
                 return res.message_id
             elif ct_str == 'video':
-                res = await bot.send_video(video=media_src, **common_args)
+                res = await bot.send_video(video=media_src, **args)
                 return res.message_id
             elif ct_str == 'animation':
-                res = await bot.send_animation(animation=media_src, **common_args)
+                res = await bot.send_animation(animation=media_src, **args)
                 return res.message_id
             elif ct_str == 'document':
-                res = await bot.send_document(document=media_src, **common_args)
+                res = await bot.send_document(document=media_src, **args)
                 return res.message_id
             elif ct_str == 'audio':
-                res = await bot.send_audio(audio=media_src, **common_args)
+                res = await bot.send_audio(audio=media_src, **args)
+                return res.message_id
+            elif ct_str == 'voice':
+                res = await bot.send_voice(voice=media_src, **args)
+                return res.message_id
+            elif ct_str == 'video_note':
+                res = await bot.send_video_note(chat_id=channel_id, video_note=media_src)
+                if not use_plain_text:
+                    await _send_caption_reply(res.message_id)
+                elif effective_caption:
+                    await bot.send_message(chat_id=channel_id, text=effective_caption, reply_to_message_id=res.message_id)
+                return res.message_id
+            elif ct_str == 'sticker':
+                res = await bot.send_sticker(chat_id=channel_id, sticker=media_src)
+                if not use_plain_text:
+                    await _send_caption_reply(res.message_id)
+                elif effective_caption:
+                    await bot.send_message(chat_id=channel_id, text=effective_caption, reply_to_message_id=res.message_id)
                 return res.message_id
 
         # 3. Обычный текст
-        res = await bot.send_message(
-            chat_id=channel_id,
-            text=caption,
-            parse_mode="HTML",
-            disable_web_page_preview=False
-        )
+        msg_kwargs = {
+            "chat_id": channel_id,
+            "text": effective_caption,
+            "disable_web_page_preview": False,
+        }
+        if not use_plain_text:
+            msg_kwargs["parse_mode"] = "HTML"
+        res = await bot.send_message(**msg_kwargs)
         return res.message_id
 
-    except (TelegramBadRequest, TelegramForbiddenError) as e:
-        logger.warning(f"Failed to post to channel {channel_id}: {e}")
-        # Пробуем без форматирования HTML при ошибке парсера
-        if "can't parse entities" in str(e).lower() or "find end tag" in str(e).lower():
-            try:
-                plain_caption = clean_html_tags(caption)
-                if file_id and ct_str == 'photo':
-                    res = await bot.send_photo(chat_id=channel_id, photo=file_id, caption=plain_caption)
-                else:
-                    res = await bot.send_message(chat_id=channel_id, text=plain_caption)
-                return res.message_id
-            except Exception:
-                pass
-    except TelegramRetryAfter as e:
-        await asyncio.sleep(e.retry_after + 1)
-    except Exception as e:
-        logger.error(f"Unexpected error posting to channel {channel_id}: {e}", exc_info=True)
+    for attempt in range(2):
+        try:
+            return await _send_with_media(use_plain_text=False)
+        except (TelegramBadRequest, TelegramForbiddenError) as e:
+            logger.warning(f"Failed to post to channel {channel_id}: {e}")
+            # Пробуем без форматирования HTML при ошибке парсера, сохраняя resolved media_src и тип медиа
+            if "can't parse entities" in str(e).lower() or "find end tag" in str(e).lower():
+                try:
+                    return await _send_with_media(use_plain_text=True)
+                except Exception as fallback_err:
+                    logger.warning(f"Plain-text fallback failed for channel {channel_id}: {fallback_err}")
+            return None
+        except TelegramRetryAfter as e:
+            if attempt == 0:
+                delay = min(max(float(e.retry_after) + 1.0, 0.0), 5.0)
+                await asyncio.sleep(delay)
+                continue
+            logger.warning(f"RetryAfter persisted on channel {channel_id}: retry_after={e.retry_after}")
+            return None
+        except Exception as e:
+            logger.error(f"Unexpected error posting to channel {channel_id}: {e}", exc_info=True)
+            return None
 
     return None
 
@@ -185,7 +252,7 @@ async def publish_to_best_channel(
     if not best_channel_id or best_channel_id == 0:
         return False
 
-    # 1. Проверяем флаг в памяти
+    # 1. Проверяем флаг в памяти и защиту от конкурентной дублирующей отправки
     if post_data.get('forwarded_to_best'):
         return False
 
@@ -194,47 +261,52 @@ async def publish_to_best_channel(
         post_data['forwarded_to_best'] = True
         return False
 
-    # Помечаем пост как отправленный немедленно
-    post_data['forwarded_to_best'] = True
-    content['forwarded_to_best'] = True
+    if post_num in _IN_FLIGHT_BEST_POSTS:
+        return False
 
-    # 2. Форматируем красивую карточку поста
-    board_name = BOARD_CONFIG.get(board_id, {}).get('name', f"/{board_id}/")
-    bot_info = await bot.get_me()
-    bot_uname = bot_info.username or "tgach_bot"
+    _IN_FLIGHT_BEST_POSTS.add(post_num)
+    try:
+        # 2. Форматируем красивую карточку поста
+        board_name = html.escape(str(BOARD_CONFIG.get(board_id, {}).get('name', f"/{board_id}/")))
+        bot_info = await bot.get_me()
+        bot_uname = bot_info.username or "tgach_bot"
 
-    header_text = (
-        f"🔥 <b>ГОДНОТА С /{board_id}/ — {board_name}</b> (Пост #{post_num})\n"
-        f"⭐️ <b>Рейтинг:</b> +{likes_count} реакций"
-    )
+        header_text = (
+            f"🔥 <b>ГОДНОТА С /{html.escape(str(board_id))}/ — {board_name}</b> (Пост #{post_num})\n"
+            f"⭐️ <b>Рейтинг:</b> +{likes_count} реакций"
+        )
 
-    raw_text = content.get('text') or content.get('caption') or ''
-    sanitized_text = sanitize_html(raw_text) if raw_text else "<i>(Медиа-пост)</i>"
+        raw_text = content.get('text') or content.get('caption') or ''
+        sanitized_text = sanitize_html(raw_text) if raw_text else "<i>(Медиа-пост)</i>"
 
-    # Ссылки и подвал (полная анонимность: хэш автора скрыт)
-    footer_text = f"👉 <a href=\"https://t.me/{bot_uname}?start=post_{post_num}\">Открыть пост в боте</a>"
+        # Ссылки и подвал (полная анонимность: хэш автора скрыт)
+        footer_text = f"👉 <a href=\"https://t.me/{bot_uname}?start=post_{post_num}\">Открыть пост в боте</a>"
 
-    # 3. Отправляем в канал
-    msg_id = await send_channel_content(
-        bot=bot,
-        channel_id=best_channel_id,
-        content=content,
-        header_text=header_text,
-        body_text=sanitized_text,
-        footer_text=footer_text
-    )
+        # 3. Отправляем в канал
+        msg_id = await send_channel_content(
+            bot=bot,
+            channel_id=best_channel_id,
+            content=content,
+            header_text=header_text,
+            body_text=sanitized_text,
+            footer_text=footer_text
+        )
 
-    if msg_id:
-        try:
-            await add_channel_copy(post_num, best_channel_id, msg_id)
-            await update_post_content(post_num, content)
-            logger.info(f"✅ Post #{post_num} from /{board_id}/ successfully published to Best Channel ({best_channel_id})")
-            return True
-        except Exception as e:
-            logger.warning(f"Failed to record best channel copy for #{post_num}: {e}")
-            return True
+        if msg_id:
+            post_data['forwarded_to_best'] = True
+            content['forwarded_to_best'] = True
+            try:
+                await add_channel_copy(post_num, best_channel_id, msg_id)
+                await update_post_content(post_num, content)
+                logger.info(f"✅ Post #{post_num} from /{board_id}/ successfully published to Best Channel ({best_channel_id})")
+                return True
+            except Exception as e:
+                logger.warning(f"Failed to record best channel copy for #{post_num}: {e}")
+                return True
 
-    return False
+        return False
+    finally:
+        _IN_FLIGHT_BEST_POSTS.discard(post_num)
 
 async def publish_post_numeral_milestone(
     bot: Bot,
@@ -251,17 +323,17 @@ async def publish_post_numeral_milestone(
     if not news_channel_id or news_channel_id == 0:
         return False
 
-    label = numeral_info.get('label', 'Гет').upper()
+    label = html.escape(str(numeral_info.get('label', 'Гет')).upper())
     emojis = numeral_info.get('emojis', ('🎯', '🚀', '🔥', '🍀'))
     emoji = random.choice(emojis)
-    board_name = BOARD_CONFIG.get(board_id, {}).get('name', f"/{board_id}/")
+    board_name = html.escape(str(BOARD_CONFIG.get(board_id, {}).get('name', f"/{board_id}/")))
 
     bot_info = await bot.get_me()
     bot_uname = bot_info.username or "tgach_bot"
     anon_tag = f"<code>[{get_anon_id(author_id)}]</code>" if author_id > 0 else "Аноним"
 
     header_text = (
-        f"🎰 {emoji} <b>{label} ПОЙМАН! Пост #{post_num} на /{board_id}/</b> {emoji}\n"
+        f"🎰 {emoji} <b>{label} ПОЙМАН! Пост #{post_num} на /{html.escape(str(board_id))}/</b> {emoji}\n"
         f"🏛️ <b>Раздел:</b> {board_name}\n"
         f"👤 <b>Счастливчик:</b> {anon_tag}"
     )
@@ -317,7 +389,7 @@ async def publish_casino_jackpot_news(
         "dice": "PvP Кости (Дайс-Дуэль)",
         "duel": "PvP Дуэль"
     }
-    game_label = game_names.get(game_type, game_type.capitalize())
+    game_label = html.escape(str(game_names.get(game_type, game_type.capitalize())))
 
     lines = [
         f"👤 <b>Игрок:</b> {anon_tag}",
@@ -326,7 +398,7 @@ async def publish_casino_jackpot_news(
         f"💰 <b>Выплата:</b> <b>+{win_amount:,} ₪</b> (<b>x{multiplier:.1f}</b>)"
     ]
     if symbols:
-        lines.append(f"👑 <b>Комбинация:</b> {symbols}")
+        lines.append(f"👑 <b>Комбинация:</b> {html.escape(str(symbols))}")
 
     lines.append("\n💬 <i>«ОБЭП и налоговая инспекция Абу уже взяли счастливчика на карандаш!»</i>")
     body_text = "\n".join(lines)
@@ -381,14 +453,14 @@ async def publish_abu_fund_tier_upgrade(
     header_text = "🛥️🎉 <b>КАЗНА АБУ ПОВЫСИЛА УРОВЕНЬ! НОВЫЙ РАНГ ЯХТЫ!</b> 🎉🛥️"
 
     lines = [
-        f"🏷️ <b>Ранг судна:</b> <u>{tier_title}</u> (Тир {new_tier})",
-        f"📝 <i>«{tier_headline}»</i>\n",
+        f"🏷️ <b>Ранг судна:</b> <u>{html.escape(str(tier_title))}</u> (Тир {new_tier})",
+        f"📝 <i>«{html.escape(str(tier_headline))}»</i>\n",
         "🛠️ <b>Установленное оборудование:</b>"
     ]
     for p in perks[:4]:
-        lines.append(f"  • {p}")
+        lines.append(f"  • {html.escape(str(p))}")
 
-    lines.append(f"\n💬 <b>Слово Падишаха:</b>\n<i>«{quote}»</i>\n")
+    lines.append(f"\n💬 <b>Слово Падишаха:</b>\n<i>«{html.escape(str(quote))}»</i>\n")
     lines.append(f"📊 <b>Собрано в казну:</b> <code>{current_fund:,} ₪</code> / <code>{target_fund:,} ₪</code> ([{bar}] {pct:.2f}%)")
 
     body_text = "\n".join(lines)
@@ -431,7 +503,7 @@ async def publish_oligarch_raid_news(
         f"👤 <b>Фигурант дела:</b> {anon_tag}",
         f"💸 <b>Изъято в казну Абу:</b> <code>-{tax_amount:,} ₪</code>",
         f"💳 <b>Остаток на счетах:</b> <code>{new_balance:,} ₪</code>",
-        f"📋 <b>Основание:</b> {reason}\n",
+        f"📋 <b>Основание:</b> {html.escape(str(reason))}\n",
         "💬 <i>«Средства направлены на полировку вертолетной площадки на яхте Падишаха.»</i>"
     ]
     body_text = "\n".join(lines)
@@ -471,12 +543,12 @@ async def publish_whale_safe_rare_drop(
 
     lines = [
         f"👤 <b>Счастливчик:</b> {anon_tag}",
-        f"🌟 <b>Тир:</b> {tier_name}",
-        f"🎁 <b>Полученный трофей:</b> <b>{item_title}</b>",
+        f"🌟 <b>Тир:</b> {html.escape(str(tier_name))}",
+        f"🎁 <b>Полученный трофей:</b> <b>{html.escape(str(item_title))}</b>",
         f"🔥 <b>Сожжено в Фонд Яхты Абу (70%):</b> <code>{int(burned_to_abu):,} ₪</code>",
     ]
     if desc:
-        lines.append(f"📝 <i>«{desc}»</i>")
+        lines.append(f"📝 <i>«{html.escape(str(desc))}»</i>")
     lines.append("\n💬 <i>«Падишах выражает благодарность за щедрый вклад в офшорный фонд!»</i>")
 
     body_text = "\n".join(lines)

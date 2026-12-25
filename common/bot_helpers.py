@@ -2385,7 +2385,7 @@ async def resolve_target_user_id(db, target_str: str) -> int | None:
         return None
 
     # 1. Числовой Telegram ID
-    if raw.isascii() and raw.isdigit() and len(raw) >= 6:
+    if raw.isascii() and raw.isdecimal() and len(raw) >= 6:
         try:
             tid = int(raw)
             async with db.execute("SELECT 1 FROM Users WHERE user_id = ? LIMIT 1", (tid,)) as cursor:

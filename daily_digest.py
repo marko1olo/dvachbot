@@ -769,6 +769,8 @@ async def publish_daily_digest(
     else:
         try:
             from common.config import STORAGE_CHANNELS
+            _add_candidate(os.getenv("NEWS_CHANNEL_ID"))
+            _add_candidate(os.getenv("BEST_CHANNEL_ID"))
             _add_candidate(os.getenv("NEWS_CHANNEL"))
             if isinstance(STORAGE_CHANNELS, dict):
                 for key in ('ru', 'b', 'public', 'main'):
@@ -784,7 +786,12 @@ async def publish_daily_digest(
                         _add_candidate(row.get("channel_id"))
             except Exception as arch_err:
                 logger.warning("publish_daily_digest failed to query ArchiveChannels fallback: %s", arch_err)
-        _add_candidate(os.getenv("NEWS_CHANNEL") or "@tgach_news")
+        _add_candidate(
+            os.getenv("NEWS_CHANNEL_ID")
+            or os.getenv("BEST_CHANNEL_ID")
+            or os.getenv("NEWS_CHANNEL")
+            or "@tgach_news"
+        )
 
     card_text = format_daily_digest_card(stats, stream=stream)
 

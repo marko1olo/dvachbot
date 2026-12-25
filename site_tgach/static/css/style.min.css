@@ -611,6 +611,8 @@ img[data-loaded="true"] {
     background-color: var(--bg-button-secondary) !important; border: 1px dashed var(--border-input);
     display: flex; align-items: center; justify-content: center; flex-direction: column;
     color: var(--text-secondary); font-size: 0.9em; padding: 10px; cursor: not-allowed;
+    box-sizing: border-box;
+    max-width: 100%;
 }
 .post-actions {
     position: relative !important; display: inline-block !important;
@@ -1185,7 +1187,11 @@ body.gallery-open { overflow: hidden !important; position: fixed !important; wid
     margin-bottom: 0;
     font-size: 1.4em;
     white-space: nowrap;
-    min-width: 100px;
+    overflow-wrap: normal;
+    word-break: normal;
+    min-width: 160px;
+    width: auto;
+    flex-shrink: 0;
 }
 .board-card-grid.list-view .board-card-description {
     margin: 0;
@@ -1256,6 +1262,9 @@ body.gallery-open { overflow: hidden !important; position: fixed !important; wid
     filter: drop-shadow(0 2px 1px rgba(0,0,0,0.8));
     display: block;
     margin-bottom: 5px;
+    white-space: nowrap;
+    overflow-wrap: normal;
+    word-break: normal;
 }
 .board-card-description {
     font-size: 1.1em;
@@ -4248,11 +4257,12 @@ code, pre, kbd, samp, var {
         flex-wrap: wrap !important;
         align-items: center !important;
         column-gap: 6px !important;
-        row-gap: 2px !important;
+        row-gap: 4px !important;
         overflow: visible !important;
         width: 100% !important;
+        box-sizing: border-box !important;
         line-height: 1.3;
-        padding-right: 30px !important;
+        padding-right: 0 !important;
         height: auto !important;
         position: relative !important;
     }
@@ -4280,11 +4290,16 @@ code, pre, kbd, samp, var {
     }
 
     .post-actions {
-        position: absolute !important;
-        top: 50%;
-        transform: translateY(-50%);
-        right: 5px;
-        margin: 0 !important;
+        position: relative !important;
+        top: auto !important;
+        right: auto !important;
+        transform: none !important;
+        margin: 0 0 0 auto !important;
+        display: inline-flex !important;
+        align-items: center !important;
+        gap: 4px !important;
+        flex-shrink: 0 !important;
+        max-width: 100% !important;
     }
 
     .post-header > canvas.identicon { 
@@ -4323,10 +4338,31 @@ code, pre, kbd, samp, var {
     .cap-progress-container {
         height: 10px;
     }
-    .post-actions {
-        position: absolute !important;
-        right: 5px;
-        top: 5px;
+    .post-files-container {
+        flex-wrap: wrap !important;
+        overflow-x: clip !important;
+        width: 100% !important;
+        max-width: 100% !important;
+        box-sizing: border-box !important;
+    }
+    .post-files-container .file-thumb:not(.is-expanded),
+    .post-files-container .broken-media,
+    .post-files-container .broken-media-card,
+    .post-files-container .sticker-wrapper {
+        max-width: 100% !important;
+        min-width: 0 !important;
+        box-sizing: border-box !important;
+    }
+    .post-files-container:has(.file-thumb:nth-child(2)) .file-thumb:not(.is-expanded),
+    .post-files-container:has(> :nth-child(2)) > .broken-media {
+        max-width: min(122px, calc(50% - 3px)) !important;
+        min-width: 0 !important;
+        box-sizing: border-box !important;
+    }
+    .post-files-container .broken-media {
+        overflow: hidden !important;
+        overflow-wrap: anywhere !important;
+        word-break: break-word !important;
     }
     .post-header span {
         white-space: nowrap !important;
@@ -8583,8 +8619,12 @@ body.preview-size-large .post-video {
     color: var(--accent-primary) !important;
     text-shadow: none !important;
     filter: none;
-    min-width: 100px;
-    width: 100px;
+    min-width: 160px;
+    width: auto;
+    flex-shrink: 0;
+    white-space: nowrap;
+    overflow-wrap: normal;
+    word-break: normal;
     margin: 0;
 }
 .board-card-grid.style-list .board-card-description {
@@ -8609,6 +8649,10 @@ body.preview-size-large .post-video {
     .board-card-grid.style-list .board-card-name {
         width: auto;
         min-width: 0;
+        max-width: 100%;
+        white-space: nowrap;
+        overflow-wrap: normal;
+        word-break: normal;
     }
     .board-card-grid.style-list .board-card-description {
         white-space: normal;
@@ -8648,7 +8692,7 @@ body.preview-size-large .post-video {
 }
 .board-card-grid.style-compact {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)) !important;
+    grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)) !important;
     gap: 10px !important;
 }
 .board-card-grid.style-compact .board-card {
@@ -10675,5 +10719,6 @@ html, body {
         display: inline-flex;
         align-items: center;
         padding: 0 6px;
+        margin-left: 0;
     }
 }

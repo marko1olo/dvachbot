@@ -32,7 +32,7 @@ def parse_token(val):
 
 # Хелпер для админов
 def parse_admins(raw):
-    return {int(y) for x in raw.split(",") if (y := x.strip()).isascii() and y.isdigit()}
+    return {int(y) for x in raw.split(",") if (y := x.strip()).isascii() and y.isdecimal()}
 
 BOARD_CONFIG = {
     # === ОСНОВА (popular) ===

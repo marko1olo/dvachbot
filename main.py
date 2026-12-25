@@ -258,7 +258,7 @@ from aiogram.exceptions import (
     TelegramNetworkError,
     TelegramRetryAfter,
 )
-from aiogram.filters import Command
+from aiogram.filters import Command, StateFilter
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message, WebAppInfo, InputMediaPhoto, InputMediaVideo, BufferedInputFile, InputFile, FSInputFile
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.context import FSMContext
@@ -11577,7 +11577,7 @@ async def _resolve_target_user_id(db, target_str: str) -> int | None:
         return None
 
     # 1. Числовой Telegram ID
-    if raw.isdigit() and len(raw) >= 6:
+    if raw.isascii() and raw.isdecimal() and len(raw) >= 6:
         try:
             tid = int(raw)
             async with db.execute("SELECT 1 FROM Users WHERE user_id = ? LIMIT 1", (tid,)) as cursor:
@@ -12470,7 +12470,7 @@ async def cb_duel_lobby_bet(callback: types.CallbackQuery, board_id: str | None)
     board_id = board_id or "b"
     user_id = callback.from_user.id
     parts = callback.data.split(":")
-    bet = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 100
+    bet = int(parts[1]) if len(parts) > 1 and parts[1].isascii() and parts[1].isdecimal() else 100
 
     db = await get_pool()
     async with db_lock:
@@ -12527,7 +12527,7 @@ async def cb_duel_create_fast(callback: types.CallbackQuery, board_id: str | Non
     """Creates a classic duel challenge from the lobby button."""
     board_id = board_id or "b"
     parts = callback.data.split(":")
-    amount = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 100
+    amount = int(parts[1]) if len(parts) > 1 and parts[1].isascii() and parts[1].isdecimal() else 100
 
     # Build a minimal fake message to reuse _handle_duel_create
     class _FakeMsg:
@@ -14151,7 +14151,7 @@ async def _handle_dice_bet_quick(callback: types.CallbackQuery, board_id: str | 
 
         if raw_bet == "all":
             bet = int(balance)
-        elif raw_bet.isdigit():
+        elif raw_bet.isascii() and raw_bet.isdecimal():
             bet = int(raw_bet)
         else:
             bet = 0
@@ -14259,7 +14259,7 @@ async def cmd_drop(message: types.Message, board_id: str | None, stream: str = '
 
     # Check if amount was passed directly in command arguments
     parts = (message.text or message.caption or "").split()
-    if len(parts) > 1 and parts[1].isdigit():
+    if len(parts) > 1 and parts[1].isascii() and parts[1].isdecimal():
         amount = int(parts[1])
         if amount < drop_engine.MIN_DROP_AMOUNT:
             await message.reply(drop_engine.get_min_drop_rejection_message(amount), parse_mode="HTML")
@@ -14653,7 +14653,7 @@ async def cb_drop_handler(callback: types.CallbackQuery, board_id: str | None):
 
     elif action == "create":
         raw_amt = data[2] if len(data) > 2 else "0"
-        amount = int(raw_amt) if raw_amt.isdigit() else 0
+        amount = int(raw_amt) if raw_amt.isascii() and raw_amt.isdecimal() else 0
         if amount < drop_engine.MIN_DROP_AMOUNT:
             await callback.answer(drop_engine.get_min_drop_rejection_message(amount), show_alert=True)
             return
@@ -14797,7 +14797,7 @@ async def cmd_slots(message: types.Message, board_id: str | None, stream: str = 
     if not board_id: return
     user_id = message.from_user.id
     parts = (message.text or "").strip().split()
-    bet = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 100
+    bet = int(parts[1]) if len(parts) > 1 and parts[1].isascii() and parts[1].isdecimal() else 100
     bet = max(10, min(1000000, bet))
     await _show_slots_lobby(message.bot, message.chat.id, user_id, board_id, bet)
     await safe_delete_message(message)
@@ -15050,7 +15050,7 @@ async def cmd_coinflip(message: types.Message, board_id: str | None, stream: str
     if not board_id: return
     user_id = message.from_user.id
     parts = (message.text or "").strip().split()
-    bet = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 100
+    bet = int(parts[1]) if len(parts) > 1 and parts[1].isascii() and parts[1].isdecimal() else 100
     bet = max(10, min(1000000, bet))
     await _show_coinflip_lobby(message.bot, message.chat.id, user_id, board_id, bet)
     await safe_delete_message(message)
@@ -15280,7 +15280,7 @@ async def cmd_blackjack(message: types.Message, board_id: str | None, stream: st
     if not board_id: return
     user_id = message.from_user.id
     parts = (message.text or "").strip().split()
-    bet = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 100
+    bet = int(parts[1]) if len(parts) > 1 and parts[1].isascii() and parts[1].isdecimal() else 100
     bet = max(10, min(1000000, bet))
     await _show_blackjack_lobby(message.bot, message.chat.id, user_id, board_id, bet)
     await safe_delete_message(message)
@@ -15483,7 +15483,7 @@ async def cmd_russian_roulette(message: types.Message, board_id: str | None, str
     if not board_id: return
     user_id = message.from_user.id
     parts = (message.text or "").strip().split()
-    bet = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 100
+    bet = int(parts[1]) if len(parts) > 1 and parts[1].isascii() and parts[1].isdecimal() else 100
     bet = max(casino_engine.MIN_CASINO_BET, min(casino_engine.MAX_ROULETTE_BET, bet))
     await _show_roulette_lobby(message.bot, message.chat.id, user_id, board_id, bet)
     await safe_delete_message(message)
@@ -15769,11 +15769,11 @@ async def _cb_casino_handler_impl(callback: types.CallbackQuery, board_id: str |
     elif section == "slots":
         action = parts[2] if len(parts) > 2 else ""
         if action == "lobby":
-            bet = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 100
+            bet = int(parts[3]) if len(parts) > 3 and parts[3].isascii() and parts[3].isdecimal() else 100
             await _show_slots_lobby(callback.bot, callback.message.chat.id, user_id, board_id, bet, message_to_edit=callback.message)
             await callback.answer(f"Ставка: {bet} ₪")
         elif action == "spin":
-            bet = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 100
+            bet = int(parts[3]) if len(parts) > 3 and parts[3].isascii() and parts[3].isdecimal() else 100
             if casino_engine.is_casino_in_flight(user_id):
                 await callback.answer("⏳ Барабан уже крутится! Не кликай повторно.", show_alert=True)
                 return
@@ -15782,17 +15782,17 @@ async def _cb_casino_handler_impl(callback: types.CallbackQuery, board_id: str |
     elif section == "coin":
         side_or_action = parts[2] if len(parts) > 2 else "heads"
         if side_or_action == "lobby":
-            bet = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 100
+            bet = int(parts[3]) if len(parts) > 3 and parts[3].isascii() and parts[3].isdecimal() else 100
             await _show_coinflip_lobby(callback.bot, callback.message.chat.id, user_id, board_id, bet, message_to_edit=callback.message)
             await callback.answer(f"Ставка: {bet} ₪")
         elif side_or_action in ["heads", "tails"]:
-            bet = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 100
+            bet = int(parts[3]) if len(parts) > 3 and parts[3].isascii() and parts[3].isdecimal() else 100
             if casino_engine.is_casino_in_flight(user_id):
                 await callback.answer("⏳ Монетка уже в воздухе! Не кликай повторно.", show_alert=True)
                 return
             await _execute_coinflip(callback.bot, callback.message.chat.id, user_id, board_id, bet, side_or_action, message_to_edit=callback.message, callback=callback)
         elif side_or_action == "preset":
-            bet = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 100
+            bet = int(parts[3]) if len(parts) > 3 and parts[3].isascii() and parts[3].isdecimal() else 100
             db = await get_pool()
             bal = await get_user_global_balance(db, user_id)
             kb = casino_engine.get_coinflip_keyboard(bet, balance=int(bal))
@@ -15805,12 +15805,12 @@ async def _cb_casino_handler_impl(callback: types.CallbackQuery, board_id: str |
     elif section == "bj":
         action = parts[2] if len(parts) > 2 else ""
         if action == "lobby":
-            bet = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 100
+            bet = int(parts[3]) if len(parts) > 3 and parts[3].isascii() and parts[3].isdecimal() else 100
             await _show_blackjack_lobby(callback.bot, callback.message.chat.id, user_id, board_id, bet, message_to_edit=callback.message)
             await callback.answer(f"Ставка: {bet} ₪")
             return
         elif action == "start":
-            bet = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 100
+            bet = int(parts[3]) if len(parts) > 3 and parts[3].isascii() and parts[3].isdecimal() else 100
             await _start_blackjack_game(callback.bot, callback.message.chat.id, user_id, board_id, bet, message_to_edit=callback.message, callback=callback)
             try:
                 await callback.answer()
@@ -15992,12 +15992,12 @@ async def _cb_casino_handler_impl(callback: types.CallbackQuery, board_id: str |
     elif section in ("roulette", "rr"):
         action = parts[2] if len(parts) > 2 else ""
         if action == "lobby":
-            bet = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 100
+            bet = int(parts[3]) if len(parts) > 3 and parts[3].isascii() and parts[3].isdecimal() else 100
             await _show_roulette_lobby(callback.bot, callback.message.chat.id, user_id, board_id, bet, message_to_edit=callback.message)
             await callback.answer(f"Ставка: {bet} ₪")
             return
 
-        bet = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 100
+        bet = int(parts[3]) if len(parts) > 3 and parts[3].isascii() and parts[3].isdecimal() else 100
 
         if action == "shoot":
             if casino_engine.is_casino_in_flight(user_id):
@@ -19795,8 +19795,8 @@ class StackedAnimeHandler:
         for _, num_no_space, num_with_space in self.matches:
             count = 1
             number_str = num_no_space or num_with_space
-            if number_str and number_str.strip().isdigit():
-                count = int(number_str.strip())
+            if number_str and (num_s := number_str.strip()).isascii() and num_s.isdecimal():
+                count = int(num_s)
             # Любой запрос больше 5 считаем и шлем как 10 картинок
             if count > 5:
                 count = 10
@@ -19910,8 +19910,8 @@ class StackedAnimeHandler:
         for command, num_no_space, num_with_space in self.matches:
             count = 1
             number_str = num_no_space or num_with_space
-            if number_str and number_str.strip().isdigit():
-                count = int(number_str.strip())
+            if number_str and (num_s := number_str.strip()).isascii() and num_s.isdecimal():
+                count = int(num_s)
             # Любой запрос больше 5 считаем и шлем как 10 картинок
             if count > 5:
                 count = 10
@@ -21325,7 +21325,7 @@ async def cmd_roll100(message: types.Message, board_id: str | None, stream: str 
             bet = None
             if arg_val in ["all", "вабанк", "ва-банк", "всё", "все"]:
                 bet = int(balance)
-            elif arg_val.isdigit():
+            elif arg_val.isascii() and arg_val.isdecimal():
                 bet = int(arg_val)
             else:
                 try:
@@ -22685,9 +22685,9 @@ async def cmd_graph(message: types.Message, board_id: str | None, stream: str = 
     days = 7  # По умолчанию 7 дней
     if len(args) > 1:
         arg = args[1].lower()
-        if arg.endswith('d') and arg[:-1].isdigit():
+        if arg.endswith('d') and (d_part := arg[:-1]).isascii() and d_part.isdecimal():
             try:
-                days = int(arg[:-1])
+                days = int(d_part)
                 days = max(1, min(30, days))
             except ValueError:
                 pass
@@ -23696,8 +23696,10 @@ async def cb_create_thread_edit(callback: types.CallbackQuery, state: FSMContext
 
 
 
-@dp.callback_query(F.data == "create_thread_cancel", ThreadCreateStates.waiting_for_confirmation)
-@dp.callback_query(F.data == "create_thread_cancel", ThreadCreateStates.waiting_for_op_post)
+@dp.callback_query(
+    F.data == "create_thread_cancel",
+    StateFilter(ThreadCreateStates.waiting_for_confirmation, ThreadCreateStates.waiting_for_op_post),
+)
 async def cb_create_thread_cancel(callback: types.CallbackQuery, state: FSMContext, board_id: str | None, stream: str = 'ru'):
     """
     Отменяет создание треда и гарантированно очищает FSM состояние.
@@ -29648,7 +29650,7 @@ async def cmd_ban(message: types.Message, board_id: str | None, stream: str = 'r
     parts = (message.text or message.caption or "").split()
     if len(parts) >= 2:
         raw_target = parts[1].lstrip('#').strip()
-        if raw_target.isdigit():
+        if raw_target.isascii() and raw_target.isdecimal():
             val = int(raw_target)
             db_p = await get_post_by_num(val)
             if db_p and 'author_id' in db_p and db_p['author_id'] is not None:
@@ -29776,7 +29778,7 @@ async def cmd_wipe(message: types.Message, board_id: str | None, stream: str = '
 
     elif command_args:
         raw_target = command_args[0].lstrip('#').strip()
-        if raw_target.isdigit():
+        if raw_target.isascii() and raw_target.isdecimal():
             val = int(raw_target)
             db_p = await get_post_by_num(val)
             if db_p and 'author_id' in db_p and db_p['author_id'] is not None:
@@ -29849,12 +29851,12 @@ async def cmd_wipe(message: types.Message, board_id: str | None, stream: str = '
     duration_str = duration_str.lower().replace(" ", "")
     if duration_str in ["all", "все", "всё", "весь"]:
         minutes = 525600  # 1 year
-    elif duration_str.endswith("m") and duration_str[:-1].isdigit():
-        minutes = int(duration_str[:-1])
-    elif duration_str.endswith("h") and duration_str[:-1].isdigit():
-        minutes = int(duration_str[:-1]) * 60
-    elif duration_str.endswith("d") and duration_str[:-1].isdigit():
-        minutes = int(duration_str[:-1]) * 60 * 24
+    elif duration_str.endswith("m") and (dur_val := duration_str[:-1]).isascii() and dur_val.isdecimal():
+        minutes = int(dur_val)
+    elif duration_str.endswith("h") and (dur_val := duration_str[:-1]).isascii() and dur_val.isdecimal():
+        minutes = int(dur_val) * 60
+    elif duration_str.endswith("d") and (dur_val := duration_str[:-1]).isascii() and dur_val.isdecimal():
+        minutes = int(dur_val) * 60 * 24
     else:
         try: minutes = int(duration_str)
         except Exception: minutes = 60
@@ -29966,7 +29968,7 @@ async def on_admin_action(callback: types.CallbackQuery):
         await callback.answer("Баним...")
         await execute_ban(callback.bot, callback.message, target_id, board_id, admin_id)
     elif action == "wipe":
-        if len(parts) < 5 or not parts[4].isdigit():
+        if len(parts) < 5 or not (parts[4].isascii() and parts[4].isdecimal()):
             await callback.answer("Ошибка: не указано время вайпа")
             return
         minutes = int(parts[4])
@@ -30225,7 +30227,7 @@ async def cmd_sdel(message: types.Message, board_id: str | None, stream: str = '
         args = (message.text or message.caption or "").split()[1:]
         if args:
             raw_target = args[0].lstrip('#').strip()
-            if raw_target.isdigit():
+            if raw_target.isascii() and raw_target.isdecimal():
                 val = int(raw_target)
                 db_p = await get_post_by_num(val)
                 if db_p:
@@ -34330,7 +34332,7 @@ async def process_report_action(callback: types.CallbackQuery, board_id: str | N
         b_id = board_id or 'b'
     else:
         action = parts[1]
-        post_num = int(parts[3]) if parts[3].isdigit() else 0
+        post_num = int(parts[3]) if parts[3].isascii() and parts[3].isdecimal() else 0
         b_id = parts[4]
         chat_id = parts[5]
         msg_id = parts[6]
@@ -35029,7 +35031,7 @@ async def cb_prof_ledger(callback: types.CallbackQuery, board_id: str | None):
             await callback.answer("⛔ Это чужая выписка! Вызови свою команду /top или /profile", show_alert=True)
             return
     parts = callback.data.split(":")
-    offset = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+    offset = int(parts[1]) if len(parts) > 1 and parts[1].isascii() and parts[1].isdecimal() else 0
 
     db = await get_pool()
 

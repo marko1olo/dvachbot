@@ -392,7 +392,7 @@ async def check_raid_proletarian(db, user_id: int) -> Tuple[bool, str]:
     3. Posts >= 25 (Users.posts_count or Posts author count)
     """
     try:
-        async with db.execute("SELECT COALESCE(is_isolated, 0) FROM Users WHERE user_id = ?", (user_id,)) as iso_c:
+        async with db.execute("SELECT MAX(COALESCE(is_isolated, 0)) FROM Users WHERE user_id = ?", (user_id,)) as iso_c:
             iso_row = await iso_c.fetchone()
             if iso_row and iso_row[0]:
                 return False, "🧘 Ты находишься в режиме самоизоляции и не можешь участвовать в рейдах ОБЭП."
@@ -556,9 +556,9 @@ async def cmd_auction(message: types.Message, board_id: str | None = None, **kwa
 
     # Normal listing of active auctions with safe pagination (max 4 per page, under 4096 chars)
     raw_page = 1
-    if len(parts) >= 2 and parts[1].isdigit():
+    if len(parts) >= 2 and parts[1].isascii() and parts[1].isdecimal():
         raw_page = int(parts[1])
-    elif len(parts) >= 3 and parts[1].lower() in ("page", "стр", "страница") and parts[2].isdigit():
+    elif len(parts) >= 3 and parts[1].lower() in ("page", "стр", "страница") and parts[2].isascii() and parts[2].isdecimal():
         raw_page = int(parts[2])
 
     auctions = await get_active_auctions(db, board_id)
@@ -624,16 +624,18 @@ async def cmd_auction(message: types.Message, board_id: str | None = None, **kwa
 async def cb_auction_page(callback: types.CallbackQuery):
     """Пагинация активных аукционов через инлайн-кнопки."""
     from common.bot_helpers import safe_callback_answer, render_menu_transition
+    answered = False
     try:
         raw_page = callback.data.split(":", 1)[1]
-        page = int(raw_page) if raw_page.isdigit() else 1
+        page = int(raw_page) if (raw_page.isascii() and raw_page.isdecimal()) else 1
         board_id = "b"
         if callback.message and isinstance(getattr(callback.message, "board_id", None), str):
             board_id = callback.message.board_id or "b"
         db = await get_pool()
         auctions = await get_active_auctions(db, board_id)
         if not auctions:
-            await callback.answer("Аукционы завершены или отсутствуют.", show_alert=True)
+            await safe_callback_answer(callback, "Аукционы завершены или отсутствуют.", show_alert=True)
+            answered = True
             return
 
         per_page = 4
@@ -676,7 +678,8 @@ async def cb_auction_page(callback: types.CallbackQuery):
         kb = build_auction_list_kb(page, total_pages)
         await render_menu_transition(callback, out_text, kb, category="shop", prefer_banner=False)
     finally:
-        await safe_callback_answer(callback)
+        if not answered:
+            await safe_callback_answer(callback)
 
 
 @auction_router.callback_query(F.data == "auc_noop")
@@ -705,9 +708,9 @@ async def cmd_bid(message: types.Message):
         await message.reply("🔇 Замученным нельзя делать ставки на аукционе.")
         return
 
-    # Самоизоляция
+    # Самоизоляция (по всем доскам)
     try:
-        async with db.execute("SELECT COALESCE(is_isolated, 0) FROM Users WHERE user_id = ?", (user_id,)) as iso_c:
+        async with db.execute("SELECT MAX(COALESCE(is_isolated, 0)) FROM Users WHERE user_id = ?", (user_id,)) as iso_c:
             iso_row = await iso_c.fetchone()
             if iso_row and iso_row[0]:
                 await message.reply("🧘 Вы находитесь в режиме самоизоляции. Ставки на аукционе заблокированы (капитал заморожен).", parse_mode="HTML")
@@ -899,7 +902,7 @@ async def cmd_raid_oligarch(message: types.Message, board_id: str | None = None,
         if len(raw_voters) >= 5:
             try:
                 provided_voters = [int(v.strip()) for v in raw_voters if v.strip()]
-                if len(parts) > 2 and parts[2].isdigit():
+                if len(parts) > 2 and parts[2].isascii() and parts[2].isdecimal():
                     target_id = int(parts[2])
             except ValueError:
                 provided_voters = []
@@ -907,7 +910,7 @@ async def cmd_raid_oligarch(message: types.Message, board_id: str | None = None,
             # /raid_oligarch 101 102 103 104 105 [target_id]
             try:
                 provided_voters = [int(x) for x in parts[1:6]]
-                if len(parts) >= 7 and parts[6].isdigit():
+                if len(parts) >= 7 and parts[6].isascii() and parts[6].isdecimal():
                     target_id = int(parts[6])
             except ValueError:
                 provided_voters = []
@@ -920,7 +923,7 @@ async def cmd_raid_oligarch(message: types.Message, board_id: str | None = None,
         return
 
     try:
-        async with db.execute("SELECT COALESCE(is_isolated, 0) FROM Users WHERE user_id = ?", (user_id,)) as iso_c:
+        async with db.execute("SELECT MAX(COALESCE(is_isolated, 0)) FROM Users WHERE user_id = ?", (user_id,)) as iso_c:
             iso_row = await iso_c.fetchone()
             if iso_row and iso_row[0]:
                 await message.reply("🧘 Вы находитесь в режиме самоизоляции. Участие в рейдах ОБЭП заблокировано.", parse_mode="HTML")
@@ -929,6 +932,14 @@ async def cmd_raid_oligarch(message: types.Message, board_id: str | None = None,
         pass
 
     if len(provided_voters) >= 5:
+        from common.config import ADMIN_IDS
+        if user_id not in ADMIN_IDS:
+            await message.reply(
+                "❌ Прямой запуск рейда по списку ID доступен только администраторам. "
+                "Используй интерактивное лобби: <code>/raid_oligarch</code>",
+                parse_mode="HTML",
+            )
+            return
         res = await execute_oligarch_raid(db, provided_voters, target_id, board_id)
         if not res.get("ok"):
             await message.reply(f"❌ <b>Рейд не удался:</b> {html.escape(str(res.get('error')))}")
@@ -1023,6 +1034,7 @@ async def cb_raid_join(callback: types.CallbackQuery):
     Prunes stale lobbies and guards against oligarch self-sabotage and bank deposit evasion.
     """
     from common.bot_helpers import safe_callback_answer
+    answered = False
     try:
         raid_id = callback.data.replace("raid_join_", "")
         now_ts = time.time()
@@ -1034,34 +1046,41 @@ async def cb_raid_join(callback: types.CallbackQuery):
 
             raid = _ACTIVE_RAIDS.get(raid_id)
             if not raid:
-                await callback.answer("⏳ Рейд уже завершен или истек!", show_alert=True)
+                await safe_callback_answer(callback, "⏳ Рейд уже завершен или истек!", show_alert=True)
+                answered = True
                 return
 
             user_id = callback.from_user.id
             if raid.get("target_id") and user_id == raid["target_id"]:
-                await callback.answer("❌ Олигарх не может участвовать в рейде против самого себя!", show_alert=True)
+                await safe_callback_answer(callback, "❌ Олигарх не может участвовать в рейде против самого себя!", show_alert=True)
+                answered = True
                 return
 
             if user_id in raid["voters"]:
-                await callback.answer(f"⚠️ Ты уже в строю! Собрано: {len(raid['voters'])}/5", show_alert=True)
+                await safe_callback_answer(callback, f"⚠️ Ты уже в строю! Собрано: {len(raid['voters'])}/5", show_alert=True)
+                answered = True
                 return
 
         db = await get_pool()
         is_ok, reason = await check_raid_proletarian(db, user_id)
         if not is_ok:
-            await callback.answer(f"❌ Ты не подходишь для рейда! {reason}", show_alert=True)
+            await safe_callback_answer(callback, f"❌ Ты не подходишь для рейда! {reason}", show_alert=True)
+            answered = True
             return
 
         async with _raid_lock:
             if raid_id not in _ACTIVE_RAIDS:
-                await callback.answer("⏳ Рейд уже завершен или истек!", show_alert=True)
+                await safe_callback_answer(callback, "⏳ Рейд уже завершен или истек!", show_alert=True)
+                answered = True
                 return
             raid = _ACTIVE_RAIDS[raid_id]
             if raid.get("target_id") and user_id == raid["target_id"]:
-                await callback.answer("❌ Олигарх не может участвовать в рейде против самого себя!", show_alert=True)
+                await safe_callback_answer(callback, "❌ Олигарх не может участвовать в рейде против самого себя!", show_alert=True)
+                answered = True
                 return
             if user_id in raid["voters"]:
-                await callback.answer(f"⚠️ Ты уже в строю! Собрано: {len(raid['voters'])}/5", show_alert=True)
+                await safe_callback_answer(callback, f"⚠️ Ты уже в строю! Собрано: {len(raid['voters'])}/5", show_alert=True)
+                answered = True
                 return
             raid["voters"].append(user_id)
             cnt = len(raid["voters"])
@@ -1101,7 +1120,8 @@ async def cb_raid_join(callback: types.CallbackQuery):
                 except Exception:
                     pass
 
-            await callback.answer(f"🚩 Ты вступил в рейд ОБЭП! ({cnt}/5)")
+            await safe_callback_answer(callback, f"🚩 Ты вступил в рейд ОБЭП! ({cnt}/5)")
+            answered = True
             return
 
         # 5 voters gathered! Execute raid!
@@ -1124,7 +1144,8 @@ async def cb_raid_join(callback: types.CallbackQuery):
                         await callback.message.edit_text(text=fail_text, reply_markup=fail_kb, parse_mode="HTML")
             except Exception:
                 pass
-            await callback.answer("Рейд провален!", show_alert=True)
+            await safe_callback_answer(callback, "Рейд провален!", show_alert=True)
+            answered = True
             return
 
         from common.anon_identity import generate_anon_name
@@ -1211,6 +1232,8 @@ async def cb_raid_join(callback: types.CallbackQuery):
             ))
         except Exception as e_news:
             logger.debug(f"Raid success news publish failed: {e_news}")
-        await callback.answer("☭ Рейд успешно завершен!")
+        await safe_callback_answer(callback, "☭ Рейд успешно завершен!")
+        answered = True
     finally:
-        await safe_callback_answer(callback)
+        if not answered:
+            await safe_callback_answer(callback)

@@ -1878,7 +1878,7 @@ def _post_is_too_old(post: dict, api_type: str = "") -> bool:
             if created_at < BOORU_MIN_TIMESTAMP:
                 return True
         elif isinstance(created_at, str):
-            if created_at.isascii() and created_at.isdigit():
+            if created_at.isascii() and created_at.isdecimal():
                 if int(created_at) < BOORU_MIN_TIMESTAMP:
                     return True
             else:

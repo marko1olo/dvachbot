@@ -38,6 +38,8 @@ ANCHOR_TTS_TIMEOUT_SEC: float = 92.0  # > Edge 4-tier male (18+3*12+1.2=55.2s) +
 _msg_counter: dict[str, int] = defaultdict(int)
 _last_anchor_ts: dict[str, float] = defaultdict(float)
 _hourly_count: dict[str, deque] = defaultdict(lambda: deque())
+_in_flight_ts: dict[str, float] = {}
+_IN_FLIGHT_MAX_SEC: float = ANCHOR_TTS_TIMEOUT_SEC + 90.0
 
 # ──────────────────────────────────────────
 # SYSTEM PROMPT — THE ANCHOR (BASED GIGACHAD ROASTER)
@@ -164,13 +166,27 @@ def _prune_hourly(board_id: str, now: float) -> None:
         dq.popleft()
 
 
+def _record_anchor_success(board_id: str, now: float | None = None) -> None:
+    """Commits counter reset, cooldown timestamp, and hourly cap only after a successful post."""
+    ts = time.time() if now is None else now
+    _prune_hourly(board_id, ts)
+    _msg_counter[board_id] = 0
+    _last_anchor_ts[board_id] = ts
+    _hourly_count[board_id].append(ts)
+
+
 def anchor_tick(board_id: str) -> bool:
     """
     Called on every new non-system post. Returns True when The Anchor should fire.
-    Side-effect: increments the per-board counter and sets cooldown timestamps synchronously.
+    Counter reset, cooldown, and hourly cap are committed strictly when fire_anchor_post() succeeds.
+    An in-flight marker prevents duplicate concurrent spawns while a post is generating.
     """
     _msg_counter[board_id] += 1
     now = time.time()
+
+    in_flight_since = _in_flight_ts.get(board_id)
+    if in_flight_since is not None and (now - in_flight_since) < _IN_FLIGHT_MAX_SEC:
+        return False
 
     time_since_last = now - _last_anchor_ts[board_id]
     if time_since_last < MIN_INTERVAL_SEC:
@@ -189,9 +205,7 @@ def anchor_tick(board_id: str) -> bool:
     if len(_hourly_count[board_id]) >= MAX_PER_HOUR:
         return False
 
-    _msg_counter[board_id] = 0
-    _last_anchor_ts[board_id] = now
-    _hourly_count[board_id].append(now)
+    _in_flight_ts[board_id] = now
     return True
 
 
@@ -213,35 +227,39 @@ def _build_anchor_prompt(messages: Union[list[str], str]) -> str:
 
 async def generate_anchor_reply(context_messages: Union[list[str], str]) -> str | None:
     try:
+        from common.text_utils import clean_ai_thinking
         from summarize import summarize_text_with_hf
         prompt = ANCHOR_SYSTEM_PROMPT
         user_text = _build_anchor_prompt(context_messages)
 
+        def _clean(raw: str | None) -> str:
+            if not raw:
+                return ""
+            cleaned = clean_ai_thinking(raw)
+            return re.sub(r"<think\b[^>]*>.*?</think>", "", cleaned, flags=re.DOTALL | re.IGNORECASE).strip()
+
         # 1. Try Primary LLM (Gemini Persona)
-        reply = await summarize_text_with_hf(
+        reply = _clean(await summarize_text_with_hf(
             prompt=prompt,
             text_dump=user_text,
             model_preference="persona"
-        )
+        ))
 
         # 2. Safety refusal / failure check: Fallback to Groq Llama
-        if not reply or "Нейронка" in reply or is_gemini_service_refusal(reply):
+        if not reply or "Нейронка" in reply or is_gemini_service_refusal(reply) or len(reply) < 5:
             if reply and is_gemini_service_refusal(reply):
                 print(f"[Anchor] Gemini refusal detected: '{reply[:60]}...'. Falling back to Groq Llama.", flush=True)
-            reply = await summarize_text_with_hf(
+            reply = _clean(await summarize_text_with_hf(
                 prompt=prompt,
                 text_dump=user_text,
                 model_preference="llama"
-            )
+            ))
 
         # 3. If Groq also failed, refused, or returned garbage: Fallback to Cyberchad phrase
         if not reply or "Нейронка" in reply or is_gemini_service_refusal(reply) or len(reply) < 5:
             print("[Anchor] All LLMs unavailable or refused. Using Cyberchad fallback roast.", flush=True)
             reply = random.choice(ANCHOR_FALLBACK_ROASTS)
 
-        from common.text_utils import clean_ai_thinking
-        reply = clean_ai_thinking(reply)
-        reply = re.sub(r"<think\b[^>]*>.*?</think>", "", reply, flags=re.DOTALL | re.IGNORECASE).strip()
         if len(reply) > 600:
             reply = reply[:597] + "..."
         return reply if reply else random.choice(ANCHOR_FALLBACK_ROASTS)
@@ -263,6 +281,8 @@ async def trigger_anchor_post(bot: "Bot", board_id: str, stream: str) -> bool:
     except Exception as e:
         print(f"[Anchor] trigger_anchor_post error: {e}", flush=True)
         return False
+    finally:
+        _in_flight_ts.pop(board_id, None)
 
 
 async def fire_anchor_post(
@@ -271,26 +291,26 @@ async def fire_anchor_post(
     stream: str,
     recent_messages: Union[list[str], str],
 ) -> bool:
-    msg_count_info = len(recent_messages) if isinstance(recent_messages, list) else len(recent_messages.splitlines())
-    print(f"[Anchor] Firing on board '{board_id}' ({msg_count_info} msg lines context)", flush=True)
-
-    in_test_env = bool(os.environ.get("PYTEST_CURRENT_TEST"))
-    if not in_test_env:
-        await asyncio.sleep(random.uniform(5.0, 20.0))
-
-    reply_text = await generate_anchor_reply(recent_messages)
-    if not reply_text:
-        print(f"[Anchor] Generation returned nothing for board '{board_id}'", flush=True)
-        return False
-
-    # Second safety net before TTS: ensure no service refusal slips through to voice synthesis
-    if is_gemini_service_refusal(reply_text):
-        print(f"[Anchor] Caught late refusal in fire_anchor_post: '{reply_text[:60]}...'. Replacing with fallback.", flush=True)
-        reply_text = random.choice(ANCHOR_FALLBACK_ROASTS)
-
-    print(f"[Anchor] Posting: '{reply_text[:80]}...' on {board_id}", flush=True)
-
     try:
+        msg_count_info = len(recent_messages) if isinstance(recent_messages, list) else len(recent_messages.splitlines())
+        print(f"[Anchor] Firing on board '{board_id}' ({msg_count_info} msg lines context)", flush=True)
+
+        in_test_env = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+        if not in_test_env:
+            await asyncio.sleep(random.uniform(5.0, 20.0))
+
+        reply_text = await generate_anchor_reply(recent_messages)
+        if not reply_text:
+            print(f"[Anchor] Generation returned nothing for board '{board_id}'", flush=True)
+            return False
+
+        # Second safety net before TTS: ensure no service refusal slips through to voice synthesis
+        if is_gemini_service_refusal(reply_text):
+            print(f"[Anchor] Caught late refusal in fire_anchor_post: '{reply_text[:60]}...'. Replacing with fallback.", flush=True)
+            reply_text = random.choice(ANCHOR_FALLBACK_ROASTS)
+
+        print(f"[Anchor] Posting: '{reply_text[:80]}...' on {board_id}", flush=True)
+
         from common.tts_engine import synthesize_cyberchad_voice_with_meta
 
         # Synthesize audio with strict male-only policy (Piper local male primary, Edge male fallback, gTTS blocked)
@@ -339,6 +359,7 @@ async def fire_anchor_post(
             is_shadow_muted=False,
             stream=stream
         ))
+        _record_anchor_success(board_id)
         print(f"[Anchor] Voice post submitted on board '{board_id}'", flush=True)
         return True
 
@@ -346,3 +367,5 @@ async def fire_anchor_post(
         import traceback
         print(f"[Anchor] Post submission failed: {e}\n{traceback.format_exc()}", flush=True)
         return False
+    finally:
+        _in_flight_ts.pop(board_id, None)

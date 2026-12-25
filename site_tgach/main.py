@@ -3131,7 +3131,7 @@ app.mount(
     name="static",
 )
 templates = Jinja2Templates(directory=os.path.join(site_root, "templates"))
-templates.env.globals["static_version"] = "10.6"
+templates.env.globals["static_version"] = "10.7"
 app.state.templates = templates
 
 from site_tgach.stats_api import router as stats_v2_router
@@ -6712,6 +6712,40 @@ async def api_get_media_feed(
 @app.get("/roulette/")
 async def roulette_redirect_alias():
     return RedirectResponse(url="/tv/random", status_code=301)
+
+
+def _redirect_with_trailing_slash(request: Request, target_path: str) -> RedirectResponse:
+    query = request.url.query
+    url = f"{target_path}?{query}" if query else target_path
+    return RedirectResponse(url=url, status_code=307)
+
+
+def _register_trailing_slash_redirect(slashless_path: str) -> None:
+    target_path = f"{slashless_path}/"
+
+    async def _trailing_slash_redirect(request: Request):
+        return _redirect_with_trailing_slash(request, target_path)
+
+    app.add_api_route(
+        slashless_path,
+        _trailing_slash_redirect,
+        methods=["GET", "HEAD"],
+        include_in_schema=False,
+    )
+
+
+for _slashless_route in (
+    "/overboard",
+    "/useful",
+    "/archive",
+    "/archive/threads",
+    "/about",
+    "/favourites",
+    "/history",
+    "/faq",
+    "/my",
+):
+    _register_trailing_slash_redirect(_slashless_route)
 
 
 @app.api_route("/{board_id}", methods=["GET", "HEAD"])

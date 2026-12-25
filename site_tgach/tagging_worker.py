@@ -94,8 +94,8 @@ TERMINAL_TAGS = frozenset({
     "parse_error",
     "error_no_tags",
 })
-# SQL-плейсхолдеры для TERMINAL_TAGS (используются в get_tasks и count_tagging_backlog)
-_TERMINAL_TAGS_SQL = "(" + ",".join(f"'{t}'" for t in TERMINAL_TAGS) + ")"
+# SQL-плейсхолдеры для TERMINAL_TAGS (отсортированы для точного совпадения с частичным индексом idx_fileregistry_pending_all)
+_TERMINAL_TAGS_SQL = "(" + ",".join(f"'{t}'" for t in sorted(TERMINAL_TAGS)) + ")"
 
 SUSPICIOUS_KEYWORDS = {
     "child",
@@ -1206,7 +1206,7 @@ async def tagging_loop():
                     break
 
             if not valid_task:
-                await asyncio.sleep(2)
+                await asyncio.sleep(8)
                 continue
 
             file_id = valid_task["fid"]
@@ -1459,9 +1459,17 @@ async def tagging_loop():
                 tags = None
                 description = None
                 async def _check_existing_tags():
+                    # Exact indexed lookup first; prefix range scan uses idx_files_sha256 instead of 150MB LIKE full scan
                     async with db.execute(
-                        "SELECT tags, description FROM FileRegistry WHERE (sha256 = ? OR sha256 LIKE ?) AND tags IS NOT NULL AND tags != '' AND tags != '[разное]' LIMIT 1",
-                        (sha, f"{sha}_%"),
+                        "SELECT tags, description FROM FileRegistry WHERE sha256 = ? AND tags IS NOT NULL AND tags != '' AND tags != '[разное]' LIMIT 1",
+                        (sha,),
+                    ) as cursor:
+                        exact = await cursor.fetchone()
+                        if exact:
+                            return exact
+                    async with db.execute(
+                        "SELECT tags, description FROM FileRegistry WHERE sha256 >= ? AND sha256 < ? AND tags IS NOT NULL AND tags != '' AND tags != '[разное]' LIMIT 1",
+                        (f"{sha}_", f"{sha}`"),
                     ) as cursor:
                         return await cursor.fetchone()
 

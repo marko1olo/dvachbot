@@ -233,7 +233,7 @@
                                 {% endif %}
 
                                 <time class="ts-recalc" data-ts="{{ post.timestamp }}">{{ post.timestamp | format_timestamp }}</time>
-                            </div>
+                            </span>
                             {% if current_view == 'threads' %}
                             <div class="op-header-tools">
                                 <a href="#" class="favourite-btn" data-thread-id="{{ post.id }}" title="{{ request.state.t('fav_title') }}">⭐</a>

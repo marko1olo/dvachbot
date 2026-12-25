@@ -1316,6 +1316,11 @@ async def _create_indices(db):
         await cursor.execute("CREATE INDEX IF NOT EXISTS idx_mirror_queue_attempts ON MirrorQueue(attempts);")
         await cursor.execute("CREATE INDEX IF NOT EXISTS idx_pending_time ON PendingHF(created_at);")
         await cursor.execute("CREATE INDEX IF NOT EXISTS idx_fileregistry_pending_tags ON FileRegistry(created_at DESC) WHERE tags IS NULL OR tags = '';")
+        await cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_fileregistry_pending_all ON FileRegistry(created_at DESC) "
+            "WHERE (tags IS NULL OR tags = '' OR tags = '[разное]' OR phash IS NULL) "
+            "AND (tags IS NULL OR tags NOT IN ('audio','download_failed','error','error_no_tags','error_too_large','format_unsupported','no_tags','not_found','parse_error','safety_rejected','sticker_animated'));"
+        )
 
 
         await cursor.execute("CREATE INDEX IF NOT EXISTS idx_modqueue_status ON ModQueue(status);")
@@ -10433,14 +10438,14 @@ async def get_user_bank_summary(db, user_id: int):
 async def get_user_id_by_referral_code(db, code: str) -> Optional[int]:
     """
     Находит user_id по реферальному коду или прямому ID пользователя.
-    Если code.isdigit() и len(code) >= 7: возвращает int(code).
+    Если code.isascii() and code.isdecimal() и len(code) >= 7: возвращает int(code).
     Иначе выполняет SELECT user_id FROM ReferralAliases WHERE code = ? (case-insensitive).
     Если найден, возвращает row[0]. Если не найден, возвращает None.
     """
     if not code:
         return None
     code_str = str(code).strip()
-    if code_str.isascii() and code_str.isdigit() and len(code_str) >= 7:
+    if code_str.isascii() and code_str.isdecimal() and len(code_str) >= 7:
         return int(code_str)
 
     if getattr(db_lock, "is_owned_by_current_task", lambda: False)():

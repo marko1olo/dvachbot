@@ -594,7 +594,7 @@ def get_equipped_gear(active_items: Any, current_time: Optional[int] = None) -> 
             is_perm = items_dict.get(f"{eq_id}_is_permanent", False)
             expires = items_dict.get(f"{eq_id}_expires", 0)
             has_exp = f"{eq_id}_expires" in items_dict
-            if is_perm or (expires > now if has_exp else True):
+            if is_perm or (has_exp and expires > now):
                 item_copy = dict(CLOTHING_CATALOG[eq_id])
                 dur = items_dict.get(f"{eq_id}_durability")
                 if isinstance(items_dict.get(eq_id), dict):
@@ -632,8 +632,6 @@ def get_equipped_gear(active_items: Any, current_time: Optional[int] = None) -> 
 
                 item_copy["repair_cost"] = calculate_item_repair_cost(eq_id, curr_dur)
                 equipped[slot] = item_copy
-            else:
-                items_dict.pop(f"equipped_{slot}", None)
 
     return equipped
 
@@ -684,10 +682,8 @@ def get_wardrobe_total_stats(active_items: Optional[Any], current_time: Optional
             is_perm = items_dict.get(f"{item_id}_is_permanent", False)
             expires = items_dict.get(f"{item_id}_expires", 0)
             has_exp = f"{item_id}_expires" in items_dict
-            if is_perm or (expires > now if has_exp else True):
+            if is_perm or (has_exp and expires > now):
                 equipped[slot] = CLOTHING_CATALOG[item_id]
-            else:
-                items_dict.pop(f"equipped_{slot}", None)
 
 
     # 2. Identify functional items (not broken) and active sets
@@ -1226,7 +1222,7 @@ def apply_armor_durability_hit(
     ):
         return True, f"Урон по прочности предмета {item_name} не нанесен."
 
-    dmg_points = round(damage_pct * 100.0, 2) if damage_pct <= 1.0 else round(damage_pct, 2)
+    dmg_points = round(damage_pct * 100.0, 2) if damage_pct < 1.0 else round(damage_pct, 2)
     new_dur = max(0.0, min(100.0, round(curr_dur - dmg_points, 2)))
     active_items[dur_key] = new_dur
     if isinstance(active_items.get(item_id), dict):
