@@ -12,7 +12,16 @@ import itertools
 logger = logging.getLogger("imgbb")
 
 # Loaded strictly from environment (.env): comma-separated IMGBB_API_KEYS and/or single IMGBB_API_KEY
+# Load .env defensively when imported before common.config (e.g., site_tgach/main.py:72)
 def _load_imgbb_keys() -> list[str]:
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        try:
+            from dotenv import load_dotenv
+            _root_env = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
+            if os.path.isfile(_root_env):
+                load_dotenv(dotenv_path=_root_env, override=False)
+        except Exception:
+            pass
     keys: list[str] = []
     raw_pool = os.getenv("IMGBB_API_KEYS", "")
     for item in raw_pool.split(","):
