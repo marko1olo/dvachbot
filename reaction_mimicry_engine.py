@@ -25,6 +25,8 @@ import logging
 import os
 import random
 import re
+import tempfile
+import threading
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -68,7 +70,7 @@ PERSONAS: Dict[str, Dict[str, Any]] = {
     },
     "toxic_oldfag": {
         "name": "Toxic Oldfag",
-        "desc": "Токсичный олдфаг, ненавидит кринж, нытье, соевых нормисов и гомосятину.",
+        "desc": "Желчный олдфаг, ненавидит позорище, нытье, соевых нормисов и гомосятину.",
         "reaction_options": [
             ["💩"],
             ["🤮"],
@@ -90,7 +92,7 @@ PERSONAS: Dict[str, Dict[str, Any]] = {
     },
     "clown_troll": {
         "name": "Clown Troll",
-        "desc": "Угарает над эпичными фейлами, клоунскими тейками, абсурдом и шизой.",
+        "desc": "Угарает над эпичными фейлами, нелепыми тейками, абсурдом и шизой.",
         "reaction_options": [
             ["🤡"],
             ["😂"],
@@ -165,6 +167,7 @@ MOOD_PERSONA_AFFINITY: Dict[str, str] = {
 # In-memory cached state
 _ACTIVE_STATE: Optional[Dict[str, Any]] = None
 _STATE_LOCK = asyncio.Lock()
+_STATE_FILE_THREAD_LOCK = threading.RLock()
 
 
 # =============================================================================
@@ -188,46 +191,59 @@ def load_mimicry_state(file_path: Optional[str] = None) -> Dict[str, Any]:
     """Loads state synchronously with error fallback."""
     global _ACTIVE_STATE
     resolved_path = file_path or STATE_FILE_PATH
-    if not os.path.exists(resolved_path):
-        _ACTIVE_STATE = get_default_state()
-        return _ACTIVE_STATE
+    with _STATE_FILE_THREAD_LOCK:
+        if not os.path.exists(resolved_path):
+            _ACTIVE_STATE = get_default_state()
+            return _ACTIVE_STATE
 
-    try:
-        with open(resolved_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            # Ensure all required keys exist
-            defaults = get_default_state()
-            for key, val in defaults.items():
-                if key not in data:
-                    data[key] = val
-            for p in PERSONAS.keys():
-                if p not in data.get("persona_stats", {}):
-                    data.setdefault("persona_stats", {})[p] = 0
-            _ACTIVE_STATE = data
-            return data
-    except Exception as e:
-        logger.warning(f"Failed to load reaction mimicry state from {resolved_path}: {e}")
-        _ACTIVE_STATE = get_default_state()
-        return _ACTIVE_STATE
+        try:
+            with open(resolved_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                # Ensure all required keys exist
+                defaults = get_default_state()
+                for key, val in defaults.items():
+                    if key not in data:
+                        data[key] = val
+                for p in PERSONAS.keys():
+                    if p not in data.get("persona_stats", {}):
+                        data.setdefault("persona_stats", {})[p] = 0
+                _ACTIVE_STATE = data
+                return data
+        except Exception as e:
+            logger.warning(f"Failed to load reaction mimicry state from {resolved_path}: {e}")
+            _ACTIVE_STATE = get_default_state()
+            return _ACTIVE_STATE
 
 
 def save_mimicry_state(state: Dict[str, Any], file_path: Optional[str] = None) -> bool:
-    """Saves state atomically using temporary file replacement."""
+    """Saves state atomically using a unique temporary file and thread lock."""
     global _ACTIVE_STATE
     resolved_path = file_path or STATE_FILE_PATH
     _ACTIVE_STATE = state
-    try:
-        parent_dir = os.path.dirname(resolved_path)
-        if parent_dir:
+    tmp_path: Optional[str] = None
+    with _STATE_FILE_THREAD_LOCK:
+        try:
+            parent_dir = os.path.dirname(resolved_path) or "."
             os.makedirs(parent_dir, exist_ok=True)
-        tmp_path = f"{resolved_path}.tmp"
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(state, f, ensure_ascii=False, indent=2)
-        os.replace(tmp_path, resolved_path)
-        return True
-    except Exception as e:
-        logger.error(f"Failed to save reaction mimicry state to {resolved_path}: {e}")
-        return False
+            fd, tmp_path = tempfile.mkstemp(dir=parent_dir, prefix=".mimicry_", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(state, f, ensure_ascii=False, indent=2)
+                    f.flush()
+            except Exception:
+                raise
+            os.replace(tmp_path, resolved_path)
+            tmp_path = None
+            return True
+        except Exception as e:
+            logger.error(f"Failed to save reaction mimicry state to {resolved_path}: {e}")
+            return False
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
 
 # =============================================================================
@@ -705,17 +721,16 @@ async def decide_post_reactions(
 # =============================================================================
 
 COLLECTIVE_ANON_SYSTEM_PROMPT = (
-    "Ты — коллективный анон борды (2ch / ТГАЧ). Твоё сознание объединяет архетипы борды:\n"
-    "1. Анимешник (любит аниме, вайфу, 2D-тянок) -> ставит: ❤️, 🔥, 😍, 🥰\n"
-    "2. Хейтер/токсик (хейтит кринж, сопли, нытье, тупость, зумеров) -> ставит: 💩, 🤡, 🤮, 🖕\n"
-    "3. Философ (ценит годные пасты, глубокие мысли, ночную меланхолию, базу) -> ставит: 🤔, 🧐, 🤯, 👍, 💯\n"
-    "4. Нормис/нейтрал (смеется над мемами, одобряет нейтральный/жизненный контент) -> ставит: 👍, 👌, 😂, 👏\n\n"
-    "Проанализируй список постов ниже (текст + описание/теги прикрепленных изображений).\n"
-    "ЖЁСТКОЕ ОГРАНИЧЕНИЕ: из всей пачки (до 50 постов) выбери ТОЛЬКО от 5 до 10 (МАКСИМУМ 10!) самых выразительных, "
-    "смешных, кринжовых, базированных или цепляющих постов и поставь им 1-2 эмодзи-реакции от лица борды.\n"
-    "НЕ реагируй на каждый пост! Все остальные (~40+) обычные, проходные или невыразительные посты ОБЯЗАТЕЛЬНО оставь без реакции "
-    "(не включай их в JSON или укажи пустой список []).\n"
-    "НЕ используй регулярные выражения — оценивай контекст, смысл, юмор, токсичность или эстетику как реальный живой анон борды.\n\n"
+    "Ты — коллективный анон борды (2ch / ТГАЧ). Архетипы:\n"
+    "1. Анимешник (аниме, вайфу, 2D-арт) -> ❤️, 🔥, 😍, 🥰\n"
+    "2. Хейтер/желчный олдфаг (позорище, сопли, нытье, тупость) -> 💩, 🤡, 🤮, 🖕\n"
+    "3. Философ (годные пасты, глубокие мысли, ночная тоска, база) -> 🤔, 🧐, 🤯, 👍, 💯\n"
+    "4. Нормис/нейтрал (удачные мемы, нелепые провалы, абсурд) -> 👍, 👌, 😂, 👏\n\n"
+    "Оцени список постов ниже (текст + описание/теги изображений).\n"
+    "ЖЁСТКОЕ ОГРАНИЧЕНИЕ: из всей пачки (до 50 постов) выбери ТОЛЬКО 5–10 (МАКСИМУМ 10!) самых выразительных, "
+    "смешных, позорных, базированных или цепляющих постов и поставь им 1–2 эмодзи-реакции.\n"
+    "Обычные и проходные посты (~40+) ОБЯЗАТЕЛЬНО пропусти (не включай в JSON или оставь []).\n"
+    "Оценивай смысл, иронию, желчь и эстетику по контексту как живой анон борды.\n\n"
     "Верни СТРОГО JSON-объект без пояснений и без markdown:\n"
     '{\n  "<post_num>": ["<emoji1>", ...]\n}'
 )

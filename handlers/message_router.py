@@ -333,7 +333,7 @@ CYBERCHAD_RATE_LIMIT_REJECTIONS: list[str] = [
     "Опять этот сопливый спамер разошёлся. Остынь на шестьдесят секунд, у меня от твоего визга в ушах звенит.",
     "Ты куда так торопишься, убогий? На параше очередь займут? Минута кулдаун, сиди на жопе ровно.",
     "Ручонки дрожат, строчит без остановки. Остынь, чучело, через минуту попробуешь снова высрать что-нибудь внятное.",
-    "Забейся под шконку на минуту и не отсвечивай. Спамить он тут вздумал, клоун зассанный.",
+    "Забейся под шконку на минуту и не отсвечивай. Спамить он тут вздумал, чучело зассанное.",
     "Хватит мне в личку долбиться, придурок. Минутный кулдаун для особо тупых. Жди молча.",
     "Пальцы судорогой свело, болезный? Минуту тайм-аут, пока я тебе клавиатуру об твою тупую башку не расколол.",
     "Твоему визгу объявлен перерыв на минуту. Заткнись и сиди тихо, пока санитары не приехали.",
@@ -364,7 +364,7 @@ _EXTRA_RATE_LIMIT_REJECTIONS: list[str] = [
     "Слишком много визга на квадратный метр. Пальцы от клавиатуры убрал и жди минуту, пока я тебе передышку дал.",
     "Тебе русским языком сказано: лимит — минута. Сопли подотри и жди своей очереди молча.",
     "Опять этот кадр строчит без остановки. Заткнись на шестьдесят секунд, у меня от твоего скулежа в ушах звенит.",
-    "Забейся под шконку на минуту и не вякай. Спамить он тут вздумал, клоун.",
+    "Забейся под шконку на минуту и не вякай. Спамить он тут вздумал, чучело.",
     "Один высер в шестьдесят секунд — это твой биологический потолок. Терпи молча.",
     "Пальцы от клавиатуры оторви, припадочный. Минута тайм-аут, сиди смирно.",
     "Таймаут, чепуха. У тебя ещё целая минута, чтобы осознать, какую хуйню ты только что высрал.",
@@ -527,26 +527,23 @@ async def is_rate_limit_rejection_target(reply_to_post: int | None, target_post_
     return False
 
 
+from common.persona_roster import PERSONA_ROSTER, detect_requested_persona
+
+_INLINE_RE_FLAG_PREFIX = re.compile(r"^\(\?[aiLmsux]+\)")
 CYBERCHAD_DIRECT_TRIGGER_REGEX = re.compile(
-    r'(?i)(?:'
-    r'(?<![а-яa-z0-9])кибер[\s_-]*чед[а-яa-z]*(?![а-яa-z0-9])|'
-    r'(?<![а-яa-z0-9])кибер[\s_-]*чат[а-яa-z]*(?![а-яa-z0-9])|'
-    r'(?<![а-яa-z0-9])кибер[\s_-]*дед[а-яa-z]*(?![а-яa-z0-9])|'
-    r'(?<![а-яa-z0-9])кибер[\s_-]*сыч[а-яa-z]*(?![а-яa-z0-9])|'
-    r'(?<![а-яa-z0-9])кибер[\s_-]*п[её]с[а-яa-z]*(?![а-яa-z0-9])|'
-    r'(?<![а-яa-z0-9])кибер[\s_-]*котлет[а-яa-z]*(?![а-яa-z0-9])|'
-    r'(?<![а-яa-z0-9])нейро[\s_-]*чед[а-яa-z]*(?![а-яa-z0-9])|'
-    r'(?<![а-яa-z0-9])нейро[\s_-]*чат[а-яa-z]*(?![а-яa-z0-9])|'
-    r'(?<![а-яa-z0-9])cyber[\s_-]*chad[a-z]*(?![а-яa-z0-9])'
-    r')'
+    "|".join(
+        f"(?:{_INLINE_RE_FLAG_PREFIX.sub('', spec.call_regex.pattern)})"
+        for spec in PERSONA_ROSTER.values()
+    ),
+    re.IGNORECASE,
 )
 
 
 async def _is_direct_cyberchad_trigger(text: str | None, reply_to_post: int | None) -> bool:
     """
-    Checks whether a message is a direct trigger to Cyberchad:
-    - Text contains 'киберчед' or matches Cyberchad trigger regex.
-    - Reply-to post was authored by Cyberchad (author_id 0 or 1488148800) or contains Cyberchad AI tags.
+    Checks whether a message is a direct trigger to any AI persona in the cast:
+    - Text matches any persona trigger via persona_roster.detect_requested_persona or CYBERCHAD_DIRECT_TRIGGER_REGEX.
+    - Reply-to post was authored by an AI persona (author_id 0 or 1488148800) or carries persona_id / is_anchor / AI tags.
     - Explicitly returns False if the reply-to post is an automated rate-limit rejection message.
     """
     if reply_to_post:
@@ -575,12 +572,23 @@ async def _is_direct_cyberchad_trigger(text: str | None, reply_to_post: int | No
                     author = target_post_data.get("author")
                 if author in (0, 1488148800) or target_post_data.get("user_id") in (0, 1488148800):
                     return True
+                if (
+                    target_post_data.get("is_ai_roast")
+                    or target_post_data.get("is_ai")
+                    or target_post_data.get("is_ai_persona")
+                    or target_post_data.get("is_cyberchad")
+                    or target_post_data.get("is_anchor")
+                    or bool(target_post_data.get("persona_id"))
+                ):
+                    return True
                 if isinstance(c_dict, dict):
                     if (
                         c_dict.get("is_ai_roast")
                         or c_dict.get("is_ai")
                         or c_dict.get("is_ai_persona")
                         or c_dict.get("is_cyberchad")
+                        or c_dict.get("is_anchor")
+                        or bool(c_dict.get("persona_id"))
                         or "киберчед" in str(c_dict).lower()
                     ):
                         return True
@@ -588,6 +596,8 @@ async def _is_direct_cyberchad_trigger(text: str | None, reply_to_post: int | No
             logger.debug(f"[CyberchadRateLimit] Error checking target post {reply_to_post}: {e}")
 
     if text:
+        if detect_requested_persona(text) is not None:
+            return True
         text_lower = text.lower()
         if "киберчед" in text_lower or CYBERCHAD_DIRECT_TRIGGER_REGEX.search(text):
             return True
@@ -724,7 +734,7 @@ async def trigger_cyberchad_with_rate_limit(
                 logger.info(f"⏳ [Cyberchad Rate Limit] Amulet holder {user_id} triggered adoration voice note.")
                 try:
                     voice_res = await asyncio.wait_for(
-                        synthesize_cyberchad_voice_with_meta(reject_text),
+                        synthesize_cyberchad_voice_with_meta(reject_text, allow_female_fallback=False),
                         timeout=25.0
                     )
                     voice_bytes = voice_res[0] if isinstance(voice_res, tuple) else voice_res
@@ -1590,6 +1600,10 @@ async def apply_mimic_reaction_to_post(
         if not post_data:
             return False
 
+        from reaction_mimicry_worker import _is_excluded_ai_or_system_post
+        if _is_excluded_ai_or_system_post(post_data) or is_rate_limit_rejection_post(post_data):
+            return False
+
         effective_board_id = board_id or post_data.get('board_id') or 'b'
 
         if 'reactions' not in post_data or not isinstance(post_data.get('reactions'), dict):
@@ -1723,7 +1737,7 @@ async def run_reaction_mimicry_cycle(
     """
     Executes a single reaction mimicry cycle:
       - Reads candidate posts (last 25-40).
-      - Filters out system posts (except Cyberchad), posts < 45s old, and already processed posts.
+      - Filters out ALL AI/bot/system posts, posts < 45s old, and already processed posts.
       - Randomly samples 15%-35% of eligible posts.
       - Classifies with reaction_mimicry_engine, assigns virtual anon ID, and applies reactions.
     """
@@ -1859,28 +1873,11 @@ async def run_reaction_mimicry_cycle(
         if (now - p_time) < 45.0:
             continue
 
-        # Check system post (exclude system posts unless it is Cyberchad)
-        author_id = post.get("author_id")
+        # Exclude ALL AI, bot, anchor, newspaper, game, rate-limit, and system posts
+        from reaction_mimicry_worker import _is_excluded_ai_or_system_post
         content_obj = post.get("content") if isinstance(post.get("content"), dict) else {}
-        is_system = (
-            author_id in (0, None)
-            or (isinstance(author_id, (int, float)) and author_id < 0)
-            or post.get("is_system")
-            or content_obj.get("is_system")
-            or content_obj.get("type") == "system"
-        )
-        if is_system:
-            is_cyberchad = (
-                post.get("is_cyberchad")
-                or author_id == 777
-                or post.get("persona") == "cyberchad"
-                or "киберчед" in str(content_obj.get("author", "")).lower()
-                or "cyberchad" in str(content_obj.get("author", "")).lower()
-                or "киберчед" in str(content_obj.get("text", "")).lower()
-                or "киберчед" in str(post.get("text", "")).lower()
-            )
-            if not is_cyberchad:
-                continue
+        if _is_excluded_ai_or_system_post(post) or is_rate_limit_rejection_post(post, content_obj):
+            continue
 
         eligible.append(post)
 
@@ -1940,6 +1937,75 @@ async def reaction_mimicry_worker_loop(bots_provider: Any = None):
     """
     from reaction_mimicry_worker import reaction_mimicry_worker_loop as new_worker_loop
     await new_worker_loop(bots_provider=bots_provider)
+
+
+_PERSONA_FAVORITES_TTL_SEC = 86400.0
+_PERSONA_FAVORITES_MAX_ENTRIES = 500
+
+
+def _prune_persona_favorites(b_data: dict[str, Any], now_ts: float | None = None) -> dict[Any, Any]:
+    """Prunes persona_favorites to 24h TTL and max 500 entries while preserving dict compatibility."""
+    now = time.time() if now_ts is None else float(now_ts)
+    raw_favs = b_data.get('persona_favorites')
+    if isinstance(raw_favs, dict):
+        favs = raw_favs
+    elif isinstance(raw_favs, (set, list, tuple)):
+        favs = {uid: 1 for uid in raw_favs}
+        b_data['persona_favorites'] = favs
+    else:
+        favs = {}
+        b_data['persona_favorites'] = favs
+
+    raw_ts = b_data.get('persona_favorites_ts')
+    if not isinstance(raw_ts, dict):
+        raw_ts = {}
+        b_data['persona_favorites_ts'] = raw_ts
+
+    # Drop orphan timestamps and backfill missing ones (recognizing raw Unix timestamps if stored directly)
+    for uid in list(raw_ts.keys()):
+        if uid not in favs:
+            raw_ts.pop(uid, None)
+    for uid, val in list(favs.items()):
+        ts = raw_ts.get(uid)
+        if not isinstance(ts, (int, float)) or isinstance(ts, bool):
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 1_000_000_000:
+                raw_ts[uid] = float(val)
+            else:
+                raw_ts[uid] = now
+
+    # Evict entries older than 24h
+    expired = [uid for uid, ts in list(raw_ts.items()) if (now - float(ts)) >= _PERSONA_FAVORITES_TTL_SEC]
+    for uid in expired:
+        favs.pop(uid, None)
+        raw_ts.pop(uid, None)
+
+    # Bound total entries to max 500 (evict oldest first)
+    if len(favs) > _PERSONA_FAVORITES_MAX_ENTRIES:
+        excess = len(favs) - _PERSONA_FAVORITES_MAX_ENTRIES
+        oldest_uids = sorted(favs.keys(), key=lambda uid: float(raw_ts.get(uid, 0.0)))[:excess]
+        for uid in oldest_uids:
+            favs.pop(uid, None)
+            raw_ts.pop(uid, None)
+
+    return favs
+
+
+def _record_persona_favorite(b_data: dict[str, Any], user_id: int, now_ts: float | None = None) -> None:
+    """Records a user reply to the bot with bounded 24h TTL and max 500 entries."""
+    now = time.time() if now_ts is None else float(now_ts)
+    favs = _prune_persona_favorites(b_data, now_ts=now)
+    prev = favs.get(user_id, 0)
+    count = prev if isinstance(prev, int) and not isinstance(prev, bool) and prev < 1_000_000_000 else 0
+    favs[user_id] = count + 1
+    b_data['persona_favorites_ts'][user_id] = now
+    if len(favs) > _PERSONA_FAVORITES_MAX_ENTRIES:
+        _prune_persona_favorites(b_data, now_ts=now)
+
+
+def _is_persona_favorite(b_data: dict[str, Any], user_id: int, now_ts: float | None = None) -> bool:
+    """Checks persona_favorites membership after pruning expired entries."""
+    favs = _prune_persona_favorites(b_data, now_ts=now_ts)
+    return user_id in favs
 
 _last_shadow_echo_ts: dict[int, float] = {}
 _SHADOW_FAKE_POST_CACHE_LIMIT = 2000
@@ -2250,9 +2316,7 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
         is_reply_to_bot = True
 
     if is_reply_to_bot:
-        if 'persona_favorites' not in b_data:
-            b_data['persona_favorites'] = {}
-        b_data['persona_favorites'][user_id] = b_data['persona_favorites'].get(user_id, 0) + 1
+        _record_persona_favorite(b_data, user_id)
 
     if not is_admin(user_id, board_id):
         if message.content_type in ['photo', 'video', 'document']:
@@ -2714,7 +2778,7 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
                         ))
                     should_reply = False
                     if not is_reply_to_bot:
-                        if user_id in b_data.get('persona_favorites', {}):
+                        if _is_persona_favorite(b_data, user_id):
                             now_t_fav = time.time()
                             # Фавориты Чеда (multi-reply): 1.5%
                             if (now_t_fav - last_persona_board_ts.get(board_id, 0) >= 120.0) and text_chunk and len(text_chunk) > 5 and random.random() < 0.015:
@@ -3008,7 +3072,7 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
                 return None
             photo_id = extract_msg_media_file_id(message) or extract_msg_media_file_id(message.reply_to_message)
             if not is_reply_to_bot:
-                if user_id in b_data.get('persona_favorites', {}):
+                if _is_persona_favorite(b_data, user_id):
                     text_clean = message.text or message.caption or ("[фотография]" if photo_id else None)
                     now_t_fav = time.time()
                     # Фавориты Чеда: шанс 1.5%, кулдаун 180 секунд

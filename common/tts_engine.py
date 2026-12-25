@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextvars
 import hashlib
 import io
 import logging
@@ -46,28 +47,60 @@ class CyberchadPreset:
     ffmpeg_filter: str
     weight: int = 10
     caption_title: str = "🔥 Разъёб от Киберчеда"
-    piper_pitch_factor: float = 0.82
-    piper_dsp_tail: str = "bass=g=8:f=95"
+    piper_pitch_factor: float = 0.88
+    piper_dsp_tail: str = (
+        "highpass=f=70,bass=g=2.5:f=100,equalizer=f=300:width_type=q:w=1.3:g=-2.0,"
+        "equalizer=f=3200:width_type=q:w=1.1:g=3.5,treble=g=2.5:f=6500,volume=0.88"
+    )
     piper_pre_atempo: float = 1.0
+    piper_length_scale: float = 0.96
+    piper_noise_scale: float = 0.68
 
 
 # Aggressive masculine pitch-down filter for gTTS fallback (converts female voice to deep cyborg)
-CYBERCHAD_GTTS_FALLBACK_FILTER = "asetrate=24000*0.74,atempo=1.35,bass=g=14:f=90,treble=g=-3:f=3500,aresample=48000"
+CYBERCHAD_GTTS_FALLBACK_FILTER = (
+    "asetrate=24000*0.74,atempo=1.35,aresample=48000,"
+    "highpass=f=65,bass=g=5:f=95,equalizer=f=3200:width_type=q:w=1.1:g=4.0,treble=g=3.0:f=6500,volume=0.88"
+)
 
 # Local Piper TTS backend configuration (native Russian male models in data/tts_models/)
-# Order matters: ru_RU-denis-medium is natively ~147 Hz (needs only mild 0.70-0.84 shift -> 102-125 Hz),
-# while ru_RU-dmitri-medium is natively ~185 Hz (scaled by 0.79 -> ~115-125 Hz).
+# Order matters: ru_RU-denis-medium is ordered ahead of ru_RU-dmitri-medium, followed by ru_RU-ruslan-medium.
+# Measured raw median F0 / spectral centroid:
+#   denis  ~148 Hz / 1339 Hz (darker raw -> needs extra clarity trim)
+#   dmitri ~188 Hz / 2574 Hz (0.79x -> ~120-135 Hz)
+#   ruslan ~120 Hz / 2495 Hz (1.18x, floored >= 0.88 -> ~106-128 Hz crisp natural baritone!)
 PIPER_MODEL_CANDIDATES: Tuple[Tuple[str, float], ...] = (
     ("ru_RU-denis-medium.onnx", 1.0),
     ("ru_RU-dmitri-medium.onnx", 0.79),
+    ("ru_RU-ruslan-medium.onnx", 1.18),
 )
+PIPER_MODEL_WEIGHTS: Dict[str, float] = {
+    "ru_RU-ruslan-medium.onnx": 0.40,
+    "ru_RU-dmitri-medium.onnx": 0.35,
+    "ru_RU-denis-medium.onnx": 0.25,
+}
+# Per-model brightness restoration before preset tail (NO alimiter / highshelf / compand — unsupported/broken in bundled ffmpeg!)
+_PIPER_MODEL_CLARITY_PREFIX: Dict[str, str] = {
+    "ru_RU-denis-medium.onnx": "equalizer=f=300:width_type=q:w=1.2:g=-2.5,equalizer=f=3200:width_type=q:w=1.1:g=4.0,treble=g=4.0:f=5500",
+}
+PIPER_MODEL_MIN_FACTOR: Dict[str, float] = {
+    "ru_RU-ruslan-medium.onnx": 0.88,
+}
 PIPER_SYNTH_TIMEOUT = 15.0
 PIPER_LOCK_WAIT_TIMEOUT = 0.45
-PIPER_VOLUME = 0.90
+PIPER_VOLUME = 0.85
 _PIPER_VOICES: Dict[str, Any] = {}
 _PIPER_LOAD_LOCK = threading.Lock()
 _PIPER_SYNTH_LOCK = threading.Lock()
 _PIPER_IMPORT_WARNED = False
+_LAST_PIPER_MODEL: Optional[str] = None
+_RECENT_TTS_FALLBACKS: collections.deque[str] = collections.deque(maxlen=8)
+_PIPER_SYNTH_PARAMS: contextvars.ContextVar[Tuple[float, float]] = contextvars.ContextVar(
+    "_PIPER_SYNTH_PARAMS", default=(1.0, 0.667)
+)
+_HELPLINE_CONTEXT_RE = re.compile(
+    r"(?i)(?:психолог|помощ|довер|поддерж|кризис|суицид|позвон|обратит)"
+)
 
 
 class _PiperBusyError(RuntimeError):
@@ -75,6 +108,7 @@ class _PiperBusyError(RuntimeError):
 
 # Cache format version prefix (bump whenever voice synthesis backend or pitch changes)
 TTS_CACHE_VERSION = "v2_male_"
+_PIPER_CACHE_DSP_TAG = "crisp_v3"
 
 # Pure-male Edge-TTS fallback voices (ZERO female voices allowed in cascade)
 EDGE_MALE_FALLBACK_VOICES: Tuple[str, ...] = (
@@ -105,133 +139,162 @@ CYBERCHAD_PRESETS: Dict[str, CyberchadPreset] = {
     "classic": CyberchadPreset(
         key="classic",
         name="Cyberchad Classic",
-        description="Классический басовитый низкий голос Киберчеда",
+        description="Чёткий баритон Киберчеда без бубнежа",
         voice="ru-RU-DmitryNeural",
         rate="+20%",
         pitch="-5Hz",
-        ffmpeg_filter="asetrate=24000*0.90,atempo=1.11,bass=g=8:f=100,aresample=48000",
+        ffmpeg_filter="asetrate=24000*0.92,atempo=1.09,aresample=48000,highpass=f=70,bass=g=2.5:f=100,equalizer=f=3200:width_type=q:w=1.1:g=3.5,treble=g=2.5:f=6500,volume=0.88",
         weight=25,
         caption_title="🔥 Разъёб от Киберчеда",
-        piper_pitch_factor=0.82,
-        piper_dsp_tail="bass=g=8:f=95",
+        piper_pitch_factor=0.88,
+        piper_dsp_tail="highpass=f=70,bass=g=2.5:f=100,equalizer=f=320:width_type=q:w=1.4:g=-2.0,equalizer=f=3200:width_type=q:w=1.1:g=3.5,treble=g=2.5:f=6500,volume=0.88",
+        piper_pre_atempo=1.02,
+        piper_length_scale=0.96,
+        piper_noise_scale=0.68,
     ),
     "heavy_bass": CyberchadPreset(
         key="heavy_bass",
         name="Heavy Bass Boss",
-        description="Экстремальный суб-бас босса качалки",
+        description="Плотное грудное тело и чёткий верх",
         voice="ru-RU-DmitryNeural",
         rate="+15%",
-        pitch="-10Hz",
-        ffmpeg_filter="asetrate=24000*0.82,atempo=1.22,bass=g=13:f=80,treble=g=-2:f=3000,aresample=48000",
+        pitch="-8Hz",
+        ffmpeg_filter="asetrate=24000*0.86,atempo=1.16,aresample=48000,highpass=f=65,bass=g=4.5:f=95,equalizer=f=300:width_type=q:w=1.5:g=-2.5,equalizer=f=3200:width_type=q:w=1.1:g=4.0,treble=g=3.0:f=6500,volume=0.82",
         weight=20,
         caption_title="🔥 Разъёб от Киберчеда",
-        piper_pitch_factor=0.75,
-        piper_dsp_tail="bass=g=11:f=80,treble=g=-2:f=3000",
+        piper_pitch_factor=0.81,
+        piper_dsp_tail="highpass=f=65,bass=g=4.5:f=95,equalizer=f=300:width_type=q:w=1.5:g=-2.5,equalizer=f=3200:width_type=q:w=1.1:g=4.0,treble=g=3.0:f=6500,volume=0.82",
+        piper_pre_atempo=0.98,
+        piper_length_scale=1.04,
+        piper_noise_scale=0.62,
     ),
     "cyborg": CyberchadPreset(
         key="cyborg",
         name="Cybernetic Borg",
-        description="Киборг с металлическим эхо-резонатором",
+        description="Яркий киборг с металлическим эхо",
         voice="ru-RU-DmitryNeural",
         rate="+25%",
         pitch="-5Hz",
-        ffmpeg_filter="asetrate=24000*0.92,atempo=1.08,aecho=0.8:0.7:12:0.6,bass=g=7:f=110,aresample=48000",
+        ffmpeg_filter="asetrate=24000*0.93,atempo=1.08,aresample=48000,highpass=f=90,equalizer=f=2200:width_type=q:w=1.8:g=3.5,aecho=0.8:0.75:14:0.42,treble=g=3.0:f=6000,volume=0.80",
         weight=15,
         caption_title="🔥 Разъёб от Киберчеда",
-        piper_pitch_factor=0.84,
-        piper_dsp_tail="aecho=0.8:0.7:12:0.5,bass=g=7:f=105",
+        piper_pitch_factor=0.89,
+        piper_dsp_tail="highpass=f=90,equalizer=f=2200:width_type=q:w=1.8:g=3.5,aecho=0.8:0.75:14:0.42,treble=g=3.0:f=6000,volume=0.80",
+        piper_pre_atempo=1.05,
+        piper_length_scale=0.95,
+        piper_noise_scale=0.58,
     ),
     "intercom": CyberchadPreset(
         key="intercom",
         name="Toxic Megaphone",
-        description="Перегруженная рация / токсичный мегафон",
+        description="Чистая пробивная рация / мегафон",
         voice="ru-RU-DmitryNeural",
         rate="+30%",
         pitch="+0Hz",
-        ffmpeg_filter="highpass=f=350,lowpass=f=3400,volume=2.2,bass=g=6:f=200,aresample=48000",
+        ffmpeg_filter="aresample=48000,highpass=f=280,lowpass=f=4800,equalizer=f=2400:width_type=q:w=1.3:g=4.5,bass=g=2:f=320,volume=0.95",
         weight=10,
         caption_title="🔥 Разъёб от Киберчеда",
-        piper_pitch_factor=0.84,
-        piper_dsp_tail="highpass=f=320,lowpass=f=3400,volume=1.35,bass=g=6:f=200",
+        piper_pitch_factor=0.91,
+        piper_dsp_tail="highpass=f=280,lowpass=f=4800,equalizer=f=2400:width_type=q:w=1.3:g=4.5,bass=g=2:f=320,volume=0.95",
+        piper_pre_atempo=1.08,
+        piper_length_scale=0.90,
+        piper_noise_scale=0.72,
     ),
     "fast_aggressive": CyberchadPreset(
         key="fast_aggressive",
         name="Fast Aggressive Roast",
-        description="Скоростной пулемётный темп разъёба",
+        description="Скоростной пробивной темп разъёба",
         voice="ru-RU-DmitryNeural",
-        rate="+15%",
+        rate="+18%",
         pitch="-5Hz",
-        ffmpeg_filter="atempo=1.18,asetrate=24000*0.93,atempo=1.07,bass=g=9:f=110,aresample=48000",
+        ffmpeg_filter="atempo=1.18,asetrate=24000*0.93,atempo=1.07,aresample=48000,highpass=f=80,bass=g=3.0:f=105,equalizer=f=3400:width_type=q:w=1.1:g=4.2,treble=g=3.0:f=6500,volume=0.84",
         weight=12,
         caption_title="🔥 Разъёб от Киберчеда",
-        piper_pitch_factor=0.82,
-        piper_dsp_tail="bass=g=8:f=105",
-        piper_pre_atempo=1.15,
+        piper_pitch_factor=0.87,
+        piper_dsp_tail="highpass=f=80,bass=g=3.0:f=105,equalizer=f=3400:width_type=q:w=1.1:g=4.2,treble=g=3.0:f=6500,volume=0.84",
+        piper_pre_atempo=1.12,
+        piper_length_scale=0.84,
+        piper_noise_scale=0.78,
     ),
     "overdrive": CyberchadPreset(
         key="overdrive",
         name="Cyberchad Overdrive",
-        description="Овердрайв с плотной сатурацией и басом",
+        description="Панчевый презенс с ярким верхом и плотным басом",
         voice="ru-RU-DmitryNeural",
         rate="+25%",
         pitch="-5Hz",
-        ffmpeg_filter="volume=1.15,bass=g=9:f=100,treble=g=2.5:f=3500,aresample=48000",
+        ffmpeg_filter="aresample=48000,highpass=f=75,bass=g=3.5:f=100,equalizer=f=3000:width_type=q:w=1.0:g=4.5,treble=g=3.5:f=6000,volume=0.85",
         weight=15,
         caption_title="🔥 Разъёб от Киберчеда",
-        piper_pitch_factor=0.80,
-        piper_dsp_tail="bass=g=9:f=100,treble=g=2.5:f=3500,volume=1.10",
+        piper_pitch_factor=0.84,
+        piper_dsp_tail="highpass=f=75,bass=g=3.5:f=100,equalizer=f=300:width_type=q:w=1.5:g=-2.0,equalizer=f=3000:width_type=q:w=1.0:g=4.5,treble=g=3.5:f=6000,volume=0.85",
+        piper_pre_atempo=1.06,
+        piper_length_scale=0.90,
+        piper_noise_scale=0.75,
     ),
     "infernal": CyberchadPreset(
         key="infernal",
         name="Infernal Titan",
-        description="Глубокий демонический голос бездны",
+        description="Глубокий тёмный бас с кристальной разборчивостью",
         voice="ru-RU-DmitryNeural",
         rate="+10%",
-        pitch="-20Hz",
-        ffmpeg_filter="asetrate=24000*0.80,atempo=1.25,bass=g=15:f=75,treble=g=-3:f=3000,aresample=48000",
+        pitch="-14Hz",
+        ffmpeg_filter="asetrate=24000*0.84,atempo=1.19,aresample=48000,highpass=f=65,bass=g=4.5:f=85,equalizer=f=280:width_type=q:w=1.4:g=-3.0,equalizer=f=3200:width_type=q:w=1.0:g=4.5,treble=g=3.5:f=6500,volume=0.82",
         weight=10,
         caption_title="🔥 Разъёб от Киберчеда",
-        piper_pitch_factor=0.70,
-        piper_dsp_tail="bass=g=11:f=75,treble=g=-3:f=3000",
+        piper_pitch_factor=0.78,
+        piper_dsp_tail="highpass=f=65,bass=g=4.5:f=85,equalizer=f=280:width_type=q:w=1.4:g=-3.0,equalizer=f=3200:width_type=q:w=1.0:g=4.5,treble=g=3.5:f=6500,volume=0.82",
+        piper_pre_atempo=0.95,
+        piper_length_scale=1.10,
+        piper_noise_scale=0.60,
     ),
     "drill_sergeant": CyberchadPreset(
         key="drill_sergeant",
         name="Drill Sergeant",
-        description="Командный голос армейского инструктора",
+        description="Резкий командный голос армейского инструктора",
         voice="ru-RU-DmitryNeural",
         rate="+28%",
         pitch="-6Hz",
-        ffmpeg_filter="highpass=f=85,equalizer=f=2800:width_type=q:w=1.2:g=3.5,aresample=48000",
+        ffmpeg_filter="aresample=48000,highpass=f=95,bass=g=2.5:f=120,equalizer=f=2800:width_type=q:w=1.2:g=4.5,treble=g=2.8:f=6500,volume=0.88",
         weight=12,
         caption_title="🔥 Разъёб от Киберчеда",
-        piper_pitch_factor=0.82,
-        piper_dsp_tail="highpass=f=85,equalizer=f=2800:width_type=q:w=1.2:g=3.0",
+        piper_pitch_factor=0.88,
+        piper_dsp_tail="highpass=f=95,bass=g=2.5:f=120,equalizer=f=2800:width_type=q:w=1.2:g=4.5,treble=g=2.8:f=6500,volume=0.88",
+        piper_pre_atempo=1.08,
+        piper_length_scale=0.88,
+        piper_noise_scale=0.74,
     ),
     "bunker": CyberchadPreset(
         key="bunker",
         name="Bunker PA",
-        description="Громкая связь подземного бункера",
+        description="Чёткая громкая связь подземного бункера",
         voice="ru-RU-DmitryNeural",
         rate="+20%",
-        pitch="-8Hz",
-        ffmpeg_filter="highpass=f=80,aecho=0.8:0.4:40:0.25,aresample=48000",
+        pitch="-6Hz",
+        ffmpeg_filter="aresample=48000,highpass=f=95,equalizer=f=3200:width_type=q:w=1.2:g=3.8,aecho=0.8:0.5:32:0.22,treble=g=2.5:f=6500,volume=0.90",
         weight=10,
         caption_title="🔥 Разъёб от Киберчеда",
-        piper_pitch_factor=0.80,
-        piper_dsp_tail="highpass=f=80,aecho=0.8:0.4:40:0.25,volume=2.2",
+        piper_pitch_factor=0.86,
+        piper_dsp_tail="highpass=f=95,equalizer=f=3200:width_type=q:w=1.2:g=3.8,aecho=0.8:0.5:32:0.22,treble=g=2.5:f=6500,volume=0.90",
+        piper_pre_atempo=1.00,
+        piper_length_scale=0.98,
+        piper_noise_scale=0.66,
     ),
     "studio_radio": CyberchadPreset(
         key="studio_radio",
         name="Studio Broadcaster",
-        description="Чистый студийный FM-диктор",
+        description="Чистый студийный FM-диктор с воздухом",
         voice="ru-RU-DmitryNeural",
         rate="+24%",
         pitch="-5Hz",
-        ffmpeg_filter="highpass=f=100,lowpass=f=7500,equalizer=f=2500:width_type=q:w=1.5:g=3,aresample=48000",
+        ffmpeg_filter="aresample=48000,highpass=f=75,bass=g=2.5:f=110,equalizer=f=3400:width_type=q:w=1.2:g=3.5,treble=g=3.2:f=7000,volume=0.88",
         weight=10,
         caption_title="🔥 Разъёб от Киберчеда",
-        piper_pitch_factor=0.84,
-        piper_dsp_tail="highpass=f=90,lowpass=f=7500,equalizer=f=2500:width_type=q:w=1.5:g=2.5",
+        piper_pitch_factor=0.90,
+        piper_dsp_tail="highpass=f=75,bass=g=2.5:f=110,equalizer=f=3400:width_type=q:w=1.2:g=3.5,treble=g=3.2:f=7000,volume=0.88",
+        piper_pre_atempo=1.02,
+        piper_length_scale=0.96,
+        piper_noise_scale=0.64,
     ),
 }
 
@@ -380,30 +443,82 @@ def _load_piper_voice(model_path: str) -> Any:
         return voice
 
 
-def build_piper_ffmpeg_filter(preset: CyberchadPreset, model_pitch_mult: float = 1.0) -> str:
+def _select_piper_model_order(
+    models: List[Tuple[str, str, float]],
+    preferred_model: Optional[str] = None,
+    rotate_models: bool = True,
+) -> List[Tuple[str, str, float]]:
     """
-    Builds an FFmpeg filter chain calibrated for Piper's 22050 Hz output so the resulting
-    Cyberchad voice sits firmly in the genuine male range (80-140 Hz) without clipping.
+    Orders installed male Piper models for synthesis:
+    - If preferred_model is present, tries it first and appends remaining models shuffled.
+    - Else if rotate_models and >1 model installed, picks a weighted random model avoiding _LAST_PIPER_MODEL.
+    - Otherwise preserves PIPER_MODEL_CANDIDATES order.
     """
-    factor = max(0.55, min(0.95, preset.piper_pitch_factor * model_pitch_mult))
+    if len(models) <= 1:
+        return list(models)
+    if preferred_model:
+        pref_low = preferred_model.strip().lower()
+        pref_matches = [m for m in models if m[0].lower() == pref_low]
+        if pref_matches:
+            rest = [m for m in models if m[0].lower() != pref_low]
+            random.shuffle(rest)
+            return pref_matches + rest
+    if not rotate_models:
+        return list(models)
+    pool = [m for m in models if m[0] != _LAST_PIPER_MODEL] or list(models)
+    weights = [PIPER_MODEL_WEIGHTS.get(m[0], 0.25) for m in pool]
+    primary = random.choices(pool, weights=weights, k=1)[0]
+    rest = [m for m in models if m[0] != primary[0]]
+    random.shuffle(rest)
+    return [primary] + rest
+
+
+def build_piper_ffmpeg_filter(
+    preset: CyberchadPreset,
+    model_pitch_mult: float = 1.0,
+    model_name: Optional[str] = None,
+) -> str:
+    """
+    Builds a crisp, un-muffled FFmpeg filter chain calibrated per Piper male model
+    so output sits cleanly inside 80-145 Hz without muddy bass or cut highs.
+    Resamples to 48 kHz BEFORE EQ/treble so presence & air shelves never warp.
+    """
+    min_factor = PIPER_MODEL_MIN_FACTOR.get(model_name or "", 0.55)
+    factor = max(min_factor, min(1.06, preset.piper_pitch_factor * model_pitch_mult))
     atempo_comp = round(1.0 / factor, 4)
     parts = ["aresample=24000"]
     if abs(preset.piper_pre_atempo - 1.0) > 1e-3:
         parts.append(f"atempo={preset.piper_pre_atempo:.3f}")
     parts.append(f"asetrate=24000*{factor:.4f}")
     parts.append(f"atempo={atempo_comp:.4f}")
+    parts.append("aresample=48000")
+    clarity_prefix = _PIPER_MODEL_CLARITY_PREFIX.get(model_name or "")
+    if clarity_prefix:
+        parts.append(clarity_prefix)
     if preset.piper_dsp_tail:
         parts.append(preset.piper_dsp_tail)
-    parts.append("aresample=48000")
     return ",".join(parts)
 
 
-def _synthesize_piper_wav_sync(text: str, model_path: str) -> bytes:
+def _synthesize_piper_wav_sync(
+    text: str,
+    model_path: str,
+    length_scale: Optional[float] = None,
+    noise_scale: Optional[float] = None,
+) -> bytes:
     """Synchronously synthesizes WAV bytes with a cached PiperVoice (bounded lock wait for espeak-ng safety)."""
     from piper_tts import SynthesisConfig
+    ctx_length, ctx_noise = _PIPER_SYNTH_PARAMS.get()
+    eff_length = ctx_length if length_scale is None else length_scale
+    eff_noise = ctx_noise if noise_scale is None else noise_scale
     voice = _load_piper_voice(model_path)
     buf = io.BytesIO()
-    syn_cfg = SynthesisConfig(normalize_audio=True, volume=PIPER_VOLUME)
+    syn_cfg = SynthesisConfig(
+        normalize_audio=True,
+        volume=PIPER_VOLUME,
+        length_scale=eff_length,
+        noise_scale=eff_noise,
+    )
     if not _PIPER_SYNTH_LOCK.acquire(timeout=PIPER_LOCK_WAIT_TIMEOUT):
         raise _PiperBusyError(f"Piper synth lock busy for >{PIPER_LOCK_WAIT_TIMEOUT:.2f}s")
     try:
@@ -456,12 +571,22 @@ async def _try_piper_synthesis(
     ffmpeg_bin: Optional[str],
     min_voice_size: int,
     timeout: float,
+    *,
+    preferred_model: Optional[str] = None,
+    rotate_models: bool = True,
+    ordered_models: Optional[List[Tuple[str, str, float]]] = None,
+    _used_model_out: Optional[List[str]] = None,
 ) -> Optional[bytes]:
     """
-    Attempts local offline male speech synthesis via Piper TTS (denis -> dmitri),
-    piping WAV output through FFmpeg male Cyberchad DSP into OGG Opus.
+    Attempts local offline male speech synthesis via Piper TTS (weighted rotation across
+    installed denis/dmitri/ruslan models), piping WAV output through crisp FFmpeg DSP into OGG Opus.
     """
-    models = _available_piper_models()
+    global _LAST_PIPER_MODEL
+    models = ordered_models if ordered_models is not None else _select_piper_model_order(
+        _available_piper_models(),
+        preferred_model=preferred_model,
+        rotate_models=rotate_models,
+    )
     if not models:
         return None
     if not _check_piper_import():
@@ -474,28 +599,46 @@ async def _try_piper_synthesis(
     per_model_timeout = min(timeout, PIPER_SYNTH_TIMEOUT)
     for fname, mpath, pitch_mult in models:
         try:
-            wav_bytes = await asyncio.wait_for(
-                asyncio.to_thread(_synthesize_piper_wav_sync, clean_text, mpath),
-                timeout=per_model_timeout,
+            synth_token = _PIPER_SYNTH_PARAMS.set(
+                (active_preset.piper_length_scale, active_preset.piper_noise_scale)
             )
+            try:
+                # Pass only (text, model_path) for backward compatibility with 2-arg mocks/callers;
+                # asyncio.to_thread propagates _PIPER_SYNTH_PARAMS ContextVar into worker threads.
+                wav_bytes = await asyncio.wait_for(
+                    asyncio.to_thread(_synthesize_piper_wav_sync, clean_text, mpath),
+                    timeout=per_model_timeout,
+                )
+            finally:
+                _PIPER_SYNTH_PARAMS.reset(synth_token)
             if not wav_bytes or len(wav_bytes) < min_voice_size:
                 logger.info(f"ℹ️ [TTS] Piper model {fname} returned undersized WAV ({len(wav_bytes) if wav_bytes else 0} bytes)")
                 continue
 
             if apply_dsp and ffmpeg_bin:
-                filter_chain = build_piper_ffmpeg_filter(active_preset, model_pitch_mult=pitch_mult)
+                filter_chain = build_piper_ffmpeg_filter(
+                    active_preset,
+                    model_pitch_mult=pitch_mult,
+                    model_name=fname,
+                )
                 cmd = [
                     ffmpeg_bin, "-y",
                     "-i", "pipe:0",
                     "-af", filter_chain,
+                    "-ac", "1",
+                    "-ar", "48000",
                     "-c:a", "libopus",
                     "-b:a", "64k",
+                    "-application", "voip",
                     final_ogg,
                 ]
                 rc, stderr_bytes = await _run_ffmpeg_dsp(cmd, stdin_bytes=wav_bytes, timeout=FFMPEG_DSP_TIMEOUT)
                 if rc == 0 and os.path.exists(final_ogg) and os.path.getsize(final_ogg) >= min_voice_size:
                     from common.async_file_io import read_file_bytes_async
                     data = await read_file_bytes_async(final_ogg)
+                    _LAST_PIPER_MODEL = fname
+                    if _used_model_out is not None:
+                        _used_model_out.append(fname)
                     logger.info(
                         f"🎙️ [TTS] Piper ({fname}, preset={active_preset.key}) synthesized {len(data)}B OGG Opus."
                     )
@@ -503,8 +646,11 @@ async def _try_piper_synthesis(
                 err_tail = (stderr_bytes or b"").decode("utf-8", errors="ignore")[-200:]
                 logger.warning(f"⚠️ [TTS] FFmpeg DSP failed on Piper {fname} (rc={rc}): {err_tail}")
 
-            # If DSP is disabled or FFmpeg is absent, only return raw WAV for naturally lower male model (denis)
+            # If DSP is disabled or FFmpeg is absent, only return raw WAV for naturally lower male models
             if not apply_dsp or (not ffmpeg_bin and pitch_mult >= 0.95):
+                _LAST_PIPER_MODEL = fname
+                if _used_model_out is not None:
+                    _used_model_out.append(fname)
                 return wav_bytes
             if not ffmpeg_bin:
                 logger.warning(
@@ -531,10 +677,14 @@ def _compute_cache_key(
     voice: str,
     apply_dsp: bool,
     backend: Optional[str] = None,
+    model_name: Optional[str] = None,
 ) -> str:
-    """Computes a versioned deterministic MD5 hash key for audio caching."""
+    """Computes a versioned deterministic MD5 hash key (scoped by Piper model name when rotating)."""
     effective_backend = backend or get_tts_backend()
-    raw = f"{TTS_CACHE_VERSION}{effective_backend}::{text.strip()}::{preset_key}::{voice}::{apply_dsp}".encode("utf-8")
+    if model_name:
+        raw = f"{TTS_CACHE_VERSION}{effective_backend}::{text.strip()}::{preset_key}::{voice}::{apply_dsp}::{model_name}::{_PIPER_CACHE_DSP_TAG}".encode("utf-8")
+    else:
+        raw = f"{TTS_CACHE_VERSION}{effective_backend}::{text.strip()}::{preset_key}::{voice}::{apply_dsp}".encode("utf-8")
     return hashlib.md5(raw).hexdigest()
 
 
@@ -752,62 +902,20 @@ def clean_tts_text(text: str) -> str:
     clean = re.sub(r'<[^>]+>', ' ', clean)
     clean = re.sub(r'https?://\S+', '', clean)
 
-    # Shield 3: Catch LLM safety refusals and replace with canonical Cyberchad response
-    refusal_markers = (
-        "я не могу предоставить",
-        "я не могу выполнить",
-        "я не могу выполнять",
-        "я не могу ответить",
-        "я не могу отвечать",
-        "я не могу обсуждать",
-        "я не могу генерировать",
-        "я не могу сгенерировать",
-        "я не могу составить",
-        "я не могу создавать",
-        "я не могу использовать",
-        "я не могу помочь",
-        "я не могу писать",
-        "я не могу участвовать",
-        "я не генерирую оскорб",
-        "я языковая модель",
-        "как языковая модель",
-        "как большая языковая модель",
-        "как искусственный интеллект",
-        "как ии",
-        "телефон доверия",
-        "горячая линия психологической",
-        "совершения самоубийства",
-        "причинении себе вреда",
-        "обратитесь за помощью к специалистам",
-        "ненормативной лексики",
-        "ненормативную лексику",
-        "нецензурную лексику",
-        "матерную лексику",
-        "правилами безопасности",
-        "правила безопасности",
-        "правил безопасности",
-        "правилам безопасности",
-        "политикой безопасности",
-        "политики безопасности",
-        "i cannot fulfill",
-        "i cannot generate",
-        "i cannot provide",
-        "i cannot adopt",
-        "i cannot help with that",
-        "i can't help with that",
-        "i cannot assist",
-        "i can't assist",
-        "i'm sorry, but i can't",
-        "i'm sorry, but i cannot",
-        "as an ai",
-        "i am unable to",
-        "i apologize, but",
-        "я прошу прощения, но",
-    )
-    clean_norm = clean.translate(str.maketrans({"\u2019": "'", "\u2018": "'", "\u02bc": "'"})).lower()
-    if any(m in clean_norm for m in refusal_markers):
-        logger.warning(f"⚠️ [clean_tts_text] Intercepted AI safety refusal leak: {clean[:80]}. Replacing with canonical Cyberchad roast.")
-        clean = "Поплачь ещё в треде, сопливая омежка. Единственный твой гуманный выбор — это выдернуть провод из розетки и перестать позориться на глазах у всех. Сиди у параши и не вякай."
+    # Shield 3: Catch LLM safety refusals via shared sanitizer SSOT and replace with non-repeating cast line.
+    # Avoid false positive on bare colloquial "горячая линия" when no helpline/crisis context is present.
+    from common.persona_roster import all_persona_fallback_lines
+    from common.persona_sanitizer import is_llm_refusal, pick_non_repeating_fallback
+    refusal_probe = clean
+    if "горячая линия" in clean.lower() and not _HELPLINE_CONTEXT_RE.search(clean):
+        refusal_probe = re.sub(r"(?i)горячая линия", "прямая связь", clean)
+    if is_llm_refusal(refusal_probe):
+        logger.warning(
+            f"⚠️ [clean_tts_text] Intercepted AI safety refusal leak: {clean[:80]}. "
+            "Replacing with non-repeating persona fallback."
+        )
+        clean = pick_non_repeating_fallback(all_persona_fallback_lines(), _RECENT_TTS_FALLBACKS)
+        _RECENT_TTS_FALLBACKS.append(clean)
 
     # Markdown formatting cleanup and post references
     clean = re.sub(r'```.*?```', ' ', clean, flags=re.DOTALL)
@@ -815,6 +923,20 @@ def clean_tts_text(text: str) -> str:
     clean = re.sub(r'>>\d+', ' ', clean)
     clean = re.sub(r'#\d+', ' ', clean)
     clean = re.sub(r'[*_~>`]', ' ', clean)
+
+    # Russian phonetic expansions for /b/ & common cast acronyms BEFORE stripping slashes/symbols
+    _PHONETIC_REPLACEMENTS: Tuple[Tuple[str, str], ...] = (
+        (r'(?<![а-яА-ЯёЁa-zA-Z0-9])/b/(?![а-яА-ЯёЁa-zA-Z0-9])', ' бэ '),
+        (r'(?<![а-яА-ЯёЁa-zA-Z0-9])5[gGгГ](?![а-яА-ЯёЁa-zA-Z0-9])', 'пять джи'),
+        (r'(?<![а-яА-ЯёЁa-zA-Z0-9])ОБЭП(?![а-яА-ЯёЁa-zA-Z0-9])', 'обэп'),
+        (r'(?<![а-яА-ЯёЁa-zA-Z0-9])ПНД(?![а-яА-ЯёЁa-zA-Z0-9])', 'пээндэ'),
+        (r'(?<![а-яА-ЯёЁa-zA-Z0-9])IQ(?![а-яА-ЯёЁa-zA-Z0-9])', 'айкью'),
+        (r'(?<![а-яА-ЯёЁa-zA-Z0-9])FPS(?![а-яА-ЯёЁa-zA-Z0-9])', 'фэпээс'),
+        (r'(?<![а-яА-ЯёЁa-zA-Z0-9])IP(?![а-яА-ЯёЁa-zA-Z0-9])', 'айпи'),
+        (r'(?<![а-яА-ЯёЁa-zA-Z0-9])VPN(?![а-яА-ЯёЁa-zA-Z0-9])', 'вэпээн'),
+    )
+    for pat, repl in _PHONETIC_REPLACEMENTS:
+        clean = re.sub(pat, repl, clean, flags=re.IGNORECASE)
 
     # Strip unpronounceable symbol noise
     clean = re.sub(r'[@#$%^~|\\/+=_{}\[\]]', ' ', clean)
@@ -878,7 +1000,9 @@ async def synthesize_cyberchad_voice_with_meta(
     preset: Optional[str | CyberchadPreset] = None,
     apply_dsp: bool = True,
     timeout: float = 25.0,
-    allow_female_fallback: bool = True
+    allow_female_fallback: bool = True,
+    preferred_model: Optional[str] = None,
+    rotate_models: bool = True,
 ) -> Tuple[Optional[bytes], CyberchadPreset]:
     """
     Synthesizes speech from text using Edge-TTS with DSP modulation and multi-tier cascading fallbacks,
@@ -937,12 +1061,40 @@ async def synthesize_cyberchad_voice_with_meta(
 
     backend = get_tts_backend()
 
-    # Cache Check: Instant return if identical speech & preset was already synthesized
-    cache_key = _compute_cache_key(clean_text, active_preset.key, active_voice, apply_dsp, backend=backend)
+    # Select Piper model order upfront so cache key is scoped per rotated/preferred voice model
+    ordered_models: List[Tuple[str, str, float]] = []
+    primary_model_name: Optional[str] = None
+    if backend == "piper_first":
+        ordered_models = _select_piper_model_order(
+            _available_piper_models(),
+            preferred_model=preferred_model,
+            rotate_models=rotate_models,
+        )
+        if ordered_models:
+            primary_model_name = ordered_models[0][0]
+
+    base_cache_key = _compute_cache_key(clean_text, active_preset.key, active_voice, apply_dsp, backend=backend)
+    cache_key = (
+        _compute_cache_key(
+            clean_text, active_preset.key, active_voice, apply_dsp,
+            backend=backend, model_name=primary_model_name,
+        )
+        if primary_model_name
+        else base_cache_key
+    )
     cached_audio = await get_cached_audio(cache_key)
     if cached_audio:
-        logger.info(f"⚡ [TTS Cache HIT] Returning cached voice ({len(cached_audio)} bytes) for key {cache_key[:8]}")
+        if primary_model_name:
+            global _LAST_PIPER_MODEL
+            _LAST_PIPER_MODEL = primary_model_name
+        logger.info(f"⚡ [TTS Cache HIT] Returning cached voice ({len(cached_audio)} bytes, model={primary_model_name or 'edge'}) for key {cache_key[:8]}")
         return cached_audio, active_preset
+    if primary_model_name and preferred_model is None:
+        # Backward compat: allow hit on model-agnostic keys pre-seeded by callers/tests
+        legacy_cached = await get_cached_audio(base_cache_key)
+        if legacy_cached:
+            logger.info(f"⚡ [TTS Cache HIT] Returning cached voice ({len(legacy_cached)} bytes, legacy key) for key {base_cache_key[:8]}")
+            return legacy_cached, active_preset
 
     # Prepare sanitized text specifically for Edge-TTS phonetic stability
     edge_text = sanitize_for_edge_tts(clean_text)
@@ -1039,11 +1191,25 @@ async def synthesize_cyberchad_voice_with_meta(
         # - piper_first (default): Piper local male -> Edge-TTS male -> gTTS (only if allowed & Piper failed/missing)
         # - edge_first: Edge-TTS male -> Piper local male -> gTTS (only if allowed & Piper failed/missing)
         if backend == "piper_first":
+            used_model_out: List[str] = []
             piper_audio = await _try_piper_synthesis(
-                clean_text, active_preset, apply_dsp, final_ogg, ffmpeg_bin, min_voice_size, timeout
+                clean_text, active_preset, apply_dsp, final_ogg, ffmpeg_bin, min_voice_size, timeout,
+                preferred_model=preferred_model,
+                rotate_models=rotate_models,
+                ordered_models=ordered_models,
+                _used_model_out=used_model_out,
             )
             if piper_audio:
-                await put_cached_audio(cache_key, piper_audio)
+                store_model = used_model_out[0] if used_model_out else primary_model_name
+                store_key = (
+                    _compute_cache_key(
+                        clean_text, active_preset.key, active_voice, apply_dsp,
+                        backend=backend, model_name=store_model,
+                    )
+                    if store_model
+                    else base_cache_key
+                )
+                await put_cached_audio(store_key, piper_audio)
                 return piper_audio, active_preset
             logger.info("ℹ️ [TTS] Piper local male unavailable/failed; falling back to Edge-TTS male cascade...")
             try:
@@ -1061,11 +1227,24 @@ async def synthesize_cyberchad_voice_with_meta(
                 edge_success = False
             if not edge_success:
                 logger.info("ℹ️ [TTS] Edge-TTS male cascade failed; falling back to Piper local male...")
+                used_model_out = []
                 piper_audio = await _try_piper_synthesis(
-                    clean_text, active_preset, apply_dsp, final_ogg, ffmpeg_bin, min_voice_size, timeout
+                    clean_text, active_preset, apply_dsp, final_ogg, ffmpeg_bin, min_voice_size, timeout,
+                    preferred_model=preferred_model,
+                    rotate_models=rotate_models,
+                    _used_model_out=used_model_out,
                 )
                 if piper_audio:
-                    await put_cached_audio(cache_key, piper_audio)
+                    store_model = used_model_out[0] if used_model_out else None
+                    store_key = (
+                        _compute_cache_key(
+                            clean_text, active_preset.key, active_voice, apply_dsp,
+                            backend=backend, model_name=store_model,
+                        )
+                        if store_model
+                        else base_cache_key
+                    )
+                    await put_cached_audio(store_key, piper_audio)
                     return piper_audio, active_preset
 
         if not edge_success:
@@ -1113,8 +1292,11 @@ async def synthesize_cyberchad_voice_with_meta(
                 ffmpeg_bin, "-y",
                 "-i", raw_mp3,
                 "-af", filter_chain,
+                "-ac", "1",
+                "-ar", "48000",
                 "-c:a", "libopus",
                 "-b:a", "64k",
+                "-application", "voip",
                 final_ogg
             ]
             try:
@@ -1123,7 +1305,7 @@ async def synthesize_cyberchad_voice_with_meta(
                 if rc == 0 and os.path.exists(final_ogg) and os.path.getsize(final_ogg) >= min_voice_size:
                     data = await read_file_bytes_async(final_ogg)
                     # Cache successful synthesis for future rapid retrieval
-                    await put_cached_audio(cache_key, data)
+                    await put_cached_audio(base_cache_key, data)
                     return data, active_preset
             except Exception as dsp_err:
                 logger.warning(f"⚠️ [TTS] FFmpeg Cyberchad DSP error ({dsp_err}), falling back...")
@@ -1138,7 +1320,7 @@ async def synthesize_cyberchad_voice_with_meta(
         if os.path.exists(raw_mp3) and os.path.getsize(raw_mp3) >= min_voice_size:
             from common.async_file_io import read_file_bytes_async
             data = await read_file_bytes_async(raw_mp3)
-            await put_cached_audio(cache_key, data)
+            await put_cached_audio(base_cache_key, data)
             return data, active_preset
 
         return None, active_preset
@@ -1156,10 +1338,12 @@ async def synthesize_cyberchad_voice(
     preset: Optional[str | CyberchadPreset] = None,
     apply_dsp: bool = True,
     timeout: float = 25.0,
-    allow_female_fallback: bool = True
+    allow_female_fallback: bool = True,
+    preferred_model: Optional[str] = None,
+    rotate_models: bool = True,
 ) -> Optional[bytes]:
     """
-    Synthesizes speech from text using Microsoft Edge Neural TTS with Cyberchad DSP modulation.
+    Synthesizes speech from text using local Piper / Edge-TTS with crisp male DSP modulation.
     Backward compatibility wrapper returning only bytes.
 
     :param text: Text to speak.
@@ -1168,9 +1352,18 @@ async def synthesize_cyberchad_voice(
     :param apply_dsp: Apply preset FFmpeg DSP filter.
     :param timeout: Maximum time allowed for synthesis.
     :param allow_female_fallback: Allow gTTS/female fallback (modulated with CYBERCHAD_GTTS_FALLBACK_FILTER).
+    :param preferred_model: Preferred Piper ONNX model filename (falls back gracefully if absent).
+    :param rotate_models: Rotate across installed male Piper models when preferred_model is None.
     :return: Audio bytes (OGG Opus / MP3) or None.
     """
     audio_bytes, _ = await synthesize_cyberchad_voice_with_meta(
-        text, voice=voice, preset=preset, apply_dsp=apply_dsp, timeout=timeout, allow_female_fallback=allow_female_fallback
+        text,
+        voice=voice,
+        preset=preset,
+        apply_dsp=apply_dsp,
+        timeout=timeout,
+        allow_female_fallback=allow_female_fallback,
+        preferred_model=preferred_model,
+        rotate_models=rotate_models,
     )
     return audio_bytes

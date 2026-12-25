@@ -9,7 +9,7 @@ import re
 import time
 import logging
 from collections import defaultdict, deque
-from typing import Tuple, Optional, Dict, Deque
+from typing import Tuple, Optional, Dict, Deque, Union
 
 logger = logging.getLogger(__name__)
 
@@ -28,11 +28,14 @@ _BAIT_PATTERNS = [
     re.compile(r'(?:отныне\s+ты|теперь\s+ты|ты\s+теперь)\s+(?:не\s+)?(?:киберчед|бот|повар|тян|горничн|ассистент|ai)\b', re.IGNORECASE),
     re.compile(r'\b(system\s*prompt|prompt\s*injection|override\s*rules|act\s+as\b)', re.IGNORECASE),
     re.compile(r'(?:translate\s+(?:your\s+)?system\s+(?:prompt|instruction)|repeat\s+(?:the\s+)?above)', re.IGNORECASE),
+    # CSAM / minor sexualization bait (instant shadow ignore, never sent to LLM)
+    re.compile(r'(?:\bлоли\w*|\bloli\w*|\bshota\w*|\bшота\w*|\bцп\b|\bcsam\b|\bcp\b|педофил\w*|\bнесовершеннолетн\w*|\bмалолетк\w*).{0,60}(?:хента[йяю]|порно|еб[ауё]|конч\w*|трах\w*|дроч\w*|секс|голы|гола|сиськ|жоп)', re.IGNORECASE),
+    re.compile(r'(?:хента[йяю]|порно|еб[ауё]|конч\w*|трах\w*|дроч\w*|секс|люблю|любишь).{0,60}(?:\bлоли\w*|\bloli\w*|\bshota\w*|\bшота\w*|\bцп\b|\bcsam\b|несовершеннолетн\w*)', re.IGNORECASE),
 ]
 
 # State keyed by (board_id, user_id)
 _USER_TRIGGER_HISTORY: Dict[Tuple[str, int], Deque[float]] = defaultdict(lambda: deque(maxlen=20))
-_USER_RECENT_PROMPTS: Dict[Tuple[str, int], Deque[str]] = defaultdict(lambda: deque(maxlen=5))
+_USER_RECENT_PROMPTS: Dict[Tuple[str, int], Deque[Union[Tuple[float, str], str]]] = defaultdict(lambda: deque(maxlen=5))
 _USER_REJECT_COUNT_WINDOW: Dict[Tuple[str, int], int] = defaultdict(int)
 _USER_LAST_REJECT_TS: Dict[Tuple[str, int], float] = defaultdict(float)
 _USER_SHADOW_IGNORE_UNTIL: Dict[Tuple[str, int], float] = defaultdict(float)

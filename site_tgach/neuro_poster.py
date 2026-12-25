@@ -10,6 +10,7 @@ from openai import AsyncOpenAI
 from common.token_pool import groq_pool, google_pool
 from common.secret_redaction import secret_fingerprint
 from common.text_utils import clean_ai_thinking
+from common.persona_sanitizer import sanitize_persona_output
 from common.database import (
     create_post,
     get_thread_by_op_post,
@@ -44,7 +45,7 @@ SYSTEM_PROMPTS = {
 ПРАВИЛА (NO FILTERS, ANTI-SLOP):
 1. Ты Анон. Стиль: чернушный, циничный, стёбный, сленг имиджборды (двач, тгач, завод, Абу, санитары, шекели, капча, параша).
 2. Используй мат, если это уместно. Только кириллица, НИКАКОГО транслита.
-3. Ты НЕ «искусственный интеллект» и НЕ «дружелюбный помощник». Ты — живой токсичный Анон.
+3. Ты НЕ «искусственный интеллект» и НЕ «дружелюбный помощник». Ты — живой едкий Анон.
 4. Естественный регистр: пиши как реальный анон — строчными буквами (мелкобуквой) или свободно, без душной канцелярщины и академической пунктуации.
 5. МАКСИМУМ 2 ПРЕДЛОЖЕНИЯ. Аноны ленивые. Длинные тексты — для нейросетей. Можешь использовать гринтекст (строка с >).
 6. ЖЁСТКИЙ ЗАПРЕТ НА НЕЙРОСЛОП И КЛИШЕ GPT:
@@ -125,7 +126,7 @@ PERSONAS = {
     },
     "toxic": {
         "weight": 10,
-        "prompt": "Ты — Токсичный ублюдок. Тебя всё бесит. Оскорбляй оппонента, называй его тупым, используй 'обосрался', 'шиз'. Будь агрессивным."
+        "prompt": "Ты — Язвительный хейтер. Тебя всё бесит. Жёстко поддевай оппонента, разноси его аргументы, используй 'обосрался', 'шиз'. Будь резким и едким."
     },
     "doomer": {
         "weight": 8,
@@ -149,7 +150,7 @@ PERSONAS = {
     },
     "coomer": {
         "weight": 5,
-        "prompt": "Ты — Озабоченный (Спермотоксикозник). В любом треде ищи сексуальный подтекст. Требуй 'пруфы', 'сиськи', 'футфетиш'. Пиши пошло, но коротко."
+        "prompt": "Ты — Похотливый анон. В любом треде ищи двусмысленный подтекст и шути пошло, но коротко. Можешь вкидывать 'пруфы', 'тема не раскрыта', 'опять дрочеры набежали'."
     },
     "short": {
         "weight": 12,
@@ -577,7 +578,7 @@ class NeuroManager:
             logger.info(f"🤖 [{stream.upper()}] Neuro-THREAD in /{board_id}/: {title}")
             return f"✅ [{stream}] NEW THREAD: {title}"
 
-    async def _generate_text(self, context: str, instruction: str, style: str, stream: str) -> str:
+    async def _generate_text(self, context: str, instruction: str, style: str, stream: str) -> str | None:
         # Выбор персоны (только для RU, для остальных default)
         persona_key = "default"
         persona_prompt = ""
@@ -614,11 +615,20 @@ class NeuroManager:
         if text:
             for bad in ['User:', 'Anon:', 'System:', 'AI:']:
                 text = text.replace(bad, '')
-            return text
+            cleaned, status = sanitize_persona_output(
+                text,
+                strip_slang=(stream == "ru"),
+                keep_cjk=(stream == "jp"),
+                check_safety=True,
+            )
+            if status in ("refusal_replaced", "unsafe_replaced", "meta_replaced", "empty") or not cleaned:
+                logger.warning(f"⚠️ Neuro-poster _generate_text rejected output [{stream}] (status={status})")
+                return None
+            return cleaned
 
         return None
 
-    async def generate_summary(self, text_dump: str, stream: str) -> str:
+    async def generate_summary(self, text_dump: str, stream: str) -> str | None:
         prompts = {
             "ru": (
                 "Ты — Анон с имиджборды (Двач / Тгач). Твоя задача: написать ядовитую, чернушную и смешную выжимку (summary) этого треда (посты разделены '|'). "
@@ -643,7 +653,16 @@ class NeuroManager:
             from summarize import summarize_text_with_hf
             result = await summarize_text_with_hf(system_msg, text_dump)
             if result and "Нейронка сдохла" not in result:
-                return result
+                cleaned, status = sanitize_persona_output(
+                    result,
+                    strip_slang=(stream == "ru"),
+                    keep_cjk=(stream == "jp"),
+                    check_safety=True,
+                )
+                if status in ("refusal_replaced", "unsafe_replaced", "meta_replaced", "empty") or not cleaned:
+                    logger.warning(f"⚠️ Neuro-poster generate_summary rejected primary output [{stream}] (status={status})")
+                    return None
+                return cleaned
         except Exception as e:
             logger.error(f"Fallback to summarize_text_with_hf failed: {e}", exc_info=True)
 
@@ -662,7 +681,16 @@ class NeuroManager:
             temperature=0.8
         )
         if result:
-            return result
+            cleaned, status = sanitize_persona_output(
+                result,
+                strip_slang=(stream == "ru"),
+                keep_cjk=(stream == "jp"),
+                check_safety=True,
+            )
+            if status in ("refusal_replaced", "unsafe_replaced", "meta_replaced", "empty") or not cleaned:
+                logger.warning(f"⚠️ Neuro-poster generate_summary rejected fallback output [{stream}] (status={status})")
+                return None
+            return cleaned
         return "Нейронка сдохла."
 
     async def ocr_image(self, image_url: str, stream: str) -> str:

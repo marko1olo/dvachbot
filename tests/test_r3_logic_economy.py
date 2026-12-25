@@ -142,7 +142,7 @@ class TestCoTAndDraftStripping:
         assert res["reply"] is True
         assert "Removing" not in res["text"]
         assert "New draft" not in res["text"]
-        assert "Вот твой вердикт, клоун." in res["text"]
+        assert "Вот твой вердикт, чучело." in res["text"]
 
     def test_parse_music_roast_response_strips_cot(self):
         raw_roast = (

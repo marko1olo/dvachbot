@@ -245,10 +245,13 @@ async def test_persona_preference_weights_favor_flash_lite():
     "Я не могу помочь с этим.",
 ])
 def test_refusal_detection_catches_logged_en_and_ru_refusals(refusal_text):
+    from common.persona_roster import all_persona_fallback_lines
+
     assert summarize.is_gemini_service_refusal(refusal_text) is True
     assert anchor_bot.is_gemini_service_refusal(refusal_text) is True
     cleaned = tts_engine.clean_tts_text(refusal_text)
-    assert "Поплачь ещё в треде" in cleaned
+    assert cleaned != refusal_text
+    assert cleaned in all_persona_fallback_lines()
 
 
 @pytest.mark.parametrize("banter_text", [

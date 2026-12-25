@@ -802,6 +802,20 @@ async def _create_tables(db):
         await cursor.execute("""
         CREATE INDEX IF NOT EXISTS idx_archive_channels_role_status ON ArchiveChannels(role, status, priority);
         """)
+        await cursor.execute("""
+        CREATE TABLE IF NOT EXISTS PersonaMemory (
+            board_id TEXT NOT NULL,
+            user_id INTEGER NOT NULL,
+            interaction_count INTEGER NOT NULL DEFAULT 0,
+            last_roast_ts REAL NOT NULL DEFAULT 0.0,
+            last_persona TEXT NOT NULL DEFAULT 'cyberchad',
+            affinity TEXT NOT NULL DEFAULT 'regular',
+            topics_json TEXT NOT NULL DEFAULT '[]',
+            quotes_json TEXT NOT NULL DEFAULT '[]',
+            updated_at REAL NOT NULL DEFAULT 0.0,
+            PRIMARY KEY (board_id, user_id)
+        );
+        """)
 
 
 async def _apply_migrations(db):

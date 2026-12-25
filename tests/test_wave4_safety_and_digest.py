@@ -216,7 +216,7 @@ def test_sanitize_cyberchad_output_blocks_unsafe_lines(unsafe_text):
 
 
 def test_sanitize_cyberchad_output_keeps_normal_banter():
-    safe = "Твой аргумент развалился ещё в первом предложении, клоун."
+    safe = "Твой аргумент развалился ещё в первом предложении, чучело."
     cleaned, was_sanitized = ai_manager.sanitize_cyberchad_output(safe)
     assert was_sanitized is False
     assert cleaned == safe

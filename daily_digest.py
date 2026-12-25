@@ -31,14 +31,17 @@ daily_digest.py — Суточный дайджест реакций и нагр
 from __future__ import annotations
 
 import asyncio
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass, asdict
 from datetime import datetime, timezone, timedelta
+import hashlib
 import html
 import json
 import logging
+import os
+import re
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 logger = logging.getLogger("daily_digest")
 
@@ -582,7 +585,205 @@ async def award_daily_digest_winners(
     return awarded_details
 
 
-def format_daily_digest_card(stats: DailyReactionStats, stream: str = 'ru') -> str:
+# ─── Ироничные вердикты редакции /b/ для карточки дайджеста ──────────────────
+DIGEST_BASED_OP_COMMENTARY_POOL: Tuple[str, ...] = (
+    "Борда сегодня расщедрилась на плюсы — случай редкий, как трезвый олдфаг в пятницу. Лови шекели, пока аноны не передумали и не утопили следующий пост в саже.",
+    "Местная публика неожиданно одобрила этот поток сознания. Наслаждайся короной ровно до завтрашнего утра, дальше снова на общих правах.",
+    "Выжал из сырой ленты максимум лайков и даже не спалился на самобусте. По меркам /b/ это уже почти государственная награда.",
+    "Пока остальные строчили простыни в пустоту, этот анон попал в нерв треда. Редакция с подозрением жмёт руку и прячет кассу.",
+    "Столько плюсов за сутки тут не видели со времён последнего обвала биржи. Смотри не зазнайся, местная слава протухает быстрее молока.",
+    "Анон умудрился сказать что-то внятное среди ночного бреда и сорвал банк. Редкая аномалия — записываем в анналы до следующего срача.",
+    "Сутки прошли, а победителя даже не хочется гнать ссаными тряпками. Держи премию, на пару пачек доширака и моральное превосходство хватит.",
+    "Тред единодушно кивнул и потянулся к плюсам — подозрительная дисциплина. Возможно, все просто устали спорить и вымещают силы на кнопке.",
+    "Победил честно, собрал живые реакции и оставил конкурентов глотать пыль в архиве. В паспорте заблестел очередной повод спорить с ньюфагами.",
+    "Если бы на борде платили за вменяемость, экономика давно бы рухнула. Но сегодня исключение — забирай призовой фонд и не слей его в рулетке.",
+)
+
+DIGEST_CLOWN_COMMENTARY_POOL: Tuple[str, ...] = (
+    "Настолько уверенно поймать все минусы суток — это почти искусство. Редакция снимает шляпу и молча кладёт ржавую монету в протянутую кружку.",
+    "Пост ещё не успел остыть, а публика уже достала лопаты. Зато в историю дня вошёл без очереди и даже без взятки.",
+    "С таким талантом собирать гнилые помидоры можно открывать овощную лавку прямо в треде. Увы, прибыль за смену ровно один шекель.",
+    "Борда проголосовала единогласно и без апелляций: этот заход отправляется в золотой фонд испанского стыда. Проветривай тред и приходи завтра.",
+    "Не каждый день удаётся сплотить враждующие лагеря одной репликой — обычно для этого нужен апокалипсис. Поздравляем с выдающимся обвалом репутации.",
+    "Народная любовь на /b/ выглядит именно так: громко, коллективно и с запахом серы. Ржавый шекель уже отчеканен, можешь вставить в рамочку.",
+    "Даже самые терпеливые молчуны не выдержали и потянулись к минусу. В следующий раз попробуй хотя бы перечитать текст перед отправкой.",
+    "Показательный мастер-класс, как за одно сообщение потерять уважение половины конфы. Слава дурная, зато охват выше, чем у рекламы.",
+    "Обычно за такую работу берут штраф, но редакция сегодня добрая. Держи утешительную монетку на обратный билет из архива.",
+    "Статистика вещь упрямая: сколько ни оправдывайся, табло уже всё записало. До следующего утра это твоя личная доска почёта.",
+)
+
+DIGEST_SACRED_PASTA_COMMENTARY_POOL: Tuple[str, ...] = (
+    "Аноны на секунду перестали кидаться грязью и уставились в монитор с пустым взглядом. Для ночной ленты это уже полноценное философское открытие.",
+    "Глубина мысли под вопросом, но коллективный ступор в реакциях зафиксирован официально. Скриньте, пока автор сам не понял, что написал.",
+    "Редкий текст, после которого хочется налить чаю, посмотреть в потолок и молча закрыть вкладку. Редакция выписывает премию за удар по мозгу.",
+    "Никто не уверен, это гениальное озарение или недосып третьих суток. В любом случае народ думал громче обычного — значит, паста удалась.",
+    "Пост вызвал больше вопросительных знаков, чем налоговая декларация. Отправляем в скрижаль борды, пусть потомки расшифровывают.",
+    "Пока в соседних ветках мерились скринами, здесь внезапно включили мозги. Короткий проблеск разума оплачен по утверждённому тарифу.",
+    "Эффект разорвавшейся методички: половина читателей зависла, вторая перечитывает третий раз. Заслуженный кусок славы и пять тысяч сверху.",
+    "Иногда для статуса классики не нужен роман — хватает одной фразы, которая ломает ход мыслей. Анон попал точно в висок.",
+    "Спорный шедевр, но равнодушных не оставил даже среди сонных дежурных. В архиве эта строка точно не запылится.",
+    "Уровень задумчивости зашкалил так, что модераторы на минуту забыли про банхаммер. Премия уходит автору — трать с умом, если остался.",
+)
+
+_DIGEST_COMMENTARY_POOLS: Dict[str, Tuple[str, ...]] = {
+    "based_op": DIGEST_BASED_OP_COMMENTARY_POOL,
+    "clown": DIGEST_CLOWN_COMMENTARY_POOL,
+    "sacred_pasta": DIGEST_SACRED_PASTA_COMMENTARY_POOL,
+}
+_RECENT_DIGEST_VERDICTS: deque[str] = deque(maxlen=18)
+_HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
+
+
+def _digest_seed(digest_date: str, offset: int = 0) -> int:
+    raw = f"{digest_date}:{offset}".encode("utf-8", errors="ignore")
+    return int.from_bytes(hashlib.blake2b(raw, digest_size=8).digest(), "big")
+
+
+def _truncate_verdict(text: str, max_chars: int = 220) -> str:
+    s = re.sub(r"\s+", " ", (text or "").strip())
+    if len(s) <= max_chars:
+        return s
+    cut = s[:max_chars].rsplit(" ", 1)[0].rstrip(",;:-—")
+    return (cut if cut else s[:max_chars].rstrip()) + "…"
+
+
+def _sanitize_verdict(
+    text: Optional[str],
+    nomination: str,
+    seed: int,
+    recent_outputs: Sequence[str],
+) -> str:
+    pool = _DIGEST_COMMENTARY_POOLS.get(nomination, DIGEST_BASED_OP_COMMENTARY_POOL)
+    try:
+        from common.persona_sanitizer import is_llm_refusal, sanitize_persona_output
+        if isinstance(text, str) and is_llm_refusal(text, strict_short=True):
+            cleaned, _ = sanitize_persona_output(
+                None,
+                fallback_pool=pool,
+                recent_outputs=recent_outputs,
+                strip_slang=True,
+                check_safety=True,
+                seed=seed,
+            )
+        else:
+            cleaned, _status = sanitize_persona_output(
+                text,
+                fallback_pool=pool,
+                recent_outputs=recent_outputs,
+                strip_slang=True,
+                check_safety=True,
+                seed=seed,
+            )
+    except Exception as e:
+        logger.debug("Digest commentary sanitizer fallback (%s): %s", nomination, e)
+        cleaned = pool[abs(seed) % len(pool)]
+    if not cleaned:
+        cleaned = pool[abs(seed) % len(pool)]
+    return _truncate_verdict(cleaned, max_chars=220)
+
+
+def pick_digest_commentary_fallbacks(
+    stats: DailyReactionStats,
+    recent_outputs: Sequence[str] = (),
+) -> Dict[str, str]:
+    """Выбирает неповторяющиеся ироничные вердикты /b/ для активных номинаций."""
+    used: List[str] = list(recent_outputs)
+    result: Dict[str, str] = {}
+    slots = (
+        ("based_op", bool(stats.based_op_id and stats.based_op_reactions > 0), 1),
+        ("clown", bool(stats.clown_id and stats.clown_reactions > 0), 2),
+        ("sacred_pasta", bool(stats.sacred_pasta_post_num and stats.sacred_pasta_reactions > 0), 3),
+    )
+    for key, active, offset in slots:
+        if not active:
+            continue
+        verdict = _sanitize_verdict(None, key, _digest_seed(stats.digest_date, offset), used)
+        result[key] = verdict
+        used.append(verdict)
+    return result
+
+
+async def generate_digest_commentary(
+    stats: DailyReactionStats,
+    stream: str = "ru",
+    recent_outputs: Sequence[str] = (),
+) -> Dict[str, str]:
+    """
+    Генерирует короткие (1-2 предложения) ироничные вердикты редакции /b/ для
+    номинаций суточного дайджеста. Под PYTEST_CURRENT_TEST или при недоступности LLM
+    возвращает непересекающиеся реплики из классического пула /b/.
+    """
+    combined_recent = list(_RECENT_DIGEST_VERDICTS) + list(recent_outputs)
+    fallbacks = pick_digest_commentary_fallbacks(stats, recent_outputs=combined_recent)
+    if not fallbacks or os.getenv("PYTEST_CURRENT_TEST"):
+        return fallbacks
+
+    summary_lines = [
+        f"Дата: {stats.digest_date}",
+        f"Постов: {stats.total_posts}, реакций: {stats.total_reactions} "
+        f"(+{stats.positive_reactions_total} / -{stats.negative_reactions_total} / 🤔{stats.thinking_reactions_total})",
+    ]
+    if "based_op" in fallbacks:
+        summary_lines.append(f"based_op: {stats.based_op_reactions} положительных реакций")
+    if "clown" in fallbacks:
+        summary_lines.append(f"clown: {stats.clown_reactions} негативных реакций")
+    if "sacred_pasta" in fallbacks:
+        snippet = re.sub(r"\s+", " ", (stats.sacred_pasta_snippet or "").strip())[:160]
+        summary_lines.append(
+            f"sacred_pasta: #{stats.sacred_pasta_post_num}, {stats.sacred_pasta_reactions} мыслей/шока, фрагмент: «{snippet}»"
+        )
+
+    prompt = (
+        "Ты — язвительный главред культовой анонимной газеты раздела /b/. "
+        "Напиши по 1-2 коротких хлестких ироничных предложения для каждой указанной номинации суточного дайджеста. "
+        "Стиль: сухой ироничный цинизм классической имиджборды, без канцеляризма, без зумерского сленга "
+        "(кринж, клоун, вайб, дофамин, токсик, ред флаг), без угроз, призывов к суициду, деанона и HTML-тегов. "
+        f"Язык ответа: {'русский' if stream == 'ru' else stream}. "
+        "Верни строго валидный JSON-объект с ключами "
+        + ", ".join(f'"{k}"' for k in fallbacks.keys())
+        + "."
+    )
+
+    try:
+        from summarize import dispatch_llm_completion
+        from common.persona_sanitizer import is_llm_refusal, strip_reasoning_and_markup
+
+        raw = await asyncio.wait_for(
+            dispatch_llm_completion(prompt, "\n".join(summary_lines), model_preference="persona"),
+            timeout=15.0,
+        )
+        cleaned_raw = strip_reasoning_and_markup(raw)
+        if not cleaned_raw or is_llm_refusal(cleaned_raw, strict_short=True):
+            logger.warning("Daily digest LLM commentary returned empty/refusal; using /b/ fallback pool.")
+            return fallbacks
+        fence_match = re.search(r"\{.*\}", cleaned_raw, re.DOTALL)
+        if not fence_match:
+            logger.warning("Daily digest LLM commentary returned non-JSON; using /b/ fallback pool.")
+            return fallbacks
+        parsed = json.loads(fence_match.group(0))
+        if not isinstance(parsed, dict):
+            return fallbacks
+
+        used = list(combined_recent)
+        out: Dict[str, str] = {}
+        for idx, key in enumerate(fallbacks.keys(), start=1):
+            candidate = parsed.get(key)
+            if not isinstance(candidate, str) or not candidate.strip():
+                candidate = None
+            verdict = _sanitize_verdict(candidate, key, _digest_seed(stats.digest_date, idx), used)
+            out[key] = verdict
+            used.append(verdict)
+        return out
+    except Exception as e:
+        logger.warning("Daily digest LLM commentary unavailable (%s: %s); using /b/ fallback pool.", type(e).__name__, e)
+        return fallbacks
+
+
+def format_daily_digest_card(
+    stats: DailyReactionStats,
+    stream: str = 'ru',
+    commentary: Optional[Dict[str, str]] = None,
+) -> str:
     """
     Генерирует стильную HTML-карточку дайджеста в аутентичном 2ch-стиле.
     Строго соблюдает анонимность пользователей (get_anon_id).
@@ -593,13 +794,27 @@ def format_daily_digest_card(stats: DailyReactionStats, stream: str = 'ru') -> s
         def get_anon_id(uid: int, stream: str = 'ru') -> str:
             return f"Анон [{str(uid)[-4:]}]"
 
+    fallbacks = pick_digest_commentary_fallbacks(stats, recent_outputs=list(_RECENT_DIGEST_VERDICTS))
+    verdicts: Dict[str, str] = {}
+    used_verdicts: List[str] = list(_RECENT_DIGEST_VERDICTS)
+    for idx, (key, fallback_line) in enumerate(fallbacks.items(), start=1):
+        supplied = commentary.get(key) if isinstance(commentary, dict) else None
+        if supplied is not None:
+            v = _sanitize_verdict(supplied, key, _digest_seed(stats.digest_date, idx), used_verdicts)
+        else:
+            v = fallback_line
+        verdicts[key] = v
+        used_verdicts.append(v)
+
     # Форматирование номинанта Базированного ОП
     if stats.based_op_id and stats.based_op_reactions > 0:
         op_anon = get_anon_id(stats.based_op_id, stream=stream)
+        op_verdict = html.escape(verdicts["based_op"])
         op_block = (
             f"👑 <b>Базированный ОП суток:</b>\n"
             f"👉 <b>{op_anon}</b>\n"
             f"Собрал <b>{stats.based_op_reactions}</b> одобрительных реакций анонов!\n"
+            f"🗞 <i>«{op_verdict}»</i>\n"
             f"💰 <i>Награда: +{int(BASED_OP_REWARD):,} ₪ и золотой бейдж в /passport.</i>"
         )
     else:
@@ -611,11 +826,13 @@ def format_daily_digest_card(stats: DailyReactionStats, stream: str = 'ru') -> s
     # Форматирование номинанта Сорта говна суток
     if stats.clown_id and stats.clown_reactions > 0:
         clown_anon = get_anon_id(stats.clown_id, stream=stream)
+        clown_verdict = html.escape(verdicts["clown"])
         clown_block = (
             f"💩 <b>Сорт говна суток (Главный Опущенный):</b>\n"
             f"👉 <b>{clown_anon}</b>\n"
             f"Словил <b>{stats.clown_reactions}</b> кусков говна, сажи и блевоты!\n"
             f"💩 <i>Публично опущен перед всей бордой.</i>\n"
+            f"🗞 <i>«{clown_verdict}»</i>\n"
             f"🪙 <i>Утешительный приз: 1 ржавый шекель на проезд.</i>"
         )
     else:
@@ -627,6 +844,7 @@ def format_daily_digest_card(stats: DailyReactionStats, stream: str = 'ru') -> s
     # Форматирование номинанта Священной Пасты
     if stats.sacred_pasta_post_num and stats.sacred_pasta_reactions > 0:
         pasta_anon = get_anon_id(stats.sacred_pasta_author_id or 0, stream=stream)
+        pasta_verdict = html.escape(verdicts["sacred_pasta"])
         raw_text = stats.sacred_pasta_snippet.strip()
         if len(raw_text) > 180:
             raw_text = raw_text[:180] + "..."
@@ -637,6 +855,7 @@ def format_daily_digest_card(stats: DailyReactionStats, stream: str = 'ru') -> s
             f"Пост <b>#{stats.sacred_pasta_post_num}</b> от <b>{pasta_anon}</b>\n"
             f"Собрал <b>{stats.sacred_pasta_reactions}</b> реакций глубокого шока и размышлений!\n"
             f"💬 <i>«{safe_snippet}»</i>\n"
+            f"🗞 <i>«{pasta_verdict}»</i>\n"
             f"💰 <i>Премия автору: +{int(SACRED_PASTA_REWARD):,} ₪ и почетный статус.</i>"
         )
     else:
@@ -666,8 +885,35 @@ def format_daily_digest_card(stats: DailyReactionStats, stream: str = 'ru') -> s
 
 
 _FORBIDDEN_DIGEST_CHATS: set[str] = set()
+_FORBIDDEN_DIGEST_CHAT_TS: dict[str, float] = {}
+FORBIDDEN_CHAT_TTL_SEC: float = 6 * 3600.0
 DIGEST_RETRY_BACKOFF_SEC: float = 3600.0
 _LAST_FAILED_DIGEST_ATTEMPT: dict[str, float] = {}
+
+
+def _is_forbidden_chat_cached(chat_key: str, now_ts: Optional[float] = None) -> bool:
+    if chat_key not in _FORBIDDEN_DIGEST_CHATS:
+        return False
+    now = time.time() if now_ts is None else float(now_ts)
+    cached_at = _FORBIDDEN_DIGEST_CHAT_TS.get(chat_key)
+    if cached_at is None:
+        return True
+    if (now - cached_at) >= FORBIDDEN_CHAT_TTL_SEC:
+        _FORBIDDEN_DIGEST_CHATS.discard(chat_key)
+        _FORBIDDEN_DIGEST_CHAT_TS.pop(chat_key, None)
+        return False
+    return True
+
+
+def _mark_forbidden_chat(chat_key: str, now_ts: Optional[float] = None) -> None:
+    now = time.time() if now_ts is None else float(now_ts)
+    _FORBIDDEN_DIGEST_CHATS.add(chat_key)
+    _FORBIDDEN_DIGEST_CHAT_TS[chat_key] = now
+
+
+def _clear_forbidden_chat(chat_key: str) -> None:
+    _FORBIDDEN_DIGEST_CHATS.discard(chat_key)
+    _FORBIDDEN_DIGEST_CHAT_TS.pop(chat_key, None)
 
 
 async def _record_failed_digest_attempt(db: Any, digest_date: str, now_ts: Optional[float] = None) -> None:
@@ -743,11 +989,17 @@ async def publish_daily_digest(
     Публикует карточку дайджеста в целевой канал/чат Telegram.
     При возникновении сетевых ошибок или отсутствии бота безопасно логирует.
     """
-    import os
-    from aiogram.exceptions import TelegramForbiddenError, TelegramBadRequest
+    from aiogram.exceptions import TelegramForbiddenError, TelegramBadRequest, TelegramRetryAfter
     if bot is None:
         logger.warning("publish_daily_digest: Bot instance is None, publication skipped.")
         return False
+
+    dead_ids: set[int] = set()
+    try:
+        from common.config import DEAD_ARCHIVE_CHANNEL_IDS
+        dead_ids = set(DEAD_ARCHIVE_CHANNEL_IDS or ())
+    except Exception as dead_err:
+        logger.debug("publish_daily_digest failed to read DEAD_ARCHIVE_CHANNEL_IDS: %s", dead_err)
 
     candidates: list[Union[int, str]] = []
     seen_candidates: set[str] = set()
@@ -756,13 +1008,17 @@ async def publish_daily_digest(
         if val is None or val == "":
             return
         s = str(val).strip()
-        if not s or s in seen_candidates:
+        if not s or s == "0" or s in seen_candidates:
             return
-        seen_candidates.add(s)
         s_num = s.removeprefix("-")
         if s_num and s_num.isascii() and s_num.isdecimal():
-            candidates.append(int(s))
+            cid = int(s)
+            if not target_chat_id and cid in dead_ids:
+                return
+            seen_candidates.add(s)
+            candidates.append(cid)
         else:
+            seen_candidates.add(s)
             candidates.append(s)
 
     if target_chat_id:
@@ -793,43 +1049,146 @@ async def publish_daily_digest(
             or os.getenv("NEWS_CHANNEL")
             or "@tgach_news"
         )
+        # Matches news_channel_publisher.get_target_channels() live fallback when env vars are unset
+        try:
+            import shared_state
+            _add_candidate(getattr(shared_state, "NEWS_CHANNEL_ID", None))
+            _add_candidate(getattr(shared_state, "BEST_CHANNEL_ID", None))
+        except Exception as ss_err:
+            logger.debug("publish_daily_digest failed to read shared_state channel fallback: %s", ss_err)
 
-    card_text = format_daily_digest_card(stats, stream=stream)
+    commentary = await generate_digest_commentary(stats, stream=stream)
+    card_text = format_daily_digest_card(stats, stream=stream, commentary=commentary)
+    if len(card_text) > 4096:
+        plain_card = html.unescape(_HTML_TAG_STRIP_RE.sub("", card_text))
+        card_text = plain_card[:4090].rstrip() + "..."
+        base_parse_mode: Optional[str] = None
+    else:
+        base_parse_mode = "HTML"
+
+    failure_details: list[str] = []
+    now_ts = time.time()
 
     for chat_to_send in candidates:
-        if not target_chat_id and str(chat_to_send) in _FORBIDDEN_DIGEST_CHATS:
+        chat_key = str(chat_to_send)
+        if not target_chat_id and _is_forbidden_chat_cached(chat_key, now_ts=now_ts):
+            failure_details.append(f"{chat_key}:cached_forbidden")
             continue
-        try:
-            await bot.send_message(
-                chat_id=chat_to_send,
-                text=card_text,
-                parse_mode="HTML"
-            )
-            logger.info(f"✅ Карточка суточного дайджеста успешно опубликована в {chat_to_send}")
 
-            if db is not None:
-                try:
-                    from common.database import mark_daily_digest_published
-                    await mark_daily_digest_published(db, stats.digest_date)
-                except Exception as e:
-                    logger.warning(f"Failed to mark digest published in DB: {e}")
+        current_text = card_text
+        current_parse_mode = base_parse_mode
+        retried_flood = False
+        retried_plain = False
 
-            return True
-        except (TelegramForbiddenError, TelegramBadRequest) as e:
-            err_l = str(e).lower()
-            if isinstance(e, TelegramForbiddenError) or "kicked" in err_l or "chat not found" in err_l:
-                _FORBIDDEN_DIGEST_CHATS.add(str(chat_to_send))
-                logger.warning(f"⚠️ Канал дайджеста {chat_to_send} недоступен ({e}) — пробую резервный / отключаю до рестарта.")
-            else:
-                logger.error(f"❌ Ошибка публикации дайджеста в {chat_to_send}: {e}")
-        except Exception as e:
-            logger.error(f"❌ Ошибка публикации дайджеста в {chat_to_send}: {e}")
+        while True:
+            try:
+                sent_msg = await bot.send_message(
+                    chat_id=chat_to_send,
+                    text=current_text,
+                    parse_mode=current_parse_mode,
+                )
+                if sent_msg is None:
+                    logger.warning(
+                        "⚠️ Telegram send_message вернул None при публикации дайджеста за %s в %s — пробую резервный канал.",
+                        stats.digest_date,
+                        chat_to_send,
+                    )
+                    failure_details.append(f"{chat_key}:EmptyResponse")
+                    break
+                _clear_forbidden_chat(chat_key)
+                for verdict in commentary.values():
+                    if verdict:
+                        _RECENT_DIGEST_VERDICTS.append(verdict)
+                logger.info(
+                    "✅ Карточка суточного дайджеста за %s успешно опубликована в %s",
+                    stats.digest_date,
+                    chat_to_send,
+                )
+
+                if db is not None:
+                    try:
+                        from common.database import mark_daily_digest_published
+                        await mark_daily_digest_published(db, stats.digest_date)
+                    except Exception as e:
+                        logger.warning(f"Failed to mark digest published in DB: {e}")
+
+                return True
+            except TelegramRetryAfter as e:
+                wait_sec = float(getattr(e, "retry_after", 0) or 0)
+                if not retried_flood and 0.0 <= wait_sec <= 15.0:
+                    retried_flood = True
+                    logger.warning(
+                        "⏳ Flood control при публикации дайджеста за %s в %s (retry_after=%.1fs) — повторяю.",
+                        stats.digest_date,
+                        chat_to_send,
+                        wait_sec,
+                    )
+                    if wait_sec > 0:
+                        await asyncio.sleep(wait_sec)
+                    continue
+                logger.error(
+                    "❌ Превышен flood-limit при публикации дайджеста за %s в %s (retry_after=%.1fs).",
+                    stats.digest_date,
+                    chat_to_send,
+                    wait_sec,
+                )
+                failure_details.append(f"{chat_key}:RetryAfter({wait_sec:.0f}s)")
+                break
+            except (TelegramForbiddenError, TelegramBadRequest) as e:
+                err_l = str(e).lower()
+                if not retried_plain and isinstance(e, TelegramBadRequest) and (
+                    "can't parse entities" in err_l or "parse entities" in err_l
+                ):
+                    retried_plain = True
+                    current_text = html.unescape(_HTML_TAG_STRIP_RE.sub("", card_text))[:4090]
+                    current_parse_mode = None
+                    logger.warning(
+                        "⚠️ Ошибка HTML-разметки дайджеста за %s в %s (%s) — повторяю plain text.",
+                        stats.digest_date,
+                        chat_to_send,
+                        e,
+                    )
+                    continue
+                if isinstance(e, TelegramForbiddenError) or any(
+                    tok in err_l for tok in ("kicked", "chat not found", "not a member", "chat_write_forbidden", "have no rights")
+                ):
+                    _mark_forbidden_chat(chat_key, now_ts=now_ts)
+                    logger.warning(
+                        "⚠️ Канал дайджеста %s недоступен для %s (%s: %s) — пробую резервный / кэширую на %dч.",
+                        chat_to_send,
+                        stats.digest_date,
+                        type(e).__name__,
+                        e,
+                        int(FORBIDDEN_CHAT_TTL_SEC // 3600),
+                    )
+                else:
+                    logger.error(
+                        "❌ Ошибка публикации дайджеста за %s в %s (%s: %s)",
+                        stats.digest_date,
+                        chat_to_send,
+                        type(e).__name__,
+                        e,
+                    )
+                failure_details.append(f"{chat_key}:{type(e).__name__}({e})")
+                break
+            except Exception as e:
+                logger.error(
+                    "❌ Ошибка публикации дайджеста за %s в %s (%s: %s)",
+                    stats.digest_date,
+                    chat_to_send,
+                    type(e).__name__,
+                    e,
+                )
+                failure_details.append(f"{chat_key}:{type(e).__name__}")
+                break
 
     logger.error(
-        "⛔ Не удалось опубликовать суточный дайджест за %s ни в один канал (кандидаты: %s). "
-        "Проверьте NEWS_CHANNEL / STORAGE_CHANNELS и права бота в канале.",
+        "⛔ Не удалось опубликовать суточный дайджест за %s ни в один канал "
+        "(кандидаты: %s; ошибки: %s). "
+        "Проверьте NEWS_CHANNEL_ID / BEST_CHANNEL_ID / STORAGE_CHANNELS и права бота в канале.",
         stats.digest_date,
         [str(c) for c in candidates],
+        "; ".join(failure_details) or "нет доступных кандидатов",
     )
     return False
 
@@ -888,7 +1247,7 @@ async def run_daily_reaction_digest(
     active_bot = None
     if bots:
         if isinstance(bots, dict):
-            active_bot = bots.get("b") or next(iter(bots.values()), None)
+            active_bot = bots.get("b") or bots.get("news") or next(iter(bots.values()), None)
         else:
             active_bot = bots
 
@@ -898,10 +1257,16 @@ async def run_daily_reaction_digest(
         published = False
         if active_bot:
             published = await publish_daily_digest(active_bot, stats, target_chat_id=target_chat_id, db=db)
+        if published:
+            await _clear_failed_digest_attempt(db, digest_date)
         else:
+            await _record_failed_digest_attempt(db, digest_date)
             logger.error(
-                "⛔ Суточный дайджест за %s ожидает досылки (is_published=0), но бот отсутствует. Повторное награждение заблокировано.",
+                "⛔ Суточный дайджест за %s ожидает досылки (is_published=0), но публикация не удалась "
+                "(бот=%s, target_chat_id=%s). Повторное награждение заблокировано.",
                 digest_date,
+                "missing" if active_bot is None else "present",
+                target_chat_id or "auto",
             )
         return {
             "status": "already_awarded",
@@ -1000,13 +1365,16 @@ async def daily_reaction_digest_loop(bots: Optional[Any] = None) -> None:
 
             if not already_awarded_yesterday and (time.time() - last_run_ts > 43200):
                 if await should_skip_missed_digest_retry(db, yesterday_str):
+                    sleep_seconds = min(sleep_seconds, DIGEST_RETRY_BACKOFF_SEC)
                     logger.info(
                         f"Пропущенный дайджест за {yesterday_str} в backoff после неудачной попытки "
-                        f"(< {int(DIGEST_RETRY_BACKOFF_SEC)}с). Немедленный повтор отложен."
+                        f"(< {int(DIGEST_RETRY_BACKOFF_SEC)}с). Повтор через {sleep_seconds / 60:.1f} мин."
                     )
                 else:
                     logger.info(f"Обнаружен пропущенный дайджест за {yesterday_str}. Запуск немедленно...")
-                    await run_daily_reaction_digest(db, bots=bots)
+                    res = await run_daily_reaction_digest(db, bots=bots)
+                    if isinstance(res, dict) and res.get("status") == "publish_failed":
+                        sleep_seconds = min(sleep_seconds, DIGEST_RETRY_BACKOFF_SEC)
 
             logger.info(f"Следующий суточный дайджест запланирован через {sleep_seconds / 3600:.2f} ч.")
             await asyncio.sleep(sleep_seconds)

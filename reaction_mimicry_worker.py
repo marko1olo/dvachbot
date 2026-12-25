@@ -62,6 +62,7 @@ from common.db_pool import db_transaction
 from reaction_mimicry_engine import (
     load_mimicry_state,
     save_mimicry_state,
+    _STATE_FILE_THREAD_LOCK,
     get_or_assign_virtual_reactor,
     evaluate_batch_llm,
     infer_persona_from_reactions,
@@ -184,6 +185,9 @@ async def _local_apply_mimic_reaction_to_post(
                 post_data = None
 
         if not post_data:
+            return False
+
+        if _is_excluded_ai_or_system_post(post_data):
             return False
 
         effective_board_id = board_id or post_data.get('board_id') or 'b'
@@ -400,9 +404,10 @@ class MimicryJitterQueue:
             pending_dicts = self._tasks_to_dicts()
 
         def _persist() -> None:
-            state = load_mimicry_state()
-            state["pending_jitter_tasks"] = pending_dicts
-            save_mimicry_state(state)
+            with _STATE_FILE_THREAD_LOCK:
+                state = load_mimicry_state()
+                state["pending_jitter_tasks"] = pending_dicts
+                save_mimicry_state(state)
 
         await asyncio.to_thread(_persist)
 
@@ -649,6 +654,99 @@ global_jitter_queue = MimicryJitterQueue()
 # BATCH PROCESSOR ARCHITECTURE (50 POSTS / BATCH)
 # =============================================================================
 
+_EXCLUDED_AUTHOR_IDS: frozenset[int] = frozenset({0, 777, 1488148800})
+_EXCLUDED_POST_FLAGS: tuple[str, ...] = (
+    "is_system",
+    "is_system_message",
+    "is_ai",
+    "is_ai_roast",
+    "is_ai_persona",
+    "is_ai_generated",
+    "is_cyberchad",
+    "is_anchor",
+    "is_newspaper",
+    "is_game",
+    "is_bot",
+    "is_rate_limit_rejection",
+    "rate_limit_rejection",
+)
+_EXCLUDED_PERSONA_KEYS: tuple[str, ...] = (
+    "persona_id",
+    "persona",
+    "roast_text",
+    "voice_note_roast_text",
+)
+_EXCLUDED_AUTHOR_NAMES: tuple[str, ...] = (
+    "киберчед",
+    "cyberchad",
+    "дежурный по 5g",
+    "олдфаг-2007",
+    "батя-дознаватель",
+    "ночной думер",
+)
+_EXCLUDED_CAPTION_PREFIXES: tuple[str, ...] = (
+    "🔥 разъёб от",
+    "🔥 разъеб от",
+    "📻 сводка дежурного по 5g",
+    "📼 ворчание олдфага-2007",
+    "🪖 допрос бати-дознавателя",
+    "🚬 выдох ночного думера",
+    "🧿 благоговение киберчеда",
+)
+
+
+def _is_excluded_ai_or_system_post(post: Optional[Dict[str, Any]]) -> bool:
+    """Returns True for ALL AI, bot, anchor, newspaper, game, rate-limit, or system posts."""
+    if not isinstance(post, dict):
+        return True
+
+    author_id = post.get("author_id")
+    if author_id is None:
+        author_id = post.get("user_id")
+    if author_id is None or isinstance(author_id, bool):
+        return True
+    if isinstance(author_id, (int, float)):
+        if author_id < 0 or int(author_id) in _EXCLUDED_AUTHOR_IDS:
+            return True
+
+    raw_content = post.get("content")
+    if isinstance(raw_content, dict):
+        content_obj: Dict[str, Any] = raw_content
+    elif isinstance(raw_content, str):
+        try:
+            parsed = json.loads(raw_content)
+            content_obj = parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            content_obj = {}
+    else:
+        content_obj = {}
+
+    for flag in _EXCLUDED_POST_FLAGS:
+        if post.get(flag) or content_obj.get(flag):
+            return True
+
+    if post.get("type") == "system" or content_obj.get("type") == "system":
+        return True
+
+    for key in _EXCLUDED_PERSONA_KEYS:
+        if post.get(key) or content_obj.get(key):
+            return True
+
+    for src in (content_obj.get("author"), post.get("author")):
+        if isinstance(src, str) and src.strip():
+            low_author = src.strip().lower()
+            if any(name in low_author for name in _EXCLUDED_AUTHOR_NAMES):
+                return True
+
+    caption_val = content_obj.get("caption") or post.get("caption")
+    if isinstance(caption_val, str) and caption_val.strip():
+        low_cap = caption_val.strip().lower()
+        if any(low_cap.startswith(prefix) for prefix in _EXCLUDED_CAPTION_PREFIXES):
+            return True
+
+    return False
+
+
 class MimicryBatchProcessor:
     """
     Orchestrates batch reaction mimicry:
@@ -668,7 +766,7 @@ class MimicryBatchProcessor:
     ) -> List[Dict[str, Any]]:
         """
         Collects eligible candidate posts from memory storage and DB.
-        Filters out already reacted posts, system posts (except Cyberchad), and processed posts.
+        Filters out already reacted posts, ALL AI/bot/system posts, and processed posts.
         """
         state = await asyncio.to_thread(load_mimicry_state)
         processed_set = set(state.get("processed_post_nums", []))
@@ -853,28 +951,9 @@ class MimicryBatchProcessor:
             if (now - p_time) < 10.0:
                 continue
 
-            # Check system post: allow Cyberchad (author_id == 777 or is_cyberchad), exclude other system
-            author_id = post.get("author_id")
-            content_obj = post.get("content") if isinstance(post.get("content"), dict) else {}
-            is_system = (
-                author_id in (0, None)
-                or (isinstance(author_id, (int, float)) and author_id < 0)
-                or post.get("is_system")
-                or content_obj.get("is_system")
-                or content_obj.get("type") == "system"
-            )
-            if is_system:
-                is_cyberchad = (
-                    post.get("is_cyberchad")
-                    or author_id == 777
-                    or post.get("persona") == "cyberchad"
-                    or "киберчед" in str(content_obj.get("author", "")).lower()
-                    or "cyberchad" in str(content_obj.get("author", "")).lower()
-                    or "киберчед" in str(content_obj.get("text", "")).lower()
-                    or "киберчед" in str(post.get("text", "")).lower()
-                )
-                if not is_cyberchad:
-                    continue
+            # Exclude ALL AI, bot, anchor, newspaper, game, rate-limit, and system posts
+            if _is_excluded_ai_or_system_post(post):
+                continue
 
             eligible.append(post)
             if len(eligible) >= limit:
@@ -902,6 +981,7 @@ class MimicryBatchProcessor:
         """
         queue = jitter_queue or global_jitter_queue
         posts = candidate_posts if candidate_posts is not None else await cls.collect_candidates(limit=cls.BATCH_SIZE)
+        posts = [p for p in posts if not _is_excluded_ai_or_system_post(p)]
 
         if not posts:
             return []
@@ -950,48 +1030,54 @@ class MimicryBatchProcessor:
                 initial_delay=initial_delay
             )
 
-        # Update persistent state: mark ALL evaluated posts as processed so un-reacted posts are never re-scanned
-        state = await asyncio.to_thread(load_mimicry_state)
-        proc_list = state.setdefault("processed_post_nums", [])
-        proc_set = set(proc_list)
-        max_evaluated_num = int(state.get("last_batch_max_post_num") or 0)
-
-        for p in posts:
-            p_num = p.get("post_num") or p.get("num")
-            if p_num and p_num > 0:
-                if p_num not in proc_set:
-                    proc_list.append(p_num)
-                    proc_set.add(p_num)
-                if p_num > max_evaluated_num:
-                    max_evaluated_num = p_num
-
-        if max_evaluated_num > 0:
-            state["last_batch_max_post_num"] = max_evaluated_num
-
-        stats = state.setdefault("persona_stats", {})
-
+        # Update persistent state atomically under _STATE_FILE_THREAD_LOCK so concurrent
+        # jitter consumer save_state() calls cannot overwrite processed_post_nums.
         scheduled_dicts = []
-        for t in scheduled_tasks:
-            if t.post_num not in proc_set:
-                proc_list.append(t.post_num)
-                proc_set.add(t.post_num)
-            stats[t.persona] = stats.get(t.persona, 0) + len(t.emojis)
-            state["total_reactions_placed"] = state.get("total_reactions_placed", 0) + len(t.emojis)
 
-            scheduled_dicts.append({
-                "post_num": t.post_num,
-                "board_id": t.board_id,
-                "persona": t.persona,
-                "virtual_user_id": t.virtual_user_id,
-                "emojis": t.emojis,
-                "scheduled_at": t.scheduled_at
-            })
+        def _commit_batch_state() -> None:
+            with _STATE_FILE_THREAD_LOCK:
+                state = load_mimicry_state()
+                proc_list = state.setdefault("processed_post_nums", [])
+                proc_set = set(proc_list)
+                max_evaluated_num = int(state.get("last_batch_max_post_num") or 0)
 
-        if len(proc_list) > MAX_PROCESSED_POSTS_HISTORY:
-            state["processed_post_nums"] = proc_list[-MAX_PROCESSED_POSTS_HISTORY:]
+                for p in posts:
+                    p_num = p.get("post_num") or p.get("num")
+                    if p_num and p_num > 0:
+                        if p_num not in proc_set:
+                            proc_list.append(p_num)
+                            proc_set.add(p_num)
+                        if p_num > max_evaluated_num:
+                            max_evaluated_num = p_num
 
-        state["last_run_timestamp"] = time.time()
-        await asyncio.to_thread(save_mimicry_state, state)
+                if max_evaluated_num > 0:
+                    state["last_batch_max_post_num"] = max_evaluated_num
+
+                stats = state.setdefault("persona_stats", {})
+
+                for t in scheduled_tasks:
+                    if t.post_num not in proc_set:
+                        proc_list.append(t.post_num)
+                        proc_set.add(t.post_num)
+                    stats[t.persona] = stats.get(t.persona, 0) + len(t.emojis)
+                    state["total_reactions_placed"] = state.get("total_reactions_placed", 0) + len(t.emojis)
+
+                    scheduled_dicts.append({
+                        "post_num": t.post_num,
+                        "board_id": t.board_id,
+                        "persona": t.persona,
+                        "virtual_user_id": t.virtual_user_id,
+                        "emojis": t.emojis,
+                        "scheduled_at": t.scheduled_at
+                    })
+
+                if len(proc_list) > MAX_PROCESSED_POSTS_HISTORY:
+                    state["processed_post_nums"] = proc_list[-MAX_PROCESSED_POSTS_HISTORY:]
+
+                state["last_run_timestamp"] = time.time()
+                save_mimicry_state(state)
+
+        await asyncio.to_thread(_commit_batch_state)
 
         logger.info(f"🎭 [MimicryBatchProcessor] Processed batch of {len(posts)} posts -> {len(scheduled_dicts)} reactions scheduled.")
         return scheduled_dicts

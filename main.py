@@ -3322,6 +3322,12 @@ class ModeTransformer:
             or self.modified_content.get('is_system_message')
             or self.modified_content.get('is_game')
             or self.modified_content.get('is_newspaper')
+            or self.modified_content.get('is_cyberchad')
+            or self.modified_content.get('is_anchor')
+            or self.modified_content.get('is_ai_roast')
+            or self.modified_content.get('is_ai_persona')
+            or self.modified_content.get('is_ai')
+            or bool(self.modified_content.get('persona_id'))
         )
 
     @classmethod
@@ -20114,8 +20120,6 @@ async def cmd_roast(message: types.Message, board_id: str | None, stream: str = 
         await message.reply(f"⏳ Команда остывает: {rem_m}м {rem_s}с" if lang == 'ru' else f"⏳ Cooldown: {rem_m}m {rem_s}s")
         return
 
-    b_data['last_roast_time'] = now_ts
-
     msgs = []
     cutoff = time.time() - (3600 * 2)
     async with storage_lock:
@@ -20134,6 +20138,8 @@ async def cmd_roast(message: types.Message, board_id: str | None, stream: str = 
     if len(msgs) < 5:
         await message.reply("💤 Мало постов для прожарки" if lang == 'ru' else "💤 Not enough posts")
         return
+
+    b_data['last_roast_time'] = now_ts
 
     chunk_parts = []
     for p in msgs:
@@ -20158,7 +20164,17 @@ async def cmd_roast(message: types.Message, board_id: str | None, stream: str = 
         pass
     try:
         summary = await summarize_text_with_hf(prompt, chunk)
-        summary = clean_ai_thinking(summary)
+        from common.persona_sanitizer import (
+            is_llm_refusal,
+            is_unsafe_persona_output,
+            scrub_modern_slang,
+            strip_reasoning_and_markup,
+        )
+        summary = strip_reasoning_and_markup(clean_ai_thinking(summary))
+        if is_llm_refusal(summary, strict_short=True) or is_unsafe_persona_output(summary):
+            summary = ""
+        elif lang == 'ru':
+            summary = scrub_modern_slang(summary)
         summary = clean_html_for_tg(summary)
     except Exception as e:
         print(f"[roast] Error: {e}")

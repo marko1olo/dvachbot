@@ -11,6 +11,7 @@ from html.parser import HTMLParser
 from openai import AsyncOpenAI
 from common.token_pool import groq_pool, google_pool, agentrouter_pool
 from common.text_utils import clean_ai_thinking
+from common.persona_sanitizer import is_llm_refusal, strip_reasoning_and_markup
 from common.extractive_summary import generate_extractive_summary
 
 logger = logging.getLogger("summarize")
@@ -300,11 +301,19 @@ def safe_truncate_telegram_html(text: str, max_utf16: int = 4000, suffix: str = 
     return balance_html_tags(safe_html_truncate(text, max_units=max_utf16, suffix=suffix))
 
 
+def _clean_model_output(raw_text: str) -> str:
+    """Strip closed/unclosed reasoning tags and DSML leaks, then clean CoT/drafts."""
+    return clean_ai_thinking(strip_reasoning_and_markup(raw_text))
+
+
 def sanitize_summary_html(text: str, max_utf16: int | None = None) -> str:
     """
     Normalizes LLM summary output into Telegram-parseable HTML while preserving
     <blockquote>, <blockquote expandable>, <tg-spoiler>, <b>, <i>, <u>, <s>, <code>, <pre>, <a>.
     """
+    if not text:
+        return ""
+    text = strip_reasoning_and_markup(text)
     if not text:
         return ""
     from common.html_utils import balance_html_tags
@@ -494,6 +503,8 @@ def is_gemini_service_refusal(text: str | None) -> bool:
     """
     if not text or not isinstance(text, str):
         return False
+    if is_llm_refusal(text, strict_short=True):
+        return True
     t_lower = text.strip().translate(_APOSTROPHE_TRANSLATION).lower()
     if any(marker in t_lower for marker in GEMINI_SERVICE_REFUSAL_MARKERS):
         return True
@@ -1091,7 +1102,7 @@ async def _summarize_inner(prompt: str, text_dump: str, hf_token: str | None = N
                         frequency_penalty=0.45 if is_persona else None,
                     )
                     if raw_text and finish_reason not in ("safety", "content_filter"):
-                        result = clean_ai_thinking(raw_text)
+                        result = _clean_model_output(raw_text)
                         if result and (any(m in result.lower() for m in _CANNED_REFUSAL_MARKERS) or is_gemini_service_refusal(result)):
                             logger.warning(f"🛡️ Canned refusal/helpline detected from {model_name}. Skipping model.")
                             skip_model = True
@@ -1171,7 +1182,7 @@ async def _summarize_inner(prompt: str, text_dump: str, hf_token: str | None = N
                             if not extracted_txt and "text" in ar_data:
                                 extracted_txt = ar_data.get("text")
                             if extracted_txt:
-                                result = clean_ai_thinking(extracted_txt)
+                                result = _clean_model_output(extracted_txt)
                                 if result and (any(m in result.lower() for m in _CANNED_REFUSAL_MARKERS) or is_gemini_service_refusal(result)):
                                     logger.warning(f"🛡️ Canned refusal/helpline detected from {model_name}. Skipping model.")
                                     skip_model = True
@@ -1223,7 +1234,7 @@ async def _summarize_inner(prompt: str, text_dump: str, hf_token: str | None = N
                         result = choice.message.content
                         finish_reason = (getattr(choice, "finish_reason", "") or "").lower()
                         if result and finish_reason not in ("safety", "content_filter"):
-                            result = clean_ai_thinking(result)
+                            result = _clean_model_output(result)
                             if result and (any(m in result.lower() for m in _CANNED_REFUSAL_MARKERS) or is_gemini_service_refusal(result)):
                                 logger.warning(f"🛡️ Canned refusal/helpline detected from {model_name}. Skipping model.")
                                 skip_model = True

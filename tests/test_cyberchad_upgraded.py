@@ -66,7 +66,7 @@ class TestCyberchadJSONParser:
         parsed = parse_cyberchad_response(raw)
         assert parsed["reply"] is True
         assert parsed["thought"] == "Юзер понтуется, а сам сидит в треде без штанов. Размазываю."
-        assert parsed["text"] == "Ты кого клоуном назвал, омежка?"
+        assert parsed["text"] == "Ты кого посмешищем назвал, омежка?"
         assert parsed["generate_image"] is False
 
     def test_parse_json_markdown_wrapped(self):
@@ -427,7 +427,11 @@ class TestAnchorBotVoiceSynthesis:
             params = mock_process.call_args[0][0]
             assert params.content["type"] == "voice"
             assert params.content["voice_bytes"] == b"CYBERCHAD_VOICE_BYTES_ANCHOR"
-            assert params.content["caption"] == "🔥 Разъёб от Киберчеда"
+            from common.persona_roster import PERSONA_ROSTER
+            expected_captions = {p.caption for p in PERSONA_ROSTER.values()}
+            assert params.content["caption"] in expected_captions
+            assert params.content["persona_id"] in PERSONA_ROSTER
+            assert "<tg-spoiler>" not in params.content["caption"]
             assert params.content["is_cyberchad"] is True
             assert params.content["is_anchor"] is True
 

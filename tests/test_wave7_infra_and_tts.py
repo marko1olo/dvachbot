@@ -599,7 +599,8 @@ async def test_tts_piper_lock_pileup_skipped_on_timeout():
     await asyncio.sleep(0.05)
 
     assert res is None
-    assert attempted_models == ["m1.onnx"]
+    assert len(attempted_models) == 1
+    assert attempted_models[0] in ("m1.onnx", "m2.onnx")
 
 
 def test_tts_disk_cache_eviction_caps_files_and_bytes(tmp_path: Path):
@@ -651,7 +652,10 @@ def test_tts_clean_text_refusal_markers_no_false_positive_on_roasts():
     assert "оскорбления" in tts_engine.clean_tts_text(legit_roast_1)
     assert "горячая линия" in tts_engine.clean_tts_text(legit_roast_2)
 
+    from common.persona_roster import all_persona_fallback_lines
+
     real_refusal_1 = "Позвоните на горячая линия психологической помощи прямо сейчас."
     real_refusal_2 = "Я не генерирую оскорбления, простите."
-    assert "Поплачь ещё в треде" in tts_engine.clean_tts_text(real_refusal_1)
-    assert "Поплачь ещё в треде" in tts_engine.clean_tts_text(real_refusal_2)
+    pool = all_persona_fallback_lines()
+    assert tts_engine.clean_tts_text(real_refusal_1) in pool
+    assert tts_engine.clean_tts_text(real_refusal_2) in pool

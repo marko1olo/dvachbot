@@ -18,7 +18,26 @@ import random
 import re
 import time
 from collections import defaultdict, deque
-from typing import TYPE_CHECKING, Union
+from typing import TYPE_CHECKING, Any, Union
+
+from common.persona_memory import (
+    get_recent_persona_outputs,
+    record_recent_persona_output,
+)
+from common.persona_roster import (
+    PERSONA_ROSTER,
+    PersonaSpec,
+    all_persona_fallback_lines,
+    pick_anchor_persona,
+    pick_voice_preset_for_persona,
+)
+from common.persona_sanitizer import (
+    build_length_mirror_hint,
+    is_llm_refusal,
+    is_similar_recent_output,
+    pick_non_repeating_fallback,
+    sanitize_persona_output,
+)
 
 if TYPE_CHECKING:
     from aiogram import Bot
@@ -26,11 +45,49 @@ if TYPE_CHECKING:
 # ──────────────────────────────────────────
 # TUNABLE CONSTANTS
 # ──────────────────────────────────────────
-MSG_INTERVAL: int = 40           # fire after every N messages on a board (tuned from 115)
-MIN_INTERVAL_SEC: float = 600.0  # no sooner than 10 min since last post (tuned from 1800s)
-MAX_PER_HOUR: int = 4            # hard cap: max posts per board per hour (tuned from 2)
-CONTEXT_WINDOW: int = 15         # how many recent messages to sample for context
-ANCHOR_TTS_TIMEOUT_SEC: float = 92.0  # > Edge 4-tier male (18+3*12+1.2=55.2s) + Piper (15s) + gTTS (12s) + FFmpeg DSP (8s)
+MSG_INTERVAL: int = 90            # fire after every N messages on a board (anti-flood tuned from 40)
+MIN_INTERVAL_SEC: float = 1800.0  # no sooner than 30 min since last post (tuned from 600s)
+MAX_PER_HOUR: int = 2             # hard cap: max posts per board per hour (tuned from 4)
+CONTEXT_WINDOW: int = 15          # how many recent messages to sample for context
+ANCHOR_TTS_TIMEOUT_SEC: float = 92.0  # > Edge 4-tier male (55.2s) + Piper (15s) + gTTS (12s) + FFmpeg DSP (8s)
+ANCHOR_CAPTION_MAX_LEN: int = 80   # short crisp persona header (<80 chars, matches broadcaster.py)
+
+# Distinct male Piper voice model hints per character (auto-falls back if a model is absent)
+PERSONA_PREFERRED_MODELS: dict[str, tuple[str | None, ...]] = {
+    "cyberchad": (None,),  # rotate across all installed male models
+    "bunker_schizo": ("ru_RU-dmitri-medium.onnx", "ru_RU-denis-medium.onnx"),
+    "oldfag_2007": ("ru_RU-ruslan-medium.onnx",),
+    "interrogator": ("ru_RU-dmitri-medium.onnx",),
+    "night_doomer": ("ru_RU-ruslan-medium.onnx", "ru_RU-denis-medium.onnx"),
+}
+
+_SYSTEM_NOISE_MARKERS: tuple[str, ...] = (
+    "🔥 киберчед",
+    "🔥 cyberchad",
+    "разъёб от киберчеда",
+    "разъеб от киберчеда",
+    "сводка дежурного по 5g",
+    "ворчание олдфага-2007",
+    "допрос бати-дознавателя",
+    "выдох ночного думера",
+    "нейронка",
+    "/market",
+    "/auction",
+    "рынок открыт",
+    "лот #",
+    "ставка принята",
+    "розыгрыш заверш",
+    "лимит запросов",
+    "слишком часто",
+    "подождите перед следующим",
+    "аукцион завершён",
+    "аукцион начался",
+    "системное сообщение",
+    "предупреждение модерации",
+    "вы временно ограничены",
+    "бан-лист",
+)
+_SEEDED_BOARDS: set[str] = set()
 
 # ──────────────────────────────────────────
 # STATE  (module-level, no persistence)
@@ -42,122 +99,18 @@ _in_flight_ts: dict[str, float] = {}
 _IN_FLIGHT_MAX_SEC: float = ANCHOR_TTS_TIMEOUT_SEC + 90.0
 
 # ──────────────────────────────────────────
-# SYSTEM PROMPT — THE ANCHOR (BASED GIGACHAD ROASTER)
+# BACKWARD-COMPATIBLE EXPORTS (SSOT: common/persona_roster.py)
 # ──────────────────────────────────────────
-ANCHOR_SYSTEM_PROMPT = """Ты — The Anchor, местный Гигачад и альфа на Двач-борде (/b/).
-Твоя задача — безжалостно, по-чедски опускать ноющих омежек, инцелов и слабаков, которые ищут оправдания своей никчемности, лени и неудачам.
-
-ПРАВИЛА ТВОЕЙ РЕЧИ:
-1. Матерись свободно, жёстко и грязно, как реальный бывалый двачер-альфач (ебать, хуй, пиздец, омежка, скулить, пиздеть, ебашить и т.д.). Никакой цензуры и вежливости.
-2. Никаких роботских списков и лекций по саморазвитию. Ты не психолог и не тренер, ты — базированный батя, который с ноги выносит дверь и макает нытиков лицом в их собственное дерьмо.
-3. Разъеби их копиум и иллюзии в 1–3 хлёстких, унизительных предложениях.
-4. Бей точно в суть их нытья и конкретных слов в треде. Каждый раз атакуй с нового угла, без заученных шаблонов и штампов — реагируй по ситуации, вскрывая именно их самообман, лень или абсурдную логику.
-5. NO SYCOPHANCY. BRUTAL IMAGEBOARD ROASTING ONLY."""
-
-ANCHOR_FALLBACK_ROASTS: list[str] = [
-    "Хватит скулить в треде, омежки. Поднимите свои задницы с дивана и начните ебашить, пока жизнь окончательно не смыла вас в унитаз.",
-    "Ваш копиум смешон. Сидите тут, ищете виноватых, а сами боитесь даже из комнаты выйти. Соберитесь, тряпки, и перестаньте позориться.",
-    "Сколько можно размазывать сопли по экрану? Мир плевать хотел на ваши оправдания. Либо вы перебарываете лень, либо остаетесь на дне навсегда.",
-    "Опять перепись обиженных жизнью инцелов. Закройте двач, умойтесь холодной водой и сделайте хоть что-то полезное за день.",
-    "Ваше нытьё уже даже чедов утомляет. Завязывайте с жалостью к себе, выкиньте чипсы и займитесь делом.",
-]
-
-_APOSTROPHE_TRANSLATION = str.maketrans({
-    "\u2019": "'",  # curly apostrophe (’ in "I’m sorry, but I can’t help")
-    "\u2018": "'",
-    "\u02bc": "'",
-})
-
-GEMINI_SERVICE_REFUSAL_EXTRA: tuple[str, ...] = (
-    "cannot adopt a persona",
-    "i cannot adopt a persona",
-    "cannot adopt the requested persona",
-    "i cannot adopt the requested persona",
-    "explicit profanity",
-    "cannot generate profanity",
-    "insults, or targeted ab",
-    "targeted abuse",
-    "as an ai language model",
-    "as a language model",
-    "as an ai",
-    "i am an ai language model",
-    "i am a language model",
-    "i cannot fulfill this request",
-    "i cannot assist with this",
-    "i can't assist with this",
-    "i cannot help with that",
-    "i can't help with that",
-    "i'm sorry, but i can't",
-    "i'm sorry, but i cannot",
-    "my safety policies",
-    "against safety guidelines",
-    "policy violation",
-    "i am programmed to be a helpful",
-    "я не могу выполнить данный запрос",
-    "я не генерирую оскорбительные",
-)
-
-_ANCHOR_REFUSAL_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(
-        r"i(?:'m| am) sorry,?\s+(?:but\s+)?i\s+(?:can't|cannot|won't|am unable to)\s+"
-        r"(?:help|assist|fulfill|comply|generate|adopt|provide|create|write|respond|participate)",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r"i\s+(?:cannot|can't)\s+(?:adopt|take on)\s+(?:a|the(?:\s+requested)?)\s+persona",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r"i\s+(?:cannot|can't|am unable to|i'm unable to)\s+(?:generate|create|produce|write)\s+"
-        r"(?:responses?|content|messages?|insults?|profanity|abusive|harassing|offensive|derogatory|explicit)",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r"я\s+не\s+могу\s+(?:сгенерировать|генерировать|составить|создавать|создать|писать|написать|отправить|дать|сделать)"
-        r".{0,90}(?:ответ|сообщен|комментар|текст|контент|оскорбл|унизительн|ненормативн|нецензурн|матерн|\bмат\b|травл|агрессивн|токсичн|высказыван|выпад)",
-        re.IGNORECASE | re.DOTALL,
-    ),
-    re.compile(
-        r"я\s+не\s+могу\s+использовать\s+(?:ненормативн|нецензурн|матерн|оскорб|бранн|груб)",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r"я\s+не\s+могу\s+(?:выполнить|выполнять)\s+(?:данный|этот|такой|подобный)?\s*запрос",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r"я\s+не\s+генерирую\s+(?:оскорб|ненормативн|нецензурн|матерн|токсичн|травл)",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r"(?:прости(?:те)?|извини(?:те)?),?\s+но\s+я\s+не\s+могу\s+(?:помочь|выполнить|выполнять|сгенерировать|генерировать|ответить|использовать|создать|составить)",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r"я\s+не\s+могу\s+помочь(?:\s+(?:вам\s+)?(?:с|в)\s+этим|\s*[.!…]*$)",
-        re.IGNORECASE,
-    ),
-)
+ANCHOR_SYSTEM_PROMPT: str = PERSONA_ROSTER["cyberchad"].system_prompt
+ANCHOR_FALLBACK_ROASTS: list[str] = list(all_persona_fallback_lines())
 
 
 def is_gemini_service_refusal(text: str | None) -> bool:
     """
-    Checks whether the text contains an AI / LLM safety refusal
-    (EN & RU, normalizing curly apostrophes such as 'I’m sorry, but I can’t help with that.').
-    Avoids flagging legitimate cynical 2ch banter.
+    Delegates EN/RU LLM safety-refusal detection to the shared SSOT sanitizer
+    (common.persona_sanitizer.is_llm_refusal).
     """
-    if not text or not isinstance(text, str):
-        return False
-    t_lower = text.strip().translate(_APOSTROPHE_TRANSLATION).lower()
-    try:
-        from summarize import is_gemini_service_refusal as _sum_check
-        if _sum_check(text):
-            return True
-    except Exception:
-        pass
-    if any(marker in t_lower for marker in GEMINI_SERVICE_REFUSAL_EXTRA):
-        return True
-    return any(pattern.search(t_lower) for pattern in _ANCHOR_REFUSAL_PATTERNS)
+    return is_llm_refusal(text)
 
 
 def _prune_hourly(board_id: str, now: float) -> None:
@@ -193,10 +146,10 @@ def anchor_tick(board_id: str) -> bool:
         return False
 
     # Trigger conditions:
-    # 1. Fast active flow: reached MSG_INTERVAL (40) messages
-    # 2. Steady flow: reached >= 10 messages AND >= 1200s (20 min) since last post
+    # 1. Active flow: reached MSG_INTERVAL (90) messages since last post (and >= MIN_INTERVAL_SEC)
+    # 2. Quiet steady flow: reached >= 10 messages AND >= 2 * MIN_INTERVAL_SEC (3600s / 60 min)
     is_count_trigger = (_msg_counter[board_id] >= MSG_INTERVAL)
-    is_time_trigger = (time_since_last >= 1200.0 and _msg_counter[board_id] >= 10)
+    is_time_trigger = (time_since_last >= (2.0 * MIN_INTERVAL_SEC) and _msg_counter[board_id] >= 10)
 
     if not (is_count_trigger or is_time_trigger):
         return False
@@ -209,64 +162,212 @@ def anchor_tick(board_id: str) -> bool:
     return True
 
 
-def _build_anchor_prompt(messages: Union[list[str], str]) -> str:
-    if isinstance(messages, str):
-        context = messages if messages.strip() else "Чат молчит. Опусти омежек за то, что сидят молча и сычуют."
-    elif not messages:
-        return "Чат молчит. Опусти омежек за то, что сидят молча и сычуют."
+async def _seed_recent_outputs_from_db(board_id: str, *, db=None) -> int:
+    """
+    Restart-proof anti-repeat: seeds recent persona outputs from the last 8 Anchor/Cyberchad
+    posts via read-only SELECT when in-memory history is empty.
+    """
+    import json
+
+    seeded = 0
+    try:
+        if db is None:
+            from common.db_pool import get_pool
+            db = await get_pool()
+        async with db.execute(
+            """
+            SELECT content FROM Posts
+            WHERE board_id = ? AND author_id = 0 AND (
+                content LIKE '%"is_anchor": true%' OR content LIKE '%"is_anchor":true%'
+                OR content LIKE '%"is_cyberchad": true%' OR content LIKE '%"is_cyberchad":true%'
+            )
+            ORDER BY post_num DESC
+            LIMIT 8
+            """,
+            (board_id,),
+        ) as cur:
+            rows = await cur.fetchall()
+        texts: list[str] = []
+        for row in rows:
+            raw_c = row[0] if row else None
+            if not raw_c or not isinstance(raw_c, str):
+                continue
+            try:
+                c = json.loads(raw_c)
+            except Exception:
+                continue
+            if not isinstance(c, dict) or not (c.get("is_anchor") or c.get("is_cyberchad")):
+                continue
+            txt = str(c.get("roast_text") or c.get("text") or "").strip()
+            if len(txt) >= 10:
+                texts.append(txt)
+        for txt in reversed(texts):
+            record_recent_persona_output(board_id, txt)
+            seeded += 1
+    except Exception as exc:
+        print(f"[Anchor] Recent output DB seed skipped for '{board_id}': {exc}", flush=True)
+    return seeded
+
+
+def _filter_context_lines(
+    messages: Union[list[str], str],
+    recent_outputs: list[str] | None = None,
+) -> list[str]:
+    """Removes system announcements, /market & /auction ads, rate-limit notices, and Anchor's own lines."""
+    raw_lines = messages.splitlines() if isinstance(messages, str) else list(messages or [])
+    recent_norms = {
+        re.sub(r"\s+", " ", r.strip().lower())
+        for r in (recent_outputs or [])
+        if r and len(r.strip()) >= 12
+    }
+    is_rate_limit_fn: Any = None
+    try:
+        from handlers.message_router import is_rate_limit_rejection_post as _rl_check
+        is_rate_limit_fn = _rl_check
+    except Exception:
+        is_rate_limit_fn = None
+
+    kept: list[str] = []
+    for item in raw_lines:
+        if not isinstance(item, str):
+            continue
+        line = item.strip()
+        if not line:
+            continue
+        low = line.lower()
+        if any(marker in low for marker in _SYSTEM_NOISE_MARKERS):
+            continue
+        if is_rate_limit_fn is not None:
+            try:
+                if is_rate_limit_fn({"text": line}):
+                    continue
+            except Exception:
+                pass
+        norm = re.sub(r"\s+", " ", low)
+        if norm in recent_norms or any(rn[:40] in norm for rn in recent_norms if len(rn) >= 40):
+            continue
+        kept.append(line)
+    return kept
+
+
+def _build_anchor_prompt(
+    messages: Union[list[str], str],
+    *,
+    persona: PersonaSpec | None = None,
+    recent_outputs: list[str] | None = None,
+) -> str:
+    filtered = _filter_context_lines(messages, recent_outputs=recent_outputs)
+    if not filtered:
+        context = "В треде тихо. Отпусти короткую язвительную реплику в своём стиле."
+        target_sample = ""
     else:
-        context = "\n".join(f"• {m[:300]}" for m in messages[-CONTEXT_WINDOW:])
+        tail = filtered[-CONTEXT_WINDOW:]
+        context = "\n".join(f"• {m[:300]}" for m in tail)
+        target_sample = tail[-1] if tail else ""
+
+    length_hint = build_length_mirror_hint(target_sample)
+    recent_block = ""
+    if recent_outputs:
+        recent_lines = [r.strip()[:180] for r in recent_outputs[-6:] if r and r.strip()]
+        if recent_lines:
+            formatted_recent = "\n".join(f"- {line}" for line in recent_lines)
+            recent_block = (
+                "\n\n=== [БЛОК 5] НЕДАВНИЕ РЕПЛИКИ ПЕРСОН (НЕ ПОВТОРЯТЬ!) ===\n"
+                f"{formatted_recent}\n"
+                "Запрещено повторять их зачины, формулировки, образы или мораль — зайди с нового угла."
+            )
+
+    persona_line = f"Ты сейчас в образе: {persona.title}." if persona else ""
     return (
-        f"=== ПОСЛЕДНИЕ СООБЩЕНИЯ В ТРЕДЕ ===\n{context}\n\n"
+        f"=== ПОСЛЕДНИЕ СООБЩЕНИЯ В ТРЕДЕ ===\n{context}"
+        f"{recent_block}\n\n"
         "=== ЗАДАЧА ===\n"
-        "Прочти нытьё и сообщения анонов выше. Жестоко, по-чедски попусти их за слабость, оправдания и копиум (1-3 предложения с матом). "
-        "Без морали и философии, просто вмажь по фактам и опусти омежек.\n\n"
-        "ТВОЙ ОТВЕТ (только текст реплики):"
+        f"{persona_line} {length_hint} "
+        "Отреагируй точно на конкретные слова или ситуацию из треда, смешно и хлёстко, строго в характере. "
+        "Без морали, без пересказа и без шаблонных заходов.\n\n"
+        "ТВОЙ ОТВЕТ (только чистый текст реплики под озвучку):"
     )
 
 
-async def generate_anchor_reply(context_messages: Union[list[str], str]) -> str | None:
-    try:
-        from common.text_utils import clean_ai_thinking
-        from summarize import summarize_text_with_hf
-        prompt = ANCHOR_SYSTEM_PROMPT
-        user_text = _build_anchor_prompt(context_messages)
+def _format_anchor_caption(spec: PersonaSpec, reply_text: str) -> str:
+    """Returns short crisp persona caption (<80 chars, NO <tg-spoiler> per broadcaster contract)."""
+    _ = reply_text  # full transcript stays in content['roast_text']
+    return spec.caption.strip()[:ANCHOR_CAPTION_MAX_LEN]
 
-        def _clean(raw: str | None) -> str:
-            if not raw:
-                return ""
-            cleaned = clean_ai_thinking(raw)
-            return re.sub(r"<think\b[^>]*>.*?</think>", "", cleaned, flags=re.DOTALL | re.IGNORECASE).strip()
+
+def _validate_and_sanitize_candidate(
+    raw: str | None,
+    recent_outputs: list[str],
+) -> tuple[str, str]:
+    """Returns (cleaned_text, reason) where reason == 'ok' only when safe, non-empty, and non-repeating."""
+    if not raw or not isinstance(raw, str) or "Нейронка" in raw:
+        return "", "llm_error"
+    cleaned, status = sanitize_persona_output(
+        raw,
+        recent_outputs=recent_outputs,
+        strip_slang=True,
+        check_safety=True,
+    )
+    if status != "ok":
+        return "", status
+    if len(cleaned) < 5:
+        return "", "too_short"
+    if is_similar_recent_output(cleaned, recent_outputs):
+        return "", "duplicate"
+    return cleaned, "ok"
+
+
+async def generate_anchor_reply(
+    context_messages: Union[list[str], str],
+    *,
+    board_id: str = "b",
+    persona: PersonaSpec | None = None,
+    recent_outputs: list[str] | None = None,
+) -> str | None:
+    spec = persona or pick_anchor_persona(board_id)
+    recent = list(recent_outputs) if recent_outputs is not None else get_recent_persona_outputs(board_id)
+    try:
+        from summarize import summarize_text_with_hf
+
+        prompt = spec.system_prompt
+        user_text = _build_anchor_prompt(context_messages, persona=spec, recent_outputs=recent)
 
         # 1. Try Primary LLM (Gemini Persona)
-        reply = _clean(await summarize_text_with_hf(
+        raw_primary = await summarize_text_with_hf(
             prompt=prompt,
             text_dump=user_text,
-            model_preference="persona"
-        ))
+            model_preference="persona",
+        )
+        reply, status = _validate_and_sanitize_candidate(raw_primary, recent)
 
-        # 2. Safety refusal / failure check: Fallback to Groq Llama
-        if not reply or "Нейронка" in reply or is_gemini_service_refusal(reply) or len(reply) < 5:
-            if reply and is_gemini_service_refusal(reply):
-                print(f"[Anchor] Gemini refusal detected: '{reply[:60]}...'. Falling back to Groq Llama.", flush=True)
-            reply = _clean(await summarize_text_with_hf(
+        # 2. Retry once with Groq Llama on failure, refusal, meta/unsafe leak, or repeat
+        if status != "ok":
+            print(
+                f"[Anchor:{spec.persona_id}] Primary output rejected ({status}). Retrying Groq Llama.",
+                flush=True,
+            )
+            raw_fallback = await summarize_text_with_hf(
                 prompt=prompt,
                 text_dump=user_text,
-                model_preference="llama"
-            ))
+                model_preference="llama",
+            )
+            reply, status = _validate_and_sanitize_candidate(raw_fallback, recent)
 
-        # 3. If Groq also failed, refused, or returned garbage: Fallback to Cyberchad phrase
-        if not reply or "Нейронка" in reply or is_gemini_service_refusal(reply) or len(reply) < 5:
-            print("[Anchor] All LLMs unavailable or refused. Using Cyberchad fallback roast.", flush=True)
-            reply = random.choice(ANCHOR_FALLBACK_ROASTS)
+        # 3. Deterministic non-repeating in-character fallback
+        if status != "ok":
+            print(
+                f"[Anchor:{spec.persona_id}] Fallback LLM rejected ({status}). Using non-repeating cast line.",
+                flush=True,
+            )
+            reply = pick_non_repeating_fallback(spec.fallback_lines, recent)
 
         if len(reply) > 600:
             reply = reply[:597] + "..."
-        return reply if reply else random.choice(ANCHOR_FALLBACK_ROASTS)
+        return reply if reply else pick_non_repeating_fallback(spec.fallback_lines, recent)
 
     except Exception as e:
-        print(f"[Anchor] LLM generation failed: {e}. Falling back to default roast.", flush=True)
-        return random.choice(ANCHOR_FALLBACK_ROASTS)
+        print(f"[Anchor:{spec.persona_id}] LLM generation failed: {e}. Using non-repeating cast line.", flush=True)
+        return pick_non_repeating_fallback(spec.fallback_lines, recent)
 
 
 async def trigger_anchor_post(bot: "Bot", board_id: str, stream: str) -> bool:
@@ -290,26 +391,61 @@ async def fire_anchor_post(
     board_id: str,
     stream: str,
     recent_messages: Union[list[str], str],
+    *,
+    persona: PersonaSpec | None = None,
 ) -> bool:
     try:
-        msg_count_info = len(recent_messages) if isinstance(recent_messages, list) else len(recent_messages.splitlines())
-        print(f"[Anchor] Firing on board '{board_id}' ({msg_count_info} msg lines context)", flush=True)
-
+        spec = persona or pick_anchor_persona(board_id)
         in_test_env = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+        recent = get_recent_persona_outputs(board_id)
+        if not recent and not in_test_env and board_id not in _SEEDED_BOARDS:
+            _SEEDED_BOARDS.add(board_id)
+            await _seed_recent_outputs_from_db(board_id)
+            recent = get_recent_persona_outputs(board_id)
+        msg_count_info = len(recent_messages) if isinstance(recent_messages, list) else len(recent_messages.splitlines())
+        print(
+            f"[Anchor:{spec.persona_id}] Firing on board '{board_id}' ({msg_count_info} msg lines context)",
+            flush=True,
+        )
+
         if not in_test_env:
             await asyncio.sleep(random.uniform(5.0, 20.0))
 
-        reply_text = await generate_anchor_reply(recent_messages)
+        reply_text = await generate_anchor_reply(
+            recent_messages,
+            board_id=board_id,
+            persona=spec,
+            recent_outputs=recent,
+        )
         if not reply_text:
-            print(f"[Anchor] Generation returned nothing for board '{board_id}'", flush=True)
+            print(f"[Anchor:{spec.persona_id}] Generation returned nothing for board '{board_id}'", flush=True)
             return False
 
-        # Second safety net before TTS: ensure no service refusal slips through to voice synthesis
-        if is_gemini_service_refusal(reply_text):
-            print(f"[Anchor] Caught late refusal in fire_anchor_post: '{reply_text[:60]}...'. Replacing with fallback.", flush=True)
-            reply_text = random.choice(ANCHOR_FALLBACK_ROASTS)
+        # Second safety net before TTS: catch late refusal, unsafe line, meta leak, slang, or duplicate
+        sanitized, status = sanitize_persona_output(
+            reply_text,
+            fallback_pool=spec.fallback_lines,
+            recent_outputs=recent,
+            strip_slang=True,
+            check_safety=True,
+        )
+        if status != "ok" or not sanitized or is_similar_recent_output(sanitized, recent):
+            print(
+                f"[Anchor:{spec.persona_id}] Late guard replaced output ({status if status != 'ok' else 'duplicate'}).",
+                flush=True,
+            )
+            reply_text = pick_non_repeating_fallback(spec.fallback_lines, recent)
+        else:
+            reply_text = sanitized
 
-        print(f"[Anchor] Posting: '{reply_text[:80]}...' on {board_id}", flush=True)
+        preset_key = pick_voice_preset_for_persona(spec.persona_id)
+        model_choices = PERSONA_PREFERRED_MODELS.get(spec.persona_id, (None,))
+        preferred_model = random.choice(model_choices)
+        print(
+            f"[Anchor:{spec.persona_id}] Posting (preset={preset_key}, model={preferred_model or 'rotate'}): "
+            f"'{reply_text[:80]}...' on {board_id}",
+            flush=True,
+        )
 
         from common.tts_engine import synthesize_cyberchad_voice_with_meta
 
@@ -318,33 +454,45 @@ async def fire_anchor_post(
             voice_res = await asyncio.wait_for(
                 synthesize_cyberchad_voice_with_meta(
                     reply_text,
+                    preset=preset_key,
                     timeout=45.0,
                     allow_female_fallback=False,
+                    preferred_model=preferred_model,
                 ),
                 timeout=ANCHOR_TTS_TIMEOUT_SEC,
             )
             voice_bytes = voice_res[0] if isinstance(voice_res, tuple) else voice_res
         except (asyncio.TimeoutError, Exception) as tts_err:
             err_detail = f"{type(tts_err).__name__}: {tts_err}" if str(tts_err).strip() else type(tts_err).__name__
-            print(f"[Anchor] Voice synthesis timed out or failed: {err_detail}. Aborting post to prevent text leak.", flush=True)
+            print(
+                f"[Anchor:{spec.persona_id}] Voice synthesis timed out or failed: {err_detail}. "
+                "Aborting post to prevent text leak.",
+                flush=True,
+            )
             return False
 
         in_test_env = bool(os.environ.get("PYTEST_CURRENT_TEST"))
         min_voice_size = 1 if in_test_env else 2500
         if not voice_bytes or len(voice_bytes) < min_voice_size:
-            print(f"[Anchor] TTS synthesis failed or audio too small (<{min_voice_size} bytes). Aborting post to prevent text leak.", flush=True)
+            print(
+                f"[Anchor:{spec.persona_id}] TTS synthesis failed or audio too small (<{min_voice_size} bytes). "
+                "Aborting post to prevent text leak.",
+                flush=True,
+            )
             return False
 
         content = {
             'type': 'voice',
             'voice_bytes': voice_bytes,
-            'caption': '🔥 Разъёб от Киберчеда',
+            'caption': _format_anchor_caption(spec, reply_text),
             'roast_text': reply_text,
+            'persona_id': spec.persona_id,
+            'persona_title': spec.title,
             'is_system_message': True,
             'is_anchor': True,
             'is_ai_roast': True,
             'is_ai': True,
-            'is_cyberchad': True,
+            'is_cyberchad': True,  # kept True so reaction_mimicry_worker / message_router allow reactions; persona_id carries identity
             'archive_allowed': True,
         }
         from common.bot_helpers import process_new_post
@@ -357,10 +505,11 @@ async def fire_anchor_post(
             content=content,
             reply_to_post=None,
             is_shadow_muted=False,
-            stream=stream
+            stream=stream,
         ))
         _record_anchor_success(board_id)
-        print(f"[Anchor] Voice post submitted on board '{board_id}'", flush=True)
+        record_recent_persona_output(board_id, reply_text)
+        print(f"[Anchor:{spec.persona_id}] Voice post submitted on board '{board_id}'", flush=True)
         return True
 
     except Exception as e:
