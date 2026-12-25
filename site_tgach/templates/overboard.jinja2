@@ -103,24 +103,39 @@
     </script>
     <header>
         <div class="board-nav-top" spellcheck="false">
-            <a href="/overboard/" title="Все треды">/all/</a>
-
-            {% for category in ['popular', 'bio', 'thematic', 'system'] %}
-                {% set category_boards = [] %}
-                {% for b_key, b_val in boards.items() %}
-                    {% if b_val.category == category %}{% set _ = category_boards.append(b_key) %}{% endif %}
-                {% endfor %}
-                
-                {% if category_boards %}
-                    <span style="opacity:0.3; margin-left:8px;">[</span>
-                    {% for b_key in category_boards %}
-                        <a href="/{{ b_key }}/threads/" class="{% if b_key == board_id %}active{% endif %}" title="{{ boards[b_key].name }}">
-                            {{ boards[b_key].name }}
-                        </a>
-                    {% endfor %}
-                    <span style="opacity:0.3; margin-right:8px;">]</span>
+            <a href="/overboard/" class="active" title="Все треды">/all/</a>
+            {% set _active_order = active_board_order | default(['b', 'sex', 'a', 'po', 'int', 'vg', 'v', 'ai', 'news', 'meta', 'thread']) %}
+            {% set _quiet_keys = quiet_board_keys | default(['au', 'biz', 'bunker', 'fa', 'fit', 'h', 'me', 'mu', 'sci', 'soc', 'tech', 'tv', 'vt', 'wh40k', 'x']) %}
+            {% set _excluded_keys = ['all', 'trash', 'test'] %}
+            {% set _active_boards = [] %}
+            {% set _quiet_boards = [] %}
+            {% for b_key in _active_order %}
+                {% if b_key in boards and b_key|lower not in _excluded_keys and 'global system' not in (boards[b_key].name|default('')|lower) %}
+                    {% set _ = _active_boards.append(b_key) %}
                 {% endif %}
             {% endfor %}
+            {% for b_key, b_val in boards.items() %}
+                {% if b_key|lower not in _excluded_keys and 'global system' not in (b_val.name|default('')|lower) and b_key not in _active_boards %}
+                    {% if b_key in _quiet_keys %}
+                        {% set _ = _quiet_boards.append(b_key) %}
+                    {% else %}
+                        {% set _ = _active_boards.append(b_key) %}
+                    {% endif %}
+                {% endif %}
+            {% endfor %}
+            {% for b_key in _active_boards %}
+                <a href="/{{ b_key }}/threads/" class="{% if b_key == (board_id | default('')) %}active{% endif %}" title="{{ boards[b_key].name }}">{{ boards[b_key].name }}</a>
+            {% endfor %}
+            {% if _quiet_boards %}
+                <details class="board-nav-quiet"{% if (board_id | default('')) in _quiet_boards %} open{% endif %}>
+                    <summary class="quiet-boards-summary" aria-label="Показать тихие доски">Ещё +{{ _quiet_boards|length }}</summary>
+                    <span class="quiet-boards-list">
+                        {% for b_key in _quiet_boards | sort %}
+                            <a href="/{{ b_key }}/threads/" class="{% if b_key == (board_id | default('')) %}active{% endif %}" title="{{ boards[b_key].name }}">{{ boards[b_key].name }}</a>
+                        {% endfor %}
+                    </span>
+                </details>
+            {% endif %}
         </div>
         <div class="header-main-row">
             <div class="header-logo">
@@ -142,22 +157,19 @@
                 </div>
             </div>
         </div>
-        <nav style="width: 100%; text-align: center; margin-top: 5px; margin-bottom: 8px; padding-top: 5px; border-top: 1px dashed var(--border-primary); font-size: 0.9em;">
-            <a href="/">[{{ request.state.t('nav_main') }}]</a>
-        </nav>
-        <div class="overboard-mode-switcher" style="display: flex; justify-content: center; align-items: center; gap: 8px; margin: 8px 0 12px; flex-wrap: wrap;">
+        <nav class="board-header-nav overboard-header-nav overboard-mode-switcher" spellcheck="false" aria-label="Навигация оверборда">
+            <a href="/" class="overboard-home-link">[{{ request.state.t('nav_main') }}]</a>
+            <span class="overboard-nav-sep">|</span>
             <a href="/overboard/?mode=catalog{% if current_sort %}&sort={{ current_sort }}{% endif %}{% for b in selected_boards %}&boards={{ b }}{% endfor %}"
-               class="btn-mode-toggle {% if current_mode == 'catalog' %}active{% endif %}"
-               style="text-decoration: none; padding: 6px 14px; border-radius: 6px; font-weight: bold; font-size: 0.95em; {% if current_mode == 'catalog' %}background: var(--accent-primary); color: #fff; border: 1px solid var(--accent-primary);{% else %}background: var(--bg-secondary); color: var(--text-primary); border: 1px solid var(--border-primary);{% endif %}">
+               class="btn-mode-toggle {% if current_mode == 'catalog' %}active{% endif %}">
                 [🧵 Каталог тредов]
             </a>
-            <span style="color: var(--border-primary); font-weight: bold;">|</span>
+            <span class="overboard-nav-sep">|</span>
             <a href="/overboard/?mode=live{% if current_sort %}&sort={{ current_sort }}{% endif %}{% for b in selected_boards %}&boards={{ b }}{% endfor %}"
-               class="btn-mode-toggle {% if current_mode != 'catalog' %}active{% endif %}"
-               style="text-decoration: none; padding: 6px 14px; border-radius: 6px; font-weight: bold; font-size: 0.95em; {% if current_mode != 'catalog' %}background: var(--accent-primary); color: #fff; border: 1px solid var(--accent-primary);{% else %}background: var(--bg-secondary); color: var(--text-primary); border: 1px solid var(--border-primary);{% endif %}">
+               class="btn-mode-toggle {% if current_mode != 'catalog' %}active{% endif %}">
                 [🔥 Живая лента ответов]
             </a>
-        </div>
+        </nav>
     </header>
     <form action="/overboard/" method="get" class="overboard-filters">
         <input type="hidden" name="board_id" value="overboard">
@@ -180,14 +192,44 @@
         <div class="filter-group board-filters">
             <label>{{ request.state.t('filter_boards') }}</label>
             <div class="board-checkboxes">
-                {% for board_id, board_info in all_boards.items() %}
-                {% if board_id|lower not in ['all', 'trash', 'test'] and 'global system' not in (board_info.name|default('')|lower) %}
+                {% set _filter_active_order = active_board_order | default(['b', 'sex', 'a', 'po', 'int', 'vg', 'v', 'ai', 'news', 'meta', 'thread']) %}
+                {% set _filter_quiet_keys = quiet_board_keys | default(['au', 'biz', 'bunker', 'fa', 'fit', 'h', 'me', 'mu', 'sci', 'soc', 'tech', 'tv', 'vt', 'wh40k', 'x']) %}
+                {% set _filter_active = [] %}
+                {% set _filter_quiet = [] %}
+                {% for b_key in _filter_active_order %}
+                    {% if b_key in all_boards and b_key|lower not in ['all', 'trash', 'test'] and 'global system' not in (all_boards[b_key].name|default('')|lower) %}
+                        {% set _ = _filter_active.append(b_key) %}
+                    {% endif %}
+                {% endfor %}
+                {% for b_key, b_info in all_boards.items() %}
+                    {% if b_key|lower not in ['all', 'trash', 'test'] and 'global system' not in (b_info.name|default('')|lower) and b_key not in _filter_active %}
+                        {% if b_key in _filter_quiet_keys %}
+                            {% set _ = _filter_quiet.append(b_key) %}
+                        {% else %}
+                            {% set _ = _filter_active.append(b_key) %}
+                        {% endif %}
+                    {% endif %}
+                {% endfor %}
+                {% for board_id in _filter_active %}
                 <div class="custom-checkbox">
                     <input type="checkbox" name="boards" value="{{ board_id }}" id="board-{{ board_id }}" {% if board_id in selected_boards %}checked{% endif %}>
-                    <label for="board-{{ board_id }}">{{ board_info.name }}</label>
+                    <label for="board-{{ board_id }}">{{ all_boards[board_id].name }}</label>
                 </div>
-                {% endif %}
                 {% endfor %}
+                {% if _filter_quiet %}
+                {% set _selected_quiet = _filter_quiet | select('in', selected_boards) | list %}
+                <details class="overboard-quiet-boards"{% if _selected_quiet %} open{% endif %}>
+                    <summary class="quiet-boards-summary" aria-label="Показать тихие доски">Тихие доски (+{{ _filter_quiet|length }})</summary>
+                    <div class="board-checkboxes overboard-quiet-list">
+                        {% for board_id in _filter_quiet | sort %}
+                        <div class="custom-checkbox">
+                            <input type="checkbox" name="boards" value="{{ board_id }}" id="board-{{ board_id }}" {% if board_id in selected_boards %}checked{% endif %}>
+                            <label for="board-{{ board_id }}">{{ all_boards[board_id].name }}</label>
+                        </div>
+                        {% endfor %}
+                    </div>
+                </details>
+                {% endif %}
             </div>
         </div>
         <div class="filter-group action-filters">

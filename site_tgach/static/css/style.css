@@ -10738,3 +10738,253 @@ html, body {
         margin-left: 0;
     }
 }
+
+/* Wave 10: Active-vs-quiet board nav folding & compact mobile header (<= 768px ONLY) */
+.board-nav-quiet {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+    gap: 4px;
+}
+.board-nav-quiet > summary {
+    list-style: none;
+    cursor: pointer;
+    color: var(--text-muted);
+    font-size: 0.92em;
+    padding: 2px 8px;
+    border: 1px dashed var(--border-input);
+    border-radius: 10px;
+    white-space: nowrap;
+    user-select: none;
+    line-height: 1.3;
+    transition: color 0.15s, border-color 0.15s, background-color 0.15s;
+}
+.board-nav-quiet > summary::-webkit-details-marker {
+    display: none;
+}
+.board-nav-quiet > summary:hover,
+.board-nav-quiet[open] > summary {
+    color: var(--accent-primary);
+    border-color: var(--accent-primary);
+    background-color: var(--bg-hover);
+}
+.board-nav-quiet[open] > summary::after {
+    content: " ×";
+}
+.board-nav-quiet:not([open]) .quiet-boards-list {
+    display: none;
+}
+.board-nav-quiet[open] .quiet-boards-list {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding-left: 6px;
+    border-left: 1px dashed var(--border-separator);
+}
+.board-nav-quiet .quiet-boards-list a {
+    opacity: 0.78;
+}
+.board-nav-quiet .quiet-boards-list a:hover,
+.board-nav-quiet .quiet-boards-list a.active {
+    opacity: 1;
+}
+.overboard-quiet-boards {
+    width: 100%;
+    margin-top: 6px;
+}
+.overboard-quiet-boards > summary {
+    cursor: pointer;
+    color: var(--text-secondary);
+    font-size: 0.88em;
+    padding: 4px 10px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border: 1px dashed var(--border-input);
+    border-radius: 16px;
+    list-style: none;
+    user-select: none;
+}
+.overboard-quiet-boards > summary::-webkit-details-marker {
+    display: none;
+}
+.overboard-quiet-boards > summary:hover,
+.overboard-quiet-boards[open] > summary {
+    color: var(--accent-primary);
+    border-color: var(--accent-primary);
+}
+.overboard-quiet-boards:not([open]) .overboard-quiet-list {
+    display: none;
+}
+.overboard-quiet-boards[open] .overboard-quiet-list {
+    margin-top: 8px;
+    opacity: 0.92;
+}
+.overboard-header-nav .overboard-nav-sep {
+    color: var(--border-primary);
+    font-weight: bold;
+}
+.overboard-header-nav .btn-mode-toggle {
+    text-decoration: none;
+    padding: 5px 12px;
+    border-radius: 6px;
+    font-weight: bold;
+    font-size: 0.95em;
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+    border: 1px solid var(--border-primary);
+    white-space: nowrap;
+}
+.overboard-header-nav .btn-mode-toggle.active {
+    background: var(--accent-primary);
+    color: #fff;
+    border-color: var(--accent-primary);
+}
+.overboard-header-nav .overboard-home-link {
+    white-space: nowrap;
+}
+
+@media (max-width: 768px) {
+    body {
+        padding: 6px 8px;
+    }
+    header {
+        padding: 0 !important;
+        margin-bottom: 8px !important;
+    }
+    .board-nav-top {
+        flex-wrap: nowrap !important;
+        justify-content: flex-start !important;
+        align-items: center !important;
+        overflow-x: auto !important;
+        overflow-y: hidden !important;
+        white-space: nowrap !important;
+        -webkit-overflow-scrolling: touch;
+        scrollbar-width: none;
+        min-height: 38px !important;
+        padding: 1px 6px !important;
+        gap: 4px !important;
+        line-height: 1.15 !important;
+        max-width: 100% !important;
+    }
+    .board-nav-top a {
+        min-height: 36px !important;
+        min-width: 36px !important;
+        padding: 4px 7px !important;
+        margin: 0 !important;
+        font-size: 0.95em !important;
+        line-height: 1.1 !important;
+        white-space: nowrap !important;
+        flex-shrink: 0 !important;
+    }
+    .board-nav-quiet > summary {
+        min-height: 36px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        padding: 4px 10px;
+        box-sizing: border-box;
+        white-space: nowrap;
+        font-size: 0.9em;
+    }
+    .board-nav-quiet[open] .quiet-boards-list {
+        flex-wrap: nowrap;
+        gap: 4px;
+        white-space: nowrap;
+        padding-left: 4px;
+    }
+    .header-main-row {
+        height: 42px !important;
+        min-height: 42px !important;
+        padding: 2px 8px !important;
+        gap: 6px !important;
+        flex-wrap: nowrap !important;
+        align-items: center !important;
+    }
+    .header-logo {
+        gap: 8px !important;
+        min-width: 0;
+        flex-shrink: 1;
+    }
+    header h1,
+    header h1 a {
+        font-size: 1.3rem !important;
+        line-height: 1 !important;
+        white-space: nowrap !important;
+    }
+    .header-logo > span {
+        font-size: 1.05em !important;
+        white-space: nowrap !important;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+    .user-actions {
+        gap: 4px !important;
+    }
+    .board-header-nav,
+    .overboard-header-nav {
+        display: flex !important;
+        flex-wrap: nowrap !important;
+        justify-content: flex-start !important;
+        align-items: center !important;
+        overflow-x: auto !important;
+        overflow-y: hidden !important;
+        white-space: nowrap !important;
+        -webkit-overflow-scrolling: touch;
+        scrollbar-width: none;
+        margin: 0 !important;
+        padding: 2px 6px !important;
+        gap: 4px !important;
+        min-height: 40px !important;
+        line-height: 1.15 !important;
+        font-size: 0.85em !important;
+        max-width: 100% !important;
+        box-sizing: border-box !important;
+        border-top: 1px dashed var(--border-primary);
+    }
+    .board-header-nav::-webkit-scrollbar,
+    .overboard-header-nav::-webkit-scrollbar {
+        display: none;
+    }
+    .board-header-nav .mobile-break,
+    .board-header-nav .nav-sep,
+    .overboard-header-nav .overboard-nav-sep {
+        display: none !important;
+    }
+    .board-header-nav a,
+    .overboard-header-nav a {
+        flex-shrink: 0 !important;
+        white-space: nowrap !important;
+        min-height: 36px !important;
+        min-width: 36px !important;
+        display: inline-flex !important;
+        align-items: center !important;
+        justify-content: center !important;
+        padding: 4px 9px !important;
+        margin: 0 !important;
+        box-sizing: border-box !important;
+        line-height: 1.1 !important;
+        text-overflow: clip !important;
+        overflow: visible !important;
+    }
+    .overboard-header-nav .btn-mode-toggle {
+        padding: 4px 10px !important;
+        font-size: 0.92em !important;
+    }
+    .overboard-quiet-boards > summary {
+        min-height: 38px;
+        padding: 6px 12px;
+    }
+    main {
+        margin-top: 8px !important;
+        padding: 10px !important;
+    }
+    .form-container {
+        margin-top: 0 !important;
+    }
+    .form-toggle-button {
+        margin-top: 0 !important;
+        padding: 8px 10px !important;
+    }
+}

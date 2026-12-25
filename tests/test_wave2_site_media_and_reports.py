@@ -161,7 +161,7 @@ def test_bot_pool_mark_bot_dead_en_pulls_already_loaded_ru():
 # ==============================================================================
 def test_site_tagging_worker_flag_defaults_false_and_static_version_bumped():
     assert site_main.SITE_TAGGING_WORKER_ENABLED is False
-    assert site_main.templates.env.globals["static_version"] == "10.9"
+    assert site_main.templates.env.globals["static_version"] == "10.10"
     src = (REPO_ROOT / "site_tgach" / "main.py").read_text(encoding="utf-8")
     assert "AiohttpSession(proxy=PROXY_URL)" in src
     assert "if SITE_TAGGING_WORKER_ENABLED:" in src

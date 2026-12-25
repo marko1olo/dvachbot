@@ -374,7 +374,7 @@ def test_templates_and_static_bundles_security_and_sync():
     assert b"2147483648" not in css_min
     assert gzip.decompress((ROOT / "site_tgach/static/css/style.min.css.gz").read_bytes()) == css_min
 
-    assert site_main.templates.env.globals["static_version"] == "10.9"
+    assert site_main.templates.env.globals["static_version"] == "10.10"
 
 
 @pytest.mark.asyncio

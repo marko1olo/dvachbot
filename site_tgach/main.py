@@ -3174,7 +3174,40 @@ app.mount(
     name="static",
 )
 templates = Jinja2Templates(directory=os.path.join(site_root, "templates"))
-templates.env.globals["static_version"] = "10.9"
+templates.env.globals["static_version"] = "10.10"
+# Wave 10: Active-vs-quiet board nav ordering (30d activity); quiet boards stay 100% accessible by URL.
+ACTIVE_BOARD_ORDER = (
+    "b",
+    "sex",
+    "a",
+    "po",
+    "int",
+    "vg",
+    "v",
+    "ai",
+    "news",
+    "meta",
+    "thread",
+)
+QUIET_BOARD_KEYS = frozenset({
+    "au",
+    "biz",
+    "bunker",
+    "fa",
+    "fit",
+    "h",
+    "me",
+    "mu",
+    "sci",
+    "soc",
+    "tech",
+    "tv",
+    "vt",
+    "wh40k",
+    "x",
+})
+templates.env.globals["active_board_order"] = ACTIVE_BOARD_ORDER
+templates.env.globals["quiet_board_keys"] = tuple(sorted(QUIET_BOARD_KEYS))
 app.state.templates = templates
 
 from site_tgach.stats_api import router as stats_v2_router

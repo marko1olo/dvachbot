@@ -21315,15 +21315,16 @@ async def cmd_help(message: types.Message, board_id: str | None = None, stream: 
 async def cmd_boards(message: types.Message, board_id: str | None = None, stream: str = 'ru'):
     board_id = board_id or "b"
     lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
-    from help_text import get_help_hub_page
-    boards_text = get_help_hub_page("boards", lang=lang)
+    counts_30d = await get_board_menu_counts()
+    _, quiet_boards = partition_boards_for_menu(BOARD_CONFIG, counts_30d)
+    boards_text = format_boards_menu_text(BOARD_CONFIG, counts_30d, lang=lang, show_quiet=False)
     await _send_thread_info_if_applicable(message, board_id)
     from banner_manager import send_banner_message
     await send_banner_message(
         bot=message.bot,
         chat_id=message.chat.id,
         caption=boards_text,
-        reply_markup=get_help_keyboard("boards", board_id, stream),
+        reply_markup=get_help_keyboard("boards", board_id, stream, quiet_count=len(quiet_boards)),
         category="boards",
         parse_mode="HTML"
     )
@@ -23139,9 +23140,10 @@ async def handle_quick_menu_click(callback: types.CallbackQuery, state: FSMConte
                 parse_mode="HTML"
             )
     elif action == "boards":
-        from help_text import get_help_hub_page
-        boards_text = get_help_hub_page("boards", lang=lang)
-        kb = get_help_keyboard("boards", board_id, stream)
+        counts_30d = await get_board_menu_counts()
+        _, quiet_boards = partition_boards_for_menu(BOARD_CONFIG, counts_30d)
+        boards_text = format_boards_menu_text(BOARD_CONFIG, counts_30d, lang=lang, show_quiet=False)
+        kb = get_help_keyboard("boards", board_id, stream, quiet_count=len(quiet_boards))
         is_media = bool(getattr(callback.message, "photo", None) or getattr(callback.message, "video", None))
         if is_media:
             try:
@@ -34537,7 +34539,259 @@ async def process_admin_menu(callback: types.CallbackQuery, board_id: str | None
         status = "ВКЛЮЧЕН" if new_val else "ВЫКЛЮЧЕН"
         await safe_callback_answer(callback, f"Локдаун {status}", show_alert=True)
 
-def get_help_keyboard(category: str, board_id: str, stream: str = 'ru') -> InlineKeyboardMarkup:
+BOARD_MENU_COUNTS_TTL_SEC = 600.0
+BOARD_MENU_WINDOW_SEC = 30 * 86400.0
+_CURATED_ACTIVE_BOARD_ORDER: tuple[str, ...] = (
+    'b', 'sex', 'thread', 'a', 'int', 'vg', 'meta', 'po', 'ai', 'v', 'news'
+)
+_BOARD_MENU_COUNTS_CACHE: dict[str, Any] = {"ts": None, "counts": None}
+
+
+def _board_has_tg_bot(config: dict[str, Any]) -> bool:
+    if "token" in config:
+        return bool(config.get("token"))
+    return bool(config.get("username"))
+
+
+def _board_desc_for_lang(config: dict[str, Any], lang: str) -> str:
+    raw_desc = config.get("description")
+    if isinstance(raw_desc, dict):
+        return str(
+            raw_desc.get(lang)
+            or raw_desc.get("ru")
+            or raw_desc.get("en")
+            or next(iter(raw_desc.values()), "")
+        )
+    return str(raw_desc) if raw_desc else ""
+
+
+def _fmt_board_count(count: int, lang: str) -> str:
+    if lang == 'ru':
+        return f"{int(count):,}".replace(",", " ")
+    return f"{int(count):,}"
+
+
+async def _fetch_board_counts_30d(db: Any, cutoff_ts: float) -> dict[str, int]:
+    async with db.execute(
+        "SELECT board_id, COUNT(*) FROM Posts WHERE timestamp >= ? GROUP BY board_id",
+        (cutoff_ts,),
+    ) as cur:
+        rows = await cur.fetchall()
+    counts: dict[str, int] = {}
+    for row in rows or ():
+        if not row or len(row) < 2 or not row[0]:
+            continue
+        b_id = str(row[0]).strip()
+        try:
+            cnt = int(row[1] or 0)
+        except (TypeError, ValueError):
+            cnt = 0
+        if b_id:
+            counts[b_id] = max(0, cnt)
+    return counts
+
+
+async def get_board_menu_counts(
+    db: Any = None,
+    *,
+    window_sec: float = BOARD_MENU_WINDOW_SEC,
+    ttl_sec: float = BOARD_MENU_COUNTS_TTL_SEC,
+    use_cache: bool = True,
+) -> dict[str, int] | None:
+    """Read-only 30d post counts per board, cached for 10m to keep /boards instant."""
+    now_mono = time.monotonic()
+    cached_ts = _BOARD_MENU_COUNTS_CACHE.get("ts")
+    cached_counts = _BOARD_MENU_COUNTS_CACHE.get("counts")
+    if (
+        use_cache
+        and db is None
+        and isinstance(cached_counts, dict)
+        and isinstance(cached_ts, (int, float))
+        and (now_mono - cached_ts) < ttl_sec
+    ):
+        return dict(cached_counts)
+
+    try:
+        active_db = db if db is not None else await get_pool()
+        cutoff_ts = time.time() - float(window_sec)
+        counts = await asyncio.wait_for(_fetch_board_counts_30d(active_db, cutoff_ts), timeout=2.5)
+    except Exception as err:
+        runtime_logger.warning(
+            "[boards_menu] read-only 30d counts unavailable (%s); using curated order",
+            type(err).__name__,
+        )
+        return None
+
+    if use_cache and db is None:
+        _BOARD_MENU_COUNTS_CACHE["ts"] = now_mono
+        _BOARD_MENU_COUNTS_CACHE["counts"] = dict(counts)
+    return counts
+
+
+def partition_boards_for_menu(
+    board_configs: dict[str, dict[str, Any]],
+    counts_30d: dict[str, int] | None = None,
+) -> tuple[list[tuple[str, int | None]], list[str]]:
+    """Split non-test boards into (active_with_counts, quiet_ids) without dropping any board."""
+    curated_rank = {b_id: idx for idx, b_id in enumerate(_CURATED_ACTIVE_BOARD_ORDER)}
+    non_test = [b_id for b_id in board_configs if b_id != 'test']
+
+    if counts_30d is None:
+        active = [(b_id, None) for b_id in _CURATED_ACTIVE_BOARD_ORDER if b_id in board_configs and b_id != 'test']
+        active_set = {b_id for b_id, _ in active}
+        quiet = sorted(
+            (b_id for b_id in non_test if b_id not in active_set),
+            key=lambda b_id: (not _board_has_tg_bot(board_configs[b_id]), b_id),
+        )
+        return active, quiet
+
+    active_rows: list[tuple[str, int | None]] = []
+    quiet_ids: list[str] = []
+    for b_id in non_test:
+        cnt = int(counts_30d.get(b_id, 0) or 0)
+        if cnt > 0:
+            active_rows.append((b_id, cnt))
+        else:
+            quiet_ids.append(b_id)
+
+    active_rows.sort(key=lambda item: (-(item[1] or 0), curated_rank.get(item[0], len(curated_rank)), item[0]))
+    quiet_ids.sort(key=lambda b_id: (not _board_has_tg_bot(board_configs[b_id]), b_id))
+    return active_rows, quiet_ids
+
+
+def format_boards_menu_text(
+    board_configs: dict[str, dict[str, Any]],
+    counts_30d: dict[str, int] | None = None,
+    *,
+    lang: str = 'ru',
+    show_quiet: bool = False,
+) -> str:
+    """Render active-first board catalog or folded quiet boards list."""
+    active, quiet = partition_boards_for_menu(board_configs, counts_30d)
+
+    if show_quiet:
+        quiet_tg_lines: list[str] = []
+        quiet_web_items: list[str] = []
+        for b_id in quiet:
+            cfg = board_configs[b_id]
+            name = escape_html(str(cfg.get("name", f"/{b_id}/")))
+            desc = escape_html(_board_desc_for_lang(cfg, lang))
+            if _board_has_tg_bot(cfg) and cfg.get("username"):
+                uname = escape_html(str(cfg["username"]))
+                quiet_tg_lines.append(f"• <b>{name}</b> ({uname}) — {desc}")
+            else:
+                quiet_web_items.append(f"<b>{name}</b> ({desc})")
+
+        if lang == 'en':
+            header = f"📁 <b>Quiet Boards ({len(quiet)})</b>"
+            note = "<i>No posts in the last 30 days, but all boards stay open and accept posts.</i>"
+            tg_hdr = "🤖 <b>Quiet Telegram Bots:</b>"
+            web_hdr = "🌐 <b>Web Boards (<a href=\"https://tgach.top\">tgach.top</a>):</b>"
+            empty_txt = "<i>All boards are active right now.</i>"
+        elif lang == 'jp':
+            header = f"📁 <b>静かな板 ({len(quiet)})</b>"
+            note = "<i>直近30日の投稿はありませんが、すべての板は引き続き利用・投稿できます。</i>"
+            tg_hdr = "🤖 <b>静かなTelegramボット板:</b>"
+            web_hdr = "🌐 <b>Web板 (<a href=\"https://tgach.top\">tgach.top</a>):</b>"
+            empty_txt = "<i>現在すべての板が稼働中です。</i>"
+        else:
+            header = f"📁 <b>Тихие доски ({len(quiet)})</b>"
+            note = "<i>За последние 30 дней постов не было, но все разделы работают — переходы и постинг открыты.</i>"
+            tg_hdr = "🤖 <b>Тихие Telegram-боты:</b>"
+            web_hdr = "🌐 <b>Тематические доски на сайте (<a href=\"https://tgach.top\">tgach.top</a>):</b>"
+            empty_txt = "<i>Все доски сейчас активны — тихих разделов нет.</i>"
+
+        parts = [header, "", note]
+        if not quiet:
+            parts.extend(["", empty_txt])
+        if quiet_tg_lines:
+            parts.extend(["", tg_hdr, "\n".join(quiet_tg_lines)])
+        if quiet_web_items:
+            parts.extend(["", web_hdr, ", ".join(quiet_web_items)])
+        return "\n".join(parts)
+
+    active_lines: list[str] = []
+    for b_id, cnt in active:
+        cfg = board_configs[b_id]
+        name = escape_html(str(cfg.get("name", f"/{b_id}/")))
+        desc = escape_html(_board_desc_for_lang(cfg, lang))
+        uname_part = f" ({escape_html(str(cfg['username']))})" if (_board_has_tg_bot(cfg) and cfg.get("username")) else ""
+        cnt_part = f" <i>({_fmt_board_count(cnt, lang)})</i>" if cnt is not None else ""
+        active_lines.append(f"• <b>{name}</b>{uname_part} — {desc}{cnt_part}")
+
+    if lang == 'en':
+        header = "🌐 <b>TGACH Boards &amp; Channels Hub</b>"
+        active_hdr = (
+            "🟢 <b>Active boards (last 30d)</b> — where people actually talk:"
+            if counts_30d is not None
+            else "🟢 <b>Active boards</b> — where people actually talk:"
+        )
+        empty_active = "<i>No posts in the last 30 days — browse all boards below.</i>"
+        quiet_line = f"📁 <b>Quiet boards ({len(quiet)}):</b> no posts in 30d — still open (tap button below)."
+        footer = (
+            "📢 <b>Official Telegram Channels:</b>\n"
+            "• <b>News &amp; Updates:</b> @tgach_bot\n"
+            "• <b>Permanent Post Archive:</b> @tgchan_archive\n\n"
+            "🌐 <b>Official Web Portal:</b>\n"
+            "• <a href=\"https://tgach.top\">tgach.top</a> — WebApp, catalog, search &amp; radio\n\n"
+            "🆘 <b>Support &amp; Feedback:</b>\n"
+            "• <a href=\"https://t.me/voprosy?start=rba30\">TGACH Support Bot</a>"
+        )
+    elif lang == 'jp':
+        header = "🌐 <b>TGちゃん 板＆チャンネル一覧</b>"
+        active_hdr = (
+            "🟢 <b>活発な板（直近30日）</b> — 人が集まっている板:"
+            if counts_30d is not None
+            else "🟢 <b>活発な板</b> — 人が集まっている板:"
+        )
+        empty_active = "<i>直近30日の投稿はありません — 下のボタンから全板を確認できます。</i>"
+        quiet_line = f"📁 <b>静かな板 ({len(quiet)}):</b> 30日間投稿なし（下のボタンで展開・投稿可）。"
+        footer = (
+            "📢 <b>公式Telegramチャンネル:</b>\n"
+            "• <b>速報・アプデ:</b> @tgach_bot\n"
+            "• <b>永久ログ保管庫:</b> @tgchan_archive\n\n"
+            "🌐 <b>公式Webポータル:</b>\n"
+            "• <a href=\"https://tgach.top\">tgach.top</a> — WebApp、スレ一覧、検索、ラジオ\n\n"
+            "🆘 <b>サポート・連絡先:</b>\n"
+            "• <a href=\"https://t.me/voprosy?start=rba30\">TGちゃんお問い合わせ</a>"
+        )
+    else:
+        header = "🌐 <b>Каталог Борд &amp; Каналов ТГАЧ</b>"
+        active_hdr = (
+            "🟢 <b>Живые доски (за 30 дней)</b> — сюда за общением:"
+            if counts_30d is not None
+            else "🟢 <b>Живые доски</b> — сюда за общением:"
+        )
+        empty_active = "<i>За последние 30 дней постов пока не было — все доски доступны ниже.</i>"
+        quiet_line = f"📁 <b>Тихие доски ({len(quiet)}):</b> без постов за 30 дней — всё ещё открыты (кнопка ниже)."
+        footer = (
+            "📢 <b>Официальные Telegram-каналы:</b>\n"
+            "• <b>Новости &amp; Апдейты:</b> @tgach_bot\n"
+            "• <b>Вечный архив тредов:</b> @tgchan_archive\n\n"
+            "🌐 <b>Официальный веб-портал:</b>\n"
+            "• <a href=\"https://tgach.top\">tgach.top</a> — WebApp, каталог тредов, поиск и Тгач.Радио\n\n"
+            "🆘 <b>Техподдержка и связь:</b>\n"
+            "• <a href=\"https://t.me/voprosy?start=rba30\">Обратная связь ТГАЧ</a>"
+        )
+
+    parts = [header, "", active_hdr]
+    if active_lines:
+        parts.append("\n".join(active_lines))
+    else:
+        parts.append(empty_active)
+    if quiet:
+        parts.extend(["", quiet_line])
+    parts.extend(["", footer])
+    return "\n".join(parts)
+
+
+def get_help_keyboard(
+    category: str,
+    board_id: str,
+    stream: str = 'ru',
+    *,
+    quiet_count: int | None = None,
+) -> InlineKeyboardMarkup:
     from aiogram.utils.keyboard import InlineKeyboardBuilder
     builder = InlineKeyboardBuilder()
 
@@ -34601,6 +34855,16 @@ def get_help_keyboard(category: str, board_id: str, stream: str = 'ru') -> Inlin
     elif category == "boards":
         btn_back = "⬅️ Back to Help" if lang == 'en' else ("⬅️ ヘルプ一覧" if lang == 'jp' else "⬅️ Назад в Справку")
         btn_menu = "⚡ Quick Menu" if lang == 'en' else ("⚡ クイックメニュー" if lang == 'jp' else "⚡ Быстрое меню")
+        show_quiet_btn = quiet_count is None or quiet_count > 0
+        if show_quiet_btn:
+            suffix = f" ({quiet_count})" if (quiet_count is not None and quiet_count > 0) else ""
+            if lang == 'en':
+                quiet_btn_text = f"📁 Quiet boards{suffix}"
+            elif lang == 'jp':
+                quiet_btn_text = f"📁 静かな板{suffix}"
+            else:
+                quiet_btn_text = f"📁 Тихие доски{suffix}"
+            builder.button(text=quiet_btn_text, callback_data="help:boards_quiet")
         if lang == 'en':
             builder.button(text="🌐 Open tgach.top", url="https://tgach.top")
             builder.button(text="📢 News @tgach_bot", url="https://t.me/tgach_bot")
@@ -34618,7 +34882,17 @@ def get_help_keyboard(category: str, board_id: str, stream: str = 'ru') -> Inlin
             builder.button(text="🆘 Поддержка / Вопросы", url="https://t.me/voprosy?start=rba30")
         builder.button(text=btn_back, callback_data="help:main")
         builder.button(text=btn_menu, callback_data="menu_main")
-        builder.adjust(1, 2, 1, 2)
+        builder.adjust(1, 1, 2, 1, 2) if show_quiet_btn else builder.adjust(1, 2, 1, 2)
+    elif category == "boards_quiet":
+        btn_back = "⬅️ Back to Help" if lang == 'en' else ("⬅️ ヘルプ一覧" if lang == 'jp' else "⬅️ Назад в Справку")
+        btn_menu = "⚡ Quick Menu" if lang == 'en' else ("⚡ クイックメニュー" if lang == 'jp' else "⚡ Быстрое меню")
+        btn_active = "🟢 Active boards" if lang == 'en' else ("🟢 活発な板へ戻る" if lang == 'jp' else "🟢 К живым доскам")
+        btn_web = "🌐 Open tgach.top" if lang == 'en' else ("🌐 tgach.top を開く" if lang == 'jp' else "🌐 Открыть tgach.top")
+        builder.button(text=btn_active, callback_data="help:boards")
+        builder.button(text=btn_web, url="https://tgach.top")
+        builder.button(text=btn_back, callback_data="help:main")
+        builder.button(text=btn_menu, callback_data="menu_main")
+        builder.adjust(1, 1, 2)
     else:
         btn_back = "⬅️ Back to Help" if lang == 'en' else ("⬅️ ヘルプ一覧" if lang == 'jp' else "⬅️ Назад в Справку")
         btn_menu = "⚡ Quick Menu" if lang == 'en' else ("⚡ クイックメニュー" if lang == 'jp' else "⚡ Быстрое меню")
@@ -34632,9 +34906,20 @@ async def process_help_menu(callback: types.CallbackQuery, board_id: str | None,
     board_id = board_id or "b"
     cat = callback.data.split(":")[1]
     lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
-    from help_text import get_help_hub_page
-    text = get_help_hub_page(cat, lang=lang)
-    kb = get_help_keyboard(cat, board_id, stream)
+    if cat in ("boards", "boards_quiet"):
+        counts_30d = await get_board_menu_counts()
+        _, quiet_boards = partition_boards_for_menu(BOARD_CONFIG, counts_30d)
+        text = format_boards_menu_text(
+            BOARD_CONFIG,
+            counts_30d,
+            lang=lang,
+            show_quiet=(cat == "boards_quiet"),
+        )
+        kb = get_help_keyboard(cat, board_id, stream, quiet_count=len(quiet_boards))
+    else:
+        from help_text import get_help_hub_page
+        text = get_help_hub_page(cat, lang=lang)
+        kb = get_help_keyboard(cat, board_id, stream)
 
     if not callback.message or isinstance(callback.message, types.InaccessibleMessage):
         target_chat = callback.message.chat.id if (callback.message and hasattr(callback.message, 'chat')) else callback.from_user.id

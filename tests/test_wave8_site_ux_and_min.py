@@ -117,7 +117,7 @@ def _make_request(path: str = "/b/threads/") -> Request:
 
 def _build_env() -> Environment:
     env = Environment(loader=FileSystemLoader(str(TEMPLATES_DIR)))
-    env.globals["static_version"] = "10.9"
+    env.globals["static_version"] = "10.10"
     env.filters["format_timestamp"] = lambda ts: "2026-01-01 00:00"
     env.filters["format_iso_time"] = lambda ts: "2026-01-01T00:00:00Z"
     env.filters["format_post_text"] = lambda s: s or ""
@@ -275,7 +275,7 @@ def test_main_js_minified_synced_and_valid_syntax():
 
 @pytest.mark.asyncio
 async def test_static_version_10_9_and_user_country_cookie_not_httponly():
-    assert site_main.templates.env.globals["static_version"] == "10.9"
+    assert site_main.templates.env.globals["static_version"] == "10.10"
 
     scope = {
         "type": "http",

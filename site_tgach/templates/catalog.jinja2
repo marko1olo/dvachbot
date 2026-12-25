@@ -118,14 +118,39 @@
     </script>
     <header>
         <div class="board-nav-top" spellcheck="false">
-            <a href="/overboard/" class="nav-item-all active">ALL</a>
-            {% for b_key, b_val in boards.items() %}
-                {% if b_key != 'test' %}
-                    <a href="/{{ b_key }}/threads/" class="{% if b_key == board_id %}active{% endif %}" title="{{ b_val.name }}">
-                        /{{ b_key }}/
-                    </a>
+            <a href="/overboard/" title="Все треды">/all/</a>
+            {% set _active_order = active_board_order | default(['b', 'sex', 'a', 'po', 'int', 'vg', 'v', 'ai', 'news', 'meta', 'thread']) %}
+            {% set _quiet_keys = quiet_board_keys | default(['au', 'biz', 'bunker', 'fa', 'fit', 'h', 'me', 'mu', 'sci', 'soc', 'tech', 'tv', 'vt', 'wh40k', 'x']) %}
+            {% set _excluded_keys = ['all', 'trash', 'test'] %}
+            {% set _active_boards = [] %}
+            {% set _quiet_boards = [] %}
+            {% for b_key in _active_order %}
+                {% if b_key in boards and b_key|lower not in _excluded_keys and 'global system' not in (boards[b_key].name|default('')|lower) %}
+                    {% set _ = _active_boards.append(b_key) %}
                 {% endif %}
             {% endfor %}
+            {% for b_key, b_val in boards.items() %}
+                {% if b_key|lower not in _excluded_keys and 'global system' not in (b_val.name|default('')|lower) and b_key not in _active_boards %}
+                    {% if b_key in _quiet_keys %}
+                        {% set _ = _quiet_boards.append(b_key) %}
+                    {% else %}
+                        {% set _ = _active_boards.append(b_key) %}
+                    {% endif %}
+                {% endif %}
+            {% endfor %}
+            {% for b_key in _active_boards %}
+                <a href="/{{ b_key }}/threads/" class="{% if b_key == board_id %}active{% endif %}" title="{{ boards[b_key].name }}">{{ boards[b_key].name }}</a>
+            {% endfor %}
+            {% if _quiet_boards %}
+                <details class="board-nav-quiet"{% if board_id in _quiet_boards %} open{% endif %}>
+                    <summary class="quiet-boards-summary" aria-label="Показать тихие доски">Ещё +{{ _quiet_boards|length }}</summary>
+                    <span class="quiet-boards-list">
+                        {% for b_key in _quiet_boards | sort %}
+                            <a href="/{{ b_key }}/threads/" class="{% if b_key == board_id %}active{% endif %}" title="{{ boards[b_key].name }}">{{ boards[b_key].name }}</a>
+                        {% endfor %}
+                    </span>
+                </details>
+            {% endif %}
         </div>
         <div class="header-main-row">
             <div class="header-logo" style="display: flex; align-items: center; gap: 15px;">

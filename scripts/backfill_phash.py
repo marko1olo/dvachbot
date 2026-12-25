@@ -464,6 +464,7 @@ async def run_backfill(
     cursor_sha: str | None = None,
     http_client: httpx.AsyncClient | None = None,
     url_validator: Callable[[str], bool] = is_safe_url,
+    close_shared_pool: bool = False,
 ) -> dict[str, Any]:
     """Run phash backfill in read-only dry-run mode (default) or explicit --apply mode."""
     target_path = Path(db_path) if db_path is not None else Path(common_config.DB_NAME)
@@ -630,6 +631,8 @@ async def run_backfill(
             await client.aclose()
         if owns_db:
             await db.close()
+        elif close_shared_pool:
+            await db_pool.close_pool()
 
     return stats
 
@@ -724,6 +727,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 max_bytes=args.max_bytes,
                 timeout=args.timeout,
                 cursor_sha=args.cursor_sha,
+                close_shared_pool=True,
             )
         )
     except Exception as exc:

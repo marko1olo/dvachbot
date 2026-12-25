@@ -81,7 +81,7 @@ class _TagBalanceChecker(HTMLParser):
 
 def _build_jinja_env() -> Environment:
     env = Environment(loader=FileSystemLoader(str(ROOT / "site_tgach/templates")))
-    env.globals["static_version"] = "10.9"
+    env.globals["static_version"] = "10.10"
     env.filters["format_timestamp"] = lambda ts: "2026-01-01 00:00"
     env.filters["format_iso_time"] = lambda ts: "2026-01-01T00:00:00Z"
     env.filters["format_post_text"] = lambda s: s or ""
@@ -549,7 +549,7 @@ async def test_mirror_worker_stream_cap_aborts(tmp_path):
 
 @pytest.mark.asyncio
 async def test_static_version_10_9_bundles_synced_and_user_country_cookie():
-    assert site_main.templates.env.globals["static_version"] == "10.9"
+    assert site_main.templates.env.globals["static_version"] == "10.10"
 
     js_src = (ROOT / "site_tgach/static/js/main.src.js").read_bytes()
     assert (ROOT / "site_tgach/static/js/main.js").read_bytes() == js_src

@@ -162,7 +162,7 @@ def test_css_bundles_synced_and_static_version_10_9():
     assert len(css_min) < len(css_src)
     assert gzip.decompress((css_dir / "style.min.css.gz").read_bytes()) == css_min
 
-    assert site_main.templates.env.globals["static_version"] == "10.9"
+    assert site_main.templates.env.globals["static_version"] == "10.10"
 
 
 @pytest.mark.asyncio
