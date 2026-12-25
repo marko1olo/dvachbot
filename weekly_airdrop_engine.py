@@ -604,6 +604,16 @@ async def execute_weekly_airdrop(db, bots: dict[str, Bot]) -> dict:
     logger.info(f"🛥️ [AIRDROP] Из Казны Яхты Абу списано {total_credited:,} ₪. Остаток в казне: {remaining_fund:,.2f} ₪")
     logger.info(f"✅ [AIRDROP] Успешно начислено {total_credited:,} ₪ ({credited_count} получателей).")
 
+    if total_credited <= 0 or credited_count == 0:
+        logger.warning("[AIRDROP] No recipients actually credited (total_credited=0). Skipping announcement.")
+        return {
+            "status": "skipped",
+            "reason": "no_payout_credited",
+            "total_pool": 0,
+            "recipients_count": 0,
+            "total_posts": total_posts_week,
+        }
+
     # 4. Публикация общего анонса в треды /b/ и /thread/ (ЧТО ДОЙДЕТ ВСЕМ АНОНАМ)
     announcement_text = format_airdrop_board_announcement(
         total_pool=total_credited,
@@ -640,13 +650,14 @@ async def execute_weekly_airdrop(db, bots: dict[str, Bot]) -> dict:
                 if pnum and active_users:
                     async with storage_lock:
                         state['post_counter'] = max(state.get('post_counter', 0), pnum)
-                        post_to_messages[pnum] = {}
-                        messages_storage[pnum] = {
-                            'board_id': target_board,
-                            'author_id': 0,
-                            'content': content,
-                            'timestamp': time.time()
-                        }
+                        post_to_messages.setdefault(pnum, {})
+                        if pnum not in messages_storage:
+                            messages_storage[pnum] = {
+                                'board_id': 'b',
+                                'author_id': 0,
+                                'content': content,
+                                'timestamp': time.time()
+                            }
                     await enqueue_board_message(target_board, {
                         "recipients": active_users,
                         "board_id": target_board,
@@ -722,7 +733,8 @@ async def execute_weekly_airdrop(db, bots: dict[str, Bot]) -> dict:
             await asyncio.sleep(0.05)
 
     if active_bots_list:
-        asyncio.create_task(_send_pm_notifications())
+        from common.task_manager import spawn_task
+        spawn_task(_send_pm_notifications())
 
     return {
         "status": "success",

@@ -720,6 +720,49 @@ RANDOM_AVAILABILITY_TIMEOUT_SEC = float(
     os.getenv("SITE_RANDOM_AVAILABILITY_TIMEOUT_SEC", "2.5")
 )
 RANDOM_DEAD_FILE_IDS: dict[str, float] = {}
+SHORT_DEAD_FILE_TTL_SEC = 120
+_SHORT_DEAD_FILE_IDS: dict[str, float] = {}
+
+
+def _mark_short_dead_file(file_id: str | None) -> None:
+    if not file_id:
+        return
+    now = time.time()
+    if len(_SHORT_DEAD_FILE_IDS) >= RANDOM_DEAD_FILE_MAX_KEYS:
+        cutoff = now - SHORT_DEAD_FILE_TTL_SEC
+        for key, ts in list(_SHORT_DEAD_FILE_IDS.items()):
+            if ts < cutoff:
+                _SHORT_DEAD_FILE_IDS.pop(key, None)
+        while len(_SHORT_DEAD_FILE_IDS) >= RANDOM_DEAD_FILE_MAX_KEYS:
+            _SHORT_DEAD_FILE_IDS.pop(next(iter(_SHORT_DEAD_FILE_IDS)), None)
+    _SHORT_DEAD_FILE_IDS[str(file_id)] = now
+    try:
+        backend = _get_cache_backend_safe()
+        if backend:
+            async def _cache_short_dead():
+                try:
+                    await backend.set(
+                        f"dead_file:short:{file_id}",
+                        "1",
+                        expire=SHORT_DEAD_FILE_TTL_SEC,
+                    )
+                except Exception:
+                    pass
+            spawn_task(_cache_short_dead(), name=f"short_dead_file_{file_id}")
+    except Exception as exc:
+        logger.debug("Failed to cache short dead file %s: %s", str(file_id)[:16], exc)
+
+
+def _is_short_dead_file(file_id: str | None) -> bool:
+    if not file_id:
+        return False
+    ts = _SHORT_DEAD_FILE_IDS.get(str(file_id))
+    if not ts:
+        return False
+    if time.time() - ts > SHORT_DEAD_FILE_TTL_SEC:
+        _SHORT_DEAD_FILE_IDS.pop(str(file_id), None)
+        return False
+    return True
 
 
 def _get_cache_backend_safe():
@@ -3131,7 +3174,7 @@ app.mount(
     name="static",
 )
 templates = Jinja2Templates(directory=os.path.join(site_root, "templates"))
-templates.env.globals["static_version"] = "10.7"
+templates.env.globals["static_version"] = "10.8"
 app.state.templates = templates
 
 from site_tgach.stats_api import router as stats_v2_router
@@ -3917,7 +3960,7 @@ def _format_lines_and_greentext(text: str) -> str:
 
 def _apply_bbcode_and_effects(text: str) -> str:
     text = POST_LINK_PATTERN_CROSS.sub(
-        r'<a href="/\1/res/0#post-\2" class="post-link cross-board-link" '
+        r'<a href="/\1/#post-\2" class="post-link cross-board-link" '
         r'data-board-id="\1" data-post-num="\2">&gt;&gt;/\1/\2</a>',
         text,
     )
@@ -5332,7 +5375,12 @@ async def overboard_page(
         "site_mode": SITE_ACCESS_MODE,
         "session": {"user": user},
         "boards": local_boards,
-        "all_boards": {k: v for k, v in local_boards.items() if k != "test"},
+        "all_boards": {
+            k: v
+            for k, v in local_boards.items()
+            if str(k).lower() not in ("all", "trash", "test")
+            and "global system" not in str(v.get("name", "")).lower()
+        },
         "current_sort": sort_mode,
         "current_view": view_mode,
         "current_mode": overboard_mode,
@@ -7424,7 +7472,14 @@ async def read_thread(
 
     # Если передан номер поста-ответа, редиректим на тред с якорем на пост
     if str(real_thread_id) != str(post_num):
-        return RedirectResponse(url=f"/{board_id}/res/{real_thread_id}.html#post-{post_num}", status_code=302)
+        target_board = board_id
+        try:
+            op_meta = await get_post_by_num(real_thread_id)
+            if op_meta and op_meta.get("board_id"):
+                target_board = str(op_meta["board_id"]).lower()
+        except Exception as exc:
+            logger.debug("Failed to resolve board for thread %s: %s", real_thread_id, exc)
+        return RedirectResponse(url=f"/{target_board}/res/{real_thread_id}.html#post-{post_num}", status_code=302)
 
     # --- HYBRID DELIVERY ---
     user_agent = request.headers.get("user-agent", "").lower()
@@ -7478,9 +7533,10 @@ async def read_thread(
     is_skeleton = False
 
     stream = getattr(request.state, "stream", "ru")
+    lang = getattr(request.state, "lang", "ru")
     # Кэширование HTML только для анонимов и ботов (SSR)
     # Для скелета кэш не нужен (он и так легкий)
-    cache_key = f"thread_html:{board_id}:{post_num}:{stream}"
+    cache_key = f"thread_html:{board_id}:{post_num}:{stream}:{lang}:{'ru' if is_ru else 'intl'}"
 
     if not user and not is_skeleton:
         backend = _get_cache_backend_safe()
@@ -7500,7 +7556,12 @@ async def read_thread(
     files = op_post.get("content", {}).get("files", [])
     if files:
         f = files[0]
-        rel_url = f.get("thumbnail_url") or f.get("original_url")
+        rel_url = (
+            f.get("thumbnail_url")
+            or f.get("original_url")
+            or (f"/files/{f['thumbnail_file_id']}" if f.get("thumbnail_file_id") else None)
+            or (f"/thumb/{f['original_file_id']}" if f.get("original_file_id") else None)
+        )
         if rel_url:
             if rel_url.startswith("http"):
                 meta_image = rel_url
@@ -11593,8 +11654,8 @@ async def get_cached_file_path(
                 try:
                     path, is_perm = await _fetch_telegram_path_result(file_id, token, bot_id=bot_id)
                     return path, token, bot_id, is_perm
-                except Exception:
-                    import traceback; traceback.print_exc()
+                except Exception as exc:
+                    logger.debug("fetch_with_bot failed for %s (bot %s): %s", file_id[:16], bot_id, exc)
                     return None, token, bot_id, False
 
             for start in range(0, len(candidates), batch_size):
@@ -11619,18 +11680,18 @@ async def get_cached_file_path(
                                 perm_not_found_count += 1
                             else:
                                 saw_transient_error = True
-                        except Exception:
+                        except Exception as exc:
                             tried_count += 1
                             saw_transient_error = True
-                            import traceback; traceback.print_exc()
+                            logger.debug("Bot batch task failed for %s: %s", file_id[:16], exc)
                     tasks = list(pending)
             return None
 
         for stream_code in ("ru", "en", "jp"):
             try:
                 global_bot_pool.init_stream(stream_code)
-            except Exception:
-                import traceback; traceback.print_exc()
+            except Exception as exc:
+                logger.debug("init_stream(%s) failed: %s", stream_code, exc)
         all_bot_tokens = _iter_known_file_bot_tokens(
             allow_protected_tokens=allow_protected_tokens
         )
@@ -12463,7 +12524,20 @@ async def _serve_telegram_file(
 
     # --- SMART WAIT LOOP ---
     backend = _get_cache_backend_safe()
+    if not skip:
+        if _is_short_dead_file(file_id):
+            raise HTTPException(status_code=404, detail="File temporarily unavailable.")
+        if backend:
+            try:
+                if await backend.get(f"dead_file:short:{file_id}"):
+                    raise HTTPException(status_code=404, detail="File temporarily unavailable.")
+            except HTTPException:
+                raise
+            except Exception:
+                pass
     mirrors = {}
+    cached_path_info = None
+    tg_checked = False
 
     max_attempts = 1
 
@@ -12506,6 +12580,7 @@ async def _serve_telegram_file(
 
         # 2. Если файл новый (нет в кэше зеркал), пробуем Telegram СРАЗУ (если telegram не в skipped_types и не в dead cache)
         if "telegram" not in skipped_types and not is_dead_tg_cached:
+            tg_checked = True
             cached_path_info = await get_cached_file_path(file_id, allow_protected_tokens=True)
             if cached_path_info:
                 break
@@ -12560,9 +12635,12 @@ async def _serve_telegram_file(
                 headers={"Cache-Control": "public, max-age=86400", "Access-Control-Allow-Origin": "*"},
             )
 
-    # 4. Telegram Direct
+    # 4. Telegram Direct (reuse cached_path_info if already queried in step 2)
     if "telegram" not in skipped_types and not is_dead_tg_cached:
-        info = await get_cached_file_path(file_id, allow_protected_tokens=True)
+        if not tg_checked:
+            tg_checked = True
+            cached_path_info = await get_cached_file_path(file_id, allow_protected_tokens=True)
+        info = cached_path_info
         if info:
             path, token = info
             try:
@@ -12662,7 +12740,8 @@ async def _serve_telegram_file(
             return await _serve_telegram_file(thumb_fid, request, filename, skip, visited_fids=visited_fids)
 
 
-    # Если совсем всё плохо (не отравляем dead cache при наличии внешних зеркал)
+    # Если совсем всё плохо (не отравляем long dead cache при наличии внешних зеркал,
+    # но ставим короткий 120s negative cache, чтобы не жечь таймауты на каждом запросе)
     has_any_external_mirror = any(
         (r2_link, freeimage_link, imgbb_link, pixhost_link, catbox_link, zeroxzero_link)
     )
@@ -12670,6 +12749,8 @@ async def _serve_telegram_file(
         _mark_random_dead_file(file_id)
         if shadow_file_id:
             _mark_random_dead_file(shadow_file_id)
+    elif is_dead_tg_cached or (tg_checked and cached_path_info is None):
+        _mark_short_dead_file(file_id)
     raise HTTPException(status_code=404, detail="File unavailable.")
 
 
@@ -12742,7 +12823,7 @@ async def api_get_favourite_threads(
     if not data.thread_ids:
         return []
     db = await get_pool()
-    clean_ids = [int(tid) for tid in data.thread_ids if str(tid).isdigit()][:100]
+    clean_ids = [int(tid) for tid in data.thread_ids if str(tid).isascii() and str(tid).isdecimal()][:100]
     if not clean_ids:
         return []
 

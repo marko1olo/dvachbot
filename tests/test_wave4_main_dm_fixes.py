@@ -494,7 +494,8 @@ def test_rob_rescue_prices_and_help_text_and_currency():
     ru_econ = help_text.HELP_HUB_PAGES_RU["economy"]
     assert "+100 ₪" in ru_econ and "+75 ₪" not in ru_econ
     assert "50..100,000 ₪" in ru_econ
-    assert "+12.0 ₪" in help_text.HELP_HUB_PAGES_RU["chat"]
+    assert "+150..850 ₪" in help_text.HELP_HUB_PAGES_RU["chat"]
+    assert "-75..-320 ₪" in help_text.HELP_HUB_PAGES_RU["chat"]
     assert "+12.0 ₽" not in help_text.HELP_HUB_PAGES_RU["chat"]
     assert "только для админов" in help_text.HELP_HUB_PAGES_RU["chat"]
     assert "admin only" in help_text.HELP_HUB_PAGES_EN["chat"]

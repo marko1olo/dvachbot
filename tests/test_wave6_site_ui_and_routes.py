@@ -160,7 +160,7 @@ def test_css_bundles_synced_and_static_version_10_7():
         assert (css_dir / name).read_bytes() == css_src
         assert gzip.decompress((css_dir / f"{name}.gz").read_bytes()) == css_src
 
-    assert site_main.templates.env.globals["static_version"] == "10.7"
+    assert site_main.templates.env.globals["static_version"] == "10.8"
 
 
 @pytest.mark.asyncio

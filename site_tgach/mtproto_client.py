@@ -220,7 +220,7 @@ async def get_active_client(bot_token: str):
             return client
         except Exception as e:
             err_str = str(e).upper()
-            if "420" in err_str or "FLOOD_WAIT" in err_str or "EXPORTAUTHORIZATION" in err_str:
+            if re.search(r"\b420\b", err_str) or "FLOOD_WAIT" in err_str or "EXPORTAUTHORIZATION" in err_str:
                 wait_s = _extract_flood_wait_seconds(e)
                 flood_until = time.time() + wait_s
                 global _GLOBAL_MTPROTO_FLOOD_UNTIL
@@ -334,7 +334,7 @@ async def download_file_mtproto(bot_token: str, file_id: str, output_path: str, 
         return False
     except Exception as e:
         err_str = str(e).upper()
-        if "420" in err_str or "FLOOD_WAIT" in err_str or "EXPORTAUTHORIZATION" in err_str:
+        if re.search(r"\b420\b", err_str) or "FLOOD_WAIT" in err_str or "EXPORTAUTHORIZATION" in err_str:
             wait_s = _extract_flood_wait_seconds(e)
             flood_until = time.time() + wait_s
             _GLOBAL_MTPROTO_FLOOD_UNTIL = max(_GLOBAL_MTPROTO_FLOOD_UNTIL, flood_until)
@@ -356,18 +356,20 @@ async def upload_file_mtproto(bot_token: str, chat_id: int, file_bytes: bytes, f
         return None
 
     import io
+    safe_filename = filename or ""
+    fname_lower = safe_filename.lower()
     file_io = io.BytesIO(file_bytes)
-    file_io.name = filename
+    file_io.name = safe_filename or "file.bin"
 
     try:
         msg = None
-        if file_type == "photo" or filename.lower().endswith(('.jpg', '.jpeg', '.png')):
+        if file_type == "photo" or fname_lower.endswith(('.jpg', '.jpeg', '.png')):
             msg = await client.send_photo(chat_id, file_io)
-        elif file_type == "video" and filename.lower().endswith('.mp4'):
+        elif file_type == "video" and fname_lower.endswith('.mp4'):
             msg = await client.send_video(chat_id, file_io)
-        elif file_type == "animation" or filename.lower().endswith('.gif'):
+        elif file_type == "animation" or fname_lower.endswith('.gif'):
             msg = await client.send_animation(chat_id, file_io)
-        elif file_type == "audio" or filename.lower().endswith(('.mp3', '.m4a', '.ogg', '.opus')):
+        elif file_type == "audio" or fname_lower.endswith(('.mp3', '.m4a', '.ogg', '.opus')):
             msg = await client.send_audio(chat_id, file_io)
         else:
             msg = await client.send_document(chat_id, file_io)
@@ -379,7 +381,8 @@ async def upload_file_mtproto(bot_token: str, chat_id: int, file_bytes: bytes, f
         media = getattr(msg, msg.media.value) if msg.media else None
         if media:
             res["file_id"] = getattr(media, "file_id", None)
-            thumb = getattr(media, "thumbs", [None])[0] if hasattr(media, "thumbs") else None
+            thumbs = getattr(media, "thumbs", None)
+            thumb = thumbs[0] if thumbs else None
             res["thumb_id"] = getattr(thumb, "file_id", None)
 
         return res

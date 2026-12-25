@@ -181,10 +181,12 @@
             <label>{{ request.state.t('filter_boards') }}</label>
             <div class="board-checkboxes">
                 {% for board_id, board_info in all_boards.items() %}
+                {% if board_id|lower not in ['all', 'trash', 'test'] and 'global system' not in (board_info.name|default('')|lower) %}
                 <div class="custom-checkbox">
                     <input type="checkbox" name="boards" value="{{ board_id }}" id="board-{{ board_id }}" {% if board_id in selected_boards %}checked{% endif %}>
                     <label for="board-{{ board_id }}">{{ board_info.name }}</label>
                 </div>
+                {% endif %}
                 {% endfor %}
             </div>
         </div>
@@ -233,7 +235,6 @@
                                 {% endif %}
 
                                 <time class="ts-recalc" data-ts="{{ post.timestamp }}">{{ post.timestamp | format_timestamp }}</time>
-                            </span>
                             {% if current_view == 'threads' %}
                             <div class="op-header-tools">
                                 <a href="#" class="favourite-btn" data-thread-id="{{ post.id }}" title="{{ request.state.t('fav_title') }}">⭐</a>
@@ -272,8 +273,8 @@
                                                 </a>
                                             {% elif file.type == 'sticker' %}
                                                 <div class="sticker-wrapper" style="display:inline-block; vertical-align:bottom;">
-                                                    <a href="{{ file_orig_src }}" class="gallery-trigger" data-type="{{ 'video' if file.filename.endswith('.webm') else 'image' }}" data-filename="{{ file.filename }}" data-file-id="{{ file.original_file_id }}">
-                                                        {% if file.filename.endswith('.webm') %}
+                                                    <a href="{{ file_orig_src }}" class="gallery-trigger" data-type="{{ 'video' if (file.filename or '').endswith('.webm') else 'image' }}" data-filename="{{ file.filename }}" data-file-id="{{ file.original_file_id }}">
+                                                        {% if (file.filename or '').endswith('.webm') %}
                                                             <video class="post-sticker" src="{{ file_orig_src }}" autoplay loop muted playsinline webkit-playsinline referrerpolicy="no-referrer" style="max-height: 150px; width: auto; background: transparent; display: block;"></video>
                                                         {% else %}
                                                             <img loading="lazy" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" 
@@ -315,7 +316,6 @@
                                                     <span class="lazy-badge">{{ 'GIF' if file.type in ['gif', 'animation'] else 'VIDEO' }}</span>
                                                     <noscript><video src="{{ file_orig_src }}" {% if file_thumb_src %}poster="{{ file_thumb_src }}"{% endif %} controls playsinline style="max-width: 100%; max-height: 250px;"></video></noscript>
                                                     </a>
-                                                </div>
                                             {% endif %}
                                         {% endif %}
                                     {% endfor %}
@@ -330,8 +330,8 @@
                                                 <button class="cap-play-btn" data-target="{{ unique_id }}" type="button">▶</button>
                                                 <div class="cap-body">
                                                     <div class="cap-title" title="{{ file.filename }}">
-                                                        {% set lower_name = file.filename.lower() %}
-                                                        {% set clean_name = file.filename.rsplit('.', 1)[0] | replace('_', ' ') %}
+                                                        {% set lower_name = (file.filename or '').lower() %}
+                                                        {% set clean_name = (file.filename or '').rsplit('.', 1)[0] | replace('_', ' ') %}
                                                         {% if lower_name.startswith('voice_') or 'audiorecord' in lower_name %}
                                                             <span class="cap-artist">{{ request.state.t('audio_voice_label') or 'Voice Message' }}</span>
                                                             <span class="cap-track">{{ clean_name }}</span>
@@ -370,6 +370,7 @@
                                         {% endfor %}
                                     {% endif %}
                                 </div>
+                            </div>
                         </div>
                     </div>
                     {% if current_view == 'threads' or (post.reply_count | default(0)) > 0 or post.latest_replies %}

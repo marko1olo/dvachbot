@@ -6606,7 +6606,18 @@ body.editor-open {
 }
 .file-thumb {
     position: relative;
-    background: #222;
+    background: transparent;
+    line-height: 0;
+    font-size: 0;
+}
+.file-thumb:has(.post-image.loaded),
+.file-thumb:has(.post-sticker.loaded) {
+    min-height: 0;
+    background: transparent;
+}
+.file-thumb:not(.lazy-media-wrapper) img.post-image.loaded {
+    height: auto;
+    max-height: 250px;
 }
 
 .blurhash-canvas {

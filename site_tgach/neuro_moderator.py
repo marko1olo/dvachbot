@@ -20,6 +20,7 @@ Logging:
 import logging
 import asyncio
 import base64
+import html
 import ipaddress
 import time
 import httpx
@@ -28,6 +29,7 @@ import re
 from httpx import AsyncHTTPTransport
 
 from common.task_manager import spawn_task
+from common.secret_redaction import secret_fingerprint
 from common.token_pool import groq_pool, google_pool
 from common.database import apply_auto_censure, get_post_by_num, update_shadow_mute, log_global_event, add_to_mod_queue
 from common.db_pool import db_lock
@@ -208,7 +210,7 @@ async def _safe_groq_json(messages, max_tokens=1024):
                     try:
                         transport = AsyncHTTPTransport(local_address="0.0.0.0", retries=1)
                         async with httpx.AsyncClient(
-                            timeout=GROQ_TIMEOUT, proxy=strategy["proxy"], transport=transport, verify=False
+                            timeout=GROQ_TIMEOUT, proxy=strategy["proxy"], transport=transport, verify=True
                         ) as client:
                             resp = await _execute_groq_post(
                                 client,
@@ -257,7 +259,7 @@ async def _safe_groq_json(messages, max_tokens=1024):
                                 break
                             elif resp.status_code == 401:
                                 logger.warning(
-                                    f"⚠️ Groq key {token[:12]}... is unauthorized (401). Setting 15m cooldown."
+                                    f"⚠️ Groq key {secret_fingerprint(token)} is unauthorized (401). Setting 15m cooldown."
                                 )
                                 groq_pool.penalize_token(token, 900.0)
                                 break
@@ -279,7 +281,7 @@ async def _safe_groq_json(messages, max_tokens=1024):
                             and "413" not in err_str
                         ):
                             logger.warning(
-                                f"⚠️ Groq key {token[:12]}... is unauthorized (401 Exception). Setting 15m cooldown."
+                                f"⚠️ Groq key {secret_fingerprint(token)} is unauthorized (401 Exception). Setting 15m cooldown."
                             )
                             groq_pool.penalize_token(token, 900.0)
                             break
@@ -317,7 +319,7 @@ async def _safe_groq_json(messages, max_tokens=1024):
                         "Content-Type": "application/json",
                         "x-goog-api-key": g_key,
                     }
-                    async with httpx.AsyncClient(timeout=GROQ_TIMEOUT, transport=transport, verify=False) as client:
+                    async with httpx.AsyncClient(timeout=GROQ_TIMEOUT, proxy=PROXY_URL, transport=transport, verify=True) as client:
                         resp = None
                         include_mime = True
                         for threshold in ("BLOCK_NONE", "BLOCK_ONLY_HIGH"):
@@ -433,7 +435,7 @@ async def _safe_groq_json(messages, max_tokens=1024):
                             await asyncio.sleep(2.5)
                             continue
                         elif resp.status_code in (401, 403):
-                            logger.warning(f"⚠️ [DeepCheck] Gemini key ...{g_key[-6:]} returned {resp.status_code}. Banning key.")
+                            logger.warning(f"⚠️ [DeepCheck] Gemini key {secret_fingerprint(g_key)} returned {resp.status_code}. Banning key.")
                             google_pool.ban_token(g_key)
                             banned_keys.add(g_key)
                             continue
@@ -771,13 +773,13 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str):
                     # 3. Уведомляем админов в Telegram (execute_extreme_lockdown уже шлёт карточку, для ZERO_TOLERANCE дублируем с IP)
                     if bot and is_zero_tolerance:
                         alert_text = (
-                            f"🔞 <b>КРИТИЧЕСКОЕ НАРУШЕНИЕ ({ext_category}) — ВЕЧНЫЙ БАН</b>\n\n"
+                            f"🔞 <b>КРИТИЧЕСКОЕ НАРУШЕНИЕ ({html.escape(str(ext_category))}) — ВЕЧНЫЙ БАН</b>\n\n"
                             f"Нейросеть зафиксировала запрещенный контент и мгновенно заблокировала нарушителя.\n\n"
-                            f"📝 <b>AI Описание:</b> <i>{description[:400]}</i>\n"
-                            f"👤 <b>User ID:</b> <code>{uid}</code>\n"
-                            f"🌐 <b>IP автора:</b> <code>{ip_addr or 'unknown'}</code>\n"
-                            f"🖼️ <b>File ID:</b> <code>{file_id}</code>\n"
-                            f"📌 <b>Пост:</b> #{pid} (/{b_id}/)\n\n"
+                            f"📝 <b>AI Описание:</b> <i>{html.escape(str(description[:400]))}</i>\n"
+                            f"👤 <b>User ID:</b> <code>{html.escape(str(uid))}</code>\n"
+                            f"🌐 <b>IP автора:</b> <code>{html.escape(str(ip_addr or 'unknown'))}</code>\n"
+                            f"🖼️ <b>File ID:</b> <code>{html.escape(str(file_id))}</code>\n"
+                            f"📌 <b>Пост:</b> #{pid} (/{html.escape(str(b_id))}/)\n\n"
                             f"🛡️ <b>Меры:</b> Пост снесен, файл в BannedHashes, автор в ВЕЧНОМ шедоумуте + media ban."
                         )
                         for admin_id in ADMIN_IDS:
@@ -804,12 +806,12 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str):
                                 spawn_task(log_global_event("site", log_msg))
                                 if bot:
                                     alert_text = (
-                                        f"🔞 <b>КРИТИЧЕСКОЕ НАРУШЕНИЕ ({ext_category}) — АНОНИМНЫЙ ПОСТ / IP-БАН</b>\n\n"
-                                        f"📝 <b>AI Описание:</b> <i>{description[:400]}</i>\n"
+                                        f"🔞 <b>КРИТИЧЕСКОЕ НАРУШЕНИЕ ({html.escape(str(ext_category))}) — АНОНИМНЫЙ ПОСТ / IP-БАН</b>\n\n"
+                                        f"📝 <b>AI Описание:</b> <i>{html.escape(str(description[:400]))}</i>\n"
                                         f"👤 <b>User ID:</b> <code>0</code> (анонимный пост сайта)\n"
-                                        f"🌐 <b>IP автора:</b> <code>{clean_ip}</code>\n"
-                                        f"🖼️ <b>File ID:</b> <code>{file_id}</code>\n"
-                                        f"📌 <b>Пост:</b> #{pid} (/{b_id}/)\n\n"
+                                        f"🌐 <b>IP автора:</b> <code>{html.escape(str(clean_ip))}</code>\n"
+                                        f"🖼️ <b>File ID:</b> <code>{html.escape(str(file_id))}</code>\n"
+                                        f"📌 <b>Пост:</b> #{pid} (/{html.escape(str(b_id))}/)\n\n"
                                         f"🛡️ <b>Меры:</b> Пост скрыт, файл в BannedHashes, IP забанен навсегда."
                                     )
                                     for admin_id in ADMIN_IDS:

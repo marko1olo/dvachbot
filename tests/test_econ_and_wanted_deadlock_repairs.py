@@ -250,7 +250,7 @@ async def test_withdraw_invalid_deposit_id_fallback_pagination(full_db):
 
     sent_views = []
 
-    async def mock_render(target, text, kb, category="bank"):
+    async def mock_render(target, text, kb, category="bank", **kwargs):
         sent_views.append((text, kb))
 
     with patch("bank_engine._render_bank_view", side_effect=mock_render):

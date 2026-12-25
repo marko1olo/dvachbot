@@ -131,8 +131,11 @@ async def test_remove_blocked_user_copies_cleans_ram_and_db():
         assert (777, 112233) in message_to_post
 
     assert mock_db.execute.called
-    sql_call = mock_db.execute.call_args[0][0]
-    assert "DELETE FROM PostCopies WHERE recipient_id IN" in sql_call
+    assert any(
+        "DELETE FROM PostCopies WHERE recipient_id IN" in str(c.args[0])
+        for c in mock_db.execute.call_args_list
+        if c.args
+    )
 
 
 @pytest.mark.asyncio

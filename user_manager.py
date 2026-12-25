@@ -52,10 +52,26 @@ async def cmd_shadowmute(message: Message, board_id: str | None, stream: str = '
         return
     try:
         duration_str = duration_str.lower().replace(" ", "")
-        if duration_str.endswith("m"): total_seconds, time_str = int(duration_str[:-1]) * 60, f"{int(duration_str[:-1])} мин"
-        elif duration_str.endswith("h"): total_seconds, time_str = int(duration_str[:-1]) * 3600, f"{int(duration_str[:-1])} час"
-        elif duration_str.endswith("d"): total_seconds, time_str = int(duration_str[:-1]) * 86400, f"{int(duration_str[:-1])} дней"
-        else: total_seconds, time_str = int(duration_str) * 60, f"{int(duration_str)} мин"
+        if duration_str.endswith("m"):
+            duration_val = int(duration_str[:-1])
+            if duration_val <= 0:
+                raise ValueError("duration must be positive")
+            total_seconds, time_str = duration_val * 60, f"{duration_val} мин"
+        elif duration_str.endswith("h"):
+            duration_val = int(duration_str[:-1])
+            if duration_val <= 0:
+                raise ValueError("duration must be positive")
+            total_seconds, time_str = duration_val * 3600, f"{duration_val} час"
+        elif duration_str.endswith("d"):
+            duration_val = int(duration_str[:-1])
+            if duration_val <= 0:
+                raise ValueError("duration must be positive")
+            total_seconds, time_str = duration_val * 86400, f"{duration_val} дней"
+        else:
+            duration_val = int(duration_str)
+            if duration_val <= 0:
+                raise ValueError("duration must be positive")
+            total_seconds, time_str = duration_val * 60, f"{duration_val} мин"
         total_seconds = min(total_seconds, 2592000)
         expires_dt = datetime.now(UTC) + timedelta(seconds=total_seconds)
         async with storage_lock:
@@ -462,14 +478,32 @@ async def cmd_invite(message: types.Message, board_id: str | None, stream: str =
     if lang == 'en':
         source_list = INVITE_TEXTS_EN
         pic_btn = "🖼 Generate Picture + QR"
+        share_btn = "📤 Share Invite"
     elif lang == 'jp':
         source_list = INVITE_TEXTS_JP
         pic_btn = "🖼 QR画像作成"
+        share_btn = "📤 友達に共有"
     else:
         source_list = INVITE_TEXTS
         pic_btn = "🖼 Картинка с QR"
+        share_btn = "📤 Поделиться"
     invite_text_raw = random.choice(source_list)
     invite_text = invite_text_raw.replace("@dvach_chatbot", board_username).replace("@tgchan_chatbot", board_username)
+
+    ref_code = None
+    ref_link = f"https://t.me/{board_username.lstrip('@')}"
+    share_url = None
+    try:
+        from common.referral_engine import get_or_create_referral_code, build_referral_link, build_share_url
+        uid = message.from_user.id if message.from_user else 0
+        if uid > 0:
+            db = await get_pool()
+            if db and getattr(db, "_running", False):
+                ref_code = await get_or_create_referral_code(db, uid)
+                ref_link = build_referral_link(board_username, ref_code)
+        share_url = build_share_url(ref_link, invite_text)
+    except Exception:
+        pass
 
     if lang == 'en':
         header = "📨 <b>Invite text for this board:</b>"
@@ -484,15 +518,18 @@ async def cmd_invite(message: types.Message, board_id: str | None, stream: str =
         footer = "<i>Просто скопируй и отправь</i>"
         site_btn = "🌐 Веб-версия"
 
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text=site_btn, url=site_url),
-            InlineKeyboardButton(text=pic_btn, callback_data=f"gen_invite_pic:{board_id}")
-        ]
+    kb_rows = []
+    if share_url:
+        kb_rows.append([InlineKeyboardButton(text=share_btn, url=share_url)])
+    kb_rows.append([
+        InlineKeyboardButton(text=site_btn, url=site_url),
+        InlineKeyboardButton(text=pic_btn, callback_data=f"gen_invite_pic:{board_id}")
     ])
+    keyboard = InlineKeyboardMarkup(inline_keyboard=kb_rows)
 
+    ref_line = f"\n\n🔗 <code>{escape_html(ref_link)}</code>" if ref_code else ""
     await message.answer(
-        f"{header}\n\n<code>{escape_html(invite_text)}</code>\n\n{footer}",
+        f"{header}\n\n<code>{escape_html(invite_text)}</code>{ref_line}\n\n{footer}",
         parse_mode="HTML",
         reply_markup=keyboard
     )
@@ -512,30 +549,58 @@ async def cmd_invite_pic(message: types.Message, board_id: str | None, stream: s
         source_list = INVITE_TEXTS_EN
         caption_header = "📨 <b>Graphic invite for this board:</b>"
         site_btn = "🌐 Web Version"
+        share_btn = "📤 Share Invite"
     elif lang == 'jp':
         source_list = INVITE_TEXTS_JP
         caption_header = "📨 <b>この板の画像招待状:</b>"
         site_btn = "🌐 ウェブ版"
+        share_btn = "📤 友達に共有"
     else:
         source_list = INVITE_TEXTS
         caption_header = "🖼 <b>Картинка-приглашение с QR-кодом:</b>"
         site_btn = "🌐 Веб-версия"
+        share_btn = "📤 Поделиться"
 
     invite_text_raw = random.choice(source_list)
     invite_text = invite_text_raw.replace("@dvach_chatbot", board_username).replace("@tgchan_chatbot", board_username)
+
+    ref_code = None
+    ref_link = f"https://t.me/{board_username.lstrip('@')}"
+    share_url = None
+    uid = message.from_user.id if message.from_user else 0
+    try:
+        from common.referral_engine import get_or_create_referral_code, build_referral_link, build_share_url
+        if uid > 0:
+            db = await get_pool()
+            if db and getattr(db, "_running", False):
+                ref_code = await get_or_create_referral_code(db, uid)
+                ref_link = build_referral_link(board_username, ref_code)
+        share_url = build_share_url(ref_link, invite_text)
+    except Exception:
+        pass
 
     from invite_image_generator import generate_invite_image_async
     from aiogram.types import BufferedInputFile
 
     try:
-        buf = await generate_invite_image_async(board_id=board_id, bot_username=board_username, custom_text=invite_text)
+        buf = await generate_invite_image_async(
+            board_id=board_id,
+            bot_username=board_username,
+            custom_text=invite_text,
+            bot=message.bot,
+            ref_url=ref_link if ref_code else None,
+            ref_code=ref_code,
+        )
         input_file = BufferedInputFile(buf.getvalue(), filename=f"invite_{board_id}.jpg")
-        keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text=site_btn, url=site_url)]
-        ])
+        kb_rows = []
+        if share_url:
+            kb_rows.append([InlineKeyboardButton(text=share_btn, url=share_url)])
+        kb_rows.append([InlineKeyboardButton(text=site_btn, url=site_url)])
+        keyboard = InlineKeyboardMarkup(inline_keyboard=kb_rows)
+        ref_line = f"\n\n🔗 <code>{escape_html(ref_link)}</code>" if ref_code else ""
         await message.answer_photo(
             photo=input_file,
-            caption=f"{caption_header}\n\n<code>{escape_html(invite_text)}</code>",
+            caption=f"{caption_header}\n\n<code>{escape_html(invite_text)}</code>{ref_line}",
             parse_mode="HTML",
             reply_markup=keyboard
         )
@@ -559,17 +624,35 @@ async def callback_gen_invite_pic(callback: types.CallbackQuery, board_id: str |
         source_list = INVITE_TEXTS_EN
         caption_header = "📨 <b>Graphic invite for this board:</b>"
         site_btn = "🌐 Web Version"
+        share_btn = "📤 Share Invite"
     elif lang == 'jp':
         source_list = INVITE_TEXTS_JP
         caption_header = "📨 <b>この板の画像招待状:</b>"
         site_btn = "🌐 ウェブ版"
+        share_btn = "📤 友達に共有"
     else:
         source_list = INVITE_TEXTS
         caption_header = "🖼 <b>Картинка-приглашение с QR-кодом:</b>"
         site_btn = "🌐 Веб-версия"
+        share_btn = "📤 Поделиться"
 
     invite_text_raw = random.choice(source_list)
     invite_text = invite_text_raw.replace("@dvach_chatbot", board_username).replace("@tgchan_chatbot", board_username)
+
+    ref_code = None
+    ref_link = f"https://t.me/{board_username.lstrip('@')}"
+    share_url = None
+    uid = callback.from_user.id if callback.from_user else 0
+    try:
+        from common.referral_engine import get_or_create_referral_code, build_referral_link, build_share_url
+        if uid > 0:
+            db = await get_pool()
+            if db and getattr(db, "_running", False):
+                ref_code = await get_or_create_referral_code(db, uid)
+                ref_link = build_referral_link(board_username, ref_code)
+        share_url = build_share_url(ref_link, invite_text)
+    except Exception:
+        pass
 
     from invite_image_generator import generate_invite_image_async
     from aiogram.types import BufferedInputFile
@@ -580,14 +663,25 @@ async def callback_gen_invite_pic(callback: types.CallbackQuery, board_id: str |
         pass
 
     try:
-        buf = await generate_invite_image_async(board_id=target_board, bot_username=board_username, custom_text=invite_text)
+        cb_bot = getattr(callback, "bot", None) or (callback.message.bot if callback.message else None)
+        buf = await generate_invite_image_async(
+            board_id=target_board,
+            bot_username=board_username,
+            custom_text=invite_text,
+            bot=cb_bot,
+            ref_url=ref_link if ref_code else None,
+            ref_code=ref_code,
+        )
         input_file = BufferedInputFile(buf.getvalue(), filename=f"invite_{target_board}.jpg")
-        keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text=site_btn, url=site_url)]
-        ])
+        kb_rows = []
+        if share_url:
+            kb_rows.append([InlineKeyboardButton(text=share_btn, url=share_url)])
+        kb_rows.append([InlineKeyboardButton(text=site_btn, url=site_url)])
+        keyboard = InlineKeyboardMarkup(inline_keyboard=kb_rows)
+        ref_line = f"\n\n🔗 <code>{escape_html(ref_link)}</code>" if ref_code else ""
         await callback.message.answer_photo(
             photo=input_file,
-            caption=f"{caption_header}\n\n<code>{escape_html(invite_text)}</code>",
+            caption=f"{caption_header}\n\n<code>{escape_html(invite_text)}</code>{ref_line}",
             parse_mode="HTML",
             reply_markup=keyboard
         )
@@ -809,6 +903,7 @@ async def cmd_redact(message: types.Message, board_id: str | None, stream: str =
         try:
             # Используем правильного бота доски для ЛС
             target_bot = GLOBAL_BOTS.get(post_board) or message.bot
+            edited = False
             try:
                 await target_bot.edit_message_text(
                     chat_id=rec_id,
@@ -816,10 +911,11 @@ async def cmd_redact(message: types.Message, board_id: str | None, stream: str =
                     text="<b>[ДАННЫЕ УДАЛЕНЫ АВТОРОМ]</b>",
                     parse_mode="HTML"
                 )
+                edited = True
             except TelegramBadRequest as e:
                 err_str = str(e).lower()
                 if "message is not modified" in err_str:
-                    pass
+                    edited = True
                 elif "there is no text in the message" in err_str or "message to edit not found" not in err_str:
                     try:
                         await target_bot.edit_message_caption(
@@ -828,9 +924,11 @@ async def cmd_redact(message: types.Message, board_id: str | None, stream: str =
                             caption="<b>[ДАННЫЕ УДАЛЕНЫ АВТОРОМ]</b>",
                             parse_mode="HTML"
                         )
+                        edited = True
                     except Exception as e:
                         runtime_logger.info(f"Caption edit error: {e}")
-            success_count += 1
+            if edited:
+                success_count += 1
             await asyncio.sleep(0.04)
         except Exception as e:
             runtime_logger.info(f"Message edit error: {e}")
@@ -842,6 +940,7 @@ async def cmd_redact(message: types.Message, board_id: str | None, stream: str =
         target_bot = GLOBAL_BOTS.get(post_board) or message.bot
         for chan_id, msg_id in channel_copies:
             try:
+                edited = False
                 try:
                     await target_bot.edit_message_text(
                         chat_id=chan_id,
@@ -849,10 +948,11 @@ async def cmd_redact(message: types.Message, board_id: str | None, stream: str =
                         text="<b>[ДАННЫЕ УДАЛЕНЫ АВТОРОМ]</b>",
                         parse_mode="HTML"
                     )
+                    edited = True
                 except TelegramBadRequest as e:
                     err_str = str(e).lower()
                     if "message is not modified" in err_str:
-                        pass
+                        edited = True
                     elif "there is no text in the message" in err_str or "message to edit not found" not in err_str:
                         try:
                             await target_bot.edit_message_caption(
@@ -861,9 +961,11 @@ async def cmd_redact(message: types.Message, board_id: str | None, stream: str =
                                 caption="<b>[ДАННЫЕ УДАЛЕНЫ АВТОРОМ]</b>",
                                 parse_mode="HTML"
                             )
+                            edited = True
                         except Exception as e:
                             runtime_logger.info(f"Caption edit error in channel copy: {e}")
-                success_count += 1
+                if edited:
+                    success_count += 1
                 await asyncio.sleep(0.04)
             except Exception as e:
                 runtime_logger.info(f"Message edit error in channel copy: {e}")

@@ -161,7 +161,7 @@ def test_bot_pool_mark_bot_dead_en_pulls_already_loaded_ru():
 # ==============================================================================
 def test_site_tagging_worker_flag_defaults_false_and_static_version_bumped():
     assert site_main.SITE_TAGGING_WORKER_ENABLED is False
-    assert site_main.templates.env.globals["static_version"] == "10.7"
+    assert site_main.templates.env.globals["static_version"] == "10.8"
     src = (REPO_ROOT / "site_tgach" / "main.py").read_text(encoding="utf-8")
     assert "AiohttpSession(proxy=PROXY_URL)" in src
     assert "if SITE_TAGGING_WORKER_ENABLED:" in src
@@ -488,11 +488,11 @@ async def test_mirror_worker_retires_at_exact_max_attempts_and_cleanup_deletes_e
         await adb.execute("INSERT INTO PostFiles VALUES ('fid_keep', NULL)")
         await adb.commit()
 
-        import asyncio
+        from common.db_pool import LazyLock
 
         with (
             patch("common.db_pool.get_pool", return_value=adb),
-            patch("common.db_pool.db_lock", asyncio.Lock()),
+            patch("common.db_pool.db_lock", LazyLock()),
         ):
             stats = await mirror_mod.cleanup_mirror_queue(batch_size=10, max_batches=5)
         assert stats["max_attempts"] == 1
@@ -525,6 +525,8 @@ async def test_mirror_worker_paused_does_not_bump_attempts_past_cap(tmp_path):
         )
         await adb.commit()
 
+        from common.db_pool import LazyLock
+
         reschedule = AsyncMock()
         with (
             patch.object(mirror_mod, "is_catbox_available", return_value=False),
@@ -532,7 +534,7 @@ async def test_mirror_worker_paused_does_not_bump_attempts_past_cap(tmp_path):
             patch.object(mirror_mod, "get_file_mirrors", AsyncMock(return_value={})),
             patch.object(mirror_mod, "reschedule_mirror_task", reschedule),
             patch("common.db_pool.get_pool", return_value=adb),
-            patch("common.db_pool.db_lock", asyncio.Lock()),
+            patch("common.db_pool.db_lock", LazyLock()),
         ):
             await mirror_mod._process_single_task(
                 {"id": 77, "file_id": "BAAC_vid", "mirror_type": "catbox", "attempts": capped}

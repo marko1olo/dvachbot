@@ -436,10 +436,15 @@ def calculate_deposit_state(deposit: Dict[str, Any], current_ts: Optional[float]
     remaining_lock_sec = max(0.0, locked_until - now)
 
     # Для срочных вкладов («skuf», «mmm_abu»): по истечении срока блокировки (или при битом locked_until <= created_at)
-    # ставка переводится на базовую ставку сейфа «sych» (0.5%/сутки)
+    # ставка переводится на базовую ставку сейфа «sych» (0.5%/сутки).
+    # При нулевом теле вклада (principal <= 0) начисление новых процентов полностью останавливается
+    # (накопленный ранее accrued_interest сохраняется без списания).
     canon_tier = tier_info["id"]
     effective_daily_rate = daily_rate
-    if canon_tier in ("skuf", "mmm_abu"):
+    if principal <= 0.0:
+        effective_daily_rate = 0.0
+        instant_accrual = 0.0
+    elif canon_tier in ("skuf", "mmm_abu"):
         post_lock_rate = BANK_TIERS["sych"]["daily_rate"]
         if locked_until <= created_at:
             effective_daily_rate = min(daily_rate, post_lock_rate)
@@ -1052,7 +1057,8 @@ def build_bank_dashboard_view(
         f"🔒 <b>Вклады в сейфе:</b> <code>{total_principal:,.2f} ₪</code> 🛡️ <b>(ЗАЩИЩЕНО)</b>",
         f"📈 <b>Накопленные %:</b> <code>+{total_accrued:,.2f} ₪</code>",
         f"💵 <b>Всего в Банке:</b> <code>{total_bank:,.2f} ₪</code>",
-        f"💎 <b>Капитал:</b> <code>{total_wealth:,.2f} ₪</code>\n",
+        f"💎 <b>Капитал:</b> <code>{total_wealth:,.2f} ₪</code>",
+        "<i>ℹ️ Сверхкапитал облагается налогом; защита /isolation действует только при включении на всех активных досках.</i>\n",
         "<code>────────────────────────</code>",
         "📊 <b>ТВОИ ДЕПОЗИТЫ:</b>",
     ]

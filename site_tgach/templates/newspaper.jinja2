@@ -514,12 +514,12 @@
                 </div>
                 <div class="media-grid">
                     {% for media in data.recent_media %}
-                        {% set media_url = (media.original_file_id and '/files/' ~ media.original_file_id) or media.original_url %}
-                        {% set thumb_url = (media.thumbnail_file_id and '/files/' ~ media.thumbnail_file_id) or media.thumbnail_url or media_url %}
+                        {% set media_url = media.original_url or (media.original_file_id and '/files/' ~ media.original_file_id) %}
+                        {% set thumb_url = media.thumbnail_url or (media.thumbnail_file_id and '/files/' ~ media.thumbnail_file_id) or media_url %}
                         <div class="media-card">
                             <div class="media-thumb-box">
                                 {% if media.file_type in ['video', 'animation'] %}
-                                    <video src="{{ media_url }}" preload="metadata" muted playsinline loop onmouseover="this.play()" onmouseout="this.pause()"></video>
+                                    <video src="{{ media_url }}" preload="metadata" muted playsinline loop></video>
                                     <span class="media-badge">{{ 'GIF' if media.file_type == 'animation' else 'VIDEO' }}</span>
                                 {% else %}
                                     <img src="{{ thumb_url }}" alt="Медиа #{{ media.post_num }}" loading="lazy" referrerpolicy="no-referrer">
@@ -564,7 +564,7 @@
                             {% if post.content.files and post.content.files | length > 0 %}
                                 <div style="margin-top: 10px; display: flex; gap: 8px; flex-wrap: wrap;">
                                     {% for f in post.content.files %}
-                                        {% set f_src = (f.original_file_id and '/files/' ~ f.original_file_id) or f.original_url %}
+                                        {% set f_src = f.original_url or (f.original_file_id and '/files/' ~ f.original_file_id) %}
                                         <a href="{{ f_src }}" target="_blank" style="font-size: 0.8em; color: var(--accent-blue); font-weight: bold;">
                                             📎 Прикрепленный файл {{ loop.index }}
                                         </a>

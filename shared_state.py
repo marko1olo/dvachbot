@@ -6,6 +6,7 @@ import os
 import re
 import asyncio
 import random
+import weakref
 from collections import defaultdict, deque, OrderedDict
 from dataclasses import dataclass
 from typing import Dict, Any, Optional, Union
@@ -103,8 +104,7 @@ class BoundedDict(OrderedDict):
     def __setitem__(self, key: Any, value: Any):
         super().__setitem__(key, value)
         super().move_to_end(key)
-        while len(self) > self.max_size:
-            self.popitem(last=False)
+        self._enforce_limit()
 
     def update(self, *args, **kwargs):
         super().update(*args, **kwargs)
@@ -113,8 +113,7 @@ class BoundedDict(OrderedDict):
     def setdefault(self, key: Any, default: Any = None) -> Any:
         val = super().setdefault(key, default)
         super().move_to_end(key)
-        while len(self) > self.max_size:
-            self.popitem(last=False)
+        self._enforce_limit()
         return val
 
     def _enforce_limit(self):
@@ -164,7 +163,44 @@ media_group_timers = {}
 sent_media_groups = deque(maxlen=10000)  # deque supports .append() and auto-evicts old entries
 _last_persona_dialogue_user_ts = BoundedDict(max_size=10000)
 _last_persona_board_ts = BoundedDict(max_size=200)
-_persona_processed_posts: set[int] = set()
+class _BoundedPostSet(set):
+    """Set bounded to max_size (trims oldest/lowest post numbers down to trim_to on overflow)."""
+    def __init__(self, iterable=(), *, max_size: int = 3000, trim_to: int = 1500):
+        super().__init__(iterable)
+        self.max_size = max(1, int(max_size))
+        self.trim_to = max(1, min(int(trim_to), self.max_size))
+        self._enforce_limit()
+
+    def _enforce_limit(self) -> None:
+        if len(self) > self.max_size:
+            drop_count = len(self) - self.trim_to
+            for item in sorted(self)[:drop_count]:
+                super().discard(item)
+
+    def add(self, element: Any) -> None:
+        super().add(element)
+        self._enforce_limit()
+
+    def update(self, *s: Any) -> None:
+        super().update(*s)
+        self._enforce_limit()
+
+
+class _SafeLockBoundedDict(BoundedDefaultDict):
+    """BoundedDefaultDict that never evicts currently locked asyncio.Lock instances."""
+    def _enforce_limit(self):
+        if len(self) <= self.max_size:
+            return
+        candidates = list(self.items())
+        for key, val in candidates:
+            if len(self) <= self.max_size:
+                break
+            if isinstance(val, asyncio.Lock) and val.locked():
+                continue
+            self.pop(key, None)
+
+
+_persona_processed_posts: set[int] = _BoundedPostSet(max_size=3000, trim_to=1500)
 last_persona_dialogue_user_ts = _last_persona_dialogue_user_ts
 last_persona_board_ts = _last_persona_board_ts
 _active_duels = {}
@@ -632,16 +668,15 @@ async def remove_blocked_user_copies(uids: int | list[int] | set[int]) -> None:
         _drop_user_copy_maps_unlocked(uid_set)
 
     try:
-        from common.db_pool import get_pool, db_lock
+        from common.db_pool import get_pool, db_transaction
         db = await get_pool()
         uid_list = list(uid_set)
         chunk_size = 500
-        async with db_lock:
+        async with db_transaction(db):
             for i in range(0, len(uid_list), chunk_size):
                 chunk = uid_list[i : i + chunk_size]
                 placeholders = ",".join("?" for _ in chunk)
                 await db.execute(f"DELETE FROM PostCopies WHERE recipient_id IN ({placeholders})", chunk)
-                await db.commit()
     except Exception as e:
         runtime_logger.warning("Error deleting PostCopies for blocked users: %s", e)
 
@@ -723,14 +758,29 @@ def _prepare_queue_item(board_id: str, item: dict) -> dict:
 GLOBAL_BOTS = {} # Словарь для хранения всех экземпляров ботов
 
 class LazyStorageLock:
+    """Loop-aware lazy asyncio.Lock wrapper safe across multiple event loops/tests."""
     def __init__(self):
-        self._lock = None
+        self._locks_by_loop: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
+        self._fallback_lock: Optional[asyncio.Lock] = None
 
     @property
-    def lock(self):
-        if self._lock is None:
-            self._lock = asyncio.Lock()
-        return self._lock
+    def lock(self) -> asyncio.Lock:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            if self._fallback_lock is None:
+                self._fallback_lock = asyncio.Lock()
+            return self._fallback_lock
+        try:
+            existing = self._locks_by_loop.get(loop)
+            if existing is None:
+                existing = asyncio.Lock()
+                self._locks_by_loop[loop] = existing
+            return existing
+        except TypeError:
+            if self._fallback_lock is None:
+                self._fallback_lock = asyncio.Lock()
+            return self._fallback_lock
 
     async def __aenter__(self):
         await self.lock.acquire()
@@ -792,7 +842,7 @@ board_data = defaultdict(lambda: {
     'last_activity': BoundedDict(max_size=15000),
     'threads_data': {},  # {thread_id: {'op_id', 'title', ...}}
     'user_state': BoundedDict(max_size=15000),    # {user_id: {'location', 'last_seen_main', ...}}
-    'thread_locks': BoundedDefaultDict(asyncio.Lock, max_size=2000), #  Словарь для блокировок тредов
+    'thread_locks': _SafeLockBoundedDict(asyncio.Lock, max_size=2000), #  Словарь для блокировок тредов
     'anime_strict_limits': {5920818088}, # Список ID с жестким ограничением (ID спамера добавлен сразу)
     'anime_daily_tracker': BoundedDefaultDict(lambda: {'count': 0, 'reset_at': 0.0}, max_size=10000), # Суточный счетчик
 })
@@ -1047,16 +1097,26 @@ def prune_shared_state(now: float | None = None) -> dict[str, int]:
     _note("media_group_timers", len(done_timers))
 
     # 2. Stale _stats_cache entries (older than 1h)
-    stale_stats = [
-        k for k, v in list(_stats_cache.items())
-        if isinstance(v, dict) and (ts_now - float(v.get("ts", 0.0) or 0.0)) > 3600
-    ]
+    stale_stats = []
+    for k, v in list(_stats_cache.items()):
+        if isinstance(v, dict):
+            try:
+                if (ts_now - float(v.get("ts", 0.0) or 0.0)) > 3600:
+                    stale_stats.append(k)
+            except (TypeError, ValueError):
+                stale_stats.append(k)
     for k in stale_stats:
         _stats_cache.pop(k, None)
     _note("_stats_cache", len(stale_stats))
 
     # 3. Cancelled duels older than 10 min
-    stale_cancelled = [k for k, ts in list(_cancelled_duels_by_creator.items()) if ts_now - float(ts) > 600]
+    stale_cancelled = []
+    for k, ts in list(_cancelled_duels_by_creator.items()):
+        try:
+            if ts_now - float(ts) > 600:
+                stale_cancelled.append(k)
+        except (TypeError, ValueError):
+            stale_cancelled.append(k)
     for k in stale_cancelled:
         _cancelled_duels_by_creator.pop(k, None)
     _note("_cancelled_duels_by_creator", len(stale_cancelled))
@@ -1082,7 +1142,13 @@ def prune_shared_state(now: float | None = None) -> dict[str, int]:
         ("_USER_PARTYVAN_COOLDOWNS", _USER_PARTYVAN_COOLDOWNS),
         ("_VICTIM_PARTYVAN_IMMUNITY", _VICTIM_PARTYVAN_IMMUNITY),
     ):
-        expired = [k for k, exp in list(mapping.items()) if float(exp) <= ts_now]
+        expired = []
+        for k, exp in list(mapping.items()):
+            try:
+                if float(exp) <= ts_now:
+                    expired.append(k)
+            except (TypeError, ValueError):
+                expired.append(k)
         for k in expired:
             mapping.pop(k, None)
         _note(name, len(expired))
@@ -1093,7 +1159,13 @@ def prune_shared_state(now: float | None = None) -> dict[str, int]:
         ("_last_persona_dialogue_user_ts", _last_persona_dialogue_user_ts, 86400.0),
         ("reaction_ratelimit", reaction_ratelimit, 86400.0),
     ):
-        expired = [k for k, ts in list(mapping.items()) if (ts_now - float(ts)) > ttl]
+        expired = []
+        for k, ts in list(mapping.items()):
+            try:
+                if (ts_now - float(ts)) > ttl:
+                    expired.append(k)
+            except (TypeError, ValueError):
+                expired.append(k)
         for k in expired:
             mapping.pop(k, None)
         _note(name, len(expired))

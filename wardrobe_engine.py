@@ -1369,13 +1369,13 @@ def sanitize_anon_display(user_id: Union[int, str, None]) -> str:
         return "Анон"
     try:
         from common.anon_identity import get_anon_id
-        if isinstance(user_id, int) or (isinstance(user_id, str) and str(user_id).isdigit()):
+        if isinstance(user_id, int) or (isinstance(user_id, str) and (s_uid := user_id.strip()).isascii() and s_uid.isdecimal()):
             uid_int = int(user_id)
             return f"Анон [{get_anon_id(uid_int)}]"
     except Exception:
         pass
     val_str = str(user_id).strip()
-    if val_str.isdigit():
+    if val_str.isascii() and val_str.isdecimal():
         return f"Анон [id_{hash(val_str) & 0xffff}]"
     return val_str
 

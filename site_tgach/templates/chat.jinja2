@@ -17,7 +17,6 @@
         })();
     </script>
 <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{{ board_info.name }} Чатик - {{ request.state.t('site_name') }}</title>
     <link rel="stylesheet" href="/static/css/style.min.css?v={{ static_version }}">
     <link rel="icon" href="/static/favicon.ico">
@@ -268,8 +267,8 @@
                                                     </a>
                                                 {% elif file.type == 'sticker' %}
                                                     <div class="sticker-wrapper" style="display:inline-block; vertical-align:bottom;">
-                                                        <a href="{{ file_orig_src }}" class="gallery-trigger" data-type="{{ 'video' if file.filename.endswith('.webm') else 'image' }}" data-filename="{{ file.filename }}" data-file-id="{{ file.original_file_id }}">
-                                                            {% if file.filename.endswith('.webm') %}
+                                                        <a href="{{ file_orig_src }}" class="gallery-trigger" data-type="{{ 'video' if (file.filename or '').endswith('.webm') else 'image' }}" data-filename="{{ file.filename }}" data-file-id="{{ file.original_file_id }}">
+                                                            {% if (file.filename or '').endswith('.webm') %}
                                                                 <video class="post-sticker" 
                                                                        src="{{ file_orig_src }}" 
                                                                        autoplay loop muted playsinline webkit-playsinline 

@@ -99,11 +99,13 @@ class TokenRotator:
             # Если ключи явно переданы заново (например, админ обновил .env), снимаем бан с переданных
             for tok in new_tokens:
                 self._banned.discard(tok)
+                self._banned_until.pop(tok, None)
             self.tokens = new_tokens
             if self._index >= len(self.tokens):
                 self._index = 0
-            # Очистка устаревших кулдаунов токенов, которых больше нет в пуле
+            # Очистка устаревших кулдаунов и временных банов токенов, которых больше нет в пуле
             valid_set = set(self.tokens)
+            self._banned_until = {k: v for k, v in self._banned_until.items() if k in valid_set}
             self._cooldown_until = {k: v for k, v in self._cooldown_until.items() if k in valid_set}
             self._model_cooldown_until = {
                 (k, m): v for (k, m), v in self._model_cooldown_until.items() if k in valid_set
@@ -121,7 +123,9 @@ class TokenRotator:
             clean = self._clean_token_str(token)
             if clean in self.tokens:
                 self.tokens.remove(clean)
-            self._banned.add(clean)
+            if clean:
+                self._banned.add(clean)
+            self._banned_until.pop(clean, None)
             self._cooldown_until.pop(clean, None)
             for km in [k for k in self._model_cooldown_until if k[0] == clean]:
                 self._model_cooldown_until.pop(km, None)
@@ -222,6 +226,7 @@ class TokenRotator:
 
     def get_random(self, model: str | None = None) -> str | None:
         with self._lock:
+            self._prune_expired_bans(time.time())
             active = [t for t in self.tokens if t not in self._banned]
             if not active:
                 return None

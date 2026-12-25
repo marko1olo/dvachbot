@@ -759,7 +759,8 @@ async def publish_daily_digest(
         if not s or s in seen_candidates:
             return
         seen_candidates.add(s)
-        if s.lstrip("-").isdigit():
+        s_num = s.removeprefix("-")
+        if s_num and s_num.isascii() and s_num.isdecimal():
             candidates.append(int(s))
         else:
             candidates.append(s)

@@ -11,6 +11,10 @@ import math
 import random
 import re
 import asyncio
+import contextvars
+import ipaddress
+import socket
+import urllib.parse
 import aiohttp
 from typing import Optional, Tuple, Dict, List, Union, Any
 from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageEnhance, ImageOps
@@ -535,6 +539,85 @@ def create_procedural_background(width: int = 800, height: int = 800, style: int
     img = Image.alpha_composite(img, wm_overlay).convert("RGB")
     return img
 
+_ACTIVE_REF_URL: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("_ACTIVE_REF_URL", default=None)
+
+_BLOCKED_HOSTNAMES = {"localhost", "metadata.google.internal", "metadata.goog"}
+_BLOCKED_HOST_SUFFIXES = (".localhost", ".local", ".internal")
+_MAX_IMAGE_BYTES = 10 * 1024 * 1024
+
+
+def _is_public_ip(ip: Union[ipaddress.IPv4Address, ipaddress.IPv6Address]) -> bool:
+    """Rejects loopback, private, link-local, multicast, reserved, unspecified, and IPv4-mapped non-public IPs."""
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return _is_public_ip(ip.ipv4_mapped)
+    return not (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def _is_safe_http_url(url: str) -> bool:
+    """SSRF validator: allows only http/https URLs pointing exclusively to public IP addresses."""
+    if not url or not isinstance(url, str):
+        return False
+    try:
+        parsed = urllib.parse.urlparse(url.strip())
+    except Exception:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not hostname or hostname in _BLOCKED_HOSTNAMES or hostname.endswith(_BLOCKED_HOST_SUFFIXES):
+        return False
+    # Check literal IP first without DNS lookup
+    try:
+        ip_obj = ipaddress.ip_address(hostname)
+        return _is_public_ip(ip_obj)
+    except ValueError:
+        pass
+    # Reject obfuscated numeric IPv4 forms (e.g. 2130706433, 0x7f000001)
+    if re.fullmatch(r"(?:0x[0-9a-f]+|\d+)", hostname):
+        return False
+    try:
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        addrinfos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except Exception:
+        return False
+    if not addrinfos:
+        return False
+    for info in addrinfos:
+        sockaddr = info[4]
+        if not sockaddr:
+            return False
+        ip_str = sockaddr[0].split("%", 1)[0]
+        try:
+            ip_obj = ipaddress.ip_address(ip_str)
+        except ValueError:
+            return False
+        if not _is_public_ip(ip_obj):
+            return False
+    return True
+
+
+async def _is_safe_http_url_async(url: str) -> bool:
+    """Non-blocking wrapper around _is_safe_http_url."""
+    return await asyncio.to_thread(_is_safe_http_url, url)
+
+
+def _resolve_qr_target(bot_username: str, ref_url: Optional[str] = None) -> str:
+    """Returns referral URL for QR encoding if valid http/https, otherwise default bot deep link."""
+    candidate = ref_url if ref_url is not None else _ACTIVE_REF_URL.get()
+    if candidate and isinstance(candidate, str):
+        stripped = candidate.strip()
+        if stripped.startswith(("https://", "http://")):
+            return stripped
+    return f"https://t.me/{bot_username.lstrip('@')}"
+
+
 def generate_qr(target_url: str, box_size: int = 4, border: int = 1, fill_color: str = "#ff8800", back_color: str = "#0e0e14") -> Image.Image:
     """Generates a customizable high-contrast QR code with graceful fallback."""
     if qrcode is not None:
@@ -658,23 +741,31 @@ async def fetch_random_post_image(board_id: str = "b", bot: Optional[Any] = None
             except Exception:
                 continue
 
-    # Try HTTP URLs from DB (parallel fast fetch)
+    # Try HTTP URLs from DB (parallel fast fetch with SSRF check + verified TLS)
     if candidates:
         random.shuffle(candidates)
         timeout = aiohttp.ClientTimeout(total=2.0)
         async def _fetch_one(session, url):
             try:
-                async with session.get(url, headers={"User-Agent": "Mozilla/5.0"}) as resp:
+                if not await _is_safe_http_url_async(url):
+                    return None
+                async with session.get(
+                    url,
+                    headers={"User-Agent": "Mozilla/5.0"},
+                    allow_redirects=False,
+                ) as resp:
                     if resp.status == 200:
-                        data = await resp.read()
-                        if len(data) > 4000:
+                        if resp.content_length and resp.content_length > _MAX_IMAGE_BYTES:
+                            return None
+                        data = await resp.content.read(_MAX_IMAGE_BYTES + 1)
+                        if 4000 < len(data) <= _MAX_IMAGE_BYTES:
                             return await asyncio.to_thread(_decode_and_verify_image, data)
             except Exception:
                 pass
             return None
 
         try:
-            async with aiohttp.ClientSession(timeout=timeout, connector=aiohttp.TCPConnector(ssl=False), connector_owner=True) as session:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
                 tasks = [_fetch_one(session, u) for u in candidates[:5]]
                 results = await asyncio.gather(*tasks, return_exceptions=True)
                 for r in results:
@@ -768,7 +859,7 @@ def _render_layout_cyber_board(
     footer_font = ImageFont.truetype(MAIN_FONT or IMPACT_FONT, 15)
     ov_draw.text((35, target_height - 35), ">> Сканируй QR-код или ищи в поиске: " + bot_username, font=footer_font, fill=(255, 160, 40, 255))
 
-    qr_target = f"https://t.me/{bot_username.lstrip('@')}"
+    qr_target = _resolve_qr_target(bot_username)
     qr_img = generate_qr(qr_target, box_size=4, border=1)
     qr_w, qr_h = qr_img.size
     qr_box_x = target_width - qr_w - 30
@@ -834,7 +925,7 @@ def _render_layout_demotivator(
 
     draw.text((45, target_height - 35), f">> /{board_id}/ • {bot_username}", font=ImageFont.truetype(MAIN_FONT, 15), fill=(0, 150, 255))
 
-    qr_target = f"https://t.me/{bot_username.lstrip('@')}"
+    qr_target = _resolve_qr_target(bot_username)
     qr_img = generate_qr(qr_target, box_size=4, border=1)
     qr_w, qr_h = qr_img.size
     qr_box_x = target_width - qr_w - 36
@@ -904,7 +995,7 @@ def _render_layout_cyber_plaque(
 
     ov_draw.text((40, target_height - 48), ">> Сканируй QR для входа на борду", font=ImageFont.truetype(MAIN_FONT, 15), fill=(0, 180, 255, 255))
 
-    qr_target = f"https://t.me/{bot_username.lstrip('@')}"
+    qr_target = _resolve_qr_target(bot_username)
     qr_img = generate_qr(qr_target, box_size=4, border=1)
     qr_w, qr_h = qr_img.size
     qr_box_x = target_width - qr_w - 45
@@ -976,7 +1067,7 @@ def _render_layout_vapor_neon(
 
     ov_draw.text((35, target_height - 35), ">> СКАНИРУЙ QR-КОД << " + bot_username, font=ImageFont.truetype(MAIN_FONT, 15), fill=(255, 0, 128, 255))
 
-    qr_target = f"https://t.me/{bot_username.lstrip('@')}"
+    qr_target = _resolve_qr_target(bot_username)
     qr_img = generate_qr(qr_target, box_size=4, border=1, fill_color="#00f0ff", back_color="#0a0614")
     qr_w, qr_h = qr_img.size
     qr_box_x = target_width - qr_w - 30
@@ -1046,7 +1137,7 @@ def _render_layout_breaking_news(
 
     ov_draw.text((35, target_height - 35), ">> ПРЯМОЙ ЭФИР ИЗ БЕЗДНЫ: " + bot_username, font=ImageFont.truetype(MAIN_FONT, 15), fill=(255, 80, 80, 255))
 
-    qr_target = f"https://t.me/{bot_username.lstrip('@')}"
+    qr_target = _resolve_qr_target(bot_username)
     qr_img = generate_qr(qr_target, box_size=4, border=1, fill_color="#ffcc00", back_color="#121218")
     qr_w, qr_h = qr_img.size
     qr_box_x = target_width - qr_w - 30
@@ -1130,7 +1221,7 @@ def _render_layout_anime_japan(
     ov_draw.text((42, target_height - 46), ">> СКАНИРУЙ QR ДЛЯ ВХОДА: " + bot_username, font=ImageFont.truetype(MAIN_FONT, 15), fill=(255, 215, 0, 255))
 
     # Sakura Pink QR Code
-    qr_target = f"https://t.me/{bot_username.lstrip('@')}"
+    qr_target = _resolve_qr_target(bot_username)
     qr_img = generate_qr(qr_target, box_size=4, border=1, fill_color="#ff5599", back_color="#120818")
     qr_w, qr_h = qr_img.size
     qr_box_x = target_width - qr_w - 38
@@ -1204,7 +1295,7 @@ def _render_layout_terminal_matrix(
     ov_draw.text((35, target_height - 35), "root@tgach:~# connect " + bot_username, font=ImageFont.truetype(MONO_FONT or MAIN_FONT, 15), fill=(0, 255, 102, 255))
 
     # Terminal Green Matrix QR Code
-    qr_target = f"https://t.me/{bot_username.lstrip('@')}"
+    qr_target = _resolve_qr_target(bot_username)
     qr_img = generate_qr(qr_target, box_size=4, border=1, fill_color="#00ff66", back_color="#041006")
     qr_w, qr_h = qr_img.size
     qr_box_x = target_width - qr_w - 30
@@ -1310,7 +1401,7 @@ def _render_layout_soviet_propaganda(
     draw.text((34, target_height - 36), f">> ПРИКАЗ №227: ВСТУПАЙ В {bot_username}", font=foot_font, fill=(215, 25, 32, 255))
 
     # Constructivist QR Code (Red on Cream)
-    qr_target = f"https://t.me/{bot_username.lstrip('@')}"
+    qr_target = _resolve_qr_target(bot_username)
     qr_img = generate_qr(qr_target, box_size=4, border=1, fill_color="#c41818", back_color="#f4ede0")
     qr_w, qr_h = qr_img.size
     qr_box_x = target_width - qr_w - 32
@@ -1432,7 +1523,7 @@ def _render_layout_vhs_analog_horror(
     ov_draw.text((35, target_height - 36), f">> BROADCAST KEY // TELEGRAM: {bot_username}", font=warn_font, fill=(0, 230, 255, 255))
 
     # Phosphor Cyan QR Code
-    qr_target = f"https://t.me/{bot_username.lstrip('@')}"
+    qr_target = _resolve_qr_target(bot_username)
     qr_img = generate_qr(qr_target, box_size=4, border=1, fill_color="#00ffff", back_color="#040a12")
     qr_w, qr_h = qr_img.size
     qr_box_x = target_width - qr_w - 30
@@ -1527,7 +1618,7 @@ def _render_layout_dark_gothic_scroll(
 
     ov_draw.text((42, target_height - 42), f"+ SIGILLUM HERETICUM: {bot_username} +", font=ImageFont.truetype(MAIN_FONT, 15), fill=(210, 165, 60, 255))
 
-    qr_target = f"https://t.me/{bot_username.lstrip('@')}"
+    qr_target = _resolve_qr_target(bot_username)
     qr_img = generate_qr(qr_target, box_size=4, border=1, fill_color="#dfb74a", back_color="#140c0e")
     qr_w, qr_h = qr_img.size
     qr_box_x = target_width - qr_w - 38
@@ -1627,7 +1718,7 @@ def _render_layout_brutalist_poster(
     draw.text((pad + 18, target_height - pad - 26), f"NODE://TG_{bot_username.upper()}", font=ImageFont.truetype(MONO_FONT or MAIN_FONT, 14), fill=(160, 160, 160))
 
     # Inverted High-Contrast QR Code (Acid Yellow on Black)
-    qr_target = f"https://t.me/{bot_username.lstrip('@')}"
+    qr_target = _resolve_qr_target(bot_username)
     qr_img = generate_qr(qr_target, box_size=4, border=1, fill_color="#ffe600", back_color="#0c0c0e")
     qr_w, qr_h = qr_img.size
     qr_box_x = target_width - pad - qr_w - 16
@@ -1721,7 +1812,7 @@ def _render_layout_comic_bubble(
     ov_draw.text((bubble_x + 24, bubble_y + bubble_h - 32), f">> JOIN: {bot_username}", font=ImageFont.truetype(IMPACT_FONT or MAIN_FONT, 16), fill=(0, 136, 204, 255))
 
     # Comic Barcode / QR Code
-    qr_target = f"https://t.me/{bot_username.lstrip('@')}"
+    qr_target = _resolve_qr_target(bot_username)
     qr_img = generate_qr(qr_target, box_size=4, border=1, fill_color="#000000", back_color="#ffffff")
     qr_w, qr_h = qr_img.size
     qr_box_x = bubble_x + bubble_w - qr_w - 22
@@ -1820,7 +1911,7 @@ def _render_layout_biohazard_zone(
 
     draw.text((pad + 16, target_height - pad - 24), f"DOSIMETER_ID://{bot_username.upper()}", font=ImageFont.truetype(MONO_FONT or MAIN_FONT, 13), fill=(57, 255, 20))
 
-    qr_target = f"https://t.me/{bot_username.lstrip('@')}"
+    qr_target = _resolve_qr_target(bot_username)
     qr_img = generate_qr(qr_target, box_size=4, border=1, fill_color="#39ff14", back_color="#0e0d0b")
     qr_w, qr_h = qr_img.size
     qr_bx = target_width - pad - qr_w - 14
@@ -1909,7 +2000,7 @@ def _render_layout_ascii_terminal(
     draw.text((pad_x + 16, curr_y + 4), f"C:\\> CONNECT {bot_username} _", font=sub_font, fill=(0, 255, 100))
     draw.text((pad_x + 16, target_height - 34), "[PORT: 23/TELNET] [BAUD: 56K] [STATUS: ONLINE]", font=ImageFont.truetype(MONO_FONT or MAIN_FONT, 11), fill=(0, 170, 60))
 
-    qr_target = f"https://t.me/{bot_username.lstrip('@')}"
+    qr_target = _resolve_qr_target(bot_username)
     qr_img = generate_qr(qr_target, box_size=4, border=1, fill_color="#00ff66", back_color="#020e06")
     qr_w, qr_h = qr_img.size
     qr_bx = target_width - pad_x - qr_w - 12
@@ -2048,7 +2139,7 @@ def _render_layout_y2k_win98(
     bw3 = draw.textlength(b_txt2, font=ImageFont.truetype(MAIN_FONT or IMPACT_FONT, 14))
     draw.text((btn_x2 + (btn_w2 - bw3)//2, btn_y + 7), b_txt2, font=ImageFont.truetype(MAIN_FONT or IMPACT_FONT, 14), fill=(0, 0, 0))
 
-    qr_target = f"https://t.me/{bot_username.lstrip('@')}"
+    qr_target = _resolve_qr_target(bot_username)
     qr_img = generate_qr(qr_target, box_size=4, border=1, fill_color="#000080", back_color="#ffffff")
     qr_w, qr_h = qr_img.size
     qr_bx = wx2 - pad - qr_w - 6
@@ -2150,7 +2241,7 @@ def _render_layout_schizo_collage(
 
     draw.text((pad + 16, target_height - pad - 24), f"ZINE://TGACH_{bot_username.upper()}", font=ImageFont.truetype(MONO_FONT or MAIN_FONT, 13), fill=(225, 29, 72))
 
-    qr_target = f"https://t.me/{bot_username.lstrip('@')}"
+    qr_target = _resolve_qr_target(bot_username)
     qr_img = generate_qr(qr_target, box_size=4, border=1, fill_color="#e11d48", back_color="#121214")
     qr_w, qr_h = qr_img.size
     qr_bx = target_width - pad - qr_w - 14
@@ -2278,10 +2369,12 @@ def build_invite_image_card(
     site_url: Optional[str] = None,
     custom_text: Optional[str] = None,
     text: Optional[str] = None,
-    layout_style: Optional[Union[int, str]] = None
+    layout_style: Optional[Union[int, str]] = None,
+    ref_url: Optional[str] = None,
+    ref_code: Optional[str] = None,
 ) -> io.BytesIO:
     """
-    Renders a complete, high-quality graphic invite card using one of 12 distinct layouts.
+    Renders a complete, high-quality graphic invite card using one of 16 distinct layouts.
     """
     target_width, target_height = 800, 800
 
@@ -2293,6 +2386,16 @@ def build_invite_image_card(
         base = enhancer.enhance(0.72)
 
     tgach_logo = draw_tgach_logo(64)
+
+    resolved_ref_url = ref_url.strip() if isinstance(ref_url, str) and ref_url.strip() else None
+    if not resolved_ref_url and ref_code:
+        clean_code = str(ref_code).strip()
+        for prefix in ("ref_", "ref-", "r_"):
+            if clean_code.lower().startswith(prefix):
+                clean_code = clean_code[len(prefix):].strip()
+                break
+        if clean_code:
+            resolved_ref_url = f"https://t.me/{bot_username.lstrip('@')}?start=ref_{clean_code}"
 
     raw_input_text = custom_text or text
     if isinstance(slogan_dict, str):
@@ -2307,42 +2410,56 @@ def build_invite_image_card(
                 "subline": f"Анонимный чат в телеге: {bot_username}"
             }
         else:
-            slogan_dict = random.choice(IMAGE_SLOGANS)
+            slogan_dict = dict(random.choice(IMAGE_SLOGANS))
+    else:
+        slogan_dict = dict(slogan_dict)
+
+    if resolved_ref_url and "ref_" in resolved_ref_url:
+        m_ref = re.search(r"ref_([A-Za-z0-9_-]+)", resolved_ref_url)
+        if m_ref:
+            ref_tag = f"Ref: ref_{m_ref.group(1)}"
+            cur_sub = slogan_dict.get("subline", "")
+            if ref_tag not in cur_sub:
+                slogan_dict["subline"] = f"{cur_sub} | {ref_tag}" if cur_sub else ref_tag
 
     resolved_style = resolve_layout_style(layout_style)
 
-    if resolved_style == 1:
-        final_img = _render_layout_demotivator(base, target_width, target_height, slogan_dict, board_id, bot_username, tgach_logo)
-    elif resolved_style == 2:
-        final_img = _render_layout_cyber_plaque(base, target_width, target_height, slogan_dict, board_id, bot_username, tgach_logo)
-    elif resolved_style == 3:
-        final_img = _render_layout_vapor_neon(base, target_width, target_height, slogan_dict, board_id, bot_username, tgach_logo)
-    elif resolved_style == 4:
-        final_img = _render_layout_breaking_news(base, target_width, target_height, slogan_dict, board_id, bot_username, tgach_logo)
-    elif resolved_style == 5:
-        final_img = _render_layout_anime_japan(base, target_width, target_height, slogan_dict, board_id, bot_username, tgach_logo)
-    elif resolved_style == 6:
-        final_img = _render_layout_terminal_matrix(base, target_width, target_height, slogan_dict, board_id, bot_username, tgach_logo)
-    elif resolved_style == 7:
-        final_img = _render_layout_soviet_propaganda(base, target_width, target_height, slogan_dict, board_id, bot_username, tgach_logo)
-    elif resolved_style == 8:
-        final_img = _render_layout_vhs_analog_horror(base, target_width, target_height, slogan_dict, board_id, bot_username, tgach_logo)
-    elif resolved_style == 9:
-        final_img = _render_layout_dark_gothic_scroll(base, target_width, target_height, slogan_dict, board_id, bot_username, tgach_logo)
-    elif resolved_style == 10:
-        final_img = _render_layout_brutalist_poster(base, target_width, target_height, slogan_dict, board_id, bot_username, tgach_logo)
-    elif resolved_style == 11:
-        final_img = _render_layout_comic_bubble(base, target_width, target_height, slogan_dict, board_id, bot_username, tgach_logo)
-    elif resolved_style == 12:
-        final_img = _render_layout_biohazard_zone(base, target_width, target_height, slogan_dict, board_id, bot_username, tgach_logo)
-    elif resolved_style == 13:
-        final_img = _render_layout_ascii_terminal(base, target_width, target_height, slogan_dict, board_id, bot_username, tgach_logo)
-    elif resolved_style == 14:
-        final_img = _render_layout_y2k_win98(base, target_width, target_height, slogan_dict, board_id, bot_username, tgach_logo)
-    elif resolved_style == 15:
-        final_img = _render_layout_schizo_collage(base, target_width, target_height, slogan_dict, board_id, bot_username, tgach_logo)
-    else:
-        final_img = _render_layout_cyber_board(base, target_width, target_height, slogan_dict, board_id, bot_username, tgach_logo)
+    ref_token = _ACTIVE_REF_URL.set(resolved_ref_url)
+    try:
+        if resolved_style == 1:
+            final_img = _render_layout_demotivator(base, target_width, target_height, slogan_dict, board_id, bot_username, tgach_logo)
+        elif resolved_style == 2:
+            final_img = _render_layout_cyber_plaque(base, target_width, target_height, slogan_dict, board_id, bot_username, tgach_logo)
+        elif resolved_style == 3:
+            final_img = _render_layout_vapor_neon(base, target_width, target_height, slogan_dict, board_id, bot_username, tgach_logo)
+        elif resolved_style == 4:
+            final_img = _render_layout_breaking_news(base, target_width, target_height, slogan_dict, board_id, bot_username, tgach_logo)
+        elif resolved_style == 5:
+            final_img = _render_layout_anime_japan(base, target_width, target_height, slogan_dict, board_id, bot_username, tgach_logo)
+        elif resolved_style == 6:
+            final_img = _render_layout_terminal_matrix(base, target_width, target_height, slogan_dict, board_id, bot_username, tgach_logo)
+        elif resolved_style == 7:
+            final_img = _render_layout_soviet_propaganda(base, target_width, target_height, slogan_dict, board_id, bot_username, tgach_logo)
+        elif resolved_style == 8:
+            final_img = _render_layout_vhs_analog_horror(base, target_width, target_height, slogan_dict, board_id, bot_username, tgach_logo)
+        elif resolved_style == 9:
+            final_img = _render_layout_dark_gothic_scroll(base, target_width, target_height, slogan_dict, board_id, bot_username, tgach_logo)
+        elif resolved_style == 10:
+            final_img = _render_layout_brutalist_poster(base, target_width, target_height, slogan_dict, board_id, bot_username, tgach_logo)
+        elif resolved_style == 11:
+            final_img = _render_layout_comic_bubble(base, target_width, target_height, slogan_dict, board_id, bot_username, tgach_logo)
+        elif resolved_style == 12:
+            final_img = _render_layout_biohazard_zone(base, target_width, target_height, slogan_dict, board_id, bot_username, tgach_logo)
+        elif resolved_style == 13:
+            final_img = _render_layout_ascii_terminal(base, target_width, target_height, slogan_dict, board_id, bot_username, tgach_logo)
+        elif resolved_style == 14:
+            final_img = _render_layout_y2k_win98(base, target_width, target_height, slogan_dict, board_id, bot_username, tgach_logo)
+        elif resolved_style == 15:
+            final_img = _render_layout_schizo_collage(base, target_width, target_height, slogan_dict, board_id, bot_username, tgach_logo)
+        else:
+            final_img = _render_layout_cyber_board(base, target_width, target_height, slogan_dict, board_id, bot_username, tgach_logo)
+    finally:
+        _ACTIVE_REF_URL.reset(ref_token)
 
     buf = io.BytesIO()
     final_img.save(buf, format="JPEG", quality=92, optimize=True)
@@ -2355,9 +2472,25 @@ async def generate_invite_image_async(
     slogan_dict: Optional[Union[Dict[str, str], str]] = None,
     custom_text: Optional[str] = None,
     layout_style: Optional[Union[int, str]] = None,
-    bot: Optional[Any] = None
+    bot: Optional[Any] = None,
+    ref_url: Optional[str] = None,
+    ref_code: Optional[str] = None,
+    user_id: Optional[int] = None,
 ) -> io.BytesIO:
     """High-level async helper to generate a complete invite image card."""
+    resolved_ref_url = ref_url
+    resolved_ref_code = ref_code
+    if not resolved_ref_url and not resolved_ref_code and user_id and int(user_id) > 0:
+        try:
+            from common.db_pool import get_pool
+            from common.referral_engine import get_or_create_referral_code, build_referral_link
+            db = await get_pool()
+            if db and getattr(db, "_running", False):
+                resolved_ref_code = await get_or_create_referral_code(db, int(user_id))
+                resolved_ref_url = build_referral_link(bot_username, resolved_ref_code)
+        except Exception:
+            pass
+
     base_img = await fetch_random_post_image(board_id=board_id, bot=bot)
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(
@@ -2368,7 +2501,9 @@ async def generate_invite_image_async(
             custom_text=custom_text,
             board_id=board_id,
             bot_username=bot_username,
-            layout_style=layout_style
+            layout_style=layout_style,
+            ref_url=resolved_ref_url,
+            ref_code=resolved_ref_code,
         )
     )
 

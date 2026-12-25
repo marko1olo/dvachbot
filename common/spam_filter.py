@@ -445,7 +445,7 @@ async def get_user_total_posts(user_id: int) -> int:
             _user_posts_count_cache[user_id] = (now, count)
             return count
     except Exception:
-        return get_cached_user_posts(user_id)
+        return await asyncio.to_thread(get_cached_user_posts, user_id)
 
 
 # Fast cache for user account age: {user_id: (cached_at_ts, age_days)}
@@ -513,7 +513,7 @@ async def get_user_account_age_days_async(user_id: int) -> float:
                 _user_account_age_cache[user_id] = (now, age_days)
                 return age_days
     except Exception:
-        return get_cached_user_account_age_days(user_id)
+        return await asyncio.to_thread(get_cached_user_account_age_days, user_id)
     return 0.0
 
 
@@ -862,8 +862,17 @@ def set_spam_filter_words(board_id: str, words: set):
         _spam_filter_words[board_id] = set()
 
 
-def is_spam_filtered(text: str, board_id: str, user_id: int) -> bool:
-    """Checks if a message contains a banned spam filter word, forbidden link/ad, or dox phone leak."""
+def _stop_word_matches(needle: str, haystack: str, use_substring: bool) -> bool:
+    """Matches banned word with word boundaries for normal words, substring for URLs/symbols."""
+    if not needle or not haystack:
+        return False
+    if use_substring:
+        return needle in haystack
+    return re.search(rf'(?<!\w){re.escape(needle)}(?!\w)', haystack) is not None
+
+
+def is_spam_filtered(text: str, board_id: str, user_id: int, *, include_links: bool = True) -> bool:
+    """Checks if a message contains a banned spam filter word, (optionally) forbidden link/ad, or dox phone leak."""
     try:
         from bot_helpers import is_admin
         if is_admin(user_id, board_id):
@@ -873,14 +882,15 @@ def is_spam_filtered(text: str, board_id: str, user_id: int) -> bool:
 
     clean_canonical = canonicalize_spam_text(text)
 
-    # Check phone leak
-    if contains_phone_number(clean_canonical):
-        return True
+    if include_links:
+        # Check phone leak
+        if contains_phone_number(clean_canonical):
+            return True
 
-    # Check forbidden link / invite / promo / ad spam
-    is_link_spam, _ = check_link_or_ad_spam(user_id, board_id, clean_canonical)
-    if is_link_spam:
-        return True
+        # Check forbidden link / invite / promo / ad spam
+        is_link_spam, _ = check_link_or_ad_spam(user_id, board_id, clean_canonical)
+        if is_link_spam:
+            return True
 
     banned_words = set(_spam_filter_words.get(board_id) or set())
     if 'ALL' in _spam_filter_words:
@@ -898,17 +908,38 @@ def is_spam_filtered(text: str, board_id: str, user_id: int) -> bool:
     non_url_with_latin = non_url_canonical.translate(HOMOGLYPH_CYRILLIC_TO_LATIN)
 
     for word in banned_words:
-        w = canonicalize_spam_text(str(word)).strip()
+        raw_w = str(word).strip()
+        if not raw_w:
+            continue
+        if raw_w.lower().startswith("re:"):
+            expr = raw_w[3:].strip()
+            if expr:
+                try:
+                    pat = re.compile(expr, re.IGNORECASE)
+                    if pat.search(clean_canonical) or pat.search(clean_with_cyrillic) or pat.search(clean_with_latin):
+                        return True
+                except re.error:
+                    pass
+            continue
+        w = canonicalize_spam_text(raw_w).strip()
         if not w:
             continue
         w_cyr = w.translate(HOMOGLYPH_LATIN_TO_CYRILLIC)
         w_lat = w.translate(HOMOGLYPH_CYRILLIC_TO_LATIN)
-        if '.' in w or '/' in w or 'http' in w:
+        is_url_like = ('.' in w or '/' in w or 'http' in w)
+        has_edge_symbol = not ((w[0].isalnum() or w[0] == '_') and (w[-1].isalnum() or w[-1] == '_'))
+        use_substring = is_url_like or has_edge_symbol
+        if is_url_like:
             hay_base, hay_cyr, hay_lat = clean_canonical, clean_with_cyrillic, clean_with_latin
         else:
             hay_base, hay_cyr, hay_lat = non_url_canonical, non_url_with_cyrillic, non_url_with_latin
-        if (w in hay_base or w in hay_cyr or w in hay_lat or
-            w_cyr in hay_cyr or w_lat in hay_lat):
+        if (
+            _stop_word_matches(w, hay_base, use_substring)
+            or _stop_word_matches(w, hay_cyr, use_substring)
+            or _stop_word_matches(w, hay_lat, use_substring)
+            or _stop_word_matches(w_cyr, hay_cyr, use_substring)
+            or _stop_word_matches(w_lat, hay_lat, use_substring)
+        ):
             return True
     return False
 
@@ -1057,8 +1088,13 @@ def check_bayan(
         tracker.popleft()
 
     if len(_bayan_tracker) > 5000:
-        for k in list(_bayan_tracker.keys())[:1000]:
+        stale_bayan = [k for k, dq in list(_bayan_tracker.items()) if not dq or (now - dq[-1][0] > BAYAN_WINDOW_SEC)]
+        for k in stale_bayan:
             _bayan_tracker.pop(k, None)
+        if len(_bayan_tracker) > 5000:
+            oldest_bayan = sorted(_bayan_tracker.items(), key=lambda kv: kv[1][-1][0] if kv[1] else 0.0)[:1000]
+            for k, _ in oldest_bayan:
+                _bayan_tracker.pop(k, None)
 
     # Record current message: (timestamp, fingerprint, content, media_group_id)
     tracker.append((now, fp, content if isinstance(content, str) else None, str(media_group_id) if media_group_id else None))
@@ -1987,23 +2023,13 @@ async def apply_shadow_mute_multi_boards(
                 )
             except Exception as col_err:
                 if "no column named reason" in str(col_err).lower():
-                    try:
-                        await db.execute("ALTER TABLE Mutes ADD COLUMN reason TEXT")
-                        await db.executemany(
-                            """
-                            INSERT OR REPLACE INTO Mutes (user_id, board_id, mute_type, expires_at, thread_id, reason)
-                            VALUES (?, ?, ?, ?, NULL, ?)
-                            """,
-                            records
-                        )
-                    except Exception:
-                        await db.executemany(
-                            """
-                            INSERT OR REPLACE INTO Mutes (user_id, board_id, mute_type, expires_at, thread_id)
-                            VALUES (?, ?, ?, ?, NULL)
-                            """,
-                            [(r[0], r[1], r[2], r[3]) for r in records]
-                        )
+                    await db.executemany(
+                        """
+                        INSERT OR REPLACE INTO Mutes (user_id, board_id, mute_type, expires_at, thread_id)
+                        VALUES (?, ?, ?, ?, NULL)
+                        """,
+                        [(r[0], r[1], r[2], r[3]) for r in records]
+                    )
                 else:
                     raise col_err
     except Exception as e:
@@ -2596,7 +2622,7 @@ def check_stop_words_violation(
     except Exception:
         pass
 
-    if not is_spam_filtered(text, board_id, user_id):
+    if not is_spam_filtered(text, board_id, user_id, include_links=False):
         return False, "", 0
 
     now = float(now_ts) if now_ts is not None else time.time()
@@ -2676,8 +2702,13 @@ def check_short_gibberish_flood(
         tracker.popleft()
 
     if len(_short_gibberish_tracker) > 5000:
-        for k in list(_short_gibberish_tracker.keys())[:1000]:
+        stale_gib = [k for k, dq in list(_short_gibberish_tracker.items()) if not dq or (now - dq[-1] > slow_window)]
+        for k in stale_gib:
             _short_gibberish_tracker.pop(k, None)
+        if len(_short_gibberish_tracker) > 5000:
+            oldest_gib = sorted(_short_gibberish_tracker.items(), key=lambda kv: kv[1][-1] if kv[1] else 0.0)[:1000]
+            for k, _ in oldest_gib:
+                _short_gibberish_tracker.pop(k, None)
 
     tracker.append(now)
 

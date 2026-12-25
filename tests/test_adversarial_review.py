@@ -103,7 +103,9 @@ def test_all_wardrobe_set_bonuses_recognized():
     items_wasserman = {
         "work_shifts": 100,
         "equipped_torso": "body_wasserman",
-        "equipped_face": "face_wasserman_glasses"
+        "body_wasserman_is_permanent": True,
+        "equipped_face": "face_wasserman_glasses",
+        "face_wasserman_glasses_is_permanent": True,
     }
     sb = get_active_set_bonus(items_wasserman)
     assert sb is not None
@@ -113,7 +115,9 @@ def test_all_wardrobe_set_bonuses_recognized():
     items_anime = {
         "work_shifts": 100,
         "equipped_head": "hat_cat_ears",
-        "equipped_torso": "body_hoodie"
+        "hat_cat_ears_is_permanent": True,
+        "equipped_torso": "body_hoodie",
+        "body_hoodie_is_permanent": True,
     }
     sb_anime = get_active_set_bonus(items_anime)
     assert sb_anime is not None
@@ -123,7 +127,9 @@ def test_all_wardrobe_set_bonuses_recognized():
     items_skuf = {
         "work_shifts": 100,
         "equipped_head": "hat_crown",
-        "equipped_torso": "body_tracksuit"
+        "hat_crown_is_permanent": True,
+        "equipped_torso": "body_tracksuit",
+        "body_tracksuit_is_permanent": True,
     }
     sb_skuf = get_active_set_bonus(items_skuf)
     assert sb_skuf is not None
@@ -133,7 +139,9 @@ def test_all_wardrobe_set_bonuses_recognized():
     items_riot = {
         "work_shifts": 100,
         "equipped_head": "hat_helmet",
-        "equipped_feet": "feet_boots"
+        "hat_helmet_is_permanent": True,
+        "equipped_feet": "feet_boots",
+        "feet_boots_is_permanent": True,
     }
     sb_riot = get_active_set_bonus(items_riot)
     assert sb_riot is not None
@@ -143,7 +151,9 @@ def test_all_wardrobe_set_bonuses_recognized():
     items_neo = {
         "work_shifts": 100,
         "equipped_torso": "body_cloak",
-        "equipped_face": "face_anon_mask"
+        "body_cloak_is_permanent": True,
+        "equipped_face": "face_anon_mask",
+        "face_anon_mask_is_permanent": True,
     }
     sb_neo = get_active_set_bonus(items_neo)
     assert sb_neo is not None
@@ -189,10 +199,10 @@ def test_item_drops_and_duplicate_inventory_handling():
 
 def test_all_25_vacancies_data_integrity():
     vacancies = get_vacancies()
-    assert len(vacancies) == 25
+    assert len(vacancies) == 26
 
     expected_order = [
-        "bottles", "sweeper", "courier", "captcha", "cho_security", "spy", "crypto_wiper", "factory",
+        "bottles", "sweeper", "shoplifter", "courier", "captcha", "cho_security", "spy", "crypto_wiper", "factory",
         "mod_b", "it_freelance", "scam", "deputy", "cam_model", "escort_sugar", "crypto_cartel",
         "darknet_courier", "infogypsy_cult", "propaganda_troll", "abu_consigliere",
         "shadow_oligarch", "matrix_architect", "deep_state_operator",

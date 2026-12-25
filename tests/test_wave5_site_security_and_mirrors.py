@@ -369,7 +369,7 @@ def test_templates_and_static_bundles_security_and_sync():
         assert (ROOT / "site_tgach/static/css" / name).read_bytes() == css_src
         assert gzip.decompress((ROOT / "site_tgach/static/css" / f"{name}.gz").read_bytes()) == css_src
 
-    assert site_main.templates.env.globals["static_version"] == "10.7"
+    assert site_main.templates.env.globals["static_version"] == "10.8"
 
 
 @pytest.mark.asyncio

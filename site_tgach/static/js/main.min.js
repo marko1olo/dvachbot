@@ -15642,7 +15642,6 @@ async function changeStream(stream) {
 const TrollManager = {
     init() {
         this.initAntiCopy();
-        this.initConsoleTrap();
         this.initMatrixGlitch();
         this.initFlashbang();
         this.initPhantomVibration();
@@ -15668,37 +15667,7 @@ const TrollManager = {
         });
     },
     initConsoleTrap() {
-        const isAdmin = document.body.dataset.isAdmin === 'true';
-        if (isAdmin) return;
-        
-        let flooded = false;
-        const flood = () => {
-            const styles = [
-                'background: #a00; color: #fff; font-size: 16px; font-weight: bold; padding: 2px;',
-                'background: #000; color: #0f0; font-size: 12px; font-family: monospace;'
-            ];
-            console.clear(); 
-            console.log('%c⚠ CRITICAL SYSTEM FAILURE ⚠', styles[0]);
-            console.log('%c[FSB_NODE] UPLOADING USER DATA...', styles[1]);
-            console.warn('DELETING SYSTEM32/DRIVERS...');
-            console.error('FATAL ERROR: KERNEL PANIC');
-            console.log(`%c${t('troll_console_1')}`, styles[0]);
-            console.error(t('troll_console_2'));
-            console.groupEnd();
-        };
-        setTimeout(flood, 2000);
-        window.addEventListener('keydown', (e) => {
-            if (
-                e.key === 'F12' || 
-                (e.ctrlKey && e.shiftKey && ['I', 'J', 'C'].includes(e.key.toUpperCase()))
-            ) {
-                if (!flooded) {
-                    setInterval(flood, 200); 
-                    flood();
-                    flooded = true;
-                }
-            }
-        });
+        // Disabled: aggressive 5x/s console.clear() and fake KERNEL PANIC floods break debugging.
     },
     initMatrixGlitch() {
         const el = document.createElement('div');

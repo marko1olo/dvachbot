@@ -59,7 +59,7 @@ def get_shared_http_client() -> httpx.AsyncClient:
     ):
         _SHARED_HTTP_CLIENT = httpx.AsyncClient(
             proxy=None,
-            verify=False,
+            verify=True,
             timeout=httpx.Timeout(connect=10.0, read=60.0, write=10.0, pool=10.0),
             trust_env=False,
             limits=httpx.Limits(max_keepalive_connections=50, max_connections=100)
@@ -659,8 +659,11 @@ async def dispatch_llm_completion(prompt: str, text_dump: str, model_preference:
                 logger.info(f"⚡ [Single-Flight Coalesce] Awaiting in-flight request for {model_preference or 'default'} (key={cache_key[:8]}).")
                 try:
                     return await asyncio.shield(in_flight_fut)
+                except asyncio.CancelledError:
+                    raise
                 except Exception as e:
                     logger.debug(f"In-flight request join error: {e}")
+                    raise
 
     my_fut = None
     if cache_key and not in_test:
@@ -672,6 +675,8 @@ async def dispatch_llm_completion(prompt: str, text_dump: str, model_preference:
             my_fut = None
 
     raw_res = ""
+    _leader_exc: BaseException | None = None
+    _leader_cancelled = False
     try:
         if model_preference in ("persona", "persona_gemini"):
             # Persona / Cyberchad: строго 1 параллельный вызов через семафор
@@ -688,7 +693,7 @@ async def dispatch_llm_completion(prompt: str, text_dump: str, model_preference:
 
         if raw_res and is_gemini_service_refusal(raw_res):
             logger.warning(f"⚠️ summarize_text_with_hf: Gemini service refusal filtered: '{raw_res[:80]}...'")
-            raw_res = None
+            raw_res = ""
 
         # Unwrap accidental JSON wrapper for standard summaries (not persona)
         if raw_res and model_preference not in ("persona", "persona_gemini") and not raw_res.startswith("Нейронка сдохла"):
@@ -733,11 +738,28 @@ async def dispatch_llm_completion(prompt: str, text_dump: str, model_preference:
             _SUMMARY_CACHE[cache_key] = (raw_res, now + ttl)
 
         return raw_res
+    except asyncio.CancelledError as ce:
+        _leader_cancelled = True
+        _leader_exc = ce
+        raise
+    except BaseException as exc:
+        _leader_exc = exc
+        raise
     finally:
         if my_fut is not None:
-            if not my_fut.done():
-                my_fut.set_result(raw_res)
             _IN_FLIGHT_REQUESTS.pop(cache_key, None)
+            if not my_fut.done():
+                try:
+                    if _leader_cancelled:
+                        my_fut.cancel()
+                    elif _leader_exc is not None:
+                        my_fut.set_exception(_leader_exc)
+                        # Prevent "Future exception was never retrieved" warnings if no waiter joined.
+                        my_fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+                    else:
+                        my_fut.set_result(raw_res)
+                except asyncio.InvalidStateError:
+                    pass
 
 
 # Канонический алиас для обратной совместимости
@@ -767,6 +789,17 @@ def _extract_http_status_code(exc: BaseException, err_str: str) -> int | None:
         code = int(m_lead.group(1))
         if 400 <= code <= 599:
             return code
+    return None
+
+
+def _get_provider_pool(provider: str):
+    """Returns the TokenRotator pool owning the provider, or None for external providers (openrouter/openai)."""
+    if provider in ("gemini", "google"):
+        return google_pool
+    if provider == "agentrouter":
+        return agentrouter_pool
+    if provider == "groq":
+        return groq_pool
     return None
 
 
@@ -937,6 +970,7 @@ async def _summarize_inner(prompt: str, text_dump: str, hf_token: str | None = N
         provider_model_counts[_prov] = provider_model_counts.get(_prov, 0) + 1
     provider_429_models: dict[str, set[str]] = {}
     provider_exhausted_models: dict[str, set[str]] = {}
+    provider_dump_overrides: dict[str, str] = {}
     persona_temperature = round(random.uniform(0.76, 0.84), 2)
 
     for model_name, provider in models_cascade:
@@ -1003,7 +1037,7 @@ async def _summarize_inner(prompt: str, text_dump: str, hf_token: str | None = N
             text_dump = compress_thread_dump(text_dump, 60000)
 
         effective_sys = system_instruction
-        effective_dump = text_dump
+        effective_dump = provider_dump_overrides.get(provider, text_dump)
         if provider == "groq":
             if is_persona:
                 if len(effective_dump) > 10000:
@@ -1118,12 +1152,22 @@ async def _summarize_inner(prompt: str, text_dump: str, hf_token: str | None = N
                             ar_data = ar_resp.json()
                             extracted_txt = None
                             for out_item in ar_data.get("output", []):
+                                if not isinstance(out_item, dict):
+                                    continue
                                 if out_item.get("type") == "message":
                                     msg_content = out_item.get("content", [])
                                     if isinstance(msg_content, list) and msg_content:
-                                        extracted_txt = msg_content[0].get("text")
+                                        for c_item in msg_content:
+                                            if isinstance(c_item, dict) and c_item.get("text"):
+                                                extracted_txt = c_item.get("text")
+                                                break
+                                            elif isinstance(c_item, str) and c_item:
+                                                extracted_txt = c_item
+                                                break
                                     elif isinstance(msg_content, str):
                                         extracted_txt = msg_content
+                                    if extracted_txt:
+                                        break
                             if not extracted_txt and "text" in ar_data:
                                 extracted_txt = ar_data.get("text")
                             if extracted_txt:
@@ -1249,7 +1293,7 @@ async def _summarize_inner(prompt: str, text_dump: str, hf_token: str | None = N
                     _key_model_cooldowns[(provider, model_name, api_key)] = until_404
                     # Keep sentinel in _key_cooldowns so _filter_keys_for_model does not prune _key_model_cooldowns.
                     _key_cooldowns[(provider, api_key)] = max(_key_cooldowns.get((provider, api_key), 0.0), until_404)
-                    if consecutive_404 >= 2 or consecutive_404 >= len(active_keys):
+                    if consecutive_404 >= max(2, min(3, (len(active_keys) + 1) // 2)) or consecutive_404 >= len(active_keys):
                         logger.warning(f"⚠️ {provider} model {model_name} unavailable/404 across keys. Placing model on 6h cooldown.")
                         _model_cooldowns[model_name] = time.time() + 21600.0
                         provider_exhausted_models.setdefault(provider, set()).add(model_name)
@@ -1258,10 +1302,11 @@ async def _summarize_inner(prompt: str, text_dump: str, hf_token: str | None = N
                     logger.warning(f"⚠️ {provider} model {model_name} 404 on key ...{api_key[-6:]}. Cooling key-model 12h and trying next key.")
                     continue
                 if http_status == 413 or "too large" in err_lower or "context_length_exceeded" in err_lower:
-                    logger.warning(f"⚠️ {model_name}: request too large ({provider}). Shrinking by 40% and skipping to next model...")
-                    half_len = int(len(text_dump) * 0.6)
-                    text_dump = text_dump[-half_len:]
-                    effective_dump = text_dump
+                    logger.warning(f"⚠️ {model_name}: request too large ({provider}). Trimming local {provider} copy by 40% (preserving OP head) and skipping to next model...")
+                    target_len = max(200, int(len(effective_dump) * 0.6))
+                    trimmed_dump = compress_thread_dump(effective_dump, target_len)
+                    provider_dump_overrides[provider] = trimmed_dump
+                    effective_dump = trimmed_dump
                     if provider == "groq":
                         model_max_tokens = 512
                     messages[1]["content"] = effective_dump
@@ -1278,18 +1323,11 @@ async def _summarize_inner(prompt: str, text_dump: str, hf_token: str | None = N
                     _key_cooldowns[(provider, api_key)] = max(
                         _key_cooldowns.get((provider, api_key), 0.0), until_401
                     )
-                    if provider == "gemini":
-                        google_pool.penalize_token(api_key, 900.0)
-                        if hasattr(google_pool, "remove_token"):
-                            google_pool.remove_token(api_key)
-                    elif provider == "agentrouter":
-                        agentrouter_pool.penalize_token(api_key, 900.0)
-                        if hasattr(agentrouter_pool, "remove_token"):
-                            agentrouter_pool.remove_token(api_key)
-                    else:
-                        groq_pool.penalize_token(api_key, 900.0)
-                        if hasattr(groq_pool, "remove_token"):
-                            groq_pool.remove_token(api_key)
+                    pool = _get_provider_pool(provider)
+                    if pool is not None:
+                        pool.penalize_token(api_key, 900.0)
+                        if hasattr(pool, "remove_token"):
+                            pool.remove_token(api_key)
                     in_test = bool(os.environ.get("PYTEST_CURRENT_TEST"))
                     await asyncio.sleep(0.01 if in_test else 2.5)
                     continue  # try next key
@@ -1302,12 +1340,9 @@ async def _summarize_inner(prompt: str, text_dump: str, hf_token: str | None = N
                     _key_cooldowns[(provider, api_key)] = max(
                         _key_cooldowns.get((provider, api_key), 0.0), until_403
                     )  # 1h cooldown for banned keys
-                    if provider == "gemini":
-                        google_pool.ban_token(api_key)
-                    elif provider == "agentrouter":
-                        agentrouter_pool.ban_token(api_key)
-                    else:
-                        groq_pool.ban_token(api_key)
+                    pool = _get_provider_pool(provider)
+                    if pool is not None:
+                        pool.ban_token(api_key)
                     logger.warning(f"⚠️ {provider} key ...{api_key[-6:]} is 403 BANNED for {model_name}. Trying next key...")
                     in_test = bool(os.environ.get("PYTEST_CURRENT_TEST"))
                     await asyncio.sleep(0.01 if in_test else 3.0)
@@ -1323,12 +1358,9 @@ async def _summarize_inner(prompt: str, text_dump: str, hf_token: str | None = N
                     _key_cooldowns[(provider, api_key)] = max(
                         _key_cooldowns.get((provider, api_key), 0.0), tpd_until
                     )
-                    if provider == "gemini":
-                        google_pool.penalize_token(api_key, tpd_sec, model=model_name)
-                    elif provider == "agentrouter":
-                        agentrouter_pool.penalize_token(api_key, tpd_sec, model=model_name)
-                    else:
-                        groq_pool.penalize_token(api_key, tpd_sec, model=model_name)
+                    pool = _get_provider_pool(provider)
+                    if pool is not None:
+                        pool.penalize_token(api_key, tpd_sec, model=model_name)
                     remaining_keys = _filter_keys_for_model(provider, model_name, active_keys, time.time())
                     if remaining_keys:
                         logger.warning(
@@ -1356,16 +1388,14 @@ async def _summarize_inner(prompt: str, text_dump: str, hf_token: str | None = N
                     _key_cooldowns[(provider, api_key)] = max(
                         _key_cooldowns.get((provider, api_key), 0.0), cd_until
                     )
-                    if provider == "gemini":
-                        google_pool.penalize_token(api_key, cd_sec, model=model_name)
-                    elif provider == "agentrouter":
-                        agentrouter_pool.penalize_token(api_key, cd_sec, model=model_name)
-                    else:
-                        groq_pool.penalize_token(api_key, cd_sec, model=model_name)
+                    pool = _get_provider_pool(provider)
+                    if pool is not None:
+                        pool.penalize_token(api_key, cd_sec, model=model_name)
                     logger.warning(f"⚠️ {provider} key ...{api_key[-6:]} rate limited (429) for {model_name}.")
 
                     all_keys_tried = (consecutive_429 >= len(active_keys))
-                    if consecutive_429 >= 2 or all_keys_tried:
+                    model_429_threshold = max(2, (len(active_keys) + 1) // 2)
+                    if consecutive_429 >= model_429_threshold or all_keys_tried:
                         provider_429_models.setdefault(provider, set()).add(model_name)
                         provider_exhausted_models.setdefault(provider, set()).add(model_name)
                         _model_cooldowns[model_name] = time.time() + (90.0 if provider == "gemini" else 120.0)

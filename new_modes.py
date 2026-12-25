@@ -3,6 +3,7 @@ new_modes.py — Ультимативные атмосферные режимы 
 Каждый режим — полностью самобытный, глубокий движок трансформации текста.
 """
 
+import html
 import random
 import re
 
@@ -222,18 +223,21 @@ def matrix_transform(text: str, header: str | None = None) -> tuple[str, str]:
 
     result_words = res.split()
     for i in range(len(result_words)):
-        if random.random() < 0.22 and len(result_words[i]) > 2:
+        raw_w = result_words[i]
+        if random.random() < 0.22 and len(raw_w) > 2:
             dice = random.randint(0, 3)
             if dice == 0:
                 result_words[i] = f"<code>[0x{random.randint(0x1000, 0xFFFF):04X}]</code>"
             elif dice == 1:
-                result_words[i] = f"<s>{result_words[i]}</s>"
+                result_words[i] = f"<s>{html.escape(raw_w)}</s>"
             elif dice == 2:
-                w = result_words[i]
-                mid = len(w) // 2
-                result_words[i] = w[:mid] + random.choice("Ø§ΞѰ҂Ӂ₪₣") + w[mid+1:]
+                mid = len(raw_w) // 2
+                glitched_w = raw_w[:mid] + random.choice("Ø§ΞѰ҂Ӂ₪₣") + raw_w[mid+1:]
+                result_words[i] = html.escape(glitched_w)
             else:
                 result_words[i] = "<code>NULL_PTR</code>"
+        else:
+            result_words[i] = html.escape(raw_w)
     glitched_text = " ".join(result_words)
 
     trace_ip = f"{random.randint(10, 192)}.{random.randint(0, 255)}.{random.randint(0, 255)}.{random.randint(1, 254)}"
@@ -358,7 +362,9 @@ def oldweb_transform(text: str, header: str | None = None) -> tuple[str, str]:
             words[i] = words[i].upper()
         if random.random() < 0.15:
             words[i] += f" {random.choice(_OLDWEB_SMILEYS)}"
-    padonki_text = " ".join(words)
+    padonki_raw = " ".join(words)
+    padonki_text = html.escape(padonki_raw)
+    padonki_text_upper = html.escape(padonki_raw.upper())
 
     branch = random.random()
     track = random.choice(_OLDWEB_TRACKS)
@@ -370,7 +376,7 @@ def oldweb_transform(text: str, header: str | None = None) -> tuple[str, str]:
             f"⚡ <b>[ГЛАВНЕ ПОПЯЧТСА! ВОЕНЕ УПЯЧКИ В ТРЕДЕ!]</b>\n\n"
             f"ЖЫВТОНЕ ЧОЧО ПОПЯЧЬСЯ! ПЫЩЬ-ПЫЩЬ-ПЫЩЬ! 🐕\n"
             f"СВОБОДА! СМОТРИ БАЛЕТ, СУКА! ЛУЧИ ПОНОСА НА УГ!\n\n"
-            f"<u><b>{padonki_text.upper()}</b></u>\n\n"
+            f"<u><b>{padonki_text_upper}</b></u>\n\n"
             f"🐱 <b>КОТЭ ОДОБРЯЭ:</b> <code>ОНОТОЛЕ ВЗГЛЯНУЛ НА ТЕБЯ КАК НА УГ И ПРОСТИЛ!</code>\n"
             f"<i>ГЛАНДЭ ЖАЖДУТ КРАБОВ! ПЫЩЬ!</i>"
         )
@@ -482,7 +488,7 @@ def jewish_transform(text: str, header: str | None = None) -> tuple[str, str]:
         output = (
             f"📜 <b>[ТАЛМУДИЧЕСКИЙ ДИСПУТ В СИНАГОГЕ НА БАЛКОВСКОЙ]</b>\n\n"
             f"<b>Тезис анона:</b>\n"
-            f"«{text}»\n\n"
+            f"«{html.escape(text)}»\n\n"
             f"{random.choice(p_rebe['cries'])}\n"
             f"<i>«{random.choice(p_rebe['lines'])}»</i>\n\n"
             f"{random.choice(p_tsilya['cries'])}\n"
@@ -496,7 +502,7 @@ def jewish_transform(text: str, header: str | None = None) -> tuple[str, str]:
         p_keys = list(_JEWISH_PERSONAS.keys())
         for i, s in enumerate(sentences[:3]):
             p = _JEWISH_PERSONAS[p_keys[i % len(p_keys)]]
-            dialogue.append(f"{random.choice(p['cries'])}\n«{s}» — <i>{random.choice(p['lines'])}</i>\n")
+            dialogue.append(f"{random.choice(p['cries'])}\n«{html.escape(s)}» — <i>{random.choice(p['lines'])}</i>\n")
 
         item = random.choice(_GESHEFT_PRICES)
         qty = random.randint(1, 4)
@@ -555,7 +561,7 @@ def america_transform(text: str, header: str | None = None) -> tuple[str, str]:
             f"📈 <b>[WALL STREET STOCK EXCHANGE // NASDAQ]</b>\n"
             f"<code>TICKER: {ticker} | PRICE: ${price} ({'+' if change > 0 else ''}{change}%)</code>\n\n"
             f"<b>Market Analysis on Anon\'s Statement:</b>\n"
-            f"<i>«{text.upper()}»</i>\n\n"
+            f"<i>«{html.escape(text.upper())}»</i>\n\n"
             f"💼 <b>JP MORGAN & GOLDMAN SACHS RATING:</b>\n"
             f"• Recommendation: <b>STRONG BUY (BUY THE DIP)</b>\n"
             f"• Dividend Yield: <code>{random.randint(4, 18)}% in BBQ Sauce</code>\n"
@@ -573,7 +579,7 @@ def america_transform(text: str, header: str | None = None) -> tuple[str, str]:
         output = (
             f"🦅 <b>TOP SECRET // CIA HOMELAND SURVEILLANCE MEMO</b>\n"
             f"<code>CASE: {case_no} | THREAT: ELEVATED | FREEDOM INDEX: 1776%</code>\n"
-            f"<code>SUBJECT POST: '{text.upper()}'</code>\n\n"
+            f"<code>SUBJECT POST: '{html.escape(text.upper())}'</code>\n\n"
             f"🏛️ <b>UNITED STATES DISTRICT COURT OF TEXAS:</b>\n"
             f"<b>Accusation:</b> {charge}\n"
             f"<b>Verdict:</b> ⚖️ <b>GUILTY AS CHARGED.</b> Deploy democracy immediately.\n\n"
@@ -641,7 +647,7 @@ def holiday_transform(text: str, header: str | None = None) -> tuple[str, str]:
     words_len = len(text.split())
     drunk_level = min(0.95, max(0.3, words_len / 25.0 + random.uniform(0.1, 0.3)))
 
-    drunk_text = _apply_drunk_typing(text, drunk_level)
+    drunk_text = html.escape(_apply_drunk_typing(text, drunk_level))
     toast = random.choice(_HOLIDAY_TOASTS)
     chaos = random.choice(_HOLIDAY_CHAOS)
 

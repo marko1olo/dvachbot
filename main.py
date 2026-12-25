@@ -3412,6 +3412,7 @@ class ModeTransformer:
             return False
         self.raw_text = self.modified_content.get(self.text_key, '') or ""
         self.plain_text = clean_html_tags(self.raw_text) or ""
+        self.escaped_plain_text = html.escape(html.unescape(self.plain_text), quote=False)
 
         # Extract reply_to from text if not already identified
         if not self.reply_to_post and self.plain_text:
@@ -3432,34 +3433,35 @@ class ModeTransformer:
 
     async def _run_transformation(self):
         loop = asyncio.get_running_loop()
+        safe_text = html.escape(html.unescape(self.plain_text), quote=False)
         if self.b_data.get('schizo_mode'):
-            return await loop.run_in_executor(None, shizo_transform, self.plain_text, self.header)
+            return await loop.run_in_executor(None, shizo_transform, safe_text, self.header)
         elif self.b_data.get('gopnik_mode'):
-            return await loop.run_in_executor(None, gopnik_transform, self.plain_text)
+            return await loop.run_in_executor(None, gopnik_transform, safe_text)
         elif self.b_data.get('imperial_mode'):
-            return await loop.run_in_executor(None, imperial_transform, self.plain_text, self.header)
+            return await loop.run_in_executor(None, imperial_transform, safe_text, self.header)
         elif self.b_data.get('warhammer_mode'):
-            return await loop.run_in_executor(None, warhammer_transform, self.plain_text, self.header)
+            return await loop.run_in_executor(None, warhammer_transform, safe_text, self.header)
         elif self.b_data.get('polish_mode'):
-            return await loop.run_in_executor(None, polish_transform, self.plain_text, self.header)
+            return await loop.run_in_executor(None, polish_transform, safe_text, self.header)
         elif self.b_data.get('slavaukraine_mode'):
-            return await loop.run_in_executor(None, ukrainian_transform, self.plain_text, self.header)
+            return await loop.run_in_executor(None, ukrainian_transform, safe_text, self.header)
         elif self.b_data.get('matrix_mode'):
-            return await loop.run_in_executor(None, matrix_transform, self.plain_text, self.header)
+            return await loop.run_in_executor(None, matrix_transform, safe_text, self.header)
         elif self.b_data.get('america_mode'):
-            return await loop.run_in_executor(None, america_transform, self.plain_text, self.header)
+            return await loop.run_in_executor(None, america_transform, safe_text, self.header)
         elif self.b_data.get('holiday_mode'):
-            return await loop.run_in_executor(None, holiday_transform, self.plain_text, self.header)
+            return await loop.run_in_executor(None, holiday_transform, safe_text, self.header)
         elif self.b_data.get('oldweb_mode'):
-            return await loop.run_in_executor(None, oldweb_transform, self.plain_text, self.header)
+            return await loop.run_in_executor(None, oldweb_transform, safe_text, self.header)
         elif self.b_data.get('jewish_mode'):
-            return await loop.run_in_executor(None, jewish_transform, self.plain_text, self.header)
+            return await loop.run_in_executor(None, jewish_transform, safe_text, self.header)
         elif self.b_data.get('rus_mode'):
-            return await loop.run_in_executor(None, rus_transform, self.plain_text, self.header)
+            return await loop.run_in_executor(None, rus_transform, safe_text, self.header)
         elif self.b_data.get('abu_mode'):
-            return await loop.run_in_executor(None, abu_transform, self.plain_text, self.header)
+            return await loop.run_in_executor(None, abu_transform, safe_text, self.header)
         elif self.b_data.get('zaputin_mode'):
-            return await loop.run_in_executor(None, zaputin_transform, self.plain_text, self.header)
+            return await loop.run_in_executor(None, zaputin_transform, safe_text, self.header)
         return None
 
     def _handle_transform_result(self, transform_result):
@@ -3482,7 +3484,11 @@ class ModeTransformer:
                         pass
                 return True
             elif res_type == 'text' or (res_type == 'image' and not self.allow_visual):
-                transformed_text = res_data if isinstance(res_data, str) else self.plain_text
+                transformed_text = (
+                    res_data
+                    if isinstance(res_data, str)
+                    else html.escape(html.unescape(self.plain_text), quote=False)
+                )
                 self.modified_content[self.text_key] = transformed_text
                 self.plain_text = transformed_text
         return False
@@ -3491,7 +3497,8 @@ class ModeTransformer:
         loop = asyncio.get_running_loop()
         transformed_text = self.raw_text
         if self.b_data.get('zaputin_mode'):
-            transformed_text = await loop.run_in_executor(None, zaputin_transform, self.plain_text)
+            safe_text = html.escape(html.unescape(self.plain_text), quote=False)
+            transformed_text = await loop.run_in_executor(None, zaputin_transform, safe_text)
         elif self.b_data.get('suka_blyat_mode'):
             transformed_text = self._suka_blyat_transform(transformed_text)
         self.modified_content[self.text_key] = transformed_text
@@ -12385,7 +12392,7 @@ async def _handle_duel_create(message: types.Message, board_id: str, args: list,
                 )
             except Exception:
                 pass
-        asyncio.create_task(_do_duel_broadcast())
+        spawn_task(_do_duel_broadcast(), name="duel_broadcast")
         # Пуш-уведомление об открытом вызове в ЛС активным юзерам
         try:
             from event_push_engine import push_duel_open
@@ -19988,7 +19995,10 @@ async def handle_disabled_loli_command(message: types.Message, board_id: str | N
     except TelegramBadRequest:
         pass
     try:
-        await message.answer("⛔ Эта команда отключена правилами безопасности.", parse_mode="HTML")
+        await message.answer(
+            "⛔ Команда отключена (политика безопасности платформы). Попробуй /anime, /waifu или /neko.",
+            parse_mode="HTML",
+        )
     except Exception as err:
         runtime_logger.warning(f"Could not send disabled command notice: {err}")
 
@@ -24973,6 +24983,15 @@ async def auto_memory_cleaner():
             except Exception:
                 pass
 
+            try:
+                ss_pruned = shared_state.prune_shared_state()
+                if isinstance(ss_pruned, dict):
+                    for ss_key, ss_cnt in ss_pruned.items():
+                        if ss_cnt:
+                            removed[f"shared_state:{ss_key}"] = ss_cnt
+            except Exception as ss_err:
+                runtime_logger.warning("prune_shared_state failed: %s", ss_err)
+
             await asyncio.sleep(0)
 
             # 5. Очистка временных файлов диска старше 24 часов (в отдельном потоке)
@@ -26244,12 +26263,64 @@ async def cmd_unshadowmute(message: types.Message, board_id: str | None, stream:
         await message.delete()
     except Exception:
         pass
+async def _build_invite_referral_context(
+    user_id: int | None,
+    board_username: str,
+    invite_text: str,
+    lang: str,
+) -> tuple[str, str, str, str]:
+    """Build (ref_link, share_url, ref_block_html, share_btn_text) for /invite flows."""
+    from common.anon_identity import get_referral_code
+    from common.referral_engine import (
+        REFERRAL_REWARD_REFEREE,
+        REFERRAL_REWARD_REFERRER,
+        build_referral_link,
+        build_share_url,
+        get_or_create_referral_code,
+    )
+
+    clean_username = board_username.lstrip("@").strip()
+    ref_link = f"https://t.me/{clean_username}"
+    if user_id and user_id > 0:
+        try:
+            db = await get_pool()
+            ref_code = await get_or_create_referral_code(db, user_id)
+        except Exception as ref_err:
+            runtime_logger.warning("invite referral alias fallback user_id=%s: %s", user_id, ref_err)
+            ref_code = get_referral_code(user_id)
+        ref_link = build_referral_link(board_username, ref_code)
+
+    share_url = build_share_url(ref_link, invite_text)
+    referrer_bonus = f"{int(REFERRAL_REWARD_REFERRER):,}"
+    referee_bonus = f"{int(REFERRAL_REWARD_REFEREE):,}"
+    if lang == 'en':
+        share_btn = "📤 Share with Friend"
+        ref_block = (
+            f"🔗 <b>Your referral link</b> (+{referrer_bonus} ₪ for you, +{referee_bonus} ₪ for friend):\n"
+            f"<code>{escape_html(ref_link)}</code>"
+        )
+    elif lang == 'jp':
+        share_btn = "📤 友達に共有"
+        ref_block = (
+            f"🔗 <b>あなたの招待リンク</b> (あなたに+{referrer_bonus} ₪ / 友達に+{referee_bonus} ₪):\n"
+            f"<code>{escape_html(ref_link)}</code>"
+        )
+    else:
+        share_btn = "📤 Отправить другу"
+        ref_block = (
+            f"🔗 <b>Твоя реф-ссылка</b> (+{referrer_bonus} ₪ тебе, +{referee_bonus} ₪ другу):\n"
+            f"<code>{escape_html(ref_link)}</code>"
+        )
+    return ref_link, share_url, ref_block, share_btn
+
+
 @dp.message(Command("invite"))
 async def cmd_invite(message: types.Message, board_id: str | None, stream: str = 'ru'):
     if not board_id: return
     lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
     board_username = BOARD_CONFIG[board_id]['username']
     site_url = f"https://tgach.top/{board_id}/"
+    user_id = message.from_user.id if message.from_user else None
 
     if lang == 'en':
         source_list = INVITE_TEXTS_EN
@@ -26262,6 +26333,7 @@ async def cmd_invite(message: types.Message, board_id: str | None, stream: str =
         pic_btn = "🖼 Картинка с QR"
     invite_text_raw = random.choice(source_list)
     invite_text = invite_text_raw.replace("@dvach_chatbot", board_username).replace("@tgchan_chatbot", board_username)
+    _, share_url, ref_block, share_btn = await _build_invite_referral_context(user_id, board_username, invite_text, lang)
 
     if lang == 'en':
         header = "📨 <b>Invite text for this board:</b>"
@@ -26277,6 +26349,7 @@ async def cmd_invite(message: types.Message, board_id: str | None, stream: str =
         site_btn = "🌐 Веб-версия"
 
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=share_btn, url=share_url)],
         [
             InlineKeyboardButton(text=site_btn, url=site_url),
             InlineKeyboardButton(text=pic_btn, callback_data=f"gen_invite_pic:{board_id}")
@@ -26284,7 +26357,7 @@ async def cmd_invite(message: types.Message, board_id: str | None, stream: str =
     ])
 
     await message.answer(
-        f"{header}\n\n<code>{escape_html(invite_text)}</code>\n\n{footer}",
+        f"{header}\n\n<code>{escape_html(invite_text)}</code>\n\n{ref_block}\n\n{footer}",
         parse_mode="HTML",
         reply_markup=keyboard
     )
@@ -26299,6 +26372,7 @@ async def cmd_invite_pic(message: types.Message, board_id: str | None, stream: s
     lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
     board_username = BOARD_CONFIG[board_id]['username']
     site_url = f"https://tgach.top/{board_id}/"
+    user_id = message.from_user.id if message.from_user else None
 
     if lang == 'en':
         source_list = INVITE_TEXTS_EN
@@ -26315,25 +26389,40 @@ async def cmd_invite_pic(message: types.Message, board_id: str | None, stream: s
 
     invite_text_raw = random.choice(source_list)
     invite_text = invite_text_raw.replace("@dvach_chatbot", board_username).replace("@tgchan_chatbot", board_username)
+    _, share_url, ref_block, share_btn = await _build_invite_referral_context(user_id, board_username, invite_text, lang)
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=share_btn, url=share_url)],
+        [InlineKeyboardButton(text=site_btn, url=site_url)]
+    ])
 
     try:
         from invite_image_generator import generate_invite_image_async
+        from common.text_utils import safe_tg_caption
         from aiogram.types import BufferedInputFile
-        buf = await generate_invite_image_async(board_id=board_id, bot_username=board_username, custom_text=invite_text)
+        buf = await generate_invite_image_async(
+            board_id=board_id,
+            bot_username=board_username,
+            custom_text=invite_text,
+            bot=message.bot,
+        )
         input_file = BufferedInputFile(buf.getvalue(), filename=f"invite_{board_id}.jpg")
-
-        keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text=site_btn, url=site_url)]
-        ])
+        caption = safe_tg_caption(
+            f"{caption_header}\n\n<code>{escape_html(invite_text)}</code>\n\n{ref_block}",
+            max_len=1024,
+        )
         await message.answer_photo(
             photo=input_file,
-            caption=f"{caption_header}\n\n<code>{escape_html(invite_text)}</code>",
+            caption=caption,
             parse_mode="HTML",
             reply_markup=keyboard
         )
     except Exception as e:
         runtime_logger.error(f"cmd_invite_pic error: {e}")
-        await message.answer(f"<code>{escape_html(invite_text)}</code>", parse_mode="HTML")
+        await message.answer(
+            f"<code>{escape_html(invite_text)}</code>\n\n{ref_block}",
+            parse_mode="HTML",
+            reply_markup=keyboard,
+        )
     finally:
         try:
             await message.delete()
@@ -26446,8 +26535,11 @@ async def callback_gen_invite_pic(callback: types.CallbackQuery, board_id: str |
 
     invite_text_raw = random.choice(source_list)
     invite_text = invite_text_raw.replace("@dvach_chatbot", board_username).replace("@tgchan_chatbot", board_username)
+    user_id = callback.from_user.id if callback.from_user else None
+    _, share_url, ref_block, share_btn = await _build_invite_referral_context(user_id, board_username, invite_text, lang)
 
     from invite_image_generator import generate_invite_image_async
+    from common.text_utils import safe_tg_caption
     from aiogram.types import BufferedInputFile
 
     try:
@@ -26456,14 +26548,25 @@ async def callback_gen_invite_pic(callback: types.CallbackQuery, board_id: str |
         pass
 
     try:
-        buf = await generate_invite_image_async(board_id=target_board, bot_username=board_username, custom_text=invite_text)
+        bot_instance = callback.bot or getattr(callback.message, "bot", None)
+        buf = await generate_invite_image_async(
+            board_id=target_board,
+            bot_username=board_username,
+            custom_text=invite_text,
+            bot=bot_instance,
+        )
         input_file = BufferedInputFile(buf.getvalue(), filename=f"invite_{target_board}.jpg")
         keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=share_btn, url=share_url)],
             [InlineKeyboardButton(text=site_btn, url=site_url)]
         ])
+        caption = safe_tg_caption(
+            f"{caption_header}\n\n<code>{escape_html(invite_text)}</code>\n\n{ref_block}",
+            max_len=1024,
+        )
         await callback.message.answer_photo(
             photo=input_file,
-            caption=f"{caption_header}\n\n<code>{escape_html(invite_text)}</code>",
+            caption=caption,
             parse_mode="HTML",
             reply_markup=keyboard
         )

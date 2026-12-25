@@ -1122,7 +1122,7 @@
                 let html = '';
                 for (const [board, words] of Object.entries(data)) {
                     if (words.length === 0) continue;
-                    const title = board === 'all' ? '🌍 Глобально' : `/${board}/`;
+                    const title = board === 'all' ? '🌍 Глобально' : `/${esc(board)}/`;
                     html += `
                     <div style="background:var(--bg-input); border:1px solid var(--border-input); border-radius:4px; padding:10px;">
                         <h4 style="margin-top:0; color:var(--text-secondary); border-bottom:1px solid var(--border-separator); padding-bottom:5px;">${title}</h4>
@@ -1131,14 +1131,19 @@
                     words.forEach(word => {
                         html += `
                             <span style="background:var(--bg-hover); padding:2px 8px; border-radius:15px; border:1px solid var(--border-input); display:flex; align-items:center; gap:5px;">
-                                ${word}
-                                <button onclick="removeSpamWord('${board}', '${word}')" style="background:none; border:none; color:red; cursor:pointer; font-weight:bold; padding:0; line-height:1;">&times;</button>
+                                ${esc(word)}
+                                <button class="remove-spam-word-btn" data-board="${esc(board)}" data-word="${esc(word)}" style="background:none; border:none; color:red; cursor:pointer; font-weight:bold; padding:0; line-height:1;">&times;</button>
                             </span>
                         `;
                     });
                     html += `</div></div>`;
                 }
                 container.innerHTML = html || '<p>Слов нет.</p>';
+                container.onclick = (ev) => {
+                    const btn = ev.target.closest('.remove-spam-word-btn');
+                    if (!btn) return;
+                    removeSpamWord(btn.dataset.board, btn.dataset.word);
+                };
             } catch(e) {
                 console.error(e);
                 container.innerHTML = '<p style="color:red;">Ошибка загрузки.</p>';
@@ -1218,7 +1223,7 @@
                 }
 
                 const list = document.getElementById('top-boards-list');
-                list.innerHTML = data.top_boards.map(b => `<li><b>/${b.board}/</b> — ${b.count} постов</li>`).join('');
+                list.innerHTML = data.top_boards.map(b => `<li><b>/${esc(b.board)}/</b> — ${Number(b.count) || 0} постов</li>`).join('');
             } catch (e) { console.error(e); }
         }
         async function updateServerHealth() {
@@ -1515,21 +1520,22 @@
                         ? '<span style="color:#2ecc71; font-weight:bold;">Active</span>' 
                         : '<span style="color:#f39c12; font-weight:bold;">На проверке</span>';
                     
+                    const safeOwnerId = Number(b.owner_id) || 0;
                     const owner = isSystem 
                         ? '<span style="opacity:0.5; font-weight:bold;">SYSTEM</span>' 
-                        : `<a href="#" onclick="alert('User ID: ${b.owner_id}')" style="color:var(--accent-link);">User #${b.owner_id}</a>`;
+                        : `<a href="#" class="board-owner-btn" data-owner-id="${esc(safeOwnerId)}" style="color:var(--accent-link);">User #${esc(safeOwnerId)}</a>`;
 
                     // КНОПКИ ДЕЙСТВИЙ
                     let actions = '';
 
                     // 1. Кнопка одобрения (только если не одобрено)
                     if (!b.is_approved) {
-                        actions += `<button onclick="approveBoard('${b.board_id}')" class="btn btn-primary btn-small" style="margin-right:5px; padding: 4px 8px;" title="Одобрить">✅</button>`;
+                        actions += `<button class="btn btn-primary btn-small board-approve-btn" data-board-id="${esc(b.board_id)}" style="margin-right:5px; padding: 4px 8px;" title="Одобрить">✅</button>`;
                     }
 
                     // 2. Кнопка удаления (ТОЛЬКО ДЛЯ ПОЛЬЗОВАТЕЛЬСКИХ ДОСОК)
                     if (!isSystem) {
-                        actions += `<button onclick="deleteBoard('${b.board_id}')" class="btn btn-secondary btn-small" style="color:red; border-color:red; padding: 4px 8px;" title="Удалить">🗑</button>`;
+                        actions += `<button class="btn btn-secondary btn-small board-delete-btn" data-board-id="${esc(b.board_id)}" style="color:red; border-color:red; padding: 4px 8px;" title="Удалить">🗑</button>`;
                     } else {
                         // Пустышка или иконка замка для системных
                         actions += `<span style="opacity:0.3; cursor:not-allowed;" title="Системная доска">🔒</span>`;
@@ -1537,8 +1543,8 @@
 
                     html += `
                         <tr>
-                            <td style="${tdStyle}; font-family:monospace; font-weight:bold; color:var(--accent-primary);">/${b.board_id}/</td>
-                            <td style="${tdStyle}">${b.name}</td>
+                            <td style="${tdStyle}; font-family:monospace; font-weight:bold; color:var(--accent-primary);">/${esc(b.board_id)}/</td>
+                            <td style="${tdStyle}">${esc(b.name)}</td>
                             <td style="${tdStyle}">${owner}</td>
                             <td style="${tdStyle}">${status}</td>
                             <td style="${tdStyle}; text-align: right;">${actions}</td>
@@ -1548,6 +1554,24 @@
 
                 html += '</tbody></table>';
                 div.innerHTML = html;
+                div.onclick = (ev) => {
+                    const ownerBtn = ev.target.closest('.board-owner-btn');
+                    if (ownerBtn) {
+                        ev.preventDefault();
+                        if (typeof showToast === 'function') showToast(`User ID: ${ownerBtn.dataset.ownerId}`);
+                        else alert(`User ID: ${ownerBtn.dataset.ownerId}`);
+                        return;
+                    }
+                    const approveBtn = ev.target.closest('.board-approve-btn');
+                    if (approveBtn) {
+                        approveBoard(approveBtn.dataset.boardId);
+                        return;
+                    }
+                    const deleteBtn = ev.target.closest('.board-delete-btn');
+                    if (deleteBtn) {
+                        deleteBoard(deleteBtn.dataset.boardId);
+                    }
+                };
 
             } catch(e) { 
                 console.error(e);
@@ -1577,20 +1601,23 @@
                     const s = data[bid];
                     // Пропускаем пустые доски, чтобы не засорять (или оставь, если хочешь видеть нули)
                     if (s.total_posts === 0 && s.total_threads === 0) continue;
-                    const topThreads = s.top_threads.map(t => 
-                        `<div class="stat-thread-item">
-                            <a href="/${bid}/res/${t.id}.html" target="_blank" title="${t.title}">
-                                <b>#${t.id}:</b> ${t.title}
+                    const safeBidUrl = encodeURIComponent(String(bid));
+                    const topThreads = (s.top_threads || []).map(t => {
+                        const tid = Number(t.id) || 0;
+                        const safeTitle = esc(t.title);
+                        return `<div class="stat-thread-item">
+                            <a href="/${esc(safeBidUrl)}/res/${tid}.html" target="_blank" title="${safeTitle}">
+                                <b>#${tid}:</b> ${safeTitle}
                             </a>
-                        </div>`
-                    ).join('');
+                        </div>`;
+                    }).join('');
                     html += `
                     <tr>
-                        <td style="font-weight:bold;">/${bid}/</td>
-                        <td style="text-align:center; ${s.posts_1h > 0 ? 'color:#2ecc71; font-weight:bold;' : ''}">${s.posts_1h}</td>
-                        <td style="text-align:center;">${s.posts_24h}</td>
-                        <td style="text-align:center;">${s.threads_24h}</td>
-                        <td style="text-align:center;">${s.total_posts}</td>
+                        <td style="font-weight:bold;">/${esc(bid)}/</td>
+                        <td style="text-align:center; ${(Number(s.posts_1h) || 0) > 0 ? 'color:#2ecc71; font-weight:bold;' : ''}">${Number(s.posts_1h) || 0}</td>
+                        <td style="text-align:center;">${Number(s.posts_24h) || 0}</td>
+                        <td style="text-align:center;">${Number(s.threads_24h) || 0}</td>
+                        <td style="text-align:center;">${Number(s.total_posts) || 0}</td>
                         <td>${topThreads}</td>
                     </tr>`;
                 }
@@ -1641,8 +1668,10 @@
             filesDiv.innerHTML = '';
             if (d.content.files) {
                 d.content.files.forEach(f => {
+                    const imgSrc = safeUrl(f.thumbnail_url || f.original_url);
+                    if (!imgSrc) return;
                     const img = document.createElement('img');
-                    img.src = f.thumbnail_url || f.original_url;
+                    img.src = imgSrc;
                     img.style.height = '60px';
                     img.style.border = '1px solid #555';
                     filesDiv.appendChild(img);
@@ -1659,12 +1688,15 @@
                     row.style.borderBottom = '1px solid var(--border-input)';
                     row.style.padding = '4px 0';
                     // Ссылка на пост
-                    const link = `/${h.board_id}/res/${h.thread_id || h.post_num}.html#post-${h.post_num}`;
+                    const hBoard = String(h.board_id || '');
+                    const hPostNum = Number(h.post_num) || 0;
+                    const hThreadId = Number(h.thread_id || h.post_num) || 0;
+                    const link = `/${encodeURIComponent(hBoard)}/res/${hThreadId}.html#post-${hPostNum}`;
                     row.innerHTML = `
-                        <span style="color:var(--text-secondary)">[${date}]</span> 
-                        <b>/${h.board_id}/</b> 
-                        <a href="${link}" target="_blank">#${h.post_num}</a>: 
-                        ${h.preview}
+                        <span style="color:var(--text-secondary)">[${esc(date)}]</span> 
+                        <b>/${esc(hBoard)}/</b> 
+                        <a href="${esc(link)}" target="_blank">#${hPostNum}</a>: 
+                        ${esc(h.preview)}
                     `;
                     histDiv.appendChild(row);
                 });
@@ -1928,17 +1960,22 @@
                     html += `
                     <div style="background: var(--bg-input); border: 1px solid var(--border-primary); padding: 10px; border-radius: 6px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
                         <div style="flex-grow: 1;">
-                            <strong style="color: var(--accent-primary); font-size: 1.1em;">/${item.board_id}/ ${item.title}</strong><br>
+                            <strong style="color: var(--accent-primary); font-size: 1.1em;">/${esc(item.board_id)}/ ${esc(item.title)}</strong><br>
                             <span style="font-size: 0.9em; color: var(--text-secondary);">
-                                ⏳ Осталось постов: <b>${item.remaining_posts}</b> | 
-                                След. пост: <b>${nextTime}</b> | 
-                                Финиш: ~${finishTime}
+                                ⏳ Осталось постов: <b>${Number(item.remaining_posts) || 0}</b> | 
+                                След. пост: <b>${esc(nextTime)}</b> | 
+                                Финиш: ~${esc(finishTime)}
                             </span>
                         </div>
-                        <button class="btn btn-secondary" style="color: red; border-color: red;" onclick="cancelSimulation('${item.task_id}')">⛔ Отменить</button>
+                        <button class="btn btn-secondary cancel-sim-btn" style="color: red; border-color: red;" data-task-id="${esc(item.task_id)}">⛔ Отменить</button>
                     </div>`;
                 });
                 container.innerHTML = html;
+                container.onclick = (ev) => {
+                    const btn = ev.target.closest('.cancel-sim-btn');
+                    if (!btn) return;
+                    cancelSimulation(btn.dataset.taskId);
+                };
             } catch(e) {
                 container.innerHTML = 'Ошибка загрузки';
             }
@@ -1973,9 +2010,9 @@
                         });
                         const data = await res.json();
                         if (res.ok) {
-                            status.innerHTML = `<span style="color: green;">✅ ${data.message || 'OK'}</span>`;
+                            status.innerHTML = `<span style="color: green;">✅ ${esc(data.message || 'OK')}</span>`;
                             setTimeout(() => { openTab('logs'); loadLogs(); }, 1000);
-                        } else status.innerHTML = `<span style="color: var(--action-danger);">❌ ${data.detail}</span>`;
+                        } else status.innerHTML = `<span style="color: var(--action-danger);">❌ ${esc(data.detail)}</span>`;
                     } catch(err) { status.textContent = "Ошибка сети"; }
                     btn.disabled = false; btn.textContent = "🚀 Запустить процесс";
                 });
@@ -2166,19 +2203,19 @@
                     bansList.innerHTML = '<li style="color:green">✅ Чист</li>';
                 } else {
                     bansList.innerHTML = data.active_bans.map(b => 
-                        `<li><b>${b.type}</b> на /${b.board_id}/ (до ${new Date(b.expires_at * 1000).toLocaleString()})</li>`
+                        `<li><b>${esc(b.type)}</b> на /${esc(b.board_id)}/ (до ${esc(new Date(b.expires_at * 1000).toLocaleString())})</li>`
                     ).join('');
                 }
 
                 const boardsDiv = document.getElementById('ui-boards-list');
                 boardsDiv.innerHTML = data.boards.map(b => 
-                    `<span style="background:#333; color:white; padding:2px 6px; border-radius:4px; border:1px solid #555;">/${b.board_id}/: ${b.status}</span>`
+                    `<span style="background:#333; color:white; padding:2px 6px; border-radius:4px; border:1px solid #555;">/${esc(b.board_id)}/: ${esc(b.status)}</span>`
                 ).join('');
 
                 const postsDiv = document.getElementById('ui-posts-list');
                 postsDiv.innerHTML = data.last_posts.map(p => {
                     const txt = p.content.text ? esc(p.content.text.substring(0, 100)) : '[Медиа]';
-                    return `<div style="border-bottom:1px solid #444; padding:2px 0;">[${new Date(p.timestamp*1000).toLocaleTimeString()}] /${p.board_id}/ #${p.id}: ${txt}</div>`;
+                    return `<div style="border-bottom:1px solid #444; padding:2px 0;">[${esc(new Date(p.timestamp*1000).toLocaleTimeString())}] /${esc(p.board_id)}/ #${Number(p.id) || 0}: ${txt}</div>`;
                 }).join('');
 
             } catch (e) {
@@ -2199,7 +2236,7 @@
                 // Рендерим историю (снизу вверх)
                 const historyHtml = posts.reverse().map(p => 
                     `<div style="border-bottom:1px solid #333; padding:4px 0; font-family:monospace; font-size:12px; color:#aaa;">
-                        [HISTORY ${p.time}] <span style="color:orange">/${p.board}/</span> 
+                        [HISTORY ${esc(p.time)}] <span style="color:orange">/${esc(p.board)}/</span> 
                         #${esc(p.id)} (ID: ${esc(p.author)}): ${esc(p.text)}
                     </div>`
                 ).join('');

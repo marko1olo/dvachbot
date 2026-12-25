@@ -253,10 +253,9 @@ async def market_event_generator():
 
             # Пуш-уведомления об обновлении черного рынка в ЛС активным юзерам
             try:
+                from common.task_manager import spawn_task
                 from event_push_engine import push_market_event
                 b_bot = None
-                for bid, bots_dict in [(b, None) for b in BOARDS]:
-                    pass
                 # Берём бота для /b/ или первого доступного
                 try:
                     from shared_state import GLOBAL_BOTS
@@ -272,7 +271,7 @@ async def market_event_generator():
                                 board_bot = _GB.get(push_board_id) or b_bot
                             except Exception:
                                 board_bot = b_bot
-                            asyncio.create_task(push_market_event(
+                            spawn_task(push_market_event(
                                 bot=board_bot,
                                 board_id=push_board_id,
                                 event_text=event_text,

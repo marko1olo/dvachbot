@@ -57,6 +57,7 @@ SOFT_RESTART_RSS_BYTES = SOFT_RESTART_RSS_GB * 1024 * 1024 * 1024
 RSS_HIGH_CONSECUTIVE_POLLS = max(1, int(os.environ.get("BOT_WATCHDOG_RSS_CONSECUTIVE_POLLS", "3")))
 SCHEDULED_RESTART_HOUR_UTC = int(os.environ.get("BOT_WATCHDOG_SCHEDULED_RESTART_HOUR_UTC", "5"))
 SOFT_RESTART_GRACE_SEC = float(os.environ.get("BOT_WATCHDOG_SOFT_RESTART_GRACE_SEC", "140"))
+CONTROLLED_STOP_GRACE_SEC = float(os.environ.get("BOT_WATCHDOG_STOP_GRACE_SEC", "930"))
 HEALTH_URL = os.environ.get("BOT_HEALTH_URL", "http://127.0.0.1:8080")
 HEALTH_TIMEOUT_SEC = float(os.environ.get("BOT_WATCHDOG_HEALTH_TIMEOUT_SEC", "8"))
 HEALTH_FAIL_LIMIT = int(os.environ.get("BOT_WATCHDOG_HEALTH_FAIL_LIMIT", "4"))
@@ -213,6 +214,8 @@ def _is_bot_process(pid: int) -> bool:
             return False
         p = psutil.Process(pid)
         cmd = " ".join(p.cmdline()).lower()
+        if "site_tgach" in cmd or "uvicorn" in cmd:
+            return False
         return "python" in p.name().lower() and "main.py" in cmd
     except Exception:
         return False
@@ -226,8 +229,11 @@ def _locked_live_bot_pid() -> int | None:
         import psutil
         for p in psutil.process_iter(['pid', 'name', 'cmdline']):
             try:
-                if p.info['pid'] == os.getpid(): continue
+                if p.info['pid'] == os.getpid():
+                    continue
                 cmd = " ".join(p.info.get('cmdline') or []).lower()
+                if "site_tgach" in cmd or "uvicorn" in cmd:
+                    continue
                 if "python" in (p.info.get('name') or '').lower() and "main.py" in cmd and "dvachbot" in cmd:
                     return p.info['pid']
             except Exception:
@@ -349,12 +355,18 @@ def _kill_pid_tree(pid: int, reason: str) -> None:
         return
     log(f"Killing process tree pid={pid}; reason={reason}")
     if os.name == "nt":
-        subprocess.run(
-            ["taskkill", "/PID", str(pid), "/T", "/F"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=15,
+            )
+        except subprocess.TimeoutExpired:
+            log(f"taskkill timed out after 15s for pid={pid}")
+        except OSError as exc:
+            log(f"taskkill failed for pid={pid}: {exc}")
     else:
         try:
             import psutil
@@ -438,6 +450,16 @@ def _clear_stale_heartbeat(context: str = "") -> None:
             pass
 
 
+def _resolve_bot_python_exe() -> str:
+    venv_win = ROOT / "venv" / "Scripts" / "python.exe"
+    if venv_win.is_file():
+        return str(venv_win)
+    venv_posix = ROOT / "venv" / "bin" / "python"
+    if venv_posix.is_file():
+        return str(venv_posix)
+    return sys.executable
+
+
 def _start_child() -> subprocess.Popen:
     _clear_restart_request("before child start")
     _clear_stale_heartbeat("before child start")
@@ -450,8 +472,13 @@ def _start_child() -> subprocess.Popen:
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
-    python_exe = getattr(sys, "_base_executable", sys.executable)
-    if sys.prefix != getattr(sys, "base_prefix", sys.prefix):
+    python_exe = _resolve_bot_python_exe()
+    venv_scripts = Path(python_exe).parent
+    venv_dir = venv_scripts.parent
+    if (venv_dir / "pyvenv.cfg").is_file():
+        env["VIRTUAL_ENV"] = str(venv_dir)
+        env["PATH"] = str(venv_scripts) + os.pathsep + env.get("PATH", "")
+    elif sys.prefix != getattr(sys, "base_prefix", sys.prefix):
         env["VIRTUAL_ENV"] = sys.prefix
         scripts_dir = str(Path(sys.prefix) / "Scripts")
         env["PATH"] = scripts_dir + os.pathsep + env.get("PATH", "")
@@ -503,7 +530,7 @@ def _start_child() -> subprocess.Popen:
     )
     pump_thread.start()
     child._pump_thread = pump_thread  # type: ignore[attr-defined]
-    log(f"Started bot child pid={child.pid}")
+    log(f"Started bot child pid={child.pid} python={python_exe}")
     return child
 
 
@@ -595,6 +622,7 @@ def _monitor_child(child: subprocess.Popen) -> bool:
     last_heartbeat_notice = 0.0
     last_scheduled_restart_date: str | None = None
     soft_restart_requested_at: float | None = None
+    active_grace_sec: float = SOFT_RESTART_GRACE_SEC
     known_child_pids: set[int] = {child.pid}
     try:
         while True:
@@ -671,8 +699,9 @@ def _monitor_child(child: subprocess.Popen) -> bool:
             stdout_age = _file_age_sec(STDOUT_LOG)
             runtime_age = _file_age_sec(LOG_DIR / "bot_runtime.log")
 
-            # Detect child-initiated or external graceful drain restart
+            # Detect child-initiated or external graceful drain restart / controlled stop
             if soft_restart_requested_at is None:
+                stop_requested = _stop_requested()
                 heartbeat = _read_heartbeat()
                 is_child_draining = bool(
                     heartbeat
@@ -681,24 +710,36 @@ def _monitor_child(child: subprocess.Popen) -> bool:
                     and (heartbeat.get("drain_shutdown_requested") or heartbeat.get("is_shutting_down"))
                 )
                 restart_requested = _is_restart_requested(child_start_time=start_time)
-                if restart_requested or is_child_draining:
+                if stop_requested or restart_requested or is_child_draining:
                     soft_restart_requested_at = time.time()
-                    reason = "child drain heartbeat" if is_child_draining else "bot.restart file"
+                    if stop_requested:
+                        active_grace_sec = CONTROLLED_STOP_GRACE_SEC
+                        reason = "bot.stop file"
+                    else:
+                        active_grace_sec = SOFT_RESTART_GRACE_SEC
+                        reason = "child drain heartbeat" if is_child_draining else "bot.restart file"
                     log(
                         f"Detected graceful shutdown/restart ({reason}) for pid={child.pid}; "
-                        f"armed soft restart grace period ({SOFT_RESTART_GRACE_SEC:.0f}s)"
+                        f"armed grace period ({active_grace_sec:.0f}s)"
                     )
+            elif _stop_requested() and active_grace_sec < CONTROLLED_STOP_GRACE_SEC:
+                active_grace_sec = CONTROLLED_STOP_GRACE_SEC
+                log(
+                    f"Detected bot.stop during graceful drain for pid={child.pid}; "
+                    f"extended grace period to {active_grace_sec:.0f}s"
+                )
 
-            # Check if soft restart was requested and has timed out
+            # Check if soft restart / controlled stop was requested and has timed out
             if soft_restart_requested_at is not None:
-                if time.time() - soft_restart_requested_at >= SOFT_RESTART_GRACE_SEC:
+                if time.time() - soft_restart_requested_at >= active_grace_sec:
+                    stop_active = _stop_requested()
                     log(
-                        f"Soft drain restart grace period ({SOFT_RESTART_GRACE_SEC:.0f}s) expired "
+                        f"Graceful drain timeout ({active_grace_sec:.0f}s) expired "
                         f"for pid={child.pid}. Forcing process kill..."
                     )
-                    _kill_tree(child, "soft_restart_timeout")
+                    _kill_tree(child, "controlled_stop_timeout" if stop_active else "soft_restart_timeout")
                     _close_child_log(child)
-                    return False
+                    return True if stop_active else False
                 try:
                     child.wait(timeout=min(POLL_SEC, 5.0))
                 except subprocess.TimeoutExpired:

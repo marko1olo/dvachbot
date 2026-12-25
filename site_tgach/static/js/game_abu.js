@@ -19,6 +19,7 @@ let frameCount = 0;
 const State = {
     playerHP: 100,
     bossHP: 1000,
+    bossMaxHP: 1000,
     projectiles: [],
     enemyProjectiles: [],
     particles: [],
@@ -405,7 +406,8 @@ function update() {
     if (!isRunning) return;
     ctx.clearRect(0, 0, GAME_WIDTH, GAME_HEIGHT);
     
-    if (State.shake > 0) {
+    const didShake = State.shake > 0;
+    if (didShake) {
         ctx.save();
         ctx.translate((Math.random()-0.5)*State.shake, (Math.random()-0.5)*State.shake);
         State.shake *= 0.9;
@@ -430,7 +432,7 @@ function update() {
     State.particles.forEach(p => { p.update(); p.draw(); });
     State.particles = State.particles.filter(p => p.life > 0);
 
-    if (State.shake > 0) ctx.restore();
+    if (didShake) ctx.restore();
     frameCount++;
     requestAnimationFrame(update);
 }
@@ -441,6 +443,7 @@ function startGame() {
     const r = Math.random();
     State.playerHP = 100;
     State.bossHP = 800 + Math.floor(r * 1200);
+    State.bossMaxHP = State.bossHP;
     State.difficulty.attackRate = 0.015 + (r * 0.02);
     State.difficulty.hammerSpeed = 7 + (r * 5);
     State.projectiles = [];
@@ -472,6 +475,7 @@ function gameOver(win) {
 function updateUI() {
     const b = document.querySelector('#boss-hp-bar .hp-fill');
     const p = document.querySelector('#player-hp-bar .hp-fill');
-    b.style.width = Math.max(0, (State.bossHP / (State.bossHP + 200)) * 100) + '%'; 
-    p.style.width = Math.max(0, State.playerHP) + '%';
+    const maxHp = State.bossMaxHP > 0 ? State.bossMaxHP : 1;
+    b.style.width = Math.max(0, Math.min(100, (State.bossHP / maxHp) * 100)) + '%';
+    p.style.width = Math.max(0, Math.min(100, State.playerHP)) + '%';
 }

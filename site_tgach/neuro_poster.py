@@ -8,6 +8,7 @@ import re
 import httpx
 from openai import AsyncOpenAI
 from common.token_pool import groq_pool, google_pool
+from common.secret_redaction import secret_fingerprint
 from common.text_utils import clean_ai_thinking
 from common.database import (
     create_post,
@@ -240,7 +241,7 @@ class NeuroManager:
                         async with httpx.AsyncClient(
                             proxy=strategy["proxy"],
                             transport=transport,
-                            verify=False,
+                            verify=True,
                             timeout=40.0
                         ) as http_client:
 
@@ -273,7 +274,7 @@ class NeuroManager:
                             or "unauthorized" in err_str.lower()
                             or "invalid api key" in err_str.lower()
                         ) and "413" not in err_str:
-                            logger.warning(f"⚠️ Groq key {api_key[:12]}... is unauthorized (401). Setting 15m cooldown.")
+                            logger.warning(f"⚠️ Groq key {secret_fingerprint(api_key)} is unauthorized (401). Setting 15m cooldown.")
                             groq_pool.penalize_token(api_key, 900.0)
                             break
 
@@ -283,42 +284,53 @@ class NeuroManager:
         gemini_keys = google_pool.get_all_active_tokens()
         if gemini_keys:
             gemini_models = ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.5-flash"]
+            g_strategies = ([{"proxy": PROXY_URL, "name": "Proxy"}, {"proxy": None, "name": "Direct"}] if PROXY_URL else [{"proxy": None, "name": "Direct"}])
             for g_key in gemini_keys[:5]:
                 for g_model in gemini_models:
-                    try:
-                        await _throttle_poster_provider("gemini", min_interval=2.5)
-                        async with httpx.AsyncClient(verify=False, timeout=25.0) as http_client:
-                            async with AsyncOpenAI(
-                                api_key=g_key,
-                                base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
-                                http_client=http_client,
-                                max_retries=0
-                            ) as g_client:
-                                completion = await _execute_completion(g_client, g_model, messages, max_tokens, temperature)
-                                if completion.choices and len(completion.choices) > 0 and completion.choices[0].message is not None:
-                                    raw_content = completion.choices[0].message.content
-                                    if raw_content:
-                                        content = clean_ai_thinking(raw_content).strip()
-                                        if content:
-                                            logger.info(f"✅ Neuro-poster success via Gemini ({g_model})")
-                                            return content
-                                        else:
-                                            logger.warning(f"⚠️ Gemini model {g_model} returned empty text after stripping thinking.")
-                    except Exception as g_err:
-                        err_str = str(g_err).lower()
-                        if "429" in err_str or "rate limit" in err_str or "quota" in err_str:
-                            google_pool.penalize_token(g_key, 120.0, model=g_model)
+                    key_exhausted = False
+                    for g_strat in g_strategies:
+                        try:
+                            await _throttle_poster_provider("gemini", min_interval=2.5)
+                            async with httpx.AsyncClient(proxy=g_strat["proxy"], verify=True, timeout=25.0) as http_client:
+                                async with AsyncOpenAI(
+                                    api_key=g_key,
+                                    base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+                                    http_client=http_client,
+                                    max_retries=0
+                                ) as g_client:
+                                    completion = await _execute_completion(g_client, g_model, messages, max_tokens, temperature)
+                                    if completion.choices and len(completion.choices) > 0 and completion.choices[0].message is not None:
+                                        raw_content = completion.choices[0].message.content
+                                        if raw_content:
+                                            content = clean_ai_thinking(raw_content).strip()
+                                            if content:
+                                                logger.info(f"✅ Neuro-poster success via Gemini ({g_model})")
+                                                return content
+                                            else:
+                                                logger.warning(f"⚠️ Gemini model {g_model} returned empty text after stripping thinking.")
+                                    break
+                        except Exception as g_err:
+                            err_str = str(g_err).lower()
+                            if "429" in err_str or "rate limit" in err_str or "quota" in err_str:
+                                google_pool.penalize_token(g_key, 120.0, model=g_model)
+                                await asyncio.sleep(0.01 if os.environ.get("PYTEST_CURRENT_TEST") else 2.5)
+                                logger.warning(f"⚠️ Gemini key rate limited (429) for {g_model}. Switching key.")
+                                key_exhausted = True
+                                break
+                            elif "401" in err_str or "403" in err_str:
+                                google_pool.ban_token(g_key)
+                                await asyncio.sleep(0.01 if os.environ.get("PYTEST_CURRENT_TEST") else 2.5)
+                                logger.warning(f"⚠️ Gemini key {secret_fingerprint(g_key)} banned for {g_model}. Switching key.")
+                                key_exhausted = True
+                                break
+                            if g_strat["proxy"] is not None:
+                                logger.warning(f"⚠️ Gemini fallback proxy failed ({g_model}), trying Direct...")
+                                continue
                             await asyncio.sleep(0.01 if os.environ.get("PYTEST_CURRENT_TEST") else 2.5)
-                            logger.warning(f"⚠️ Gemini key rate limited (429) for {g_model}. Switching key.")
+                            logger.warning(f"⚠️ Gemini fallback failed for {g_model}: {g_err}")
                             break
-                        elif "401" in err_str or "403" in err_str:
-                            google_pool.ban_token(g_key)
-                            await asyncio.sleep(0.01 if os.environ.get("PYTEST_CURRENT_TEST") else 2.5)
-                            logger.warning(f"⚠️ Gemini key banned for {g_model}. Switching key.")
-                            break
-                        await asyncio.sleep(0.01 if os.environ.get("PYTEST_CURRENT_TEST") else 2.5)
-                        logger.warning(f"⚠️ Gemini fallback failed for {g_model}: {g_err}")
-                        continue
+                    if key_exhausted:
+                        break
 
         logger.error("❌ Groq & Gemini: All attempts failed.")
         return None

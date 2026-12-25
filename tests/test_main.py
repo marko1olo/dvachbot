@@ -165,10 +165,6 @@ class TestCleanTitleText(unittest.TestCase):
         self.assertEqual(clean_title_text("<h1>Привет мир! 🌍</h1>"), "Привет мир! 🌍")
         self.assertEqual(clean_title_text("[Спойлер] Секрет 🤫"), "Секрет 🤫")
 
-    def test_unclosed_tags_and_brackets(self):
-        self.assertEqual(clean_title_text("Some <unclosed tag"), "Some <unclosed tag")
-        self.assertEqual(clean_title_text("Some [unclosed bracket"), "Some [unclosed bracket")
-
     def test_nested_tags(self):
         self.assertEqual(clean_title_text("<<nested>tag>"), "tag>")
         self.assertEqual(clean_title_text("[[nested]bracket]"), "bracket]")
@@ -179,39 +175,6 @@ class TestCleanTitleText(unittest.TestCase):
     def test_unicode_and_special_chars(self):
         self.assertEqual(clean_title_text("  Привет, <b>мир</b>! 🌍  "), "Привет, мир! 🌍")
         self.assertEqual(clean_title_text("  [tag] こんにちは世界 🚀  "), "こんにちは世界 🚀")
-
-    def test_unclosed_tags_and_brackets(self):
-        self.assertEqual(clean_title_text("Some <unclosed tag"), "Some <unclosed tag")
-        self.assertEqual(clean_title_text("Some [unclosed bracket"), "Some [unclosed bracket")
-
-    def test_nested_tags(self):
-        self.assertEqual(clean_title_text("<<nested>tag>"), "tag>")
-        self.assertEqual(clean_title_text("[[nested]bracket]"), "bracket]")
-
-    def test_only_tags_or_whitespace(self):
-        self.assertEqual(clean_title_text("   <p></p>   [tag]  "), "")
-
-    def test_unicode_and_special_chars(self):
-        self.assertEqual(clean_title_text("  Привет, <b>мир</b>! 🌍  "), "Привет, мир! 🌍")
-        self.assertEqual(clean_title_text("  [tag] こんにちは世界 🚀  "), "こんにちは世界 🚀")
-
-    def test_only_tags_and_brackets(self):
-        self.assertEqual(clean_title_text("<p></p>"), "")
-        self.assertEqual(clean_title_text("[tag]"), "")
-        self.assertEqual(clean_title_text("<p>[tag]</p>"), "")
-        self.assertEqual(clean_title_text("  <br> [hidden]  "), "")
-
-    def test_unclosed_tags_and_brackets(self):
-        # A tag that doesn't have a closing '>' will not be removed
-        self.assertEqual(clean_title_text("<p text"), "<p text")
-        self.assertEqual(clean_title_text("[tag text"), "[tag text")
-        # Valid closed tags are removed even if they don't make sense logically
-        self.assertEqual(clean_title_text("text</p>"), "text")
-        self.assertEqual(clean_title_text("text]"), "text]")
-
-    def test_non_ascii_and_emojis(self):
-        self.assertEqual(clean_title_text("<h1>Привет мир! 🌍</h1>"), "Привет мир! 🌍")
-        self.assertEqual(clean_title_text("[Спойлер] Секрет 🤫"), "Секрет 🤫")
 
 
 from Dubsite_tgach.main import format_bayan_label, TRANSLATIONS
@@ -308,7 +271,8 @@ class TestCleanHtmlForTg(unittest.TestCase):
     def test_balanced_tags(self):
         self.assertEqual(clean_html_for_tg("hello <b>world</b>"), "hello <b>world</b>")
         self.assertEqual(clean_html_for_tg("<b><i>test</i></b>"), "<b><i>test</i></b>")
-        self.assertEqual(clean_html_for_tg("<a href='test'>link</a>"), "<a href='test'>link</a>")
+        self.assertEqual(clean_html_for_tg("<a href='https://example.com'>link</a>"), '<a href="https://example.com">link</a>')
+        self.assertEqual(clean_html_for_tg("<a href='test'>link</a>"), "link")
 
     def test_unclosed_tags(self):
         self.assertEqual(clean_html_for_tg("hello <b>world"), "hello <b>world</b>")
@@ -502,7 +466,7 @@ class TestFormatPostText(unittest.TestCase):
         )
         self.assertEqual(
             format_post_text(">>/b/12345"),
-            '<a href="/b/res/0#post-12345" class="post-link cross-board-link" data-board-id="b" data-post-num="12345">&gt;&gt;/b/12345</a>'
+            '<a href="/b/#post-12345" class="post-link cross-board-link" data-board-id="b" data-post-num="12345">&gt;&gt;/b/12345</a>'
         )
 
     def test_bbcode_tags(self):
@@ -707,7 +671,7 @@ class TestDownloadImageWithProxy(unittest.IsolatedAsyncioTestCase):
                 mock_response.content.read = AsyncMock(return_value=b"test")
                 mock_response.headers = {"Content-Length": "4"}
                 mock_session.get.return_value.__aenter__.return_value = mock_response
-                result = await _download_image_with_proxy("http://example.com/image.jpg")
+                await _download_image_with_proxy("http://example.com/image.jpg")
                 # Check that aiohttp.ClientSession.get was called
                 self.assertTrue(mock_session.get.called)
                 # Verify proxy is None

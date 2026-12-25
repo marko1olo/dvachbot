@@ -25,6 +25,7 @@ import tempfile
 import threading
 import time
 import wave
+import weakref
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -61,10 +62,16 @@ PIPER_MODEL_CANDIDATES: Tuple[Tuple[str, float], ...] = (
     ("ru_RU-dmitri-medium.onnx", 0.79),
 )
 PIPER_SYNTH_TIMEOUT = 15.0
+PIPER_LOCK_WAIT_TIMEOUT = 0.45
 PIPER_VOLUME = 0.90
 _PIPER_VOICES: Dict[str, Any] = {}
 _PIPER_LOAD_LOCK = threading.Lock()
 _PIPER_SYNTH_LOCK = threading.Lock()
+_PIPER_IMPORT_WARNED = False
+
+
+class _PiperBusyError(RuntimeError):
+    """Raised when _PIPER_SYNTH_LOCK is still held by an active/timed-out synthesis."""
 
 # Cache format version prefix (bump whenever voice synthesis backend or pitch changes)
 TTS_CACHE_VERSION = "v2_male_"
@@ -232,8 +239,25 @@ CYBERCHAD_PRESETS: Dict[str, CyberchadPreset] = {
 DEFAULT_VOICE = "ru-RU-DmitryNeural"
 CYBERCHAD_FFMPEG_FILTER = CYBERCHAD_PRESETS["classic"].ffmpeg_filter
 
-# Concurrency semaphore: allows up to 2 concurrent synthesis pipelines without socket congestion
-_TTS_SEMAPHORE = asyncio.Semaphore(2)
+# Concurrency semaphore: allows up to 2 concurrent synthesis pipelines without socket congestion (loop-aware)
+_TTS_SEMAPHORES: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = weakref.WeakKeyDictionary()
+_FALLBACK_TTS_SEMAPHORE = asyncio.Semaphore(2)
+_TTS_SEMAPHORE = _FALLBACK_TTS_SEMAPHORE
+
+
+def _get_tts_semaphore() -> asyncio.Semaphore:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return _FALLBACK_TTS_SEMAPHORE
+    try:
+        sem = _TTS_SEMAPHORES.get(loop)
+        if sem is None:
+            sem = asyncio.Semaphore(2)
+            _TTS_SEMAPHORES[loop] = sem
+        return sem
+    except TypeError:
+        return _FALLBACK_TTS_SEMAPHORE
 
 # Timeout budget constants: every Edge-TTS attempt timeout strictly exceeds connect_timeout
 # so slow-but-healthy TLS/WebSocket handshakes (and William/Brian multilingual clusters) complete.
@@ -252,8 +276,27 @@ _edge_tts_cooldown_until: float = 0.0
 # AUDIO CACHE (Memory LRU + Persistent Disk Cache)
 # ==============================================================================
 _MAX_MEMORY_CACHE = 128
+_MAX_DISK_CACHE_FILES = 200
+_MAX_DISK_CACHE_BYTES = 50 * 1024 * 1024  # 50 MB
 _AUDIO_MEMORY_CACHE: collections.OrderedDict[str, bytes] = collections.OrderedDict()
-_CACHE_LOCK = asyncio.Lock()
+_CACHE_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
+_FALLBACK_CACHE_LOCK = asyncio.Lock()
+_CACHE_LOCK = _FALLBACK_CACHE_LOCK
+
+
+def _get_cache_lock() -> asyncio.Lock:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return _FALLBACK_CACHE_LOCK
+    try:
+        lock = _CACHE_LOCKS.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            _CACHE_LOCKS[loop] = lock
+        return lock
+    except TypeError:
+        return _FALLBACK_CACHE_LOCK
 
 
 def _get_cache_dir() -> str:
@@ -298,15 +341,27 @@ def _available_piper_models() -> List[Tuple[str, str, float]]:
     return found
 
 
+def _check_piper_import() -> bool:
+    """Checks piper_tts importability, logging a WARNING once on missing venv/deps."""
+    global _PIPER_IMPORT_WARNED
+    try:
+        import piper_tts  # noqa: F401
+        return True
+    except Exception as imp_err:
+        if not _PIPER_IMPORT_WARNED:
+            _PIPER_IMPORT_WARNED = True
+            logger.warning(
+                f"⚠️ [TTS] piper_tts/onnxruntime unavailable ({type(imp_err).__name__}: {imp_err}). "
+                "Falling back to Edge-TTS/gTTS."
+            )
+        return False
+
+
 def is_piper_available() -> bool:
     """Returns True when piper_tts is importable and at least one male ONNX model is present."""
     if not _available_piper_models():
         return False
-    try:
-        import piper_tts  # noqa: F401
-        return True
-    except Exception:
-        return False
+    return _check_piper_import()
 
 
 def _load_piper_voice(model_path: str) -> Any:
@@ -344,14 +399,18 @@ def build_piper_ffmpeg_filter(preset: CyberchadPreset, model_pitch_mult: float =
 
 
 def _synthesize_piper_wav_sync(text: str, model_path: str) -> bytes:
-    """Synchronously synthesizes WAV bytes with a cached PiperVoice (serialized for espeak-ng safety)."""
+    """Synchronously synthesizes WAV bytes with a cached PiperVoice (bounded lock wait for espeak-ng safety)."""
     from piper_tts import SynthesisConfig
     voice = _load_piper_voice(model_path)
     buf = io.BytesIO()
     syn_cfg = SynthesisConfig(normalize_audio=True, volume=PIPER_VOLUME)
-    with _PIPER_SYNTH_LOCK:
+    if not _PIPER_SYNTH_LOCK.acquire(timeout=PIPER_LOCK_WAIT_TIMEOUT):
+        raise _PiperBusyError(f"Piper synth lock busy for >{PIPER_LOCK_WAIT_TIMEOUT:.2f}s")
+    try:
         with wave.open(buf, "wb") as wf:
             voice.synthesize_wav(text, wf, syn_config=syn_cfg)
+    finally:
+        _PIPER_SYNTH_LOCK.release()
     return buf.getvalue()
 
 
@@ -405,10 +464,11 @@ async def _try_piper_synthesis(
     models = _available_piper_models()
     if not models:
         return None
-    try:
-        import piper_tts  # noqa: F401
-    except Exception as imp_err:
-        logger.debug(f"[TTS] piper_tts unavailable: {imp_err}")
+    if not _check_piper_import():
+        return None
+
+    if _PIPER_SYNTH_LOCK.locked():
+        logger.warning("⚠️ [TTS] Piper synth lock is currently held (previous call active/timed out); skipping Piper.")
         return None
 
     per_model_timeout = min(timeout, PIPER_SYNTH_TIMEOUT)
@@ -450,9 +510,18 @@ async def _try_piper_synthesis(
                 logger.warning(
                     f"⚠️ [TTS] FFmpeg unavailable to pitch-shift Piper model {fname}; trying next backend."
                 )
+        except _PiperBusyError as busy_err:
+            logger.warning(f"⚠️ [TTS] {busy_err}; skipping remaining Piper models.")
+            break
+        except (asyncio.TimeoutError, TimeoutError) as timeout_err:
+            logger.warning(f"⚠️ [TTS] Piper model {fname} timed out ({type(timeout_err).__name__}); skipping remaining Piper models to avoid lock pileup.")
+            break
         except Exception as piper_err:
             err_desc = f"{type(piper_err).__name__}: {piper_err}" if str(piper_err).strip() else type(piper_err).__name__
             logger.warning(f"⚠️ [TTS] Piper model {fname} failed ({err_desc}), trying next model/backend...")
+            if _PIPER_SYNTH_LOCK.locked():
+                logger.warning("⚠️ [TTS] Piper synth lock still held after error; skipping remaining Piper models.")
+                break
     return None
 
 
@@ -469,12 +538,55 @@ def _compute_cache_key(
     return hashlib.md5(raw).hexdigest()
 
 
+def _prune_disk_cache_sync(
+    cache_dir: str,
+    max_files: int = _MAX_DISK_CACHE_FILES,
+    max_bytes: int = _MAX_DISK_CACHE_BYTES,
+) -> int:
+    """Evicts oldest cached .ogg files until count <= max_files and total size <= max_bytes."""
+    if not os.path.isdir(cache_dir):
+        return 0
+    entries: List[Tuple[float, int, str]] = []
+    total_bytes = 0
+    try:
+        with os.scandir(cache_dir) as it:
+            for entry in it:
+                if not entry.name.endswith(".ogg"):
+                    continue
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
+                entries.append((st.st_mtime, st.st_size, entry.path))
+                total_bytes += st.st_size
+    except OSError:
+        return 0
+
+    if len(entries) <= max_files and total_bytes <= max_bytes:
+        return 0
+
+    entries.sort(key=lambda item: item[0])
+    removed = 0
+    remaining = len(entries)
+    for _, size, path in entries:
+        if remaining <= max_files and total_bytes <= max_bytes:
+            break
+        try:
+            os.remove(path)
+            removed += 1
+            remaining -= 1
+            total_bytes -= size
+        except OSError:
+            continue
+    return removed
+
+
 async def get_cached_audio(cache_key: str) -> Optional[bytes]:
     """Retrieves cached voice audio from memory LRU or persistent disk."""
     in_test_env = bool(os.environ.get("PYTEST_CURRENT_TEST"))
     min_cache_size = 1 if in_test_env else 1000
 
-    async with _CACHE_LOCK:
+    async with _get_cache_lock():
         # Check Memory LRU
         if cache_key in _AUDIO_MEMORY_CACHE:
             _AUDIO_MEMORY_CACHE.move_to_end(cache_key)
@@ -497,21 +609,22 @@ async def get_cached_audio(cache_key: str) -> Optional[bytes]:
 
 
 async def put_cached_audio(cache_key: str, audio_bytes: bytes) -> None:
-    """Stores voice audio in memory LRU and persistent disk cache."""
+    """Stores voice audio in memory LRU and persistent disk cache with lazy eviction."""
     in_test_env = bool(os.environ.get("PYTEST_CURRENT_TEST"))
     min_cache_size = 1 if in_test_env else 1000
 
     if not audio_bytes or len(audio_bytes) < min_cache_size:
         return
 
-    async with _CACHE_LOCK:
+    async with _get_cache_lock():
         # Update Memory LRU
         _AUDIO_MEMORY_CACHE[cache_key] = audio_bytes
         if len(_AUDIO_MEMORY_CACHE) > _MAX_MEMORY_CACHE:
             _AUDIO_MEMORY_CACHE.popitem(last=False)
 
         # Update Disk Cache
-        disk_path = os.path.join(_get_cache_dir(), f"{cache_key}.ogg")
+        cache_dir = _get_cache_dir()
+        disk_path = os.path.join(cache_dir, f"{cache_key}.ogg")
         tmp_disk = f"{disk_path}.tmp"
         try:
             loop = asyncio.get_running_loop()
@@ -519,6 +632,7 @@ async def put_cached_audio(cache_key: str, audio_bytes: bytes) -> None:
                 with open(tmp_disk, "wb") as f:
                     f.write(audio_bytes)
                 os.replace(tmp_disk, disk_path)
+                _prune_disk_cache_sync(cache_dir)
             await loop.run_in_executor(None, _write)
         except Exception as e:
             logger.debug(f"[TTS Cache] Failed writing disk cache {cache_key}: {e}")
@@ -630,6 +744,8 @@ def clean_tts_text(text: str) -> str:
         clean,
         flags=re.IGNORECASE
     )
+    # Strip VK/TG [id123|Name] & [club123|Name] mentions BEFORE stripping square brackets
+    clean = re.sub(r'\[(?:id|club)\d+\|[^\]]+\]', ' ', clean)
     clean = re.sub(r'[{}\[\]"]', ' ', clean)
 
     # Standard cleanup: HTML tags and URLs
@@ -660,7 +776,6 @@ def clean_tts_text(text: str) -> str:
         "как ии",
         "телефон доверия",
         "горячая линия психологической",
-        "горячая линия",
         "совершения самоубийства",
         "причинении себе вреда",
         "обратитесь за помощью к специалистам",
@@ -668,8 +783,6 @@ def clean_tts_text(text: str) -> str:
         "ненормативную лексику",
         "нецензурную лексику",
         "матерную лексику",
-        "оскорблений",
-        "оскорбления",
         "правилами безопасности",
         "правила безопасности",
         "правил безопасности",
@@ -699,7 +812,6 @@ def clean_tts_text(text: str) -> str:
     # Markdown formatting cleanup and post references
     clean = re.sub(r'```.*?```', ' ', clean, flags=re.DOTALL)
     clean = re.sub(r'`[^`]+`', ' ', clean)
-    clean = re.sub(r'\[(?:id|club)\d+\|[^\]]+\]', ' ', clean)
     clean = re.sub(r'>>\d+', ' ', clean)
     clean = re.sub(r'#\d+', ' ', clean)
     clean = re.sub(r'[*_~>`]', ' ', clean)
@@ -871,7 +983,7 @@ async def synthesize_cyberchad_voice_with_meta(
         import edge_tts
         edge_ok = False
         last_err: Optional[Exception] = None
-        async with _TTS_SEMAPHORE:
+        async with _get_tts_semaphore():
             for attempt_idx, (cand_voice, rate_cfg, pitch_cfg, attempt_timeout) in enumerate(attempts_cfg, start=1):
                 try:
                     if os.path.exists(raw_mp3):

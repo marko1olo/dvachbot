@@ -861,6 +861,75 @@ MAX_MIMIC_PAID_REACTIONS_PER_DAY = 3
 MAX_MIMIC_SHEKELS_PER_DAY = 750
 
 
+def _extract_caption_html(msg: Any) -> str:
+    """Safely extracts caption HTML on aiogram 3.x without pulling unrelated text."""
+    cap_plain = getattr(msg, 'caption', None)
+    if isinstance(cap_plain, str) and cap_plain:
+        html_val = getattr(msg, 'html_text', None)
+        if isinstance(html_val, str) and html_val:
+            return html_val
+        return cap_plain
+    return ""
+
+
+def _resolve_interactive_bot(effective_board_id: str | None = None) -> Optional[Bot]:
+    """Resolves a live interactive bot via GLOBAL_BOTS or global_bot_pool.get_main_bot()."""
+    try:
+        from shared_state import GLOBAL_BOTS
+        if effective_board_id and isinstance(GLOBAL_BOTS, dict):
+            board_bot = GLOBAL_BOTS.get(effective_board_id)
+            if board_bot is not None:
+                return board_bot
+    except Exception:
+        pass
+    try:
+        from common.bot_pool import global_bot_pool
+        if global_bot_pool is not None and hasattr(global_bot_pool, 'get_main_bot'):
+            main_bot = global_bot_pool.get_main_bot()
+            if main_bot is not None:
+                return main_bot
+    except Exception:
+        pass
+    try:
+        from shared_state import GLOBAL_BOTS
+        if isinstance(GLOBAL_BOTS, dict):
+            return GLOBAL_BOTS.get('b') or next((b for b in GLOBAL_BOTS.values() if b is not None), None)
+    except Exception:
+        pass
+    return None
+
+
+def _prune_daily_mimic_author_rewards(now_ts: float, max_entries: int = 2000) -> None:
+    """Removes authors whose mimic reward timestamps are older than 24h and bounds dict size."""
+    expired_uids = [
+        uid for uid, ts_list in list(_daily_mimic_author_rewards.items())
+        if not ts_list or all((now_ts - t) >= 86400.0 for t in ts_list)
+    ]
+    for uid in expired_uids:
+        _daily_mimic_author_rewards.pop(uid, None)
+    if len(_daily_mimic_author_rewards) > max_entries:
+        excess = len(_daily_mimic_author_rewards) - max_entries
+        oldest_uids = sorted(
+            _daily_mimic_author_rewards.items(),
+            key=lambda kv: max(kv[1]) if kv[1] else 0.0,
+        )[:excess]
+        for uid, _ in oldest_uids:
+            _daily_mimic_author_rewards.pop(uid, None)
+
+
+def _pick_active_media_group_key(base_key: str) -> str:
+    """Returns base_key unless already processing/sent; otherwise picks an overflow ':late:<n>' key."""
+    key = base_key
+    suffix = 1
+    while (
+        key in sent_media_groups
+        or (current_media_groups.get(key) is not None and current_media_groups[key].get('status') == 'processing')
+    ):
+        key = f"{base_key}:late:{suffix}"
+        suffix += 1
+    return key
+
+
 async def send_author_reaction_notification(
     author_id: int,
     notify_text: str,
@@ -871,7 +940,7 @@ async def send_author_reaction_notification(
     Sends a reaction notification to the post author.
     1. Tries sending with reply_to_message_id if provided.
     2. If TelegramBadRequest occurs (e.g. message not found in user's DM chat), immediately falls back to plain message.
-    3. If the primary bot cannot message the user (bot blocked or user hasn't started this bot), iterates fallback bots from global_bot_pool.
+    3. If the primary bot cannot message the user (bot blocked or user hasn't started this bot), iterates interactive fallback bots (skipping upload-only workers).
     """
     if not author_id or not notify_text:
         return False
@@ -883,19 +952,27 @@ async def send_author_reaction_notification(
     try:
         from common.bot_pool import global_bot_pool
         if global_bot_pool:
+            is_upload_fn = getattr(global_bot_pool, "is_upload_only_bot", None)
             main_bot = global_bot_pool.get_main_bot()
             if main_bot and main_bot not in bots_to_try:
-                bots_to_try.append(main_bot)
+                if not (callable(is_upload_fn) and is_upload_fn(main_bot)):
+                    bots_to_try.append(main_bot)
             for b in getattr(global_bot_pool, "all_bots", []):
-                if b not in bots_to_try:
+                if b and b not in bots_to_try:
+                    if callable(is_upload_fn) and is_upload_fn(b):
+                        continue
                     bots_to_try.append(b)
     except Exception as e:
         logger.debug(f"[send_author_reaction_notification] could not resolve bot pool: {e}")
 
     try:
         import __main__ as main_mod
+        from common.bot_pool import global_bot_pool as _gbp
+        _is_upload_fn = getattr(_gbp, "is_upload_only_bot", None) if _gbp else None
         for b in getattr(main_mod, "GLOBAL_BOTS", {}).values():
             if b and b not in bots_to_try:
+                if callable(_is_upload_fn) and _is_upload_fn(b):
+                    continue
                 bots_to_try.append(b)
     except Exception as e:
         logger.debug(f"[send_author_reaction_notification] could not resolve GLOBAL_BOTS: {e}")
@@ -1185,7 +1262,7 @@ async def handle_message_reaction(
                                 """
                                 SELECT description FROM UserTransactions
                                 WHERE user_id = ?
-                                  AND category IN ('reaction_bonus', 'reaction_penalty')
+                                  AND category IN ('reaction_bonus', 'reaction_penalty', 'reaction_mimicry_bonus', 'reaction_mimicry_penalty')
                                   AND description LIKE ?
                                 LIMIT 1
                                 """,
@@ -1555,6 +1632,7 @@ async def apply_mimic_reaction_to_post(
         is_neg = any(em in NEGATIVE_REACTIONS or em in CLOWN_REACTION or em in INSULT_REACTIONS for em in clean_emojis)
         now_ts = time.time()
         async with _daily_mimic_reward_lock:
+            _prune_daily_mimic_author_rewards(now_ts)
             past_rewards = _daily_mimic_author_rewards.get(author_id, [])
             cleaned_rewards = [t for t in past_rewards if (now_ts - t) < 86400.0]
             if is_pos and len(cleaned_rewards) < MAX_MIMIC_PAID_REACTIONS_PER_DAY:
@@ -1616,11 +1694,7 @@ async def apply_mimic_reaction_to_post(
     if current_positive_count >= best_threshold and not is_already_best:
         resolved_bot = bot_instance
         if not resolved_bot:
-            try:
-                from common.bot_pool import global_bot_pool
-                resolved_bot = global_bot_pool.get_bot(effective_board_id) if hasattr(global_bot_pool, 'get_bot') else None
-            except Exception:
-                pass
+            resolved_bot = _resolve_interactive_bot(effective_board_id)
         if resolved_bot:
             try:
                 from news_channel_publisher import publish_to_best_channel
@@ -1631,11 +1705,7 @@ async def apply_mimic_reaction_to_post(
     # 3. Trigger delayed edit to update reaction keyboard / message display across Telegram
     resolved_bot = bot_instance
     if not resolved_bot:
-        try:
-            from common.bot_pool import global_bot_pool
-            resolved_bot = global_bot_pool.get_bot(effective_board_id) if hasattr(global_bot_pool, 'get_bot') else None
-        except Exception:
-            pass
+        resolved_bot = _resolve_interactive_bot(effective_board_id)
     if resolved_bot:
         async with pending_edit_lock:
             if post_num in pending_edit_tasks:
@@ -1948,8 +2018,7 @@ def _build_shadow_echo_content(message: Message) -> dict:
                 content['filename'] = fn
             if mt:
                 content['mime_type'] = mt
-        cap_html = getattr(message, 'caption_html_text', None)
-        raw_cap = cap_html if isinstance(cap_html, str) else (message.caption or "")
+        raw_cap = _extract_caption_html(message)
         content['caption'] = _format_shadow_text(raw_cap)
         plain_chk = (message.caption if isinstance(getattr(message, 'caption', None), str) else "") or ""
         if plain_chk.lower().strip().startswith(("sage", "сажа")):
@@ -2135,7 +2204,8 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
             for u in stale_echo:
                 _last_shadow_echo_ts.pop(u, None)
             if len(_last_shadow_echo_ts) > 5000:
-                for u in list(_last_shadow_echo_ts.keys())[:1000]:
+                oldest_echo = sorted(_last_shadow_echo_ts.items(), key=lambda kv: kv[1])[:1000]
+                for u, _ in oldest_echo:
                     _last_shadow_echo_ts.pop(u, None)
 
         echo_content = _build_shadow_echo_content(message)
@@ -2493,8 +2563,12 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
 
         is_sage = False
         h_val = getattr(message, 'html_text', None)
-        c_val = getattr(message, 'caption_html_text', None)
-        html_text_content = (h_val if isinstance(h_val, str) else None) or (c_val if isinstance(c_val, str) else None) or message.text or message.caption or ""
+        if isinstance(getattr(message, 'text', None), str) and message.text:
+            html_text_content = h_val if isinstance(h_val, str) and h_val else message.text
+        elif isinstance(getattr(message, 'caption', None), str) and message.caption:
+            html_text_content = h_val if isinstance(h_val, str) and h_val else message.caption
+        else:
+            html_text_content = (h_val if isinstance(h_val, str) else "") or ""
         plain_text_check = (message.text or message.caption or "").lower().strip()
         if plain_text_check.startswith("sage") or plain_text_check.startswith("сажа"):
             is_sage = True
@@ -2773,8 +2847,7 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
             text_for_corpus = cursed_text_override
         else:
             text_for_corpus = message.caption
-            caption_html_val = getattr(message, 'caption_html_text', None)
-            raw_caption_html = caption_html_val if isinstance(caption_html_val, str) else (message.caption or "")
+            raw_caption_html = _extract_caption_html(message)
             safe_caption_html = sanitize_html(raw_caption_html)
             if safe_caption_html and (is_forward or contains_board_post_header(safe_caption_html)):
                 safe_caption_html = format_forwarded_quote(safe_caption_html, is_forward=is_forward)
@@ -3533,18 +3606,26 @@ async def handle_media_group_init(message: Message, board_id: str | None, stream
             logger.debug("add_or_activate_user failed in handle_media_group_init: %s", _act_err)
 
     is_leader = False
+    effective_mg_key = media_group_key
+    inherited_reply_to_post = None
+    inherited_reply_to_mid = None
     async with media_group_creation_lock:
-        if media_group_key not in current_media_groups:
+        orig_group = current_media_groups.get(media_group_key)
+        if orig_group and orig_group.get('status') == 'processing':
+            inherited_reply_to_post = orig_group.get('reply_to_post')
+            inherited_reply_to_mid = orig_group.get('reply_to_message_id')
+        effective_mg_key = _pick_active_media_group_key(media_group_key)
+        if effective_mg_key not in current_media_groups:
             is_leader = True
-            current_media_groups[media_group_key] = {
+            current_media_groups[effective_mg_key] = {
                 'is_initializing': True,
                 'init_event': asyncio.Event(),
                 'media_group_id': media_group_id,
-                'media_group_key': media_group_key,
+                'media_group_key': effective_mg_key,
                 'chat_id': message.chat.id,
             }
 
-    group = current_media_groups.get(media_group_key)
+    group = current_media_groups.get(effective_mg_key)
     if not group:
         return
 
@@ -3564,8 +3645,8 @@ async def handle_media_group_init(message: Message, board_id: str | None, stream
                             await message.delete()
                         except Exception:
                             pass
-                        current_media_groups.pop(media_group_key, None)
-                        _mt = media_group_timers.pop(media_group_key, None)
+                        current_media_groups.pop(effective_mg_key, None)
+                        _mt = media_group_timers.pop(effective_mg_key, None)
                         if _mt and not _mt.done():
                             _mt.cancel()
                         if 'init_event' in group:
@@ -3607,15 +3688,19 @@ async def handle_media_group_init(message: Message, board_id: str | None, stream
                         ))
                     except Exception:
                         pass
-                    current_media_groups.pop(media_group_key, None)
+                    current_media_groups.pop(effective_mg_key, None)
                     if 'init_event' in group:
                         group['init_event'].set()
                     return
 
-            reply_to_post = None
+            reply_to_post = inherited_reply_to_post
+            reply_to_mid = inherited_reply_to_mid
             if message.reply_to_message:
-                reply_to_post = await resolve_reply_from_message(message.reply_to_message, message.chat.id)
-            raw_caption_html = getattr(message, 'caption_html_text', message.caption or "")
+                own_reply = await resolve_reply_from_message(message.reply_to_message, message.chat.id)
+                if own_reply:
+                    reply_to_post = own_reply
+                    reply_to_mid = message.reply_to_message.message_id
+            raw_caption_html = _extract_caption_html(message)
             safe_caption_html = sanitize_html(raw_caption_html)
             is_fwd_group = is_forwarded_from_bot(message, message.bot) or is_forward_message(message)
             if safe_caption_html and (is_fwd_group or contains_board_post_header(safe_caption_html)):
@@ -3636,17 +3721,17 @@ async def handle_media_group_init(message: Message, board_id: str | None, stream
                 'timestamp': datetime.now(UTC), 'raw_messages':[], 'caption': safe_caption_html,
                 'reply_to_post': reply_to_post, 'processed_messages': set(),
                 'source_message_ids': set(),
-                'reply_to_message_id': message.reply_to_message.message_id if message.reply_to_message else None
+                'reply_to_message_id': reply_to_mid
             })
             group.pop('is_initializing', None)
         except Exception as _mg_init_exc:
             # Если инициализация упала — очищаем группу, иначе она зависнет навсегда
             # с тяжёлыми raw_messages в RAM (media_group_key может содержать сотни МБ при пике).
-            current_media_groups.pop(media_group_key, None)
-            _mt = media_group_timers.pop(media_group_key, None)
+            current_media_groups.pop(effective_mg_key, None)
+            _mt = media_group_timers.pop(effective_mg_key, None)
             if _mt and not _mt.done():
                 _mt.cancel()
-            logger.warning(f"⚠️ [media_group] Ошибка инициализации лидера {media_group_key}: {_mg_init_exc!r}")
+            logger.warning(f"⚠️ [media_group] Ошибка инициализации лидера {effective_mg_key}: {_mg_init_exc!r}")
             raise
         finally:
             if 'init_event' in group:
@@ -3658,44 +3743,77 @@ async def handle_media_group_init(message: Message, board_id: str | None, stream
             except asyncio.TimeoutError:
                 logger.warning(
                     "⚠️ Таймаут ожидания инициализации (15s) для media_group %s (board=%s, user=%s, msg_id=%s); элемент пропущен",
-                    media_group_key, board_id, user_id, message.message_id,
+                    effective_mg_key, board_id, user_id, message.message_id,
                 )
                 return
-        group = current_media_groups.get(media_group_key)
+        group = current_media_groups.get(effective_mg_key)
         if not group or group.get('is_initializing'):
             logger.warning(
                 "⚠️ media_group %s недоступна после ожидания инициализации (board=%s, user=%s, msg_id=%s); элемент пропущен",
-                media_group_key, board_id, user_id, message.message_id,
+                effective_mg_key, board_id, user_id, message.message_id,
             )
             return
-        # Если ответ/подпись пришли на втором или последующем элементе альбома (out-of-order / 2nd photo caption)
-        if group.get('reply_to_post') is None and message.reply_to_message:
-            late_reply = await resolve_reply_from_message(message.reply_to_message, message.chat.id)
-            if late_reply:
-                group['reply_to_post'] = late_reply
-                group['reply_to_message_id'] = message.reply_to_message.message_id
-        if not group.get('caption') and (getattr(message, 'caption', None) or getattr(message, 'caption_html_text', None)):
-            raw_late_html = getattr(message, 'caption_html_text', None)
-            if not isinstance(raw_late_html, str):
-                raw_late_html = message.caption or ""
-            late_safe_html = sanitize_html(raw_late_html)
-            is_fwd_late = is_forwarded_from_bot(message, message.bot) or is_forward_message(message)
-            if late_safe_html and (is_fwd_late or contains_board_post_header(late_safe_html)):
-                late_safe_html = format_forwarded_quote(late_safe_html, is_forward=is_fwd_late)
-            if group.get('reply_to_post') is None:
-                resolved_late_pnum, cleaned_late_cap = await resolve_archive_or_inline_reply(late_safe_html)
-                if resolved_late_pnum:
-                    group['reply_to_post'] = resolved_late_pnum
-                    late_safe_html = "" if cleaned_late_cap == f">>{resolved_late_pnum}" else sanitize_html(cleaned_late_cap)
-            group['caption'] = late_safe_html
+        if group.get('status') != 'processing':
+            # Если ответ/подпись пришли на втором или последующем элементе альбома (out-of-order / 2nd photo caption)
+            if group.get('reply_to_post') is None and message.reply_to_message:
+                late_reply = await resolve_reply_from_message(message.reply_to_message, message.chat.id)
+                if late_reply:
+                    group['reply_to_post'] = late_reply
+                    group['reply_to_message_id'] = message.reply_to_message.message_id
+            raw_late_html = _extract_caption_html(message)
+            if not group.get('caption') and raw_late_html:
+                late_safe_html = sanitize_html(raw_late_html)
+                is_fwd_late = is_forwarded_from_bot(message, message.bot) or is_forward_message(message)
+                if late_safe_html and (is_fwd_late or contains_board_post_header(late_safe_html)):
+                    late_safe_html = format_forwarded_quote(late_safe_html, is_forward=is_fwd_late)
+                if group.get('reply_to_post') is None:
+                    resolved_late_pnum, cleaned_late_cap = await resolve_archive_or_inline_reply(late_safe_html)
+                    if resolved_late_pnum:
+                        group['reply_to_post'] = resolved_late_pnum
+                        late_safe_html = "" if cleaned_late_cap == f">>{resolved_late_pnum}" else sanitize_html(cleaned_late_cap)
+                group['caption'] = late_safe_html
+
+    if group.get('status') == 'processing':
+        # Never append to a group already being processed (item would be silently lost on pop).
+        raw_late_html = _extract_caption_html(message)
+        late_safe_html = sanitize_html(raw_late_html) if raw_late_html else ""
+        is_fwd_late = is_forwarded_from_bot(message, message.bot) or is_forward_message(message)
+        if late_safe_html and (is_fwd_late or contains_board_post_header(late_safe_html)):
+            late_safe_html = format_forwarded_quote(late_safe_html, is_forward=is_fwd_late)
+        late_reply_to_post = group.get('reply_to_post')
+        late_reply_to_mid = group.get('reply_to_message_id')
+        if late_reply_to_post is None and message.reply_to_message:
+            late_reply_to_post = await resolve_reply_from_message(message.reply_to_message, message.chat.id)
+            if late_reply_to_post:
+                late_reply_to_mid = message.reply_to_message.message_id
+        if late_reply_to_post is None and raw_late_html:
+            resolved_late_pnum, cleaned_late_cap = await resolve_archive_or_inline_reply(raw_late_html)
+            if resolved_late_pnum:
+                late_reply_to_post = resolved_late_pnum
+                late_safe_html = "" if cleaned_late_cap == f">>{resolved_late_pnum}" else sanitize_html(cleaned_late_cap)
+        async with media_group_creation_lock:
+            overflow_key = _pick_active_media_group_key(media_group_key)
+            if overflow_key not in current_media_groups:
+                current_media_groups[overflow_key] = {
+                    'board_id': board_id, 'author_id': user_id, 'stream': stream,
+                    'timestamp': datetime.now(UTC), 'raw_messages': [], 'caption': late_safe_html,
+                    'reply_to_post': late_reply_to_post, 'processed_messages': set(),
+                    'source_message_ids': set(),
+                    'reply_to_message_id': late_reply_to_mid,
+                    'media_group_id': media_group_id,
+                    'media_group_key': overflow_key,
+                    'chat_id': message.chat.id,
+                }
+            effective_mg_key = overflow_key
+            group = current_media_groups[overflow_key]
 
     group.get('source_message_ids', set()).add(message.message_id)
     if message.message_id not in group.get('processed_messages', set()):
         group.get('raw_messages',[]).append(message)
         group.get('processed_messages', set()).add(message.message_id)
 
-    if media_group_key in media_group_timers:
-        media_group_timers[media_group_key].cancel()
-    media_group_timers[media_group_key] = spawn_task(
-        complete_media_group_after_delay(media_group_key, message.bot, delay=1.5)
+    if effective_mg_key in media_group_timers:
+        media_group_timers[effective_mg_key].cancel()
+    media_group_timers[effective_mg_key] = spawn_task(
+        complete_media_group_after_delay(effective_mg_key, message.bot, delay=1.5)
     )

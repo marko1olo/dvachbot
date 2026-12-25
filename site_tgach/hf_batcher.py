@@ -17,6 +17,7 @@ from common.database import (
     get_file_details_batch
 )
 from common.token_pool import hf_accounts
+from common.secret_redaction import secret_fingerprint
 from site_tgach.mirror_health import clear_hf_failure, is_hf_repo_available, mark_hf_upload_failure
 from site_tgach.mtproto_client import download_file_mtproto
 
@@ -223,7 +224,7 @@ async def process_queue_batch():
                     except Exception as e:
                         err_str = str(e).lower()
                         if "logged out" in err_str or "unauthorized" in err_str or "token is invalid" in err_str:
-                            logger.error(f"🚨 Bot {bot.token[:10]}... is logged out/unauthorized. Disabling.")
+                            logger.error(f"🚨 Bot {secret_fingerprint(bot.token)} is logged out/unauthorized. Disabling.")
                             if global_bot_pool:
                                 global_bot_pool.mark_bot_dead_by_token(bot.token)
                             return None

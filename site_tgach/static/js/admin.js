@@ -124,7 +124,10 @@ const AdminManager = {
                     });
                     if (res.ok) {
                         showToast(t('msg_shadow_cast'));
-                        document.getElementById('shadow-ban-modal').style.display = 'none';
+                        const sbModal = document.getElementById('shadow-ban-modal');
+                        if (sbModal) sbModal.style.display = 'none';
+                        const overlay = document.getElementById('modal-overlay');
+                        if (overlay) overlay.style.display = 'none';
                         newForm.reset();
                         const select = document.getElementById('admin-board-select');
                         if (select) this.loadUsers(select.value);
@@ -198,20 +201,27 @@ const AdminManager = {
             }
             let html = '<table style="width:100%; border-collapse:collapse; font-size:0.9em;">';
             html += '<tr style="background:var(--bg-hover); text-align:left;"><th style="padding:8px;">ID Юзера</th><th style="padding:8px;">Текст</th><th style="padding:8px;">Статус</th><th style="padding:8px;">Дата</th></tr>';
+            const escHtml = (txt) => String(txt == null ? '' : txt)
+                .replace(/&/g, "&amp;")
+                .replace(/</g, "&lt;")
+                .replace(/>/g, "&gt;")
+                .replace(/"/g, "&quot;")
+                .replace(/'/g, "&#039;");
             alerts.forEach(a => {
                 const isRead = a.is_read ? '<span style="color:green;">✅ Прочитано</span>' : '<span style="color:orange;">✉️ Не прочитано</span>';
                 const date = new Date(a.created_at * 1000).toLocaleString();
-                let cleanContent = a.content.replace(/<[^>]*>/g, ''); 
+                const rawContent = String(a.content == null ? '' : a.content);
+                let cleanContent = rawContent.replace(/<[^>]*>/g, ''); 
                 if (cleanContent.length > 50) cleanContent = cleanContent.substring(0, 50) + '...';
-                const safeTitle = a.content.replace(/"/g, '&quot;');
-                const safeDisplay = cleanContent.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+                const safeTitle = escHtml(rawContent);
+                const safeDisplay = escHtml(cleanContent);
 
                 html += `
                     <tr style="border-bottom:1px solid var(--border-input);">
-                        <td style="padding:8px;"><b>${a.user_id}</b></td>
+                        <td style="padding:8px;"><b>${escHtml(a.user_id)}</b></td>
                         <td style="padding:8px;" title="${safeTitle}">${safeDisplay}</td>
                         <td style="padding:8px;">${isRead}</td>
-                        <td style="padding:8px; font-size:0.85em; color:var(--text-secondary);">${date}</td>
+                        <td style="padding:8px; font-size:0.85em; color:var(--text-secondary);">${escHtml(date)}</td>
                     </tr>
                 `;
             });
@@ -278,7 +288,7 @@ const AdminManager = {
                         <div style="font-size:0.85em; color:var(--text-secondary);">${date}</div>
                     </div>
                     <div style="white-space:pre-wrap; font-family:sans-serif; line-height:1.5;">${safeMessage}</div>
-                    <div style="margin-top:10px; font-size:0.8em; color:gray;">User ID: ${item.user_id}</div>
+                    <div style="margin-top:10px; font-size:0.8em; color:gray;">User ID: ${esc(item.user_id)}</div>
                 </div>`;
             }).join('');
         } catch (e) {
@@ -409,6 +419,13 @@ const AdminManager = {
             if (res.ok) {
                 showToast("Освобожден.");
                 this.loadTrollList();
+            } else {
+                let errMsg = "Ошибка освобождения IP";
+                try {
+                    const err = await res.json();
+                    if (err && err.detail) errMsg = `${t('error_prefix')}${err.detail}`;
+                } catch (_) {}
+                showToast(errMsg);
             }
         } catch (e) { showToast(t('network_error')); }
     }

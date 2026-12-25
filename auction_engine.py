@@ -165,7 +165,7 @@ def format_outbid_notification(
     - Указывает актуальную лидирующую ставку лота.
     - Соблюдает полную анонимность лидера (не выводит сырой user_id).
     """
-    if isinstance(new_leader_name, int) or (isinstance(new_leader_name, str) and new_leader_name.strip().isdigit()):
+    if isinstance(new_leader_name, int) or (isinstance(new_leader_name, str) and (s_ldr := new_leader_name.strip()).isascii() and s_ldr.isdecimal()):
         clean_leader = generate_anon_name(int(new_leader_name))
     else:
         clean_leader = html.escape(str(new_leader_name or "Другой участник"))
@@ -241,7 +241,7 @@ def format_auction_public_announcement(auc: Dict[str, Any]) -> str:
     winner_id = auc.get("winner_id")
 
     # Строгая защита анонимности: если winner_name это сырой ID (цифры) или отсутствует
-    if not raw_winner_name or (isinstance(raw_winner_name, str) and raw_winner_name.strip().isdigit()):
+    if not raw_winner_name or (isinstance(raw_winner_name, str) and (s_win := raw_winner_name.strip()).isascii() and s_win.isdecimal()):
         anon_name = generate_anon_name(winner_id or 0)
     else:
         anon_name = str(raw_winner_name).strip()
@@ -589,7 +589,7 @@ async def cmd_auction(message: types.Message, board_id: str | None = None, **kwa
         rem_str = f"{hours_left} ч. {mins_left % 60} мин." if hours_left > 0 else f"{mins_left} мин."
         next_min = (auc["current_bid"] + auc["min_bid_step"]) if auc["current_winner_id"] else auc["start_price"]
         raw_leader = auc.get("current_winner_name")
-        if raw_leader and not (isinstance(raw_leader, str) and raw_leader.strip().isdigit()):
+        if raw_leader and not (isinstance(raw_leader, str) and (s_ldr := raw_leader.strip()).isascii() and s_ldr.isdecimal()):
             leader_display = str(raw_leader).strip()
         elif auc.get("current_winner_id"):
             leader_display = generate_anon_name(auc["current_winner_id"])
@@ -652,7 +652,7 @@ async def cb_auction_page(callback: types.CallbackQuery):
             rem_str = f"{hours_left} ч. {mins_left % 60} мин." if hours_left > 0 else f"{mins_left} мин."
             next_min = (auc["current_bid"] + auc["min_bid_step"]) if auc["current_winner_id"] else auc["start_price"]
             raw_leader = auc.get("current_winner_name")
-            if raw_leader and not (isinstance(raw_leader, str) and raw_leader.strip().isdigit()):
+            if raw_leader and not (isinstance(raw_leader, str) and (s_ldr := raw_leader.strip()).isascii() and s_ldr.isdecimal()):
                 leader_display = str(raw_leader).strip()
             elif auc.get("current_winner_id"):
                 leader_display = generate_anon_name(auc["current_winner_id"])

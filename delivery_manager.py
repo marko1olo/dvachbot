@@ -1854,10 +1854,10 @@ async def complete_media_group_after_delay(media_group_key: str, bot_instance: B
         found_caption_raw = ""
         for msg in raw_messages:
             if msg.caption:
-                raw_caption_html = getattr(msg, 'caption_html_text', None)
-                if not isinstance(raw_caption_html, str):
-                    raw_caption_html = msg.caption if isinstance(msg.caption, str) else str(msg.caption or "")
-                found_caption_raw = msg.caption if isinstance(msg.caption, str) else raw_caption_html
+                cap_plain = msg.caption if isinstance(msg.caption, str) else str(msg.caption or "")
+                raw_html = getattr(msg, 'html_text', None)
+                raw_caption_html = raw_html if isinstance(raw_html, str) and raw_html else cap_plain
+                found_caption_raw = cap_plain
                 sanitize_fn = getattr(main, 'sanitize_html', None)
                 if sanitize_fn:
                     found_caption = sanitize_fn(raw_caption_html)

@@ -17,7 +17,7 @@
         })();
     </script>
 <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>ТГАЧ.IMG (Рандом)</title>
     <link rel="stylesheet" href="/static/css/style.min.css?v={{ static_version }}">
     <link rel="icon" href="/static/favicon.ico">
@@ -369,7 +369,7 @@
         save() {
             const active = [];
             document.querySelectorAll('.board-toggle.active').forEach(el => active.push(el.dataset.board));
-            if (active.length === 0) return alert("Выберите хотя бы одну доску!");
+            if (active.length === 0) { if (typeof showToast === 'function') showToast("Выберите хотя бы одну доску!"); return; }
             
             this.selected = active;
             localStorage.setItem(this.key, JSON.stringify(this.selected));

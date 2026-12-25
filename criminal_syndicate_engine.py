@@ -751,10 +751,10 @@ def get_criminal_profile(active_items: Optional[Dict[str, Any]]) -> Dict[str, An
     try:
         if wanted_stars > 0:
             apply_wanted_decay(active_items, current_ts=now)
-            wanted_stars = int(active_items.get("wanted_stars", 0) or 0)
-            bounty_pool = float(active_items.get("bounty_pool", 0.0) or 0.0)
+            wanted_stars = max(0, min(MAX_WANTED_STARS, int(active_items.get("wanted_stars", 0) or 0)))
+            bounty_pool = max(0.0, float(active_items.get("bounty_pool", 0.0) or 0.0))
     except Exception:
-        pass
+        wanted_stars = max(0, min(MAX_WANTED_STARS, wanted_stars))
 
     return {
         "wanted_stars": wanted_stars,
@@ -816,23 +816,27 @@ def apply_wanted_decay(active_items: Dict[str, Any], current_ts: Optional[float]
     """
     if not isinstance(active_items, dict):
         return False
-    stars = int(active_items.get("wanted_stars", 0) or 0)
-    if stars <= 0:
+    raw_stars = int(active_items.get("wanted_stars", 0) or 0)
+    if raw_stars <= 0:
         return False
+    stars = max(0, min(MAX_WANTED_STARS, raw_stars))
+    was_clamped = stars != raw_stars
+    if was_clamped:
+        active_items["wanted_stars"] = stars
 
     now = float(current_ts) if current_ts is not None else time.time()
     updated_at = float(active_items.get("wanted_updated_at", 0.0) or 0.0)
     if updated_at <= 0:
         active_items["wanted_updated_at"] = now
-        return False
+        return was_clamped
 
     elapsed = now - updated_at
     if elapsed < WANTED_STAR_DECAY_SECONDS:
-        return False
+        return was_clamped
 
     decay_stars = int(elapsed // WANTED_STAR_DECAY_SECONDS)
     if decay_stars <= 0:
-        return False
+        return was_clamped
 
     new_stars = max(0, stars - decay_stars)
     curr_bounty = float(active_items.get("bounty_pool") or active_items.get("bounty") or 0.0)

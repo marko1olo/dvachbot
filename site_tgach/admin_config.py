@@ -7,7 +7,7 @@ try:
     ADMIN_IDS = CONFIG_ADMIN_IDS
 except ImportError:
     admin_env = os.getenv("ADMINS", "")
-    ADMIN_IDS = {int(x.strip()) for x in admin_env.split(",") if x.strip().isdigit()}
+    ADMIN_IDS = {int(y) for x in admin_env.split(",") if (y := x.strip()).isascii() and y.isdecimal()}
 
 try:
     from site_tgach.security import IP_BAN_LIST

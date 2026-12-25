@@ -27,7 +27,6 @@
         })();
     </script>
 <meta charset="UTF-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1.0">
         <title>{{ board_info.name }} - {{ request.state.t('site_name') }}</title>
         <link rel="preload" href="/static/fonts/Roboto.woff2" as="font" type="font/woff2" crossorigin>
         <link rel="stylesheet" href="/static/css/style.min.css?v={{ static_version }}">
@@ -55,7 +54,6 @@
         <meta name="apple-mobile-web-app-capable" content="yes">
         <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
         <link rel="apple-touch-icon" href="/static/icons/icon-192.png">
-        <link rel="preconnect" href="https://api.telegram.org" crossorigin>
         <link rel="dns-prefetch" href="https://files.catbox.moe">
         <link rel="dns-prefetch" href="https://huggingface.co">
         <link rel="preconnect" href="https://huggingface.co" crossorigin>
@@ -383,7 +381,7 @@
                                                      </a>
                                                 {% elif file.type == 'sticker' %}
                                                     <div class="sticker-wrapper" style="display:inline-block; vertical-align:bottom;">
-                                                        {% if file.filename.endswith('.webm') %}
+                                                        {% if (file.filename or '').endswith('.webm') %}
                                                             <a href="{{ file_orig_src }}" target="_blank" class="gallery-trigger" data-type="video" data-filename="{{ file.filename }}" data-file-id="{{ file.original_file_id }}">
                                                                 <video class="post-sticker{% if post.content.is_censored %} blurred-media{% endif %}" src="{{ file_orig_src }}" autoplay loop muted playsinline webkit-playsinline referrerpolicy="no-referrer"></video>
                                                             </a>
@@ -454,8 +452,8 @@
                                                         <button class="cap-play-btn" data-target="{{ unique_id }}" type="button">▶</button>
                                                         <div class="cap-body">
                                                             <div class="cap-title" title="{{ file.filename }}">
-                                                                {% set lower_name = file.filename.lower() %}
-                                                                {% set clean_name = file.filename.rsplit('.', 1)[0] | replace('_', ' ') %}
+                                                                {% set lower_name = (file.filename or '').lower() %}
+                                                                {% set clean_name = (file.filename or '').rsplit('.', 1)[0] | replace('_', ' ') %}
                                                                 {% if lower_name.startswith('voice_') or 'audiorecord' in lower_name %}
                                                                     <span class="cap-artist">{{ request.state.t('audio_voice_label') or 'Голосовое сообщение' }}</span>
                                                                     <span class="cap-track">{{ clean_name }}</span>
@@ -547,7 +545,7 @@
                                                         </a>
                                                     {% elif file.type == 'sticker' %}
                                                         <div class="sticker-wrapper" style="display:inline-block; vertical-align:bottom;">
-                                                            {% if file.filename.endswith('.webm') %}
+                                                            {% if (file.filename or '').endswith('.webm') %}
                                                                 <a href="{{ file_orig_src }}" target="_blank" class="gallery-trigger" data-type="video" data-filename="{{ file.filename }}" data-file-id="{{ file.original_file_id }}">
                                                                     <video class="post-sticker{% if reply.content.is_censored %} blurred-media{% endif %}" src="{{ file_orig_src }}" autoplay loop muted playsinline webkit-playsinline referrerpolicy="no-referrer"></video>
                                                                 </a>
@@ -615,8 +613,8 @@
                                                             <button class="cap-play-btn" data-target="{{ unique_id }}" type="button">▶</button>
                                                             <div class="cap-body">
                                                                 <div class="cap-title" title="{{ file.filename }}">
-                                                                    {% set lower_name = file.filename.lower() %}
-                                                                    {% set clean_name = file.filename.rsplit('.', 1)[0] | replace('_', ' ') %}
+                                                                    {% set lower_name = (file.filename or '').lower() %}
+                                                                    {% set clean_name = (file.filename or '').rsplit('.', 1)[0] | replace('_', ' ') %}
                                                                     {% if lower_name.startswith('voice_') or 'audiorecord' in lower_name %}
                                                                         <span class="cap-artist">{{ request.state.t('audio_voice_label') or 'Голосовое сообщение' }}</span>
                                                                         <span class="cap-track">{{ clean_name }}</span>

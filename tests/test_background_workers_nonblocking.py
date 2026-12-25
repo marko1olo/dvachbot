@@ -173,7 +173,10 @@ async def test_vision_prepare_image_for_groq_offloads_to_thread():
 
     with patch("asyncio.to_thread", side_effect=track_to_thread), \
          patch("site_tgach.vision.prepare_image_for_analysis", AsyncMock(return_value=(dummy_jpeg, None))), \
-         patch("httpx.AsyncClient", side_effect=StopExecution("stop_before_network")):
+         patch("site_tgach.vision.groq_pool.get_all_active_tokens", return_value=["fake_groq_key"]), \
+         patch("site_tgach.vision.google_pool.get_all_active_tokens", return_value=[]), \
+         patch("site_tgach.vision._GLOBAL_GROQ_LAST_CALL", 0.0), \
+         patch("site_tgach.vision.AsyncOpenAI", side_effect=StopExecution("stop_before_network")):
         try:
             await vision.describe_image(["test_nonexistent.jpg"], caption="test", source="TAGGER")
         except StopExecution:

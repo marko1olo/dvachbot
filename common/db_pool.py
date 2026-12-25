@@ -40,6 +40,32 @@ class _TaskTxDepthWrapper:
 _task_tx_depth = _TaskTxDepthWrapper()
 
 
+class _TaskSafeBeginLockWrapper:
+    """Tracks whether safe_begin_immediate() actually acquired db_lock for the current task (None = unset)."""
+    def __init__(self):
+        self._var = contextvars.ContextVar("_task_safe_begin_lock_tuple", default=(None, None))
+
+    def get(self):
+        try:
+            cur = asyncio.current_task()
+        except RuntimeError:
+            cur = None
+        task, acquired = self._var.get()
+        if task is not cur:
+            return None
+        return acquired
+
+    def set(self, acquired):
+        try:
+            cur = asyncio.current_task()
+        except RuntimeError:
+            cur = None
+        self._var.set((cur, acquired))
+
+
+_task_safe_begin_acquired_lock = _TaskSafeBeginLockWrapper()
+
+
 def _patch_aiosqlite_safe_worker():
     """
     Защищает рабочий поток aiosqlite от краша с RuntimeError('Event loop is closed')
@@ -565,10 +591,17 @@ async def close_pool():
                 _db_connection = None
 
 async def db_sleep(delay: float):
-    """Безопасный sleep для отпускания db_lock во время ожидания."""
+    """Безопасный sleep для отпускания db_lock во время ожидания (не отпускает внутри активной транзакции)."""
     saved_depth = 0
     is_owned_fn = getattr(db_lock, "is_owned_by_current_task", None)
     if is_owned_fn and is_owned_fn():
+        if _task_tx_depth.get(0) > 0:
+            logger.warning(
+                f"[DB_POOL] db_sleep({delay:.3f}s) called inside active db_transaction "
+                f"(depth={_task_tx_depth.get(0)}); keeping db_lock held to prevent foreign ROLLBACK."
+            )
+            await asyncio.sleep(delay)
+            return
         try:
             saved_depth = getattr(db_lock, "_depth", 1)
             db_lock._depth = 0
@@ -587,8 +620,19 @@ async def db_sleep(delay: float):
         await asyncio.sleep(delay)
     finally:
         if saved_depth > 0:
-            await db_lock.acquire(priority=True)
-            db_lock._depth = saved_depth
+            cancelled_exc: BaseException | None = None
+            reacquired = False
+            for _ in range(3):
+                try:
+                    await db_lock.acquire(priority=True)
+                    reacquired = True
+                    break
+                except asyncio.CancelledError as ce:
+                    cancelled_exc = ce
+            if reacquired and callable(is_owned_fn) and is_owned_fn():
+                db_lock._depth = saved_depth
+            if cancelled_exc is not None:
+                raise cancelled_exc
 
 
 async def reset_orphaned_transaction(db=None) -> bool:
@@ -796,7 +840,10 @@ class db_transaction:
             else:
                 # Штатный выход - ОБЯЗАТЕЛЬНО под shield, чтобы внешняя отмена задачи во время COMMIT
                 # не оставила зомби-транзакцию на соединении!
+                commit_started = False
+
                 async def _do_commit():
+                    nonlocal commit_started
                     if self._is_nested and self._savepoint_name:
                         try:
                             await self.db.execute(f"RELEASE {self._savepoint_name}")
@@ -805,11 +852,13 @@ class db_transaction:
                     else:
                         for commit_attempt in range(3):
                             try:
+                                commit_started = True
                                 await self.db.execute("COMMIT")
                                 return
                             except Exception as commit_err:
                                 err_msg = str(commit_err).lower()
                                 if "statements in progress" in err_msg and commit_attempt < 2:
+                                    commit_started = False
                                     logger.warning(f"⚠️ [DB_POOL] Statements in progress during COMMIT, retrying ({commit_attempt + 1}/3)...")
                                     await asyncio.sleep(0.05)
                                     continue
@@ -827,11 +876,13 @@ class db_transaction:
                 try:
                     await asyncio.shield(_do_commit())
                 except BaseException:
-                    # Если COMMIT упал с ошибкой или был прерван, выполняем ROLLBACK под shield!
-                    try:
-                        await asyncio.shield(self.db.execute("ROLLBACK"))
-                    except Exception:
-                        pass
+                    # Do NOT fire a concurrent ROLLBACK while a shielded COMMIT is in flight
+                    # (or after non-nested _do_commit already handled ROLLBACK on SQL error).
+                    if not commit_started and not self._is_nested:
+                        try:
+                            await asyncio.shield(self.db.execute("ROLLBACK"))
+                        except Exception:
+                            pass
                     raise
         finally:
             if self._lock_acquired:
@@ -900,6 +951,7 @@ async def safe_begin_immediate(db, priority: bool = False, max_retries: int = 5,
             try:
                 await db.execute("BEGIN IMMEDIATE")
                 _task_tx_depth.set(depth + 1)
+                _task_safe_begin_acquired_lock.set(lock_acquired)
                 return True
             except Exception as e:
                 err_str = str(e).lower()
@@ -911,6 +963,7 @@ async def safe_begin_immediate(db, priority: bool = False, max_retries: int = 5,
                         pass
                     await db.execute("BEGIN IMMEDIATE")
                     _task_tx_depth.set(depth + 1)
+                    _task_safe_begin_acquired_lock.set(lock_acquired)
                     return True
                 if ("locked" in err_str or "busy" in err_str) and attempt < max_retries - 1:
                     if lock_acquired:
@@ -947,6 +1000,7 @@ async def safe_commit(db, started_by_caller: bool = True):
     if not is_owned:
         logger.warning("[DB_POOL] safe_commit: lock is no longer owned by current task, skipping COMMIT.")
         _task_tx_depth.set(0)
+        _task_safe_begin_acquired_lock.set(None)
         return
 
     async def _do_commit():
@@ -967,8 +1021,10 @@ async def safe_commit(db, started_by_caller: bool = True):
     try:
         await asyncio.shield(_do_commit())
     finally:
+        acquired_by_begin = _task_safe_begin_acquired_lock.get()
+        _task_safe_begin_acquired_lock.set(None)
         _task_tx_depth.set(max(0, depth - 1))
-        if depth <= 1:
+        if depth <= 1 and acquired_by_begin is not False:
             if callable(is_owned_fn) and is_owned_fn():
                 db_lock.release()
 
@@ -990,6 +1046,7 @@ async def safe_rollback(db, started_by_caller: bool = True):
     if not is_owned:
         logger.warning("[DB_POOL] safe_rollback: lock is no longer owned by current task, skipping ROLLBACK.")
         _task_tx_depth.set(0)
+        _task_safe_begin_acquired_lock.set(None)
         return
 
     async def _do_rollback():
@@ -1001,8 +1058,10 @@ async def safe_rollback(db, started_by_caller: bool = True):
     try:
         await asyncio.shield(_do_rollback())
     finally:
+        acquired_by_begin = _task_safe_begin_acquired_lock.get()
+        _task_safe_begin_acquired_lock.set(None)
         _task_tx_depth.set(max(0, depth - 1))
-        if depth <= 1:
+        if depth <= 1 and acquired_by_begin is not False:
             if callable(is_owned_fn) and is_owned_fn():
                 db_lock.release()
 

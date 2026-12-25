@@ -7,7 +7,7 @@ daily_abu_airdrop_engine.py — Ежесуточный честный аирдр
    - Квалификация: автор написал > 2 постов за последние 24 часа (НЕ теневых).
    - Выбор победителей: random.sample с РАВНЫМИ шансами — ни один спамер не имеет
      преимущества перед тем, кто написал 3 хороших поста.
-   - Пул: 5 000 ₪ × N победителей (min 3, max 10), списывается из Фонда Абу.
+   - Пул: 4 000..15 000 ₪ × N победителей (min 8, max 20), списывается из Фонда Абу.
    - Уведомление: ЛС + алерт в БД + публичный анонс в /b/ и /thread/.
 
 2. NEWBIE FIRST POST GRANT (вызывается при публикации каждого поста):
@@ -515,25 +515,35 @@ async def execute_daily_airdrop(db, bots: dict) -> dict:
     payout_per_winner = random.randint(DAILY_PRIZE_MIN // 100, DAILY_PRIZE_MAX // 100) * 100
     total_payout = winner_count * payout_per_winner
 
-    # ── 4. Проверяем казну Абу ───────────────────────────────────────────────
-    current_fund = await get_abu_fund_total(db)
-    if current_fund <= 0 or current_fund < winner_count * 100:
-        logger.warning(f"[DailyAirdrop] Abu fund critically low ({current_fund:.0f} ₪). Skipping.")
-        return {"status": "skipped", "reason": "abu_fund_empty"}
-
-    if current_fund < total_payout:
-        # Урезаем приз до 50% от фонда, но не менее 100 ₪ на победителя и не более остатка фонда
-        payout_per_winner = max(100, int((current_fund * 0.5) // winner_count))
-        payout_per_winner = min(payout_per_winner, int(current_fund // winner_count))
-        total_payout = winner_count * payout_per_winner
-
-    # ── 5. Начисляем шекели атомарно внутри db_transaction ──────────────────
+    # ── 4-6. Проверяем казну Абу и начисляем шекели атомарно внутри db_transaction ─
+    credited_winners: list[int] = []
     credited_count = 0
     actual_payout = 0.0
-    remaining_fund = current_fund
+    remaining_fund = 0.0
 
     async with db_lock:
         async with db_transaction(db):
+            async with db.execute(
+                "SELECT value FROM GlobalStats WHERE key = 'last_daily_airdrop_run'"
+            ) as cur:
+                row_chk = await cur.fetchone()
+            fresh_last_run = float(row_chk[0]) if row_chk and row_chk[0] else 0.0
+            if fresh_last_run > 0 and (now_ts - fresh_last_run) < (20 * 3600):
+                logger.info(f"[DailyAirdrop] Skipped inside tx — ran recently at {fresh_last_run:.0f}")
+                return {"status": "skipped", "reason": "already_ran_recently"}
+
+            current_fund = await get_abu_fund_total(db)
+            if current_fund <= 0 or current_fund < winner_count * 100:
+                logger.warning(f"[DailyAirdrop] Abu fund critically low ({current_fund:.0f} ₪). Skipping.")
+                return {"status": "skipped", "reason": "abu_fund_empty"}
+
+            remaining_fund = current_fund
+            if current_fund < total_payout:
+                # Урезаем приз до 50% от фонда, но не менее 100 ₪ на победителя и не более остатка фонда
+                payout_per_winner = max(100, int((current_fund * 0.5) // winner_count))
+                payout_per_winner = min(payout_per_winner, int(current_fund // winner_count))
+                total_payout = winner_count * payout_per_winner
+
             for uid in winners:
                 try:
                     await add_user_global_balance(db, uid, "b", float(payout_per_winner))
@@ -544,24 +554,39 @@ async def execute_daily_airdrop(db, bots: dict) -> dict:
                         category="daily_airdrop",
                         description="Ежесуточный аирдроп Фонда Абу"
                     )
+                    credited_winners.append(uid)
                     credited_count += 1
                 except Exception as e:
                     logger.error(f"[DailyAirdrop] Credit failed for {uid}: {e}")
 
             actual_payout = float(credited_count * payout_per_winner)
 
-            # Фиксируем время запуска
-            await db.execute(
-                "INSERT INTO GlobalStats (key, value) VALUES ('last_daily_airdrop_run', ?) "
-                "ON CONFLICT(key) DO UPDATE SET value = ?",
-                (str(now_ts), str(now_ts))
-            )
-
-            # ── 6. Списываем из фонда Абу ровно то, что было начислено ────────
-            if actual_payout > 0:
+            if actual_payout > 0 and credited_count > 0:
+                # Фиксируем время запуска и списываем из фонда ровно то, что было начислено
+                await db.execute(
+                    "INSERT INTO GlobalStats (key, value) VALUES ('last_daily_airdrop_run', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = ?",
+                    (str(now_ts), str(now_ts))
+                )
                 remaining_fund = await deduct_from_abu_fund(
                     db, actual_payout, reason="daily_airdrop"
                 )
+
+    if credited_count == 0 or actual_payout <= 0:
+        logger.warning("[DailyAirdrop] No winners were actually credited (actual_payout=0). Skipping announcement.")
+        return {
+            "status": "skipped",
+            "reason": "no_payout_credited",
+            "total_payout": 0.0,
+            "winner_count": 0,
+            "pool_size": pool_size,
+            "payout_per_winner": 0,
+            "abu_fund_remaining": remaining_fund,
+        }
+
+    winners = credited_winners
+    winner_count = credited_count
+    total_payout = actual_payout
 
     logger.info(
         f"[DailyAirdrop] Credited {actual_payout:,} ₪ to {credited_count} winners. "
@@ -602,13 +627,14 @@ async def execute_daily_airdrop(db, bots: dict) -> dict:
                     if pnum and active_users:
                         async with storage_lock:
                             state["post_counter"] = max(state.get("post_counter", 0), pnum)
-                            post_to_messages[pnum] = {}
-                            messages_storage[pnum] = {
-                                "board_id": target_board,
-                                "author_id": 0,
-                                "content": content,
-                                "timestamp": time.time(),
-                            }
+                            post_to_messages.setdefault(pnum, {})
+                            if pnum not in messages_storage:
+                                messages_storage[pnum] = {
+                                    "board_id": "b",
+                                    "author_id": 0,
+                                    "content": content,
+                                    "timestamp": time.time(),
+                                }
                         await enqueue_board_message(target_board, {
                             "recipients": active_users,
                             "board_id": target_board,

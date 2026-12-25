@@ -13,7 +13,9 @@ from pathlib import Path
 from dotenv import load_dotenv
 load_dotenv(Path(__file__).parent.parent / '.env')
 from PIL import Image
+Image.MAX_IMAGE_PIXELS = 16_000_000
 from openai import AsyncOpenAI
+from common.secret_redaction import secret_fingerprint
 from common.token_pool import TokenRotator, google_pool, groq_pool
 
 async def prepare_image_for_analysis(file_path: str, timeout: int = 45):
@@ -114,7 +116,7 @@ def get_shared_vision_http_client(timeout: httpx.Timeout | None = None) -> httpx
         )
     ):
         _SHARED_VISION_HTTP_CLIENT = httpx.AsyncClient(
-            verify=False,
+            verify=True,
             trust_env=False,
             timeout=timeout or httpx.Timeout(
                 GROQ_HTTP_TIMEOUT_SECONDS,
@@ -429,8 +431,8 @@ async def _call_gemini_native(
     parts_resp = content_obj.get("parts") or []
     text_content = ""
     for p in parts_resp:
-        if isinstance(p, dict) and "text" in p:
-            text_content += p["text"]
+        if isinstance(p, dict) and p.get("thought") is not True and "text" in p:
+            text_content += str(p["text"])
     text_content = text_content.strip() or None
 
     for sr in candidate.get("safetyRatings") or []:
@@ -550,17 +552,8 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                 pool=5.0,
             )
 
-            # Prepare images for Groq with strict 640px limit to conserve TPD tokens
-            groq_image_urls = []
-            for i, fp in enumerate(file_paths):
-                src = fp if (isinstance(fp, (str, Path)) and os.path.exists(fp)) else (images_data[i] if i < len(images_data) else None)
-                groq_bytes, g_err = await asyncio.to_thread(prepare_image_for_groq, src, 640)
-                if not g_err and groq_bytes:
-                    b64_g = base64.b64encode(groq_bytes).decode("utf-8")
-                    groq_image_urls.append(f"data:image/jpeg;base64,{b64_g}")
-                elif i < len(images_data):
-                    b64_g = base64.b64encode(images_data[i]).decode("utf-8")
-                    groq_image_urls.append(f"data:image/jpeg;base64,{b64_g}")
+            # Lazily prepare images for Groq only if/when the Groq fallback branch runs
+            groq_image_urls: list[str] | None = None
 
             prompt_text = system_prompt + "\nDo NOT generate thinking tags or reasoning. Output only JSON immediately."
 
@@ -715,6 +708,17 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                                     source=source,
                                 )
                             else:
+                                if groq_image_urls is None:
+                                    groq_image_urls = []
+                                    for i, fp in enumerate(file_paths):
+                                        src = fp if (isinstance(fp, (str, Path)) and os.path.exists(fp)) else (images_data[i] if i < len(images_data) else None)
+                                        groq_bytes, g_err = await asyncio.to_thread(prepare_image_for_groq, src, 640)
+                                        if not g_err and groq_bytes:
+                                            b64_g = base64.b64encode(groq_bytes).decode("utf-8")
+                                            groq_image_urls.append(f"data:image/jpeg;base64,{b64_g}")
+                                        elif i < len(images_data):
+                                            b64_g = base64.b64encode(images_data[i]).decode("utf-8")
+                                            groq_image_urls.append(f"data:image/jpeg;base64,{b64_g}")
                                 client = AsyncOpenAI(
                                     api_key=selected_key,
                                     base_url="https://api.groq.com/openai/v1",
@@ -860,7 +864,7 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                                 break
                             if "tokens per day" in err_str or re.search(r"\btpd\b", err_str):
                                 cd_duration = _extract_retry_after_seconds(err_str, default_sec=600.0)
-                                logger.warning(f"⚠️ [VISION] [{source}] {provider} key ...{selected_key[-6:]} daily token limit (TPD) reached on {model_name}. Penalizing key-model for {cd_duration:.0f}s.")
+                                logger.warning(f"⚠️ [VISION] [{source}] {provider} key {secret_fingerprint(selected_key)} daily token limit (TPD) reached on {model_name}. Penalizing key-model for {cd_duration:.0f}s.")
                                 pool.penalize_token(selected_key, cd_duration, model=model_name)
                                 async with _get_key_rate_lock():
                                     _LAST_VISION_MODEL_CALL[(selected_key, model_name)] = max(
@@ -898,7 +902,7 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                                         default_sec=min(180.0, 45.0 * (1.5 ** (consecutive_429 - 1)))
                                     ) + jitter
 
-                                logger.info(f"ℹ️ [VISION] [{source}] {provider} key ...{selected_key[-6:]} rate limited (429) on {model_name}. Penalizing for {cd_duration:.0f}s.")
+                                logger.info(f"ℹ️ [VISION] [{source}] {provider} key {secret_fingerprint(selected_key)} rate limited (429) on {model_name}. Penalizing for {cd_duration:.0f}s.")
                                 pool.penalize_token(selected_key, cd_duration, model=model_name)
                                 async with _get_key_rate_lock():
                                     _LAST_VISION_MODEL_CALL[(selected_key, model_name)] = time.time() + cd_duration
@@ -929,15 +933,15 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                                 await asyncio.sleep(sleep_sec)
                                 continue
                             if "timeout" in err_str or "timed out" in err_str:
-                                logger.warning(f"⚠️ [VISION] [{source}] {provider} model {model_name} timed out for key ...{selected_key[-6:]}. Trying next model candidate...")
+                                logger.warning(f"⚠️ [VISION] [{source}] {provider} model {model_name} timed out for key {secret_fingerprint(selected_key)}. Trying next model candidate...")
                                 break
                             if (re.search(r'\b401\b', err_str) or "invalid api key" in err_str or "unauthorized" in err_str) and "413" not in err_str:
-                                logger.error(f"❌ [VISION] [{source}] {provider} key {selected_key[:12]}... unauthorized (401). Penalizing token.")
+                                logger.error(f"❌ [VISION] [{source}] {provider} key {secret_fingerprint(selected_key)} unauthorized (401). Penalizing token.")
                                 pool.penalize_token(selected_key, 900.0)
                                 available_keys.remove(selected_key)
                                 continue
                             if provider == "gemini" and ("403" in err_str or "permission_denied" in err_str):
-                                logger.error(f"❌ [VISION] [{source}] Gemini key {selected_key[:12]}... is permanently banned (403). Removing from pool.")
+                                logger.error(f"❌ [VISION] [{source}] Gemini key {secret_fingerprint(selected_key)} is permanently banned (403). Removing from pool.")
                                 pool.ban_token(selected_key)
                                 available_keys.remove(selected_key)
                                 continue

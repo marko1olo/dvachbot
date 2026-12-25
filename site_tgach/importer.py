@@ -1147,7 +1147,7 @@ class ThreadImporter:
                             existing = {}
                         if not existing or "catbox" not in existing:
                             await add_to_mirror_queue(fid, "catbox")
-                        await add_to_hf_queue(fid)
+                        # HF Batcher daemon is disabled; avoid unbounded PendingHF growth.
 
             except Exception as e:
                 if conn.in_transaction:

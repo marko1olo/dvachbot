@@ -246,7 +246,7 @@
                 if (typeof SystemDock !== 'undefined') SystemDock.checkUnread();
                 btn.textContent = '✅ Готово';
             } catch (e) {
-                alert('Ошибка сети');
+                if (typeof showToast === 'function') showToast('Ошибка сети');
                 btn.textContent = '❌ Ошибка';
             } finally {
                 setTimeout(() => {

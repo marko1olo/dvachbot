@@ -12,18 +12,40 @@ logger = logging.getLogger("task_manager")
 
 class ProactorNoiseFilter(logging.Filter):
     """
-    Suppresses noisy WinError 10054 / _ProactorBasePipeTransport tracebacks
-    emitted by asyncio default logger when sockets are reset by peer on Windows.
+    Suppresses noisy WinError 10054 / ConnectionResetError / closed pipe
+    transport noise emitted by asyncio default logger on Windows without
+    swallowing unrelated errors that merely mention _ProactorBasePipeTransport.
     """
     def filter(self, record: logging.LogRecord) -> bool:
         msg = record.getMessage()
+        exc_text = ""
+        if record.exc_info and record.exc_info[0] is not None:
+            exc_type = record.exc_info[0]
+            exc_val = record.exc_info[1]
+            exc_text = f"{exc_type.__name__}: {exc_val}"
+        combined = f"{msg}\n{exc_text}" if exc_text else msg
+
         if (
-            "_ProactorBasePipeTransport" in msg
-            or "WinError 10054" in msg
-            or "_call_connection_lost" in msg
-            or "I/O operation on closed pipe" in msg
+            "WinError 10054" in combined
+            or "ConnectionResetError" in combined
+            or "I/O operation on closed pipe" in combined
         ):
             return False
+
+        if "_ProactorBasePipeTransport" in msg or "_call_connection_lost" in msg:
+            if any(
+                tok in combined
+                for tok in ("WinError 10053", "WinError 10058", "BrokenPipeError", "ConnectionAbortedError")
+            ):
+                return False
+            if (
+                "Exception in callback" in msg
+                and not exc_text
+                and "Error" not in msg
+                and "Exception:" not in msg
+            ):
+                return False
+
         return True
 
 

@@ -138,7 +138,7 @@
                                data-file-id="{{ file.original_file_id }}"
                                style="display: block; height: 180px; overflow: hidden; position: relative;">
                                 <div class="gallery-thumb" style="width: 100%; height: 100%;">
-                                    {% if file.type in ['video', 'gif', 'animation', 'video_note'] or (file.type == 'sticker' and file.filename.endswith('.webm')) %}
+                                    {% if file.type in ['video', 'gif', 'animation', 'video_note'] or (file.type == 'sticker' and (file.filename or '').endswith('.webm')) %}
                                         <video class="post-image lazy-load"
                                                preload="metadata"
                                                muted
@@ -170,7 +170,7 @@
                                     <span class="lazy-badge" style="position: absolute; bottom: 5px; right: 5px;">{{ 'GIF' if file.type in ['gif', 'animation'] else 'VIDEO' }}</span>
                                 {% endif %}
                             </a>
-                            <a href="/{{ file.parent_board_id }}/res/0#post-{{ file.parent_post_id }}" 
+                            <a href="{% if file.parent_thread_id %}/{{ file.parent_board_id }}/res/{{ file.parent_thread_id }}.html#post-{{ file.parent_post_id }}{% else %}/{{ file.parent_board_id }}/#post-{{ file.parent_post_id }}{% endif %}" 
                                class="gallery-post-num" 
                                data-post-num="{{ file.parent_post_id }}"
                                target="_blank"
@@ -200,8 +200,8 @@
                                     {% if file.type in ['image', 'photo', 'sticker'] %}
                                          {% if file.type == 'sticker' %}
                                              <div class="sticker-wrapper" style="display:inline-block; vertical-align:bottom;">
-                                                 <a href="{{ file_orig_src }}" class="gallery-trigger" data-type="{{ 'video' if file.filename.endswith('.webm') else 'image' }}" data-filename="{{ file.filename }}" data-file-id="{{ file.original_file_id }}">
-                                                     {% if file.filename.endswith('.webm') %}
+                                                 <a href="{{ file_orig_src }}" class="gallery-trigger" data-type="{{ 'video' if (file.filename or '').endswith('.webm') else 'image' }}" data-filename="{{ file.filename }}" data-file-id="{{ file.original_file_id }}">
+                                                     {% if (file.filename or '').endswith('.webm') %}
                                                          <video class="post-sticker" src="{{ file_orig_src }}" autoplay loop muted playsinline webkit-playsinline referrerpolicy="no-referrer" style="max-height: 150px;"></video>
                                                      {% else %}
                                                          <img loading="lazy" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" data-src="{{ file_thumb_src }}" data-file-id="{{ file.original_file_id }}" class="post-sticker lazy-load" referrerpolicy="no-referrer" onerror="handleImageError(this)" style="max-height: 150px;">

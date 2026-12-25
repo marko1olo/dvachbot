@@ -983,7 +983,12 @@ class TestCriminalSyndicateSuite(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(meta2["new_bounty"], 0.0)
         self.assertEqual(meta2["envelopes_left"], 0)
 
-        # 3. Third bribe: out of envelopes
+        # 3. Third bribe: out of envelopes (user still has 1 wanted star, 0 envelopes, 0 balance)
+        await self.db.execute(
+            "UPDATE Users SET active_items = ? WHERE user_id = ?",
+            (json.dumps({"bribe_envelope": 0, "wanted_stars": 1, "bounty_pool": 5000.0}), user),
+        )
+        await self.db.commit()
         ok3, msg3, meta3 = await execute_bribe_cop(self.db, user, "b")
         self.assertFalse(ok3)
         self.assertTrue(meta3.get("no_envelope"))
@@ -1067,9 +1072,9 @@ class TestCriminalSyndicateSuite(unittest.IsolatedAsyncioTestCase):
         await self.db.execute("INSERT INTO Users (user_id, board_id, balance) VALUES (?, 'b', ?)", (user, bal))
         await self.db.commit()
 
-        # 1. Keyboard generation check
+        # 1. Keyboard generation check (4 rows of items + 1 nav row)
         kb = build_darknet_keyboard(bal)
-        self.assertEqual(len(kb.inline_keyboard), 4)
+        self.assertEqual(len(kb.inline_keyboard), 5)
         p_mkey = get_darknet_item_price("master_key", bal)
         self.assertEqual(p_mkey, 5250)
 
@@ -1171,8 +1176,11 @@ class TestCriminalSyndicateSuite(unittest.IsolatedAsyncioTestCase):
         mock_msg.board_id = "b"
         mock_msg.answer = AsyncMock()
 
-        # /bribe_cop without envelope
-        await self.db.execute("INSERT INTO Users (user_id, board_id, active_items) VALUES (7601, 'b', '{}')")
+        # /bribe_cop without envelope while wanted
+        await self.db.execute(
+            "INSERT INTO Users (user_id, board_id, active_items) VALUES (7601, 'b', ?)",
+            (json.dumps({"wanted_stars": 1, "bounty_pool": 5000.0}),),
+        )
         await self.db.commit()
         await cmd_bribe_cop(mock_msg, board_id="b")
         mock_msg.answer.assert_called_once()

@@ -128,7 +128,7 @@
                                     </div>
                                 {% elif file.type == 'sticker' %}
                                     <div class="sticker-wrapper" style="display:inline-block; vertical-align:bottom;">
-                                        {% if file.filename.endswith('.webm') %}
+                                        {% if (file.filename or '').endswith('.webm') %}
                                             <video class="post-sticker lazy-load" 
                                                    data-src="{{ file_orig_src }}" 
                                                    data-file-id="{{ file.original_file_id }}"
@@ -186,9 +186,8 @@
                 <span class="btn btn-secondary" style="min-width: 100px; opacity: 0.5; cursor: default;">Вперед →</span>
             {% endif %}
         </div>
-    </main>
     
-    <footer><p>2025 - ТГАЧ АРХИВ</p></footer>
+    <footer><p>2026 - ТГАЧ АРХИВ</p></footer>
     
     <!-- Галерея (Viewer) -->
     <div id="image-viewer" class="image-viewer-overlay" style="display: none;">

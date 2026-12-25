@@ -5,6 +5,7 @@ stats_hub_router.py — Interactive Next-Gen Telegram Stats Hub Router for Dvach
 """
 
 import os
+import time
 import asyncio
 import logging
 
@@ -20,12 +21,39 @@ from aiogram.types import (
 import stats_v2
 import my_wrapped_generator
 from common.anon_identity import get_anon_id
-from common.bot_helpers import safe_callback_answer
+from common.bot_helpers import safe_callback_answer, check_menu_owner
 
 logger = logging.getLogger("stats_hub")
 router = Router(name="stats_hub_router")
 
 WEBAPP_STATS_URL = os.environ.get("WEBAPP_STATS_URL", "https://tgach.top/app/stats")
+_POSTER_COOLDOWN_SEC = 3.0
+_MAX_COOLDOWN_KEYS = 5000
+_poster_cooldowns: dict[int, float] = {}
+
+
+def _check_poster_cooldown(user_id: int) -> float:
+    """Returns remaining cooldown seconds (0.0 if allowed) and updates bounded dict."""
+    now = time.monotonic()
+    last_ts = _poster_cooldowns.get(user_id)
+    if last_ts is not None and (now - last_ts) < _POSTER_COOLDOWN_SEC:
+        return _POSTER_COOLDOWN_SEC - (now - last_ts)
+    if len(_poster_cooldowns) >= _MAX_COOLDOWN_KEYS:
+        cutoff = now - _POSTER_COOLDOWN_SEC
+        stale_keys = [uid for uid, ts in _poster_cooldowns.items() if ts < cutoff]
+        for uid in stale_keys:
+            _poster_cooldowns.pop(uid, None)
+        while len(_poster_cooldowns) >= _MAX_COOLDOWN_KEYS:
+            _poster_cooldowns.pop(next(iter(_poster_cooldowns)), None)
+    _poster_cooldowns[user_id] = now
+    return 0.0
+
+
+async def _safe_edit_status(status_msg: types.Message, text: str) -> None:
+    try:
+        await status_msg.edit_text(text)
+    except Exception:
+        pass
 
 def build_stats_hub_keyboard() -> InlineKeyboardMarkup:
     """Builds the main dashboard keyboard with WebApp button and 4 category posters."""
@@ -123,7 +151,7 @@ async def cmd_my_wrapped(message: types.Message, **kwargs):
             pass
     except Exception as e:
         logger.exception("Error in cmd_my_wrapped: %s", e)
-        await status_msg.edit_text("⚠️ Ошибка генерации Wrapped. Попробуй позже.")
+        await _safe_edit_status(status_msg, "⚠️ Ошибка генерации Wrapped. Попробуй позже.")
 
 
 # --- 3. Direct Economy / Casino Commands ---
@@ -144,7 +172,7 @@ async def cmd_economy_direct(message: types.Message, **kwargs):
         except Exception: pass
     except Exception as e:
         logger.exception("Error in cmd_economy_direct: %s", e)
-        await status_msg.edit_text("⚠️ Ошибка генерации статистики экономики. Попробуй позже.")
+        await _safe_edit_status(status_msg, "⚠️ Ошибка генерации статистики экономики. Попробуй позже.")
 
 
 # --- 4. Direct PvP / Warfare Commands ---
@@ -165,7 +193,7 @@ async def cmd_pvp_direct(message: types.Message, **kwargs):
         except Exception: pass
     except Exception as e:
         logger.exception("Error in cmd_pvp_direct: %s", e)
-        await status_msg.edit_text("⚠️ Ошибка генерации PvP-статистики. Попробуй позже.")
+        await _safe_edit_status(status_msg, "⚠️ Ошибка генерации PvP-статистики. Попробуй позже.")
 
 
 # --- 5. Direct Drama / Beefs Commands ---
@@ -186,7 +214,7 @@ async def cmd_drama_direct(message: types.Message, **kwargs):
         except Exception: pass
     except Exception as e:
         logger.exception("Error in cmd_drama_direct: %s", e)
-        await status_msg.edit_text("⚠️ Ошибка генерации карты драмы. Попробуй позже.")
+        await _safe_edit_status(status_msg, "⚠️ Ошибка генерации карты драмы. Попробуй позже.")
 
 
 # --- 6. Direct Memes / Bayanometer Commands ---
@@ -207,7 +235,7 @@ async def cmd_memes_direct(message: types.Message, **kwargs):
         except Exception: pass
     except Exception as e:
         logger.exception("Error in cmd_memes_direct: %s", e)
-        await status_msg.edit_text("⚠️ Ошибка генерации баянометра. Попробуй позже.")
+        await _safe_edit_status(status_msg, "⚠️ Ошибка генерации баянометра. Попробуй позже.")
 
 
 # --- 7. Full Inline Callback Matrix ---
@@ -246,8 +274,15 @@ async def on_stats_v2_callback(callback: types.CallbackQuery, board_id: str | No
         return
 
     if action == "wrapped":
-        await safe_callback_answer(callback, "🎴 Рендерю твой Wrapped...")
+        if not check_menu_owner(callback):
+            await safe_callback_answer(callback, "⚠️ Это не твоё меню статистики.", show_alert=True)
+            return
         user_id = callback.from_user.id
+        rem = _check_poster_cooldown(user_id)
+        if rem > 0:
+            await safe_callback_answer(callback, f"⏳ Подожди {rem:.1f} сек. перед следующим постером.", show_alert=False)
+            return
+        await safe_callback_answer(callback, "🎴 Рендерю твой Wrapped...")
         try:
             buf = await asyncio.to_thread(my_wrapped_generator.generate_my_wrapped_poster, user_id)
             input_file = BufferedInputFile(buf.getvalue(), filename=f"wrapped_{get_anon_id(user_id)}.png")
@@ -258,6 +293,11 @@ async def on_stats_v2_callback(callback: types.CallbackQuery, board_id: str | No
                     parse_mode="HTML",
                     reply_markup=build_poster_nav_keyboard("wrapped")
                 )
+                if msg.photo:
+                    try:
+                        await msg.delete()
+                    except Exception:
+                        pass
         except Exception as e:
             logger.exception("Error rendering wrapped callback: %s", e)
             if msg:
@@ -275,6 +315,14 @@ async def on_stats_v2_callback(callback: types.CallbackQuery, board_id: str | No
     }
 
     if action in generator_map:
+        if not check_menu_owner(callback):
+            await safe_callback_answer(callback, "⚠️ Это не твоё меню статистики.", show_alert=True)
+            return
+        user_id = callback.from_user.id
+        rem = _check_poster_cooldown(user_id)
+        if rem > 0:
+            await safe_callback_answer(callback, f"⏳ Подожди {rem:.1f} сек. перед следующим постером.", show_alert=False)
+            return
         func, caption = generator_map[action]
         await safe_callback_answer(callback, "🎨 Рендерю HD-постер (1-2 сек)...")
         try:
@@ -287,6 +335,11 @@ async def on_stats_v2_callback(callback: types.CallbackQuery, board_id: str | No
                     parse_mode="HTML",
                     reply_markup=build_poster_nav_keyboard(action)
                 )
+                if msg.photo:
+                    try:
+                        await msg.delete()
+                    except Exception:
+                        pass
         except Exception as e:
             logger.exception("Error in poster callback %s: %s", action, e)
             if msg:

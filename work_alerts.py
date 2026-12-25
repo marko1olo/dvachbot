@@ -16,9 +16,25 @@ logger = logging.getLogger(__name__)
 
 # Tracks the latest scheduled notification timestamp per user: {user_id: target_finish_ts}
 _scheduled_work_alerts: Dict[int, float] = {}
+# Tracks the single active sleeping task per user for coalescing
+_scheduled_work_tasks: Dict[int, asyncio.Task] = {}
 # Rate limit: minimum 1 hour between alerts sent to the same user to prevent spam
 _last_work_alert_sent: Dict[int, float] = {}
 WORK_ALERT_MIN_INTERVAL = 3600  # 1 hour minimum between DM alerts per user
+WORK_ALERT_RETENTION_SEC = 48 * 3600  # Prune sent timestamps older than 48h
+WORK_ALERT_MAX_KEYS = 2000
+
+
+def _prune_work_alert_sent(now_ts: float) -> None:
+    cutoff = now_ts - WORK_ALERT_RETENTION_SEC
+    stale_keys = [uid for uid, ts in _last_work_alert_sent.items() if ts < cutoff]
+    for uid in stale_keys:
+        _last_work_alert_sent.pop(uid, None)
+    if len(_last_work_alert_sent) > WORK_ALERT_MAX_KEYS:
+        ordered = sorted(_last_work_alert_sent.items(), key=lambda kv: kv[1])
+        overflow = len(ordered) - WORK_ALERT_MAX_KEYS
+        for uid, _ in ordered[:overflow]:
+            _last_work_alert_sent.pop(uid, None)
 
 WORK_ALERT_50_PHRASES = [
     (
@@ -422,11 +438,17 @@ async def _work_cooldown_alert_task(bot: Bot, user_id: int, board_id: str, finis
             parse_mode="HTML"
         )
         _last_work_alert_sent[user_id] = now_ts
+        _prune_work_alert_sent(now_ts)
         logger.info(f"🔔 [WorkAlert] Sent {tier}% cooldown alert to user {user_id}")
+    except asyncio.CancelledError:
+        raise
     except Exception as e:
         logger.warning(f"⚠️ [WorkAlert] Failed to send {tier}% alert to user {user_id}: {e}")
     finally:
         if tier == 100:
+            cur_task = asyncio.current_task()
+            if _scheduled_work_tasks.get(user_id) is cur_task:
+                _scheduled_work_tasks.pop(user_id, None)
             if _scheduled_work_alerts.get(user_id, 0) <= finish_ts + 1.0:
                 _scheduled_work_alerts.pop(user_id, None)
 
@@ -434,14 +456,21 @@ async def _work_cooldown_alert_task(bot: Bot, user_id: int, board_id: str, finis
 def schedule_work_cooldown_alert(bot: Bot, user_id: int, board_id: str, cd_sec: int):
     """
     Schedules cooldown alert for a user when ALL shifts are ready.
-    Eliminated annoying 50% tier spam to prevent blowing up user DMs.
+    Coalesces to a single active sleeping task per user (cancels prior task on new shift).
     """
     from common.task_manager import spawn_task
     now = time.time()
+    _prune_work_alert_sent(now)
     curr_target = _scheduled_work_alerts.get(user_id, 0)
-    finish_ts_100 = max(curr_target, now + cd_sec)
+    finish_ts_100 = max(curr_target, now + max(0, cd_sec))
     _scheduled_work_alerts[user_id] = finish_ts_100
 
+    old_task = _scheduled_work_tasks.pop(user_id, None)
+    if old_task is not None and not old_task.done():
+        old_task.cancel()
+
     # Schedule 100% notification (only when job actually becomes ready)
-    spawn_task(_work_cooldown_alert_task(bot, user_id, board_id, finish_ts=finish_ts_100, tier=100))
+    new_task = spawn_task(_work_cooldown_alert_task(bot, user_id, board_id, finish_ts=finish_ts_100, tier=100))
+    _scheduled_work_tasks[user_id] = new_task
+    return new_task
 

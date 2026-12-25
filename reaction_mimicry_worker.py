@@ -80,6 +80,51 @@ _daily_mimic_author_rewards: Dict[int, List[float]] = {}
 _daily_mimic_reward_lock = asyncio.Lock()
 
 
+def _resolve_mimic_bot(effective_board_id: str | None = None) -> Optional[Bot]:
+    """Resolves a live bot via GLOBAL_BOTS or global_bot_pool.get_main_bot()."""
+    try:
+        from shared_state import GLOBAL_BOTS
+        if effective_board_id and isinstance(GLOBAL_BOTS, dict):
+            board_bot = GLOBAL_BOTS.get(effective_board_id)
+            if board_bot is not None:
+                return board_bot
+    except Exception:
+        pass
+    try:
+        from common.bot_pool import global_bot_pool
+        if global_bot_pool is not None and hasattr(global_bot_pool, "get_main_bot"):
+            main_bot = global_bot_pool.get_main_bot()
+            if main_bot is not None:
+                return main_bot
+    except Exception:
+        pass
+    try:
+        from shared_state import GLOBAL_BOTS
+        if isinstance(GLOBAL_BOTS, dict):
+            return GLOBAL_BOTS.get("b") or next((b for b in GLOBAL_BOTS.values() if b is not None), None)
+    except Exception:
+        pass
+    return None
+
+
+def _prune_daily_mimic_author_rewards(now_ts: float, max_entries: int = 2000) -> None:
+    """Prunes authors whose mimicry reward timestamps are older than 24h and bounds dict size."""
+    expired_uids = [
+        uid for uid, ts_list in list(_daily_mimic_author_rewards.items())
+        if not ts_list or all((now_ts - t) >= 86400.0 for t in ts_list)
+    ]
+    for uid in expired_uids:
+        _daily_mimic_author_rewards.pop(uid, None)
+    if len(_daily_mimic_author_rewards) > max_entries:
+        excess = len(_daily_mimic_author_rewards) - max_entries
+        oldest_uids = sorted(
+            _daily_mimic_author_rewards.items(),
+            key=lambda kv: max(kv[1]) if kv[1] else 0.0,
+        )[:excess]
+        for uid, _ in oldest_uids:
+            _daily_mimic_author_rewards.pop(uid, None)
+
+
 # =============================================================================
 # REACTION APPLICATION TO TELEGRAM POST
 # =============================================================================
@@ -183,6 +228,7 @@ async def _local_apply_mimic_reaction_to_post(
         is_neg = any(em in NEGATIVE_REACTIONS or em in CLOWN_REACTION or em in INSULT_REACTIONS for em in clean_emojis)
         now_ts = time.time()
         async with _daily_mimic_reward_lock:
+            _prune_daily_mimic_author_rewards(now_ts)
             past_rewards = _daily_mimic_author_rewards.get(author_id, [])
             cleaned_rewards = [t for t in past_rewards if (now_ts - t) < 86400.0]
             if is_pos and len(cleaned_rewards) < MAX_MIMIC_PAID_REACTIONS_PER_DAY:
@@ -243,11 +289,7 @@ async def _local_apply_mimic_reaction_to_post(
     if current_positive_count >= best_threshold and not is_already_best:
         resolved_bot = bot_instance
         if not resolved_bot:
-            try:
-                from common.bot_pool import global_bot_pool
-                resolved_bot = global_bot_pool.get_bot(effective_board_id) if hasattr(global_bot_pool, 'get_bot') else None
-            except Exception:
-                pass
+            resolved_bot = _resolve_mimic_bot(effective_board_id)
         if resolved_bot:
             try:
                 from news_channel_publisher import publish_to_best_channel
@@ -258,11 +300,7 @@ async def _local_apply_mimic_reaction_to_post(
     # 4. Trigger delayed edit to update reaction keyboard / message display across Telegram
     resolved_bot = bot_instance
     if not resolved_bot:
-        try:
-            from common.bot_pool import global_bot_pool
-            resolved_bot = global_bot_pool.get_bot(effective_board_id) if hasattr(global_bot_pool, 'get_bot') else None
-        except Exception:
-            pass
+        resolved_bot = _resolve_mimic_bot(effective_board_id)
     if resolved_bot:
         async with pending_edit_lock:
             if post_num in pending_edit_tasks:
@@ -333,6 +371,8 @@ class MimicryJitterQueue:
         self._tasks: List[MimicryJitterTask] = []
         self._lock = asyncio.Lock()
         self._worker_task: Optional[asyncio.Task] = None
+        self._load_task: Optional[asyncio.Task] = None
+        self._state_loaded: bool = False
         self._stop_event = asyncio.Event()
         self._total_executed = 0
 
@@ -355,14 +395,21 @@ class MimicryJitterQueue:
         ]
 
     async def save_state(self):
-        """Persists pending jitter tasks to data/reaction_mimicry_state.json."""
-        state = load_mimicry_state()
-        state["pending_jitter_tasks"] = self._tasks_to_dicts()
-        save_mimicry_state(state)
+        """Persists pending jitter tasks to data/reaction_mimicry_state.json off the event loop."""
+        async with self._lock:
+            pending_dicts = self._tasks_to_dicts()
+
+        def _persist() -> None:
+            state = load_mimicry_state()
+            state["pending_jitter_tasks"] = pending_dicts
+            save_mimicry_state(state)
+
+        await asyncio.to_thread(_persist)
 
     async def load_state(self):
         """Loads pending jitter tasks from data/reaction_mimicry_state.json upon startup/restart."""
-        state = load_mimicry_state()
+        state = await asyncio.to_thread(load_mimicry_state)
+        self._state_loaded = True
         pending = state.get("pending_jitter_tasks", [])
         if not pending:
             return
@@ -477,6 +524,10 @@ class MimicryJitterQueue:
     ):
         """Continuously checks the queue and dispatches due tasks."""
         apply_cb = apply_func or apply_mimic_reaction_to_post
+        if self._load_task is not None and not self._load_task.done():
+            await self._load_task
+        elif not self._state_loaded:
+            await self.load_state()
         logger.info("🚀 [MimicryJitterQueue] Jitter queue consumer started.")
 
         try:
@@ -524,14 +575,17 @@ class MimicryJitterQueue:
         """Starts the consumer background task if not already running."""
         if self._worker_task is None or self._worker_task.done():
             self._stop_event.clear()
-            self._worker_task = asyncio.create_task(
-                self._consumer_loop(bot_instance=bot_instance, apply_func=apply_func)
+            if not self._state_loaded and (self._load_task is None or self._load_task.done()):
+                try:
+                    asyncio.get_running_loop()
+                except RuntimeError:
+                    pass
+                else:
+                    self._load_task = spawn_task(self.load_state(), name="mimicry_jitter_load_state")
+            self._worker_task = spawn_task(
+                self._consumer_loop(bot_instance=bot_instance, apply_func=apply_func),
+                name="mimicry_jitter_consumer",
             )
-            try:
-                loop = asyncio.get_running_loop()
-                loop.create_task(self.load_state())
-            except RuntimeError:
-                pass
         return self._worker_task
 
     async def stop(self):
@@ -616,7 +670,7 @@ class MimicryBatchProcessor:
         Collects eligible candidate posts from memory storage and DB.
         Filters out already reacted posts, system posts (except Cyberchad), and processed posts.
         """
-        state = load_mimicry_state()
+        state = await asyncio.to_thread(load_mimicry_state)
         processed_set = set(state.get("processed_post_nums", []))
         last_batch_max_post_num = int(state.get("last_batch_max_post_num") or 0)
         now = time.time()
@@ -852,7 +906,11 @@ class MimicryBatchProcessor:
         if not posts:
             return []
 
-        # Ensure consumer is running
+        # Ensure state is loaded and consumer is running
+        if queue._load_task is not None and not queue._load_task.done():
+            await queue._load_task
+        elif not queue._state_loaded:
+            await queue.load_state()
         queue.start(bot_instance=bot_instance)
 
         # Batch evaluation
@@ -893,7 +951,7 @@ class MimicryBatchProcessor:
             )
 
         # Update persistent state: mark ALL evaluated posts as processed so un-reacted posts are never re-scanned
-        state = load_mimicry_state()
+        state = await asyncio.to_thread(load_mimicry_state)
         proc_list = state.setdefault("processed_post_nums", [])
         proc_set = set(proc_list)
         max_evaluated_num = int(state.get("last_batch_max_post_num") or 0)
@@ -933,7 +991,7 @@ class MimicryBatchProcessor:
             state["processed_post_nums"] = proc_list[-MAX_PROCESSED_POSTS_HISTORY:]
 
         state["last_run_timestamp"] = time.time()
-        save_mimicry_state(state)
+        await asyncio.to_thread(save_mimicry_state, state)
 
         logger.info(f"🎭 [MimicryBatchProcessor] Processed batch of {len(posts)} posts -> {len(scheduled_dicts)} reactions scheduled.")
         return scheduled_dicts

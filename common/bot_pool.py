@@ -203,9 +203,12 @@ class MultiStreamBotPool:
     def mark_bot_cooldown(self, bot_id: int, duration_sec: float = 15.0):
         """Отправляет бота в кулдаун при TelegramRetryAfter/FloodWait (по умолчанию 15 секунд)."""
         import time
-        cooldown_until = time.time() + max(15.0, duration_sec)
-        self.cooldown_bots[bot_id] = cooldown_until
-        logger.warning(f"⏳ Bot {bot_id} put on FloodWait cooldown for {max(15.0, duration_sec):.1f}s (until {cooldown_until:.1f})")
+        effective_duration = max(15.0, duration_sec)
+        cooldown_until = time.time() + effective_duration
+        existing = self.cooldown_bots.get(bot_id, 0.0)
+        new_until = max(existing, cooldown_until)
+        self.cooldown_bots[bot_id] = new_until
+        logger.warning(f"⏳ Bot {bot_id} put on FloodWait cooldown for {effective_duration:.1f}s (until {new_until:.1f})")
 
     def mark_bot_cooldown_by_bot(self, bot: Bot, duration_sec: float = 15.0):
         """Ставит бота в кулдаун по объекту Bot (извлекая bot_id)."""
@@ -238,6 +241,13 @@ class MultiStreamBotPool:
             target_stream = 'ru'
 
         if target_stream not in self.iterators:
+            main_bot_id = getattr(self, '_main_bot_id', None)
+            if (
+                main_bot_id is not None
+                and main_bot_id not in self.disabled_bot_ids
+                and main_bot_id in self._shared_bots
+            ):
+                return main_bot_id, self._shared_bots[main_bot_id]
             raise ValueError(f"No bots available for stream {stream} or ru!")
 
         now = time.time()
@@ -461,7 +471,7 @@ class MultiStreamBotPool:
                 if hasattr(bot_inst, 'download') and callable(bot_inst.download):
                     try:
                         await asyncio.wait_for(bot_inst.download(file_id, destination=buf), timeout=timeout_per_bot)
-                    except TelegramRetryAfter:
+                    except (TelegramRetryAfter, asyncio.TimeoutError, TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError):
                         raise
                     except Exception:
                         pass

@@ -432,11 +432,14 @@ async def publish_abu_fund_tier_upgrade(
 
     try:
         from abu_fund_lore import YACHT_TIERS
-        tier_info = YACHT_TIERS.get(new_tier, {})
-        tier_title = tier_info.get("title", f"Тир {new_tier}")
-        tier_headline = tier_info.get("headline", "Казна Абу бьет рекорды!")
-        perks = tier_info.get("perks", [])
-        quote = tier_info.get("quote", "Абу доволен вашими шекелями!")
+        tier_obj = next((t for t in YACHT_TIERS if t.tier_id == new_tier), None)
+        if tier_obj is None:
+            clamped_idx = max(0, min(len(YACHT_TIERS) - 1, int(new_tier)))
+            tier_obj = YACHT_TIERS[clamped_idx]
+        tier_title = tier_obj.name
+        tier_headline = tier_obj.headline
+        perks = list(tier_obj.features)
+        quote = tier_obj.abu_speech
     except Exception:
         tier_title = f"Уровень Яхты {new_tier}"
         tier_headline = "Офшорный фонд успешно пополнен!"

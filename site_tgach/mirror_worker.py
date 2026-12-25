@@ -1,10 +1,12 @@
 import asyncio
 import logging
 import os
+import shutil
 import time
 import httpx
 import tempfile
-from common.async_file_io import write_async_iter_bytes_to_file
+from common.async_file_io import open_binary_writer
+from common.secret_redaction import secret_fingerprint
 from common.database import (
     get_pending_mirror_tasks, reschedule_mirror_task, remove_mirror_task,
     add_file_mirror, get_file_owner_id, get_file_mirrors
@@ -25,6 +27,33 @@ _INTERNAL_FILE_BOTS: dict[int, Bot] = {}
 EXTERNAL_MIRROR_TYPES = ("catbox", "pixhost", "imgbb", "0x0", "freeimage", "r2", "r2_url", "huggingface")
 MAX_MIRROR_ATTEMPTS = 5
 STALE_MIRROR_AGE_SEC = 7 * 86400
+MAX_MIRROR_DOWNLOAD_BYTES = 512 * 1024 * 1024
+
+
+class _MirrorDownloadTooLarge(Exception):
+    """Raised when a streamed mirror download exceeds MAX_MIRROR_DOWNLOAD_BYTES."""
+
+
+async def _stream_to_file_capped(
+    chunks,
+    path: str,
+    max_bytes: int = MAX_MIRROR_DOWNLOAD_BYTES,
+) -> int:
+    total = 0
+    handle = await asyncio.to_thread(open_binary_writer, path)
+    try:
+        async for chunk in chunks:
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > max_bytes:
+                raise _MirrorDownloadTooLarge(
+                    f"stream exceeded {max_bytes} bytes limit"
+                )
+            await asyncio.to_thread(handle.write, chunk)
+    finally:
+        await asyncio.to_thread(handle.close)
+    return total
 
 
 async def cleanup_mirror_queue(batch_size: int = 2000, max_batches: int = 30) -> dict[str, int]:
@@ -34,7 +63,7 @@ async def cleanup_mirror_queue(batch_size: int = 2000, max_batches: int = 30) ->
     2) Exhausted tasks (attempts >= MAX_MIRROR_ATTEMPTS).
     3) Stale tasks (>7d old) that already have another external mirror or are orphaned from PostFiles.
     """
-    from common.db_pool import get_pool, db_lock
+    from common.db_pool import db_transaction, get_pool
     stats = {"already_mirrored": 0, "max_attempts": 0, "stale_external": 0, "orphaned_stale": 0}
     now_ts = time.time()
     stale_cutoff = now_ts - STALE_MIRROR_AGE_SEC
@@ -43,9 +72,8 @@ async def cleanup_mirror_queue(batch_size: int = 2000, max_batches: int = 30) ->
     async def _delete_in_batches(where_sql: str, params: tuple, stat_key: str) -> None:
         db = await get_pool()
         for _ in range(max_batches):
-            async with db_lock:
-                try:
-                    await db.execute("BEGIN IMMEDIATE")
+            try:
+                async with db_transaction(db):
                     sql = (
                         f"DELETE FROM MirrorQueue WHERE id IN ("
                         f"SELECT id FROM MirrorQueue WHERE {where_sql} LIMIT ?"
@@ -53,17 +81,12 @@ async def cleanup_mirror_queue(batch_size: int = 2000, max_batches: int = 30) ->
                     )
                     async with db.execute(sql, (*params, batch_size)) as cur:
                         deleted = cur.rowcount or 0
-                    await db.execute("COMMIT")
-                    stats[stat_key] += deleted
-                    if deleted < batch_size:
-                        break
-                except Exception as e:
-                    try:
-                        await db.execute("ROLLBACK")
-                    except Exception:
-                        pass
-                    logger.warning(f"⚠️ [MirrorCleanup] {stat_key} batch error: {e}")
+                stats[stat_key] += deleted
+                if deleted < batch_size:
                     break
+            except Exception as e:
+                logger.warning(f"⚠️ [MirrorCleanup] {stat_key} batch error: {e}")
+                break
             await asyncio.sleep(0.02)
 
     await _delete_in_batches(
@@ -205,8 +228,7 @@ async def _try_pixhost_upload(lpath: str, file_id: str, file_info) -> str | None
 
             if fext and fext.lower() in PIXHOST_SUPPORTED_EXT:
                 new_lpath = lpath + fext.lower()
-                import shutil
-                shutil.copyfile(lpath, new_lpath)
+                await asyncio.to_thread(shutil.copyfile, lpath, new_lpath)
                 target_path = new_lpath
                 needs_cleanup = True
             else:
@@ -249,8 +271,7 @@ async def _try_imgbb_upload(lpath: str, file_id: str, file_info) -> str | None:
                 fext = ".jpg"
             if fext and fext.lower() in IMGBB_SUPPORTED_EXT:
                 new_lpath = lpath + fext.lower()
-                import shutil
-                shutil.copyfile(lpath, new_lpath)
+                await asyncio.to_thread(shutil.copyfile, lpath, new_lpath)
                 target_path = new_lpath
                 needs_cleanup = True
             else:
@@ -271,24 +292,18 @@ async def _try_imgbb_upload(lpath: str, file_id: str, file_info) -> str | None:
 
 async def _defer_mirror_task_without_bump(task_id: int, delay_sec: float = 3600.0) -> None:
     """Pushes next_run_at forward while paused without incrementing attempts past cap."""
-    from common.db_pool import get_pool, db_lock
+    from common.db_pool import db_transaction, get_pool
 
     next_time = time.time() + max(60.0, delay_sec)
-    async with db_lock:
-        try:
-            db = await get_pool()
-            await db.execute("BEGIN IMMEDIATE")
+    try:
+        db = await get_pool()
+        async with db_transaction(db):
             await db.execute(
                 "UPDATE MirrorQueue SET next_run_at = ? WHERE id = ?",
                 (next_time, task_id),
             )
-            await db.execute("COMMIT")
-        except Exception as e:
-            try:
-                await db.execute("ROLLBACK")
-            except Exception:
-                pass
-            logger.debug(f"Failed to defer paused mirror task {task_id}: {e}")
+    except Exception as e:
+        logger.debug(f"Failed to defer paused mirror task {task_id}: {e}")
 
 
 async def _process_single_task(task):
@@ -375,7 +390,7 @@ async def _process_single_task(task):
         except Exception as e:
             err_str = str(e).lower()
             if "logged out" in err_str or "unauthorized" in err_str or "token is invalid" in err_str:
-                logger.error(f"🚨 Bot {bot.token[:10]}... is logged out/unauthorized. Disabling.")
+                logger.error(f"🚨 Bot {secret_fingerprint(bot.token)} is logged out/unauthorized. Disabling.")
                 if global_bot_pool:
                     global_bot_pool.mark_bot_dead_by_token(bot.token)
                 await reschedule_mirror_task(task_id, attempt)
@@ -446,10 +461,20 @@ async def _process_single_task(task):
                             dl_url = f"https://api.telegram.org/file/bot{bot.token}/{file_path}"
 
                             transport = httpx.AsyncHTTPTransport(local_address="0.0.0.0", retries=2)
-                            async with httpx.AsyncClient(timeout=60.0, verify=False, transport=transport) as client:
+                            async with httpx.AsyncClient(timeout=60.0, verify=True, transport=transport) as client:
                                 async with client.stream("GET", dl_url) as r:
                                     if r.status_code == 200:
-                                        await write_async_iter_bytes_to_file(r.aiter_bytes(), lpath)
+                                        content_len = r.headers.get("content-length")
+                                        if content_len and content_len.strip().isascii() and content_len.strip().isdecimal():
+                                            if int(content_len.strip()) > MAX_MIRROR_DOWNLOAD_BYTES:
+                                                raise _MirrorDownloadTooLarge(
+                                                    f"content-length {content_len} exceeds {MAX_MIRROR_DOWNLOAD_BYTES}"
+                                                )
+                                        await _stream_to_file_capped(
+                                            r.aiter_bytes(),
+                                            lpath,
+                                            max_bytes=MAX_MIRROR_DOWNLOAD_BYTES,
+                                        )
                                         if os.path.exists(lpath) and os.path.getsize(lpath) > 0:
                                             download_success = True
                                             logger.info(f"📥 HTTP Download success for {file_id[:10]}")
@@ -461,6 +486,10 @@ async def _process_single_task(task):
                         else:
                             logger.warning(f"⚠️ HTTP Fallback skipped for {file_id[:10]}: no file_path available")
 
+                    except _MirrorDownloadTooLarge as size_err:
+                        logger.warning(f"⚠️ File {file_id[:10]} exceeded 512 MB cap during streaming ({size_err}). Aborting and removing task.")
+                        await remove_mirror_task(task_id)
+                        return
                     except Exception as e:
                         logger.warning(f"⚠️ HTTP Fallback error for {file_id[:10]}: {e}")
 
