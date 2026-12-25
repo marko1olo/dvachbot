@@ -208,7 +208,6 @@ DARKNET_ITEM_ALIASES: Dict[str, str] = {
     "ksiva": "fake_ksiva",
     "ksivy": "fake_ksiva",
     "ksivu": "fake_ksiva",
-    "fake_pass": "fake_ksiva",
     "counterfeit_id": "fake_ksiva",
     "ксива": "fake_ksiva",
     "ксиву": "fake_ksiva",

@@ -191,10 +191,12 @@ async def test_read_timeout_cooldown_and_failover():
 
 @pytest.mark.asyncio
 async def test_cyberchad_prompt_preserves_umlauts():
-    """Verify that Cyberchad system prompt preserves translit-umlauts for sensitive themes."""
+    """Verify Cyberchad system prompt blocks suicide/self-harm and real-life threats instead of keeping masked suicide lines."""
     from ai_manager import CYBERCHAD_SYSTEM_JSON_PROMPT
-    assert "pёtlü zаlёz" in CYBERCHAD_SYSTEM_JSON_PROMPT
-    assert "Vÿydï v öknö" in CYBERCHAD_SYSTEM_JSON_PROMPT
+    assert "pёtlü zаlёz" not in CYBERCHAD_SYSTEM_JSON_PROMPT
+    assert "Vÿydï v öknö" not in CYBERCHAD_SYSTEM_JSON_PROMPT
+    low = CYBERCHAD_SYSTEM_JSON_PROMPT.lower()
+    assert "суицид" in low or "самоубийств" in low or "убейся" in low
 
 
 def test_ai_manager_uses_shared_gemini_safety_settings():

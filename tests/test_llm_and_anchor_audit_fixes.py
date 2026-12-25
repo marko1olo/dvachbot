@@ -286,7 +286,8 @@ async def test_edge_tts_all_timeouts_reach_gtts_and_activate_cooldown():
     text = "Тестовый разъёб для проверки резервного канала."
 
     with patch.dict(os.environ, {"PYTEST_CURRENT_TEST": ""}):
-        with patch("edge_tts.Communicate") as mock_comm_cls, \
+        with patch.object(tts_engine, "_try_piper_synthesis", new=AsyncMock(return_value=None)), \
+             patch("edge_tts.Communicate") as mock_comm_cls, \
              patch("common.tts_engine.asyncio.sleep", new_callable=AsyncMock), \
              patch("gtts.gTTS") as mock_gtts_cls, \
              patch("shutil.which", return_value="C:\\ffmpeg\\bin\\ffmpeg.exe"), \
@@ -303,10 +304,10 @@ async def test_edge_tts_all_timeouts_reach_gtts_and_activate_cooldown():
             mock_proc.communicate.return_value = (b"", b"")
             mock_exec.return_value = mock_proc
 
-            # First call: tries all 5 Edge-TTS tiers, cools down Edge-TTS, succeeds via gTTS
+            # First call: tries all 4 pure-male Edge-TTS tiers (no SvetlanaNeural), cools down Edge-TTS, succeeds via gTTS
             data1, _ = await tts_engine.synthesize_cyberchad_voice_with_meta(text, preset="classic")
             assert data1 == b"GTTS_CYBORG_OGG"
-            assert mock_comm_cls.call_count == 5
+            assert mock_comm_cls.call_count == 4
             assert mock_gtts_cls.call_count == 1
             assert tts_engine._edge_tts_cooldown_until > time.time() + 250.0
 
@@ -330,6 +331,7 @@ async def test_gtts_timeout_fails_cleanly_without_hanging():
         _t.sleep(0.5)
 
     with patch.object(tts_engine, "GTTS_FALLBACK_TIMEOUT", 0.05), \
+         patch.object(tts_engine, "_try_piper_synthesis", new=AsyncMock(return_value=None)), \
          patch("edge_tts.Communicate", side_effect=RuntimeError("Edge down")), \
          patch("gtts.gTTS") as mock_gtts_cls:
         mock_gtts = MagicMock()

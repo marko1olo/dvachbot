@@ -676,6 +676,8 @@ async def cmd_check_queues(message: types.Message, board_id: str | None, stream:
     )
     await message.answer(text, parse_mode="HTML")
 
+# Note: live /whisper handler is registered directly on dp in main.py (cmd_whisper).
+# This router copy is retained for legacy/direct unit test compatibility (test_wave2_bot_delivery_fixes.py).
 @router.message(Command("whisper"))
 async def cmd_whisper(message: types.Message, board_id: str | None, stream: str = 'ru'):
     if not board_id: return

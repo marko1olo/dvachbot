@@ -771,6 +771,7 @@ class MessageBroadcaster:
         interrupted_reason = None
 
         consecutive_success_chunks = 0
+        consecutive_timeout_chunks = 0
 
         while queue:
             if self.post_num and self.post_num in posts_pending_deletion:
@@ -856,6 +857,7 @@ class MessageBroadcaster:
             chunk_elapsed = time.time() - chunk_start
             flood_wait_seconds = 0
             has_429 = False
+            chunk_timeouts = 0
 
             for uid, res in zip(chunk, results):
                 if res == "FATAL_ERROR_STOP":
@@ -894,6 +896,7 @@ class MessageBroadcaster:
                     elif isinstance(res, (TelegramNetworkError, asyncio.TimeoutError, aiohttp.ClientError, ConnectionResetError, OSError)):
                         if isinstance(res, asyncio.TimeoutError):
                             self.stats['timeouts'] += 1
+                            chunk_timeouts += 1
                         recipient_retry_counts[uid] += 1
                         if recipient_retry_counts[uid] <= DELIVERY_MAX_RECIPIENT_RETRIES:
                             queue.append(uid)
@@ -972,8 +975,27 @@ class MessageBroadcaster:
                     break
                 await asyncio.sleep(wait_real)
                 consecutive_success_chunks = 0
+                consecutive_timeout_chunks = 0
                 CHUNK_SIZE = max(DELIVERY_MIN_CHUNK_SIZE, CHUNK_SIZE - 2)
+            elif chunk_timeouts > 0:
+                # Throttle concurrency and apply bounded backoff on timeouts instead of ramping CHUNK_SIZE up
+                consecutive_success_chunks = 0
+                consecutive_timeout_chunks += 1
+                shrink_step = max(2, min(6, chunk_timeouts))
+                CHUNK_SIZE = max(DELIVERY_MIN_CHUNK_SIZE, CHUNK_SIZE - shrink_step)
+                timeout_backoff = min(2.5, 0.35 * min(consecutive_timeout_chunks, 6))
+                if phase_deadline is not None:
+                    remaining_for_sleep = (phase_deadline - time.time()) - DELIVERY_PHASE_GUARD_SEC
+                    if remaining_for_sleep <= 0.1:
+                        remaining_recipients_for_later.update(queue)
+                        queue.clear()
+                        interrupted_reason = "phase_budget_before_timeout_backoff"
+                        break
+                    timeout_backoff = min(timeout_backoff, remaining_for_sleep)
+                if timeout_backoff > 0.01:
+                    await asyncio.sleep(timeout_backoff)
             else:
+                consecutive_timeout_chunks = 0
                 # Calibrated pacing targeting 28.0 msg/sec safe ceiling per bot token
                 target_duration = len(chunk) / 28.0
                 remaining_pace_sleep = max(0.0, target_duration - chunk_elapsed)
@@ -1936,14 +1958,32 @@ class MessageBroadcaster:
                     parts = split_text(full_text, 4096)
                     sent_msgs = []
                     for i, part in enumerate(parts):
-                        m = await self.bot_instance.send_message(
-                            chat_id=uid, text=part, parse_mode="HTML",
-                            reply_to_message_id=reply_to_mid if i == 0 else None,
-                            reply_markup=self.final_keyboard if i == len(parts)-1 else None,
-                            disable_notification=is_sage,
-                            link_preview_options=LinkPreviewOptions(is_disabled=False, prefer_large_media=True),
-                            request_timeout=request_timeout,
-                        )
+                        try:
+                            m = await self.bot_instance.send_message(
+                                chat_id=uid, text=part, parse_mode="HTML",
+                                reply_to_message_id=reply_to_mid if i == 0 else None,
+                                reply_markup=self.final_keyboard if i == len(parts)-1 else None,
+                                disable_notification=is_sage,
+                                link_preview_options=LinkPreviewOptions(is_disabled=False, prefer_large_media=True),
+                                request_timeout=request_timeout,
+                            )
+                        except TelegramBadRequest as wp_err:
+                            wp_low = wp_err.message.lower()
+                            if "webpage_media_empty" in wp_low or "webpage_curl_failed" in wp_low:
+                                runtime_logger.debug(
+                                    "delivery_text_webpage_preview_disabled post=%s uid=%s reason=%s",
+                                    self.post_num, uid, wp_err.message,
+                                )
+                                m = await self.bot_instance.send_message(
+                                    chat_id=uid, text=part, parse_mode="HTML",
+                                    reply_to_message_id=reply_to_mid if i == 0 else None,
+                                    reply_markup=self.final_keyboard if i == len(parts)-1 else None,
+                                    disable_notification=is_sage,
+                                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                                    request_timeout=request_timeout,
+                                )
+                            else:
+                                raise
                         sent_msgs.append(m)
                     self.stats['success'] += 1
                     return sent_msgs
@@ -2041,13 +2081,38 @@ class MessageBroadcaster:
                                         request_timeout=request_timeout,
                                     )
                                 except TelegramBadRequest as part_err:
-                                    if "message to be replied not found" in part_err.message.lower() and reply_anchor:
+                                    part_low = part_err.message.lower()
+                                    if "message to be replied not found" in part_low and reply_anchor:
                                         reply_anchor = None
+                                        try:
+                                            txt_m = await self.bot_instance.send_message(
+                                                chat_id=uid, text=part, parse_mode="HTML",
+                                                reply_to_message_id=None,
+                                                disable_notification=is_sage,
+                                                link_preview_options=LinkPreviewOptions(is_disabled=False, prefer_large_media=True),
+                                                request_timeout=request_timeout,
+                                            )
+                                        except TelegramBadRequest as wp_part_err:
+                                            if "webpage_media_empty" in wp_part_err.message.lower() or "webpage_curl_failed" in wp_part_err.message.lower():
+                                                txt_m = await self.bot_instance.send_message(
+                                                    chat_id=uid, text=part, parse_mode="HTML",
+                                                    reply_to_message_id=None,
+                                                    disable_notification=is_sage,
+                                                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                                                    request_timeout=request_timeout,
+                                                )
+                                            else:
+                                                raise
+                                    elif "webpage_media_empty" in part_low or "webpage_curl_failed" in part_low:
+                                        runtime_logger.debug(
+                                            "delivery_followup_webpage_preview_disabled post=%s uid=%s reason=%s",
+                                            self.post_num, uid, part_err.message,
+                                        )
                                         txt_m = await self.bot_instance.send_message(
                                             chat_id=uid, text=part, parse_mode="HTML",
-                                            reply_to_message_id=None,
+                                            reply_to_message_id=reply_anchor,
                                             disable_notification=is_sage,
-                                            link_preview_options=LinkPreviewOptions(is_disabled=False, prefer_large_media=True),
+                                            link_preview_options=LinkPreviewOptions(is_disabled=True),
                                             request_timeout=request_timeout,
                                         )
                                     else:
@@ -2170,8 +2235,14 @@ class MessageBroadcaster:
                                         request_timeout=request_timeout,
                                     )
                                     break
-                                except TelegramBadRequest:
-                                    pass
+                                except TelegramBadRequest as single_mg_err:
+                                    err_smg = single_mg_err.message.lower()
+                                    if any(k in err_smg for k in ("photo_invalid_dimensions", "webpage_media_empty", "webpage_curl_failed", "image_process_failed")):
+                                        self.media_group_fallback_to_text = True
+                                        self.media_group_invalid_dimensions = True
+                                        return await _send_media_group_text_link_fallback("single_media_group_webpage_failed")
+                                    self.media_group_fallback_to_text = True
+                                    return await _send_text_fallback("single_media_group_bad_request")
 
                             common_single_kwargs = {
                                 'chat_id': uid,
@@ -2566,6 +2637,12 @@ class MessageBroadcaster:
                     )
                     current_content['type'] = 'document'
                     continue
+                if ct == 'text' and ("webpage_media_empty" in err_low or "webpage_curl_failed" in err_low):
+                    runtime_logger.debug(
+                        "delivery_outer_text_webpage_preview_disabled post=%s uid=%s reason=%s",
+                        self.post_num, uid, e.message,
+                    )
+                    return await _send_plain_text_parts("webpage_media_empty_disabled_preview")
                 if any(k in err_low for k in ("photo_invalid_dimensions", "webpage_media_empty", "webpage_curl_failed", "image_process_failed")):
                     self.media_group_fallback_to_text = True
                     self.media_group_invalid_dimensions = True

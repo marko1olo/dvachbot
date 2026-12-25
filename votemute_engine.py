@@ -627,7 +627,7 @@ async def check_voter_eligibility(voter_id: int, board_id: str, db=None) -> Tupl
     Ensures voter has >= 5 non-shadow posts on this board in the last 7 days.
     Admins are exempt.
     """
-    if not voter_id:
+    if not voter_id or voter_id <= 0:
         return False, "❌ Некорректный ID пользователя."
 
     try:
@@ -713,8 +713,8 @@ async def start_or_add_vote(
     if vote_type not in ("yes", "no"):
         vote_type = "yes"
 
-    if voter_id == target_id and vote_type == "yes":
-        return False, "❌ Нельзя голосовать за мут самого себя, шизик.", 0, False
+    if voter_id == target_id:
+        return False, "❌ Нельзя голосовать в вотуме против самого себя, шизик.", 0, False
 
     if bot and target_id == getattr(bot, "id", None):
         return False, "❌ Ты пытаешься замутить бота? У меня нет голосовых связок.", 0, False
@@ -1056,7 +1056,7 @@ async def _resolve_target_from_message(message: types.Message) -> Tuple[Optional
     # 4. Check explicit post_num argument: /votemute 12345
     if not post_num:
         parts = (message.text or message.caption or "").split()
-        if len(parts) >= 2 and parts[1].isdigit():
+        if len(parts) >= 2 and parts[1].isdecimal():
             post_num = int(parts[1])
             try:
                 from common.database import get_post_by_num
@@ -1247,7 +1247,7 @@ async def cmd_votemute(message: types.Message, board_id: Optional[str] = None):
             )
         return
 
-    # Quorum activity check: > 1 post in last 2 days on this board
+    # Quorum activity check: >= 5 non-shadow posts in last 7 days on this board
     is_eligible, elig_reason = await check_voter_eligibility(voter_id, board_id, db=db)
     if not is_eligible:
         await message.answer(elig_reason, parse_mode="HTML")
@@ -1599,7 +1599,7 @@ async def callback_votemute_vote(callback: types.CallbackQuery, board_id: Option
         await safe_callback_answer(callback, "⚖️ Твой голос учтен!", show_alert=False)
         return
 
-    # Quorum activity check: > 1 post in last 2 days on this board
+    # Quorum activity check: >= 5 non-shadow posts in last 7 days on this board
     is_eligible, elig_reason = await check_voter_eligibility(voter_id, board_id, db=db)
     if not is_eligible:
         await safe_callback_answer(callback, elig_reason, show_alert=True)

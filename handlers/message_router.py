@@ -94,7 +94,7 @@ async def resolve_archive_or_inline_reply(text: str) -> tuple[int | None, str]:
     if not raw_id_str:
         return None, text
 
-    if raw_id_str.isdigit():
+    if raw_id_str.isdecimal():
         raw_id = int(raw_id_str)
     else:
         try:
@@ -725,7 +725,7 @@ async def trigger_cyberchad_with_rate_limit(
                 try:
                     voice_res = await asyncio.wait_for(
                         synthesize_cyberchad_voice_with_meta(reject_text),
-                        timeout=12.0
+                        timeout=25.0
                     )
                     voice_bytes = voice_res[0] if isinstance(voice_res, tuple) else voice_res
                     if voice_bytes:
@@ -1969,7 +1969,7 @@ def _match_shadow_inline_reply(inline_src: str, user_id: int) -> tuple[int | Non
     if not m_fake:
         return None, inline_src
     cand_str = m_fake.group(3) or m_fake.group(1) or m_fake.group(4) or m_fake.group(5) or m_fake.group(2)
-    if not (cand_str and cand_str.isdigit()):
+    if not (cand_str and cand_str.isdecimal()):
         return None, inline_src
     cand_num = int(cand_str)
     if (user_id, cand_num) not in _shadow_fake_posts:

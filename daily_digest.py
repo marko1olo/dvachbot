@@ -666,6 +666,70 @@ def format_daily_digest_card(stats: DailyReactionStats, stream: str = 'ru') -> s
 
 
 _FORBIDDEN_DIGEST_CHATS: set[str] = set()
+DIGEST_RETRY_BACKOFF_SEC: float = 3600.0
+_LAST_FAILED_DIGEST_ATTEMPT: dict[str, float] = {}
+
+
+async def _record_failed_digest_attempt(db: Any, digest_date: str, now_ts: Optional[float] = None) -> None:
+    ts = time.time() if now_ts is None else float(now_ts)
+    _LAST_FAILED_DIGEST_ATTEMPT[digest_date] = ts
+    if db is None:
+        return
+    try:
+        from common.db_pool import db_lock
+        async with db_lock:
+            await db.execute(
+                "INSERT INTO GlobalStats (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (f"daily_digest_last_failed_{digest_date}", str(ts)),
+            )
+            await db.commit()
+    except Exception as e:
+        logger.debug("Failed to persist daily_digest_last_failed_%s: %s", digest_date, e)
+
+
+async def _clear_failed_digest_attempt(db: Any, digest_date: str) -> None:
+    _LAST_FAILED_DIGEST_ATTEMPT.pop(digest_date, None)
+    if db is None:
+        return
+    try:
+        from common.db_pool import db_lock
+        async with db_lock:
+            await db.execute(
+                "DELETE FROM GlobalStats WHERE key = ?",
+                (f"daily_digest_last_failed_{digest_date}",),
+            )
+            await db.commit()
+    except Exception as e:
+        logger.debug("Failed to clear daily_digest_last_failed_%s: %s", digest_date, e)
+
+
+async def should_skip_missed_digest_retry(
+    db: Any,
+    digest_date: str,
+    now_ts: Optional[float] = None,
+    backoff_sec: float = DIGEST_RETRY_BACKOFF_SEC,
+) -> bool:
+    """Возвращает True, если неудачная попытка публикации за digest_date была меньше backoff_sec назад."""
+    now = time.time() if now_ts is None else float(now_ts)
+    last_failed = float(_LAST_FAILED_DIGEST_ATTEMPT.get(digest_date) or 0.0)
+    if db is not None:
+        try:
+            from common.db_pool import db_lock
+            async with db_lock:
+                async with db.execute(
+                    "SELECT value FROM GlobalStats WHERE key = ?",
+                    (f"daily_digest_last_failed_{digest_date}",),
+                ) as cur:
+                    row = await cur.fetchone()
+            if row and row[0]:
+                db_ts = float(row[0])
+                if db_ts > last_failed:
+                    last_failed = db_ts
+                    _LAST_FAILED_DIGEST_ATTEMPT[digest_date] = db_ts
+        except Exception as e:
+            logger.debug("Failed to read daily_digest_last_failed_%s: %s", digest_date, e)
+    return last_failed > 0.0 and 0.0 <= (now - last_failed) < backoff_sec
 
 
 async def publish_daily_digest(
@@ -859,6 +923,7 @@ async def run_daily_reaction_digest(
         published = False
 
     if not published:
+        await _record_failed_digest_attempt(db, digest_date)
         logger.error(
             "⛔ Суточный дайджест за %s НЕ опубликован (бот=%s, target_chat_id=%s) — "
             "награды НЕ начислены (потенциальная эмиссия: based_op=%s ₪, clown=%s ₪, pasta=%s ₪). "
@@ -881,6 +946,7 @@ async def run_daily_reaction_digest(
         }
 
     # 3. Публикация подтверждена — атомарно начисляем награды и фиксируем is_published=1
+    await _clear_failed_digest_attempt(db, digest_date)
     award_res = await award_daily_digest_winners(db, stats, force=force, is_published=True)
     award_res["published"] = True
     award_res["stats"] = stats.to_dict()
@@ -925,8 +991,14 @@ async def daily_reaction_digest_loop(bots: Optional[Any] = None) -> None:
                 already_awarded_yesterday = bool(flag_row and flag_row[0] == "1")
 
             if not already_awarded_yesterday and (time.time() - last_run_ts > 43200):
-                logger.info(f"Обнаружен пропущенный дайджест за {yesterday_str}. Запуск немедленно...")
-                await run_daily_reaction_digest(db, bots=bots)
+                if await should_skip_missed_digest_retry(db, yesterday_str):
+                    logger.info(
+                        f"Пропущенный дайджест за {yesterday_str} в backoff после неудачной попытки "
+                        f"(< {int(DIGEST_RETRY_BACKOFF_SEC)}с). Немедленный повтор отложен."
+                    )
+                else:
+                    logger.info(f"Обнаружен пропущенный дайджест за {yesterday_str}. Запуск немедленно...")
+                    await run_daily_reaction_digest(db, bots=bots)
 
             logger.info(f"Следующий суточный дайджест запланирован через {sleep_seconds / 3600:.2f} ч.")
             await asyncio.sleep(sleep_seconds)

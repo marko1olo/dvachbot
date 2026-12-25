@@ -374,20 +374,18 @@ async def test_votemute_does_not_reduce_existing_longer_mute(isolated_test_db):
     )
     await isolated_test_db.commit()
 
-    # Seed posts for voters so they meet the active quorum requirement (> 1 post in last 2 days)
+    # Seed posts for voters so they meet the active quorum requirement (>= 5 posts in last 7 days)
     now_ts = time.time()
     for vid in range(1001, 1006):
-        await isolated_test_db.execute(
-            "INSERT INTO Posts (board_id, author_id, content, timestamp, is_shadow) VALUES ('b', ?, '{}', ?, 0)",
-            (vid, now_ts - 3600)
-        )
-        await isolated_test_db.execute(
-            "INSERT INTO Posts (board_id, author_id, content, timestamp, is_shadow) VALUES ('b', ?, '{}', ?, 0)",
-            (vid, now_ts - 1800)
-        )
+        for idx in range(5):
+            await isolated_test_db.execute(
+                "INSERT INTO Posts (board_id, author_id, content, timestamp, is_shadow) VALUES ('b', ?, '{}', ?, 0)",
+                (vid, now_ts - (idx + 1) * 1800)
+            )
     await isolated_test_db.commit()
 
-    # Vote 5 times to execute iron mute
+    # Vote until quorum executes iron mute (stop once executed so post-verdict immunity doesn't mask result)
+    any_executed = False
     with patch("votemute_engine.get_pool", AsyncMock(return_value=isolated_test_db)):
         for voter_id in range(1001, 1006):
             ok, msg, count, executed = await start_or_add_vote(
@@ -397,8 +395,11 @@ async def test_votemute_does_not_reduce_existing_longer_mute(isolated_test_db):
                 voter_id=voter_id,
                 bot=None
             )
+            if executed:
+                any_executed = True
+                break
 
-        assert executed is True
+        assert any_executed is True
 
         # Allow background task to finish
         await asyncio.sleep(0.05)

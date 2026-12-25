@@ -1,23 +1,25 @@
 # -*- coding: utf-8 -*-
 """
 Resilience, Cascade Fallback, and Audio Caching tests for Cyberchad TTS Engine (common/tts_engine.py).
-Validates Edge-TTS slang sanitization, multi-tier fallback (Dmitry -> Safe -> Svetlana -> Brian -> gTTS),
+Validates Edge-TTS slang sanitization, pure-male Edge fallback cascade
+(Dmitry -> Dmitry +0Hz -> Brian -> William -> gTTS when Piper failed/missing),
+NO female SvetlanaNeural in cascade, circuit breaker on NoAudioReceived/TimeoutError,
 production male voice guarantee via FFmpeg pitch-down DSP, and dual-layer audio caching.
 """
 
 import asyncio
 import io
 import os
-import shutil
+import time
 import pytest
 from unittest.mock import patch, MagicMock, AsyncMock
 
+import common.tts_engine as tts_engine
 from common.tts_engine import (
     clean_tts_text,
     sanitize_for_edge_tts,
     synthesize_cyberchad_voice,
     synthesize_cyberchad_voice_with_meta,
-    get_preset,
     clear_tts_cache,
     get_tts_cache_stats,
     _compute_cache_key,
@@ -30,8 +32,10 @@ from common.tts_engine import (
 
 @pytest.fixture(autouse=True)
 def clean_cache_before_and_after():
+    tts_engine._edge_tts_cooldown_until = 0.0
     clear_tts_cache()
     yield
+    tts_engine._edge_tts_cooldown_until = 0.0
     clear_tts_cache()
 
 
@@ -75,7 +79,7 @@ class TestTextSanitizationAndSlang:
 
 
 class TestMultiTierCascadeResilience:
-    """Tests for graceful cascading across all 5 synthesis tiers when failures occur."""
+    """Tests for graceful cascading across all 4 pure-male Edge-TTS tiers and gTTS when Piper is absent/failed."""
 
     @pytest.mark.asyncio
     async def test_tier1_primary_dmitry_success(self):
@@ -83,7 +87,8 @@ class TestMultiTierCascadeResilience:
         text = "Тестовая реплика для первого эшелона."
         preset = CYBERCHAD_PRESETS["classic"]
 
-        with patch("edge_tts.Communicate") as mock_comm_cls:
+        with patch("common.tts_engine._try_piper_synthesis", new_callable=AsyncMock, return_value=None), \
+             patch("edge_tts.Communicate") as mock_comm_cls:
             mock_comm = AsyncMock()
             mock_comm.save = AsyncMock()
             mock_comm_cls.return_value = mock_comm
@@ -101,7 +106,6 @@ class TestMultiTierCascadeResilience:
                         data, used_preset = await synthesize_cyberchad_voice_with_meta(text, preset="classic")
                         assert data == b"MOCK_OGG_TIER1"
                         assert used_preset.key == "classic"
-                        # Called with primary voice and preset rate/pitch
                         mock_comm_cls.assert_called_once()
                         _, args, kwargs = mock_comm_cls.mock_calls[0]
                         assert args[1] == "ru-RU-DmitryNeural"
@@ -113,14 +117,15 @@ class TestMultiTierCascadeResilience:
         """Tier 2: When Tier 1 raises NoAudioReceived, Tier 2 falls back to Dmitry with safe +0Hz pitch."""
         text = "Тест перехода на второй эшелон."
 
-        with patch("edge_tts.Communicate") as mock_comm_cls:
+        with patch("common.tts_engine._try_piper_synthesis", new_callable=AsyncMock, return_value=None), \
+             patch("common.tts_engine.asyncio.sleep", new_callable=AsyncMock), \
+             patch("edge_tts.Communicate") as mock_comm_cls:
             mock_comm_fail = AsyncMock()
             mock_comm_fail.save = AsyncMock(side_effect=RuntimeError("No audio was received"))
 
             mock_comm_ok = AsyncMock()
             mock_comm_ok.save = AsyncMock()
 
-            # 1st call fails, 2nd call succeeds
             mock_comm_cls.side_effect = [mock_comm_fail, mock_comm_ok]
 
             with patch("shutil.which", return_value="C:\\ffmpeg\\bin\\ffmpeg.exe"):
@@ -136,60 +141,25 @@ class TestMultiTierCascadeResilience:
                         data, _ = await synthesize_cyberchad_voice_with_meta(text, preset="classic")
                         assert data == b"MOCK_OGG_TIER2"
                         assert mock_comm_cls.call_count == 2
-                        # 2nd call used safe pitch +0Hz
                         call2_args = mock_comm_cls.call_args_list[1]
                         assert call2_args[0][1] == "ru-RU-DmitryNeural"
                         assert call2_args[1]["pitch"] == "+0Hz"
 
     @pytest.mark.asyncio
-    async def test_tier3_svetlana_cyborg_pitch_down(self):
-        """Tier 3: When Dmitry fails, Svetlana is used with FFmpeg cyborg pitch-down filter."""
-        text = "Тест перехода на Светлану."
-
-        with patch("edge_tts.Communicate") as mock_comm_cls:
-            mock_fail = AsyncMock()
-            mock_fail.save = AsyncMock(side_effect=RuntimeError("Dmitry cluster down"))
-
-            mock_ok_svetlana = AsyncMock()
-            mock_ok_svetlana.save = AsyncMock()
-
-            # Attempts 1 & 2 fail, Attempt 3 (Svetlana) succeeds
-            mock_comm_cls.side_effect = [mock_fail, mock_fail, mock_ok_svetlana]
-
-            with patch("shutil.which", return_value="C:\\ffmpeg\\bin\\ffmpeg.exe"):
-                with patch("asyncio.create_subprocess_exec", new_callable=AsyncMock) as mock_exec:
-                    mock_proc = AsyncMock()
-                    mock_proc.communicate.return_value = (b"", b"")
-                    mock_exec.return_value = mock_proc
-
-                    with patch("os.path.exists", return_value=True), \
-                         patch("os.path.getsize", return_value=5000), \
-                         patch("builtins.open", MagicMock(return_value=io.BytesIO(b"MOCK_CYBORG_OGG"))):
-
-                        data, _ = await synthesize_cyberchad_voice_with_meta(text, preset="classic")
-                        assert data == b"MOCK_CYBORG_OGG"
-                        assert mock_comm_cls.call_count == 3
-                        # Verify attempt 3 called Svetlana
-                        assert mock_comm_cls.call_args_list[2][0][1] == "ru-RU-SvetlanaNeural"
-                        # Verify FFmpeg applied the aggressive pitch-down cyborg filter for female voice
-                        mock_exec.assert_called_once()
-                        cmd_args = mock_exec.call_args[0]
-                        assert CYBERCHAD_GTTS_FALLBACK_FILTER in cmd_args
-
-    @pytest.mark.asyncio
-    async def test_tier4_brian_multilingual(self):
-        """Tier 4: When Russian voices fail, Brian Multilingual is used."""
+    async def test_tier3_brian_multilingual_skips_svetlana(self):
+        """Tier 3: When Dmitry fails, cascade goes straight to Brian Multilingual (male) — NO SvetlanaNeural."""
         text = "Тест перехода на Брайана."
 
-        with patch("edge_tts.Communicate") as mock_comm_cls:
+        with patch("common.tts_engine._try_piper_synthesis", new_callable=AsyncMock, return_value=None), \
+             patch("common.tts_engine.asyncio.sleep", new_callable=AsyncMock), \
+             patch("edge_tts.Communicate") as mock_comm_cls:
             mock_fail = AsyncMock()
-            mock_fail.save = AsyncMock(side_effect=RuntimeError("Ru voices down"))
+            mock_fail.save = AsyncMock(side_effect=RuntimeError("Dmitry cluster down"))
 
             mock_ok_brian = AsyncMock()
             mock_ok_brian.save = AsyncMock()
 
-            # Attempts 1, 2, 3 fail, Attempt 4 (Brian) succeeds
-            mock_comm_cls.side_effect = [mock_fail, mock_fail, mock_fail, mock_ok_brian]
+            mock_comm_cls.side_effect = [mock_fail, mock_fail, mock_ok_brian]
 
             with patch("shutil.which", return_value="C:\\ffmpeg\\bin\\ffmpeg.exe"):
                 with patch("asyncio.create_subprocess_exec", new_callable=AsyncMock) as mock_exec:
@@ -203,51 +173,97 @@ class TestMultiTierCascadeResilience:
 
                         data, _ = await synthesize_cyberchad_voice_with_meta(text, preset="classic")
                         assert data == b"MOCK_BRIAN_OGG"
-                        assert mock_comm_cls.call_count == 4
-                        assert mock_comm_cls.call_args_list[3][0][1] == "en-US-BrianMultilingualNeural"
+                        called_voices = [c[0][1] for c in mock_comm_cls.call_args_list]
+                        assert called_voices == [
+                            "ru-RU-DmitryNeural",
+                            "ru-RU-DmitryNeural",
+                            "en-US-BrianMultilingualNeural",
+                        ]
+                        assert all("svetlana" not in v.lower() for v in called_voices)
+                        mock_exec.assert_called_once()
+                        cmd_args = mock_exec.call_args[0]
+                        assert CYBERCHAD_PRESETS["classic"].ffmpeg_filter in cmd_args
 
     @pytest.mark.asyncio
-    async def test_tier5_gtts_in_production_pitch_shifted(self):
-        """Tier 5: When all Edge-TTS tiers fail, gTTS is NOT blocked in production and is pitched down."""
+    async def test_tier4_william_multilingual(self):
+        """Tier 4: When Dmitry and Brian fail, William Multilingual (male) is used."""
+        text = "Тест перехода на Уильяма."
+
+        with patch("common.tts_engine._try_piper_synthesis", new_callable=AsyncMock, return_value=None), \
+             patch("common.tts_engine.asyncio.sleep", new_callable=AsyncMock), \
+             patch("edge_tts.Communicate") as mock_comm_cls:
+            mock_fail = AsyncMock()
+            mock_fail.save = AsyncMock(side_effect=RuntimeError("Voices down"))
+
+            mock_ok_william = AsyncMock()
+            mock_ok_william.save = AsyncMock()
+
+            mock_comm_cls.side_effect = [mock_fail, mock_fail, mock_fail, mock_ok_william]
+
+            with patch("shutil.which", return_value="C:\\ffmpeg\\bin\\ffmpeg.exe"):
+                with patch("asyncio.create_subprocess_exec", new_callable=AsyncMock) as mock_exec:
+                    mock_proc = AsyncMock()
+                    mock_proc.communicate.return_value = (b"", b"")
+                    mock_exec.return_value = mock_proc
+
+                    with patch("os.path.exists", return_value=True), \
+                         patch("os.path.getsize", return_value=5000), \
+                         patch("builtins.open", MagicMock(return_value=io.BytesIO(b"MOCK_WILLIAM_OGG"))):
+
+                        data, _ = await synthesize_cyberchad_voice_with_meta(text, preset="classic")
+                        assert data == b"MOCK_WILLIAM_OGG"
+                        called_voices = [c[0][1] for c in mock_comm_cls.call_args_list]
+                        assert called_voices == [
+                            "ru-RU-DmitryNeural",
+                            "ru-RU-DmitryNeural",
+                            "en-US-BrianMultilingualNeural",
+                            "en-AU-WilliamMultilingualNeural",
+                        ]
+
+    @pytest.mark.asyncio
+    async def test_tier5_gtts_when_piper_and_edge_fail_pitch_shifted(self):
+        """gTTS runs ONLY if Piper failed/missing AND all 4 male Edge-TTS tiers fail, and is pitched down."""
         text = "Тест резервного синтеза через gTTS с фильтром Киберчеда."
 
-        # Simulate production environment (not in pytest env)
-        with patch.dict(os.environ, {"PYTEST_CURRENT_TEST": ""}):
-            with patch("edge_tts.Communicate", side_effect=RuntimeError("Total Edge Outage")):
-                with patch("gtts.gTTS") as mock_gtts_cls:
-                    mock_gtts = MagicMock()
-                    mock_gtts_cls.return_value = mock_gtts
+        with patch.dict(os.environ, {"PYTEST_CURRENT_TEST": ""}), \
+             patch("common.tts_engine._try_piper_synthesis", new_callable=AsyncMock, return_value=None), \
+             patch("common.tts_engine.asyncio.sleep", new_callable=AsyncMock), \
+             patch("edge_tts.Communicate", side_effect=RuntimeError("Total Edge Outage")):
+            with patch("gtts.gTTS") as mock_gtts_cls:
+                mock_gtts = MagicMock()
+                mock_gtts_cls.return_value = mock_gtts
 
-                    with patch("shutil.which", return_value="C:\\ffmpeg\\bin\\ffmpeg.exe"):
-                        with patch("asyncio.create_subprocess_exec", new_callable=AsyncMock) as mock_exec:
-                            mock_proc = AsyncMock()
-                            mock_proc.communicate.return_value = (b"", b"")
-                            mock_exec.return_value = mock_proc
+                with patch("shutil.which", return_value="C:\\ffmpeg\\bin\\ffmpeg.exe"):
+                    with patch("asyncio.create_subprocess_exec", new_callable=AsyncMock) as mock_exec:
+                        mock_proc = AsyncMock()
+                        mock_proc.communicate.return_value = (b"", b"")
+                        mock_exec.return_value = mock_proc
 
-                            with patch("os.path.exists", return_value=True), \
-                                 patch("os.path.getsize", return_value=4000), \
-                                 patch("builtins.open", MagicMock(return_value=io.BytesIO(b"MOCK_GTTS_CYBORG_OGG"))):
+                        with patch("os.path.exists", return_value=True), \
+                             patch("os.path.getsize", return_value=4000), \
+                             patch("builtins.open", MagicMock(return_value=io.BytesIO(b"MOCK_GTTS_CYBORG_OGG"))):
 
-                                data, _ = await synthesize_cyberchad_voice_with_meta(text, allow_female_fallback=True)
-                                assert data == b"MOCK_GTTS_CYBORG_OGG"
-                                mock_gtts_cls.assert_called_once()
-                                # Verify FFmpeg applied pitch-down filter so female voice becomes deep male
-                                mock_exec.assert_called_once()
-                                cmd_args = mock_exec.call_args[0]
-                                assert CYBERCHAD_GTTS_FALLBACK_FILTER in cmd_args
+                            data, _ = await synthesize_cyberchad_voice_with_meta(text, allow_female_fallback=True)
+                            assert data == b"MOCK_GTTS_CYBORG_OGG"
+                            mock_gtts_cls.assert_called_once()
+                            assert tts_engine._edge_tts_cooldown_until > time.time() + 250.0
+                            mock_exec.assert_called_once()
+                            cmd_args = mock_exec.call_args[0]
+                            assert CYBERCHAD_GTTS_FALLBACK_FILTER in cmd_args
 
     @pytest.mark.asyncio
     async def test_female_fallback_without_ffmpeg_suppressed(self):
         """Validates that if FFmpeg is missing during gTTS fallback, raw female voice is suppressed."""
         text = "Тест подавления женского голоса без ffmpeg."
 
-        with patch("edge_tts.Communicate", side_effect=RuntimeError("Edge Outage")):
+        with patch("common.tts_engine._try_piper_synthesis", new_callable=AsyncMock, return_value=None), \
+             patch("common.tts_engine.asyncio.sleep", new_callable=AsyncMock), \
+             patch("edge_tts.Communicate", side_effect=RuntimeError("Edge Outage")):
             with patch("gtts.gTTS"):
                 with patch("shutil.which", return_value=None):
                     with patch("os.path.exists", return_value=True), \
                          patch("os.path.getsize", return_value=4000):
 
-                        # Because FFmpeg is absent, pitch-down cannot occur; output must be suppressed
                         result = await synthesize_cyberchad_voice(text, allow_female_fallback=True)
                         assert result is None
 

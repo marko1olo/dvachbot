@@ -122,7 +122,7 @@ class TestCyberchadSpontaneousInterventions:
         assert call_params.user_id == 0
         assert call_params.content["type"] == "voice"
         assert call_params.content["voice_bytes"] == b"CYBERCHAD_PURE_VOICE_BYTES"
-        assert call_params.content["caption"] == "🔥 Разъёб от Киберчеда"
+        assert call_params.content["caption"].startswith("🔥 Разъёб от Киберчеда")
         assert call_params.content["is_ai_roast"] is True
         assert call_params.content["is_ai"] is True
         assert "text" not in call_params.content or call_params.content["text"] is None

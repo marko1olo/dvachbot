@@ -1119,6 +1119,8 @@ async def execute_auto_roast(board_id: str, stream: str = 'ru', bot_instance=Non
             build_cyberchad_context,
             CYBERCHAD_SYSTEM_JSON_PROMPT,
             parse_cyberchad_response,
+            sanitize_cyberchad_output,
+            _record_cyberchad_output,
         )
         from common.tts_engine import synthesize_cyberchad_voice_with_meta
 
@@ -1153,6 +1155,7 @@ async def execute_auto_roast(board_id: str, stream: str = 'ru', bot_instance=Non
         roast_text = (parsed.get("text") or "").strip()
         if not roast_text or len(roast_text) < 5:
             return
+        roast_text, _ = sanitize_cyberchad_output(roast_text)
 
         if parsed.get("generate_image"):
             print(f"🎨 [Auto-Roast] Запрошена генерация изображения: '{parsed.get('image_prompt')}'")
@@ -1214,6 +1217,7 @@ async def execute_auto_roast(board_id: str, stream: str = 'ru', bot_instance=Non
                 'post_num': pnum,
                 'board_id': board_id
             })
+            _record_cyberchad_output(roast_text)
             print(f"✅ [Auto-Roast] Киберчед успешно опубликовал пост #{pnum} на /{board_id}/ (voice={bool(voice_bytes)}).")
     except Exception as e:
         print(f"[auto-roast] Error: {e}")

@@ -1159,11 +1159,27 @@ async def delete_message_after_delay(message: types.Message, delay: int):
 
 
 async def apply_regular_mute(user_id: int, board_id: str, duration_seconds: int = 1800, reason: str | None = None):
-    """Applies mute in board_data in-memory, SQLite Mutes table, and Users.cursed_until."""
+    """Applies mute in board_data in-memory, SQLite Mutes table, and Users.cursed_until without shortening active mutes."""
     from datetime import datetime, timedelta, UTC
+    try:
+        dur_sec = float(duration_seconds)
+    except (TypeError, ValueError):
+        return False
+    if dur_sec <= 0:
+        return False
     now_dt = datetime.now(UTC)
-    expire_dt = now_dt + timedelta(seconds=duration_seconds)
+    now_ts = now_dt.timestamp()
     b_id = board_id or 'b'
+    mem_existing_ts = 0.0
+    if b_id in board_data and 'mutes' in board_data[b_id]:
+        prev_val = board_data[b_id]['mutes'].get(user_id)
+        if prev_val is not None:
+            try:
+                mem_existing_ts = prev_val.timestamp() if hasattr(prev_val, "timestamp") else float(prev_val)
+            except (TypeError, ValueError):
+                mem_existing_ts = 0.0
+    final_ts = max(mem_existing_ts, now_ts + dur_sec)
+    expire_dt = datetime.fromtimestamp(final_ts, tz=UTC)
     if b_id in board_data and 'mutes' in board_data[b_id]:
         board_data[b_id]['mutes'][user_id] = expire_dt
     else:
@@ -1172,6 +1188,19 @@ async def apply_regular_mute(user_id: int, board_id: str, duration_seconds: int 
         from common.db_pool import get_pool, db_transaction
         db = await get_pool()
         async with db_transaction(db):
+            db_existing_ts = 0.0
+            async with db.execute(
+                "SELECT MAX(expires_at) FROM Mutes WHERE user_id = ? AND board_id = ? AND mute_type = 'mute'",
+                (user_id, b_id)
+            ) as cur:
+                row = await cur.fetchone()
+                if row and row[0] is not None:
+                    try:
+                        db_existing_ts = float(row[0])
+                    except (TypeError, ValueError):
+                        db_existing_ts = 0.0
+            final_ts = max(final_ts, db_existing_ts)
+            expire_dt = datetime.fromtimestamp(final_ts, tz=UTC)
             await db.execute(
                 "DELETE FROM Mutes WHERE user_id = ? AND board_id = ? AND mute_type = 'mute'",
                 (user_id, b_id)
@@ -1179,12 +1208,12 @@ async def apply_regular_mute(user_id: int, board_id: str, duration_seconds: int 
             try:
                 await db.execute(
                     "INSERT INTO Mutes (user_id, board_id, mute_type, expires_at, reason) VALUES (?, ?, 'mute', ?, ?)",
-                    (user_id, b_id, int(expire_dt.timestamp()), reason)
+                    (user_id, b_id, int(final_ts), reason)
                 )
             except Exception:
                 await db.execute(
                     "INSERT INTO Mutes (user_id, board_id, mute_type, expires_at) VALUES (?, ?, 'mute', ?)",
-                    (user_id, b_id, int(expire_dt.timestamp()))
+                    (user_id, b_id, int(final_ts))
                 )
             await db.execute(
                 "UPDATE Users SET cursed_until = MAX(COALESCE(cursed_until, 0), ?) WHERE user_id = ? AND board_id = ?",

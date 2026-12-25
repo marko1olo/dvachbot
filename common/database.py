@@ -5749,11 +5749,30 @@ async def lift_shadow_ban(user_id: int, board_id: str):
 async def apply_regular_mute(user_id: int, board_id: str, duration_seconds: int, reason: str | None = None):
     """
     Применяет обычный мут пользователю на конкретной доске.
+    Никогда не укорачивает и не снимает уже действующий более длинный мут.
     """
-    expires_at = time.time() + duration_seconds
+    try:
+        dur_sec = float(duration_seconds)
+    except (TypeError, ValueError):
+        return False
+    if dur_sec <= 0:
+        return False
+    now_ts = time.time()
     from common.db_pool import get_pool, db_transaction
     db = await get_pool()
     async with db_transaction(db):
+        existing_exp = 0.0
+        async with db.execute(
+            "SELECT MAX(expires_at) FROM Mutes WHERE user_id = ? AND board_id = ? AND mute_type = 'mute'",
+            (user_id, board_id)
+        ) as cur:
+            row = await cur.fetchone()
+            if row and row[0] is not None:
+                try:
+                    existing_exp = float(row[0])
+                except (TypeError, ValueError):
+                    existing_exp = 0.0
+        expires_at = max(existing_exp, now_ts + dur_sec)
         await db.execute(
             "DELETE FROM Mutes WHERE user_id = ? AND board_id = ? AND mute_type = 'mute'",
             (user_id, board_id)

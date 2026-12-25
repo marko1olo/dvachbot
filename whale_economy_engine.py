@@ -896,11 +896,18 @@ async def process_daily_wealth_tax(db: Any) -> Dict[str, Any]:
                 except Exception:
                     idle_hours = 0.0
 
-                # Режим самоизоляции: освобождаем только если ВСЕ строки пользователя в Users имеют
-                # is_isolated=1 (и строка существует, т.е. не orphan BankDeposits) И пользователь
-                # реально неактивен (idle >= 24ч и нет активных операций в UserTransactions за 24ч).
+                # Режим самоизоляции: освобождаем только если ВСЕ активные (status='active') строки
+                # пользователя в Users имеют is_isolated=1 (и есть хотя бы 1 активная доска, чтобы
+                # нельзя было уйти от налога через одну мёртвую/blocked доску и без orphan BankDeposits)
+                # И пользователь реально неактивен (idle >= 24ч и нет активных операций за 24ч).
                 async with db.execute(
-                    "SELECT MIN(COALESCE(is_isolated, 0)), COUNT(*) FROM Users WHERE user_id = ?",
+                    """
+                    SELECT
+                        MIN(CASE WHEN status = 'active' THEN COALESCE(is_isolated, 0) ELSE 1 END),
+                        SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END)
+                    FROM Users
+                    WHERE user_id = ?
+                    """,
                     (uid,)
                 ) as iso_c:
                     iso_row = await iso_c.fetchone()

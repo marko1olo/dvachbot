@@ -465,7 +465,7 @@ class TestAmuletEndToEndIntegration:
         # Verify NewPostProcessor received adoration caption and cyberchad payload
         mock_npp_cls.assert_called_once()
         ctx = mock_npp_cls.call_args[0][0]
-        assert ctx.content["caption"] == "🧿 Благоговение Киберчеда перед Владыкой"
+        assert ctx.content["caption"] == "🧿 Благоговение Киберчеда перед Владыкой (>>500)"
         assert ctx.content["is_cyberchad"] is True
         assert ctx.content["is_ai_roast"] is True
         assert ctx.content["voice_bytes"] == b"CYBERCHAD_ADORATION_VOICE"
@@ -546,7 +546,7 @@ class TestAmuletEndToEndIntegration:
         # Verify NewPostProcessor received defense caption and targeted opponent post 605
         mock_npp_cls.assert_called_once()
         ctx = mock_npp_cls.call_args[0][0]
-        assert ctx.content["caption"] == "🧿 Защита Владыки от Киберчеда"
+        assert ctx.content["caption"] == "🧿 Защита Владыки от Киберчеда (>>605)"
         assert ctx.content["is_cyberchad"] is True
         assert ctx.content["is_ai_roast"] is True
         assert ctx.content["voice_bytes"] == b"CYBERCHAD_DEFENSE_VOICE"
@@ -608,7 +608,7 @@ class TestAmuletEndToEndIntegration:
         mock_npp_cls.assert_called_once()
         ctx = mock_npp_cls.call_args[0][0]
         assert ctx.content["roast_text"] in CYBERCHAD_AMULET_DEFENSE_FALLBACK_ROASTS
-        assert ctx.content["caption"] == "🧿 Защита Владыки от Киберчеда"
+        assert ctx.content["caption"].startswith("🧿 Защита Владыки от Киберчеда")
 
     @pytest.mark.asyncio
     @patch("post_helpers.enqueue_board_message", new_callable=AsyncMock)

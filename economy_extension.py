@@ -722,6 +722,7 @@ async def cmd_heist(message: types.Message, board_id: str | None = None):
 
         if score > 0.7:
             stolen = 0
+            heist_notify_robber_anon = None
             async with db_lock:
                 t_balance = await get_user_global_balance(db, target_id)
                 if t_balance > 0:
@@ -739,18 +740,21 @@ async def cmd_heist(message: types.Message, board_id: str | None = None):
                             await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
                             await db.commit()
                             set_victim_rob_cooldown(target_id, 1800)
-                            try:
-                                await message.bot.send_message(
-                                    target_id,
-                                    f"🔪 <b>НА ТЕБЯ СОВЕРШЕНО AI-ОГРАБЛЕНИЕ В /{board_id}/!</b>\n"
-                                    f"Анон {robber_anon} обчистил твои карманы на <b>{stolen} ₪</b> через <code>/ai_heist</code>!\n"
-                                    f"🛡️ Купи перцовый баллончик или броню в <code>/shop</code> для защиты.",
-                                    parse_mode="HTML"
-                                )
-                            except Exception:
-                                pass
+                            heist_notify_robber_anon = robber_anon
                         else:
                             stolen = 0
+
+            if stolen > 0 and heist_notify_robber_anon:
+                try:
+                    await message.bot.send_message(
+                        target_id,
+                        f"🔪 <b>НА ТЕБЯ СОВЕРШЕНО AI-ОГРАБЛЕНИЕ В /{board_id}/!</b>\n"
+                        f"Анон {heist_notify_robber_anon} обчистил твои карманы на <b>{stolen} ₪</b> через <code>/ai_heist</code>!\n"
+                        f"🛡️ Купи перцовый баллончик или броню в <code>/shop</code> для защиты.",
+                        parse_mode="HTML"
+                    )
+                except Exception:
+                    pass
 
             if stolen > 0:
                 await message.reply(f"✅ <b>УСПЕХ! (Оценка ИИ: {int(score*100)}/100)</b>\n<i>{narrative}</i>\n\n💸 Ты виртуозно украл <b>{stolen} ₪</b>!", parse_mode="HTML")

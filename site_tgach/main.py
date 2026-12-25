@@ -1410,6 +1410,7 @@ class NoParsingFilter(logging.Filter):
             or "_SelectorSocketTransport" in msg
             or "_ProactorBasePipeTransport" in msg
             or "WinError 10054" in msg
+            or "socket.send() raised exception." in msg
         ):
             return False
         return True
@@ -3717,6 +3718,15 @@ async def custom_500_handler(request: Request, exc):
 
 @app.exception_handler(HTTPException)
 async def custom_http_exception_handler(request: Request, exc: HTTPException):
+    if exc.status_code == 400 and request.url.path.startswith(
+        ("/files/", "/file/", "/thumb/", "/i/", "/preview/")
+    ):
+        logger.debug(
+            "HTTP 400 on media route %s %s: %s",
+            request.method,
+            request.url.path,
+            exc.detail,
+        )
     if request.url.path.startswith("/api/"):
         return JSONResponse(
             {"status": "error", "error": exc.detail, "detail": exc.detail},
@@ -11708,8 +11718,15 @@ async def _proxy_protected_telegram_file(
         except asyncio.CancelledError:
             logger.debug(f"ℹ️ [STREAM_PROXY] Client aborted stream ({file_id})")
             raise
-        except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError, ConnectionResetError) as e:
-            logger.warning(f"⚠️ [STREAM_PROXY] Upstream file stream interrupted ({file_id}): {e}")
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError) as e:
+            logger.debug(f"ℹ️ [STREAM_PROXY] Client disconnected mid-stream ({file_id}): {type(e).__name__}: {e}")
+        except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError, OSError) as e:
+            logger.warning(f"⚠️ [STREAM_PROXY] Upstream file stream interrupted ({file_id}): {type(e).__name__}: {e}")
+        except Exception as e:
+            if "LocalProtocolError" in type(e).__name__ or "BrokenResource" in type(e).__name__:
+                logger.debug(f"ℹ️ [STREAM_PROXY] Client protocol aborted ({file_id}): {type(e).__name__}: {e}")
+            else:
+                logger.error(f"Proxy telegram file stream error ({file_id}): {e}", exc_info=True)
         finally:
             await close_upstream()
 
@@ -11903,6 +11920,86 @@ async def check_url_alive(url: str) -> bool:
         return False
 
 
+ALLOWED_PROXY_DOMAINS: frozenset[str] = frozenset({
+    "files.catbox.moe",
+    "i.catbox.moe",
+    "catbox.moe",
+    "i.ibb.co",
+    "pixhost.to",
+    "img.pixhost.to",
+    "huggingface.co",
+    "telegra.ph",
+    "cdn.donmai.us",
+    "files.yande.re",
+    "nekos.best",
+    "cdn.aibooru.download",
+    "cdn.waifu.im",
+    "i.waifu.pics",
+    "konachan.com",
+    "safebooru.org",
+})
+_ALLOWED_PROXY_DOMAIN_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^img\d*\.gelbooru\.com$"),
+)
+
+_VIDEO_THUMB_FAIL_CACHE: dict[str, float] = {}
+_VIDEO_THUMB_FAIL_TRANSIENT_TTL_SEC = 600.0
+_VIDEO_THUMB_FAIL_PERMANENT_TTL_SEC = 3600.0
+_VIDEO_THUMB_FAIL_CACHE_MAX = 2000
+_VIDEO_THUMB_MAX_DOWNLOAD_BYTES = 4 * 1024 * 1024
+_VIDEO_THUMB_MIN_BYTES = 64
+
+
+def _is_allowed_proxy_domain(domain: str) -> bool:
+    if not domain:
+        return False
+    host = domain.lower().rstrip(".")
+    if any(host == d or host.endswith("." + d) for d in ALLOWED_PROXY_DOMAINS):
+        return True
+    return any(pat.fullmatch(host) for pat in _ALLOWED_PROXY_DOMAIN_PATTERNS)
+
+
+def _is_video_thumb_extract_cached_fail(file_id: str) -> bool:
+    exp = _VIDEO_THUMB_FAIL_CACHE.get(file_id)
+    if exp is None:
+        return False
+    if exp <= time.monotonic():
+        _VIDEO_THUMB_FAIL_CACHE.pop(file_id, None)
+        return False
+    return True
+
+
+def _record_video_thumb_extract_fail(file_id: str, permanent: bool = False) -> None:
+    now = time.monotonic()
+    if len(_VIDEO_THUMB_FAIL_CACHE) >= _VIDEO_THUMB_FAIL_CACHE_MAX:
+        expired = [k for k, exp in _VIDEO_THUMB_FAIL_CACHE.items() if exp <= now]
+        for k in expired:
+            _VIDEO_THUMB_FAIL_CACHE.pop(k, None)
+        if len(_VIDEO_THUMB_FAIL_CACHE) >= _VIDEO_THUMB_FAIL_CACHE_MAX:
+            _VIDEO_THUMB_FAIL_CACHE.clear()
+    ttl = _VIDEO_THUMB_FAIL_PERMANENT_TTL_SEC if permanent else _VIDEO_THUMB_FAIL_TRANSIENT_TTL_SEC
+    _VIDEO_THUMB_FAIL_CACHE[file_id] = now + ttl
+
+
+async def _read_capped_response_bytes(resp, max_bytes: int) -> bytes:
+    content = getattr(resp, "content", None)
+    iter_chunked = getattr(content, "iter_chunked", None)
+    if iter_chunked is None:
+        data = await resp.read()
+        return bytes(data[:max_bytes]) if isinstance(data, (bytes, bytearray)) else b""
+    buf = bytearray()
+    async for chunk in iter_chunked(64 * 1024):
+        if not chunk:
+            continue
+        remaining = max_bytes - len(buf)
+        if remaining <= 0:
+            break
+        buf.extend(chunk[:remaining])
+        if len(buf) >= max_bytes:
+            break
+    return bytes(buf)
+
+
 @app.api_route("/files/{file_id:path}", methods=["GET", "HEAD"])
 @app.api_route("/file/{file_id:path}", methods=["GET", "HEAD"])
 @app.api_route("/thumb/{file_id:path}", methods=["GET", "HEAD"])
@@ -11911,7 +12008,29 @@ async def check_url_alive(url: str) -> bool:
 @app.api_route("/{board_id}/src/{file_id:path}", methods=["GET", "HEAD"])
 @app.api_route("/{board_id}/thumb/{file_id:path}", methods=["GET", "HEAD"])
 async def get_telegram_file(
-    file_id: str, request: Request, filename: str = None, skip: str = None, board_id: str = None, visited_fids: set[str] | None = None
+    file_id: str,
+    request: Request,
+    filename: str | None = None,
+    skip: str | None = None,
+    board_id: str | None = None,
+):
+    return await _serve_telegram_file(
+        file_id,
+        request,
+        filename=filename,
+        skip=skip,
+        board_id=board_id,
+        visited_fids=None,
+    )
+
+
+async def _serve_telegram_file(
+    file_id: str,
+    request: Request,
+    filename: str | None = None,
+    skip: str | None = None,
+    board_id: str | None = None,
+    visited_fids: set[str] | None = None,
 ):
     # Очистка file_id от лишних слешей и сегментов пути
     file_id = file_id.lstrip("/")
@@ -11931,10 +12050,19 @@ async def get_telegram_file(
             full_url = "http://" + full_url[6:].lstrip("/")
         elif full_url.startswith("https:/") and not full_url.startswith("https://"):
             full_url = "https://" + full_url[7:].lstrip("/")
+        if "\r" in full_url or "\n" in full_url:
+            raise HTTPException(status_code=403, detail="Redirect to untrusted external domain prohibited")
         parsed = urlparse(full_url)
-        allowed_domains = {"files.catbox.moe", "i.catbox.moe", "catbox.moe", "i.ibb.co", "pixhost.to", "img.pixhost.to", "huggingface.co", "telegra.ph"}
         domain = (parsed.hostname or "").lower()
-        if not any(domain == d or domain.endswith("." + d) for d in allowed_domains):
+        if (
+            parsed.scheme not in ("http", "https")
+            or parsed.username is not None
+            or parsed.password is not None
+            or not _is_allowed_proxy_domain(domain)
+        ):
+            raise HTTPException(status_code=403, detail="Redirect to untrusted external domain prohibited")
+        if not await asyncio.to_thread(is_safe_url, full_url):
+            logger.warning("SSRF blocked /files redirect to %s", full_url[:120])
             raise HTTPException(status_code=403, detail="Redirect to untrusted external domain prohibited")
         return RedirectResponse(
             url=full_url,
@@ -11993,7 +12121,7 @@ async def get_telegram_file(
 
         if thumb_fid and thumb_fid != file_id and thumb_fid not in visited_fids and not _is_random_dead_file(thumb_fid):
             logger.info(f"Resolved video {file_id[:10]} -> thumbnail {thumb_fid[:10]}")
-            return await get_telegram_file(thumb_fid, request, filename, skip, visited_fids=visited_fids)
+            return await _serve_telegram_file(thumb_fid, request, filename, skip, visited_fids=visited_fids)
 
         # 2. Check disk cache for dynamic thumbnail
         safe_thumb_id = re.sub(r'[^a-zA-Z0-9_-]', '', file_id)
@@ -12009,26 +12137,72 @@ async def get_telegram_file(
             )
 
         # 3. Dynamic 1-frame ffmpeg extraction from video stream
-        if request.method != "HEAD":
+        if request.method != "HEAD" and not _is_video_thumb_extract_cached_fail(file_id):
             info = await get_cached_file_path(file_id, allow_protected_tokens=True)
             if info:
                 v_path, v_token = info
                 v_url = f"https://api.telegram.org/file/bot{v_token}/{v_path}"
                 session = _get_shared_aiohttp_session()
+                extract_timeout = aiohttp.ClientTimeout(
+                    connect=5.0,
+                    sock_connect=5.0,
+                    sock_read=8.0,
+                    total=12.0,
+                )
                 try:
-                    v_bytes = None
-                    async with session.get(v_url, headers={"Range": "bytes=0-2097151"}, timeout=15) as v_resp:
-                        if v_resp.status in (200, 206):
-                            v_bytes = await v_resp.read()
-                    if not v_bytes:
-                        async with session.get(v_url, timeout=15) as v_resp:
+                    v_bytes = b""
+                    range_status = None
+                    try:
+                        async with session.get(
+                            v_url,
+                            headers={"Range": "bytes=0-2097151"},
+                            timeout=extract_timeout,
+                        ) as v_resp:
+                            range_status = v_resp.status
+                            if v_resp.status in (200, 206):
+                                v_bytes = await _read_capped_response_bytes(
+                                    v_resp, _VIDEO_THUMB_MAX_DOWNLOAD_BYTES
+                                )
+                    except (asyncio.TimeoutError, TimeoutError, aiohttp.ClientError, OSError):
+                        if not PROXY_URL:
+                            raise
+                        async with session.get(
+                            v_url,
+                            headers={"Range": "bytes=0-2097151"},
+                            proxy=PROXY_URL,
+                            timeout=extract_timeout,
+                        ) as v_resp:
+                            range_status = v_resp.status
+                            if v_resp.status in (200, 206):
+                                v_bytes = await _read_capped_response_bytes(
+                                    v_resp, _VIDEO_THUMB_MAX_DOWNLOAD_BYTES
+                                )
+
+                    if not v_bytes and (
+                        range_status in (400, 416)
+                        or (range_status == 206)
+                    ):
+                        async with session.get(v_url, timeout=extract_timeout) as v_resp:
                             if v_resp.status == 200:
-                                v_bytes = await v_resp.read()
-                    if v_bytes:
+                                v_bytes = await _read_capped_response_bytes(
+                                    v_resp, _VIDEO_THUMB_MAX_DOWNLOAD_BYTES
+                                )
+
+                    if not v_bytes or len(v_bytes) < _VIDEO_THUMB_MIN_BYTES:
+                        is_perm = range_status in (200, 206)
+                        _record_video_thumb_extract_fail(file_id, permanent=is_perm)
+                        logger.debug(
+                            "Dynamic video frame extraction skipped for %s (status=%s, bytes=%d)",
+                            file_id[:20],
+                            range_status,
+                            len(v_bytes),
+                        )
+                    else:
                         from site_tgach.tagging_worker import extract_video_frame_cpu
                         async with _VIDEO_THUMB_SEMAPHORE:
                             jpeg_bytes = await asyncio.to_thread(extract_video_frame_cpu, v_bytes)
                         if jpeg_bytes:
+                            _VIDEO_THUMB_FAIL_CACHE.pop(file_id, None)
                             if thumb_disk_path:
                                 try:
                                     def _save_thumb_file(p_out, b_data):
@@ -12048,8 +12222,36 @@ async def get_telegram_file(
                                     "Access-Control-Allow-Origin": "*",
                                 },
                             )
+                        _record_video_thumb_extract_fail(file_id, permanent=True)
+                        logger.debug(
+                            "Dynamic video frame extraction returned no frame for %s (bytes=%d); negative-cached",
+                            file_id[:20],
+                            len(v_bytes),
+                        )
+                except (
+                    asyncio.TimeoutError,
+                    TimeoutError,
+                    aiohttp.ClientError,
+                    ConnectionResetError,
+                    BrokenPipeError,
+                    ConnectionAbortedError,
+                    OSError,
+                ) as e:
+                    _record_video_thumb_extract_fail(file_id, permanent=False)
+                    logger.debug(
+                        "Dynamic video frame extraction failed for %s (%s): %s",
+                        file_id[:20],
+                        type(e).__name__,
+                        e,
+                    )
                 except Exception as e:
-                    logger.warning(f"Dynamic video frame extraction failed for {file_id}: {e}")
+                    _record_video_thumb_extract_fail(file_id, permanent=False)
+                    logger.warning(
+                        "Dynamic video frame extraction unexpected error for %s (%s): %s",
+                        file_id[:20],
+                        type(e).__name__,
+                        e,
+                    )
 
     # --- SMART WAIT LOOP ---
     backend = _get_cache_backend_safe()
@@ -12223,7 +12425,7 @@ async def get_telegram_file(
 
         if orig_fid and orig_fid != file_id and orig_fid not in visited_fids and not _is_random_dead_file(orig_fid):
             logger.info(f"Fallback thumbnail {file_id[:10]} -> original {orig_fid[:10]}")
-            return await get_telegram_file(orig_fid, request, filename, skip, visited_fids=visited_fids)
+            return await _serve_telegram_file(orig_fid, request, filename, skip, visited_fids=visited_fids)
 
     elif is_thumb_endpoint and file_id.startswith(("BAAC", "CQAC", "BQAC", "CgAC")):
         thumb_fid = None
@@ -12249,7 +12451,7 @@ async def get_telegram_file(
 
         if thumb_fid and thumb_fid != file_id and thumb_fid not in visited_fids and not _is_random_dead_file(thumb_fid):
             logger.info(f"Fallback video {file_id[:10]} -> thumbnail {thumb_fid[:10]}")
-            return await get_telegram_file(thumb_fid, request, filename, skip, visited_fids=visited_fids)
+            return await _serve_telegram_file(thumb_fid, request, filename, skip, visited_fids=visited_fids)
 
 
     # Если совсем всё плохо

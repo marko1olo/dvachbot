@@ -1528,7 +1528,7 @@ async def cmd_withdraw(message: types.Message, board_id: str | None = None, stre
         return
 
     # Если передан номер депозита: /withdraw <deposit_id>
-    if parts and parts[0].isdigit():
+    if parts and parts[0].isdecimal():
         deposit_id = int(parts[0])
         total_p, total_a, deposits = await get_user_bank_summary(db, user_id)
         target_dep = next((d for d in deposits if d["id"] == deposit_id), None)
@@ -1624,7 +1624,7 @@ async def cb_bank_hub(callback: types.CallbackQuery, board_id: str | None = None
     """Главный экран Банка по колбэку."""
     from common.bot_helpers import safe_callback_answer, check_menu_owner
     if not check_menu_owner(callback, original_user_id=original_user_id):
-        await callback.answer("⛔ Это чужое меню! Открой своё через команду", show_alert=True)
+        await safe_callback_answer(callback, "⛔ Это чужое меню! Открой своё через команду", show_alert=True)
         return
     try:
         clear_user_pending_deposit(callback.from_user.id)
@@ -1653,7 +1653,7 @@ async def cb_bank_refresh(callback: types.CallbackQuery, board_id: str | None = 
     """Обновление начисленных процентов на лету в режиме реального времени."""
     from common.bot_helpers import safe_callback_answer, check_menu_owner
     if not check_menu_owner(callback, original_user_id=original_user_id):
-        await callback.answer("⛔ Это чужое меню! Открой своё через команду", show_alert=True)
+        await safe_callback_answer(callback, "⛔ Это чужое меню! Открой своё через команду", show_alert=True)
         return
     answered = False
     try:
@@ -1685,10 +1685,12 @@ async def cb_bank_deposit_menu(callback: types.CallbackQuery, board_id: str | No
     """Меню выбора тарифа депозита."""
     from common.bot_helpers import safe_callback_answer, check_menu_owner
     if not check_menu_owner(callback, original_user_id=original_user_id):
-        await callback.answer("⛔ Это чужое меню! Открой своё через команду", show_alert=True)
+        await safe_callback_answer(callback, "⛔ Это чужое меню! Открой своё через команду", show_alert=True)
         return
     try:
-        set_user_pending_deposit(callback.from_user.id, "sych", chat_id=callback.message.chat.id, board_id=board_id or "b")
+        _msg = getattr(callback, "message", None)
+        _chat_id = getattr(getattr(_msg, "chat", None), "id", None) or callback.from_user.id
+        set_user_pending_deposit(callback.from_user.id, "sych", chat_id=_chat_id, board_id=board_id or "b")
         text = (
             "🏦 <b>ОФОРМЛЕНИЕ ВКЛАДА В БАНК АБУ</b>\n\n"
             "Выбери один из доступных тарифов для надежного сохранения и преумножения шекелей:\n\n"
@@ -1708,12 +1710,14 @@ async def cb_bank_deposit_tier(callback: types.CallbackQuery, board_id: str | No
     """Экран выбора суммы и готовых пресетов для выбранного тарифа."""
     from common.bot_helpers import safe_callback_answer, check_menu_owner
     if not check_menu_owner(callback, original_user_id=original_user_id):
-        await callback.answer("⛔ Это чужое меню! Открой своё через команду", show_alert=True)
+        await safe_callback_answer(callback, "⛔ Это чужое меню! Открой своё через команду", show_alert=True)
         return
     try:
         raw = callback.data
         tier_id = raw.split(":", 1)[1] if ":" in raw else raw.replace("bank_sel_tier_", "")
-        set_user_pending_deposit(callback.from_user.id, tier_id, chat_id=callback.message.chat.id, board_id=board_id or "b")
+        _msg = getattr(callback, "message", None)
+        _chat_id = getattr(getattr(_msg, "chat", None), "id", None) or callback.from_user.id
+        set_user_pending_deposit(callback.from_user.id, tier_id, chat_id=_chat_id, board_id=board_id or "b")
 
         db = await get_pool()
         user_id = callback.from_user.id
@@ -1730,7 +1734,7 @@ async def cb_bank_do_deposit(callback: types.CallbackQuery, board_id: str | None
     """Исполнение создания депозита по нажатию пресета с надежной валидацией входных данных."""
     from common.bot_helpers import safe_callback_answer, check_menu_owner
     if not check_menu_owner(callback, original_user_id=original_user_id):
-        await callback.answer("⛔ Это чужое меню! Открой своё через команду", show_alert=True)
+        await safe_callback_answer(callback, "⛔ Это чужое меню! Открой своё через команду", show_alert=True)
         return
     answered = False
     try:
@@ -1742,14 +1746,14 @@ async def cb_bank_do_deposit(callback: types.CallbackQuery, board_id: str | None
         if ":" in raw:
             parts = raw.split(":")
             if len(parts) < 3:
-                await callback.answer("❌ Некорректный формат данных депозита.", show_alert=True)
+                await safe_callback_answer(callback, "❌ Некорректный формат данных депозита.", show_alert=True)
                 answered = True
                 return
             tier_id = parts[1]
             try:
                 amount = float(parts[2])
             except (ValueError, OverflowError):
-                await callback.answer("❌ Некорректная сумма депозита.", show_alert=True)
+                await safe_callback_answer(callback, "❌ Некорректная сумма депозита.", show_alert=True)
                 answered = True
                 return
         else:
@@ -1757,7 +1761,7 @@ async def cb_bank_do_deposit(callback: types.CallbackQuery, board_id: str | None
             raw_clean = raw.replace("bank_dep_", "")
             parts = raw_clean.rsplit("_", 1)
             if len(parts) < 2:
-                await callback.answer("❌ Некорректный формат данных депозита.", show_alert=True)
+                await safe_callback_answer(callback, "❌ Некорректный формат данных депозита.", show_alert=True)
                 answered = True
                 return
             tier_id = parts[0]
@@ -1774,19 +1778,19 @@ async def cb_bank_do_deposit(callback: types.CallbackQuery, board_id: str | None
                 try:
                     amount = float(amt_str)
                 except (ValueError, OverflowError):
-                    await callback.answer("❌ Некорректная сумма депозита.", show_alert=True)
+                    await safe_callback_answer(callback, "❌ Некорректная сумма депозита.", show_alert=True)
                     answered = True
                     return
 
         if math.isnan(amount) or math.isinf(amount) or amount <= 0:
             if is_wallet_preset and amount <= 0:
-                await callback.answer("❌ В кошельке 0 ₪! Нельзя открыть вклад с нулевым балансом.", show_alert=True)
+                await safe_callback_answer(callback, "❌ В кошельке 0 ₪! Нельзя открыть вклад с нулевым балансом.", show_alert=True)
             else:
-                await callback.answer("❌ Сумма депозита должна быть положительным числом.", show_alert=True)
+                await safe_callback_answer(callback, "❌ Сумма депозита должна быть положительным числом.", show_alert=True)
             answered = True
             return
         if amount > 1_000_000_000:
-            await callback.answer("❌ Максимальная сумма разового вклада — 1 000 000 000 ₪.", show_alert=True)
+            await safe_callback_answer(callback, "❌ Максимальная сумма разового вклада — 1 000 000 000 ₪.", show_alert=True)
             answered = True
             return
 
@@ -1795,7 +1799,7 @@ async def cb_bank_do_deposit(callback: types.CallbackQuery, board_id: str | None
 
         if not ok:
             clean_err = re.sub(r'<[^>]+>', '', str(err or "Ошибка создания вклада"))
-            await callback.answer(f"❌ {clean_err}"[:199], show_alert=True)
+            await safe_callback_answer(callback, f"❌ {clean_err}", show_alert=True)
             answered = True
             return
 
@@ -1815,7 +1819,7 @@ async def cb_bank_do_deposit(callback: types.CallbackQuery, board_id: str | None
             [InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main")],
         ])
         await _render_bank_view(callback, text, kb, category="bank", original_user_id=original_user_id or user_id)
-        await callback.answer("✅ Вклад успешно открыт!", show_alert=False)
+        await safe_callback_answer(callback, "✅ Вклад успешно открыт!", show_alert=False)
         answered = True
     except Exception as e:
         logger.error(f"[cb_bank_do_deposit] Error: {e}", exc_info=True)
@@ -1846,7 +1850,7 @@ async def cb_bank_withdraw_menu(callback: types.CallbackQuery, board_id: str | N
     """Список депозитов, доступных для вывода, с постраничной пагинацией."""
     from common.bot_helpers import safe_callback_answer, check_menu_owner
     if not check_menu_owner(callback, original_user_id=original_user_id):
-        await callback.answer("⛔ Это чужое меню! Открой своё через команду", show_alert=True)
+        await safe_callback_answer(callback, "⛔ Это чужое меню! Открой своё через команду", show_alert=True)
         return
     answered = False
     try:
@@ -1857,7 +1861,7 @@ async def cb_bank_withdraw_menu(callback: types.CallbackQuery, board_id: str | N
 
         try:
             if await _get_bank_wanted_stars(db, user_id, b_id) >= 5:
-                await callback.answer("🚨 Вы находитесь в федеральном розыске (5★)! Все банковские операции заблокированы.", show_alert=True)
+                await safe_callback_answer(callback, "🚨 Вы находитесь в федеральном розыске (5★)! Все банковские операции заблокированы.", show_alert=True)
                 answered = True
                 return
         except Exception as e:
@@ -1883,7 +1887,7 @@ async def cb_bank_withdraw_all_ready(callback: types.CallbackQuery, board_id: st
     """Пакетное снятие всех разблокированных депозитов без штрафов."""
     from common.bot_helpers import safe_callback_answer, check_menu_owner
     if not check_menu_owner(callback, original_user_id=original_user_id):
-        await callback.answer("⛔ Это чужое меню! Открой своё через команду", show_alert=True)
+        await safe_callback_answer(callback, "⛔ Это чужое меню! Открой своё через команду", show_alert=True)
         return
     answered = False
     try:
@@ -1893,7 +1897,7 @@ async def cb_bank_withdraw_all_ready(callback: types.CallbackQuery, board_id: st
 
         try:
             if await _get_bank_wanted_stars(db, user_id, b_id) >= 5:
-                await callback.answer("🚨 Вы находитесь в федеральном розыске (5★)! Все банковские операции заблокированы.", show_alert=True)
+                await safe_callback_answer(callback, "🚨 Вы находитесь в федеральном розыске (5★)! Все банковские операции заблокированы.", show_alert=True)
                 answered = True
                 return
         except Exception as e:
@@ -1903,7 +1907,7 @@ async def cb_bank_withdraw_all_ready(callback: types.CallbackQuery, board_id: st
         ready_deposits = [d for d in deposits if not d["is_locked"]]
 
         if not ready_deposits:
-            await callback.answer("У вас нет готовых к снятию вкладов без штрафа.", show_alert=True)
+            await safe_callback_answer(callback, "У вас нет готовых к снятию вкладов без штрафа.", show_alert=True)
             answered = True
             text, kb = build_withdraw_deposits_view(deposits, page=0)
             await _render_bank_view(callback, text, kb, category="bank", original_user_id=original_user_id or user_id)
@@ -1922,10 +1926,10 @@ async def cb_bank_withdraw_all_ready(callback: types.CallbackQuery, board_id: st
 
         if withdrawn_cnt == 0:
             err_msg = html.escape(str(last_err or "ошибка списания"))
-            await callback.answer(f"❌ Не удалось снять вклады: {err_msg}"[:199], show_alert=True)
+            await safe_callback_answer(callback, f"❌ Не удалось снять вклады: {err_msg}", show_alert=True)
             answered = True
         else:
-            await callback.answer(f"✅ Успешно снято {withdrawn_cnt} вкладов на сумму {total_withdrawn:,.2f} ₪!", show_alert=True)
+            await safe_callback_answer(callback, f"✅ Успешно снято {withdrawn_cnt} вкладов на сумму {total_withdrawn:,.2f} ₪!", show_alert=True)
             answered = True
 
         _, _, remaining_deposits = await get_user_bank_summary(db, user_id)
@@ -1941,15 +1945,15 @@ async def cb_bank_withdraw_sel(callback: types.CallbackQuery, board_id: str | No
     """Обработка выбора депозита для вывода (проверка блокировки и штрафов)."""
     from common.bot_helpers import safe_callback_answer, check_menu_owner
     if not check_menu_owner(callback, original_user_id=original_user_id):
-        await callback.answer("⛔ Это чужое меню! Открой своё через команду", show_alert=True)
+        await safe_callback_answer(callback, "⛔ Это чужое меню! Открой своё через команду", show_alert=True)
         return
     answered = False
     try:
         b_id = board_id or "b"
         user_id = callback.from_user.id
         raw_id = callback.data.split(":", 1)[1] if ":" in callback.data else ""
-        if not raw_id.isdigit():
-            await callback.answer("❌ Некорректный номер вклада.", show_alert=True)
+        if not raw_id.isdecimal():
+            await safe_callback_answer(callback, "❌ Некорректный номер вклада.", show_alert=True)
             answered = True
             return
         dep_id = int(raw_id)
@@ -1958,7 +1962,7 @@ async def cb_bank_withdraw_sel(callback: types.CallbackQuery, board_id: str | No
 
         try:
             if await _get_bank_wanted_stars(db, user_id, b_id) >= 5:
-                await callback.answer("🚨 Вы находитесь в федеральном розыске (5★)! Все банковские операции заблокированы.", show_alert=True)
+                await safe_callback_answer(callback, "🚨 Вы находитесь в федеральном розыске (5★)! Все банковские операции заблокированы.", show_alert=True)
                 answered = True
                 return
         except Exception as e:
@@ -1967,7 +1971,7 @@ async def cb_bank_withdraw_sel(callback: types.CallbackQuery, board_id: str | No
         target_dep = next((d for d in deposits if d["id"] == dep_id), None)
 
         if not target_dep:
-            await callback.answer("❌ Депозит не найден.", show_alert=True)
+            await safe_callback_answer(callback, "❌ Депозит не найден.", show_alert=True)
             answered = True
             return
 
@@ -1999,7 +2003,7 @@ async def cb_bank_withdraw_sel(callback: types.CallbackQuery, board_id: str | No
         ok, payout, principal, interest, fee, is_default, err = await withdraw_bank_deposit(db, dep_id, user_id, b_id)
         if not ok:
             err_msg = html.escape(str(err or "Ошибка вывода"))
-            await callback.answer(f"❌ {err_msg}"[:199], show_alert=True)
+            await safe_callback_answer(callback, f"❌ {err_msg}", show_alert=True)
             answered = True
             return
 
@@ -2017,7 +2021,7 @@ async def cb_bank_withdraw_sel(callback: types.CallbackQuery, board_id: str | No
             [InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main")],
         ])
         await _render_bank_view(callback, resp, kb, category="bank", original_user_id=original_user_id or user_id)
-        await callback.answer("✅ Шекели зачислены в кошелек!", show_alert=False)
+        await safe_callback_answer(callback, "✅ Шекели зачислены в кошелек!", show_alert=False)
         answered = True
     finally:
         if not answered:
@@ -2029,15 +2033,15 @@ async def cb_bank_withdraw_confirm(callback: types.CallbackQuery, board_id: str 
     """Подтвержденное досрочное снятие депозита со штрафом."""
     from common.bot_helpers import safe_callback_answer, check_menu_owner
     if not check_menu_owner(callback, original_user_id=original_user_id):
-        await callback.answer("⛔ Это чужое меню! Открой своё через команду", show_alert=True)
+        await safe_callback_answer(callback, "⛔ Это чужое меню! Открой своё через команду", show_alert=True)
         return
     answered = False
     try:
         b_id = board_id or "b"
         user_id = callback.from_user.id
         raw_id = callback.data.split(":", 1)[1] if ":" in callback.data else ""
-        if not raw_id.isdigit():
-            await callback.answer("❌ Некорректный номер вклада.", show_alert=True)
+        if not raw_id.isdecimal():
+            await safe_callback_answer(callback, "❌ Некорректный номер вклада.", show_alert=True)
             answered = True
             return
         dep_id = int(raw_id)
@@ -2046,7 +2050,7 @@ async def cb_bank_withdraw_confirm(callback: types.CallbackQuery, board_id: str 
 
         try:
             if await _get_bank_wanted_stars(db, user_id, b_id) >= 5:
-                await callback.answer("🚨 Вы находитесь в федеральном розыске (5★)! Все банковские операции заблокированы.", show_alert=True)
+                await safe_callback_answer(callback, "🚨 Вы находитесь в федеральном розыске (5★)! Все банковские операции заблокированы.", show_alert=True)
                 answered = True
                 return
         except Exception as e:
@@ -2058,7 +2062,7 @@ async def cb_bank_withdraw_confirm(callback: types.CallbackQuery, board_id: str 
 
         if not ok:
             err_msg = html.escape(str(err or "Ошибка досрочного вывода"))
-            await callback.answer(f"❌ {err_msg}"[:199], show_alert=True)
+            await safe_callback_answer(callback, f"❌ {err_msg}", show_alert=True)
             answered = True
             return
 
@@ -2074,7 +2078,7 @@ async def cb_bank_withdraw_confirm(callback: types.CallbackQuery, board_id: str 
             [InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main")],
         ])
         await _render_bank_view(callback, resp, kb, category="bank", original_user_id=original_user_id or user_id)
-        await callback.answer("✅ Досрочный вывод завершен", show_alert=False)
+        await safe_callback_answer(callback, "✅ Досрочный вывод завершен", show_alert=False)
         answered = True
     finally:
         if not answered:

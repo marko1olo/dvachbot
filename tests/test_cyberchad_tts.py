@@ -14,6 +14,7 @@ from common.tts_engine import (
     synthesize_cyberchad_voice,
     synthesize_cyberchad_voice_with_meta,
     clean_tts_text,
+    clear_tts_cache,
     get_preset,
     get_random_preset,
     list_presets,
@@ -21,6 +22,16 @@ from common.tts_engine import (
     CyberchadPreset,
     CYBERCHAD_GTTS_FALLBACK_FILTER,
 )
+import common.tts_engine as tts_engine
+
+
+@pytest.fixture(autouse=True)
+def reset_tts_state():
+    tts_engine._edge_tts_cooldown_until = 0.0
+    clear_tts_cache()
+    yield
+    tts_engine._edge_tts_cooldown_until = 0.0
+    clear_tts_cache()
 
 
 class TestCyberchadPresets:
@@ -145,10 +156,12 @@ class TestCyberchadTTSEngine:
 
     @pytest.mark.asyncio
     async def test_synthesize_blocks_female_fallback_in_production(self):
-        """Validates that when not in test env and allow_female_fallback=False, gTTS is strictly blocked."""
+        """Validates that when Piper and Edge fail and allow_female_fallback=False, gTTS is strictly blocked."""
         text = "Тест блокировки женского голоса в продакшене."
 
-        with patch("edge_tts.Communicate", side_effect=RuntimeError("Edge WebSocket Error")):
+        with patch("common.tts_engine._try_piper_synthesis", new_callable=AsyncMock, return_value=None), \
+             patch("common.tts_engine.asyncio.sleep", new_callable=AsyncMock), \
+             patch("edge_tts.Communicate", side_effect=RuntimeError("Edge WebSocket Error")):
             with patch.dict(os.environ, {"PYTEST_CURRENT_TEST": ""}):
                 with patch("gtts.gTTS") as mock_gtts_cls:
                     result = await synthesize_cyberchad_voice(text, allow_female_fallback=False)
@@ -156,11 +169,42 @@ class TestCyberchadTTSEngine:
                     mock_gtts_cls.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_strictly_male_voice_policy_enforcement(self):
+        """Validates that voice='male' resolves to Dmitry and female voice choices are strictly overridden to male."""
+        from common.tts_engine import DEFAULT_VOICE
+
+        with patch("common.tts_engine._try_piper_synthesis", new_callable=AsyncMock, return_value=None), \
+             patch("edge_tts.Communicate") as mock_comm_cls:
+            mock_comm = AsyncMock()
+            mock_comm.save = AsyncMock()
+            mock_comm_cls.return_value = mock_comm
+
+            with patch("os.path.exists", return_value=True), \
+                 patch("os.path.getsize", return_value=3000), \
+                 patch("builtins.open", side_effect=lambda *a, **kw: io.BytesIO(b"MOCK_MALE_OGG")):
+
+                # 1. voice="male"
+                res1, p1 = await synthesize_cyberchad_voice_with_meta("Тест альфа голоса", voice="male", apply_dsp=False)
+                assert res1 == b"MOCK_MALE_OGG"
+                assert mock_comm_cls.call_args_list[-1][0][1] == DEFAULT_VOICE
+
+                # 2. voice="female" is forbidden and overridden to Dmitry
+                res2, p2 = await synthesize_cyberchad_voice_with_meta("Тест блокировки женского", voice="female", apply_dsp=False)
+                assert res2 == b"MOCK_MALE_OGG"
+                assert mock_comm_cls.call_args_list[-1][0][1] == DEFAULT_VOICE
+
+                # 3. voice="ru-RU-SvetlanaNeural" is forbidden and overridden to Dmitry
+                res3, p3 = await synthesize_cyberchad_voice_with_meta("Тест Светланы", voice="ru-RU-SvetlanaNeural", apply_dsp=False)
+                assert res3 == b"MOCK_MALE_OGG"
+                assert mock_comm_cls.call_args_list[-1][0][1] == DEFAULT_VOICE
+
+    @pytest.mark.asyncio
     async def test_edge_tts_with_specific_preset(self):
         text = "Разъёб босса качалки."
         preset = CYBERCHAD_PRESETS["heavy_bass"]
 
-        with patch("edge_tts.Communicate") as mock_comm_cls:
+        with patch("common.tts_engine._try_piper_synthesis", new_callable=AsyncMock, return_value=None), \
+             patch("edge_tts.Communicate") as mock_comm_cls:
             mock_comm = AsyncMock()
             mock_comm.save = AsyncMock()
             mock_comm_cls.return_value = mock_comm
@@ -199,7 +243,8 @@ class TestCyberchadTTSEngine:
     async def test_edge_tts_success_with_ffmpeg_dsp(self):
         text = "Оценка: 0/10. Кал высшей пробы."
 
-        with patch("edge_tts.Communicate") as mock_comm_cls:
+        with patch("common.tts_engine._try_piper_synthesis", new_callable=AsyncMock, return_value=None), \
+             patch("edge_tts.Communicate") as mock_comm_cls:
             mock_comm = AsyncMock()
             mock_comm.save = AsyncMock()
             mock_comm_cls.return_value = mock_comm
@@ -223,7 +268,9 @@ class TestCyberchadTTSEngine:
     async def test_edge_tts_failure_falls_back_to_gtts(self):
         text = "Резервный синтез речи через Google."
 
-        with patch("edge_tts.Communicate", side_effect=RuntimeError("Edge WebSocket Error")):
+        with patch("common.tts_engine._try_piper_synthesis", new_callable=AsyncMock, return_value=None), \
+             patch("common.tts_engine.asyncio.sleep", new_callable=AsyncMock), \
+             patch("edge_tts.Communicate", side_effect=RuntimeError("Edge WebSocket Error")):
             with patch("gtts.gTTS") as mock_gtts_cls:
                 mock_gtts = MagicMock()
                 mock_gtts_cls.return_value = mock_gtts
@@ -240,7 +287,6 @@ class TestCyberchadTTSEngine:
                                     result = await synthesize_cyberchad_voice(text, preset="cyborg")
                                     assert result == b"MOCK_GTTS_OGG"
                                     mock_gtts_cls.assert_called_once()
-                                    # DSP should still be executed on gTTS output
                                     mock_exec.assert_called_once()
                                     cmd_args = mock_exec.call_args[0]
                                     assert CYBERCHAD_GTTS_FALLBACK_FILTER in cmd_args
@@ -249,7 +295,8 @@ class TestCyberchadTTSEngine:
     async def test_ffmpeg_missing_falls_back_to_raw_mp3(self):
         text = "Тест без установленного ffmpeg."
 
-        with patch("edge_tts.Communicate") as mock_comm_cls:
+        with patch("common.tts_engine._try_piper_synthesis", new_callable=AsyncMock, return_value=None), \
+             patch("edge_tts.Communicate") as mock_comm_cls:
             mock_comm = AsyncMock()
             mock_comm.save = AsyncMock()
             mock_comm_cls.return_value = mock_comm
@@ -260,6 +307,36 @@ class TestCyberchadTTSEngine:
                         with patch("builtins.open", MagicMock(return_value=io.BytesIO(b"MOCK_RAW_MP3"))):
                             result = await synthesize_cyberchad_voice(text)
                             assert result == b"MOCK_RAW_MP3"
+
+    @pytest.mark.asyncio
+    async def test_gtts_female_voice_strictly_suppressed_when_ffmpeg_missing_or_crashes(self):
+        """100% guarantee: Under Piper+Edge outage, gTTS female audio is NEVER leaked if FFmpeg is missing or fails."""
+        text = "Тест гарантии подавления женского голоса при падении Edge-TTS."
+
+        # Scenario 1: FFmpeg is missing (shutil.which returns None)
+        with patch("common.tts_engine._try_piper_synthesis", new_callable=AsyncMock, return_value=None), \
+             patch("common.tts_engine.asyncio.sleep", new_callable=AsyncMock), \
+             patch("edge_tts.Communicate", side_effect=RuntimeError("Edge Outage")):
+            with patch("gtts.gTTS"):
+                with patch("shutil.which", return_value=None):
+                    with patch("os.path.exists", return_value=True):
+                        with patch("os.path.getsize", return_value=4000):
+                            with patch("builtins.open", MagicMock(return_value=io.BytesIO(b"RAW_FEMALE_MP3"))):
+                                res, _ = await synthesize_cyberchad_voice_with_meta(text, allow_female_fallback=True)
+                                assert res is None, "Raw female audio MUST be suppressed when FFmpeg is missing"
+
+        # Scenario 2: FFmpeg is present but subprocess crashes/errors
+        with patch("common.tts_engine._try_piper_synthesis", new_callable=AsyncMock, return_value=None), \
+             patch("common.tts_engine.asyncio.sleep", new_callable=AsyncMock), \
+             patch("edge_tts.Communicate", side_effect=RuntimeError("Edge Outage")):
+            with patch("gtts.gTTS"):
+                with patch("shutil.which", return_value="C:\\ffmpeg\\bin\\ffmpeg.exe"):
+                    with patch("asyncio.create_subprocess_exec", side_effect=RuntimeError("FFmpeg crash")):
+                        with patch("os.path.exists", return_value=True):
+                            with patch("os.path.getsize", return_value=4000):
+                                with patch("builtins.open", MagicMock(return_value=io.BytesIO(b"RAW_FEMALE_MP3"))):
+                                    res, _ = await synthesize_cyberchad_voice_with_meta(text, allow_female_fallback=True)
+                                    assert res is None, "Raw female audio MUST be suppressed when FFmpeg fails"
 
 
 class TestVoiceRoastCyberchadIntegration:
@@ -568,7 +645,7 @@ class TestCyberchadBoardBroadcast:
             assert call_voice_params.reply_to_post == 777
             assert call_voice_params.content["type"] == "voice"
             assert call_voice_params.content["voice_bytes"] == b"CYBERCHAD_VOICE_OGG"
-            assert call_voice_params.content["caption"] == "🔥 Разъёб от Киберчеда"
+            assert call_voice_params.content["caption"] == "🔥 Разъёб от Киберчеда (>>777)"
             assert call_voice_params.content["is_ai_roast"] is True
             assert call_voice_params.content["is_ai"] is True
             assert call_voice_params.content["reply_to"] == 777

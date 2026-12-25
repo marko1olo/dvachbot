@@ -8,9 +8,22 @@ abu_fund_lore.py
 from dataclasses import dataclass
 from enum import Enum
 import random
-from typing import Dict, List, Optional, Tuple
+import time
+from typing import Dict, List, Optional, Set, Tuple
 
 DEFAULT_YACHT_TARGET: int = 1_000_000_000
+MILESTONE_COOLDOWN_SEC: float = 7 * 86400.0
+DEFAULT_MILESTONE_HYSTERESIS_RATIO: float = 0.05
+
+_TRIGGERED_MILESTONES: Dict[int, float] = {}
+_PEAK_FUND_SEEN: int = 0
+
+
+def reset_milestone_state() -> None:
+    """Сбрасывает in-memory состояние кулдауна и пика казны (для тестов)."""
+    global _PEAK_FUND_SEEN
+    _TRIGGERED_MILESTONES.clear()
+    _PEAK_FUND_SEEN = 0
 
 class TaxReasonCategory(str, Enum):
     OBEP = "obep"              # ОБЭП, Товарищ Майор, Спецназ, Налоговая
@@ -876,11 +889,43 @@ def generate_tax_notification(
     )
     return msg
 
-def check_milestone_events(old_fund: int, new_fund: int) -> List[GlobalMilestoneEvent]:
+def check_milestone_events(
+    old_fund: int,
+    new_fund: int,
+    *,
+    already_triggered: Optional[Set[int]] = None,
+    now_ts: Optional[float] = None,
+    cooldown_sec: float = MILESTONE_COOLDOWN_SEC,
+    hysteresis_ratio: float = DEFAULT_MILESTONE_HYSTERESIS_RATIO,
+) -> List[GlobalMilestoneEvent]:
+    """
+    Возвращает майлстоуны казны, впервые пересечённые при переходе old_fund -> new_fund.
+    Защита от повторного спама при колебаниях баланса (например, после выплаты аирдропа/налога):
+    - пропускает пороги из already_triggered;
+    - применяет cooldown (по умолчанию 7 суток) на повторное срабатывание одного порога;
+    - требует гистерезис (падение old_fund ниже threshold * (1 - hysteresis_ratio)) после пика.
+    Примечание: для переживания рестарта вызывающий код (main.py) может передавать
+    already_triggered из GlobalStats.
+    """
+    global _PEAK_FUND_SEEN
+    now = time.time() if now_ts is None else float(now_ts)
     triggered: List[GlobalMilestoneEvent] = []
+    prior_peak = _PEAK_FUND_SEEN
     for event in GLOBAL_EVENTS:
-        if old_fund < event.threshold <= new_fund:
-            triggered.append(event)
+        if not (old_fund < event.threshold <= new_fund):
+            continue
+        if already_triggered and event.threshold in already_triggered:
+            continue
+        last_ts = _TRIGGERED_MILESTONES.get(event.threshold)
+        if last_ts is not None and cooldown_sec > 0 and 0.0 <= (now - last_ts) < cooldown_sec:
+            continue
+        hysteresis_floor = int(event.threshold * max(0.0, 1.0 - hysteresis_ratio))
+        if prior_peak >= event.threshold and old_fund > hysteresis_floor:
+            continue
+        _TRIGGERED_MILESTONES[event.threshold] = now
+        triggered.append(event)
+    if new_fund > _PEAK_FUND_SEEN:
+        _PEAK_FUND_SEEN = new_fund
     return triggered
 
 def format_milestone_announcement(event: GlobalMilestoneEvent) -> str:

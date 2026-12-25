@@ -83,7 +83,7 @@ async def test_cyberchad_amulet_adoration_prompt_and_caption(
     assert system_prompt_arg == CYBERCHAD_AMULET_ADORATION_PROMPT
 
     # Verify custom caption for amulet owner
-    assert call_params.content["caption"] == "🧿 Благоговение Киберчеда перед Владыкой"
+    assert call_params.content["caption"].startswith("🧿 Благоговение Киберчеда перед Владыкой")
     assert call_params.content["is_cyberchad"] is True
 
 
@@ -183,7 +183,7 @@ async def test_cyberchad_amulet_defense_when_opponent_attacks_owner(
     assert system_prompt_arg == CYBERCHAD_AMULET_DEFENSE_PROMPT
 
     # Caption must be defense caption and reply must target opponent
-    assert call_params.content["caption"] == "🧿 Защита Владыки от Киберчеда"
+    assert call_params.content["caption"] == "🧿 Защита Владыки от Киберчеда (>>805)"
     assert call_params.content["reply_to"] == 805
     assert call_params.reply_to_post == 805
 
@@ -237,7 +237,7 @@ async def test_cyberchad_amulet_defense_when_owner_points_at_opponent(
     assert system_prompt_arg == CYBERCHAD_AMULET_DEFENSE_PROMPT
 
     # Caption is defense, and reply_to points to opponent post 800
-    assert call_params.content["caption"] == "🧿 Защита Владыки от Киберчеда"
+    assert call_params.content["caption"] == "🧿 Защита Владыки от Киберчеда (>>800)"
     assert call_params.content["reply_to"] == 800
 
 
@@ -287,7 +287,7 @@ async def test_cyberchad_amulet_defense_in_spontaneous_fight(
     # Verify defense prompt and caption
     mock_summarize.assert_called_once()
     assert mock_summarize.call_args[0][0] == CYBERCHAD_AMULET_DEFENSE_PROMPT
-    assert call_params.content["caption"] == "🧿 Защита Владыки от Киберчеда"
+    assert call_params.content["caption"] == "🧿 Защита Владыки от Киберчеда (>>805)"
     # Target post must be an opponent post (805), not the owner post
     assert call_params.content["reply_to"] == 805
 
@@ -345,7 +345,7 @@ async def test_schedule_persona_reply_defense_and_adoration(
         call_prompt = mock_summarize.call_args[0][0] if mock_summarize.call_args[0] else mock_summarize.call_args.kwargs["prompt"]
         assert call_prompt == CYBERCHAD_AMULET_ADORATION_PROMPT
         ctx_arg = mock_npp_cls.call_args[0][0]
-        assert ctx_arg.content["caption"] == "🧿 Благоговение Киберчеда перед Владыкой"
+        assert ctx_arg.content["caption"].startswith("🧿 Благоговение Киберчеда перед Владыкой")
 
         mock_summarize.reset_mock()
         mock_npp_cls.reset_mock()
@@ -361,7 +361,7 @@ async def test_schedule_persona_reply_defense_and_adoration(
         call_prompt2 = mock_summarize.call_args[0][0] if mock_summarize.call_args[0] else mock_summarize.call_args.kwargs["prompt"]
         assert call_prompt2 == CYBERCHAD_AMULET_DEFENSE_PROMPT
         ctx_arg2 = mock_npp_cls.call_args[0][0]
-        assert ctx_arg2.content["caption"] == "🧿 Защита Владыки от Киберчеда"
+        assert ctx_arg2.content["caption"] == "🧿 Защита Владыки от Киберчеда (>>905)"
 
 
 @pytest.mark.asyncio
@@ -407,7 +407,7 @@ async def test_cyberchad_amulet_defense_fallback_when_model_refuses(
     call_params = mock_process_post.call_args[0][0]
 
     # Must be defense caption and use one of the defense fallback phrases
-    assert call_params.content["caption"] == "🧿 Защита Владыки от Киберчеда"
+    assert call_params.content["caption"].startswith("🧿 Защита Владыки от Киберчеда")
     assert any(phrase in call_params.content["roast_text"] for phrase in [
         "Мой Светоносный Владыка", "Мой Владыка прав", "Мой Владыка выше тебя"
     ])

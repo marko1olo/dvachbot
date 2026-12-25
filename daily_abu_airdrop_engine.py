@@ -418,12 +418,24 @@ def format_daily_board_announcement(
 
     tmpl = random.choice(DAILY_BOARD_TEMPLATES)
     winner_count = len(winners)
+    all_qualified_won = pool_size <= winner_count
+
+    if all_qualified_won:
+        intro_text = (
+            f"Сегодня в пуле собралось всего <b>{pool_size}</b> активных работяг — "
+            f"жребий даже не понадобился.\n"
+            f"Абу расчехлил казну и насыпал шекели <b>всем {winner_count} активным работягам</b>:"
+        )
+        winners_line = f"👥 <b>Победителей:</b> всех {winner_count} активных работяг\n"
+    else:
+        intro_text = tmpl["intro"].format(winner_count=winner_count, pool_size=pool_size)
+        winners_line = f"👥 <b>Победителей:</b> {winner_count} из {pool_size} участников\n"
 
     lines = [
         tmpl["title"] + "\n",
-        tmpl["intro"].format(winner_count=winner_count, pool_size=pool_size) + "\n",
+        intro_text + "\n",
         f"🏦 <b>Приз каждому:</b> <code>{payout:,} ₪</code>",
-        f"👥 <b>Победителей:</b> {winner_count} из {pool_size} участников\n",
+        winners_line,
         "🏆 <b>СЧАСТЛИВЧИКИ СЕГОДНЯ:</b>",
     ]
 
@@ -438,6 +450,14 @@ def format_daily_board_announcement(
 
 def format_daily_pm(payout: int, winner_count: int, pool_size: int) -> str:
     """Личное уведомление победителю."""
+    if pool_size <= winner_count:
+        return (
+            "🎁 <b>СУТОЧНАЯ ВЫПЛАТА ОТ АБУ</b> 🎁\n\n"
+            f"Сегодня в пуле было {pool_size} активных участников — "
+            f"выплату получили все {winner_count} активных работяг, включая тебя!\n\n"
+            f"💵 Зачислено: <code>+{payout:,} ₪</code>\n\n"
+            "<i>Пиши посты завтра — снова будешь в пуле. /wallet</i>"
+        )
     tmpl = random.choice(DAILY_PM_TEMPLATES)
     return tmpl.format(payout=payout, winner_count=winner_count, pool_size=pool_size)
 

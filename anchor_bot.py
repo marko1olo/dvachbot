@@ -30,7 +30,7 @@ MSG_INTERVAL: int = 40           # fire after every N messages on a board (tuned
 MIN_INTERVAL_SEC: float = 600.0  # no sooner than 10 min since last post (tuned from 1800s)
 MAX_PER_HOUR: int = 4            # hard cap: max posts per board per hour (tuned from 2)
 CONTEXT_WINDOW: int = 15         # how many recent messages to sample for context
-ANCHOR_TTS_TIMEOUT_SEC: float = 62.0  # > Edge 5-tier (38.4s) + gTTS (12s) + FFmpeg DSP (8s)
+ANCHOR_TTS_TIMEOUT_SEC: float = 92.0  # > Edge 4-tier male (18+3*12+1.2=55.2s) + Piper (15s) + gTTS (12s) + FFmpeg DSP (8s)
 
 # ──────────────────────────────────────────
 # STATE  (module-level, no persistence)
@@ -293,10 +293,14 @@ async def fire_anchor_post(
     try:
         from common.tts_engine import synthesize_cyberchad_voice_with_meta
 
-        # Synthesize audio with aligned outer ceiling (> Edge 5-tier + gTTS fallback + FFmpeg DSP)
+        # Synthesize audio with strict male-only policy (Piper local male primary, Edge male fallback, gTTS blocked)
         try:
             voice_res = await asyncio.wait_for(
-                synthesize_cyberchad_voice_with_meta(reply_text, timeout=45.0),
+                synthesize_cyberchad_voice_with_meta(
+                    reply_text,
+                    timeout=45.0,
+                    allow_female_fallback=False,
+                ),
                 timeout=ANCHOR_TTS_TIMEOUT_SEC,
             )
             voice_bytes = voice_res[0] if isinstance(voice_res, tuple) else voice_res

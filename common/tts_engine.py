@@ -1,9 +1,12 @@
 # -*- coding: utf-8 -*-
 """
-Cyberchad Cloud TTS & DSP Engine for DvachBot.
-Synthesizes speech using Microsoft Edge Neural TTS with varied voices, resilient cascading fallbacks,
-and modulation presets, applying brutal Cyberchad DSP audio filters via ffmpeg for Telegram Voice Notes (.ogg Opus).
-Includes multi-tier caching (in-memory LRU + disk) to prevent redundant synthesis and rate limits.
+Cyberchad TTS & DSP Engine for DvachBot.
+Primary backbone: local offline Piper neural TTS (Russian male models: ru_RU-denis-medium, fallback ru_RU-dmitri-medium)
+with zero cloud dropouts and sub-second CPU synthesis.
+Secondary fallback: Microsoft Edge Neural TTS (pure male cascade — NO female SvetlanaNeural) with 5-minute circuit breaker
+on both TimeoutError and NoAudioReceived/all-tier failure.
+Tertiary fallback: gTTS (pitch-down modulated via FFmpeg) only when local Piper failed/missing and allow_female_fallback=True.
+Includes multi-tier caching (in-memory LRU + disk, versioned v2_male_) to prevent redundant synthesis and stale clips.
 """
 
 from __future__ import annotations
@@ -11,15 +14,19 @@ from __future__ import annotations
 import asyncio
 import collections
 import hashlib
+import io
 import logging
 import os
 import random
 import re
 import shutil
+import subprocess
 import tempfile
+import threading
 import time
+import wave
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -38,10 +45,35 @@ class CyberchadPreset:
     ffmpeg_filter: str
     weight: int = 10
     caption_title: str = "🔥 Разъёб от Киберчеда"
+    piper_pitch_factor: float = 0.82
+    piper_dsp_tail: str = "bass=g=8:f=95"
+    piper_pre_atempo: float = 1.0
 
 
-# Aggressive masculine pitch-down filter for gTTS / female voice fallback (converts female voice to deep cyborg)
+# Aggressive masculine pitch-down filter for gTTS fallback (converts female voice to deep cyborg)
 CYBERCHAD_GTTS_FALLBACK_FILTER = "asetrate=24000*0.74,atempo=1.35,bass=g=14:f=90,treble=g=-3:f=3500,aresample=48000"
+
+# Local Piper TTS backend configuration (native Russian male models in data/tts_models/)
+# Order matters: ru_RU-denis-medium is natively ~147 Hz (needs only mild 0.70-0.84 shift -> 102-125 Hz),
+# while ru_RU-dmitri-medium is natively ~185 Hz (scaled by 0.79 -> ~115-125 Hz).
+PIPER_MODEL_CANDIDATES: Tuple[Tuple[str, float], ...] = (
+    ("ru_RU-denis-medium.onnx", 1.0),
+    ("ru_RU-dmitri-medium.onnx", 0.79),
+)
+PIPER_SYNTH_TIMEOUT = 15.0
+PIPER_VOLUME = 0.90
+_PIPER_VOICES: Dict[str, Any] = {}
+_PIPER_LOAD_LOCK = threading.Lock()
+_PIPER_SYNTH_LOCK = threading.Lock()
+
+# Cache format version prefix (bump whenever voice synthesis backend or pitch changes)
+TTS_CACHE_VERSION = "v2_male_"
+
+# Pure-male Edge-TTS fallback voices (ZERO female voices allowed in cascade)
+EDGE_MALE_FALLBACK_VOICES: Tuple[str, ...] = (
+    "en-US-BrianMultilingualNeural",
+    "en-AU-WilliamMultilingualNeural",
+)
 
 # Pool of Cyberchad voice personas and DSP modulation presets
 CYBERCHAD_DEFAULT_FALLBACK_ROASTS = [
@@ -72,7 +104,9 @@ CYBERCHAD_PRESETS: Dict[str, CyberchadPreset] = {
         pitch="-5Hz",
         ffmpeg_filter="asetrate=24000*0.90,atempo=1.11,bass=g=8:f=100,aresample=48000",
         weight=25,
-        caption_title="🔥 Разъёб от Киберчеда"
+        caption_title="🔥 Разъёб от Киберчеда",
+        piper_pitch_factor=0.82,
+        piper_dsp_tail="bass=g=8:f=95",
     ),
     "heavy_bass": CyberchadPreset(
         key="heavy_bass",
@@ -83,7 +117,9 @@ CYBERCHAD_PRESETS: Dict[str, CyberchadPreset] = {
         pitch="-10Hz",
         ffmpeg_filter="asetrate=24000*0.82,atempo=1.22,bass=g=13:f=80,treble=g=-2:f=3000,aresample=48000",
         weight=20,
-        caption_title="🔥 Разъёб от Киберчеда"
+        caption_title="🔥 Разъёб от Киберчеда",
+        piper_pitch_factor=0.75,
+        piper_dsp_tail="bass=g=11:f=80,treble=g=-2:f=3000",
     ),
     "cyborg": CyberchadPreset(
         key="cyborg",
@@ -94,7 +130,9 @@ CYBERCHAD_PRESETS: Dict[str, CyberchadPreset] = {
         pitch="-5Hz",
         ffmpeg_filter="asetrate=24000*0.92,atempo=1.08,aecho=0.8:0.7:12:0.6,bass=g=7:f=110,aresample=48000",
         weight=15,
-        caption_title="🔥 Разъёб от Киберчеда"
+        caption_title="🔥 Разъёб от Киберчеда",
+        piper_pitch_factor=0.84,
+        piper_dsp_tail="aecho=0.8:0.7:12:0.5,bass=g=7:f=105",
     ),
     "intercom": CyberchadPreset(
         key="intercom",
@@ -105,7 +143,9 @@ CYBERCHAD_PRESETS: Dict[str, CyberchadPreset] = {
         pitch="+0Hz",
         ffmpeg_filter="highpass=f=350,lowpass=f=3400,volume=2.2,bass=g=6:f=200,aresample=48000",
         weight=10,
-        caption_title="🔥 Разъёб от Киберчеда"
+        caption_title="🔥 Разъёб от Киберчеда",
+        piper_pitch_factor=0.84,
+        piper_dsp_tail="highpass=f=320,lowpass=f=3400,volume=1.35,bass=g=6:f=200",
     ),
     "fast_aggressive": CyberchadPreset(
         key="fast_aggressive",
@@ -116,18 +156,23 @@ CYBERCHAD_PRESETS: Dict[str, CyberchadPreset] = {
         pitch="-5Hz",
         ffmpeg_filter="atempo=1.18,asetrate=24000*0.93,atempo=1.07,bass=g=9:f=110,aresample=48000",
         weight=12,
-        caption_title="🔥 Разъёб от Киберчеда"
+        caption_title="🔥 Разъёб от Киберчеда",
+        piper_pitch_factor=0.82,
+        piper_dsp_tail="bass=g=8:f=105",
+        piper_pre_atempo=1.15,
     ),
     "overdrive": CyberchadPreset(
         key="overdrive",
         name="Cyberchad Overdrive",
-        description="Овердрайв с плотной компрессией и сатурацией",
+        description="Овердрайв с плотной сатурацией и басом",
         voice="ru-RU-DmitryNeural",
         rate="+25%",
         pitch="-5Hz",
-        ffmpeg_filter="volume=2.2,compand=0|0:1|1:-60/-60|-20/-10|0/-3:6:0:-90:0.2,bass=g=10:f=100,treble=g=4:f=3500,aresample=48000",
+        ffmpeg_filter="volume=1.15,bass=g=9:f=100,treble=g=2.5:f=3500,aresample=48000",
         weight=15,
-        caption_title="🔥 Разъёб от Киберчеда"
+        caption_title="🔥 Разъёб от Киберчеда",
+        piper_pitch_factor=0.80,
+        piper_dsp_tail="bass=g=9:f=100,treble=g=2.5:f=3500,volume=1.10",
     ),
     "infernal": CyberchadPreset(
         key="infernal",
@@ -138,7 +183,9 @@ CYBERCHAD_PRESETS: Dict[str, CyberchadPreset] = {
         pitch="-20Hz",
         ffmpeg_filter="asetrate=24000*0.80,atempo=1.25,bass=g=15:f=75,treble=g=-3:f=3000,aresample=48000",
         weight=10,
-        caption_title="🔥 Разъёб от Киберчеда"
+        caption_title="🔥 Разъёб от Киберчеда",
+        piper_pitch_factor=0.70,
+        piper_dsp_tail="bass=g=11:f=75,treble=g=-3:f=3000",
     ),
     "drill_sergeant": CyberchadPreset(
         key="drill_sergeant",
@@ -149,7 +196,9 @@ CYBERCHAD_PRESETS: Dict[str, CyberchadPreset] = {
         pitch="-6Hz",
         ffmpeg_filter="highpass=f=85,equalizer=f=2800:width_type=q:w=1.2:g=3.5,aresample=48000",
         weight=12,
-        caption_title="🔥 Разъёб от Киберчеда"
+        caption_title="🔥 Разъёб от Киберчеда",
+        piper_pitch_factor=0.82,
+        piper_dsp_tail="highpass=f=85,equalizer=f=2800:width_type=q:w=1.2:g=3.0",
     ),
     "bunker": CyberchadPreset(
         key="bunker",
@@ -160,7 +209,9 @@ CYBERCHAD_PRESETS: Dict[str, CyberchadPreset] = {
         pitch="-8Hz",
         ffmpeg_filter="highpass=f=80,aecho=0.8:0.4:40:0.25,aresample=48000",
         weight=10,
-        caption_title="🔥 Разъёб от Киберчеда"
+        caption_title="🔥 Разъёб от Киберчеда",
+        piper_pitch_factor=0.80,
+        piper_dsp_tail="highpass=f=80,aecho=0.8:0.4:40:0.25,volume=2.2",
     ),
     "studio_radio": CyberchadPreset(
         key="studio_radio",
@@ -171,7 +222,9 @@ CYBERCHAD_PRESETS: Dict[str, CyberchadPreset] = {
         pitch="-5Hz",
         ffmpeg_filter="highpass=f=100,lowpass=f=7500,equalizer=f=2500:width_type=q:w=1.5:g=3,aresample=48000",
         weight=10,
-        caption_title="🔥 Разъёб от Киберчеда"
+        caption_title="🔥 Разъёб от Киберчеда",
+        piper_pitch_factor=0.84,
+        piper_dsp_tail="highpass=f=90,lowpass=f=7500,equalizer=f=2500:width_type=q:w=1.5:g=2.5",
     ),
 }
 
@@ -183,12 +236,13 @@ CYBERCHAD_FFMPEG_FILTER = CYBERCHAD_PRESETS["classic"].ffmpeg_filter
 _TTS_SEMAPHORE = asyncio.Semaphore(2)
 
 # Timeout budget constants: every Edge-TTS attempt timeout strictly exceeds connect_timeout
-# so slow-but-healthy TLS/WebSocket handshakes are not aborted before connecting.
-# Worst-case total: 8.0 + 4*7.2 + 1.6 (pauses) = 38.4s Edge + 12.0s gTTS + 8.0s FFmpeg = 58.4s.
+# so slow-but-healthy TLS/WebSocket handshakes (and William/Brian multilingual clusters) complete.
+# Worst-case Edge (4 male tiers): 18.0 + 3*12.0 + 1.2 (pauses) = 55.2s;
+# conservative ceiling with Piper (15s) or gTTS (12s) + FFmpeg (8s) = 90.2s (< ANCHOR_TTS_TIMEOUT_SEC).
 EDGE_TTS_CONNECT_TIMEOUT = 7
 EDGE_TTS_RECEIVE_TIMEOUT = 20
-EDGE_TTS_PRIMARY_ATTEMPT_TIMEOUT = 8.0
-EDGE_TTS_FALLBACK_ATTEMPT_TIMEOUT = 7.2
+EDGE_TTS_PRIMARY_ATTEMPT_TIMEOUT = 18.0
+EDGE_TTS_FALLBACK_ATTEMPT_TIMEOUT = 12.0
 EDGE_TTS_COOLDOWN_SEC = 300.0
 GTTS_FALLBACK_TIMEOUT = 12.0
 FFMPEG_DSP_TIMEOUT = 8.0
@@ -215,9 +269,203 @@ def _get_cache_dir() -> str:
         return fallback
 
 
-def _compute_cache_key(text: str, preset_key: str, voice: str, apply_dsp: bool) -> str:
-    """Computes a deterministic MD5 hash key for audio caching."""
-    raw = f"{text.strip()}::{preset_key}::{voice}::{apply_dsp}".encode("utf-8")
+def get_tts_backend() -> str:
+    """
+    Returns configured TTS backend priority from CYBERCHAD_TTS_BACKEND env var.
+    Supported: 'piper_first' (default, local offline male backbone) | 'edge_first'.
+    """
+    raw = os.getenv("CYBERCHAD_TTS_BACKEND", "piper_first").strip().lower()
+    if raw in ("piper_first", "edge_first"):
+        return raw
+    return "piper_first"
+
+
+def get_piper_models_dir() -> str:
+    """Returns directory path where local Piper ONNX male models are stored."""
+    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base_dir, "data", "tts_models")
+
+
+def _available_piper_models() -> List[Tuple[str, str, float]]:
+    """Returns list of (model_filename, model_path, model_pitch_multiplier) present on disk."""
+    models_dir = get_piper_models_dir()
+    found: List[Tuple[str, str, float]] = []
+    for fname, pitch_mult in PIPER_MODEL_CANDIDATES:
+        mpath = os.path.join(models_dir, fname)
+        cfg_path = f"{mpath}.json"
+        if os.path.isfile(mpath) and os.path.isfile(cfg_path):
+            found.append((fname, mpath, pitch_mult))
+    return found
+
+
+def is_piper_available() -> bool:
+    """Returns True when piper_tts is importable and at least one male ONNX model is present."""
+    if not _available_piper_models():
+        return False
+    try:
+        import piper_tts  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def _load_piper_voice(model_path: str) -> Any:
+    """Lazily loads and caches a PiperVoice singleton under a thread lock."""
+    voice = _PIPER_VOICES.get(model_path)
+    if voice is not None:
+        return voice
+    with _PIPER_LOAD_LOCK:
+        voice = _PIPER_VOICES.get(model_path)
+        if voice is not None:
+            return voice
+        from piper_tts import PiperVoice
+        voice = PiperVoice.load(model_path)
+        _PIPER_VOICES[model_path] = voice
+        logger.info(f"🎙️ [TTS] Loaded local Piper male voice model: {os.path.basename(model_path)}")
+        return voice
+
+
+def build_piper_ffmpeg_filter(preset: CyberchadPreset, model_pitch_mult: float = 1.0) -> str:
+    """
+    Builds an FFmpeg filter chain calibrated for Piper's 22050 Hz output so the resulting
+    Cyberchad voice sits firmly in the genuine male range (80-140 Hz) without clipping.
+    """
+    factor = max(0.55, min(0.95, preset.piper_pitch_factor * model_pitch_mult))
+    atempo_comp = round(1.0 / factor, 4)
+    parts = ["aresample=24000"]
+    if abs(preset.piper_pre_atempo - 1.0) > 1e-3:
+        parts.append(f"atempo={preset.piper_pre_atempo:.3f}")
+    parts.append(f"asetrate=24000*{factor:.4f}")
+    parts.append(f"atempo={atempo_comp:.4f}")
+    if preset.piper_dsp_tail:
+        parts.append(preset.piper_dsp_tail)
+    parts.append("aresample=48000")
+    return ",".join(parts)
+
+
+def _synthesize_piper_wav_sync(text: str, model_path: str) -> bytes:
+    """Synchronously synthesizes WAV bytes with a cached PiperVoice (serialized for espeak-ng safety)."""
+    from piper_tts import SynthesisConfig
+    voice = _load_piper_voice(model_path)
+    buf = io.BytesIO()
+    syn_cfg = SynthesisConfig(normalize_audio=True, volume=PIPER_VOLUME)
+    with _PIPER_SYNTH_LOCK:
+        with wave.open(buf, "wb") as wf:
+            voice.synthesize_wav(text, wf, syn_config=syn_cfg)
+    return buf.getvalue()
+
+
+async def _run_ffmpeg_dsp(
+    cmd: List[str],
+    stdin_bytes: Optional[bytes] = None,
+    timeout: float = FFMPEG_DSP_TIMEOUT,
+) -> Tuple[int, bytes]:
+    """
+    Runs FFmpeg asynchronously. Falls back to asyncio.to_thread(subprocess.run, ...)
+    on event loops that do not support subprocesses (e.g., WindowsSelectorEventLoopPolicy).
+    """
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.PIPE if stdin_bytes is not None else None,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        if stdin_bytes is not None:
+            _, stderr_bytes = await asyncio.wait_for(proc.communicate(input=stdin_bytes), timeout=timeout)
+        else:
+            _, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        rc = proc.returncode if isinstance(proc.returncode, int) else 0
+        return rc, stderr_bytes or b""
+    except NotImplementedError:
+        def _run_sync() -> Tuple[int, bytes]:
+            res = subprocess.run(
+                cmd,
+                input=stdin_bytes,
+                capture_output=True,
+                timeout=timeout,
+            )
+            return res.returncode, res.stderr or b""
+        return await asyncio.to_thread(_run_sync)
+
+
+async def _try_piper_synthesis(
+    clean_text: str,
+    active_preset: CyberchadPreset,
+    apply_dsp: bool,
+    final_ogg: str,
+    ffmpeg_bin: Optional[str],
+    min_voice_size: int,
+    timeout: float,
+) -> Optional[bytes]:
+    """
+    Attempts local offline male speech synthesis via Piper TTS (denis -> dmitri),
+    piping WAV output through FFmpeg male Cyberchad DSP into OGG Opus.
+    """
+    models = _available_piper_models()
+    if not models:
+        return None
+    try:
+        import piper_tts  # noqa: F401
+    except Exception as imp_err:
+        logger.debug(f"[TTS] piper_tts unavailable: {imp_err}")
+        return None
+
+    per_model_timeout = min(timeout, PIPER_SYNTH_TIMEOUT)
+    for fname, mpath, pitch_mult in models:
+        try:
+            wav_bytes = await asyncio.wait_for(
+                asyncio.to_thread(_synthesize_piper_wav_sync, clean_text, mpath),
+                timeout=per_model_timeout,
+            )
+            if not wav_bytes or len(wav_bytes) < min_voice_size:
+                logger.info(f"ℹ️ [TTS] Piper model {fname} returned undersized WAV ({len(wav_bytes) if wav_bytes else 0} bytes)")
+                continue
+
+            if apply_dsp and ffmpeg_bin:
+                filter_chain = build_piper_ffmpeg_filter(active_preset, model_pitch_mult=pitch_mult)
+                cmd = [
+                    ffmpeg_bin, "-y",
+                    "-i", "pipe:0",
+                    "-af", filter_chain,
+                    "-c:a", "libopus",
+                    "-b:a", "64k",
+                    final_ogg,
+                ]
+                rc, stderr_bytes = await _run_ffmpeg_dsp(cmd, stdin_bytes=wav_bytes, timeout=FFMPEG_DSP_TIMEOUT)
+                if rc == 0 and os.path.exists(final_ogg) and os.path.getsize(final_ogg) >= min_voice_size:
+                    from common.async_file_io import read_file_bytes_async
+                    data = await read_file_bytes_async(final_ogg)
+                    logger.info(
+                        f"🎙️ [TTS] Piper ({fname}, preset={active_preset.key}) synthesized {len(data)}B OGG Opus."
+                    )
+                    return data
+                err_tail = (stderr_bytes or b"").decode("utf-8", errors="ignore")[-200:]
+                logger.warning(f"⚠️ [TTS] FFmpeg DSP failed on Piper {fname} (rc={rc}): {err_tail}")
+
+            # If DSP is disabled or FFmpeg is absent, only return raw WAV for naturally lower male model (denis)
+            if not apply_dsp or (not ffmpeg_bin and pitch_mult >= 0.95):
+                return wav_bytes
+            if not ffmpeg_bin:
+                logger.warning(
+                    f"⚠️ [TTS] FFmpeg unavailable to pitch-shift Piper model {fname}; trying next backend."
+                )
+        except Exception as piper_err:
+            err_desc = f"{type(piper_err).__name__}: {piper_err}" if str(piper_err).strip() else type(piper_err).__name__
+            logger.warning(f"⚠️ [TTS] Piper model {fname} failed ({err_desc}), trying next model/backend...")
+    return None
+
+
+def _compute_cache_key(
+    text: str,
+    preset_key: str,
+    voice: str,
+    apply_dsp: bool,
+    backend: Optional[str] = None,
+) -> str:
+    """Computes a versioned deterministic MD5 hash key for audio caching."""
+    effective_backend = backend or get_tts_backend()
+    raw = f"{TTS_CACHE_VERSION}{effective_backend}::{text.strip()}::{preset_key}::{voice}::{apply_dsp}".encode("utf-8")
     return hashlib.md5(raw).hexdigest()
 
 
@@ -530,7 +778,8 @@ async def synthesize_cyberchad_voice_with_meta(
     :param preset: Specific preset name/key, or None for randomized selection.
     :param apply_dsp: Apply preset FFmpeg DSP filter.
     :param timeout: Maximum time allowed for synthesis.
-    :param allow_female_fallback: Allow gTTS/female fallback (modulated with CYBERCHAD_GTTS_FALLBACK_FILTER).
+    :param allow_female_fallback: Allow gTTS fallback (modulated with CYBERCHAD_GTTS_FALLBACK_FILTER)
+        only if local Piper and Edge-TTS male backends both fail or are unavailable.
     :return: Tuple of (audio_bytes or None, used CyberchadPreset).
     """
     active_preset = get_preset(preset) if preset is not None else get_random_preset()
@@ -574,8 +823,10 @@ async def synthesize_cyberchad_voice_with_meta(
         )
         clean_text = fallback_roast
 
+    backend = get_tts_backend()
+
     # Cache Check: Instant return if identical speech & preset was already synthesized
-    cache_key = _compute_cache_key(clean_text, active_preset.key, active_voice, apply_dsp)
+    cache_key = _compute_cache_key(clean_text, active_preset.key, active_voice, apply_dsp, backend=backend)
     cached_audio = await get_cached_audio(cache_key)
     if cached_audio:
         logger.info(f"⚡ [TTS Cache HIT] Returning cached voice ({len(cached_audio)} bytes) for key {cache_key[:8]}")
@@ -590,96 +841,125 @@ async def synthesize_cyberchad_voice_with_meta(
 
     in_test_env = bool(os.environ.get("PYTEST_CURRENT_TEST"))
     min_voice_size = 1 if in_test_env else 2000
+    ffmpeg_bin = shutil.which("ffmpeg")
 
     global _edge_tts_cooldown_until
-    try:
-        edge_success = False
-        is_female_voice = False
-        is_gtts_fallback = False
 
-        # Multi-tier cascade configuration for Edge-TTS with fallback voice rotation.
-        # Attempt timeouts (8.0s / 7.2s) strictly exceed EDGE_TTS_CONNECT_TIMEOUT (7s) so slow handshakes complete.
-        # Tier 1: Primary voice with preset rate and pitch
-        # Tier 2: Dmitry with safe rate & standard pitch (+0Hz) in case negative pitch Hz triggered dropout
-        # Tier 3: Svetlana Neural with -25Hz pitch (modulated with masculine cyborg DSP filter)
-        # Tier 4: Brian Multilingual (Male on independent cluster)
-        # Tier 5: Andrew Multilingual (Male on independent Azure cluster)
+    async def _try_edge_male_cascade() -> bool:
+        """Runs the pure-male Edge-TTS cascade (NO female SvetlanaNeural). Returns True on success."""
+        global _edge_tts_cooldown_until
+        # Pure-male cascade:
+        # Tier 1: Primary male voice with preset rate and pitch
+        # Tier 2: Primary male voice with safe +0Hz pitch in case negative pitch Hz triggered dropout
+        # Tier 3: en-US-BrianMultilingualNeural (male, ~132 Hz)
+        # Tier 4: en-AU-WilliamMultilingualNeural (male, ~99 Hz)
         attempts_cfg = [
-            (active_voice, active_preset.rate, active_preset.pitch, False, min(timeout, EDGE_TTS_PRIMARY_ATTEMPT_TIMEOUT)),
-            (active_voice, active_preset.rate, "+0Hz", False, min(timeout, EDGE_TTS_FALLBACK_ATTEMPT_TIMEOUT)),
-            ("ru-RU-SvetlanaNeural", active_preset.rate, "-25Hz", True, min(timeout, EDGE_TTS_FALLBACK_ATTEMPT_TIMEOUT)),
-            ("en-US-BrianMultilingualNeural", "+0%", "+0Hz", False, min(timeout, EDGE_TTS_FALLBACK_ATTEMPT_TIMEOUT)),
-            ("en-US-AndrewMultilingualNeural", "+0%", "+0Hz", False, min(timeout, EDGE_TTS_FALLBACK_ATTEMPT_TIMEOUT)),
+            (active_voice, active_preset.rate, active_preset.pitch, min(timeout, EDGE_TTS_PRIMARY_ATTEMPT_TIMEOUT)),
+            (active_voice, active_preset.rate, "+0Hz", min(timeout, EDGE_TTS_FALLBACK_ATTEMPT_TIMEOUT)),
+            (EDGE_MALE_FALLBACK_VOICES[0], "+0%", "+0Hz", min(timeout, EDGE_TTS_FALLBACK_ATTEMPT_TIMEOUT)),
+            (EDGE_MALE_FALLBACK_VOICES[1], "+0%", "+0Hz", min(timeout, EDGE_TTS_FALLBACK_ATTEMPT_TIMEOUT)),
         ]
 
-        try:
-            now_ts = time.time()
-            if not in_test_env and now_ts < _edge_tts_cooldown_until:
-                remaining = _edge_tts_cooldown_until - now_ts
-                logger.info(
-                    f"ℹ️ [TTS] Edge-TTS in timeout cooldown ({remaining:.0f}s left). Going straight to gTTS fallback."
-                )
-                raise TimeoutError(f"Edge-TTS in cooldown ({remaining:.0f}s remaining)")
+        now_ts = time.time()
+        if not in_test_env and now_ts < _edge_tts_cooldown_until:
+            remaining = _edge_tts_cooldown_until - now_ts
+            logger.info(
+                f"ℹ️ [TTS] Edge-TTS in circuit-breaker cooldown ({remaining:.0f}s left). Skipping Edge-TTS."
+            )
+            return False
 
-            import edge_tts
-            timeout_failures = 0
-            async with _TTS_SEMAPHORE:
-                for attempt_idx, (cand_voice, rate_cfg, pitch_cfg, female_flag, attempt_timeout) in enumerate(attempts_cfg, start=1):
-                    try:
-                        if os.path.exists(raw_mp3):
-                            try:
-                                os.remove(raw_mp3)
-                            except OSError:
-                                pass
+        import edge_tts
+        edge_ok = False
+        last_err: Optional[Exception] = None
+        async with _TTS_SEMAPHORE:
+            for attempt_idx, (cand_voice, rate_cfg, pitch_cfg, attempt_timeout) in enumerate(attempts_cfg, start=1):
+                try:
+                    if os.path.exists(raw_mp3):
+                        try:
+                            os.remove(raw_mp3)
+                        except OSError:
+                            pass
 
-                        communicate = edge_tts.Communicate(
-                            edge_text,
-                            cand_voice,
-                            rate=rate_cfg,
-                            pitch=pitch_cfg,
-                            connect_timeout=EDGE_TTS_CONNECT_TIMEOUT,
-                            receive_timeout=EDGE_TTS_RECEIVE_TIMEOUT
+                    communicate = edge_tts.Communicate(
+                        edge_text,
+                        cand_voice,
+                        rate=rate_cfg,
+                        pitch=pitch_cfg,
+                        connect_timeout=EDGE_TTS_CONNECT_TIMEOUT,
+                        receive_timeout=EDGE_TTS_RECEIVE_TIMEOUT,
+                    )
+                    await asyncio.wait_for(communicate.save(raw_mp3), timeout=attempt_timeout)
+                    if os.path.exists(raw_mp3) and os.path.getsize(raw_mp3) >= min_voice_size:
+                        edge_ok = True
+                        _edge_tts_cooldown_until = 0.0
+                        break
+                    sz = os.path.getsize(raw_mp3) if os.path.exists(raw_mp3) else 0
+                    logger.info(
+                        f"ℹ️ [TTS] Edge-TTS attempt {attempt_idx} ({cand_voice}) produced undersized audio ({sz} < {min_voice_size} bytes)"
+                    )
+                except (asyncio.TimeoutError, TimeoutError, Exception) as attempt_err:
+                    last_err = attempt_err
+                    err_desc = f"{type(attempt_err).__name__}: {attempt_err}" if str(attempt_err).strip() else type(attempt_err).__name__
+                    if attempt_idx < len(attempts_cfg):
+                        pause_sec = 0.12 * attempt_idx + random.uniform(0.04, 0.10)
+                        log_fn = logger.info if ("no audio" in err_desc.lower() or "timeouterror" in err_desc.lower()) else logger.warning
+                        log_fn(
+                            f"🔄 [TTS] Edge-TTS attempt {attempt_idx} ({cand_voice}) failed ({err_desc}), retrying tier {attempt_idx+1} in {pause_sec:.2f}s..."
                         )
-                        await asyncio.wait_for(communicate.save(raw_mp3), timeout=attempt_timeout)
-                        if os.path.exists(raw_mp3) and os.path.getsize(raw_mp3) >= min_voice_size:
-                            edge_success = True
-                            is_female_voice = female_flag
-                            _edge_tts_cooldown_until = 0.0
-                            break
-                        else:
-                            sz = os.path.getsize(raw_mp3) if os.path.exists(raw_mp3) else 0
-                            logger.info(
-                                f"ℹ️ [TTS] Edge-TTS attempt {attempt_idx} ({cand_voice}) produced undersized audio ({sz} < {min_voice_size} bytes)"
-                            )
-                    except (asyncio.TimeoutError, TimeoutError, Exception) as attempt_err:
-                        if isinstance(attempt_err, (asyncio.TimeoutError, TimeoutError)):
-                            timeout_failures += 1
-                        err_desc = f"{type(attempt_err).__name__}: {attempt_err}" if str(attempt_err).strip() else type(attempt_err).__name__
-                        if attempt_idx < len(attempts_cfg):
-                            pause_sec = 0.12 * attempt_idx + random.uniform(0.04, 0.10)
-                            log_fn = logger.info if ("no audio" in err_desc.lower() or "timeouterror" in err_desc.lower()) else logger.warning
-                            log_fn(
-                                f"🔄 [TTS] Edge-TTS attempt {attempt_idx} ({cand_voice}) failed ({err_desc}), retrying tier {attempt_idx+1} in {pause_sec:.2f}s..."
-                            )
-                            await asyncio.sleep(pause_sec)
-                        else:
-                            if timeout_failures == len(attempts_cfg):
-                                _edge_tts_cooldown_until = time.time() + EDGE_TTS_COOLDOWN_SEC
-                                logger.warning(
-                                    f"⚠️ [TTS] All {len(attempts_cfg)} Edge-TTS tiers timed out. "
-                                    f"Cooling down Edge-TTS for {int(EDGE_TTS_COOLDOWN_SEC)}s and using gTTS fallback."
-                                )
-                            raise attempt_err
+                        await asyncio.sleep(pause_sec)
 
-                if not edge_success:
-                    raise RuntimeError(f"Edge-TTS failed to produce valid audio >= {min_voice_size} bytes after {len(attempts_cfg)} attempts")
+        if not edge_ok:
+            # Trip 5-minute circuit breaker whenever ALL male Edge-TTS tiers fail
+            # (covers TimeoutError, NoAudioReceived, undersized output, and mixed failures).
+            _edge_tts_cooldown_until = time.time() + EDGE_TTS_COOLDOWN_SEC
+            err_tail = f"{type(last_err).__name__}: {last_err}" if last_err else "undersized/empty audio"
+            logger.warning(
+                f"⚠️ [TTS] All {len(attempts_cfg)} male Edge-TTS tiers failed ({err_tail}). "
+                f"Tripped {int(EDGE_TTS_COOLDOWN_SEC)}s circuit breaker."
+            )
+        return edge_ok
 
-        except Exception as edge_err:
-            err_desc = f"{type(edge_err).__name__}: {edge_err}" if str(edge_err).strip() else type(edge_err).__name__
-            logger.info(f"ℹ️ [TTS] Edge-TTS cascade completed ({err_desc}). Trying secondary fallbacks...")
+    try:
+        edge_success = False
+        is_gtts_fallback = False
 
-            # Strict Male Voice Policy: If allow_female_fallback is explicitly False, do not invoke gTTS
-            if not allow_female_fallback and not in_test_env:
+        # Primary/Secondary backend orchestration:
+        # - piper_first (default): Piper local male -> Edge-TTS male -> gTTS (only if allowed & Piper failed/missing)
+        # - edge_first: Edge-TTS male -> Piper local male -> gTTS (only if allowed & Piper failed/missing)
+        if backend == "piper_first":
+            piper_audio = await _try_piper_synthesis(
+                clean_text, active_preset, apply_dsp, final_ogg, ffmpeg_bin, min_voice_size, timeout
+            )
+            if piper_audio:
+                await put_cached_audio(cache_key, piper_audio)
+                return piper_audio, active_preset
+            logger.info("ℹ️ [TTS] Piper local male unavailable/failed; falling back to Edge-TTS male cascade...")
+            try:
+                edge_success = await _try_edge_male_cascade()
+            except Exception as edge_err:
+                err_desc = f"{type(edge_err).__name__}: {edge_err}" if str(edge_err).strip() else type(edge_err).__name__
+                logger.info(f"ℹ️ [TTS] Edge-TTS cascade error ({err_desc}).")
+                edge_success = False
+        else:
+            try:
+                edge_success = await _try_edge_male_cascade()
+            except Exception as edge_err:
+                err_desc = f"{type(edge_err).__name__}: {edge_err}" if str(edge_err).strip() else type(edge_err).__name__
+                logger.info(f"ℹ️ [TTS] Edge-TTS cascade error ({err_desc}).")
+                edge_success = False
+            if not edge_success:
+                logger.info("ℹ️ [TTS] Edge-TTS male cascade failed; falling back to Piper local male...")
+                piper_audio = await _try_piper_synthesis(
+                    clean_text, active_preset, apply_dsp, final_ogg, ffmpeg_bin, min_voice_size, timeout
+                )
+                if piper_audio:
+                    await put_cached_audio(cache_key, piper_audio)
+                    return piper_audio, active_preset
+
+        if not edge_success:
+            # Tertiary fallback: gTTS (female source, requires FFmpeg pitch-down) ONLY if Piper failed/missing
+            # AND allow_female_fallback=True.
+            if not allow_female_fallback:
                 logger.warning("🚫 [TTS] Fallback to female gTTS blocked (allow_female_fallback=False). Returning None.")
                 return None, active_preset
 
@@ -705,21 +985,17 @@ async def synthesize_cyberchad_voice_with_meta(
             return None, active_preset
 
         # Step 2: Apply Cyberchad DSP & convert to OGG Opus via ffmpeg if available
-        ffmpeg_bin = shutil.which("ffmpeg")
-        needs_cyborg_pitch_down = is_gtts_fallback or is_female_voice
+        needs_cyborg_pitch_down = is_gtts_fallback
         effective_apply_dsp = apply_dsp or needs_cyborg_pitch_down
 
         if needs_cyborg_pitch_down and not ffmpeg_bin:
-            logger.warning("🚫 [TTS] FFmpeg unavailable to pitch-shift female/gTTS audio. Suppressing output.")
+            logger.warning("🚫 [TTS] FFmpeg unavailable to pitch-shift gTTS audio. Suppressing output.")
             return None, active_preset
 
         if effective_apply_dsp and ffmpeg_bin:
-            # If fallback was gTTS or Svetlana, the raw audio is female.
-            # We apply CYBERCHAD_GTTS_FALLBACK_FILTER so Cyberchad sounds like a deep masculine cyborg.
-            if needs_cyborg_pitch_down:
-                filter_chain = CYBERCHAD_GTTS_FALLBACK_FILTER
-            else:
-                filter_chain = active_preset.ffmpeg_filter
+            # If fallback was gTTS, the raw audio is female.
+            # Apply CYBERCHAD_GTTS_FALLBACK_FILTER so Cyberchad sounds like a deep masculine cyborg.
+            filter_chain = CYBERCHAD_GTTS_FALLBACK_FILTER if needs_cyborg_pitch_down else active_preset.ffmpeg_filter
 
             cmd = [
                 ffmpeg_bin, "-y",
@@ -730,14 +1006,9 @@ async def synthesize_cyberchad_voice_with_meta(
                 final_ogg
             ]
             try:
-                proc = await asyncio.create_subprocess_exec(
-                    *cmd,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE
-                )
-                await asyncio.wait_for(proc.communicate(), timeout=FFMPEG_DSP_TIMEOUT)
+                rc, _ = await _run_ffmpeg_dsp(cmd, stdin_bytes=None, timeout=FFMPEG_DSP_TIMEOUT)
                 from common.async_file_io import read_file_bytes_async
-                if os.path.exists(final_ogg) and os.path.getsize(final_ogg) >= min_voice_size:
+                if rc == 0 and os.path.exists(final_ogg) and os.path.getsize(final_ogg) >= min_voice_size:
                     data = await read_file_bytes_async(final_ogg)
                     # Cache successful synthesis for future rapid retrieval
                     await put_cached_audio(cache_key, data)
@@ -745,13 +1016,13 @@ async def synthesize_cyberchad_voice_with_meta(
             except Exception as dsp_err:
                 logger.warning(f"⚠️ [TTS] FFmpeg Cyberchad DSP error ({dsp_err}), falling back...")
 
-        # If raw audio was female (gTTS or Svetlana) and FFmpeg failed or is absent,
+        # If raw audio was female (gTTS) and FFmpeg failed or is absent,
         # never leak unshifted female voice into production chat.
         if needs_cyborg_pitch_down:
-            logger.warning("🚫 [TTS] FFmpeg pitch-shift failed or unavailable for female voice fallback. Suppressing output.")
+            logger.warning("🚫 [TTS] FFmpeg pitch-shift failed or unavailable for gTTS fallback. Suppressing output.")
             return None, active_preset
 
-        # Fallback to raw MP3 bytes if ffmpeg is unavailable or failed (male voice only)
+        # Fallback to raw MP3 bytes if ffmpeg is unavailable or failed (male Edge-TTS voice only)
         if os.path.exists(raw_mp3) and os.path.getsize(raw_mp3) >= min_voice_size:
             from common.async_file_io import read_file_bytes_async
             data = await read_file_bytes_async(raw_mp3)

@@ -366,7 +366,7 @@ class TestSchedulePersonaReplyReplacement:
         assert ctx.content["is_cyberchad"] is True
         assert ctx.content["is_ai_roast"] is True
         assert ctx.content["voice_bytes"] == b"CYBERCHAD_VOICE_PAYLOAD"
-        assert ctx.content["caption"] == "🔥 Разъёб от Киберчеда"
+        assert ctx.content["caption"] == "🔥 Разъёб от Киберчеда (>>777)"
 
         # Verify execute was called
         mock_instance.execute.assert_awaited_once()

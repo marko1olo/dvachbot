@@ -443,6 +443,42 @@ def calculate_combat_duration_and_backfire(
     return final_duration, False, backfire_chance
 
 
+def compute_extended_mute_expiry(
+    existing_expires_at: Optional[Union[int, float]] = None,
+    duration_sec: Union[int, float] = 0,
+    now_ts: Optional[float] = None,
+) -> float:
+    """
+    Monotonically extends a mute expiration timestamp so re-shooting / re-muting
+    NEVER shortens or clears an existing longer mute (including duration_sec <= 0).
+    Returns max(existing_expires_at, now_ts + max(0, duration_sec)).
+    """
+    now = float(now_ts) if now_ts is not None else time.time()
+    if math.isnan(now) or math.isinf(now):
+        now = time.time()
+
+    existing_ts = 0.0
+    if isinstance(existing_expires_at, (int, float)) and not isinstance(existing_expires_at, bool):
+        cand = float(existing_expires_at)
+        if not math.isnan(cand) and not math.isinf(cand) and cand > 0.0:
+            existing_ts = cand
+    elif hasattr(existing_expires_at, "timestamp"):
+        try:
+            cand = float(existing_expires_at.timestamp())
+            if not math.isnan(cand) and not math.isinf(cand) and cand > 0.0:
+                existing_ts = cand
+        except (TypeError, ValueError, OSError):
+            existing_ts = 0.0
+
+    dur = 0.0
+    if isinstance(duration_sec, (int, float)) and not isinstance(duration_sec, bool):
+        cand_dur = float(duration_sec)
+        if not math.isnan(cand_dur) and not math.isinf(cand_dur) and cand_dur > 0.0:
+            dur = cand_dur
+
+    return max(existing_ts, now + dur)
+
+
 def get_partyvan_flavor_text(attacks_24h: int) -> str:
     """Returns 2ch-styled black humor flavor text based on daily partyvan frequency."""
     if attacks_24h <= 0:
