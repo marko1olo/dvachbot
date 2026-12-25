@@ -41,8 +41,167 @@ DAILY_PRIZE_PER_WINNER = 5_000       # Дефолтный приз (если к�
 DAILY_INTERVAL_SECONDS = 86400       # Раз в 24ч
 DAILY_FIRST_RUN_DELAY = 900          # 15 минут до первого запуска
 
+SURPLUS_DIVIDEND_THRESHOLD = 20_000_000.0  # Порог профицита казны для бонус-дивиденда
+DAILY_SURPLUS_DIVIDEND_RATE = 0.001        # +0.1% от профицита сверх 20M ₪ в сутки (~0.7%/нед.)
+DAILY_SURPLUS_DIVIDEND_CAP = 150_000       # Жёсткий кап бонус-пула в сутки
+
 NEWBIE_GRANT_AMOUNT = 500            # Шекелей ньюфагу за первые посты
 NEWBIE_GRANT_MAX_POSTS = 3           # Грант выдается при posts_count <= этого числа
+
+AUTO_AUCTION_DURATION_SEC = 86400.0  # 24 часа
+AUTO_AUCTION_LOTS = [
+    ("custom_role", "Титул дня [Барон /b/]", "Уникальный кастомный титул на 7 дней", 25_000.0, 2_500.0),
+    ("board_pin", "Закреп треда в /b/", "Официальный закреп твоего треда на 24 часа", 15_000.0, 1_500.0),
+    ("custom_badge", "Золотой бейдж борды", "Эксклюзивный золотой бейдж у ника", 35_000.0, 3_500.0),
+]
+
+
+async def fetch_daily_activity_summary(db) -> dict:
+    """Collects compact counts of active auctions, market lots, and wanted bounties."""
+    summary = {
+        "active_auctions": 0,
+        "active_market_lots": 0,
+        "wanted_count": 0,
+        "wanted_bounty_total": 0.0,
+    }
+    now_ts = time.time()
+    try:
+        async with db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='Auctions'") as tc:
+            if await tc.fetchone():
+                async with db.execute(
+                    "SELECT COUNT(*) FROM Auctions WHERE status = 'active' AND ends_at > ?",
+                    (now_ts,),
+                ) as cur:
+                    row = await cur.fetchone()
+                    summary["active_auctions"] = int(row[0] or 0) if row else 0
+    except Exception:
+        pass
+
+    try:
+        async with db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='MarketListings'") as tc:
+            if await tc.fetchone():
+                async with db.execute("SELECT COUNT(*) FROM MarketListings WHERE status = 'active'") as cur:
+                    row = await cur.fetchone()
+                    summary["active_market_lots"] = int(row[0] or 0) if row else 0
+    except Exception:
+        pass
+
+    try:
+        async with db.execute(
+            "SELECT user_id, active_items FROM Users WHERE active_items IS NOT NULL AND active_items LIKE '%wanted_stars%'"
+        ) as cur:
+            rows = await cur.fetchall()
+        seen_wanted: dict[int, float] = {}
+        for uid, raw_ai in rows:
+            try:
+                parsed = json.loads(raw_ai) if isinstance(raw_ai, str) else (raw_ai or {})
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if not isinstance(parsed, dict):
+                continue
+            stars = int(parsed.get("wanted_stars", 0) or 0)
+            if stars >= 1:
+                bounty = float(parsed.get("bounty_pool") or parsed.get("bounty") or 0.0)
+                seen_wanted[int(uid)] = max(seen_wanted.get(int(uid), 0.0), max(0.0, bounty))
+        summary["wanted_count"] = len(seen_wanted)
+        summary["wanted_bounty_total"] = round(sum(seen_wanted.values()), 2)
+    except Exception:
+        pass
+
+    return summary
+
+
+def _format_activity_footer(activity_summary: Optional[dict] = None) -> str:
+    """Formats a compact 3-line 'Сводка движа' footer."""
+    s = activity_summary or {}
+    auc_cnt = int(s.get("active_auctions", 0) or 0)
+    mkt_cnt = int(s.get("active_market_lots", 0) or 0)
+    wnt_cnt = int(s.get("wanted_count", 0) or 0)
+    wnt_sum = int(round(float(s.get("wanted_bounty_total", 0.0) or 0.0)))
+    bounty_part = f" ({wnt_sum:,} ₪)" if wnt_sum > 0 else ""
+    return (
+        "📊 <b>Сводка движа:</b>\n"
+        f"🏛 Аукционы: <b>{auc_cnt}</b> • 🛒 Базар: <b>{mkt_cnt}</b> • 🚨 Розыск: <b>{wnt_cnt}</b>{bounty_part}\n"
+        "⚔️ Влетай: /duel • /dice • /rr • /rob • /auction"
+    )
+
+
+async def run_daily_economy_housekeeping(db, bots: Optional[dict] = None) -> dict:
+    """
+    Once-per-day economy maintenance:
+    1. Expires stale P2P market listings via market_engine.expire_stale_market_listings().
+    2. If zero active auctions exist, seeds 1 rotating lot (15k-35k ₪, 24h) and announces it.
+    """
+    result = {
+        "expired_market": None,
+        "seeded_auction_id": None,
+        "seeded_lot_title": None,
+    }
+    try:
+        import market_engine
+        result["expired_market"] = await market_engine.expire_stale_market_listings(db)
+    except Exception as e:
+        logger.warning(f"[DailyHousekeeping] expire_stale_market_listings failed: {e}")
+
+    try:
+        import whale_economy_engine
+        await whale_economy_engine.ensure_auction_schema(db)
+        active = await whale_economy_engine.get_active_auctions(db)
+        if not active:
+            lot_idx = int(time.time() // 86400) % len(AUTO_AUCTION_LOTS)
+            lot_type, title, desc, start_price, min_step = AUTO_AUCTION_LOTS[lot_idx]
+            auc_id = await whale_economy_engine.create_auction(
+                db=db,
+                lot_type=lot_type,
+                title=title,
+                description=desc,
+                start_price=start_price,
+                min_bid_step=min_step,
+                duration_sec=AUTO_AUCTION_DURATION_SEC,
+                board_id="b",
+            )
+            result["seeded_auction_id"] = auc_id
+            result["seeded_lot_title"] = title
+
+            target_bot = None
+            if bots:
+                target_bot = bots.get("b") or next(iter(bots.values()), None)
+            if target_bot is not None:
+                try:
+                    from post_processor import process_new_post
+                    from shared_state import NewPostParams
+                    announce = (
+                        f"🏛 <b>НОВЫЙ СУТОЧНЫЙ АУКЦИОН #{auc_id}!</b>\n"
+                        f"🎁 Лот: <b>{title}</b> — <i>{desc}</i>\n"
+                        f"💰 Старт: <code>{start_price:,.0f} ₪</code> (шаг {min_step:,.0f} ₪) • 24ч • /auction"
+                    )
+                    await process_new_post(NewPostParams(
+                        bot_instance=target_bot,
+                        board_id="b",
+                        user_id=0,
+                        content={"type": "text", "text": announce, "is_system_message": True, "archive_allowed": True},
+                        reply_to_post=None,
+                        is_shadow_muted=False,
+                        stream="ru",
+                    ))
+                except Exception as ann_err:
+                    logger.warning(f"[DailyHousekeeping] Auto-auction announcement failed: {ann_err}")
+    except Exception as e:
+        logger.warning(f"[DailyHousekeeping] Auto-auction seeding failed: {e}")
+
+    return result
+
+
+def calculate_daily_surplus_dividend(abu_fund_total: float) -> int:
+    """
+    Возвращает суточный бонус-дивиденд из профицита Фонда Абу сверх 20M ₪.
+    При казне <= 20M ₪ всегда возвращает 0 (защита малого фонда и совместимость).
+    """
+    if abu_fund_total <= SURPLUS_DIVIDEND_THRESHOLD:
+        return 0
+    surplus = float(abu_fund_total) - SURPLUS_DIVIDEND_THRESHOLD
+    raw_bonus = int(surplus * DAILY_SURPLUS_DIVIDEND_RATE)
+    return max(0, min(raw_bonus, DAILY_SURPLUS_DIVIDEND_CAP))
 
 # ─── Тексты публичных анонсов ──────────────────────────────────────────────────
 DAILY_BOARD_TEMPLATES = [
@@ -406,6 +565,8 @@ def format_daily_board_announcement(
     winners: list[int],
     pool_size: int,
     payout: int,
+    surplus_bonus: int = 0,
+    activity_summary: Optional[dict] = None,
 ) -> str:
     """Формирует публичный анонс аирдропа для тредов /b/ и /thread/."""
     try:
@@ -435,9 +596,13 @@ def format_daily_board_announcement(
         tmpl["title"] + "\n",
         intro_text + "\n",
         f"🏦 <b>Приз каждому:</b> <code>{payout:,} ₪</code>",
+    ]
+    if surplus_bonus > 0:
+        lines.append(f"💰 <b>Бонус-дивиденд казны:</b> <code>+{surplus_bonus:,} ₪</code>")
+    lines.extend([
         winners_line,
         "🏆 <b>СЧАСТЛИВЧИКИ СЕГОДНЯ:</b>",
-    ]
+    ])
 
     medal = {1: "🥇", 2: "🥈", 3: "🥉"}
     for i, uid in enumerate(winners, 1):
@@ -445,21 +610,40 @@ def format_daily_board_announcement(
         lines.append(f"{icon} [{_hash(uid)}]: <code>+{payout:,} ₪</code>")
 
     lines.append("\n" + tmpl["footer"])
+    lines.append("\n" + _format_activity_footer(activity_summary))
     return "\n".join(lines)
 
 
-def format_daily_pm(payout: int, winner_count: int, pool_size: int) -> str:
+def format_daily_pm(
+    payout: int,
+    winner_count: int,
+    pool_size: int,
+    surplus_bonus_per_winner: int = 0,
+) -> str:
     """Личное уведомление победителю."""
+    bonus_line = (
+        f"💰 В том числе бонус-дивиденд казны: <code>+{surplus_bonus_per_winner:,} ₪</code>\n"
+        if surplus_bonus_per_winner > 0
+        else ""
+    )
     if pool_size <= winner_count:
         return (
             "🎁 <b>СУТОЧНАЯ ВЫПЛАТА ОТ АБУ</b> 🎁\n\n"
             f"Сегодня в пуле было {pool_size} активных участников — "
             f"выплату получили все {winner_count} активных работяг, включая тебя!\n\n"
-            f"💵 Зачислено: <code>+{payout:,} ₪</code>\n\n"
+            f"💵 Зачислено: <code>+{payout:,} ₪</code>\n"
+            f"{bonus_line}\n"
             "<i>Пиши посты завтра — снова будешь в пуле. /wallet</i>"
         )
     tmpl = random.choice(DAILY_PM_TEMPLATES)
-    return tmpl.format(payout=payout, winner_count=winner_count, pool_size=pool_size)
+    rendered = tmpl.format(payout=payout, winner_count=winner_count, pool_size=pool_size)
+    if bonus_line:
+        rendered = rendered.replace(
+            f"<code>+{payout:,} ₪</code>",
+            f"<code>+{payout:,} ₪</code>\n{bonus_line.rstrip()}",
+            1,
+        )
+    return rendered
 
 
 async def execute_daily_airdrop(db, bots: dict) -> dict:
@@ -511,14 +695,17 @@ async def execute_daily_airdrop(db, bots: dict) -> dict:
     winners = pick_daily_winners(qualified)
     winner_count = len(winners)
     pool_size = len(qualified)
-    # Рандомим приз каждому победителю: от 4 000 до 15 000 ₪ (с шагом 100 ₪)
-    payout_per_winner = random.randint(DAILY_PRIZE_MIN // 100, DAILY_PRIZE_MAX // 100) * 100
+    # Рандомим базовый приз каждому победителю: от 4 000 до 15 000 ₪ (с шагом 100 ₪)
+    base_payout_per_winner = random.randint(DAILY_PRIZE_MIN // 100, DAILY_PRIZE_MAX // 100) * 100
+    payout_per_winner = base_payout_per_winner
+    bonus_per_winner = 0
     total_payout = winner_count * payout_per_winner
 
     # ── 4-6. Проверяем казну Абу и начисляем шекели атомарно внутри db_transaction ─
     credited_winners: list[int] = []
     credited_count = 0
     actual_payout = 0.0
+    actual_surplus_bonus = 0
     remaining_fund = 0.0
 
     async with db_lock:
@@ -537,13 +724,25 @@ async def execute_daily_airdrop(db, bots: dict) -> dict:
                 logger.warning(f"[DailyAirdrop] Abu fund critically low ({current_fund:.0f} ₪). Skipping.")
                 return {"status": "skipped", "reason": "abu_fund_empty"}
 
+            # Бонус-дивиденд казны при профиците > 20M ₪ (0 для малого фонда)
+            surplus_bonus_pool = calculate_daily_surplus_dividend(current_fund)
+            bonus_per_winner = (surplus_bonus_pool // winner_count) if (winner_count > 0 and surplus_bonus_pool > 0) else 0
+            payout_per_winner = base_payout_per_winner + bonus_per_winner
+            total_payout = winner_count * payout_per_winner
+
             remaining_fund = current_fund
             if current_fund < total_payout:
                 # Урезаем приз до 50% от фонда, но не менее 100 ₪ на победителя и не более остатка фонда
+                bonus_per_winner = 0
                 payout_per_winner = max(100, int((current_fund * 0.5) // winner_count))
                 payout_per_winner = min(payout_per_winner, int(current_fund // winner_count))
                 total_payout = winner_count * payout_per_winner
 
+            tx_desc = (
+                "Ежесуточный аирдроп Фонда Абу (вкл. бонус-дивиденд казны)"
+                if bonus_per_winner > 0
+                else "Ежесуточный аирдроп Фонда Абу"
+            )
             for uid in winners:
                 try:
                     await add_user_global_balance(db, uid, "b", float(payout_per_winner))
@@ -552,7 +751,7 @@ async def execute_daily_airdrop(db, bots: dict) -> dict:
                         user_id=uid,
                         amount=float(payout_per_winner),
                         category="daily_airdrop",
-                        description="Ежесуточный аирдроп Фонда Абу"
+                        description=tx_desc
                     )
                     credited_winners.append(uid)
                     credited_count += 1
@@ -560,6 +759,7 @@ async def execute_daily_airdrop(db, bots: dict) -> dict:
                     logger.error(f"[DailyAirdrop] Credit failed for {uid}: {e}")
 
             actual_payout = float(credited_count * payout_per_winner)
+            actual_surplus_bonus = bonus_per_winner * credited_count
 
             if actual_payout > 0 and credited_count > 0:
                 # Фиксируем время запуска и списываем из фонда ровно то, что было начислено
@@ -581,6 +781,7 @@ async def execute_daily_airdrop(db, bots: dict) -> dict:
             "winner_count": 0,
             "pool_size": pool_size,
             "payout_per_winner": 0,
+            "surplus_bonus": 0,
             "abu_fund_remaining": remaining_fund,
         }
 
@@ -589,16 +790,24 @@ async def execute_daily_airdrop(db, bots: dict) -> dict:
     total_payout = actual_payout
 
     logger.info(
-        f"[DailyAirdrop] Credited {actual_payout:,} ₪ to {credited_count} winners. "
+        f"[DailyAirdrop] Credited {actual_payout:,} ₪ to {credited_count} winners "
+        f"(surplus dividend: {actual_surplus_bonus:,} ₪). "
         f"Abu fund remaining: {remaining_fund:,.0f} ₪"
     )
 
     # ── 7. Публичный анонс в треды ───────────────────────────────────────────
     if create_post is not None:
+        activity_summary = None
+        try:
+            activity_summary = await fetch_daily_activity_summary(db)
+        except Exception as sum_err:
+            logger.debug(f"[DailyAirdrop] Activity summary failed: {sum_err}")
         announcement_text = format_daily_board_announcement(
             winners=winners,
             pool_size=pool_size,
             payout=payout_per_winner,
+            surplus_bonus=actual_surplus_bonus,
+            activity_summary=activity_summary,
         )
         content = {
             "type": "text",
@@ -679,6 +888,7 @@ async def execute_daily_airdrop(db, bots: dict) -> dict:
                 payout=payout_per_winner,
                 winner_count=winner_count,
                 pool_size=pool_size,
+                surplus_bonus_per_winner=bonus_per_winner,
             )
             # ЛС через первого доступного бота
             for b in active_bots_list:
@@ -713,6 +923,7 @@ async def execute_daily_airdrop(db, bots: dict) -> dict:
         "winner_count": winner_count,
         "pool_size": pool_size,
         "payout_per_winner": payout_per_winner,
+        "surplus_bonus": actual_surplus_bonus,
         "abu_fund_remaining": remaining_fund,
     }
 
@@ -764,6 +975,12 @@ async def daily_airdrop_loop(bots: dict) -> None:
             print("🎁 [DailyAirdrop] Запуск ежесуточного аирдропа...")
             result = await execute_daily_airdrop(db, bots)
             print(f"🎁 [DailyAirdrop] Результат: {result}")
+
+            try:
+                hk_res = await run_daily_economy_housekeeping(db, bots)
+                print(f"🏛 [DailyHousekeeping] Результат: {hk_res}")
+            except Exception as hk_err:
+                logger.warning(f"[DailyHousekeeping] Error: {hk_err}")
 
             await asyncio.sleep(300)  # 5-минутный буфер после раздачи
 

@@ -81,7 +81,7 @@ class _TagBalanceChecker(HTMLParser):
 
 def _build_jinja_env() -> Environment:
     env = Environment(loader=FileSystemLoader(str(ROOT / "site_tgach/templates")))
-    env.globals["static_version"] = "10.8"
+    env.globals["static_version"] = "10.9"
     env.filters["format_timestamp"] = lambda ts: "2026-01-01 00:00"
     env.filters["format_iso_time"] = lambda ts: "2026-01-01T00:00:00Z"
     env.filters["format_post_text"] = lambda s: s or ""
@@ -548,18 +548,22 @@ async def test_mirror_worker_stream_cap_aborts(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_static_version_10_8_bundles_synced_and_user_country_cookie():
-    assert site_main.templates.env.globals["static_version"] == "10.8"
+async def test_static_version_10_9_bundles_synced_and_user_country_cookie():
+    assert site_main.templates.env.globals["static_version"] == "10.9"
 
     js_src = (ROOT / "site_tgach/static/js/main.src.js").read_bytes()
-    for name in ("main.js", "main.min.js"):
-        assert (ROOT / "site_tgach/static/js" / name).read_bytes() == js_src
-        assert gzip.decompress((ROOT / "site_tgach/static/js" / f"{name}.gz").read_bytes()) == js_src
+    assert (ROOT / "site_tgach/static/js/main.js").read_bytes() == js_src
+    assert gzip.decompress((ROOT / "site_tgach/static/js/main.js.gz").read_bytes()) == js_src
+    js_min = (ROOT / "site_tgach/static/js/main.min.js").read_bytes()
+    assert len(js_min) < len(js_src)
+    assert gzip.decompress((ROOT / "site_tgach/static/js/main.min.js.gz").read_bytes()) == js_min
 
     css_src = (ROOT / "site_tgach/static/css/style.src.css").read_bytes()
-    for name in ("style.css", "style.min.css"):
-        assert (ROOT / "site_tgach/static/css" / name).read_bytes() == css_src
-        assert gzip.decompress((ROOT / "site_tgach/static/css" / f"{name}.gz").read_bytes()) == css_src
+    assert (ROOT / "site_tgach/static/css/style.css").read_bytes() == css_src
+    assert gzip.decompress((ROOT / "site_tgach/static/css/style.css.gz").read_bytes()) == css_src
+    css_min = (ROOT / "site_tgach/static/css/style.min.css").read_bytes()
+    assert len(css_min) < len(css_src)
+    assert gzip.decompress((ROOT / "site_tgach/static/css/style.min.css.gz").read_bytes()) == css_min
 
     req = _make_request("/b/threads/")
 

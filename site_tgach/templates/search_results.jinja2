@@ -91,7 +91,7 @@
                     <input type="checkbox" name="archive" value="1" {% if archive %}checked{% endif %}>
                     Только архив
                 </label>
-                <button type="submit"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="16" height="16" style="vertical-align: middle;"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg></button> 
+                <button type="submit" aria-label="Поиск"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="16" height="16" style="vertical-align: middle;"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg></button> 
             </form>
         </div>
         <div class="header-group-right">
@@ -106,16 +106,16 @@
             </div>
             <div class="user-actions">
                 {% if session.user and session.user.is_admin %}
-                    <a href="/admin" class="header-btn admin-btn" title="Админ-панель">👮‍♂️</a>
+                    <a href="/admin" class="header-btn admin-btn" title="Админ-панель" aria-label="Админ-панель">👮‍♂️</a>
                 {% endif %}
-                <a href="#" id="bottle-notification-btn" class="header-btn" style="display: none; position: relative;">✉️<span id="bottle-count"></span></a>
-                <a href="#" id="favourites-btn" class="header-btn" title="{{ request.state.t('fav_title') }}">⭐</a>
-                <button id="settings-btn" class="header-btn" title="{{ request.state.t('settings_btn_title') }}">⚙️</button>
-                <button id="theme-toggle" class="theme-toggle-btn" title="{{ request.state.t('theme_btn_title') }}">🌙</button>
+                <a href="#" id="bottle-notification-btn" class="header-btn" style="display: none; position: relative;" aria-label="Личные сообщения">✉️<span id="bottle-count"></span></a>
+                <a href="#" id="favourites-btn" class="header-btn" title="{{ request.state.t('fav_title') }}" aria-label="{{ request.state.t('fav_title') }}">⭐</a>
+                <button id="settings-btn" class="header-btn" title="{{ request.state.t('settings_btn_title') }}" aria-label="{{ request.state.t('settings_btn_title') }}">⚙️</button>
+                <button id="theme-toggle" class="theme-toggle-btn" title="{{ request.state.t('theme_btn_title') }}" aria-label="{{ request.state.t('theme_btn_title') }}">🌙</button>
                 {% if session.user %}
                     <a href="/auth/logout" class="logout-link">{{ request.state.t('logout_btn') }}</a>
                 {% else %}
-                    <a href="/login" class="header-btn" title="{{ request.state.t('login_btn') }}">🔑</a>
+                    <a href="/login" class="header-btn" title="{{ request.state.t('login_btn') }}" aria-label="{{ request.state.t('login_btn') }}">🔑</a>
                 {% endif %}
             </div>
         </div>
@@ -261,7 +261,7 @@
                     </p>
                     <form action="/search" method="get" class="search-form empty-state-search" style="display: flex; gap: 8px; width: 100%; max-width: 400px; margin: 15px auto;">
                         <input type="text" name="query" placeholder="{{ request.state.t('search_placeholder', 'Поиск...') }}" value="{{ query if query else '' }}" style="flex: 1; min-height: 38px; padding: 6px 12px; border-radius: 6px; border: 1px solid var(--border-input);">
-                        <button type="submit" class="btn btn-primary" style="min-height: 38px; min-width: 44px; display: inline-flex; align-items: center; justify-content: center;">
+                        <button type="submit" class="btn btn-primary" aria-label="Поиск" style="min-height: 38px; min-width: 44px; display: inline-flex; align-items: center; justify-content: center;">
                             <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="16" height="16"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
                         </button>
                     </form>
@@ -436,6 +436,24 @@
         </div>
         <div id="iv-loader" class="iv-loader" style="display: none;"></div>
     </div>
+    <nav class="mobile-bottom-nav" aria-label="Мобильная навигация">
+        <a href="/" class="mobile-nav-item" aria-label="{{ request.state.t('mobile_home') }}">
+            <span class="mobile-nav-icon" aria-hidden="true">🏠</span>
+            <span>{{ request.state.t('mobile_home') }}</span>
+        </a>
+        <a href="/overboard/" class="mobile-nav-item" aria-label="{{ request.state.t('nav_overboard', 'Все треды (/all/)') }}">
+            <span class="mobile-nav-icon" aria-hidden="true">🌐</span>
+            <span>{{ request.state.t('mobile_all', '/all/') }}</span>
+        </a>
+        <button type="button" onclick="window.scrollTo(0, document.body.scrollHeight)" class="mobile-nav-item" aria-label="{{ request.state.t('mobile_down') }}">
+            <span class="mobile-nav-icon" aria-hidden="true">⬇️</span>
+            <span>{{ request.state.t('mobile_down') }}</span>
+        </button>
+        <button type="button" onclick="window.scrollTo(0, 0)" class="mobile-nav-item" aria-label="{{ request.state.t('mobile_up') }}">
+            <span class="mobile-nav-icon" aria-hidden="true">⬆️</span>
+            <span>{{ request.state.t('mobile_up') }}</span>
+        </button>
+    </nav>
     <div id="loading-indicator" class="loading-indicator">Отправка...</div>
     <script src="/static/js/main.min.js?v={{ static_version }}" defer></script>
 </body>

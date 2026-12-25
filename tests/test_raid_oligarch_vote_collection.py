@@ -76,7 +76,7 @@ async def test_raid_oligarch_lobby_and_vote_accumulation(isolated_test_db):
         await auction_engine.cb_raid_join(cb_worker2)
 
     assert len(raid["voters"]) == 2
-    assert cb_worker2.answer.call_args[0][0] == "🚩 Ты вступил в рейд ОБЭП! (2/5)"
+    assert cb_worker2.answer.call_args[0][0] == "🚩 Ты вступил в рейд ОБЭП! (2/3)"
     assert mock_msg.edit_text.called
 
     # 3. Попытка повторного вступления тем же рабочим 2
@@ -86,9 +86,9 @@ async def test_raid_oligarch_lobby_and_vote_accumulation(isolated_test_db):
     assert "Ты уже в строю!" in cb_worker2.answer.call_args[0][0]
     assert len(raid["voters"]) == 2
 
-    # 4. Попытка вступления богача (баланс >= 5000 ₪) -> отказ
+    # 4. Попытка вступления богача (баланс >= 25000 ₪) -> отказ
     rich_user = 770077
-    await add_user_global_balance(db, rich_user, board_id, 15000.0)
+    await add_user_global_balance(db, rich_user, board_id, 30000.0)
     await db.execute("UPDATE Users SET posts_count = 50 WHERE user_id = ?", (rich_user,))
     await db.commit()
 
@@ -103,29 +103,17 @@ async def test_raid_oligarch_lobby_and_vote_accumulation(isolated_test_db):
     assert "Ты не подходишь для рейда!" in cb_rich.answer.call_args[0][0]
     assert len(raid["voters"]) == 2
 
-    # 5. Рабочие 3, 4 и 5 вступают в рейд -> рейд выполняется!
-    for w in workers[2:4]:
-        cb_w = AsyncMock()
-        cb_w.data = f"raid_join_{raid_id}"
-        cb_w.from_user = MagicMock(id=w)
-        cb_w.message = mock_msg
-        cb_w.answer = AsyncMock()
-        with patch("auction_engine.get_pool", return_value=db):
-            await auction_engine.cb_raid_join(cb_w)
-
-    assert len(raid["voters"]) == 4
-
-    # 5-й рабочий закрывает сбор -> рейд исполняется
-    cb_w5 = AsyncMock()
-    cb_w5.data = f"raid_join_{raid_id}"
-    cb_w5.from_user = MagicMock(id=workers[4])
-    cb_w5.message = mock_msg
-    cb_w5.answer = AsyncMock()
+    # 5. Рабочий 3 закрывает адаптивный сбор (3/3 при <15 активных пролетариях) -> рейд выполняется!
+    cb_w3 = AsyncMock()
+    cb_w3.data = f"raid_join_{raid_id}"
+    cb_w3.from_user = MagicMock(id=workers[2])
+    cb_w3.message = mock_msg
+    cb_w3.answer = AsyncMock()
 
     with patch("auction_engine.get_pool", return_value=db):
-        await auction_engine.cb_raid_join(cb_w5)
+        await auction_engine.cb_raid_join(cb_w3)
 
-    assert "Рейд успешно завершен" in cb_w5.answer.call_args[0][0]
+    assert "Рейд успешно завершен" in cb_w3.answer.call_args[0][0]
     # Лобби удалено из активных
     assert raid_id not in auction_engine._ACTIVE_RAIDS
     # Олигарх раскулачен: 10% конфисковано (100,000 -> 90,000)

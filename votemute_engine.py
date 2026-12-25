@@ -28,7 +28,7 @@ from typing import Dict, Optional, Tuple, Any, Union, List
 from aiogram import Router, F, types
 from aiogram.filters import Command
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 
 from common.db_pool import get_pool, db_transaction, LazyLock
 from common.anon_identity import get_anon_id
@@ -276,19 +276,28 @@ def clean_expired_votemutes():
         pass
 
 
-async def sweep_expired_votemutes(db=None) -> int:
+async def sweep_expired_votemutes(db=None, bot=None) -> int:
     """
     Finds all active votemutes in SQLite where expires_at <= now,
-    and updates their status to 'expired'. Also updates in-memory cache.
+    updates their status to 'expired', syncs in-memory cache, and closes
+    expired card buttons across delivered copies.
     Returns count of updated rows.
     """
     now = time.time()
     count = 0
+    expired_rows: list[tuple[Any, ...]] = []
     try:
         if db is None:
             db = await get_pool()
         await ensure_votemute_tables(db)
         async with db_transaction(db):
+            async with db.execute(
+                """SELECT vote_id, target_id, post_num
+                   FROM Votemutes
+                   WHERE status = 'active' AND expires_at <= ?""",
+                (now,)
+            ) as cur:
+                expired_rows = list(await cur.fetchall())
             cursor = await db.execute(
                 "UPDATE Votemutes SET status = 'expired' WHERE status = 'active' AND expires_at <= ?",
                 (now,)
@@ -300,6 +309,30 @@ async def sweep_expired_votemutes(db=None) -> int:
                 if vm.get("status") == "active" and vm.get("expires_at", 0) <= now:
                     vm["status"] = "expired"
                     vm["expired"] = True
+
+        if expired_rows:
+            sync_bot = bot
+            if sync_bot is None:
+                try:
+                    from common.bot_pool import global_bot_pool
+                    if global_bot_pool is not None:
+                        sync_bot = global_bot_pool.get_main_bot()
+                except Exception:
+                    sync_bot = None
+            if sync_bot is not None:
+                for row in expired_rows:
+                    v_id, t_id, p_num = row[0], row[1], row[2]
+                    if not v_id or not t_id or not p_num:
+                        continue
+                    if bot is not None:
+                        try:
+                            await _sync_all_votemute_cards(
+                                sync_bot, v_id, t_id, p_num, is_expired=True
+                            )
+                        except Exception as sync_err:
+                            logger.debug(f"Error syncing expired votemute card {v_id}: {sync_err}")
+                    else:
+                        spawn_task(_sync_all_votemute_cards(sync_bot, v_id, t_id, p_num, is_expired=True))
     except Exception as e:
         logger.error(f"Error sweeping expired votemutes: {e}")
     return count
@@ -618,6 +651,7 @@ async def lift_unbribable_folk_mute(user_id: int, board_id: str, db=None) -> boo
 
 MIN_POSTS_REQUIRED_FOR_QUORUM = 5  # User must have >= 5 posts
 QUORUM_ACTIVITY_WINDOW_SEC = 7 * 86400.0  # 7 days
+SMALL_BOARD_ELIGIBLE_THRESHOLD = 10  # Fall back to global 7d activity if board has < 10 eligible voters
 QUORUM_ELIGIBILITY_ERROR = (
     "❌ В Народном Вотуме могут участвовать только активные аноны борды "
     "(не менее 5 постов за последние 7 дней)!"
@@ -627,6 +661,8 @@ QUORUM_ELIGIBILITY_ERROR = (
 async def check_voter_eligibility(voter_id: int, board_id: str, db=None) -> Tuple[bool, str]:
     """
     Ensures voter has >= 5 non-shadow posts on this board in the last 7 days.
+    On small boards where fewer than 10 users meet the local threshold, falls back
+    to global >= 5 non-shadow posts in the last 7 days across all boards.
     Admins are exempt.
     """
     if not voter_id or voter_id <= 0:
@@ -645,14 +681,39 @@ async def check_voter_eligibility(voter_id: int, board_id: str, db=None) -> Tupl
         cutoff_ts = time.time() - QUORUM_ACTIVITY_WINDOW_SEC
         async with db.execute(
             """SELECT COUNT(*) FROM Posts
-               WHERE author_id = ? AND board_id = ? AND timestamp >= ? AND is_shadow = 0""",
+               WHERE author_id = ? AND board_id = ? AND timestamp >= ? AND IFNULL(is_shadow, 0) = 0""",
             (voter_id, board_id, cutoff_ts)
         ) as cur:
             row = await cur.fetchone()
             count = int(row[0]) if row and row[0] is not None else 0
-            if count < MIN_POSTS_REQUIRED_FOR_QUORUM:
-                return False, QUORUM_ELIGIBILITY_ERROR
-            return True, ""
+            if count >= MIN_POSTS_REQUIRED_FOR_QUORUM:
+                return True, ""
+
+        # Small-board fallback: avoid mathematically locking out boards with < 10 eligible voters
+        async with db.execute(
+            """SELECT COUNT(*) FROM (
+                   SELECT author_id FROM Posts
+                   WHERE board_id = ? AND timestamp >= ? AND IFNULL(is_shadow, 0) = 0 AND author_id > 0
+                   GROUP BY author_id
+                   HAVING COUNT(*) >= ?
+               )""",
+            (board_id, cutoff_ts, MIN_POSTS_REQUIRED_FOR_QUORUM)
+        ) as bcur:
+            brow = await bcur.fetchone()
+            eligible_on_board = int(brow[0]) if brow and brow[0] is not None else 0
+
+        if eligible_on_board < SMALL_BOARD_ELIGIBLE_THRESHOLD:
+            async with db.execute(
+                """SELECT COUNT(*) FROM Posts
+                   WHERE author_id = ? AND timestamp >= ? AND IFNULL(is_shadow, 0) = 0""",
+                (voter_id, cutoff_ts)
+            ) as gcur:
+                grow = await gcur.fetchone()
+                global_count = int(grow[0]) if grow and grow[0] is not None else 0
+                if global_count >= MIN_POSTS_REQUIRED_FOR_QUORUM:
+                    return True, ""
+
+        return False, QUORUM_ELIGIBILITY_ERROR
     except Exception as e:
         logger.error(f"Error checking voter eligibility for {voter_id} on /{board_id}/: {e}")
         return False, "❌ Ошибка проверки активности на борде."
@@ -1433,41 +1494,77 @@ async def cmd_votemute(message: types.Message, board_id: Optional[str] = None):
         )
 
     vm_key = generate_votemute_key(target_id, post_num)
+    initial_bcast: List[Any] = []
     if sent:
         async with votemute_lock:
             vm_rec = active_votemutes.get(vm_key)
             if vm_rec:
-                vm_rec.setdefault("broadcast_msgs", []).append((sent.chat.id, sent.message_id))
+                b_msgs = vm_rec.setdefault("broadcast_msgs", [])
+                b_pair = (sent.chat.id, sent.message_id)
+                if b_pair not in b_msgs:
+                    b_msgs.append(b_pair)
+                initial_bcast = list(b_msgs)
+            else:
+                initial_bcast = [(sent.chat.id, sent.message_id)]
         try:
             async with db_transaction(db):
                 await db.execute(
-                    "UPDATE Votemutes SET card_chat_id = ?, card_message_id = ? WHERE vote_id = ?",
-                    (sent.chat.id, sent.message_id, vm_key)
+                    "UPDATE Votemutes SET card_chat_id = ?, card_message_id = ?, broadcast_msgs = ? WHERE vote_id = ?",
+                    (sent.chat.id, sent.message_id, json.dumps(initial_bcast), vm_key)
                 )
-        except Exception:
-            pass
+        except Exception as persist_err:
+            logger.warning(f"Error persisting initiator votemute card {vm_key}: {persist_err}")
 
     # Broadcast interactive voting card to active board subscribers.
     # Heavy photo-banner spam is disabled (ENABLE_VOTEMUTE_PM_BROADCAST = False);
     # instead, send a lightweight cooldown-guarded event_push_engine notification
-    # with live voting buttons and record delivered copies for counter sync.
+    # with live voting buttons and record delivered copies incrementally for counter sync.
     if ok and not is_executed:
         async def _do_votemute_broadcast():
             try:
                 import shared_state
+                import event_push_engine
                 b_data = shared_state.board_data.get(board_id, {})
                 active_users = list(b_data.get('users', {}).get('active', []))
                 banned_users = set(b_data.get('users', {}).get('banned', []))
 
                 # Exclude initiator, target, origin chat, and banned users to prevent duplicate/unwanted broadcast
                 exclude_ids = {voter_id, target_id, message.chat.id} | banned_users
-                recipients = [uid for uid in active_users if uid not in exclude_ids]
+                raw_recipients = [uid for uid in active_users if uid not in exclude_ids]
+                recipients = await event_push_engine._prioritize_active_recipients(
+                    raw_recipients, board_id, db=db
+                )
+
+                persist_chunk = 10
+                last_persisted_len = len(initial_bcast)
+
+                async def _persist_bcast_snapshot():
+                    nonlocal last_persisted_len
+                    async with votemute_lock:
+                        vm_record = active_votemutes.get(vm_key)
+                        bcast_list = list(vm_record.get("broadcast_msgs", [])) if vm_record else []
+                    if bcast_list and len(bcast_list) != last_persisted_len:
+                        try:
+                            async with db_transaction(db):
+                                await db.execute(
+                                    "UPDATE Votemutes SET broadcast_msgs = ? WHERE vote_id = ?",
+                                    (json.dumps(bcast_list), vm_key)
+                                )
+                            last_persisted_len = len(bcast_list)
+                        except Exception as bcast_err:
+                            logger.warning(f"Error persisting broadcast_msgs: {bcast_err}")
 
                 async def _on_sent(uid, mid):
+                    should_flush = False
                     async with votemute_lock:
                         vm_record = active_votemutes.get(vm_key)
                         if vm_record:
-                            vm_record.setdefault("broadcast_msgs", []).append((uid, mid))
+                            msgs = vm_record.setdefault("broadcast_msgs", [])
+                            msgs.append((uid, mid))
+                            if len(msgs) - last_persisted_len >= persist_chunk:
+                                should_flush = True
+                    if should_flush:
+                        await _persist_bcast_snapshot()
 
                 if ENABLE_VOTEMUTE_PM_BROADCAST:
                     from banner_manager import broadcast_banner_to_users
@@ -1483,8 +1580,7 @@ async def cmd_votemute(message: types.Message, board_id: Optional[str] = None):
                         on_sent=_on_sent,
                     )
                 elif recipients:
-                    import event_push_engine
-                    await event_push_engine.push_votemute_open(
+                    sent_push = await event_push_engine.push_votemute_open(
                         bot=message.bot,
                         board_id=board_id,
                         post_num=post_num,
@@ -1495,75 +1591,32 @@ async def cmd_votemute(message: types.Message, board_id: Optional[str] = None):
                         user_ids=recipients,
                         reply_markup=keyboard,
                         on_sent=_on_sent,
+                        event_id=vm_key,
+                        _prioritized=True,
+                    )
+                    if not sent_push:
+                        logger.warning(
+                            "[votemute] Пуш для %s (/%s/, пост #%s) отправлен 0 из %d кандидатов.",
+                            vm_key, board_id, post_num, len(recipients),
+                        )
+                else:
+                    logger.warning(
+                        "[votemute] Для %s (/%s/, пост #%s) нет доступных получателей после фильтрации.",
+                        vm_key, board_id, post_num,
                     )
 
-                # Persist updated broadcast_msgs so they survive bot restarts
-                async with votemute_lock:
-                    vm_record = active_votemutes.get(vm_key)
-                    bcast_list = list(vm_record.get("broadcast_msgs", [])) if vm_record else []
-                if bcast_list:
-                    try:
-                        async with db_transaction(db):
-                            await db.execute(
-                                "UPDATE Votemutes SET broadcast_msgs = ? WHERE vote_id = ?",
-                                (json.dumps(bcast_list), vm_key)
-                            )
-                    except Exception as bcast_err:
-                        logger.warning(f"Error persisting broadcast_msgs: {bcast_err}")
+                # Flush remaining broadcast_msgs so they survive bot restarts
+                await _persist_bcast_snapshot()
             except Exception as e:
                 logger.warning(f"Error in _do_votemute_broadcast: {e}")
 
         from common.task_manager import spawn_task
         spawn_task(_do_votemute_broadcast())
-async def _sync_all_votemute_cards(bot, vm_key: str, target_id: int, post_num: int, skip_msg: Optional[Tuple[int, int]] = None, is_expired: bool = False):
-    """Synchronizes UI and button counters across all broadcast copies of a votemute card."""
-    if not bot:
-        return
-    async with votemute_lock:
-        vm = active_votemutes.get(vm_key)
-        if not vm:
-            # Resilient DB fallback if bot was restarted or in-memory cache evicted
-            try:
-                db = await get_pool()
-                async with db.execute(
-                    "SELECT yes_votes, no_votes, status, created_at, broadcast_msgs FROM Votemutes WHERE vote_id = ?",
-                    (vm_key,)
-                ) as cur:
-                    row = await cur.fetchone()
-                    if row:
-                        bcast = []
-                        try:
-                            bcast = json.loads(row[4]) if row[4] else []
-                        except Exception:
-                            pass
-                        vm = {
-                            "created_ts": row[3],
-                            "yes_votes": row[0],
-                            "no_votes": row[1],
-                            "executed": row[2] == 'executed',
-                            "rejected": row[2] == 'rejected',
-                            "expired": row[2] == 'expired',
-                            "status": row[2],
-                            "broadcast_msgs": bcast,
-                        }
-            except Exception:
-                pass
-        if not vm:
-            vm = {}
-        created_ts = vm.get("created_ts", time.time())
-        yes_votes = vm.get("yes_votes", 0)
-        no_votes = vm.get("no_votes", 0)
-        executed = vm.get("executed", False)
-        rejected = vm.get("rejected", False)
-        expired = is_expired or vm.get("expired", False) or vm.get("status") == "expired" or (time.time() - created_ts > VOTE_WINDOW_SEC and not executed and not rejected)
-        all_bcast = list(vm.get("broadcast_msgs", []))
 
-    new_text = get_votemute_card_text(post_num, target_id, yes_votes, created_ts, executed, no_votes, rejected, is_expired=expired)
-    new_kb = get_votemute_keyboard(target_id, post_num, yes_votes, executed, no_votes, rejected, is_expired=expired)
 
-    for chat_id, msg_id in all_bcast:
-        if skip_msg and chat_id == skip_msg[0] and msg_id == skip_msg[1]:
-            continue
+async def _edit_single_votemute_card(bot, chat_id: int, msg_id: int, new_text: str, new_kb: InlineKeyboardMarkup) -> None:
+    """Edits a single votemute card (caption or text) with 1 retry on TelegramRetryAfter."""
+    for attempt in (0, 1):
         try:
             try:
                 await bot.edit_message_caption(
@@ -1575,7 +1628,7 @@ async def _sync_all_votemute_cards(bot, vm_key: str, target_id: int, post_num: i
                 )
             except TelegramBadRequest as tbe:
                 if "message is not modified" in str(tbe).lower():
-                    continue
+                    return
                 await bot.edit_message_text(
                     chat_id=chat_id,
                     message_id=msg_id,
@@ -1583,8 +1636,99 @@ async def _sync_all_votemute_cards(bot, vm_key: str, target_id: int, post_num: i
                     reply_markup=new_kb,
                     parse_mode="HTML"
                 )
+            return
+        except TelegramRetryAfter as e:
+            if attempt == 0:
+                wait_sec = min(max(float(getattr(e, "retry_after", 1.0)), 0.1) + 0.5, 5.0)
+                logger.warning(
+                    "[votemute] TelegramRetryAfter %.1fs при синхронизации карточки (%s, %s), повтор через %.1fs.",
+                    float(getattr(e, "retry_after", 0.0)), chat_id, msg_id, wait_sec,
+                )
+                await asyncio.sleep(wait_sec)
+                continue
+            logger.warning(
+                "[votemute] Повторный TelegramRetryAfter при синхронизации карточки (%s, %s), пропуск.",
+                chat_id, msg_id,
+            )
+            return
+        except (TelegramForbiddenError, TelegramBadRequest):
+            return
+        except Exception as e:
+            logger.debug(f"[votemute] Ошибка редактирования карточки ({chat_id}, {msg_id}): {e}")
+            return
+
+
+async def _sync_all_votemute_cards(bot, vm_key: str, target_id: int, post_num: int, skip_msg: Optional[Tuple[int, int]] = None, is_expired: bool = False):
+    """Synchronizes UI and button counters across all broadcast copies of a votemute card."""
+    if not bot:
+        return
+    async with votemute_lock:
+        vm = active_votemutes.get(vm_key)
+        need_db_bcast = not vm or not vm.get("broadcast_msgs")
+
+    db_row = None
+    if need_db_bcast:
+        # Resilient DB fallback if bot was restarted or in-memory cache lacked broadcast_msgs
+        try:
+            db = await get_pool()
+            async with db.execute(
+                "SELECT yes_votes, no_votes, status, created_at, broadcast_msgs, card_chat_id, card_message_id FROM Votemutes WHERE vote_id = ?",
+                (vm_key,)
+            ) as cur:
+                db_row = await cur.fetchone()
         except Exception:
-            pass
+            db_row = None
+
+    async with votemute_lock:
+        vm = active_votemutes.get(vm_key)
+        db_bcast: List[Any] = []
+        if db_row:
+            try:
+                db_bcast = json.loads(db_row[4]) if db_row[4] else []
+            except Exception:
+                db_bcast = []
+            if db_row[5] and db_row[6]:
+                card_pair = [db_row[5], db_row[6]]
+                if card_pair not in db_bcast and tuple(card_pair) not in db_bcast:
+                    db_bcast.append(card_pair)
+
+        if not vm and db_row:
+            vm = {
+                "created_ts": db_row[3],
+                "yes_votes": db_row[0],
+                "no_votes": db_row[1],
+                "executed": db_row[2] == 'executed',
+                "rejected": db_row[2] == 'rejected',
+                "expired": db_row[2] == 'expired',
+                "status": db_row[2],
+                "broadcast_msgs": db_bcast,
+            }
+        elif not vm:
+            vm = {}
+
+        created_ts = vm.get("created_ts", db_row[3] if db_row else time.time())
+        yes_votes = vm.get("yes_votes", db_row[0] if db_row else 0)
+        no_votes = vm.get("no_votes", db_row[1] if db_row else 0)
+        executed = vm.get("executed", (db_row[2] == 'executed') if db_row else False)
+        rejected = vm.get("rejected", (db_row[2] == 'rejected') if db_row else False)
+        expired = is_expired or vm.get("expired", False) or vm.get("status") == "expired" or (db_row is not None and db_row[2] == 'expired') or (time.time() - created_ts > VOTE_WINDOW_SEC and not executed and not rejected)
+        raw_bcast = list(vm.get("broadcast_msgs", [])) or db_bcast
+        all_bcast: List[Tuple[int, int]] = []
+        seen_pairs: set[Tuple[int, int]] = set()
+        for entry in raw_bcast:
+            if isinstance(entry, (list, tuple)) and len(entry) == 2:
+                pair = (int(entry[0]), int(entry[1]))
+                if pair not in seen_pairs:
+                    seen_pairs.add(pair)
+                    all_bcast.append(pair)
+
+    new_text = get_votemute_card_text(post_num, target_id, yes_votes, created_ts, executed, no_votes, rejected, is_expired=expired)
+    new_kb = get_votemute_keyboard(target_id, post_num, yes_votes, executed, no_votes, rejected, is_expired=expired)
+
+    for chat_id, msg_id in all_bcast:
+        if skip_msg and chat_id == skip_msg[0] and msg_id == skip_msg[1]:
+            continue
+        await _edit_single_votemute_card(bot, chat_id, msg_id, new_text, new_kb)
         await asyncio.sleep(0.035)
 
 
@@ -1598,21 +1742,6 @@ async def callback_votemute_vote(callback: types.CallbackQuery, board_id: Option
         board_id = "b"
 
     voter_id = callback.from_user.id
-    db = await get_pool()
-    is_public_muted, is_shadow_muted = await _check_public_and_shadow_mute(db, voter_id, board_id)
-    if is_public_muted:
-        await safe_callback_answer(callback, "🔇 Замученным нельзя голосовать в народном вотуме.", show_alert=True)
-        return
-    if is_shadow_muted:
-        await safe_callback_answer(callback, "⚖️ Твой голос учтен!", show_alert=False)
-        return
-
-    # Quorum activity check: >= 5 non-shadow posts in last 7 days on this board
-    is_eligible, elig_reason = await check_voter_eligibility(voter_id, board_id, db=db)
-    if not is_eligible:
-        await safe_callback_answer(callback, elig_reason, show_alert=True)
-        return
-
     raw_data = callback.data or ""
     parts = raw_data.split(":")
     if len(parts) == 2:
@@ -1627,7 +1756,8 @@ async def callback_votemute_vote(callback: types.CallbackQuery, board_id: Option
         await safe_callback_answer(callback, "❌ Ошибка данных голосования.", show_alert=True)
         return
 
-    # Resolve opaque token -> (target_id, post_num)
+    # Resolve opaque token -> (target_id, post_num) and target board_id FIRST,
+    # before checking mutes and voter eligibility on the votemute's actual board.
     ids = await resolve_votemute_token(token)
     if not ids:
         await safe_callback_answer(callback, "⏳ Срок действия этого голосования истек.", show_alert=True)
@@ -1637,8 +1767,23 @@ async def callback_votemute_vote(callback: types.CallbackQuery, board_id: Option
     vm_key = generate_votemute_key(target_id, post_num)
     async with votemute_lock:
         vm = active_votemutes.get(vm_key)
-        if vm:
-            board_id = vm.get("board_id", board_id)
+        if vm and vm.get("board_id"):
+            board_id = vm["board_id"]
+
+    db = await get_pool()
+    is_public_muted, is_shadow_muted = await _check_public_and_shadow_mute(db, voter_id, board_id)
+    if is_public_muted:
+        await safe_callback_answer(callback, "🔇 Замученным нельзя голосовать в народном вотуме.", show_alert=True)
+        return
+    if is_shadow_muted:
+        await safe_callback_answer(callback, "⚖️ Твой голос учтен!", show_alert=False)
+        return
+
+    # Quorum activity check: >= 5 non-shadow posts in last 7 days on target board (small-board global fallback)
+    is_eligible, elig_reason = await check_voter_eligibility(voter_id, board_id, db=db)
+    if not is_eligible:
+        await safe_callback_answer(callback, elig_reason, show_alert=True)
+        return
 
     ok, msg, current_votes, is_executed = await start_or_add_vote(
         board_id=board_id,

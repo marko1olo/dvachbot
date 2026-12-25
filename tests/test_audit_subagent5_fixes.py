@@ -95,30 +95,30 @@ async def test_check_raid_proletarian(isolated_test_db):
     """Verify proletarian qualification logic prevents unqualified or rich users from raiding."""
     db = isolated_test_db
 
-    # User 1: Rich wallet (6,000 ₪) -> REJECT
+    # User 1: Rich wallet (30,000 ₪ >= 25,000 ₪) -> REJECT
     uid_rich = 10001
-    await add_user_global_balance(db, uid_rich, "b", 6000.0)
+    await add_user_global_balance(db, uid_rich, "b", 30000.0)
     await db.execute("UPDATE Users SET posts_count = 50 WHERE user_id = ?", (uid_rich,))
     await db.commit()
 
     ok, reason = await check_raid_proletarian(db, uid_rich)
     assert ok is False
-    assert "баланс 6,000 ₪ ≥ 5,000 ₪" in reason
+    assert "баланс 30,000 ₪ ≥ 25,000 ₪" in reason
 
-    # User 2: Low wallet (1,000 ₪) but high bank deposit (5,000 ₪) -> REJECT
+    # User 2: Low wallet (1,000 ₪) but high bank deposit (25,000 ₪) -> REJECT
     uid_bank_rich = 10002
     await add_user_global_balance(db, uid_bank_rich, "b", 1000.0)
     await db.execute("UPDATE Users SET posts_count = 50 WHERE user_id = ?", (uid_bank_rich,))
     now_ts = time.time()
     await db.execute("""
         INSERT INTO BankDeposits (user_id, board_id, tier_id, principal, accrued_interest, daily_rate, created_at, locked_until, last_accrual_at, status)
-        VALUES (?, 'b', 'sych', 5000.0, 0.0, 0.005, ?, 0.0, ?, 'active')
+        VALUES (?, 'b', 'sych', 25000.0, 0.0, 0.005, ?, 0.0, ?, 'active')
     """, (uid_bank_rich, now_ts, now_ts))
     await db.commit()
 
     ok, reason = await check_raid_proletarian(db, uid_bank_rich)
     assert ok is False
-    assert "баланс 6,000 ₪ ≥ 5,000 ₪" in reason
+    assert "баланс 26,000 ₪ ≥ 25,000 ₪" in reason
 
     # User 3: Low wealth (1,000 ₪) but posts < 25 -> REJECT
     uid_low_posts = 10003

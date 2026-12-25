@@ -441,6 +441,65 @@ def get_dice_lobby_keyboard(balance: int = 1000, current_bet: int = 100, target_
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
+_dice_open_push_ts: Dict[tuple[str, int], float] = {}
+_DICE_OPEN_PUSH_COOLDOWN_SEC = 60.0
+_DICE_OPEN_PUSH_MAX_KEYS = 500
+
+
+def _spawn_dice_open_push(
+    bot: Any,
+    board_id: str,
+    challenger_id: int,
+    game_id: str,
+    bet: int,
+    num_dice: int,
+    reply_markup: Any,
+) -> None:
+    """Schedules a throttled DM push for an open Dice Duel lobby with inline Accept button."""
+    try:
+        now_m = time.monotonic()
+        key = (board_id, challenger_id)
+        last = _dice_open_push_ts.get(key, 0.0)
+        if last > 0 and (now_m - last) < _DICE_OPEN_PUSH_COOLDOWN_SEC:
+            return
+        if len(_dice_open_push_ts) >= _DICE_OPEN_PUSH_MAX_KEYS:
+            cutoff = now_m - _DICE_OPEN_PUSH_COOLDOWN_SEC
+            for stale_k in [k for k, ts in _dice_open_push_ts.items() if ts <= cutoff]:
+                _dice_open_push_ts.pop(stale_k, None)
+            if len(_dice_open_push_ts) >= _DICE_OPEN_PUSH_MAX_KEYS:
+                oldest_k = min(_dice_open_push_ts, key=_dice_open_push_ts.get)
+                _dice_open_push_ts.pop(oldest_k, None)
+        _dice_open_push_ts[key] = now_m
+
+        import inspect as _inspect
+        import event_push_engine
+        push_fn = getattr(event_push_engine, "broadcast_event_push", None) or getattr(event_push_engine, "push_event_to_board", None)
+        if push_fn is None:
+            return
+        push_kwargs: Dict[str, Any] = {
+            "bot": bot,
+            "board_id": board_id,
+            "event_type": "dice_open",
+            "headline": "🎲 ОТКРЫТАЯ ДАЙС-ДУЭЛЬ!",
+            "body_lines": [
+                f"👤 Аноним <b>[{get_anon_id(challenger_id)}]</b> бросил вызов ({num_dice}d6)!",
+                f"💰 Ставка: <code>{bet:,} ₪</code>",
+                "",
+                "<i>Кто первый нажмёт — тот и соперник. Победитель забирает куш!</i>",
+            ],
+            "exclude_uid": challenger_id,
+        }
+        sig_params = _inspect.signature(push_fn).parameters
+        accepts_var_kw = any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+        if accepts_var_kw or "reply_markup" in sig_params:
+            push_kwargs["reply_markup"] = reply_markup
+        if accepts_var_kw or "start_payload" in sig_params:
+            push_kwargs["start_payload"] = f"dice_{game_id}"
+        spawn_task(push_fn(**push_kwargs), name=f"dice_push_open_{game_id}")
+    except Exception:
+        pass
+
+
 # -----------------------------------------------------------------------------
 # Public Board Broadcast via process_new_post
 # -----------------------------------------------------------------------------
@@ -1801,6 +1860,16 @@ def register_dice_duel_handlers(dp: Any):
             except Exception:
                 pass
         spawn_task(_do_broadcast(), name=f"dice_bcast_{game_id}")
+        if target_user_id is None:
+            _spawn_dice_open_push(
+                bot=message.bot,
+                board_id=board_id,
+                challenger_id=user_id,
+                game_id=game_id,
+                bet=bet_amount,
+                num_dice=2,
+                reply_markup=kb,
+            )
 
     async def handle_dice_accept_command(message: Message, board_id: str):
         user_id = message.from_user.id
@@ -2211,6 +2280,16 @@ def register_dice_duel_handlers(dp: Any):
                 except Exception:
                     pass
             spawn_task(_do_broadcast(), name=f"dice_bcast_fast_{game_id}")
+            if target_id is None:
+                _spawn_dice_open_push(
+                    bot=callback.bot,
+                    board_id=resolved_board,
+                    challenger_id=user_id,
+                    game_id=game_id,
+                    bet=bet,
+                    num_dice=num_dice,
+                    reply_markup=kb,
+                )
         except Exception:
             pass
 

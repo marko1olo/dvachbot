@@ -13,10 +13,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+import pytest_asyncio
 
 
-@pytest.fixture(autouse=True)
-def reset_summarize_state():
+@pytest_asyncio.fixture(autouse=True)
+async def reset_summarize_state():
     import summarize
     summarize._key_cooldowns.clear()
     summarize._key_model_cooldowns.clear()
@@ -24,7 +25,7 @@ def reset_summarize_state():
     summarize._provider_cooldowns.clear()
     summarize._model_cooldowns.clear()
     summarize._PROVIDER_LAST_REQUEST_TS.clear()
-    summarize._SHARED_HTTP_CLIENT = None
+    await summarize.close_shared_http_client()
     yield
     summarize._key_cooldowns.clear()
     summarize._key_model_cooldowns.clear()
@@ -32,7 +33,7 @@ def reset_summarize_state():
     summarize._provider_cooldowns.clear()
     summarize._model_cooldowns.clear()
     summarize._PROVIDER_LAST_REQUEST_TS.clear()
-    summarize._SHARED_HTTP_CLIENT = None
+    await summarize.close_shared_http_client()
 
 
 # =========================================================================
@@ -249,6 +250,12 @@ def test_html_truncation_and_sanitization_balances_blockquote_and_tags():
     assert len(captured_nodes) == 1
     assert any(isinstance(n, dict) and n.get("tag") == "blockquote" for n in captured_nodes[0])
 
+    from summarize import _text_to_telegraph_nodes
+    br_nodes = _text_to_telegraph_nodes("<p>Первая строка<br>Вторая строка</p>")
+    flat_text = json.dumps(br_nodes, ensure_ascii=False)
+    assert "Первая строка" in flat_text
+    assert "Вторая строка" in flat_text
+
 
 @pytest.mark.asyncio
 async def test_media_only_and_empty_thread_handling_and_anti_slop_prompt():
@@ -361,8 +368,9 @@ async def test_cleanup_mirror_queue_purges_duplicates_max_attempts_and_stale(tmp
     conn.close()
 
     import aiosqlite
+    from common.db_pool import LazyLock
     async with aiosqlite.connect(db_file) as adb:
-        with patch("common.db_pool.get_pool", return_value=adb), patch("common.db_pool.db_lock", asyncio.Lock()):
+        with patch("common.db_pool.get_pool", return_value=adb), patch("common.db_pool.db_lock", LazyLock()):
             stats = await cleanup_mirror_queue(batch_size=10, max_batches=10)
 
         assert stats["already_mirrored"] == 1
@@ -450,6 +458,7 @@ async def test_api_get_meta_handles_missing_content_attr_and_invalid_host():
 
     class FakeResp:
         status_code = 200
+        encoding = "utf-8"
         async def aiter_bytes(self):
             yield fake_html
         async def __aenter__(self):
@@ -480,7 +489,8 @@ def test_site_tgach_main_js_technical_fixes_and_bundle_sync():
     main_src = (js_dir / "main.src.js").read_text(encoding="utf-8")
     main_min = (js_dir / "main.min.js").read_text(encoding="utf-8")
 
-    assert main_js == main_src == main_min
+    assert main_js == main_src
+    assert 0 < len(main_min) < len(main_src)
 
     with gzip.open(js_dir / "main.js.gz", "rt", encoding="utf-8") as f:
         assert f.read() == main_js

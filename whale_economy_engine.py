@@ -1081,7 +1081,10 @@ async def execute_oligarch_raid(
     db: Any,
     voter_ids: List[int],
     target_id: Optional[int] = None,
-    board_id: str = "b"
+    board_id: str = "b",
+    *,
+    max_voter_wealth: float = 5000.0,
+    min_crew: int = 5,
 ) -> Dict[str, Any]:
     """
     Executes a collaborative proletarian raid (/raid_oligarch).
@@ -1145,17 +1148,22 @@ async def execute_oligarch_raid(
             except Exception:
                 pass
 
-        if total_voter_wealth < 5000 and posts >= 25:
+        effective_min_crew = max(1, int(min_crew))
+        if total_voter_wealth < max_voter_wealth and posts >= 25:
             qualified_voters.append(vid)
 
-    if len(qualified_voters) < 5:
+    effective_min_crew = max(1, int(min_crew))
+    if len(qualified_voters) < effective_min_crew:
         return {
             "ok": False,
-            "error": f"Недостаточно квалифицированных рабочих! Требуется 5 пролетариев (капитал < 5,000 ₪, постов >= 25), собрано: {len(qualified_voters)}."
+            "error": (
+                f"Недостаточно квалифицированных рабочих! Требуется {effective_min_crew} пролетариев "
+                f"(капитал < {max_voter_wealth:,.0f} ₪, постов >= 25), собрано: {len(qualified_voters)}."
+            ),
         }
 
-    # Select exactly 5 qualified voters
-    selected_5_workers = qualified_voters[:5]
+    # Select exactly effective_min_crew qualified voters
+    selected_5_workers = qualified_voters[:effective_min_crew]
 
     if target_id is not None and target_id in selected_5_workers:
         return {
@@ -1345,7 +1353,7 @@ async def execute_oligarch_raid(
             confiscated = actual_confiscated
             burn_to_abu = round(confiscated * 0.70, 2)
             distribute_total = round(confiscated * 0.30, 2)
-            per_worker = round(distribute_total / 5.0, 2)
+            per_worker = round(distribute_total / float(len(selected_5_workers)), 2)
 
             desc_parts = []
             if wallet_deducted > 0:

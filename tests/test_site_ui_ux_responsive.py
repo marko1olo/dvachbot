@@ -320,12 +320,16 @@ class TestAssetIntegrity:
 
     def test_js_assets_in_sync(self):
         main_js = (STATIC_JS_DIR / "main.js").read_text(encoding="utf-8")
+        main_src = (STATIC_JS_DIR / "main.src.js").read_text(encoding="utf-8")
         min_js = (STATIC_JS_DIR / "main.min.js").read_text(encoding="utf-8")
-        assert main_js == min_js, "main.js and main.min.js must be identical"
+        assert main_js == main_src, "main.js and main.src.js must be identical"
+        assert 0 < len(min_js) < len(main_src), "main.min.js must be minified"
 
     def test_css_assets_contain_critical_rules(self):
-        for filename in ["style.src.css", "style.min.css", "style.css"]:
+        for filename in ["style.src.css", "style.css"]:
             content = (STATIC_CSS_DIR / filename).read_text(encoding="utf-8")
             assert "#pow-modal" in content, f"{filename} missing #pow-modal"
             assert ".empty-state" in content, f"{filename} missing .empty-state"
             assert "min-height: 36px" in content, f"{filename} missing touch-target min-height"
+        min_content = (STATIC_CSS_DIR / "style.min.css").read_text(encoding="utf-8")
+        assert "#pow-modal" in min_content and ".empty-state" in min_content and "min-height:36px" in min_content

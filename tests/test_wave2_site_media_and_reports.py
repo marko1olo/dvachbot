@@ -161,7 +161,7 @@ def test_bot_pool_mark_bot_dead_en_pulls_already_loaded_ru():
 # ==============================================================================
 def test_site_tagging_worker_flag_defaults_false_and_static_version_bumped():
     assert site_main.SITE_TAGGING_WORKER_ENABLED is False
-    assert site_main.templates.env.globals["static_version"] == "10.8"
+    assert site_main.templates.env.globals["static_version"] == "10.9"
     src = (REPO_ROOT / "site_tgach" / "main.py").read_text(encoding="utf-8")
     assert "AiohttpSession(proxy=PROXY_URL)" in src
     assert "if SITE_TAGGING_WORKER_ENABLED:" in src
@@ -617,7 +617,8 @@ def test_css_action_report_mobile_target_and_bundle_parity():
     assert ".post-actions .action-report" in css
     assert "min-height: 44px;" in css
     src_sha = hashlib.sha256(raw).hexdigest()
-    for copy_rel in ("site_tgach/static/css/style.css", "site_tgach/static/css/style.min.css"):
-        assert hashlib.sha256((REPO_ROOT / copy_rel).read_bytes()).hexdigest() == src_sha
-    for gz_rel in ("site_tgach/static/css/style.css.gz", "site_tgach/static/css/style.min.css.gz"):
-        assert hashlib.sha256(gzip.decompress((REPO_ROOT / gz_rel).read_bytes())).hexdigest() == src_sha
+    assert hashlib.sha256((REPO_ROOT / "site_tgach/static/css/style.css").read_bytes()).hexdigest() == src_sha
+    assert hashlib.sha256(gzip.decompress((REPO_ROOT / "site_tgach/static/css/style.css.gz").read_bytes())).hexdigest() == src_sha
+    min_raw = (REPO_ROOT / "site_tgach/static/css/style.min.css").read_bytes()
+    assert len(min_raw) < len(raw)
+    assert hashlib.sha256(gzip.decompress((REPO_ROOT / "site_tgach/static/css/style.min.css.gz").read_bytes())).hexdigest() == hashlib.sha256(min_raw).hexdigest()

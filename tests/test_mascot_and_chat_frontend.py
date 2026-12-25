@@ -24,7 +24,7 @@ def test_mascot_persistence_contracts():
     4. MascotManager.init() guards against hide_mascot === 'true'.
     5. Mascot contextmenu handler sets hide_mascot and invokes SettingsManager.save().
     """
-    for fname in ["main.js", "main.src.js", "main.min.js"]:
+    for fname in ["main.js", "main.src.js"]:
         content = _read_js_file(fname)
 
         # 1. Global export of SettingsManager
@@ -65,7 +65,7 @@ def test_undo_redo_native_preservation():
     in keydown with e.preventDefault(), which previously broke native
     browser undo/redo for <textarea> and caused input lag.
     """
-    for fname in ["main.js", "main.src.js", "main.min.js"]:
+    for fname in ["main.js", "main.src.js"]:
         content = _read_js_file(fname)
 
         # Ensure keydown interceptor with document.execCommand('undo') is removed
@@ -94,7 +94,7 @@ def test_js_bundle_synchronization_and_compression():
     main_min = _read_js_file("main.min.js")
 
     assert main_js == main_src, "main.js and main.src.js must be identical"
-    assert main_js == main_min, "main.js and main.min.js must be identical"
+    assert 0 < len(main_min) < len(main_src), "main.min.js must be a real minified build"
 
     # Check .gz files
     gz_main_path = os.path.join(JS_DIR, "main.js.gz")

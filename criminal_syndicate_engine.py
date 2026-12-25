@@ -87,6 +87,78 @@ BOUNTY_ABU_SHARE = 0.40
 # In-memory scout cooldown registry: (thief_id, target_id) -> timestamp
 scout_cooldowns: Dict[Tuple[int, int], float] = {}
 
+WANTED_BROADCAST_MIN_STARS = 2
+WANTED_BROADCAST_MIN_BOUNTY = 10_000.0
+WANTED_BROADCAST_COOLDOWN_SEC = 6 * 3600.0
+_WANTED_BROADCAST_MAX_KEYS = 1000
+_wanted_broadcast_cooldowns: Dict[int, float] = {}
+
+
+def _should_broadcast_wanted(
+    user_id: int,
+    stars: int,
+    bounty: float,
+    now_ts: Optional[float] = None,
+) -> bool:
+    if int(stars or 0) < WANTED_BROADCAST_MIN_STARS and float(bounty or 0.0) < WANTED_BROADCAST_MIN_BOUNTY:
+        return False
+    now = float(now_ts) if now_ts is not None else time.time()
+    last = _wanted_broadcast_cooldowns.get(user_id, 0.0)
+    if last > 0 and (now - last) < WANTED_BROADCAST_COOLDOWN_SEC:
+        return False
+    if len(_wanted_broadcast_cooldowns) >= _WANTED_BROADCAST_MAX_KEYS:
+        cutoff = now - WANTED_BROADCAST_COOLDOWN_SEC
+        for uid in [k for k, ts in _wanted_broadcast_cooldowns.items() if ts <= cutoff]:
+            _wanted_broadcast_cooldowns.pop(uid, None)
+        while len(_wanted_broadcast_cooldowns) >= _WANTED_BROADCAST_MAX_KEYS:
+            oldest_uid = min(_wanted_broadcast_cooldowns, key=_wanted_broadcast_cooldowns.get)
+            _wanted_broadcast_cooldowns.pop(oldest_uid, None)
+    _wanted_broadcast_cooldowns[user_id] = now
+    return True
+
+
+async def maybe_broadcast_wanted_poster(
+    bot: Any,
+    board_id: str,
+    user_id: int,
+    stars: int,
+    bounty: float,
+    stream: str = "ru",
+    now_ts: Optional[float] = None,
+) -> bool:
+    """
+    Emits a throttled (6h per user) anonymous WANTED poster on the board
+    via process_new_post when wanted >= 2★ or bounty >= 10,000 ₪.
+    Never exposes raw Telegram user_id.
+    """
+    if bot is None or not _should_broadcast_wanted(user_id, stars, bounty, now_ts=now_ts):
+        return False
+    try:
+        from post_processor import process_new_post
+        from shared_state import NewPostParams
+        anon_tag = format_anon_id(user_id)
+        safe_stars = max(0, min(MAX_WANTED_STARS, int(stars or 0)))
+        star_icons = "⭐" * max(1, safe_stars)
+        text = (
+            f"🚨 <b>РОЗЫСК! WANTED</b> {star_icons}\n"
+            f"Аноним <b>[{anon_tag}]</b> в розыске ({safe_stars}★) • "
+            f"Награда за поимку: <code>{float(bounty):,.0f} ₪</code>\n"
+            f"<i>Лови на горячем: /arrest или /rob!</i>"
+        )
+        await process_new_post(NewPostParams(
+            bot_instance=bot,
+            board_id=board_id or "b",
+            user_id=0,
+            content={"type": "text", "text": text, "is_system_message": True, "archive_allowed": True},
+            reply_to_post=None,
+            is_shadow_muted=False,
+            stream=stream,
+        ))
+        return True
+    except Exception as e:
+        logger.warning(f"[CRIMINAL] WANTED poster broadcast failed: {e}")
+        return False
+
 # Darknet Catalog definition
 DARKNET_CATALOG: Dict[str, Dict[str, Any]] = {
     "lockpick": {
@@ -2037,6 +2109,20 @@ async def cmd_pickpocket(message: types.Message, board_id: Optional[str] = None)
         # Send private DM to thief
         from common.bot_helpers import send_pvp_direct_notification
         delivered = await send_pvp_direct_notification(message.bot, user_id, reply_text)
+        new_stars = int(meta.get("stars", 0) or 0)
+        new_bounty = float(meta.get("bounty", 0.0) or 0.0)
+        if new_stars >= WANTED_BROADCAST_MIN_STARS or new_bounty >= WANTED_BROADCAST_MIN_BOUNTY:
+            from common.task_manager import spawn_task
+            spawn_task(
+                maybe_broadcast_wanted_poster(
+                    bot=message.bot,
+                    board_id=board_id,
+                    user_id=user_id,
+                    stars=new_stars,
+                    bounty=new_bounty,
+                ),
+                name="wanted_poster_bcast",
+            )
         if not delivered:
             # Fallback if bot cannot initiate DM (e.g. thief blocked bot)
             try:

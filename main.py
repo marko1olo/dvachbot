@@ -12395,16 +12395,24 @@ async def _handle_duel_create(message: types.Message, board_id: str, args: list,
         spawn_task(_do_duel_broadcast(), name="duel_broadcast")
         # Пуш-уведомление об открытом вызове в ЛС активным юзерам
         try:
+            import inspect as _inspect
             from event_push_engine import push_duel_open
-            spawn_task(push_duel_open(
-                bot=message.bot,
-                board_id=board_id,
-                challenger_anon_id=get_anon_id(user_id),
-                amount=amount,
-                exclude_uid=user_id,
-            ), name="push_duel_open")
+            _push_kwargs = {
+                "bot": message.bot,
+                "board_id": board_id,
+                "challenger_anon_id": get_anon_id(user_id),
+                "amount": amount,
+                "exclude_uid": user_id,
+            }
+            _sig_params = _inspect.signature(push_duel_open).parameters
+            _accepts_var_kw = any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in _sig_params.values())
+            if _accepts_var_kw or "reply_markup" in _sig_params:
+                _push_kwargs["reply_markup"] = kb_duel_challenge
+            if _accepts_var_kw or "start_payload" in _sig_params:
+                _push_kwargs["start_payload"] = f"duel_{duel_token}"
+            spawn_task(push_duel_open(**_push_kwargs), name="push_duel_open")
         except Exception as e:
-            logger.error("Failed to delete message: %s", e, exc_info=True)
+            logger.error("Failed to send duel open push: %s", e, exc_info=True)
             pass
 
     try: await message.delete()
@@ -34953,7 +34961,8 @@ async def handle_inline_query(inline_query: types.InlineQuery):
 # 🚢 /abu_fund — Офшорный Фонд Яхты Абу & Казна
 # ══════════════════════════════════════════════════════════════════════════════
 from abu_fund_lore import (
-    format_abu_fund_dashboard
+    fetch_abu_fund_transparency,
+    format_abu_fund_dashboard,
 )
 
 @dp.message(Command("abu_fund", "yacht", "казна", "яхта", "общак", "яхта_абу", "фонд"))
@@ -34962,7 +34971,8 @@ async def cmd_abu_fund(message: types.Message, board_id: str | None, stream: str
     if not board_id: return
     db = await get_pool()
     total_fund = await get_abu_fund_total(db)
-    card_text = format_abu_fund_dashboard(int(total_fund))
+    breakdown = await fetch_abu_fund_transparency(db, current_fund=total_fund)
+    card_text = format_abu_fund_dashboard(int(total_fund), breakdown=breakdown)
 
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [
@@ -34992,7 +35002,8 @@ async def cb_abu_fund_refresh(callback: types.CallbackQuery, board_id: str | Non
     board_id = board_id or "b"
     db = await get_pool()
     total_fund = await get_abu_fund_total(db)
-    card_text = format_abu_fund_dashboard(int(total_fund))
+    breakdown = await fetch_abu_fund_transparency(db, current_fund=total_fund)
+    card_text = format_abu_fund_dashboard(int(total_fund), breakdown=breakdown)
 
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [

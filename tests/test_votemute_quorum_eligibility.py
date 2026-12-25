@@ -302,6 +302,12 @@ async def test_anon_posts_on_different_board_rejected(isolated_test_db):
     for offset in (3600, 3000, 2400, 1800, 600):
         await insert_post_for_user(db, voter_other_board, "sex", age_seconds=offset)
 
+    # Seed 9 additional active users on /b/ (total 10 with initiator_id) so /b/
+    # meets SMALL_BOARD_ELIGIBLE_THRESHOLD and does not trigger small-board fallback.
+    for extra_uid in range(705101, 705110):
+        for off in (3600, 3000, 2400, 1800, 1200):
+            await insert_post_for_user(db, extra_uid, "b", age_seconds=off)
+
     # Проверка на /sex/ проходит
     is_eligible_sex, reason_sex = await check_voter_eligibility(voter_other_board, "sex", db=db)
     assert is_eligible_sex is True

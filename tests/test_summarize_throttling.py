@@ -1,27 +1,33 @@
 import pytest
+import pytest_asyncio
 import time
 from unittest.mock import patch, MagicMock, AsyncMock
 from summarize import summarize_text_with_hf, _throttle_provider, MIN_PROVIDER_INTERVAL
 
-@pytest.fixture(autouse=True)
-def reset_summarize_module_state():
+@pytest_asyncio.fixture(autouse=True)
+async def reset_summarize_module_state():
     import summarize
     summarize._key_cooldowns.clear()
+    summarize._key_model_cooldowns.clear()
+    summarize._key_global_cooldowns.clear()
     summarize._provider_cooldowns.clear()
+    summarize._model_cooldowns.clear()
     summarize._PROVIDER_LAST_REQUEST_TS.clear()
-    summarize._SHARED_HTTP_CLIENT = None
+    await summarize.close_shared_http_client()
     yield
     summarize._key_cooldowns.clear()
+    summarize._key_model_cooldowns.clear()
+    summarize._key_global_cooldowns.clear()
     summarize._provider_cooldowns.clear()
+    summarize._model_cooldowns.clear()
     summarize._PROVIDER_LAST_REQUEST_TS.clear()
-    summarize._SHARED_HTTP_CLIENT = None
+    await summarize.close_shared_http_client()
 
 
 @pytest.mark.asyncio
 async def test_throttle_provider_enforces_cooldown():
     """Verify _throttle_provider delays requests when called under MIN_PROVIDER_INTERVAL."""
     with patch.dict("os.environ", {}, clear=True):
-        t0 = time.time()
         await _throttle_provider("gemini")
         t1 = time.time()
         await _throttle_provider("gemini")
@@ -36,10 +42,10 @@ async def test_throttle_provider_enforces_cooldown():
 @patch("summarize.AsyncOpenAI")
 @patch("summarize.google_pool.get_all_active_tokens", return_value=["gkey1", "gkey2", "gkey3", "gkey4"])
 @patch("summarize.groq_pool.get_all_active_tokens", return_value=["groq1", "groq2"])
-async def test_safety_filter_skips_all_gemini_models(
+async def test_safety_filter_skips_model_and_tries_next_gemini_model(
     mock_groq_tokens, mock_google_tokens, mock_async_openai
 ):
-    """When Gemini returns finish_reason='safety', all remaining Gemini keys/models are skipped and Groq is used."""
+    """When Gemini returns finish_reason='safety', remaining keys for that model are skipped and the next Gemini model is tried (commit b00848f9)."""
     mock_client = AsyncMock()
     mock_async_openai.return_value = mock_client
 
@@ -49,15 +55,15 @@ async def test_safety_filter_skips_all_gemini_models(
     safety_completion = MagicMock()
     safety_completion.choices = [safety_choice]
 
-    groq_choice = MagicMock()
-    groq_choice.message.content = '{"reply": true, "text": "Разъёб без соплей"}'
-    groq_choice.finish_reason = "stop"
-    groq_completion = MagicMock()
-    groq_completion.choices = [groq_choice]
+    next_gemini_choice = MagicMock()
+    next_gemini_choice.message.content = '{"reply": true, "text": "Разъёб без соплей"}'
+    next_gemini_choice.finish_reason = "stop"
+    next_gemini_completion = MagicMock()
+    next_gemini_completion.choices = [next_gemini_choice]
 
     mock_client.chat.completions.create.side_effect = [
         safety_completion,
-        groq_completion,
+        next_gemini_completion,
     ]
 
     res = await summarize_text_with_hf("Prompt", "Text", model_preference="persona")
@@ -66,7 +72,8 @@ async def test_safety_filter_skips_all_gemini_models(
     calls = mock_client.chat.completions.create.call_args_list
     assert len(calls) == 2
     assert "gemini" in calls[0].kwargs["model"]
-    assert "qwen" in calls[1].kwargs["model"] or "deepseek" in calls[1].kwargs["model"]
+    assert "gemini" in calls[1].kwargs["model"]
+    assert calls[0].kwargs["model"] != calls[1].kwargs["model"]
 
 
 @pytest.mark.asyncio
@@ -113,7 +120,7 @@ async def test_empty_content_skips_after_two_attempts(
 async def test_consecutive_429_halts_provider_and_sets_cooldown(
     mock_groq_tokens, mock_google_tokens, mock_async_openai
 ):
-    """When provider hits consecutive 429s, provider is put in cooldown and subsequent provider models are skipped."""
+    """When every Gemini model in cascade hits consecutive 429s, provider is put in cooldown and Groq takes over."""
     mock_client = AsyncMock()
     mock_async_openai.return_value = mock_client
 
@@ -123,14 +130,15 @@ async def test_consecutive_429_halts_provider_and_sets_cooldown(
     ok_completion = MagicMock()
     ok_completion.choices = [ok_choice]
 
-    mock_client.chat.completions.create.side_effect = [
-        Exception("429 Too Many Requests"),
-        Exception("429 Resource Exhausted"),
-        ok_completion,
-    ]
+    async def mock_create(**kwargs):
+        if kwargs.get("model", "").startswith("gemini-"):
+            raise Exception("429 Too Many Requests")
+        return ok_completion
+
+    mock_client.chat.completions.create.side_effect = mock_create
 
     import summarize
-    res = await summarize_text_with_hf("Prompt", "Text", model_preference="persona")
+    res = await summarize_text_with_hf("Prompt", "Text", model_preference="gemini")
     assert res == "Groq fallback result"
     assert "gemini" in summarize._provider_cooldowns
     assert summarize._provider_cooldowns["gemini"] > time.time()

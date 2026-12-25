@@ -916,6 +916,64 @@ async def sync_ttt_screens(bot: Bot, game: TicTacToeGame):
         game.broadcast_msgs = remaining_bcast
 
 
+_ttt_open_push_ts: Dict[tuple[str, int], float] = {}
+_TTT_OPEN_PUSH_COOLDOWN_SEC = 60.0
+_TTT_OPEN_PUSH_MAX_KEYS = 500
+
+
+def _spawn_ttt_open_push(
+    bot: Any,
+    board_id: str,
+    challenger_id: int,
+    game_id: str,
+    bet: int,
+    reply_markup: Any,
+) -> None:
+    """Schedules a throttled DM push for an open Tic-Tac-Toe lobby with inline Accept button."""
+    try:
+        now_m = time.monotonic()
+        key = (board_id, challenger_id)
+        last = _ttt_open_push_ts.get(key, 0.0)
+        if last > 0 and (now_m - last) < _TTT_OPEN_PUSH_COOLDOWN_SEC:
+            return
+        if len(_ttt_open_push_ts) >= _TTT_OPEN_PUSH_MAX_KEYS:
+            cutoff = now_m - _TTT_OPEN_PUSH_COOLDOWN_SEC
+            for stale_k in [k for k, ts in _ttt_open_push_ts.items() if ts <= cutoff]:
+                _ttt_open_push_ts.pop(stale_k, None)
+            if len(_ttt_open_push_ts) >= _TTT_OPEN_PUSH_MAX_KEYS:
+                oldest_k = min(_ttt_open_push_ts, key=_ttt_open_push_ts.get)
+                _ttt_open_push_ts.pop(oldest_k, None)
+        _ttt_open_push_ts[key] = now_m
+
+        import inspect as _inspect
+        import event_push_engine
+        push_fn = getattr(event_push_engine, "broadcast_event_push", None) or getattr(event_push_engine, "push_event_to_board", None)
+        if push_fn is None:
+            return
+        push_kwargs: Dict[str, Any] = {
+            "bot": bot,
+            "board_id": board_id,
+            "event_type": "ttt_open",
+            "headline": "❌⭕ ОТКРЫТЫЙ ВЫЗОВ В КРЕСТИКИ-НОЛИКИ!",
+            "body_lines": [
+                f"👤 Аноним <b>[{get_anon_id(challenger_id)}]</b> ждёт соперника!",
+                f"💰 Ставка: <code>{bet:,} ₪</code>",
+                "",
+                "<i>Кто первый нажмёт — тот и соперник. Победитель забирает куш!</i>",
+            ],
+            "exclude_uid": challenger_id,
+        }
+        sig_params = _inspect.signature(push_fn).parameters
+        accepts_var_kw = any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+        if accepts_var_kw or "reply_markup" in sig_params:
+            push_kwargs["reply_markup"] = reply_markup
+        if accepts_var_kw or "start_payload" in sig_params:
+            push_kwargs["start_payload"] = f"ttt_{game_id}"
+        spawn_task(push_fn(**push_kwargs), name=f"ttt_push_open_{game_id}")
+    except Exception:
+        pass
+
+
 # ============================================================================
 # BOARD ANNOUNCEMENT ENGINE (process_new_post)
 # ============================================================================
@@ -1797,6 +1855,15 @@ async def cmd_ttt(message: Message, board_id: Optional[str] = None, stream: str 
         except Exception:
             pass
     spawn_task(_do_broadcast(), name=f"ttt_bcast_{game.game_id}")
+    if target_user_id is None:
+        _spawn_ttt_open_push(
+            bot=message.bot,
+            board_id=board_id,
+            challenger_id=user_id,
+            game_id=game.game_id,
+            bet=bet,
+            reply_markup=kb,
+        )
 
     try:
         await message.delete()
@@ -1963,6 +2030,15 @@ async def cb_ttt_create(callback: CallbackQuery, board_id: Optional[str] = None)
         except Exception:
             pass
     spawn_task(_do_broadcast(), name=f"ttt_bcast_cb_{game.game_id}")
+    if target_user_id is None:
+        _spawn_ttt_open_push(
+            bot=callback.bot,
+            board_id=board_id,
+            challenger_id=user_id,
+            game_id=game.game_id,
+            bet=bet,
+            reply_markup=kb,
+        )
 
     await safe_callback_answer(callback, "⚔️ Вызов выставлен на доску!")
 

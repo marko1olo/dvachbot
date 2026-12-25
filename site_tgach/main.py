@@ -3174,7 +3174,7 @@ app.mount(
     name="static",
 )
 templates = Jinja2Templates(directory=os.path.join(site_root, "templates"))
-templates.env.globals["static_version"] = "10.8"
+templates.env.globals["static_version"] = "10.9"
 app.state.templates = templates
 
 from site_tgach.stats_api import router as stats_v2_router
@@ -3705,6 +3705,20 @@ async def custom_404_handler(request: Request, exc):
     is_bot = should_trap_bot(path, user_agent=user_agent)
 
     if is_bot:
+        # Loopback probes (local QA/healthchecks) must never slow-ban the tunnel or poison trap registries
+        _norm_ip = str(client_ip or "").strip().lower()
+        if _norm_ip.startswith("[") and _norm_ip.endswith("]"):
+            _norm_ip = _norm_ip[1:-1]
+        _is_loopback = _norm_ip in ("127.0.0.1", "::1", "localhost")
+        if not _is_loopback and _norm_ip:
+            try:
+                import ipaddress as _ipaddress
+                _is_loopback = _ipaddress.ip_address(_norm_ip).is_loopback
+            except ValueError:
+                _is_loopback = False
+        if _is_loopback:
+            return Response(status_code=404)
+
         BOT_VIOLATIONS[client_ip] += 1
 
         # АВТО-ЗАХВАТ: Регистрация в реестре троллинга на 24 часа

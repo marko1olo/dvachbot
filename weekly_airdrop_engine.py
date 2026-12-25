@@ -26,13 +26,29 @@ MSK = timezone(timedelta(hours=3))
 
 # Конфигурация экономики аирдропа
 MIN_WEEKLY_POOL = 200_000.0      # Минимальный гарантированный фонд недели в шекелях
-MAX_WEEKLY_POOL = 2_500_000.0    # Разумный верхний кап пула недели (защита от чрезмерного опустошения)
+MAX_WEEKLY_POOL = 2_500_000.0    # Разумный верхний кап базового пула недели (защита от опустошения)
 ABU_FUND_SHARE_RATE = 0.06       # Динамическая доля из Казны Яхты Абу (6%, диапазон 5-8%)
 POST_BONUS_RATE = 30.0           # Дополнительно шекелей в пул за каждый пост недели (~500k при 10k постов)
 MIN_POSTS_REQUIRED = 3           # Минимальный порог постов за неделю для участия
 POWER_EXPONENT = 0.65            # Сублинейный коэффициент сглаживания (Diminishing returns)
 MAX_USER_SHARE = 0.15            # Максимум 15% пула в одни руки
 WEEKLY_INTERVAL_SECONDS = 7 * 86400  # 7 суток между регулярными рассылками (раз в неделю)
+
+SURPLUS_DIVIDEND_THRESHOLD = 20_000_000.0   # Порог профицита казны для бонус-дивиденда
+WEEKLY_SURPLUS_DIVIDEND_RATE = 0.01         # +1% от профицита сверх 20M ₪ в неделю
+WEEKLY_SURPLUS_DIVIDEND_CAP = 1_500_000.0   # Жёсткий кап бонус-пула в неделю
+
+
+def calculate_weekly_surplus_dividend(abu_fund_total: float) -> float:
+    """
+    Возвращает недельный бонус-дивиденд из профицита Фонда Абу сверх 20M ₪.
+    При казне <= 20M ₪ всегда возвращает 0.0 (защита малого фонда и совместимость).
+    """
+    if abu_fund_total <= SURPLUS_DIVIDEND_THRESHOLD:
+        return 0.0
+    surplus = float(abu_fund_total) - SURPLUS_DIVIDEND_THRESHOLD
+    raw_bonus = round(surplus * WEEKLY_SURPLUS_DIVIDEND_RATE, 2)
+    return max(0.0, min(raw_bonus, WEEKLY_SURPLUS_DIVIDEND_CAP))
 
 
 def get_seconds_until_next_weekly_run(last_run_ts: float, now_ts: float) -> tuple[datetime, float]:
@@ -105,7 +121,11 @@ async def fetch_weekly_contributors(db, days: int = 7, min_posts: int = MIN_POST
     return results
 
 
-def calculate_weekly_pool(total_posts_week: int, abu_fund_total: float = 0.0) -> float:
+def calculate_weekly_pool(
+    total_posts_week: int,
+    abu_fund_total: float = 0.0,
+    include_surplus_dividend: bool = False,
+) -> float:
     """
     Рассчитывает суммарный размер недельного пула шекелей:
     - Базовый фонд динамически масштабируется от Казны Яхты Абу (ABU_FUND_SHARE_RATE = 6%, в диапазоне 5-8%).
@@ -113,11 +133,14 @@ def calculate_weekly_pool(total_posts_week: int, abu_fund_total: float = 0.0) ->
     - Гарантирует минимальный порог MIN_WEEKLY_POOL = 200_000 ₪.
     - Ограничен разумным капом MAX_WEEKLY_POOL = 2_500_000 ₪, чтобы фонд возвращал шекели анонам,
       замедляя рост казны Абу, но не опустошая её залпом.
+    - При include_surplus_dividend=True добавляет ограниченный бонус-дивиденд профицита (> 20M ₪).
     """
     post_bonus = max(0, total_posts_week) * POST_BONUS_RATE
     fund_component = max(0.0, abu_fund_total) * ABU_FUND_SHARE_RATE if abu_fund_total > 0 else 0.0
     raw_pool = max(MIN_WEEKLY_POOL, fund_component) + post_bonus
     pool = min(raw_pool, MAX_WEEKLY_POOL)
+    if include_surplus_dividend:
+        pool += calculate_weekly_surplus_dividend(abu_fund_total)
     return round(pool, 2)
 
 
@@ -461,7 +484,8 @@ def format_airdrop_board_announcement(
     total_recipients: int,
     total_posts_week: int,
     top_allocations: list[dict],
-    remaining_fund: float = 0.0
+    remaining_fund: float = 0.0,
+    surplus_bonus: float = 0.0,
 ) -> str:
     """Формирует черный ебанутый пост для тредов /b/ и /thread/ с анонимными хешами."""
     from common.anon_identity import get_anon_id
@@ -470,8 +494,10 @@ def format_airdrop_board_announcement(
         tmpl["title"] + "\n",
         tmpl["intro"].format(total_posts_week=total_posts_week) + "\n",
         f"🏦 <b>Общий фонд распила:</b> <code>{int(total_pool):,} ₪</code>",
-        f"👥 <b>Награждено стахановцев:</b> <code>{total_recipients}</code>",
     ]
+    if surplus_bonus > 0:
+        lines.append(f"💰 <b>Бонус-дивиденд казны:</b> <code>+{int(surplus_bonus):,} ₪</code>")
+    lines.append(f"👥 <b>Награждено стахановцев:</b> <code>{total_recipients}</code>")
     if remaining_fund > 0:
         lines.append(f"🛥️ <b>Казна Яхты Абу:</b> оплачено из казны, остаток: <code>{int(remaining_fund):,} ₪</code>\n")
     else:
@@ -548,9 +574,12 @@ async def execute_weekly_airdrop(db, bots: dict[str, Bot]) -> dict:
         logger.warning("Weekly airdrop skipped: Abu Yacht Fund is empty (0 ₪).")
         return {"status": "skipped", "reason": "abu_fund_empty"}
 
-    total_pool = calculate_weekly_pool(total_posts_week, abu_fund_total=current_fund)
+    base_pool = calculate_weekly_pool(total_posts_week, abu_fund_total=current_fund)
+    surplus_bonus = calculate_weekly_surplus_dividend(current_fund)
+    total_pool = round(base_pool + surplus_bonus, 2)
     if total_pool > current_fund:
         total_pool = round(current_fund * 0.5, 2)
+        surplus_bonus = max(0.0, round(total_pool - base_pool, 2))
 
     if total_pool < len(contributors):
         logger.warning(f"Weekly airdrop skipped: pool ({total_pool:.0f} ₪) too low for {len(contributors)} contributors.")
@@ -574,12 +603,17 @@ async def execute_weekly_airdrop(db, bots: dict[str, Bot]) -> dict:
                     continue
                 try:
                     await add_user_global_balance(db, uid, "b", float(payout))
+                    tx_desc = (
+                        f"Еженедельный аирдроп за {item['posts_count']} постов (вкл. бонус-дивиденд казны)"
+                        if surplus_bonus > 0
+                        else f"Еженедельный аирдроп за {item['posts_count']} постов"
+                    )
                     await record_user_transaction(
                         db=db,
                         user_id=uid,
                         amount=float(payout),
                         category="airdrop",
-                        description=f"Еженедельный аирдроп за {item['posts_count']} постов"
+                        description=tx_desc
                     )
                     credited_count += 1
                     total_credited += payout
@@ -601,7 +635,10 @@ async def execute_weekly_airdrop(db, bots: dict[str, Bot]) -> dict:
             else:
                 remaining_fund = await get_abu_fund_total(db)
 
-    logger.info(f"🛥️ [AIRDROP] Из Казны Яхты Абу списано {total_credited:,} ₪. Остаток в казне: {remaining_fund:,.2f} ₪")
+    logger.info(
+        f"🛥️ [AIRDROP] Из Казны Яхты Абу списано {total_credited:,} ₪ "
+        f"(бонус-дивиденд: {int(surplus_bonus):,} ₪). Остаток в казне: {remaining_fund:,.2f} ₪"
+    )
     logger.info(f"✅ [AIRDROP] Успешно начислено {total_credited:,} ₪ ({credited_count} получателей).")
 
     if total_credited <= 0 or credited_count == 0:
@@ -612,6 +649,7 @@ async def execute_weekly_airdrop(db, bots: dict[str, Bot]) -> dict:
             "total_pool": 0,
             "recipients_count": 0,
             "total_posts": total_posts_week,
+            "surplus_bonus": 0,
         }
 
     # 4. Публикация общего анонса в треды /b/ и /thread/ (ЧТО ДОЙДЕТ ВСЕМ АНОНАМ)
@@ -620,7 +658,8 @@ async def execute_weekly_airdrop(db, bots: dict[str, Bot]) -> dict:
         total_recipients=credited_count,
         total_posts_week=total_posts_week,
         top_allocations=allocations,
-        remaining_fund=remaining_fund
+        remaining_fund=remaining_fund,
+        surplus_bonus=surplus_bonus,
     )
     content = {
         "type": "text",
@@ -741,6 +780,7 @@ async def execute_weekly_airdrop(db, bots: dict[str, Bot]) -> dict:
         "total_pool": total_credited,
         "recipients_count": credited_count,
         "total_posts": total_posts_week,
+        "surplus_bonus": int(surplus_bonus),
     }
 
 

@@ -30,6 +30,48 @@ from wardrobe_engine import CLOTHING_CATALOG
 
 logger = logging.getLogger("market_engine")
 
+MARKET_LISTING_ANNOUNCE_COOLDOWN_SEC = 600.0
+_last_market_listing_announce_ts: float = 0.0
+
+
+async def maybe_announce_market_listing(
+    bot: Any,
+    board_id: str,
+    item_name: str,
+    price: float,
+    stream: str = "ru",
+    now_ts: Optional[float] = None,
+) -> bool:
+    """Emits a throttled (10m global cooldown) 1-line announcement via process_new_post."""
+    global _last_market_listing_announce_ts
+    if bot is None:
+        return False
+    clean_name = str(item_name or "").replace("\r", " ").replace("\n", " ").strip()[:80]
+    if not clean_name:
+        return False
+    now = float(now_ts) if now_ts is not None else time.time()
+    if _last_market_listing_announce_ts > 0 and (now - _last_market_listing_announce_ts) < MARKET_LISTING_ANNOUNCE_COOLDOWN_SEC:
+        return False
+    _last_market_listing_announce_ts = now
+    try:
+        from post_processor import process_new_post
+        from shared_state import NewPostParams
+        safe_name = html.escape(clean_name)
+        text = f"🛒 На Барахолке новый лот: <b>{safe_name}</b> за <code>{float(price):,.0f} ₪</code> — /market"
+        await process_new_post(NewPostParams(
+            bot_instance=bot,
+            board_id=board_id or "b",
+            user_id=0,
+            content={"type": "text", "text": text, "is_system_message": True, "archive_allowed": True},
+            reply_to_post=None,
+            is_shadow_muted=False,
+            stream=stream,
+        ))
+        return True
+    except Exception as e:
+        logger.warning(f"[market_engine] Listing announcement failed: {e}")
+        return False
+
 
 class _MarketTxAbort(Exception):
     """Sentinel raised inside db_transaction to guarantee rollback on business-rule/rowcount failure."""
@@ -1715,6 +1757,14 @@ async def cmd_sell(message: types.Message, board_id: str | None = None, stream: 
             [InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main")],
         ])
         await message.answer(resp, reply_markup=kb, parse_mode="HTML")
+        try:
+            from common.task_manager import spawn_task
+            spawn_task(
+                maybe_announce_market_listing(message.bot, b_id, item_name, price, stream=stream),
+                name="market_lot_announce",
+            )
+        except Exception:
+            pass
         return
 
     # Интерактивный режим: /sell без параметров
@@ -2360,6 +2410,14 @@ async def cb_market_do_sell(callback: types.CallbackQuery, board_id: str | None 
             [InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main")],
         ])
         await _render_market_view(callback, text, kb, category="market")
+        try:
+            from common.task_manager import spawn_task
+            spawn_task(
+                maybe_announce_market_listing(callback.bot, b_id, item_name, price),
+                name="market_lot_announce_cb",
+            )
+        except Exception:
+            pass
         await safe_callback_answer(callback, "✅ Лот успешно выставлен!", show_alert=False)
     finally:
         await safe_callback_answer(callback)

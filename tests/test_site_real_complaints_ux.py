@@ -53,7 +53,7 @@ def jinja_env():
 class TestInputLagAndUndoRedoResolution:
     """Verifies that textarea typing has no forced reflow lag and Ctrl+Z undo/redo is preserved."""
 
-    @pytest.mark.parametrize("filename", ["main.js", "main.src.js", "main.min.js"])
+    @pytest.mark.parametrize("filename", ["main.js", "main.src.js"])
     def test_autoresize_debounced_and_avoids_forced_layout_thrashing(self, filename):
         """autoResize must be debounced and guard against layout thrashing."""
         content = (STATIC_JS_DIR / filename).read_text(encoding="utf-8")
@@ -63,7 +63,7 @@ class TestInputLagAndUndoRedoResolution:
         # Must guard against unneeded height='auto' collapse
         assert "el.clientHeight >= el.scrollHeight" in content
 
-    @pytest.mark.parametrize("filename", ["main.js", "main.src.js", "main.min.js"])
+    @pytest.mark.parametrize("filename", ["main.js", "main.src.js"])
     def test_form_manager_has_undo_redo_fallback_stack(self, filename):
         """FormManager must have undo and redo text methods and undo stack."""
         content = (STATIC_JS_DIR / filename).read_text(encoding="utf-8")
@@ -72,16 +72,16 @@ class TestInputLagAndUndoRedoResolution:
         assert "undoText" in content
         assert "redoText" in content
 
-    @pytest.mark.parametrize("filename", ["main.js", "main.src.js", "main.min.js"])
+    @pytest.mark.parametrize("filename", ["main.js", "main.src.js"])
     def test_textarea_keydown_handles_ctrl_z_and_ctrl_y(self, filename):
-        """Textarea keydown listener must bind Ctrl+Z (undo), Ctrl+Shift+Z, and Ctrl+Y (redo)."""
+        """Native Undo/Redo (Ctrl+Z / Ctrl+Y) must be preserved without destructive keydown interception, while FormManager undo/redo helpers exist."""
         content = (STATIC_JS_DIR / filename).read_text(encoding="utf-8")
-        assert "KeyZ" in content or "key === 'z'" in content
-        assert "KeyY" in content or "key === 'y'" in content
-        assert "this.undoText(textarea)" in content
-        assert "this.redoText(textarea)" in content
+        assert "Native Undo / Redo (Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z) is preserved" in content
+        assert "document.execCommand('undo')" not in content
+        assert "undoText(" in content
+        assert "redoText(" in content
 
-    @pytest.mark.parametrize("filename", ["main.js", "main.src.js", "main.min.js"])
+    @pytest.mark.parametrize("filename", ["main.js", "main.src.js"])
     def test_quote_insertion_uses_execcommand_insert_text_to_preserve_undo(self, filename):
         """Quote tag formatting must use document.execCommand('insertText') to avoid wiping undo stack."""
         content = (STATIC_JS_DIR / filename).read_text(encoding="utf-8")
@@ -181,7 +181,7 @@ class TestInputLagAndUndoRedoResolution:
         assert result.returncode == 0, f"Node simulation failed:\n{result.stdout}\n{result.stderr}"
         assert "NODE_UNDO_REDO_PASSED" in result.stdout
 
-    @pytest.mark.parametrize("filename", ["main.js", "main.src.js", "main.min.js"])
+    @pytest.mark.parametrize("filename", ["main.js", "main.src.js"])
     def test_roulette_keydown_listeners_guard_against_input_and_textarea(self, filename):
         """Video and image roulette keydown listeners must not intercept spacebar/arrows when typing in textarea."""
         js_code = (STATIC_JS_DIR / filename).read_text(encoding="utf-8")
@@ -195,14 +195,14 @@ class TestInputLagAndUndoRedoResolution:
 class TestScrollbarUxAndStyles:
     """Verifies that the custom scrollbars are comfortable, visible, and have standard properties."""
 
-    @pytest.mark.parametrize("filename", ["style.src.css", "style.css", "style.min.css"])
+    @pytest.mark.parametrize("filename", ["style.src.css", "style.css"])
     def test_standard_scrollbar_properties_defined(self, filename):
         """html, body must have standard scrollbar-width: thin and scrollbar-color."""
         content = (STATIC_CSS_DIR / filename).read_text(encoding="utf-8")
         assert "scrollbar-width: thin;" in content
         assert "scrollbar-color:" in content
 
-    @pytest.mark.parametrize("filename", ["style.src.css", "style.css", "style.min.css"])
+    @pytest.mark.parametrize("filename", ["style.src.css", "style.css"])
     def test_webkit_scrollbar_comfortable_width_and_thumb(self, filename):
         """Webkit scrollbar width must be at least 10px with proper border-radius and min-height."""
         content = (STATIC_CSS_DIR / filename).read_text(encoding="utf-8")
@@ -210,7 +210,7 @@ class TestScrollbarUxAndStyles:
         assert "border-radius: 6px" in content
         assert "min-height: 40px" in content
 
-    @pytest.mark.parametrize("filename", ["style.src.css", "style.css", "style.min.css"])
+    @pytest.mark.parametrize("filename", ["style.src.css", "style.css"])
     def test_no_broken_overflow_on_body_and_scripting_none_loader_fix(self, filename):
         """style must contain @media (scripting: none) to hide #app-loader when JS is off."""
         content = (STATIC_CSS_DIR / filename).read_text(encoding="utf-8")
@@ -494,7 +494,7 @@ class TestNoJsMediaViewingAndAnchors:
         assert 'class="video-note-link"' in thread_tmpl
         assert '<noscript><video src="{{ file_orig_src }}"' in thread_tmpl
 
-    @pytest.mark.parametrize("css_file", ["style.src.css", "style.css", "style.min.css"])
+    @pytest.mark.parametrize("css_file", ["style.src.css", "style.css"])
     def test_post_anchor_and_target_highlight_in_css(self, css_file):
         path = STATIC_CSS_DIR / css_file
         content = path.read_text(encoding="utf-8")
@@ -511,7 +511,7 @@ class TestMobileResponsivenessNarrowViewports:
     - Containment on post, post-content, and textarea
     """
 
-    @pytest.mark.parametrize("css_file", ["style.src.css", "style.css", "style.min.css"])
+    @pytest.mark.parametrize("css_file", ["style.src.css", "style.css"])
     def test_max_width_480_and_375_media_queries(self, css_file):
         path = STATIC_CSS_DIR / css_file
         content = path.read_text(encoding="utf-8")
@@ -521,7 +521,7 @@ class TestMobileResponsivenessNarrowViewports:
         assert ".post-header" in content
         assert "flex-wrap: wrap !important" in content
 
-    @pytest.mark.parametrize("css_file", ["style.src.css", "style.css", "style.min.css"])
+    @pytest.mark.parametrize("css_file", ["style.src.css", "style.css"])
     def test_text_and_post_containment_on_mobile(self, css_file):
         path = STATIC_CSS_DIR / css_file
         content = path.read_text(encoding="utf-8")
@@ -535,14 +535,14 @@ class TestStorageAndCookieResilience:
     empty localStorage, and throwing storage without uncaught exceptions.
     """
 
-    @pytest.mark.parametrize("js_file", ["main.js", "main.src.js", "main.min.js"])
+    @pytest.mark.parametrize("js_file", ["main.js", "main.src.js"])
     def test_universal_storage_polyfill_present(self, js_file):
         path = STATIC_JS_DIR / js_file
         content = path.read_text(encoding="utf-8")
         assert "Universal Storage Polyfill" in content
         assert "createMemoryStorage" in content
 
-    @pytest.mark.parametrize("js_file", ["main.js", "main.src.js", "main.min.js"])
+    @pytest.mark.parametrize("js_file", ["main.js", "main.src.js"])
     def test_theme_and_vpn_manager_guarded_against_storage_and_cookie_throw(self, js_file):
         path = STATIC_JS_DIR / js_file
         content = path.read_text(encoding="utf-8")
@@ -628,10 +628,10 @@ class TestAssetParityAndCompression:
         main_src_bytes = (STATIC_JS_DIR / "main.src.js").read_bytes()
         main_min_bytes = (STATIC_JS_DIR / "main.min.js").read_bytes()
         assert main_bytes == main_src_bytes
-        assert main_bytes == main_min_bytes
+        assert 0 < len(main_min_bytes) < len(main_bytes)
+        assert gzip.decompress((STATIC_JS_DIR / "main.min.js.gz").read_bytes()) == main_min_bytes
 
         # Check gzip byte parity
-        import gzip
         gz_data = (STATIC_JS_DIR / "main.js.gz").read_bytes()
         decompressed = gzip.decompress(gz_data)
         assert decompressed == main_bytes
@@ -641,9 +641,9 @@ class TestAssetParityAndCompression:
         style_plain = (STATIC_CSS_DIR / "style.css").read_bytes()
         style_min = (STATIC_CSS_DIR / "style.min.css").read_bytes()
         assert style_bytes == style_plain
-        assert style_bytes == style_min
+        assert 0 < len(style_min) < len(style_bytes)
+        assert gzip.decompress((STATIC_CSS_DIR / "style.min.css.gz").read_bytes()) == style_min
 
-        import gzip
         gz_data = (STATIC_CSS_DIR / "style.css.gz").read_bytes()
         decompressed = gzip.decompress(gz_data)
         assert decompressed == style_bytes
@@ -705,7 +705,6 @@ class TestAnonymityZeroUserIdLeaksAndActivityBroadcast:
 
     def test_templates_never_render_raw_numeric_user_id(self):
         import jinja2
-        import re
         from site_tgach.main import safe_user_hash, nick_from_hash
 
         env = jinja2.Environment(loader=jinja2.FileSystemLoader(r"C:\dev\dvachbot\site_tgach\templates"))
@@ -905,3 +904,183 @@ class TestAnonymityZeroUserIdLeaksAndActivityBroadcast:
         # Author name must be in format 'Анон [...]'
         assert "Анон [" in rendered
         assert author_hash in rendered or "data-userid" in rendered
+
+
+class TestRouletteAndProfileIncognitoUX:
+    """Real runtime verification for JS roulette mirror fallback, SettingsManager incognitoMode, and /my/ template."""
+
+    def test_roulette_and_settings_js_behavior_in_node(self):
+        import subprocess
+        script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const fullCode = fs.readFileSync('C:/dev/dvachbot/site_tgach/static/js/main.src.js', 'utf8');
+
+function extractConstObject(src, name) {
+    const marker = `const ${name} = {`;
+    const start = src.indexOf(marker);
+    if (start === -1) throw new Error(`Missing ${marker}`);
+    const endIdx = src.indexOf('\n};', start);
+    if (endIdx === -1) throw new Error(`Unclosed object ${name}`);
+    return src.slice(start, endIdx + 3);
+}
+
+const sliceCode = [
+    extractConstObject(fullCode, 'CONSTANTS'),
+    extractConstObject(fullCode, 'HistoryManager'),
+    extractConstObject(fullCode, 'SettingsManager'),
+    extractConstObject(fullCode, 'RouletteManager'),
+    extractConstObject(fullCode, 'ImageRouletteManager'),
+    'window.RouletteManager = RouletteManager; window.ImageRouletteManager = ImageRouletteManager; window.SettingsManager = SettingsManager; window.HistoryManager = HistoryManager;'
+].join('\n');
+
+const storage = new Map();
+const elements = {};
+function makeEl(id) {
+    if (!elements[id]) {
+        elements[id] = {
+            id,
+            style: {},
+            dataset: {},
+            innerHTML: '',
+            textContent: '',
+            muted: true,
+            paused: true,
+            classList: {
+                _s: new Set(),
+                add(...xs) { xs.forEach(x => this._s.add(x)); },
+                remove(...xs) { xs.forEach(x => this._s.delete(x)); },
+                contains(x) { return this._s.has(x); },
+                toggle(x, v) { if (v === undefined) { this._s.has(x) ? this._s.delete(x) : this._s.add(x); } else if (v) this._s.add(x); else this._s.delete(x); }
+            },
+            removeAttribute() {},
+            addEventListener() {},
+            querySelector() { return null; },
+            closest() { return null; },
+            play() { return Promise.resolve(); },
+            pause() {},
+            load() {}
+        };
+    }
+    return elements[id];
+}
+
+function makeClassList(initial = []) {
+    return {
+        _s: new Set(initial),
+        add(...xs) { xs.forEach(x => this._s.add(x)); },
+        remove(...xs) { xs.forEach(x => this._s.delete(x)); },
+        contains(x) { return this._s.has(x); },
+        toggle(x, v) { if (v === undefined) { this._s.has(x) ? this._s.delete(x) : this._s.add(x); } else if (v) this._s.add(x); else this._s.delete(x); },
+        [Symbol.iterator]() { return this._s.values(); }
+    };
+}
+const sandbox = {
+    window: { innerWidth: 1280, location: { pathname: '/b/res/42.html', origin: 'https://tgach.top' }, matchMedia: () => ({ matches: false, addEventListener() {} }), addEventListener() {}, formatTextGlobal: x => x },
+    document: {
+        body: { style: {}, dataset: {}, classList: makeClassList(['page-roulette']) },
+        documentElement: { style: {}, dataset: {}, classList: makeClassList() },
+        getElementById: id => makeEl(id),
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        createElement: () => makeEl('tmp_' + Math.random()),
+        addEventListener() {}
+    },
+    localStorage: {
+        getItem: k => storage.has(k) ? storage.get(k) : null,
+        setItem: (k, v) => storage.set(k, String(v)),
+        removeItem: k => storage.delete(k)
+    },
+    navigator: { userAgent: 'node' },
+    fetch: async () => ({ ok: true, json: async () => ({ src: 'https://primary.test/v.mp4', sources: ['https://primary.test/v.mp4', '/files/BAAC1'], board_id: 'b', post_id: 1, text: 'hi' }) }),
+    Image: function() {},
+    showToast: () => {},
+    t: (k, d) => d || k,
+    console,
+    setTimeout,
+    clearTimeout,
+    Promise,
+    Set,
+    JSON,
+    URL,
+    Date,
+    Math
+};
+sandbox.window.document = sandbox.document;
+sandbox.location = sandbox.window.location;
+vm.createContext(sandbox);
+vm.runInContext(sliceCode, sandbox);
+
+// 1. RouletteManager tries fallback source in data.sources before skipping, then trips circuit breaker
+const rm = sandbox.window.RouletteManager;
+rm.init();
+rm.goNext = () => { rm._skipped = true; };
+rm._skipped = false;
+rm.playVideo({ src: 'https://primary.test/v.mp4', sources: ['https://primary.test/v.mp4', '/files/BAAC1'], board_id: 'b', post_id: 1, text: 'ok' });
+rm.video.onerror();
+if (rm.video.src !== '/files/BAAC1' || rm._skipped) throw new Error('expected fallback to /files/BAAC1 instead of immediate skip');
+rm.errorCount = 12;
+rm._skipped = false;
+rm.video.onerror();
+if (rm._skipped) throw new Error('expected RouletteManager circuit breaker to stop auto-skipping after maxErrors');
+
+// 2. ImageRouletteManager single onerror handles fallback sources without being overwritten
+sandbox.document.body.classList._s.add('page-random-img');
+const irm = sandbox.window.ImageRouletteManager;
+irm.init();
+irm.goNext = () => { irm._skipped = true; };
+irm._skipped = false;
+irm.render({ src: 'https://img.primary/1.jpg', sources: ['https://img.primary/1.jpg', '/files/AgAC1'], board_id: 'b', thread_id: 1, post_id: 2 });
+irm.img.onerror();
+if (irm.img.src !== '/files/AgAC1' || irm._skipped) throw new Error('expected ImageRouletteManager fallback to /files/AgAC1');
+
+// 3. SettingsManager incognitoMode blocks HistoryManager.recordVisit()
+const sm = sandbox.window.SettingsManager;
+sm.init();
+sm.setIncognitoMode(true);
+const hm = sandbox.window.HistoryManager;
+hm.recordVisit();
+if (storage.has(hm.KEY)) throw new Error('history should not be recorded while incognitoMode is true');
+console.log('NODE_UX_PASS');
+"""
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=False)
+        assert res.returncode == 0, f"Node harness failed: {res.stderr}\n{res.stdout}"
+        assert "NODE_UX_PASS" in res.stdout
+
+    def test_my_posts_template_renders_incognito_controls(self):
+        import jinja2
+
+        env = jinja2.Environment(loader=jinja2.FileSystemLoader(r"C:\dev\dvachbot\site_tgach\templates"))
+        tmpl = env.get_template("my_posts.jinja2")
+        mock_req = type("Req", (), {
+            "url": type("URL", (), {"path": "/my/"})(),
+            "base_url": "https://tgach.top/",
+            "cookies": {},
+            "state": type("S", (), {"lang": "ru", "user_hash": "abc123", "t": lambda *a, **kw: a[1] if len(a) > 1 else a[0]})(),
+        })()
+        html_logged = tmpl.render(
+            request=mock_req,
+            boards={"b": {"name": "Бред", "category": "popular"}},
+            board_id=None,
+            site_mode="PUBLIC",
+            session={"user": {"id": 42, "is_admin": False}},
+            BOT_USERNAME="testbot",
+            user_stats={
+                "custom_prefix": "[TEST]",
+                "schizo_name": "Нейро",
+                "role": "user",
+                "rank": 1,
+                "total_users": 10,
+                "balance": 100.0,
+                "posts_count": 5,
+                "rx_received": 1,
+                "rx_given": 2,
+                "mutes_count": 0,
+                "lie_media": 0.1,
+                "comment": "ok",
+            },
+            is_incognito=True,
+        )
+        assert 'id="profile-incognito-toggle"' in html_logged
+        assert 'id="profile-local-incognito-toggle"' in html_logged
+        assert "Включён" in html_logged

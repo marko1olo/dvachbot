@@ -359,17 +359,22 @@ def test_templates_and_static_bundles_security_and_sync():
     assert 'replace(\'\\"\', \'\\\\\\"\')' not in thread_html
 
     js_src = (ROOT / "site_tgach/static/js/main.src.js").read_bytes()
-    for name in ("main.js", "main.min.js"):
-        assert (ROOT / "site_tgach/static/js" / name).read_bytes() == js_src
-        assert gzip.decompress((ROOT / "site_tgach/static/js" / f"{name}.gz").read_bytes()) == js_src
+    assert (ROOT / "site_tgach/static/js/main.js").read_bytes() == js_src
+    assert gzip.decompress((ROOT / "site_tgach/static/js/main.js.gz").read_bytes()) == js_src
+    js_min = (ROOT / "site_tgach/static/js/main.min.js").read_bytes()
+    assert len(js_min) < len(js_src)
+    assert gzip.decompress((ROOT / "site_tgach/static/js/main.min.js.gz").read_bytes()) == js_min
 
     css_src = (ROOT / "site_tgach/static/css/style.src.css").read_bytes()
     assert b"2147483648" not in css_src
-    for name in ("style.css", "style.min.css"):
-        assert (ROOT / "site_tgach/static/css" / name).read_bytes() == css_src
-        assert gzip.decompress((ROOT / "site_tgach/static/css" / f"{name}.gz").read_bytes()) == css_src
+    assert (ROOT / "site_tgach/static/css/style.css").read_bytes() == css_src
+    assert gzip.decompress((ROOT / "site_tgach/static/css/style.css.gz").read_bytes()) == css_src
+    css_min = (ROOT / "site_tgach/static/css/style.min.css").read_bytes()
+    assert len(css_min) < len(css_src)
+    assert b"2147483648" not in css_min
+    assert gzip.decompress((ROOT / "site_tgach/static/css/style.min.css.gz").read_bytes()) == css_min
 
-    assert site_main.templates.env.globals["static_version"] == "10.8"
+    assert site_main.templates.env.globals["static_version"] == "10.9"
 
 
 @pytest.mark.asyncio

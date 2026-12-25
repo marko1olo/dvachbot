@@ -808,10 +808,231 @@ def render_progress_bar(current: int, target: int = DEFAULT_YACHT_TARGET, length
     bar = "█" * filled + "░" * unfilled
     return f"[{bar}] {pct * 100:.2f}%"
 
+def _format_eta_ru(seconds: Optional[float]) -> str:
+    """Форматирует оставшееся время до следующего аирдропа."""
+    if seconds is None:
+        return "по расписанию"
+    if seconds <= 0:
+        return "скоро"
+    if seconds < 3600:
+        return f"~{max(1, int(round(seconds / 60)))} мин."
+    if seconds < 86400:
+        return f"~{seconds / 3600:.1f} ч."
+    days = int(seconds // 86400)
+    hours = int((seconds % 86400) // 3600)
+    return f"{days} д. {hours} ч." if hours > 0 else f"{days} д."
+
+
+def _compute_surplus_dividend_preview(current_fund: int) -> Tuple[int, int, float]:
+    """Возвращает (daily_bonus, weekly_bonus, threshold) из конфигов аирдроп-движков."""
+    threshold = 20_000_000.0
+    daily_bonus = 0
+    weekly_bonus = 0
+    try:
+        from daily_abu_airdrop_engine import (
+            SURPLUS_DIVIDEND_THRESHOLD,
+            calculate_daily_surplus_dividend,
+        )
+        threshold = float(SURPLUS_DIVIDEND_THRESHOLD)
+        daily_bonus = int(calculate_daily_surplus_dividend(float(current_fund)))
+    except Exception:
+        pass
+    try:
+        from weekly_airdrop_engine import calculate_weekly_surplus_dividend
+        weekly_bonus = int(round(calculate_weekly_surplus_dividend(float(current_fund))))
+    except Exception:
+        pass
+    return daily_bonus, weekly_bonus, threshold
+
+
+async def fetch_abu_fund_transparency(
+    db,
+    current_fund: float,
+    now_ts: Optional[float] = None,
+) -> dict:
+    """
+    Собирает read-only сводку прозрачности Фонда Абу за последние 7 дней:
+    - реальные притоки/выплаты из UserTransactions (если таблица есть и не пуста);
+    - таймеры ближайших ежедневного и еженедельного аирдропов из GlobalStats;
+    - ожидаемые пулы выплат с учётом бонус-дивиденда профицита.
+    Безопасна на пустой или тестовой БД с отсутствующими таблицами.
+    """
+    now = time.time() if now_ts is None else float(now_ts)
+    since_ts = int(now - 7 * 86400)
+    fund_val = max(0.0, float(current_fund or 0.0))
+
+    inflows = {
+        "taxes": 0,
+        "wealth": 0,
+        "fines": 0,
+        "shop_market": 0,
+    }
+    outflows = {
+        "daily_airdrop": 0,
+        "weekly_airdrop": 0,
+        "newbie_grant": 0,
+        "digest_reward": 0,
+    }
+    has_tx_data = False
+    last_daily_run = 0.0
+    last_weekly_run = 0.0
+    weekly_posts_count = 0
+
+    try:
+        from common.db_pool import db_lock
+        lock_owned = getattr(db_lock, "is_owned_by_current_task", lambda: False)()
+    except Exception:
+        db_lock = None
+        lock_owned = True
+
+    async def _run_queries() -> None:
+        nonlocal has_tx_data, last_daily_run, last_weekly_run, weekly_posts_count
+        # 1. Агрегаты UserTransactions за 7 дней (только реальные проводки, без выдуманных чисел)
+        try:
+            tx_query = """
+                SELECT category,
+                       COALESCE(SUM(CASE WHEN amount < 0 THEN -amount ELSE 0 END), 0) AS debits,
+                       COALESCE(SUM(CASE WHEN amount > 0 THEN amount ELSE 0 END), 0) AS credits
+                FROM UserTransactions
+                WHERE timestamp >= ?
+                GROUP BY category
+            """
+            async with db.execute(tx_query, (since_ts,)) as cur:
+                rows = await cur.fetchall()
+            auction_debits = 0.0
+            auction_refunds = 0.0
+            for cat, debits, credits in rows:
+                c = str(cat or "").lower().strip()
+                deb = float(debits or 0.0)
+                cred = float(credits or 0.0)
+                if c == "tax":
+                    inflows["taxes"] += int(round(deb))
+                elif c in ("bank_wealth_tax", "bank_haircut"):
+                    inflows["wealth"] += int(round(deb))
+                elif c in ("fine", "confiscation", "fake_ksiva_fine", "bail", "bribe", "bribe_cop", "pickpocket_penalty", "repair"):
+                    inflows["fines"] += int(round(deb))
+                elif c in ("shop", "market", "darknet_buy"):
+                    inflows["shop_market"] += int(round(deb))
+                elif c == "auction":
+                    auction_debits += deb
+                elif c == "auction_refund":
+                    auction_refunds += cred
+                elif c == "daily_airdrop":
+                    outflows["daily_airdrop"] += int(round(cred))
+                elif c == "airdrop":
+                    outflows["weekly_airdrop"] += int(round(cred))
+                elif c == "newbie_grant":
+                    outflows["newbie_grant"] += int(round(cred))
+                elif c == "daily_digest_reward":
+                    outflows["digest_reward"] += int(round(cred))
+            net_auction = max(0, int(round(auction_debits - auction_refunds)))
+            inflows["shop_market"] += net_auction
+            has_tx_data = any(v > 0 for v in inflows.values()) or any(v > 0 for v in outflows.values())
+        except Exception:
+            has_tx_data = False
+
+        # 2. Метки последних запусков аирдропов
+        try:
+            async with db.execute(
+                "SELECT key, value FROM GlobalStats WHERE key IN ('last_daily_airdrop_run', 'last_weekly_airdrop_run')"
+            ) as cur:
+                gs_rows = await cur.fetchall()
+            for key, val in gs_rows:
+                if not val:
+                    continue
+                try:
+                    ts_val = float(val)
+                except (TypeError, ValueError):
+                    continue
+                if key == "last_daily_airdrop_run":
+                    last_daily_run = ts_val
+                elif key == "last_weekly_airdrop_run":
+                    last_weekly_run = ts_val
+        except Exception:
+            pass
+
+        # 3. Число постов за 7 дней для оценки недельного пула
+        try:
+            async with db.execute(
+                "SELECT COUNT(*) FROM Posts WHERE timestamp >= ? AND author_id > 0 AND IFNULL(is_shadow, 0) = 0",
+                (now - 7 * 86400.0,),
+            ) as cur:
+                p_row = await cur.fetchone()
+                weekly_posts_count = int(p_row[0] or 0) if p_row else 0
+        except Exception:
+            weekly_posts_count = 0
+
+    if db is not None:
+        if lock_owned or db_lock is None:
+            await _run_queries()
+        else:
+            async with db_lock:
+                await _run_queries()
+
+    daily_eta_sec: Optional[float] = None
+    weekly_eta_sec: Optional[float] = None
+    daily_base_avg = 133_000
+    daily_surplus_bonus = 0
+    weekly_base_pool = 200_000
+    weekly_surplus_bonus = 0
+    surplus_threshold = 20_000_000.0
+
+    try:
+        from daily_abu_airdrop_engine import (
+            DAILY_INTERVAL_SECONDS,
+            DAILY_PRIZE_MAX,
+            DAILY_PRIZE_MIN,
+            DAILY_WINNER_COUNT_MAX,
+            DAILY_WINNER_COUNT_MIN,
+            SURPLUS_DIVIDEND_THRESHOLD,
+            calculate_daily_surplus_dividend,
+        )
+        surplus_threshold = float(SURPLUS_DIVIDEND_THRESHOLD)
+        daily_base_avg = int(
+            round(((DAILY_WINNER_COUNT_MIN + DAILY_WINNER_COUNT_MAX) / 2.0) * ((DAILY_PRIZE_MIN + DAILY_PRIZE_MAX) / 2.0))
+        )
+        daily_surplus_bonus = int(calculate_daily_surplus_dividend(fund_val))
+        if last_daily_run > 0:
+            daily_eta_sec = max(0.0, (last_daily_run + DAILY_INTERVAL_SECONDS) - now)
+    except Exception:
+        pass
+
+    try:
+        from weekly_airdrop_engine import (
+            WEEKLY_INTERVAL_SECONDS,
+            calculate_weekly_pool,
+            calculate_weekly_surplus_dividend,
+        )
+        weekly_base_pool = int(round(calculate_weekly_pool(weekly_posts_count, abu_fund_total=fund_val)))
+        weekly_surplus_bonus = int(round(calculate_weekly_surplus_dividend(fund_val)))
+        if last_weekly_run > 0:
+            weekly_eta_sec = max(0.0, (last_weekly_run + WEEKLY_INTERVAL_SECONDS) - now)
+    except Exception:
+        pass
+
+    daily_expected_pool = min(int(fund_val), daily_base_avg + daily_surplus_bonus) if fund_val > 0 else 0
+    weekly_expected_pool = min(int(fund_val), weekly_base_pool + weekly_surplus_bonus) if fund_val > 0 else 0
+
+    return {
+        "has_tx_data": has_tx_data,
+        "inflows": inflows,
+        "outflows": outflows,
+        "weekly_posts_count": weekly_posts_count,
+        "daily_eta_sec": daily_eta_sec,
+        "weekly_eta_sec": weekly_eta_sec,
+        "daily_expected_pool": daily_expected_pool,
+        "weekly_expected_pool": weekly_expected_pool,
+        "daily_surplus_bonus": daily_surplus_bonus,
+        "weekly_surplus_bonus": weekly_surplus_bonus,
+        "surplus_threshold": int(surplus_threshold),
+    }
+
+
 def format_abu_fund_dashboard(
     current_fund: int,
     target_fund: int = DEFAULT_YACHT_TARGET,
-    recent_donors: Optional[List[Tuple[str, int]]] = None
+    recent_donors: Optional[List[Tuple[str, int]]] = None,
+    breakdown: Optional[dict] = None,
 ) -> str:
     tier = get_yacht_tier(current_fund)
     progress_bar = render_progress_bar(current_fund, target_fund, length=12)
@@ -833,6 +1054,64 @@ def format_abu_fund_dashboard(
         for name, amt in recent_donors[:4]:
             donors_section += f"  • <b>{name}</b> внес(ла) <code>-{amt:,} ₪</code>\n"
 
+    # Прозрачность: притоки/выплаты за 7 дн. + график возвратов + бонус-дивиденд казны
+    transparency_lines: List[str] = []
+    if breakdown and breakdown.get("has_tx_data"):
+        inflows = breakdown.get("inflows") or {}
+        outflows = breakdown.get("outflows") or {}
+
+        inflow_items = [
+            ("Налоги", int(inflows.get("taxes", 0))),
+            ("Богатство и вклады", int(inflows.get("wealth", 0))),
+            ("Штрафы и конфискат", int(inflows.get("fines", 0))),
+            ("Магазин/Рынок/Аукцион", int(inflows.get("shop_market", 0))),
+        ]
+        inflow_nonzero = [(lbl, val) for lbl, val in inflow_items if val > 0]
+        if inflow_nonzero:
+            transparency_lines.append("<b>📥 Притоки за 7 дн. (обороты/списания):</b>")
+            for idx, (lbl, val) in enumerate(inflow_nonzero):
+                branch = "└" if idx == len(inflow_nonzero) - 1 else "├"
+                transparency_lines.append(f"  {branch} {lbl}: <code>{val:,} ₪</code>")
+
+        outflow_items = [
+            ("Ежедневный аирдроп", int(outflows.get("daily_airdrop", 0))),
+            ("Еженедельный аирдроп", int(outflows.get("weekly_airdrop", 0))),
+            ("Гранты ньюфагам", int(outflows.get("newbie_grant", 0))),
+            ("Премии дайджеста (отд.)", int(outflows.get("digest_reward", 0))),
+        ]
+        outflow_nonzero = [(lbl, val) for lbl, val in outflow_items if val > 0]
+        if outflow_nonzero:
+            transparency_lines.append("<b>📤 Выплаты анонам за 7 дн.:</b>")
+            for idx, (lbl, val) in enumerate(outflow_nonzero):
+                branch = "└" if idx == len(outflow_nonzero) - 1 else "├"
+                transparency_lines.append(f"  {branch} {lbl}: <code>{val:,} ₪</code>")
+
+        transparency_lines.append("<i>*(по UserTransactions; рейк казино и комиссии переводов идут в казну частично напрямую)*</i>")
+
+    # Расписание ближайших аирдропов и бонус-дивиденд профицита
+    if breakdown:
+        daily_bonus = int(breakdown.get("daily_surplus_bonus", 0))
+        weekly_bonus = int(breakdown.get("weekly_surplus_bonus", 0))
+        threshold_m = int(round(float(breakdown.get("surplus_threshold", 20_000_000)) / 1_000_000))
+        daily_eta = _format_eta_ru(breakdown.get("daily_eta_sec"))
+        weekly_eta = _format_eta_ru(breakdown.get("weekly_eta_sec"))
+        daily_pool = int(breakdown.get("daily_expected_pool", 0))
+        weekly_pool = int(breakdown.get("weekly_expected_pool", 0))
+        transparency_lines.append("<b>🔄 График ближайших возвратов:</b>")
+        transparency_lines.append(f"  ├ Ежедневный аирдроп: {daily_eta} (пул ~<code>{daily_pool:,} ₪</code>)")
+        transparency_lines.append(f"  └ Еженедельный аирдроп: {weekly_eta} (пул ~<code>{weekly_pool:,} ₪</code>)")
+    else:
+        daily_bonus, weekly_bonus, threshold = _compute_surplus_dividend_preview(current_fund)
+        threshold_m = int(round(threshold / 1_000_000))
+
+    if daily_bonus > 0 or weekly_bonus > 0:
+        transparency_lines.append(
+            f"💰 <b>Бонус-дивиденд казны</b> (профицит &gt; {threshold_m}M ₪): "
+            f"<code>+{daily_bonus:,} ₪/сут.</code> · <code>+{weekly_bonus:,} ₪/нед.</code>"
+        )
+
+    transparency_section = ("\n" + "\n".join(transparency_lines) + "\n") if transparency_lines else ""
+
     card = (
         f"🛥️ <b>ОФШОРНЫЙ ФОНД ЯХТЫ АБУ (ЦЕЛЬ: 1 МИЛЛИАРД ₪)</b> 🛥️\n"
         f"<i>«Постинг бесплатный, но яхта и космическая станция сами себя не купят»</i>\n\n"
@@ -846,8 +1125,9 @@ def format_abu_fund_dashboard(
         f"{features_str}\n\n"
         f"💬 <b>Слово Падишаха:</b>\n"
         f"<i>{tier.abu_speech}</i>\n"
+        f"{transparency_section}"
         f"{donors_section}\n"
-        f"⚖️ <i>Казна пополняется налогами на сверхприбыль, заносы и рейдом казино.</i>"
+        f"⚖️ <i>Казна — не чёрная дыра: сборы возвращаются активным анонам через аирдропы, гранты и бонус-дивиденд.</i>"
     )
     return card
 

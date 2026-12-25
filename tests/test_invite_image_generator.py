@@ -10,7 +10,7 @@ def test_styles_registry():
 
     expected_styles = [
         "CYBER_BOARD",
-        "DEMOTIVATOR_2CH",
+        "DEMOTIVATOR_TGACH",
         "CYBER_PLAQUE",
         "VAPOR_NEON",
         "BREAKING_NEWS",
@@ -114,13 +114,29 @@ def test_all_16_styles_rendering_with_image():
         assert img.size == (800, 800)
 
 def test_get_random_auto_invite_content():
-    """Verify get_random_auto_invite_content returns valid slogan and formatted text."""
+    """Verify get_random_auto_invite_content returns valid slogan and formatted caption deterministically."""
+    import re
+    from unittest.mock import patch
+
+    expected_captions = {
+        t.replace("@dvach_chatbot", "@test_bot").replace("@tgchan_chatbot", "@test_bot")
+        for t in iig.AUTO_POST_COMPANION_TEXTS
+    }
+    for template in iig.AUTO_POST_COMPANION_TEXTS:
+        assert isinstance(template, str) and len(template) > 20
+        assert not re.search(r"2ch|двач", template, re.IGNORECASE)
+
     slogan, caption = iig.get_random_auto_invite_content("b", "@test_bot")
-    assert isinstance(slogan, dict)
-    assert "headline" in slogan
-    assert isinstance(caption, str)
-    assert len(caption) > 20
-    assert "@" in caption or "QR" in caption or "Тгач" in caption or "тгач" in caption or "доск" in caption or "код" in caption
+    assert slogan in iig.IMAGE_SLOGANS
+    assert "headline" in slogan and slogan["headline"]
+    assert caption in expected_captions
+
+    handle_template = next(t for t in iig.AUTO_POST_COMPANION_TEXTS if "@dvach_chatbot" in t)
+    with patch.object(iig.random, "choice", side_effect=[iig.IMAGE_SLOGANS[0], handle_template]):
+        sub_slogan, sub_caption = iig.get_random_auto_invite_content("b", "@custom_test_bot")
+    assert sub_slogan == iig.IMAGE_SLOGANS[0]
+    assert "@custom_test_bot" in sub_caption
+    assert "@dvach_chatbot" not in sub_caption
 
 def test_render_custom_demotivator():
     """Verify custom demotivator renders properly."""

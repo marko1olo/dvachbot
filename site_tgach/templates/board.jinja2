@@ -178,24 +178,24 @@
 
                 <form action="/search" method="get" class="search-form compact-search" style="margin-left: 10px;">
                     <input type="text" name="query" placeholder="Поиск..." value="{{ request.query_params.get('query', '') }}" style="padding: 4px 8px; font-size: 0.9em;">
-                    <button type="submit" style="padding: 4px 8px;"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="16" height="16" style="vertical-align: middle;"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg></button>
+                    <button type="submit" aria-label="Поиск" style="padding: 4px 8px;"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="16" height="16" style="vertical-align: middle;"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg></button>
                 </form>
             </div>
             <div class="header-group-right">
                 <div class="user-actions">
                     {% if session.user and session.user.is_admin %}
-                        <a href="/admin" class="header-btn admin-btn" title="Админ-панель">👮‍♂️</a>
+                        <a href="/admin" class="header-btn admin-btn" title="Админ-панель" aria-label="Админ-панель">👮‍♂️</a>
                     {% endif %}
-                    <a href="#" id="bottle-notification-btn" class="header-btn" style="display: none; position: relative;">
+                    <a href="#" id="bottle-notification-btn" class="header-btn" style="display: none; position: relative;" aria-label="Личные сообщения">
                         ✉️<span id="bottle-count"></span>
                     </a>
-                    <a href="#" id="favourites-btn" class="header-btn" title="{{ request.state.t('fav_title') }}">⭐</a>
-                    <button id="settings-btn" class="header-btn" title="{{ request.state.t('settings_btn_title') }}">⚙️</button>
-                    <button id="theme-toggle" class="theme-toggle-btn" title="{{ request.state.t('theme_btn_title') }}">🌙</button>
+                    <a href="#" id="favourites-btn" class="header-btn" title="{{ request.state.t('fav_title') }}" aria-label="{{ request.state.t('fav_title') }}">⭐</a>
+                    <button id="settings-btn" class="header-btn" title="{{ request.state.t('settings_btn_title') }}" aria-label="{{ request.state.t('settings_btn_title') }}">⚙️</button>
+                    <button id="theme-toggle" class="theme-toggle-btn" title="{{ request.state.t('theme_btn_title') }}" aria-label="{{ request.state.t('theme_btn_title') }}">🌙</button>
                     {% if session.user %}
                         <a href="/auth/logout" class="logout-link">{{ request.state.t('logout_btn') }}</a>
                     {% else %}
-                        <a href="/login" class="header-btn" title="{{ request.state.t('login_btn') }}">🔑</a>
+                        <a href="/login" class="header-btn" title="{{ request.state.t('login_btn') }}" aria-label="{{ request.state.t('login_btn') }}">🔑</a>
                     {% endif %}
                 </div>
             </div>
@@ -345,11 +345,11 @@
                                 <span>{% if post.is_archived %} 🔒{% endif %}</span>
                                 <span class="ts-recalc" data-ts="{{ post.timestamp }}">{{ post.timestamp | format_timestamp }}</span>
                                 {% if post.content.sage %}<span class="sage-indicator">SAGE</span>{% endif %}
-                                <a href="#" class="favourite-btn" data-thread-id="{{ post.id }}" title="{{ request.state.t('fav_title') }}">⭐</a>
+                                <a href="#" class="favourite-btn" data-thread-id="{{ post.id }}" title="{{ request.state.t('fav_title') }}" aria-label="{{ request.state.t('fav_title') }}">⭐</a>
                                 <a href="/{{ board_id }}/res/{{ post.id }}.html" class="post-header-link">{{ request.state.t('btn_goto_thread', '[ В тред ]') }}</a>
                                 <div class="post-actions">
                                     <a href="#" class="post-header-link action-report" data-post-num="{{ post.id }}" title="{{ request.state.t('action_report') }}">{{ request.state.t('action_report') }}</a>
-                                    <button class="action-menu-trigger" 
+                                    <button class="action-menu-trigger" aria-label="Меню действий поста" 
                                         data-post-num="{{ post.id }}" 
                                         data-board-id="{{ board_id }}" 
                                         data-thread-id="{{ post.id }}"
@@ -514,7 +514,7 @@
                                     <span class="ts-recalc" data-ts="{{ reply.timestamp }}">{{ reply.timestamp | format_timestamp }}</span>
                                     <div class="post-actions">
                                         <a href="#" class="post-header-link action-report" data-post-num="{{ reply.id }}" title="{{ request.state.t('action_report') }}">{{ request.state.t('action_report') }}</a>
-                                        <button class="action-menu-trigger" 
+                                        <button class="action-menu-trigger" aria-label="Меню действий поста" 
                                             data-post-num="{{ reply.id }}" 
                                             data-board-id="{{ board_id }}" 
                                             data-thread-id="{{ post.id }}"
@@ -1019,21 +1019,21 @@
                 </div>
             </form>
         </div>
-        <nav class="mobile-bottom-nav">
-            <a href="/" class="mobile-nav-item">
-                <span class="mobile-nav-icon">🏠</span>
+        <nav class="mobile-bottom-nav" aria-label="Мобильная навигация">
+            <a href="/" class="mobile-nav-item" aria-label="{{ request.state.t('mobile_home') }}">
+                <span class="mobile-nav-icon" aria-hidden="true">🏠</span>
                 <span>{{ request.state.t('mobile_home') }}</span>
             </a>
-            <button onclick="window.manualRefresh();" class="mobile-nav-item" id="mobile-refresh-btn">
-                <span class="mobile-nav-icon">🔄</span>
+            <button type="button" onclick="window.manualRefresh();" class="mobile-nav-item" id="mobile-refresh-btn" aria-label="{{ request.state.t('mobile_refresh') }}">
+                <span class="mobile-nav-icon" aria-hidden="true">🔄</span>
                 <span>{{ request.state.t('mobile_refresh') }}</span>
             </button>
-            <button onclick="window.scrollTo(0, document.body.scrollHeight)" class="mobile-nav-item">
-                <span class="mobile-nav-icon">⬇️</span>
+            <button type="button" onclick="window.scrollTo(0, document.body.scrollHeight)" class="mobile-nav-item" aria-label="{{ request.state.t('mobile_down') }}">
+                <span class="mobile-nav-icon" aria-hidden="true">⬇️</span>
                 <span>{{ request.state.t('mobile_down') }}</span>
             </button>
-            <button onclick="window.scrollTo(0, 0)" class="mobile-nav-item">
-                <span class="mobile-nav-icon">⬆️</span>
+            <button type="button" onclick="window.scrollTo(0, 0)" class="mobile-nav-item" aria-label="{{ request.state.t('mobile_up') }}">
+                <span class="mobile-nav-icon" aria-hidden="true">⬆️</span>
                 <span>{{ request.state.t('mobile_up') }}</span>
             </button>
         </nav>

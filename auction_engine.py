@@ -383,12 +383,79 @@ auction_router = Router(name="auction_router")
 _ACTIVE_RAIDS: Dict[str, Dict[str, Any]] = {}
 _raid_lock = asyncio.Lock()
 
+RAID_PROLETARIAN_MAX_WEALTH = 25_000.0
+RAID_MIN_POSTS = 25
+RAID_DEFAULT_CREW = 5
+RAID_SMALL_BOARD_CREW = 3
+RAID_SMALL_BOARD_ELIGIBLE_THRESHOLD = 15
+
+
+async def get_required_raid_crew(db, board_id: Optional[str] = None) -> int:
+    """
+    Returns required crew size for /raid_oligarch lobbies:
+    3 when fewer than 15 eligible active proletarians exist, else 5.
+    """
+    try:
+        has_bank = False
+        async with db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='BankDeposits'") as tc:
+            has_bank = bool(await tc.fetchone())
+
+        if has_bank:
+            query = """
+                WITH u_agg AS (
+                    SELECT
+                        user_id,
+                        COALESCE(SUM(balance), 0.0) AS wallet_bal,
+                        COALESCE(SUM(posts_count), 0) AS total_posts,
+                        MAX(COALESCE(is_isolated, 0)) AS is_iso
+                    FROM Users
+                    WHERE user_id > 0
+                    GROUP BY user_id
+                ),
+                b_agg AS (
+                    SELECT user_id, COALESCE(SUM(principal + accrued_interest), 0.0) AS bank_bal
+                    FROM BankDeposits
+                    WHERE status = 'active'
+                    GROUP BY user_id
+                )
+                SELECT COUNT(*)
+                FROM u_agg u
+                LEFT JOIN b_agg b ON u.user_id = b.user_id
+                WHERE u.is_iso = 0
+                  AND u.total_posts >= ?
+                  AND (u.wallet_bal + COALESCE(b.bank_bal, 0.0)) < ?
+            """
+        else:
+            query = """
+                WITH u_agg AS (
+                    SELECT
+                        user_id,
+                        COALESCE(SUM(balance), 0.0) AS wallet_bal,
+                        COALESCE(SUM(posts_count), 0) AS total_posts,
+                        MAX(COALESCE(is_isolated, 0)) AS is_iso
+                    FROM Users
+                    WHERE user_id > 0
+                    GROUP BY user_id
+                )
+                SELECT COUNT(*)
+                FROM u_agg u
+                WHERE u.is_iso = 0
+                  AND u.total_posts >= ?
+                  AND u.wallet_bal < ?
+            """
+        async with db.execute(query, (RAID_MIN_POSTS, RAID_PROLETARIAN_MAX_WEALTH)) as cur:
+            row = await cur.fetchone()
+            eligible_cnt = int(row[0] or 0) if row else RAID_SMALL_BOARD_ELIGIBLE_THRESHOLD
+        return RAID_SMALL_BOARD_CREW if eligible_cnt < RAID_SMALL_BOARD_ELIGIBLE_THRESHOLD else RAID_DEFAULT_CREW
+    except Exception:
+        return RAID_DEFAULT_CREW
+
 
 async def check_raid_proletarian(db, user_id: int) -> Tuple[bool, str]:
     """
     Checks whether a user qualifies as a proletarian raider:
     1. Not isolated (is_isolated == 0)
-    2. Total wealth (wallet + active bank deposits) < 5,000 ₪
+    2. Total wealth (wallet + active bank deposits) < 25,000 ₪
     3. Posts >= 25 (Users.posts_count or Posts author count)
     """
     try:
@@ -431,13 +498,13 @@ async def check_raid_proletarian(db, user_id: int) -> Tuple[bool, str]:
         except Exception:
             pass
 
-    if total_wealth >= 5000 or posts < 25:
+    if total_wealth >= RAID_PROLETARIAN_MAX_WEALTH or posts < RAID_MIN_POSTS:
         reasons = []
-        if total_wealth >= 5000:
-            reasons.append(f"баланс {total_wealth:,.0f} ₪ ≥ 5,000 ₪")
-        if posts < 25:
-            reasons.append(f"постов {posts} < 25")
-        return False, f"Требуется: баланс < 5,000 ₪ и ≥ 25 постов ({', '.join(reasons)})."
+        if total_wealth >= RAID_PROLETARIAN_MAX_WEALTH:
+            reasons.append(f"баланс {total_wealth:,.0f} ₪ ≥ {RAID_PROLETARIAN_MAX_WEALTH:,.0f} ₪")
+        if posts < RAID_MIN_POSTS:
+            reasons.append(f"постов {posts} < {RAID_MIN_POSTS}")
+        return False, f"Требуется: баланс < {RAID_PROLETARIAN_MAX_WEALTH:,.0f} ₪ и ≥ {RAID_MIN_POSTS} постов ({', '.join(reasons)})."
 
     return True, ""
 
@@ -968,6 +1035,8 @@ async def cmd_raid_oligarch(message: types.Message, board_id: str | None = None,
         await message.reply(f"❌ <b>Ты не можешь объявить рейд ОБЭП!</b>\n{html.escape(str(reason))}", parse_mode="HTML")
         return
 
+    required_crew = await get_required_raid_crew(db, board_id)
+
     # Check active raid in this chat and create lobby atomically under _raid_lock
     now_ts = time.time()
     raid_id = uuid.uuid4().hex[:8]
@@ -975,7 +1044,8 @@ async def cmd_raid_oligarch(message: types.Message, board_id: str | None = None,
         for r_id, r_info in list(_ACTIVE_RAIDS.items()):
             if r_info.get("chat_id") == message.chat.id and (now_ts - r_info.get("created_at", 0) < 600):
                 cnt = len(r_info.get("voters", []))
-                await message.reply(f"⚠️ В этом чате уже идет сбор рабочего рейда ОБЭП ({cnt}/5)! Присоединяйся к нему по кнопке выше.")
+                req_c = int(r_info.get("required_crew", RAID_DEFAULT_CREW))
+                await message.reply(f"⚠️ В этом чате уже идет сбор рабочего рейда ОБЭП ({cnt}/{req_c})! Присоединяйся к нему по кнопке выше.")
                 return
 
         # Interactive Raid Lobby
@@ -985,10 +1055,11 @@ async def cmd_raid_oligarch(message: types.Message, board_id: str | None = None,
             "board_id": board_id,
             "created_at": now_ts,
             "chat_id": message.chat.id,
+            "required_crew": required_crew,
         }
 
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🚩 Вступить в рейд ОБЭП (1/5)", callback_data=f"raid_join_{raid_id}")]
+        [InlineKeyboardButton(text=f"🚩 Вступить в рейд ОБЭП (1/{required_crew})", callback_data=f"raid_join_{raid_id}")]
     ])
 
     from common.anon_identity import generate_anon_name
@@ -996,15 +1067,16 @@ async def cmd_raid_oligarch(message: types.Message, board_id: str | None = None,
     await message.reply(
         f"☭ <b>ОБЪЯВЛЕН НАРОДНЫЙ РЕЙД ОБЭП (/raid_oligarch)!</b>\n\n"
         f"🎯 <b>Цель:</b> {tgt_str}\n"
-        f"Требования к работягам: баланс &lt; 5,000 ₪ и &gt;= 25 постов.\n"
+        f"Требования к работягам: баланс &lt; {RAID_PROLETARIAN_MAX_WEALTH:,.0f} ₪ и &gt;= {RAID_MIN_POSTS} постов.\n"
         f"Добыча: 10% капитала цели (макс 1,000,000 ₪).\n"
-        f"70% сжигается в Фонд Яхты Абу, 30% делится поровну между 5 участниками!\n\n"
-        f"Собрано пролетариев: <b>1/5</b>",
+        f"70% сжигается в Фонд Яхты Абу, 30% делится поровну между {required_crew} участниками!\n\n"
+        f"Собрано пролетариев: <b>1/{required_crew}</b>",
         reply_markup=kb
     )
 
     # Пуш-уведомление о начале рейда активным юзерам доски
     try:
+        import inspect as _inspect
         from event_push_engine import push_raid_oligarch
         from common.anon_identity import get_anon_id
         from common.database import get_user_global_balance as _get_bal
@@ -1014,14 +1086,21 @@ async def cmd_raid_oligarch(message: types.Message, board_id: str | None = None,
             oligarch_bal = int(await _get_bal(db_push, target_id))
         oligarch_anon = get_anon_id(target_id) if target_id else "???"
         potential_loot = min(int(oligarch_bal * 0.10 * 0.30), 60000)
-        spawn_task(push_raid_oligarch(
-            bot=message.bot,
-            board_id=board_id,
-            oligarch_anon_id=oligarch_anon,
-            oligarch_balance=oligarch_bal,
-            potential_loot=potential_loot,
-            exclude_uid=user_id,
-        ))
+        _push_kwargs = {
+            "bot": message.bot,
+            "board_id": board_id,
+            "oligarch_anon_id": oligarch_anon,
+            "oligarch_balance": oligarch_bal,
+            "potential_loot": potential_loot,
+            "exclude_uid": user_id,
+        }
+        _sig_params = _inspect.signature(push_raid_oligarch).parameters
+        _accepts_var_kw = any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in _sig_params.values())
+        if _accepts_var_kw or "reply_markup" in _sig_params:
+            _push_kwargs["reply_markup"] = kb
+        if _accepts_var_kw or "start_payload" in _sig_params:
+            _push_kwargs["start_payload"] = f"raid_{raid_id}"
+        spawn_task(push_raid_oligarch(**_push_kwargs), name=f"raid_push_{raid_id}")
     except Exception:
         pass
 
@@ -1056,8 +1135,9 @@ async def cb_raid_join(callback: types.CallbackQuery):
                 answered = True
                 return
 
+            required_crew = int(raid.get("required_crew", RAID_DEFAULT_CREW))
             if user_id in raid["voters"]:
-                await safe_callback_answer(callback, f"⚠️ Ты уже в строю! Собрано: {len(raid['voters'])}/5", show_alert=True)
+                await safe_callback_answer(callback, f"⚠️ Ты уже в строю! Собрано: {len(raid['voters'])}/{required_crew}", show_alert=True)
                 answered = True
                 return
 
@@ -1074,24 +1154,25 @@ async def cb_raid_join(callback: types.CallbackQuery):
                 answered = True
                 return
             raid = _ACTIVE_RAIDS[raid_id]
+            required_crew = int(raid.get("required_crew", RAID_DEFAULT_CREW))
             if raid.get("target_id") and user_id == raid["target_id"]:
                 await safe_callback_answer(callback, "❌ Олигарх не может участвовать в рейде против самого себя!", show_alert=True)
                 answered = True
                 return
             if user_id in raid["voters"]:
-                await safe_callback_answer(callback, f"⚠️ Ты уже в строю! Собрано: {len(raid['voters'])}/5", show_alert=True)
+                await safe_callback_answer(callback, f"⚠️ Ты уже в строю! Собрано: {len(raid['voters'])}/{required_crew}", show_alert=True)
                 answered = True
                 return
             raid["voters"].append(user_id)
             cnt = len(raid["voters"])
             should_execute = False
-            if cnt >= 5:
+            if cnt >= required_crew:
                 _ACTIVE_RAIDS.pop(raid_id, None)
                 should_execute = True
 
         if not should_execute:
             kb = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text=f"🚩 Вступить в рейд ОБЭП ({cnt}/5)", callback_data=f"raid_join_{raid_id}")],
+                [InlineKeyboardButton(text=f"🚩 Вступить в рейд ОБЭП ({cnt}/{required_crew})", callback_data=f"raid_join_{raid_id}")],
                 [
                     InlineKeyboardButton(text="◀️ Назад в Банк", callback_data="bank_main_hub"),
                     InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main"),
@@ -1102,10 +1183,10 @@ async def cb_raid_join(callback: types.CallbackQuery):
             new_text = (
                 f"☭ <b>ОБЪЯВЛЕН НАРОДНЫЙ РЕЙД ОБЭП (/raid_oligarch)!</b>\n\n"
                 f"🎯 <b>Цель:</b> {tgt_str}\n"
-                f"Требования к работягам: баланс &lt; 5,000 ₪ и &gt;= 25 постов.\n"
+                f"Требования к работягам: баланс &lt; {RAID_PROLETARIAN_MAX_WEALTH:,.0f} ₪ и &gt;= {RAID_MIN_POSTS} постов.\n"
                 f"Добыча: 10% капитала цели (макс 1,000,000 ₪).\n"
-                f"70% сжигается в Фонд Яхты Абу, 30% делится поровну между 5 участниками!\n\n"
-                f"Собрано пролетариев: <b>{cnt}/5</b>"
+                f"70% сжигается в Фонд Яхты Абу, 30% делится поровну между {required_crew} участниками!\n\n"
+                f"Собрано пролетариев: <b>{cnt}/{required_crew}</b>"
             )
             try:
                 if callback.message:
@@ -1120,12 +1201,19 @@ async def cb_raid_join(callback: types.CallbackQuery):
                 except Exception:
                     pass
 
-            await safe_callback_answer(callback, f"🚩 Ты вступил в рейд ОБЭП! ({cnt}/5)")
+            await safe_callback_answer(callback, f"🚩 Ты вступил в рейд ОБЭП! ({cnt}/{required_crew})")
             answered = True
             return
 
-        # 5 voters gathered! Execute raid!
-        res = await execute_oligarch_raid(db, raid["voters"], raid["target_id"], raid["board_id"])
+        # Required crew gathered! Execute raid matching lobby threshold/crew!
+        res = await execute_oligarch_raid(
+            db,
+            raid["voters"],
+            raid["target_id"],
+            raid["board_id"],
+            max_voter_wealth=RAID_PROLETARIAN_MAX_WEALTH,
+            min_crew=required_crew,
+        )
 
         if not res.get("ok"):
             err_msg = html.escape(str(res.get('error', 'Ошибка')))

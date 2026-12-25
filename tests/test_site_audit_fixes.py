@@ -389,11 +389,15 @@ console.log('NODE_LINK_REWRITER_OK');
             raw = src_path.read_bytes()
             assert not raw.startswith(b"\xef\xbb\xbf"), f"BOM found in {src_path}"
             src_sha = hashlib.sha256(raw).hexdigest()
-            for copy_path in raw_copies:
-                assert hashlib.sha256(copy_path.read_bytes()).hexdigest() == src_sha
+            plain_copy, min_copy = raw_copies
+            assert hashlib.sha256(plain_copy.read_bytes()).hexdigest() == src_sha
+            assert 0 < len(min_copy.read_bytes()) < len(raw)
             for gz_path in gz_copies:
                 decompressed = gzip.decompress(gz_path.read_bytes())
-                assert hashlib.sha256(decompressed).hexdigest() == src_sha
+                expected = plain_copy.read_bytes() if gz_path.name == f"{plain_copy.name}.gz" else min_copy.read_bytes()
+                assert decompressed == expected
+                if gz_path.name == f"{plain_copy.name}.gz":
+                    assert hashlib.sha256(decompressed).hexdigest() == src_sha
 
     def test_mobile_css_horizontal_board_bar_and_no_global_pointer_coarse(self):
         css = (REPO_ROOT / "site_tgach/static/css/style.src.css").read_text(encoding="utf-8")

@@ -153,14 +153,16 @@ def test_style_css_mobile_header_broken_media_and_desktop_board_labels():
         assert "44px" not in coarse_match.group(1)
 
 
-def test_css_bundles_synced_and_static_version_10_7():
+def test_css_bundles_synced_and_static_version_10_9():
     css_dir = ROOT / "site_tgach/static/css"
     css_src = (css_dir / "style.src.css").read_bytes()
-    for name in ("style.css", "style.min.css"):
-        assert (css_dir / name).read_bytes() == css_src
-        assert gzip.decompress((css_dir / f"{name}.gz").read_bytes()) == css_src
+    assert (css_dir / "style.css").read_bytes() == css_src
+    assert gzip.decompress((css_dir / "style.css.gz").read_bytes()) == css_src
+    css_min = (css_dir / "style.min.css").read_bytes()
+    assert len(css_min) < len(css_src)
+    assert gzip.decompress((css_dir / "style.min.css.gz").read_bytes()) == css_min
 
-    assert site_main.templates.env.globals["static_version"] == "10.8"
+    assert site_main.templates.env.globals["static_version"] == "10.9"
 
 
 @pytest.mark.asyncio

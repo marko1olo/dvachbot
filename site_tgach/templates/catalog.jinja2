@@ -138,16 +138,16 @@
             </div>
             <div class="header-group-right">
                 <div class="user-actions">
-                    <a href="#" id="favourites-btn" class="header-btn" title="{{ request.state.t('fav_title') }}">⭐</a>
-                    <button id="settings-btn" class="header-btn" title="{{ request.state.t('settings_btn_title') }}">⚙️</button>
-                    <button id="theme-toggle" class="theme-toggle-btn" title="{{ request.state.t('theme_btn_title') }}">🌙</button>
+                    <a href="#" id="favourites-btn" class="header-btn" title="{{ request.state.t('fav_title') }}" aria-label="{{ request.state.t('fav_title') }}">⭐</a>
+                    <button id="settings-btn" class="header-btn" title="{{ request.state.t('settings_btn_title') }}" aria-label="{{ request.state.t('settings_btn_title') }}">⚙️</button>
+                    <button id="theme-toggle" class="theme-toggle-btn" title="{{ request.state.t('theme_btn_title') }}" aria-label="{{ request.state.t('theme_btn_title') }}">🌙</button>
                     
                     {% if session.user %}
                         <div class="user-info" style="margin-left: 10px; font-size: 0.9em;">
                             <a href="/auth/logout" class="logout-link">{{ request.state.t('logout_btn') }}</a>
                         </div>
                     {% else %}
-                        <a href="/login" class="header-btn">🔑</a>
+                        <a href="/login" class="header-btn" title="{{ request.state.t('login_btn') }}" aria-label="{{ request.state.t('login_btn') }}">🔑</a>
                     {% endif %}
                 </div>
             </div>
@@ -466,6 +466,24 @@
             </div>
         </form>
     </div>
+    <nav class="mobile-bottom-nav" aria-label="Мобильная навигация">
+        <a href="/" class="mobile-nav-item" aria-label="{{ request.state.t('mobile_home') }}">
+            <span class="mobile-nav-icon" aria-hidden="true">🏠</span>
+            <span>{{ request.state.t('mobile_home') }}</span>
+        </a>
+        <a href="/{{ board_id }}/threads/" class="mobile-nav-item" aria-label="{{ request.state.t('nav_threads') }}">
+            <span class="mobile-nav-icon" aria-hidden="true">🧵</span>
+            <span>{{ request.state.t('nav_threads') }}</span>
+        </a>
+        <button type="button" onclick="window.location.reload()" class="mobile-nav-item" id="mobile-refresh-btn" aria-label="{{ request.state.t('mobile_refresh') }}">
+            <span class="mobile-nav-icon" aria-hidden="true">🔄</span>
+            <span>{{ request.state.t('mobile_refresh') }}</span>
+        </button>
+        <button type="button" onclick="window.scrollTo(0, 0)" class="mobile-nav-item" aria-label="{{ request.state.t('mobile_up') }}">
+            <span class="mobile-nav-icon" aria-hidden="true">⬆️</span>
+            <span>{{ request.state.t('mobile_up') }}</span>
+        </button>
+    </nav>
     <div id="new-posts-indicator" style="display: none;"></div>
     <script src="/static/js/main.min.js?v={{ static_version }}" defer></script>
 </body>

@@ -1809,14 +1809,22 @@ async def cmd_russian_roulette(message: types.Message, board_id: str | None = No
     # Пуш-уведомление об открытом столе рулетки в ЛС (только при открытом вызове)
     if target_id is None:
         try:
+            import inspect as _inspect
             from event_push_engine import push_rr_open
-            spawn_task(push_rr_open(
-                bot=message.bot,
-                board_id=board_id,
-                challenger_anon_id=get_anon_id(user_id),
-                bet=bet,
-                exclude_uid=user_id,
-            ), name=f"rr_push_open_{game_id}")
+            _push_kwargs = {
+                "bot": message.bot,
+                "board_id": board_id,
+                "challenger_anon_id": get_anon_id(user_id),
+                "bet": bet,
+                "exclude_uid": user_id,
+            }
+            _sig_params = _inspect.signature(push_rr_open).parameters
+            _accepts_var_kw = any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in _sig_params.values())
+            if _accepts_var_kw or "reply_markup" in _sig_params:
+                _push_kwargs["reply_markup"] = kb
+            if _accepts_var_kw or "start_payload" in _sig_params:
+                _push_kwargs["start_payload"] = f"rr_{game_id}"
+            spawn_task(push_rr_open(**_push_kwargs), name=f"rr_push_open_{game_id}")
         except Exception:
             pass
 

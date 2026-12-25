@@ -162,7 +162,7 @@ def make_overboard_sample_posts():
 class TestScrollbarAccessibilityAndErgonomics:
     """Verifies comfortable scrollbar width, contrast, touch media query, and absence of blocking rules."""
 
-    @pytest.mark.parametrize("filename", ["style.src.css", "style.css", "style.min.css"])
+    @pytest.mark.parametrize("filename", ["style.src.css", "style.css"])
     def test_scrollbar_width_is_ergonomic_at_least_10_to_12px(self, filename):
         """Scrollbar width must be at least 10-12px for comfortable desktop mouse grabbing."""
         content = (STATIC_CSS_DIR / filename).read_text(encoding="utf-8")
@@ -171,7 +171,7 @@ class TestScrollbarAccessibilityAndErgonomics:
         assert "border-radius: 6px" in content
         assert "min-height: 40px" in content
 
-    @pytest.mark.parametrize("filename", ["style.src.css", "style.css", "style.min.css"])
+    @pytest.mark.parametrize("filename", ["style.src.css", "style.css"])
     def test_scrollbar_contrast_and_hover_effects(self, filename):
         """Scrollbar thumb must have contrast color and hover feedback."""
         content = (STATIC_CSS_DIR / filename).read_text(encoding="utf-8")
@@ -179,7 +179,7 @@ class TestScrollbarAccessibilityAndErgonomics:
         assert "var(--accent-primary" in content
         assert "::-webkit-scrollbar-thumb:hover" in content
 
-    @pytest.mark.parametrize("filename", ["style.src.css", "style.css", "style.min.css"])
+    @pytest.mark.parametrize("filename", ["style.src.css", "style.css"])
     def test_scrollbar_standards_and_touch_devices(self, filename):
         """Standard scrollbar-width properties must be present and coarse pointer must respect native OS scrollbar."""
         content = (STATIC_CSS_DIR / filename).read_text(encoding="utf-8")
