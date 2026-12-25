@@ -670,7 +670,7 @@ async def process_mirror_queue():
                     except Exception as ce:
                         logger.warning(f"⚠️ Periodic MirrorQueue cleanup failed: {ce}")
 
-                from site_tgach.imgbb import IMGBB_API_KEY, _KEY_COOLDOWN, _is_key_available
+                from site_tgach.imgbb import IMGBB_KEY_POOL, _is_key_available
                 from site_tgach.pixhost import _pixhost_backoff_until
                 import time as _time
 
@@ -682,11 +682,10 @@ async def process_mirror_queue():
                     allowed_types.append('0x0')
 
                 all_imgbb_cooled = (
-                    bool(IMGBB_API_KEY) and
-                    all(not _is_key_available(k) for k in _KEY_COOLDOWN.keys() if k in _KEY_COOLDOWN)
-                    and len(_KEY_COOLDOWN) >= 3
+                    bool(IMGBB_KEY_POOL)
+                    and all(not _is_key_available(k) for k in IMGBB_KEY_POOL)
                 )
-                if IMGBB_API_KEY and not all_imgbb_cooled:
+                if IMGBB_KEY_POOL and not all_imgbb_cooled:
                     allowed_types.append('imgbb')
 
                 if os.getenv("FREEIMAGE_API_KEY"):

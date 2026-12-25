@@ -2073,8 +2073,10 @@ class MessageBroadcaster:
                         file_source = BufferedInputFile(current_content["image_bytes"], filename=filename)
                     elif current_content.get("file_path") and isinstance(current_content.get("file_path"), str) and os.path.isfile(current_content["file_path"]):
                         try:
-                            with open(current_content["file_path"], "rb") as f:
-                                disk_bytes = f.read()
+                            def _read_fp(p: str) -> bytes:
+                                with open(p, "rb") as f:
+                                    return f.read()
+                            disk_bytes = await asyncio.to_thread(_read_fp, current_content["file_path"])
                             if disk_bytes:
                                 ext = os.path.splitext(current_content["file_path"])[1].lstrip('.') or ("jpg" if ct == 'photo' else "dat")
                                 if ct == 'photo' and 10_485_760 < len(disk_bytes) <= 52_428_800:
@@ -2863,8 +2865,10 @@ class MessageBroadcaster:
                                     fb = current_content["image_bytes"]
                                 if not fb and current_content.get("file_path") and isinstance(current_content.get("file_path"), str) and os.path.isfile(current_content["file_path"]):
                                     try:
-                                        with open(current_content["file_path"], "rb") as f:
-                                            fb = f.read()
+                                        def _read_fp_fb(p: str) -> bytes:
+                                            with open(p, "rb") as f:
+                                                return f.read()
+                                        fb = await asyncio.to_thread(_read_fp_fb, current_content["file_path"])
                                         if fb:
                                             self._broadcast_downloaded_fb = fb
                                     except Exception as fpe:

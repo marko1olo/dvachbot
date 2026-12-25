@@ -565,6 +565,27 @@ async def award_daily_digest_winners(
                 "UPDATE DailyDigestHistory SET is_published = 1 WHERE digest_date = ?",
                 (stats.digest_date,)
             )
+            try:
+                from common.board_lore import record_lore_event
+                from common.anon_identity import get_anon_id
+                if stats.based_op_id:
+                    record_lore_event(
+                        "b",
+                        "digest_crown",
+                        f"взял корону лучшего поста в дайджесте {stats.digest_date} ({stats.based_op_reactions} реакций)",
+                        anon_label=f"Анон [{get_anon_id(stats.based_op_id)}]",
+                        user_id=stats.based_op_id if stats.based_op_id > 0 else None,
+                    )
+                if stats.sacred_pasta_post_num and stats.sacred_pasta_author_id:
+                    record_lore_event(
+                        "b",
+                        "digest_crown",
+                        f"автор Священной Пасты #{stats.sacred_pasta_post_num} в дайджесте {stats.digest_date}",
+                        anon_label=f"Анон [{get_anon_id(stats.sacred_pasta_author_id)}]",
+                        user_id=stats.sacred_pasta_author_id if stats.sacred_pasta_author_id > 0 else None,
+                    )
+            except Exception:
+                pass
 
         # 5. Установка флагов в GlobalStats
         await db.execute(

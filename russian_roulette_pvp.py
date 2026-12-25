@@ -1275,6 +1275,18 @@ async def _finish_rr_game(
         game["payout"] = win_payout
 
     win_anon = get_anon_id(winner_id)
+    try:
+        from common.board_lore import record_lore_event
+        loser_anon = get_anon_id(loser_id) if loser_id else "???"
+        record_lore_event(
+            board_id,
+            "pvp_duel_win",
+            f"выжил в русской рулетке против Анона [{loser_anon}] и забрал {win_payout:,} ₪",
+            anon_label=f"Анон [{win_anon}]",
+            user_id=winner_id if (winner_id and winner_id > 0) else None,
+        )
+    except Exception:
+        pass
     lose_anon = get_anon_id(loser_id)
 
     db = await get_pool()

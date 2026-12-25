@@ -1722,8 +1722,10 @@ async def board_help_worker(board_id: str, extended_interval: bool = False):
                         local_p = banner_manager.BANNERS_DIR / fname
                         if local_p.exists():
                             try:
-                                with open(local_p, 'rb') as bf:
-                                    img_bytes = bf.read()
+                                def _read_banner_bytes(p_obj) -> bytes:
+                                    with open(p_obj, 'rb') as bf:
+                                        return bf.read()
+                                img_bytes = await asyncio.to_thread(_read_banner_bytes, local_p)
                                 fid = None
                             except Exception:
                                 pass
@@ -2241,7 +2243,7 @@ async def process_complete_media_group(media_group_key: str, group: dict, bot_in
                 spawn_task(main.schedule_persona_reply(bot_instance, board_id, first_post_num, text_chunk, stream, is_admin_trigger=False, photo_file_id=first_photo_id, is_dialogue=is_reply_to_bot))
         # --- THE ANCHOR (Мудрый Чед) ---
         from anchor_bot import anchor_tick, trigger_anchor_post
-        if board_id != 'trash' and can_fire_spontaneous(board_id)[0] and anchor_tick(board_id):
+        if board_id != 'trash' and anchor_tick(board_id):
             spawn_task(trigger_anchor_post(bot_instance, board_id, stream))
 
 async def thread_notifier():

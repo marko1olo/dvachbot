@@ -259,7 +259,10 @@ async def test_album_reply_to_ai_in_db_fires_dialogue_and_passive_rates_lowered(
             MagicMock(),
         )
     fake_main.schedule_persona_reply.assert_not_called()
-    mock_anchor.assert_not_called()
+    # Wave 12: anchor_tick("b") counts every human post (enforces budget internally); "trash" is always skipped
+    mock_anchor.assert_called_once_with("b")
+    from anchor_bot import anchor_tick
+    assert anchor_tick("b") is False
 
 
 @pytest.mark.asyncio

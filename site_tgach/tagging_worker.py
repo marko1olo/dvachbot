@@ -897,8 +897,9 @@ async def download_file_with_fallback(
             logger.warning(
                 f"⏱️ [TAGGER] Таймаут скачивания {file_id[:15]} ботом {b_id or '?'}, пробую следующего бота."
             )
-            if global_bot_pool:
-                global_bot_pool.mark_bot_cooldown_by_bot(b, duration_sec=30.0)
+            # Do NOT globally cool down a healthy bot on a single slow file timeout
+            if global_bot_pool and timed_out_count >= 3:
+                global_bot_pool.mark_bot_cooldown_by_bot(b, duration_sec=15.0)
             continue
         except asyncio.CancelledError:
             raise
@@ -944,8 +945,9 @@ async def download_file_with_fallback(
                 if global_bot_pool and hasattr(b, "token"):
                     global_bot_pool.mark_bot_dead_by_token(b.token)
             elif "timeout" in err_str or "timed out" in err_str:
-                if global_bot_pool:
-                    global_bot_pool.mark_bot_cooldown_by_bot(b, duration_sec=30.0)
+                timed_out_count += 1
+                if global_bot_pool and timed_out_count >= 3:
+                    global_bot_pool.mark_bot_cooldown_by_bot(b, duration_sec=15.0)
             continue
 
     # Если через Bot API не получилось, проверяем внешние зеркала (Catbox, Pixhost, etc.)
@@ -1533,12 +1535,26 @@ async def tagging_loop():
                                     if tags == "parse_error":
                                         tags = "media, photo"
                                     description = str(parsed.get("description", "")).strip()
+                                    if tags:
+                                        tags = re.sub(r"[\r\n\t]+", " ", tags)
+                                        tags = re.sub(r"\s{2,}", " ", tags).strip()
+                                        if len(tags) > 180 and re.match(r"^(?:на\s+изображении|это\s+)", tags, re.IGNORECASE):
+                                            if not description:
+                                                description = tags
+                                            tags = "media, photo"
                                     _GLOBAL_API_EXHAUSTED_STREAK = 0
                                     _GLOBAL_API_EXHAUSTED_UNTIL = 0.0
                             except Exception:
                                 tags = stripped
                         else:
                             tags = stripped
+                        if tags:
+                            tags = re.sub(r"[\r\n\t]+", " ", tags)
+                            tags = re.sub(r"\s{2,}", " ", tags).strip()
+                            if len(tags) > 180 and re.match(r"^(?:на\s+изображении|это\s+)", tags, re.IGNORECASE):
+                                if not description:
+                                    description = tags
+                                tags = "media, photo"
 
                 if tags is not None and tags != "[разное]" and file_id in TEMP_FAILED_FILES:
                     del TEMP_FAILED_FILES[file_id]

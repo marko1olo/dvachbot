@@ -2565,9 +2565,8 @@ async def lifespan(app: FastAPI):
         logger.info(
             "INFO:     Site DB maintenance disabled; bot/database maintenance remains authoritative."
         )
-    from site_tgach.hf_batcher import hf_batch_loop
-
-    batcher_task = spawn_task(hf_batch_loop())
+    # hf_batch_loop disabled (HF mirroring retired)
+    batcher_task = None
     from site_tgach.neuro_poster import NeuroManager
 
     neuro_manager = NeuroManager(app.state.file_uploader_bot)
@@ -3216,7 +3215,9 @@ app.include_router(stats_v2_router)
 
 @app.get("/robots.txt", response_class=Response)
 async def robots_txt(request: Request):
-    base_url = str(request.base_url).rstrip("/")
+    from common.config import SITE_PUBLIC_BASE_URL
+    base_url = (SITE_PUBLIC_BASE_URL or str(request.base_url)).rstrip("/")
+    parsed_host = (urlparse(base_url).hostname or request.url.hostname or "tgach.top")
     content = rf"""#
 #  _______  ___    _   ___ _  _ 
 # |_   _| \/  _\  /_\ / __| || |
@@ -3295,7 +3296,7 @@ User-agent: DotBot
 Disallow: /
 
 Sitemap: {base_url}/sitemap.xml
-Host: {request.url.hostname}
+Host: {parsed_host}
 """
     return Response(content=content, media_type="text/plain")
 
@@ -3385,7 +3386,10 @@ async def site_healthz(request: Request = None):
 @app.get("/sitemap.xml", response_class=XMLResponse)
 @cache(expire=3600)
 async def sitemap_xml(request: Request):
-    base_url = str(request.base_url).rstrip("/")
+    from xml.sax.saxutils import escape as xml_escape
+    from common.config import SITE_PUBLIC_BASE_URL
+
+    base_url = (SITE_PUBLIC_BASE_URL or "https://tgach.top").rstrip("/")
     # Статичные страницы
     static_pages = [
         "",
@@ -3404,47 +3408,57 @@ async def sitemap_xml(request: Request):
 
     # 1. Добавляем статику
     for page in static_pages:
+        loc = xml_escape(f"{base_url}{page}")
         xml_content.append(
-            f"  <url><loc>{base_url}{page}</loc><lastmod>{now_date}</lastmod><changefreq>daily</changefreq></url>"
+            f"  <url><loc>{loc}</loc><lastmod>{now_date}</lastmod><changefreq>daily</changefreq></url>"
         )
 
     # 2. Добавляем индексы досок
     for board_id in BOARD_CONFIG:
+        bid_q = urllib.parse.quote(str(board_id), safe="")
         xml_content.append(
-            f"  <url><loc>{base_url}/{board_id}/</loc><lastmod>{now_date}</lastmod><changefreq>always</changefreq></url>"
+            f"  <url><loc>{xml_escape(f'{base_url}/{bid_q}/')}</loc><lastmod>{now_date}</lastmod><changefreq>always</changefreq></url>"
         )
         xml_content.append(
-            f"  <url><loc>{base_url}/{board_id}/catalog/</loc><lastmod>{now_date}</lastmod><changefreq>hourly</changefreq></url>"
+            f"  <url><loc>{xml_escape(f'{base_url}/{bid_q}/catalog/')}</loc><lastmod>{now_date}</lastmod><changefreq>hourly</changefreq></url>"
         )
 
-    # 3. Добавляем живые треды (последние 15 000)
+    # 3. Добавляем живые треды (последние 15 000) — JOIN по thread_id/post_num, а не op_id (author_id)!
     db = await get_pool()
     try:
-        # Берем треды и их OP посты, сортируя по последнему ответу
         query = """
-            SELECT t.board_id, t.thread_id, t.last_updated_at, p.content 
-            FROM Threads t 
-            JOIN Posts p ON t.op_id = p.post_num 
+            SELECT t.board_id, t.thread_id, t.last_updated_at, p.content
+            FROM Threads t
+            LEFT JOIN Posts p ON p.post_num = CAST(t.thread_id AS INTEGER)
             ORDER BY t.last_updated_at DESC LIMIT 15000
         """
         async with db.execute(query) as cursor:
             async for row in cursor:
                 bid, tid, ts, content_json = row
-                # Превращаем timestamp в 2026-01-26
-                mod_date = datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
-
-                url_str = f"  <url>\n    <loc>{base_url}/{bid}/res/{tid}.html</loc>\n    <lastmod>{mod_date}</lastmod>\n    <changefreq>hourly</changefreq>"
-
-                # Парсим JSON-контент для извлечения картинок
                 try:
-                    content = json.loads(content_json)
-                    if "files" in content:
-                        for f in content["files"][:2]: # Максимум 2 картинки на тред в Sitemap
-                            if f.get("type") in ["image", "photo", "sticker"]:
-                                file_url = f"{base_url}/files/{f.get('original_file_id', '')}"
-                                url_str += f"\n    <image:image><image:loc>{file_url}</image:loc></image:image>"
-                except Exception:
-                    import traceback; traceback.print_exc()
+                    mod_date = datetime.fromtimestamp(float(ts or 0)).strftime("%Y-%m-%d")
+                except (ValueError, TypeError, OSError):
+                    mod_date = now_date
+                bid_q = urllib.parse.quote(str(bid or ""), safe="")
+                tid_q = urllib.parse.quote(str(tid or ""), safe="")
+                if not bid_q or not tid_q:
+                    continue
+                loc = xml_escape(f"{base_url}/{bid_q}/res/{tid_q}.html")
+                url_str = f"  <url>\n    <loc>{loc}</loc>\n    <lastmod>{mod_date}</lastmod>\n    <changefreq>hourly</changefreq>"
+
+                if content_json:
+                    try:
+                        content = json.loads(content_json)
+                        if isinstance(content, dict) and "files" in content:
+                            for f in content["files"][:2]:
+                                if isinstance(f, dict) and f.get("type") in ["image", "photo", "sticker"]:
+                                    orig_fid = str(f.get("original_file_id") or "").strip()
+                                    if not orig_fid:
+                                        continue
+                                    file_url = xml_escape(f"{base_url}/files/{urllib.parse.quote(orig_fid, safe='')}")
+                                    url_str += f"\n    <image:image><image:loc>{file_url}</image:loc></image:image>"
+                    except Exception as parse_err:
+                        logger.debug("Sitemap post content parse skipped for %s/%s: %s", bid, tid, parse_err)
 
                 url_str += "\n  </url>"
                 xml_content.append(url_str)
@@ -3455,9 +3469,15 @@ async def sitemap_xml(request: Request):
     try:
         popular_tags = await get_recent_tags_summary(limit_files=5000, top_n=500)
         for tag_name, _ in popular_tags:
-            safe_tag = tag_name.replace(" ", "-")
+            raw_tag = re.sub(r"[\r\n\t]+", " ", str(tag_name or "")).strip()
+            if not raw_tag or len(raw_tag) > 100:
+                continue
+            safe_tag = urllib.parse.quote(raw_tag.replace(" ", "-"), safe="-_~")
+            if not safe_tag:
+                continue
+            loc = xml_escape(f"{base_url}/tags/{safe_tag}")
             xml_content.append(
-                f"  <url><loc>{base_url}/tags/{safe_tag}</loc><lastmod>{now_date}</lastmod><changefreq>weekly</changefreq></url>"
+                f"  <url><loc>{loc}</loc><lastmod>{now_date}</lastmod><changefreq>weekly</changefreq></url>"
             )
     except Exception as e:
         logger.error(f"Sitemap tags error: {e}", exc_info=True)
@@ -3468,7 +3488,7 @@ async def sitemap_xml(request: Request):
     for d_offset in range(90):
         d = (datetime.now() - timedelta(days=d_offset)).strftime("%Y-%m-%d")
         xml_content.append(
-            f"  <url><loc>{base_url}/newspaper/{d}</loc><lastmod>{d}</lastmod><changefreq>daily</changefreq></url>"
+            f"  <url><loc>{xml_escape(f'{base_url}/newspaper/{d}')}</loc><lastmod>{d}</lastmod><changefreq>daily</changefreq></url>"
         )
 
     xml_content.append("</urlset>")
@@ -4024,24 +4044,33 @@ def _apply_bbcode_and_effects(text: str) -> str:
     gt = chr(38) + "gt;"
     quot = chr(38) + "quot;"
 
-    def _safe_a_replacer(match):
-        raw_url = html.unescape(match.group(1).strip())
-        anchor_text = match.group(2)
+    def _sanitize_markup_url(raw_val: str) -> str | None:
+        raw_url = raw_val.strip()
+        for _ in range(5):
+            unescaped = html.unescape(raw_url)
+            if unescaped == raw_url:
+                break
+            raw_url = unescaped
         clean_url = "".join(c for c in raw_url if ord(c) >= 32 and ord(c) != 127).strip()
         scheme_prefix = clean_url.split(":", 1)[0].lower() if ":" in clean_url else ""
         if scheme_prefix in ("javascript", "data", "vbscript", "blob", "file", "about"):
-            return anchor_text
-        if not (
-            clean_url.startswith("http://")
-            or clean_url.startswith("https://")
+            return None
+        if (
+            re.match(r'^https?://', clean_url, re.IGNORECASE)
             or (clean_url.startswith("/") and not clean_url.startswith(("//", "/\\")))
         ):
+            return html.escape(clean_url, quote=True)
+        return None
+
+    def _safe_a_replacer(match):
+        anchor_text = match.group(2)
+        safe_url = _sanitize_markup_url(match.group(1))
+        if not safe_url:
             return anchor_text
-        safe_url = html.escape(clean_url, quote=True)
         return f'<a href="{safe_url}" target="_blank" rel="noopener noreferrer" class="post-inline-link">{anchor_text}</a>'
 
     safe_a_pattern = re.compile(
-        lt + r'a\s+href=' + quot + r'([^"]*?)' + quot + r'.*?' + gt + r'(.*?)' + lt + r'/a' + gt,
+        lt + r'a\s+href=' + quot + r'((?:(?!&quot;).)*?)' + quot + r'(?:(?!&gt;).)*?' + gt + r'(.*?)' + lt + r'/a' + gt,
         re.IGNORECASE | re.DOTALL
     )
     text = safe_a_pattern.sub(_safe_a_replacer, text)
@@ -4051,36 +4080,7 @@ def _apply_bbcode_and_effects(text: str) -> str:
     text = re.sub(lt + r'blockquote' + gt + r'(.*?)' + lt + r'/blockquote' + gt, r'<blockquote class="post-quote">\1</blockquote>', text, flags=re.IGNORECASE | re.DOTALL)
 
     def btn_replacer(match):
-        raw_url = match.group(1).strip()
-        # Iteratively decode HTML entities to prevent nested obfuscation (e.g. &amp;#115;)
-        for _ in range(5):
-            unescaped = html.unescape(raw_url)
-            if unescaped == raw_url:
-                break
-            raw_url = unescaped
-
-        # Strip control characters (ASCII 0-31 and 127-159)
-        clean_url = "".join(c for c in raw_url if ord(c) >= 32 and ord(c) != 127).strip()
-
-        # Strict Protocol Whitelist:
-        # 1. http:// or https://
-        # 2. Root-relative path (/path), but strictly forbid protocol-relative URLs (//) or backslashes (/\)
-        is_safe = False
-        if re.match(r'^https?://', clean_url, re.IGNORECASE):
-            is_safe = True
-        elif clean_url.startswith("/") and not clean_url.startswith(("//", "/\\")):
-            is_safe = True
-
-        # Explicitly block dangerous pseudo-schemes anywhere in the protocol portion
-        scheme_prefix = clean_url.split(":", 1)[0].lower() if ":" in clean_url else ""
-        if scheme_prefix in ("javascript", "data", "vbscript", "blob", "file", "about"):
-            is_safe = False
-
-        if not is_safe:
-            safe_url = "#"
-        else:
-            safe_url = html.escape(clean_url, quote=True)
-
+        safe_url = _sanitize_markup_url(match.group(1)) or "#"
         btn_text = match.group(2)
         return (
             f'<a href="{safe_url}" target="_blank" rel="noopener noreferrer" '
@@ -4378,22 +4378,32 @@ def _select_mirror_strategically(
         elif base_original_url:
             base_thumbnail_url = base_original_url
 
-    # Проверка R2 CDN
+    # Проверка R2 CDN и circuit-breaker для catbox
     r2_candidate = mirrors.get("r2") or mirrors.get("r2_url")
     hf_candidate = mirrors.get("huggingface")
     hf_valid = is_hf_link_allowed(hf_candidate, VALID_HF_REPOS)
     zeroxzero_candidate = mirrors.get("0x0")
+    catbox_candidate = mirrors.get("catbox")
+    catbox_ok = bool(catbox_candidate) and not _is_catbox_circuit_open()
+    pixhost_candidate = mirrors.get("pixhost")
+    pixhost_full = (
+        pixhost_candidate
+        if (pixhost_candidate and "/images/" in pixhost_candidate and "/thumbs/" not in pixhost_candidate)
+        else None
+    )
 
     # --- ВЫБОР ОРИГИНАЛА ---
     if r2_candidate:
         selected_original = r2_candidate
     elif not is_ru:
-        if hf_valid:
+        if pixhost_full:
+            selected_original = pixhost_full
+        elif hf_valid:
             selected_original = hf_candidate
         elif zeroxzero_candidate:
             selected_original = zeroxzero_candidate
-        elif mirrors.get("catbox"):
-            selected_original = mirrors["catbox"]
+        elif catbox_ok:
+            selected_original = catbox_candidate
         else:
             selected_original = base_original_url
     else:
@@ -4413,9 +4423,10 @@ def _select_mirror_strategically(
         hf_thumb = thumb_mirrors.get("huggingface")
         hf_thumb_valid = is_hf_link_allowed(hf_thumb, VALID_HF_REPOS)
         zeroxzero_thumb = thumb_mirrors.get("0x0")
+        catbox_thumb_ok = ("catbox" in thumb_mirrors) and not _is_catbox_circuit_open()
 
         if not is_ru:
-            if "catbox" in thumb_mirrors:
+            if catbox_thumb_ok:
                 selected_thumbnail = thumb_mirrors["catbox"]
             elif hf_thumb_valid:
                 selected_thumbnail = hf_thumb
@@ -12833,14 +12844,24 @@ async def _serve_telegram_file(
             headers={"Cache-Control": "public, max-age=86400", "Access-Control-Allow-Origin": "*"},
         )
 
-    # 3. PixHost (Direct для всех)
-    if pixhost_link and "pixhost" not in skipped_types:
-        if not ("pixhost.to/show/" in pixhost_link) and any(x in pixhost_link for x in ["img", "thumbs/", "/images/"]):
-            return RedirectResponse(
-                url=pixhost_link,
-                status_code=307,
-                headers={"Cache-Control": "public, max-age=86400", "Access-Control-Allow-Origin": "*"},
-            )
+    # 3. PixHost FULL-RESOLUTION only (demote 300px /thumbs/ below Telegram Direct/Shadow!)
+    pixhost_is_full = bool(
+        pixhost_link
+        and "pixhost.to/show/" not in pixhost_link
+        and "/images/" in pixhost_link
+        and "/thumbs/" not in pixhost_link
+    )
+    pixhost_is_thumb = bool(
+        pixhost_link
+        and "pixhost.to/show/" not in pixhost_link
+        and "/thumbs/" in pixhost_link
+    )
+    if pixhost_is_full and "pixhost" not in skipped_types:
+        return RedirectResponse(
+            url=pixhost_link,
+            status_code=307,
+            headers={"Cache-Control": "public, max-age=86400", "Access-Control-Allow-Origin": "*"},
+        )
 
     # 4. Telegram Direct (reuse cached_path_info if already queried in step 2)
     if "telegram" not in skipped_types and not is_dead_tg_cached:
@@ -12865,6 +12886,14 @@ async def _serve_telegram_file(
                 return await _proxy_protected_telegram_file(shadow_file_id, path, token, filename, request)
             except HTTPException:
                 logger.debug(f"Shadow telegram proxy failed for {shadow_file_id[:10]}, continuing fallback")
+
+    # 5.5. PixHost 300px /thumbs/ last-resort fallback (only if full-res Telegram unavailable)
+    if pixhost_is_thumb and "pixhost" not in skipped_types:
+        return RedirectResponse(
+            url=pixhost_link,
+            status_code=307,
+            headers={"Cache-Control": "public, max-age=86400", "Access-Control-Allow-Origin": "*"},
+        )
 
     # 6. Catbox
     if catbox_link and "catbox" not in skipped_types:

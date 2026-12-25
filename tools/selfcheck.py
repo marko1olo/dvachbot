@@ -694,14 +694,32 @@ def check_menu(report):
     if tree is None:
         return
 
+    def _is_registrar(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+        if re.match(r"^register_.*handlers$", fn.name):
+            return True
+        all_args = [
+            *fn.args.posonlyargs,
+            *fn.args.args,
+            *fn.args.kwonlyargs,
+        ]
+        return any(a.arg in ("dp", "router") or a.arg.endswith("_router") for a in all_args)
+
     handled = set()
     for path in _py_files():
         _, t = _parse(path)
         if t is None:
             continue
+        candidates = []
         for node in t.body:
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
+            candidates.append(node)
+            if _is_registrar(node):
+                candidates.extend(
+                    sub for sub in ast.walk(node)
+                    if sub is not node and isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef))
+                )
+        for node in candidates:
             for d in node.decorator_list:
                 if not re.match(r"(dp|\w*router)\.(message|edited_message)",
                                 ast.unparse(d)):

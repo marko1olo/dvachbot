@@ -8,8 +8,10 @@ import subprocess
 import sys
 try:
     if sys.platform == "win32":
-        sys.stdout.reconfigure(encoding='utf-8')
-        sys.stderr.reconfigure(encoding='utf-8')
+        for _stream in (sys.stdout, sys.stderr):
+            _reconf = getattr(_stream, "reconfigure", None)
+            if callable(_reconf):
+                _reconf(encoding='utf-8')
 except Exception:
     import traceback; traceback.print_exc()
 import threading
@@ -234,7 +236,7 @@ def _locked_live_bot_pid() -> int | None:
                 cmd = " ".join(p.info.get('cmdline') or []).lower()
                 if "site_tgach" in cmd or "uvicorn" in cmd:
                     continue
-                if "python" in (p.info.get('name') or '').lower() and "main.py" in cmd and "dvachbot" in cmd:
+                if "python" in (p.info.get('name') or '').lower() and "main.py" in cmd and ROOT.name.lower() in cmd:
                     return p.info['pid']
             except Exception:
                 pass
@@ -324,10 +326,11 @@ def _health_probe() -> tuple[bool, str]:
     if not HEALTH_URL.endswith("/healthz"):
         urls_to_try.append(f"{HEALTH_URL.rstrip('/')}/healthz")
 
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     last_err = ""
     for url in urls_to_try:
         try:
-            with urllib.request.urlopen(url, timeout=HEALTH_TIMEOUT_SEC) as response:
+            with opener.open(url, timeout=HEALTH_TIMEOUT_SEC) as response:
                 body = response.read(4096).decode("utf-8", errors="replace")
                 status_code = getattr(response, "status", 200)
                 if status_code != 200:
@@ -801,24 +804,9 @@ def _monitor_child(child: subprocess.Popen) -> bool:
                         pass
                     continue
                 heartbeat = _read_heartbeat()
-                if _heartbeat_is_fresh(heartbeat, expected_pid=child.pid):
-                    if health_failures:
-                        heartbeat_age = _heartbeat_age_sec(heartbeat)
-                        heartbeat_queue_total = _heartbeat_queue_total(heartbeat)
-                        log(
-                            "Heartbeat restored watchdog confidence after "
-                            f"{health_failures} HTTP failures; "
-                            f"heartbeat_age={heartbeat_age:.1f}s; "
-                            f"heartbeat_queue_total={heartbeat_queue_total}"
-                        )
-                    health_failures = 0
-                    try:
-                        child.wait(timeout=POLL_SEC)
-                    except subprocess.TimeoutExpired:
-                        pass
-                    continue
-
                 healthy, details = _health_probe()
+                if not healthy:
+                    heartbeat = _read_heartbeat()
                 heartbeat_age = _heartbeat_age_sec(heartbeat)
                 heartbeat_queue_total = _heartbeat_queue_total(heartbeat)
                 heartbeat_fresh = _heartbeat_is_fresh(heartbeat, expected_pid=child.pid)
@@ -832,10 +820,19 @@ def _monitor_child(child: subprocess.Popen) -> bool:
                     now = time.time()
                     if now - last_heartbeat_notice >= 60:
                         last_heartbeat_notice = now
+                        age_str = f"{heartbeat_age:.1f}s" if heartbeat_age is not None else "n/a"
                         log(
                             "HTTP health failed, but event-loop heartbeat is fresh; "
-                            f"heartbeat_age={heartbeat_age:.1f}s; "
+                            f"heartbeat_age={age_str}; "
                             f"heartbeat_queue_total={heartbeat_queue_total}; details={details}"
+                        )
+                    if health_failures:
+                        age_str = f"{heartbeat_age:.1f}s" if heartbeat_age is not None else "n/a"
+                        log(
+                            "Heartbeat restored watchdog confidence after "
+                            f"{health_failures} HTTP failures; "
+                            f"heartbeat_age={age_str}; "
+                            f"heartbeat_queue_total={heartbeat_queue_total}"
                         )
                     health_failures = 0
                 else:

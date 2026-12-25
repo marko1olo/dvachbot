@@ -359,7 +359,7 @@ async def cb_work_action(callback: types.CallbackQuery, board_id: str | None = N
 
                 # 20% risk of cop ambush
                 if random.random() < 0.20:
-                    ans_text = "🚨 <b>ПРИЕМУЩЕСТВО!</b> Тебя повязали ППСники за расклейку рекламы наркошопа на двери подъезда майора! Листовки отобрали, дали пизды дубинкой."
+                    ans_text = "🚨 <b>ПРИЁМ!</b> Тебя повязали ППСники за расклейку рекламы наркошопа на двери подъезда майора! Листовки отобрали, дали пизды дубинкой."
                 else:
                     base_earned = random.randint(1500, 4500)
                     earned = int(base_earned * night_mult)
@@ -392,7 +392,7 @@ async def cb_work_action(callback: types.CallbackQuery, board_id: str | None = N
                 await add_user_global_balance(db, user_id, board_id, earned)
                 await record_user_transaction(db, user_id, earned, 'work', 'Оформил микрозайм на паспорт бомжа')
                 should_persist = True
-                ans_text = f"👵 Ты оформил онлайн-займ на паспорт бомжа Михалыча и залутал +{earned:,} ₪! (Долг коллекторам: {new_debt:,} ₪). Прячь шекели в банк!"
+                ans_text = f"👵 Ты оформил онлайн-займ на паспорт бомжа Михалыча и залутал +{earned:,} ₪! (Долг коллекторам: {new_debt:,} ₪ — списывается автоматически по 20% с положительных смен /work)."
 
         elif action == "overtime":
             can_use, limit_err = check_flash_ultra_limit(active_items, now=now, user_id=user_id)

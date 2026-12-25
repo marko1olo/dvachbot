@@ -1778,6 +1778,7 @@ async def cmd_sell(message: types.Message, board_id: str | None = None, stream: 
             "Купи лут в /shop, выбей из кейсов или добудь в грабежах /rob."
         )
         kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="💼 Биржа труда (/work)", callback_data="work_hub")],
             [InlineKeyboardButton(text="🏬 В Магазин (/shop)", callback_data="shop_main_hub")],
             [InlineKeyboardButton(text="🛒 В Барахолку", callback_data="market_main_hub")],
             [InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main")],
@@ -2268,6 +2269,7 @@ async def cb_market_sell_menu(callback: types.CallbackQuery, board_id: str | Non
                 "Купи лут в /shop, выбей из кейсов или добудь в грабежах /rob."
             )
             kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="💼 Биржа труда (/work)", callback_data="work_hub")],
                 [InlineKeyboardButton(text="🏬 В Магазин (/shop)", callback_data="shop_main_hub")],
                 [InlineKeyboardButton(text="◀️ Назад на Базар", callback_data="market_main_hub")],
                 [InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main")],

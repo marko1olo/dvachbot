@@ -1715,7 +1715,7 @@ UNIVERSAL_WORK_SUCCESS_PHRASES = [
     "Напарник-алкаш уснул в курилке, пришлось работать за двоих, но и все шекели забрал себе: профит <code>+{reward} ₪</code>!",
     "Клиент оказался ещё тупее тебя и молча проглотил пятикратную наценку за воздух: чистый навар <code>+{reward} ₪</code>!",
     "Отработал смену с каменным ебалом зомби, ни разу не моргнув на планерке: оклад биоробота <code>+{reward} ₪</code>!",
-    "Подлизал жопу тимлиду фальшивым смехом над его кринжовым анекдотом: премия за лояльность <code>+{reward} ₪</code>!",
+    "Подлизал жопу тимлиду фальшивым смехом над его убогим анекдотом: премия за лояльность <code>+{reward} ₪</code>!",
     "Продал наивному стажёру свою смену за процент и проспал весь день на диване: пассивный доход <code>+{reward} ₪</code>!",
     "Успешно свалил все косяки за квартал на уволившегося вчера курьера: чистая выплата <code>+{reward} ₪</code>!",
     "Камера наблюдения как назло ослепла на 40 минут — лут списан без свидетелей: в кармане <code>+{reward} ₪</code>!",
@@ -1738,7 +1738,7 @@ UNIVERSAL_WORK_FAIL_PHRASES = [
     "👁️ <b>ВСЕВИДЯЩЕЕ ОКО!</b> Служба безопасности спалила по камерам твой полуторачасовой сон в подсобке: депремирование <code>-{penalty} ₪</code>!",
     "🤕 <b>ПРОИЗВОДСТВЕННАЯ ТРАВМА!</b> Уебался мизинцем о сейф и снёс стеллаж с товаром: ремонт и бинты <code>-{penalty} ₪</code>!",
     "📉 <b>КОЛЛЕКТИВНАЯ ОТВЕТСТВЕННОСТЬ!</b> Вся смена дружно накосячила, а крайним назначили тебя, как самого забитого: штраф <code>-{penalty} ₪</code>!",
-    "🤦 <b>КРИНЖ НА ВЕСЬ ОФИС!</b> Случайно отправил пасту про говно в общий рабочий чат с генеральным директором: штраф за саботаж <code>-{penalty} ₪</code>!",
+    "🤦 <b>ПОЗОР НА ВЕСЬ ОФИС!</b> Случайно отправил пасту про говно в общий рабочий чат с генеральным директором: штраф за саботаж <code>-{penalty} ₪</code>!",
     "⚡ <b>КОРОТКОЕ ЗАМЫКАНИЕ!</b> Решил вскипятить кипятильником суп в пластиковом стакане и спалил щиток: возмещение ущерба <code>-{penalty} ₪</code>!",
     "🦹 <b>ГОП-СТОП У ПРОХОДНОЙ!</b> Местные синяки подкараулили после ночной смены и отжали аванс: чистый убыток <code>-{penalty} ₪</code>!",
     "💸 <b>ПРИСТАВЫ НЕ ДРЕМЛЮТ!</b> Долг по микрозайму 2018 года на палёные кроссовки списали прямо с зарплатного счёта: списано <code>-{penalty} ₪</code>!",
@@ -2471,7 +2471,7 @@ def execute_job_action(
         elif head == "hat_bag" and random.random() < 0.08:
             dropped_item = "trash_lootbox"
 
-        # Loan Defaulter Wage Garnishment
+        # Loan Defaulter Wage Garnishment (both heist loan_owed and economy microloan_debt)
         if float(current_items.get("loan_owed", 0.0) or 0.0) > 0 or current_items.get("has_active_loan"):
             try:
                 from heist_and_loan_engine import garnish_wages_for_loan
@@ -2482,6 +2482,17 @@ def execute_job_action(
                     buff_notes.append(f"👵 Коллекторы Пахома: -{int(garnished_amt):,} ₪ в счет долга (осталось {debt_left:,} ₪)")
             except Exception:
                 pass
+        if reward > 0 and int(float(current_items.get("microloan_debt", 0) or 0)) > 0:
+            micro_debt = int(float(current_items.get("microloan_debt", 0) or 0))
+            micro_take = min(micro_debt, max(1, int(reward * 0.20)))
+            micro_left = max(0, micro_debt - micro_take)
+            reward = max(0, reward - micro_take)
+            current_items["microloan_debt"] = micro_left
+            try:
+                set_user_work_cooldown(user_id, "microloan_debt", micro_left)
+            except Exception:
+                pass
+            buff_notes.append(f"📑 БыстроДеньги: -{micro_take:,} ₪ в счёт микрозайма (осталось {micro_left:,} ₪)")
 
         buff_suffix = f" (Шмот: {', '.join(buff_notes)})" if buff_notes else ""
         final_text = f"{clean_msg}{ach_note}{buff_suffix}\n{fatigue_badge}"

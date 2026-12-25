@@ -6244,7 +6244,7 @@ async def cmd_amulet(message: types.Message, board_id: str | None, stream: str =
             reply_mode = "reply"
             reply_msg = (
                 f"🧿 <b>У тебя нет Оберега от Киберчеда!</b>\n"
-                f"Оберег защищает от токсичных роастов и заставляет Киберчеда падать ниц и восхвалять тебя.\n"
+                f"Оберег защищает от едких роастов и заставляет Киберчеда падать ниц и восхвалять тебя.\n"
                 f"Купить оберег на 7 дней ({p_amulet} ₪) можно в /shop."
             )
         else:
@@ -6292,7 +6292,7 @@ async def cmd_amulet(message: types.Message, board_id: str | None, stream: str =
                     f"🧿 <b>ОБЕРЕГ ОТ КИБЕРЧЕДА</b>\n\n"
                     f"Статус: {status_text}\n"
                     f"Осталось действия: <b>{days_left} дн.</b>\n\n"
-                    f"• <code>/amulet off</code> (или <code>/снятьоберег</code>) — убрать оберег в карман и вернуть токсичные разъёбы Киберчеда.\n"
+                    f"• <code>/amulet off</code> (или <code>/снятьоберег</code>) — убрать оберег в карман и вернуть жёсткие разъёбы Киберчеда.\n"
                     f"• <code>/amulet on</code> — снова надеть оберег."
                 )
 
@@ -6355,7 +6355,7 @@ async def cb_amulet_toggle(callback: types.CallbackQuery, board_id: str | None):
         f"🧿 <b>ОБЕРЕГ ОТ КИБЕРЧЕДА</b>\n\n"
         f"Статус: {status_text}\n"
         f"Осталось действия: <b>{days_left} дн.</b>\n\n"
-        f"• <code>/amulet off</code> (или <code>/снятьоберег</code>) — убрать оберег в карман и вернуть токсичные разъёбы Киберчеда.\n"
+        f"• <code>/amulet off</code> (или <code>/снятьоберег</code>) — убрать оберег в карман и вернуть жёсткие разъёбы Киберчеда.\n"
         f"• <code>/amulet on</code> — снова надеть оберег."
     )
     if not callback.message or isinstance(callback.message, types.InaccessibleMessage):
@@ -8635,6 +8635,7 @@ async def cmd_shoot(message: types.Message, board_id: str | None, stream: str = 
     tinfoil_left_h = 0
     tinfoil_left_m = 0
 
+    shoot_wear_alerts: list[str] = []
     async with db_lock:
         active_items = await _get_user_active_items(db, user_id, board_id)
         if not active_items.get("mute_gun"):
@@ -8665,6 +8666,14 @@ async def cmd_shoot(message: types.Message, board_id: str | None, stream: str = 
                     active_items["mute_gun"] = False
                     await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
                                      (json.dumps(active_items), user_id, board_id))
+                    try:
+                        from wardrobe_engine import degrade_equipped_gear_on_combat
+                        wear_hit, shoot_wear_alerts = degrade_equipped_gear_on_combat(t_items, action="shoot", damage_pct=0.05)
+                        if wear_hit:
+                            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                                             (json.dumps(t_items), target_id, board_id))
+                    except Exception as _wear_err:
+                        logger.warning(f"Failed to degrade gear in /shoot: {_wear_err}")
 
     if action_type == "no_gun":
         await message.answer("У тебя нет Мут-Гана! Купи его в магазине: /shop")
@@ -8760,11 +8769,12 @@ async def cmd_shoot(message: types.Message, board_id: str | None, stream: str = 
     try:
         from common.anon_identity import generate_anon_name
         shooter_name = generate_anon_name(user_id)
+        wear_note = ("\n\n" + "\n".join(shoot_wear_alerts)) if shoot_wear_alerts else ""
         await message.bot.send_message(
             target_id,
             f"💥 <b>В тебя выстрелил {shooter_name} из Мут-Гана!</b>\n"
             f"Тебя отправили в мут на <b>{dur_str}</b> — ты временно не можешь писать на этой доске.\n"
-            f"💡 Аноны могут опротестовать этот мут кнопкой в треде, либо ты можешь внести залог.",
+            f"💡 Аноны могут опротестовать этот мут кнопкой в треде, либо ты можешь внести залог.{wear_note}",
             parse_mode="HTML"
         )
     except TelegramForbiddenError:
@@ -9198,6 +9208,17 @@ async def cmd_rob(message: types.Message, board_id: str | None, stream: str = 'r
             )
             await db.commit()
         try:
+            from common.board_lore import record_lore_event
+            record_lore_event(
+                board_id,
+                "rob_deflect",
+                f"броня Анона [{get_anon_id(target_id)}] отбила заточку грабителя",
+                anon_label=f"Анон [{get_anon_id(user_id)}]",
+                user_id=user_id,
+            )
+        except Exception:
+            pass
+        try:
             from common.anon_identity import generate_anon_name
             robber_name = generate_anon_name(user_id)
             await message.bot.send_message(
@@ -9251,6 +9272,17 @@ async def cmd_rob(message: types.Message, board_id: str | None, stream: str = 'r
         try: await message.bot.send_message(target_id, target_txt, parse_mode="HTML")
         except Exception: pass
         await log_global_event('bot', f"🪞 ROB_MIRROR: Ограбление Anon[{get_anon_id(user_id)}] отражено зеркалом Anon[{get_anon_id(target_id)}] на /{board_id}/ (грабитель потерял {loss} ₪)")
+        try:
+            from common.board_lore import record_lore_event
+            record_lore_event(
+                board_id,
+                "rob_mirror",
+                f"попался на Зеркало Анона [{get_anon_id(target_id)}] и обронил {loss:,} ₪",
+                anon_label=f"Анон [{get_anon_id(user_id)}]",
+                user_id=user_id,
+            )
+        except Exception:
+            pass
         await message.answer(reflect_txt, parse_mode="HTML")
         return
 
@@ -9282,6 +9314,17 @@ async def cmd_rob(message: types.Message, board_id: str | None, stream: str = 'r
             await db.commit()
 
         await log_global_event('bot', f"🧯 ROB_SPRAY: Жертва Anon[{get_anon_id(target_id)}] залила грабителя Anon[{get_anon_id(user_id)}] перцовкой на /{board_id}/ (штраф {penalty} ₪)")
+        try:
+            from common.board_lore import record_lore_event
+            record_lore_event(
+                board_id,
+                "rob_spray",
+                f"залит перцовкой Аноном [{get_anon_id(target_id)}] (штраф {penalty:,} ₪)",
+                anon_label=f"Анон [{get_anon_id(user_id)}]",
+                user_id=user_id,
+            )
+        except Exception:
+            pass
         from common.debuff_phrases import get_spray_defense_texts
         spray_text, target_text = get_spray_defense_texts(penalty)
         try: await message.bot.send_message(target_id, target_text, parse_mode="HTML")
@@ -9328,6 +9371,17 @@ async def cmd_rob(message: types.Message, board_id: str | None, stream: str = 'r
 
         loss_str = f"{loss:,} ₪"
         if destroyed:
+            try:
+                from common.board_lore import record_lore_event
+                record_lore_event(
+                    board_id,
+                    "rob_tinfoil_burn",
+                    f"сжёг Шапочку из фольги Анона [{target_hash}] и обронил {loss:,} ₪",
+                    anon_label=f"Анон [{robber_hash}]",
+                    user_id=user_id,
+                )
+            except Exception:
+                pass
             tinfoil_text = f"👽 <b>ШАПОЧКА ИЗ ФОЛЬГИ!</b>\nЖертва оказалась под защитой! Ты в панике порезался своей же заточкой и обронил <code>{loss:,}</code> шекелей!\nОт твоего удара Шапочка жертвы <b>СГОРЕЛА ДОТЛА</b>!"
             target_text = (
                 f"🛡 <b>Твоя Шапочка из фольги защитила тебя от ограбления Аноном [<code>{robber_hash}</code>]!</b>\n\n"
@@ -9382,6 +9436,7 @@ async def cmd_rob(message: types.Message, board_id: str | None, stream: str = 'r
 
     no_money_left = False
     ok = False
+    rob_wear_alerts: list[str] = []
     async with db_lock:
         t_balance_current = await get_user_global_balance(db, target_id)
         if t_balance_current <= 0:
@@ -9414,6 +9469,17 @@ async def cmd_rob(message: types.Message, board_id: str | None, stream: str = 'r
                         add_wanted_stars(active_items, stars=1, bounty=round(stolen * 0.20, 2))
                     except Exception as e:
                         logger.warning(f"Failed to add wanted stars in /rob: {e}")
+                    try:
+                        from wardrobe_engine import degrade_equipped_gear_on_combat
+                        wear_hit, rob_wear_alerts = degrade_equipped_gear_on_combat(t_items, action="rob", damage_pct=0.05)
+                        if wear_hit:
+                            await db.execute(
+                                "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
+                                "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
+                                (target_id, board_id, json.dumps(t_items))
+                            )
+                    except Exception as _wear_err:
+                        logger.warning(f"Failed to degrade gear in /rob: {_wear_err}")
                 else:
                     active_items["knife_gun"] = True
                 await db.execute(
@@ -9426,6 +9492,18 @@ async def cmd_rob(message: types.Message, board_id: str | None, stream: str = 'r
         return
     if ok:
         await log_global_event('bot', f"🔪 ROB: Юзер Anon[{get_anon_id(user_id)}] ограбил Anon[{get_anon_id(target_id)}] на /{board_id}/ на {stolen} ₪")
+        if stolen >= 2000:
+            try:
+                from common.board_lore import record_lore_event
+                record_lore_event(
+                    board_id,
+                    "rob_heist",
+                    f"ограбил Анона [{get_anon_id(target_id)}] на {stolen:,} ₪",
+                    anon_label=f"Анон [{get_anon_id(user_id)}]",
+                    user_id=user_id,
+                )
+            except Exception:
+                pass
     if not ok:
         await message.answer(
             "🔪 Не удалось провести ограбление, заточка осталась при тебе.",
@@ -9463,11 +9541,12 @@ async def cmd_rob(message: types.Message, board_id: str | None, stream: str = 'r
         ])
         from common.anon_identity import generate_anon_name
         robber_name = generate_anon_name(user_id)
+        rob_wear_note = ("\n\n" + "\n".join(rob_wear_alerts)) if rob_wear_alerts else ""
         await message.bot.send_message(
             target_id,
             f"🔪 <b>ТЕБЯ ОГРАБИЛ АНОН — {robber_name} В /{board_id}/!</b>\n\n"
             f"Наглый грабитель с заточкой украл у тебя <b>{stolen:,} ₪</b>!\n\n"
-            f"🛡️ <b>Совет по самообороне:</b> загляни в <b>/shop</b> и купи средства защиты (Шапочку из фольги, бронежилет), чтобы обезопасить свои шекели, или заточку для мести:",
+            f"🛡️ <b>Совет по самообороне:</b> загляни в <b>/shop</b> и купи средства защиты (Шапочку из фольги, бронежилет), чтобы обезопасить свои шекели, или заточку для мести:{rob_wear_note}",
             reply_markup=kb_rescue,
             parse_mode="HTML"
         )
@@ -9629,6 +9708,12 @@ async def cmd_shit(message: types.Message, board_id: str | None, stream: str = '
         return
 
     t_items["shit_until"] = current_time + duration_sec
+    shit_wear_alerts: list[str] = []
+    try:
+        from wardrobe_engine import degrade_equipped_gear_on_combat
+        _, shit_wear_alerts = degrade_equipped_gear_on_combat(t_items, action="shit", damage_pct=0.05)
+    except Exception as _wear_err:
+        logger.warning(f"Failed to degrade gear in /shit: {_wear_err}")
     async with db_lock:
         await db.execute(
             "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
@@ -9655,11 +9740,12 @@ async def cmd_shit(message: types.Message, board_id: str | None, stream: str = '
         ])
         from common.anon_identity import generate_anon_name
         attacker_name = generate_anon_name(user_id)
+        shit_wear_note = ("\n\n" + "\n".join(shit_wear_alerts)) if shit_wear_alerts else ""
         await message.bot.send_message(
             target_id,
             f"🐒 <b>В ТЕБЯ КИНУЛ ГОВНОМ {attacker_name}!</b>\n"
             f"Анон {attacker_name} обмазал тебя. У тебя статус 💩 на {dur_str}.\n\n"
-            f"⚡ <b>Быстрое спасение:</b> нажми кнопку ниже, чтобы мгновенно отмыться:",
+            f"⚡ <b>Быстрое спасение:</b> нажми кнопку ниже, чтобы мгновенно отмыться:{shit_wear_note}",
             reply_markup=kb_rescue,
             parse_mode="HTML"
         )
@@ -11036,8 +11122,21 @@ async def cmd_partyvan(message: types.Message, board_id: str | None, stream: str
         return
 
     active_items["partyvan_gun"] = False
+    pv_wear_hit = False
+    pv_wear_alerts: list[str] = []
+    try:
+        from wardrobe_engine import degrade_equipped_gear_on_combat
+        pv_wear_hit, pv_wear_alerts = degrade_equipped_gear_on_combat(t_items, action="partyvan", damage_pct=0.05)
+    except Exception as _wear_err:
+        logger.warning(f"Failed to degrade gear in /partyvan: {_wear_err}")
     async with db_lock:
         await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
+        if pv_wear_hit:
+            await db.execute(
+                "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
+                "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
+                (target_id, board_id, json.dumps(t_items))
+            )
         await db.commit()
 
     async with storage_lock:
@@ -11071,11 +11170,12 @@ async def cmd_partyvan(message: types.Message, board_id: str | None, stream: str
     try:
         from common.anon_identity import generate_anon_name
         caller_anon = generate_anon_name(user_id)
+        pv_wear_note = ("\n\n" + "\n".join(pv_wear_alerts)) if pv_wear_alerts else ""
         await message.bot.send_message(
             target_id,
             f"🚔 <b>НА ТЕБЯ ВЫЗВАЛИ ПАТИВЭН В /{board_id}/!</b>\n"
             f"Анон {caller_anon} накатал донос, и спецназ упаковал тебя в КПЗ на <b>{dur_str}</b>.\n"
-            f"💡 Ты можешь дать взятку (<code>/bribe</code>) или дождаться, пока аноны опротестуют арест в треде!",
+            f"💡 Ты можешь дать взятку (<code>/bribe</code>) или дождаться, пока аноны опротестуют арест в треде!{pv_wear_note}",
             parse_mode="HTML"
         )
     except TelegramForbiddenError:
@@ -15321,6 +15421,29 @@ async def _run_slots_spin(bot, chat_id: int, user_id: int, board_id: str, bet: i
         else:
             new_balance = await get_user_global_balance(db, user_id)
 
+    if win_amt >= 100000 or (bet >= 10000 and win_amt == 0):
+        try:
+            from common.board_lore import record_lore_event
+            anon_tag = get_anon_id(user_id)
+            if win_amt >= 100000:
+                record_lore_event(
+                    board_id,
+                    "casino_win",
+                    f"сорвал в Слотах 777 +{win_amt:,} ₪ (x{mult:.1f})",
+                    anon_label=f"Анон [{anon_tag}]",
+                    user_id=user_id,
+                )
+            else:
+                record_lore_event(
+                    board_id,
+                    "casino_bust",
+                    f"слил {bet:,} ₪ в Слотах 777",
+                    anon_label=f"Анон [{anon_tag}]",
+                    user_id=user_id,
+                )
+        except Exception:
+            pass
+
     kb = casino_engine.get_slots_keyboard(bet, balance=int(new_balance))
     reel_display = f"║  {reels[0]}  │  {reels[1]}  │  {reels[2]}  ║"
 
@@ -15524,7 +15647,7 @@ async def _run_coinflip(bot, chat_id: int, user_id: int, board_id: str, bet: int
                 except Exception:
                     pass
 
-            if win_amt >= 100000 and mult >= 5.0:
+            if win_amt >= 100000 and mult >= 1.9:
                 try:
                     from post_processor import process_new_post
                     import shared_state
@@ -15551,6 +15674,29 @@ async def _run_coinflip(bot, chat_id: int, user_id: int, board_id: str, bet: int
                     pass
         else:
             new_balance = await get_user_global_balance(db, user_id)
+
+    if win_amt >= 100000 or (bet >= 10000 and win_amt == 0):
+        try:
+            from common.board_lore import record_lore_event
+            anon_tag = get_anon_id(user_id)
+            if win_amt >= 100000:
+                record_lore_event(
+                    board_id,
+                    "casino_win",
+                    f"выиграл в Монетку +{win_amt:,} ₪ (x{mult:.2f}, {side_ru})",
+                    anon_label=f"Анон [{anon_tag}]",
+                    user_id=user_id,
+                )
+            else:
+                record_lore_event(
+                    board_id,
+                    "casino_bust",
+                    f"слил {bet:,} ₪ в Монетку",
+                    anon_label=f"Анон [{anon_tag}]",
+                    user_id=user_id,
+                )
+        except Exception:
+            pass
 
     kb = casino_engine.get_coinflip_keyboard(bet, balance=int(new_balance))
     chosen_label = "🦅 ОРЕЛ" if chosen_side in ["heads", "орел", "орёл"] else "👑 РЕШКА"
@@ -18772,11 +18918,13 @@ async def _send_motivation_message(board_id: str, stream: str, recipients: set):
             # Сохраняем сгенерированную карточку на диск для гарантированной доставки и веб-доступа
             if raw_bytes:
                 cards_dir = os.path.join(DATA_DIR, "invite_cards")
-                os.makedirs(cards_dir, exist_ok=True)
                 saved_path = os.path.join(cards_dir, f"invite_{board_id}_{int(time.time())}_{random.randint(1000, 9999)}.jpg")
                 try:
-                    with open(saved_path, "wb") as f:
-                        f.write(raw_bytes)
+                    def _persist_invite_card(dir_path: str, file_path: str, payload: bytes) -> None:
+                        os.makedirs(dir_path, exist_ok=True)
+                        with open(file_path, "wb") as f:
+                            f.write(payload)
+                    await asyncio.to_thread(_persist_invite_card, cards_dir, saved_path, raw_bytes)
                 except Exception as save_err:
                     logger.warning(f"Failed to persist invite card to disk: {save_err}")
                     saved_path = None
@@ -32491,7 +32639,7 @@ async def periodic_shop_broadcast():
                 "🛒 <b>ТЕНЕВОЙ МАГАЗИН ОБНОВЛЁН</b> 🛒\n\n"
                 "Устал терпеть шитпостеров? Анон бесит тебя своей тупостью?\n"
                 "Заходи в <code>/shop</code> и покупай власть за шекели:\n\n"
-                "🔫 <b>Мут-Ган</b> — выключи клоуна на час.\n"
+                "🔫 <b>Мут-Ган</b> — выключи балабола на час.\n"
                 "🚔 <b>Пативэн</b> — отправь неугодного в автозак на 12 часов.\n"
                 "🐒 <b>Кусок говна</b> — обмажь врага ради смеха.\n"
                 "🔪 <b>Заточка</b> — отбери шекели у богатых.\n\n"
@@ -32516,8 +32664,10 @@ async def periodic_shop_broadcast():
                 img_bytes = None
                 if not fid and hasattr(photo_payload, 'path') and os.path.exists(photo_payload.path):
                     try:
-                        with open(photo_payload.path, 'rb') as bf:
-                            img_bytes = bf.read()
+                        def _read_shop_banner(p: str) -> bytes:
+                            with open(p, 'rb') as bf:
+                                return bf.read()
+                        img_bytes = await asyncio.to_thread(_read_shop_banner, photo_payload.path)
                     except Exception:
                         pass
                 media_type = ('video' if is_video_banner(fname) else 'photo') if (fid or img_bytes) else 'text'
@@ -33190,6 +33340,32 @@ async def wealth_tax_daily_loop(bots: dict[str, Bot]):
                 f"изъято {total_confiscated:,.2f} ₪ в Фонд Яхты Абу (Казна: {new_fund:,} ₪)."
             )
 
+            if details:
+                try:
+                    from common.board_lore import record_lore_event
+                    top_tax_hits = [
+                        item for item in sorted(
+                            details,
+                            key=lambda d: float(d.get("tax_amount", 0) or 0),
+                            reverse=True,
+                        )
+                        if item.get("user_id")
+                        and int(round(float(item.get("tax_amount", 0) or 0))) > 0
+                        and not any(is_user_isolated(item["user_id"], b_key) for b_key in board_data)
+                    ][:2]
+                    for hit in top_tax_hits:
+                        uid = int(hit["user_id"])
+                        tax_amt = int(round(float(hit.get("tax_amount", 0) or 0)))
+                        record_lore_event(
+                            "b",
+                            "wealth_tax",
+                            f"отдал налог на богатство: сожжено {tax_amt:,} ₪",
+                            anon_label=f"Анон [{get_anon_id(uid)}]",
+                            user_id=uid,
+                        )
+                except Exception as lore_err:
+                    runtime_logger.warning(f"Failed to record wealth_tax lore: {lore_err}")
+
             # 4. Рассылка персональных уведомлений олигархам
             b_bot = bots.get('b') or (next(iter(bots.values())) if bots else None)
             if b_bot and details:
@@ -33286,11 +33462,9 @@ async def auction_finalizer_loop(bots: Any = None):
         try:
             db = await get_pool()
             from whale_economy_engine import finish_active_auctions
-            from auction_engine import dispatch_auction_completion_notifications
             finished = await finish_active_auctions(db, bots=bots, board_data=board_data)
             if finished:
                 print(f"🏛️ [Auction-Finalizer] Завершено {len(finished)} аукционов.")
-                await dispatch_auction_completion_notifications(bots, finished, board_data=board_data, db=db)
             await asyncio.sleep(60)
         except asyncio.CancelledError:
             print("ℹ️ Воркер auction_finalizer_loop остановлен.")

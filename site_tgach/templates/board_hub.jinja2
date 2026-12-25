@@ -17,7 +17,7 @@
         })();
     </script>
 <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content">
     <title>{{ board_info.name }} - {{ request.state.t('site_name') }}</title>
     <link rel="stylesheet" href="/static/css/style.min.css?v={{ static_version }}">
     <link rel="icon" href="/static/favicon.ico">
@@ -27,6 +27,11 @@
     <meta property="og:description" content="{{ board_info.description }}">
     <meta property="og:url" content="{{ request.url }}">
     <meta property="og:image" content="{{ request.base_url }}static/logo.png">
+    {% if request.state.canonical_url %}<link rel="canonical" href="{{ request.state.canonical_url }}">{% endif %}
+    <meta name="twitter:card" content="summary">
+    <meta name="twitter:title" content="/{{ board_id }}/ — {{ board_info.name }}">
+    <meta name="twitter:description" content="{{ board_info.description }}">
+    <meta name="twitter:image" content="{{ request.base_url }}static/logo.png">
     <link rel="manifest" href="/static/manifest.json">
     <meta name="theme-color" content="#212121">
     <meta name="mobile-web-app-capable" content="yes">

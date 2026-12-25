@@ -11,23 +11,24 @@ import itertools
 
 logger = logging.getLogger("imgbb")
 
-# Verified active multi-account rotating pool
-IMGBB_KEY_POOL = [
-    "680574ea1c32adeb15405f2caf0cf899",
-    "8416e733b4e086f2b1a5604ad8b8be72",
-    "1d26080cc4d0cb4fbb655c71d71a4cc8",
-    "bd9ed6c27f06d3ab3f93754b0a4317d7",
-    "b0bcf8a3dbd2689b209844f3ee8fc2d9",
-    "681a89036c6279ebfc3eee2b1680b6e1"
-]
+# Loaded strictly from environment (.env): comma-separated IMGBB_API_KEYS and/or single IMGBB_API_KEY
+def _load_imgbb_keys() -> list[str]:
+    keys: list[str] = []
+    raw_pool = os.getenv("IMGBB_API_KEYS", "")
+    for item in raw_pool.split(","):
+        k = item.strip()
+        if k and k not in keys:
+            keys.append(k)
+    single_key = (os.getenv("IMGBB_API_KEY") or "").strip()
+    if single_key and single_key not in keys:
+        keys.insert(0, single_key)
+    return keys
 
-# If custom key in .env, prepend it
-_env_key = os.getenv("IMGBB_API_KEY")
-if _env_key and _env_key not in IMGBB_KEY_POOL:
-    IMGBB_KEY_POOL.insert(0, _env_key)
 
-_key_cycler = itertools.cycle(IMGBB_KEY_POOL)
-IMGBB_API_KEY = IMGBB_KEY_POOL[0]
+IMGBB_KEY_POOL: list[str] = _load_imgbb_keys()
+_key_cycler = itertools.cycle(IMGBB_KEY_POOL) if IMGBB_KEY_POOL else None
+IMGBB_API_KEY = IMGBB_KEY_POOL[0] if IMGBB_KEY_POOL else ""
+_imgbb_empty_warned = False
 
 # Per-key cooldown: {key: timestamp_available_again}
 _KEY_COOLDOWN: dict[str, float] = {}
@@ -52,6 +53,8 @@ def _cooldown_key(key: str, duration: float = _KEY_COOLDOWN_DURATION):
 
 def get_next_imgbb_key() -> str | None:
     """Return next available key from pool, skipping cooled-down ones."""
+    if not IMGBB_KEY_POOL or _key_cycler is None:
+        return None
     for _ in range(len(IMGBB_KEY_POOL)):
         key = next(_key_cycler)
         if _is_key_available(key):
@@ -77,7 +80,13 @@ async def upload_file_to_imgbb(file_path: str) -> str | None:
     Uploads an image file to imgbb.com with rotating key fallback + rate limiting.
     Returns the direct image URL or None on failure.
     """
-    global _imgbb_last_request_time
+    global _imgbb_last_request_time, _imgbb_empty_warned
+
+    if not IMGBB_KEY_POOL:
+        if not _imgbb_empty_warned:
+            _imgbb_empty_warned = True
+            logger.warning("ImgBB disabled: IMGBB_API_KEYS / IMGBB_API_KEY not configured in environment.")
+        return None
 
     if not os.path.exists(file_path):
         logger.error(f"ImgBB: File not found: {file_path}")

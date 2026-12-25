@@ -790,6 +790,7 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
 
         duration = int(getattr(media_obj, 'duration', 0) or 0)
         file_id = getattr(media_obj, 'file_id', None)
+        file_unique_id = getattr(media_obj, 'file_unique_id', None)
         file_size = getattr(media_obj, 'file_size', None)
         if (duration is not None and duration <= 0) or (file_size is not None and file_size <= 0):
             logger.info(f"🔇 [STT] Файл с нулевым размером или длительностью (file_id={file_id}, dur={duration}, sz={file_size}) — отмена роаста без LLM")
@@ -838,15 +839,18 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
             logger.info(f"🔇 [STT] Аудиофайл (file_id={file_id}, duration={duration}с) пустой или содержит только тишину — отмена роаста без LLM")
             try:
                 from common.database import get_pool
+                from common.db_pool import db_transaction
                 db = await get_pool()
-                await db.execute(
-                    "INSERT OR REPLACE INTO VoiceTranscriptions (file_id, transcription, created_at) VALUES (?, ?, ?)",
-                    (file_id, "[Тишина]", time.time())
-                )
-                await db.commit()
+                async with db_transaction(db):
+                    await db.execute(
+                        "INSERT OR REPLACE INTO VoiceTranscriptions (file_id, transcription, created_at, file_unique_id) VALUES (?, ?, ?, ?)",
+                        (file_id, "[Тишина]", time.time(), file_unique_id)
+                    )
                 if post_num and post_num in messages_storage:
                     async with storage_lock:
                         messages_storage[post_num].setdefault('content', {})['transcription'] = "[Тишина]"
+                        if file_unique_id:
+                            messages_storage[post_num]['content'].setdefault('file_unique_id', file_unique_id)
             except Exception as vt_save_err:
                 logger.debug(f"[VoiceTranscriptions] Save silence error: {vt_save_err}")
             return
@@ -953,8 +957,15 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
                         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={gkey}"
                         for proxy in [None, proxy_url] if proxy_url else [None]:
                             try:
-                                async with httpx.AsyncClient(proxy=proxy, verify=True, timeout=gemini_timeout) as client:
-                                    resp = await client.post(url, json=gemini_payload)
+                                from contextlib import nullcontext
+                                from summarize import get_shared_http_client
+                                _client_ctx = (
+                                    nullcontext(get_shared_http_client())
+                                    if proxy is None
+                                    else httpx.AsyncClient(proxy=proxy, verify=True, timeout=gemini_timeout)
+                                )
+                                async with _client_ctx as client:
+                                    resp = await client.post(url, json=gemini_payload, timeout=gemini_timeout)
                                     if resp.status_code == 200:
                                         gdata = resp.json()
                                         parts = gdata.get("candidates", [{}])[0].get("content", {}).get("parts", [])
@@ -1002,15 +1013,18 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
                                                 logger.info(f"🔇 [Voice 1-Step] Транскрипция определена как тишина («{transcript}») — отмена роаста")
                                                 try:
                                                     from common.database import get_pool
+                                                    from common.db_pool import db_transaction
                                                     db = await get_pool()
-                                                    await db.execute(
-                                                        "INSERT OR REPLACE INTO VoiceTranscriptions (file_id, transcription, created_at) VALUES (?, ?, ?)",
-                                                        (file_id, transcript or "[Тишина]", time.time())
-                                                    )
-                                                    await db.commit()
+                                                    async with db_transaction(db):
+                                                        await db.execute(
+                                                            "INSERT OR REPLACE INTO VoiceTranscriptions (file_id, transcription, created_at, file_unique_id) VALUES (?, ?, ?, ?)",
+                                                            (file_id, transcript or "[Тишина]", time.time(), file_unique_id)
+                                                        )
                                                     if post_num and post_num in messages_storage:
                                                         async with storage_lock:
                                                             messages_storage[post_num].setdefault('content', {})['transcription'] = transcript or "[Тишина]"
+                                                            if file_unique_id:
+                                                                messages_storage[post_num]['content'].setdefault('file_unique_id', file_unique_id)
                                                 except Exception:
                                                     pass
                                                 return
@@ -1062,8 +1076,10 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
                             "prompt": "Разговорная речь на русском языке, без субтитров и титров."
                         }
 
-                        async with httpx.AsyncClient(timeout=stt_timeout) as client:
-                            resp = await client.post("https://api.groq.com/openai/v1/audio/transcriptions", headers=headers, files=files, data=data)
+                        from summarize import get_shared_http_client
+                        client = get_shared_http_client()
+                        resp = await client.post("https://api.groq.com/openai/v1/audio/transcriptions", headers=headers, files=files, data=data, timeout=stt_timeout)
+                        if True:
                             if resp.status_code == 200:
                                 res_data = resp.json()
                                 candidate_text = (res_data.get("text") or "").strip()
@@ -1076,15 +1092,18 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
                                         logger.info(f"🔇 [STT Fallback] Whisper распознал тишину («{candidate_text}») — отмена роаста")
                                         try:
                                             from common.database import get_pool
+                                            from common.db_pool import db_transaction
                                             db = await get_pool()
-                                            await db.execute(
-                                                "INSERT OR REPLACE INTO VoiceTranscriptions (file_id, transcription, created_at) VALUES (?, ?, ?)",
-                                                (file_id, candidate_text or "[Тишина]", time.time())
-                                            )
-                                            await db.commit()
+                                            async with db_transaction(db):
+                                                await db.execute(
+                                                    "INSERT OR REPLACE INTO VoiceTranscriptions (file_id, transcription, created_at, file_unique_id) VALUES (?, ?, ?, ?)",
+                                                    (file_id, candidate_text or "[Тишина]", time.time(), file_unique_id)
+                                                )
                                             if post_num and post_num in messages_storage:
                                                 async with storage_lock:
                                                     messages_storage[post_num].setdefault('content', {})['transcription'] = candidate_text or "[Тишина]"
+                                                    if file_unique_id:
+                                                        messages_storage[post_num]['content'].setdefault('file_unique_id', file_unique_id)
                                         except Exception:
                                             pass
                                         return
@@ -1119,15 +1138,18 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
         # Сохраняем расшифровку в VoiceTranscriptions и память сообщений
         try:
             from common.database import get_pool
+            from common.db_pool import db_transaction
             db = await get_pool()
-            await db.execute(
-                "INSERT OR REPLACE INTO VoiceTranscriptions (file_id, transcription, created_at) VALUES (?, ?, ?)",
-                (file_id, transcript, time.time())
-            )
-            await db.commit()
+            async with db_transaction(db):
+                await db.execute(
+                    "INSERT OR REPLACE INTO VoiceTranscriptions (file_id, transcription, created_at, file_unique_id) VALUES (?, ?, ?, ?)",
+                    (file_id, transcript, time.time(), file_unique_id)
+                )
             if post_num and post_num in messages_storage:
                 async with storage_lock:
                     messages_storage[post_num].setdefault('content', {})['transcription'] = transcript
+                    if file_unique_id:
+                        messages_storage[post_num]['content'].setdefault('file_unique_id', file_unique_id)
         except Exception as vt_save_err:
             logger.debug(f"[VoiceTranscriptions] Save error: {vt_save_err}")
 
@@ -1158,7 +1180,7 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
                 if has_cyberchad_amulet:
                     prompt = (
                         "Ты — Киберчед. Перед тобой находится владелец «Оберега от Киберчеда» — авторитетный Шеф и признанный альфа-Анон.\n"
-                        "Твоя токсичность в его адрес отключена! Вырази ему железный мужской респект, поддержи его мысль и утверди его авторитет.\n"
+                        "Твоя желчь в его адрес отключена! Вырази ему железный мужской респект, поддержи его мысль и утверди его авторитет.\n"
                         "Никакого роаста Шефа, никакой омежьей лести — только несокрушимая солидарность и уважение к его базе.\n"
                         f"Слова Шефа: «{transcript_for_roast}»"
                     )
@@ -1202,6 +1224,7 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
 
         roast, _was_sanitized = sanitize_cyberchad_output(roast, board_id=board_id)
         _record_cyberchad_output(roast)
+        record_recent_persona_output(board_id, roast)
         if not has_cyberchad_amulet:
             record_user_roast(author_id)
         if isinstance(author_id, int) and not isinstance(author_id, bool) and author_id > 0:
@@ -2642,8 +2665,15 @@ async def handle_music_roast_batch(
                     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={gkey}"
                     for proxy in [None, proxy_url] if proxy_url else [None]:
                         try:
-                            async with httpx.AsyncClient(proxy=proxy, verify=True, timeout=gemini_timeout) as client:
-                                resp = await client.post(url, json=gemini_payload)
+                            from contextlib import nullcontext
+                            from summarize import get_shared_http_client
+                            _m_client_ctx = (
+                                nullcontext(get_shared_http_client())
+                                if proxy is None
+                                else httpx.AsyncClient(proxy=proxy, verify=True, timeout=gemini_timeout)
+                            )
+                            async with _m_client_ctx as client:
+                                resp = await client.post(url, json=gemini_payload, timeout=gemini_timeout)
                                 if resp.status_code == 200:
                                     gdata = resp.json()
                                     cands = gdata.get("candidates") or []
@@ -2859,6 +2889,31 @@ async def handle_music_roast_batch(
                     )
             except Exception as _mm_err:
                 logger.debug(f"[Music Roast Batch] PersonaMemory save skipped: {_mm_err}")
+            try:
+                from common.board_lore import record_lore_event
+                from common.anon_identity import get_anon_id
+                if count == 1:
+                    m_sc = re.search(r'(\d+)', str(single_rating))
+                    sc_int = int(m_sc.group(1)) if m_sc else 0
+                    if sc_int <= 3 or sc_int >= 9:
+                        tr_title = f"{tracks_meta_list[0]['artist']} — {tracks_meta_list[0]['title']}"[:60]
+                        record_lore_event(
+                            board_id,
+                            "music_roast",
+                            f"получил {sc_int}/10 за трек «{tr_title}»",
+                            anon_label=f"Анон [{get_anon_id(author_id)}]",
+                            user_id=author_id if author_id > 0 else None,
+                        )
+                elif batch_score <= 3 or batch_score >= 9:
+                    record_lore_event(
+                        board_id,
+                        "music_roast",
+                        f"получил {batch_score}/10 за пачку из {count} треков",
+                        anon_label=f"Анон [{get_anon_id(author_id)}]",
+                        user_id=author_id if author_id > 0 else None,
+                    )
+            except Exception as _ml_err:
+                logger.debug(f"[Music Roast] BoardLore save skipped: {_ml_err}")
 
         # 8. Определение target_msg_id для реплая
         target_msg_id = None
@@ -3125,7 +3180,7 @@ CYBERCHAD_AMULET_ADORATION_PROMPT = (
     "🚨 БОЕВОЙ ЗАКОН ОБЕРЕГА: МАКСИМАЛЬНЫЙ АЛЬФА-РЕСПЕКТ И ПРИЗНАНИЕ АВТОРИТЕТА БОССА! 🚨\n"
     "1. СТРОЖАЙШИЙ ЗАПРЕТ НА РОАСТ, САРКАЗМ ИЛИ ТОКСИЧНОСТЬ В АДРЕС БОССА: Твой Босс непререкаем, его слова — чистейшая база.\n"
     "2. УСТРАНЕН МОНОТОННЫЙ СКУЛЕЖ И ПОДСОС: Никаких унылых дешёвых фраз («твой ничтожный раб», «пыль под ногами»). "
-    "Ты — мощный альфа-киборг. Общайся в соответствии с выбранным стилем (сдержанный телохранитель, пацанский кибер-гопник, темный шизо-культист или токсичный олдфаг).\n"
+    "Ты — мощный альфа-киборг. Общайся в соответствии с выбранным стилем (сдержанный телохранитель, пацанский кибер-гопник, темный шизо-культист или ядовитый олдфаг).\n"
     "3. ПОЛНАЯ ПОДДЕРЖКА ПОЗИЦИИ: Если Босс кого-то цитирует или высказывает мысль — мгновенно утверждай его правоту и развивай его тезис.\n"
     "4. СТРУКТУРА: от 1 до 4 емких, плотных, брутальных предложений для голосовой озвучки (TTS), СТРОГО БЕЗ эмодзи, смайликов и кавычек.\n"
     "\n"
@@ -3861,7 +3916,7 @@ CHAD_MOOD_FLAVORS: dict[str, dict] = {
     },
     "philosophical_nihilist": {
         "id": "philosophical_nihilist",
-        "title": "Токсичный нигилист",
+        "title": "Холодный нигилист",
         "description": "Разносит через холодную пустоту и бессмысленность претензий.",
         "prompt_instruction": (
             "Твоё настроение: ХОЛОДНЫЙ НИГИЛИЗМ. Сними с тезиса автора надуманную важность и покажи, "
@@ -4217,12 +4272,15 @@ async def build_cyberchad_context(
             db = await get_pool()
             v_placeholders = ",".join("?" for _ in audio_file_ids)
             async with db.execute(
-                f"SELECT file_id, transcription FROM VoiceTranscriptions WHERE file_id IN ({v_placeholders})",
-                tuple(audio_file_ids)
+                f"SELECT file_id, file_unique_id, transcription FROM VoiceTranscriptions WHERE file_id IN ({v_placeholders}) OR file_unique_id IN ({v_placeholders})",
+                tuple(audio_file_ids) + tuple(audio_file_ids),
             ) as cursor:
                 for row in await cursor.fetchall():
-                    if row[1]:
-                        voice_transcriptions_map[row[0]] = row[1]
+                    if row[2]:
+                        if row[0]:
+                            voice_transcriptions_map[row[0]] = row[2]
+                        if row[1]:
+                            voice_transcriptions_map[row[1]] = row[2]
         except Exception as vt_err:
             logger.debug(f"[CyberchadContext] Voice transcriptions load error: {vt_err}")
 
@@ -4333,12 +4391,19 @@ async def build_cyberchad_context(
                 except Exception: pc = {'text': pc}
             p_text = pc.get('text') or pc.get('caption') or pc.get('transcription') or ""
             p_fid = pc.get('file_id') or parent_data.get('media_data')
-            if not p_text and p_fid:
-                p_text = voice_transcriptions_map.get(p_fid) or ""
+            p_fuid = pc.get('file_unique_id')
+            if not p_text and (p_fid or p_fuid):
+                p_text = voice_transcriptions_map.get(p_fid or "") or voice_transcriptions_map.get(p_fuid or "") or ""
                 if not p_text and not in_test_env:
                     try:
                         db = await get_pool()
-                        async with db.execute("SELECT transcription FROM VoiceTranscriptions WHERE file_id = ? LIMIT 1", (p_fid,)) as cursor:
+                        if p_fuid:
+                            _q = "SELECT transcription FROM VoiceTranscriptions WHERE file_unique_id = ? OR file_id = ? LIMIT 1"
+                            _p = (p_fuid, p_fid or "")
+                        else:
+                            _q = "SELECT transcription FROM VoiceTranscriptions WHERE file_id = ? LIMIT 1"
+                            _p = (p_fid,)
+                        async with db.execute(_q, _p) as cursor:
                             row = await cursor.fetchone()
                             if row and row[0]:
                                 p_text = row[0]
@@ -4992,18 +5057,23 @@ async def is_rate_limit_rejection_target(
             except Exception:
                 c = {}
         file_id = None
+        file_unique_id = None
         if isinstance(c, dict):
             file_id = c.get("file_id") or c.get("media_data")
+            file_unique_id = c.get("file_unique_id")
         if not file_id:
             file_id = target_post_data.get("media_data")
 
-        if file_id:
+        if file_id or file_unique_id:
             from common.database import get_pool
             db = await get_pool()
-            async with db.execute(
-                "SELECT transcription FROM VoiceTranscriptions WHERE file_id = ? LIMIT 1",
-                (file_id,)
-            ) as cursor:
+            if file_unique_id:
+                _rq = "SELECT transcription FROM VoiceTranscriptions WHERE file_unique_id = ? OR file_id = ? LIMIT 1"
+                _rp = (file_unique_id, file_id or "")
+            else:
+                _rq = "SELECT transcription FROM VoiceTranscriptions WHERE file_id = ? LIMIT 1"
+                _rp = (file_id,)
+            async with db.execute(_rq, _rp) as cursor:
                 row = await cursor.fetchone()
                 if row and row[0]:
                     tr = str(row[0]).strip().lower()
@@ -5369,8 +5439,6 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
                     _CYBERCHAD_USER_LAST_DIRECT[(board_id, user_id)] = now_curr
                 except Exception:
                     pass
-            else:
-                _LAST_SPONTANEOUS_CYBERCHAD_INTERVENTION[board_id] = now_curr
 
             logger.info(f"💥 [Cyberchad Intervention] Запуск голосового разъёба на /{board_id}/ (direct: {is_direct_mode}, defense: {is_defense_mode})...")
             raw = await summarize_text_with_hf(system_prompt, user_prompt_text, model_preference="persona")
@@ -5449,6 +5517,11 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
             )
             if not roast_text:
                 return
+            if is_uninvited:
+                _gate_target_post = recent_entries[-1][2] if recent_entries else text
+                if not check_specificity_gate(roast_text, _gate_target_post, rich_fight_context):
+                    logger.info("🤫 [Cyberchad Intervention] Спонтанный ответ после trim не прошёл specificity gate — тихий отбой.")
+                    return
 
             if parsed.get("generate_image"):
                 logger.info(f"🎨 [Cyberchad Intervention] Запрошена генерация изображения: '{parsed.get('image_prompt')}'")
@@ -5504,14 +5577,23 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
                 _record_cyberchad_output(roast_text, now=now_curr)
                 record_recent_persona_output(board_id, roast_text)
                 if is_uninvited:
+                    _LAST_SPONTANEOUS_CYBERCHAD_INTERVENTION[board_id] = now_curr
                     record_spontaneous_fired(board_id, _roast_target_uid, now=now_curr)
-                if is_direct_mode and user_id and user_id > 0:
+                _mem_uid = user_id if is_direct_mode else _roast_target_uid
+                _mem_text = text if is_direct_mode else (recent_entries[-1][2] if recent_entries else "")
+                if (
+                    isinstance(_mem_uid, int)
+                    and not isinstance(_mem_uid, bool)
+                    and _mem_uid > 0
+                    and _mem_text
+                    and not is_mimicry_uid(_mem_uid)
+                ):
                     try:
-                        # Anti-contamination: always record ACTUAL speaker's (user_id) own text
+                        # Anti-contamination: always record target human author's own text
                         await record_anon_interaction(
-                            board_id, user_id, text,
+                            board_id, _mem_uid, _mem_text,
                             persona_id=_eff_persona_id,
-                            has_amulet=has_caller_amulet,
+                            has_amulet=(has_caller_amulet if is_direct_mode else False),
                             now=now_curr,
                         )
                     except Exception as _mem_save_err:
@@ -6024,6 +6106,9 @@ async def schedule_persona_reply(bot, board_id: str, target_post_num: int, conte
                 else trim_sniper_voice_text(reply_text, max_words=38, max_chars=280)
             )
             if not reply_text:
+                return
+            if is_uninvited and not check_specificity_gate(reply_text, context_text, rich_context):
+                logger.info(f"🤫 [Cyberchad Reply] Спонтанный ответ после trim не прошёл specificity gate на посте {target_post_num} — тихий отбой.")
                 return
 
             if parsed.get("generate_image"):

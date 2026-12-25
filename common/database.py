@@ -409,7 +409,8 @@ async def _create_tables(db):
         CREATE TABLE IF NOT EXISTS VoiceTranscriptions (
             file_id TEXT PRIMARY KEY,
             transcription TEXT,
-            created_at REAL
+            created_at REAL,
+            file_unique_id TEXT
         );
         """)
         await cursor.execute("""
@@ -843,6 +844,13 @@ async def _apply_migrations(db):
         try:
             await cursor.execute("ALTER TABLE FileRegistry ADD COLUMN description TEXT;")
             print("✅ Migrated: Added 'description' to FileRegistry.")
+        except aiosqlite.OperationalError: pass
+        try:
+            await cursor.execute("ALTER TABLE VoiceTranscriptions ADD COLUMN file_unique_id TEXT;")
+            print("✅ Migrated: Added 'file_unique_id' to VoiceTranscriptions.")
+        except aiosqlite.OperationalError: pass
+        try:
+            await cursor.execute("CREATE INDEX IF NOT EXISTS idx_voice_transcriptions_unique_id ON VoiceTranscriptions(file_unique_id);")
         except aiosqlite.OperationalError: pass
         try:
             await cursor.execute("ALTER TABLE Users ADD COLUMN reaction_penalty_counter INTEGER DEFAULT 0;")

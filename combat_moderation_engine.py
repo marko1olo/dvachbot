@@ -5,7 +5,7 @@ combat_moderation_engine.py — Natural Balancing & Community Appeal Engine for 
 Prevents oligarchic and hysterical mute abuse by:
 1. Progressive mute duration based on attacker's 24-hour weapon attack frequency.
 2. Target Activity Multiplier (active posters resist longer mutes).
-3. Hard Newbie Immunity (posts_count < 25 are immune from lethal PvP mutes).
+3. Hard Newbie Immunity (posts_count < 50 are immune from lethal PvP mutes).
 4. False Report & Misfire Escalation (backfire chance scales up to 80% for spam attackers).
 5. Community Appeal System: 3 uninvolved anons can vote to cancel an unfair mute and fine the attacker.
 6. Instant Bail / Bribe Button on the announcement card.

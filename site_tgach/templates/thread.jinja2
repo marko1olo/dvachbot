@@ -27,7 +27,7 @@
     <meta property="og:description" content="{{ meta_description }}">
     <meta name="description" content="{{ meta_description }}">
     <meta property="og:url" content="{{ request.url }}">
-    <link rel="canonical" href="{{ request.state.canonical_url }}">
+    {% if request.state.canonical_url %}<link rel="canonical" href="{{ request.state.canonical_url }}">{% endif %}
     <meta property="og:image" content="{{ meta_image }}">
     <meta name="keywords" content="тгач, tgach, {{ board_info.name }}, двач, анонимный форум, имиджборда, треды">
     <link rel="manifest" href="/static/manifest.json">
@@ -145,7 +145,6 @@
       ]
     }
     </script>
-    <link rel="canonical" href="{{ request.url }}">
     <noscript>
         <style>
             #app-loader { display: none; visibility: hidden; pointer-events: none; z-index: -1; }

@@ -329,6 +329,20 @@ async def dispatch_auction_completion_notifications(
 
         # 2. Публичный анонс на доске Двачеводства
         target_board = str(auc.get("board_id") or "b")
+        if winner_id and winning_bid > 0:
+            try:
+                from common.board_lore import record_lore_event
+                from common.anon_identity import get_anon_id
+                _auc_title = str(auc.get("title") or "лот")[:60]
+                record_lore_event(
+                    target_board,
+                    "auction_win",
+                    f"забрал на аукционе «{_auc_title}» за {int(winning_bid):,} ₪ (100% сожжено)",
+                    anon_label=f"Анон [{get_anon_id(winner_id)}]",
+                    user_id=winner_id if winner_id > 0 else None,
+                )
+            except Exception:
+                pass
         announcement_text = format_auction_public_announcement(auc)
 
         try:
@@ -631,12 +645,22 @@ async def cmd_auction(message: types.Message, board_id: str | None = None, **kwa
     auctions = await get_active_auctions(db, board_id)
     if not auctions:
         kb = build_auction_list_kb(1, 1)
+        from common.config import ADMIN_IDS
+        if user_id in ADMIN_IDS:
+            empty_hint = (
+                "Следите за объявлениями Абу или создайте лот (админ):\n"
+                "<code>/auction create &lt;lot_type&gt; &lt;start_price&gt; &lt;step&gt; &lt;hours&gt; &lt;title&gt;</code>\n\n"
+                "Доступные типы: <code>custom_role</code>, <code>board_pin</code>, <code>custom_badge</code>."
+            )
+        else:
+            empty_hint = (
+                "Новые лоты открываются автоматически раз в сутки — заглядывай позже!\n"
+                "Как только торги стартуют, делай ставку командой <code>/bid &lt;номер_лота&gt; &lt;сумма&gt;</code>."
+            )
         await message.reply(
-            "🏛️ <b>АУКЦИОННЫЙ ДОМ ДВАЧА</b>\n\n"
-            "Сейчас нет активных торгов.\n"
-            "Следите за объявлениями Абу или создайте лот:\n"
-            "<code>/auction create &lt;lot_type&gt; &lt;start_price&gt; &lt;step&gt; &lt;hours&gt; &lt;title&gt;</code>\n\n"
-            "Доступные типы: <code>custom_role</code>, <code>board_pin</code>, <code>custom_badge</code>.",
+            f"🏛️ <b>АУКЦИОННЫЙ ДОМ ДВАЧА</b>\n\n"
+            f"Сейчас нет активных торгов.\n"
+            f"{empty_hint}",
             reply_markup=kb,
             parse_mode="HTML"
         )
@@ -913,6 +937,18 @@ async def cmd_whale_safe(message: types.Message, board_id: str | None = None, **
     tier_upper = str(res.get('tier', '')).upper()
     if "ЛОХ" not in tier_upper and "ТРОЛЛИНГ" not in tier_upper:
         try:
+            from common.board_lore import record_lore_event
+            _ws_title = str(res.get("title") or "редкий дроп")[:60]
+            record_lore_event(
+                board_id,
+                "whale_safe",
+                f"вскрыл сейф олигарха ({res.get('tier', '')}): {_ws_title}",
+                anon_label=f"Анон [{get_anon_id(user_id)}]",
+                user_id=user_id if user_id > 0 else None,
+            )
+        except Exception:
+            pass
+        try:
             from event_push_engine import push_whale_drop
             spawn_task(push_whale_drop(
                 bot=message.bot,
@@ -955,10 +991,21 @@ async def cmd_raid_oligarch(message: types.Message, board_id: str | None = None,
     parts = text_val.split()
     db = await get_pool()
 
-    # Check target from reply
+    # Check target from reply (resolve anon PostCopies -> Posts author_id first!)
     target_id = None
-    if message.reply_to_message and message.reply_to_message.from_user:
-        if not message.reply_to_message.from_user.is_bot:
+    if message.reply_to_message:
+        try:
+            async with db.execute(
+                "SELECT Posts.author_id FROM PostCopies JOIN Posts ON PostCopies.post_num = Posts.post_num "
+                "WHERE PostCopies.recipient_id = ? AND PostCopies.message_id = ? LIMIT 1",
+                (user_id, message.reply_to_message.message_id),
+            ) as pc_cur:
+                pc_row = await pc_cur.fetchone()
+                if pc_row and pc_row[0] and int(pc_row[0]) > 0:
+                    target_id = int(pc_row[0])
+        except Exception:
+            pass
+        if target_id is None and message.reply_to_message.from_user and not message.reply_to_message.from_user.is_bot:
             target_id = message.reply_to_message.from_user.id
 
     # Check if voter IDs supplied directly in arguments
@@ -1236,13 +1283,25 @@ async def cb_raid_join(callback: types.CallbackQuery):
             answered = True
             return
 
-        from common.anon_identity import generate_anon_name
+        from common.anon_identity import generate_anon_name, get_anon_id
         oligarch_name = generate_anon_name(res['target_id'])
+        crew_cnt = len(res.get("voters") or raid.get("voters") or []) or int(raid.get("required_crew", RAID_DEFAULT_CREW))
+        try:
+            from common.board_lore import record_lore_event
+            record_lore_event(
+                str(raid.get("board_id") or "b"),
+                "oligarch_raid",
+                f"раскулачили на {res['confiscated']:,.0f} ₪ ({crew_cnt} пролетариев, 70% сожжено)",
+                anon_label=f"Анон [{get_anon_id(res['target_id'])}]",
+                user_id=res["target_id"] if res["target_id"] > 0 else None,
+            )
+        except Exception:
+            pass
         win_text = (
             f"☭ <b>РАСКУЛАЧИВАНИЕ ОЛИГАРХА {oligarch_name} ЗАВЕРШЕНО!</b>\n\n"
             f"💰 Конфисковано: <b>{res['confiscated']:,.0f} ₪</b> (10% капитала)\n"
             f"🔥 Сожжено в Фонд Яхты Абу (70%): <b>{res['burned_to_abu']:,.0f} ₪</b>\n"
-            f"🛠️ Распределено 5 работягам (30%): <b>{res['distributed_total']:,.0f} ₪</b>\n"
+            f"🛠️ Распределено {crew_cnt} работягам (30%): <b>{res['distributed_total']:,.0f} ₪</b>\n"
             f"💵 Доля каждого участника: <b>+{res['per_voter']:,.0f} ₪</b>\n\n"
             f"<i>«Экспроприация экспроприаторов прошла успешно!»</i>"
         )
@@ -1266,7 +1325,7 @@ async def cb_raid_join(callback: types.CallbackQuery):
             await callback.bot.send_message(
                 res["target_id"],
                 f"☭ <b>ТЕБЯ РАСКУЛАЧИЛ РАБОЧИЙ РЕЙД ОБЭП В /{raid['board_id']}/!</b>\n\n"
-                f"5 бдительных пролетариев объединились и экспроприировали твой капитал:\n"
+                f"{crew_cnt} бдительных пролетариев объединились и экспроприировали твой капитал:\n"
                 f"💸 Конфисковано: <b>{res['confiscated']:,.0f} ₪</b>\n"
                 f"🔥 70% ушло в Фонд Яхты Абу, 30% роздано работягам.\n\n"
                 f"<i>Защищайся дипломатическим паспортом или огнетушителем ОБЭП (/shop)!</i>",

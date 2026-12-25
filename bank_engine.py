@@ -1141,7 +1141,6 @@ def build_bank_hub_kb(dirty_balance: float = 0.0) -> InlineKeyboardMarkup:
         InlineKeyboardButton(text="🏬 Торговый Хаб (/shop)", callback_data="shop_main_hub"),
     ])
     kb.append([
-        InlineKeyboardButton(text="◀️ Назад", callback_data="menu_main"),
         InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main"),
     ])
     return InlineKeyboardMarkup(inline_keyboard=kb)

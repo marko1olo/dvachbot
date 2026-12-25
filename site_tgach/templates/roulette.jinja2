@@ -17,8 +17,12 @@
         })();
     </script>
 <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content">
     <title>ТГАЧ.ТВ (Рулетка)</title>
+    {% if request.state.canonical_url %}<link rel="canonical" href="{{ request.state.canonical_url }}">{% endif %}
+    <meta name="twitter:card" content="summary">
+    <meta name="twitter:title" content="ТГАЧ.ТВ (Рулетка)">
+    <meta name="twitter:image" content="https://tgach.top/static/logo.png">
     <link rel="stylesheet" href="/static/css/style.min.css?v={{ static_version }}">
     <link rel="icon" href="/static/favicon.ico">
     <link rel="preconnect" href="https://api.telegram.org" crossorigin>

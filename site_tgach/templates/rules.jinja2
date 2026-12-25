@@ -17,14 +17,19 @@
         })();
     </script>
 <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content">
     <title>Privacy Policy - {{ request.state.site_name }}</title>
     <meta name="description" content="Privacy Policy and Rules of TGACH anonymous forum and archive service.">
     <meta property="og:site_name" content="TGACH">
     <meta property="og:type" content="website">
     <meta property="og:title" content="Privacy Policy - TGACH">
     <meta property="og:description" content="Privacy Policy and Rules of TGACH anonymous forum and archive service.">
-    <meta property="og:image" content="/static/logo.png">
+    <meta property="og:image" content="https://tgach.top/static/logo.png">
+    {% if request.state.canonical_url %}<link rel="canonical" href="{{ request.state.canonical_url }}">{% endif %}
+    <meta name="twitter:card" content="summary">
+    <meta name="twitter:title" content="Privacy Policy - TGACH">
+    <meta name="twitter:description" content="Privacy Policy and Rules of TGACH anonymous forum and archive service.">
+    <meta name="twitter:image" content="https://tgach.top/static/logo.png">
     <link rel="stylesheet" href="/static/css/style.min.css?v={{ static_version }}">
     <link rel="icon" href="/static/favicon.ico">
     <style>

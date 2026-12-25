@@ -38,7 +38,7 @@
         <meta property="og:description" content="{{ board_info.description }}">
         <meta name="description" content="{{ board_info.description }}">
         <meta property="og:url" content="{{ request.url }}">
-        <link rel="canonical" href="{{ request.state.canonical_url }}">
+        {% if request.state.canonical_url %}<link rel="canonical" href="{{ request.state.canonical_url }}">{% endif %}
         <meta property="og:image" content="{{ meta_image }}">
         <link rel="alternate" type="application/rss+xml" title="RSS ТГАЧ - {{ board_info.name }}" href="/{{ board_id }}/rss.xml">
 
@@ -57,7 +57,6 @@
         <link rel="dns-prefetch" href="https://files.catbox.moe">
         <link rel="dns-prefetch" href="https://huggingface.co">
         <link rel="preconnect" href="https://huggingface.co" crossorigin>
-        <link rel="canonical" href="{{ request.url._url.split('?')[0] }}">
         <style>
             .file-btn-icon { display: none; }
             .file-btn-text { display: inline; }

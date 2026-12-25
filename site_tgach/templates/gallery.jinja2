@@ -17,14 +17,19 @@
         })();
     </script>
 <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content">
     <title>{{ request.state.t('gallery_title', num=op_post_num) }} - {{ request.state.t('site_name') }}</title>
     <meta name="description" content="Галерея медиафайлов треда #{{ op_post_num }} на анонимной имиджборде ТГАЧ. Все изображения и видео в одном месте.">
     <meta property="og:site_name" content="ТГАЧ">
     <meta property="og:type" content="website">
     <meta property="og:title" content="Галерея треда #{{ op_post_num }} — ТГАЧ">
     <meta property="og:description" content="Галерея медиафайлов треда #{{ op_post_num }} на анонимной имиджборде ТГАЧ. Все изображения и видео в одном месте.">
-    <meta property="og:image" content="/static/logo.png">
+    <meta property="og:image" content="https://tgach.top/static/logo.png">
+    {% if request.state.canonical_url %}<link rel="canonical" href="{{ request.state.canonical_url }}">{% endif %}
+    <meta name="twitter:card" content="summary">
+    <meta name="twitter:title" content="Галерея треда #{{ op_post_num }} — ТГАЧ">
+    <meta name="twitter:description" content="Галерея медиафайлов треда #{{ op_post_num }} на анонимной имиджборде ТГАЧ. Все изображения и видео в одном месте.">
+    <meta name="twitter:image" content="https://tgach.top/static/logo.png">
     <link rel="stylesheet" href="/static/css/style.min.css?v={{ static_version }}">
     <link rel="icon" href="/static/favicon.ico">
     <style>

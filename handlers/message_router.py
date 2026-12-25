@@ -503,18 +503,23 @@ async def is_rate_limit_rejection_target(reply_to_post: int | None, target_post_
             except Exception:
                 c = {}
         file_id = None
+        file_unique_id = None
         if isinstance(c, dict):
             file_id = c.get("file_id") or c.get("media_data")
+            file_unique_id = c.get("file_unique_id")
         if not file_id:
             file_id = target_post_data.get("media_data")
 
-        if file_id:
+        if file_id or file_unique_id:
             from common.database import get_pool
             db = await get_pool()
-            async with db.execute(
-                "SELECT transcription FROM VoiceTranscriptions WHERE file_id = ? LIMIT 1",
-                (file_id,)
-            ) as cursor:
+            if file_unique_id:
+                q_sql = "SELECT transcription FROM VoiceTranscriptions WHERE file_unique_id = ? OR file_id = ? LIMIT 1"
+                q_params = (file_unique_id, file_id or "")
+            else:
+                q_sql = "SELECT transcription FROM VoiceTranscriptions WHERE file_id = ? LIMIT 1"
+                q_params = (file_id,)
+            async with db.execute(q_sql, q_params) as cursor:
                 row = await cursor.fetchone()
                 if row and row[0]:
                     tr = str(row[0]).strip().lower()
@@ -2792,7 +2797,7 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
                     if not multi_anchor_ticked:
                         multi_anchor_ticked = True
                         from anchor_bot import anchor_tick, trigger_anchor_post
-                        if board_id != 'trash' and can_fire_spontaneous(board_id)[0] and anchor_tick(board_id):
+                        if board_id != 'trash' and anchor_tick(board_id):
                             spawn_task(trigger_anchor_post(message.bot, board_id, stream))
             await asyncio.sleep(0.33)
 
@@ -3093,7 +3098,7 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
                 spawn_task(schedule_persona_reply(message.bot, board_id, post_num, text_chunk, stream, is_admin_trigger=False, photo_file_id=photo_id, is_dialogue=False))
             # --- THE ANCHOR (Мудрый Чед) ---
             from anchor_bot import anchor_tick, trigger_anchor_post
-            if board_id != 'trash' and can_fire_spontaneous(board_id)[0] and anchor_tick(board_id):
+            if board_id != 'trash' and anchor_tick(board_id):
                 spawn_task(trigger_anchor_post(message.bot, board_id, stream))
 
 async def check_spam(user_id: int, msg: Message, board_id: str) -> bool:

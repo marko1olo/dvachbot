@@ -602,6 +602,20 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                         for k in keys
                     )
                     if all_penalized:
+                        min_cd = min(
+                            max(
+                                _LAST_VISION_CALL_TIME.get(k, 0.0),
+                                _LAST_VISION_MODEL_CALL.get((k, model_name), 0.0),
+                                _get_pool_cooldown_until(pool, k, model_name),
+                            )
+                            for k in keys
+                        )
+                        if min_cd > now + 15.0:
+                            async with _get_key_rate_lock():
+                                if provider == "groq":
+                                    _GLOBAL_GROQ_LAST_CALL = max(_GLOBAL_GROQ_LAST_CALL, min(min_cd, now + 300.0))
+                                else:
+                                    _GLOBAL_GEMINI_LAST_CALL = max(_GLOBAL_GEMINI_LAST_CALL, min(min_cd, now + 180.0))
                         logger.info(f"ℹ️ [VISION] [{source}] All keys for {provider} ({model_name}) are in cooldown. Skipping model.")
                         provider_exhausted_models.setdefault(provider, set()).add(model_name)
                         if len(provider_exhausted_models[provider]) >= provider_model_counts.get(provider, 1):

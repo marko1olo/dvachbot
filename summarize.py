@@ -838,6 +838,8 @@ async def dispatch_llm_completion(
     Automatically activates extractive summary fallback if all LLMs are down/rate-limited.
     """
     fmt = (output_format or "html").strip().lower()
+    # Strip literal [ContentType.*] tokens BEFORE emptiness check, media-only detection, and cache hashing
+    text_dump = strip_content_type_tags(text_dump)
     # Guard against completely empty or whitespace-only dumps (saves wasted token calls)
     if not text_dump or not text_dump.strip():
         logger.warning("⚠️ dispatch_llm_completion received empty text_dump. Skipping LLM call.")

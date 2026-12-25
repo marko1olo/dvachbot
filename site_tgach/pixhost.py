@@ -101,10 +101,6 @@ async def upload_file_to_pixhost(file_path: str) -> str | None:
 
                 if resp.status_code == 200:
                     j = resp.json()
-                    th_url = j.get("th_url", "")
-                    if th_url:
-                        logger.info(f"✅ Pixhost upload success ({strategy['name']}): {th_url}")
-                        return th_url
                     show_url = j.get("show_url", "")
                     if show_url:
                         import re
@@ -112,12 +108,16 @@ async def upload_file_to_pixhost(file_path: str) -> str | None:
                         if m:
                             dir_id, filename = m.group(1), m.group(2)
                             direct_url = f"https://img{dir_id}.pixhost.to/images/{dir_id}/{filename}"
-                        else:
-                            direct_url = show_url
-                        logger.info(f"✅ Pixhost upload success ({strategy['name']}): {direct_url}")
-                        return direct_url
-                    else:
-                        logger.warning(f"⚠️ Pixhost: Unexpected response: {resp.text[:300]}")
+                            logger.info(f"✅ Pixhost upload success ({strategy['name']}): {direct_url}")
+                            return direct_url
+                    th_url = j.get("th_url", "")
+                    if th_url:
+                        logger.warning(f"⚠️ Pixhost show_url missing/unparsed, falling back to thumbnail: {th_url}")
+                        return th_url
+                    if show_url:
+                        logger.info(f"✅ Pixhost upload success ({strategy['name']}): {show_url}")
+                        return show_url
+                    logger.warning(f"⚠️ Pixhost: Unexpected response: {resp.text[:300]}")
                 elif resp.status_code == 429:
                     _pixhost_backoff_until = time.monotonic() + 120.0
                     logger.warning("⚠️ Pixhost rate-limited (429). Global backoff 120s.")

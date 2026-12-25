@@ -17,14 +17,19 @@
         })();
     </script>
 <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content">
     <title>TGACH - Select Region</title>
     <meta name="description" content="TGACH - Select your region: Russian, English, or Japanese stream of the anonymous forum archive.">
     <meta property="og:site_name" content="TGACH">
     <meta property="og:type" content="website">
     <meta property="og:title" content="TGACH - Select Region">
     <meta property="og:description" content="TGACH - Select your region: Russian, English, or Japanese stream of the anonymous forum archive.">
-    <meta property="og:image" content="/static/logo.png">
+    <meta property="og:image" content="https://tgach.top/static/logo.png">
+    {% if request.state.canonical_url %}<link rel="canonical" href="{{ request.state.canonical_url }}">{% endif %}
+    <meta name="twitter:card" content="summary">
+    <meta name="twitter:title" content="TGACH - Select Region">
+    <meta name="twitter:description" content="TGACH - Select your region: Russian, English, or Japanese stream of the anonymous forum archive.">
+    <meta name="twitter:image" content="https://tgach.top/static/logo.png">
     <style>
         :root {
             --bg-color: #0f0f11;
