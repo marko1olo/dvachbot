@@ -1044,6 +1044,13 @@ async def format_header(board_id: str, post_num: int, author_id: int = 0, stream
 def apply_shadow_autoreplace(content: dict) -> dict:
     if not content:
         return content
+    if (
+        content.get('is_system_message')
+        or content.get('is_ai')
+        or content.get('is_ai_roast')
+        or content.get('is_cyberchad')
+    ):
+        return content
 
     modified = content.copy()
 
@@ -1102,6 +1109,22 @@ def check_post_numerals(post_num: int) -> int | None:
     elif count in SPECIAL_NUMERALS_CONFIG:
         return count
     return None
+
+_AUTO_ROAST_CAPTIONS_RU: tuple[str, ...] = (
+    "🔥 Разъёб треда от Киберчеда",
+    "🔥 Киберчед ворвался в тред",
+    "⚡ Приговор Киберчеда по палате",
+    "🔥 Киберчед раздал базы по фактам",
+    "⚡ Срочное включение Киберчеда",
+    "🔥 Киберчед опустил занавес в треде",
+)
+
+_AUTO_ROAST_CAPTIONS_EN: tuple[str, ...] = (
+    "🔥 Cyberchad Thread Roast",
+    "🔥 Cyberchad Dropped In",
+    "⚡ Cyberchad Verdict",
+)
+
 
 async def execute_auto_roast(board_id: str, stream: str = 'ru', bot_instance=None):
     b_data = board_data.get(board_id)
@@ -1183,7 +1206,16 @@ async def execute_auto_roast(board_id: str, stream: str = 'ru', bot_instance=Non
         # Синтезируем голос Киберчеда
         voice_bytes = None
         try:
-            voice_res = await synthesize_cyberchad_voice_with_meta(roast_text)
+            from common.persona_roster import pick_voice_preset_for_persona
+            _preset = pick_voice_preset_for_persona("cyberchad")
+        except Exception:
+            _preset = None
+        try:
+            voice_res = await synthesize_cyberchad_voice_with_meta(
+                roast_text,
+                preset=_preset,
+                allow_female_fallback=False,
+            )
             if isinstance(voice_res, tuple):
                 voice_bytes = voice_res[0]
             else:
@@ -1199,11 +1231,14 @@ async def execute_auto_roast(board_id: str, stream: str = 'ru', bot_instance=Non
             print(f"⚠️ [Auto-Roast] TTS synthesis returned empty or invalid voice (<{min_voice_size} bytes). Aborting post to prevent text leak.")
             return
 
+        roast_caption = random.choice(_AUTO_ROAST_CAPTIONS_EN if stream == 'en' else _AUTO_ROAST_CAPTIONS_RU)
         content_payload = {
             'type': 'voice',
             'voice_bytes': voice_bytes,
-            'caption': '🔥 Разъёб от Киберчеда',
+            'caption': roast_caption,
             'roast_text': roast_text,
+            'persona_id': 'cyberchad',
+            'persona_title': 'Киберчед' if stream != 'en' else 'Cyberchad',
             'is_system_message': True,
             'archive_allowed': True,
             'is_ai_roast': True,

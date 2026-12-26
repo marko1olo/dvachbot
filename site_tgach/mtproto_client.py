@@ -7,10 +7,9 @@ import time
 import random
 
 try:
-    asyncio.get_running_loop()
+    asyncio.get_event_loop()
 except RuntimeError:
-    pass
-
+    asyncio.set_event_loop(asyncio.new_event_loop())
 
 from pyrogram import Client
 from pyrogram.errors import FileReferenceExpired, FloodWait

@@ -163,18 +163,101 @@ def _format_reactions_block(post_data: dict) -> str | None:
         return "\n".join(reaction_lines)
     return None
 
+_AI_PERSONA_BANNERS: dict[str, str] = {
+    "cyberchad": "🔥 КИБЕРЧЕД 🔥",
+    "bunker_schizo": "📻 ДЕЖУРНЫЙ ПО 5G 📻",
+    "oldfag_2007": "📼 ОЛДФАГ-2007 📼",
+    "interrogator": "🪖 БАТЯ-ДОЗНАВАТЕЛЬ 🪖",
+    "night_doomer": "🚬 НОЧНОЙ ДУМЕР 🚬",
+}
+
+
+def _is_ai_voice_content(content: dict | None) -> bool:
+    return bool(
+        isinstance(content, dict)
+        and content.get('type') == 'voice'
+        and (content.get('is_cyberchad') or content.get('is_ai_roast') or content.get('is_ai'))
+    )
+
+
+def _normalize_ai_voice_header(header_text: str, content: dict | None) -> str:
+    if not header_text or not _is_ai_voice_content(content):
+        return header_text
+    persona_id = content.get('persona_id') if isinstance(content, dict) else None
+    if persona_id and persona_id != 'cyberchad' and persona_id in _AI_PERSONA_BANNERS:
+        banner = _AI_PERSONA_BANNERS[persona_id]
+        if header_text.startswith("🔥 КИБЕРЧЕД 🔥"):
+            return banner + header_text[len("🔥 КИБЕРЧЕД 🔥"):]
+        if header_text.startswith("🔥 CYBERCHAD 🔥"):
+            return banner + header_text[len("🔥 CYBERCHAD 🔥"):]
+    return header_text
+
+
+def _resolve_ai_voice_fallback_caption(content: dict) -> str:
+    persona_id = content.get('persona_id')
+    if persona_id:
+        try:
+            from common.persona_roster import pick_voice_caption
+            return pick_voice_caption(persona_id)
+        except Exception:
+            pass
+    try:
+        from common.persona_roster import pick_voice_caption
+        return pick_voice_caption("cyberchad")
+    except Exception:
+        return "🔥 Разъёб от Киберчеда"
+
+
 def _format_main_text(content: dict) -> str | None:
-    # Для голосовых сообщений Киберчеда подпись содержит только заголовок ("🔥 Разъёб от Киберчеда",
-    # "🧿 Благоговение Киберчеда перед Владыкой", "🧿 Защита Владыки от Киберчеда").
-    # Спойлерный транскрипт убран по запросу пользователей.
-    if content.get('type') == 'voice' and (
-        content.get('is_cyberchad') or content.get('is_ai_roast') or content.get('is_ai')
-    ):
-        cap = content.get('caption')
-        base_cap = convert_site_tags_to_telegram(cap) if (cap and len(cap) < 80) else "🔥 Разъёб от Киберчеда"
-        if "<tg-spoiler>" in base_cap:
-            base_cap = re.sub(r'\s*<tg-spoiler>.*?</tg-spoiler>', '', base_cap, flags=re.DOTALL).strip()
-        return base_cap or "🔥 Разъёб от Киберчеда"
+    # Для голосовых сообщений Киберчеда/персон подпись содержит короткий заголовок
+    # (без спойлерного транскрипта и без дубля >>N, если _format_reply_line уже выводит >>N).
+    if _is_ai_voice_content(content):
+        fallback_cap = _resolve_ai_voice_fallback_caption(content)
+        raw_cap = content.get('caption')
+        if not raw_cap or not isinstance(raw_cap, str):
+            return fallback_cap
+
+        clean_cap = raw_cap.strip()
+        if "<tg-spoiler>" in clean_cap:
+            clean_cap = re.sub(r'\s*<tg-spoiler>.*?</tg-spoiler>', '', clean_cap, flags=re.DOTALL).strip()
+
+        thread_suffix = ""
+        m_thread = re.search(r'(\n*🧵\s*<a\b[^>]*>.*?</a>)\s*$', clean_cap, flags=re.DOTALL)
+        if m_thread:
+            thread_suffix = m_thread.group(1).strip()
+            clean_cap = clean_cap[:m_thread.start()].strip()
+
+        reply_to_post = content.get('reply_to_post')
+        if reply_to_post and clean_cap:
+            clean_cap = re.sub(
+                rf'\s*\(>>{re.escape(str(reply_to_post))}(?:\s*\(You\))?\)\s*$',
+                '',
+                clean_cap,
+            ).strip()
+
+        raw_transcript = str(content.get('roast_text') or content.get('text') or '').strip()
+        is_transcript_dump = bool(
+            clean_cap and (
+                (raw_transcript and len(clean_cap) >= 80 and (
+                    clean_cap == raw_transcript
+                    or raw_transcript.startswith(clean_cap[:60])
+                    or clean_cap.startswith(raw_transcript[:60])
+                ))
+                or len(clean_cap) > 160
+            )
+        )
+        if not clean_cap or is_transcript_dump:
+            base_cap = fallback_cap
+        else:
+            base_cap = convert_site_tags_to_telegram(clean_cap).strip()
+            if "<tg-spoiler>" in base_cap:
+                base_cap = re.sub(r'\s*<tg-spoiler>.*?</tg-spoiler>', '', base_cap, flags=re.DOTALL).strip()
+            if not base_cap:
+                base_cap = fallback_cap
+
+        if thread_suffix:
+            return f"{base_cap}\n\n{thread_suffix}"
+        return base_cap
 
     main_text_raw = content.get('text') or content.get('caption') or ''
     if not main_text_raw:
@@ -374,7 +457,7 @@ class MessageBroadcaster:
         self.highlight_head_html = ""
         self.final_keyboard = self.keyboard
         self.post_num = self.content.get('post_num')
-        self.base_header_text = self.content.get('header', '')
+        self.base_header_text = _normalize_ai_voice_header(self.content.get('header', ''), self.content)
         self.base_head_html = f"<i>{escape_html(html.unescape(self.base_header_text or ''))}</i>"
         self.raw_text = self.content.get('text') or self.content.get('caption') or ''
         # Переопределяется в _prepare_content_and_mentions, когда известен header.
@@ -529,7 +612,7 @@ class MessageBroadcaster:
             quote_info=self.content_for_common.get('quote_info')
         )
 
-        self.base_header_text = self.content.get('header', '')
+        self.base_header_text = _normalize_ai_voice_header(self.content.get('header', ''), self.content)
         highlight_header_text = self.base_header_text
         if "Пост" in highlight_header_text:
             highlight_header_text = highlight_header_text.replace("Пост", "🔴 Пост", 1)
@@ -1340,7 +1423,9 @@ class MessageBroadcaster:
                 send_content = self.content_for_common
         current_content = send_content
 
-        if self.mentioned_authors:
+        if self.mentioned_authors and not (
+            _is_ai_voice_content(send_content) and send_content.get('reply_to_post')
+        ):
             text_with_you = add_you_to_my_posts_fast(self.raw_text, uid, self.mentioned_authors)
             if text_with_you != self.raw_text:
                 current_content = send_content.copy()

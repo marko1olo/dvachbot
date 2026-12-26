@@ -23,6 +23,7 @@ GROQ_CONFIG = {
     "temperature": 0.8,
 }
 
+_ORIG_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
 _SHARED_HTTP_CLIENT = None
 # Внутрипамятный TTL кэш ответов саммари для одинаковых входных данных (защита от холостых вызовов)
 _SUMMARY_CACHE: dict[str, tuple[str, float]] = {}
@@ -49,6 +50,15 @@ def _get_persona_semaphore() -> asyncio.Semaphore:
 
 def get_shared_http_client() -> httpx.AsyncClient:
     global _SHARED_HTTP_CLIENT
+    if httpx.AsyncClient is not _ORIG_HTTPX_ASYNC_CLIENT:
+        # When unit tests patch httpx.AsyncClient, return a fresh un-cached client
+        return httpx.AsyncClient(
+            proxy=None,
+            verify=True,
+            timeout=httpx.Timeout(connect=10.0, read=60.0, write=10.0, pool=10.0),
+            trust_env=False,
+            limits=httpx.Limits(max_keepalive_connections=50, max_connections=100),
+        )
     try:
         current_loop = asyncio.get_running_loop()
     except RuntimeError:

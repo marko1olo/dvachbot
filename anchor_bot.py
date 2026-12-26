@@ -43,6 +43,7 @@ from common.persona_roster import (
     PersonaSpec,
     all_persona_fallback_lines,
     pick_anchor_persona,
+    pick_voice_caption,
     pick_voice_preset_for_persona,
 )
 from common.persona_sanitizer import (
@@ -67,8 +68,8 @@ MAX_PER_HOUR: int = 2             # hard cap: max posts per board per hour (tune
 CONTEXT_WINDOW: int = 15          # how many recent messages to sample for context
 ANCHOR_TTS_TIMEOUT_SEC: float = 92.0  # > Edge 4-tier male (55.2s) + Piper (15s) + gTTS (12s) + FFmpeg DSP (8s)
 ANCHOR_CAPTION_MAX_LEN: int = 80   # short crisp persona header (<80 chars, matches broadcaster.py)
-ANCHOR_MAX_WORDS: int = 28
-ANCHOR_MAX_CHARS: int = 220
+ANCHOR_MAX_WORDS: int = 36
+ANCHOR_MAX_CHARS: int = 260
 ANCHOR_MAX_TTS_CHARS: int = 320
 
 _AI_SENDER_TITLES: frozenset[str] = frozenset(
@@ -88,11 +89,11 @@ _MEDIA_DESC_HINT_RE = re.compile(
 
 # Distinct male Piper voice model hints per character (auto-falls back if a model is absent)
 PERSONA_PREFERRED_MODELS: dict[str, tuple[str | None, ...]] = {
-    "cyberchad": (None,),  # rotate across all installed male models
-    "bunker_schizo": ("ru_RU-dmitri-medium.onnx", "ru_RU-denis-medium.onnx"),
+    "cyberchad": ("ru_RU-ruslan-medium.onnx", "ru_RU-dmitri-medium.onnx"),
+    "bunker_schizo": ("ru_RU-dmitri-medium.onnx",),
     "oldfag_2007": ("ru_RU-ruslan-medium.onnx",),
-    "interrogator": ("ru_RU-dmitri-medium.onnx",),
-    "night_doomer": ("ru_RU-ruslan-medium.onnx", "ru_RU-denis-medium.onnx"),
+    "interrogator": ("ru_RU-ruslan-medium.onnx", "ru_RU-dmitri-medium.onnx"),
+    "night_doomer": ("ru_RU-ruslan-medium.onnx",),
 }
 
 _SYSTEM_NOISE_MARKERS: tuple[str, ...] = (
@@ -433,7 +434,7 @@ def _build_anchor_prompt(
     ]
 
     if not tail:
-        context = "В треде тихо. Отпусти короткую язвительную реплику в своём стиле."
+        context = "В треде тихо. Отпусти короткую злую матерную реплику про эту тишину строго в своём характере."
         target_sample = ""
     else:
         context = "\n".join(f"• {m[:300]}" for m in tail)
@@ -464,9 +465,9 @@ def _build_anchor_prompt(
         id_list = ", ".join(str(n) for n in sorted(worthy_candidates))
         task_block = (
             f"{persona_line} {length_hint} "
-            "Выбери ОДИН самый живой, смешной или тупой пост из списка выше (по его точному номеру >>N) "
-            "и ответь точно на его конкретные слова или детали — 1-2 коротких хлёстких предложения (строго до 25 слов, максимум 200 символов). "
-            "Без морали, без пересказа и без шаблонных заходов.\n\n"
+            "Выбери ОДИН самый живой, тупой или наглый пост из списка выше (по его точному номеру >>N) "
+            "и разнеси его по реальным словам и деталям сочным русским матом, злым двачерским угаром и чёрным юмором — 1-3 плотных предложения (до 36 слов, максимум 260 символов). "
+            "Крой хуями по делу, без вежливых обходов, без причёсанной морали, без пересказа и без училкиной душноты про орфографию/запятые.\n\n"
             f"Допустимые target_post_num: [{id_list}]\n"
             "Ответь СТРОГО одним JSON-объектом без markdown-обёрток:\n"
             '{"reply": true, "target_post_num": <число из списка выше>, "text": "<текст под озвучку>"}\n'
@@ -476,9 +477,9 @@ def _build_anchor_prompt(
     else:
         task_block = (
             f"{persona_line} {length_hint} "
-            "Отреагируй точно на конкретные слова или ситуацию из треда, смешно и хлёстко, строго в характере "
-            "(1-2 коротких предложения, до 25 слов / 200 символов). "
-            "Без морали, без пересказа и без шаблонных заходов.\n\n"
+            "Отреагируй сочным отборным матом и злой двачерской иронией точно на конкретные слова или ситуацию из треда, строго в характере "
+            "(1-3 жёстких предложения, до 36 слов / 260 символов). "
+            "Без вежливой воды, без пересказа, без морали и без училкиной душноты про орфографию.\n\n"
             "ТВОЙ ОТВЕТ (только чистый текст реплики под озвучку):"
         )
 
@@ -589,7 +590,7 @@ def _format_anchor_caption(
 ) -> str:
     """Returns short crisp persona caption (<80 chars, NO <tg-spoiler> per broadcaster contract)."""
     _ = reply_text  # full transcript stays in content['roast_text']
-    base = spec.caption.replace("<tg-spoiler>", "").replace("</tg-spoiler>", "").strip()
+    base = pick_voice_caption(spec.persona_id).replace("<tg-spoiler>", "").replace("</tg-spoiler>", "").strip()
     if reply_to_post and isinstance(reply_to_post, int) and reply_to_post > 0:
         suffix = f" (>>{reply_to_post})"
         max_base = max(1, ANCHOR_CAPTION_MAX_LEN - len(suffix) - 1)

@@ -450,8 +450,15 @@ class NewPostProcessor:
             repost_count = self.content.get('repost_count')
             if isinstance(repost_count, int) and repost_count > 1:
                 header_text = f"🪗 БАЯН ×{repost_count}\n{header_text}"
-            if self.content.get('is_cyberchad') or self.final_content.get('is_cyberchad'):
-                prefix = "🔥 КИБЕРЧЕД 🔥" if self.stream != 'en' else "🔥 CYBERCHAD 🔥"
+            _pid = self.content.get('persona_id') or self.final_content.get('persona_id')
+            _is_persona_post = bool(
+                self.content.get('is_cyberchad')
+                or self.final_content.get('is_cyberchad')
+                or _pid
+            )
+            if _is_persona_post:
+                from common.persona_roster import get_persona_banner
+                prefix = get_persona_banner(_pid or 'cyberchad', stream=self.stream)
                 if prefix not in header_text:
                     header_text = f"{prefix}\n{header_text}"
             self.final_content['header'] = header_text
