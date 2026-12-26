@@ -271,7 +271,7 @@
                                 {% endif %}
                                     {% if post.is_pinned %} <span title="Pinned">📌</span> {% endif %}
                                     {% if post.is_endless %} <span title="Endless">🔄</span> {% endif %}
-                                    {% if post.is_yours or (request.state.user_hash and post.author_id == request.state.user_hash) or (session.user and post.author_id == session.user.id) %}<span class="you-marker">{{ request.state.t('you_marker') }}</span>{% endif %}
+                                    {% if post.is_yours %}<span class="you-marker">{{ request.state.t('you_marker') }}</span>{% endif %}
                                     {% if post.thread_type == 'image' %}<span class="thread-type-badge tt-image" title="Images Only">🖼️</span>{% endif %}
                                     {% if post.thread_type == 'video' %}<span class="thread-type-badge tt-video" title="Video Only">🎬</span>{% endif %}
                                     {% if post.thread_type == 'audio' %}<span class="thread-type-badge tt-audio" title="Audio Only">🎵</span>{% endif %}

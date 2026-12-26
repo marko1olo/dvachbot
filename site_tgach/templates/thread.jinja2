@@ -580,7 +580,7 @@
         <div class="replies-list">
             {% if replies %}
                 {% for reply in replies %}
-                    <div class="post {% if reply.content.sage %}is-sage{% endif %} {% if reply.is_yours or (request.state.user_hash and reply.author_id == request.state.user_hash) or (session.user and reply.author_id == session.user.id) %}is-yours{% endif %} {% if reply.is_reply_to_you %}reply-to-you{% endif %} {% if reply.author_id == op_post.author_id %}is-by-op{% endif %}" id="post-{{ reply.id }}" data-reports="{{ reply.report_count }}">
+                    <div class="post {% if reply.content.sage %}is-sage{% endif %} {% if reply.is_yours %}is-yours{% endif %} {% if reply.is_reply_to_you %}reply-to-you{% endif %} {% if reply.is_by_op %}is-by-op{% endif %}" id="post-{{ reply.id }}" data-reports="{{ reply.report_count }}">
                         <a id="p{{ reply.id }}" class="post-anchor"></a>
                         <div class="post-header">
                             {% set _reply_is_ai = reply.is_ai or (reply.content and (reply.content.is_cyberchad or reply.content.is_ai_roast or reply.content.is_ai)) %}
@@ -597,7 +597,7 @@
                             <span>
                                 <a href="#post-{{ reply.id }}" class="post-num-link" data-post-num="{{ reply.id }}">#{{ reply.id }}</a>
                                 {% if reply.is_yours %}<span class="you-marker">(You)</span>{% endif %}
-                                {% if reply.author_id == op_post.author_id %}<span class="op-marker">(OP)</span>{% endif %}
+                                {% if reply.is_by_op %}<span class="op-marker">(OP)</span>{% endif %}
                             </span>
                             <span class="ts-recalc" data-ts="{{ reply.timestamp }}">{{ reply.timestamp | format_timestamp }}</span>
                             {% if reply.content.sage %}<span class="sage-indicator">SAGE</span>{% endif %}

@@ -2410,6 +2410,7 @@ class ConnectionManager:
     async def broadcast_post_update(self, post_data: dict):
         enriched_list = _convert_and_enrich_posts([post_data])
         await apply_incognito_masking(enriched_list)
+        _strip_public_author_ids(enriched_list)
         enriched = enriched_list[0]
 
         message = orjson.dumps({"event_type": "update", "post": enriched}).decode(
@@ -2507,6 +2508,7 @@ class ConnectionManager:
         is_thread = post_data.get("thread_id") is not None
         enriched_list = _convert_and_enrich_posts([post_data])
         await apply_incognito_masking(enriched_list)
+        _strip_public_author_ids(enriched_list)
         enriched_post = enriched_list[0]
 
         if "content" not in enriched_post or not isinstance(
@@ -5421,6 +5423,22 @@ async def enrich_heavy_data(posts: List[dict]):
     await apply_incognito_masking(posts)
 
 
+def _strip_public_author_ids(posts: list[dict]) -> list[dict]:
+    """Removes deterministic per-user author_id/user_id hashes from public JSON/WS payloads."""
+    for p in posts:
+        if not isinstance(p, dict):
+            continue
+        p.pop("author_id", None)
+        p.pop("user_id", None)
+        latest = p.get("latest_replies")
+        if isinstance(latest, list):
+            for r in latest:
+                if isinstance(r, dict):
+                    r.pop("author_id", None)
+                    r.pop("user_id", None)
+    return posts
+
+
 def finalize_posts_for_user(
     posts: List[dict], user_id: int, is_ru: bool, op_author_id: str = None
 ):
@@ -7025,6 +7043,7 @@ async def api_get_updates(board_id: str, since: float):
     raw_posts = await get_updates_since(board_id, safe_since)
     posts = await asyncio.to_thread(_convert_and_enrich_posts, raw_posts)
     await apply_incognito_masking(posts)
+    _strip_public_author_ids(posts)
     return Response(
         content=orjson.dumps(posts),
         media_type="application/json",
@@ -7134,6 +7153,7 @@ async def api_get_media_feed(
         if clean_files:
             post["content"]["files"] = clean_files
             playable_posts.append(post)
+    _strip_public_author_ids(playable_posts)
     return playable_posts
 
 
@@ -7897,6 +7917,12 @@ async def read_thread(
 
     op_post = full_list[0]
     replies = full_list[1:]
+
+    op_author_hash = op_post.get("author_id")
+    if op_author_hash and op_author_hash != "system":
+        for reply in replies:
+            if reply.get("author_id") == op_author_hash:
+                reply["is_by_op"] = True
 
     if user_id:
         user_hash = get_user_hash(user_id)
@@ -10799,6 +10825,7 @@ async def api_get_post(
     enriched_list = _convert_and_enrich_posts([post])
     is_ru = await is_request_from_ru(request)
     await enrich_extra_data(enriched_list, is_ru=is_ru)
+    _strip_public_author_ids(enriched_list)
     return enriched_list[0]
 
 
@@ -10910,6 +10937,7 @@ async def api_get_thread(
     # Передаем ID автора первого поста как op_author_id
     op_id = posts_flat[0].get("author_id") if posts_flat else None
     finalize_posts_for_user(posts_flat, int(user["id"]), is_ru, op_author_id=op_id)
+    _strip_public_author_ids(posts_flat)
 
     return Response(
         content=orjson.dumps(posts_flat),
@@ -10957,6 +10985,7 @@ async def api_get_catalog(
     posts_copy = copy.deepcopy(posts)
     is_ru = await is_request_from_ru(request)
     finalize_posts_for_user(posts_copy, int(user["id"]), is_ru)
+    _strip_public_author_ids(posts_copy)
     return Response(
         content=orjson.dumps(posts_copy),
         media_type="application/json",
@@ -11326,6 +11355,7 @@ async def api_get_threads(
     user_id = user["id"]
 
     finalize_posts_for_user(posts_final, user_id, is_ru)
+    _strip_public_author_ids(posts_final)
 
     # Проставляем служебные счетчики
     for p in posts_final:

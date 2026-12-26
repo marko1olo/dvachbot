@@ -353,7 +353,7 @@
                                     <a href="/{{ board_id }}/res/{{ post.id }}.html" class="post-num-link" target="_blank" rel="noopener noreferrer">#{{ post.id }}</a>
                                     {% if post.is_pinned %} <span title="Закреплен" style="color:var(--accent-primary); margin-left:5px;">📌</span> {% endif %}
                                     {% if post.is_endless %} <span title="Бесконечный тред" style="color:var(--accent-link); margin-left:5px;">🔄</span> {% endif %}
-                                    {% if post.is_yours or post.is_op_yours or (request.state.user_hash and post.author_id == request.state.user_hash) or (session.user and post.author_id == session.user.id) %}<span class="you-marker">{{ request.state.t('you_marker') }}</span>{% endif %}
+                                    {% if post.is_yours or post.is_op_yours %}<span class="you-marker">{{ request.state.t('you_marker') }}</span>{% endif %}
                                     {% if post.thread_type == 'image' %}<span class="thread-type-badge tt-image" style="font-size:0.7em;">🖼️ IMG</span>{% endif %}
                                     {% if post.thread_type == 'video' %}<span class="thread-type-badge tt-video" style="font-size:0.7em;">🎬 VID</span>{% endif %}
                                     {% if post.thread_type == 'audio' %}<span class="thread-type-badge tt-audio" style="font-size:0.7em;">🎵 AUD</span>{% endif %}

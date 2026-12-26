@@ -2548,11 +2548,6 @@ const ScrollManager = {
             const opData = posts[0];
             const opContainer = document.querySelector('.op-post');
             if (opContainer) {
-                const opAuthorId = String(opData.author_id);
-                document.body.dataset.opAuthorId = opAuthorId;
-                const mainTag = document.querySelector('main');
-                if (mainTag) mainTag.dataset.opAuthorId = opAuthorId;
-
                 const newOp = PostRenderer.create(opData, 'thread');
                 opContainer.innerHTML = '';
                 opContainer.appendChild(newOp);
@@ -11079,7 +11074,7 @@ const WSManager = {
                             if (inserted) {
                                 hasAdditions = true;
                                 addedCount++;
-                                if (String(p.author_id) !== UserState.userId) shouldNotify = true;
+                                if (!p.is_yours && !UserState.postIds.has(String(p.id))) shouldNotify = true;
                             }
                         }
                     });
@@ -11292,7 +11287,7 @@ const WSManager = {
                 }
 
                 this.lastUpdateTs = Math.max(this.lastUpdateTs, data.timestamp);
-                const isMine = String(data.author_id) === UserState.userId;
+                const isMine = Boolean(data.is_yours) || UserState.postIds.has(String(data.id));
                 const isReplyToMe = data.reply_to_post_num && UserState.postIds.has(String(data.reply_to_post_num));
                 
                 if (this.handleData(data)) {
@@ -11516,11 +11511,7 @@ const WSManager = {
                 return false;
             }
 
-            const isMine = String(data.author_id) === UserState.userId;
-            const currentOpAuthor = document.body.dataset.opAuthorId;
-            if (currentOpAuthor && String(data.author_id) === currentOpAuthor) {
-                data.is_by_op = true;
-            }
+            const isMine = Boolean(data.is_yours) || UserState.postIds.has(String(data.id));
 
             if (!batchFragment && !isMine) {
                 this.updateTitleCount();
@@ -11700,10 +11691,8 @@ const PostRenderer = {
         };
 
         const div = document.createElement('div');
-        const isMine = UserState.postIds.has(String(data.id));
-        const threadOpId = document.body.dataset.opAuthorId;
-        const currentUserId = document.body.dataset.userId;
-        const isUserOp = (currentUserId && threadOpId === currentUserId);
+        const isMine = Boolean(data.is_yours) || UserState.postIds.has(String(data.id));
+        const isUserOp = Boolean(data.is_op_yours);
         let opModOverlay = '';
         let extraClasses = '';
         if (data.is_op_hidden) {
