@@ -1155,7 +1155,7 @@ async def execute_auto_roast(board_id: str, stream: str = 'ru', bot_instance=Non
             board_id=board_id,
             limit_board=55,
             limit_author=0,
-            limit_chad=0
+            limit_chad=6
         )
 
         _auto_len_profile = pick_voice_length_profile(
