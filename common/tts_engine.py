@@ -120,10 +120,12 @@ EDGE_MALE_FALLBACK_VOICES: Tuple[str, ...] = (
     "en-AU-WilliamMultilingualNeural",
 )
 
-# Occasional studio-grade Gemini 3.8 TTS flavor (rotates deep/firm male voices; falls back immediately to local Piper)
+# Studio-grade Gemini TTS flavor (4 free-tier models × 10 RPD × key pool; falls back immediately to local Piper)
 GEMINI_TTS_MODELS: Tuple[str, ...] = (
     "gemini-3.8-flash-tts",
     "gemini-3.8-flash-lite-tts",
+    "gemini-3.1-flash-tts-preview",
+    "gemini-2.5-flash-preview-tts",
 )
 GEMINI_TTS_MALE_VOICES: Tuple[str, ...] = (
     "Charon",
@@ -223,7 +225,7 @@ async def _try_gemini_tts(
             ]
             if not avail_keys:
                 continue
-            sample_keys = random.sample(avail_keys, k=min(3, len(avail_keys)))
+            sample_keys = random.sample(avail_keys, k=min(2, len(avail_keys)))
             for gkey in sample_keys:
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={gkey}"
                 try:

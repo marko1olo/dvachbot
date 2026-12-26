@@ -303,7 +303,7 @@ async def _safe_groq_json(messages, max_tokens=1024):
 
     # === РЕЗЕРВНЫЙ ФОЛБЭК НА GEMINI VISION (NATIVE generateContent + BLOCK_NONE) ===
     # Model-outermost, key-innermost so 429s on one model never skip healthier models.
-    gemini_models = ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.6-flash"]
+    gemini_models = ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"]
     gemini_keys = google_pool.get_all_active_tokens()
     if gemini_keys:
         banned_keys: set[str] = set()

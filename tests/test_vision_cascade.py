@@ -40,6 +40,7 @@ class TestVisionCascade:
         "gemini-3.6-flash",
         "gemini-3.7-flash",
         "gemini-3.8-flash",
+        "gemini-4-hydrogen",
         "qwen/qwen3.6-27b",
         "qwen/qwen3.8-27b",
     }
@@ -533,11 +534,12 @@ class TestVisionCascade:
         assert mock_gemini_call.call_count == 0
 
     def test_gemini_37_flash_present_in_cascades(self):
-        """Verify gemini-3.7-flash is configured in both TAGGER and SITE cascades."""
+        """Verify quota-backed gemini-4-hydrogen and gemini-3.8-flash are configured in cascades."""
         import site_tgach.vision as v
         import inspect
         src = inspect.getsource(v.describe_image)
-        assert '("gemini-3.7-flash", "gemini")' in src
+        assert '("gemini-4-hydrogen", "gemini")' in src
+        assert '("gemini-3.8-flash", "gemini")' in src
 
     @pytest.mark.asyncio
     @patch("site_tgach.vision.prepare_image_for_analysis", return_value=(b"fake_jpeg_bytes", None))

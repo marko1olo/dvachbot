@@ -802,7 +802,15 @@ async def _call_gemini_native_rest(
     
     thresholds_to_try = [GEMINI_SAFETY_SETTINGS_BLOCK_NONE, GEMINI_SAFETY_SETTINGS_BLOCK_ONLY_HIGH]
     last_resp = None
-    use_thinking_config = model_name.startswith("gemini-3-flash-preview")
+    _GEMINI_THINKING_LEVELS = {
+        "gemini-3-flash-preview": "high",
+        "gemini-4-hydrogen": "low",
+        "gemini-3.8-flash": "medium",
+        "gemini-3.6-flash": "medium",
+        "gemini-helium": "high",
+    }
+    thinking_level = _GEMINI_THINKING_LEVELS.get(model_name)
+    use_thinking_config = bool(thinking_level)
     
     for safety_settings in thresholds_to_try:
         gen_config: dict[str, object] = {
@@ -811,10 +819,10 @@ async def _call_gemini_native_rest(
             # for Gemini ("без урезания") — long summaries died mid-word here.
             "maxOutputTokens": 8192,
         }
-        if use_thinking_config:
-            # gemini-3-flash-preview defaults to thinkingLevel=high, which stalls
-            # latency and can return thought-only empty parts on short JSON roasts.
-            gen_config["thinkingConfig"] = {"thinkingLevel": "low"}
+        if use_thinking_config and thinking_level:
+            # Thinking models stall latency and can return thought-only empty parts on short JSON roasts
+            # when left at their default high thinking level.
+            gen_config["thinkingConfig"] = {"thinkingLevel": thinking_level}
         # Note: Google Gemini REST API (v1beta generateContent) does NOT support
         # presencePenalty or frequencyPenalty on Flash / Flash-Lite models, throwing
         # HTTP 400: "Penalty is not enabled for this model".
@@ -1140,24 +1148,27 @@ def _get_provider_pool(provider: str):
 def _build_models_cascade(model_preference: str | None) -> list[tuple[str, str]]:
     """Builds the ordered (model_name, provider) cascade for the given model_preference."""
     if model_preference in ("persona", "persona_gemini"):
-        # Benchmark winners (2026-12-26): 70% Gemini gemini-3-flash-preview (avg 5.1s, 6/6)
-        # / 30% AgentRouter deepseek-v4.1-flash (avg 14.1s, 6/6) for distinct voices with lower median latency.
-        top_persona_pair = [
+        # Free-tier quota & live benchmark (2026-12-26, 13 keys):
+        # 35% gemini-3-flash-preview (2.7s), 25% gemini-4-hydrogen (10.5s), 25% deepseek-v4.1-flash (14.1s), 15% gemini-helium (22s).
+        # Spreads 20-RPD pools (260 RPD each) before falling back to 3.8/3.6 Flash, Flash-Lite (500 RPD), Groq & Gemma 4 (14.4K RPD).
+        top_persona_pool = [
             ("gemini-3-flash-preview", "gemini"),
+            ("gemini-4-hydrogen", "gemini"),
             (DEFAULT_AGENTROUTER_MODEL, "agentrouter"),
+            ("gemini-helium", "gemini"),
         ]
-        chosen_first = random.choices(top_persona_pair, weights=[70, 30], k=1)[0]
-        second_top = top_persona_pair[1] if chosen_first == top_persona_pair[0] else top_persona_pair[0]
-        models_cascade = [
-            chosen_first,
-            second_top,
+        chosen_first = random.choices(top_persona_pool, weights=[35, 25, 25, 15], k=1)[0]
+        remaining_top = [m for m in top_persona_pool if m != chosen_first]
+        # Keep the non-primary provider immediately at #2 so a single provider blip fails over fast.
+        remaining_top.sort(key=lambda m: 0 if m[1] != chosen_first[1] else 1)
+        models_cascade = [chosen_first] + remaining_top + [
+            ("gemini-3.8-flash", "gemini"),
             ("gemini-3.6-flash", "gemini"),
-            ("gemini-3.5-flash", "gemini"),
-            ("gemini-3.7-flash", "gemini"),
             ("openai/gpt-oss-120b", "groq"),
             ("gemini-3.5-flash-lite", "gemini"),
             ("gemini-3.1-flash-lite", "gemini"),
             ("qwen/qwen3.8-27b", "groq"),
+            ("gemma-4-31b-it", "gemini"),
         ]
         logger.info(
             f"🎲 [persona] Primary model randomly selected: {chosen_first[0]} ({chosen_first[1]}). "
@@ -1165,28 +1176,33 @@ def _build_models_cascade(model_preference: str | None) -> list[tuple[str, str]]
         )
     elif model_preference == "fast":
         top_fast = [
-            ("gemini-3.1-flash-lite", "gemini"),
             ("gemini-3.5-flash-lite", "gemini"),
+            ("gemini-3.1-flash-lite", "gemini"),
         ]
         chosen_fast = random.choice(top_fast)
         remaining_fast = [m for m in top_fast if m != chosen_fast]
         models_cascade = [chosen_fast] + remaining_fast + [
             ("qwen/qwen3.8-27b", "groq"),
             ("openai/gpt-oss-20b", "groq"),
+            ("gemini-4-hydrogen", "gemini"),
+            ("gemini-3.8-flash", "gemini"),
             ("gemini-3.6-flash", "gemini"),
+            ("gemma-4-31b-it", "gemini"),
         ]
     elif model_preference == "gemini":
         models_cascade = [
-            ("gemini-3.1-flash-lite", "gemini"),
             ("gemini-3.5-flash-lite", "gemini"),
+            ("gemini-3.1-flash-lite", "gemini"),
             ("gemini-3-flash-preview", "gemini"),
-            ("gemini-3.5-flash", "gemini"),
+            ("gemini-4-hydrogen", "gemini"),
+            ("gemini-3.8-flash", "gemini"),
             ("gemini-3.6-flash", "gemini"),
-            ("gemini-3.7-flash", "gemini"),
+            ("gemini-helium", "gemini"),
             (DEFAULT_AGENTROUTER_MODEL, "agentrouter"),
             ("qwen/qwen3.8-27b", "groq"),
             ("openai/gpt-oss-120b", "groq"),
             ("openai/gpt-oss-20b", "groq"),
+            ("gemma-4-31b-it", "gemini"),
         ]
     elif model_preference in ("qwen", "llama", "groq"):
         models_cascade = [
@@ -1194,39 +1210,45 @@ def _build_models_cascade(model_preference: str | None) -> list[tuple[str, str]]
             ("openai/gpt-oss-120b", "groq"),
             ("openai/gpt-oss-20b", "groq"),
             (DEFAULT_AGENTROUTER_MODEL, "agentrouter"),
-            ("gemini-3.1-flash-lite", "gemini"),
             ("gemini-3.5-flash-lite", "gemini"),
+            ("gemini-3.1-flash-lite", "gemini"),
             ("gemini-3-flash-preview", "gemini"),
-            ("gemini-3.5-flash", "gemini"),
+            ("gemini-4-hydrogen", "gemini"),
+            ("gemini-3.8-flash", "gemini"),
             ("gemini-3.6-flash", "gemini"),
-            ("gemini-3.7-flash", "gemini"),
+            ("gemini-helium", "gemini"),
+            ("gemma-4-31b-it", "gemini"),
         ]
     elif model_preference in ("deepseek", "agentrouter"):
         models_cascade = [
             (DEFAULT_AGENTROUTER_MODEL, "agentrouter"),
-            ("gemini-3.1-flash-lite", "gemini"),
             ("gemini-3.5-flash-lite", "gemini"),
+            ("gemini-3.1-flash-lite", "gemini"),
             ("gemini-3-flash-preview", "gemini"),
-            ("gemini-3.5-flash", "gemini"),
+            ("gemini-4-hydrogen", "gemini"),
+            ("gemini-3.8-flash", "gemini"),
             ("gemini-3.6-flash", "gemini"),
-            ("gemini-3.7-flash", "gemini"),
+            ("gemini-helium", "gemini"),
             ("qwen/qwen3.8-27b", "groq"),
             ("openai/gpt-oss-120b", "groq"),
             ("openai/gpt-oss-20b", "groq"),
+            ("gemma-4-31b-it", "gemini"),
         ]
     else:
-        # Default summarization cascade: AgentRouter #1, then healthy Gemini Flash-Lite before preview/heavy Flash
+        # Default summarization cascade: AgentRouter #1, then 500-RPD Gemini Flash-Lite pair before 20-RPD Flash/4/Helium
         models_cascade = [
             (DEFAULT_AGENTROUTER_MODEL, "agentrouter"),
-            ("gemini-3.1-flash-lite", "gemini"),
             ("gemini-3.5-flash-lite", "gemini"),
+            ("gemini-3.1-flash-lite", "gemini"),
             ("gemini-3-flash-preview", "gemini"),
-            ("gemini-3.5-flash", "gemini"),
+            ("gemini-4-hydrogen", "gemini"),
+            ("gemini-3.8-flash", "gemini"),
             ("gemini-3.6-flash", "gemini"),
-            ("gemini-3.7-flash", "gemini"),
+            ("gemini-helium", "gemini"),
             ("qwen/qwen3.8-27b", "groq"),
             ("openai/gpt-oss-120b", "groq"),
             ("openai/gpt-oss-20b", "groq"),
+            ("gemma-4-31b-it", "gemini"),
         ]
     return models_cascade
 

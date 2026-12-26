@@ -946,7 +946,7 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
                     "safetySettings": GEMINI_SAFETY_SETTINGS_BLOCK_NONE
                 }
                 gemini_timeout = max(35.0, min(180.0, float(duration) * 0.7 + 25.0))
-                models_to_try = ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.5-flash"]
+                models_to_try = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"]
                 for gkey in google_keys:
                     for model_name in models_to_try:
                         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={gkey}"
@@ -963,9 +963,16 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
                                     resp = await client.post(url, json=gemini_payload, timeout=gemini_timeout)
                                     if resp.status_code == 200:
                                         gdata = resp.json()
-                                        parts = gdata.get("candidates", [{}])[0].get("content", {}).get("parts", [])
-                                        if parts and "text" in parts[0]:
-                                            raw_voice_res = parts[0]["text"].strip()
+                                        cands = gdata.get("candidates") or []
+                                        cand = cands[0] if cands and isinstance(cands[0], dict) else {}
+                                        parts = cand.get("content", {}).get("parts", []) if isinstance(cand.get("content"), dict) else []
+                                        text_parts = [
+                                            p.get("text", "")
+                                            for p in parts
+                                            if isinstance(p, dict) and p.get("text") and not p.get("thought")
+                                        ]
+                                        if text_parts:
+                                            raw_voice_res = "\n".join(text_parts).strip()
                                             # Парсинг ТРАНСКРИПЦИИ и ВЕРДИКТА (robust: markdown, headers, numbered lists)
                                             t_part, r_part = "", ""
                                             _parse_mode = None
@@ -2663,7 +2670,7 @@ async def handle_music_roast_batch(
         max_duration = max(downloaded_durations or [60])
         gemini_timeout = max(40.0, min(120.0, float(max_duration) * 0.35 + 35.0))
         models_to_try = [
-            "gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.5-flash"
+            "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"
         ]
 
         raw_music_res = None
@@ -3976,6 +3983,25 @@ def select_cyberchad_mood(
     return CHAD_MOOD_FLAVORS[chosen_key]
 
 
+def _coerce_content_dict(raw_content, *, text_fallback: bool = True) -> dict:
+    """Safely coerces stored post content (dict, JSON string, None, or scalar) into a dict."""
+    if isinstance(raw_content, dict):
+        return raw_content
+    if isinstance(raw_content, str):
+        try:
+            parsed = json.loads(raw_content)
+            if isinstance(parsed, dict):
+                return parsed
+            if text_fallback and parsed is not None:
+                return {'text': str(parsed)}
+            return {}
+        except Exception:
+            return {'text': raw_content} if text_fallback else {}
+    if text_fallback and raw_content is not None:
+        return {'text': str(raw_content)}
+    return {}
+
+
 async def build_cyberchad_context(
     board_id: str,
     target_post_num: int | None = None,
@@ -4146,12 +4172,7 @@ async def build_cyberchad_context(
             except Exception:
                 pass
         if target_post_data:
-            tc = target_post_data.get('content', {})
-            if isinstance(tc, str):
-                try: tc = json.loads(tc)
-                except Exception: tc = {'text': tc}
-            elif not isinstance(tc, dict):
-                tc = {'text': str(tc)}
+            tc = _coerce_content_dict(target_post_data.get('content'))
             # Always collect target file_id AND media_group album items (even when target_text_override is set)
             raw_t = target_text if target_text else (tc.get('text') or tc.get('caption') or tc.get('transcription') or "")
             t_fids: list[str] = []
@@ -4235,10 +4256,7 @@ async def build_cyberchad_context(
             except Exception:
                 pass
         if parent_data:
-            pc = parent_data.get('content', {})
-            if isinstance(pc, str):
-                try: pc = json.loads(pc)
-                except Exception: pc = {'text': pc}
+            pc = _coerce_content_dict(parent_data.get('content'))
             p_text = pc.get('text') or pc.get('caption') or pc.get('transcription') or ""
             p_fid = pc.get('file_id') or parent_data.get('media_data')
             p_fuid = pc.get('file_unique_id')
@@ -4361,14 +4379,7 @@ async def build_cyberchad_context(
     for pnum, pdata in recent_board_posts:
         if target_post_num and pnum == target_post_num:
             continue
-        c = pdata.get('content', {})
-        if isinstance(c, str):
-            try:
-                c = json.loads(c)
-            except Exception:
-                c = {'text': c}
-        elif not isinstance(c, dict):
-            c = {'text': str(c)}
+        c = _coerce_content_dict(pdata.get('content'))
         msg_type = c.get('type', 'text')
         fid = c.get('file_id')
         if not fid and c.get('media'):
@@ -4445,14 +4456,7 @@ async def build_cyberchad_context(
 
                 if p_ts_sec > 0 and (now_ts - p_ts_sec > 7200.0) and not in_test_env:
                     continue
-                c = pdata.get('content', {})
-                if isinstance(c, str):
-                    try:
-                        c = json.loads(c)
-                    except Exception:
-                        c = {'text': c}
-                elif not isinstance(c, dict):
-                    c = {'text': str(c)}
+                c = _coerce_content_dict(pdata.get('content'))
                 t = c.get('text') or c.get('caption') or c.get('transcription') or ''
                 if t:
                     author_posts.append((pnum, t))
@@ -4607,14 +4611,7 @@ async def build_cyberchad_context(
             for pnum, pdata in reversed(messages_storage.items()):
                 if pdata.get('board_id') and pdata.get('board_id') != board_id:
                     continue
-                c = pdata.get('content', {})
-                if isinstance(c, str):
-                    try:
-                        c = json.loads(c)
-                    except Exception:
-                        c = {'text': c}
-                elif not isinstance(c, dict):
-                    c = {'text': str(c)}
+                c = _coerce_content_dict(pdata.get('content'))
                 if not _is_valid_chad_post(c):
                     continue
 
@@ -4645,10 +4642,7 @@ async def build_cyberchad_context(
                     db_posts_map = {}
                     for row in rows:
                         pnum_db, txt_db, c_raw = row
-                        try:
-                            c_dict = json.loads(c_raw) if c_raw else {}
-                        except Exception:
-                            c_dict = {}
+                        c_dict = _coerce_content_dict(c_raw, text_fallback=False) if c_raw else {}
                         db_posts_map[pnum_db] = (txt_db, c_dict)
 
                     for pnum_db, (txt_db, c_dict) in db_posts_map.items():
@@ -4691,14 +4685,7 @@ async def build_cyberchad_context(
             _aid = _pdata.get('author_id', -1)
             if not isinstance(_aid, int) or isinstance(_aid, bool) or _aid <= 0:
                 continue
-            _c = _pdata.get('content', {})
-            if isinstance(_c, str):
-                try:
-                    _c = json.loads(_c)
-                except Exception:
-                    _c = {'text': _c}
-            elif not isinstance(_c, dict):
-                _c = {}
+            _c = _coerce_content_dict(_pdata.get('content'), text_fallback=False)
             if is_ai_authored_post(_pdata, _c):
                 continue
             _txt = _c.get('text') or _c.get('caption') or _c.get('transcription') or ''
@@ -5080,8 +5067,7 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
         if not is_rate_checked:
             from common.cyberchad_guard import (
                 check_cyberchad_abuse_and_suppress,
-                record_cyberchad_trigger_approved,
-                reset_user_board_guard
+                reset_user_board_guard,
             )
             if (board_id, user_id) not in _LAST_DIRECT_ROAST_USER_TS:
                 reset_user_board_guard(board_id, user_id)
@@ -5542,100 +5528,6 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
             _ACTIVE_CHAD_BOARDS.discard(board_id)
 
 
-def _summarize_delivery_metrics() -> dict:
-
-    summary = {}
-    for board_id in BOARDS:
-        records = list(delivery_metrics.get(board_id, []))
-        if not records:
-            continue
-        recent = records[-20:]
-        seconds = [item.get("seconds", 0.0) for item in recent]
-        ages = [
-            item.get("post_age_sec")
-            for item in recent
-            if item.get("post_age_sec") is not None
-        ]
-        summary[board_id] = {
-            "count": len(records),
-            "avg_sec": round(sum(seconds) / len(seconds), 2) if seconds else 0.0,
-            "max_sec": round(max(seconds), 2) if seconds else 0.0,
-            "avg_age_sec": round(sum(ages) / len(ages), 2) if ages else None,
-            "max_age_sec": round(max(ages), 2) if ages else None,
-            "last": records[-1],
-        }
-    return summary
-
-def _summarize_mode_punchup_stats() -> dict:
-
-    modes = {}
-    totals = {
-        "calls": 0,
-        "skipped_load": 0,
-        "skipped_disabled": 0,
-        "total_us": 0.0,
-        "max_us": 0.0,
-        "slow": 0,
-    }
-    for mode_key, raw in mode_punchup_stats.items():
-        calls = int(raw.get("calls", 0))
-        total_us = float(raw.get("total_us", 0.0))
-        max_us = float(raw.get("max_us", 0.0))
-        skipped_load = int(raw.get("skipped_load", 0))
-        skipped_disabled = int(raw.get("skipped_disabled", 0))
-        slow = int(raw.get("slow", 0))
-        modes[mode_key] = {
-            "calls": calls,
-            "avg_us": round(total_us / calls, 2) if calls else 0.0,
-            "max_us": round(max_us, 2),
-            "skipped_load": skipped_load,
-            "skipped_disabled": skipped_disabled,
-            "slow": slow,
-        }
-        totals["calls"] += calls
-        totals["skipped_load"] += skipped_load
-        totals["skipped_disabled"] += skipped_disabled
-        totals["total_us"] += total_us
-        totals["max_us"] = max(totals["max_us"], max_us)
-        totals["slow"] += slow
-    top = sorted(modes.items(), key=lambda item: item[1]["max_us"], reverse=True)[:5]
-    return {
-        "calls": totals["calls"],
-        "avg_us": round(totals["total_us"] / totals["calls"], 2) if totals["calls"] else 0.0,
-        "max_us": round(totals["max_us"], 2),
-        "skipped_load": totals["skipped_load"],
-        "skipped_disabled": totals["skipped_disabled"],
-        "slow": totals["slow"],
-        "top": top,
-        "by_mode": modes,
-    }
-
-def _summarize_live_queue_ages(queue_sizes: dict) -> dict:
-
-    now = time.time()
-    by_board = {}
-    oldest = []
-    for board_id, queue in message_queues.items():
-        ages, oldest_age, oldest_post = _process_board_queue(queue, now)
-        if queue_sizes.get(board_id, 0) or ages:
-            info = {"size": queue_sizes.get(board_id, 0)}
-            if ages:
-                info.update({
-                    "oldest_age_sec": round(max(ages), 1),
-                    "avg_age_sec": round(sum(ages) / len(ages), 1),
-                    "oldest_post": oldest_post,
-                })
-                oldest.append((board_id, info["oldest_age_sec"], oldest_post))
-            by_board[board_id] = info
-
-    in_flight = _process_in_flight_deliveries(now)
-
-    return {
-        "by_board": by_board,
-        "oldest": sorted(oldest, key=lambda item: item[1], reverse=True)[:5],
-        "in_flight": in_flight,
-    }
-
 async def build_reply_chain_context(target_post_num: int, max_depth: int = 25) -> str:
     """
     Строит цепочку ответов от предков к целевому посту (до 25 уровней вглубь).
@@ -5659,14 +5551,7 @@ async def build_reply_chain_context(target_post_num: int, max_depth: int = 25) -
         if not post_data:
             break
 
-        content = post_data.get('content', {})
-        if isinstance(content, str):
-            try:
-                content = json.loads(content)
-            except Exception:
-                content = {'text': content}
-        elif not isinstance(content, dict):
-            content = {'text': str(content)}
+        content = _coerce_content_dict(post_data.get('content'))
 
         author_id = post_data.get('author_id', -1)
         is_bot = (author_id == 0 or author_id == 1488148800)
@@ -6108,7 +5993,12 @@ async def schedule_persona_reply(bot, board_id: str, target_post_num: int, conte
                 record_recent_persona_output(board_id, reply_text)
                 if is_uninvited:
                     record_spontaneous_fired(board_id, target_author_id, now=post_ts)
-                if target_author_id and target_author_id > 0:
+                if (
+                    isinstance(target_author_id, int)
+                    and not isinstance(target_author_id, bool)
+                    and target_author_id > 0
+                    and not is_mimicry_uid(target_author_id)
+                ):
                     try:
                         await record_anon_interaction(
                             board_id, target_author_id, context_text,

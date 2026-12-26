@@ -71,9 +71,7 @@ def _get_key_rate_lock():
         _KEY_RATE_LOCK = asyncio.Lock()
         _KEY_RATE_LOCK_LOOP = current_loop
     return _KEY_RATE_LOCK
-VISION_MODEL_FALLBACKS: dict[str, str] = {
-    "gemini-3.8-flash": "gemini-3.5-flash-lite",
-}
+VISION_MODEL_FALLBACKS: dict[str, str] = {}
 _MODEL_503_COOLDOWN: dict[str, float] = {}  # model_name -> cooldown timestamp
 _MODEL_404_COOLDOWN: dict[str, float] = {}  # model_name -> cooldown timestamp
 _SHARED_VISION_HTTP_CLIENT: httpx.AsyncClient | None = None
@@ -378,19 +376,29 @@ async def _call_gemini_native(
 
     thresholds_to_try = ["BLOCK_NONE", "BLOCK_ONLY_HIGH"]
     last_resp = None
+    use_thinking_low = model_name in ("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash")
     for threshold in thresholds_to_try:
+        gen_cfg = {
+            "responseMimeType": "application/json",
+            "maxOutputTokens": 2048,
+            "temperature": 0.2,
+        }
+        if use_thinking_low:
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": "low"}
         payload = {
             "contents": [{"parts": parts}],
-            "generationConfig": {
-                "responseMimeType": "application/json",
-                "maxOutputTokens": 2048,
-                "temperature": 0.2,
-            },
+            "generationConfig": gen_cfg,
             "safetySettings": _build_gemini_safety_settings(threshold)
         }
 
         resp = await http_client.post(url, json=payload, headers=headers, timeout=timeout)
         last_resp = resp
+        if resp.status_code == 400 and "thinkingConfig" in gen_cfg and "thinking" in resp.text.lower():
+            use_thinking_low = False
+            gen_cfg.pop("thinkingConfig", None)
+            payload["generationConfig"] = gen_cfg
+            resp = await http_client.post(url, json=payload, headers=headers, timeout=timeout)
+            last_resp = resp
         if resp.status_code == 400:
             if "prohibited" in resp.text.lower() or "safety" in resp.text.lower():
                 logger.warning(f"🚫 [VISION] [{source}] Gemini 400 PROHIBITED_CONTENT: {resp.text[:120]}")
@@ -532,27 +540,27 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                         ("qwen/qwen3.8-27b", "groq"),
                         ("gemini-3.1-flash-lite", "gemini"),
                         ("gemini-3.5-flash-lite", "gemini"),
-                        ("gemini-3.5-flash", "gemini"),
+                        ("gemini-4-hydrogen", "gemini"),
+                        ("gemini-3.8-flash", "gemini"),
                         ("gemini-3.6-flash", "gemini"),
-                        ("gemini-3.7-flash", "gemini"),
                     ]
                 else:
                     models_cascade = [
                         ("gemini-3.1-flash-lite", "gemini"),
                         ("gemini-3.5-flash-lite", "gemini"),
-                        ("gemini-3.5-flash", "gemini"),
+                        ("gemini-4-hydrogen", "gemini"),
+                        ("gemini-3.8-flash", "gemini"),
                         ("gemini-3.6-flash", "gemini"),
-                        ("gemini-3.7-flash", "gemini"),
                         ("qwen/qwen3.8-27b", "groq"),
                     ]
             else:
                 models_cascade = [
                     ("gemini-3.1-flash-lite", "gemini"),
                     ("gemini-3.5-flash-lite", "gemini"),
-                    ("gemini-3.5-flash", "gemini"),
-                    ("gemini-3.6-flash", "gemini"),
+                    ("gemini-4-hydrogen", "gemini"),
+                    ("gemini-3.8-flash", "gemini"),
                     ("qwen/qwen3.8-27b", "groq"),
-                    ("gemini-3.7-flash", "gemini"),
+                    ("gemini-3.6-flash", "gemini"),
                 ]
 
             skip_gemini_models = False

@@ -11162,13 +11162,15 @@ async def api_transcribe_voice(file_id: str, request: Request):
     }
 
     transcription_text = None
+    transcribe_models = ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
     max_attempts = min(3, len(active_tokens))
 
-    for _ in range(max_attempts):
+    for attempt_idx in range(max_attempts):
         key, wait_sec = await google_pool.acquire_token_async(min_interval=3.0, max_wait=10.0)
         if not key:
             break
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent?key={key}"
+        t_model = transcribe_models[attempt_idx % len(transcribe_models)]
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{t_model}:generateContent?key={key}"
         proxies_to_try = [None] + ([PROXY_URL] if PROXY_URL else [])
         for proxy in proxies_to_try:
             try:
