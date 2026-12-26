@@ -676,7 +676,7 @@ recent_messages_cache = deque(maxlen=200)
 # MODE_FLAGS, AUTHOR_NOTIFY_LIMIT_PER_MINUTE are canonical in shared_state.py
 user_hourly_image_count = defaultdict(int)
 user_hourly_image_reset = defaultdict(float)
-HOURLY_IMAGE_LIMIT = 110
+HOURLY_IMAGE_LIMIT = 150
 MODE_COOLDOWN = 3600  # 1 час в секундах
 # ANIME_CMD_COOLDOWN, anime_cmd_lock, info_cmd_lock, shadow_fake_post_counters,
 # last_messages, sent_media_groups, media_group_creation_lock, deanon_lock, roulette_lock
@@ -987,7 +987,7 @@ ANIME_URL_FETCH_TOTAL_SEC = max(ANIME_URL_FETCH_TIMEOUT_SEC, float(BOT_ANIME_URL
 ANIME_URL_FETCH_PARALLEL = max(5, int(BOT_ANIME_URL_FETCH_PARALLEL))
 ANIME_DOWNLOAD_TIMEOUT_SEC = max(5.0, float(BOT_ANIME_DOWNLOAD_TIMEOUT_SEC))
 ANIME_DOWNLOAD_TOTAL_SEC = max(ANIME_DOWNLOAD_TIMEOUT_SEC, float(BOT_ANIME_DOWNLOAD_TOTAL_SEC))
-ANIME_DOWNLOAD_PARALLEL = max(5, int(BOT_ANIME_DOWNLOAD_PARALLEL))
+ANIME_DOWNLOAD_PARALLEL = max(10, int(BOT_ANIME_DOWNLOAD_PARALLEL))
 # anime_media_gate, POSITIVE_REACTIONS, etc. are canonical in shared_state.py
 MODE_PUNCHUP_ENABLED = BOT_MODE_PUNCHUP_ENABLED
 MODE_PUNCHUP_QUEUE_SHED_SEC = max(0.0, BOT_MODE_PUNCHUP_QUEUE_SHED_SEC)
@@ -20227,6 +20227,10 @@ async def delete_thread_atomic(bot_instance: Bot, board_id: str, thread_id: str,
 
 _RE_ANIME_STACK = RE_ANIME_STACK
 
+def _clamp_anime_request_count(raw_num: int, max_cap: int) -> int:
+    return max(1, min(max_cap, raw_num))
+
+
 class StackedAnimeHandler:
     def __init__(self, message: types.Message, board_id: str, stream: str):
         self.message = message
@@ -20236,7 +20240,7 @@ class StackedAnimeHandler:
         self.current_time = time.time()
         self.b_data = board_data[board_id]
         self.lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
-        self.max_images_for_board = max(10, B_MAX_STACKED_ANIME_IMAGES) if board_id == 'b' else 10
+        self.max_images_for_board = max(20, B_MAX_STACKED_ANIME_IMAGES) if board_id in ('b', 'sex') else 10
         self.pattern = _RE_ANIME_STACK
         self.matches = _RE_ANIME_STACK.findall(message.text or "")
 
@@ -20286,17 +20290,17 @@ class StackedAnimeHandler:
             user_hourly_image_count[self.user_id] = 0
             user_hourly_image_reset[self.user_id] = self.current_time
 
+    def _resolve_match_count(self, num_no_space: str, num_with_space: str) -> int:
+        count = 1
+        number_str = num_no_space or num_with_space
+        if number_str and (num_s := number_str.strip()).isascii() and num_s.isdecimal():
+            count = int(num_s)
+        return _clamp_anime_request_count(count, self.max_images_for_board)
+
     def _calculate_requested_count(self) -> int:
         raw_requested_count = 0
         for _, num_no_space, num_with_space in self.matches:
-            count = 1
-            number_str = num_no_space or num_with_space
-            if number_str and (num_s := number_str.strip()).isascii() and num_s.isdecimal():
-                count = int(num_s)
-            # Любой запрос больше 5 считаем и шлем как 10 картинок
-            if count > 5:
-                count = 10
-            raw_requested_count += count
+            raw_requested_count += self._resolve_match_count(num_no_space, num_with_space)
         return raw_requested_count
 
     def _log_if_capped(self, raw_requested_count: int, requested_count: int):
@@ -20415,13 +20419,7 @@ class StackedAnimeHandler:
         }
 
         for command, num_no_space, num_with_space in self.matches:
-            count = 1
-            number_str = num_no_space or num_with_space
-            if number_str and (num_s := number_str.strip()).isascii() and num_s.isdecimal():
-                count = int(num_s)
-            # Любой запрос больше 5 считаем и шлем как 10 картинок
-            if count > 5:
-                count = 10
+            count = self._resolve_match_count(num_no_space, num_with_space)
 
             command_lower = command.lower()
             cmd_func = ANIME_COMMAND_MAP.get(command_lower)
@@ -23432,9 +23430,171 @@ async def _handle_quick_menu_admin(callback, lang: str):
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=btn_text, url=contact_url)]])
     await callback.message.answer(msg_text, reply_markup=kb)
 
-async def _handle_quick_menu_anime(callback, board_id: str, action: str, lang: str):
+_QUICK_MENU_ANIME_ROUTES: dict[str, dict[str, Any]] = {
+    "menu_hent": {"fetcher": get_nsfw_anime_image, "count": 3, "flavor": "hent", "is_nsfw": True, "is_loli": False},
+    "menu_hent5": {"fetcher": get_nsfw_anime_image, "count": 5, "flavor": "hent", "is_nsfw": True, "is_loli": False},
+    "menu_hent10": {"fetcher": get_nsfw_anime_image, "count": 10, "flavor": "hent", "is_nsfw": True, "is_loli": False},
+    "menu_neko": {"fetcher": get_neko_nsfw_image, "count": 3, "flavor": "neko", "is_nsfw": True, "is_loli": False},
+    "menu_neko5": {"fetcher": get_neko_nsfw_image, "count": 5, "flavor": "neko", "is_nsfw": True, "is_loli": False},
+    "menu_loli": {"fetcher": get_loli_image, "count": 3, "flavor": "loli", "is_nsfw": True, "is_loli": True},
+    "menu_loli5": {"fetcher": get_loli_image, "count": 5, "flavor": "loli", "is_nsfw": True, "is_loli": True},
+    "menu_yuri": {"fetcher": get_yuri_image, "count": 3, "flavor": "hent", "is_nsfw": True, "is_loli": False},
+    "menu_oppai": {"fetcher": get_oppai_image, "count": 3, "flavor": "hent", "is_nsfw": True, "is_loli": False},
+    "menu_ahegao": {"fetcher": get_ahegao_image, "count": 3, "flavor": "hent", "is_nsfw": True, "is_loli": False},
+    "menu_ass": {"fetcher": get_ass_thigh_image, "count": 3, "flavor": "hent", "is_nsfw": True, "is_loli": False},
+    "menu_maid": {"fetcher": get_maid_bikini_image, "count": 3, "flavor": "hent", "is_nsfw": True, "is_loli": False},
+    "menu_milf": {"fetcher": get_milf_image, "count": 3, "flavor": "hent", "is_nsfw": True, "is_loli": False},
+    "menu_femboy": {"fetcher": get_femboy_image, "count": 3, "flavor": "hent", "is_nsfw": True, "is_loli": False},
+    "menu_succubus": {"fetcher": get_succubus_image, "count": 3, "flavor": "hent", "is_nsfw": True, "is_loli": False},
+    "menu_furry": {"fetcher": get_furry_image, "count": 3, "flavor": "furry", "is_nsfw": False, "is_loli": False},
+    "menu_waifu": {"fetcher": get_random_anime_image, "count": 3, "flavor": "waifu", "is_nsfw": False, "is_loli": False},
+    "menu_gatari": {"fetcher": get_monogatari_image, "count": 3, "flavor": "gatari", "is_nsfw": False, "is_loli": False},
+}
+
+
+def build_18hub_menu(board_id: str, lang: str = 'ru') -> tuple[str, InlineKeyboardMarkup]:
+    """Builds the interactive 18+ Gacha Hub message and keyboard for RU/EN/JP."""
+    board_cap = 20 if board_id in ('b', 'sex') else 10
+    safe_board = escape_html(board_id)
+    if lang == 'en':
+        text = (
+            f"🔞 <b>18+ GACHA HUB /{safe_board}/</b>\n"
+            f"<i>14 art categories &amp; fast packs straight to the board</i>\n\n"
+            f"• <b>Board Cap:</b> up to <b>{board_cap} pics</b> per roll "
+            f"(<code>/fap {board_cap}</code> or mixes like <code>/neko 5 /oppai 5</code>)\n"
+            f"• <b>/loli Roulette:</b> hourly payout up to +250 ₪ (or bust risk)\n"
+            f"• <b>15% Bonus Drop:</b> +5 extra waifu pics on /b/, /h/, /a/, /sex/\n"
+            f"• <b>Spoilers:</b> <code>/nsfw on</code> • Web: <a href=\"https://tgach.top/h/\">tgach.top/h/</a>\n\n"
+            f"👇 <i>Pick a quick pack or category below:</i>"
+        )
+        labels = {
+            "hent5": "🔥 Hentai x5", "hent10": "📦 Hentai x10",
+            "neko5": "🐱 Neko x5", "loli5": "🍭 Loli x5",
+            "hent": "🔞 Hentai", "neko": "🐱 Neko", "yuri": "🌸 Yuri",
+            "oppai": "🍒 Oppai", "ahegao": "🥵 Ahegao", "ass": "🍑 Ass/Thighs",
+            "maid": "🎀 Maids", "milf": "🍷 Milfs", "femboy": "⚧ Femboys",
+            "succubus": "😈 Succubus", "loli": "🍭 Loli", "waifu": "✨ Waifu",
+            "gatari": "📚 Monogatari", "furry": "🦊 Furry",
+            "guide": "📖 /help hentai", "menu": "⬅️ Menu",
+        }
+    elif lang == 'jp':
+        text = (
+            f"🔞 <b>18+ ガチャハブ /{safe_board}/</b>\n"
+            f"<i>14カテゴリ＆まとめ出しをワンタップで投稿</i>\n\n"
+            f"• <b>枚数上限:</b> 1回最大 <b>{board_cap}枚</b> "
+            f"(<code>/fap {board_cap}</code> / コンボ <code>/neko 5 /oppai 5</code>)\n"
+            f"• <b>/loli ルーレット:</b> 1時間毎に最大 +250 ₪（摘発リスクあり）\n"
+            f"• <b>15%ボーナス:</b> /b/, /h/, /a/, /sex/ で5枚追加ドロップ\n"
+            f"• <b>モザイク:</b> <code>/nsfw on</code> • Web: <a href=\"https://tgach.top/h/\">tgach.top/h/</a>\n\n"
+            f"👇 <i>パックまたはカテゴリを選択:</i>"
+        )
+        labels = {
+            "hent5": "🔥 ヘンタイ x5", "hent10": "📦 ヘンタイ x10",
+            "neko5": "🐱 ネコ x5", "loli5": "🍭 ロリ x5",
+            "hent": "🔞 ヘンタイ", "neko": "🐱 ネコ", "yuri": "🌸 百合",
+            "oppai": "🍒 おっぱい", "ahegao": "🥵 アヘ顔", "ass": "🍑 お尻・太もも",
+            "maid": "🎀 メイド", "milf": "🍷 熟女", "femboy": "⚧ 男の娘",
+            "succubus": "😈 サキュバス", "loli": "🍭 ロリ", "waifu": "✨ 嫁・アニメ",
+            "gatari": "📚 物語", "furry": "🦊 ケモノ",
+            "guide": "📖 /help hentai", "menu": "⬅️ メニュー",
+        }
+    else:
+        text = (
+            f"🔞 <b>18+ раздел /{safe_board}/</b>\n"
+            f"<i>14 категорий артов и быстрые паки прямо в ленту</i>\n\n"
+            f"• <b>Лимит борды:</b> до <b>{board_cap} артов</b> за раз "
+            f"(<code>/fap {board_cap}</code> или миксы <code>/neko 5 /oppai 5</code>)\n"
+            f"• <b>/loli-рулетка:</b> раз в час награда до +250 ₪ (или облава)\n"
+            f"• <b>Бонус-дроп:</b> +5 артов к запросу на /sex/, /h/, /a/ и /b/\n"
+            f"• <b>Спойлеры:</b> <code>/nsfw on</code> • <a href=\"https://tgach.top/h/\">tgach.top/h/</a>\n\n"
+            f"Выбери пак или категорию:"
+        )
+        labels = {
+            "hent5": "🔥 Хентай x5", "hent10": "📦 Хентай x10",
+            "neko5": "🐱 Нэко x5", "loli5": "🍭 Лоли x5",
+            "hent": "🔞 Хентай", "neko": "🐱 Нэко", "yuri": "🌸 Юри",
+            "oppai": "🍒 Оппай", "ahegao": "🥵 Ахегао", "ass": "🍑 Попки",
+            "maid": "🎀 Горничные", "milf": "🍷 Милфы", "femboy": "⚧ Фембои",
+            "succubus": "😈 Суккубы", "loli": "🍭 Лоли", "waifu": "✨ Вайфу",
+            "gatari": "📚 Monogatari", "furry": "🦊 Фурри",
+            "guide": "📖 /help hentai", "menu": "⬅️ Меню",
+        }
+
+    row_layout = (
+        (("hent5", "menu_hent5"), ("hent10", "menu_hent10")),
+        (("neko5", "menu_neko5"), ("loli5", "menu_loli5")),
+        (("hent", "menu_hent"), ("neko", "menu_neko"), ("yuri", "menu_yuri")),
+        (("oppai", "menu_oppai"), ("ahegao", "menu_ahegao"), ("ass", "menu_ass")),
+        (("maid", "menu_maid"), ("milf", "menu_milf"), ("femboy", "menu_femboy")),
+        (("succubus", "menu_succubus"), ("loli", "menu_loli"), ("waifu", "menu_waifu")),
+        (("gatari", "menu_gatari"), ("furry", "menu_furry")),
+        (("guide", "help:hentai"), ("menu", "menu_main")),
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=labels[key], callback_data=cb) for key, cb in row]
+        for row in row_layout
+    ])
+    return text, kb
+
+
+_ANIME_FOLLOWUP_ROWS: dict[str, tuple[tuple[tuple[str, str], ...], ...]] = {
+    "en": (
+        (("🔥 More Hentai", "menu_hent"), ("🐱 Neko / Waifu", "menu_neko")),
+        (("🔥 Hentai x5", "menu_hent5"), ("📦 Hentai x10", "menu_hent10")),
+        (("🐱 Neko x5", "menu_neko5"), ("🍭 Loli x5", "menu_loli5")),
+        (("🔞 18+ Hub", "menu_18hub"), ("🔙 Menu", "menu_main")),
+    ),
+    "jp": (
+        (("🔥 もっとヘンタイ", "menu_hent"), ("🐱 ネコ / 嫁", "menu_neko")),
+        (("🔥 ヘンタイ x5", "menu_hent5"), ("📦 ヘンタイ x10", "menu_hent10")),
+        (("🐱 ネコ x5", "menu_neko5"), ("🍭 ロリ x5", "menu_loli5")),
+        (("🔞 18+ハブ", "menu_18hub"), ("🔙 メニュー", "menu_main")),
+    ),
+    "ru": (
+        (("🔥 Ещё хентая", "menu_hent"), ("🐱 Нэко / Вайфу", "menu_neko")),
+        (("🔥 Хентай x5", "menu_hent5"), ("📦 Хентай x10", "menu_hent10")),
+        (("🐱 Нэко x5", "menu_neko5"), ("🍭 Лоли x5", "menu_loli5")),
+        (("🔞 Хаб 18+", "menu_18hub"), ("🔙 Меню", "menu_main")),
+    ),
+}
+
+
+def _build_anime_followup_keyboard(lang: str) -> InlineKeyboardMarkup:
+    rows = _ANIME_FOLLOWUP_ROWS.get(lang, _ANIME_FOLLOWUP_ROWS["ru"])
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=label, callback_data=cb) for label, cb in row]
+        for row in rows
+    ])
+
+
+def _pick_anime_success_phrases(flavor: str, lang: str) -> list[str]:
+    if flavor == "hent":
+        return FAP_SUCCESS_PHRASES_EN if lang == 'en' else (FAP_SUCCESS_PHRASES_JP if lang == 'jp' else FAP_SUCCESS_PHRASES)
+    if flavor == "loli":
+        return LOLI_SUCCESS_PHRASES_EN if lang == 'en' else (LOLI_SUCCESS_PHRASES_JP if lang == 'jp' else LOLI_SUCCESS_PHRASES)
+    if flavor == "furry":
+        return FURRY_SUCCESS_PHRASES_EN if lang == 'en' else (FURRY_SUCCESS_PHRASES_JP if lang == 'jp' else FURRY_SUCCESS_PHRASES)
+    if flavor == "gatari":
+        return GATARI_SUCCESS_PHRASES_EN if lang == 'en' else (GATARI_SUCCESS_PHRASES_JP if lang == 'jp' else GATARI_SUCCESS_PHRASES)
+    return ANIME_CMD_SUCCESS_PHRASES_EN if lang == 'en' else (ANIME_CMD_SUCCESS_PHRASES_JP if lang == 'jp' else ANIME_CMD_SUCCESS_PHRASES)
+
+
+async def _handle_quick_menu_anime(
+    callback,
+    board_id: str,
+    action: str,
+    lang: str,
+    stream: str | None = None,
+):
+    effective_stream = stream if stream is not None else lang
+    route_key = action if action.startswith("menu_") else f"menu_{action}"
+    route = _QUICK_MENU_ANIME_ROUTES.get(route_key) or _QUICK_MENU_ANIME_ROUTES["menu_hent"]
+    count = int(route["count"])
+    fetcher_func = route["fetcher"]
+    flavor = str(route.get("flavor") or "hent")
+    is_loli = bool(route.get("is_loli"))
+
     user_id = callback.from_user.id
-    count = random.randint(1, 2)
     current_time = time.time()
     if current_time - user_hourly_image_reset[user_id] > 3600:
         user_hourly_image_count[user_id] = 0
@@ -23449,17 +23609,6 @@ async def _handle_quick_menu_anime(callback, board_id: str, action: str, lang: s
             await callback.answer(limit_msg, show_alert=True)
         except Exception: pass
         return
-    user_hourly_image_count[user_id] += count
-
-    fetcher_tasks = []
-    if action == "loli":
-        fetcher_func = ANIME_COMMAND_MAP["loli"]
-    elif action == "neko":
-        fetcher_func = ANIME_COMMAND_MAP["neko"]
-    else:
-        fetcher_func = get_nsfw_anime_image
-    for _ in range(count):
-        fetcher_tasks.append(fetcher_func)
 
     if board_id == 'b':
         image_spam_tracker['b'] = [
@@ -23472,6 +23621,9 @@ async def _handle_quick_menu_anime(callback, board_id: str, action: str, lang: s
             return
         current_time = time.time()
         for _ in range(count): image_spam_tracker['b'].append(current_time)
+
+    user_hourly_image_count[user_id] += count
+    fetcher_tasks = [fetcher_func] * count
 
     if lang == 'en':
         search_phrases = ANIME_CMD_SEARCHING_PHRASES_EN
@@ -23512,16 +23664,11 @@ async def _handle_quick_menu_anime(callback, board_id: str, action: str, lang: s
         if not successful_downloads:
             await search_msg.edit_text("Ничего не нашел или хосты не ответили :(" if lang != 'en' else "Nothing found or hosts timed out :(")
             return
-        if action == "hent":
-            if lang == 'en': success_phrases = FAP_SUCCESS_PHRASES_EN
-            elif lang == 'jp': success_phrases = FAP_SUCCESS_PHRASES_JP
-            else: success_phrases = FAP_SUCCESS_PHRASES
-        else:
-            if lang == 'en': success_phrases = ANIME_CMD_SUCCESS_PHRASES_EN
-            elif lang == 'jp': success_phrases = ANIME_CMD_SUCCESS_PHRASES_JP
-            else: success_phrases = ANIME_CMD_SUCCESS_PHRASES
+        success_phrases = _pick_anime_success_phrases(flavor, lang)
         caption = f"<i>{random.choice(success_phrases)}</i>"
         content = _prepare_anime_content(successful_downloads, caption)
+        if route.get("is_nsfw") and isinstance(content, dict):
+            content.setdefault("is_nsfw", True)
         b_data = board_data[board_id]
         shadow_mutes = b_data.get('shadow_mutes', {})
         is_shadow = (user_id in shadow_mutes and shadow_mutes[user_id] > datetime.now(UTC))
@@ -23531,25 +23678,30 @@ async def _handle_quick_menu_anime(callback, board_id: str, action: str, lang: s
             user_id=user_id,
             content=content,
             reply_to_post=None,
-            is_shadow_muted=is_shadow
+            is_shadow_muted=is_shadow,
+            stream=effective_stream,
         ))
         await search_msg.delete()
+
+        if is_loli:
+            spawn_task(_process_loli_reward_and_risk(callback.message, board_id, user_id, len(successful_downloads)))
+
+        if count >= 5 and board_id in ('b', 'h', 'a', 'sex'):
+            await _maybe_send_waifu_bonus_drop(
+                callback.bot,
+                callback.message.chat.id,
+                board_id,
+                user_id,
+                is_loli=is_loli,
+            )
+
         if lang == 'en':
-            more_hent_btn, more_neko_btn, back_btn = "🔥 More Hentai", "🐱 Neko / Waifu", "🔙 Menu"
             more_prompt = "<i>Want another drop?</i>"
         elif lang == 'jp':
-            more_hent_btn, more_neko_btn, back_btn = "🔥 もっとヘンタイ", "🐱 ネコ / 嫁", "🔙 メニュー"
             more_prompt = "<i>おかわり？</i>"
         else:
-            more_hent_btn, more_neko_btn, back_btn = "🔥 Ещё хентая", "🐱 Нэко / Вайфу", "🔙 Меню"
             more_prompt = "<i>Ещё подгон?</i>"
-        follow_kb = InlineKeyboardMarkup(inline_keyboard=[
-            [
-                InlineKeyboardButton(text=more_hent_btn, callback_data="menu_hent"),
-                InlineKeyboardButton(text=more_neko_btn, callback_data="menu_neko"),
-            ],
-            [InlineKeyboardButton(text=back_btn, callback_data="menu_main")],
-        ])
+        follow_kb = _build_anime_followup_keyboard(lang)
         try:
             await callback.message.answer(more_prompt, reply_markup=follow_kb, parse_mode="HTML")
         except Exception:
@@ -23570,7 +23722,7 @@ async def _handle_quick_menu_anime(callback, board_id: str, action: str, lang: s
 async def handle_quick_menu_click(callback: types.CallbackQuery, state: FSMContext, board_id: str | None, stream: str = 'ru'):
     await state.clear()
     board_id = board_id or 'b'
-    action = callback.data.split("_")[1]
+    action = callback.data.split("_", 1)[1]
     user_id = callback.from_user.id
     lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
     activation_text = "✅ Activated" if lang == 'en' else "✅ Активировано"
@@ -23717,12 +23869,12 @@ async def handle_quick_menu_click(callback: types.CallbackQuery, state: FSMConte
         await _handle_quick_menu_invite(callback, board_id, lang)
     elif action == "admin":
         await _handle_quick_menu_admin(callback, lang)
-    elif action == "hent":
-        await _handle_quick_menu_anime(callback, board_id, "hent", lang)
-    elif action == "neko":
-        await _handle_quick_menu_anime(callback, board_id, "neko", lang)
-    elif action == "loli":
-        await _handle_quick_menu_anime(callback, board_id, "loli", lang)
+    elif action == "18hub":
+        hub_text, hub_kb = build_18hub_menu(board_id, lang=lang)
+        from common.bot_helpers import render_menu_transition
+        await render_menu_transition(callback, hub_text, hub_kb, category="hentai", prefer_banner=True)
+    elif callback.data in _QUICK_MENU_ANIME_ROUTES:
+        await _handle_quick_menu_anime(callback, board_id, action, lang, stream=stream)
     elif action == "banners":
         try:
             await callback.answer()
@@ -24393,6 +24545,7 @@ def get_quick_menu_keyboard(board_id: str, stream: str = 'ru') -> InlineKeyboard
         btn_hent = "🔞 Hentai"
         btn_neko = "🐱 Neko / Waifu"
         btn_loli = "🍭 Loli"
+        btn_18hub = "🔞 18+ Hub"
         btn_rates = "📈 Rates"
         btn_stats = "📊 Stats"
         btn_personal = "⚙️ Settings"
@@ -24414,6 +24567,7 @@ def get_quick_menu_keyboard(board_id: str, stream: str = 'ru') -> InlineKeyboard
         btn_hent = "🔞 ヘンタイ"
         btn_neko = "🐱 ネコ / 嫁"
         btn_loli = "🍭 ロリ"
+        btn_18hub = "🔞 18+ハブ"
         btn_rates = "📈 相場"
         btn_stats = "📊 統計"
         btn_personal = "⚙️ 設定"
@@ -24435,6 +24589,7 @@ def get_quick_menu_keyboard(board_id: str, stream: str = 'ru') -> InlineKeyboard
         btn_hent = "🔞 Хентай"
         btn_neko = "🐱 Нэко / Вайфу"
         btn_loli = "🍭 Лоли"
+        btn_18hub = "🔞 Хаб 18+"
         btn_rates = "📈 Курсы валют"
         btn_stats = "📊 Статистика"
         btn_personal = "⚙️ Настройки"
@@ -24451,6 +24606,7 @@ def get_quick_menu_keyboard(board_id: str, stream: str = 'ru') -> InlineKeyboard
         [InlineKeyboardButton(text=btn_profile, callback_data="menu_profile"), InlineKeyboardButton(text=btn_threads, callback_data="menu_threads")],
         [InlineKeyboardButton(text=btn_drop, callback_data="cas:menu:drop"), InlineKeyboardButton(text=btn_roll, callback_data="menu_roll")],
         [InlineKeyboardButton(text=btn_hent, callback_data="menu_hent"), InlineKeyboardButton(text=btn_neko, callback_data="menu_neko"), InlineKeyboardButton(text=btn_loli, callback_data="menu_loli")],
+        [InlineKeyboardButton(text=btn_18hub, callback_data="menu_18hub")],
         [InlineKeyboardButton(text=btn_rates, callback_data="menu_rates"), InlineKeyboardButton(text=btn_stats, callback_data="menu_stats")],
         [InlineKeyboardButton(text=btn_banners, callback_data="menu_banners"), InlineKeyboardButton(text=btn_token, callback_data="menu_token")],
         [InlineKeyboardButton(text=btn_personal, callback_data="menu_personal"), InlineKeyboardButton(text=btn_invite, callback_data="menu_invite")],
@@ -28140,7 +28296,7 @@ async def _collect_stacked_anime_downloads(
                 user_id,
                 round_source,
                 min_success_quorum=dl_quorum,
-                quorum_grace_sec=4.5,
+                quorum_grace_sec=8.0,
             )
             for local_index, orig_url, res in download_results:
                 if local_index >= len(url_slots):
@@ -28281,10 +28437,37 @@ def _prepare_anime_content(successful_downloads: list, caption: str) -> dict:
 
 
 
-async def _publish_anime_post(message: types.Message, board_id: str, user_id: int, content: dict, stream: str, num_downloads: int, requested_count: int | None = None):
+async def _send_anime_publish_notification(
+    message: types.Message,
+    num_downloads: int,
+    requested_count: int | None = None,
+) -> None:
+    success_phrase = random.choice(ANIME_CMD_SUCCESS_PHRASES)
+    if requested_count and num_downloads < requested_count:
+        status_note = f"{success_phrase} (+{num_downloads}/{requested_count}, медленные хосты пропущены)"
+    else:
+        status_note = f"{success_phrase} (+{num_downloads})"
+    sent_notification = await message.bot.send_message(
+        chat_id=message.chat.id,
+        text=status_note,
+    )
+    spawn_task(delete_message_after_delay(sent_notification, 15))
+
+
+async def _publish_anime_post(
+    message: types.Message,
+    board_id: str,
+    user_id: int,
+    content: dict,
+    stream: str,
+    num_downloads: int,
+    requested_count: int | None = None,
+    notify_user: bool = True,
+) -> int | None:
     b_data = board_data[board_id]
-    is_shadow_muted = (user_id in b_data['shadow_mutes'] and
-                       b_data['shadow_mutes'][user_id] > datetime.now(UTC))
+    shadow_mutes = b_data.get('shadow_mutes', {})
+    is_shadow_muted = (user_id in shadow_mutes and
+                       shadow_mutes[user_id] > datetime.now(UTC))
 
     if is_shadow_muted:
         await process_shadow_reject(ShadowRejectContext(
@@ -28307,17 +28490,9 @@ async def _publish_anime_post(message: types.Message, board_id: str, user_id: in
             stream=stream
         ))
 
-    if post_num is not None:
-        success_phrase = random.choice(ANIME_CMD_SUCCESS_PHRASES)
-        if requested_count and num_downloads < requested_count:
-            status_note = f"{success_phrase} (+{num_downloads}/{requested_count}, медленные хосты пропущены)"
-        else:
-            status_note = f"{success_phrase} (+{num_downloads})"
-        sent_notification = await message.bot.send_message(
-            chat_id=message.chat.id,
-            text=status_note
-        )
-        spawn_task(delete_message_after_delay(sent_notification, 15))
+    if post_num is not None and notify_user:
+        await _send_anime_publish_notification(message, num_downloads, requested_count)
+    return post_num
 
 USER_LOLI_REWARD_COOLDOWN: dict[int, float] = {}
 LOLI_REWARD_COOLDOWN_SEC: float = 3600.0
@@ -28359,9 +28534,13 @@ async def _process_loli_reward_and_risk(
     if now - last_reward < LOLI_REWARD_COOLDOWN_SEC:
         return
 
-    USER_LOLI_REWARD_COOLDOWN[user_id] = now
     count = min(10, max(1, pic_count))
-    db = await get_pool()
+    try:
+        db = await get_pool()
+    except Exception as err:
+        runtime_logger.warning(f"Loli reward skipped (db unavailable): {err}")
+        return
+    USER_LOLI_REWARD_COOLDOWN[user_id] = now
 
     if count <= 2:
         reward = 15.0
@@ -28870,6 +29049,210 @@ async def cmd_fine(message: types.Message, board_id: str | None):
     except Exception:
         pass
 
+async def _maybe_send_waifu_bonus_drop(
+    bot: Any,
+    chat_id: int,
+    board_id: str,
+    user_id: int,
+    *,
+    is_loli: bool = False,
+) -> None:
+    drop_chance = 0.20 if board_id in ('sex', 'h') else (0.10 if board_id == 'b' else 0.15)
+    if random.random() >= drop_chance:
+        return
+    is_nsfw_board = board_id in ['b', 'h', 'a', 'sex']
+    event_urls = await get_event_anime_images(is_nsfw=is_nsfw_board, is_loli=is_loli, count=5)
+    if not event_urls:
+        return
+    from aiogram.types import InputMediaPhoto, InputMediaVideo
+    user_nsfw_spoiler = bool(
+        board_data.get(board_id, {}).get('user_settings', {}).get(user_id, {}).get('nsfw')
+    )
+    waifu_drop_caption = (
+        "✨ <b>Бонусный дроп вайфу</b> 🌸\n"
+        "<i>Дополнительная подборка к запросу</i>"
+    )
+    media = []
+    gif_sources = []
+    # Скачиваем локально с Referer/keep-alive — иначе Gelbooru/Danbooru блокируют fetch на стороне Telegram
+    dl_rows = await _run_bounded_anime_downloads(
+        event_urls,
+        board_id,
+        user_id,
+        "waifu_event_drop",
+        min_success_quorum=min(3, len(event_urls)),
+        quorum_grace_sec=3.0,
+    )
+    loop = asyncio.get_running_loop()
+    downloaded_entries: list[tuple[bytes, str, str]] = []
+    for _idx, orig_u, dl_res in dl_rows:
+        if isinstance(dl_res, tuple) and dl_res[0]:
+            proc_bytes = await loop.run_in_executor(None, _resize_image_if_needed, dl_res[0])
+            r_type = detect_media_type(proc_bytes, orig_u)
+            hp = proc_bytes[:12]
+            if hp[:3] == b"\xff\xd8\xff":
+                r_ext = "jpg"
+            elif hp[:8] == b"\x89PNG\r\n\x1a\n":
+                r_ext = "png"
+            elif hp[:6] in (b"GIF87a", b"GIF89a"):
+                r_ext = "gif"
+            elif b"ftyp" in hp:
+                r_ext = "mp4"
+            else:
+                r_ext = "jpg"
+            downloaded_entries.append((proc_bytes, r_type, r_ext))
+
+    if downloaded_entries:
+        album_mode = len(downloaded_entries) > 1
+        for idx, (pbytes, r_type, r_ext) in enumerate(downloaded_entries):
+            if album_mode and r_type == 'animation':
+                pbytes, r_type, r_ext = await prepare_gif_for_media_group(pbytes)
+            file_obj = BufferedInputFile(pbytes, filename=f"waifu_{idx}.{r_ext}")
+            item_caption = waifu_drop_caption if not media else None
+            if r_type == 'video':
+                media.append(InputMediaVideo(media=file_obj, caption=item_caption, parse_mode='HTML', supports_streaming=True, has_spoiler=user_nsfw_spoiler))
+            elif r_type == 'photo':
+                media.append(InputMediaPhoto(media=file_obj, caption=item_caption, parse_mode='HTML', has_spoiler=user_nsfw_spoiler))
+            elif r_type == 'animation':
+                gif_sources.append(file_obj)
+    else:
+        for u in event_urls:
+            kind = classify_media_url(u)
+            item_caption = waifu_drop_caption if not media else None
+            if kind == 'video':
+                media.append(InputMediaVideo(media=u, caption=item_caption, parse_mode='HTML', supports_streaming=True, has_spoiler=user_nsfw_spoiler))
+            elif kind == 'photo':
+                media.append(InputMediaPhoto(media=u, caption=item_caption, parse_mode='HTML', has_spoiler=user_nsfw_spoiler))
+            elif kind == 'animation':
+                gif_sources.append(u)
+    if media:
+        try:
+            if len(media) == 1:
+                # Telegram API sendMediaGroup requires minimum 2 items.
+                # With 1 item, fall back to single-message dispatch.
+                item = media[0]
+                if isinstance(item, InputMediaVideo):
+                    await bot.send_video(
+                        chat_id=chat_id,
+                        video=item.media,
+                        caption=waifu_drop_caption,
+                        parse_mode='HTML',
+                        supports_streaming=True,
+                        has_spoiler=user_nsfw_spoiler,
+                    )
+                else:
+                    await bot.send_photo(
+                        chat_id=chat_id,
+                        photo=item.media,
+                        caption=waifu_drop_caption,
+                        parse_mode='HTML',
+                        has_spoiler=user_nsfw_spoiler,
+                    )
+            else:
+                await bot.send_media_group(
+                    chat_id=chat_id,
+                    media=media
+                )
+        except TelegramForbiddenError:
+            runtime_logger.warning("TelegramForbiddenError sending event media group")
+        except TelegramRetryAfter as e:
+            delay = float(getattr(e, "retry_after", 5) or 5) + 1.0
+            await asyncio.sleep(delay)
+            try:
+                if len(media) == 1:
+                    item = media[0]
+                    if isinstance(item, InputMediaVideo):
+                        await bot.send_video(chat_id=chat_id, video=item.media, supports_streaming=True)
+                    else:
+                        await bot.send_photo(chat_id=chat_id, photo=item.media)
+                else:
+                    await bot.send_media_group(chat_id=chat_id, media=media)
+            except Exception as retry_err:
+                runtime_logger.error(f"Failed retry sending event media group: {retry_err}")
+        except TelegramBadRequest as e:
+            err_str = str(e)
+            runtime_logger.warning(f"TelegramBadRequest sending event media group: {err_str}")
+            handled_drop = False
+            cur_err = err_str
+            max_prune = len(media)
+            for _ in range(max_prune):
+                if not ("WEBPAGE_MEDIA_EMPTY" in cur_err or "WEBPAGE_CURL_FAILED" in cur_err or "wrong type" in cur_err.lower()):
+                    break
+                m_idx = re.search(r'failed to send message #(\d+)', cur_err)
+                if not m_idx:
+                    break
+                bad_idx = int(m_idx.group(1)) - 1
+                if not (0 <= bad_idx < len(media)):
+                    break
+                runtime_logger.info(f"Pruning broken media item #{bad_idx + 1} from event album")
+                media.pop(bad_idx)
+                if not media:
+                    break
+                media[0].caption = waifu_drop_caption
+                media[0].parse_mode = 'HTML'
+                try:
+                    if len(media) == 1:
+                        item = media[0]
+                        if isinstance(item, InputMediaVideo):
+                            await bot.send_video(chat_id=chat_id, video=item.media, caption=item.caption, parse_mode='HTML', supports_streaming=True)
+                        else:
+                            await bot.send_photo(chat_id=chat_id, photo=item.media, caption=item.caption, parse_mode='HTML')
+                    else:
+                        await bot.send_media_group(chat_id=chat_id, media=media)
+                    handled_drop = True
+                    break
+                except TelegramBadRequest as prune_bad_err:
+                    cur_err = str(prune_bad_err)
+                    runtime_logger.debug(f"Retry after pruning bad item hit BadRequest: {cur_err}")
+                except Exception as prune_retry_err:
+                    runtime_logger.debug(f"Retry after pruning bad item failed: {prune_retry_err}")
+                    break
+            if not handled_drop:
+                caption_sent = False
+                for m_item in media:
+                    try:
+                        cap = waifu_drop_caption if not caption_sent else None
+                        if isinstance(m_item, InputMediaVideo):
+                            await bot.send_video(chat_id=chat_id, video=m_item.media, caption=cap, parse_mode='HTML', supports_streaming=True)
+                        else:
+                            await bot.send_photo(chat_id=chat_id, photo=m_item.media, caption=cap, parse_mode='HTML')
+                        caption_sent = True
+                    except Exception as item_err:
+                        runtime_logger.debug(f"Skipping bad item in waifu drop: {item_err}")
+                if not caption_sent and waifu_drop_caption:
+                    try:
+                        from aiogram.types import LinkPreviewOptions
+                        await bot.send_message(
+                            chat_id=chat_id,
+                            text=waifu_drop_caption,
+                            parse_mode='HTML',
+                            link_preview_options=LinkPreviewOptions(is_disabled=True)
+                        )
+                    except Exception as text_fallback_err:
+                        runtime_logger.warning(f"Failed waifu drop text fallback: {text_fallback_err}")
+        except Exception as e:
+            runtime_logger.error(f"Failed to send event media group: {e}", exc_info=True)
+    for gif_src in gif_sources:
+        try:
+            await bot.send_animation(
+                chat_id=chat_id,
+                animation=gif_src
+            )
+        except TelegramForbiddenError:
+            runtime_logger.warning("TelegramForbiddenError sending event GIF animation")
+        except TelegramRetryAfter as e:
+            delay = float(getattr(e, "retry_after", 5) or 5) + 1.0
+            await asyncio.sleep(delay)
+            try:
+                await bot.send_animation(chat_id=chat_id, animation=gif_src)
+            except Exception as retry_err:
+                runtime_logger.error(f"Failed retry sending GIF animation: {retry_err}")
+        except TelegramBadRequest as e:
+            runtime_logger.warning(f"TelegramBadRequest sending event GIF animation: {e}")
+        except Exception as e:
+            runtime_logger.error(f"Failed to send event GIF animation: {e}")
+
+
 async def _process_stacked_anime_command(
     message: types.Message,
     board_id: str,
@@ -28888,8 +29271,10 @@ async def _process_stacked_anime_command(
             return
         user_id = message.from_user.id
         b_data = board_data[board_id]
-        if user_id in b_data['users']['banned'] or \
-           (b_data['mutes'].get(user_id) and b_data['mutes'][user_id] > datetime.now(UTC)):
+        banned_users = b_data.get('users', {}).get('banned', set())
+        mutes_map = b_data.get('mutes', {})
+        if user_id in banned_users or \
+           (mutes_map.get(user_id) and mutes_map[user_id] > datetime.now(UTC)):
             try: await message.delete()
             except TelegramBadRequest: pass
             return
@@ -28921,209 +29306,71 @@ async def _process_stacked_anime_command(
         if not successful_downloads:
             raise ValueError("Не удалось скачать ни одного изображения.")
 
-        content = _prepare_anime_content(successful_downloads, caption)
-
-        await _publish_anime_post(
-            message,
-            board_id,
-            user_id,
-            content,
-            stream,
-            len(successful_downloads),
-            requested_count=len(fetcher_tasks),
-        )
+        if len(successful_downloads) <= 10:
+            content = _prepare_anime_content(successful_downloads, caption)
+            await _publish_anime_post(
+                message,
+                board_id,
+                user_id,
+                content,
+                stream,
+                len(successful_downloads),
+                requested_count=len(fetcher_tasks),
+            )
+        else:
+            chunks = [
+                successful_downloads[i:i + 10]
+                for i in range(0, len(successful_downloads), 10)
+            ]
+            total_chunks = len(chunks)
+            any_published = False
+            notified = False
+            for chunk_idx, chunk in enumerate(chunks):
+                chunk_caption = (
+                    caption
+                    if chunk_idx == 0
+                    else f"<i>({chunk_idx + 1}/{total_chunks})</i>"
+                )
+                chunk_content = _prepare_anime_content(chunk, chunk_caption)
+                if isinstance(chunk_content, dict):
+                    chunk_content.setdefault("is_nsfw", True)
+                    if chunk_idx > 0:
+                        chunk_content.setdefault("is_system_message", True)
+                        chunk_content.setdefault("archive_allowed", True)
+                is_last_chunk = (chunk_idx == total_chunks - 1)
+                post_num = await _publish_anime_post(
+                    message,
+                    board_id,
+                    user_id,
+                    chunk_content,
+                    stream,
+                    len(successful_downloads) if is_last_chunk else len(chunk),
+                    requested_count=len(fetcher_tasks) if is_last_chunk else None,
+                    notify_user=is_last_chunk,
+                )
+                if post_num is not None:
+                    any_published = True
+                    if is_last_chunk:
+                        notified = True
+            if any_published and not notified:
+                await _send_anime_publish_notification(
+                    message,
+                    len(successful_downloads),
+                    len(fetcher_tasks),
+                )
 
         # --- LOLI HOURLY RISK-REWARD EVENT ---
         if is_loli:
             spawn_task(_process_loli_reward_and_risk(message, board_id, user_id, len(successful_downloads)))
 
         # --- EVENT / WAIFU BONUS DROP LOGIC ---
-        if random.random() < 0.15:
-            is_nsfw_board = board_id in ['b', 'h', 'a']
-            event_urls = await get_event_anime_images(is_nsfw=is_nsfw_board, is_loli=is_loli, count=5)
-            if event_urls:
-                from aiogram.types import InputMediaPhoto, InputMediaVideo
-                waifu_drop_caption = (
-                    "✨ <b>СЕКРЕТНЫЙ ДРОП ВАЙФУ!</b> 🌸\n"
-                    "<i>Тебе выпала редкая бонусная коллекция артов (шанс 15%)!</i>"
-                )
-                media = []
-                gif_sources = []
-                # Скачиваем локально с Referer/keep-alive — иначе Gelbooru/Danbooru блокируют fetch на стороне Telegram
-                dl_rows = await _run_bounded_anime_downloads(
-                    event_urls,
-                    board_id,
-                    user_id,
-                    "waifu_event_drop",
-                    min_success_quorum=min(3, len(event_urls)),
-                    quorum_grace_sec=3.0,
-                )
-                loop = asyncio.get_running_loop()
-                downloaded_entries: list[tuple[bytes, str, str]] = []
-                for _idx, orig_u, dl_res in dl_rows:
-                    if isinstance(dl_res, tuple) and dl_res[0]:
-                        proc_bytes = await loop.run_in_executor(None, _resize_image_if_needed, dl_res[0])
-                        r_type = detect_media_type(proc_bytes, orig_u)
-                        hp = proc_bytes[:12]
-                        if hp[:3] == b"\xff\xd8\xff":
-                            r_ext = "jpg"
-                        elif hp[:8] == b"\x89PNG\r\n\x1a\n":
-                            r_ext = "png"
-                        elif hp[:6] in (b"GIF87a", b"GIF89a"):
-                            r_ext = "gif"
-                        elif b"ftyp" in hp:
-                            r_ext = "mp4"
-                        else:
-                            r_ext = "jpg"
-                        downloaded_entries.append((proc_bytes, r_type, r_ext))
-
-                if downloaded_entries:
-                    album_mode = len(downloaded_entries) > 1
-                    for idx, (pbytes, r_type, r_ext) in enumerate(downloaded_entries):
-                        if album_mode and r_type == 'animation':
-                            pbytes, r_type, r_ext = await prepare_gif_for_media_group(pbytes)
-                        file_obj = BufferedInputFile(pbytes, filename=f"waifu_{idx}.{r_ext}")
-                        item_caption = waifu_drop_caption if not media else None
-                        if r_type == 'video':
-                            media.append(InputMediaVideo(media=file_obj, caption=item_caption, parse_mode='HTML', supports_streaming=True))
-                        elif r_type == 'photo':
-                            media.append(InputMediaPhoto(media=file_obj, caption=item_caption, parse_mode='HTML'))
-                        elif r_type == 'animation':
-                            gif_sources.append(file_obj)
-                else:
-                    for u in event_urls:
-                        kind = classify_media_url(u)
-                        item_caption = waifu_drop_caption if not media else None
-                        if kind == 'video':
-                            media.append(InputMediaVideo(media=u, caption=item_caption, parse_mode='HTML', supports_streaming=True))
-                        elif kind == 'photo':
-                            media.append(InputMediaPhoto(media=u, caption=item_caption, parse_mode='HTML'))
-                        elif kind == 'animation':
-                            gif_sources.append(u)
-                if media:
-                    try:
-                        if len(media) == 1:
-                            # Telegram API sendMediaGroup requires minimum 2 items.
-                            # With 1 item, fall back to single-message dispatch.
-                            item = media[0]
-                            if isinstance(item, InputMediaVideo):
-                                await message.bot.send_video(
-                                    chat_id=message.chat.id,
-                                    video=item.media,
-                                    caption=waifu_drop_caption,
-                                    parse_mode='HTML',
-                                    supports_streaming=True
-                                )
-                            else:
-                                await message.bot.send_photo(
-                                    chat_id=message.chat.id,
-                                    photo=item.media,
-                                    caption=waifu_drop_caption,
-                                    parse_mode='HTML'
-                                )
-                        else:
-                            await message.bot.send_media_group(
-                                chat_id=message.chat.id,
-                                media=media
-                            )
-                    except TelegramForbiddenError:
-                        runtime_logger.warning("TelegramForbiddenError sending event media group")
-                    except TelegramRetryAfter as e:
-                        delay = float(getattr(e, "retry_after", 5) or 5) + 1.0
-                        await asyncio.sleep(delay)
-                        try:
-                            if len(media) == 1:
-                                item = media[0]
-                                if isinstance(item, InputMediaVideo):
-                                    await message.bot.send_video(chat_id=message.chat.id, video=item.media, supports_streaming=True)
-                                else:
-                                    await message.bot.send_photo(chat_id=message.chat.id, photo=item.media)
-                            else:
-                                await message.bot.send_media_group(chat_id=message.chat.id, media=media)
-                        except Exception as retry_err:
-                            runtime_logger.error(f"Failed retry sending event media group: {retry_err}")
-                    except TelegramBadRequest as e:
-                        err_str = str(e)
-                        runtime_logger.warning(f"TelegramBadRequest sending event media group: {err_str}")
-                        handled_drop = False
-                        cur_err = err_str
-                        max_prune = len(media)
-                        for _ in range(max_prune):
-                            if not ("WEBPAGE_MEDIA_EMPTY" in cur_err or "WEBPAGE_CURL_FAILED" in cur_err or "wrong type" in cur_err.lower()):
-                                break
-                            m_idx = re.search(r'failed to send message #(\d+)', cur_err)
-                            if not m_idx:
-                                break
-                            bad_idx = int(m_idx.group(1)) - 1
-                            if not (0 <= bad_idx < len(media)):
-                                break
-                            runtime_logger.info(f"Pruning broken media item #{bad_idx + 1} from event album")
-                            media.pop(bad_idx)
-                            if not media:
-                                break
-                            media[0].caption = waifu_drop_caption
-                            media[0].parse_mode = 'HTML'
-                            try:
-                                if len(media) == 1:
-                                    item = media[0]
-                                    if isinstance(item, InputMediaVideo):
-                                        await message.bot.send_video(chat_id=message.chat.id, video=item.media, caption=item.caption, parse_mode='HTML', supports_streaming=True)
-                                    else:
-                                        await message.bot.send_photo(chat_id=message.chat.id, photo=item.media, caption=item.caption, parse_mode='HTML')
-                                else:
-                                    await message.bot.send_media_group(chat_id=message.chat.id, media=media)
-                                handled_drop = True
-                                break
-                            except TelegramBadRequest as prune_bad_err:
-                                cur_err = str(prune_bad_err)
-                                runtime_logger.debug(f"Retry after pruning bad item hit BadRequest: {cur_err}")
-                            except Exception as prune_retry_err:
-                                runtime_logger.debug(f"Retry after pruning bad item failed: {prune_retry_err}")
-                                break
-                        if not handled_drop:
-                            caption_sent = False
-                            for m_item in media:
-                                try:
-                                    cap = waifu_drop_caption if not caption_sent else None
-                                    if isinstance(m_item, InputMediaVideo):
-                                        await message.bot.send_video(chat_id=message.chat.id, video=m_item.media, caption=cap, parse_mode='HTML', supports_streaming=True)
-                                    else:
-                                        await message.bot.send_photo(chat_id=message.chat.id, photo=m_item.media, caption=cap, parse_mode='HTML')
-                                    caption_sent = True
-                                except Exception as item_err:
-                                    runtime_logger.debug(f"Skipping bad item in waifu drop: {item_err}")
-                            if not caption_sent and waifu_drop_caption:
-                                try:
-                                    from aiogram.types import LinkPreviewOptions
-                                    await message.bot.send_message(
-                                        chat_id=message.chat.id,
-                                        text=waifu_drop_caption,
-                                        parse_mode='HTML',
-                                        link_preview_options=LinkPreviewOptions(is_disabled=True)
-                                    )
-                                except Exception as text_fallback_err:
-                                    runtime_logger.warning(f"Failed waifu drop text fallback: {text_fallback_err}")
-                    except Exception as e:
-                        runtime_logger.error(f"Failed to send event media group: {e}", exc_info=True)
-                for gif_src in gif_sources:
-                    try:
-                        await message.bot.send_animation(
-                            chat_id=message.chat.id,
-                            animation=gif_src
-                        )
-                    except TelegramForbiddenError:
-                        runtime_logger.warning("TelegramForbiddenError sending event GIF animation")
-                    except TelegramRetryAfter as e:
-                        delay = float(getattr(e, "retry_after", 5) or 5) + 1.0
-                        await asyncio.sleep(delay)
-                        try:
-                            await message.bot.send_animation(chat_id=message.chat.id, animation=gif_src)
-                        except Exception as retry_err:
-                            runtime_logger.error(f"Failed retry sending GIF animation: {retry_err}")
-                    except TelegramBadRequest as e:
-                        runtime_logger.warning(f"TelegramBadRequest sending event GIF animation: {e}")
-                    except Exception as e:
-                        runtime_logger.error(f"Failed to send event GIF animation: {e}")
+        await _maybe_send_waifu_bonus_drop(
+            message.bot,
+            message.chat.id,
+            board_id,
+            user_id,
+            is_loli=is_loli,
+        )
     except ValueError as e:
         print(f"[{board_id}] Не удалось обработать команду для user {user_id}: {e}")
         fail_text = "Не удалось получить контент. API недоступны или лимит исчерпан."
@@ -32301,6 +32548,9 @@ async def _run_background_task(task_factory: Callable[[], Awaitable[Any]], task_
         try:
             task_coro = task_factory()
             await task_coro
+            if task_name == "hentai_launch_announcer":
+                print(f"ℹ️ Одноразовая фоновая задача '{task_name}' успешно завершена.")
+                break
             if is_shutting_down or drain_shutdown_requested:
                 print(f"ℹ️ Фоновая задача '{task_name}' завершилась при остановке.")
                 break
@@ -34025,6 +34275,9 @@ async def start_background_tasks(bots: dict[str, Bot], healthcheck_site: web.TCP
         "reaction_motivation_broadcast": _start_reaction_motivation_broadcast,
         "reaction_mimicry_worker": lambda: __import__('handlers.message_router', fromlist=['reaction_mimicry_worker_loop']).reaction_mimicry_worker_loop(
             lambda: bots
+        ),
+        "hentai_launch_announcer": lambda: __import__('hentai_announce_helper').run_one_shot_b_sex_launch_announcement(
+            bots, process_new_post, _collect_stacked_anime_downloads
         ),
     }
     if ENABLE_REPLY_NOTIFICATIONS:
@@ -35952,17 +36205,20 @@ def get_help_keyboard(
             builder.button(text="🔞 Hentai (/fap)", callback_data="menu_hent")
             builder.button(text="🐱 Neko / Waifu", callback_data="menu_neko")
             builder.button(text="🍭 Loli (/loli)", callback_data="menu_loli")
+            builder.button(text="🔞 18+ Hub", callback_data="menu_18hub")
         elif lang == 'jp':
             builder.button(text="🔞 ヘンタイ (/fap)", callback_data="menu_hent")
             builder.button(text="🐱 ネコ / 嫁", callback_data="menu_neko")
             builder.button(text="🍭 ロリ (/loli)", callback_data="menu_loli")
+            builder.button(text="🔞 18+ハブ", callback_data="menu_18hub")
         else:
             builder.button(text="🔞 Хентай (/fap)", callback_data="menu_hent")
             builder.button(text="🐱 Нэко / Вайфу", callback_data="menu_neko")
             builder.button(text="🍭 Лоли (/loli)", callback_data="menu_loli")
+            builder.button(text="🔞 Хаб 18+", callback_data="menu_18hub")
         builder.button(text=btn_back, callback_data="help:main")
         builder.button(text=btn_menu, callback_data="menu_main")
-        builder.adjust(3, 2)
+        builder.adjust(2, 2, 2)
     elif category == "economy":
         btn_back = "⬅️ Back to Help" if lang == 'en' else ("⬅️ ヘルプ一覧" if lang == 'jp' else "⬅️ Назад в Справку")
         btn_menu = "⚡ Quick Menu" if lang == 'en' else ("⚡ クイックメニュー" if lang == 'jp' else "⚡ Быстрое меню")
@@ -36374,17 +36630,27 @@ async def handle_inline_query(inline_query: types.InlineQuery):
         first_token = parts[0].lstrip('/').lower()
         count = None
         if len(parts) > 1 and parts[1].isdecimal():
-            count = max(1, min(10, int(parts[1])))
+            count = max(1, min(20, int(parts[1])))
+        elif first_token not in _INLINE_MEDIA_CMDS:
+            m_compact = re.fullmatch(r"([^\d]+?)(\d+)", first_token)
+            if m_compact and m_compact.group(1) in _INLINE_MEDIA_CMDS and m_compact.group(2).isdecimal():
+                first_token = m_compact.group(1)
+                count = max(1, min(20, int(m_compact.group(2))))
 
         # 1. Точное совпадение медиа-команды (с количеством или без)
         if first_token in _INLINE_MEDIA_CMDS:
             desc, canonical = _INLINE_MEDIA_CMDS[first_token]
             if count is not None:
+                send_hint = (
+                    f"Отправить /{canonical} {count} (до 20 на /b/ и /sex/)"
+                    if count > 10
+                    else f"Отправить /{canonical} {count}"
+                )
                 results.append(
                     types.InlineQueryResultArticle(
                         id=f"inline_{canonical}_{count}",
                         title=f"/{canonical} {count} — {desc} ({count} шт)",
-                        description=f"Отправить /{canonical} {count}",
+                        description=send_hint,
                         input_message_content=types.InputTextMessageContent(
                             message_text=f"/{canonical} {count}"
                         )
@@ -36396,7 +36662,7 @@ async def handle_inline_query(inline_query: types.InlineQuery):
                     types.InlineQueryResultArticle(
                         id=f"inline_{canonical}",
                         title=f"/{canonical} — {desc}",
-                        description=f"Отправить /{canonical}",
+                        description=f"Отправить /{canonical} (добавь 1-20 для пака)",
                         input_message_content=types.InputTextMessageContent(
                             message_text=f"/{canonical}"
                         )

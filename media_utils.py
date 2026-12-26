@@ -24,11 +24,53 @@ _NO_VERIFY_SSL.verify_mode = ssl.CERT_NONE
 
 
 import hashlib
+import time
 import weakref
 from urllib.parse import urlparse
 
 _ORIG_AIOHTTP_CLIENT_SESSION = aiohttp.ClientSession
 _DOWNLOAD_SESSIONS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_HOST_COOLDOWNS: dict[str, float] = {}
+_DEAD_DOWNLOAD_URLS: dict[str, float] = {}
+
+
+def _mark_download_host_unhealthy(host: str, cooldown_sec: float = 20.0) -> None:
+    if not host:
+        return
+    _HOST_COOLDOWNS[host] = max(_HOST_COOLDOWNS.get(host, 0.0), time.monotonic() + cooldown_sec)
+
+
+def _is_download_host_healthy(host: str) -> bool:
+    if not host:
+        return True
+    until = _HOST_COOLDOWNS.get(host, 0.0)
+    if until <= time.monotonic():
+        _HOST_COOLDOWNS.pop(host, None)
+        return True
+    return False
+
+
+def _mark_dead_download_url(url: str, ttl_sec: float = 600.0) -> None:
+    if not url:
+        return
+    if len(_DEAD_DOWNLOAD_URLS) >= 2048:
+        _DEAD_DOWNLOAD_URLS.clear()
+    _DEAD_DOWNLOAD_URLS[url] = time.monotonic() + ttl_sec
+    try:
+        from japanese_translator import mark_media_url_dead
+        mark_media_url_dead(url, ttl_sec=ttl_sec)
+    except Exception:
+        pass
+
+
+def _is_dead_download_url(url: str) -> bool:
+    if not url:
+        return False
+    until = _DEAD_DOWNLOAD_URLS.get(url, 0.0)
+    if until <= time.monotonic():
+        _DEAD_DOWNLOAD_URLS.pop(url, None)
+        return False
+    return True
 
 _BOT_DOWNLOAD_HEADERS = {
     'User-Agent': 'DvachBot/2.0 (imageboard telegram bot; contact: admin@tgach.top)',
@@ -127,15 +169,18 @@ def _get_shared_download_session(timeout_config: aiohttp.ClientTimeout) -> tuple
 
 
 async def _download_image_with_proxy(url: str, timeout: int=15, depth: int=0) -> tuple[bytes, int] | None:
-    if depth > 3:
+    if depth > 3 or not url or _is_dead_download_url(url):
         return None
     current_proxy = get_dynamic_proxy_url()
-    timeout_config = aiohttp.ClientTimeout(total=timeout, connect=5, sock_connect=5, sock_read=timeout)
+    timeout_config = aiohttp.ClientTimeout(total=timeout, connect=5, sock_connect=5, sock_read=min(10, timeout))
     parsed_url = urlparse(url)
     domain = parsed_url.netloc
     scheme = parsed_url.scheme
     _, url_ext = os.path.splitext(parsed_url.path)
     url_log = f"host={domain or 'unknown'} ext={url_ext.lower()[:12] or 'none'} sha12={hashlib.sha256(url.encode('utf-8', 'ignore')).hexdigest()[:12]}"
+    if aiohttp.ClientSession is _ORIG_AIOHTTP_CLIENT_SESSION and not _is_download_host_healthy(domain):
+        logger.debug(f'⏭️ [DEBUG_DL] Пропуск хоста в кулдауне: {url_log}')
+        return None
     referer = _resolve_cdn_referer(domain, scheme)
     use_browser_profile = False
 
@@ -150,6 +195,8 @@ async def _download_image_with_proxy(url: str, timeout: int=15, depth: int=0) ->
     for attempt in range(2):
         req_headers = dict(_BROWSER_DOWNLOAD_HEADERS if use_browser_profile else _BOT_DOWNLOAD_HEADERS)
         req_headers['Referer'] = referer
+        if attempt > 0:
+            req_headers['Connection'] = 'close'
         session, owns_session = _get_shared_download_session(timeout_config)
         try:
             async def _fetch_with(sess: aiohttp.ClientSession):
@@ -157,6 +204,13 @@ async def _download_image_with_proxy(url: str, timeout: int=15, depth: int=0) ->
                     async with sess.get(url, headers=req_headers, timeout=timeout_config, allow_redirects=True, proxy=current_proxy) as response:
                         if response.status == 200:
                             content_type = response.headers.get('Content-Type', '').lower()
+                            try:
+                                content_len = int(response.headers.get('Content-Length') or 0)
+                            except (TypeError, ValueError):
+                                content_len = 0
+                            if content_len > 49.5 * 1024 * 1024:
+                                logger.debug(f'⚠️ [DEBUG_DL] Content-Length слишком велик ({content_len} байт) для {url_log}. Пропуск.')
+                                return 'too_big', None
                             data = await response.read()
                             if _is_html_payload(content_type, data):
                                 error_text = data[:300].decode('utf-8', errors='ignore').replace('\n', ' ')
@@ -171,9 +225,12 @@ async def _download_image_with_proxy(url: str, timeout: int=15, depth: int=0) ->
                         elif response.status in (403, 406):
                             logger.debug(f'⚠️ [DEBUG_DL] Статус {response.status} для {url_log}.')
                             return 'forbidden', None
-                        elif response.status in (400, 404, 410):
+                        elif response.status in (400, 404, 410, 451):
                             logger.debug(f'⚠️ [DEBUG_DL] Перманентный статус ответа: {response.status} для {url_log}. Пропуск.')
                             return 'perm_error', None
+                        elif response.status == 429 or response.status >= 500:
+                            logger.debug(f'⚠️ [DEBUG_DL] Лимит/сервер {response.status} для {url_log}.')
+                            return 'host_throttled', None
                         else:
                             logger.debug(f'⚠️ [DEBUG_DL] Статус ответа: {response.status} для {url_log}')
                 except (aiohttp.ClientConnectorError, aiohttp.ServerDisconnectedError, aiohttp.ClientPayloadError, asyncio.TimeoutError, OSError) as e:
@@ -189,6 +246,10 @@ async def _download_image_with_proxy(url: str, timeout: int=15, depth: int=0) ->
                                     if len(data) > 0:
                                         logger.debug('✅ [DEBUG_DL] Успех через DIRECT.')
                                         return 'ok', (data, len(data))
+                                elif response.status in (400, 404, 410, 451):
+                                    return 'perm_error', None
+                                elif response.status in (403, 406):
+                                    return 'forbidden', None
                         except Exception as direct_err:
                             logger.debug(f'⚠️ [DEBUG_DL] DIRECT fallback failed: {direct_err}')
                     raise e
@@ -203,15 +264,20 @@ async def _download_image_with_proxy(url: str, timeout: int=15, depth: int=0) ->
             if outcome == 'ok':
                 return payload
             if outcome in ('html_stub', 'too_big', 'perm_error'):
+                _mark_dead_download_url(url)
+                return None
+            if outcome == 'host_throttled':
+                _mark_download_host_unhealthy(domain, 15.0)
                 return None
             if outcome == 'forbidden':
                 if not use_browser_profile and attempt == 0:
                     use_browser_profile = True
                     continue
+                _mark_dead_download_url(url)
                 return None
         except asyncio.TimeoutError:
             if attempt == 0:
-                await asyncio.sleep(0.3)
+                await asyncio.sleep(0.2)
                 continue
             logger.debug('⛔ [DEBUG_DL] Таймаут соединения.')
         except Exception as e:

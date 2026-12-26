@@ -317,7 +317,7 @@ MEDIA_MINUTE_BONUS = 15
 MEDIA_BURST_GAP = 3.5          # Max gap between images in rapid series/album
 MEDIA_BURST_MAX_ITEMS = 10     # Max images in standard album buffer
 MEDIA_GROUP_WINDOW = 30.0      # Sliding window for Telegram media_group_id
-MAX_MEDIA_GROUP_ITEMS = 15     # Upper bound to prevent abusive infinite media_group loops
+MAX_MEDIA_GROUP_ITEMS = 25     # Upper bound allowing dual-album packs (<=20) + bonus while blocking loops
 
 # Seen media groups to treat whole album as 1 post: {user_id: {media_group_id: {'first_ts': float, 'count': int}}}
 _seen_media_groups: Dict[int, Dict[str, dict]] = defaultdict(dict)
@@ -841,17 +841,18 @@ SPAM_RULES = {
     'text': {'max_repeats': 5, 'min_length': 4, 'window_sec': 15, 'max_per_window': 18},
     'sticker': {'max_repeats': 3, 'max_per_window': 10, 'window_sec': 20},
     'animation': {'max_repeats': 3, 'max_per_window': 10, 'window_sec': 20},
-    'photo': {'max_repeats': 4, 'max_per_window': 15, 'window_sec': 30},
-    'video': {'max_repeats': 4, 'max_per_window': 15, 'window_sec': 30},
+    'photo': {'max_repeats': 4, 'max_per_window': 20, 'window_sec': 30},
+    'video': {'max_repeats': 4, 'max_per_window': 20, 'window_sec': 30},
     'document': {'max_repeats': 4, 'max_per_window': 15, 'window_sec': 30},
-    'media': {'max_repeats': 5, 'max_per_window': 10, 'window_sec': 30},
+    'media': {'max_repeats': 5, 'max_per_window': 20, 'window_sec': 30},
     # pseudo-type для медиагрупп — только flood-check, без rate-limit text-счётчика
     'media_group': {'max_repeats': 3, 'max_per_window': 6, 'window_sec': 30},
 }
 SPAM_LIMIT = 20
 SPAM_WINDOW = 15
 
-IMAGE_SPAM_LIMIT = 40
+# Board-wide sliding window for stacked anime/18+ commands (dual-album packs up to 20 + 5 bonus drop)
+IMAGE_SPAM_LIMIT = 60
 IMAGE_SPAM_WINDOW = 300
 
 

@@ -620,3 +620,174 @@ async def test_stacked_anime_bonus_drop_downloads_hotlink_protected_urls():
     sent_media = msg.bot.send_media_group.call_args.kwargs["media"]
     assert len(sent_media) == 2
     assert all(isinstance(item.media, BufferedInputFile) for item in sent_media)
+
+
+@pytest.mark.asyncio
+async def test_stacked_anime_b_and_sex_cap_20_and_exact_count_preservation():
+    for board in ("b", "sex"):
+        msg = MagicMock(text="/neko 7 /oppai 8 тестовый пак")
+        msg.from_user = SimpleNamespace(id=777111)
+        b_entry = main.board_data[board]
+        b_entry.setdefault("anime_strict_limits", set())
+        b_entry.setdefault("anime_daily_tracker", {})
+        handler = StackedAnimeHandler(msg, board, "ru")
+        assert handler.max_images_for_board >= 20
+        assert handler._calculate_requested_count() == 15
+        tasks, counts = handler._build_fetcher_tasks()
+        assert len(tasks) == 15
+        assert counts["fap"] == 15
+        assert handler._generate_caption(counts) == "тестовый пак"
+
+    msg_other = MagicMock(text="/neko 7 /oppai 8")
+    msg_other.from_user = SimpleNamespace(id=777111)
+    a_entry = main.board_data["a"]
+    a_entry.setdefault("anime_strict_limits", set())
+    a_entry.setdefault("anime_daily_tracker", {})
+    handler_a = StackedAnimeHandler(msg_other, "a", "ru")
+    assert handler_a.max_images_for_board == 10
+    tasks_a, _ = handler_a._build_fetcher_tasks()
+    assert len(tasks_a) == 10
+
+
+@pytest.mark.asyncio
+async def test_stacked_anime_multi_album_splits_over_10_and_notifies_once():
+    msg = MagicMock()
+    msg.from_user = SimpleNamespace(id=554433)
+    msg.chat = SimpleNamespace(id=-10099)
+    msg.delete = AsyncMock()
+    msg.bot = AsyncMock()
+    working_msg = AsyncMock(message_id=20)
+    status_msg = AsyncMock(message_id=21)
+    msg.bot.send_message = AsyncMock(side_effect=[working_msg, status_msg])
+    sex_entry = main.board_data["sex"]
+    sex_entry.setdefault("users", {"active": set(), "banned": set()})
+    sex_entry.setdefault("mutes", {})
+    sex_entry.setdefault("shadow_mutes", {})
+
+    downloads_15 = [(b"\xff\xd8\xff\xe0img_" + bytes([i]), "photo", "jpg") for i in range(15)]
+    fetchers = [AsyncMock(return_value="https://example.com/1.jpg")] * 15
+    published_calls = []
+
+    async def fake_process_post(params):
+        published_calls.append(params)
+        return 900 + len(published_calls)
+
+    with patch.object(main, "check_anime_cmd_cooldown", new_callable=AsyncMock, return_value=True), \
+         patch.object(main, "_collect_stacked_anime_downloads", new_callable=AsyncMock, return_value=downloads_15), \
+         patch.object(main, "process_new_post", side_effect=fake_process_post), \
+         patch.object(main.random, "random", return_value=0.99), \
+         patch("main.spawn_task", side_effect=lambda coro, **kw: coro.close() if hasattr(coro, "close") else None):
+        await main._process_stacked_anime_command(msg, "sex", fetchers, "<i>мой микс</i>", "ru", is_loli=False)
+
+    assert len(published_calls) == 2
+    assert len(published_calls[0].content["media"]) == 10
+    assert published_calls[0].content["caption"] == "<i>мой микс</i>"
+    assert len(published_calls[1].content["media"]) == 5
+    assert "(2/2)" in published_calls[1].content["caption"]
+    assert published_calls[1].content["is_nsfw"] is True
+    assert published_calls[1].content["is_system_message"] is True
+    # Only one aggregate (+15) notification message sent after chunks
+    assert msg.bot.send_message.await_count == 2
+    assert "(+15)" in msg.bot.send_message.await_args_list[1].kwargs["text"]
+
+
+@pytest.mark.asyncio
+async def test_sex_board_gets_nsfw_bonus_waifu_drop_and_b_respects_nsfw_spoiler():
+    bot = AsyncMock()
+    dl_rows = [
+        (0, "https://img4.gelbooru.com/images/1.jpg", (b"\xff\xd8\xff\xe01", 4)),
+        (1, "https://img4.gelbooru.com/images/2.jpg", (b"\xff\xd8\xff\xe02", 4)),
+    ]
+    with patch.object(main, "get_event_anime_images", new_callable=AsyncMock, return_value=["https://img4.gelbooru.com/images/1.jpg", "https://img4.gelbooru.com/images/2.jpg"]) as mock_ev, \
+         patch.object(main, "_run_bounded_anime_downloads", new_callable=AsyncMock, return_value=dl_rows), \
+         patch.object(main, "_resize_image_if_needed", side_effect=lambda b: b), \
+         patch.object(main.random, "random", return_value=0.05):
+        await main._maybe_send_waifu_bonus_drop(bot, 12345, "sex", 999, is_loli=False)
+
+    mock_ev.assert_awaited_once_with(is_nsfw=True, is_loli=False, count=5)
+    bot.send_media_group.assert_awaited_once()
+
+    # On /b/ with /nsfw on enabled for user, bonus drop MUST mark has_spoiler=True
+    bot_b = AsyncMock()
+    main.board_data["b"].setdefault("user_settings", {})[999123] = {"nsfw": True}
+    with patch.object(main, "get_event_anime_images", new_callable=AsyncMock, return_value=["https://img4.gelbooru.com/images/1.jpg", "https://img4.gelbooru.com/images/2.jpg"]), \
+         patch.object(main, "_run_bounded_anime_downloads", new_callable=AsyncMock, return_value=dl_rows), \
+         patch.object(main, "_resize_image_if_needed", side_effect=lambda b: b), \
+         patch.object(main.random, "random", return_value=0.05):
+        await main._maybe_send_waifu_bonus_drop(bot_b, 999123, "b", 999123, is_loli=False)
+
+    sent_b_media = bot_b.send_media_group.await_args.kwargs["media"]
+    assert all(m.has_spoiler is True for m in sent_b_media)
+
+
+@pytest.mark.asyncio
+async def test_18hub_menu_routes_and_inline_20_cap():
+    for lang in ("ru", "en", "jp"):
+        kb = get_quick_menu_keyboard("sex", stream=lang)
+        cbs = [btn.callback_data for row in kb.inline_keyboard for btn in row]
+        assert "menu_18hub" in cbs
+        text_hub, hub_kb = main.build_18hub_menu("sex", lang=lang)
+        assert "20" in text_hub
+        hub_cbs = {btn.callback_data for row in hub_kb.inline_keyboard for btn in row}
+        assert {"menu_hent5", "menu_hent10", "menu_neko5", "menu_loli5", "menu_oppai", "menu_ahegao", "menu_femboy", "menu_succubus", "help:hentai", "menu_main"} <= hub_cbs
+
+    assert set(main._QUICK_MENU_ANIME_ROUTES.keys()) >= {
+        "menu_hent", "menu_hent5", "menu_hent10", "menu_neko", "menu_neko5",
+        "menu_loli", "menu_loli5", "menu_yuri", "menu_oppai", "menu_ahegao",
+        "menu_ass", "menu_maid", "menu_milf", "menu_femboy", "menu_succubus",
+        "menu_furry", "menu_waifu", "menu_gatari",
+    }
+
+    inline_q = MagicMock()
+    inline_q.query = "/fap20"
+    inline_q.answer = AsyncMock()
+    await main.handle_inline_query(inline_q)
+    answered_results = inline_q.answer.await_args.args[0]
+    assert answered_results[0].input_message_content.message_text == "/fap 20"
+
+
+@pytest.mark.asyncio
+async def test_aibooru_respects_tag_limit_and_filters_client_side():
+    seen_params = []
+
+    def handler(url, params, headers, kwargs):
+        seen_params.append(dict(params))
+        return _FakeResp(
+            200,
+            [
+                {
+                    "tag_string": "1girl solo cat_ears gore",
+                    "created_at": "2025-05-01T00:00:00Z",
+                    "file_url": "https://aibooru.online/data/bad.jpg",
+                    "md5": "badhash1",
+                },
+                {
+                    "tag_string": "1girl solo cat_ears",
+                    "created_at": "2025-05-01T00:00:00Z",
+                    "media_asset": {
+                        "variants": [
+                            {"type": "sample", "url": "https://aibooru.online/data/sample/good.jpg"},
+                            {"type": "original", "url": "https://aibooru.online/data/good.png"},
+                        ]
+                    },
+                    "md5": "goodhash2",
+                },
+            ],
+        )
+
+    sess = _FakeSess(handler)
+    with patch("japanese_translator.record_served_image"), \
+         patch("japanese_translator.is_image_recent", return_value=False):
+        res = await jt._fetch_from_booru_api(
+            sess,
+            {},
+            booru_params=jt.BooruAPIParams(
+                api_type="aibooru",
+                base_tags="cat_ears",
+                rating_tag="rating:explicit",
+                apply_negative_tags=True,
+            ),
+        )
+
+    assert len(seen_params[0]["tags"].split()) <= 3
+    assert res == "https://aibooru.online/data/sample/good.jpg"
