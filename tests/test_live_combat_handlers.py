@@ -44,11 +44,22 @@ class TestLiveCombatHandlers(unittest.IsolatedAsyncioTestCase):
         """)
         await self.db.commit()
 
+        from common.db_pool import LazyLock
+        shared_lock = LazyLock()
+
         self.patch_pool = patch('main.get_pool', return_value=self.db)
         self.patch_pool.start()
+        self.patch_pool_core = patch('common.db_pool.get_pool', return_value=self.db)
+        self.patch_pool_core.start()
+        self.patch_pool_db = patch('common.database.get_pool', return_value=self.db)
+        self.patch_pool_db.start()
 
-        self.patch_db_lock = patch('main.db_lock', new_callable=lambda: DummyLock())
+        self.patch_db_lock = patch('main.db_lock', new_callable=lambda: shared_lock)
         self.patch_db_lock.start()
+        self.patch_db_lock_core = patch('common.db_pool.db_lock', new_callable=lambda: shared_lock)
+        self.patch_db_lock_core.start()
+        self.patch_db_lock_db = patch('common.database.db_lock', new_callable=lambda: shared_lock)
+        self.patch_db_lock_db.start()
 
         self.patch_storage_lock = patch('main.storage_lock', new_callable=lambda: DummyLock())
         self.patch_storage_lock.start()
@@ -60,7 +71,11 @@ class TestLiveCombatHandlers(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         self.patch_pool.stop()
+        self.patch_pool_core.stop()
+        self.patch_pool_db.stop()
         self.patch_db_lock.stop()
+        self.patch_db_lock_core.stop()
+        self.patch_db_lock_db.stop()
         self.patch_storage_lock.stop()
         await self.db.close()
 

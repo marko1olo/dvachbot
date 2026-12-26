@@ -7,6 +7,9 @@ import re
 import random
 import logging
 import time
+import ipaddress
+import socket
+from urllib.parse import urljoin, urlparse
 from datetime import datetime, timezone
 import aiohttp
 from aiogram import Bot
@@ -630,6 +633,120 @@ def prepare_telegram_text(text: str, max_len: int = 4096) -> str:
 from aiogram.types import BufferedInputFile, URLInputFile
 from common.database import get_file_mirrors, get_file_owner_id, add_file_mirror
 
+_ARCHIVE_DISALLOWED_HOSTNAMES = frozenset({
+    "localhost",
+    "metadata.google.internal",
+    "metadata",
+    "instance-data",
+    "instance-data.ec2.internal",
+    "169.254.169.254",
+    "169.254.170.2",
+    "127.0.0.1",
+    "::1",
+    "[::1]",
+})
+_ARCHIVE_ALLOWED_HTTP_PORTS = frozenset({80, 443, 8080, 8443})
+_ARCHIVE_MAX_REDIRECTS = 5
+_ARCHIVE_MAX_HTTP_BYTES = 50 * 1024 * 1024
+
+
+def _is_safe_ip_addr(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Reject loopback, private, link-local, multicast, unspecified, reserved, and mapped IPs."""
+    if (
+        ip_obj.is_loopback
+        or ip_obj.is_private
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_unspecified
+        or ip_obj.is_reserved
+    ):
+        return False
+    mapped = getattr(ip_obj, "ipv4_mapped", None)
+    if mapped is not None:
+        return _is_safe_ip_addr(mapped)
+    return True
+
+
+async def _is_safe_http_url(url: str) -> bool:
+    """Validate an external HTTP(S) URL for SSRF protection without blocking the event loop."""
+    if not url or not isinstance(url, str):
+        return False
+    try:
+        parsed = urlparse(url.strip())
+        if (parsed.scheme or "").lower() not in ("http", "https"):
+            return False
+        hostname = (parsed.hostname or "").lower().rstrip(".")
+        if not hostname or hostname in _ARCHIVE_DISALLOWED_HOSTNAMES:
+            return False
+        if parsed.port is not None and parsed.port not in _ARCHIVE_ALLOWED_HTTP_PORTS:
+            return False
+
+        if hostname.isascii() and hostname.isdecimal():
+            ip_int = int(hostname)
+            return ip_int <= 0xFFFFFFFF and _is_safe_ip_addr(ipaddress.ip_address(ip_int))
+        if hostname.startswith("0x"):
+            ip_hex = int(hostname, 16)
+            return ip_hex <= 0xFFFFFFFF and _is_safe_ip_addr(ipaddress.ip_address(ip_hex))
+
+        try:
+            return _is_safe_ip_addr(ipaddress.ip_address(hostname))
+        except ValueError:
+            addr_info = await asyncio.to_thread(socket.getaddrinfo, hostname, None)
+            if not addr_info:
+                return False
+            for item in addr_info:
+                if not _is_safe_ip_addr(ipaddress.ip_address(item[4][0])):
+                    return False
+            return True
+    except Exception:
+        return False
+
+
+def _extract_media_filename(resp: Any, url: str) -> str:
+    """Infer a safe filename extension from Content-Type or URL path."""
+    fn = "media.dat"
+    ct = resp.headers.get("content-type", "")
+    if ct:
+        guessed = mimetypes.guess_extension(ct.split(";")[0].strip())
+        if guessed:
+            if guessed == ".jpe":
+                guessed = ".jpg"
+            fn = f"media{guessed}"
+    if fn == "media.dat":
+        url_path = str(url).split("?")[0]
+        url_ext = os.path.splitext(url_path)[1].lower()
+        if url_ext and len(url_ext) <= 5:
+            fn = f"media{url_ext}"
+    return fn
+
+
+async def _safe_http_download_media(url: str) -> tuple[bytes | None, str]:
+    """Download external media bytes with SSRF validation on the initial URL and every redirect hop."""
+    current_url = str(url).strip()
+    if not await _is_safe_http_url(current_url):
+        logger.warning(f"Blocked unsafe archive media URL: {current_url[:120]}")
+        return None, ""
+
+    import httpx
+    async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
+        for _ in range(_ARCHIVE_MAX_REDIRECTS + 1):
+            resp = await client.get(current_url)
+            if resp.status_code in (301, 302, 303, 307, 308):
+                location = resp.headers.get("location") or resp.headers.get("Location")
+                if not location:
+                    return None, ""
+                next_url = urljoin(current_url, location)
+                if not await _is_safe_http_url(next_url):
+                    logger.warning(f"Blocked unsafe archive redirect URL: {next_url[:120]}")
+                    return None, ""
+                current_url = next_url
+                continue
+            if resp.status_code == 200 and resp.content and len(resp.content) <= _ARCHIVE_MAX_HTTP_BYTES:
+                return resp.content, _extract_media_filename(resp, current_url)
+            return None, ""
+    return None, ""
+
+
 async def _download_media_bytes(file_id: str) -> tuple[bytes | None, str]:
     """Downloads file bytes via HTTP URL, file mirrors, or any active bot in GLOBAL_BOTS."""
     if not file_id:
@@ -638,23 +755,9 @@ async def _download_media_bytes(file_id: str) -> tuple[bytes | None, str]:
     # If file_id is already an HTTP URL, download directly
     if str(file_id).startswith(("http://", "https://")):
         try:
-            import httpx
-            async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
-                resp = await client.get(file_id)
-                if resp.status_code == 200 and resp.content:
-                    fn = "media.dat"
-                    ct = resp.headers.get("content-type", "")
-                    if ct:
-                        guessed = mimetypes.guess_extension(ct.split(';')[0].strip())
-                        if guessed:
-                            if guessed == '.jpe': guessed = '.jpg'
-                            fn = f"media{guessed}"
-                    if fn == "media.dat":
-                        url_path = str(file_id).split('?')[0]
-                        url_ext = os.path.splitext(url_path)[1].lower()
-                        if url_ext and len(url_ext) <= 5:
-                            fn = f"media{url_ext}"
-                    return resp.content, fn
+            data, fn = await _safe_http_download_media(str(file_id))
+            if data:
+                return data, fn
         except Exception as http_err:
             logger.debug(f"HTTP download failed for {file_id}: {http_err}")
 
@@ -666,23 +769,9 @@ async def _download_media_bytes(file_id: str) -> tuple[bytes | None, str]:
                 m_url = mirrors.get(m_type)
                 if m_url and isinstance(m_url, str) and m_url.startswith(("http://", "https://")):
                     try:
-                        import httpx
-                        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
-                            resp = await client.get(m_url)
-                            if resp.status_code == 200 and resp.content:
-                                fn = "media.dat"
-                                ct = resp.headers.get("content-type", "")
-                                if ct:
-                                    guessed = mimetypes.guess_extension(ct.split(';')[0].strip())
-                                    if guessed:
-                                        if guessed == '.jpe': guessed = '.jpg'
-                                        fn = f"media{guessed}"
-                                if fn == "media.dat":
-                                    url_path = str(m_url).split('?')[0]
-                                    url_ext = os.path.splitext(url_path)[1].lower()
-                                    if url_ext and len(url_ext) <= 5:
-                                        fn = f"media{url_ext}"
-                                return resp.content, fn
+                        data, fn = await _safe_http_download_media(m_url)
+                        if data:
+                            return data, fn
                     except Exception:
                         continue
     except Exception:

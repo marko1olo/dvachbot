@@ -1282,12 +1282,50 @@ async def handle_snitch_callback(callback: types.CallbackQuery):
         #    а также восстанавливаем пост (auto_censure), снимаем BannedHashes и ip_blacklist для post_num
         db = await get_pool()
         unbanned_ip = ""
+        unbanned_ips_list: list[str] = []
         restored_post_content = False
+        strike_fids_for_pardon = set()
+        strike_ips_for_pardon = set()
         async with db_transaction(db):
+            # Gather file_ids & IPs recorded on target user's extreme_strikes BEFORE clearing them,
+            # because execute_extreme_lockdown hard-deletes offending Posts rows!
+            async with db.execute(
+                "SELECT active_items FROM Users WHERE user_id = ?",
+                (target_id,),
+            ) as u_cur:
+                for (raw_ai,) in await u_cur.fetchall():
+                    if not raw_ai:
+                        continue
+                    try:
+                        ai_dict = json.loads(raw_ai)
+                    except Exception:
+                        continue
+                    if not isinstance(ai_dict, dict):
+                        continue
+                    for st in ai_dict.get("extreme_strikes", []) or []:
+                        if not isinstance(st, dict):
+                            continue
+                        st_pnum = int(st.get("post_num", 0) or 0)
+                        if post_num <= 0 or st_pnum == post_num:
+                            st_fid = st.get("file_id")
+                            if st_fid:
+                                strike_fids_for_pardon.add(str(st_fid))
+                            for extra_fid in st.get("file_ids") or []:
+                                if extra_fid:
+                                    strike_fids_for_pardon.add(str(extra_fid))
+                            st_ip = st.get("ip")
+                            if st_ip:
+                                strike_ips_for_pardon.add(str(st_ip).strip())
+                            for extra_ip in st.get("ips") or []:
+                                if extra_ip:
+                                    strike_ips_for_pardon.add(str(extra_ip).strip())
+
             await db.execute(
                 "UPDATE Users SET cursed_until = 0, shadow_ban_media = 0, shadow_ban_gif = 0, shadow_ban_sticker = 0, nsfw_spoiler = 0 WHERE user_id = ?",
                 (target_id,)
             )
+            candidate_fids = set(strike_fids_for_pardon)
+            candidate_ips = {ip for ip in strike_ips_for_pardon if ip}
             if post_num > 0:
                 async with db.execute(
                     "SELECT author_id, content, is_shadow, ip FROM Posts WHERE post_num = ? LIMIT 1",
@@ -1326,7 +1364,6 @@ async def handle_snitch_callback(callback: types.CallbackQuery):
                             (json.dumps(content_dict, ensure_ascii=False), post_num),
                         )
 
-                    candidate_fids = set()
                     async with db.execute(
                         "SELECT original_file_id, thumbnail_file_id FROM PostFiles WHERE post_num = ?",
                         (post_num,),
@@ -1341,61 +1378,68 @@ async def handle_snitch_callback(callback: types.CallbackQuery):
                         if fid_val:
                             candidate_fids.add(str(fid_val))
 
-                    if candidate_fids:
-                        fid_list = sorted(candidate_fids)
-                        fid_ph = ",".join("?" for _ in fid_list)
-                        sha_candidates = set()
-                        async with db.execute(
-                            f"SELECT sha256 FROM FileRegistry WHERE file_id IN ({fid_ph}) OR thumbnail_id IN ({fid_ph})",
-                            fid_list + fid_list,
-                        ) as fr_cur:
-                            for (raw_sha,) in await fr_cur.fetchall():
-                                if not raw_sha:
-                                    continue
-                                s_sha = str(raw_sha)
-                                sha_candidates.add(s_sha)
-                                base_sha = s_sha.split("_")[0]
-                                if len(base_sha) >= 16:
-                                    sha_candidates.add(base_sha)
-                        if sha_candidates:
-                            sha_list = sorted(sha_candidates)
-                            sha_ph = ",".join("?" for _ in sha_list)
-                            await db.execute(
-                                f"DELETE FROM BannedHashes WHERE hash_value IN ({sha_ph})",
-                                sha_list,
-                            )
+                    cand_post_ip = str(raw_ip or "").strip()
+                    if cand_post_ip:
+                        candidate_ips.add(cand_post_ip)
 
-                    cand_ip = str(raw_ip or "").strip()
-                    if cand_ip:
-                        is_non_loopback = False
-                        try:
-                            ip_obj = ipaddress.ip_address(cand_ip)
-                            mapped = ip_obj.ipv4_mapped if isinstance(ip_obj, ipaddress.IPv6Address) else None
-                            is_non_loopback = (not ip_obj.is_loopback) and (mapped is None or not mapped.is_loopback)
-                        except ValueError:
-                            is_non_loopback = False
-                        if is_non_loopback:
-                            unbanned_ip = cand_ip
-                            async with db.execute(
-                                "SELECT value FROM SystemSettings WHERE key = 'ip_blacklist' LIMIT 1"
-                            ) as bl_cur:
-                                bl_row = await bl_cur.fetchone()
-                            if bl_row and bl_row[0]:
-                                tokens = [tok.strip() for tok in str(bl_row[0]).split(",") if tok.strip()]
-                                filtered = [tok for tok in tokens if tok != cand_ip]
-                                if len(filtered) != len(tokens):
-                                    await db.execute(
-                                        "INSERT INTO SystemSettings (key, value) VALUES ('ip_blacklist', ?) "
-                                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                                        (",".join(filtered),),
-                                    )
+            valid_public_ips: list[str] = []
+            for cand_ip in sorted(candidate_ips):
+                try:
+                    ip_obj = ipaddress.ip_address(cand_ip)
+                    mapped = ip_obj.ipv4_mapped if isinstance(ip_obj, ipaddress.IPv6Address) else None
+                    if (not ip_obj.is_loopback) and (mapped is None or not mapped.is_loopback):
+                        valid_public_ips.append(cand_ip)
+                except ValueError:
+                    continue
+
+            if valid_public_ips:
+                unbanned_ips_list = valid_public_ips
+                unbanned_ip = valid_public_ips[0]
+                valid_set = set(valid_public_ips)
+                async with db.execute(
+                    "SELECT value FROM SystemSettings WHERE key = 'ip_blacklist' LIMIT 1"
+                ) as bl_cur:
+                    bl_row = await bl_cur.fetchone()
+                if bl_row and bl_row[0]:
+                    tokens = [tok.strip() for tok in str(bl_row[0]).split(",") if tok.strip()]
+                    filtered = [tok for tok in tokens if tok not in valid_set]
+                    if len(filtered) != len(tokens):
+                        await db.execute(
+                            "INSERT INTO SystemSettings (key, value) VALUES ('ip_blacklist', ?) "
+                            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                            (",".join(filtered),),
+                        )
+
+            if candidate_fids:
+                fid_list = sorted(candidate_fids)
+                fid_ph = ",".join("?" for _ in fid_list)
+                sha_candidates = set()
+                async with db.execute(
+                    f"SELECT sha256 FROM FileRegistry WHERE file_id IN ({fid_ph}) OR thumbnail_id IN ({fid_ph})",
+                    fid_list + fid_list,
+                ) as fr_cur:
+                    for (raw_sha,) in await fr_cur.fetchall():
+                        if not raw_sha:
+                            continue
+                        s_sha = str(raw_sha)
+                        sha_candidates.add(s_sha)
+                        base_sha = s_sha.split("_")[0]
+                        if len(base_sha) >= 16:
+                            sha_candidates.add(base_sha)
+                if sha_candidates:
+                    sha_list = sorted(sha_candidates)
+                    sha_ph = ",".join("?" for _ in sha_list)
+                    await db.execute(
+                        f"DELETE FROM BannedHashes WHERE hash_value IN ({sha_ph})",
+                        sha_list,
+                    )
 
         if restored_post_content and post_num in messages_storage:
             cached_content = messages_storage[post_num].get("content")
             if isinstance(cached_content, dict):
                 cached_content["is_censored"] = False
 
-        if unbanned_ip:
+        if unbanned_ips_list:
             sec_mod = sys.modules.get("site_tgach.security")
             if sec_mod is None:
                 try:
@@ -1403,7 +1447,8 @@ async def handle_snitch_callback(callback: types.CallbackQuery):
                 except Exception as sec_err:
                     logger.debug(f"[Auto-Snitch Pardon] site_tgach.security unavailable: {sec_err}")
             if sec_mod is not None and hasattr(sec_mod, "IP_BAN_LIST"):
-                sec_mod.IP_BAN_LIST.pop(unbanned_ip, None)
+                for ub_ip in unbanned_ips_list:
+                    sec_mod.IP_BAN_LIST.pop(ub_ip, None)
 
             site_main_mod = sys.modules.get("site_tgach.main")
             get_cached = getattr(site_main_mod, "get_setting_cached", None) if site_main_mod is not None else None

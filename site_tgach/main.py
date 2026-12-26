@@ -151,7 +151,7 @@ from common.database import (
 from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime
-from typing import Optional, List, Dict, Union
+from typing import Optional, List, Dict, Union, Any
 from async_lru import alru_cache
 from functools import lru_cache
 from pydantic import BaseModel, Field
@@ -1700,10 +1700,53 @@ def _resize_image_if_needed(image_bytes: bytes) -> bytes:
         return image_bytes
 
 
+async def _fetch_image_safe_redirects(
+    session: Any,
+    start_url: str,
+    proxy: str | None,
+    max_redirects: int = 5,
+) -> tuple[bytes, int] | int | str | None:
+    """Fetch image bytes with SSRF validation on every redirect hop and response safety checks."""
+    current_url = start_url
+    for _ in range(max_redirects + 1):
+        if not await asyncio.to_thread(is_safe_url, current_url):
+            return "UNSAFE_URL"
+        async with session.get(
+            current_url, allow_redirects=False, proxy=proxy
+        ) as response:
+            if response.status in (301, 302, 303, 307, 308):
+                location = response.headers.get("Location") or response.headers.get("location")
+                if not location:
+                    return None
+                next_url = urljoin(current_url, location)
+                if not await asyncio.to_thread(is_safe_url, next_url):
+                    return "UNSAFE_URL"
+                current_url = next_url
+                continue
+            if response.status == 200:
+                content_type = response.headers.get("Content-Type", "").lower()
+                if "text/html" in content_type or "application/json" in content_type:
+                    return "ABORT"
+                data = await response.read()
+                if data.strip().startswith(b"<") and b"<html" in data[:200].lower():
+                    return "ABORT"
+                if len(data) > 49.5 * 1024 * 1024:
+                    return "ABORT"
+                if len(data) > 0:
+                    return data, len(data)
+                return None
+            if response.status in (403, 406):
+                return response.status
+            return None
+    return None
+
+
 async def _download_image_with_proxy(
     url: str, timeout: int = 90, depth: int = 0
 ) -> tuple[bytes, int] | None:
     if depth > 3:
+        return None
+    if not url or not isinstance(url, str) or not await asyncio.to_thread(is_safe_url, url):
         return None
     import socket
     from urllib.parse import urlparse
@@ -1775,43 +1818,21 @@ async def _download_image_with_proxy(
                 trust_env=False,
             ) as session:
                 try:
-                    async with session.get(
-                        url, allow_redirects=True, proxy=current_proxy
-                    ) as response:
-                        if response.status == 200:
-                            content_type = response.headers.get(
-                                "Content-Type", ""
-                            ).lower()
-                            if (
-                                "text/html" in content_type
-                                or "application/json" in content_type
-                            ):
-                                return None
-                            data = await response.read()
-                            if (
-                                data.strip().startswith(b"<")
-                                and b"<html" in data[:200].lower()
-                            ):
-                                return None
-                            if len(data) > 49.5 * 1024 * 1024:
-                                return None
-                            if len(data) > 0:
-                                return data, len(data)
-                        elif response.status in (403, 406) and not use_browser and attempt == 0:
-                            use_browser = True
-                            continue
+                    result = await _fetch_image_safe_redirects(session, url, current_proxy)
+                    if isinstance(result, tuple):
+                        return result
+                    if result in ("UNSAFE_URL", "ABORT"):
+                        return None
+                    if result in (403, 406) and not use_browser and attempt == 0:
+                        use_browser = True
+                        continue
                 except (aiohttp.ClientConnectorError, aiohttp.ServerDisconnectedError, asyncio.TimeoutError, OSError):
                     if current_proxy:
-                        async with session.get(
-                            url, allow_redirects=True, proxy=None
-                        ) as response:
-                            if response.status == 200:
-                                content_type = response.headers.get("Content-Type", "").lower()
-                                if "text/html" in content_type or "application/json" in content_type:
-                                    return None
-                                data = await response.read()
-                                if len(data) > 0:
-                                    return data, len(data)
+                        result = await _fetch_image_safe_redirects(session, url, None)
+                        if isinstance(result, tuple):
+                            return result
+                        if result in ("UNSAFE_URL", "ABORT"):
+                            return None
         except Exception:
             continue
     return None
@@ -2409,6 +2430,8 @@ class ConnectionManager:
                 pass
 
     async def broadcast_post(self, post_data: dict, board_id: str):
+        if post_data.get("is_shadow"):
+            return
         stream = post_data.get("stream", "ru")
         is_thread = post_data.get("thread_id") is not None
         enriched_list = _convert_and_enrich_posts([post_data])
@@ -3422,6 +3445,7 @@ async def sitemap_xml(request: Request):
             SELECT t.board_id, t.thread_id, t.last_updated_at, p.content
             FROM Threads t
             LEFT JOIN Posts p ON p.post_num = CAST(t.thread_id AS INTEGER)
+            WHERE COALESCE(p.is_shadow, 0) = 0 AND COALESCE(t.is_archived, 0) = 0
             ORDER BY t.last_updated_at DESC LIMIT 15000
         """
         async with db.execute(query) as cursor:
@@ -3441,7 +3465,7 @@ async def sitemap_xml(request: Request):
                 if content_json:
                     try:
                         content = json.loads(content_json)
-                        if isinstance(content, dict) and "files" in content:
+                        if isinstance(content, dict) and "files" in content and not content.get("is_censored"):
                             for f in content["files"][:2]:
                                 if isinstance(f, dict) and f.get("type") in ["image", "photo", "sticker"]:
                                     orig_fid = str(f.get("original_file_id") or "").strip()
@@ -3939,7 +3963,7 @@ def to_makaba_post(post_data: dict, board_id: str) -> dict:
                     "width": 0,
                     "md5": "dummy",
                     "name": f.get("filename", "file.ext"),
-                    "nsfw": 0,
+                    "nsfw": 1 if content.get("is_censored") else 0,
                     "path": f.get("original_url", ""),
                     "size": 0,
                     "thumbnail": f.get("thumbnail_url", ""),
@@ -3971,6 +3995,7 @@ def to_makaba_post(post_data: dict, board_id: str) -> dict:
         "closed": 1 if post_data.get("is_archived") else 0,
         "sticky": 1 if post_data.get("is_pinned") else 0,
         "endless": 1 if post_data.get("is_endless") else 0,
+        "is_censored": bool(content.get("is_censored", False)),
     }
 
 
@@ -4949,7 +4974,7 @@ async def get_posts_from_broadcast_queue_by_post_num(last_post_num: int) -> tupl
             "SELECT b.post_num AS b_post_num, p.* "
             "FROM BroadcastQueue b "
             "LEFT JOIN Posts p ON b.post_num = p.post_num "
-            "WHERE b.post_num > ? "
+            "WHERE b.post_num > ? AND p.post_num IS NOT NULL AND IFNULL(p.is_shadow, 0) = 0 "
             "ORDER BY b.post_num ASC"
         )
         async with db.execute(query, (last_post_num,)) as cursor:
@@ -6124,6 +6149,7 @@ async def api_makaba_index(request: Request, board_id: str, page: str = "index")
             raise HTTPException(404)
     threads = await get_op_posts_for_board(board_id, page=page_num + 1, page_size=20)
     threads = await asyncio.to_thread(_convert_and_enrich_posts, threads)
+    await apply_incognito_masking(threads)
     makaba_threads = []
     for thread in threads:
         op_obj = to_makaba_post(thread, board_id)
@@ -6155,6 +6181,7 @@ async def api_makaba_catalog(board_id: str):
         board_id, sort_by="bump", page=1, page_size=100
     )
     threads = await asyncio.to_thread(_convert_and_enrich_posts, threads)
+    await apply_incognito_masking(threads)
     makaba_threads = []
     for thread in threads:
         op_obj = to_makaba_post(thread, board_id)
@@ -6179,6 +6206,9 @@ async def api_makaba_thread(board_id: str, thread_num: int):
     op_post, replies = thread_data
     op_post = _convert_and_enrich_posts([op_post])[0]
     replies = _convert_and_enrich_posts(replies)
+    masked_all = await apply_incognito_masking([op_post] + replies)
+    op_post = masked_all[0]
+    replies = masked_all[1:]
     all_posts = [to_makaba_post(op_post, board_id)]
     for p in replies:
         all_posts.append(to_makaba_post(p, board_id))

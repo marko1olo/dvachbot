@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import sys
 from unittest import mock
+from urllib.parse import parse_qs, unquote, urlsplit
 
 # Must be set at module level — pytest-asyncio STRICT creates per-test event loops
 # before any fixture runs, so setting it inside a fixture is too late on Windows.
@@ -46,31 +47,74 @@ FORBIDDEN_DB_NAMES = {
 CRITICAL_ERROR_MSG = "CRITICAL: Production DB / Bot access forbidden in test environment!"
 
 
+def _extract_candidate_db_path(database):
+    """
+    Нормализует путь или SQLite file: URI (включая ?mode=ro, file:///..., percent-encoding).
+    Возвращает (candidate_path_str, is_memory_uri).
+    """
+    if isinstance(database, bytes):
+        db_str = os.fsdecode(database).strip()
+    else:
+        try:
+            fs_val = os.fspath(database)
+            db_str = (os.fsdecode(fs_val) if isinstance(fs_val, bytes) else str(fs_val)).strip()
+        except TypeError:
+            db_str = str(database).strip()
+
+    if not db_str or db_str == ":memory:":
+        return "", True
+
+    if db_str.lower().startswith("file:"):
+        parsed = urlsplit(db_str)
+        query_params = parse_qs(parsed.query.lower())
+        raw_path = unquote(parsed.path or "")
+        if raw_path == ":memory:" or "memory" in query_params.get("mode", []):
+            return "", True
+        # SQLite file:///C:/... or file://localhost/C:/... carries a leading slash before drive letter on Windows.
+        if len(raw_path) >= 3 and raw_path[0] == "/" and raw_path[1].isalpha() and raw_path[2] == ":":
+            raw_path = raw_path[1:]
+        elif parsed.netloc and parsed.netloc.lower() != "localhost" and raw_path.startswith("/"):
+            raw_path = f"//{parsed.netloc}{raw_path}"
+        return raw_path, False
+
+    return db_str, False
+
+
 def _check_db_path_forbidden(database):
     """
-    Проверяет путь к базе данных. Если попытка открыть боевую БД в корне проекта —
-    немедленно бросает RuntimeError.
+    Проверяет путь или file: URI к базе данных. Если попытка открыть боевую БД
+    в корне проекта — немедленно бросает RuntimeError.
     """
     if database is None:
         return
-    db_str = str(database).strip()
-    if db_str == ":memory:" or (db_str.startswith("file:") and "mode=memory" in db_str):
+
+    candidate_path, is_memory = _extract_candidate_db_path(database)
+    if is_memory or not candidate_path:
         return
 
+    root_resolved = PROJECT_ROOT.resolve()
+    root_norm = os.path.normcase(os.path.realpath(root_resolved))
+    prod_db_norm = os.path.normcase(os.path.realpath(root_resolved / "dvach_bot.db"))
+
     try:
-        resolved = Path(database).resolve()
+        resolved = Path(candidate_path).resolve()
+        resolved_norm = os.path.normcase(os.path.realpath(resolved))
+        parent_norm = os.path.normcase(os.path.realpath(resolved.parent))
     except Exception:
         resolved = None
+        resolved_norm = ""
+        parent_norm = ""
 
     if resolved is not None:
-        if resolved.parent == PROJECT_ROOT and (resolved.suffix == ".db" or resolved.name.lower() in FORBIDDEN_DB_NAMES):
+        if parent_norm == root_norm and (
+            resolved.suffix.lower() == ".db" or resolved.name.lower() in FORBIDDEN_DB_NAMES
+        ):
             raise RuntimeError(CRITICAL_ERROR_MSG)
-        if resolved == (PROJECT_ROOT / "dvach_bot.db").resolve():
-            raise RuntimeError(CRITICAL_ERROR_MSG)
-        if resolved.name.lower() in FORBIDDEN_DB_NAMES and resolved.parent == PROJECT_ROOT:
+        if resolved_norm == prod_db_norm:
             raise RuntimeError(CRITICAL_ERROR_MSG)
     else:
-        if db_str.lower() in FORBIDDEN_DB_NAMES:
+        cand_name = os.path.basename(candidate_path.rstrip("/\\")).lower()
+        if candidate_path.lower() in FORBIDDEN_DB_NAMES or cand_name in FORBIDDEN_DB_NAMES:
             raise RuntimeError(CRITICAL_ERROR_MSG)
 
 
@@ -247,6 +291,16 @@ def _restore_pristine_modules():
         shared_state._target_attacks.clear()
     except Exception:
         pass
+
+    spam_mod = sys.modules.get("common.spam_filter")
+    if spam_mod is not None:
+        sm_users = getattr(spam_mod, "_in_memory_shadow_muted_users", None)
+        if isinstance(sm_users, dict):
+            sm_users.clear()
+
+    bh_mod = sys.modules.get("bot_helpers")
+    if bh_mod is not None and hasattr(bh_mod, "_GLOBAL_ADMIN_IDS"):
+        bh_mod._GLOBAL_ADMIN_IDS = None
 
     yield
 

@@ -9,6 +9,8 @@ wardrobe_engine.py — Dvach Boutique, Avatar Wardrobe & Equipment Engine
 Includes dynamic duration stacking, set bonuses, stats and dressing room UI.
 """
 
+import html
+import re
 import time
 import json
 import math
@@ -513,22 +515,38 @@ def get_active_set_bonus(active_items: Dict[str, Any]) -> Optional[Dict[str, Any
 
 def add_item_duration(active_items: Dict[str, Any], item_id: str, dur_hours: int, is_permanent: bool = False):
     """
-    Stacks duration cleanly onto active_items.
+    Stacks duration cleanly onto active_items and restores full 100% intact durability
+    whenever a fresh copy of the item is purchased, unboxed, or awarded.
     """
+    if not isinstance(active_items, dict) or not item_id:
+        return
     now = int(time.time())
     active_items[f"owned_{item_id}"] = True
+    active_items[f"{item_id}_durability"] = 100.0
+    active_items[f"{item_id}_broken"] = False
+    active_items.pop(f"{item_id}_unequipped_reason", None)
+    if isinstance(active_items.get(item_id), dict):
+        active_items[item_id]["durability"] = 100.0
+        active_items[item_id]["broken"] = False
 
     if is_permanent:
         active_items[f"{item_id}_is_permanent"] = True
         active_items.pop(f"{item_id}_expires", None)
         return
 
-    if active_items.get(f"{item_id}_is_permanent"):
+    if _parse_safe_bool(active_items.get(f"{item_id}_is_permanent")):
         return  # Already permanent, no need to add timer
 
-    current_exp = active_items.get(f"{item_id}_expires", 0)
+    hours_val = max(0, int(_parse_safe_float(dur_hours, default=0.0)))
+    current_exp = _parse_safe_float(active_items.get(f"{item_id}_expires"), default=0.0)
+    if item_id == "hat_tinfoil":
+        current_exp = max(
+            current_exp,
+            _parse_safe_float(active_items.get("tinfoil_hat"), default=0.0),
+            _parse_safe_float(active_items.get("tinfoil_until"), default=0.0),
+        )
     base_start = current_exp if current_exp > now else now
-    active_items[f"{item_id}_expires"] = base_start + dur_hours * 3600
+    active_items[f"{item_id}_expires"] = int(base_start) + hours_val * 3600
 
 
 def _safe_dict_payload(payload: Any) -> Optional[Dict[str, Any]]:
@@ -559,16 +577,133 @@ def is_wardrobe_item_broken(active_items: Any, item_id: str) -> bool:
     if isinstance(items_dict.get(item_id), dict):
         dur = items_dict[item_id].get("durability", dur)
     if dur is not None:
-        try:
-            if float(dur) <= 0.0:
-                return True
-        except (ValueError, TypeError):
-            pass
-    if bool(items_dict.get(f"{item_id}_broken", False)):
+        parsed_dur = _parse_safe_float(dur, default=100.0)
+        if parsed_dur <= 0.0:
+            return True
+    if _parse_safe_bool(items_dict.get(f"{item_id}_broken", False)):
         return True
-    if isinstance(items_dict.get(item_id), dict) and bool(items_dict[item_id].get("broken", False)):
+    if isinstance(items_dict.get(item_id), dict) and _parse_safe_bool(items_dict[item_id].get("broken", False)):
         return True
     return False
+
+
+def _parse_safe_bool(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes", "on")
+    if isinstance(val, (int, float)):
+        return not (math.isnan(val) or val == 0)
+    return bool(val)
+
+
+def _clean_singleline(text: Any) -> str:
+    if text is None:
+        return ""
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", str(text)).strip()
+
+
+def _parse_safe_float(val: Any, default: float = 0.0) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        num = float(val)
+        if math.isnan(num) or math.isinf(num):
+            return default
+        return num
+    except (ValueError, TypeError):
+        return default
+
+
+def _resolve_now(current_time: Optional[Any] = None) -> int:
+    if current_time is None or isinstance(current_time, bool):
+        return int(time.time())
+    return int(_parse_safe_float(current_time, default=time.time()))
+
+
+def _format_signed_int(val: Any) -> str:
+    num = int(_parse_safe_float(val, default=0.0))
+    return f"+{num}" if num > 0 else str(num)
+
+
+def _format_duration_ago(seconds: Any) -> str:
+    sec = max(0, int(_parse_safe_float(seconds, default=0.0)))
+    if sec >= 10 * 365 * 86400:
+        return "давно"
+    days = sec // 86400
+    hours = (sec % 86400) // 3600
+    mins = (sec % 3600) // 60
+    if days >= 1:
+        return f"{days}д {hours}ч"
+    if hours >= 1:
+        return f"{hours}ч {mins}м"
+    if mins >= 1:
+        return f"{mins} мин"
+    return "меньше минуты"
+
+
+def _extract_item_durability(items_dict: Dict[str, Any], item_id: str) -> Tuple[float, bool]:
+    """Returns (clamped_durability_0_to_100, is_broken) for item_id."""
+    dur = items_dict.get(f"{item_id}_durability")
+    if isinstance(items_dict.get(item_id), dict):
+        dur = items_dict[item_id].get("durability", dur)
+    curr_dur = 100.0 if dur is None else _parse_safe_float(dur, default=100.0)
+    curr_dur = max(0.0, min(100.0, curr_dur))
+    is_broken = is_wardrobe_item_broken(items_dict, item_id) or curr_dur <= 0.0
+    return curr_dur, is_broken
+
+
+def _resolve_item_expiry_state(
+    items_dict: Dict[str, Any],
+    item_id: str,
+    now: int,
+) -> Tuple[bool, bool, float, bool]:
+    """
+    Resolves (is_permanent, has_expiry_ts, expires_ts, is_active) for an item.
+    Items without _expires and without _is_permanent are strictly inactive, except
+    hat_tinfoil legacy/shop alias keys (tinfoil_hat / tinfoil_until) which pharma/lootbox
+    write alongside or after boutique hat_tinfoil_expires.
+    """
+    is_perm = _parse_safe_bool(items_dict.get(f"{item_id}_is_permanent", False))
+    raw_exp = items_dict.get(f"{item_id}_expires")
+    has_exp = f"{item_id}_expires" in items_dict and raw_exp is not None
+    expires = _parse_safe_float(raw_exp, default=0.0) if has_exp else 0.0
+
+    if not is_perm and item_id == "hat_tinfoil":
+        tf_until = max(
+            _parse_safe_float(items_dict.get("tinfoil_hat"), default=0.0),
+            _parse_safe_float(items_dict.get("tinfoil_until"), default=0.0),
+        )
+        if tf_until > 0.0:
+            has_exp = True
+            expires = max(expires, tf_until)
+
+    is_active = bool(is_perm or (has_exp and expires > now))
+    return is_perm, has_exp, expires, is_active
+
+
+def _format_remaining_duration(
+    expires: float,
+    now: int,
+    is_perm: bool,
+    has_exp: bool,
+    default_active_label: str = "активен",
+) -> Tuple[str, int]:
+    """Returns (human_duration_label, expires_in_hours)."""
+    if is_perm:
+        return "🌟 Навсегда", 0
+    if not has_exp:
+        return default_active_label, 0
+    rem_sec = max(0, int(expires) - now)
+    exp_hours = int(rem_sec // 3600)
+    days = rem_sec // 86400
+    hours = (rem_sec % 86400) // 3600
+    mins = (rem_sec % 3600) // 60
+    if days >= 1:
+        return f"{days}д {hours}ч", exp_hours
+    if hours >= 1:
+        return f"{hours}ч {mins}м", exp_hours
+    return f"{mins} мин", exp_hours
 
 
 def get_equipped_gear(active_items: Any, current_time: Optional[int] = None) -> Dict[str, Optional[Dict[str, Any]]]:
@@ -586,54 +721,90 @@ def get_equipped_gear(active_items: Any, current_time: Optional[int] = None) -> 
     if not items_dict:
         return equipped
 
-    now = int(time.time()) if current_time is None else int(current_time)
+    now = _resolve_now(current_time)
 
     for slot in equipped.keys():
         eq_id = items_dict.get(f"equipped_{slot}")
         if eq_id and isinstance(eq_id, str) and eq_id in CLOTHING_CATALOG:
-            is_perm = items_dict.get(f"{eq_id}_is_permanent", False)
-            expires = items_dict.get(f"{eq_id}_expires", 0)
-            has_exp = f"{eq_id}_expires" in items_dict
-            if is_perm or (has_exp and expires > now):
+            is_perm, has_exp, expires, is_active = _resolve_item_expiry_state(items_dict, eq_id, now)
+            if is_active:
                 item_copy = dict(CLOTHING_CATALOG[eq_id])
-                dur = items_dict.get(f"{eq_id}_durability")
-                if isinstance(items_dict.get(eq_id), dict):
-                    dur = items_dict[eq_id].get("durability", dur)
-                if dur is None:
-                    curr_dur = 100.0
-                else:
-                    try:
-                        curr_dur = float(dur)
-                    except (ValueError, TypeError):
-                        curr_dur = 100.0
-                curr_dur = max(0.0, min(100.0, curr_dur))
-                is_broken = is_wardrobe_item_broken(items_dict, eq_id) or curr_dur <= 0.0
+                curr_dur, is_broken = _extract_item_durability(items_dict, eq_id)
+                dur_label, exp_hours = _format_remaining_duration(expires, now, is_perm, has_exp)
 
                 item_copy["durability"] = curr_dur
                 item_copy["broken"] = is_broken
                 item_copy["is_broken"] = is_broken
                 item_copy["is_permanent"] = is_perm
                 item_copy["expires"] = expires
-                if not is_perm and has_exp:
-                    rem_sec = max(0, expires - now)
-                    item_copy["expires_in_hours"] = int(rem_sec // 3600)
-                    days = rem_sec // 86400
-                    hours = (rem_sec % 86400) // 3600
-                    mins = (rem_sec % 3600) // 60
-                    if days >= 1:
-                        item_copy["duration_label"] = f"{days}д {hours}ч"
-                    elif hours >= 1:
-                        item_copy["duration_label"] = f"{hours}ч {mins}м"
-                    else:
-                        item_copy["duration_label"] = f"{mins} мин"
-                else:
-                    item_copy["expires_in_hours"] = 0
-                    item_copy["duration_label"] = "🌟 Навсегда" if is_perm else "активен"
-
+                item_copy["expires_in_hours"] = exp_hours
+                item_copy["duration_label"] = dur_label
                 item_copy["repair_cost"] = calculate_item_repair_cost(eq_id, curr_dur)
                 equipped[slot] = item_copy
 
     return equipped
+
+
+def get_expired_equipped_gear(
+    active_items: Any,
+    current_time: Optional[int] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """
+    Returns equipped wardrobe slots that are currently inactive: either genuinely expired
+    (0 < expires <= now) or missing an active TTL (not permanent and no valid _expires > 0).
+    Distinguishes missing_ttl=True from is_expired=True so never-activated items (e.g. hat_crown
+    via /buy prefix or legacy records with ts=0) are never labeled as expired 56 years ago.
+    """
+    expired: Dict[str, Dict[str, Any]] = {}
+    items_dict = _safe_dict_payload(active_items)
+    if not items_dict:
+        return expired
+
+    now = _resolve_now(current_time)
+
+    for slot in ("head", "torso", "face", "feet"):
+        eq_id = items_dict.get(f"equipped_{slot}")
+        if not eq_id or not isinstance(eq_id, str) or eq_id not in CLOTHING_CATALOG:
+            continue
+
+        is_perm, has_exp, expires, is_active = _resolve_item_expiry_state(items_dict, eq_id, now)
+        if is_active:
+            continue
+
+        item_copy = dict(CLOTHING_CATALOG[eq_id])
+        curr_dur, is_broken = _extract_item_durability(items_dict, eq_id)
+        is_missing_ttl = (not has_exp) or (expires <= 0.0)
+
+        if is_missing_ttl:
+            ago_sec = 0
+            expired_label = "⏳ НЕТ TTL (не активировано)"
+            duration_label = "⏳ НЕТ TTL"
+        else:
+            # Guard against absurd 50+ year deltas on synthetic epoch timestamps (e.g. ts=1)
+            plausible = not (now >= 1_500_000_000 and expires < 1_000_000_000)
+            ago_sec = max(0, int(now - expires)) if plausible else 0
+            if 60 <= ago_sec < 10 * 365 * 86400:
+                expired_label = f"⌛ ПРОСРОЧЕНО ({_format_duration_ago(ago_sec)} назад)"
+            else:
+                expired_label = "⌛ ПРОСРОЧЕНО"
+            duration_label = "⌛ ПРОСРОЧЕНО"
+
+        item_copy["slot"] = slot
+        item_copy["durability"] = curr_dur
+        item_copy["broken"] = is_broken
+        item_copy["is_broken"] = is_broken
+        item_copy["is_permanent"] = False
+        item_copy["missing_ttl"] = is_missing_ttl
+        item_copy["is_expired"] = not is_missing_ttl
+        item_copy["expired"] = not is_missing_ttl
+        item_copy["expires"] = expires
+        item_copy["expired_ago_sec"] = ago_sec
+        item_copy["expired_label"] = expired_label
+        item_copy["duration_label"] = duration_label
+        item_copy["repair_cost"] = calculate_item_repair_cost(eq_id, curr_dur)
+        expired[slot] = item_copy
+
+    return expired
 
 
 def get_wardrobe_total_stats(active_items: Optional[Any], current_time: Optional[int] = None) -> Dict[str, Any]:
@@ -672,17 +843,15 @@ def get_wardrobe_total_stats(active_items: Optional[Any], current_time: Optional
     if not items_dict:
         return default_stats
 
-    now = int(time.time()) if current_time is None else int(current_time)
+    now = _resolve_now(current_time)
 
     # 1. Determine active equipped items (TTL validation: is_permanent or expires > now)
     equipped: Dict[str, Dict[str, Any]] = {}
     for slot in ("head", "torso", "face", "feet"):
         item_id = items_dict.get(f"equipped_{slot}")
         if item_id and isinstance(item_id, str) and item_id in CLOTHING_CATALOG:
-            is_perm = items_dict.get(f"{item_id}_is_permanent", False)
-            expires = items_dict.get(f"{item_id}_expires", 0)
-            has_exp = f"{item_id}_expires" in items_dict
-            if is_perm or (has_exp and expires > now):
+            _, _, _, is_active = _resolve_item_expiry_state(items_dict, item_id, now)
+            if is_active:
                 equipped[slot] = CLOTHING_CATALOG[item_id]
 
 
@@ -758,7 +927,8 @@ def get_wardrobe_total_stats(active_items: Optional[Any], current_time: Optional
 
     has_ward6 = bool("set_ward6" in active_set_ids)
     has_wasserman = bool("set_wasserman" in active_set_ids or "set_onotole" in active_set_ids)
-    lax_imm = bool(has_ward6)
+    has_cyber_ushanka = bool(functional_equipped.get("head") and functional_equipped["head"]["id"] == "hat_cyber_ushanka")
+    lax_imm = bool(has_ward6 or has_cyber_ushanka or has_golden_foil)
     schizo_imm = bool(has_ward6 or has_wasserman or has_golden_foil)
     has_cyber_suit = bool(functional_equipped.get("torso") and functional_equipped["torso"]["id"] == "body_cyber_suit")
     work_fine_imm = bool(has_helmet or has_riot_set or has_cyber_suit)
@@ -883,12 +1053,12 @@ def get_wardrobe_total_stats(active_items: Optional[Any], current_time: Optional
     }
 
 
-def get_active_set_bonuses(active_items: Dict[str, Any]) -> List[Dict[str, Any]]:
+def get_active_set_bonuses(active_items: Dict[str, Any], current_time: Optional[int] = None) -> List[Dict[str, Any]]:
     """
     Checks if equipped gear forms any complete sets and returns active bonuses.
     Broken items (durability <= 0.0 or broken=True) do not contribute to set bonuses.
     """
-    equipped = get_equipped_gear(active_items)
+    equipped = get_equipped_gear(active_items, current_time=current_time)
     items_dict = _safe_dict_payload(active_items) or {}
     equipped_ids = {
         item["id"] for item in equipped.values()
@@ -906,7 +1076,7 @@ def get_active_set_bonuses(active_items: Dict[str, Any]) -> List[Dict[str, Any]]
     return active_sets
 
 
-def get_owned_wardrobe_items(active_items: Any) -> List[Dict[str, Any]]:
+def get_owned_wardrobe_items(active_items: Any, current_time: Optional[int] = None) -> List[Dict[str, Any]]:
     """
     Returns a list of all unexpired/permanent clothing items owned by the user.
     """
@@ -914,49 +1084,24 @@ def get_owned_wardrobe_items(active_items: Any) -> List[Dict[str, Any]]:
     if not items_dict:
         return []
 
-    now = int(time.time())
+    now = _resolve_now(current_time)
     owned = []
     for item_id, item_info in CLOTHING_CATALOG.items():
-        is_owned = items_dict.get(f"owned_{item_id}", False)
-        is_perm = items_dict.get(f"{item_id}_is_permanent", False)
-        expires = items_dict.get(f"{item_id}_expires", 0)
+        is_owned = bool(items_dict.get(f"owned_{item_id}", False))
+        is_perm, has_exp, expires, is_active = _resolve_item_expiry_state(items_dict, item_id, now)
 
         # Check active ownership
-        if is_owned and (is_perm or expires > now):
+        if is_owned and is_active:
             info = dict(item_info)
             info["is_equipped"] = (
                 items_dict.get(f"equipped_{item_info['slot']}") == item_id
             )
             info["is_permanent"] = is_perm
-            if is_perm:
-                info["duration_label"] = "🌟 Навсегда"
-                info["expires_in_hours"] = 0
-            else:
-                rem_sec = expires - now
-                info["expires_in_hours"] = max(0, int(rem_sec // 3600))
-                days = rem_sec // 86400
-                hours = (rem_sec % 86400) // 3600
-                mins = (rem_sec % 3600) // 60
-                if days >= 1:
-                    info["duration_label"] = f"{days}д {hours}ч"
-                elif hours >= 1:
-                    info["duration_label"] = f"{hours}ч {mins}м"
-                else:
-                    info["duration_label"] = f"{mins} мин"
+            dur_label, exp_hours = _format_remaining_duration(expires, now, is_perm, has_exp)
+            info["duration_label"] = dur_label
+            info["expires_in_hours"] = exp_hours
 
-            dur = items_dict.get(f"{item_id}_durability")
-            if isinstance(items_dict.get(item_id), dict):
-                dur = items_dict[item_id].get("durability", dur)
-            if dur is None:
-                curr_dur = 100.0
-            else:
-                try:
-                    curr_dur = float(dur)
-                except (ValueError, TypeError):
-                    curr_dur = 100.0
-            curr_dur = max(0.0, min(100.0, curr_dur))
-            is_broken = is_wardrobe_item_broken(items_dict, item_id) or curr_dur <= 0.0
-
+            curr_dur, is_broken = _extract_item_durability(items_dict, item_id)
             info["durability"] = curr_dur
             info["broken"] = is_broken
             info["is_broken"] = is_broken
@@ -1001,15 +1146,15 @@ def equip_item(active_items: Any, item_id: str) -> Tuple[bool, str]:
 
     slot = item["slot"]
     now = int(time.time())
-    is_perm = bool(active_items.get(f"{item_id}_is_permanent", False))
-    expires = active_items.get(f"{item_id}_expires", 0)
-    has_exp = f"{item_id}_expires" in active_items
+    is_perm, has_exp, _expires, is_active = _resolve_item_expiry_state(active_items, item_id, now)
 
     if not is_perm:
-        if has_exp and expires <= now:
+        if has_exp and not is_active:
             return False, "Срок действия этого предмета истек! Продли его в Бутике одежды."
-        if not has_exp and item.get("duration_hours", 0) > 0 and not active_items.get(f"owned_{item_id}"):
-            return False, "У тебя нет этого предмета в гардеробе."
+        if not has_exp and item.get("duration_hours", 0) > 0:
+            if not active_items.get(f"owned_{item_id}"):
+                return False, "У тебя нет этого предмета в гардеробе."
+            return False, "Срок действия этого предмета не активирован (истек или без TTL)! Активируй его в Бутике одежды."
 
     if not active_items.get(f"owned_{item_id}") and not is_perm:
         return False, "У тебя нет этого предмета в гардеробе."
@@ -1186,23 +1331,7 @@ def apply_armor_durability_hit(
     broken_key = f"{item_id}_broken"
 
     # Current durability with strict non-negative clamping
-    curr_dur = active_items.get(dur_key)
-    if isinstance(active_items.get(item_id), dict):
-        curr_dur = active_items[item_id].get("durability", curr_dur)
-    if curr_dur is None:
-        curr_dur = 100.0
-    else:
-        try:
-            curr_dur = float(curr_dur)
-        except (ValueError, TypeError):
-            curr_dur = 100.0
-    curr_dur = max(0.0, min(100.0, curr_dur))
-
-    is_already_broken = (
-        bool(active_items.get(broken_key, False))
-        or curr_dur <= 0.0
-        or (isinstance(active_items.get(item_id), dict) and active_items[item_id].get("broken", False))
-    )
+    curr_dur, is_already_broken = _extract_item_durability(active_items, item_id)
     if is_already_broken:
         active_items[dur_key] = 0.0
         active_items[broken_key] = True
@@ -1215,11 +1344,14 @@ def apply_armor_durability_hit(
 
     if (
         damage_pct is None
+        or isinstance(damage_pct, bool)
         or not isinstance(damage_pct, (int, float))
         or math.isnan(damage_pct)
         or math.isinf(damage_pct)
         or damage_pct <= 0.0
     ):
+        if dur_key in active_items and _parse_safe_float(active_items.get(dur_key), default=-1.0) != curr_dur:
+            active_items[dur_key] = curr_dur
         return True, f"Урон по прочности предмета {item_name} не нанесен."
 
     dmg_points = round(damage_pct * 100.0, 2) if damage_pct < 1.0 else round(damage_pct, 2)
@@ -1283,7 +1415,7 @@ def calculate_item_repair_cost(
         return 0
 
     base_repair_cost = int(round(base_price * missing_ratio))
-    bal = max(0.0, float(user_balance or 0.0))
+    bal = max(0.0, _parse_safe_float(user_balance, default=0.0))
     repair_tax = min(10000, int(bal * 0.002))
 
     total_cost = base_repair_cost + repair_tax
@@ -1335,16 +1467,13 @@ def repair_wardrobe_item(
     if curr_dur is None and not is_broken:
         curr_dur = 100.0
     elif curr_dur is not None:
-        try:
-            curr_dur = float(curr_dur)
-        except (ValueError, TypeError):
-            curr_dur = 100.0
-        curr_dur = max(0.0, min(100.0, curr_dur))
+        curr_dur = max(0.0, min(100.0, _parse_safe_float(curr_dur, default=100.0)))
 
     if curr_dur is not None and curr_dur >= 100.0 and not is_broken:
         return False, f"Предмет {item_name} полностью исправен и не требует ремонта.", 0
 
-    bal = float(user_balance or active_items.get("balance", 0.0))
+    raw_bal = user_balance if _parse_safe_float(user_balance, default=0.0) > 0.0 else active_items.get("balance", 0.0)
+    bal = max(0.0, _parse_safe_float(raw_bal, default=0.0))
     cost = calculate_item_repair_cost(item_id, curr_dur if curr_dur is not None else 0.0, bal)
 
     active_items[dur_key] = 100.0
@@ -1365,7 +1494,7 @@ def sanitize_anon_display(user_id: Union[int, str, None]) -> str:
     Guarantees raw user_id never leaks into public UI, logs, cards, or item history.
     Always converts raw user_id into cryptographic anonymous phonetic hash: 'Анон [Шолтер5]'.
     """
-    if user_id is None:
+    if user_id is None or isinstance(user_id, bool):
         return "Анон"
     try:
         from common.anon_identity import get_anon_id
@@ -1374,13 +1503,17 @@ def sanitize_anon_display(user_id: Union[int, str, None]) -> str:
             return f"Анон [{get_anon_id(uid_int)}]"
     except Exception:
         pass
-    val_str = str(user_id).strip()
+    val_str = _clean_singleline(user_id)
+    if not val_str:
+        return "Анон"
     if val_str.isascii() and val_str.isdecimal():
         return f"Анон [id_{hash(val_str) & 0xffff}]"
-    return val_str
+    if len(val_str) > 32:
+        val_str = val_str[:31].rstrip() + "…"
+    return html.escape(val_str)
 
 
-def format_durability_bar(durability: float, is_broken: bool = False, bar_len: int = 10) -> str:
+def format_durability_bar(durability: Any, is_broken: bool = False, bar_len: int = 10) -> str:
     """
     Renders an intuitive visual progress bar for item durability.
     E.g.:
@@ -1389,24 +1522,214 @@ def format_durability_bar(durability: float, is_broken: bool = False, bar_len: i
     - 20%:  [██░░░░░░░░] 20% (⚠️ Износ!)
     - 0%:   [░░░░░░░░░░] 0% (💔 СЛОМАНО!)
     """
-    if is_broken or durability <= 0.0:
-        return f"[{'░' * bar_len}] 0.0% (💔 СЛОМАНО!)"
-    dur = max(0.0, min(100.0, float(durability)))
-    filled = int(round((dur / 100.0) * bar_len))
-    empty = bar_len - filled
+    safe_len = max(1, min(20, int(_parse_safe_float(bar_len, default=10.0))))
+    dur = max(0.0, min(100.0, _parse_safe_float(durability, default=0.0 if is_broken else 100.0)))
+    if _parse_safe_bool(is_broken) or dur <= 0.0:
+        return f"[{'░' * safe_len}] 0.0% (💔 СЛОМАНО!)"
+    filled = int(round((dur / 100.0) * safe_len))
+    empty = safe_len - filled
     bar = "█" * filled + "░" * empty
     if dur <= 25.0:
         return f"[{bar}] {dur:.1f}% (⚠️ Износ!)"
     return f"[{bar}] {dur:.1f}%"
 
 
+def format_toxicity_combat_effect(total_toxicity: Any, compact: bool = False) -> str:
+    """
+    Explains the concrete live combat effect of total_toxicity:
+    - Rob deflect armor pierce: -min(20%, tox * 0.2%)
+    - Mute reduction armor pierce: -min(25%, int(tox * 0.25)%)
+    - Attack / debuff duration boost: +min(30%, tox * 0.3%)
+    """
+    tox = int(_parse_safe_float(total_toxicity, default=0.0))
+
+    if tox < 0:
+        return "мирный вайб (пробив 0%)" if compact else "мирный вайб: пробив брони 0%, бонус длительности атак 0%"
+    if tox == 0:
+        return "пробив 0%, +0% атак" if compact else "бонус пробива брони и до +30% к силе атак от токсичного шмота"
+
+    tox_eff = min(200, max(0, tox))
+    dur_bonus = min(30.0, round(tox_eff * 0.3, 1))
+    rob_pierce = min(20.0, round(tox_eff * 0.2, 1))
+    mute_pierce = min(25, int(tox_eff * 0.25))
+    if compact:
+        return f"пробив -{rob_pierce:g}% / -{mute_pierce}% резиста, +{dur_bonus:g}% атак"
+    return (
+        f"пробив брони -{rob_pierce:g}%, пробив мут-резиста -{mute_pierce}% "
+        f"и +{dur_bonus:g}% к длительности атак"
+    )
+
+
+def _describe_missing_set_item(
+    item_id: str,
+    broken_ids: set,
+    expired_ids: set,
+    owned_ids: set,
+) -> Tuple[str, str]:
+    info = CLOTHING_CATALOG.get(item_id, {})
+    name = info.get("name", item_id)
+    if item_id in broken_ids:
+        return f"почини {name} (/repair {item_id})", f"почини /repair {item_id}"
+    if item_id in expired_ids:
+        return f"продли {name} (/shop)", f"продли {name}"
+    if item_id in owned_ids:
+        return f"надень {name} (/equip {item_id})", f"надень /equip {item_id}"
+    if info.get("non_buyable"):
+        return f"нужно: {name} (из кейсов)", f"нужно: {name}"
+    return f"нужно: {name} (/shop)", f"нужно: {name}"
+
+
+def get_wardrobe_set_progress(
+    active_items: Any,
+    current_time: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Returns partial set progress entries (where >=1 piece of a set is actively equipped
+    and functional, while the set is not yet completed).
+    """
+    items_dict = _safe_dict_payload(active_items)
+    if not items_dict:
+        return []
+
+    now = _resolve_now(current_time)
+    equipped = get_equipped_gear(items_dict, current_time=now)
+    expired = get_expired_equipped_gear(items_dict, current_time=now)
+    owned = get_owned_wardrobe_items(items_dict, current_time=now)
+
+    functional_ids = {
+        it["id"] for it in equipped.values()
+        if it and not (it.get("is_broken") or it.get("broken"))
+    }
+    if not functional_ids:
+        return []
+
+    broken_ids = {
+        it["id"] for it in equipped.values()
+        if it and (it.get("is_broken") or it.get("broken"))
+    }
+    expired_ids = {it["id"] for it in expired.values() if it}
+    owned_unbroken_ids = {
+        it["id"] for it in owned
+        if not (it.get("is_broken") or it.get("broken"))
+    }
+
+    progress: List[Dict[str, Any]] = []
+    for set_id, set_info in SET_BONUSES.items():
+        if set_id == "set_neo":
+            cloak_ok = "body_cloak" in functional_ids
+            face_ok = bool({"face_anon_mask", "face_thug_glasses"} & functional_ids)
+            if cloak_ok and face_ok:
+                continue
+            if cloak_ok and not face_ok:
+                preferred = "face_anon_mask"
+                if "face_thug_glasses" in (owned_unbroken_ids | broken_ids | expired_ids) and "face_anon_mask" not in owned_unbroken_ids:
+                    preferred = "face_thug_glasses"
+                hint, short_hint = _describe_missing_set_item(preferred, broken_ids, expired_ids, owned_unbroken_ids)
+                progress.append({
+                    "id": set_id,
+                    "name": set_info["name"],
+                    "have": 1,
+                    "total": 2,
+                    "missing_ids": [preferred],
+                    "short_desc": set_info.get("short_desc", ""),
+                    "hint": hint,
+                    "short_hint": short_hint,
+                })
+            elif face_ok and not cloak_ok:
+                hint, short_hint = _describe_missing_set_item("body_cloak", broken_ids, expired_ids, owned_unbroken_ids)
+                progress.append({
+                    "id": set_id,
+                    "name": set_info["name"],
+                    "have": 1,
+                    "total": 2,
+                    "missing_ids": ["body_cloak"],
+                    "short_desc": set_info.get("short_desc", ""),
+                    "hint": hint,
+                    "short_hint": short_hint,
+                })
+            continue
+
+        req_items = set_info.get("items", [])
+        present = [req for req in req_items if req in functional_ids]
+        missing = [req for req in req_items if req not in functional_ids]
+        if present and missing:
+            hints = [_describe_missing_set_item(m, broken_ids, expired_ids, owned_unbroken_ids) for m in missing]
+            progress.append({
+                "id": set_id,
+                "name": set_info["name"],
+                "have": len(present),
+                "total": len(req_items),
+                "missing_ids": missing,
+                "short_desc": set_info.get("short_desc", ""),
+                "hint": "; ".join(h[0] for h in hints),
+                "short_hint": "; ".join(h[1] for h in hints),
+            })
+
+    return progress
+
+
+def _collect_wardrobe_immunities(
+    stats: Dict[str, Any],
+    equipped: Optional[Dict[str, Optional[Dict[str, Any]]]] = None,
+    compact: bool = False,
+) -> List[str]:
+    imm_list: List[str] = []
+    head_id = (equipped or {}).get("head", {}).get("id") if (equipped and equipped.get("head") and not equipped["head"].get("is_broken")) else None
+
+    if stats.get("shit_immunity"):
+        imm_list.append("💩 /shit" if compact else "💩 Говно (/shit)")
+    if stats.get("schizo_immunity"):
+        imm_list.append("🧠 шиза" if compact else "🧠 Шиза (/schizopill)")
+    if stats.get("laxative_immunity"):
+        if head_id == "hat_cyber_ushanka":
+            imm_list.append("🚽 /curse (Ушанка)" if compact else "🚽 Слабительное (/curse — Кибер-Ушанка)")
+        else:
+            imm_list.append("🚽 /curse" if compact else "🚽 Слабительное (/curse)")
+    if not compact and stats.get("work_fine_immunity"):
+        imm_list.append("💼 Штрафы на работе")
+    if not compact and stats.get("stealth_profile"):
+        imm_list.append("🕶️ Стелс баланса от налётчиков")
+    return imm_list
+
+
+def _format_compact_combat_line(
+    stats: Dict[str, Any],
+    equipped: Dict[str, Optional[Dict[str, Any]]],
+    ultra_compact: bool = False,
+) -> str:
+    tot_def = int(_parse_safe_float(stats.get("total_defense"), default=0.0))
+    tot_tox = int(_parse_safe_float(stats.get("total_toxicity"), default=0.0))
+    tot_san = int(_parse_safe_float(stats.get("total_sanity"), default=0.0))
+    imm_parts = _collect_wardrobe_immunities(stats, equipped, compact=True)
+
+    if tot_def == 0 and tot_tox == 0 and tot_san == 0 and not imm_parts:
+        return ""
+
+    def_sign = _format_signed_int(tot_def)
+    tox_sign = _format_signed_int(tot_tox)
+    san_sign = _format_signed_int(tot_san)
+
+    if ultra_compact:
+        tox_eff = min(200, max(0, tot_tox))
+        dur_pct = min(30.0, round(tox_eff * 0.3, 1))
+        rob_p = min(20.0, round(tox_eff * 0.2, 1))
+        tox_str = f"☣️{tox_sign}(-{rob_p:g}%/+{dur_pct:g}%)" if tot_tox > 0 else f"☣️{tox_sign}"
+        imm_str = f" | 🔰{','.join(imm_parts)}" if imm_parts else ""
+        return f"⚔️ <b>Бой:</b> 🛡️{def_sign} | {tox_str} | 🧠{san_sign}{imm_str}"
+
+    tox_str = f"☣️ {tox_sign} ({format_toxicity_combat_effect(tot_tox, compact=True)})" if tot_tox > 0 else f"☣️ {tox_sign}"
+    imm_str = f" | 🔰 иммун: {', '.join(imm_parts)}" if imm_parts else ""
+    return f"⚔️ <b>Бой:</b> 🛡️ {def_sign} | {tox_str} | 🧠 {san_sign}{imm_str}"
+
+
 def format_equipment_slot_line(
     slot: str,
     item_info: Optional[Dict[str, Any]],
-    active_items: Optional[Dict[str, Any]] = None
+    active_items: Optional[Dict[str, Any]] = None,
+    current_time: Optional[int] = None,
 ) -> str:
     """
-    Formats a single equipment slot with item name, durability bar, stats, and expiration timer.
+    Formats a single equipment slot with item name, durability bar, stats, and expiration/broken status.
     """
     slot_emojis = {
         "head": "🎩",
@@ -1422,6 +1745,9 @@ def format_equipment_slot_line(
     }
     emo = slot_emojis.get(slot, "🎽")
     sname = slot_names.get(slot, slot.capitalize())
+    if item_info is None and active_items is not None:
+        item_info = get_expired_equipped_gear(active_items, current_time=current_time).get(slot)
+
     if not item_info:
         empty_defaults = {
             "head": "<i>(Без убора)</i>",
@@ -1431,15 +1757,42 @@ def format_equipment_slot_line(
         }
         return f"• {emo} <b>{sname}:</b> {empty_defaults.get(slot, '<i>(Пусто)</i>')}"
 
-    item_id = item_info.get("id", "")
-    item_name = item_info.get("name", item_id)
-    durability = item_info.get("durability", 100.0)
-    is_broken = item_info.get("is_broken", False) or item_info.get("broken", False) or durability <= 0.0
+    item_id = _clean_singleline(item_info.get("id", ""))
+    item_name = html.escape(_clean_singleline(item_info.get("name", item_id)))
+    durability = max(0.0, min(100.0, _parse_safe_float(item_info.get("durability"), default=100.0)))
+    is_missing_ttl = bool(item_info.get("missing_ttl"))
+    is_expired = bool(item_info.get("is_expired") or item_info.get("expired"))
+    is_broken = bool(item_info.get("is_broken") or item_info.get("broken") or durability <= 0.0)
+
+    stats_parts = []
+    if item_info.get("defense"):
+        def_val = int(_parse_safe_float(item_info["defense"], default=0.0))
+        stats_parts.append(f"🛡️{'+' if def_val > 0 else ''}{def_val}")
+    if item_info.get("toxicity"):
+        tox_val = int(_parse_safe_float(item_info["toxicity"], default=0.0))
+        stats_parts.append(f"☣️{'+' if tox_val > 0 else ''}{tox_val}")
+    if item_info.get("sanity"):
+        san_val = int(_parse_safe_float(item_info["sanity"], default=0.0))
+        stats_parts.append(f"🧠{'+' if san_val > 0 else ''}{san_val}")
+    if item_id == "hat_cyber_ushanka" or item_info.get("laxative_immunity"):
+        stats_parts.append("🚽 иммун /curse")
+    stats_str = f" [{', '.join(stats_parts)}]" if stats_parts else ""
+
+    if is_missing_ttl:
+        return (
+            f"• {emo} <b>{sname}:</b> {item_name}{stats_str} <b>⏳ НЕТ TTL</b> — "
+            f"<i>Не активировано (защита отключена)! Активируй в /shop или сними:</i> <code>/unequip {slot}</code>"
+        )
+    if is_expired:
+        exp_label = html.escape(_clean_singleline(item_info.get("expired_label", "⌛ ПРОСРОЧЕНО")))
+        return (
+            f"• {emo} <b>{sname}:</b> {item_name}{stats_str} <b>{exp_label}</b> — "
+            f"<i>Защита отключена! Продли в /shop или сними:</i> <code>/unequip {slot}</code>"
+        )
 
     dur_bar = format_durability_bar(durability, is_broken=is_broken, bar_len=8)
-
-    is_perm = item_info.get("is_permanent", False)
-    duration_label = item_info.get("duration_label", "")
+    is_perm = bool(item_info.get("is_permanent", False))
+    duration_label = html.escape(_clean_singleline(item_info.get("duration_label", "")))
     if is_perm:
         dur_label = "🌟 Навсегда"
     elif duration_label:
@@ -1447,46 +1800,58 @@ def format_equipment_slot_line(
     else:
         dur_label = "активен"
 
-    stats_parts = []
-    if item_info.get("defense"):
-        stats_parts.append(f"🛡️+{item_info['defense']}")
-    if item_info.get("toxicity"):
-        stats_parts.append(f"⚔️+{item_info['toxicity']}")
-    if item_info.get("sanity"):
-        stats_parts.append(f"🧠+{item_info['sanity']}")
-    stats_str = f" [{', '.join(stats_parts)}]" if stats_parts else ""
-
     if is_broken:
-        return f"• {emo} <b>{sname}:</b> {item_name}{stats_str} <b>{dur_bar}</b> — <i>Защита отключена! (/repair {item_id})</i>"
+        return (
+            f"• {emo} <b>{sname}:</b> {item_name}{stats_str} <b>{dur_bar}</b> — "
+            f"<i>Защита отключена!</i> (💔 СЛОМАНО -> <code>/repair {html.escape(item_id)}</code>)"
+        )
     return f"• {emo} <b>{sname}:</b> {item_name}{stats_str} {dur_bar} ({dur_label})"
 
 
-def format_wardrobe_stats_summary(active_items: Any) -> str:
+def format_wardrobe_stats_summary(active_items: Any, current_time: Optional[int] = None) -> str:
     """
-    Formats complete RPG stats with intuitive explanations for real users:
-    Defense (armor & deflection), Toxicity (damage/power), Sanity (resistances), Work perks.
+    Formats complete RPG stats with concrete combat/economy explanations:
+    Defense (armor & deflection), Toxicity (armor piercing & duration boost), Sanity (resistances), Work perks.
     """
-    stats = get_wardrobe_total_stats(active_items)
+    items_dict = _safe_dict_payload(active_items) or {}
+    stats = get_wardrobe_total_stats(items_dict, current_time=current_time)
+    equipped = get_equipped_gear(items_dict, current_time=current_time)
+
+    def_sign = _format_signed_int(stats.get("total_defense", 0))
+    tot_tox = int(_parse_safe_float(stats.get("total_toxicity"), default=0.0))
+    tox_sign = _format_signed_int(tot_tox)
+    tox_desc = format_toxicity_combat_effect(tot_tox, compact=False)
+
+    san_sign = _format_signed_int(stats.get("total_sanity", 0))
+
     lines = [
         "📊 <b>RPG ХАРАКТЕРИСТИКИ ЭКИПИРОВКИ:</b>",
-        f"• 🛡️ <b>Броня и Защита:</b> <code>+{stats['total_defense']}</code> (Рикошет грабежа: <code>{stats['rob_deflect_chance']*100:.1f}%</code>, Срез урона: <code>{stats['rob_stolen_reduction_pct']*100:.1f}%</code>)",
-        f"• ⚔️ <b>Токсичность:</b> <code>+{stats['total_toxicity']}</code> (Сила троллинга и атак в тредах)",
-        f"• 🧠 <b>Рассудок:</b> <code>+{stats['total_sanity']}</code> (Срез дебаффов: <code>{stats['debuff_reduction_pct']*100:.1f}%</code>)"
+        f"• 🛡️ <b>Броня и Защита:</b> <code>{def_sign}</code> (Рикошет грабежа: <code>{stats['rob_deflect_chance']*100:.1f}%</code>, Срез урона: <code>{stats['rob_stolen_reduction_pct']*100:.1f}%</code>)",
+        f"• ☣️ <b>Токсичность:</b> <code>{tox_sign}</code> ({tox_desc})",
+        f"• 🧠 <b>Рассудок:</b> <code>{san_sign}</code> (Срез дебаффов: <code>{stats['debuff_reduction_pct']*100:.1f}%</code>)"
     ]
 
     perks = []
     if stats.get("mute_reduction_pct", 0) > 0:
-        perks.append(f"🔇 Мут-резист: <b>-{stats['mute_reduction_pct']}%</b> времени выстрела /shoot")
+        perks.append(f"🔇 Мут-резист: <b>-{stats['mute_reduction_pct']}%</b> времени мута (/shoot и /partyvan)")
     if stats.get("evasion_chance", 0.0) > 0:
-        perks.append(f"⚡ Уворот: <b>{stats['evasion_chance']*100:.0f}%</b> от облавы пативэна /partyvan")
+        perks.append(f"⚡ Уворот: <b>{stats['evasion_chance']*100:.0f}%</b> от /partyvan и /shoot")
     if stats.get("rob_fear_chance", 0.0) > 0:
         perks.append(f"😱 Испуг грабителя: <b>{stats['rob_fear_chance']*100:.0f}%</b> при /rob")
     if stats.get("salary_mult", 1.0) > 1.0:
         bonus_pct = int(round((stats["salary_mult"] - 1.0) * 100))
-        perks.append(f"💵 Зарплата: <b>+{bonus_pct}%</b> на всех сменах /work")
+        face_eq = equipped.get("face")
+        torso_eq = equipped.get("torso")
+        only_intel_glasses = (
+            face_eq and not face_eq.get("is_broken") and face_eq.get("id") == "face_wasserman_glasses"
+            and bonus_pct == 15
+            and not (torso_eq and torso_eq.get("id") == "body_wasserman")
+        )
+        scope_txt = "в интеллектуальных сменах /work" if only_intel_glasses else "на сменах /work"
+        perks.append(f"💵 Зарплата: <b>+{bonus_pct}%</b> {scope_txt}")
     if stats.get("tips_mult", 1.0) > 1.0:
         tips_pct = int(round((stats["tips_mult"] - 1.0) * 100))
-        perks.append(f"☕ Чаевые: <b>+{tips_pct}%</b> на работе")
+        perks.append(f"☕ Чаевые: <b>+{tips_pct}%</b> в /work")
     if stats.get("cooldown_mult", 1.0) < 1.0:
         cool_pct = int(round((1.0 - stats["cooldown_mult"]) * 100))
         perks.append(f"⏱️ Отдых: кулдаун работы сокращен на <b>{cool_pct}%</b>")
@@ -1495,18 +1860,7 @@ def format_wardrobe_stats_summary(active_items: Any) -> str:
     if stats.get("lootbox_flat_chance", 0.0) > 0 or stats.get("lootbox_drop_mult", 1.0) > 1.0:
         perks.append("📦 Лутбокс-магнит: повышенный шанс дропа кейсов на работе")
 
-    # Immunities
-    imm_list = []
-    if stats.get("shit_immunity"):
-        imm_list.append("💩 Говно (/shit)")
-    if stats.get("schizo_immunity"):
-        imm_list.append("🧠 Шиза (/curse)")
-    if stats.get("laxative_immunity"):
-        imm_list.append("🚽 Слабительное")
-    if stats.get("work_fine_immunity"):
-        imm_list.append("💼 Штрафы на работе")
-    if stats.get("stealth_profile"):
-        imm_list.append("🕶️ Стелс баланса от налётчиков")
+    imm_list = _collect_wardrobe_immunities(stats, equipped, compact=False)
 
     if imm_list:
         lines.append(f"• 🔰 <b>Иммунитеты:</b> {', '.join(imm_list)}")
@@ -1516,44 +1870,106 @@ def format_wardrobe_stats_summary(active_items: Any) -> str:
     return "\n".join(lines)
 
 
-def format_active_set_bonuses_summary(active_items: Any) -> str:
+def format_active_set_bonuses_summary(active_items: Any, current_time: Optional[int] = None) -> str:
     """
-    Formats active set bonuses with clean perk descriptions.
+    Formats active set bonuses and partial set progress (1/2 вещей до сета ...).
     """
-    sets = get_active_set_bonuses(active_items)
-    if not sets:
+    sets = get_active_set_bonuses(active_items, current_time=current_time)
+    progress = get_wardrobe_set_progress(active_items, current_time=current_time)
+    if not sets and not progress:
         return "✨ <b>АКТИВНЫЕ СЕТЫ:</b> <i>(Нет активных сетов. Надень полный комплект одежды!)</i>"
-    lines = ["✨ <b>АКТИВНЫЕ СЕТ-БОНУСЫ:</b>"]
-    for s in sets:
-        short = s.get("short_desc") or s.get("bonus_desc", "")
-        lines.append(f"• <b>{s['name']}:</b> <i>{short}</i>")
+
+    if sets:
+        lines = ["✨ <b>АКТИВНЫЕ СЕТ-БОНУСЫ:</b>"]
+        for s in sets:
+            s_name = html.escape(_clean_singleline(s.get("name", "")))
+            short = html.escape(_clean_singleline(s.get("short_desc") or s.get("bonus_desc", "")))
+            lines.append(f"• <b>{s_name}:</b> <i>{short}</i>")
+    else:
+        lines = ["✨ <b>АКТИВНЫЕ СЕТЫ:</b> <i>(Нет активных сетов — собери комплект!)</i>"]
+
+    for p in progress:
+        p_name = html.escape(_clean_singleline(p.get("name", "")))
+        p_hint = html.escape(_clean_singleline(p.get("hint", "")))
+        lines.append(f"• 🧩 <b>{p['have']}/{p['total']} вещей до сета {p_name}:</b> <i>{p_hint}</i>")
     return "\n".join(lines)
 
 
-def get_wardrobe_durability_warnings(active_items: Any) -> List[str]:
+def get_wardrobe_durability_warnings(active_items: Any, current_time: Optional[int] = None) -> List[str]:
     """
-    Inspects equipped gear and returns actionable warnings for broken or low-durability items.
+    Inspects equipped gear (active and expired) and returns actionable warnings
+    for broken, low-durability, or expired equipped items.
     """
-    equipped = get_equipped_gear(active_items)
-    warnings = []
-    for slot, item in equipped.items():
-        if not item:
+    items_dict = _safe_dict_payload(active_items) or {}
+    now = _resolve_now(current_time)
+    equipped = get_equipped_gear(items_dict, current_time=now)
+    expired = get_expired_equipped_gear(items_dict, current_time=now)
+    warnings: List[str] = []
+
+    for slot in ("head", "torso", "face", "feet"):
+        item = equipped.get(slot)
+        if item:
+            item_id = _clean_singleline(item["id"])
+            item_name = html.escape(_clean_singleline(item.get("name", item_id)))
+            safe_id = html.escape(item_id)
+            dur = _parse_safe_float(item.get("durability"), default=100.0)
+            def_str = _format_signed_int(item.get("defense", 0))
+            is_broken = item.get("is_broken", False) or item.get("broken", False) or dur <= 0.0
+            if is_broken:
+                warnings.append(
+                    f"💔 <b>{item_name} СЛОМАН (0% прочности)!</b> "
+                    f"Защита ({def_str} Брони) отключена. Отремонтируй: <code>/repair {safe_id}</code>"
+                )
+            elif dur <= 25.0:
+                warnings.append(
+                    f"⚠️ <b>{item_name} на грани поломки ({dur:.1f}% прочности)!</b> "
+                    f"Отремонтируй до боя: <code>/repair {safe_id}</code>"
+                )
             continue
-        item_id = item["id"]
-        item_name = item.get("name", item_id)
-        dur = item.get("durability", 100.0)
-        is_broken = item.get("is_broken", False) or item.get("broken", False) or dur <= 0.0
-        if is_broken:
-            warnings.append(
-                f"💔 <b>{item_name} СЛОМАН (0% прочности)!</b> "
-                f"Защита (+{item.get('defense', 0)} Брони) отключена. Отремонтируй: <code>/repair {item_id}</code>"
-            )
-        elif dur <= 25.0:
-            warnings.append(
-                f"⚠️ <b>{item_name} на грани поломки ({dur:.1f}% прочности)!</b> "
-                f"Отремонтируй до боя: <code>/repair {item_id}</code>"
-            )
+
+        exp_item = expired.get(slot)
+        if exp_item:
+            item_name = html.escape(_clean_singleline(exp_item.get("name", exp_item.get("id", ""))))
+            def_str = _format_signed_int(exp_item.get("defense", 0))
+            if exp_item.get("missing_ttl"):
+                warnings.append(
+                    f"⏳ <b>{item_name} без активного срока (нет TTL)!</b> "
+                    f"Защита ({def_str} Брони) не действует. Активируй в /shop или сними: <code>/unequip {slot}</code>"
+                )
+            else:
+                warnings.append(
+                    f"⌛ <b>{item_name} ПРОСРОЧЕН!</b> "
+                    f"Защита ({def_str} Брони) не действует. Продли в /shop или сними: <code>/unequip {slot}</code>"
+                )
     return warnings
+
+
+def format_wardrobe_status(active_items: Any, current_time: Optional[int] = None) -> str:
+    """
+    Formats complete live status of equipped slots (active, broken, expired),
+    warnings, active/in-progress sets, and combat RPG stats.
+    """
+    items_dict = _safe_dict_payload(active_items) or {}
+    now = _resolve_now(current_time)
+    equipped = get_equipped_gear(items_dict, current_time=now)
+    expired = get_expired_equipped_gear(items_dict, current_time=now)
+    warnings = get_wardrobe_durability_warnings(items_dict, current_time=now)
+
+    lines = ["🥋 <b>СТАТУС ЭКИПИРОВКИ:</b>"]
+    for slot in ("head", "torso", "face", "feet"):
+        lines.append(format_equipment_slot_line(slot, equipped.get(slot) or expired.get(slot), items_dict, current_time=now))
+
+    if warnings:
+        lines.append("")
+        lines.append("⚠️ <b>ТРЕБУЕТСЯ ВНИМАНИЕ:</b>")
+        for w in warnings:
+            lines.append(f" • {w}")
+
+    lines.append("")
+    lines.append(format_active_set_bonuses_summary(items_dict, current_time=now))
+    lines.append("")
+    lines.append(format_wardrobe_stats_summary(items_dict, current_time=now))
+    return "\n".join(lines)
 
 
 def format_wardrobe_full_card(
@@ -1561,96 +1977,380 @@ def format_wardrobe_full_card(
     user_id: Optional[Union[int, str]] = None,
     balance: float = 0.0,
     page: int = 1,
-    page_size: int = 6
+    page_size: int = 6,
+    current_time: Optional[int] = None,
 ) -> str:
     """
     Generates a crystal-clear, beautifully formatted Telegram wardrobe card.
     1. Cryptographic Anonymous header (NO raw user_id leakage!)
-    2. Real-time balance and equipment overview with visual durability bars
-    3. Active Set Bonuses and RPG Stats breakdown
-    4. Actionable breakdown alerts and repair prompts
+    2. Real-time balance and equipment overview with visual durability bars & expired slot warnings
+    3. Active Set Bonuses, partial set progress (1/2 вещей до сета ...), and RPG Stats breakdown
+    4. Actionable breakdown alerts and repair/unequip prompts
     """
     items_dict = _safe_dict_payload(active_items) or {}
-    now = int(time.time())
+    now = _resolve_now(current_time)
     equipped = get_equipped_gear(items_dict, current_time=now)
-    owned = get_owned_wardrobe_items(items_dict)
-    active_sets = get_active_set_bonuses(items_dict)
-    warnings = get_wardrobe_durability_warnings(items_dict)
+    expired = get_expired_equipped_gear(items_dict, current_time=now)
+    owned = get_owned_wardrobe_items(items_dict, current_time=now)
+    active_sets = get_active_set_bonuses(items_dict, current_time=now)
+    set_progress = get_wardrobe_set_progress(items_dict, current_time=now)
+    warnings = get_wardrobe_durability_warnings(items_dict, current_time=now)
 
     anon_str = sanitize_anon_display(user_id)
+    safe_balance = int(_parse_safe_float(balance, default=0.0))
+    safe_page_size = max(1, int(_parse_safe_float(page_size, default=6.0)))
     total_items = len(owned)
-    total_pages = max(1, (total_items + page_size - 1) // page_size)
-    page = max(1, min(page, total_pages))
+    total_pages = max(1, (total_items + safe_page_size - 1) // safe_page_size)
+    page = max(1, min(int(_parse_safe_float(page, default=1.0)), total_pages))
 
     lines = [
         f"🎽 <b>ПРИМЕРОЧНАЯ И ГАРДЕРОБ [{anon_str}]</b> (Стр. {page}/{total_pages})",
-        f"💳 Твой баланс: <code>{int(balance):,} ₪</code>",
+        f"💳 Твой баланс: <code>{safe_balance:,} ₪</code>",
         f"<code>{'—'*28}</code>",
         "🥋 <b>НАДЕТАЯ ЭКИПИРОВКА:</b>"
     ]
 
     for slot in ("head", "torso", "face", "feet"):
-        lines.append(format_equipment_slot_line(slot, equipped.get(slot), items_dict))
+        lines.append(format_equipment_slot_line(slot, equipped.get(slot) or expired.get(slot), items_dict, current_time=now))
 
     if warnings:
         lines.append("")
-        lines.append("⚠️ <b>ТРЕБУЕТСЯ РЕМОНТ:</b>")
+        has_repair = any("💔" in w or "⚠️" in w for w in warnings)
+        has_expired_warn = any("⌛" in w for w in warnings)
+        warn_hdr = (
+            "⚠️ <b>ТРЕБУЕТСЯ РЕМОНТ И ОБСЛУЖИВАНИЕ:</b>"
+            if has_repair
+            else ("⌛ <b>ПРОСРОЧЕННАЯ ЭКИПИРОВКА:</b>" if has_expired_warn else "⏳ <b>НЕАКТИВНЫЕ СЛОТЫ (НЕТ TTL):</b>")
+        )
+        lines.append(warn_hdr)
         for w in warnings:
             lines.append(f" • {w}")
 
-    if active_sets:
+    if active_sets or set_progress:
         lines.append("")
-        lines.append("✨ <b>АКТИВНЫЕ СЕТ-БОНУСЫ:</b>")
-        for s in active_sets:
-            short = s.get("short_desc") or s.get("bonus_desc", "")
-            lines.append(f" • <b>{s['name']}:</b> <i>{short}</i>")
+        if active_sets:
+            lines.append("✨ <b>АКТИВНЫЕ СЕТ-БОНУСЫ:</b>")
+            for s in active_sets:
+                s_name = html.escape(_clean_singleline(s.get("name", "")))
+                short = html.escape(_clean_singleline(s.get("short_desc") or s.get("bonus_desc", "")))
+                lines.append(f" • <b>{s_name}:</b> <i>{short}</i>")
+        if set_progress:
+            if not active_sets:
+                lines.append("🧩 <b>ПРОГРЕСС СЕТОВ:</b>")
+            for p in set_progress:
+                p_name = html.escape(_clean_singleline(p.get("name", "")))
+                p_hint = html.escape(_clean_singleline(p.get("hint", "")))
+                lines.append(f" • 🧩 <b>{p['have']}/{p['total']} вещей до сета {p_name}:</b> <i>{p_hint}</i>")
 
     lines.append("")
-    lines.append(format_wardrobe_stats_summary(items_dict))
+    lines.append(format_wardrobe_stats_summary(items_dict, current_time=now))
 
     lines.append(f"<code>{'—'*28}</code>")
     lines.append(f"👗 <b>КОЛЛЕКЦИЯ ВЕЩЕЙ В ШКАФУ ({total_items} шт.):</b>")
 
     if owned:
-        start_idx = (page - 1) * page_size
-        end_idx = start_idx + page_size
+        start_idx = (page - 1) * safe_page_size
+        end_idx = start_idx + safe_page_size
         page_items = owned[start_idx:end_idx]
 
         for itm in page_items:
             eq_tag = " [НАДЕТО]" if itm.get("is_equipped") else ""
             brk_tag = " [💔 СЛОМАНО]" if itm.get("is_broken") else ""
-            dur_val = itm.get("durability", 100.0)
+            dur_val = _parse_safe_float(itm.get("durability"), default=100.0)
             dur_pct = f"{dur_val:.0f}%" if dur_val < 100.0 else "100%"
-            lines.append(f"• <b>{itm['name']}</b> ({dur_pct}){eq_tag}{brk_tag} — {itm.get('duration_label', '')}")
+            safe_nm = html.escape(_clean_singleline(itm.get("name", "")))
+            safe_dlbl = html.escape(_clean_singleline(itm.get("duration_label", "")))
+            lines.append(f"• <b>{safe_nm}</b> ({dur_pct}){eq_tag}{brk_tag} — {safe_dlbl}")
     else:
         lines.append("<i>Твой шкаф пуст! Приобретай вещи в Бутике одежды или выбивай из Лутбоксов.</i>")
 
-    return "\n".join(lines)
+    full_card = "\n".join(lines)
+    if len(full_card) > 3800:
+        from common.text_utils import safe_tg_caption
+        full_card = safe_tg_caption(full_card, max_len=3800)
+    return full_card
 
 
-def format_inventory_wardrobe_section(active_items: Any) -> str:
+def format_inventory_wardrobe_section(active_items: Any, current_time: Optional[int] = None) -> str:
     """
     Renders the wardrobe & equipped gear subsection for /inventory.
-    Displays slot, item name, durability bar, and expiration timer without user_id leakage.
+    Displays slot, item name, durability bar, expired/broken warnings, combat effects, and set progress.
     """
     items_dict = _safe_dict_payload(active_items) or {}
-    equipped = get_equipped_gear(items_dict)
+    now = _resolve_now(current_time)
+    equipped = get_equipped_gear(items_dict, current_time=now)
+    expired = get_expired_equipped_gear(items_dict, current_time=now)
     lines = []
     has_any = False
     for slot in ("head", "torso", "face", "feet"):
-        item = equipped.get(slot)
+        item = equipped.get(slot) or expired.get(slot)
         if item:
             has_any = True
-            lines.append(format_equipment_slot_line(slot, item, items_dict))
+            lines.append(format_equipment_slot_line(slot, item, items_dict, current_time=now))
 
     if not has_any:
         return "👗 <b>НАДЕТЫЙ ГАРДЕРОБ:</b> <i>(Ничего не надето. Загляни в /wardrobe)</i>"
 
     res = ["👗 <b>НАДЕТЫЙ ГАРДЕРОБ И СТАТЫ:</b>"] + lines
-    warnings = get_wardrobe_durability_warnings(items_dict)
-    if warnings:
+
+    stats = get_wardrobe_total_stats(items_dict, current_time=now)
+    combat_line = _format_compact_combat_line(stats, equipped, ultra_compact=False)
+    if combat_line:
+        res.append(combat_line)
+
+    active_sets = get_active_set_bonuses(items_dict, current_time=now)
+    for s in active_sets:
+        s_name = html.escape(_clean_singleline(s.get("name", "")))
+        short = html.escape(_clean_singleline(s.get("short_desc") or s.get("bonus_desc", "")))
+        res.append(f"✨ <b>Сет:</b> {s_name} — <i>{short}</i>")
+
+    for p in get_wardrobe_set_progress(items_dict, current_time=now):
+        p_name = html.escape(_clean_singleline(p.get("name", "")))
+        p_hint = html.escape(_clean_singleline(p.get("hint", "")))
+        res.append(f"🧩 <b>{p['have']}/{p['total']} вещей до сета {p_name}:</b> <i>{p_hint}</i>")
+
+    has_repair_issue = any(
+        it and (it.get("is_broken") or it.get("broken") or it.get("durability", 100.0) <= 25.0)
+        for it in equipped.values()
+    )
+    if has_repair_issue:
         res.append("⚠️ <i>Внимание: часть экипировки повреждена или сломана! Почини: /repair</i>")
+    if any(not it.get("missing_ttl") for it in expired.values()):
+        res.append("⌛ <i>Внимание: просроченная экипировка не защищает! Продли в /shop или сними: /unequip &lt;слот&gt;</i>")
+    if any(it.get("missing_ttl") for it in expired.values()):
+        res.append("⏳ <i>Внимание: экипировка без срока (нет TTL) не защищает! Активируй в /shop или сними: /unequip &lt;слот&gt;</i>")
     return "\n".join(res)
+
+
+def format_inventory_equipped_block(active_items: Any, current_time: Optional[int] = None) -> str:
+    """
+    Compact equipped-wardrobe block for main._build_inventory_content.
+    Surfaces expired slots, broken slots, tactical toxicity effect, Cyber-Ushanka immunity,
+    and active/partial set progress under the canonical 'НАДЕТЫЙ ГАРДЕРОБ:' header.
+    """
+    items_dict = _safe_dict_payload(active_items) or {}
+    now = _resolve_now(current_time)
+    equipped = get_equipped_gear(items_dict, current_time=now)
+    expired = get_expired_equipped_gear(items_dict, current_time=now)
+
+    slot_labels = {
+        "head": "🎩 Голова",
+        "torso": "🧥 Торс",
+        "face": "🎭 Лицо",
+        "feet": "👟 Обувь",
+    }
+
+    wardrobe_lines: List[str] = []
+    for slot_key, slot_title in slot_labels.items():
+        item = equipped.get(slot_key)
+        if item:
+            item_id = html.escape(_clean_singleline(item["id"]))
+            item_name = html.escape(_clean_singleline(item["name"]))
+            if item.get("is_broken") or item.get("broken"):
+                wardrobe_lines.append(
+                    f" • {slot_title}: {item_name} — <b>💔 СЛОМАНО -> <code>/repair {item_id}</code></b>"
+                )
+                continue
+
+            dur_val = _parse_safe_float(item.get("durability"), default=100.0)
+            dur_pct = f" [{dur_val:.0f}%]" if dur_val < 100.0 else ""
+            is_perm = bool(item.get("is_permanent", False))
+            if is_perm:
+                dur_str = "🌟 Навсегда"
+            else:
+                dur_lbl = html.escape(_clean_singleline(item.get("duration_label", "активен")))
+                dur_str = f"осталось {dur_lbl}" if dur_lbl != "активен" else "активен"
+            wardrobe_lines.append(f" • {slot_title}: {item_name}{dur_pct} ({dur_str})")
+            continue
+
+        exp_item = expired.get(slot_key)
+        if exp_item:
+            exp_name = html.escape(_clean_singleline(exp_item["name"]))
+            if exp_item.get("missing_ttl"):
+                wardrobe_lines.append(
+                    f" • {slot_title}: {exp_name} — <b>⏳ НЕТ TTL</b> (не активировано, <code>/unequip {slot_key}</code>)"
+                )
+            else:
+                wardrobe_lines.append(
+                    f" • {slot_title}: {exp_name} — <b>⌛ ПРОСРОЧЕНО</b> (без защиты, <code>/unequip {slot_key}</code>)"
+                )
+
+    if not wardrobe_lines:
+        return ""
+
+    out = ["👗 <b>НАДЕТЫЙ ГАРДЕРОБ:</b>"] + wardrobe_lines
+
+    stats = get_wardrobe_total_stats(items_dict, current_time=now)
+    combat_line = _format_compact_combat_line(stats, equipped, ultra_compact=False)
+    if combat_line:
+        out.append(f" {combat_line}")
+
+    active_sets = get_active_set_bonuses(items_dict, current_time=now)
+    for s in active_sets:
+        s_name = html.escape(_clean_singleline(s.get("name", "")))
+        short = html.escape(_clean_singleline(s.get("short_desc") or s.get("bonus_desc", "")))
+        out.append(f" ✨ <b>Сет:</b> {s_name} — <i>{short}</i>")
+
+    for p in get_wardrobe_set_progress(items_dict, current_time=now):
+        p_name = html.escape(_clean_singleline(p.get("name", "")))
+        p_hint = html.escape(_clean_singleline(p.get("hint", "")))
+        out.append(f" 🧩 <b>{p['have']}/{p['total']} вещей до сета {p_name}:</b> <i>{p_hint}</i>")
+
+    return "\n".join(out)
+
+
+def format_dressing_room_text(
+    user_id: Union[int, str, None],
+    balance: float,
+    active_items: Any,
+    page: int = 1,
+    page_size: int = 6,
+    anon_tag: Optional[str] = None,
+    current_time: Optional[int] = None,
+) -> str:
+    """
+    Renders Telegram-ready /wardrobe dressing room caption (strictly <= 850 chars)
+    with expired/broken slot badges, set progress, tactical toxicity & immunity summary,
+    and paginated owned collection.
+    """
+    items_dict = _safe_dict_payload(active_items) or {}
+    now = _resolve_now(current_time)
+    equipped = get_equipped_gear(items_dict, current_time=now)
+    expired = get_expired_equipped_gear(items_dict, current_time=now)
+    owned = get_owned_wardrobe_items(items_dict, current_time=now)
+    active_sets = get_active_set_bonuses(items_dict, current_time=now)
+    set_progress = get_wardrobe_set_progress(items_dict, current_time=now)
+    stats = get_wardrobe_total_stats(items_dict, current_time=now)
+
+    safe_page_size = max(1, int(_parse_safe_float(page_size, default=6.0)))
+    total_items = len(owned)
+    total_pages = max(1, (total_items + safe_page_size - 1) // safe_page_size)
+    page = max(1, min(int(_parse_safe_float(page, default=1.0)), total_pages))
+
+    header_owner = f"АНОНА [{html.escape(_clean_singleline(anon_tag))}]" if anon_tag else sanitize_anon_display(user_id)
+    safe_balance = int(_parse_safe_float(balance, default=0.0))
+
+    slot_meta = (
+        ("head", "🎩", "Голова", "<i>(Голова без убора)</i>"),
+        ("torso", "🧥", "Торс", "<i>(Обычная футболка)</i>"),
+        ("face", "👓", "Лицо / Очки", "<i>(Чистое лицо)</i>"),
+        ("feet", "👟", "Обувь / Педали", "<i>(Босиком)</i>"),
+    )
+
+    def _build_slot_lines(short_tags: bool = False) -> List[str]:
+        s_lines: List[str] = []
+        for slot_key, emo, title, empty_txt in slot_meta:
+            it = equipped.get(slot_key)
+            if it:
+                it_name = html.escape(_clean_singleline(it["name"]))
+                it_id = html.escape(_clean_singleline(it["id"]))
+                if it.get("is_broken") or it.get("broken"):
+                    tag = f"💔 -> <code>/repair {it_id}</code>" if short_tags else f"<b>💔 СЛОМАНО -> <code>/repair {it_id}</code></b>"
+                    s_lines.append(f"• {emo} <b>{title}:</b> {it_name} {tag}")
+                else:
+                    dur_v = _parse_safe_float(it.get("durability"), default=100.0)
+                    dur_t = f" ({dur_v:.0f}%)" if dur_v < 100.0 else ""
+                    s_lines.append(f"• {emo} <b>{title}:</b> {it_name}{dur_t}")
+                continue
+            exp_it = expired.get(slot_key)
+            if exp_it:
+                exp_name = html.escape(_clean_singleline(exp_it["name"]))
+                if exp_it.get("missing_ttl"):
+                    tag = f"<b>⏳ НЕТ TTL</b> (<code>/unequip {slot_key}</code>)" if short_tags else f"<b>⏳ НЕТ TTL</b> — <i>не активировано (/unequip {slot_key})</i>"
+                else:
+                    tag = f"<b>⌛ ПРОСРОЧЕНО</b> (<code>/unequip {slot_key}</code>)" if short_tags else f"<b>⌛ ПРОСРОЧЕНО</b> — <i>без защиты (/unequip {slot_key})</i>"
+                s_lines.append(f"• {emo} <b>{title}:</b> {exp_name} {tag}")
+            else:
+                s_lines.append(f"• {emo} <b>{title}:</b> {empty_txt}")
+        return s_lines
+
+    def _build_collection_lines(
+        with_desc: bool = True,
+        compact_coll: bool = False,
+        name_limit: int = 0,
+    ) -> List[str]:
+        c_lines = [f"<b>Твоя коллекция вещей ({total_items} шт.):</b>"]
+        if not owned:
+            c_lines.append("<i>Твой гардероб пуст! Приобретай вещи в Бутике или выбивай из Лутбоксов.</i>")
+            return c_lines
+        start_idx = (page - 1) * safe_page_size
+        end_idx = start_idx + safe_page_size
+        for itm in owned[start_idx:end_idx]:
+            nm = _clean_singleline(itm.get("name", ""))
+            if name_limit and len(nm) > name_limit:
+                nm = nm[: name_limit - 1].rstrip() + "…"
+            nm = html.escape(nm)
+            if compact_coll:
+                exp = " (∞)" if itm.get("is_permanent") else f" ({itm.get('expires_in_hours', 0)}ч)"
+                brk = " [💔]" if itm.get("is_broken") else ""
+            else:
+                exp = " (Навсегда)" if itm.get("is_permanent") else f" (осталось {itm.get('expires_in_hours', 0)}ч)"
+                brk = " [💔 СЛОМАНО]" if itm.get("is_broken") else ""
+            desc_str = ""
+            if with_desc:
+                desc = _clean_singleline(itm.get("desc", ""))
+                if len(desc) > 35:
+                    desc = desc[:32] + "..."
+                if desc:
+                    desc_str = f" — <i>{html.escape(desc)}</i>"
+            c_lines.append(f"• {nm}{brk}{exp}{desc_str}")
+        return c_lines
+
+    def _assemble(
+        with_desc: bool,
+        compact_coll: bool,
+        ultra_compact_combat: bool,
+        short_slots: bool,
+        progress_limit: int,
+        name_limit: int = 0,
+    ) -> str:
+        parts = [
+            f"🎽 <b>ПРИМЕРОЧНАЯ И ГАРДЕРОБ {header_owner}</b> (Стр. {page}/{total_pages})",
+            f"Твой баланс: <code>{safe_balance:,} ₪</code>\n",
+            "<b>Текущая экипировка по слотам:</b>",
+        ]
+        parts.extend(_build_slot_lines(short_tags=short_slots))
+        parts.append("")
+
+        if active_sets:
+            for s in active_sets:
+                s_name = _clean_singleline(s.get("name", ""))
+                raw_short = _clean_singleline(s.get("short_desc") or s.get("bonus_desc", "")[:45])
+                if name_limit and len(s_name) > max(24, name_limit + 12):
+                    s_name = s_name[: max(23, name_limit + 11)].rstrip() + "…"
+                if name_limit and len(raw_short) > 45:
+                    raw_short = raw_short[:44].rstrip() + "…"
+                parts.append(f"✨ <b>АКТИВЕН СЕТ:</b> {html.escape(s_name)}\n<i>{html.escape(raw_short)}</i>")
+        if set_progress and progress_limit > 0:
+            for p in set_progress[:progress_limit]:
+                p_name = html.escape(_clean_singleline(p.get("name", "")))
+                p_hint = html.escape(_clean_singleline(p.get("short_hint", "")))
+                parts.append(f"🧩 <b>{p['have']}/{p['total']} вещей до сета {p_name}:</b> <i>{p_hint}</i>")
+
+        combat_line = _format_compact_combat_line(stats, equipped, ultra_compact=ultra_compact_combat)
+        if combat_line:
+            parts.append(combat_line)
+        if active_sets or (set_progress and progress_limit > 0) or combat_line:
+            parts.append("")
+
+        parts.extend(_build_collection_lines(with_desc=with_desc, compact_coll=compact_coll, name_limit=name_limit))
+        return "\n".join(parts)
+
+    candidates = (
+        (True, False, False, False, 2, 0),
+        (False, False, False, False, 2, 0),
+        (False, False, True, False, 1, 0),
+        (False, True, True, True, 1, 0),
+        (False, True, True, True, 1, 24),
+        (False, True, True, True, 0, 20),
+    )
+    for with_desc, compact_coll, ultra_combat, short_slots, prog_lim, n_lim in candidates:
+        text = _assemble(with_desc, compact_coll, ultra_combat, short_slots, prog_lim, n_lim)
+        if len(text) <= 850:
+            return text
+
+    from common.text_utils import safe_tg_caption
+    return safe_tg_caption(text, max_len=850)
 
 
 def degrade_equipped_gear_on_combat(
@@ -1675,6 +2375,11 @@ def degrade_equipped_gear_on_combat(
         "shoot": ["head", "torso"],
         "partyvan": ["feet", "torso"],
         "shit": ["head", "torso"],
+        "pepperspray": ["head", "face", "torso"],
+        "curse": ["head", "torso"],
+        "evade": ["feet", "torso"],
+        "cloak": ["torso"],
+        "boots": ["feet", "torso"],
     }.get(action, ["torso", "head"])
 
     alerts = []
@@ -1684,13 +2389,12 @@ def degrade_equipped_gear_on_combat(
         normalized_slot = "torso" if slot == "body" else slot
         eq_id = active_items.get(f"equipped_{normalized_slot}")
         if eq_id and eq_id in CLOTHING_CATALOG:
-            old_dur = active_items.get(f"{eq_id}_durability")
-            old_dur = float(old_dur) if old_dur is not None else 100.0
+            old_dur = _parse_safe_float(active_items.get(f"{eq_id}_durability"), default=100.0)
             ok, msg = apply_armor_durability_hit(active_items, slot=normalized_slot, damage_pct=damage_pct, auto_unequip=auto_unequip)
             if ok:
                 any_applied = True
-                new_dur = active_items.get(f"{eq_id}_durability", 0.0)
-                is_broken = active_items.get(f"{eq_id}_broken", False) or new_dur <= 0.0
+                new_dur = _parse_safe_float(active_items.get(f"{eq_id}_durability"), default=0.0)
+                is_broken = bool(active_items.get(f"{eq_id}_broken", False)) or new_dur <= 0.0
                 item_name = CLOTHING_CATALOG[eq_id].get("name", eq_id)
                 if is_broken:
                     alerts.append(f"💔 <b>{item_name} СЛОМАЛСЯ В БОЮ!</b> Защита отключена. Почини: <code>/repair {eq_id}</code>")
@@ -1731,14 +2435,13 @@ def degrade_equipped_gear_on_work(
         return False, []
 
     slot, eq_id = random.choice(candidates)
-    old_dur = active_items.get(f"{eq_id}_durability")
-    old_dur = float(old_dur) if old_dur is not None else 100.0
+    old_dur = _parse_safe_float(active_items.get(f"{eq_id}_durability"), default=100.0)
 
     ok, msg = apply_armor_durability_hit(active_items, slot=slot, damage_pct=damage_pct, auto_unequip=False)
     alerts = []
     if ok:
-        new_dur = active_items.get(f"{eq_id}_durability", 0.0)
-        is_broken = active_items.get(f"{eq_id}_broken", False) or new_dur <= 0.0
+        new_dur = _parse_safe_float(active_items.get(f"{eq_id}_durability"), default=0.0)
+        is_broken = bool(active_items.get(f"{eq_id}_broken", False)) or new_dur <= 0.0
         item_name = CLOTHING_CATALOG[eq_id].get("name", eq_id)
         if is_broken:
             alerts.append(f"💔 <b>{item_name} износился до нуля на смене!</b> Защита отключена. Почини: <code>/repair {eq_id}</code>")

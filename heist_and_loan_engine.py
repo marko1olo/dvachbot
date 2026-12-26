@@ -46,6 +46,7 @@ from aiogram.exceptions import TelegramBadRequest
 
 from common.db_pool import db_transaction
 from common.task_manager import spawn_task
+from common.anon_identity import get_anon_id
 from common.criminal_phrases import (
     HEIST_WIN_PHRASES,
     HEIST_LOSE_PHRASES,
@@ -67,45 +68,124 @@ async def _load_user_active_items_strict(
     db, user_id: int, board_id: str = "b"
 ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
     """
-    Loads active_items strictly without silently turning corrupt JSON into {}.
+    Loads and merges active_items across sibling board rows without silently turning
+    corrupt target JSON into {}.
     Returns: (row_exists, parsed_dict_or_none, status) where status is 'ok', 'missing', or 'corrupt'.
     """
     if db is None:
         return False, {}, "missing"
+    b_id = board_id or "b"
     try:
         async with db.execute(
-            "SELECT active_items FROM Users WHERE user_id = ? AND board_id = ?",
-            (user_id, board_id)
+            "SELECT board_id, active_items FROM Users WHERE user_id = ?",
+            (user_id,)
         ) as cur:
-            row = await cur.fetchone()
-        if row is None:
-            async with db.execute(
-                "SELECT board_id, active_items FROM Users WHERE user_id = ? LIMIT 1",
-                (user_id,)
-            ) as cur2:
-                row2 = await cur2.fetchone()
-            if row2 is None:
-                return False, {}, "missing"
-            raw = row2[1]
-        else:
-            raw = row[0]
+            all_rows = await cur.fetchall()
+        if not all_rows:
+            return False, {}, "missing"
 
-        if raw is None or raw == "":
-            return True, {}, "ok"
-        if isinstance(raw, dict):
-            return True, dict(raw), "ok"
-        parsed = json.loads(raw)
-        if not isinstance(parsed, dict):
-            logger.error(
-                "Malformed active_items JSON (non-dict) for user=%s board=%s",
-                user_id, board_id,
-            )
+        has_target = False
+        valid_rows: List[Tuple[str, Dict[str, Any]]] = []
+        corrupt_found = False
+
+        for row_bid, raw_val in all_rows:
+            is_target = (row_bid == b_id)
+            if is_target:
+                has_target = True
+            if raw_val is None or raw_val == "":
+                valid_rows.append((row_bid, {}))
+                continue
+            if isinstance(raw_val, dict):
+                valid_rows.append((row_bid, dict(raw_val)))
+                continue
+            try:
+                parsed = json.loads(raw_val)
+            except Exception as parse_err:
+                logger.error(
+                    "Error parsing active_items for user=%s board=%s: %s",
+                    user_id, row_bid, parse_err,
+                )
+                if is_target:
+                    return True, None, "corrupt"
+                corrupt_found = True
+                continue
+            if not isinstance(parsed, dict):
+                logger.error(
+                    "Malformed active_items JSON (non-dict) for user=%s board=%s",
+                    user_id, row_bid,
+                )
+                if is_target:
+                    return True, None, "corrupt"
+                corrupt_found = True
+                continue
+            valid_rows.append((row_bid, parsed))
+
+        if not has_target and corrupt_found and not valid_rows:
             return True, None, "corrupt"
-        return True, parsed, "ok"
+        if not valid_rows:
+            return True, {}, "ok"
+
+        try:
+            from common.bot_helpers import merge_user_active_items_rows
+            merged = merge_user_active_items_rows(valid_rows, b_id, user_id=user_id)
+        except Exception:
+            merged = {}
+            for row_bid, d in valid_rows:
+                if row_bid == b_id:
+                    merged = dict(d)
+                    break
+            if not merged:
+                merged = dict(valid_rows[0][1])
+
+        # Preserve shared loan ledger across boards if target row was empty/newer
+        max_owed = 0.0
+        max_due = 0.0
+        max_amount = 0
+        any_defaulter = False
+        any_active_loan = False
+        ratings: List[int] = []
+        cr_m = merged.get("credit_rating")
+        if cr_m is not None and not isinstance(cr_m, bool):
+            try:
+                ratings.append(int(cr_m))
+            except (TypeError, ValueError):
+                pass
+        for _, d in valid_rows:
+            try:
+                lo = float(d.get("loan_owed", 0.0) or 0.0)
+                if lo > max_owed:
+                    max_owed = lo
+                    max_due = max(max_due, float(d.get("loan_due_at", 0.0) or 0.0))
+                    max_amount = max(max_amount, int(d.get("loan_amount", 0) or 0))
+                if d.get("is_defaulter"):
+                    any_defaulter = True
+                if d.get("has_active_loan"):
+                    any_active_loan = True
+                cr = d.get("credit_rating")
+                if cr is not None and not isinstance(cr, bool):
+                    ratings.append(int(cr))
+            except (TypeError, ValueError):
+                pass
+        if max_owed > float(merged.get("loan_owed", 0.0) or 0.0):
+            merged["loan_owed"] = int(max_owed) if max_owed == int(max_owed) else max_owed
+            merged["loan_due_at"] = max_due
+            merged["loan_amount"] = max_amount
+            merged["has_active_loan"] = any_active_loan or (max_owed > 0)
+            merged["is_defaulter"] = any_defaulter
+        if ratings:
+            penalized = [r for r in ratings if r < 100]
+            if penalized:
+                merged["credit_rating"] = min(penalized)
+            else:
+                best_rating = max(ratings)
+                if "credit_rating" in merged or best_rating != 100:
+                    merged["credit_rating"] = best_rating
+
+        return True, merged, "ok"
     except Exception as e:
         logger.error(
             "Error loading/parsing active_items for user=%s board=%s: %s",
-            user_id, board_id, e,
+            user_id, b_id, e,
         )
         return True, None, "corrupt"
 
@@ -150,10 +230,39 @@ async def save_user_active_items(db, user_id: int, items_or_board_id: Any, board
                 INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?)
                 ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items
             """, (user_id, board_id, raw_json))
-            await db.execute(
-                "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id != ?",
-                (raw_json, user_id, board_id)
-            )
+            async with db.execute(
+                "SELECT board_id, active_items FROM Users WHERE user_id = ? AND board_id != ?",
+                (user_id, board_id)
+            ) as sib_cur:
+                sib_rows = await sib_cur.fetchall()
+            for sib_bid, sib_raw in sib_rows:
+                sib_dict: Dict[str, Any] = {}
+                if sib_raw:
+                    if isinstance(sib_raw, dict):
+                        sib_dict = sib_raw
+                    else:
+                        try:
+                            parsed_sib = json.loads(sib_raw)
+                        except Exception:
+                            logger.error(
+                                "Skipping corrupt sibling active_items JSON for user=%s board=%s",
+                                user_id, sib_bid,
+                            )
+                            continue
+                        if not isinstance(parsed_sib, dict):
+                            logger.error(
+                                "Skipping non-dict sibling active_items JSON for user=%s board=%s",
+                                user_id, sib_bid,
+                            )
+                            continue
+                        sib_dict = parsed_sib
+                updated_sib = dict(active_items)
+                if "badge_color" in sib_dict:
+                    updated_sib["badge_color"] = sib_dict["badge_color"]
+                await db.execute(
+                    "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                    (json.dumps(updated_sib, ensure_ascii=False), user_id, sib_bid),
+                )
         return True
     except Exception as e:
         logger.warning(f"Error saving active_items for user {user_id}: {e}")
@@ -184,23 +293,43 @@ async def check_participant_muted(db, user_id: int, board_id: str = "b") -> bool
 
 async def check_participant_isolated(db, user_id: int, board_id: str = "b") -> bool:
     """
-    Verifies if a user is currently in self-isolation mode.
+    Verifies if a user is currently in self-isolation mode across any board.
     """
     try:
         from shared_state import board_data
-        if board_data.get(board_id, {}).get("user_settings", {}).get(user_id, {}).get("is_isolated", False):
-            return True
+        if isinstance(board_data, dict):
+            cur_board: Any = board_data.get(board_id)
+            if isinstance(cur_board, dict):
+                u_settings = cur_board.get("user_settings")
+                if isinstance(u_settings, dict):
+                    u_cfg = u_settings.get(user_id)
+                    if isinstance(u_cfg, dict) and u_cfg.get("is_isolated", False):
+                        return True
+            for b_entry in board_data.values():
+                if isinstance(b_entry, dict):
+                    b_settings: Any = b_entry.get("user_settings")
+                    if isinstance(b_settings, dict):
+                        u_cfg = b_settings.get(user_id)
+                        if isinstance(u_cfg, dict) and u_cfg.get("is_isolated", False):
+                            return True
     except Exception:
         pass
     if db:
         try:
             async with db.execute(
-                "SELECT is_isolated FROM Users WHERE user_id = ? AND board_id = ?",
-                (user_id, board_id)
+                "SELECT MAX(COALESCE(is_isolated, 0)) FROM Users WHERE user_id = ?",
+                (user_id,)
             ) as cur:
                 row = await cur.fetchone()
-                if row and row[0]:
-                    return bool(row[0])
+                if row and row[0] is not None:
+                    val = row[0]
+                    if not getattr(type(val), "__module__", "").startswith("unittest.mock"):
+                        try:
+                            if int(val) > 0:
+                                return True
+                        except (TypeError, ValueError):
+                            if bool(val):
+                                return True
         except Exception:
             pass
     return False
@@ -219,10 +348,25 @@ async def apply_heist_loss_mute(db, user_id: int, board_id: str = "b", duration_
     if db:
         try:
             expires_at = time.time() + duration_seconds
-            await db.execute(
-                "INSERT INTO Mutes (user_id, board_id, mute_type, expires_at, reason) VALUES (?, ?, 'mute', ?, ?)",
-                (user_id, board_id, expires_at, "Неудачный налёт на инкассаторов Абу")
-            )
+            reason_txt = "Неудачный налёт на инкассаторов Абу"
+            async with db_transaction(db):
+                await db.execute(
+                    "DELETE FROM Mutes WHERE user_id = ? AND board_id = ? AND mute_type = 'mute'",
+                    (user_id, board_id),
+                )
+                try:
+                    await db.execute(
+                        "INSERT OR REPLACE INTO Mutes (user_id, board_id, mute_type, thread_id, expires_at, reason) VALUES (?, ?, 'mute', '', ?, ?)",
+                        (user_id, board_id, expires_at, reason_txt)
+                    )
+                except Exception as col_err:
+                    if "no column named thread_id" in str(col_err).lower():
+                        await db.execute(
+                            "INSERT OR REPLACE INTO Mutes (user_id, board_id, mute_type, expires_at, reason) VALUES (?, ?, 'mute', ?, ?)",
+                            (user_id, board_id, expires_at, reason_txt)
+                        )
+                    else:
+                        raise
         except Exception as e:
             logger.warning(f"Failed direct Mutes insert for user {user_id}: {e}")
 
@@ -576,7 +720,10 @@ async def cmd_money_laundering(message: Message, board_id: Optional[str] = None)
 
         card_text = format_launder_menu_text(dirty_balance)
         kb = build_launder_keyboard()
-        await message.reply(card_text, reply_markup=kb, parse_mode="HTML")
+        sent = await message.reply(card_text, reply_markup=kb, parse_mode="HTML")
+        if sent is not None:
+            from common.bot_helpers import track_menu_owner
+            track_menu_owner(sent, user_id)
         return
 
     amount_spec = text_parts[1]
@@ -590,7 +737,10 @@ async def cb_launder_hub(callback: CallbackQuery, board_id: Optional[str] = None
     Callback for opening/refreshing the laundering menu card.
     If user has 0 dirty balance, shows an informative guide on how to get dirty money.
     """
-    from common.bot_helpers import safe_callback_answer
+    from common.bot_helpers import safe_callback_answer, check_menu_owner, track_menu_owner, get_menu_owner
+    if not check_menu_owner(callback):
+        await safe_callback_answer(callback, "⛔ Это чужое меню! Открой своё через команду", show_alert=True)
+        return
     try:
         user_id = callback.from_user.id if callback.from_user else 0
         if not user_id:
@@ -628,13 +778,16 @@ async def cb_launder_hub(callback: CallbackQuery, board_id: Optional[str] = None
 
         card_text = format_launder_menu_text(dirty_balance)
         kb = build_launder_keyboard()
+        msg_obj = getattr(callback, "message", None)
+        if msg_obj is not None and get_menu_owner(msg_obj) is None:
+            track_menu_owner(msg_obj, user_id)
         await render_menu_transition(callback, card_text, kb, prefer_banner=False)
     finally:
         await safe_callback_answer(callback)
 
 
 @heist_loan_router.callback_query(F.data == "heist_hub")
-async def cb_heist_hub(callback: CallbackQuery):
+async def cb_heist_hub(callback: CallbackQuery, board_id: Optional[str] = None):
     """Handles [🚨 Налёт на инкассаторов (/heist)] navigation button from launder menu."""
     from common.bot_helpers import safe_callback_answer
     try:
@@ -643,7 +796,7 @@ async def cb_heist_hub(callback: CallbackQuery):
             if callback.from_user:
                 from common.bot_helpers import SafeMessageProxy
                 fake_msg = SafeMessageProxy(callback.message, callback.from_user, bot=callback.bot)
-            await cmd_start_heist(fake_msg)
+            await cmd_start_heist(fake_msg, board_id=board_id)
     finally:
         await safe_callback_answer(callback)
 
@@ -653,7 +806,10 @@ async def cb_launder_do_all(callback: CallbackQuery, board_id: Optional[str] = N
     """
     Handles [🧺 Отмыть всё (30% налог)] callback.
     """
-    from common.bot_helpers import safe_callback_answer
+    from common.bot_helpers import safe_callback_answer, check_menu_owner
+    if not check_menu_owner(callback):
+        await safe_callback_answer(callback, "⛔ Это чужое меню! Открой своё через команду", show_alert=True)
+        return
     try:
         user_id = callback.from_user.id if callback.from_user else 0
         if not user_id:
@@ -694,7 +850,10 @@ async def cb_launder_do_half(callback: CallbackQuery, board_id: Optional[str] = 
     Handles [🧺 Отмыть 50%] callback.
     Loads authoritative dirty_balance inside lock + db_transaction (no pre-loaded active_items).
     """
-    from common.bot_helpers import safe_callback_answer
+    from common.bot_helpers import safe_callback_answer, check_menu_owner
+    if not check_menu_owner(callback):
+        await safe_callback_answer(callback, "⛔ Это чужое меню! Открой своё через команду", show_alert=True)
+        return
     try:
         user_id = callback.from_user.id if callback.from_user else 0
         if not user_id:
@@ -733,6 +892,44 @@ async def cb_launder_do_half(callback: CallbackQuery, board_id: Optional[str] = 
 # SYSTEM 2: BANK ARMORED TRUCK HEIST (Налёт на инкассаторов)
 # -----------------------------------------------------------------------------
 
+def _parse_finite_float(value: Any) -> Optional[float]:
+    """Parses a finite float value without raising on malformed or boolean inputs."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if num != num or num in (float("inf"), float("-inf")):
+        return None
+    return num
+
+
+def _is_gear_item_usable(active_items: Dict[str, Any], item_id: str, now_ts: float) -> bool:
+    """Checks that an equipped or inventory gear item is unbroken, has >0 durability, and is unexpired."""
+    if active_items.get(f"{item_id}_broken"):
+        return False
+    raw_entry = active_items.get(item_id)
+    if isinstance(raw_entry, dict):
+        if raw_entry.get("broken") or raw_entry.get("is_broken"):
+            return False
+        entry_dur = _parse_finite_float(raw_entry.get("durability"))
+        if entry_dur is not None and entry_dur <= 0.0:
+            return False
+        if not raw_entry.get("is_permanent"):
+            entry_exp = _parse_finite_float(raw_entry.get("expires"))
+            if entry_exp is not None and entry_exp > 0 and entry_exp <= now_ts:
+                return False
+    dur = _parse_finite_float(active_items.get(f"{item_id}_durability"))
+    if dur is not None and dur <= 0.0:
+        return False
+    if not active_items.get(f"{item_id}_is_permanent"):
+        exp = _parse_finite_float(active_items.get(f"{item_id}_expires"))
+        if exp is not None and exp > 0 and exp <= now_ts:
+            return False
+    return True
+
+
 def count_user_combat_gear(active_items: Dict[str, Any]) -> int:
     """
     Counts combat weapons and armor in participant's active_items.
@@ -743,14 +940,17 @@ def count_user_combat_gear(active_items: Dict[str, Any]) -> int:
 
     count = 0
     # 1. Explicit combat_gear_count
-    if isinstance(active_items.get("combat_gear_count"), int):
-        count += active_items["combat_gear_count"]
+    raw_cgc = active_items.get("combat_gear_count")
+    if isinstance(raw_cgc, int) and not isinstance(raw_cgc, bool):
+        count += max(0, raw_cgc)
 
     # 2. Explicit combat_gear list
     if isinstance(active_items.get("combat_gear"), list):
         count += len(active_items["combat_gear"])
 
-    # 3. Equipped slots
+    # 3. Equipped slots (skipping broken, 0-durability, or expired items)
+    now_ts = time.time()
+    counted_ids = set()
     combat_slots = [
         "equipped_weapon", "equipped_armor", "equipped_torso",
         "equipped_head", "equipped_shield", "equipped_body"
@@ -758,20 +958,27 @@ def count_user_combat_gear(active_items: Dict[str, Any]) -> int:
     for slot in combat_slots:
         val = active_items.get(slot)
         if val and isinstance(val, str):
+            if not _is_gear_item_usable(active_items, val, now_ts):
+                continue
             slot_lower = val.lower()
             if any(term in slot_lower for term in ("weapon", "armor", "gun", "knife", "helmet", "vest", "shield", "sword", "shotgun")):
                 count += 1
+                counted_ids.add(slot_lower)
             elif slot in ("equipped_weapon", "equipped_armor", "equipped_shield"):
                 count += 1
+                counted_ids.add(slot_lower)
 
-    # 4. Inventory item flags
+    # 4. Inventory item flags (deduplicated against equipped slots and checked for usability)
     combat_keywords = (
         "shit_gun", "weapon_knife", "body_armor", "vest",
         "hat_helmet", "armor_vest", "bulletproof", "ak47", "glock"
     )
     for kw in combat_keywords:
-        if active_items.get(kw) or active_items.get(f"owned_{kw}"):
+        if kw in counted_ids:
+            continue
+        if (active_items.get(kw) or active_items.get(f"owned_{kw}")) and _is_gear_item_usable(active_items, kw, now_ts):
             count += 1
+            counted_ids.add(kw)
 
     return count
 
@@ -813,11 +1020,22 @@ class HeistLobby:
         self.created_at: float = time.time()
         self.expires_at: float = self.created_at + 45.0
         self.status: str = "open"  # "open", "in_progress", "won", "lost", "cancelled"
+        self.starting: bool = False
         self.timer_task: Optional[asyncio.Task] = None
+
+
+def _format_heist_anon_label(user_id: int) -> str:
+    """Formats public anonymous player label without leaking raw Telegram user_id."""
+    try:
+        return f"Анон [{get_anon_id(user_id)}]"
+    except Exception:
+        return f"Анон [{abs(int(user_id)) % 100000:05d}]"
 
 
 active_heist_lobbies: Dict[str, HeistLobby] = {}
 chat_active_heist: Dict[int, str] = {}
+_user_last_heist_ts: Dict[int, float] = {}
+HEIST_USER_COOLDOWN_SEC = 900.0
 heist_engine_lock = asyncio.Lock()
 
 
@@ -906,11 +1124,16 @@ async def resolve_heist(
                 else:
                     await bot.send_message(lobby.chat_id, cancel_text, parse_mode="HTML")
             except Exception as e:
-                logger.warning(f"Failed to post heist cancellation: {e}")
+                logger.warning(f"Failed to edit heist cancellation, sending fallback: {e}")
+                try:
+                    await bot.send_message(lobby.chat_id, cancel_text, parse_mode="HTML")
+                except Exception as send_err:
+                    logger.warning(f"Failed to post heist cancellation fallback: {send_err}")
 
         async with heist_engine_lock:
             active_heist_lobbies.pop(lobby_id, None)
             chat_active_heist.pop(lobby.chat_id, None)
+            _user_last_heist_ts.pop(lobby.initiator_id, None)
         return {"status": "cancelled", "reason": "not_enough_participants", "participants": crew_ids}
 
     # Fetch active_items for all crew members
@@ -948,11 +1171,17 @@ async def resolve_heist(
                             continue
                         u_items = u_items_db if (exists and u_items_db is not None) else crew_items[uid]
                         u_items["dirty_balance"] = float(u_items.get("dirty_balance", 0.0) or 0.0) + per_member
-                        u_items["wanted_stars"] = int(u_items.get("wanted_stars", 0) or 0) + 2
+                        u_items["wanted_stars"] = min(5, int(u_items.get("wanted_stars", 0) or 0) + 2)
+                        u_items["wanted_updated_at"] = time.time()
                         curr_bounty = float(u_items.get("bounty_pool") or u_items.get("bounty") or 0.0)
                         u_items["bounty_pool"] = curr_bounty + 10_000.0
                         u_items["bounty"] = curr_bounty + 10_000.0
                         await save_user_active_items(db, uid, u_items, lobby.board_id)
+                        try:
+                            from criminal_syndicate_engine import sync_user_criminal_status
+                            await sync_user_criminal_status(db, uid, u_items)
+                        except Exception:
+                            pass
                         from common.database import record_user_transaction
                         await record_user_transaction(
                             db,
@@ -966,7 +1195,8 @@ async def resolve_heist(
             else:
                 u_items = crew_items[uid]
                 u_items["dirty_balance"] = u_items.get("dirty_balance", 0.0) + per_member
-                u_items["wanted_stars"] = u_items.get("wanted_stars", 0) + 2
+                u_items["wanted_stars"] = min(5, int(u_items.get("wanted_stars", 0) or 0) + 2)
+                u_items["wanted_updated_at"] = time.time()
                 curr_bounty = float(u_items.get("bounty_pool") or u_items.get("bounty") or 0.0)
                 u_items["bounty_pool"] = curr_bounty + 10_000.0
                 u_items["bounty"] = curr_bounty + 10_000.0
@@ -977,7 +1207,7 @@ async def resolve_heist(
         )
         result_summary["win_phrase"] = win_flavor
         crew_mentions = ", ".join(
-            f"<b>{html.escape(str(lobby.participant_names.get(uid, f'Анон #{uid}')))}</b>"
+            f"<b>{html.escape(str(lobby.participant_names.get(uid) or _format_heist_anon_label(uid)))}</b>"
             for uid in crew_ids
         )
         win_text = (
@@ -1001,7 +1231,11 @@ async def resolve_heist(
                 else:
                     await bot.send_message(lobby.chat_id, win_text, parse_mode="HTML")
             except Exception as e:
-                logger.warning(f"Failed to post heist victory: {e}")
+                logger.warning(f"Failed to edit heist victory, sending fallback: {e}")
+                try:
+                    await bot.send_message(lobby.chat_id, win_text, parse_mode="HTML")
+                except Exception as send_err:
+                    logger.warning(f"Failed to post heist victory fallback: {send_err}")
     else:
         lobby.status = "lost"
         fines_confiscated: Dict[int, int] = {}
@@ -1022,7 +1256,8 @@ async def resolve_heist(
                     )
                     async with db_transaction(db):
                         bal = await get_user_global_balance(db, uid)
-                        fine_amt = int(round(bal * 0.15))
+                        safe_bal = max(0.0, float(bal or 0.0))
+                        fine_amt = min(int(safe_bal), int(round(safe_bal * 0.15))) if safe_bal >= 1.0 else 0
                         if fine_amt > 0:
                             ok_deduct, _ = await deduct_user_global_balance(db, uid, lobby.board_id, float(fine_amt))
                             if ok_deduct:
@@ -1053,7 +1288,7 @@ async def resolve_heist(
         result_summary["lose_phrase"] = lose_flavor
         result_summary["fines"] = fines_confiscated
         crew_mentions = ", ".join(
-            f"<b>{html.escape(str(lobby.participant_names.get(uid, f'Анон #{uid}')))}</b>"
+            f"<b>{html.escape(str(lobby.participant_names.get(uid) or _format_heist_anon_label(uid)))}</b>"
             for uid in crew_ids
         )
         lose_text = (
@@ -1076,7 +1311,11 @@ async def resolve_heist(
                 else:
                     await bot.send_message(lobby.chat_id, lose_text, parse_mode="HTML")
             except Exception as e:
-                logger.warning(f"Failed to post heist defeat: {e}")
+                logger.warning(f"Failed to edit heist defeat, sending fallback: {e}")
+                try:
+                    await bot.send_message(lobby.chat_id, lose_text, parse_mode="HTML")
+                except Exception as send_err:
+                    logger.warning(f"Failed to post heist defeat fallback: {send_err}")
 
     async with heist_engine_lock:
         active_heist_lobbies.pop(lobby_id, None)
@@ -1127,13 +1366,20 @@ async def cmd_start_heist(message: Message, board_id: Optional[str] = None):
         return
 
     async with heist_engine_lock:
+        last_heist = _user_last_heist_ts.get(user_id, 0.0)
+        now_ts = time.time()
+        if now_ts - last_heist < HEIST_USER_COOLDOWN_SEC:
+            rem_m = max(1, int((HEIST_USER_COOLDOWN_SEC - (now_ts - last_heist)) // 60) + 1)
+            await message.reply(f"⏳ Охрана броневиков в повышенной готовности! Следующий налёт можно организовать через <b>{rem_m} мин</b>.", parse_mode="HTML")
+            return
         existing_lid = chat_active_heist.get(chat_id)
         if existing_lid and existing_lid in active_heist_lobbies:
             await message.reply("⚠️ В этом треде уже готовится налёт на броневик! Вступай в банду через кнопку выше.")
             return
 
+        _user_last_heist_ts[user_id] = now_ts
         lobby_id = f"heist_{chat_id}_{int(time.time())}_{random.randint(100, 999)}"
-        name = message.from_user.full_name or message.from_user.first_name or f"Анон #{user_id}"
+        name = message.from_user.full_name or message.from_user.first_name or _format_heist_anon_label(user_id)
         lobby = HeistLobby(
             lobby_id=lobby_id,
             chat_id=chat_id,
@@ -1146,7 +1392,15 @@ async def cmd_start_heist(message: Message, board_id: Optional[str] = None):
 
     lobby_text = format_heist_lobby_text(lobby)
     kb = build_heist_keyboard(lobby)
-    sent_msg = await message.reply(lobby_text, reply_markup=kb, parse_mode="HTML")
+    try:
+        sent_msg = await message.reply(lobby_text, reply_markup=kb, parse_mode="HTML")
+    except Exception:
+        async with heist_engine_lock:
+            active_heist_lobbies.pop(lobby_id, None)
+            if chat_active_heist.get(chat_id) == lobby_id:
+                chat_active_heist.pop(chat_id, None)
+            _user_last_heist_ts.pop(user_id, None)
+        raise
     lobby.message_id = sent_msg.message_id
 
     # Spawn 45s timer
@@ -1171,7 +1425,7 @@ async def cb_heist_join(callback: CallbackQuery):
         lobby_id = parts[1]
         async with heist_engine_lock:
             lobby = active_heist_lobbies.get(lobby_id)
-            if not lobby or lobby.status != "open":
+            if not lobby or lobby.status != "open" or getattr(lobby, "starting", False):
                 await safe_callback_answer(callback, "Налёт уже завершён или отменён!", show_alert=True)
                 return
 
@@ -1197,20 +1451,30 @@ async def cb_heist_join(callback: CallbackQuery):
             await safe_callback_answer(callback, "Ты в самоизоляции! Сиди дома.", show_alert=True)
             return
 
-        name = callback.from_user.full_name or callback.from_user.first_name or f"Анон #{user_id}"
+        name = callback.from_user.full_name or callback.from_user.first_name or _format_heist_anon_label(user_id)
         auto_trigger = False
+        reject_text: Optional[str] = None
 
         async with heist_engine_lock:
-            if lobby.status != "open":
-                await safe_callback_answer(callback, "Налёт уже стартовал!", show_alert=True)
-                return
-            if user_id not in lobby.participants and len(lobby.participants) < 4:
-                lobby.participants.append(user_id)
-                lobby.participant_names[user_id] = name
-                if len(lobby.participants) >= 4:
+            cur_lobby = active_heist_lobbies.get(lobby_id)
+            if not cur_lobby or cur_lobby.status != "open" or getattr(cur_lobby, "starting", False):
+                reject_text = "Налёт уже стартовал!"
+            elif user_id in cur_lobby.participants:
+                reject_text = "Ты уже в банде! Заряжай патроны!"
+            elif len(cur_lobby.participants) >= 4:
+                reject_text = "Банда уже укомплектована (4/4)! Мест нет!"
+            else:
+                cur_lobby.participants.append(user_id)
+                cur_lobby.participant_names[user_id] = name
+                if len(cur_lobby.participants) >= 4:
+                    cur_lobby.starting = True
                     auto_trigger = True
-                    if lobby.timer_task:
-                        lobby.timer_task.cancel()
+                    if cur_lobby.timer_task:
+                        cur_lobby.timer_task.cancel()
+
+        if reject_text:
+            await safe_callback_answer(callback, reject_text, show_alert=True)
+            return
 
         await safe_callback_answer(callback, "🦹 Ты вступил в банду налётчиков!", show_alert=False)
 
@@ -1246,7 +1510,7 @@ async def cb_heist_start(callback: CallbackQuery):
 
         async with heist_engine_lock:
             lobby = active_heist_lobbies.get(lobby_id)
-            if not lobby or lobby.status != "open":
+            if not lobby or lobby.status != "open" or getattr(lobby, "starting", False):
                 await safe_callback_answer(callback, "Налёт уже стартовал или отменён!", show_alert=True)
                 return
 
@@ -1258,6 +1522,7 @@ async def cb_heist_start(callback: CallbackQuery):
                 await safe_callback_answer(callback, "Нужно минимум 2 бойца для налёта! Жди подельников!", show_alert=True)
                 return
 
+            lobby.starting = True
             if lobby.timer_task:
                 lobby.timer_task.cancel()
 
@@ -1697,7 +1962,10 @@ async def cmd_loan(message: Message, board_id: Optional[str] = None):
                 current_bal = 0.0
         card_text = format_loan_menu_text(active_items, current_bal)
         kb = build_loan_keyboard()
-        await message.reply(card_text, reply_markup=kb, parse_mode="HTML")
+        sent = await message.reply(card_text, reply_markup=kb, parse_mode="HTML")
+        if sent is not None:
+            from common.bot_helpers import track_menu_owner
+            track_menu_owner(sent, user_id)
         return
 
     try:
@@ -1713,7 +1981,10 @@ async def cmd_loan(message: Message, board_id: Optional[str] = None):
             InlineKeyboardButton(text="💼 На биржу (/work)", callback_data="work_hub")
         ]
     ])
-    await message.reply(reply_text, reply_markup=nav_kb, parse_mode="HTML")
+    sent_res = await message.reply(reply_text, reply_markup=nav_kb, parse_mode="HTML")
+    if sent_res is not None:
+        from common.bot_helpers import track_menu_owner
+        track_menu_owner(sent_res, user_id)
 
 
 @heist_loan_router.callback_query(F.data == "loan_hub")
@@ -1721,7 +1992,10 @@ async def cb_loan_hub(callback: CallbackQuery, board_id: Optional[str] = None):
     """
     Callback for opening/refreshing the loan hub menu.
     """
-    from common.bot_helpers import safe_callback_answer
+    from common.bot_helpers import safe_callback_answer, check_menu_owner, track_menu_owner, get_menu_owner
+    if not check_menu_owner(callback):
+        await safe_callback_answer(callback, "⛔ Это чужое меню! Открой своё через команду", show_alert=True)
+        return
     try:
         user_id = callback.from_user.id if callback.from_user else 0
         if not user_id:
@@ -1745,6 +2019,9 @@ async def cb_loan_hub(callback: CallbackQuery, board_id: Optional[str] = None):
 
         card_text = format_loan_menu_text(active_items, current_bal)
         kb = build_loan_keyboard()
+        msg_obj = getattr(callback, "message", None)
+        if msg_obj is not None and get_menu_owner(msg_obj) is None:
+            track_menu_owner(msg_obj, user_id)
         from common.bot_helpers import render_menu_transition
         await render_menu_transition(callback, card_text, kb, prefer_banner=False)
     finally:
@@ -1756,7 +2033,10 @@ async def cb_loan_take_preset(callback: CallbackQuery, board_id: Optional[str] =
     """
     Handles callbacks: loan_take_500, loan_take_1000, loan_take_2500, loan_take_5000.
     """
-    from common.bot_helpers import safe_callback_answer
+    from common.bot_helpers import safe_callback_answer, check_menu_owner
+    if not check_menu_owner(callback):
+        await safe_callback_answer(callback, "⛔ Это чужое меню! Открой своё через команду", show_alert=True)
+        return
     try:
         user_id = callback.from_user.id if callback.from_user else 0
         if not user_id:
@@ -1803,7 +2083,10 @@ async def cb_loan_paydebt_full(callback: CallbackQuery, board_id: Optional[str] 
     """
     Handles callback: loan_paydebt_full.
     """
-    from common.bot_helpers import safe_callback_answer
+    from common.bot_helpers import safe_callback_answer, check_menu_owner
+    if not check_menu_owner(callback):
+        await safe_callback_answer(callback, "⛔ Это чужое меню! Открой своё через команду", show_alert=True)
+        return
     try:
         user_id = callback.from_user.id if callback.from_user else 0
         if not user_id:

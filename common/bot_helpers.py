@@ -1,4 +1,5 @@
 import asyncio
+import math
 import time
 import random
 import json
@@ -240,6 +241,148 @@ async def sync_janitor_state(db, user_id: int, items: dict) -> None:
         )
 
 
+_CROSS_BOARD_COMBAT_STATE_KEYS = (
+    "mute_gun", "knife_gun", "pepperspray_gun", "partyvan_gun",
+    "shit_gun", "vomit_gun", "laxative_gun", "schizopill_gun",
+    "megaphone_gun", "flag_ru_gun", "flag_ua_gun", "pills_gun",
+    "reflect_shield_until", "shield_until", "shield_active", "shield_gun", "shield",
+    "tinfoil_hat", "tinfoil_until", "tinfoil",
+    "peppersprayed_until", "schizo_pill_until", "schizopill_active", "schizo_until",
+    "shit_until", "shit_covered_until", "vomit_until",
+    "flag_ru_until", "flag_ua_until", "cursed_until",
+    "janitor_immunity_until", "partyvan_immunity_until",
+    "foamed_until", "disarmed_until", "chloroformed_until", "foamed_reveal_until",
+    "unbribable_votemute_until",
+    "pills_count", "bribes_count", "bribe", "pepperspray_charges",
+    "extinguisher_obep", "extinguisher_obep_charges",
+    "lootbox_trash", "trash_lootbox", "lootbox_gold", "gold_safe",
+    "lootbox_whale", "whale_safe",
+    "whale_safes_opened_today", "whale_safes_reset_ts",
+    "equipped_head", "equipped_body", "equipped_torso", "equipped_face",
+    "equipped_feet", "equipped_amulet",
+    "owned_hat_tinfoil", "hat_tinfoil_expires", "hat_tinfoil_is_permanent",
+    "hat_tinfoil_durability", "hat_tinfoil_broken",
+    "custom_title", "title_expires_at",
+    "diplomatic_passport", "diplomatic_passport_until",
+)
+
+
+async def sync_cross_board_combat_state(
+    db: Any,
+    user_id: int,
+    source_board_id: str,
+    items: dict,
+    *,
+    keys: Any = None,
+    sync_wardrobe_wear: bool = True,
+) -> None:
+    """Propagates combat/consumable/debuff/shield/wear state from merged `items` to ALL sibling board rows.
+
+    Prevents cross-board resurrection in merge_user_active_items_rows (OR on guns/broken,
+    MAX on durations/expires, all_other fallback on charges/lootboxes/shield).
+    Caller MUST hold db_lock (and typically db_transaction).
+    """
+    if db is None or not hasattr(db, "execute") or not isinstance(items, dict):
+        return
+    try:
+        async with db.execute(
+            "SELECT board_id, active_items FROM Users WHERE user_id = ? AND board_id != ?",
+            (user_id, source_board_id),
+        ) as cur:
+            rows = await cur.fetchall()
+    except Exception:
+        return
+    if not rows:
+        return
+
+    explicit_keys = tuple(keys) if keys is not None else _CROSS_BOARD_COMBAT_STATE_KEYS
+    for b_id, a_str in rows:
+        if not isinstance(b_id, str):
+            continue
+        try:
+            data = json.loads(a_str) if isinstance(a_str, str) and a_str else {}
+        except Exception:
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+
+        if keys is not None:
+            sync_set = set(explicit_keys)
+        else:
+            sync_set = set(explicit_keys)
+            if sync_wardrobe_wear:
+                for src_d in (items, data):
+                    for k in src_d:
+                        if isinstance(k, str) and (
+                            k.endswith("_durability")
+                            or k.endswith("_broken")
+                            or k.endswith("_expires")
+                            or k.endswith("_is_permanent")
+                            or k.startswith("owned_")
+                        ):
+                            sync_set.add(k)
+
+        changed = False
+        for k in sync_set:
+            if k in items:
+                val = items[k]
+                if data.get(k) != val or k not in data:
+                    data[k] = val
+                    changed = True
+            elif k in data:
+                data.pop(k, None)
+                changed = True
+
+        if changed:
+            await db.execute(
+                "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                (json.dumps(data, ensure_ascii=False), user_id, b_id),
+            )
+
+
+def _is_finite_number(value: Any) -> bool:
+    """Returns True if value is a finite int/float (excluding bool, NaN, and Inf)."""
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+
+
+def _coerce_finite_ts(value: Any) -> float:
+    """Parses numeric or string timestamps safely, returning 0.0 for empty/bool/negative/NaN/Inf/corrupt values."""
+    if value is None or isinstance(value, bool):
+        return 0.0
+    if isinstance(value, (int, float)):
+        val = float(value)
+        return val if (math.isfinite(val) and val > 0.0) else 0.0
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return 0.0
+        try:
+            val = float(raw)
+            return val if (math.isfinite(val) and val > 0.0) else 0.0
+        except ValueError:
+            return 0.0
+    return 0.0
+
+
+def _resolve_now_ts(now: int | float | None) -> float:
+    """Resolves an optional reference timestamp without truncating sub-second float values."""
+    if now is None or isinstance(now, bool):
+        return time.time()
+    if isinstance(now, (int, float)):
+        val = float(now)
+        return val if math.isfinite(val) else time.time()
+    if isinstance(now, str):
+        raw = now.strip()
+        if raw:
+            try:
+                val = float(raw)
+                if math.isfinite(val):
+                    return val
+            except ValueError:
+                pass
+    return time.time()
+
+
 def merge_user_active_items_rows(rows: list, board_id: str | None = None, user_id: int | None = None) -> dict:
     """
     Consistently aggregates and synchronizes user assets across all boards so that
@@ -295,7 +438,8 @@ def merge_user_active_items_rows(rows: list, board_id: str | None = None, user_i
         "schizo_pill_until", "schizopill_active", "shit_until",
         "shit_covered_until", "vomit_until", "flag_ru_until",
         "flag_ua_until", "cursed_until", "janitor_immunity_until",
-        "partyvan_immunity_until"
+        "partyvan_immunity_until", "foamed_until", "disarmed_until",
+        "chloroformed_until", "foamed_reveal_until"
     )
 
     for b_id, a_str in rows:
@@ -313,7 +457,7 @@ def merge_user_active_items_rows(rows: list, board_id: str | None = None, user_i
 
         # 1. Shifts
         s = data.get("work_shifts", 0)
-        if isinstance(s, (int, float)) and s > max_shifts:
+        if _is_finite_number(s) and s > max_shifts:
             max_shifts = int(s)
 
         # 2. Achievements
@@ -323,47 +467,49 @@ def merge_user_active_items_rows(rows: list, board_id: str | None = None, user_i
                 all_achievements.add(ach)
 
         # 3. Work Cooldowns
-        for job_id, cd_ts in data.get("work_cooldowns", {}).items():
-            if isinstance(cd_ts, (int, float)):
-                if shared_cooldowns and job_id in shared_cooldowns and shared_cooldowns[job_id] <= 0:
-                    work_cooldowns[job_id] = 0
-                else:
-                    work_cooldowns[job_id] = max(work_cooldowns.get(job_id, 0), int(cd_ts))
+        wc = data.get("work_cooldowns")
+        if isinstance(wc, dict):
+            for job_id, cd_ts in wc.items():
+                if _is_finite_number(cd_ts):
+                    if shared_cooldowns and job_id in shared_cooldowns and shared_cooldowns[job_id] <= 0:
+                        work_cooldowns[job_id] = 0
+                    else:
+                        work_cooldowns[job_id] = max(work_cooldowns.get(job_id, 0), int(cd_ts))
 
         # 4. Daily
         dlc = data.get("daily_last_claim", 0)
-        if isinstance(dlc, (int, float)) and dlc > daily_last_claim:
+        if _is_finite_number(dlc) and dlc > daily_last_claim:
             daily_last_claim = int(dlc)
         ds = data.get("daily_streak", 0)
-        if isinstance(ds, (int, float)) and ds > daily_streak:
+        if _is_finite_number(ds) and ds > daily_streak:
             daily_streak = int(ds)
 
         # 5. Economy work
         lb = data.get("last_bottles", 0)
-        if isinstance(lb, (int, float)) and lb > last_bottles:
+        if _is_finite_number(lb) and lb > last_bottles:
             last_bottles = int(lb)
         if data.get("mother_sold"):
             mother_sold = True
 
         # 6. Janitor
         ju = data.get("janitor_until", 0)
-        if isinstance(ju, (int, float)) and ju > janitor_until:
+        if _is_finite_number(ju) and ju > janitor_until:
             janitor_until = int(ju)
         jdl = data.get("janitor_deletes_left", 0)
-        if isinstance(jdl, (int, float)) and jdl > janitor_deletes_left:
+        if _is_finite_number(jdl) and jdl > janitor_deletes_left:
             janitor_deletes_left = int(jdl)
         _hist = data.get("janitor_del_history") or []
         if isinstance(_hist, list):
             for _ht in _hist:
-                if isinstance(_ht, (int, float)) and _ht > 0:
+                if _is_finite_number(_ht) and _ht > 0:
                     janitor_history_all.add(int(_ht))
         _lts = data.get("last_janitor_del_ts", 0)
-        if isinstance(_lts, (int, float)) and _lts > last_janitor_del_ts:
+        if _is_finite_number(_lts) and _lts > last_janitor_del_ts:
             last_janitor_del_ts = int(_lts)
 
         # 7. Badge color
         bce = data.get("badge_color_expires", 0)
-        if isinstance(bce, (int, float)) and bce > badge_color_expires:
+        if _is_finite_number(bce) and bce > badge_color_expires:
             badge_color_expires = int(bce)
         if data.get("badge_color_active"):
             badge_color_active = True
@@ -378,23 +524,24 @@ def merge_user_active_items_rows(rows: list, board_id: str | None = None, user_i
         # 9. Durations / status effects
         for d_key in KNOWN_DURATIONS:
             val = data.get(d_key)
-            if isinstance(val, (int, float)):
+            if isinstance(val, bool):
+                if val:
+                    durations[d_key] = True
+            elif _is_finite_number(val):
                 durations[d_key] = max(durations.get(d_key, 0), int(val))
-            elif isinstance(val, bool) and val:
-                durations[d_key] = True
 
         # 11. Criminal Syndicate Status (Cross-board wanted sync)
         ws = data.get("wanted_stars", 0)
-        if isinstance(ws, (int, float)) and ws > max_wanted_stars:
+        if _is_finite_number(ws) and ws > max_wanted_stars:
             max_wanted_stars = int(ws)
         bp = data.get("bounty_pool", 0.0) or data.get("bounty", 0.0)
-        if isinstance(bp, (int, float)) and bp > max_bounty:
+        if _is_finite_number(bp) and bp > max_bounty:
             max_bounty = float(bp)
         db_bal = data.get("dirty_balance", 0.0)
-        if isinstance(db_bal, (int, float)) and db_bal > max_dirty:
+        if _is_finite_number(db_bal) and db_bal > max_dirty:
             max_dirty = float(db_bal)
         w_up = data.get("wanted_updated_at", 0.0)
-        if isinstance(w_up, (int, float)) and w_up > max_wanted_updated_at:
+        if _is_finite_number(w_up) and w_up > max_wanted_updated_at:
             max_wanted_updated_at = float(w_up)
 
         # 10. Wardrobe items & equipped gear
@@ -403,8 +550,15 @@ def merge_user_active_items_rows(rows: list, board_id: str | None = None, user_i
                 wardrobe_items[k] = True
             elif k.endswith("_is_permanent") and v:
                 wardrobe_items[k] = True
-            elif k.endswith("_expires") and isinstance(v, (int, float)):
+            elif k.endswith("_expires") and _is_finite_number(v):
                 wardrobe_items[k] = max(wardrobe_items.get(k, 0), int(v))
+            elif k.endswith("_durability") and _is_finite_number(v):
+                if k in wardrobe_items and isinstance(wardrobe_items[k], (int, float)):
+                    wardrobe_items[k] = min(float(wardrobe_items[k]), float(v))
+                else:
+                    wardrobe_items[k] = float(v)
+            elif k.endswith("_broken") and v:
+                wardrobe_items[k] = True
             elif k.startswith("equipped_") and v:
                 if (board_id and b_id == board_id) or k not in equipped_gear:
                     equipped_gear[k] = v
@@ -446,7 +600,7 @@ def merge_user_active_items_rows(rows: list, board_id: str | None = None, user_i
     if all_recent_shifts:
         now_ts = time.time()
         result["recent_shifts"] = {
-            jid: sorted(list(set(ts for ts in tss if 0 <= now_ts - ts < 86400)))
+            jid: sorted(list(set(ts for ts in tss if _is_finite_number(ts) and 0 <= now_ts - ts < 86400)))
             for jid, tss in all_recent_shifts.items()
         }
     if merged_daily_quests:
@@ -680,15 +834,16 @@ async def accept_duel_logic(message: types.Message, challenger_id: int, board_id
                 if target_id and user_id != target_id:
                     reject_msg = f"⚔️ Этот персональный вызов брошен Анону [{get_anon_id(target_id)}]. Ты не можешь его принять!"
                 else:
+                    duel_board_id = duel.get("board_id", board_id) or "b"
                     amount = duel.get("amount", 0)
                     ch_escrowed = bool(duel.get("escrowed", False))
                     # Мут-гард для создателя дуэли: если его замутили пока вызов висел
-                    ch_shadow_muted = await check_db_shadow_muted(challenger_id, board_id, db=db)
-                    ch_public_muted = False if ch_shadow_muted else await check_user_is_muted(db, challenger_id, board_id)
+                    ch_shadow_muted = await check_db_shadow_muted(challenger_id, duel_board_id, db=db)
+                    ch_public_muted = False if ch_shadow_muted else await check_user_is_muted(db, challenger_id, duel_board_id)
                     if ch_shadow_muted or ch_public_muted:
                         if ch_escrowed:
                             async with db_transaction(db):
-                                await add_user_global_balance(db, challenger_id, board_id, amount)
+                                await add_user_global_balance(db, challenger_id, duel_board_id, amount)
                                 await record_user_transaction(db, challenger_id, amount, 'duel', 'Возврат ставки: создатель замучен')
                         _active_duels.pop(challenger_id, None)
                         reject_msg = (
@@ -705,7 +860,7 @@ async def accept_duel_logic(message: types.Message, challenger_id: int, board_id
                                     _active_duels.pop(challenger_id, None)
                                     reject_msg = f"⚔️ Вызывающий Анон [{get_anon_id(challenger_id)}] уже не потянет ставку — слился."
                                 else:
-                                    ok_c, _ = await deduct_user_global_balance(db, challenger_id, board_id, amount)
+                                    ok_c, _ = await deduct_user_global_balance(db, challenger_id, duel_board_id, amount)
                                     if not ok_c:
                                         _active_duels.pop(challenger_id, None)
                                         reject_msg = f"⚔️ Вызывающий Анон [{get_anon_id(challenger_id)}] уже не потянет ставку — слился."
@@ -718,13 +873,13 @@ async def accept_duel_logic(message: types.Message, challenger_id: int, board_id
                                 op_bal = await get_user_global_balance(db, user_id)
                                 if op_bal < amount:
                                     if not duel.get("escrowed") and ch_escrowed:
-                                        await add_user_global_balance(db, challenger_id, board_id, amount)
+                                        await add_user_global_balance(db, challenger_id, duel_board_id, amount)
                                     reject_msg = f"❌ У тебя недостаточно шекелей. Нужно {amount:,} ₪, у тебя {int(op_bal):,} ₪."
                                 else:
                                     ok_a, _ = await deduct_user_global_balance(db, user_id, board_id, amount)
                                     if not ok_a:
                                         if not duel.get("escrowed") and ch_escrowed:
-                                            await add_user_global_balance(db, challenger_id, board_id, amount)
+                                            await add_user_global_balance(db, challenger_id, duel_board_id, amount)
                                         reject_msg = f"❌ У тебя недостаточно шекелей. Нужно {amount:,} ₪."
                                     else:
                                         await record_user_transaction(db, user_id, -amount, 'duel', f'Ставка в дуэли против [{get_anon_id(challenger_id)}]')
@@ -735,25 +890,27 @@ async def accept_duel_logic(message: types.Message, challenger_id: int, board_id
 
                                         winner_id = random.choice([challenger_id, user_id])
                                         loser_id  = challenger_id if winner_id == user_id else user_id
+                                        winner_board_id = duel_board_id if winner_id == challenger_id else board_id
 
                                         # 5% Rake to Abu's Fund and payout to winner
                                         rake = max(1, int(amount * 0.05))
                                         net_win = amount - rake
                                         winner_payout = (amount * 2) - rake
 
-                                        await add_user_global_balance(db, winner_id, board_id, winner_payout)
+                                        await add_user_global_balance(db, winner_id, winner_board_id, winner_payout)
                                         await add_to_abu_fund(db, rake)
                                         await record_user_transaction(db, winner_id, winner_payout, 'duel', f'Победа в дуэли против [{get_anon_id(loser_id)}]')
 
                                         try:
-                                            w_items = await _get_user_active_items(db, winner_id, board_id)
+                                            w_items = await _get_user_active_items(db, winner_id, winner_board_id)
                                             from achievements_engine import check_and_unlock_achievement
                                             unlocked, ach_info = check_and_unlock_achievement(w_items, "ach_duel_win")
                                             if unlocked and ach_info:
-                                                await add_user_global_balance(db, winner_id, board_id, ach_info["reward_cash"])
+                                                await add_user_global_balance(db, winner_id, winner_board_id, ach_info["reward_cash"])
                                                 await record_user_transaction(db, winner_id, ach_info["reward_cash"], 'drop', f'Достижение: {ach_info["name"]}')
                                                 await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-                                                                 (json.dumps(w_items), winner_id, board_id))
+                                                                 (json.dumps(w_items), winner_id, winner_board_id))
+                                                await sync_cross_board_combat_state(db, winner_id, winner_board_id, w_items, keys=("achievements",))
                                         except Exception:
                                             pass
 
@@ -913,7 +1070,9 @@ async def accept_duel_logic(message: types.Message, challenger_id: int, board_id
 
 async def decline_duel_logic(message: types.Message, challenger_id: int, user_id: int | None = None) -> bool:
     if user_id is None:
-        user_id = message.from_user.id
+        user_id = getattr(getattr(message, "from_user", None), "id", None)
+    if not user_id:
+        return False
 
     broadcast_msgs = []
     async with classic_duel_lock:
@@ -922,7 +1081,7 @@ async def decline_duel_logic(message: types.Message, challenger_id: int, user_id
 
         duel = _active_duels.get(challenger_id, {})
         target_id = duel.get("target_id")
-        if target_id and user_id != target_id and user_id != challenger_id:
+        if user_id != challenger_id and (not target_id or user_id != target_id):
             return False
 
         broadcast_msgs = list(duel.get("broadcast_msgs", []))
@@ -1015,13 +1174,15 @@ async def handle_cyberchad_counter_action(message: types.Message, action: str, u
         try:
             async with db_transaction(db):
                 user_bal = await get_user_global_balance(db, user_id)
-                actual_fine = min(int(user_bal), fine)
-                if actual_fine > 0:
-                    await deduct_user_global_balance(db, user_id, board_id, actual_fine)
-                    await add_to_abu_fund(db, actual_fine)
-                    await record_user_transaction(db, user_id, -actual_fine, 'rob', 'Попытка ограбить Киберчеда (штраф за наглость)')
+                candidate_fine = max(0, min(int(user_bal), fine))
+                if candidate_fine > 0:
+                    ok_deduct, _ = await deduct_user_global_balance(db, user_id, board_id, candidate_fine)
+                    if ok_deduct:
+                        await add_to_abu_fund(db, candidate_fine)
+                        await record_user_transaction(db, user_id, -candidate_fine, 'rob', 'Попытка ограбить Киберчеда (штраф за наглость)')
+                        actual_fine = candidate_fine
         except Exception:
-            pass
+            actual_fine = 0
         await message.answer(
             "🔪 <b>ОГРАБЛЕНИЕ ПРОВАЛЕНО!</b>\n\n"
             "Киберчед перехватывает твой нож двумя пальцами, завязывает его в узел и выворачивает твои карманы одной рукой, пока жмёт сотку другой.\n\n"
@@ -1036,7 +1197,7 @@ async def handle_cyberchad_counter_action(message: types.Message, action: str, u
         try:
             async with db_transaction(db):
                 u_items = await _get_user_active_items(db, user_id, board_id)
-                u_items["shit_until"] = current_time + 3600
+                u_items["shit_until"] = max(int(_coerce_finite_ts(u_items.get("shit_until"))), current_time + 3600)
                 await db.execute("""
                     INSERT INTO Users (user_id, board_id, active_items)
                     VALUES (?, ?, ?)
@@ -1058,7 +1219,7 @@ async def handle_cyberchad_counter_action(message: types.Message, action: str, u
         try:
             async with db_transaction(db):
                 u_items = await _get_user_active_items(db, user_id, board_id)
-                u_items["vomit_until"] = current_time + 3600
+                u_items["vomit_until"] = max(int(_coerce_finite_ts(u_items.get("vomit_until"))), current_time + 3600)
                 await db.execute("""
                     INSERT INTO Users (user_id, board_id, active_items)
                     VALUES (?, ?, ?)
@@ -1080,7 +1241,7 @@ async def handle_cyberchad_counter_action(message: types.Message, action: str, u
         try:
             async with db_transaction(db):
                 u_items = await _get_user_active_items(db, user_id, board_id)
-                u_items["peppersprayed_until"] = current_time + 1800
+                u_items["peppersprayed_until"] = max(int(_coerce_finite_ts(u_items.get("peppersprayed_until"))), current_time + 1800)
                 await db.execute("""
                     INSERT INTO Users (user_id, board_id, active_items)
                     VALUES (?, ?, ?)
@@ -1351,7 +1512,7 @@ async def get_author_id_by_reply(msg: types.Message) -> int | None:
     except Exception:
         pass
 
-    if reply_user and reply_user.is_bot:
+    if reply_user and getattr(reply_user, "is_bot", None) is True and isinstance(getattr(msg.reply_to_message, "voice", None), types.Voice):
         return 0
 
     return None
@@ -2409,15 +2570,60 @@ async def resolve_target_user_id(db, target_str: str) -> int | None:
     return None
 
 
-def get_active_visual_debuff_count(items: dict, now: int) -> int:
+def get_active_visual_debuff_count(items: dict, now: int | float | None = None) -> int:
     """Returns number of active visual debuffs (shit, vomit, flags)."""
     if not isinstance(items, dict):
         return 0
+    cur = _resolve_now_ts(now)
     cnt = 0
-    if items.get("shit_until", 0) > now:
+    if _coerce_finite_ts(items.get("shit_until")) > cur:
         cnt += 1
-    if items.get("vomit_until", 0) > now:
+    if _coerce_finite_ts(items.get("vomit_until")) > cur:
         cnt += 1
-    if items.get("flag_ua_until", 0) > now or items.get("flag_ru_until", 0) > now:
+    if _coerce_finite_ts(items.get("flag_ua_until")) > cur or _coerce_finite_ts(items.get("flag_ru_until")) > cur:
         cnt += 1
     return cnt
+
+
+async def check_attacker_combat_debuffs(message, active_items: dict, now: int | float | None = None) -> bool:
+    """
+    Проверяет боевые дебаффы атакующего перед применением оружия:
+    - disarmed_until / foamed_until (обезоруживание пеной Огнетушителя ОБЭП)
+    - peppersprayed_until (ослепление перцовым баллончиком)
+    Если атакующий парализован — отправляет сообщение и возвращает True.
+    """
+    if not isinstance(active_items, dict):
+        return False
+    cur = _resolve_now_ts(now)
+
+    def _fmt_cd(until_ts: float) -> str:
+        rem = max(1, int(until_ts - cur))
+        m, s = divmod(rem, 60)
+        return f"{m}м {s}с" if m > 0 else f"{s}с"
+
+    disarmed_until = max(
+        _coerce_finite_ts(active_items.get("disarmed_until")),
+        _coerce_finite_ts(active_items.get("foamed_until")),
+    )
+    if disarmed_until > cur:
+        if message is not None and hasattr(message, "answer"):
+            await message.answer(
+                f"🧯 <b>ТЫ ОБЕЗОРУЖЕН ПЕНОЙ ОБЭП!</b>\n"
+                f"Руки и оружие залиты густой пеной — атаковать нельзя ещё <b>{_fmt_cd(disarmed_until)}</b>.\n"
+                f"<i>(Смыть можно Аминазином /cure или Огнетушителем /extinguish.)</i>",
+                parse_mode="HTML",
+            )
+        return True
+
+    pepper_until = _coerce_finite_ts(active_items.get("peppersprayed_until"))
+    if pepper_until > cur:
+        if message is not None and hasattr(message, "answer"):
+            await message.answer(
+                f"🧯 <b>ТЫ ОСЛЕПЛЁН ПЕРЦОВКОЙ!</b>\n"
+                f"Глаза залиты слезами и жгучим перцем — прицелиться нельзя ещё <b>{_fmt_cd(pepper_until)}</b>.\n"
+                f"<i>(Промыть глаза можно Аминазином /cure или Огнетушителем /extinguish.)</i>",
+                parse_mode="HTML",
+            )
+        return True
+
+    return False

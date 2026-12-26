@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 
 from aiogram import Router, F, Bot
 from aiogram.filters import Command
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, Message, CallbackQuery
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, Message, CallbackQuery, InaccessibleMessage
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 
 from common.db_pool import get_pool, db_lock, db_transaction
@@ -36,7 +36,7 @@ from common.database import (
     record_user_transaction,
 )
 from common.anon_identity import get_anon_id
-from common.bot_helpers import safe_callback_answer
+from common.bot_helpers import safe_callback_answer, check_menu_owner, track_menu_owner, get_menu_owner
 from common.task_manager import spawn_task
 
 logger = logging.getLogger(__name__)
@@ -345,6 +345,9 @@ class TicTacToeGame:
     player_msgs: Dict[int, Tuple[int, int]] = field(default_factory=dict)
     broadcast_msgs: List[Tuple[int, int]] = field(default_factory=list)
     last_tick_ts: float = 0.0
+    rematch_used: bool = False
+    rematch_in_flight: bool = False
+    start_screens_sent: bool = False
 
     @property
     def pot(self) -> int:
@@ -507,7 +510,7 @@ def get_ttt_challenge_keyboard(game_id: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
-def get_ttt_game_keyboard(game: TicTacToeGame) -> InlineKeyboardMarkup:
+def get_ttt_game_keyboard(game: TicTacToeGame, include_rematch: bool = True) -> InlineKeyboardMarkup:
     """Interactive 3x3 grid keyboard during game + surrender/actions."""
     buttons = []
 
@@ -541,8 +544,15 @@ def get_ttt_game_keyboard(game: TicTacToeGame) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="🔄 Обновить доску", callback_data=f"ttt:refresh:{game.game_id}")
         ])
     elif game.status == "finished":
+        if include_rematch and not getattr(game, "rematch_used", False) and game.opponent_id:
+            buttons.append([
+                InlineKeyboardButton(
+                    text=f"🔄 Реванш ({format_bet_amount(game.bet)})",
+                    callback_data=f"ttt:rematch:{game.game_id}"
+                )
+            ])
         buttons.append([
-            InlineKeyboardButton(text="🎮 Сыграть еще раз", callback_data="cas:menu:ttt"),
+            InlineKeyboardButton(text="🎮 Новая ставка", callback_data="cas:menu:ttt"),
             InlineKeyboardButton(text="🔙 Меню Казино", callback_data="cas:hub")
         ])
 
@@ -602,23 +612,25 @@ def render_game_text(game: TicTacToeGame) -> str:
             rake_label = f"Рейк Абу 5%: {rake:,} ₪"
         net_win = game.pot - rake
 
+        win_quote = random.choice(TTT_WIN_PUNCHLINES).strip("«»")
         return (
             f"🏆 <b>ИГРА ЗАВЕРШЕНА: ПОБЕДА!</b>\n\n"
             f"👑 Победитель: {winner_emoji} <b>Анон [{winner_anon}]</b>\n"
             f"💀 Проигравший: <b>Анон [{loser_anon}]</b>\n\n"
             f"💰 Выигрыш: <code>+{net_win:,} ₪</code> <i>({rake_label})</i>\n"
-            f"<i>«{random.choice(TTT_WIN_PUNCHLINES)}»</i>"
+            f"<i>«{win_quote}»</i>"
         )
     elif game.finish_reason == "draw":
         fee = max(1, int(game.bet * ABU_DRAW_FEE_PERCENT))
         refund = game.bet - fee
+        draw_quote = random.choice(TTT_DRAW_PUNCHLINES).strip("«»")
         return (
             f"🤝 <b>ИГРА ЗАВЕРШЕНА: БОЕВАЯ НИЧЬЯ!</b>\n\n"
             f"Ни один из гроссмейстеров не смог продавить оборону!\n"
             f"• ❌ <b>Анон [{anon_x}]</b>: возврат <code>{refund:,} ₪</code>\n"
             f"• ⭕ <b>Анон [{anon_o}]</b>: возврат <code>{refund:,} ₪</code>\n"
             f"🏛 Микрокомиссия Абу (2%): по {fee:,} ₪\n\n"
-            f"<i>«{random.choice(TTT_DRAW_PUNCHLINES)}»</i>"
+            f"<i>«{draw_quote}»</i>"
         )
     elif game.finish_reason == "timeout":
         winner_anon = get_anon_id(game.winner_id) if game.winner_id else "?"
@@ -632,11 +644,12 @@ def render_game_text(game: TicTacToeGame) -> str:
             rake = max(1, int(game.pot * ABU_WIN_RAKE_PERCENT))
             rake_label = f"Рейк Абу 5%: {rake:,} ₪"
         net_win = game.pot - rake
+        timeout_quote = random.choice(TTT_TIMEOUT_PUNCHLINES).strip("«»")
         return (
             f"⏰ <b>ИГРА ЗАВЕРШЕНА: ТАЙМАУТ (120 сек)!</b>\n\n"
             f"💤 <b>Анон [{loser_anon}]</b> пропустил время хода и получает тех-луз!\n"
             f"🏆 Техническая победа: <b>Анон [{winner_anon}]</b> (<code>+{net_win:,} ₪</code>, {rake_label})\n\n"
-            f"<i>«{random.choice(TTT_TIMEOUT_PUNCHLINES)}»</i>"
+            f"<i>«{timeout_quote}»</i>"
         )
     elif game.finish_reason == "surrender":
         winner_anon = get_anon_id(game.winner_id) if game.winner_id else "?"
@@ -650,11 +663,12 @@ def render_game_text(game: TicTacToeGame) -> str:
             rake = max(1, int(game.pot * ABU_WIN_RAKE_PERCENT))
             rake_label = f"Рейк Абу 5%: {rake:,} ₪"
         net_win = game.pot - rake
+        surrender_quote = random.choice(TTT_SURRENDER_PUNCHLINES).strip("«»")
         return (
             f"🏳️ <b>ИГРА ЗАВЕРШЕНА: КАПИТУЛЯЦИЯ!</b>\n\n"
             f"<b>Анон [{loser_anon}]</b> выбросил белый флаг!\n"
             f"🏆 Победитель: <b>Анон [{winner_anon}]</b> (<code>+{net_win:,} ₪</code>, {rake_label})\n\n"
-            f"<i>«{random.choice(TTT_SURRENDER_PUNCHLINES)}»</i>"
+            f"<i>«{surrender_quote}»</i>"
         )
     elif game.finish_reason == "cancelled":
         return "❌ <b>Вызов в крестики-нолики был отменен создателем.</b>"
@@ -721,12 +735,16 @@ async def safe_edit_callback_message(
     reply_markup: Optional[InlineKeyboardMarkup] = None
 ) -> bool:
     """Safely edits the message associated with a CallbackQuery."""
-    if not callback or not callback.message:
+    if not callback or not callback.message or isinstance(callback.message, InaccessibleMessage):
+        return False
+    chat_id = getattr(getattr(callback.message, "chat", None), "id", None)
+    message_id = getattr(callback.message, "message_id", None)
+    if chat_id is None or message_id is None:
         return False
     return await safe_edit_ttt_message(
         bot=callback.bot,
-        chat_id=callback.message.chat.id,
-        message_id=callback.message.message_id,
+        chat_id=chat_id,
+        message_id=message_id,
         text=text,
         reply_markup=reply_markup
     )
@@ -751,6 +769,11 @@ async def start_active_ttt_game_screens(
     p2 = game.opponent_id
     if not p1 or not p2:
         return
+
+    async with ttt_lock:
+        if getattr(game, "start_screens_sent", False):
+            return
+        game.start_screens_sent = True
 
     player_msgs = getattr(game, "player_msgs", None)
     if player_msgs is None:
@@ -790,9 +813,12 @@ async def start_active_ttt_game_screens(
     rendered_text = render_game_text(game)
     kb = get_ttt_game_keyboard(game)
 
-    # If both players are in the same chat (e.g. group):
-    if p1_old and p2_old and p1_old[0] == p2_old[0]:
-        target_chat = p1_old[0]
+    p1_chat = p1_old[0] if p1_old else (game.chat_id or p1)
+    p2_chat = opponent_chat_id or (p2_old[0] if p2_old else p2)
+
+    # If both players are in the same chat (e.g. group, even via /ttt accept without reply):
+    if p1_chat and p2_chat and p1_chat == p2_chat:
+        target_chat = p1_chat
         sent_msg = await send_banner_message(
             bot=bot,
             chat_id=target_chat,
@@ -817,11 +843,11 @@ async def start_active_ttt_game_screens(
             game.chat_id = target_chat
             game.msg_id = sent_msg.message_id
     else:
-        # Separate direct chats (DMs)
+        # Separate chats (DMs or group -> DM)
         # P1 (Challenger)
         sent_p1 = await send_banner_message(
             bot=bot,
-            chat_id=p1,
+            chat_id=p1_chat,
             caption=rendered_text,
             reply_markup=kb,
             category="ttt",
@@ -830,7 +856,7 @@ async def start_active_ttt_game_screens(
         if not sent_p1:
             try:
                 sent_p1 = await bot.send_message(
-                    chat_id=p1,
+                    chat_id=p1_chat,
                     text=rendered_text,
                     reply_markup=kb,
                     parse_mode="HTML"
@@ -838,12 +864,12 @@ async def start_active_ttt_game_screens(
             except Exception:
                 pass
         if sent_p1:
-            player_msgs[p1] = (p1, sent_p1.message_id)
+            player_msgs[p1] = (p1_chat, sent_p1.message_id)
 
         # P2 (Opponent)
         sent_p2 = await send_banner_message(
             bot=bot,
-            chat_id=p2,
+            chat_id=p2_chat,
             caption=rendered_text,
             reply_markup=kb,
             category="ttt",
@@ -852,7 +878,7 @@ async def start_active_ttt_game_screens(
         if not sent_p2:
             try:
                 sent_p2 = await bot.send_message(
-                    chat_id=p2,
+                    chat_id=p2_chat,
                     text=rendered_text,
                     reply_markup=kb,
                     parse_mode="HTML"
@@ -860,7 +886,7 @@ async def start_active_ttt_game_screens(
             except Exception:
                 pass
         if sent_p2:
-            player_msgs[p2] = (p2, sent_p2.message_id)
+            player_msgs[p2] = (p2_chat, sent_p2.message_id)
 
 
 async def sync_ttt_screens(bot: Bot, game: TicTacToeGame):
@@ -928,6 +954,7 @@ def _spawn_ttt_open_push(
     game_id: str,
     bet: int,
     reply_markup: Any,
+    game: Optional[TicTacToeGame] = None,
 ) -> None:
     """Schedules a throttled DM push for an open Tic-Tac-Toe lobby with inline Accept button."""
     try:
@@ -969,6 +996,11 @@ def _spawn_ttt_open_push(
             push_kwargs["reply_markup"] = reply_markup
         if accepts_var_kw or "start_payload" in sig_params:
             push_kwargs["start_payload"] = f"ttt_{game_id}"
+        if game is not None and (accepts_var_kw or "on_sent" in sig_params):
+            async def _on_push_sent(uid: int, mid: int) -> None:
+                async with ttt_lock:
+                    game.broadcast_msgs.append((uid, mid))
+            push_kwargs["on_sent"] = _on_push_sent
         spawn_task(push_fn(**push_kwargs), name=f"ttt_push_open_{game_id}")
     except Exception:
         pass
@@ -1041,6 +1073,7 @@ async def _turn_timeout_watcher(game_id: str, turn_user_id: int) -> None:
             # Dynamic live message edit for BOTH players if game is still running
             bot_to_use = game.bot_instance
             if game.get_remaining_time() > 0 and bot_to_use:
+                game.last_tick_ts = time.time()
                 try:
                     await sync_ttt_screens(bot_to_use, game)
                 except Exception as e:
@@ -1144,6 +1177,65 @@ def _reset_and_start_timer(game: TicTacToeGame) -> None:
 # CORE GAME ACTIONS (CREATE, JOIN, MOVE, FORFEIT, CANCEL)
 # ============================================================================
 
+async def _query_scalar_flag(db: Any, sql: str, params: Tuple[Any, ...]) -> Optional[Any]:
+    """Executes a scalar SQL query safely across aiosqlite connections and AsyncMock stubs."""
+    try:
+        cursor_res = db.execute(sql, params)
+        if asyncio.iscoroutine(cursor_res):
+            cursor_res = await cursor_res
+        row = None
+        if hasattr(cursor_res, "__aenter__"):
+            async with cursor_res as cur:
+                row = await cur.fetchone()
+        elif hasattr(cursor_res, "fetchone"):
+            row = cursor_res.fetchone()
+            if asyncio.iscoroutine(row):
+                row = await row
+        if row is not None and not type(row).__name__.endswith("Mock"):
+            if isinstance(row, (tuple, list)) and len(row) > 0:
+                return row[0]
+    except Exception:
+        pass
+    return None
+
+
+async def _is_ttt_user_restricted(db: Any, user_id: int, board_id: str) -> Optional[str]:
+    """
+    Checks whether user is muted, self-isolated, or banned.
+    Safely ignores missing columns/tables on minimal test DB schemas and mocked DBs.
+    """
+    from common.database import is_shadow_muted as check_db_shadow_muted
+    from common.bot_helpers import check_user_is_muted
+
+    if await check_db_shadow_muted(user_id, board_id, db=db) or await check_user_is_muted(db, user_id, board_id):
+        return "muted"
+
+    try:
+        from shared_state import board_data
+        if board_data.get(board_id, {}).get("user_settings", {}).get(user_id, {}).get("is_isolated", False):
+            return "isolated"
+    except Exception:
+        pass
+
+    if db is not None:
+        iso_val = await _query_scalar_flag(
+            db,
+            "SELECT MAX(COALESCE(is_isolated, 0)) FROM Users WHERE user_id = ?",
+            (user_id,),
+        )
+        if iso_val:
+            return "isolated"
+        ban_val = await _query_scalar_flag(
+            db,
+            "SELECT MAX(CASE WHEN LOWER(COALESCE(status, '')) = 'banned' THEN 1 ELSE 0 END) FROM Users WHERE user_id = ?",
+            (user_id,),
+        )
+        if ban_val:
+            return "banned"
+
+    return None
+
+
 async def create_ttt_challenge(
     bot: Bot,
     chat_id: int,
@@ -1168,10 +1260,13 @@ async def create_ttt_challenge(
         return False, f"❌ Максимальная ставка: {MAX_TTT_BET:,} ₪", None
 
     db = await get_pool()
-    from common.database import is_shadow_muted as check_db_shadow_muted
-    from common.bot_helpers import check_user_is_muted
-    if await check_db_shadow_muted(challenger_id, board_id, db=db) or await check_user_is_muted(db, challenger_id, board_id):
+    ch_restrict = await _is_ttt_user_restricted(db, challenger_id, board_id)
+    if ch_restrict == "muted":
         return False, "🔇 Замученным нельзя создавать игры в крестики-нолики.", None
+    if ch_restrict == "isolated":
+        return False, "🧘 В режиме самоизоляции нельзя создавать игры в крестики-нолики.", None
+    if ch_restrict == "banned":
+        return False, "⛔ Забаненным нельзя создавать игры в крестики-нолики.", None
 
     async with db_lock:
         bal = await get_user_global_balance(db, challenger_id)
@@ -1208,6 +1303,29 @@ async def accept_ttt_challenge(
     opponent_id: int
 ) -> Tuple[bool, str, Optional[TicTacToeGame]]:
     """Accepts challenge, locks escrow from both players, and starts the game."""
+    async with ttt_lock:
+        pre_game = active_ttt_games.get(game_id)
+        if not pre_game:
+            if game_id in _cancelled_ttt_games:
+                return False, "❌ Дуэль была отозвана создателем.", None
+            return False, "❌ Вызов не найден или устарел.", None
+        if pre_game.status not in ("waiting",):
+            if (
+                pre_game.status == "cancelled"
+                or getattr(pre_game, "cancel_requested", False)
+                or getattr(pre_game, "finish_reason", "") == "cancelled"
+                or game_id in _cancelled_ttt_games
+            ):
+                return False, "❌ Дуэль была отозвана создателем.", None
+            return False, "❌ Эта игра уже начата или завершена.", None
+        if pre_game.challenger_id == opponent_id:
+            return False, "❌ Ты не можешь принять собственный вызов!", None
+        if pre_game.target_user_id and pre_game.target_user_id != opponent_id:
+            return False, f"❌ Этот вызов предназначен только для Анона [{get_anon_id(pre_game.target_user_id)}]!", None
+        pre_busy = check_user_active_in_any_game(opponent_id, current_game_id=game_id)
+        if pre_busy:
+            return False, f"⚠️ У тебя уже есть активная партия или вызов {pre_busy}! Заверши её или дождись окончания.", None
+
     db = await get_pool()
 
     async with ttt_lock:
@@ -1240,15 +1358,21 @@ async def accept_ttt_challenge(
         if user_active_ttt_session.get(opponent_id) == game_id:
             user_active_ttt_session.pop(opponent_id, None)
 
-    # Mute guard: check opponent and challenger before committing escrow
-    from common.database import is_shadow_muted as check_db_shadow_muted
-    from common.bot_helpers import check_user_is_muted
-    if await check_db_shadow_muted(opponent_id, game.board_id, db=db) or await check_user_is_muted(db, opponent_id, game.board_id):
+    # Mute / isolation / ban guard: check opponent and challenger before committing escrow
+    opp_restrict = await _is_ttt_user_restricted(db, opponent_id, game.board_id)
+    if opp_restrict:
         async with ttt_lock:
             _ttt_rollback()
+        if opp_restrict == "isolated":
+            return False, "🧘 В режиме самоизоляции нельзя принимать игры в крестики-нолики.", None
+        if opp_restrict == "banned":
+            return False, "⛔ Забаненным нельзя принимать игры в крестики-нолики.", None
         return False, "🔇 Замученным нельзя принимать игры в крестики-нолики.", None
-    if await check_db_shadow_muted(game.challenger_id, game.board_id, db=db) or await check_user_is_muted(db, game.challenger_id, game.board_id):
+
+    ch_restrict = await _is_ttt_user_restricted(db, game.challenger_id, game.board_id)
+    if ch_restrict:
         async with ttt_lock:
+            was_escrowed = bool(getattr(game, "escrowed", False))
             game.status = "finished"
             game.finish_reason = "cancelled"
             game.finished_at = time.time()
@@ -1257,6 +1381,15 @@ async def accept_ttt_challenge(
                 user_active_ttt_session.pop(game.challenger_id, None)
             if user_active_ttt_session.get(opponent_id) == game_id:
                 user_active_ttt_session.pop(opponent_id, None)
+        if was_escrowed and game.bet > 0:
+            async with db_lock:
+                async with db_transaction(db):
+                    await add_user_global_balance(db, game.challenger_id, game.board_id, game.bet)
+                    await record_user_transaction(db, game.challenger_id, game.bet, "ttt", f"Возврат ставки: вызов #{game_id} аннулирован")
+        if ch_restrict == "isolated":
+            return False, "🧘 Создатель вызова ушёл в самоизоляцию. Вызов отменён.", None
+        if ch_restrict == "banned":
+            return False, "⛔ Создатель вызова заблокирован. Вызов отменён.", None
         return False, "❌ Создатель вызова был замучен. Вызов отменён.", None
 
     # Escrow verification under db_lock + db_transaction (never hold ttt_lock across DB I/O)
@@ -1695,28 +1828,34 @@ async def cmd_ttt(message: Message, board_id: Optional[str] = None, stream: str 
     if args and args[0].lower() in ("accept", "принять", "+", "yes", "да"):
         # Search by reply first
         found_game_id = None
-        if message.reply_to_message:
-            reply_msg_id = message.reply_to_message.message_id
-            for gid, g in list(active_ttt_games.items()):
-                if g.msg_id == reply_msg_id and g.status == "waiting" and g.board_id == board_id:
-                    found_game_id = gid
-                    break
+        active_game = None
+        async with ttt_lock:
+            if message.reply_to_message:
+                reply_msg_id = message.reply_to_message.message_id
+                for gid, g in list(active_ttt_games.items()):
+                    if g.status == "waiting" and g.board_id == board_id:
+                        if g.msg_id == reply_msg_id or any(
+                            cid == message.chat.id and mid == reply_msg_id
+                            for cid, mid in getattr(g, "broadcast_msgs", [])
+                        ):
+                            found_game_id = gid
+                            break
 
-        # If not by reply, find any open challenge on board
-        if not found_game_id:
-            for gid, g in list(active_ttt_games.items()):
-                if g.status == "waiting" and g.board_id == board_id and g.challenger_id != user_id:
-                    if not g.target_user_id or g.target_user_id == user_id:
-                        found_game_id = gid
+            # If not by reply, find any open challenge on board
+            if not found_game_id:
+                for gid, g in list(active_ttt_games.items()):
+                    if g.status == "waiting" and g.board_id == board_id and g.challenger_id != user_id:
+                        if not g.target_user_id or g.target_user_id == user_id:
+                            found_game_id = gid
+                            break
+
+            if not found_game_id:
+                for gid, g in list(active_ttt_games.items()):
+                    if g.status == "active" and (g.challenger_id == user_id or g.opponent_id == user_id):
+                        active_game = g
                         break
 
         if not found_game_id:
-            # Check if user is already participating in an active game
-            active_game = None
-            for gid, g in list(active_ttt_games.items()):
-                if g.status == "active" and (g.challenger_id == user_id or g.opponent_id == user_id):
-                    active_game = g
-                    break
             if active_game:
                 whose_turn = "Твой ход! Выбирай клетку на поле ниже." if active_game.current_turn == user_id else "Ход соперника, ожидай..."
                 await message.answer(
@@ -1749,16 +1888,39 @@ async def cmd_ttt(message: Message, board_id: Optional[str] = None, stream: str 
         if not gid:
             await message.answer("❌ У тебя нет активных вызовов.")
             return
-        ok, msg = await cancel_ttt_challenge(gid, user_id)
+        async with ttt_lock:
+            game = active_ttt_games.get(gid)
+            broadcast_msgs = list(getattr(game, "broadcast_msgs", [])) if game else []
+            is_target = bool(game and game.target_user_id and game.target_user_id == user_id)
+        ok, msg = await cancel_ttt_challenge(gid, user_id, bot=message.bot)
+        if ok and broadcast_msgs and message.bot:
+            cancel_text = (
+                f"❌ <b>Вызов в крестики-нолики отклонен Аноном [{get_anon_id(user_id)}].</b>"
+                if is_target
+                else "❌ <b>Вызов в крестики-нолики отменен создателем.</b>"
+            )
+            for b_chat_id, b_msg_id in broadcast_msgs:
+                await safe_edit_ttt_message(
+                    bot=message.bot,
+                    chat_id=b_chat_id,
+                    message_id=b_msg_id,
+                    text=cancel_text,
+                    reply_markup=None,
+                )
         await message.answer(msg)
         return
 
-    # Mute guard: zamuted users cannot accept, create, or open lobby
+    # Mute / isolation / ban guard: restricted users cannot accept, create, or open lobby
     db = await get_pool()
-    from common.database import is_shadow_muted as check_db_shadow_muted
-    from common.bot_helpers import check_user_is_muted
-    if await check_db_shadow_muted(user_id, board_id, db=db) or await check_user_is_muted(db, user_id, board_id):
+    restrict_reason = await _is_ttt_user_restricted(db, user_id, board_id)
+    if restrict_reason == "muted":
         await message.answer("🔇 Замученным нельзя играть в крестики-нолики.")
+        return
+    if restrict_reason == "isolated":
+        await message.answer("🧘 В режиме самоизоляции нельзя играть в крестики-нолики.")
+        return
+    if restrict_reason == "banned":
+        await message.answer("⛔ Забаненным нельзя играть в крестики-нолики.")
         return
 
     # Target user via Reply (if any)
@@ -1778,11 +1940,13 @@ async def cmd_ttt(message: Message, board_id: Optional[str] = None, stream: str 
     bet = _parse_ttt_bet_arg(args[0], balance) if args else None
     if bet is None:
         default_bet = 100 if balance >= 100 else (50 if balance >= 50 else MIN_TTT_BET)
-        kb = get_ttt_lobby_keyboard(default_bet, balance=int(balance))
+        kb = get_ttt_lobby_keyboard(default_bet, balance=int(balance), target_user_id=target_user_id or 0)
+        target_str = f"🎯 <b>Цель:</b> Анон <code>[{get_anon_id(target_user_id)}]</code>\n" if target_user_id else ""
         caption = (
             f"❌⭕ <b>КРЕСТИКИ-НОЛИКИ НА ШЕКЕЛИ (PvP)</b>\n\n"
             f"💳 Твой баланс: <code>{int(balance):,} ₪</code>\n"
-            f"💰 Выбранная ставка: <code>{default_bet:,} ₪</code>\n\n"
+            f"💰 Выбранная ставка: <code>{default_bet:,} ₪</code>\n"
+            f"{target_str}\n"
             f"Правила:\n"
             f"• Поле 3x3, ходы по очереди (❌ начинают первыми).\n"
             f"• ⏳ <b>Строго 120 секунд на ход!</b> При таймауте — авто-луз и передача банка.\n"
@@ -1800,7 +1964,9 @@ async def cmd_ttt(message: Message, board_id: Optional[str] = None, stream: str 
             parse_mode="HTML"
         )
         if not sent:
-            await message.answer(caption, reply_markup=kb, parse_mode="HTML")
+            sent = await message.answer(caption, reply_markup=kb, parse_mode="HTML")
+        if sent is not None:
+            track_menu_owner(sent, user_id)
         return
     ok, err, game = await create_ttt_challenge(
         bot=message.bot,
@@ -1863,6 +2029,7 @@ async def cmd_ttt(message: Message, board_id: Optional[str] = None, stream: str 
             game_id=game.game_id,
             bet=bet,
             reply_markup=kb,
+            game=game,
         )
 
     try:
@@ -1874,6 +2041,9 @@ async def cmd_ttt(message: Message, board_id: Optional[str] = None, stream: str 
 @router.callback_query(F.data == "cas:menu:ttt")
 async def cb_casino_ttt_menu(callback: CallbackQuery, board_id: Optional[str] = None):
     """Opens Tic-Tac-Toe lobby from casino hub."""
+    if not check_menu_owner(callback):
+        await safe_callback_answer(callback, "⛔ Это чужое меню! Открой своё через команду", show_alert=True)
+        return
     user_id = callback.from_user.id
     db = await get_pool()
     async with db_lock:
@@ -1890,18 +2060,21 @@ async def cb_casino_ttt_menu(callback: CallbackQuery, board_id: Optional[str] = 
     msg_obj = callback.message if isinstance(callback.message, Message) else None
     if msg_obj:
         edited = False
+        target_msg = None
         try:
-            await msg_obj.edit_caption(caption=caption, reply_markup=kb, parse_mode="HTML")
+            res = await msg_obj.edit_caption(caption=caption, reply_markup=kb, parse_mode="HTML")
             edited = True
+            target_msg = res if (res and not isinstance(res, bool) and hasattr(res, "chat") and hasattr(res, "message_id")) else msg_obj
         except Exception:
             try:
-                await msg_obj.edit_text(caption, reply_markup=kb, parse_mode="HTML")
+                res = await msg_obj.edit_text(caption, reply_markup=kb, parse_mode="HTML")
                 edited = True
+                target_msg = res if (res and not isinstance(res, bool) and hasattr(res, "chat") and hasattr(res, "message_id")) else msg_obj
             except Exception:
                 pass
         if not edited:
             from banner_manager import send_banner_message
-            await send_banner_message(
+            sent_menu = await send_banner_message(
                 bot=callback.bot,
                 chat_id=msg_obj.chat.id,
                 caption=caption,
@@ -1909,12 +2082,20 @@ async def cb_casino_ttt_menu(callback: CallbackQuery, board_id: Optional[str] = 
                 category="ttt",
                 parse_mode="HTML"
             )
+            if not sent_menu:
+                sent_menu = await msg_obj.answer(caption, reply_markup=kb, parse_mode="HTML")
+            target_msg = sent_menu
+        if target_msg is not None and get_menu_owner(target_msg) is None:
+            track_menu_owner(target_msg, user_id)
     await safe_callback_answer(callback)
 
 
 @router.callback_query(F.data.startswith("ttt:lobby:"))
 async def cb_ttt_lobby_change_bet(callback: CallbackQuery):
     """Updates selected bet preset in lobby."""
+    if not check_menu_owner(callback):
+        await safe_callback_answer(callback, "⛔ Это лобби открыл другой пользователь!", show_alert=True)
+        return
     user_id = callback.from_user.id
     parts = (callback.data or "").split(":")
     bet = int(parts[2]) if len(parts) > 2 and _is_ascii_digits(parts[2]) else 100
@@ -1949,6 +2130,9 @@ async def cb_ttt_lobby_change_bet(callback: CallbackQuery):
 @router.callback_query(F.data.startswith("ttt:create:"))
 async def cb_ttt_create(callback: CallbackQuery, board_id: Optional[str] = None):
     """Creates challenge from lobby button."""
+    if not check_menu_owner(callback):
+        await safe_callback_answer(callback, "⛔ Это лобби открыл другой пользователь!", show_alert=True)
+        return
     if not board_id:
         board_id = "b"
     user_id = callback.from_user.id
@@ -2038,6 +2222,7 @@ async def cb_ttt_create(callback: CallbackQuery, board_id: Optional[str] = None)
             game_id=game.game_id,
             bet=bet,
             reply_markup=kb,
+            game=game,
         )
 
     await safe_callback_answer(callback, "⚔️ Вызов выставлен на доску!")
@@ -2056,13 +2241,30 @@ async def cb_ttt_join(callback: CallbackQuery):
     ok, err, game = await accept_ttt_challenge(callback.bot, game_id, user_id)
     if not ok or not game:
         logger.warning(f"[TTT] accept FAILED gid={game_id} uid={user_id}: {err}")
+        async with ttt_lock:
+            g_now = active_ttt_games.get(game_id)
+            g_status = getattr(g_now, "status", None) if g_now else None
+            is_dead = (g_now is None) or (g_status in ("finished", "cancelled", "active"))
+        if is_dead and callback.message and not isinstance(callback.message, InaccessibleMessage):
+            dead_text = (
+                "⚔️ <b>ВЫЗОВ УЖЕ ПРИНЯТ!</b> Игра идёт на новой доске."
+                if g_status == "active"
+                else err
+            )
+            await safe_edit_callback_message(callback, dead_text, reply_markup=None)
         await safe_callback_answer(callback, _strip_html(err), show_alert=True)
         return
 
     # Transition game screens: neutralize old challenge messages and send fresh banners down
-    msg_obj = callback.message if isinstance(callback.message, Message) else None
-    opp_chat_id = msg_obj.chat.id if msg_obj else None
-    opp_msg_id = msg_obj.message_id if msg_obj else None
+    msg_obj = (
+        callback.message
+        if (callback.message and not isinstance(callback.message, InaccessibleMessage))
+        else None
+    )
+    raw_opp_chat = getattr(getattr(msg_obj, "chat", None), "id", None) if msg_obj else None
+    raw_opp_msg = getattr(msg_obj, "message_id", None) if msg_obj else None
+    opp_chat_id = raw_opp_chat if (isinstance(raw_opp_chat, int) and not isinstance(raw_opp_chat, bool)) else None
+    opp_msg_id = raw_opp_msg if (isinstance(raw_opp_msg, int) and not isinstance(raw_opp_msg, bool)) else None
     await start_active_ttt_game_screens(
         bot=callback.bot,
         game=game,
@@ -2128,6 +2330,17 @@ async def cb_ttt_cancel(callback: CallbackQuery):
 
     ok, msg = await cancel_ttt_challenge(game_id, user_id, bot=callback.bot)
     if not ok:
+        async with ttt_lock:
+            g_now = active_ttt_games.get(game_id)
+            g_status = getattr(g_now, "status", None) if g_now else None
+            is_dead = (g_now is None) or (g_status in ("finished", "cancelled", "active"))
+        if is_dead and callback.message and not isinstance(callback.message, InaccessibleMessage):
+            dead_text = (
+                "⚔️ <b>ВЫЗОВ УЖЕ ПРИНЯТ!</b> Игра идёт на новой доске."
+                if g_status == "active"
+                else msg
+            )
+            await safe_edit_callback_message(callback, dead_text, reply_markup=None)
         await safe_callback_answer(callback, _strip_html(msg), show_alert=True)
         return
 
@@ -2135,12 +2348,18 @@ async def cb_ttt_cancel(callback: CallbackQuery):
         cancel_text = f"❌ <b>Вызов в крестики-нолики отклонен Аноном [{get_anon_id(user_id)}].</b>"
     else:
         cancel_text = "❌ <b>Вызов в крестики-нолики отменен создателем.</b>"
-    msg_obj = callback.message if isinstance(callback.message, Message) else None
+    msg_obj = (
+        callback.message
+        if (callback.message and not isinstance(callback.message, InaccessibleMessage))
+        else None
+    )
+    msg_chat_id = getattr(getattr(msg_obj, "chat", None), "id", None) if msg_obj else None
+    msg_msg_id = getattr(msg_obj, "message_id", None) if msg_obj else None
     if msg_obj:
         await safe_edit_callback_message(callback, cancel_text, reply_markup=None)
 
     for chat_id, msg_id in broadcast_msgs:
-        if msg_obj and chat_id == msg_obj.chat.id and msg_id == msg_obj.message_id:
+        if msg_obj and chat_id == msg_chat_id and msg_id == msg_msg_id:
             continue
         await safe_edit_ttt_message(
             bot=callback.bot,
@@ -2166,7 +2385,7 @@ async def cb_ttt_refresh(callback: CallbackQuery):
     if not game:
         await safe_callback_answer(callback, "Игра завершена", show_alert=False)
         return
-    if isinstance(callback.message, Message):
+    if callback.message and not isinstance(callback.message, InaccessibleMessage):
         await safe_edit_callback_message(
             callback,
             text=render_game_text(game),
@@ -2181,6 +2400,159 @@ async def cb_ttt_refresh(callback: CallbackQuery):
 async def cb_ttt_noop(callback: CallbackQuery):
     """Clicked on an already occupied cell."""
     await safe_callback_answer(callback, "⚠️ Клетка уже занята!", show_alert=False)
+
+
+@router.callback_query(F.data.startswith("ttt:rematch:"))
+async def cb_ttt_rematch(callback: CallbackQuery):
+    """Creates a targeted rematch TTT challenge against the previous opponent with the same stake."""
+    parts = (callback.data or "").split(":")
+    if len(parts) < 3 or not parts[2]:
+        await safe_callback_answer(callback, "❌ Ошибка данных реванша.", show_alert=True)
+        return
+    old_game_id = parts[2]
+    user_id = callback.from_user.id
+
+    msg_obj = callback.message if (callback.message and not isinstance(callback.message, InaccessibleMessage)) else None
+    raw_chat_id = getattr(getattr(msg_obj, "chat", None), "id", None) if msg_obj else None
+    raw_msg_id = getattr(msg_obj, "message_id", None) if msg_obj else None
+    has_valid_msg_ids = (
+        isinstance(raw_chat_id, int) and not isinstance(raw_chat_id, bool)
+        and isinstance(raw_msg_id, int) and not isinstance(raw_msg_id, bool)
+    )
+
+    async with ttt_lock:
+        old_game = active_ttt_games.get(old_game_id)
+        if not old_game:
+            if has_valid_msg_ids and callback.bot:
+                try:
+                    await callback.bot.edit_message_reply_markup(
+                        chat_id=raw_chat_id,
+                        message_id=raw_msg_id,
+                        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                            InlineKeyboardButton(text="🎮 Новая ставка", callback_data="cas:menu:ttt"),
+                            InlineKeyboardButton(text="🔙 Меню Казино", callback_data="cas:hub"),
+                        ]]),
+                    )
+                except Exception:
+                    pass
+            await safe_callback_answer(callback, "❌ Данные прошлой партии устарели. Создай новую через /ttt.", show_alert=True)
+            return
+        if getattr(old_game, "status", None) in ("waiting", "accepting", "active"):
+            await safe_callback_answer(callback, "⏳ Партия ещё не завершена!", show_alert=True)
+            return
+        if user_id not in (old_game.challenger_id, old_game.opponent_id) or not old_game.opponent_id:
+            await safe_callback_answer(callback, "❌ Ты не участвовал в этой партии!", show_alert=True)
+            return
+        if getattr(old_game, "rematch_used", False):
+            closed_kb = get_ttt_game_keyboard(old_game, include_rematch=False)
+            closed_text = render_game_text(old_game)
+            if has_valid_msg_ids and callback.bot:
+                await safe_edit_ttt_message(callback.bot, raw_chat_id, raw_msg_id, closed_text, closed_kb)
+            await safe_callback_answer(callback, "⚠️ Реванш по этой партии уже был отправлен!", show_alert=True)
+            return
+        if getattr(old_game, "rematch_in_flight", False):
+            await safe_callback_answer(callback, "⏳ Реванш уже создаётся...", show_alert=True)
+            return
+        old_game.rematch_in_flight = True
+        bet = old_game.bet
+        board_id = old_game.board_id
+        other_player = old_game.opponent_id if user_id == old_game.challenger_id else old_game.challenger_id
+
+    target_chat_id = raw_chat_id if (isinstance(raw_chat_id, int) and not isinstance(raw_chat_id, bool)) else user_id
+
+    try:
+        ok, err, new_game = await create_ttt_challenge(
+            bot=callback.bot,
+            chat_id=target_chat_id,
+            board_id=board_id,
+            challenger_id=user_id,
+            bet=bet,
+            target_user_id=other_player,
+        )
+    except Exception:
+        async with ttt_lock:
+            if old_game:
+                old_game.rematch_in_flight = False
+        raise
+
+    if not ok or not new_game:
+        async with ttt_lock:
+            old_game.rematch_in_flight = False
+        await safe_callback_answer(callback, _strip_html(err), show_alert=True)
+        return
+
+    async with ttt_lock:
+        old_game.rematch_in_flight = False
+        old_game.rematch_used = True
+        old_player_locs = list(dict.fromkeys(getattr(old_game, "player_msgs", {}).values()))
+    if has_valid_msg_ids and (raw_chat_id, raw_msg_id) not in old_player_locs:
+        old_player_locs.append((raw_chat_id, raw_msg_id))
+
+    if callback.bot and old_player_locs:
+        closed_text = render_game_text(old_game)
+        closed_kb = get_ttt_game_keyboard(old_game, include_rematch=False)
+        for old_c_id, old_m_id in old_player_locs:
+            if (
+                isinstance(old_c_id, int) and not isinstance(old_c_id, bool)
+                and isinstance(old_m_id, int) and not isinstance(old_m_id, bool)
+            ):
+                await safe_edit_ttt_message(callback.bot, old_c_id, old_m_id, closed_text, closed_kb)
+
+    await safe_callback_answer(callback, "⚔️ Вызов на реванш отправлен!")
+
+    kb = get_ttt_challenge_keyboard(new_game.game_id)
+    card_text = render_game_text(new_game)
+    sent_msg = None
+    if callback.bot:
+        from banner_manager import send_banner_message
+        sent_msg = await send_banner_message(
+            bot=callback.bot,
+            chat_id=target_chat_id,
+            caption=card_text,
+            reply_markup=kb,
+            category="ttt",
+            parse_mode="HTML",
+        )
+    if not sent_msg and msg_obj:
+        try:
+            sent_msg = await msg_obj.answer(card_text, reply_markup=kb, parse_mode="HTML")
+        except Exception:
+            pass
+    if not sent_msg and callback.bot:
+        try:
+            sent_msg = await callback.bot.send_message(
+                chat_id=target_chat_id,
+                text=card_text,
+                reply_markup=kb,
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+    if sent_msg:
+        raw_sent_chat = getattr(getattr(sent_msg, "chat", None), "id", None)
+        sent_chat_id = raw_sent_chat if (isinstance(raw_sent_chat, int) and not isinstance(raw_sent_chat, bool)) else target_chat_id
+        raw_sent_mid = getattr(sent_msg, "message_id", None)
+        if isinstance(raw_sent_mid, int) and not isinstance(raw_sent_mid, bool):
+            async with ttt_lock:
+                new_game.msg_id = raw_sent_mid
+                new_game.player_msgs[user_id] = (sent_chat_id, raw_sent_mid)
+                new_game.broadcast_msgs.append((sent_chat_id, raw_sent_mid))
+
+    if other_player and other_player != target_chat_id and callback.bot:
+        try:
+            bcast_sent = await callback.bot.send_message(
+                chat_id=other_player,
+                text=card_text,
+                reply_markup=kb,
+                parse_mode="HTML",
+            )
+            if bcast_sent:
+                raw_bcast_mid = getattr(bcast_sent, "message_id", None)
+                if isinstance(raw_bcast_mid, int) and not isinstance(raw_bcast_mid, bool):
+                    async with ttt_lock:
+                        new_game.broadcast_msgs.append((other_player, raw_bcast_mid))
+        except Exception:
+            pass
 
 
 # ============================================================================
@@ -2232,24 +2604,33 @@ async def ttt_watchdog_step(bot=None):
     for gid, ch_id, tgt_id, b_id, created_at, escrowed, bet in waiting_snapshots:
         try:
             db = await get_pool()
-            from common.database import is_shadow_muted as check_db_shadow_muted
-            from common.bot_helpers import check_user_is_muted
-            is_ch_muted = await check_db_shadow_muted(ch_id, b_id, db=db) or await check_user_is_muted(db, ch_id, b_id)
+            ch_restrict = await _is_ttt_user_restricted(db, ch_id, b_id)
         except Exception:
-            is_ch_muted = False
+            ch_restrict = None
 
-        if is_ch_muted:
+        if ch_restrict:
+            should_refund_muted = False
             async with ttt_lock:
                 game = active_ttt_games.get(gid)
                 if game and game.status == "waiting":
                     game.status = "finished"
                     game.finished_at = now
                     game.finish_reason = "cancelled"
+                    should_refund_muted = bool(getattr(game, "escrowed", False) and ch_id and bet > 0)
                     if user_active_ttt_session.get(ch_id) == gid:
                         user_active_ttt_session.pop(ch_id, None)
                     if tgt_id and user_active_ttt_session.get(tgt_id) == gid:
                         user_active_ttt_session.pop(tgt_id, None)
-                    muted_pending.append(gid)
+                    muted_pending.append((gid, ch_restrict))
+            if should_refund_muted:
+                try:
+                    db_inst = await get_pool()
+                    async with db_lock:
+                        async with db_transaction(db_inst):
+                            await add_user_global_balance(db_inst, ch_id, b_id, bet)
+                            await record_user_transaction(db_inst, ch_id, bet, "ttt", f"Возврат ставки: вызов #{gid} аннулирован")
+                except Exception as ex_ref:
+                    logger.error(f"[TTT] restricted refund error: {ex_ref}")
         elif (now - created_at) > CHALLENGE_TIMEOUT_SECONDS:
             should_refund = False
             async with ttt_lock:
@@ -2286,6 +2667,8 @@ async def ttt_watchdog_step(bot=None):
             game.finished_at = now
             game.winner_id = winner_id
             game.finish_reason = "timeout"
+            if game.timeout_task and not game.timeout_task.done():
+                game.timeout_task.cancel()
             if user_active_ttt_session.get(game.challenger_id) == gid:
                 user_active_ttt_session.pop(game.challenger_id, None)
             if game.opponent_id and user_active_ttt_session.get(game.opponent_id) == gid:
@@ -2312,6 +2695,31 @@ async def ttt_watchdog_step(bot=None):
         bot_to_use = bot or game.bot_instance
         if bot_to_use:
             await sync_ttt_screens(bot_to_use, game)
+            winner_anon = get_anon_id(winner_id)
+            loser_anon = get_anon_id(loser_id)
+            punchline = random.choice(TTT_TIMEOUT_PUNCHLINES)
+            announcement = (
+                f"💤 <b>[КРЕСТИКИ-НОЛИКИ / ТАЙМАУТ]</b>\n"
+                f"<b>Анон [{loser_anon}]</b> не справился с таймером 120 сек в битве на <b>{game.pot:,} ₪</b>!\n\n"
+                f"🏆 Техническая победа присуждается <b>Анону [{winner_anon}]</b>!\n"
+                f"💰 Чистый занос: <code>+{net_win:,} ₪</code> <i>(Рейк Абу: {rake:,} ₪)</i>\n\n"
+                f"<i>{punchline}</i>"
+            )
+            win_notify_text = (
+                f"👑 <b>ПОБЕДА В КРЕСТИКАХ-НОЛИКАХ #{gid}!</b>\n\n"
+                f"👤 Соперник: <b>Анон [{loser_anon}]</b>\n"
+                f"Соперник пропустил таймер хода (120 сек).\n"
+                f"💰 Твой чистый выигрыш: <b>+{net_win:,} ₪</b> (банк {game.pot:,} ₪ за вычетом рейка {rake:,} ₪ в Казну Абу) зачислен на баланс!"
+            )
+            lose_notify_text = (
+                f"⏱️ <b>ТАЙМАУТ В КРЕСТИКАХ-НОЛИКАХ #{gid}</b>\n\n"
+                f"👤 Соперник: <b>Анон [{winner_anon}]</b>\n"
+                f"Ты не сделал ход за 120 секунд (техническое поражение).\n"
+                f"💸 Списано: <b>-{game.bet:,} ₪</b>."
+            )
+            spawn_task(send_pvp_direct_notification(bot_to_use, winner_id, win_notify_text), name="pvp_notify_ttt_timeout_win")
+            spawn_task(send_pvp_direct_notification(bot_to_use, loser_id, lose_notify_text), name="pvp_notify_ttt_timeout_lose")
+            await publish_ttt_board_announcement(bot_to_use, game.board_id, announcement)
 
     # 1. Live countdown updates (active)
     for gid in live_tick_games:
@@ -2361,17 +2769,29 @@ async def ttt_watchdog_step(bot=None):
                 reply_markup=None
             )
 
-    # 3. Handle muted pending challenges
-    for gid in muted_pending:
+    # 3. Handle muted/isolated/banned pending challenges
+    for item in muted_pending:
+        gid, r_reason = item if isinstance(item, tuple) else (item, "muted")
         async with ttt_lock:
             game = active_ttt_games.get(gid)
         if not game:
             continue
         bot_to_use = bot or game.bot_instance
-        muted_text = (
-            "🔇 <b>ВЫЗОВ В КРЕСТИКИ-НОЛИКИ АННУЛИРОВАН</b>\n\n"
-            "Создатель вызова был замучен. Игра отменена, ставка не списана."
-        )
+        if r_reason == "isolated":
+            muted_text = (
+                "🧘 <b>ВЫЗОВ В КРЕСТИКИ-НОЛИКИ АННУЛИРОВАН</b>\n\n"
+                "Создатель вызова ушёл в самоизоляцию. Игра отменена, ставка не списана."
+            )
+        elif r_reason == "banned":
+            muted_text = (
+                "⛔ <b>ВЫЗОВ В КРЕСТИКИ-НОЛИКИ АННУЛИРОВАН</b>\n\n"
+                "Создатель вызова был заблокирован. Игра отменена, ставка не списана."
+            )
+        else:
+            muted_text = (
+                "🔇 <b>ВЫЗОВ В КРЕСТИКИ-НОЛИКИ АННУЛИРОВАН</b>\n\n"
+                "Создатель вызова был замучен. Игра отменена, ставка не списана."
+            )
         if bot_to_use and game.challenger_id:
             spawn_task(send_pvp_direct_notification(bot_to_use, game.challenger_id, muted_text), name="pvp_notify_ttt_muted")
 

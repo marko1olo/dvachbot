@@ -944,7 +944,7 @@ def _get_word_counts(posts_list):
     counts = Counter()
     for row in posts_list:
         # 1. Skip system posts
-        if row.get('author_id') in (0, 9999999999):
+        if row.get('author_id') in (0, 1163970492):
             continue
 
         text = _clean_text_local(row['content'])
@@ -2936,9 +2936,9 @@ def fetch_user_stats_data(user_id: int, board_id: str) -> dict:
                 }
 
             if profile and profile[0] is not None:
-                balance = float(profile[0])
+                balance = _safe_float(profile[0], default=0.0)
                 role = profile[1] or 'user'
-                created_at = profile[2] or time.time()
+                created_at = _safe_float(profile[2], default=time.time())
                 custom_prefix = profile[3]
                 active_items_str = profile[4] or '{}'
             else:
@@ -2947,6 +2947,8 @@ def fetch_user_stats_data(user_id: int, board_id: str) -> dict:
             try:
                 active_items = json.loads(active_items_str) if active_items_str else {}
             except Exception:
+                active_items = {}
+            if not isinstance(active_items, dict):
                 active_items = {}
 
             # 2. Fetch user posts scoped to current board (exclude shadow posts & cross-board spying)
@@ -3099,24 +3101,27 @@ def fetch_user_stats_data(user_id: int, board_id: str) -> dict:
                 badges.append("Гладиатор")
 
             now_ts = int(time.time())
-            from wardrobe_engine import get_wardrobe_total_stats
+            from wardrobe_engine import get_wardrobe_total_stats, get_equipped_gear
             w_stats = get_wardrobe_total_stats(active_items, current_time=now_ts)
-            gear_def = int(w_stats.get("total_defense", 0))
-            gear_tox = int(w_stats.get("total_toxicity", 0))
-            tips_mult = float(w_stats.get("tips_mult", 1.0))
+            eq_items = get_equipped_gear(active_items, current_time=now_ts)
+            head_active_id = eq_items["head"]["id"] if (eq_items.get("head") and not eq_items["head"].get("is_broken")) else None
+            face_active_id = eq_items["face"]["id"] if (eq_items.get("face") and not eq_items["face"].get("is_broken")) else None
+            gear_def = _safe_int(w_stats.get("total_defense", 0))
+            gear_tox = _safe_int(w_stats.get("total_toxicity", 0))
+            tips_mult = _safe_float(w_stats.get("tips_mult"), 1.0)
             gear_cha = int(round((tips_mult - 1.0) * 100)) + (10 if w_stats.get("active_set_name") else 0)
-            gear_luck = int(w_stats.get("casino_bonus_pct", 0) + round(w_stats.get("lootbox_flat_chance", 0.0) * 100))
+            gear_luck = _safe_int(w_stats.get("casino_bonus_pct", 0)) + int(round(_safe_float(w_stats.get("lootbox_flat_chance"), 0.0) * 100))
 
-            if gear_def >= 20 or active_items.get("reflect_shield_until", 0) > now_ts:
+            if gear_def >= 20 or _safe_float(active_items.get("reflect_shield_until")) > now_ts:
                 badges.append("Под щитом")
-            if active_items.get("tinfoil_hat", 0) > now_ts or active_items.get("equipped_head") in ("hat_tinfoil", "hat_golden_foil"):
+            if _safe_float(active_items.get("tinfoil_hat")) > now_ts or head_active_id in ("hat_tinfoil", "hat_golden_foil"):
                 badges.append("В фольге")
             if active_items.get("shit_gun"):
                 badges.append("С говном")
-            if active_items.get("equipped_face") == "face_monocle" or active_items.get("monocle") or active_items.get("equipped_head") == "hat_golden_crown":
+            if face_active_id == "face_monocle" or active_items.get("monocle") or head_active_id == "hat_golden_crown":
                 if "Олигарх" not in badges:
                     badges.append("Олигарх")
-            if active_items.get("equipped_head") == "hat_crown":
+            if head_active_id == "hat_crown":
                 if "Легенда" not in badges:
                     badges.append("Легенда")
 
@@ -3202,88 +3207,231 @@ class UserStatsCardData:
 
 
 
+def _safe_float(val, default: float = 0.0) -> float:
+    """Safely converts numeric values/mocks/strings to finite float without raising TypeError/ValueError."""
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, (int, float)):
+        num = float(val)
+        return default if (math.isnan(num) or math.isinf(num)) else num
+    if isinstance(val, str):
+        try:
+            num = float(val.strip())
+            return default if (math.isnan(num) or math.isinf(num)) else num
+        except (ValueError, TypeError):
+            return default
+    return default
+
+
+def _safe_int(val, default: int = 0) -> int:
+    """Safely converts numeric values/mocks/strings to int without raising TypeError/ValueError."""
+    if isinstance(val, bool):
+        return int(val)
+    if isinstance(val, (int, float)):
+        if math.isnan(val) or math.isinf(val):
+            return default
+        return int(val)
+    if isinstance(val, str):
+        try:
+            num = float(val.strip())
+            if math.isnan(num) or math.isinf(num):
+                return default
+            return int(num)
+        except (ValueError, TypeError):
+            return default
+    return default
+
+
+def _clean_singleline(val) -> str:
+    if val is None:
+        return ""
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", str(val)).strip()
+
+
+def _signed_int_str(val: int, suffix: str = "") -> str:
+    return f"+{val}{suffix}" if val > 0 else f"{val}{suffix}"
+
+
 def _format_text_report(data: UserStatsCardData) -> str:
     wardrobe_line = "🎽 <b>Экипировка:</b> (Ничего не надето, надеть: /wardrobe)"
+    wardrobe_line_compact = wardrobe_line
     set_line = ""
+    set_line_compact = ""
     gear_stats_line = ""
+    gear_stats_line_compact = ""
     if data.active_items:
         try:
-            from wardrobe_engine import get_wardrobe_total_stats, get_equipped_gear
-            stats = get_wardrobe_total_stats(data.active_items)
+            from wardrobe_engine import (
+                get_wardrobe_total_stats,
+                get_equipped_gear,
+                get_expired_equipped_gear,
+                get_active_set_bonuses,
+                get_wardrobe_set_progress,
+                format_toxicity_combat_effect,
+            )
+            stats = get_wardrobe_total_stats(data.active_items) or {}
             eq = get_equipped_gear(data.active_items)
+            expired_eq = get_expired_equipped_gear(data.active_items)
             slot_icons = {"head": "🎩", "torso": "🧥", "face": "🎭", "feet": "👟"}
             eq_parts = []
+            eq_parts_compact = []
             for slot in ("head", "torso", "face", "feet"):
                 it = eq.get(slot)
+                icon = slot_icons.get(slot, "🎽")
                 if it:
-                    icon = slot_icons.get(slot, "🎽")
-                    eq_parts.append(f"{icon} [{it['name']}]")
+                    it_name = html.escape(_clean_singleline(it["name"]))
+                    it_id = html.escape(_clean_singleline(it["id"]))
+                    if it.get("is_broken") or it.get("broken"):
+                        eq_parts.append(f"{icon} [{it_name} 💔 СЛОМАНО -> /repair {it_id}]")
+                        eq_parts_compact.append(f"{icon} [{it_name} 💔 /repair {it_id}]")
+                    else:
+                        eq_parts.append(f"{icon} [{it_name}]")
+                        eq_parts_compact.append(f"{icon} [{it_name}]")
+                else:
+                    exp_it = expired_eq.get(slot)
+                    if exp_it:
+                        exp_name = html.escape(_clean_singleline(exp_it["name"]))
+                        if exp_it.get("missing_ttl"):
+                            eq_parts.append(f"{icon} [{exp_name} ⏳ НЕТ TTL]")
+                            eq_parts_compact.append(f"{icon} [{exp_name} ⏳]")
+                        else:
+                            eq_parts.append(f"{icon} [{exp_name} ⌛ ПРОСРОЧЕНО]")
+                            eq_parts_compact.append(f"{icon} [{exp_name} ⌛]")
             if eq_parts:
                 wardrobe_line = f"🎽 <b>Экипировка:</b> {' '.join(eq_parts)}"
+                wardrobe_line_compact = f"🎽 <b>Экипировка:</b> {' '.join(eq_parts_compact)}"
             if stats.get("active_set_name"):
-                set_line = f"\n✨ <b>Сет:</b> {stats.get('compact_post_icon', '')}{stats['active_set_name']} ({stats.get('active_set_desc', '')})"
+                set_name = html.escape(_clean_singleline(stats["active_set_name"]))
+                set_icon = _clean_singleline(stats.get("compact_post_icon", "") or "")
+                prefix_icon = "" if (set_icon and set_name.startswith(set_icon)) else (f"{set_icon} " if set_icon else "")
+                set_desc = html.escape(_clean_singleline(stats.get("active_set_desc", "")))
+                set_line = f"\n✨ <b>Сет:</b> {prefix_icon}{set_name} ({set_desc})"
+                active_sets = get_active_set_bonuses(data.active_items)
+                raw_short = (active_sets[0].get("short_desc") if active_sets else None) or stats.get("active_set_desc", "")
+                short_desc = html.escape(_clean_singleline(raw_short))
+                set_line_compact = f"\n✨ <b>Сет:</b> {prefix_icon}{set_name} ({short_desc})"
+            else:
+                progress = get_wardrobe_set_progress(data.active_items)
+                if progress:
+                    p = progress[0]
+                    p_name = html.escape(_clean_singleline(p["name"]))
+                    p_hint = html.escape(_clean_singleline(p["short_hint"]))
+                    set_line = f"\n🧩 <b>Прогресс сета:</b> {p['have']}/{p['total']} вещей до сета {p_name} ({p_hint})"
+                    set_line_compact = set_line
 
-            gear_def = stats.get("total_defense", data.gear_defense or 0)
-            gear_tox = stats.get("total_toxicity", data.gear_toxicity or 0)
-            tips_mult = float(stats.get("tips_mult", 1.0))
+            gear_def = _safe_int(stats.get("total_defense"), _safe_int(data.gear_defense))
+            gear_tox = _safe_int(stats.get("total_toxicity"), _safe_int(data.gear_toxicity))
+            tips_mult = _safe_float(stats.get("tips_mult"), 1.0)
             gear_cha = int(round((tips_mult - 1.0) * 100)) + (10 if stats.get("active_set_name") else 0)
-            if data.gear_charisma:
-                gear_cha = max(gear_cha, data.gear_charisma)
-            gear_luck = int(stats.get("casino_bonus_pct", 0) + round(stats.get("lootbox_flat_chance", 0.0) * 100))
-            if data.gear_luck:
-                gear_luck = max(gear_luck, data.gear_luck)
+            data_cha = _safe_int(data.gear_charisma)
+            if data_cha:
+                gear_cha = max(gear_cha, data_cha)
+            gear_luck = _safe_int(stats.get("casino_bonus_pct")) + int(round(_safe_float(stats.get("lootbox_flat_chance"), 0.0) * 100))
+            data_luck = _safe_int(data.gear_luck)
+            if data_luck:
+                gear_luck = max(gear_luck, data_luck)
 
             sign_tox = f"+{gear_tox}" if gear_tox > 0 else str(gear_tox)
             sign_cha = f"+{gear_cha}%" if gear_cha > 0 else f"{gear_cha}%"
             sign_luck = f"+{gear_luck}%" if gear_luck > 0 else f"{gear_luck}%"
             sign_def = f"+{gear_def}" if gear_def > 0 else str(gear_def)
 
-            gear_stats_line = f"\n⚔️ <b>Характеристики шмота:</b> 🛡️ Защита: {sign_def} | ☣️ Токсичность: {sign_tox} | 🎭 Харизма: {sign_cha} | 🍀 Удача: {sign_luck}"
+            tox_label = f"{sign_tox} ({format_toxicity_combat_effect(gear_tox, compact=True)})" if gear_tox > 0 else sign_tox
+            imm_parts = []
+            if stats.get("laxative_immunity"):
+                head_it = eq.get("head")
+                if head_it and head_it.get("id") == "hat_cyber_ushanka" and not (head_it.get("is_broken") or head_it.get("broken")):
+                    imm_parts.append("🚽 иммун /curse (Кибер-Ушанка)")
+                else:
+                    imm_parts.append("🚽 иммун /curse")
+            if stats.get("shit_immunity"):
+                imm_parts.append("💩 иммун /shit")
+            if stats.get("schizo_immunity"):
+                imm_parts.append("🧠 шиза")
+            imm_suffix = f" | 🔰 {' / '.join(imm_parts)}" if imm_parts else ""
+
+            gear_stats_line = (
+                f"\n⚔️ <b>Характеристики шмота:</b> 🛡️ Защита: {sign_def} | "
+                f"☣️ Токсичность: {tox_label} | 🎭 Харизма: {sign_cha} | 🍀 Удача: {sign_luck}{imm_suffix}"
+            )
+            gear_stats_line_compact = (
+                f"\n⚔️ <b>Характеристики шмота:</b> 🛡️ Защита: {sign_def} | "
+                f"☣️ Токсичность: {sign_tox} | 🎭 Харизма: {sign_cha} | 🍀 Удача: {sign_luck}{imm_suffix}"
+            )
         except Exception:
             pass
 
-    duel_line = ""
-    total_duels = data.duel_wins + data.duel_losses
-    if total_duels > 0:
-        winrate = int(round((data.duel_wins / total_duels) * 100))
-        duel_line = f"\n⚔️ <b>PvP-Дуэли:</b> {data.duel_wins}W - {data.duel_losses}L ({winrate}%)"
+    safe_uid = _safe_int(data.user_id)
+    safe_posts = _safe_int(data.posts_count)
+    safe_rx_recv = _safe_int(data.rx_received)
+    safe_rx_given = _safe_int(data.rx_given)
+    safe_approval = _safe_int(data.approval_pct, 85)
+    safe_balance = _safe_int(data.balance)
+    safe_mutes = _safe_int(data.mutes_count)
+    safe_cringe = max(0, min(100, _safe_int(data.cringe_factor)))
+    safe_rank = _safe_int(data.rank)
+    safe_total_users = _safe_int(data.total_users)
 
-    safe_schizo = html.escape(str(data.schizo_name))
-    safe_role = html.escape(str(data.role_name))
-    safe_prefix = f"({html.escape(str(data.custom_prefix))})" if data.custom_prefix else ""
+    duel_line = ""
+    safe_wins = max(0, _safe_int(data.duel_wins))
+    safe_losses = max(0, _safe_int(data.duel_losses))
+    total_duels = safe_wins + safe_losses
+    if total_duels > 0:
+        winrate = int(round((safe_wins / total_duels) * 100))
+        duel_line = f"\n⚔️ <b>PvP-Дуэли:</b> {safe_wins}W - {safe_losses}L ({winrate}%)"
+
+    safe_schizo = html.escape(_clean_singleline(data.schizo_name) or "Анон")
+    safe_board = html.escape(_clean_singleline(data.board_id) or "b")
+    safe_role = html.escape(_clean_singleline(data.role_name) or "Анон")
+    safe_prefix = f"({html.escape(_clean_singleline(data.custom_prefix))})" if _clean_singleline(data.custom_prefix) else ""
+    safe_chronotype = html.escape(_clean_singleline(data.chronotype) or "Ночной сыч")
 
     from common.reputation_engine import calculate_user_reputation, format_reputation_badge
+    rep_items = data.active_items if isinstance(data.active_items, (dict, str)) else {}
     rep_score = calculate_user_reputation(
-        user_id=data.user_id,
-        items=data.active_items or {},
-        posts_count=data.posts_count,
-        balance=data.balance,
+        user_id=safe_uid,
+        items=rep_items,
+        posts_count=safe_posts,
+        balance=_safe_float(data.balance, 0.0),
     )
     rep_badge = format_reputation_badge(rep_score, stream="ru")
     rep_line = f"🌟 <b>Репутация:</b> {rep_badge}\n"
-    res = (
-        f"☘️ <b>Статистика пользователя {safe_schizo}</b> (/{data.board_id}/)\n\n"
+    header_stats = (
+        f"☘️ <b>Статистика пользователя {safe_schizo}</b> (/{safe_board}/)\n\n"
         f"👤 <b>Статус:</b> {safe_role} {safe_prefix}\n"
         f"{rep_line}"
-        f"🏅 <b>Ранг борды:</b> #{data.rank} из {data.total_users}\n"
-        f"📝 <b>Написано постов:</b> {data.posts_count:,}\n"
-        f"🎭 <b>Получено реакций:</b> +{data.rx_received:,} (Одобрение: {data.approval_pct}%)\n"
-        f"⚡ <b>Поставлено реакций:</b> {data.rx_given:,}\n"
-        f"💰 <b>Баланс:</b> <code>{int(data.balance):,} ₪</code>\n"
-        f"🔇 <b>Схвачено мутов:</b> {data.mutes_count}\n"
-        f"🌀 <b>Зашквар-фактор:</b> {data.cringe_factor}%\n"
-        f"🌙 <b>Хронотип:</b> {data.chronotype}"
+        f"🏅 <b>Ранг борды:</b> #{safe_rank} из {safe_total_users}\n"
+        f"📝 <b>Написано постов:</b> {safe_posts:,}\n"
+        f"🎭 <b>Получено реакций:</b> +{safe_rx_recv:,} (Одобрение: {safe_approval}%)\n"
+        f"⚡ <b>Поставлено реакций:</b> {safe_rx_given:,}\n"
+        f"💰 <b>Баланс:</b> <code>{safe_balance:,} ₪</code>\n"
+        f"🔇 <b>Схвачено мутов:</b> {safe_mutes}\n"
+        f"🌀 <b>Зашквар-фактор:</b> {safe_cringe}%\n"
+        f"🌙 <b>Хронотип:</b> {safe_chronotype}"
         f"{duel_line}\n\n"
-        f"{wardrobe_line}{set_line}{gear_stats_line}\n\n"
-        f"💬 <i>\"{data.slang_comment}\"</i>\n"
-        f"💡 <i>Карточка персонажа RPG и гардероб: /avatar</i>"
     )
+    safe_slang = html.escape(_clean_singleline(data.slang_comment or ""))
+    footer_full = f"\n\n💬 <i>\"{safe_slang}\"</i>\n💡 <i>Карточка персонажа RPG и гардероб: /avatar</i>"
+    footer_min = "\n\n💡 <i>Карточка персонажа RPG и гардероб: /avatar</i>"
+
+    candidates = (
+        f"{header_stats}{wardrobe_line}{set_line}{gear_stats_line}{footer_full}",
+        f"{header_stats}{wardrobe_line}{set_line_compact}{gear_stats_line}{footer_full}",
+        f"{header_stats}{wardrobe_line_compact}{set_line_compact}{gear_stats_line_compact}{footer_full}",
+        f"{header_stats}{wardrobe_line_compact}{set_line_compact}{gear_stats_line_compact}{footer_min}",
+    )
+    res = candidates[-1]
+    for cand in candidates:
+        if len(cand) <= 1024:
+            res = cand
+            break
+
     # STRICT LAW OF ANONYMITY: Ensure raw numerical Telegram user_id never leaks in text report
-    if isinstance(data.user_id, (int, float)) and data.user_id > 10000:
-        raw_uid_str = str(int(data.user_id))
+    if safe_uid > 10000:
+        raw_uid_str = str(safe_uid)
         if raw_uid_str in res:
             from common.anon_identity import get_anon_id
-            anon_tag = get_anon_id(data.user_id, stream="ru")
+            anon_tag = get_anon_id(safe_uid, stream="ru")
             res = res.replace(raw_uid_str, anon_tag)
 
     from common.text_utils import safe_tg_caption
@@ -3478,14 +3626,20 @@ def draw_user_stats_card(data, theme: str = 'auto') -> io.BytesIO:
             gear_luck=data.get('gear_luck', 0)
         )
 
+    safe_uid = _safe_int(data.user_id)
+    safe_mutes = _safe_int(data.mutes_count)
+    safe_cringe = max(0, min(100, _safe_int(data.cringe_factor)))
+    safe_rank = _safe_int(data.rank)
+    safe_balance = _safe_float(data.balance, default=0.0)
+
     if theme == 'auto':
-        if data.mutes_count >= 3 or data.cringe_factor >= 80:
+        if safe_mutes >= 3 or safe_cringe >= 80:
             theme = 'crimson'
-        elif data.rank <= 3 or data.balance >= 500:
+        elif safe_rank <= 3 or safe_balance >= 500:
             theme = 'gold'
-        elif data.user_id % 7 == 0:
+        elif safe_uid % 7 == 0:
             theme = 'matrix'
-        elif data.user_id % 5 == 0:
+        elif safe_uid % 5 == 0:
             theme = 'anime'
         else:
             theme = 'cyber'
@@ -3518,6 +3672,15 @@ def draw_user_stats_card(data, theme: str = 'auto') -> io.BytesIO:
     f_badge = get_f("segoeuib", 12)
     f_footer = get_f("segoeui", 11)
 
+    def fit_text(text_val: str, font_obj, max_w: float) -> str:
+        s = _clean_singleline(text_val)
+        if draw.textlength(s, font=font_obj) <= max_w:
+            return s
+        ell = "..."
+        while len(s) > 1 and draw.textlength(s + ell, font=font_obj) > max_w:
+            s = s[:-1]
+        return (s.rstrip() + ell) if s else ""
+
     # 1. Background grid dots
     for x in range(25, W - 25, 28):
         for y in range(25, H - 25, 28):
@@ -3530,7 +3693,7 @@ def draw_user_stats_card(data, theme: str = 'auto') -> io.BytesIO:
     av_x, av_y, av_s = 36, 32, 70
     draw.rounded_rectangle([av_x, av_y, av_x + av_s, av_y + av_s], radius=12, fill=t['header_fill'], outline=t['header_border'], width=2)
 
-    rng = random.Random(data.user_id)
+    rng = random.Random(safe_uid)
     av_color = t['accent_default']
     grid = [[rng.random() > 0.45 for _ in range(3)] for _ in range(5)]
     pw = 9
@@ -3542,34 +3705,45 @@ def draw_user_stats_card(data, theme: str = 'auto') -> io.BytesIO:
                 if c < 2:
                     draw.rectangle([ox + (4 - c) * pw, oy + r * pw, ox + (5 - c) * pw - 1, oy + (r + 1) * pw - 1], fill=av_color)
 
-    # User Header Text
-    draw.text((126, 34), data.schizo_name, font=f_title, fill=t['title_color'])
+    # User Header Text (bounded before top-right badge box at W - 240)
+    max_hdr_w = (W - 240) - 126 - 16
+    draw.text((126, 34), fit_text(data.schizo_name or "Анон", f_title, max_hdr_w), font=f_title, fill=t['title_color'])
 
-    prefix_str = f"Титул: [{data.custom_prefix}]  •  " if data.custom_prefix else ""
-    board_tag = f"/{data.fav_board}/"
-    role_tag = f"Статус: {data.role.upper()}"
-    draw.text((126, 70), f"{prefix_str}Доска: {board_tag}  •  {role_tag}", font=f_subtitle, fill=t['subtitle_color'])
+    clean_prefix = _clean_singleline(data.custom_prefix)
+    prefix_str = f"Титул: [{clean_prefix}]  •  " if clean_prefix else ""
+    board_tag = f"/{_clean_singleline(data.fav_board) or 'b'}/"
+    role_tag = f"Статус: {(_clean_singleline(data.role) or 'anon').upper()}"
+    sub_text = fit_text(f"{prefix_str}Доска: {board_tag}  •  {role_tag}", f_subtitle, max_hdr_w)
+    draw.text((126, 70), sub_text, font=f_subtitle, fill=t['subtitle_color'])
 
     # Top Right Verification & ID
     draw.rounded_rectangle([W - 240, 32, W - 36, 76], radius=10, fill=t['header_fill'], outline=t['header_border'], width=1)
-    dot_color = t['accent_primary'] if data.cringe_factor < 50 else t['bar_danger']
+    dot_color = t['accent_primary'] if safe_cringe < 50 else t['bar_danger']
     draw.ellipse([W - 225, 50, W - 213, 62], fill=dot_color)
     draw.text((W - 204, 40), f"TGACH {t['name'].upper()}", font=f_badge, fill=t['subtitle_color'])
-    draw.text((W - 204, 54), f"ID: Анон [{get_anon_id(data.user_id)}]", font=f_label, fill=t['title_color'])
+    draw.text((W - 204, 54), f"ID: Анон [{get_anon_id(safe_uid)}]", font=f_label, fill=t['title_color'])
 
     # 3. Key Metrics (6 Cards in 3x2 Grid)
+    safe_posts = _safe_int(data.posts_count)
+    safe_rx_recv = _safe_int(data.rx_received)
+    safe_rx_given = _safe_int(data.rx_given)
+    safe_total_users = _safe_int(data.total_users, 100)
+    safe_approval = _safe_int(data.approval_pct, 85)
+    safe_avg_len = _safe_int(data.avg_len)
+    safe_bal_int = _safe_int(safe_balance)
     cards = [
-        ("ПОСТЫ И РАНГ", f"{data.posts_count:,}", f"Ранг #{data.rank} из {data.total_users}", t['accent_default']),
-        ("РЕАКЦИИ", f"+{data.rx_received:,}", f"Одобрение: {data.approval_pct}%", t['accent_primary']),
-        ("ПОСТАВЛЕНО", f"{data.rx_given:,}", "Активность в тредах", t['accent_default']),
-        ("АКТИВЫ", f"{int(data.balance):,} RUB", "Шекели на балансе", t['accent_primary']),
-        ("ХРОНОТИП", f"{data.chronotype}", "Пик активности анона", t['accent_default']),
-        ("СТИЛЬ ПОСТИНГА", f"{data.post_style}", f"Ср. длина: {data.avg_len} симв.", t['accent_primary']),
+        ("ПОСТЫ И РАНГ", f"{safe_posts:,}", f"Ранг #{safe_rank} из {safe_total_users}", t['accent_default']),
+        ("РЕАКЦИИ", f"+{safe_rx_recv:,}", f"Одобрение: {safe_approval}%", t['accent_primary']),
+        ("ПОСТАВЛЕНО", f"{safe_rx_given:,}", "Активность в тредах", t['accent_default']),
+        ("АКТИВЫ", f"{safe_bal_int:,} RUB", "Шекели на балансе", t['accent_primary']),
+        ("ХРОНОТИП", f"{_clean_singleline(data.chronotype) or 'Ночной сыч'}", "Пик активности анона", t['accent_default']),
+        ("СТИЛЬ ПОСТИНГА", f"{_clean_singleline(data.post_style) or 'Базовые мысли'}", f"Ср. длина: {safe_avg_len} симв.", t['accent_primary']),
     ]
 
     grid_x, grid_y = 36, 126
     cw, ch = 280, 94
     gap_x, gap_y = 18, 14
+    card_inner_w = cw - 28
 
     for i, (title, val, sub, accent) in enumerate(cards):
         col = i % 3
@@ -3580,25 +3754,76 @@ def draw_user_stats_card(data, theme: str = 'auto') -> io.BytesIO:
         draw.rounded_rectangle([cx, cy, cx + cw, cy + ch], radius=10, fill=t['card_bg'], outline=t['card_border'], width=1)
         draw.rectangle([cx + 14, cy, cx + 55, cy + 2], fill=accent)
         draw.text((cx + 14, cy + 10), title, font=f_label, fill=t['subtitle_color'])
-        draw.text((cx + 14, cy + 30), str(val), font=f_num, fill=t['title_color'])
-        draw.text((cx + 14, cy + 66), sub, font=f_label, fill=t['subtitle_color'])
+
+        val_str = str(val)
+        val_font = f_num
+        val_y = cy + 30
+        if draw.textlength(val_str, font=val_font) > card_inner_w:
+            for sz in (19, 17, 15, 13):
+                cand_f = get_f("segoeuib", sz)
+                if draw.textlength(val_str, font=cand_f) <= card_inner_w:
+                    val_font = cand_f
+                    val_y = cy + 30 + max(0, (22 - sz) // 2)
+                    break
+            else:
+                val_font = get_f("segoeuib", 13)
+                val_y = cy + 34
+                val_str = fit_text(val_str, val_font, card_inner_w)
+
+        draw.text((cx + 14, val_y), val_str, font=val_font, fill=t['title_color'])
+        draw.text((cx + 14, cy + 66), fit_text(sub, f_label, card_inner_w), font=f_label, fill=t['subtitle_color'])
 
     # 4. Badges / Achievements Row
     by = 352
-    if (data.gear_defense or data.gear_toxicity or data.gear_charisma or data.gear_luck) == 0 and data.active_items:
+    g_def = _safe_int(data.gear_defense)
+    g_tox = _safe_int(data.gear_toxicity)
+    g_cha = _safe_int(data.gear_charisma)
+    g_luck = _safe_int(data.gear_luck)
+    if (g_def or g_tox or g_cha or g_luck) == 0 and data.active_items:
         try:
             from wardrobe_engine import get_wardrobe_total_stats
             w_st = get_wardrobe_total_stats(data.active_items)
-            data.gear_defense = int(w_st.get("total_defense", 0))
-            data.gear_toxicity = int(w_st.get("total_toxicity", 0))
-            data.gear_charisma = int(round((float(w_st.get("tips_mult", 1.0)) - 1.0) * 100)) + (10 if w_st.get("active_set_name") else 0)
-            data.gear_luck = int(w_st.get("casino_bonus_pct", 0) + round(w_st.get("lootbox_flat_chance", 0.0) * 100))
+            g_def = _safe_int(w_st.get("total_defense"))
+            g_tox = _safe_int(w_st.get("total_toxicity"))
+            g_cha = int(round((_safe_float(w_st.get("tips_mult"), 1.0) - 1.0) * 100)) + (10 if w_st.get("active_set_name") else 0)
+            g_luck = _safe_int(w_st.get("casino_bonus_pct")) + int(round(_safe_float(w_st.get("lootbox_flat_chance"), 0.0) * 100))
+            data.gear_defense = g_def
+            data.gear_toxicity = g_tox
+            data.gear_charisma = g_cha
+            data.gear_luck = g_luck
         except Exception:
             pass
-    sign_tox = f"+{data.gear_toxicity}" if data.gear_toxicity > 0 else str(data.gear_toxicity)
-    gear_info = f" [🛡️ +{data.gear_defense}  ☣️ {sign_tox}  🎭 +{data.gear_charisma}%  🍀 +{data.gear_luck}%]"
-    draw.text((36, by), f"ДОСТИЖЕНИЯ И ЭКИПИРОВКА{gear_info}:", font=f_badge, fill=t['subtitle_color'])
+    gear_info = (
+        f" [🛡️ {_signed_int_str(g_def)}  ☣️ {_signed_int_str(g_tox)}  "
+        f"🎭 {_signed_int_str(g_cha, '%')}  🍀 {_signed_int_str(g_luck, '%')}]"
+    )
+    active_set_label = ""
+    gear_status_flags = []
+    if data.active_items:
+        try:
+            from wardrobe_engine import get_equipped_gear, get_expired_equipped_gear, get_active_set_bonuses
+            eq_png = get_equipped_gear(data.active_items)
+            exp_png = get_expired_equipped_gear(data.active_items)
+            sets_png = get_active_set_bonuses(data.active_items)
+            if sets_png:
+                active_set_label = _clean_singleline(sets_png[0].get("name", ""))
+                if len(active_set_label) > 34:
+                    active_set_label = active_set_label[:33].rstrip() + "…"
+            if any(it and (it.get("is_broken") or it.get("broken")) for it in eq_png.values()):
+                gear_status_flags.append("СЛОМАНО")
+            if exp_png:
+                if any(not it.get("missing_ttl") for it in exp_png.values()):
+                    gear_status_flags.append("ПРОСРОЧЕНО")
+                if any(it.get("missing_ttl") for it in exp_png.values()):
+                    gear_status_flags.append("НЕТ TTL")
+        except Exception:
+            pass
+    set_tag = f" • {active_set_label}" if active_set_label else ""
+    status_tag = f" [{' / '.join(gear_status_flags)}]" if gear_status_flags else ""
+    row4_hdr = fit_text(f"ДОСТИЖЕНИЯ И ЭКИПИРОВКА{gear_info}{set_tag}{status_tag}:", f_badge, W - 72)
+    draw.text((36, by), row4_hdr, font=f_badge, fill=t['subtitle_color'])
     bx = 36
+    max_bx = W - 36
 
     badge_colors = {
         "Легенда": (255, 200, 40, 255),
@@ -3614,19 +3839,41 @@ def draw_user_stats_card(data, theme: str = 'auto') -> io.BytesIO:
         "Нищук": (150, 160, 170, 255),
         "С говном": (180, 120, 60, 255),
         "Дуэлянт": (255, 60, 60, 255),
-        "Гладиатор": (220, 100, 60, 255)
+        "Гладиатор": (220, 100, 60, 255),
+        "СЛОМАНО": (255, 65, 85, 255),
+        "ПРОСРОЧЕНО": (255, 175, 45, 255),
+        "НЕТ TTL": (220, 195, 70, 255),
     }
 
-    badge_list = data.badges if data.badges else ["Анон"]
+    raw_badges = data.badges if isinstance(data.badges, (list, tuple, set)) else []
+    badge_list = [str(b) for b in raw_badges if b] or ["Анон"]
+    for flag in gear_status_flags:
+        if flag not in badge_list:
+            badge_list.append(flag)
+
     for raw_badge in badge_list:
-        b_name = raw_badge
+        b_name = _clean_singleline(raw_badge)
         for em in ["👑", "🔥", "⚡", "💎", "🚨", "🕊️", "💰", "📉", "👽", "🛡️", "🐒", "🌱"]:
             b_name = b_name.replace(em, "").strip()
+        if not b_name:
+            continue
 
         b_color = badge_colors.get(b_name, t['accent_default'])
+        avail_w = max_bx - bx
+        if avail_w < 54:
+            break
         bw = int(draw.textlength(b_name, font=f_badge)) + 34
+        if bx + bw > max_bx:
+            if bx == 36:
+                b_name = fit_text(b_name, f_badge, avail_w - 36)
+                bw = int(draw.textlength(b_name, font=f_badge)) + 34
+                if not b_name or bx + bw > max_bx:
+                    break
+            else:
+                break
 
-        draw.rounded_rectangle([bx, by + 18, bx + bw, by + 46], radius=8, fill=t['card_bg'], outline=t['card_border'], width=1)
+        outline_col = b_color if b_name in ("СЛОМАНО", "ПРОСРОЧЕНО", "НЕТ TTL") else t['card_border']
+        draw.rounded_rectangle([bx, by + 18, bx + bw, by + 46], radius=8, fill=t['card_bg'], outline=outline_col, width=1)
         draw.ellipse([bx + 10, by + 28, bx + 18, by + 36], fill=b_color)
         draw.text((bx + 24, by + 24), b_name, font=f_badge, fill=t['title_color'])
         bx += bw + 12
@@ -3634,15 +3881,15 @@ def draw_user_stats_card(data, theme: str = 'auto') -> io.BytesIO:
     # 5. Degradation Progress Bar
     bar_y = 428
     draw.text((36, bar_y), "ШКАЛА ДЕГРАДАЦИИ", font=f_badge, fill=t['subtitle_color'])
-    pct_str = f"{data.cringe_factor}%"
+    pct_str = f"{safe_cringe}%"
     pct_w = int(draw.textlength(pct_str, font=f_badge))
-    draw.text((W - 36 - pct_w, bar_y), pct_str, font=f_badge, fill=t['bar_danger'] if data.cringe_factor > 50 else t['bar_color'])
+    draw.text((W - 36 - pct_w, bar_y), pct_str, font=f_badge, fill=t['bar_danger'] if safe_cringe > 50 else t['bar_color'])
 
     track_w = W - 72
     draw.rounded_rectangle([36, bar_y + 18, 36 + track_w, bar_y + 30], radius=6, fill=t['header_fill'])
 
-    fill_w = max(12, int(track_w * (data.cringe_factor / 100.0)))
-    bar_color = t['bar_danger'] if data.cringe_factor > 60 else t['bar_color']
+    fill_w = min(track_w, max(12, int(track_w * (safe_cringe / 100.0))))
+    bar_color = t['bar_danger'] if safe_cringe > 60 else t['bar_color']
     draw.rounded_rectangle([36, bar_y + 18, 36 + fill_w, bar_y + 30], radius=6, fill=bar_color)
 
     # 6. Footer

@@ -1498,11 +1498,11 @@ async def start_or_add_vote(
                             has_covote = False
                             if not is_young:
                                 if initiator_id and bv != initiator_id:
-                                    if await _count_shared_yes_targets(db, initiator_id, bv, covote_since, vote_id) >= 1:
+                                    if await _count_shared_yes_targets(db, initiator_id, bv, covote_since, vote_id) >= COVOTE_CLIQUE_THRESHOLD:
                                         has_covote = True
                                 if not has_covote:
                                     for other in burst_voters:
-                                        if other != bv and await _count_shared_yes_targets(db, bv, other, covote_since, vote_id) >= 1:
+                                        if other != bv and await _count_shared_yes_targets(db, bv, other, covote_since, vote_id) >= COVOTE_CLIQUE_THRESHOLD:
                                             has_covote = True
                                             break
                             if is_young or has_covote:

@@ -2561,7 +2561,7 @@ async def thread_notifier():
                         keyboard = InlineKeyboardMarkup(inline_keyboard=[
                             [InlineKeyboardButton(text=button_text, url=deeplink_url)]
                         ])
-                        content = {'type': 'text', 'text': notification_text, 'is_system_message': True}
+                        content = {'type': 'text', 'text': notification_text, 'is_system_message': True, 'is_sage': True}
                         pnum = await create_post(
                             board_id=board_id, author_id=0, content=content,
                             timestamp=now_dt.timestamp(), is_from_site=False, stream='ru'
@@ -2603,7 +2603,7 @@ async def thread_notifier():
                     keyboard = InlineKeyboardMarkup(inline_keyboard=[
                         [InlineKeyboardButton(text=button_text, url=deeplink_url)]
                     ])
-                    content = {'type': 'text', 'text': notification_text, 'is_system_message': True}
+                    content = {'type': 'text', 'text': notification_text, 'is_system_message': True, 'is_sage': True}
                     pnum = await create_post(
                         board_id=board_id, author_id=0, content=content,
                         timestamp=now_dt.timestamp(), is_from_site=False
@@ -2665,6 +2665,20 @@ async def site_posts_broadcaster():
                             continue
                         b_data = board_data[board_id]
                         content = post.get('content', {})
+                        # Check shadow flag and DB shadow mute outside storage_lock to avoid holding lock across await.
+                        post_is_shadow = bool(post.get('is_shadow'))
+                        db_is_shadow_muted = False
+                        if not post_is_shadow and author_id:
+                            try:
+                                if isinstance(author_id, int) or (
+                                    isinstance(author_id, str) and author_id.lstrip('-').isdigit()
+                                ):
+                                    db_is_shadow_muted = bool(
+                                        await common.database.is_shadow_muted(int(author_id), board_id)
+                                    )
+                            except Exception:
+                                db_is_shadow_muted = False
+
                         skip_broadcast = False
                         # Под локом только решение и обновление счётчика постов.
                         # format_header ниже — обращение к БД, и раньше оно
@@ -2672,11 +2686,27 @@ async def site_posts_broadcaster():
                         # постов с сайта подвешивал доставку и реакции на всех
                         # досках на время запроса к базе, на каждый пост из очереди.
                         async with storage_lock:
+                            now_dt = datetime.now(UTC)
+                            now_ts = now_dt.timestamp()
                             is_banned = author_id in b_data.get('users', {}).get('banned', set())
                             m_until = b_data.get('mutes', {}).get(author_id)
-                            is_muted = m_until and m_until > datetime.now(UTC)
+                            is_muted = bool(
+                                m_until and (
+                                    (isinstance(m_until, datetime) and m_until > now_dt)
+                                    or (isinstance(m_until, (int, float)) and m_until > now_ts)
+                                )
+                            )
                             sm_until = b_data.get('shadow_mutes', {}).get(author_id)
-                            is_shadow_muted = sm_until and sm_until > datetime.now(UTC)
+                            is_shadow_muted = bool(
+                                post_is_shadow
+                                or db_is_shadow_muted
+                                or (
+                                    sm_until and (
+                                        (isinstance(sm_until, datetime) and sm_until > now_dt)
+                                        or (isinstance(sm_until, (int, float)) and sm_until > now_ts)
+                                    )
+                                )
+                            )
                             if is_banned or is_muted or is_shadow_muted:
                                 skip_broadcast = True
                             else:

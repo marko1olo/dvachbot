@@ -154,9 +154,7 @@ _GLOBAL_ADMIN_IDS: Optional[set[int]] = None
 
 def _get_global_admin_ids() -> set[int]:
     global _GLOBAL_ADMIN_IDS
-    if _GLOBAL_ADMIN_IDS is not None:
-        return _GLOBAL_ADMIN_IDS
-    res = set()
+    res: set[int] = set()
     try:
         from site_tgach.admin_config import ADMIN_IDS
         res.update(ADMIN_IDS)
@@ -168,7 +166,7 @@ def _get_global_admin_ids() -> set[int]:
     except Exception:
         pass
     _GLOBAL_ADMIN_IDS = res
-    return _GLOBAL_ADMIN_IDS
+    return res
 
 def is_admin(uid: int, board_id: Optional[str] = None) -> bool:
     if not uid:

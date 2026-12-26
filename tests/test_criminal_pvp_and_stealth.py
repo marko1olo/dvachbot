@@ -1533,4 +1533,374 @@ class TestCriminalSyndicateSuite(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Хлороформ:</b> 1 шт.", inv_text)
         self.assertIn("5G-Глушилка:</b> Активна", inv_text)
 
+    async def test_wanted_board_decay_and_broken_armor_scout(self):
+        """format_wanted_board filters decayed-to-0 criminals; scout skips broken/expired armor."""
+        from criminal_syndicate_engine import format_wanted_board
+
+        now_ts = time.time()
+        # Criminal A decayed completely (3★ updated 3 hours ago -> 0★)
+        decayed_uid = 992101
+        await self.db.execute(
+            "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, 'b', ?)",
+            (decayed_uid, json.dumps({
+                "wanted_stars": 3,
+                "bounty_pool": 15000.0,
+                "wanted_updated_at": now_ts - (3 * 3600),
+            })),
+        )
+        # Criminal B still actively wanted (4★ updated 1 minute ago)
+        active_uid = 992102
+        await self.db.execute(
+            "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, 'b', ?)",
+            (active_uid, json.dumps({
+                "wanted_stars": 4,
+                "bounty_pool": 20000.0,
+                "wanted_updated_at": now_ts - 60,
+            })),
+        )
+        await self.db.commit()
+
+        wanted_text = await format_wanted_board(self.db)
+        self.assertIn("беглецов", wanted_text)
+        self.assertIn("4★", wanted_text)
+        self.assertNotIn("3★", wanted_text)
+
+        # Broken and expired armor must not be reported as active protection
+        broken_armor_str = detect_target_armor({
+            "equipped_torso": "armor_tacticool",
+            "armor_tacticool_is_permanent": True,
+            "armor_tacticool_broken": True,
+            "armor_tacticool_durability": 0.0,
+        }, now=now_ts)
+        self.assertIn("без брони", broken_armor_str)
+
+        expired_armor_str = detect_target_armor({
+            "equipped_head": "hat_helmet",
+            "hat_helmet_expires": now_ts - 120,
+        }, now=now_ts)
+        self.assertIn("без брони", expired_armor_str)
+
+        # Chloroformed target with fake_ksiva shows weakened bluff tooltip in detect_target_traps
+        traps_asleep = detect_target_traps({
+            "fake_ksiva": 1,
+            "chloroformed_until": now_ts + 600,
+        }, now=now_ts)
+        self.assertTrue(any("ослаблен вдвое" in t for t in traps_asleep))
+        self.assertFalse(any("65% шанс отпугнуть" in t for t in traps_asleep))
+
+    async def test_arrest_tiny_dirty_abu_fund_and_lawyer_escape_regular_arrest_mute(self):
+        """Tiny seized dirty cash still feeds Abu Fund; arrested user can invoke owned /lawyer."""
+        from common.database import apply_regular_mute
+        from criminal_syndicate_engine import cmd_lawyer
+
+        officer = 992201
+        criminal = 992202
+        await self.db.execute(
+            "INSERT INTO Users (user_id, board_id, balance, active_items) VALUES (?, 'b', 5000.0, ?)",
+            (officer, json.dumps({"badge_druzhinnik_expires": time.time() + 3600})),
+        )
+        # Tiny dirty balance (0.04) -> seized_dirty=0.02, dirty_bonus=0.0, abu_dirty_share=0.02
+        await self.db.execute(
+            "INSERT INTO Users (user_id, board_id, balance, active_items) VALUES (?, 'b', 1000.0, ?)",
+            (criminal, json.dumps({
+                "wanted_stars": 2,
+                "bounty_pool": 10000.0,
+                "dirty_balance": 0.04,
+            })),
+        )
+        await self.db.commit()
+
+        ok_arr, _, meta = await execute_arrest(self.db, officer, criminal, "b")
+        self.assertTrue(ok_arr)
+        self.assertEqual(meta["seized_dirty"], 0.02)
+        self.assertEqual(meta["dirty_bonus"], 0.0)
+
+        async with self.db.execute("SELECT value FROM GlobalStats WHERE key='abu_yacht_fund'") as cur:
+            row = await cur.fetchone()
+        self.assertIsNotNone(row)
+        # 40% of 10000 bounty (4000.0) + 0.02 seized tiny dirty cash
+        self.assertAlmostEqual(float(row[0]), 4000.02, places=2)
+
+        # Now test /lawyer for user muted via apply_regular_mute('mute', reason='Арест дружинниками...')
+        await apply_regular_mute(criminal, "b", 1800, reason="Арест дружинниками (2★ розыска)")
+        await self._mock_save_items(self.db, criminal, "b", {
+            "wanted_stars": 4,
+            "bounty_pool": 20000.0,
+            "lawyer": 1,
+        })
+
+        msg_lawyer = MagicMock()
+        msg_lawyer.from_user = MagicMock(id=criminal)
+        msg_lawyer.chat = MagicMock(id=criminal)
+        msg_lawyer.text = "/lawyer"
+        msg_lawyer.answer = AsyncMock()
+
+        with patch("common.database.is_shadow_muted", AsyncMock(return_value=False)):
+            await cmd_lawyer(msg_lawyer, board_id="b")
+
+        msg_lawyer.answer.assert_called_once()
+        resp = msg_lawyer.answer.call_args[0][0]
+        self.assertIn("АДВОКАТ ВСТУПИЛ В ДЕЛО", resp)
+        async with self.db.execute("SELECT COUNT(*) FROM Mutes WHERE user_id = ?", (criminal,)) as cur:
+            rem_mutes = (await cur.fetchone())[0]
+        self.assertEqual(rem_mutes, 0)
+
+
+@pytest.mark.asyncio
+async def test_multiboard_no_resurrection_and_lawyer_mute_isolation(isolated_test_db):
+    """
+    1. Arrest, pickpocket (pepperspray_gun & lockpick), chloroform, and darknet buys
+       sync across all non-corrupt sibling board rows so merge_user_active_items_rows
+       cannot resurrect confiscated knife_gun, wanted_stars, dirty_balance, or spent items.
+    2. /arrest sets mute_type='arrest' without touching /partyvan or unbribable /votemute.
+    3. /lawyer cannot bypass /partyvan, unbribable /votemute, admin mute, or fake-ksiva backfire.
+    """
+    import common.database
+    from criminal_syndicate_engine import (
+        execute_arrest,
+        execute_pickpocket,
+        execute_chloroform,
+        handle_darknet_item_buy,
+        load_user_active_items,
+        cmd_lawyer,
+    )
+    import shared_state
+
+    db = isolated_test_db
+    officer, criminal, victim, thief = 993001, 993002, 993003, 993004
+    now = time.time()
+
+    for b_seed in ("a", "po"):
+        await db.execute(
+            "INSERT OR IGNORE INTO Boards (board_id, name, description) VALUES (?, ?, ?)",
+            (b_seed, b_seed, b_seed),
+        )
+    await db.commit()
+
+    # Seed officer & criminal on BOTH 'b' and 'a'
+    await common.database.add_user_global_balance(db, officer, "b", 10000.0)
+    await common.database.add_user_global_balance(db, criminal, "b", 1000.0)
+    await common.database.add_user_global_balance(db, victim, "b", 5000.0)
+    await common.database.add_user_global_balance(db, thief, "b", 5000.0)
+
+    off_items = {"badge_druzhinnik_expires": now + 3600}
+    crim_items = {
+        "wanted_stars": 3,
+        "bounty_pool": 15000.0,
+        "dirty_balance": 2000.0,
+        "lockpick": 4,
+        "knife": 2,
+        "knife_gun": True,
+        "zatochka": 1,
+    }
+    vic_items = {"pepperspray_gun": True}
+    thief_items = {"lockpick": 2, "chloroform": 2}
+
+    for b in ("b", "a"):
+        await db.execute(
+            "INSERT OR IGNORE INTO Users (user_id, board_id, balance, active_items, posts_count) VALUES (?, ?, 0.0, '{}', 50)",
+            (officer, b),
+        )
+        await db.execute(
+            "INSERT OR IGNORE INTO Users (user_id, board_id, balance, active_items, posts_count) VALUES (?, ?, 0.0, '{}', 50)",
+            (criminal, b),
+        )
+        await db.execute(
+            "INSERT OR IGNORE INTO Users (user_id, board_id, balance, active_items, posts_count) VALUES (?, ?, 0.0, '{}', 50)",
+            (victim, b),
+        )
+        await db.execute(
+            "INSERT OR IGNORE INTO Users (user_id, board_id, balance, active_items, posts_count) VALUES (?, ?, 0.0, '{}', 50)",
+            (thief, b),
+        )
+        await db.execute("UPDATE Users SET active_items = ?, posts_count = 50 WHERE user_id = ? AND board_id = ?", (json.dumps(off_items), officer, b))
+        await db.execute("UPDATE Users SET active_items = ?, posts_count = 50 WHERE user_id = ? AND board_id = ?", (json.dumps(crim_items), criminal, b))
+        await db.execute("UPDATE Users SET active_items = ?, posts_count = 50 WHERE user_id = ? AND board_id = ?", (json.dumps(vic_items), victim, b))
+        await db.execute("UPDATE Users SET active_items = ?, posts_count = 50 WHERE user_id = ? AND board_id = ?", (json.dumps(thief_items), thief, b))
+    # Preserve corrupt row on 'po' for criminal (must not crash or get wiped)
+    await db.execute(
+        "INSERT OR REPLACE INTO Users (user_id, board_id, balance, active_items) VALUES (?, 'po', 0.0, '{bad json')",
+        (criminal,),
+    )
+    await db.commit()
+
+    # Criminal ALSO has active /partyvan mute ('mute', reason=NULL) BEFORE arrest
+    partyvan_exp = now + 7200.0
+    await common.database.apply_regular_mute(criminal, "b", 7200)
+
+    # 1. Legit arrest on 'b' confiscates knife_gun/lockpicks/stars/50% dirty across 'b' AND 'a', preserving /partyvan mute & 'po' corrupt JSON
+    ok_arr, _, _ = await execute_arrest(db, officer, criminal, "b")
+    assert ok_arr is True
+
+    merged_crim_a = await load_user_active_items(db, criminal, "a")
+    assert merged_crim_a.get("knife_gun") is False
+    assert merged_crim_a.get("lockpick") == 0
+    assert merged_crim_a.get("wanted_stars") == 0
+    assert merged_crim_a.get("dirty_balance") == 1000.0
+    async with db.execute("SELECT active_items FROM Users WHERE user_id = ? AND board_id = 'po'", (criminal,)) as c:
+        assert (await c.fetchone())[0] == "{bad json"
+
+    # Both /partyvan ('mute') and /arrest ('arrest') rows exist independently
+    async with db.execute("SELECT mute_type, expires_at FROM Mutes WHERE user_id = ? AND board_id = 'b'", (criminal,)) as c:
+        m_rows = {r[0]: r[1] for r in await c.fetchall()}
+    assert "mute" in m_rows and m_rows["mute"] >= partyvan_exp - 5.0
+    assert "arrest" in m_rows
+
+    # 2. Criminal with /partyvan mute + RAM mute + unbribable cannot bypass via /lawyer
+    await db.execute(
+        "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id IN ('b', 'a')",
+        (json.dumps({"wanted_stars": 2, "bounty_pool": 10000.0, "lawyer": 1, "unbribable_votemute_until": int(now + 1800)}), criminal),
+    )
+    await db.commit()
+    from datetime import datetime, UTC, timedelta
+    shared_state.board_data.setdefault("b", {}).setdefault("mutes", {})[criminal] = datetime.now(UTC) + timedelta(minutes=30)
+
+    msg_law = MagicMock()
+    msg_law.from_user = MagicMock(id=criminal)
+    msg_law.chat = MagicMock(id=criminal)
+    msg_law.text = "/lawyer"
+    msg_law.answer = AsyncMock()
+    with patch("common.database.is_shadow_muted", AsyncMock(return_value=False)):
+        await cmd_lawyer(msg_law, board_id="b")
+    assert "находитесь в муте" in msg_law.answer.call_args[0][0]
+    # RAM mute and /partyvan 'mute' row must still exist
+    assert criminal in shared_state.board_data["b"]["mutes"]
+    async with db.execute("SELECT COUNT(*) FROM Mutes WHERE user_id = ? AND mute_type = 'mute'", (criminal,)) as c:
+        assert (await c.fetchone())[0] == 1
+    shared_state.board_data["b"]["mutes"].pop(criminal, None)
+
+    # Even direct darknet buy of lawyer must NOT remove /partyvan ('mute') or fake-ksiva backfire penalty
+    ok_buy_law, _, _ = await handle_darknet_item_buy(db, officer, "b", "lawyer")
+    assert ok_buy_law is True
+    await common.database.apply_regular_mute(officer, "b", 1800, reason="Попытка фальшивого ареста по палёной ксиве")
+    await handle_darknet_item_buy(db, officer, "b", "lawyer")
+    async with db.execute("SELECT COUNT(*) FROM Mutes WHERE user_id = ?", (officer,)) as c:
+        assert (await c.fetchone())[0] == 1
+
+    # 3. Pepperspray_gun consumed in pickpocket on 'b' must NOT resurrect from 'a'
+    ok_pp, _, meta_pp = await execute_pickpocket(db, thief, victim, "b")
+    assert ok_pp is False
+    assert meta_pp.get("peppersprayed") is True
+    vic_a = await load_user_active_items(db, victim, "a")
+    assert vic_a.get("pepperspray_gun") is False
+    thief_a = await load_user_active_items(db, thief, "a")
+    assert thief_a.get("lockpick") == 1
+
+    # 4. Chloroform consumed on 'b' syncs across 'a'
+    ok_ch, _, _ = await execute_chloroform(db, thief, victim, "b")
+    assert ok_ch is True
+    thief_a2 = await load_user_active_items(db, thief, "a")
+    assert thief_a2.get("chloroform") == 1
+    vic_a2 = await load_user_active_items(db, victim, "a")
+    assert float(vic_a2.get("chloroformed_until", 0.0)) > now
+
+
+@pytest.mark.asyncio
+async def test_failed_darknet_and_bribe_rollback_term_deposits_and_sync_errors(isolated_test_db):
+    """
+    Verifies B5 & B6 audit invariants:
+    1. Failed handle_darknet_item_buy / execute_bribe_cop rolls back forced withdraw_bank_deposit liquidations
+       instead of committing drained deposits when total funds remain insufficient.
+    2. sync_user_criminal_status(sync_removals=True) removes popped syndicate keys on sibling boards,
+       minimal status-only sync (sync_removals=False) keeps sibling inventory intact, DB errors propagate,
+       and execute_pickpocket not-ok-victim path syncs the spent lockpick across boards.
+    """
+    import common.database
+    from criminal_syndicate_engine import (
+        execute_bribe_cop,
+        execute_pickpocket,
+        handle_darknet_item_buy,
+        load_user_active_items,
+        sync_user_criminal_status,
+    )
+
+    db = isolated_test_db
+    uid = 99410
+    victim_id = 99411
+    now = time.time()
+
+    await db.execute(
+        "INSERT OR IGNORE INTO Boards (board_id, name, description) VALUES ('a', 'a', 'a')"
+    )
+    await db.execute(
+        "INSERT OR IGNORE INTO Users (user_id, board_id, balance, active_items, posts_count) VALUES (?, 'b', 0.0, ?, 50)",
+        (uid, json.dumps({"wanted_stars": 5, "bounty_pool": 25000.0, "bounty": 25000.0})),
+    )
+    await db.execute(
+        "INSERT OR IGNORE INTO Users (user_id, board_id, balance, active_items, posts_count) VALUES (?, 'a', 0.0, ?, 50)",
+        (uid, json.dumps({
+            "wanted_stars": 5,
+            "bounty_pool": 25000.0,
+            "chloroformed_until": now + 3600,
+            "master_key": 1,
+            "lockpick": 2,
+        })),
+    )
+    # Deposit is far too small to pay for fake_passport or 5★ bribe -> early withdrawal must ROLL BACK
+    await db.execute(
+        """
+        INSERT INTO BankDeposits (
+            user_id, board_id, tier_id, principal, daily_rate,
+            created_at, locked_until, last_accrual_at, accrued_interest, status
+        ) VALUES (?, 'b', 'sych', 200.0, 0.005, ?, ?, ?, 10.0, 'active')
+        """,
+        (uid, now - 3600, now + 86400, now - 3600),
+    )
+    await db.commit()
+
+    # 1a. Failed darknet buy must preserve active term deposit and 0 balance
+    ok_buy, _, meta_buy = await handle_darknet_item_buy(db, uid, "b", "fake_passport")
+    assert ok_buy is False
+    assert meta_buy.get("insufficient_funds") is True
+    async with db.execute("SELECT status FROM BankDeposits WHERE user_id = ?", (uid,)) as c:
+        assert (await c.fetchone())[0] == "active"
+    assert await common.database.get_user_global_balance(db, uid) == 0.0
+
+    # 1b. Failed bribe must preserve active term deposit and 0 balance
+    ok_br, _, meta_br = await execute_bribe_cop(db, uid, "b", clear_all=True)
+    assert ok_br is False
+    assert meta_br.get("insufficient_funds") is True
+    async with db.execute("SELECT status FROM BankDeposits WHERE user_id = ?", (uid,)) as c:
+        assert (await c.fetchone())[0] == "active"
+    assert await common.database.get_user_global_balance(db, uid) == 0.0
+
+    # 2a. Minimal status-only sync (sync_removals=False) preserves sibling lockpick/master_key
+    await sync_user_criminal_status(db, uid, {"wanted_stars": 3, "bounty_pool": 15000.0})
+    a_items_min = await load_user_active_items(db, uid, "a")
+    assert a_items_min.get("wanted_stars") == 3
+    assert a_items_min.get("lockpick") == 2
+    assert a_items_min.get("master_key") == 1
+
+    # 2b. Explicit sync_removals=True propagates popped syndicate keys across boards
+    b_items = await load_user_active_items(db, uid, "b")
+    b_items.pop("chloroformed_until", None)
+    b_items.pop("master_key", None)
+    await sync_user_criminal_status(db, uid, b_items, sync_removals=True)
+    async with db.execute("SELECT active_items FROM Users WHERE user_id = ? AND board_id = 'a'", (uid,)) as c:
+        raw_a = json.loads((await c.fetchone())[0])
+    assert "chloroformed_until" not in raw_a
+    assert "master_key" not in raw_a
+
+    # 2c. sync_user_criminal_status raises on DB failure instead of silently swallowing
+    bad_db = MagicMock()
+    bad_db.execute = MagicMock(side_effect=RuntimeError("disk I/O error"))
+    with patch("common.db_pool.db_transaction") as mock_tx:
+        mock_tx.return_value.__aenter__ = AsyncMock(return_value=None)
+        mock_tx.return_value.__aexit__ = AsyncMock(return_value=False)
+        with pytest.raises(RuntimeError, match="disk I/O error"):
+            await sync_user_criminal_status(bad_db, uid, {"wanted_stars": 1})
+
+    # 2d. execute_pickpocket not-ok-victim branch syncs spent lockpick across boards
+    await db.execute(
+        "INSERT OR IGNORE INTO Users (user_id, board_id, balance, active_items, posts_count) VALUES (?, 'b', 5000.0, '{}', 50)",
+        (victim_id,),
+    )
+    await db.commit()
+    with patch("common.database.deduct_user_global_balance", AsyncMock(return_value=(False, 5000.0))):
+        ok_pp, _, _ = await execute_pickpocket(db, uid, victim_id, "b", roll=0.0, pct=0.10)
+    assert ok_pp is False
+    async with db.execute("SELECT active_items FROM Users WHERE user_id = ? AND board_id = 'a'", (uid,)) as c:
+        raw_a_after = json.loads((await c.fetchone())[0])
+    assert raw_a_after.get("lockpick") == 1
+
 

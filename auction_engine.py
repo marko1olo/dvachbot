@@ -255,6 +255,14 @@ def format_auction_public_announcement(auc: Dict[str, Any]) -> str:
     }
     type_label = lot_type_labels.get(lot_type, "Особый лот")
 
+    if not winner_id or float(winning_bid or 0.0) <= 0:
+        return (
+            f"🏛️ <b>АУКЦИОН #{auc_id} ЗАВЕРШЕН!</b>\n\n"
+            f"📦 <b>Лот:</b> {title} (<i>{type_label}</i>)\n"
+            f"💨 <b>Итог:</b> Торги закрыты без ставок (победителя нет).\n\n"
+            f"Новые торги и текущие лоты: <code>/auction</code>"
+        )
+
     return (
         f"🏛️ <b>АУКЦИОН #{auc_id} ЗАВЕРШЕН!</b>\n\n"
         f"📦 <b>Лот:</b> {title} (<i>{type_label}</i>)\n"
@@ -561,6 +569,7 @@ async def cmd_auction(message: types.Message, board_id: str | None = None, **kwa
     Displays active auctions or allows creating lots via /auction create.
     """
     board_id = board_id or (message.board_id if isinstance(getattr(message, "board_id", None), str) else "b")
+    user_id = message.from_user.id if message.from_user else 0
     text_val = (message.text or "").strip()
     parts = text_val.split(maxsplit=5)
     db = await get_pool()
@@ -568,7 +577,6 @@ async def cmd_auction(message: types.Message, board_id: str | None = None, **kwa
     # /auction cancel <auction_id>
     if len(parts) >= 3 and parts[1].lower() in ("cancel", "отмена", "отменить"):
         from common.config import ADMIN_IDS
-        user_id = message.from_user.id if message.from_user else 0
         if user_id not in ADMIN_IDS:
             await message.reply("❌ Отменять аукционы могут только администраторы.")
             return
@@ -588,7 +596,6 @@ async def cmd_auction(message: types.Message, board_id: str | None = None, **kwa
     # /auction create <lot_type> <start_price> <min_step> <duration_hours> <title>
     if len(parts) >= 6 and parts[1].lower() == "create":
         from common.config import ADMIN_IDS
-        user_id = message.from_user.id if message.from_user else 0
         if user_id not in ADMIN_IDS:
             await message.reply("❌ Создавать аукционы могут только администраторы.")
             return
@@ -844,6 +851,10 @@ async def cmd_bid(message: types.Message):
         return
 
     db = await get_pool()
+    deb_ok, deb_err = check_bid_debounce(user_id)
+    if not deb_ok:
+        await message.reply(deb_err)
+        return
     try:
         async with auction_bid_in_flight_guard(user_id):
             res = await place_auction_bid(db, auction_id, user_id, user_name, bid_amount, board_id)

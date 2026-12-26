@@ -184,7 +184,8 @@ async def test_broadcast_purges_dead_chat_and_dummy_ids(isolated_test_db):
     # Mock bot
     bot = AsyncMock(spec=Bot)
 
-    async def mock_send_media_group(chat_id, media):
+    async def mock_send_media_group(chat_id, media, **kwargs):
+        assert kwargs.get("disable_notification") is True
         if chat_id in dummy_ids:
             raise TelegramBadRequest(method="sendMediaGroup", message="Bad Request: chat not found")
         # Live user returns dummy sent messages
@@ -240,7 +241,8 @@ async def test_broadcast_purges_forbidden_user(isolated_test_db):
 
     bot = AsyncMock(spec=Bot)
 
-    async def mock_send_media_group(chat_id, media):
+    async def mock_send_media_group(chat_id, media, **kwargs):
+        assert kwargs.get("disable_notification") is True
         if chat_id == blocked_id:
             raise TelegramForbiddenError(method="sendMediaGroup", message="Forbidden: bot was blocked by the user")
         msg = MagicMock(spec=types.Message)
@@ -417,4 +419,252 @@ def test_archive_admin_router_mounted_in_main_dp():
     """Verify archive_admin_router is mounted on main.dp so /archive & admin_archive: work."""
     import main
     assert admin_manager.archive_admin_router in main.dp.sub_routers
+
+
+@pytest.mark.asyncio
+async def test_archive_manager_download_media_bytes_blocks_ssrf_and_unsafe_redirect():
+    """Verify _download_media_bytes blocks private/metadata IPs and unsafe redirect targets."""
+    import archive_manager
+
+    with patch("httpx.AsyncClient") as mock_client_cls:
+        data, fn = await archive_manager._download_media_bytes("http://127.0.0.1:8080/secret.png")
+        assert (data, fn) == (None, "")
+        data2, fn2 = await archive_manager._download_media_bytes("http://169.254.169.254/latest/meta-data/")
+        assert (data2, fn2) == (None, "")
+        mock_client_cls.assert_not_called()
+
+    redirect_resp = MagicMock()
+    redirect_resp.status_code = 302
+    redirect_resp.headers = {"Location": "http://127.0.0.1:8080/internal"}
+    redirect_resp.content = b""
+
+    mock_client = AsyncMock()
+    mock_client.get = AsyncMock(return_value=redirect_resp)
+    mock_ctx = AsyncMock()
+    mock_ctx.__aenter__.return_value = mock_client
+    mock_ctx.__aexit__.return_value = None
+
+    with patch("archive_manager._is_safe_http_url", AsyncMock(side_effect=[True, False])), \
+         patch("httpx.AsyncClient", return_value=mock_ctx):
+        data3, fn3 = await archive_manager._download_media_bytes("https://cdn.example.com/pic.jpg")
+        assert (data3, fn3) == (None, "")
+        assert mock_client.get.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_site_posts_broadcaster_skips_shadow_posts_and_db_shadow_mutes(isolated_test_db):
+    """Verify site_posts_broadcaster skips is_shadow=1 posts and DB shadow-muted authors."""
+    import delivery_manager
+    import shared_state
+
+    fake_board_data = {
+        "b": {
+            "users": {"active": {101}, "banned": set()},
+            "mutes": {},
+            "shadow_mutes": {},
+            "state": {"post_counter": 10},
+        }
+    }
+    posts_batch = [
+        {
+            "post_num": 501,
+            "thread_id": 500,
+            "board_id": "b",
+            "author_id": 77701,
+            "content": {"text": "shadow post"},
+            "is_shadow": 1,
+            "timestamp": 1700000000.0,
+        },
+        {
+            "post_num": 502,
+            "thread_id": 500,
+            "board_id": "b",
+            "author_id": 77702,
+            "content": {"text": "db shadow muted author"},
+            "is_shadow": 0,
+            "timestamp": 1700000001.0,
+        },
+    ]
+
+    mock_bot = AsyncMock()
+    mock_bot.send_message = AsyncMock()
+    mark_sent_mock = AsyncMock()
+    db_sm_mock = AsyncMock(return_value=True)
+    enqueue_mock = AsyncMock(return_value=True)
+
+    sleep_calls = 0
+
+    async def stop_after_one_cycle(_seconds):
+        nonlocal sleep_calls
+        sleep_calls += 1
+        if sleep_calls >= 2:
+            raise asyncio.CancelledError()
+
+    with patch.dict(delivery_manager.board_data, fake_board_data, clear=True), \
+         patch.dict(shared_state.GLOBAL_BOTS, {"b": mock_bot}, clear=True), \
+         patch.object(delivery_manager, "messages_storage", {}), \
+         patch.object(delivery_manager, "locally_created_posts", set()), \
+         patch("common.database.get_and_clear_broadcast_queue", AsyncMock(return_value=posts_batch)), \
+         patch("delivery_manager.mark_broadcast_posts_sent", mark_sent_mock), \
+         patch("delivery_manager.enqueue_board_message", enqueue_mock), \
+         patch("common.database.is_shadow_muted", db_sm_mock), \
+         patch("asyncio.sleep", side_effect=stop_after_one_cycle):
+        try:
+            await delivery_manager.site_posts_broadcaster()
+        except asyncio.CancelledError:
+            pass
+
+    mock_bot.send_message.assert_not_called()
+    enqueue_mock.assert_not_awaited()
+    db_sm_mock.assert_awaited_once_with(77702, "b")
+    assert fake_board_data["b"]["state"]["post_counter"] == 10
+    assert mark_sent_mock.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_periodic_publisher_prefers_b_bot_for_archive_upload_and_broadcast():
+    """Verify periodic_stats_publisher uploads stats to archive via 'b' bot when both 'test' and 'b' exist."""
+    import periodic_publisher
+
+    b_bot = AsyncMock()
+    test_bot = AsyncMock()
+    bots = {"test": test_bot, "b": b_bot}
+
+    upload_mock = AsyncMock(return_value=[["file_id_1"]])
+    broadcast_mock = AsyncMock(return_value=(1, 0))
+    sleep_calls = 0
+
+    async def stop_after_one_cycle(_sec):
+        nonlocal sleep_calls
+        sleep_calls += 1
+        if sleep_calls >= 2:
+            raise asyncio.CancelledError()
+
+    with patch.object(periodic_publisher, "_seconds_until_next_sunday_2000", return_value=(MagicMock(), 1.0)), \
+         patch.object(periodic_publisher, "get_stats_media_groups", AsyncMock(return_value=[["media_grp"]])), \
+         patch.object(periodic_publisher, "_upload_to_archive", upload_mock), \
+         patch.object(periodic_publisher, "_broadcast_to_users", broadcast_mock), \
+         patch("asyncio.sleep", side_effect=stop_after_one_cycle):
+        try:
+            await periodic_publisher.periodic_stats_publisher(bots, lambda: {101})
+        except asyncio.CancelledError:
+            pass
+
+    upload_mock.assert_awaited_once()
+    assert upload_mock.call_args.args[0] is b_bot
+    broadcast_mock.assert_awaited_once()
+    assert broadcast_mock.call_args.args[0] is b_bot
+
+
+@pytest.mark.asyncio
+async def test_thread_notifier_marks_system_alerts_as_sage():
+    """Verify thread_notifier creates thread activity and bump-limit alerts with is_sage=True."""
+    import delivery_manager
+    import shared_state
+
+    fake_board_data = {
+        "b": {
+            "user_state": {101: {"location": "main"}},
+            "users": {"active": {101}, "banned": set()},
+        }
+    }
+    fake_threads = {
+        "500": {
+            "title": "Test Thread",
+            "stream": "ru",
+            "is_archived": False,
+            "bump_limit_notified": False,
+            "posts": [1] * 490,
+        }
+    }
+    fake_msgs = {
+        501: {"board_id": "b", "thread_id": "500"},
+        502: {"board_id": "b", "thread_id": "500"},
+        503: {"board_id": "b", "thread_id": "500"},
+        504: {"board_id": "b", "thread_id": "500"},
+        505: {"board_id": "b", "thread_id": "500"},
+    }
+    created_contents = []
+
+    async def fake_create_post(**kwargs):
+        created_contents.append(dict(kwargs["content"]))
+        return 600 + len(created_contents)
+
+    sleep_calls = 0
+
+    async def stop_after_one_tick(_sec):
+        nonlocal sleep_calls
+        sleep_calls += 1
+        if sleep_calls == 2:
+            # First loop wake-up: simulate 5 new thread posts arriving while notifier slept
+            shared_state.state["post_counter"] = 505
+        if sleep_calls >= 3:
+            raise asyncio.CancelledError()
+
+    from types import SimpleNamespace
+    fake_main_cfg = SimpleNamespace(
+        THREAD_NOTIFY_THRESHOLD=5,
+        MAX_POSTS_PER_THREAD=500,
+        THREAD_BUMP_LIMIT_WARNING_THRESHOLD=25,
+    )
+
+    with patch.object(delivery_manager, "THREAD_BOARDS", {"b"}), \
+         patch.dict(delivery_manager.board_data, fake_board_data, clear=True), \
+         patch.dict(delivery_manager.messages_storage, fake_msgs, clear=True), \
+         patch.dict(shared_state.state, {"post_counter": 500}, clear=False), \
+         patch.object(delivery_manager, "main", fake_main_cfg), \
+         patch.object(delivery_manager, "get_threads_data", return_value=fake_threads), \
+         patch.object(delivery_manager, "get_stream_active_users", AsyncMock(return_value={101})), \
+         patch.object(delivery_manager, "create_post", side_effect=fake_create_post), \
+         patch.object(delivery_manager, "format_header", AsyncMock(return_value="header")), \
+         patch.object(delivery_manager, "update_post_content", AsyncMock()), \
+         patch.object(delivery_manager, "enqueue_board_message", AsyncMock()), \
+         patch("asyncio.sleep", side_effect=stop_after_one_tick):
+        try:
+            await delivery_manager.thread_notifier()
+        except asyncio.CancelledError:
+            pass
+
+    assert len(created_contents) == 2
+    assert all(c.get("is_system_message") is True and c.get("is_sage") is True for c in created_contents)
+
+
+@pytest.mark.asyncio
+async def test_conftest_blocks_production_file_uri_and_clears_spam_shadow_state(tmp_path):
+    """Verify sqlite3/aiosqlite guard blocks file: URIs pointing to production DBs in root while allowing memory/tmp."""
+    import os
+    import sqlite3
+    import aiosqlite
+    import common.spam_filter as sf
+
+    prod_uris = [
+        r"file:C:/dev/dvachbot/dvach_bot.db?mode=ro",
+        r"file:///C:/dev/dvachbot/dvach_bot.db?mode=ro",
+        r"file://localhost/C:/dev/dvachbot/dvach_bot.db?mode=ro",
+        r"file:C:\dev\dvachbot\dvach_bot.db?mode=ro",
+        "file:dvach_bot.db?mode=ro",
+        "file:C%3A/dev/dvachbot/dvach%5Fbot.db?mode=ro",
+        "file:tgach.db?mode=ro",
+    ]
+    for uri in prod_uris:
+        with pytest.raises(RuntimeError, match="Production DB"):
+            sqlite3.connect(uri, uri=True)
+        with pytest.raises(RuntimeError, match="Production DB"):
+            await aiosqlite.connect(uri, uri=True)
+
+    # In-memory URIs and isolated tmp_path DBs (even named dvach_bot.db) remain permitted
+    mem_conn = sqlite3.connect("file::memory:?cache=shared", uri=True)
+    mem_conn.close()
+
+    tmp_db = tmp_path / "dvach_bot.db"
+    tmp_conn = sqlite3.connect(str(tmp_db))
+    tmp_conn.execute("CREATE TABLE t (id INTEGER)")
+    tmp_conn.commit()
+    tmp_conn.close()
+
+    ro_tmp_conn = sqlite3.connect(f"file:{str(tmp_db).replace(os.sep, '/')}?mode=ro", uri=True)
+    ro_tmp_conn.close()
+
+    # Spam filter import-time preload must not pollute in-memory shadow mutes in tests
+    assert sf.load_active_shadow_mutes_from_db() == 0
 

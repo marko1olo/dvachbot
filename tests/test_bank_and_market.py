@@ -363,3 +363,48 @@ class TestMarketEngine:
         assert "собственный лот" in err
 
         await db.close()
+
+    @pytest.mark.asyncio
+    async def test_market_broken_item_rejected_durability_preserved_and_tinfoil_deduped(self, isolated_test_db):
+        """Broken clothing is rejected, partial durability is preserved through escrow/cancel, and tinfoil lists once."""
+        import time
+        from market_engine import ensure_market_schema, get_user_sellable_items_list
+
+        db = isolated_test_db
+        await ensure_market_schema(db)
+        seller_id = 444556
+        board_id = "b"
+        now = int(time.time())
+
+        # 1. Broken hat_tinfoil must be rejected by extract_item_for_escrow & create_market_listing
+        broken_inv = {
+            "owned_hat_tinfoil": True,
+            "hat_tinfoil_expires": now + 7200,
+            "hat_tinfoil_durability": 0.0,
+            "hat_tinfoil_broken": True,
+        }
+        ok_ext, _, err_ext = extract_item_for_escrow(dict(broken_inv), "hat_tinfoil", "clothing")
+        assert ok_ext is False
+        assert "сломанную" in err_ext.lower()
+
+        # 2. Damaged (35% durability) hat_tinfoil preserves durability on extract + restore (no free 100% repair)
+        partial_inv = {
+            "owned_hat_tinfoil": True,
+            "hat_tinfoil_expires": now + 10800,
+            "hat_tinfoil_durability": 35.0,
+            "tinfoil_hat": now + 10800,
+            "tinfoil_until": now + 10800,
+        }
+        sellable = get_user_sellable_items_list(partial_inv)
+        tinfoil_entries = [item_id for item_id, _, _ in sellable if item_id in ("hat_tinfoil", "tinfoil")]
+        assert tinfoil_entries == ["hat_tinfoil"]
+
+        ok_e, data_e, _ = extract_item_for_escrow(partial_inv, "hat_tinfoil", "clothing")
+        assert ok_e is True
+        assert data_e["durability"] == 35.0
+        assert "tinfoil_hat" not in partial_inv and "tinfoil_until" not in partial_inv
+
+        restored = restore_item_to_active_items(partial_inv, "hat_tinfoil", "clothing", data_e, is_seller_cancel=True)
+        assert restored["hat_tinfoil_durability"] == 35.0
+        assert restored["tinfoil_until"] == restored["hat_tinfoil_expires"]
+        assert restored["tinfoil_hat"] == restored["hat_tinfoil_expires"]

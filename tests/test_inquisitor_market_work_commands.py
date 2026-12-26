@@ -357,7 +357,7 @@ async def test_work_card_length_and_html_tag_balance(isolated_test_db):
                 "captcha": time.time() + 3600,
                 "cho_security": time.time() + 3600
             }
-        }, 9999999999.0)
+        }, 999999999.0)
     ]
 
     for name, shifts, items, balance in career_scenarios:

@@ -602,3 +602,48 @@ class TestNeuroModeratorWave3:
         upsert_calls = [params for sql, params in executed_sql if "ON CONFLICT(key) DO UPDATE" in sql]
         assert len(upsert_calls) == 1
         assert upsert_calls[0][0] == "93.184.216.34,8.8.8.8,93.184.216.3"
+
+    @pytest.mark.asyncio
+    async def test_blurry_domestic_news_clip_hallucinated_animal_abuse_does_not_permaban(self):
+        fake_bytes = b"\xff\xd8\xff\xe0" + b"\x00" * 32
+        verdict = {
+            "visual_style": "video_frame",
+            "content_context": "real_footage",
+            "subject_age_visual": "adult",
+            "is_nsfw": True,
+            "is_real_human_gore": False,
+            "safety_flags": ["animal_abuse"],
+            "description": "A series of blurry, low-quality video frames showing a woman in a red shirt physically assaulting a small dog.",
+        }
+        with patch.object(neuro_mod, "_safe_groq_json", new_callable=AsyncMock, return_value=verdict), \
+             patch.object(neuro_mod, "apply_auto_censure", new_callable=AsyncMock, return_value=[633253]) as mock_censure, \
+             patch("extreme_defense_engine.send_safety_review_to_admins", new_callable=AsyncMock) as mock_review, \
+             patch("extreme_defense_engine.execute_extreme_lockdown", new_callable=AsyncMock) as mock_ld, \
+             patch("extreme_defense_engine._ban_file_hash_in_db", new_callable=AsyncMock) as mock_ban:
+            await neuro_mod._run_deep_check_impl(fake_bytes, "blurry_news_fp_1")
+
+        mock_censure.assert_awaited_once_with("blurry_news_fp_1", "blur")
+        mock_review.assert_awaited_once()
+        mock_ld.assert_not_awaited()
+        mock_ban.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_domestic_or_news_cctv_footage_is_cleared_without_lockdown(self):
+        fake_bytes = b"\xff\xd8\xff\xe0" + b"\x00" * 32
+        verdict = {
+            "visual_style": "video_frame",
+            "content_context": "news_or_cctv_footage",
+            "subject_age_visual": "child",
+            "is_nsfw": False,
+            "is_real_human_gore": False,
+            "nudity_level": "none",
+            "safety_flags": [],
+            "description": "Blurry news footage showing a woman scolding or slapping her child indoors.",
+        }
+        with patch.object(neuro_mod, "_safe_groq_json", new_callable=AsyncMock, return_value=verdict), \
+             patch.object(neuro_mod, "apply_auto_censure", new_callable=AsyncMock) as mock_censure, \
+             patch("extreme_defense_engine.execute_extreme_lockdown", new_callable=AsyncMock) as mock_ld:
+            await neuro_mod._run_deep_check_impl(fake_bytes, "news_domestic_1")
+
+        mock_censure.assert_not_awaited()
+        mock_ld.assert_not_awaited()

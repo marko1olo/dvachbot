@@ -449,21 +449,31 @@ def extract_item_for_escrow(active_items: Dict[str, Any], item_id: str, item_typ
         if not has_owned:
             return False, {}, "У вас нет этого предмета гардероба в инвентаре."
 
-        for slot_key in ["equipped_head", "equipped_torso", "equipped_face", "equipped_feet"]:
-            if active_items.get(slot_key) == clean_id:
-                active_items[slot_key] = None
-
-        is_perm = bool(active_items.pop(f"{clean_id}_is_permanent", False))
-        exp_ts = active_items.pop(f"{clean_id}_expires", None)
+        from wardrobe_engine import is_wardrobe_item_broken, _extract_item_durability
+        dur_val, is_broken = _extract_item_durability(active_items, clean_id)
+        if is_broken or is_wardrobe_item_broken(active_items, clean_id):
+            return False, {}, "❌ Нельзя выставить сломанную вещь на Базар — сначала почини её через /repair!"
+        is_perm = bool(active_items.get(f"{clean_id}_is_permanent", False))
+        exp_ts = active_items.get(f"{clean_id}_expires", None)
+        if clean_id == "hat_tinfoil" and exp_ts is None:
+            exp_ts = active_items.get("tinfoil_until") or active_items.get("tinfoil_hat")
 
         rem_sec = 0
         if is_perm:
             item_data["is_permanent"] = True
-        elif exp_ts is not None:
-            rem_sec = max(0, int(exp_ts - now))
+        elif exp_ts is not None and not isinstance(exp_ts, bool):
+            rem_sec = max(0, int(float(exp_ts) - now))
             if rem_sec <= 0:
                 active_items.pop(f"owned_{clean_id}", None)
                 active_items.pop(clean_id, None)
+                active_items.pop(f"{clean_id}_expires", None)
+                if clean_id == "hat_tinfoil":
+                    active_items.pop("tinfoil_until", None)
+                    active_items.pop("tinfoil_hat", None)
+                    active_items.pop("tinfoil", None)
+                for slot_key in ["equipped_head", "equipped_torso", "equipped_face", "equipped_feet"]:
+                    if active_items.get(slot_key) == clean_id:
+                        active_items[slot_key] = None
                 return False, {}, "Срок действия этого предмета уже истёк."
             item_data["remaining_seconds"] = rem_sec
             item_data["original_duration_hours"] = int(rem_sec / 3600)
@@ -473,8 +483,22 @@ def extract_item_for_escrow(active_items: Dict[str, Any], item_id: str, item_typ
             item_data["remaining_seconds"] = cat_dur * 3600
             item_data["expires_at"] = now + cat_dur * 3600
 
+        for slot_key in ["equipped_head", "equipped_torso", "equipped_face", "equipped_feet"]:
+            if active_items.get(slot_key) == clean_id:
+                active_items[slot_key] = None
+
+        active_items.pop(f"{clean_id}_is_permanent", None)
+        active_items.pop(f"{clean_id}_expires", None)
+        active_items.pop(f"{clean_id}_durability", None)
+        active_items.pop(f"{clean_id}_broken", None)
+        active_items.pop(f"{clean_id}_unequipped_reason", None)
         active_items.pop(f"owned_{clean_id}", None)
         active_items.pop(clean_id, None)
+        if clean_id == "hat_tinfoil":
+            active_items.pop("tinfoil_until", None)
+            active_items.pop("tinfoil_hat", None)
+            active_items.pop("tinfoil", None)
+        item_data["durability"] = round(float(dur_val), 2)
         return True, item_data, ""
 
     elif item_type == "weapon":
@@ -569,31 +593,58 @@ def extract_item_for_escrow(active_items: Dict[str, Any], item_id: str, item_typ
             return True, item_data, ""
 
         elif clean_id in ("tinfoil", "tinfoil_hat"):
-            exp_ts = active_items.get("tinfoil_until") or active_items.get("tinfoil_hat")
-            if isinstance(exp_ts, (int, float)):
+            from wardrobe_engine import is_wardrobe_item_broken, get_wardrobe_item_durability
+            if is_wardrobe_item_broken(active_items, "hat_tinfoil"):
+                return False, {}, "❌ Нельзя выставить сломанную шапочку из фольги — сначала почини её через /repair!"
+            dur_val = get_wardrobe_item_durability(active_items, "hat_tinfoil")
+            exp_ts = max(
+                float(active_items.get("tinfoil_until") or 0) if not isinstance(active_items.get("tinfoil_until"), bool) else 0.0,
+                float(active_items.get("tinfoil_hat") or 0) if not isinstance(active_items.get("tinfoil_hat"), bool) else 0.0,
+                float(active_items.get("hat_tinfoil_expires") or 0) if not isinstance(active_items.get("hat_tinfoil_expires"), bool) else 0.0,
+            )
+            if exp_ts > 0:
                 rem_sec = max(0, int(exp_ts - now))
                 if rem_sec <= 0:
                     active_items.pop("tinfoil_until", None)
                     active_items.pop("tinfoil_hat", None)
+                    active_items.pop("tinfoil", None)
                     active_items.pop("owned_hat_tinfoil", None)
+                    active_items.pop("hat_tinfoil_expires", None)
+                    active_items.pop("hat_tinfoil_durability", None)
+                    active_items.pop("hat_tinfoil_broken", None)
                     if active_items.get("equipped_head") == "hat_tinfoil":
                         active_items["equipped_head"] = None
                     return False, {}, "Срок действия шапочки из фольги истёк."
                 active_items.pop("tinfoil_until", None)
                 active_items.pop("tinfoil_hat", None)
+                active_items.pop("tinfoil", None)
                 active_items.pop("owned_hat_tinfoil", None)
+                active_items.pop("hat_tinfoil_expires", None)
+                active_items.pop("hat_tinfoil_is_permanent", None)
+                active_items.pop("hat_tinfoil_durability", None)
+                active_items.pop("hat_tinfoil_broken", None)
                 if active_items.get("equipped_head") == "hat_tinfoil":
                     active_items["equipped_head"] = None
                 item_data["remaining_seconds"] = rem_sec
                 item_data["expires_at"] = exp_ts
+                item_data["durability"] = round(float(dur_val), 2)
                 return True, item_data, ""
-            elif active_items.get("tinfoil"):
+            elif active_items.get("tinfoil") or active_items.get("owned_hat_tinfoil"):
+                is_perm_tf = bool(active_items.pop("hat_tinfoil_is_permanent", False))
                 active_items.pop("tinfoil", None)
+                active_items.pop("tinfoil_until", None)
+                active_items.pop("tinfoil_hat", None)
                 active_items.pop("owned_hat_tinfoil", None)
+                active_items.pop("hat_tinfoil_expires", None)
+                active_items.pop("hat_tinfoil_durability", None)
+                active_items.pop("hat_tinfoil_broken", None)
                 if active_items.get("equipped_head") == "hat_tinfoil":
                     active_items["equipped_head"] = None
+                if is_perm_tf:
+                    item_data["is_permanent"] = True
                 item_data["remaining_seconds"] = 21600
                 item_data["expires_at"] = now + 21600
+                item_data["durability"] = round(float(dur_val), 2)
                 return True, item_data, ""
             return False, {}, "У вас нет Шапочки из фольги."
 
@@ -651,9 +702,13 @@ def restore_item_to_active_items(active_items: Dict[str, Any], item_id: str, ite
     now = int(time.time())
 
     if item_type == "clothing":
+        active_items.pop(f"{clean_id}_broken", None)
+        active_items.pop(f"{clean_id}_unequipped_reason", None)
+        granted = False
         if item_data.get("is_permanent"):
             active_items[f"owned_{clean_id}"] = True
             active_items[f"{clean_id}_is_permanent"] = True
+            granted = True
         else:
             exp_ts = item_data.get("expires_at")
             if exp_ts is not None:
@@ -663,6 +718,7 @@ def restore_item_to_active_items(active_items: Dict[str, Any], item_id: str, ite
                     base = max(now, cur_exp)
                     active_items[f"owned_{clean_id}"] = True
                     active_items[f"{clean_id}_expires"] = base + rem_sec
+                    granted = True
                 else:
                     # Expired while on the market
                     pass
@@ -674,6 +730,21 @@ def restore_item_to_active_items(active_items: Dict[str, Any], item_id: str, ite
                 else:
                     active_items[f"{clean_id}_expires"] = now + rem_sec
                 active_items[f"owned_{clean_id}"] = True
+                granted = True
+
+        if granted:
+            raw_dur = item_data.get("durability")
+            if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool):
+                restored_dur = max(1.0, min(100.0, float(raw_dur)))
+                cur_dur = active_items.get(f"{clean_id}_durability")
+                if isinstance(cur_dur, (int, float)) and not isinstance(cur_dur, bool):
+                    active_items[f"{clean_id}_durability"] = round(min(float(cur_dur), restored_dur), 2)
+                else:
+                    active_items[f"{clean_id}_durability"] = round(restored_dur, 2)
+            if clean_id == "hat_tinfoil" and active_items.get("hat_tinfoil_expires"):
+                tf_exp = active_items["hat_tinfoil_expires"]
+                active_items["tinfoil_until"] = max(_safe_ts(active_items.get("tinfoil_until")), tf_exp)
+                active_items["tinfoil_hat"] = max(_safe_ts(active_items.get("tinfoil_hat")), tf_exp)
 
     elif item_type == "weapon":
         if clean_id in ("extinguisher_obep", "extinguisher"):
@@ -716,22 +787,40 @@ def restore_item_to_active_items(active_items: Dict[str, Any], item_id: str, ite
             active_items["bribes_count"] = active_items.get("bribes_count", 0) + item_data.get("count", 1)
             active_items["bribe"] = True
         elif clean_id in ("tinfoil", "tinfoil_hat"):
+            active_items.pop("hat_tinfoil_broken", None)
             exp_ts = item_data.get("expires_at")
+            granted_tf = False
             if exp_ts is not None:
                 exp_ts_int = _safe_ts(exp_ts)
                 if now < exp_ts_int:
-                    cur_exp = max(_safe_ts(active_items.get("tinfoil_until")), _safe_ts(active_items.get("tinfoil_hat")))
+                    cur_exp = max(_safe_ts(active_items.get("tinfoil_until")), _safe_ts(active_items.get("tinfoil_hat")), _safe_ts(active_items.get("hat_tinfoil_expires")))
                     new_exp = max(cur_exp, exp_ts_int)
                     active_items["tinfoil_until"] = new_exp
                     active_items["tinfoil_hat"] = new_exp
+                    active_items["hat_tinfoil_expires"] = new_exp
                     active_items["owned_hat_tinfoil"] = True
+                    granted_tf = True
             else:
                 rem_sec = item_data.get("remaining_seconds", 21600)
-                cur_exp = max(_safe_ts(active_items.get("tinfoil_until")), _safe_ts(active_items.get("tinfoil_hat")))
+                cur_exp = max(_safe_ts(active_items.get("tinfoil_until")), _safe_ts(active_items.get("tinfoil_hat")), _safe_ts(active_items.get("hat_tinfoil_expires")))
                 base = max(cur_exp, now)
-                active_items["tinfoil_until"] = base + rem_sec
-                active_items["tinfoil_hat"] = base + rem_sec
+                new_exp = base + rem_sec
+                active_items["tinfoil_until"] = new_exp
+                active_items["tinfoil_hat"] = new_exp
+                active_items["hat_tinfoil_expires"] = new_exp
                 active_items["owned_hat_tinfoil"] = True
+                granted_tf = True
+            if granted_tf:
+                if item_data.get("is_permanent"):
+                    active_items["hat_tinfoil_is_permanent"] = True
+                raw_dur = item_data.get("durability")
+                if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool):
+                    restored_dur = max(1.0, min(100.0, float(raw_dur)))
+                    cur_dur = active_items.get("hat_tinfoil_durability")
+                    if isinstance(cur_dur, (int, float)) and not isinstance(cur_dur, bool):
+                        active_items["hat_tinfoil_durability"] = round(min(float(cur_dur), restored_dur), 2)
+                    else:
+                        active_items["hat_tinfoil_durability"] = round(restored_dur, 2)
         else:
             active_items[clean_id] = True
 
@@ -1565,7 +1654,7 @@ def get_user_sellable_items_list(active_items: Dict[str, Any]) -> List[Tuple[str
         elif cid == "bribe" and (active_items.get("bribes_count", 0) > 0 or active_items.get("bribe")):
             found.append(("bribe", "pharma", info["name"]))
             seen.add(cid)
-        elif cid == "tinfoil" and (active_items.get("tinfoil_until") or active_items.get("tinfoil_hat") or active_items.get("tinfoil")):
+        elif cid == "tinfoil" and "hat_tinfoil" not in seen and (active_items.get("tinfoil_until") or active_items.get("tinfoil_hat") or active_items.get("tinfoil")):
             found.append(("tinfoil", "pharma", info["name"]))
             seen.add(cid)
 
@@ -1915,6 +2004,9 @@ async def cb_market_lot(callback: types.CallbackQuery, board_id: str | None = No
         elif meta.get("remaining_seconds"):
             rem_h = int(meta["remaining_seconds"] / 3600)
             desc_lines.append(f"⏳ <b>Остаток срока:</b> <code>{rem_h} часов</code>")
+
+        if meta.get("durability") is not None and not isinstance(meta.get("durability"), bool):
+            desc_lines.append(f"🔧 <b>Прочность:</b> <code>{float(meta['durability']):.0f}%</code>")
 
         if meta.get("defense"):
             desc_lines.append(f"🛡 <b>Защита:</b> +{meta['defense']}")

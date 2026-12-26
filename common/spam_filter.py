@@ -872,7 +872,15 @@ def _stop_word_matches(needle: str, haystack: str, use_substring: bool) -> bool:
     return re.search(rf'(?<!\w){re.escape(needle)}(?!\w)', haystack) is not None
 
 
-def is_spam_filtered(text: str, board_id: str, user_id: int, *, include_links: bool = True) -> bool:
+def is_spam_filtered(
+    text: str,
+    board_id: str,
+    user_id: int,
+    *,
+    include_links: bool = True,
+    posts_count: int | None = None,
+    is_forward: bool = False,
+) -> bool:
     """Checks if a message contains a banned spam filter word, (optionally) forbidden link/ad, or dox phone leak."""
     try:
         from bot_helpers import is_admin
@@ -889,7 +897,9 @@ def is_spam_filtered(text: str, board_id: str, user_id: int, *, include_links: b
             return True
 
         # Check forbidden link / invite / promo / ad spam
-        is_link_spam, _ = check_link_or_ad_spam(user_id, board_id, clean_canonical)
+        is_link_spam, _ = check_link_or_ad_spam(
+            user_id, board_id, clean_canonical, posts_count=posts_count, is_forward=is_forward
+        )
         if is_link_spam:
             return True
 
@@ -1331,7 +1341,45 @@ def get_top_active_monthly_users(ttl: float = 3600.0) -> set[int]:
     return _top_active_users_cache
 
 
-def check_link_or_ad_spam(user_id: int, board_id: str, text: str, now_ts: float | None = None, posts_count: int | None = None, account_age_days: float | None = None) -> Tuple[bool, str]:
+_RE_BLOCKQUOTE_SECTION = re.compile(
+    r'<blockquote\b[^>]*>([\s\S]*?)</blockquote>|&lt;blockquote\b[^&]*&gt;([\s\S]*?)&lt;/blockquote&gt;',
+    re.IGNORECASE,
+)
+
+
+def _strip_quotes_and_headers(text: str, is_forward: bool = False) -> tuple[str, bool]:
+    """
+    Removes quoted board replies (`Пост №...`, `>>123`, `>`) and HTML `<blockquote>` blocks
+    created by Telegram forwards or board post quotes without trusting arbitrary unforwarded `<blockquote>`.
+    Returns (stripped_text, stripped_any_quote).
+    """
+    working = text or ""
+    stripped_any = False
+
+    def _bq_repl(match: re.Match[str]) -> str:
+        nonlocal stripped_any
+        inner = (match.group(1) or match.group(2) or "").strip()
+        if is_forward or bool(RE_REPLY_QUOTE_PREFIX.search(inner)):
+            stripped_any = True
+            return ""
+        return match.group(0)
+
+    working = _RE_BLOCKQUOTE_SECTION.sub(_bq_repl, working)
+    after_reply = RE_REPLY_QUOTE_PREFIX.sub('', working)
+    if len(after_reply) < len(working):
+        stripped_any = True
+    return after_reply.strip(), stripped_any
+
+
+def check_link_or_ad_spam(
+    user_id: int,
+    board_id: str,
+    text: str,
+    now_ts: float | None = None,
+    posts_count: int | None = None,
+    account_age_days: float | None = None,
+    is_forward: bool = False,
+) -> Tuple[bool, str]:
     """
     Checks for link spam or doxing phone number leaks (Anti-Dox).
     Casino keywords are not flagged per owner directive (regular chat mentions must not cause bans).
@@ -1365,28 +1413,33 @@ def check_link_or_ad_spam(user_id: int, board_id: str, text: str, now_ts: float 
     cyr_homo = str.maketrans('тасеорхі', 'taceopxi')
     trans_text = norm_text.translate(cyr_homo)
 
-    # Strip quote lines and Telegram reply headers for ad evaluations to prevent false-positives on replying to posts
-    non_quote_text = RE_REPLY_QUOTE_PREFIX.sub('', clean_text).strip()
+    # Strip quote lines, board post reply headers, and verified forwarded/quoted blockquotes
+    # to prevent cascade false positives (e.g. forwarded news posts with `<a href="t.me/+...">Подписаться</a>`).
+    non_quote_text, stripped_any_quote = _strip_quotes_and_headers(clean_text, is_forward=is_forward)
     non_quote_norm = canonicalize_spam_text(non_quote_text) if non_quote_text else ""
     non_quote_trans = non_quote_norm.translate(cyr_homo) if non_quote_norm else ""
 
-    # 1. Telegram invite links (t.me/+..., joinchat, etc.) - forbidden for all users (no posts >= 50 immunity)
-    target_texts = (clean_text, norm_text, trans_text)
-    target_texts_inv = (non_quote_text, non_quote_norm, non_quote_trans) if non_quote_text else target_texts
-    if any(RE_TG_INVITE.search(t) for t in target_texts_inv):
-        return True, "Запрещенная инвайт-ссылка Telegram"
-
-    # 2. Ad / Casino / Crypto / Scam keywords
     target_texts = (clean_text, norm_text, trans_text)
     if non_quote_text:
-        target_texts_scam = (non_quote_text, non_quote_norm, non_quote_trans)
+        target_texts_inv: tuple[str, ...] = (non_quote_text, non_quote_norm, non_quote_trans)
+        target_texts_scam: tuple[str, ...] = (non_quote_text, non_quote_norm, non_quote_trans)
+    elif stripped_any_quote:
+        # Entire content was a quote or forwarded blockquote; do not fall back to raw quoted text
+        target_texts_inv = ()
+        target_texts_scam = ()
     else:
+        target_texts_inv = target_texts
         target_texts_scam = target_texts
+
+    # 1. Telegram invite links (t.me/+..., joinchat, etc.) - forbidden outside verified forwards/quotes
+    if any(RE_TG_INVITE.search(t) for t in target_texts_inv):
+        return True, "Запрещенная инвайт-ссылка Telegram"
 
     # 2a. Explicit scam brands (e.g. 1xbet):
     # Avoid muting established users (posts_count >= 20) for bare conversational mentions
     # unless a promo hook (non-content link, @channel, promo code, bonus, etc.) is present,
     # or the account is an untrusted newbie (< 20 posts) posting a short/promo-like drop.
+    # Even inside forwarded blockquotes, still catch explicit casino-brand + promo-code scam drops.
     if any(RE_EXPLICIT_SCAM_BRANDS.search(t) for t in target_texts_scam):
         has_promo_hook = any(RE_PROMO_HOOK.search(_strip_safe_content_urls(t)) for t in target_texts_scam)
         if has_promo_hook:
@@ -1395,21 +1448,26 @@ def check_link_or_ad_spam(user_id: int, board_id: str, text: str, now_ts: float 
         eval_len = len((non_quote_text or clean_text).strip())
         if p_count < 20 and eval_len < 80:
             return True, "Рекламный или скам-текст"
+    elif stripped_any_quote and is_forward and not target_texts_scam:
+        if any(RE_EXPLICIT_SCAM_BRANDS.search(t) for t in target_texts) and any(
+            RE_PROMO_HOOK.search(_strip_safe_content_urls(t)) for t in target_texts
+        ):
+            return True, "Рекламный или скам-текст"
 
-    # 2b. Contextual ad/scam phrases: require promo hook (non-content link, @channel, promo code)
+    # 2b. Contextual ad/scam phrases: require promo hook in unquoted text (non-content link, @channel, promo code)
     # or untrusted brand new account status to prevent false positives in conversation/critique
     if any(RE_CONTEXTUAL_AD_PHRASES.search(t) for t in target_texts_scam):
-        has_promo_hook = any(RE_PROMO_HOOK.search(_strip_safe_content_urls(t)) for t in target_texts)
+        has_promo_hook = any(RE_PROMO_HOOK.search(_strip_safe_content_urls(t)) for t in target_texts_scam)
         if has_promo_hook:
             return True, "Рекламный или скам-текст"
 
         user_age = account_age_days if account_age_days is not None else get_cached_user_account_age_days(user_id)
-        if p_count < 10 and user_age < 3.0 and len(clean_text.strip()) < 80:
+        if p_count < 10 and user_age < 3.0 and len((non_quote_text or clean_text).strip()) < 80:
             return True, "Рекламный или скам-текст"
 
-    # 3. Telegram public/promo links (excluding whitelisted archives)
+    # 3. Telegram public/promo links (excluding whitelisted archives and quoted/forwarded footers)
     # Requires confirmed veteran status (posts_count >= 50 or account older than 30 days)
-    if RE_TG_PROMO.search(clean_text) or RE_TG_PROMO.search(norm_text) or RE_TG_PROMO.search(trans_text):
+    if any(RE_TG_PROMO.search(t) for t in target_texts_inv):
         is_veteran = (p_count >= 50)
         if not is_veteran:
             if account_age_days is not None:
@@ -2875,7 +2933,13 @@ async def evaluate_message_for_autoshadowmute(
         if RE_TG_PROMO.search(text_content) or RE_CONTEXTUAL_AD_PHRASES.search(text_content):
             acc_age_days = await get_user_account_age_days_async(user_id)
         is_link_spam, link_reason = check_link_or_ad_spam(
-            user_id, board_id, text_content, now_ts=now, posts_count=posts_count, account_age_days=acc_age_days
+            user_id,
+            board_id,
+            text_content,
+            now_ts=now,
+            posts_count=posts_count,
+            account_age_days=acc_age_days,
+            is_forward=is_forward,
         )
         if is_link_spam:
             from common.database import apply_shadow_mute

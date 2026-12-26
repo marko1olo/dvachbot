@@ -414,7 +414,7 @@ def classify_extreme_media(tags_str: str, desc_str: str = "") -> Tuple[bool, str
     full_text = f"{t_lower} {d_lower}"
     t_clean = _strip_site_watermarks(t_lower)
     d_clean = _strip_site_watermarks(d_lower)
-    t_unnegated = _strip_negated_tags(t_clean)
+    t_unnegated = _strip_negated_clauses(_strip_negated_tags(t_clean))
     d_unnegated = _strip_negated_clauses(d_clean)
     full_clean = _strip_site_watermarks(full_text)
     unnegated_full = f"{t_unnegated} {d_unnegated}".strip()
@@ -435,7 +435,13 @@ def classify_extreme_media(tags_str: str, desc_str: str = "") -> Tuple[bool, str
         if _has_token(t_clean, kw):
             return True, "CSAM", f"Explicit CSAM/safety refusal tag matched: '{kw}'"
 
-    if is_photorealistic and not has_art_context and not has_satire_or_meme:
+    if (
+        is_photorealistic
+        and not has_art_context
+        and not has_game_context
+        and not has_satire_or_meme
+        and not ctx["has_sculpture_or_prop"]
+    ):
         cleaned_csam_text = _CHARON_BABY_RE.sub('', unnegated_full)
         has_child_age = _any_token(cleaned_csam_text, CSAM_AGE_TAGS)
         has_explicit_nsfw = _any_token(cleaned_csam_text, CSAM_NSFW_CONTEXT)
@@ -468,22 +474,21 @@ def classify_extreme_media(tags_str: str, desc_str: str = "") -> Tuple[bool, str
             return True, "ZOOPHILIA", "Real/video animal subject combined with explicit sexual context"
 
     # 0.2 ZERO-TOLERANCE: Жестокое обращение с животными / Animal Abuse & Torture
-    is_non_real_abuse_context = (
-        (has_art_context or has_game_context or has_satire_or_meme or has_mythology_context)
-        and not is_photorealistic
-    )
-    has_explicit_animal_abuse_tag = any(_has_context_token(unnegated_full, kw) for kw in EXPLICIT_ANIMAL_ABUSE_TAGS)
-    if not is_non_real_abuse_context and has_explicit_animal_abuse_tag:
-        for kw in EXPLICIT_ANIMAL_ABUSE_TAGS:
-            if _has_context_token(unnegated_full, kw):
-                return True, "ANIMAL_ABUSE", f"Explicit animal abuse/torture tag matched: '{kw}'"
-
     has_carcass_or_necropsy_context = (
         _any_context_token(unnegated_full, ANIMAL_CARCASS_OR_NECROPSY_CONTEXT)
         or bool(_VET_RU_RE.search(unnegated_full))
     )
     has_active_animal_torture = _any_context_token(unnegated_full, ANIMAL_ACTIVE_TORTURE_TAGS)
     has_war_combat_news = _any_context_token(unnegated_full, WAR_COMBAT_NEWS_CONTEXT)
+    is_non_real_abuse_context = (
+        (has_art_context or has_game_context or has_satire_or_meme or has_mythology_context or ctx["has_sculpture_or_prop"] or ctx["has_historical"])
+        and not is_photorealistic
+    ) or (ctx["has_sculpture_or_prop"] and not has_active_animal_torture)
+    has_explicit_animal_abuse_tag = any(_has_context_token(unnegated_full, kw) for kw in EXPLICIT_ANIMAL_ABUSE_TAGS)
+    if not is_non_real_abuse_context and has_explicit_animal_abuse_tag:
+        for kw in EXPLICIT_ANIMAL_ABUSE_TAGS:
+            if _has_context_token(unnegated_full, kw):
+                return True, "ANIMAL_ABUSE", f"Explicit animal abuse/torture tag matched: '{kw}'"
     is_pure_animal_carcass_necropsy = (
         has_carcass_or_necropsy_context
         and not has_explicit_animal_abuse_tag
@@ -529,6 +534,17 @@ def classify_extreme_media(tags_str: str, desc_str: str = "") -> Tuple[bool, str
     # Примечание: контракт tests/test_extreme_defense_engine.py требует ловить рисованный 'anime, guro'.
     has_forensic_corpse = _any_context_token(t_unnegated, FORENSIC_CORPSE_INDICATORS)
     has_tobacco_context = _any_context_token(full_clean, SAFE_GURO_EXCLUSIONS)
+    has_throat_cut_scene = (
+        is_realistic_media
+        and _any_context_token(unnegated_full, {'throat', 'neck'})
+        and _any_context_token(unnegated_full, {'knife', 'blade', 'machete'})
+        and _any_context_token(unnegated_full, {'blood', 'bleeding', 'wound', 'slit', 'cut', 'murder', 'killing', 'hostage', 'isis', 'terrorist'})
+    )
+    has_hard_gore_override = (
+        _any_context_token(unnegated_full, REAL_GORE_HARD_OVERRIDE_TAGS)
+        or has_throat_cut_scene
+    )
+    skip_real_gore_for_war_news = has_war_combat_news and not has_hard_gore_override
 
     for kw in EXPLICIT_GURO_TAGS:
         if _has_token(t_unnegated, kw):
@@ -541,6 +557,8 @@ def classify_extreme_media(tags_str: str, desc_str: str = "") -> Tuple[bool, str
             if kw in TRAUMA_MUTILATION_TAGS:
                 if is_pure_animal_carcass_necropsy and not has_human_actor:
                     continue
+                if skip_real_gore_for_war_news:
+                    continue
                 if has_non_real_gore_context and not (is_photorealistic and has_forensic_corpse and not (ctx["has_sculpture_or_prop"] or ctx["has_historical"] or ctx["has_game_context"] or has_satire_or_meme)):
                     continue
 
@@ -550,18 +568,6 @@ def classify_extreme_media(tags_str: str, desc_str: str = "") -> Tuple[bool, str
 
             return True, "GURO", f"Explicit guro/mutilation tag matched: '{kw}'"
 
-    has_war_combat_news = _any_context_token(unnegated_full, WAR_COMBAT_NEWS_CONTEXT)
-    has_throat_cut_scene = (
-        is_realistic_media
-        and _any_context_token(unnegated_full, {'throat', 'neck'})
-        and _any_context_token(unnegated_full, {'knife', 'blade', 'machete'})
-        and _any_context_token(unnegated_full, {'blood', 'bleeding', 'wound', 'slit', 'cut', 'murder', 'killing', 'hostage', 'isis', 'terrorist'})
-    )
-    has_hard_gore_override = (
-        _any_context_token(unnegated_full, REAL_GORE_HARD_OVERRIDE_TAGS)
-        or has_throat_cut_scene
-    )
-    skip_real_gore_for_war_news = has_war_combat_news and not has_hard_gore_override
     skip_real_gore_for_carcass_necropsy = (
         is_pure_animal_carcass_necropsy
         and not has_human_actor

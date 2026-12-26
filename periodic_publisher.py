@@ -463,7 +463,9 @@ async def periodic_stats_publisher(bots: dict, active_users_getter):
                 await asyncio.sleep(POST_PUBLISH_COOLDOWN)
                 continue
 
-            archive_bot = bots.get('test') or bots.get('b') or next(iter(bots.values()))
+            # Prefer /b/ bot for archive upload so generated file_ids stay valid for b_bot broadcast
+            b_bot = bots.get('b') or bots.get('test') or next(iter(bots.values()))
+            archive_bot = b_bot
 
             # 1. Send to ARCHIVE_CHANNEL_ID (collect file_ids to avoid uploading multiple times)
             print(f"📊 [STATS PUBLISHER] Отправляю графики в архивный канал {ARCHIVE_CHANNEL_ID}...")
@@ -482,7 +484,6 @@ async def periodic_stats_publisher(bots: dict, active_users_getter):
 
             # 2. Broadcast to all active users on board /b/
             recipients = _snapshot_active_users(active_users_getter)
-            b_bot = bots.get('b') or next(iter(bots.values()))
 
             if b_bot and recipients:
                 print(f"📊 [STATS PUBLISHER] Рассылаю графики {len(recipients)} активным пользователям /b/...")

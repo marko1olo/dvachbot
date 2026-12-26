@@ -83,7 +83,8 @@ from common.bot_helpers import (
     accept_duel_logic, decline_duel_logic,
     get_author_id_by_reply, get_post_num_by_reply, classic_duel_lock,
     send_pvp_direct_notification, install_message_safety_guard,
-    grant_janitor_ticket, sync_janitor_state
+    grant_janitor_ticket, sync_janitor_state, sync_cross_board_combat_state,
+    _coerce_finite_ts,
 )
 install_message_safety_guard()
 
@@ -2074,23 +2075,23 @@ async def refund_all_pending_escrows():
                     board = duel.get("board_id", "b")
                     amt = duel.get("amount", 0)
                     try:
-                        async with db_lock:
+                        async with db_transaction(db):
                             await add_user_global_balance(db, ch_id, board, amt)
                             await record_user_transaction(db, ch_id, amt, 'duel', 'Возврат ставки: остановка бота')
                         refunded += 1
                     except Exception as e:
                         print(f"⚠️ [Shutdown] Не удалось вернуть ставку дуэли для {ch_id}: {e}")
 
-        # Русская рулетка — только активные игры (обе стороны уже выплатили)
+        # Русская рулетка — только активные игры (accept_rr_challenge ставит state='playing')
         async with rr_lock:
             for gid, game in list(active_rr_games.items()):
-                if game.get("state") == "active" and not game.get("finished"):
+                if game.get("state") in ("active", "playing") and not game.get("finished"):
                     board = game.get("board_id", "b")
                     bet = game.get("bet", 0)
                     ch_id = game.get("challenger_id")
                     acc_id = game.get("acceptor_id")
                     try:
-                        async with db_lock:
+                        async with db_transaction(db):
                             if ch_id:
                                 await add_user_global_balance(db, ch_id, board, bet)
                                 await record_user_transaction(db, ch_id, bet, 'rr_pvp', 'Возврат ставки: остановка бота')
@@ -2102,16 +2103,16 @@ async def refund_all_pending_escrows():
                     except Exception as e:
                         print(f"⚠️ [Shutdown] Не удалось вернуть ставку RR {gid}: {e}")
 
-        # Кубики — только активные игры (state == "playing")
+        # Кубики — только активные игры (state in ('playing', 'rolling'))
         async with dice_engine_lock:
             for gid, game in list(active_dice_games.items()):
-                if game.get("state") == "playing" and not game.get("finished"):
+                if game.get("state") in ("playing", "rolling") and not game.get("finished"):
                     board = game.get("board_id", "b")
                     bet = game.get("bet", 0)
                     p1 = game.get("player_1")
                     p2 = game.get("player_2")
                     try:
-                        async with db_lock:
+                        async with db_transaction(db):
                             if p1:
                                 await add_user_global_balance(db, p1, board, bet)
                                 await record_user_transaction(db, p1, bet, 'dice_duel', 'Возврат ставки: остановка бота')
@@ -2130,7 +2131,7 @@ async def refund_all_pending_escrows():
                     board = game.board_id
                     bet = game.bet
                     try:
-                        async with db_lock:
+                        async with db_transaction(db):
                             await add_user_global_balance(db, game.challenger_id, board, bet)
                             await record_user_transaction(db, game.challenger_id, bet, 'ttt', 'Возврат ставки: остановка бота')
                             if game.opponent_id:
@@ -5111,36 +5112,12 @@ def _build_clothes_shop_content(user_id: int, balance: float):
 
 
 def _build_dressing_room_content(user_id: int, balance: float, active_items: dict, page: int = 1, page_size: int = 6):
-    from wardrobe_engine import get_owned_wardrobe_items, get_active_set_bonuses
-    equipped = get_equipped_gear(active_items)
+    from wardrobe_engine import get_owned_wardrobe_items, format_dressing_room_text
     owned = get_owned_wardrobe_items(active_items)
-    active_sets = get_active_set_bonuses(active_items)
-
-    head_txt = equipped["head"]["name"] if equipped["head"] else "<i>(Голова без убора)</i>"
-    torso_txt = equipped["torso"]["name"] if equipped["torso"] else "<i>(Обычная футболка)</i>"
-    face_txt = equipped["face"]["name"] if equipped["face"] else "<i>(Чистое лицо)</i>"
-    feet_txt = equipped["feet"]["name"] if equipped["feet"] else "<i>(Босиком)</i>"
 
     total_items = len(owned)
     total_pages = max(1, (total_items + page_size - 1) // page_size)
     page = max(1, min(page, total_pages))
-
-    lines = [
-        f"🎽 <b>ПРИМЕРОЧНАЯ И ГАРДЕРОБ АНОНА [{get_anon_id(user_id)}]</b> (Стр. {page}/{total_pages})",
-        f"Твой баланс: <code>{int(balance):,} ₪</code>\n",
-        "<b>Текущая экипировка по слотам:</b>",
-        f"• 🎩 <b>Голова:</b> {head_txt}",
-        f"• 🧥 <b>Торс:</b> {torso_txt}",
-        f"• 👓 <b>Лицо / Очки:</b> {face_txt}",
-        f"• 👟 <b>Обувь / Педали:</b> {feet_txt}\n"
-    ]
-
-    if active_sets:
-        for s in active_sets:
-            short = s.get('short_desc', s['bonus_desc'][:45])
-            lines.append(f"✨ <b>АКТИВЕН СЕТ:</b> {s['name']}\n<i>{short}</i>\n")
-
-    lines.append(f"<b>Твоя коллекция вещей ({total_items} шт.):</b>")
 
     kb_rows = []
     if owned:
@@ -5150,12 +5127,6 @@ def _build_dressing_room_content(user_id: int, balance: float, active_items: dic
 
         for itm in page_items:
             st = "✅ Снять" if itm["is_equipped"] else "🔘 Надеть"
-            exp = " (Навсегда)" if itm.get('is_permanent') else f" (осталось {itm.get('expires_in_hours', 0)}ч)"
-            desc = itm.get('desc', '')
-            if len(desc) > 35:
-                desc = desc[:32] + "..."
-            desc_str = f" — <i>{desc}</i>" if desc else ""
-            lines.append(f"• {itm['name']}{exp}{desc_str}")
             cb_data = f"wardrobe_unequip_{itm['slot']}:p{page}" if itm["is_equipped"] else f"wardrobe_equip_{itm['id']}:p{page}"
             kb_rows.append([InlineKeyboardButton(text=f"{st} {itm['name']}", callback_data=cb_data)])
 
@@ -5167,8 +5138,6 @@ def _build_dressing_room_content(user_id: int, balance: float, active_items: dic
             if page < total_pages:
                 nav_row.append(InlineKeyboardButton(text="Вперед ➡️", callback_data=f"wardrobe_page_{page + 1}"))
             kb_rows.append(nav_row)
-    else:
-        lines.append("<i>Твой гардероб пуст! Приобретай вещи в Бутике или выбивай из Лутбоксов.</i>")
 
     kb_rows.append([
         InlineKeyboardButton(text="👗 Бутик одежды", callback_data="shop_cat_clothes"),
@@ -5176,17 +5145,14 @@ def _build_dressing_room_content(user_id: int, balance: float, active_items: dic
     ])
     kb_rows.append([InlineKeyboardButton(text="⬅️ В Торговый Хаб", callback_data="shop_main_hub")])
 
-    full_text = "\n".join(lines)
-    if len(full_text) > 850:
-        compact_lines = []
-        for line in lines:
-            if line.startswith("• ") and " — <i>" in line:
-                compact_lines.append(line.split(" — <i>")[0])
-            else:
-                compact_lines.append(line)
-        full_text = "\n".join(compact_lines)
-        if len(full_text) > 850:
-            full_text = full_text[:840] + "..."
+    full_text = format_dressing_room_text(
+        user_id=user_id,
+        balance=balance,
+        active_items=active_items,
+        page=page,
+        page_size=page_size,
+        anon_tag=get_anon_id(user_id),
+    )
 
     return full_text, InlineKeyboardMarkup(inline_keyboard=kb_rows)
 
@@ -6044,33 +6010,65 @@ async def cmd_use(message: types.Message, board_id: str | None, stream: str = 'r
         DEBUFF_KEYS = (
             "shit_until", "vomit_until", "flag_ua_until", "flag_ru_until",
             "peppersprayed_until", "cursed_until", "schizo_pill_until",
-            "schizo_until", "foamed_until", "disarmed_until",
+            "schizo_until", "foamed_until", "disarmed_until", "chloroformed_until", "foamed_reveal_until",
         )
         now = int(time.time())
+        no_pills = False
         had_debuff = False
         async with db_lock:
             async with db_transaction(db):
                 active_items = await _get_user_active_items(db, user_id, board_id)
-                had_debuff = any((active_items.get(k, 0) or 0) > now for k in DEBUFF_KEYS)
-                if not had_debuff:
-                    async with db.execute(
-                        "SELECT cursed_until FROM Users WHERE user_id = ? AND board_id = ?",
-                        (user_id, board_id)
-                    ) as cur:
-                        row = await cur.fetchone()
-                        if row and row[0] and row[0] > now:
-                            had_debuff = True
-                if had_debuff:
-                    for k in DEBUFF_KEYS:
-                        active_items.pop(k, None)
-                    active_items.pop("pills_gun", None)
-                    await db.execute(
-                        "UPDATE Users SET cursed_until = 0, active_items = ? WHERE user_id = ? AND board_id = ?",
-                        (json.dumps(active_items), user_id, board_id)
-                    )
+                raw_pc = active_items.get("pills_count", 0)
+                pills_cnt = (
+                    int(raw_pc)
+                    if isinstance(raw_pc, (int, float)) and not isinstance(raw_pc, bool) and math.isfinite(float(raw_pc))
+                    else 0
+                )
+                if not active_items.get("pills_gun") and pills_cnt <= 0:
+                    no_pills = True
+                else:
+                    had_debuff = any(_coerce_finite_ts(active_items.get(k)) > now for k in DEBUFF_KEYS)
+                    if not had_debuff:
+                        async with db.execute(
+                            "SELECT MAX(COALESCE(cursed_until, 0)) FROM Users WHERE user_id = ?",
+                            (user_id,)
+                        ) as cur:
+                            row = await cur.fetchone()
+                            if row and row[0] and _coerce_finite_ts(row[0]) > now:
+                                had_debuff = True
+                    if had_debuff:
+                        for k in DEBUFF_KEYS:
+                            active_items.pop(k, None)
+                        if pills_cnt > 1:
+                            active_items["pills_count"] = pills_cnt - 1
+                        else:
+                            active_items.pop("pills_count", None)
+                            active_items.pop("pills_gun", None)
+                        await db.execute("UPDATE Users SET cursed_until = 0 WHERE user_id = ?", (user_id,))
+                        async with db.execute("SELECT board_id, active_items FROM Users WHERE user_id = ?", (user_id,)) as cur:
+                            u_rows = await cur.fetchall()
+                        for b_row_id, raw_items in u_rows:
+                            try:
+                                r_items = json.loads(raw_items) if raw_items else {}
+                            except Exception:
+                                r_items = {}
+                            for k in DEBUFF_KEYS:
+                                r_items.pop(k, None)
+                            if b_row_id == board_id:
+                                r_items = active_items
+                            await db.execute(
+                                "UPDATE Users SET cursed_until = 0, active_items = ? WHERE user_id = ? AND board_id = ?",
+                                (json.dumps(r_items), user_id, b_row_id)
+                            )
+                        await sync_cross_board_combat_state(db, user_id, board_id, active_items)
+        if no_pills:
+            await message.reply("💊 У тебя нет Аптечки/Аминазина! Купи в /shop или сними дебаффы за шекели через /cure.")
+            return
         if not had_debuff:
             await message.reply("💊 У тебя нет активных дебаффов (говно, блевота, флаги, перец, понос, шиза).")
             return
+        from shared_state import clear_combat_cooldown
+        clear_combat_cooldown(user_id)
         await message.reply("💊 <b>Аминазин принят!</b> Все дебаффы (говно, блевота, флаги, перец, понос, шиза) моментально смыты.", parse_mode="HTML")
         return
 
@@ -6099,6 +6097,7 @@ async def cmd_use(message: types.Message, board_id: str | None, stream: str = 'r
                                 "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
                                 (json.dumps(active_items), user_id, board_id)
                             )
+                            await sync_cross_board_combat_state(db, user_id, board_id, active_items)
         except lootbox_engine.LootboxInFlightError as e:
             await message.reply(str(e))
             return
@@ -6142,6 +6141,7 @@ async def cmd_use(message: types.Message, board_id: str | None, stream: str = 'r
                                 "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
                                 (json.dumps(active_items), user_id, board_id)
                             )
+                            await sync_cross_board_combat_state(db, user_id, board_id, active_items)
         except lootbox_engine.LootboxInFlightError as e:
             await message.reply(str(e))
             return
@@ -6216,6 +6216,7 @@ async def cmd_craft(message: types.Message, board_id: str | None, stream: str = 
                         "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
                         (json.dumps(active_items), user_id, board_id)
                     )
+                    await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("lockpick", "master_key"))
         if err_msg:
             await message.reply(err_msg)
             return
@@ -6237,6 +6238,7 @@ async def cmd_craft(message: types.Message, board_id: str | None, stream: str = 
                         "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
                         (json.dumps(active_items), user_id, board_id)
                     )
+                    await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("lootbox_trash", "lootbox_gold"))
         if err_msg:
             await message.reply(err_msg)
             return
@@ -7234,23 +7236,21 @@ async def cb_wiki_cat_weapons(callback: types.CallbackQuery, board_id: str | Non
     text = (
         "⚔️ <b>СПРАВОЧНИК: ОРУЖИЕ И ТОКСИЧНОСТЬ</b>\n\n"
         "1. 🔪 <b>Заточка (/rob):</b>\n"
-        "• <i>Применение:</i> Реплей на пост жертвы с <code>/rob</code>.\n"
-        "• <i>Эффект:</i> Крадет 10-30% баланса шекелей (макс 1000 ₪). Если у жертвы есть перцовка — нападающий ослепнет и потеряет шекели!\n\n"
-        "2. 🧯 <b>Перцовый баллончик (Авто-защита):</b>\n"
-        "• <i>Применение:</i> Пассивная защита в рюкзаке.\n"
-        "• <i>Эффект:</i> Автоматически ослепляет грабителя при нападении с заточкой и выбивает из него 150-500 ₪.\n\n"
+        "• <i>Применение:</i> Reply на пост жертвы с <code>/rob</code> (с 15+ постов).\n"
+        "• <i>Эффект:</i> Крадёт 10–30% баланса (до 15% капитала, макс. <b>100,000 ₪</b>). По слепой/усыплённой цели (<code>/pepperspray</code> или <code>/chloroform</code>) крадёт 18–32% и режет броню вдвое!\n\n"
+        "2. 🧯 <b>Перцовый баллончик (Авто-защита и /pepperspray):</b>\n"
+        "• <i>Пассивно:</i> Ослепляет грабителя при <code>/rob</code> и выбивает до 30% баланса (макс. 500 ₪).\n"
+        "• <i>Активно (Reply):</i> Ослепляет цель на 1 час, открывает её под грабёж и <b>трескает Зеркальный Щит (-50% времени)</b>!\n\n"
         "3. 🔇 <b>Мут-Ган (/shoot):</b>\n"
-        "• <i>Применение:</i> Реплей с <code>/shoot</code>.\n"
-        "• <i>Эффект:</i> Отправляет жертву в мут на 1 час на текущей доске.\n\n"
-        "4. 🐒 <b>Кусок говна (/shit):</b>\n"
-        "• <i>Применение:</i> Реплей с <code>/shit</code>.\n"
-        "• <i>Эффект:</i> Обмазывает жертву говном на 1 час (все её сообщения публикуются коричневым шрифтом с эмодзи говна).\n\n"
-        "5. 🚽 <b>Слабительное (/curse):</b>\n"
-        "• <i>Применение:</i> Реплей с <code>/curse</code>.\n"
-        "• <i>Эффект:</i> Насылает проклятие словесного поноса на 1 час.\n\n"
+        "• <i>Эффект:</i> Мут <b>15м → 10м → 5м → 1м</b> за 24ч (защита новичков &lt;50 постов, ствол сохраняется).\n\n"
+        "4. 🐒 <b>Кусок говна (/shit) и 🚽 Слабительное (/curse):</b>\n"
+        "• <i>Эффект:</i> Говно ~1ч / понос ~1ч (до <b>78 мин</b> с Токсичностью, снижается Рассудком; защита: Берцы ОМОНа / Кибер-Ушанка / Сет Палата №6).\n\n"
+        "5. 🧯 <b>Огнетушитель ОБЭП (/extinguish, 3 заряда):</b>\n"
+        "• <i>Эффект:</i> Смывает дебаффы с себя/другого ИЛИ <b>обезоруживает врага пеной на 5 мин</b> (вскрывая цифровой стелс!).\n\n"
         "6. 🚔 <b>Пативэн-Ган (/partyvan):</b>\n"
-        "• <i>Применение:</i> Реплей с <code>/partyvan</code>.\n"
-        "• <i>Эффект:</i> Вызывает ОМОН, сажает цель в КПЗ на 12 часов с запретом постить."
+        "• <i>Эффект:</i> Автозак на <b>3ч → 1.5ч → 45м → 20м</b> за 24ч (&lt;50 постов — отлёт без траты рации).\n\n"
+        "☣️ <b>Бонус Токсичности (шмот /wardrobe):</b>\n"
+        "• Каждый пункт Токсичности пробивает броню врага в <code>/rob</code> и продлевает муты/дебаффы до <b>+30%</b> (пробив до -25% сопротивления)!"
     )
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="⚔️ Купить на Черном рынке", callback_data="shop_cat_weapons")],
@@ -7327,7 +7327,7 @@ async def cb_wiki_cat_pharma(callback: types.CallbackQuery, board_id: str | None
         "1. 💊 <b>Аминазин:</b>\n"
         "• Моментально смывает дебаффы (говно, понос, шизофрению).\n\n"
         "2. 🔰 <b>Зеркальный Щит:</b>\n"
-        "• Действует 6 часов. Отражает выстрел Мут-Гана обратно в стрелка!\n\n"
+        "• Действует 1 час. Отражает атаки и дебаффы обратно в нападающего!\n\n"
         "3. 📜 <b>Взятка (Индульгенция):</b>\n"
         "• Моментально снимает мут на текущей доске.\n\n"
         "4. 👽 <b>Шапочка из фольги:</b>\n"
@@ -7348,17 +7348,19 @@ async def cb_wiki_cat_lootbox(callback: types.CallbackQuery, board_id: str | Non
     text = (
         "📦 <b>СПРАВОЧНИК: КЕЙСЫ И ЛУТБОКСЫ</b>\n\n"
         "• 🗑️ <b>Мусорный Пакет (150 ₪):</b>\n"
-        "  - 40% Мусор с кешбэком до 75 ₪\n"
-        "  - 35% Боевые расходники (Заточка, Перцовка, Говно, Аминазин)\n"
-        "  - 20% Редкие предметы (Щит, Фольга, Пакет Пятерочки)\n"
-        "  - 5% 🔥 Легендарный Джекпот (Пативэн или +1 000 ₪)\n\n"
+        "  - 50% Мусор/заначки с кешбэком 10–20 ₪\n"
+        "  - 32% Боевые расходники (Заточка, Перцовка, Говно, Аминазин)\n"
+        "  - 15% Редкий лут и титул [Сборщик Стеклотары]\n"
+        "  - 3% 🔥 Джекпот (Пативэн / Мут-Ган / +350 ₪ + [Король Помойки])\n\n"
         "• 👑 <b>Золотой Сейф Китов (500 ₪):</b>\n"
-        "  - 40% Постоянная одежда и экипировка (Плащи, Шлемы, Очки, Обувь)\n"
-        "  - 30% Тяжелый боевой комплект (Щит + Перцовка + Заточка)\n"
-        "  - 20% Ценные находки и кешбэк до 350 ₪\n"
-        "  - 10% 🌟 Мифический Джекпот (Пативэн+Фольга или +2 500 ₪)\n\n"
-        "♻️ <b>Переработка дубликатов:</b>\n"
-        "Если из кейса выпадает вещь, которая уже есть в твоем гардеробе, она автоматически перерабатывается в <b>75% её стоимости шекелями</b>!"
+        "  - 35% Элитный шмот (10% перманент + [Шекелевый Барон], 90% 30д)\n"
+        "  - 35% Артефакты с кешбэком 50–130 ₪\n"
+        "  - 25% Боевой комплект (Щит + Заточка/Баллон + Аминазин)\n"
+        "  - 5% 🌟 Мифический Джекпот (1,500–3,000 ₪ / Фольга перм + [Золотой Кит])\n\n"
+        "• 🐋 <b>Сейф Олигарха (от 50,000 ₪ × 1.5ⁿ):</b>\n"
+        "  - 70% стоимости сгорает в Фонд Абу, редкий престиж-шмот, Дип-Паспорт и Огнетушитель ОБЭП.\n\n"
+        "♻️ <b>Переработка дубликатов и гарант:</b>\n"
+        "Гарант каждые 10 пустых открытий на 11-й раз. Дубликаты гардероба перерабатываются в кешбэк (<b>до 30% цены кейса / 20% стоимости вещи</b>)!"
     )
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📦 Открыть Кейсы", callback_data="shop_cat_lootbox")],
@@ -7566,44 +7568,13 @@ async def _build_inventory_content(user_id: int, board_id: str):
         lines.append("🕶️ <b>ТЕНЕВОЙ КРИМИНАЛЬНЫЙ СНАРЯД:</b>")
         lines.extend([f" • {ci}" for ci in criminal_items])
 
-    # Equipped Wardrobe section
-    equipped_gear = get_equipped_gear(items, current_time=now)
-    wardrobe_lines = []
-    slot_labels = {
-        "head": "🎩 Голова",
-        "torso": "🧥 Торс",
-        "face": "🎭 Лицо",
-        "feet": "👟 Обувь"
-    }
-    for slot_key, slot_title in slot_labels.items():
-        item = equipped_gear.get(slot_key)
-        if item:
-            item_id = item["id"]
-            is_perm = items.get(f"{item_id}_is_permanent", False)
-            exp = items.get(f"{item_id}_expires", 0)
-            if is_perm:
-                dur_str = "🌟 Навсегда"
-            elif exp > now:
-                rem_sec = exp - now
-                d = rem_sec // 86400
-                h = (rem_sec % 86400) // 3600
-                m = (rem_sec % 3600) // 60
-                if d >= 1:
-                    dur_str = f"осталось {d}д {h}ч"
-                elif h >= 1:
-                    dur_str = f"осталось {h}ч {m}мин"
-                else:
-                    dur_str = f"осталось {m} мин"
-            else:
-                dur_str = "активен"
-            wardrobe_lines.append(f" • {slot_title}: {item['name']} ({dur_str})")
-
-    if wardrobe_lines:
+    # Equipped Wardrobe section (active, broken, expired, tactical stats & set progress)
+    from wardrobe_engine import format_inventory_equipped_block, get_owned_wardrobe_items
+    wardrobe_block = format_inventory_equipped_block(items, current_time=now)
+    if wardrobe_block:
         lines.append("")
-        lines.append("👗 <b>НАДЕТЫЙ ГАРДЕРОБ:</b>")
-        lines.extend(wardrobe_lines)
+        lines.append(wardrobe_block)
 
-    from wardrobe_engine import get_owned_wardrobe_items
     owned_wardrobe = get_owned_wardrobe_items(items)
     if owned_wardrobe:
         lines.append("")
@@ -7859,6 +7830,7 @@ async def execute_shop_purchase(db, user_id: int, board_id: str, item: str) -> t
                 await record_user_transaction(db, user_id, final_cash, 'shop', f'Кешбэк/награда: {item}')
             async with db_transaction(db):
                 await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
+                await sync_cross_board_combat_state(db, user_id, board_id, active_items)
                 if active_items.get("custom_title") and active_items.get("title_expires_at"):
                     await db.execute("UPDATE Users SET custom_prefix = ?, prefix_expires_at = ? WHERE user_id = ?", (active_items["custom_title"], active_items["title_expires_at"], user_id))
             await lootbox_engine.record_lootbox_purchase_persistent(db, user_id, item)
@@ -7884,6 +7856,7 @@ async def execute_shop_purchase(db, user_id: int, board_id: str, item: str) -> t
                 await record_user_transaction(db, user_id, final_cash, 'shop', f'Кешбэк/награда: {item}')
             async with db_transaction(db):
                 await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
+                await sync_cross_board_combat_state(db, user_id, board_id, active_items)
                 if active_items.get("custom_title") and active_items.get("title_expires_at"):
                     await db.execute("UPDATE Users SET custom_prefix = ?, prefix_expires_at = ? WHERE user_id = ?", (active_items["custom_title"], active_items["title_expires_at"], user_id))
             await lootbox_engine.record_lootbox_purchase_persistent(db, user_id, item)
@@ -7918,7 +7891,7 @@ async def execute_shop_purchase(db, user_id: int, board_id: str, item: str) -> t
 
         elif item == "shield":
             max_cap = now + 4 * 3600
-            current_shield = active_items.get("shield_until", 0)
+            current_shield = max(_coerce_finite_ts(active_items.get("shield_until")), _coerce_finite_ts(active_items.get("reflect_shield_until")))
             base = current_shield if current_shield > now else now
             new_until = min(base + 1 * 3600, max_cap)
             active_items["reflect_shield_until"] = new_until
@@ -7971,10 +7944,12 @@ async def execute_shop_purchase(db, user_id: int, board_id: str, item: str) -> t
                 msg = "🇷🇺 Ты купил Флаг России! Сделай Reply на пост с командой /flag_ru."
 
         elif item == "pills":
-            DEBUFF_KEYS = ("shit_until", "vomit_until", "flag_ua_until", "flag_ru_until", "peppersprayed_until", "cursed_until", "schizo_pill_until", "schizo_until")
+            DEBUFF_KEYS = ("shit_until", "vomit_until", "flag_ua_until", "flag_ru_until", "peppersprayed_until", "cursed_until", "schizo_pill_until", "schizo_until", "foamed_until", "disarmed_until", "chloroformed_until", "foamed_reveal_until")
             for k in DEBUFF_KEYS:
                 active_items.pop(k, None)
             await db.execute("UPDATE Users SET cursed_until = 0 WHERE user_id = ?", (user_id,))
+            from shared_state import clear_combat_cooldown
+            clear_combat_cooldown(user_id)
             msg = "💊 Ты принял Аминазин! Все дебаффы (говно, блевота, флаги, перец, понос, шиза) моментально смыты."
 
         elif item == "knife":
@@ -7993,7 +7968,7 @@ async def execute_shop_purchase(db, user_id: int, board_id: str, item: str) -> t
 
         elif item in ("tinfoil", "hat_tinfoil"):
             max_cap = now + 7 * 86400
-            current_tf = active_items.get("tinfoil_until", 0)
+            current_tf = max(_coerce_finite_ts(active_items.get("tinfoil_until")), _coerce_finite_ts(active_items.get("tinfoil_hat")))
             base = current_tf if current_tf > now else now
             new_until = min(base + 6 * 3600, max_cap)
             active_items["tinfoil_hat"] = new_until
@@ -8119,6 +8094,7 @@ async def execute_shop_purchase(db, user_id: int, board_id: str, item: str) -> t
             expires = now + 86400
             active_items["equipped_head"] = "hat_crown"
             active_items["owned_hat_crown"] = True
+            active_items["hat_crown_expires"] = max(int(_coerce_finite_ts(active_items.get("hat_crown_expires"))), expires)
             await db.execute("UPDATE Users SET custom_prefix = ?, prefix_expires_at = ? WHERE user_id = ?", (chosen, expires, user_id))
             msg = f"👑 Тебе выпал VIP Префикс: {chosen} на 24 часа!"
 
@@ -8135,6 +8111,7 @@ async def execute_shop_purchase(db, user_id: int, board_id: str, item: str) -> t
                 "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
                 (json.dumps(active_items), user_id, board_id)
             )
+            await sync_cross_board_combat_state(db, user_id, board_id, active_items)
         if item == "janitor":
             # Mirror the ticket into every board row (still under db_lock):
             # otherwise MAX-merge on other boards refunds spent deletes.
@@ -8197,17 +8174,20 @@ class ShootContext:
 # дважды подряд с одинаковым набором полей. Побеждало это, нижнее, поэтому
 # правка верхнего не влияла ни на что. Оставлено одно, выше по файлу.
 
-async def _handle_shoot_bounce(ctx: ShootContext):
+async def _handle_shoot_bounce(ctx: ShootContext, duration_sec: int = 900):
     # DB logic has been moved to cmd_shoot inside db_lock. This just handles network/UI.
+    from combat_moderation_engine import format_duration_str
+    eff_dur = max(60, min(3600, int(duration_sec or 900)))
+    dur_str = format_duration_str(eff_dur)
     async with storage_lock:
-        board_data[ctx.board_id]['mutes'][ctx.user_id] = datetime.now(UTC) + timedelta(seconds=3600)
-    await apply_regular_mute(ctx.user_id, ctx.board_id, 3600)
-    await log_global_event('bot', f"🛡️ SHOOT_BOUNCE: Выстрел Anon[{get_anon_id(ctx.user_id)}] срикошетил от Anon[{get_anon_id(ctx.target_id)}] на /{ctx.board_id}/ (стрелок в муте на 1ч)")
+        board_data[ctx.board_id]['mutes'][ctx.user_id] = datetime.now(UTC) + timedelta(seconds=eff_dur)
+    await apply_regular_mute(ctx.user_id, ctx.board_id, eff_dur)
+    await log_global_event('bot', f"🛡️ SHOOT_BOUNCE: Выстрел Anon[{get_anon_id(ctx.user_id)}] срикошетил от Anon[{get_anon_id(ctx.target_id)}] на /{ctx.board_id}/ (стрелок в муте на {dur_str})")
     bounce = (
         "🔰 <b>ЗЕРКАЛЬНЫЙ ЩИТ!</b>\n\n"
         "Анон попытался выстрелить из Мут-Гана в автора этого поста, "
         "но у цели сработал Зеркальный Щит!\n"
-        "Выстрел срикошетил. Стрелок улетает в мут на 1 час 🤡\n"
+        f"Выстрел срикошетил. Стрелок улетает в мут на <b>{dur_str}</b> 🤡\n"
         "<i>(Щит цели израсходован.)</i>"
     )
     await ctx.message.bot.send_message(
@@ -8218,8 +8198,8 @@ async def _handle_shoot_bounce(ctx: ShootContext):
         await ctx.message.bot.send_message(
             ctx.user_id,
             "💥 <b>Твой выстрел срикошетил!</b>\n"
-            "Ты попытался выстрелить в анона с Зеркальным Щитом — выстрел отразился обратно. "
-            "Ты в муте на 1 час.",
+            f"Ты попытался выстрелить в анона с Зеркальным Щитом — выстрел отразился обратно. "
+            f"Ты в муте на <b>{dur_str}</b>.",
             parse_mode="HTML"
         )
     except TelegramForbiddenError:
@@ -8244,10 +8224,10 @@ async def _handle_shoot_success(ctx: ShootContext):
         board_data[ctx.board_id]['mutes'][ctx.target_id] = datetime.now(UTC) + timedelta(seconds=mute_sec)
     await apply_regular_mute(ctx.target_id, ctx.board_id, mute_sec)
     ctx.active_items["mute_gun"] = False
-    async with ctx.db_lock:
+    async with db_transaction(ctx.db):
         await ctx.db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
                          (json.dumps(ctx.active_items), ctx.user_id, ctx.board_id))
-        await ctx.db.commit()
+        await sync_cross_board_combat_state(ctx.db, ctx.user_id, ctx.board_id, ctx.active_items, keys=("mute_gun",))
     await log_global_event('bot', f"💥 SHOOT: Юзер Anon[{get_anon_id(ctx.user_id)}] пристрелил Anon[{get_anon_id(ctx.target_id)}] на /{ctx.board_id}/ (мут на {mute_min}м)")
 
     helmet_note = "\n🪖 <i>Шлем ОМОНа поглотил 50% урона! Мут сокращен до 30 минут.</i>" if has_helmet else ""
@@ -8312,36 +8292,40 @@ async def is_target_neutralized(target_id: int, board_id: str, db=None) -> tuple
     try:
         # Проверка таблицы Mutes (только боевые муты 'mute', без теневых 'shadow')
         async with db.execute(
-            "SELECT expires_at, mute_type FROM Mutes WHERE user_id = ? AND board_id = ? AND mute_type = 'mute' AND expires_at > ?",
+            "SELECT expires_at, mute_type FROM Mutes WHERE user_id = ? AND (board_id = ? OR board_id = 'ALL') AND mute_type = 'mute' AND expires_at > ?",
             (target_id, board_id, now_ts)
         ) as cursor:
             row = await cursor.fetchone()
             if row:
-                rem = row[0] - now_ts
+                rem = _coerce_finite_ts(row[0]) - now_ts
                 return True, f"в КПЗ / муте (ещё {_fmt_rem(rem)})"
 
-        # Проверка Users (cursed_until и active_items)
+        # Проверка Users (cursed_until и объединённый active_items по всем бордам)
         async with db.execute(
-            "SELECT cursed_until, active_items FROM Users WHERE user_id = ? AND board_id = ?",
-            (target_id, board_id)
+            "SELECT MAX(COALESCE(cursed_until, 0)) FROM Users WHERE user_id = ?",
+            (target_id,)
         ) as cursor:
-            row = await cursor.fetchone()
-            if row:
-                cursed_until = row[0] or 0
-                if cursed_until > now_ts:
-                    rem = cursed_until - now_ts
-                    return True, f"под действием слабительного (/curse, ещё {_fmt_rem(rem)})"
-                if row[1]:
-                    try:
-                        items = json.loads(row[1])
-                        if items.get("cursed_until", 0) > now_ts:
-                            rem = items.get("cursed_until", 0) - now_ts
-                            return True, f"под действием слабительного (/curse, ещё {_fmt_rem(rem)})"
-                        if items.get("schizo_pill_until", 0) > now_ts:
-                            rem = items.get("schizo_pill_until", 0) - now_ts
-                            return True, f"под действием шизо-таблетки (/schizopill, ещё {_fmt_rem(rem)})"
-                    except Exception:
-                        pass
+            c_row = await cursor.fetchone()
+            cursed_col = _coerce_finite_ts(c_row[0]) if c_row else 0.0
+            if cursed_col > now_ts:
+                return True, f"под действием слабительного (/curse, ещё {_fmt_rem(cursed_col - now_ts)})"
+
+        items = await _get_user_active_items(db, target_id, board_id)
+        for deb_key, deb_label in (
+            ("cursed_until", "под действием слабительного (/curse"),
+            ("schizo_pill_until", "под действием шизо-таблетки (/schizopill"),
+            ("schizo_until", "под действием шизо-таблетки (/schizopill"),
+            ("peppersprayed_until", "ослеплён перцовкой (/pepperspray"),
+            ("foamed_until", "залит пеной ОБЭП (/extinguish"),
+            ("disarmed_until", "обезоружен пеной ОБЭП (/extinguish"),
+            ("chloroformed_until", "в отключке от хлороформа"),
+            ("vomit_until", "облёван (/vomit"),
+            ("flag_ua_until", "под проклятием флага (/flag_ua"),
+            ("flag_ru_until", "под проклятием флага (/flag_ru"),
+        ):
+            deb_ts = _coerce_finite_ts(items.get(deb_key))
+            if deb_ts > now_ts:
+                return True, f"{deb_label}, ещё {_fmt_rem(deb_ts - now_ts)})"
     except Exception as e:
         logger.warning(f"Error in is_target_neutralized: {e}")
 
@@ -8363,7 +8347,7 @@ async def handle_attack_abuse_check(message: types.Message, db, board_id: str, u
     if outcome == "warning":
         await message.answer(
             "⚠️ <b>ВНИМАНИЕ! ПРЕВЫШЕН ЛИМИТ НАПАДЕНИЙ!</b>\n\n"
-            "Ты уже атаковал оружием и мутами 5 человек за последний час.\n"
+            "Ты уже атаковал оружием и мутами 8 человек за последний час.\n"
             "Остынь и не мешай общению! При повторной попытке к тебе выедет спецназ, тебя сдеанонят и оштрафуют на 1,000 ₪ как злостного нарушителя порядка!",
             parse_mode="HTML"
         )
@@ -8574,6 +8558,10 @@ async def cmd_shoot(message: types.Message, board_id: str | None, stream: str = 
         await message.answer("У тебя нет Мут-Гана! Купи его в магазине: /shop")
         return
 
+    from common.bot_helpers import check_attacker_combat_debuffs
+    if await check_attacker_combat_debuffs(message, active_items, current_time):
+        return
+
     # Защита от спама: максимум 2 активных эффекта каждого типа от одного автора
     if count_active_attacker_effects("mute_gun", user_id) >= 2:
         await message.answer(
@@ -8598,18 +8586,41 @@ async def cmd_shoot(message: types.Message, board_id: str | None, stream: str = 
 
     t_items = await _get_user_active_items(db, target_id, board_id)
 
+    if target_posts < 50:
+        await message.reply(
+            "🔰 <b>ОТЛЁТ АТАКИ! ИММУНИТЕТ ЦЕЛИ!</b>\n"
+            "Цель ещё не набрала 50 постов на борде. Выстрел отменён.\n"
+            "<i>(Мут-Ган сохранён в твоем рюкзаке)</i>",
+            parse_mode="HTML"
+        )
+        return
+
+    from wardrobe_engine import get_wardrobe_total_stats, is_wardrobe_item_broken, degrade_equipped_gear_on_combat
+    attacker_stats = get_wardrobe_total_stats(active_items, current_time=current_time)
+    attacker_tox = int(attacker_stats.get("total_toxicity", 0) or 0)
+
     # --- Расчет прогрессивного времени и шанса осечки/бэкфайра ---
     duration_sec, is_backfire, backfire_chance = calculate_combat_duration_and_backfire(
-        user_id, target_id, "shoot", target_posts, target_items=t_items
+        user_id, target_id, "shoot", target_posts, target_items=t_items, attacker_toxicity=attacker_tox
     )
+
+    if not is_backfire and duration_sec <= 0:
+        await message.reply(
+            "🔰 <b>ОТЛЁТ АТАКИ! ИММУНИТЕТ ЦЕЛИ!</b>\n"
+            "Цель ещё не набрала 50 постов на борде или защищена абсолютным иммунитетом. Выстрел отменён.\n"
+            "<i>(Мут-Ган сохранён в твоем рюкзаке)</i>",
+            parse_mode="HTML"
+        )
+        return
 
     # --- СЛУЧАЙ ОСЕЧКИ / ВЗРЫВА СТВОЛА ОТ СПАМА ВЫСТРЕЛАМИ ---
     if is_backfire:
-        active_items["mute_gun"] = False
-        async with db_lock:
+        async with db_transaction(db):
+            active_items = await _get_user_active_items(db, user_id, board_id)
+            active_items["mute_gun"] = False
             await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
                              (json.dumps(active_items), user_id, board_id))
-            await db.commit()
+            await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("mute_gun",))
 
         set_combat_cooldown(user_id, 180)
         record_combat_attack(user_id, user_id, "shoot")
@@ -8635,28 +8646,70 @@ async def cmd_shoot(message: types.Message, board_id: str | None, stream: str = 
     # 1. 30% evasion from feet_sneakers
     evasion_chance = t_stats.get("evasion_chance", 0.0)
     if evasion_chance > 0 and random.random() < evasion_chance:
-        active_items["mute_gun"] = False
-        async with db_lock:
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
-            await db.commit()
+        salvage = max(50, BASE_SHOP_PRICES.get("mute", 500) // 2)
+        ev_no_gun = False
+        async with db_transaction(db):
+            active_items = await _get_user_active_items(db, user_id, board_id)
+            if not active_items.get("mute_gun"):
+                ev_no_gun = True
+            else:
+                t_items = await _get_user_active_items(db, target_id, board_id)
+                active_items["mute_gun"] = False
+                ev_wear, _ = degrade_equipped_gear_on_combat(t_items, action="evade", damage_pct=0.05)
+                await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
+                await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("mute_gun",))
+                if ev_wear:
+                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(t_items), target_id, board_id))
+                    await sync_cross_board_combat_state(db, target_id, board_id, t_items)
+                await add_user_global_balance(db, user_id, board_id, salvage)
+                await record_user_transaction(db, user_id, salvage, "shop", "Утилизация Мут-Гана после промаха")
+        if ev_no_gun:
+            await message.answer("У тебя нет Мут-Гана! Купи его в магазине: /shop")
+            return
         set_combat_cooldown(user_id, 30)
         register_target_attack(target_id)
-        await message.answer("👟 <b>ТЯГИ БАРХАТНЫЕ СПАСЛИ!</b>\nЖертва на бархатных подкрадулях ловко увернулась от выстрела Мут-Гана (0 мутов)!", parse_mode="HTML")
+        await message.answer(
+            f"👟 <b>ТЯГИ БАРХАТНЫЕ СПАСЛИ!</b>\n"
+            f"Жертва на бархатных подкрадулях ловко увернулась от выстрела Мут-Гана (0 мутов)!\n"
+            f"🔧 <i>Ствол сдан в утиль: возврат +{salvage:,} ₪.</i>",
+            parse_mode="HTML"
+        )
         return
 
-    # 2. 15% stealth from body_cloak
+    # 2. 15% stealth from body_cloak (checks expiry & durability)
     torso_item = t_items.get("equipped_torso")
-    if torso_item == "body_cloak":
-        c_perm = t_items.get("body_cloak_is_permanent", False)
-        c_exp = t_items.get("body_cloak_expires", 0)
+    if torso_item == "body_cloak" and not is_wardrobe_item_broken(t_items, "body_cloak", current_time):
+        c_perm = bool(t_items.get("body_cloak_is_permanent", False))
+        c_exp = _coerce_finite_ts(t_items.get("body_cloak_expires"))
         if (c_perm or c_exp > current_time) and random.random() < 0.15:
-            active_items["mute_gun"] = False
-            async with db_lock:
-                await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
-                await db.commit()
+            salvage = max(50, BASE_SHOP_PRICES.get("mute", 500) // 2)
+            cl_no_gun = False
+            async with db_transaction(db):
+                active_items = await _get_user_active_items(db, user_id, board_id)
+                if not active_items.get("mute_gun"):
+                    cl_no_gun = True
+                else:
+                    t_items = await _get_user_active_items(db, target_id, board_id)
+                    active_items["mute_gun"] = False
+                    cl_wear, _ = degrade_equipped_gear_on_combat(t_items, action="cloak", damage_pct=0.05)
+                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
+                    await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("mute_gun",))
+                    if cl_wear:
+                        await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(t_items), target_id, board_id))
+                        await sync_cross_board_combat_state(db, target_id, board_id, t_items)
+                    await add_user_global_balance(db, user_id, board_id, salvage)
+                    await record_user_transaction(db, user_id, salvage, "shop", "Утилизация Мут-Гана после промаха")
+            if cl_no_gun:
+                await message.answer("У тебя нет Мут-Гана! Купи его в магазине: /shop")
+                return
             set_combat_cooldown(user_id, 30)
             register_target_attack(target_id)
-            await message.answer("🧥 <b>ПЛАЩ НЕО РАССЕЯЛ ВЫСТРЕЛ!</b>\nЖертва растворилась в коде Матрицы! Выстрел Мут-Гана пролетел сквозь пустоту.", parse_mode="HTML")
+            await message.answer(
+                f"🧥 <b>ПЛАЩ НЕО РАССЕЯЛ ВЫСТРЕЛ!</b>\n"
+                f"Жертва растворилась в коде Матрицы! Выстрел Мут-Гана пролетел сквозь пустоту.\n"
+                f"🔧 <i>Ствол сдан в утиль: возврат +{salvage:,} ₪.</i>",
+                parse_mode="HTML"
+            )
             return
     is_bounced = False
     action_type = None
@@ -8665,44 +8718,52 @@ async def cmd_shoot(message: types.Message, board_id: str | None, stream: str = 
     tinfoil_left_m = 0
 
     shoot_wear_alerts: list[str] = []
-    async with db_lock:
+    async with db_transaction(db):
         active_items = await _get_user_active_items(db, user_id, board_id)
         if not active_items.get("mute_gun"):
             action_type = "no_gun"
         else:
-            async with db_transaction(db):
-                if t_items.get("reflect_shield_until", 0) > current_time:
-                    is_bounced = True
-                    action_type = "bounced"
-                    t_items["reflect_shield_until"] = 0
-                    t_items["shield_until"] = 0
-                    t_items["shield"] = False
-                    active_items["mute_gun"] = False
-                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-                                     (json.dumps(t_items), target_id, board_id))
-                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-                                     (json.dumps(active_items), user_id, board_id))
-                elif t_items.get("tinfoil_hat", 0) > current_time:
-                    action_type = "tinfoil"
-                    active_items["mute_gun"] = False
-                    tinfoil_destroyed, tinfoil_left_h, tinfoil_left_m, _ = apply_tinfoil_damage(t_items, current_time, hours_damage=6.0, burn_chance=0.30)
-                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-                                     (json.dumps(t_items), target_id, board_id))
-                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-                                     (json.dumps(active_items), user_id, board_id))
-                else:
-                    action_type = "regular"
-                    active_items["mute_gun"] = False
-                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-                                     (json.dumps(active_items), user_id, board_id))
-                    try:
-                        from wardrobe_engine import degrade_equipped_gear_on_combat
-                        wear_hit, shoot_wear_alerts = degrade_equipped_gear_on_combat(t_items, action="shoot", damage_pct=0.05)
-                        if wear_hit:
-                            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-                                             (json.dumps(t_items), target_id, board_id))
-                    except Exception as _wear_err:
-                        logger.warning(f"Failed to degrade gear in /shoot: {_wear_err}")
+            t_items = await _get_user_active_items(db, target_id, board_id)
+            t_shield_ts = max(_coerce_finite_ts(t_items.get("reflect_shield_until")), _coerce_finite_ts(t_items.get("shield_until")))
+            t_tinfoil_ts = max(_coerce_finite_ts(t_items.get("tinfoil_hat")), _coerce_finite_ts(t_items.get("tinfoil_until")))
+            if t_shield_ts > current_time:
+                is_bounced = True
+                action_type = "bounced"
+                t_items["reflect_shield_until"] = 0
+                t_items["shield_until"] = 0
+                t_items["shield"] = False
+                active_items["mute_gun"] = False
+                await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                                 (json.dumps(t_items), target_id, board_id))
+                await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                                 (json.dumps(active_items), user_id, board_id))
+                await sync_cross_board_combat_state(db, target_id, board_id, t_items)
+                await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("mute_gun",))
+            elif t_tinfoil_ts > current_time:
+                action_type = "tinfoil"
+                active_items["mute_gun"] = False
+                tinfoil_destroyed, tinfoil_left_h, tinfoil_left_m, _ = apply_tinfoil_damage(t_items, current_time, hours_damage=6.0, burn_chance=0.30)
+                await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                                 (json.dumps(t_items), target_id, board_id))
+                await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                                 (json.dumps(active_items), user_id, board_id))
+                await sync_cross_board_combat_state(db, target_id, board_id, t_items)
+                await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("mute_gun",))
+            else:
+                action_type = "regular"
+                active_items["mute_gun"] = False
+                await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                                 (json.dumps(active_items), user_id, board_id))
+                await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("mute_gun",))
+                try:
+                    from wardrobe_engine import degrade_equipped_gear_on_combat
+                    wear_hit, shoot_wear_alerts = degrade_equipped_gear_on_combat(t_items, action="shoot", damage_pct=0.05)
+                    if wear_hit:
+                        await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                                         (json.dumps(t_items), target_id, board_id))
+                        await sync_cross_board_combat_state(db, target_id, board_id, t_items)
+                except Exception as _wear_err:
+                    logger.warning(f"Failed to degrade gear in /shoot: {_wear_err}")
 
     if action_type == "no_gun":
         await message.answer("У тебя нет Мут-Гана! Купи его в магазине: /shop")
@@ -8754,7 +8815,7 @@ async def cmd_shoot(message: types.Message, board_id: str | None, stream: str = 
 
     if is_bounced:
         register_attacker_effect("mute_gun", target_id, user_id, duration_sec)
-        await _handle_shoot_bounce(ShootContext(message, db, db_lock, board_id, user_id, target_id, active_items, t_items))
+        await _handle_shoot_bounce(ShootContext(message, db, db_lock, board_id, user_id, target_id, active_items, t_items), duration_sec=duration_sec)
         return
 
     async with storage_lock:
@@ -8772,9 +8833,10 @@ async def cmd_shoot(message: types.Message, board_id: str | None, stream: str = 
 
     from common.debuff_phrases import get_mute_gun_announcement
     dur_str = format_duration_str(duration_sec)
+    tox_note = f"\n☣️ <i>Токсичность (+{attacker_tox}) усилила пробив и срок!</i>" if attacker_tox >= 20 else ""
     shoot_msg = (
         f"{get_mute_gun_announcement()}\n\n"
-        f"⏳ <b>Длительность мута:</b> {dur_str}\n"
+        f"⏳ <b>Длительность мута:</b> {dur_str}{tox_note}\n"
         f"<i>(Время сбалансировано с учетом активности цели и частоты стрельбы)</i>"
     )
     try:
@@ -8906,49 +8968,93 @@ async def cmd_pepperspray(message: types.Message, board_id: str | None, stream: 
         await message.answer("🧯 У тебя нет Перцового баллончика! Купи его в магазине: /shop")
         return
 
+    from common.bot_helpers import check_attacker_combat_debuffs
+    if await check_attacker_combat_debuffs(message, active_items, current_time):
+        return
+
+    from wardrobe_engine import get_wardrobe_total_stats, degrade_equipped_gear_on_combat
     t_items = await _get_user_active_items(db, target_id, board_id)
     action_type = None
+    shield_left_min = 0
 
     async with db_transaction(db):
         active_items = await _get_user_active_items(db, user_id, board_id)
         if not active_items.get("pepperspray_gun"):
             action_type = "no_gun"
-        elif t_items.get("reflect_shield_until", 0) > current_time:
-            action_type = "reflected"
-            t_items["reflect_shield_until"] = 0
-            t_items["shield_until"] = 0
-            t_items["shield"] = False
-            active_items["pepperspray_gun"] = False
-            active_items["peppersprayed_until"] = current_time + 1800
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-                             (json.dumps(t_items), target_id, board_id))
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-                             (json.dumps(active_items), user_id, board_id))
-            record_combat_attack(user_id, target_id, "pepperspray")
-            register_target_attack(target_id)
-            set_combat_cooldown(user_id, 30)
-        elif t_items.get("equipped_head") == "hat_helmet":
-            action_type = "helmet"
-            active_items["pepperspray_gun"] = False
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-                             (json.dumps(active_items), user_id, board_id))
-            record_combat_attack(user_id, target_id, "pepperspray")
-            register_target_attack(target_id)
-            set_combat_cooldown(user_id, 30)
         else:
-            action_type = "success"
-            active_items["pepperspray_gun"] = False
-            t_items["peppersprayed_until"] = current_time + 3600
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-                             (json.dumps(t_items), target_id, board_id))
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-                             (json.dumps(active_items), user_id, board_id))
-            record_combat_attack(user_id, target_id, "pepperspray")
-            register_target_attack(target_id)
-            set_combat_cooldown(user_id, 30)
+            t_items = await _get_user_active_items(db, target_id, board_id)
+            t_shield_ts = max(_coerce_finite_ts(t_items.get("reflect_shield_until")), _coerce_finite_ts(t_items.get("shield_until")))
+            if t_shield_ts > current_time:
+                action_type = "shield_crack"
+                active_items["pepperspray_gun"] = False
+                shield_rem = max(0, int(t_shield_ts - current_time))
+                if shield_rem <= 900:
+                    t_items["reflect_shield_until"] = 0
+                    t_items["shield_until"] = 0
+                    t_items["shield"] = False
+                    shield_left_min = 0
+                else:
+                    new_rem = int(shield_rem * 0.5)
+                    t_items["reflect_shield_until"] = current_time + new_rem
+                    t_items["shield_until"] = current_time + new_rem
+                    shield_left_min = max(1, new_rem // 60)
+                await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                                 (json.dumps(t_items), target_id, board_id))
+                await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                                 (json.dumps(active_items), user_id, board_id))
+                await sync_cross_board_combat_state(db, target_id, board_id, t_items)
+                await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("pepperspray_gun",))
+                record_combat_attack(user_id, target_id, "pepperspray")
+                register_target_attack(target_id)
+                set_combat_cooldown(user_id, 30)
+            elif get_wardrobe_total_stats(t_items, current_time=current_time).get("mute_reduction_pct", 0) >= 50:
+                action_type = "helmet"
+                active_items["pepperspray_gun"] = False
+                hw_hit, _ = degrade_equipped_gear_on_combat(t_items, action="pepperspray", damage_pct=0.05)
+                await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                                 (json.dumps(active_items), user_id, board_id))
+                await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("pepperspray_gun",))
+                if hw_hit:
+                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                                     (json.dumps(t_items), target_id, board_id))
+                    await sync_cross_board_combat_state(db, target_id, board_id, t_items)
+                record_combat_attack(user_id, target_id, "pepperspray")
+                register_target_attack(target_id)
+                set_combat_cooldown(user_id, 30)
+            else:
+                action_type = "success"
+                active_items["pepperspray_gun"] = False
+                t_items["peppersprayed_until"] = current_time + 3600
+                await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                                 (json.dumps(t_items), target_id, board_id))
+                await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                                 (json.dumps(active_items), user_id, board_id))
+                await sync_cross_board_combat_state(db, target_id, board_id, t_items)
+                await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("pepperspray_gun",))
+                record_combat_attack(user_id, target_id, "pepperspray")
+                register_target_attack(target_id)
+                set_combat_cooldown(user_id, 30)
 
     if action_type == "no_gun":
         await message.answer("🧯 У тебя нет Перцового баллончика! Купи его в магазине: /shop")
+        return
+    elif action_type == "shield_crack":
+        if shield_left_min == 0:
+            crack_board = "🔨 <b>ЗЕРКАЛО ПРОБИТО ПЕРЦОВКОЙ!</b>\nЕдкая струя расплавила слабый остаток Зеркального Щита жертвы — щит уничтожен!"
+            crack_dm = f"🔨 <b>ТВОЙ ЗЕРКАЛЬНЫЙ ЩИТ ДОБИТ ПЕРЦОВКОЙ В /{board_id}/!</b>\nАнон распылил в щит перцовку и снял остаток защиты."
+        else:
+            crack_board = f"🔨 <b>ТРЕЩИНА В ЗЕРКАЛЕ!</b>\nСтруя перца затуманила Зеркальный Щит жертвы и срезала половину его времени (осталось ~{shield_left_min} мин)!"
+            crack_dm = f"🔨 <b>ТВОЙ ЗЕРКАЛЬНЫЙ ЩИТ ПОМУТНЕЛ В /{board_id}/!</b>\nСтруя перцовки срезала 50% оставшегося времени щита (осталось ~{shield_left_min} мин)."
+        await message.bot.send_message(
+            message.chat.id,
+            crack_board,
+            reply_to_message_id=message.reply_to_message.message_id,
+            parse_mode="HTML"
+        )
+        try:
+            await message.bot.send_message(target_id, crack_dm, parse_mode="HTML")
+        except Exception:
+            pass
         return
     elif action_type == "reflected":
         await message.bot.send_message(
@@ -9081,18 +9187,12 @@ async def cmd_rob(message: types.Message, board_id: str | None, stream: str = 'r
     active_items = await _get_user_active_items(db, user_id, board_id)
     current_time = int(time.time())
 
-    if active_items.get("peppersprayed_until", 0) > current_time:
-        rem_min = (active_items["peppersprayed_until"] - current_time) // 60 + 1
-        await message.answer(
-            f"😵 <b>ГЛАЗА ЗАЛИТЫ ПЕРЦЕМ!</b>\n"
-            f"Тебе недавно брызнули в лицо перцовым баллончиком!\n"
-            f"Ты ослеплен и не можешь совершать грабежи. Действие перцовки пройдет через <b>{rem_min} мин</b>.",
-            parse_mode="HTML"
-        )
-        return
-
     if not active_items.get("knife_gun"):
         await message.answer("🔪 У тебя нет Заточки! Купи её в теневом магазине: /shop")
+        return
+
+    from common.bot_helpers import check_attacker_combat_debuffs, _coerce_finite_ts
+    if await check_attacker_combat_debuffs(message, active_items, current_time):
         return
 
     if await handle_attack_abuse_check(message, db, board_id, user_id, target_id):
@@ -9118,9 +9218,6 @@ async def cmd_rob(message: types.Message, board_id: str | None, stream: str = 'r
         await message.answer(get_victim_cooldown_excuse(rem_min), parse_mode="HTML")
         return
 
-    # Ранняя временная блокировка цели (30с) для защиты от параллельного грабежа
-    set_victim_rob_cooldown(target_id, 30)
-
     t_items = await _get_user_active_items(db, target_id, board_id)
     current_time = int(time.time())
 
@@ -9131,7 +9228,12 @@ async def cmd_rob(message: types.Message, board_id: str | None, stream: str = 'r
         await message.answer("🔪 У жертвы вообще нет шекелей. Ты пожалел бомжа и не стал тратить заточку.", parse_mode="HTML")
         return
 
-    pct = random.uniform(0.1, 0.3)
+    is_blind_or_asleep = (
+        _coerce_finite_ts(t_items.get("peppersprayed_until")) > current_time
+        or _coerce_finite_ts(t_items.get("chloroformed_until")) > current_time
+    )
+    is_foam_revealed = _coerce_finite_ts(t_items.get("foamed_reveal_until")) > current_time
+    pct = random.uniform(0.18, 0.32) if is_blind_or_asleep else random.uniform(0.1, 0.3)
 
     max_loot_cap = min(100000, max(5000, int(t_balance * 0.15)))
     stolen = min(int(t_balance * pct), max_loot_cap)
@@ -9139,28 +9241,51 @@ async def cmd_rob(message: types.Message, board_id: str | None, stream: str = 'r
         await message.answer("🔪 У жертвы вообще нет шекелей. Ты пожалел бомжа и не стал тратить заточку.", parse_mode="HTML")
         return
 
+    # Защита от параллельного грабежа ставится только после проверки наличия добычи
+    set_victim_rob_cooldown(target_id, 30)
+
     # Забираем предмет
     active_items["knife_gun"] = False
     register_target_attack(target_id)
     set_combat_cooldown(user_id, 30)
 
-    from wardrobe_engine import get_wardrobe_total_stats
+    from wardrobe_engine import get_wardrobe_total_stats, degrade_equipped_gear_on_combat
+    attacker_stats = get_wardrobe_total_stats(active_items, current_time=current_time)
+    attacker_tox = int(attacker_stats.get("total_toxicity", 0) or 0)
     t_stats = get_wardrobe_total_stats(t_items, current_time=current_time)
 
-    # 1. Stealth Check (set_neo or face_anon_mask)
-    if t_stats.get("stealth_profile"):
+    # 1. Stealth Check (set_neo or face_anon_mask; disabled if target is currently covered in OBЭП foam)
+    if t_stats.get("stealth_profile") and not is_foam_revealed:
+        salvage = max(50, BASE_SHOP_PRICES.get("knife", 400) // 2)
         stealth_txt = (
             "🕶️ <b>ЦИФРОВОЙ СТЕЛС!</b>\n"
-            "Баланс жертвы скрыт цифровым шумом Матрицы! Заточка соскользнула в пустоту."
+            "Баланс жертвы скрыт цифровым шумом Матрицы! Заточка соскользнула в пустоту.\n"
+            f"🔧 <i>Заточка переплавлена: возврат +{salvage:,} ₪.</i>"
         )
-        async with db_lock:
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
-            await db.commit()
+        rob_no_gun = False
+        async with db_transaction(db):
+            active_items = await _get_user_active_items(db, user_id, board_id)
+            if not active_items.get("knife_gun"):
+                rob_no_gun = True
+            else:
+                t_items = await _get_user_active_items(db, target_id, board_id)
+                active_items["knife_gun"] = False
+                st_wear, _ = degrade_equipped_gear_on_combat(t_items, action="cloak", damage_pct=0.04)
+                await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
+                await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("knife_gun",))
+                if st_wear:
+                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(t_items), target_id, board_id))
+                    await sync_cross_board_combat_state(db, target_id, board_id, t_items)
+                await add_user_global_balance(db, user_id, board_id, salvage)
+                await add_user_transaction(db, user_id, salvage, "shop", "Утилизация заточки после промаха по стелсу")
+        if rob_no_gun:
+            await message.answer("🔪 У тебя нет заточки! Купи её в магазине: /shop")
+            return
         await message.answer(stealth_txt, parse_mode="HTML")
         return
 
-    # 2. Fear check (Gop-Skuf set: 40%, Tracksuit: 25%)
-    fear_chance = t_stats.get("rob_fear_chance", 0.0)
+    # 2. Fear check (Gop-Skuf set: 40%, Tracksuit: 25%) — disabled when blinded/asleep
+    fear_chance = 0.0 if is_blind_or_asleep else t_stats.get("rob_fear_chance", 0.0)
     if fear_chance > 0 and random.random() < fear_chance:
         if t_stats.get("active_set_name") and "Сыч" in t_stats["active_set_name"]:
             fear_text = (
@@ -9174,27 +9299,45 @@ async def cmd_rob(message: types.Message, board_id: str | None, stream: str = 'r
                 "Жертва одета в <b>Обоссанные треники</b> и воняет так невыносимо, что ты побрезговал лезть к ней в карманы!\n"
                 "Заточка сломалась от отвращения."
             )
-        async with db_lock:
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
-            await db.commit()
+        rob_no_gun = False
+        async with db_transaction(db):
+            active_items = await _get_user_active_items(db, user_id, board_id)
+            if not active_items.get("knife_gun"):
+                rob_no_gun = True
+            else:
+                active_items["knife_gun"] = False
+                await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
+                await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("knife_gun",))
+        if rob_no_gun:
+            await message.answer("🔪 У тебя нет заточки! Купи её в магазине: /shop")
+            return
         await message.answer(fear_text, parse_mode="HTML")
         return
 
-    # 2.5. Fake Ksiva Check (липовая ксива пугает грабителя с шансом 65%)
-    if t_items.get("fake_ksiva"):
+    # 2.5. Fake Ksiva Check (disabled if target is blinded/chloroformed)
+    if t_items.get("fake_ksiva") and not is_blind_or_asleep:
         if random.random() < 0.65:
             fake_txt = (
                 "👮 <b>КСИВА В ЛИЦО!</b>\n"
                 "Жертва сунула тебе под нос красные корочки майора!\n"
                 "Ты обосрался от страха и убежал, выронив заточку!"
             )
-            async with db_lock:
-                await db.execute(
-                    "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
-                    "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
-                    (user_id, board_id, json.dumps(active_items))
-                )
-                await db.commit()
+            rob_no_gun = False
+            async with db_transaction(db):
+                active_items = await _get_user_active_items(db, user_id, board_id)
+                if not active_items.get("knife_gun"):
+                    rob_no_gun = True
+                else:
+                    active_items["knife_gun"] = False
+                    await db.execute(
+                        "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
+                        "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
+                        (user_id, board_id, json.dumps(active_items))
+                    )
+                    await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("knife_gun",))
+            if rob_no_gun:
+                await message.answer("🔪 У тебя нет заточки! Купи её в магазине: /shop")
+                return
             try:
                 from common.anon_identity import generate_anon_name
                 robber_name = generate_anon_name(user_id)
@@ -9209,33 +9352,48 @@ async def cmd_rob(message: types.Message, board_id: str | None, stream: str = 'r
             await message.answer(fake_txt, parse_mode="HTML")
             return
 
-    # 3. Deflect check from Armor (P_deflect = min(0.35, Def * 0.0025))
-    deflect_chance = t_stats.get("rob_deflect_chance", 0.0)
+    # 3. Deflect check from Armor (halved if target is blinded/chloroformed; pierced by attacker toxicity)
+    deflect_chance = float(t_stats.get("rob_deflect_chance", 0.0) or 0.0)
+    if is_blind_or_asleep:
+        deflect_chance *= 0.50
+    if attacker_tox > 0:
+        deflect_chance = max(0.0, deflect_chance - min(0.20, attacker_tox * 0.002))
     if deflect_chance > 0 and random.random() < deflect_chance:
         from wardrobe_engine import apply_armor_durability_hit
-        hit_ok, _ = apply_armor_durability_hit(t_items, slot="torso", damage_pct=0.08)
-        if not hit_ok:
-            for fallback_slot in ("head", "feet", "face"):
-                if t_items.get(f"equipped_{fallback_slot}"):
-                    apply_armor_durability_hit(t_items, slot=fallback_slot, damage_pct=0.08)
-                    break
+        rob_no_gun = False
+        async with db_transaction(db):
+            active_items = await _get_user_active_items(db, user_id, board_id)
+            if not active_items.get("knife_gun"):
+                rob_no_gun = True
+            else:
+                t_items = await _get_user_active_items(db, target_id, board_id)
+                active_items["knife_gun"] = False
+                hit_ok, _ = apply_armor_durability_hit(t_items, slot="torso", damage_pct=0.08)
+                if not hit_ok:
+                    for fallback_slot in ("head", "feet", "face"):
+                        if t_items.get(f"equipped_{fallback_slot}"):
+                            apply_armor_durability_hit(t_items, slot=fallback_slot, damage_pct=0.08)
+                            break
+                await db.execute(
+                    "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
+                    "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
+                    (user_id, board_id, json.dumps(active_items))
+                )
+                await db.execute(
+                    "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
+                    "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
+                    (target_id, board_id, json.dumps(t_items))
+                )
+                await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("knife_gun",))
+                await sync_cross_board_combat_state(db, target_id, board_id, t_items)
+        if rob_no_gun:
+            await message.answer("🔪 У тебя нет заточки! Купи её в магазине: /shop")
+            return
         deflect_text = (
             f"🛡️ <b>РИКОШЕТ О БРОНЮ!</b>\n"
             f"Жертва защищена бронёй (Защита: {t_stats['total_defense']})!\n"
             f"Твоя заточка с искрами отскочила от экипировки и сломалась, не причинив вреда!"
         )
-        async with db_lock:
-            await db.execute(
-                "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
-                "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
-                (user_id, board_id, json.dumps(active_items))
-            )
-            await db.execute(
-                "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
-                "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
-                (target_id, board_id, json.dumps(t_items))
-            )
-            await db.commit()
         try:
             from common.board_lore import record_lore_event
             record_lore_event(
@@ -9261,33 +9419,46 @@ async def cmd_rob(message: types.Message, board_id: str | None, stream: str = 'r
         await message.answer(deflect_text, parse_mode="HTML")
         return
 
-    if t_items.get("reflect_shield_until", 0) > current_time:
+    if max(_coerce_finite_ts(t_items.get("reflect_shield_until")), _coerce_finite_ts(t_items.get("shield_until"))) > current_time:
         # Зеркало заднего вида отражает грабеж обратно в нападающего!
-        t_items["reflect_shield_until"] = 0
-        t_items["shield_until"] = 0
-        t_items["shield"] = False
-        loss = min(int(u_balance * pct), 100000)
+        rob_no_gun = False
+        loss = 0
         from common.anon_identity import generate_anon_name
         user_anon = generate_anon_name(user_id)
         target_anon = generate_anon_name(target_id)
-        async with db_lock:
-            if loss > 0:
-                ok_loss, _ = await deduct_user_global_balance(db, user_id, board_id, loss)
-                if ok_loss:
-                    await add_user_global_balance(db, target_id, board_id, loss)
-                    await add_user_transaction(db, user_id, -loss, 'rob', f'Штраф за нападение на Зеркало заднего вида (жертва: {target_anon})')
-                    await add_user_transaction(db, target_id, loss, 'rob', f'Компенсация от Зеркала за попытку грабежа (грабитель: {user_anon})')
-            await db.execute(
-                "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
-                "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
-                (user_id, board_id, json.dumps(active_items))
-            )
-            await db.execute(
-                "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
-                "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
-                (target_id, board_id, json.dumps(t_items))
-            )
-            await db.commit()
+        async with db_transaction(db):
+            active_items = await _get_user_active_items(db, user_id, board_id)
+            if not active_items.get("knife_gun"):
+                rob_no_gun = True
+            else:
+                t_items = await _get_user_active_items(db, target_id, board_id)
+                active_items["knife_gun"] = False
+                t_items["reflect_shield_until"] = 0
+                t_items["shield_until"] = 0
+                t_items["shield"] = False
+                u_balance = await get_user_global_balance(db, user_id)
+                loss = min(int(u_balance * pct), 100000)
+                if loss > 0:
+                    ok_loss, _ = await deduct_user_global_balance(db, user_id, board_id, loss)
+                    if ok_loss:
+                        await add_user_global_balance(db, target_id, board_id, loss)
+                        await add_user_transaction(db, user_id, -loss, 'rob', f'Штраф за нападение на Зеркало заднего вида (жертва: {target_anon})')
+                        await add_user_transaction(db, target_id, loss, 'rob', f'Компенсация от Зеркала за попытку грабежа (грабитель: {user_anon})')
+                await db.execute(
+                    "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
+                    "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
+                    (user_id, board_id, json.dumps(active_items))
+                )
+                await db.execute(
+                    "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
+                    "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
+                    (target_id, board_id, json.dumps(t_items))
+                )
+                await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("knife_gun",))
+                await sync_cross_board_combat_state(db, target_id, board_id, t_items)
+        if rob_no_gun:
+            await message.answer("🔪 У тебя нет заточки! Купи её в магазине: /shop")
+            return
 
         reflect_txt = (
             f"🪞 <b>ОТРАЖЕНИЕ ЗЕРКАЛА ЗАДНЕГО ВИДА!</b>\n"
@@ -9315,32 +9486,45 @@ async def cmd_rob(message: types.Message, board_id: str | None, stream: str = 'r
         await message.answer(reflect_txt, parse_mode="HTML")
         return
 
-    is_target_chloroformed = float(t_items.get("chloroformed_until", 0.0) or 0.0) > time.time()
+    is_target_chloroformed = _coerce_finite_ts(t_items.get("chloroformed_until")) > time.time()
     if t_items.get("pepperspray_gun") and not is_target_chloroformed:
         # Перцовый баллончик срабатывает!
-        t_items["pepperspray_gun"] = False
-        penalty = min(int(u_balance * 0.3), 500) if u_balance > 0 else 0
+        rob_no_gun = False
+        penalty = 0
         from common.anon_identity import generate_anon_name
         user_anon = generate_anon_name(user_id)
         target_anon = generate_anon_name(target_id)
-        async with db_lock:
-            if penalty > 0:
-                ok_pen, _ = await deduct_user_global_balance(db, user_id, board_id, penalty)
-                if ok_pen:
-                    await add_user_global_balance(db, target_id, board_id, penalty)
-                    await add_user_transaction(db, user_id, -penalty, 'rob', f'Штраф за самооборону жертвы перцовкой (жертва: {target_anon})')
-                    await add_user_transaction(db, target_id, penalty, 'rob', f'Компенсация за самооборону перцовкой (грабитель: {user_anon})')
-            await db.execute(
-                "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
-                "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
-                (user_id, board_id, json.dumps(active_items))
-            )
-            await db.execute(
-                "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
-                "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
-                (target_id, board_id, json.dumps(t_items))
-            )
-            await db.commit()
+        async with db_transaction(db):
+            active_items = await _get_user_active_items(db, user_id, board_id)
+            if not active_items.get("knife_gun"):
+                rob_no_gun = True
+            else:
+                t_items = await _get_user_active_items(db, target_id, board_id)
+                active_items["knife_gun"] = False
+                t_items["pepperspray_gun"] = False
+                u_balance = await get_user_global_balance(db, user_id)
+                penalty = min(int(u_balance * 0.3), 500) if u_balance > 0 else 0
+                if penalty > 0:
+                    ok_pen, _ = await deduct_user_global_balance(db, user_id, board_id, penalty)
+                    if ok_pen:
+                        await add_user_global_balance(db, target_id, board_id, penalty)
+                        await add_user_transaction(db, user_id, -penalty, 'rob', f'Штраф за самооборону жертвы перцовкой (жертва: {target_anon})')
+                        await add_user_transaction(db, target_id, penalty, 'rob', f'Компенсация за самооборону перцовкой (грабитель: {user_anon})')
+                await db.execute(
+                    "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
+                    "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
+                    (user_id, board_id, json.dumps(active_items))
+                )
+                await db.execute(
+                    "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
+                    "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
+                    (target_id, board_id, json.dumps(t_items))
+                )
+                await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("knife_gun",))
+                await sync_cross_board_combat_state(db, target_id, board_id, t_items, keys=("pepperspray_gun",))
+        if rob_no_gun:
+            await message.answer("🔪 У тебя нет заточки! Купи её в магазине: /shop")
+            return
 
         await log_global_event('bot', f"🧯 ROB_SPRAY: Жертва Anon[{get_anon_id(target_id)}] залила грабителя Anon[{get_anon_id(user_id)}] перцовкой на /{board_id}/ (штраф {penalty} ₪)")
         try:
@@ -9369,32 +9553,47 @@ async def cmd_rob(message: types.Message, board_id: str | None, stream: str = 'r
             await message.answer(spray_text, parse_mode="HTML")
         return
 
-    if t_items.get("tinfoil_hat", 0) > current_time:
+    if max(_coerce_finite_ts(t_items.get("tinfoil_hat")), _coerce_finite_ts(t_items.get("tinfoil_until"))) > current_time:
         # Фольга защищает
-        destroyed, left_h, left_m, _ = apply_tinfoil_damage(t_items, current_time, hours_damage=4.0, burn_chance=0.15)
-        loss = min(int(u_balance * pct), 100000)
+        rob_no_gun = False
+        destroyed = False
+        left_h = left_m = 0
+        loss = 0
         from common.anon_identity import generate_anon_name
         target_anon = generate_anon_name(target_id)
         robber_hash = get_anon_id(user_id)
         target_hash = get_anon_id(target_id)
-        async with db_lock:
-            if loss > 0:
-                ok_tin, _ = await deduct_user_global_balance(db, user_id, board_id, loss)
-                if ok_tin:
-                    await add_user_global_balance(db, target_id, board_id, loss)
-                    await add_user_transaction(db, user_id, -loss, 'rob', f'Порез об Шапочку из фольги при попытке грабежа (жертва: {target_anon})')
-                    await add_user_transaction(db, target_id, loss, 'rob', f'Оброненные шекели грабителя [{robber_hash}] об Шапочку из фольги')
-            await db.execute(
-                "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
-                "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
-                (user_id, board_id, json.dumps(active_items))
-            )
-            await db.execute(
-                "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
-                "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
-                (target_id, board_id, json.dumps(t_items))
-            )
-            await db.commit()
+        async with db_transaction(db):
+            active_items = await _get_user_active_items(db, user_id, board_id)
+            if not active_items.get("knife_gun"):
+                rob_no_gun = True
+            else:
+                t_items = await _get_user_active_items(db, target_id, board_id)
+                active_items["knife_gun"] = False
+                destroyed, left_h, left_m, _ = apply_tinfoil_damage(t_items, current_time, hours_damage=4.0, burn_chance=0.15)
+                u_balance = await get_user_global_balance(db, user_id)
+                loss = min(int(u_balance * pct), 100000)
+                if loss > 0:
+                    ok_tin, _ = await deduct_user_global_balance(db, user_id, board_id, loss)
+                    if ok_tin:
+                        await add_user_global_balance(db, target_id, board_id, loss)
+                        await add_user_transaction(db, user_id, -loss, 'rob', f'Порез об Шапочку из фольги при попытке грабежа (жертва: {target_anon})')
+                        await add_user_transaction(db, target_id, loss, 'rob', f'Оброненные шекели грабителя [{robber_hash}] об Шапочку из фольги')
+                await db.execute(
+                    "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
+                    "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
+                    (user_id, board_id, json.dumps(active_items))
+                )
+                await db.execute(
+                    "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
+                    "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
+                    (target_id, board_id, json.dumps(t_items))
+                )
+                await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("knife_gun",))
+                await sync_cross_board_combat_state(db, target_id, board_id, t_items)
+        if rob_no_gun:
+            await message.answer("🔪 У тебя нет заточки! Купи её в магазине: /shop")
+            return
 
         await log_global_event('bot', f"👽 ROB_TINFOIL: Фольга Anon[{target_hash}] защитила от грабежа Anon[{robber_hash}] на /{board_id}/ (грабитель обронил {loss} ₪)")
 
@@ -9459,33 +9658,34 @@ async def cmd_rob(message: types.Message, board_id: str | None, stream: str = 'r
             await message.answer(tinfoil_text, parse_mode="HTML")
         return
 
-    stolen_red = t_stats.get("rob_stolen_reduction_pct", 0.0)
-    if stolen_red > 0:
-        stolen = max(1, int(round(stolen * (1.0 - stolen_red))))
+    eff_stolen_red = float(t_stats.get("rob_stolen_reduction_pct", 0.0) or 0.0)
+    if attacker_tox > 0:
+        eff_stolen_red = max(0.0, eff_stolen_red - min(0.15, attacker_tox * 0.0015))
+    if eff_stolen_red > 0:
+        stolen = max(1, int(round(stolen * (1.0 - eff_stolen_red))))
 
     no_money_left = False
+    rob_no_gun = False
     ok = False
     rob_wear_alerts: list[str] = []
-    async with db_lock:
-        t_balance_current = await get_user_global_balance(db, target_id)
-        if t_balance_current <= 0:
-            no_money_left = True
-            active_items["knife_gun"] = True
-            async with db_transaction(db):
-                await db.execute(
-                    "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
-                    "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
-                    (user_id, board_id, json.dumps(active_items))
-                )
+    rob_wanted_added = False
+    async with db_transaction(db):
+        active_items = await _get_user_active_items(db, user_id, board_id)
+        if not active_items.get("knife_gun"):
+            rob_no_gun = True
         else:
-            max_loot_cap = min(100000, max(5000, int(t_balance_current * 0.15)))
-            stolen = min(int(t_balance_current * pct), max_loot_cap)
-            stolen_red = t_stats.get("rob_stolen_reduction_pct", 0.0)
-            if stolen_red > 0:
-                stolen = max(1, int(round(stolen * (1.0 - stolen_red))))
-            async with db_transaction(db):
+            t_items = await _get_user_active_items(db, target_id, board_id)
+            t_balance_current = await get_user_global_balance(db, target_id)
+            if t_balance_current <= 0:
+                no_money_left = True
+            else:
+                max_loot_cap = min(100000, max(5000, int(t_balance_current * 0.15)))
+                stolen = min(int(t_balance_current * pct), max_loot_cap)
+                if eff_stolen_red > 0:
+                    stolen = max(1, int(round(stolen * (1.0 - eff_stolen_red))))
                 ok, _ = await deduct_user_global_balance(db, target_id, board_id, stolen)
                 if ok:
+                    active_items["knife_gun"] = False
                     from common.anon_identity import generate_anon_name
                     robber_anon = generate_anon_name(user_id)
                     victim_anon = generate_anon_name(target_id)
@@ -9496,6 +9696,7 @@ async def cmd_rob(message: types.Message, board_id: str | None, stream: str = 'r
                     try:
                         from criminal_syndicate_engine import add_wanted_stars
                         add_wanted_stars(active_items, stars=1, bounty=round(stolen * 0.20, 2))
+                        rob_wanted_added = True
                     except Exception as e:
                         logger.warning(f"Failed to add wanted stars in /rob: {e}")
                     try:
@@ -9507,18 +9708,27 @@ async def cmd_rob(message: types.Message, board_id: str | None, stream: str = 'r
                                 "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
                                 (target_id, board_id, json.dumps(t_items))
                             )
+                            await sync_cross_board_combat_state(db, target_id, board_id, t_items)
                     except Exception as _wear_err:
                         logger.warning(f"Failed to degrade gear in /rob: {_wear_err}")
-                else:
-                    active_items["knife_gun"] = True
-                await db.execute(
-                    "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
-                    "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
-                    (user_id, board_id, json.dumps(active_items))
-                )
+                    await db.execute(
+                        "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
+                        "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
+                        (user_id, board_id, json.dumps(active_items))
+                    )
+                    await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("knife_gun",))
+    if rob_no_gun:
+        await message.answer("🔪 У тебя нет заточки! Купи её в магазине: /shop")
+        return
     if no_money_left:
         await message.answer("🔪 Пока ты замахивался, у жертвы кончились шекели. Ты сохранил заточку.", parse_mode="HTML")
         return
+    if rob_wanted_added:
+        try:
+            from criminal_syndicate_engine import sync_user_criminal_status
+            await sync_user_criminal_status(db, user_id, active_items)
+        except Exception as _sync_err:
+            logger.warning(f"Failed cross-board wanted sync in /rob: {_sync_err}")
     if ok:
         await log_global_event('bot', f"🔪 ROB: Юзер Anon[{get_anon_id(user_id)}] ограбил Anon[{get_anon_id(target_id)}] на /{board_id}/ на {stolen} ₪")
         if stolen >= 2000:
@@ -9543,14 +9753,22 @@ async def cmd_rob(message: types.Message, board_id: str | None, stream: str = 'r
     unlocked, ach_info = check_and_unlock_achievement(active_items, "ach_robber")
     ach_rob_note = ""
     if unlocked and ach_info:
-        async with db_lock:
+        async with db_transaction(db):
             await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
-            await db.commit()
+            await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("achievements",))
         ach_rob_note = f"\n\n🏆 <b>ДОСТИЖЕНИЕ:</b> {ach_info['name']}!"
 
     set_victim_rob_cooldown(target_id)
     from common.debuff_phrases import get_rob_success_text
-    rob_success_text = get_rob_success_text(stolen, ach_rob_note)
+    rob_extra_notes = []
+    if is_blind_or_asleep:
+        rob_extra_notes.append("😵 <i>Ограбление ослеплённой/усыплённой цели: броня и блеф ослаблены вдвое!</i>")
+    if is_foam_revealed:
+        rob_extra_notes.append("🧯 <i>Пена ОБЭП вскрыла цифровой стелс цели!</i>")
+    if attacker_tox >= 20:
+        rob_extra_notes.append(f"☣️ <i>Токсичность (+{attacker_tox}) прорезала броню цели!</i>")
+    rob_tactical_suffix = ("\n" + "\n".join(rob_extra_notes)) if rob_extra_notes else ""
+    rob_success_text = get_rob_success_text(stolen, ach_rob_note + rob_tactical_suffix)
     try:
         from combat_visuals import draw_rob_poster
         from aiogram.types import BufferedInputFile
@@ -9650,8 +9868,12 @@ async def cmd_shit(message: types.Message, board_id: str | None, stream: str = '
         await message.answer("⚠️ У тебя нет куска говна в карманах! Купи его в /shop.")
         return
 
+    from common.bot_helpers import check_attacker_combat_debuffs
+    if await check_attacker_combat_debuffs(message, active_items, current_time):
+        return
+
     t_items = await _get_user_active_items(db, target_id, board_id)
-    if t_items.get("shit_until", 0) > current_time:
+    if _coerce_finite_ts(t_items.get("shit_until")) > current_time:
         await message.answer("⚠️ Жертва УЖЕ обмазана говном! Дай ей сначала отмыться.", parse_mode="HTML")
         return
 
@@ -9667,14 +9889,30 @@ async def cmd_shit(message: types.Message, board_id: str | None, stream: str = '
     active_items["shit_gun"] = False
     set_combat_cooldown(user_id, 30)
 
-    from wardrobe_engine import get_wardrobe_total_stats
+    from wardrobe_engine import get_wardrobe_total_stats, degrade_equipped_gear_on_combat
+    attacker_stats = get_wardrobe_total_stats(active_items, current_time=current_time)
+    attacker_tox = int(attacker_stats.get("total_toxicity", 0) or 0)
     t_stats = get_wardrobe_total_stats(t_items, current_time=current_time)
 
-    # 1. Shit immunity check (feet_boots, set_riot_police)
+    # 1. Shit immunity check (feet_boots, set_riot_police, hat_golden_foil)
     if t_stats.get("shit_immunity"):
-        async with db_lock:
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
-            await db.commit()
+        no_shit_gun = False
+        async with db_transaction(db):
+            active_items = await _get_user_active_items(db, user_id, board_id)
+            if not active_items.get("shit_gun"):
+                no_shit_gun = True
+            else:
+                t_items = await _get_user_active_items(db, target_id, board_id)
+                active_items["shit_gun"] = False
+                bw_hit, _ = degrade_equipped_gear_on_combat(t_items, action="boots", damage_pct=0.05)
+                await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
+                await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("shit_gun",))
+                if bw_hit:
+                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(t_items), target_id, board_id))
+                    await sync_cross_board_combat_state(db, target_id, board_id, t_items)
+        if no_shit_gun:
+            await message.answer("⚠️ У тебя нет куска говна в карманах! Купи его в /shop.")
+            return
         await message.answer(
             "🥾 <b>БЕРЦЫ ОМОНА ОТБИЛИ АТАКУ!</b>\n"
             "Говно со смачным звуком разлетелось о тяжелые подошвы берцев жертвы, не испачкав анона!",
@@ -9682,12 +9920,15 @@ async def cmd_shit(message: types.Message, board_id: str | None, stream: str = '
         )
         return
 
-    # 2. Sanity-based duration reduction (up to 50%)
-    duration_sec = 3600
+    # 2. Toxicity boost (+30% max) & Sanity-based duration reduction (partially pierced by toxicity)
+    tox_mult = 1.0 + min(0.30, max(0, attacker_tox) * 0.003)
+    duration_sec = int(round(3600 * tox_mult))
     tot_san = t_stats.get("total_sanity", 0)
     if tot_san > 0:
         san_reduction = min(0.50, tot_san * 0.005)
-        duration_sec = max(900, int(round(3600 * (1.0 - san_reduction))))
+        tox_pierce = min(0.20, max(0, attacker_tox) * 0.002)
+        eff_san_red = max(0.0, san_reduction - tox_pierce)
+        duration_sec = max(900, int(round(duration_sec * (1.0 - eff_san_red))))
 
     dur_h = duration_sec // 3600
     dur_m = (duration_sec % 3600) // 60
@@ -9698,15 +9939,26 @@ async def cmd_shit(message: types.Message, board_id: str | None, stream: str = '
     else:
         dur_str = f"{dur_m}мин"
 
-    if t_items.get("reflect_shield_until", 0) > current_time:
-        t_items["reflect_shield_until"] = 0
-        t_items["shield_until"] = 0
-        t_items["shield"] = False
-        active_items["shit_until"] = current_time + duration_sec
-        async with db_lock:
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(t_items), target_id, board_id))
-            await db.commit()
+    if max(_coerce_finite_ts(t_items.get("reflect_shield_until")), _coerce_finite_ts(t_items.get("shield_until"))) > current_time:
+        no_shit_gun = False
+        async with db_transaction(db):
+            active_items = await _get_user_active_items(db, user_id, board_id)
+            if not active_items.get("shit_gun"):
+                no_shit_gun = True
+            else:
+                t_items = await _get_user_active_items(db, target_id, board_id)
+                active_items["shit_gun"] = False
+                t_items["reflect_shield_until"] = 0
+                t_items["shield_until"] = 0
+                t_items["shield"] = False
+                active_items["shit_until"] = current_time + duration_sec
+                await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
+                await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(t_items), target_id, board_id))
+                await sync_cross_board_combat_state(db, user_id, board_id, active_items)
+                await sync_cross_board_combat_state(db, target_id, board_id, t_items)
+        if no_shit_gun:
+            await message.answer("⚠️ У тебя нет куска говна в карманах! Купи его в /shop.")
+            return
 
         reply_txt = f"🪞 <b>РИКОШЕТ ЗЕРКАЛА ЗАДНЕГО ВИДА!</b>\nКусок говна со смачным звуком отскочил от Зеркала жертвы и залепил тебе все ебало!\nТеперь <b>ТЫ</b> обмазан говном на {dur_str}!\n<i>(Зеркало жертвы израсходовано)</i>"
         target_txt = "🪞 <b>ЗЕРКАЛО ОТРАЗИЛО АТАКУ!</b>\nАнон попытался кинуть в тебя говном, но Зеркало отбило снаряд обратно в метателя!"
@@ -9716,45 +9968,65 @@ async def cmd_shit(message: types.Message, board_id: str | None, stream: str = '
         await message.answer(reply_txt, parse_mode="HTML")
         return
 
-    has_foil = (t_items.get("tinfoil_hat", 0) > current_time)
+    has_foil = (max(_coerce_finite_ts(t_items.get("tinfoil_hat")), _coerce_finite_ts(t_items.get("tinfoil_until"))) > current_time)
     if not has_foil:
         eq_head = t_items.get("equipped_head")
         if eq_head == "hat_tinfoil":
-            f_perm = t_items.get("hat_tinfoil_is_permanent", False)
-            f_exp = t_items.get("hat_tinfoil_expires", 0)
+            f_perm = bool(t_items.get("hat_tinfoil_is_permanent", False))
+            f_exp = _coerce_finite_ts(t_items.get("hat_tinfoil_expires"))
             if f_perm or f_exp > current_time:
                 has_foil = True
 
     if has_foil:
-        active_items["shit_until"] = current_time + duration_sec
-        async with db_lock:
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
-            await db.commit()
+        no_shit_gun = False
+        async with db_transaction(db):
+            active_items = await _get_user_active_items(db, user_id, board_id)
+            if not active_items.get("shit_gun"):
+                no_shit_gun = True
+            else:
+                active_items["shit_gun"] = False
+                active_items["shit_until"] = current_time + duration_sec
+                await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
+                await sync_cross_board_combat_state(db, user_id, board_id, active_items)
+        if no_shit_gun:
+            await message.answer("⚠️ У тебя нет куска говна в карманах! Купи его в /shop.")
+            return
 
         await log_global_event('bot', f"👽 SHIT_FOIL: Говно от Anon[{get_anon_id(user_id)}] отскочило от фольги Anon[{get_anon_id(target_id)}] на /{board_id}/ (метатель в говне на {dur_str})")
         reply_txt = f"👽 <b>ШАПОЧКА ИЗ ФОЛЬГИ!</b>\nЖертва оказалась под защитой! Говно отскочило от фольги прямо тебе в лицо. Теперь ТЫ обмазан говном на {dur_str}!"
         await message.answer(reply_txt, parse_mode="HTML")
         return
 
-    t_items["shit_until"] = current_time + duration_sec
     shit_wear_alerts: list[str] = []
-    try:
-        from wardrobe_engine import degrade_equipped_gear_on_combat
-        _, shit_wear_alerts = degrade_equipped_gear_on_combat(t_items, action="shit", damage_pct=0.05)
-    except Exception as _wear_err:
-        logger.warning(f"Failed to degrade gear in /shit: {_wear_err}")
-    async with db_lock:
-        await db.execute(
-            "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
-            "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
-            (user_id, board_id, json.dumps(active_items))
-        )
-        await db.execute(
-            "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
-            "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
-            (target_id, board_id, json.dumps(t_items))
-        )
-        await db.commit()
+    no_shit_gun = False
+    async with db_transaction(db):
+        active_items = await _get_user_active_items(db, user_id, board_id)
+        if not active_items.get("shit_gun"):
+            no_shit_gun = True
+        else:
+            t_items = await _get_user_active_items(db, target_id, board_id)
+            active_items["shit_gun"] = False
+            t_items["shit_until"] = current_time + duration_sec
+            try:
+                from wardrobe_engine import degrade_equipped_gear_on_combat
+                _, shit_wear_alerts = degrade_equipped_gear_on_combat(t_items, action="shit", damage_pct=0.05)
+            except Exception as _wear_err:
+                logger.warning(f"Failed to degrade gear in /shit: {_wear_err}")
+            await db.execute(
+                "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
+                "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
+                (user_id, board_id, json.dumps(active_items))
+            )
+            await db.execute(
+                "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
+                "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
+                (target_id, board_id, json.dumps(t_items))
+            )
+            await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("shit_gun",))
+            await sync_cross_board_combat_state(db, target_id, board_id, t_items)
+    if no_shit_gun:
+        await message.answer("⚠️ У тебя нет куска говна в карманах! Купи его в /shop.")
+        return
     await log_global_event('bot', f"💩 SHIT: Юзер Anon[{get_anon_id(user_id)}] обмазал говном Anon[{get_anon_id(target_id)}] на /{board_id}/ на {dur_str}")
     register_attacker_effect("shit_gun", user_id, target_id, duration_sec)
     register_target_attack(target_id)
@@ -9846,8 +10118,12 @@ async def cmd_vomit(message: types.Message, board_id: str | None, stream: str = 
         await message.answer("⚠️ У тебя нет блевоты в карманах! Купи её в /shop.")
         return
 
+    from common.bot_helpers import check_attacker_combat_debuffs
+    if await check_attacker_combat_debuffs(message, active_items, current_time):
+        return
+
     t_items = await _get_user_active_items(db, target_id, board_id)
-    if t_items.get("vomit_until", 0) > current_time:
+    if _coerce_finite_ts(t_items.get("vomit_until")) > current_time:
         await message.answer("⚠️ Жертва УЖЕ обблёвана с ног до головы! Дай ей сначала отмыться.", parse_mode="HTML")
         return
 
@@ -9869,13 +10145,26 @@ async def cmd_vomit(message: types.Message, board_id: str | None, stream: str = 
     dur_m = (duration_sec % 3600) // 60
     dur_str = f"{dur_h}ч {dur_m}мин" if dur_m else f"{dur_h}ч"
 
-    if t_items.get("reflect_shield_until", 0) > current_time:
-        t_items["reflect_shield_until"] = 0
-        active_items["vomit_until"] = current_time + duration_sec
-        async with db_lock:
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(t_items), target_id, board_id))
-            await db.commit()
+    if max(_coerce_finite_ts(t_items.get("reflect_shield_until")), _coerce_finite_ts(t_items.get("shield_until"))) > current_time:
+        no_vomit_gun = False
+        async with db_transaction(db):
+            active_items = await _get_user_active_items(db, user_id, board_id)
+            if not active_items.get("vomit_gun"):
+                no_vomit_gun = True
+            else:
+                t_items = await _get_user_active_items(db, target_id, board_id)
+                active_items["vomit_gun"] = False
+                t_items["reflect_shield_until"] = 0
+                t_items["shield_until"] = 0
+                t_items["shield"] = False
+                active_items["vomit_until"] = current_time + duration_sec
+                await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
+                await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(t_items), target_id, board_id))
+                await sync_cross_board_combat_state(db, user_id, board_id, active_items)
+                await sync_cross_board_combat_state(db, target_id, board_id, t_items)
+        if no_vomit_gun:
+            await message.answer("⚠️ У тебя нет блевоты в карманах! Купи её в /shop.")
+            return
 
         reply_txt = f"🪞 <b>РИКОШЕТ ЗЕРКАЛА ЗАДНЕГО ВИДА!</b>\nСтруя блевоты со смачным звуком отскочила от Зеркала жертвы и залила тебя с ног до головы!\nТеперь <b>ТЫ</b> обблёван на {dur_str}!\n<i>(Зеркало жертвы израсходовано)</i>"
         target_txt = "🪞 <b>ЗЕРКАЛО ОТРАЗИЛО АТАКУ!</b>\nАнон попытался облевать тебя, но Зеркало отразило брызги прямо в нападающего!"
@@ -9885,13 +10174,26 @@ async def cmd_vomit(message: types.Message, board_id: str | None, stream: str = 
         await message.answer(reply_txt, parse_mode="HTML")
         return
 
-    if t_items.get("tinfoil_hat", 0) > current_time:
-        active_items["vomit_until"] = current_time + duration_sec
-        destroyed, left_h, left_m, _ = apply_tinfoil_damage(t_items, current_time, hours_damage=2.0, burn_chance=0.05)
-        async with db_lock:
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(t_items), target_id, board_id))
-            await db.commit()
+    if max(_coerce_finite_ts(t_items.get("tinfoil_hat")), _coerce_finite_ts(t_items.get("tinfoil_until"))) > current_time:
+        no_vomit_gun = False
+        destroyed = False
+        left_h = left_m = 0
+        async with db_transaction(db):
+            active_items = await _get_user_active_items(db, user_id, board_id)
+            if not active_items.get("vomit_gun"):
+                no_vomit_gun = True
+            else:
+                t_items = await _get_user_active_items(db, target_id, board_id)
+                active_items["vomit_gun"] = False
+                active_items["vomit_until"] = current_time + duration_sec
+                destroyed, left_h, left_m, _ = apply_tinfoil_damage(t_items, current_time, hours_damage=2.0, burn_chance=0.05)
+                await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
+                await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(t_items), target_id, board_id))
+                await sync_cross_board_combat_state(db, user_id, board_id, active_items)
+                await sync_cross_board_combat_state(db, target_id, board_id, t_items)
+        if no_vomit_gun:
+            await message.answer("⚠️ У тебя нет блевоты в карманах! Купи её в /shop.")
+            return
 
         await log_global_event('bot', f"👽 VOMIT_FOIL: Блевота от Anon[{get_anon_id(user_id)}] отскочила от фольги Anon[{get_anon_id(target_id)}] на /{board_id}/ (метатель облёван на {dur_str})")
         if destroyed:
@@ -9909,19 +10211,30 @@ async def cmd_vomit(message: types.Message, board_id: str | None, stream: str = 
             pass
         return
 
-    t_items["vomit_until"] = current_time + duration_sec
-    async with db_lock:
-        await db.execute(
-            "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
-            "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
-            (user_id, board_id, json.dumps(active_items))
-        )
-        await db.execute(
-            "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
-            "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
-            (target_id, board_id, json.dumps(t_items))
-        )
-        await db.commit()
+    no_vomit_gun = False
+    async with db_transaction(db):
+        active_items = await _get_user_active_items(db, user_id, board_id)
+        if not active_items.get("vomit_gun"):
+            no_vomit_gun = True
+        else:
+            t_items = await _get_user_active_items(db, target_id, board_id)
+            active_items["vomit_gun"] = False
+            t_items["vomit_until"] = current_time + duration_sec
+            await db.execute(
+                "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
+                "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
+                (user_id, board_id, json.dumps(active_items))
+            )
+            await db.execute(
+                "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
+                "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
+                (target_id, board_id, json.dumps(t_items))
+            )
+            await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("vomit_gun",))
+            await sync_cross_board_combat_state(db, target_id, board_id, t_items)
+    if no_vomit_gun:
+        await message.answer("⚠️ У тебя нет блевоты в карманах! Купи её в /shop.")
+        return
     await log_global_event('bot', f"🤮 VOMIT: Юзер Anon[{get_anon_id(user_id)}] облевал Anon[{get_anon_id(target_id)}] на /{board_id}/ на {dur_str}")
     register_attacker_effect("vomit_gun", user_id, target_id, duration_sec)
     register_target_attack(target_id)
@@ -9981,13 +10294,17 @@ async def cmd_flag_ua(message: types.Message, board_id: str | None, stream: str 
         await message.answer("⚠️ У тебя нет Флага Украины в карманах! Купи его в /shop.")
         return
 
+    from common.bot_helpers import check_attacker_combat_debuffs
+    if await check_attacker_combat_debuffs(message, active_items, current_time):
+        return
+
     t_items = await _get_user_active_items(db, target_id, board_id)
-    if t_items.get("flag_ua_until", 0) > current_time:
+    if _coerce_finite_ts(t_items.get("flag_ua_until")) > current_time:
         await message.answer("⚠️ На жертве УЖЕ висит флаг Украины! Второй вешать некуда.", parse_mode="HTML")
         return
 
     from common.bot_helpers import get_active_visual_debuff_count
-    if get_active_visual_debuff_count(t_items, current_time) >= 2 and not (t_items.get("flag_ru_until", 0) > current_time):
+    if get_active_visual_debuff_count(t_items, current_time) >= 2 and not (_coerce_finite_ts(t_items.get("flag_ru_until")) > current_time):
         await message.answer(
             "🛡️ <b>ПЕРЕНАСЫЩЕНИЕ ДЕБАФФАМИ!</b>\n"
             "Жертва уже перегружена дебаффами (максимум 2 одновременно). Флаг некуда прицепить!",
@@ -9996,21 +10313,32 @@ async def cmd_flag_ua(message: types.Message, board_id: str | None, stream: str 
         return
 
     # ФЛАГ УКРАИНЫ РАЗРЕШЕН ВСЕГДА (БЕЗ КУЛДАУНА)!
-    active_items["flag_ua_gun"] = False
-
     # Рандомная длительность от 1 до 3 часов
     duration_sec = random.randint(3600, 10800)
     dur_h = duration_sec // 3600
     dur_m = (duration_sec % 3600) // 60
     dur_str = f"{dur_h}ч {dur_m}мин" if dur_m else f"{dur_h}ч"
 
-    if t_items.get("tinfoil_hat", 0) > current_time:
-        active_items["flag_ua_until"] = current_time + duration_sec
-        destroyed, left_h, left_m, _ = apply_tinfoil_damage(t_items, current_time, hours_damage=2.0, burn_chance=0.05)
-        async with db_lock:
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(t_items), target_id, board_id))
-            await db.commit()
+    if max(_coerce_finite_ts(t_items.get("tinfoil_hat")), _coerce_finite_ts(t_items.get("tinfoil_until"))) > current_time:
+        no_ua_gun = False
+        destroyed = False
+        left_h = left_m = 0
+        async with db_transaction(db):
+            active_items = await _get_user_active_items(db, user_id, board_id)
+            if not active_items.get("flag_ua_gun"):
+                no_ua_gun = True
+            else:
+                t_items = await _get_user_active_items(db, target_id, board_id)
+                active_items["flag_ua_gun"] = False
+                active_items["flag_ua_until"] = current_time + duration_sec
+                destroyed, left_h, left_m, _ = apply_tinfoil_damage(t_items, current_time, hours_damage=2.0, burn_chance=0.05)
+                await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
+                await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(t_items), target_id, board_id))
+                await sync_cross_board_combat_state(db, user_id, board_id, active_items)
+                await sync_cross_board_combat_state(db, target_id, board_id, t_items)
+        if no_ua_gun:
+            await message.answer("⚠️ У тебя нет Флага Украины в карманах! Купи его в /shop.")
+            return
 
         if destroyed:
             reply_txt = f"👽 <b>ШАПОЧКА ИЗ ФОЛЬГИ!</b>\nЖертва оказалась под защитой! Флаг отскочил от фольги и прилип к твоему лбу. Теперь у ТЕБЯ флаг 🇺🇦 на {dur_str}!\nОт сильного удара Шапочка жертвы <b>СГОРЕЛА ДОТЛА</b>!"
@@ -10027,20 +10355,31 @@ async def cmd_flag_ua(message: types.Message, board_id: str | None, stream: str 
             pass
         return
 
-    t_items["flag_ua_until"] = current_time + duration_sec
-    t_items["flag_ru_until"] = 0
-    async with db_lock:
-        await db.execute(
-            "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
-            "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
-            (user_id, board_id, json.dumps(active_items))
-        )
-        await db.execute(
-            "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
-            "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
-            (target_id, board_id, json.dumps(t_items))
-        )
-        await db.commit()
+    no_ua_gun = False
+    async with db_transaction(db):
+        active_items = await _get_user_active_items(db, user_id, board_id)
+        if not active_items.get("flag_ua_gun"):
+            no_ua_gun = True
+        else:
+            t_items = await _get_user_active_items(db, target_id, board_id)
+            active_items["flag_ua_gun"] = False
+            t_items["flag_ua_until"] = current_time + duration_sec
+            t_items["flag_ru_until"] = 0
+            await db.execute(
+                "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
+                "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
+                (user_id, board_id, json.dumps(active_items))
+            )
+            await db.execute(
+                "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
+                "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
+                (target_id, board_id, json.dumps(t_items))
+            )
+            await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("flag_ua_gun",))
+            await sync_cross_board_combat_state(db, target_id, board_id, t_items, keys=("flag_ua_until", "flag_ru_until"))
+    if no_ua_gun:
+        await message.answer("⚠️ У тебя нет Флага Украины в карманах! Купи его в /shop.")
+        return
     register_attacker_effect("flag_ua_gun", user_id, target_id, duration_sec)
     from common.debuff_phrases import get_flag_ua_hit_text
     await message.answer(get_flag_ua_hit_text(dur_str), parse_mode="HTML")
@@ -10098,13 +10437,17 @@ async def cmd_flag_ru(message: types.Message, board_id: str | None, stream: str 
         await message.answer("⚠️ У тебя нет Флага России в карманах! Купи его в /shop.")
         return
 
+    from common.bot_helpers import check_attacker_combat_debuffs
+    if await check_attacker_combat_debuffs(message, active_items, current_time):
+        return
+
     t_items = await _get_user_active_items(db, target_id, board_id)
-    if t_items.get("flag_ru_until", 0) > current_time:
+    if _coerce_finite_ts(t_items.get("flag_ru_until")) > current_time:
         await message.answer("⚠️ На жертве УЖЕ висит флаг России! Второй вешать некуда.", parse_mode="HTML")
         return
 
     from common.bot_helpers import get_active_visual_debuff_count
-    if get_active_visual_debuff_count(t_items, current_time) >= 2 and not (t_items.get("flag_ua_until", 0) > current_time):
+    if get_active_visual_debuff_count(t_items, current_time) >= 2 and not (_coerce_finite_ts(t_items.get("flag_ua_until")) > current_time):
         await message.answer(
             "🛡️ <b>ПЕРЕНАСЫЩЕНИЕ ДЕБАФФАМИ!</b>\n"
             "Жертва уже перегружена дебаффами (максимум 2 одновременно). Флаг некуда прицепить!",
@@ -10113,21 +10456,32 @@ async def cmd_flag_ru(message: types.Message, board_id: str | None, stream: str 
         return
 
     # ФЛАГ РОССИИ РАЗРЕШЕН ВСЕГДА (БЕЗ КУЛДАУНА)!
-    active_items["flag_ru_gun"] = False
-
     # Рандомная длительность от 1 до 3 часов
     duration_sec = random.randint(3600, 10800)
     dur_h = duration_sec // 3600
     dur_m = (duration_sec % 3600) // 60
     dur_str = f"{dur_h}ч {dur_m}мин" if dur_m else f"{dur_h}ч"
 
-    if t_items.get("tinfoil_hat", 0) > current_time:
-        active_items["flag_ru_until"] = current_time + duration_sec
-        destroyed, left_h, left_m, _ = apply_tinfoil_damage(t_items, current_time, hours_damage=2.0, burn_chance=0.05)
-        async with db_lock:
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(t_items), target_id, board_id))
-            await db.commit()
+    if max(_coerce_finite_ts(t_items.get("tinfoil_hat")), _coerce_finite_ts(t_items.get("tinfoil_until"))) > current_time:
+        no_ru_gun = False
+        destroyed = False
+        left_h = left_m = 0
+        async with db_transaction(db):
+            active_items = await _get_user_active_items(db, user_id, board_id)
+            if not active_items.get("flag_ru_gun"):
+                no_ru_gun = True
+            else:
+                t_items = await _get_user_active_items(db, target_id, board_id)
+                active_items["flag_ru_gun"] = False
+                active_items["flag_ru_until"] = current_time + duration_sec
+                destroyed, left_h, left_m, _ = apply_tinfoil_damage(t_items, current_time, hours_damage=2.0, burn_chance=0.05)
+                await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
+                await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(t_items), target_id, board_id))
+                await sync_cross_board_combat_state(db, user_id, board_id, active_items)
+                await sync_cross_board_combat_state(db, target_id, board_id, t_items)
+        if no_ru_gun:
+            await message.answer("⚠️ У тебя нет Флага России в карманах! Купи его в /shop.")
+            return
 
         if destroyed:
             reply_txt = f"👽 <b>ШАПОЧКА ИЗ ФОЛЬГИ!</b>\nЖертва оказалась под защитой! Флаг отскочил от фольги и прилип к твоему лбу. Теперь у ТЕБЯ флаг 🇷🇺 на {dur_str}!\nОт сильного удара Шапочка жертвы <b>СГОРЕЛА ДОТЛА</b>!"
@@ -10144,20 +10498,31 @@ async def cmd_flag_ru(message: types.Message, board_id: str | None, stream: str 
             pass
         return
 
-    t_items["flag_ru_until"] = current_time + duration_sec
-    t_items["flag_ua_until"] = 0
-    async with db_lock:
-        await db.execute(
-            "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
-            "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
-            (user_id, board_id, json.dumps(active_items))
-        )
-        await db.execute(
-            "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
-            "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
-            (target_id, board_id, json.dumps(t_items))
-        )
-        await db.commit()
+    no_ru_gun = False
+    async with db_transaction(db):
+        active_items = await _get_user_active_items(db, user_id, board_id)
+        if not active_items.get("flag_ru_gun"):
+            no_ru_gun = True
+        else:
+            t_items = await _get_user_active_items(db, target_id, board_id)
+            active_items["flag_ru_gun"] = False
+            t_items["flag_ru_until"] = current_time + duration_sec
+            t_items["flag_ua_until"] = 0
+            await db.execute(
+                "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
+                "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
+                (user_id, board_id, json.dumps(active_items))
+            )
+            await db.execute(
+                "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
+                "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
+                (target_id, board_id, json.dumps(t_items))
+            )
+            await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("flag_ru_gun",))
+            await sync_cross_board_combat_state(db, target_id, board_id, t_items, keys=("flag_ru_until", "flag_ua_until"))
+    if no_ru_gun:
+        await message.answer("⚠️ У тебя нет Флага России в карманах! Купи его в /shop.")
+        return
     register_attacker_effect("flag_ru_gun", user_id, target_id, duration_sec)
     from common.debuff_phrases import get_flag_ru_hit_text
     await message.answer(get_flag_ru_hit_text(dur_str), parse_mode="HTML")
@@ -10191,61 +10556,65 @@ async def cmd_cure(message: types.Message, board_id: str | None, stream: str = '
     user_id = message.from_user.id
     db = await get_pool()
     now = int(time.time())
-    active_items = await _get_user_active_items(db, user_id, board_id)
-
-    has_debuff = (
-        active_items.get("shit_until", 0) > now or
-        active_items.get("vomit_until", 0) > now or
-        active_items.get("flag_ua_until", 0) > now or
-        active_items.get("flag_ru_until", 0) > now or
-        active_items.get("peppersprayed_until", 0) > now or
-        active_items.get("cursed_until", 0) > now or
-        active_items.get("schizo_pill_until", 0) > now or
-        active_items.get("schizo_until", 0) > now or
-        active_items.get("foamed_until", 0) > now or
-        active_items.get("disarmed_until", 0) > now
+    price = get_current_item_price('pills')
+    DEBUFF_KEYS = (
+        "shit_until", "vomit_until", "flag_ua_until", "flag_ru_until",
+        "peppersprayed_until", "cursed_until", "schizo_pill_until",
+        "schizo_until", "foamed_until", "disarmed_until", "chloroformed_until", "foamed_reveal_until",
     )
 
-    async with db.execute("SELECT cursed_until FROM Users WHERE user_id = ? AND board_id = ?", (user_id, board_id)) as c:
-        row = await c.fetchone()
-        if row and row[0] and row[0] > now:
-            has_debuff = True
+    cure_state = "ok"
+    balance = 0.0
+    async with db_transaction(db):
+        active_items = await _get_user_active_items(db, user_id, board_id)
+        has_debuff = any(_coerce_finite_ts(active_items.get(k)) > now for k in DEBUFF_KEYS)
+        if not has_debuff:
+            async with db.execute(
+                "SELECT MAX(COALESCE(cursed_until, 0)) FROM Users WHERE user_id = ?",
+                (user_id,),
+            ) as c:
+                row = await c.fetchone()
+                if row and row[0] and _coerce_finite_ts(row[0]) > now:
+                    has_debuff = True
 
-    if not has_debuff:
+        if not has_debuff:
+            cure_state = "clean"
+        else:
+            balance = await get_user_global_balance(db, user_id)
+            if balance < price:
+                cure_state = "poor"
+            else:
+                ok, _ = await deduct_user_global_balance(db, user_id, board_id, price)
+                if not ok:
+                    cure_state = "deduct_fail"
+                else:
+                    await record_user_transaction(db, user_id, -price, 'shop', 'Покупка: Аминазин (/cure)')
+                    for k in DEBUFF_KEYS:
+                        active_items.pop(k, None)
+                    await db.execute("UPDATE Users SET cursed_until = 0 WHERE user_id = ?", (user_id,))
+                    async with db.execute("SELECT board_id, active_items FROM Users WHERE user_id = ?", (user_id,)) as cur:
+                        user_rows = await cur.fetchall()
+                    for b_row_id, raw_items in user_rows:
+                        try:
+                            row_items = json.loads(raw_items) if raw_items else {}
+                        except Exception:
+                            row_items = {}
+                        for k in DEBUFF_KEYS:
+                            row_items.pop(k, None)
+                        await db.execute(
+                            "UPDATE Users SET cursed_until = 0, active_items = ? WHERE user_id = ? AND board_id = ?",
+                            (json.dumps(row_items), user_id, b_row_id),
+                        )
+
+    if cure_state == "clean":
         await message.reply("✨ <b>У тебя нет активных дебаффов!</b>\nТы абсолютно чист: нет ни флагов (🇺🇦/🇷🇺), ни говна (💩), ни блевоты (🤮), ни шизы, ни пены.", parse_mode="HTML")
         return
-
-    price = get_current_item_price('pills')
-    balance = await get_user_global_balance(db, user_id)
-    if balance < price:
+    if cure_state == "poor":
         await message.reply(f"❌ <b>Недостаточно шекелей на Аминазин!</b>\nНужно <b>{price} ₪</b>, у тебя <b>{int(balance)} ₪</b>.\nЗаработай на смене (/work) или в казино (/dice).", parse_mode="HTML")
         return
-
-    ok, new_bal = await deduct_user_global_balance(db, user_id, board_id, price)
-    if not ok:
+    if cure_state == "deduct_fail":
         await message.reply("❌ Ошибка списания шекелей.")
         return
-
-    await record_user_transaction(db, user_id, -price, 'shop', 'Покупка: Аминазин (/cure)')
-
-    DEBUFF_KEYS = ("shit_until", "vomit_until", "flag_ua_until", "flag_ru_until", "peppersprayed_until", "cursed_until", "schizo_pill_until", "schizo_until", "foamed_until", "disarmed_until")
-    for k in DEBUFF_KEYS:
-        active_items.pop(k, None)
-
-    async with db_lock:
-        await db.execute("UPDATE Users SET cursed_until = 0 WHERE user_id = ?", (user_id,))
-        async with db.execute("SELECT board_id, active_items FROM Users WHERE user_id = ?", (user_id,)) as cur:
-            user_rows = await cur.fetchall()
-        for b_row_id, raw_items in user_rows:
-            try:
-                row_items = json.loads(raw_items) if raw_items else {}
-            except Exception:
-                row_items = {}
-            for k in DEBUFF_KEYS:
-                row_items.pop(k, None)
-            await db.execute("UPDATE Users SET cursed_until = 0, active_items = ? WHERE user_id = ? AND board_id = ?",
-                             (json.dumps(row_items), user_id, b_row_id))
-        await db.commit()
 
     from shared_state import clear_combat_cooldown
     clear_combat_cooldown(user_id)
@@ -10271,25 +10640,37 @@ async def cmd_extinguish(message: types.Message, board_id: str | None, stream: s
         )
         return
 
-    cur_charges = active_items.get("extinguisher_obep_charges", 1)
+    from common.bot_helpers import _coerce_finite_ts
+    raw_charges = active_items.get("extinguisher_obep_charges", 1)
+    try:
+        cur_charges = int(raw_charges) if not isinstance(raw_charges, bool) else 0
+    except (TypeError, ValueError):
+        cur_charges = 0
     if cur_charges <= 0:
-        active_items.pop("extinguisher_obep", None)
-        active_items.pop("extinguisher_obep_charges", None)
         async with db_lock:
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-                             (json.dumps(active_items), user_id, board_id))
-            await db.commit()
+            async with db_transaction(db):
+                active_items = await _get_user_active_items(db, user_id, board_id)
+                active_items.pop("extinguisher_obep", None)
+                active_items.pop("extinguisher_obep_charges", None)
+                await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                                 (json.dumps(active_items), user_id, board_id))
+                await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("extinguisher_obep", "extinguisher_obep_charges"))
         await message.reply("❌ <b>Твой Огнетушитель пуст!</b> Заряди новый в /shop.", parse_mode="HTML")
         return
 
     DEBUFF_KEYS = (
         "shit_until", "vomit_until", "flag_ua_until", "flag_ru_until",
         "peppersprayed_until", "cursed_until", "schizo_pill_until", "schizo_until",
-        "foamed_until", "disarmed_until"
+        "foamed_until", "disarmed_until", "chloroformed_until", "foamed_reveal_until"
     )
 
     def _consume_charge(ai: dict) -> int:
-        rem = ai.get("extinguisher_obep_charges", 1) - 1
+        raw_c = ai.get("extinguisher_obep_charges", 1)
+        try:
+            c_int = int(raw_c) if not isinstance(raw_c, bool) else 1
+        except (TypeError, ValueError):
+            c_int = 1
+        rem = c_int - 1
         if rem <= 0:
             ai.pop("extinguisher_obep", None)
             ai.pop("extinguisher_obep_charges", None)
@@ -10304,50 +10685,61 @@ async def cmd_extinguish(message: types.Message, board_id: str | None, stream: s
 
     # 1. САМООЧИЩЕНИЕ (без реплая, цель не определена или реплай на себя)
     if not target_id or target_id == 0 or target_id == user_id:
-        has_debuff = any(active_items.get(k, 0) > now for k in DEBUFF_KEYS)
-        if not has_debuff:
-            async with db.execute("SELECT cursed_until FROM Users WHERE user_id = ? AND board_id = ?", (user_id, board_id)) as c:
-                row = await c.fetchone()
-                if row and row[0] and row[0] > now:
-                    has_debuff = True
+        ext_state = "ok"
+        rem_charges = 0
+        async with db_lock:
+            async with db_transaction(db):
+                active_items = await _get_user_active_items(db, user_id, board_id)
+                if not active_items.get("extinguisher_obep"):
+                    ext_state = "no_gun"
+                else:
+                    has_debuff = any(_coerce_finite_ts(active_items.get(k)) > now for k in DEBUFF_KEYS)
+                    if not has_debuff:
+                        async with db.execute("SELECT MAX(COALESCE(cursed_until, 0)) FROM Users WHERE user_id = ?", (user_id,)) as c:
+                            row = await c.fetchone()
+                            if row and row[0] and _coerce_finite_ts(row[0]) > now:
+                                has_debuff = True
+                    if not has_debuff:
+                        ext_state = "clean"
+                    else:
+                        rem_charges = _consume_charge(active_items)
+                        for k in DEBUFF_KEYS:
+                            active_items.pop(k, None)
+                        await db.execute("UPDATE Users SET cursed_until = 0 WHERE user_id = ?", (user_id,))
+                        async with db.execute("SELECT board_id, active_items FROM Users WHERE user_id = ?", (user_id,)) as cur:
+                            user_rows = await cur.fetchall()
+                        for b_row_id, raw_items in user_rows:
+                            try:
+                                row_items = json.loads(raw_items) if raw_items else {}
+                            except Exception:
+                                row_items = {}
+                            for k in DEBUFF_KEYS:
+                                row_items.pop(k, None)
+                            if b_row_id == board_id:
+                                row_items = active_items
+                            elif rem_charges <= 0:
+                                row_items.pop("extinguisher_obep", None)
+                                row_items.pop("extinguisher_obep_charges", None)
+                            else:
+                                row_items["extinguisher_obep"] = True
+                                row_items["extinguisher_obep_charges"] = rem_charges
+                            await db.execute(
+                                "UPDATE Users SET cursed_until = 0, active_items = ? WHERE user_id = ? AND board_id = ?",
+                                (json.dumps(row_items), user_id, b_row_id),
+                            )
 
-        if not has_debuff:
+        if ext_state == "no_gun":
+            await message.reply("❌ <b>У тебя нет Огнетушителя ОБЭП!</b>", parse_mode="HTML")
+            return
+        if ext_state == "clean":
             await message.reply(
                 f"✨ <b>У тебя нет активных дебаффов!</b>\nТы абсолютно чист: нет ни флагов (🇺🇦/🇷🇺), ни говна (💩), ни блевоты (🤮), ни шизы.\n<i>(Заряд огнетушителя сохранён: осталось {cur_charges}/3)</i>",
                 parse_mode="HTML"
             )
             return
 
-        rem_charges = _consume_charge(active_items)
-        for k in DEBUFF_KEYS:
-            active_items.pop(k, None)
-
         from shared_state import clear_combat_cooldown
         clear_combat_cooldown(user_id)
-
-        async with db_lock:
-            await db.execute("UPDATE Users SET cursed_until = 0 WHERE user_id = ?", (user_id,))
-            async with db.execute("SELECT board_id, active_items FROM Users WHERE user_id = ?", (user_id,)) as cur:
-                user_rows = await cur.fetchall()
-            for b_row_id, raw_items in user_rows:
-                try:
-                    row_items = json.loads(raw_items) if raw_items else {}
-                except Exception:
-                    row_items = {}
-                for k in DEBUFF_KEYS:
-                    row_items.pop(k, None)
-                if b_row_id == board_id:
-                    row_items = active_items
-                else:
-                    if rem_charges <= 0:
-                        row_items.pop("extinguisher_obep", None)
-                        row_items.pop("extinguisher_obep_charges", None)
-                    else:
-                        row_items["extinguisher_obep"] = True
-                        row_items["extinguisher_obep_charges"] = rem_charges
-                await db.execute("UPDATE Users SET cursed_until = 0, active_items = ? WHERE user_id = ? AND board_id = ?",
-                                 (json.dumps(row_items), user_id, b_row_id))
-            await db.commit()
 
         await log_global_event('bot', f"🧯 EXTINGUISH_SELF: Юзер Anon[{get_anon_id(user_id)}] смыл с себя все дебаффы Огнетушителем ОБЭП на /{board_id}/ (осталось {rem_charges} зар.)")
         await message.reply(
@@ -10362,40 +10754,55 @@ async def cmd_extinguish(message: types.Message, board_id: str | None, stream: s
     # 2. ПРИМЕНЕНИЕ С РЕПЛАЕМ НА ДРУГОГО ПОЛЬЗОВАТЕЛЯ
     t_items = await _get_user_active_items(db, target_id, board_id)
 
-    target_has_debuff = any(t_items.get(k, 0) > now for k in DEBUFF_KEYS)
+    target_has_debuff = any(_coerce_finite_ts(t_items.get(k)) > now for k in DEBUFF_KEYS)
     if not target_has_debuff:
-        async with db.execute("SELECT cursed_until FROM Users WHERE user_id = ? AND board_id = ?", (target_id, board_id)) as c:
+        async with db.execute("SELECT MAX(COALESCE(cursed_until, 0)) FROM Users WHERE user_id = ?", (target_id,)) as c:
             row = await c.fetchone()
-            if row and row[0] and row[0] > now:
+            if row and row[0] and _coerce_finite_ts(row[0]) > now:
                 target_has_debuff = True
 
     # СЦЕНАРИЙ А: СПАСАТЕЛЬ / МЕДИК (У цели есть токсичные дебаффы)
     if target_has_debuff:
-        rem_charges = _consume_charge(active_items)
-        for k in DEBUFF_KEYS:
-            t_items.pop(k, None)
+        rescue_state = "ok"
+        rem_charges = 0
+        async with db_lock:
+            async with db_transaction(db):
+                active_items = await _get_user_active_items(db, user_id, board_id)
+                t_items = await _get_user_active_items(db, target_id, board_id)
+                if not active_items.get("extinguisher_obep"):
+                    rescue_state = "no_gun"
+                else:
+                    rem_charges = _consume_charge(active_items)
+                    for k in DEBUFF_KEYS:
+                        t_items.pop(k, None)
+                    await db.execute(
+                        "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                        (json.dumps(active_items), user_id, board_id),
+                    )
+                    await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("extinguisher_obep", "extinguisher_obep_charges"))
+                    await db.execute("UPDATE Users SET cursed_until = 0 WHERE user_id = ?", (target_id,))
+                    async with db.execute("SELECT board_id, active_items FROM Users WHERE user_id = ?", (target_id,)) as cur:
+                        target_rows = await cur.fetchall()
+                    for b_row_id, raw_items in target_rows:
+                        try:
+                            row_items = json.loads(raw_items) if raw_items else {}
+                        except Exception:
+                            row_items = {}
+                        for k in DEBUFF_KEYS:
+                            row_items.pop(k, None)
+                        if b_row_id == board_id:
+                            row_items = t_items
+                        await db.execute(
+                            "UPDATE Users SET cursed_until = 0, active_items = ? WHERE user_id = ? AND board_id = ?",
+                            (json.dumps(row_items), target_id, b_row_id),
+                        )
+
+        if rescue_state == "no_gun":
+            await message.reply("❌ <b>У тебя нет Огнетушителя ОБЭП!</b>", parse_mode="HTML")
+            return
 
         from shared_state import clear_combat_cooldown
         clear_combat_cooldown(target_id)
-
-        async with db_lock:
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-                             (json.dumps(active_items), user_id, board_id))
-            await db.execute("UPDATE Users SET cursed_until = 0 WHERE user_id = ?", (target_id,))
-            async with db.execute("SELECT board_id, active_items FROM Users WHERE user_id = ?", (target_id,)) as cur:
-                target_rows = await cur.fetchall()
-            for b_row_id, raw_items in target_rows:
-                try:
-                    row_items = json.loads(raw_items) if raw_items else {}
-                except Exception:
-                    row_items = {}
-                for k in DEBUFF_KEYS:
-                    row_items.pop(k, None)
-                if b_row_id == board_id:
-                    row_items = t_items
-                await db.execute("UPDATE Users SET cursed_until = 0, active_items = ? WHERE user_id = ? AND board_id = ?",
-                                 (json.dumps(row_items), target_id, b_row_id))
-            await db.commit()
 
         await log_global_event('bot', f"🧯 EXTINGUISH_RESCUE: Юзер Anon[{get_anon_id(user_id)}] спас Anon[{get_anon_id(target_id)}] от дебаффов Огнетушителем ОБЭП на /{board_id}/ (осталось {rem_charges} зар.)")
         await message.reply(
@@ -10434,39 +10841,60 @@ async def cmd_extinguish(message: types.Message, board_id: str | None, stream: s
         )
         return
 
-    if t_items.get("foamed_until", 0) > now:
+    if _coerce_finite_ts(t_items.get("foamed_until")) > now or _coerce_finite_ts(t_items.get("disarmed_until")) > now:
         await message.answer(
             f"🧯 <b>Цель уже залита пеной!</b> Подожди, пока пена осядет.\n<i>(Заряд сохранён: {cur_charges}/3)</i>",
             parse_mode="HTML"
         )
         return
 
+    ext_outcome = "ok"
+    rem_charges = 0
+    disarmed_target_guns: list[str] = []
+    async with db_lock:
+        async with db_transaction(db):
+            active_items = await _get_user_active_items(db, user_id, board_id)
+            t_items = await _get_user_active_items(db, target_id, board_id)
+            if not active_items.get("extinguisher_obep"):
+                ext_outcome = "no_gun"
+            else:
+                rem_charges = _consume_charge(active_items)
+                if max(_coerce_finite_ts(t_items.get("reflect_shield_until")), _coerce_finite_ts(t_items.get("shield_until"))) > now:
+                    ext_outcome = "bounced"
+                    t_items["reflect_shield_until"] = 0
+                    t_items["shield_until"] = 0
+                    t_items["shield"] = False
+                    for g in ("mute_gun", "partyvan_gun", "knife_gun", "shit_gun", "vomit_gun", "flag_ua_gun", "flag_ru_gun", "laxative_gun", "schizopill_gun"):
+                        active_items.pop(g, None)
+                    active_items["foamed_until"] = now + 300
+                    active_items["disarmed_until"] = now + 300
+                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                                     (json.dumps(active_items), user_id, board_id))
+                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                                     (json.dumps(t_items), target_id, board_id))
+                    await sync_cross_board_combat_state(db, user_id, board_id, active_items)
+                    await sync_cross_board_combat_state(db, target_id, board_id, t_items)
+                else:
+                    for g in ("mute_gun", "partyvan_gun", "knife_gun", "shit_gun", "vomit_gun", "flag_ua_gun", "flag_ru_gun", "laxative_gun", "schizopill_gun"):
+                        if t_items.pop(g, None):
+                            disarmed_target_guns.append(g)
+                    t_items["foamed_until"] = now + 300
+                    t_items["disarmed_until"] = now + 300
+                    t_items["foamed_reveal_until"] = now + 300
+                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                                     (json.dumps(active_items), user_id, board_id))
+                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                                     (json.dumps(t_items), target_id, board_id))
+                    await sync_cross_board_combat_state(db, user_id, board_id, active_items)
+                    await sync_cross_board_combat_state(db, target_id, board_id, t_items)
+
+    if ext_outcome == "no_gun":
+        await message.reply("❌ <b>У тебя нет Огнетушителя ОБЭП!</b>", parse_mode="HTML")
+        return
+
     register_target_attack(target_id)
-    rem_charges = _consume_charge(active_items)
-
-    # Проверка Зеркального Щита цели
-    if t_items.get("reflect_shield_until", 0) > now or t_items.get("shield_until", 0) > now:
-        t_items["reflect_shield_until"] = 0
-        t_items["shield_until"] = 0
-        t_items["shield"] = False
-
-        # Нападающий сам попадает под свою пену и разоружается
-        disarmed_attacker_guns = []
-        for g in ("mute_gun", "partyvan_gun", "knife_gun", "shit_gun", "vomit_gun", "flag_ua_gun", "flag_ru_gun", "laxative_gun", "schizopill_gun"):
-            if active_items.pop(g, None):
-                disarmed_attacker_guns.append(g)
-
-        active_items["foamed_until"] = now + 300
-        active_items["disarmed_until"] = now + 300
+    if ext_outcome == "bounced":
         set_combat_cooldown(user_id, 300)
-
-        async with db_lock:
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-                             (json.dumps(active_items), user_id, board_id))
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-                             (json.dumps(t_items), target_id, board_id))
-            await db.commit()
-
         await log_global_event('bot', f"🪞 EXTINGUISH_BOUNCE: Огнетушитель от Anon[{get_anon_id(user_id)}] отскочил в щит Anon[{get_anon_id(target_id)}]! Нападающий сам в пене.")
         await message.answer(
             "🪞 <b>ОТРАЖЕНИЕ ЗЕРКАЛА ЗАДНЕГО ВИДА!</b>\n\n"
@@ -10478,24 +10906,8 @@ async def cmd_extinguish(message: types.Message, board_id: str | None, stream: s
         )
         return
 
-    # Успешное обезоруживание цели пеной
-    disarmed_target_guns = []
-    for g in ("mute_gun", "partyvan_gun", "knife_gun", "shit_gun", "vomit_gun", "flag_ua_gun", "flag_ru_gun", "laxative_gun", "schizopill_gun"):
-        if t_items.pop(g, None):
-            disarmed_target_guns.append(g)
-
-    t_items["foamed_until"] = now + 300
-    t_items["disarmed_until"] = now + 300
     set_combat_cooldown(target_id, 300)
     set_combat_cooldown(user_id, 30)
-
-    async with db_lock:
-        await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-                         (json.dumps(active_items), user_id, board_id))
-        await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-                         (json.dumps(t_items), target_id, board_id))
-        await db.commit()
-
     guns_note = f" (выбито оружие: {len(disarmed_target_guns)} шт.)" if disarmed_target_guns else ""
     await log_global_event('bot', f"🧯 EXTINGUISH_DISARM: Юзер Anon[{get_anon_id(user_id)}] залил пеной и обезоружил Anon[{get_anon_id(target_id)}] на /{board_id}/ (осталось {rem_charges} зар.)")
     await message.reply(
@@ -10553,10 +10965,15 @@ async def cmd_curse(message: types.Message, board_id: str | None, stream: str = 
         await message.answer("🚽 У тебя нет Слабительного! Купи его в магазине: /shop")
         return
 
+    from common.bot_helpers import check_attacker_combat_debuffs, _coerce_finite_ts
+    if await check_attacker_combat_debuffs(message, active_items, current_time):
+        return
+
     t_items = await _get_user_active_items(db, target_id, board_id)
     # Проверка идемпотентности: цель уже проклята
-    if t_items.get("cursed_until", 0) > current_time:
-        rem_sec = max(0, int(t_items.get("cursed_until", 0) - current_time))
+    cursed_val = _coerce_finite_ts(t_items.get("cursed_until"))
+    if cursed_val > current_time:
+        rem_sec = max(0, int(cursed_val - current_time))
         rem_m = rem_sec // 60
         rem_s = rem_sec % 60
         time_str = f"{rem_m}м {rem_s}с" if rem_m > 0 else f"{rem_s}с"
@@ -10607,37 +11024,70 @@ async def cmd_curse(message: types.Message, board_id: str | None, stream: str = 
     t_stats = get_wardrobe_total_stats(t_items, current_time=current_time)
 
     if t_stats.get("laxative_immunity"):
-        active_items["laxative_gun"] = False
+        no_gun = False
         async with db_lock:
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
-            await db.commit()
+            async with db_transaction(db):
+                active_items = await _get_user_active_items(db, user_id, board_id)
+                if not active_items.get("laxative_gun"):
+                    no_gun = True
+                else:
+                    active_items["laxative_gun"] = False
+                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
+                    await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("laxative_gun",))
+        if no_gun:
+            await message.answer("🚽 У тебя нет Слабительного! Купи его в магазине: /shop")
+            return
         await message.answer("🥼 <b>СЕТ «ПАЛАТА №6» СПАС!</b>\nПациент в смирительной рубашке и фольге обладает полным иммунитетом к слабительному (0 дебаффов)!", parse_mode="HTML")
         return
 
-    if t_items.get("reflect_shield_until", 0) > current_time:
-        t_items["reflect_shield_until"] = 0
-        t_items["shield_until"] = 0
-        t_items["shield"] = False
-        active_items["laxative_gun"] = False
-        active_items["cursed_until"] = current_time + 1800
+    if max(_coerce_finite_ts(t_items.get("reflect_shield_until")), _coerce_finite_ts(t_items.get("shield_until"))) > current_time:
+        no_gun = False
         async with db_lock:
-            await db.execute("UPDATE Users SET active_items = ?, cursed_until = ? WHERE user_id = ? AND board_id = ?",
-                             (json.dumps(active_items), current_time + 1800, user_id, board_id))
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-                             (json.dumps(t_items), target_id, board_id))
-            await db.commit()
+            async with db_transaction(db):
+                active_items = await _get_user_active_items(db, user_id, board_id)
+                t_items = await _get_user_active_items(db, target_id, board_id)
+                if not active_items.get("laxative_gun"):
+                    no_gun = True
+                else:
+                    t_items["reflect_shield_until"] = 0
+                    t_items["shield_until"] = 0
+                    t_items["shield"] = False
+                    active_items["laxative_gun"] = False
+                    active_items["cursed_until"] = current_time + 1800
+                    await db.execute("UPDATE Users SET active_items = ?, cursed_until = ? WHERE user_id = ? AND board_id = ?",
+                                     (json.dumps(active_items), current_time + 1800, user_id, board_id))
+                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                                     (json.dumps(t_items), target_id, board_id))
+                    await sync_cross_board_combat_state(db, user_id, board_id, active_items)
+                    await sync_cross_board_combat_state(db, target_id, board_id, t_items)
+        if no_gun:
+            await message.answer("🚽 У тебя нет Слабительного! Купи его в магазине: /shop")
+            return
         await message.answer("🪞 <b>РИКОШЕТ ЗЕРКАЛА ЗАДНЕГО ВИДА!</b>\nСлабительное отразилось от Зеркала жертвы прямо тебе в кружку!\nТеперь у ТЕБЯ словесный понос на 30 минут!\n<i>(Зеркало жертвы израсходовано)</i>", parse_mode="HTML")
         return
 
-    if t_items.get("tinfoil_hat", 0) > current_time:
-        active_items["laxative_gun"] = False
-        destroyed, left_h, left_m, _ = apply_tinfoil_damage(t_items, current_time, hours_damage=4.0, burn_chance=0.10)
+    if _coerce_finite_ts(t_items.get("tinfoil_hat")) > current_time:
+        destroyed = False
+        left_h = left_m = 0
+        no_gun = False
         async with db_lock:
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-                             (json.dumps(active_items), user_id, board_id))
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-                             (json.dumps(t_items), target_id, board_id))
-            await db.commit()
+            async with db_transaction(db):
+                active_items = await _get_user_active_items(db, user_id, board_id)
+                t_items = await _get_user_active_items(db, target_id, board_id)
+                if not active_items.get("laxative_gun"):
+                    no_gun = True
+                else:
+                    active_items["laxative_gun"] = False
+                    destroyed, left_h, left_m, _ = apply_tinfoil_damage(t_items, current_time, hours_damage=4.0, burn_chance=0.10)
+                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                                     (json.dumps(active_items), user_id, board_id))
+                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                                     (json.dumps(t_items), target_id, board_id))
+                    await sync_cross_board_combat_state(db, user_id, board_id, active_items)
+                    await sync_cross_board_combat_state(db, target_id, board_id, t_items)
+        if no_gun:
+            await message.answer("🚽 У тебя нет Слабительного! Купи его в магазине: /shop")
+            return
 
         await log_global_event('bot', f"👽 CURSE_FOIL: Фольга Anon[{get_anon_id(target_id)}] нейтрализовала слабительное от Anon[{get_anon_id(user_id)}] на /{board_id}/")
         if destroyed:
@@ -10655,24 +11105,39 @@ async def cmd_curse(message: types.Message, board_id: str | None, stream: str = 
             pass
         return
 
-    active_items["laxative_gun"] = False
-    base_curse_duration = 3600
-    debuff_red = t_stats.get("debuff_reduction_pct", 0.0)
-    curse_duration = max(1200, int(round(base_curse_duration * (1.0 - min(0.60, debuff_red)))))
-    t_items["cursed_until"] = current_time + curse_duration
-
+    curse_duration = 3600
+    no_gun = False
     async with db_lock:
-        await db.execute(
-            "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
-            "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
-            (user_id, board_id, json.dumps(active_items))
-        )
-        await db.execute(
-            "INSERT INTO Users (user_id, board_id, active_items, cursed_until) VALUES (?, ?, ?, ?) "
-            "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items, cursed_until = excluded.cursed_until",
-            (target_id, board_id, json.dumps(t_items), current_time + curse_duration)
-        )
-        await db.commit()
+        async with db_transaction(db):
+            active_items = await _get_user_active_items(db, user_id, board_id)
+            t_items = await _get_user_active_items(db, target_id, board_id)
+            if not active_items.get("laxative_gun"):
+                no_gun = True
+            else:
+                active_items["laxative_gun"] = False
+                attacker_stats = get_wardrobe_total_stats(active_items, current_time=current_time)
+                attacker_tox = int(attacker_stats.get("total_toxicity", 0) or 0)
+                tox_mult = 1.0 + min(0.30, max(0, attacker_tox) * 0.003)
+                base_curse_duration = int(round(3600 * tox_mult))
+                debuff_red = t_stats.get("debuff_reduction_pct", 0.0)
+                eff_debuff_red = max(0.0, min(0.60, debuff_red) - min(0.20, max(0, attacker_tox) * 0.002))
+                curse_duration = max(1200, int(round(base_curse_duration * (1.0 - eff_debuff_red))))
+                t_items["cursed_until"] = current_time + curse_duration
+                await db.execute(
+                    "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
+                    "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
+                    (user_id, board_id, json.dumps(active_items))
+                )
+                await db.execute(
+                    "INSERT INTO Users (user_id, board_id, active_items, cursed_until) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items, cursed_until = excluded.cursed_until",
+                    (target_id, board_id, json.dumps(t_items), current_time + curse_duration)
+                )
+                await sync_cross_board_combat_state(db, user_id, board_id, active_items)
+                await sync_cross_board_combat_state(db, target_id, board_id, t_items)
+    if no_gun:
+        await message.answer("🚽 У тебя нет Слабительного! Купи его в магазине: /shop")
+        return
     await log_global_event('bot', f"🚽 CURSE: Юзер Anon[{get_anon_id(user_id)}] подлил слабительное Anon[{get_anon_id(target_id)}] на /{board_id}/ (понос на {curse_duration//60}м)")
     register_attacker_effect("laxative_gun", user_id, target_id, curse_duration)
     from common.debuff_phrases import get_curse_hit_text
@@ -10747,6 +11212,10 @@ async def cmd_schizopill(message: types.Message, board_id: str | None, stream: s
         await message.answer("💊 У тебя нет Шизо-Таблетки! Купи её в магазине: /shop")
         return
 
+    from common.bot_helpers import check_attacker_combat_debuffs
+    if await check_attacker_combat_debuffs(message, active_items, current_time):
+        return
+
     # Защита от спама: максимум 5 активных проклятий от одного автора
     if count_active_attacker_effects("schizopill_gun", user_id) >= 5:
         await message.answer(
@@ -10777,37 +11246,71 @@ async def cmd_schizopill(message: types.Message, board_id: str | None, stream: s
     t_stats = get_wardrobe_total_stats(t_items, current_time=current_time)
 
     if t_stats.get("schizo_immunity"):
-        active_items["schizopill_gun"] = False
+        no_gun = False
         async with db_lock:
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
-            await db.commit()
+            async with db_transaction(db):
+                active_items = await _get_user_active_items(db, user_id, board_id)
+                if not active_items.get("schizopill_gun"):
+                    no_gun = True
+                else:
+                    active_items["schizopill_gun"] = False
+                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
+                    await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("schizopill_gun",))
+        if no_gun:
+            await message.answer("💊 У тебя нет Шизо-Таблетки! Купи её в магазине: /shop")
+            return
         await message.answer("🧠 <b>МЕНТАЛЬНЫЙ ИММУНИТЕТ!</b>\nЭрудиция Онотоле / Пациента Палаты №6 нейтрализовала действие Шизо-Таблетки!", parse_mode="HTML")
         return
 
-    if t_items.get("reflect_shield_until", 0) > current_time:
-        t_items["reflect_shield_until"] = 0
-        t_items["shield_until"] = 0
-        t_items["shield"] = False
-        active_items["schizopill_gun"] = False
-        active_items["schizo_pill_until"] = current_time + 1800
+    from common.bot_helpers import _coerce_finite_ts
+    if max(_coerce_finite_ts(t_items.get("reflect_shield_until")), _coerce_finite_ts(t_items.get("shield_until"))) > current_time:
+        no_gun = False
         async with db_lock:
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-                             (json.dumps(active_items), user_id, board_id))
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-                             (json.dumps(t_items), target_id, board_id))
-            await db.commit()
+            async with db_transaction(db):
+                active_items = await _get_user_active_items(db, user_id, board_id)
+                t_items = await _get_user_active_items(db, target_id, board_id)
+                if not active_items.get("schizopill_gun"):
+                    no_gun = True
+                else:
+                    t_items["reflect_shield_until"] = 0
+                    t_items["shield_until"] = 0
+                    t_items["shield"] = False
+                    active_items["schizopill_gun"] = False
+                    active_items["schizo_pill_until"] = current_time + 1800
+                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                                     (json.dumps(active_items), user_id, board_id))
+                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                                     (json.dumps(t_items), target_id, board_id))
+                    await sync_cross_board_combat_state(db, user_id, board_id, active_items)
+                    await sync_cross_board_combat_state(db, target_id, board_id, t_items)
+        if no_gun:
+            await message.answer("💊 У тебя нет Шизо-Таблетки! Купи её в магазине: /shop")
+            return
         await message.answer("🪞 <b>РИКОШЕТ ЗЕРКАЛА ЗАДНЕГО ВИДА!</b>\nШизо-таблетка отскочила от Зеркала жертвы прямо тебе в рот!\nТеперь ТЫ бредишь шизой на 30 минут!\n<i>(Зеркало жертвы израсходовано)</i>", parse_mode="HTML")
         return
 
-    if t_items.get("tinfoil_hat", 0) > current_time:
-        active_items["schizopill_gun"] = False
-        destroyed, left_h, left_m, _ = apply_tinfoil_damage(t_items, current_time, hours_damage=4.0, burn_chance=0.10)
+    if _coerce_finite_ts(t_items.get("tinfoil_hat")) > current_time:
+        destroyed = False
+        left_h = left_m = 0
+        no_gun = False
         async with db_lock:
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-                             (json.dumps(active_items), user_id, board_id))
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-                             (json.dumps(t_items), target_id, board_id))
-            await db.commit()
+            async with db_transaction(db):
+                active_items = await _get_user_active_items(db, user_id, board_id)
+                t_items = await _get_user_active_items(db, target_id, board_id)
+                if not active_items.get("schizopill_gun"):
+                    no_gun = True
+                else:
+                    active_items["schizopill_gun"] = False
+                    destroyed, left_h, left_m, _ = apply_tinfoil_damage(t_items, current_time, hours_damage=4.0, burn_chance=0.10)
+                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                                     (json.dumps(active_items), user_id, board_id))
+                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                                     (json.dumps(t_items), target_id, board_id))
+                    await sync_cross_board_combat_state(db, user_id, board_id, active_items)
+                    await sync_cross_board_combat_state(db, target_id, board_id, t_items)
+        if no_gun:
+            await message.answer("💊 У тебя нет Шизо-Таблетки! Купи её в магазине: /shop")
+            return
 
         if destroyed:
             reply_txt = "👽 <b>ШАПОЧКА ИЗ ФОЛЬГИ!</b>\nЖертва оказалась под защитой! Психотропное вещество отражено фольгой, но от перегрузки Шапочка жертвы <b>СГОРЕЛА ДОТЛА</b>!"
@@ -10824,21 +11327,31 @@ async def cmd_schizopill(message: types.Message, board_id: str | None, stream: s
             pass
         return
 
-    active_items["schizopill_gun"] = False
-    t_items["schizo_pill_until"] = current_time + 3600
-
+    no_gun = False
     async with db_lock:
-        await db.execute(
-            "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
-            "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
-            (user_id, board_id, json.dumps(active_items))
-        )
-        await db.execute(
-            "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
-            "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
-            (target_id, board_id, json.dumps(t_items))
-        )
-        await db.commit()
+        async with db_transaction(db):
+            active_items = await _get_user_active_items(db, user_id, board_id)
+            t_items = await _get_user_active_items(db, target_id, board_id)
+            if not active_items.get("schizopill_gun"):
+                no_gun = True
+            else:
+                active_items["schizopill_gun"] = False
+                t_items["schizo_pill_until"] = current_time + 3600
+                await db.execute(
+                    "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
+                    "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
+                    (user_id, board_id, json.dumps(active_items))
+                )
+                await db.execute(
+                    "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
+                    "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
+                    (target_id, board_id, json.dumps(t_items))
+                )
+                await sync_cross_board_combat_state(db, user_id, board_id, active_items)
+                await sync_cross_board_combat_state(db, target_id, board_id, t_items)
+    if no_gun:
+        await message.answer("💊 У тебя нет Шизо-Таблетки! Купи её в магазине: /shop")
+        return
     register_attacker_effect("schizopill_gun", user_id, target_id, 3600)
     from common.debuff_phrases import get_schizo_hit_text
     await message.answer(get_schizo_hit_text(), parse_mode="HTML")
@@ -10910,6 +11423,10 @@ async def cmd_partyvan(message: types.Message, board_id: str | None, stream: str
     active_items = await _get_user_active_items(db, user_id, board_id)
     if not active_items.get("partyvan_gun"):
         await message.answer("🚔 У тебя нет рации для вызова Пативэна! Купи её в /shop")
+        return
+
+    from common.bot_helpers import check_attacker_combat_debuffs
+    if await check_attacker_combat_debuffs(message, active_items, current_time):
         return
 
     # --- Иммунитет и отлёт доноса для новичков (< 15 постов) ---
@@ -11013,17 +11530,48 @@ async def cmd_partyvan(message: types.Message, board_id: str | None, stream: str
 
     t_items = await _get_user_active_items(db, target_id, board_id)
 
+    if target_posts < 50:
+        await message.reply(
+            "🔰 <b>ОТЛЁТ ДОНОСА! ИММУНИТЕТ ЦЕЛИ!</b>\n"
+            "Цель ещё не набрала 50 постов на борде. Вызов ОМОНа отменён.\n"
+            "<i>(Рация сохранена в твоем рюкзаке)</i>",
+            parse_mode="HTML"
+        )
+        return
+
+    from wardrobe_engine import get_wardrobe_total_stats, is_wardrobe_item_broken, degrade_equipped_gear_on_combat
+    attacker_stats = get_wardrobe_total_stats(active_items, current_time=current_time)
+    attacker_tox = int(attacker_stats.get("total_toxicity", 0) or 0)
+
     # --- Расчет прогрессивной длительности и шанса бэкфайра за спам вызовами ---
     duration_sec, is_backfire, backfire_chance = calculate_combat_duration_and_backfire(
-        user_id, target_id, "partyvan", target_posts, target_items=t_items
+        user_id, target_id, "partyvan", target_posts, target_items=t_items, attacker_toxicity=attacker_tox
     )
+
+    if not is_backfire and duration_sec <= 0:
+        await message.reply(
+            "🔰 <b>ОТЛЁТ ДОНОСА! ИММУНИТЕТ ЦЕЛИ!</b>\n"
+            "Цель ещё не набрала 50 постов на борде или защищена абсолютным иммунитетом. Вызов ОМОНа отменён.\n"
+            "<i>(Рация сохранена в твоем рюкзаке)</i>",
+            parse_mode="HTML"
+        )
+        return
 
     # --- СЛУЧАЙ ЛОЖНОГО ВЫЗОВА СПЕЦСЛУЖБ (БЭКФАЙР) ---
     if is_backfire:
-        active_items["partyvan_gun"] = False
+        no_gun = False
         async with db_lock:
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
-            await db.commit()
+            async with db_transaction(db):
+                active_items = await _get_user_active_items(db, user_id, board_id)
+                if not active_items.get("partyvan_gun"):
+                    no_gun = True
+                else:
+                    active_items["partyvan_gun"] = False
+                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
+                    await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("partyvan_gun",))
+        if no_gun:
+            await message.answer("🚔 У тебя нет рации для вызова Пативэна! Купи её в /shop")
+            return
 
         async with storage_lock:
             board_data.setdefault(board_id, {}).setdefault('mutes', {})[user_id] = datetime.now(UTC) + timedelta(hours=2)
@@ -11053,14 +11601,36 @@ async def cmd_partyvan(message: types.Message, board_id: str | None, stream: str
     from wardrobe_engine import get_wardrobe_total_stats
     t_stats = get_wardrobe_total_stats(t_items, current_time=current_time)
 
-    # 1. 30% evasion from feet_sneakers with TTL validation
+    # 1. 30% evasion from feet_sneakers with TTL & durability validation
     evasion_chance = t_stats.get("evasion_chance", 0.0)
     if evasion_chance > 0 and random.random() < evasion_chance:
-        active_items["partyvan_gun"] = False
+        salvage = max(100, BASE_SHOP_PRICES.get("partyvan", 1200) // 2)
+        no_gun = False
         async with db_lock:
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
-            await db.commit()
-        await message.answer("👟 <b>ТЯГИ БАРХАТНЫЕ СПАСЛИ!</b>\nЖертва на бархатных подкрадулях ловко ускользнула от наряда ОМОНа через дворы (0 арестов)!", parse_mode="HTML")
+            async with db_transaction(db):
+                active_items = await _get_user_active_items(db, user_id, board_id)
+                t_items = await _get_user_active_items(db, target_id, board_id)
+                if not active_items.get("partyvan_gun"):
+                    no_gun = True
+                else:
+                    active_items["partyvan_gun"] = False
+                    ev_wear, _ = degrade_equipped_gear_on_combat(t_items, action="evade", damage_pct=0.05)
+                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
+                    await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("partyvan_gun",))
+                    if ev_wear:
+                        await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(t_items), target_id, board_id))
+                        await sync_cross_board_combat_state(db, target_id, board_id, t_items)
+                    await add_user_global_balance(db, user_id, board_id, salvage)
+                    await record_user_transaction(db, user_id, salvage, "shop", "Возврат за сорванный вызов Пативэна")
+        if no_gun:
+            await message.answer("🚔 У тебя нет рации для вызова Пативэна! Купи её в /shop")
+            return
+        await message.answer(
+            f"👟 <b>ТЯГИ БАРХАТНЫЕ СПАСЛИ!</b>\n"
+            f"Жертва на бархатных подкрадулях ловко ускользнула от наряда ОМОНа через дворы (0 арестов)!\n"
+            f"🔧 <i>Задаток по рации вернулся: +{salvage:,} ₪.</i>",
+            parse_mode="HTML"
+        )
         try:
             attacker_anon = generate_anon_name(user_id)
             await message.bot.send_message(
@@ -11073,17 +11643,40 @@ async def cmd_partyvan(message: types.Message, board_id: str | None, stream: str
             pass
         return
 
-    # 2. 15% stealth from body_cloak
+    # 2. 15% stealth from body_cloak (checks expiry & durability)
+    from common.bot_helpers import _coerce_finite_ts
     torso_item = t_items.get("equipped_torso")
-    if torso_item == "body_cloak":
+    if torso_item == "body_cloak" and not is_wardrobe_item_broken(t_items, "body_cloak", current_time):
         c_perm = t_items.get("body_cloak_is_permanent", False)
-        c_exp = t_items.get("body_cloak_expires", 0)
+        c_exp = _coerce_finite_ts(t_items.get("body_cloak_expires"))
         if (c_perm or c_exp > current_time) and random.random() < 0.15:
-            active_items["partyvan_gun"] = False
+            salvage = max(100, BASE_SHOP_PRICES.get("partyvan", 1200) // 2)
+            no_gun = False
             async with db_lock:
-                await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
-                await db.commit()
-            await message.answer("🧥 <b>ПЛАЩ НЕО СКРЫЛ ОТ ОБЛАВЫ!</b>\nЖертва растворилась в цифровом шуме! ОМОН приехал по пустому адресу.", parse_mode="HTML")
+                async with db_transaction(db):
+                    active_items = await _get_user_active_items(db, user_id, board_id)
+                    t_items = await _get_user_active_items(db, target_id, board_id)
+                    if not active_items.get("partyvan_gun"):
+                        no_gun = True
+                    else:
+                        active_items["partyvan_gun"] = False
+                        cl_wear, _ = degrade_equipped_gear_on_combat(t_items, action="cloak", damage_pct=0.05)
+                        await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
+                        await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("partyvan_gun",))
+                        if cl_wear:
+                            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(t_items), target_id, board_id))
+                            await sync_cross_board_combat_state(db, target_id, board_id, t_items)
+                        await add_user_global_balance(db, user_id, board_id, salvage)
+                        await record_user_transaction(db, user_id, salvage, "shop", "Возврат за сорванный вызов Пативэна")
+            if no_gun:
+                await message.answer("🚔 У тебя нет рации для вызова Пативэна! Купи её в /shop")
+                return
+            await message.answer(
+                f"🧥 <b>ПЛАЩ НЕО СКРЫЛ ОТ ОБЛАВЫ!</b>\n"
+                f"Жертва растворилась в цифровом шуме! ОМОН приехал по пустому адресу.\n"
+                f"🔧 <i>Задаток по рации вернулся: +{salvage:,} ₪.</i>",
+                parse_mode="HTML"
+            )
             try:
                 attacker_anon = generate_anon_name(user_id)
                 await message.bot.send_message(
@@ -11096,15 +11689,26 @@ async def cmd_partyvan(message: types.Message, board_id: str | None, stream: str
                 pass
             return
 
-    if t_items.get("reflect_shield_until", 0) > current_time:
-        active_items["partyvan_gun"] = False
-        t_items["reflect_shield_until"] = 0
-        t_items["shield_until"] = 0
-        t_items["shield"] = False
+    if max(_coerce_finite_ts(t_items.get("reflect_shield_until")), _coerce_finite_ts(t_items.get("shield_until"))) > current_time:
+        no_gun = False
         async with db_lock:
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(t_items), target_id, board_id))
-            await db.commit()
+            async with db_transaction(db):
+                active_items = await _get_user_active_items(db, user_id, board_id)
+                t_items = await _get_user_active_items(db, target_id, board_id)
+                if not active_items.get("partyvan_gun"):
+                    no_gun = True
+                else:
+                    active_items["partyvan_gun"] = False
+                    t_items["reflect_shield_until"] = 0
+                    t_items["shield_until"] = 0
+                    t_items["shield"] = False
+                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
+                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(t_items), target_id, board_id))
+                    await sync_cross_board_combat_state(db, user_id, board_id, active_items)
+                    await sync_cross_board_combat_state(db, target_id, board_id, t_items)
+        if no_gun:
+            await message.answer("🚔 У тебя нет рации для вызова Пативэна! Купи её в /shop")
+            return
 
         async with storage_lock:
             board_data.setdefault(board_id, {}).setdefault('mutes', {})[user_id] = datetime.now(UTC) + timedelta(seconds=duration_sec)
@@ -11127,13 +11731,26 @@ async def cmd_partyvan(message: types.Message, board_id: str | None, stream: str
         await message.answer(reply_txt, parse_mode="HTML")
         return
 
-    if t_items.get("tinfoil_hat", 0) > current_time:
-        active_items["partyvan_gun"] = False
-        destroyed, left_h, left_m, _ = apply_tinfoil_damage(t_items, current_time, hours_damage=12.0, burn_chance=0.50)
+    if _coerce_finite_ts(t_items.get("tinfoil_hat")) > current_time:
+        destroyed = False
+        left_h = left_m = 0
+        no_gun = False
         async with db_lock:
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(t_items), target_id, board_id))
-            await db.commit()
+            async with db_transaction(db):
+                active_items = await _get_user_active_items(db, user_id, board_id)
+                t_items = await _get_user_active_items(db, target_id, board_id)
+                if not active_items.get("partyvan_gun"):
+                    no_gun = True
+                else:
+                    active_items["partyvan_gun"] = False
+                    destroyed, left_h, left_m, _ = apply_tinfoil_damage(t_items, current_time, hours_damage=12.0, burn_chance=0.50)
+                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
+                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(t_items), target_id, board_id))
+                    await sync_cross_board_combat_state(db, user_id, board_id, active_items)
+                    await sync_cross_board_combat_state(db, target_id, board_id, t_items)
+        if no_gun:
+            await message.answer("🚔 У тебя нет рации для вызова Пативэна! Купи её в /shop")
+            return
 
         if destroyed:
             reply_txt = "👽 <b>ШАПОЧКА ИЗ ФОЛЬГИ!</b>\nОМОН не смог запеленговать сигнал, но от штурма Шапочка жертвы <b>СГОРЕЛА ДОТЛА</b>! Защиты больше нет!"
@@ -11150,23 +11767,34 @@ async def cmd_partyvan(message: types.Message, board_id: str | None, stream: str
             pass
         return
 
-    active_items["partyvan_gun"] = False
     pv_wear_hit = False
     pv_wear_alerts: list[str] = []
-    try:
-        from wardrobe_engine import degrade_equipped_gear_on_combat
-        pv_wear_hit, pv_wear_alerts = degrade_equipped_gear_on_combat(t_items, action="partyvan", damage_pct=0.05)
-    except Exception as _wear_err:
-        logger.warning(f"Failed to degrade gear in /partyvan: {_wear_err}")
+    no_gun = False
     async with db_lock:
-        await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
-        if pv_wear_hit:
-            await db.execute(
-                "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
-                "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
-                (target_id, board_id, json.dumps(t_items))
-            )
-        await db.commit()
+        async with db_transaction(db):
+            active_items = await _get_user_active_items(db, user_id, board_id)
+            t_items = await _get_user_active_items(db, target_id, board_id)
+            if not active_items.get("partyvan_gun"):
+                no_gun = True
+            else:
+                active_items["partyvan_gun"] = False
+                try:
+                    from wardrobe_engine import degrade_equipped_gear_on_combat
+                    pv_wear_hit, pv_wear_alerts = degrade_equipped_gear_on_combat(t_items, action="partyvan", damage_pct=0.05)
+                except Exception as _wear_err:
+                    logger.warning(f"Failed to degrade gear in /partyvan: {_wear_err}")
+                await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
+                await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("partyvan_gun",))
+                if pv_wear_hit:
+                    await db.execute(
+                        "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
+                        "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
+                        (target_id, board_id, json.dumps(t_items))
+                    )
+                    await sync_cross_board_combat_state(db, target_id, board_id, t_items)
+    if no_gun:
+        await message.answer("🚔 У тебя нет рации для вызова Пативэна! Купи её в /shop")
+        return
 
     async with storage_lock:
         board_data.setdefault(board_id, {}).setdefault('mutes', {})[target_id] = datetime.now(UTC) + timedelta(seconds=duration_sec)
@@ -11190,10 +11818,11 @@ async def cmd_partyvan(message: types.Message, board_id: str | None, stream: str
     attacks_count = get_attacker_24h_usage_count(user_id, "partyvan") - 1
     flavor = get_partyvan_flavor_text(max(0, attacks_count))
     dur_str = format_duration_str(duration_sec)
+    pv_tox_note = f"\n☣️ <i>Токсичность (+{attacker_tox}) усилила пробив и срок!</i>" if attacker_tox >= 20 else ""
     announcement_text = (
         f"{get_partyvan_announcement()}\n\n"
         f"{flavor}\n\n"
-        f"⏳ <b>Срок ареста в КПЗ:</b> {dur_str}\n"
+        f"⏳ <b>Срок ареста в КПЗ:</b> {dur_str}{pv_tox_note}\n"
         f"<i>(Время сбалансировано с учетом активности цели и частоты вызовов)</i>"
     )
     try:
@@ -11391,12 +12020,22 @@ async def cmd_mega(message: types.Message, board_id: str | None = None, stream: 
             await message.answer("⚠️ Этот пост И ТАК уже висит в закрепе!")
             return
 
-        active_items["megaphone_gun"] = False
-        async with db_transaction(db):
-            await db.execute(
-                "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-                (json.dumps(active_items), user_id, board_id)
-            )
+        no_gun = False
+        async with db_lock:
+            async with db_transaction(db):
+                active_items = await _get_user_active_items(db, user_id, board_id)
+                if not active_items.get("megaphone_gun"):
+                    no_gun = True
+                else:
+                    active_items["megaphone_gun"] = False
+                    await db.execute(
+                        "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                        (json.dumps(active_items), user_id, board_id)
+                    )
+                    await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("megaphone_gun",))
+        if no_gun:
+            await message.answer("📣 У тебя нет Мегафона! Купи его в /shop.")
+            return
 
         b_data['active_pin'] = post_num
         await update_board_settings(board_id, {'active_pin': post_num})
@@ -12616,14 +13255,35 @@ async def _handle_duel_create(message: types.Message, board_id: str, args: list,
         await message.answer("🔇 Замученным нельзя создавать дуэли.")
         return
 
-    try:
-        val = float(args[0]) if args else 0.0
-        if math.isnan(val) or math.isinf(val) or val <= 0:
-            amount = 0
+    raw_bet_arg = str(args[0]).strip().lower() if args else ""
+    cleaned_bet_arg = raw_bet_arg.replace("₪", "").replace(",", "").replace("_", "").strip()
+    amount = 0
+    invalid_explicit_bet = False
+    if cleaned_bet_arg:
+        if cleaned_bet_arg in ("all", "max", "va-bank", "vabank", "вабанк", "ва-банк", "все", "всё"):
+            async with db_lock:
+                bal_all = await get_user_global_balance(db, user_id)
+            amount = max(0, min(100000, int(bal_all)))
+            if amount < 50:
+                invalid_explicit_bet = True
         else:
-            amount = int(val)
-    except Exception:
-        amount = 0
+            mult = 1
+            if cleaned_bet_arg.endswith(("k", "к")):
+                mult = 1000
+                cleaned_bet_arg = cleaned_bet_arg[:-1].strip()
+            elif cleaned_bet_arg.endswith(("m", "м")):
+                mult = 1_000_000
+                cleaned_bet_arg = cleaned_bet_arg[:-1].strip()
+            try:
+                val = float(cleaned_bet_arg) * mult
+                if math.isnan(val) or math.isinf(val) or val <= 0:
+                    amount = 0
+                else:
+                    amount = int(val)
+            except Exception:
+                amount = 0
+            if amount < 50 or amount > 100000:
+                invalid_explicit_bet = True
 
     if amount < 50 or amount > 100000:
         async with db_lock:
@@ -12660,8 +13320,14 @@ async def _handle_duel_create(message: types.Message, board_id: str, args: list,
                 InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main"),
             ],
         ])
-        await message.answer(
+        bet_hint = (
+            "⚠️ Ставка должна быть от <b>50</b> до <b>100 000 ₪</b> "
+            "(поддерживаются <code>1k</code>, <code>all</code>).\n\n"
+            if invalid_explicit_bet else ""
+        )
+        sent_lobby = await message.answer(
             f"⚔️ <b>PvP ДУЭЛЬ 50/50 НА ШЕКЕЛИ</b>\n\n"
+            f"{bet_hint}"
             f"💳 <b>Твой баланс:</b> <code>{int(bal):,} ₪</code>\n"
             f"💰 <b>Ставка:</b> <code>{default_bet:,} ₪</code>\n\n"
             f"Правила:\n"
@@ -12672,6 +13338,8 @@ async def _handle_duel_create(message: types.Message, board_id: str, args: list,
             reply_markup=kb_lobby,
             parse_mode="HTML"
         )
+        if sent_lobby and getattr(sent_lobby, 'chat', None) and getattr(sent_lobby, 'message_id', None):
+            _record_menu_owner(sent_lobby.chat.id, sent_lobby.message_id, user_id)
         return
 
     target_id = None
@@ -12690,26 +13358,23 @@ async def _handle_duel_create(message: types.Message, board_id: str, args: list,
         if now - last_call < 10:
             duel_err_msg = "⚠️ Не спамь вызовами дуэлей. Подожди 10 секунд."
         else:
-            # Списание ставки в эскроу при создании вызова
+            # Списание ставки (и возврат предыдущей) атомарно внутри db_transaction
             async with db_lock:
-                ok, _ = await deduct_user_global_balance(db, user_id, board_id, amount)
-                if not ok:
-                    bal = await get_user_global_balance(db, user_id)
-                    duel_err_msg = f"❌ Не хватает шекелей. Ставка {amount:,} ₪, у тебя {int(bal):,} ₪."
-                else:
-                    await record_user_transaction(db, user_id, -amount, 'duel', 'Депонирование ставки в дуэли')
+                async with db_transaction(db):
+                    ok, _ = await deduct_user_global_balance(db, user_id, board_id, amount)
+                    if not ok:
+                        bal = await get_user_global_balance(db, user_id)
+                        duel_err_msg = f"❌ Не хватает шекелей. Ставка {amount:,} ₪, у тебя {int(bal):,} ₪."
+                    else:
+                        await record_user_transaction(db, user_id, -amount, 'duel', 'Депонирование ставки в дуэли')
+                        if user_id in _active_duels:
+                            old_duel = _active_duels.pop(user_id, None)
+                            if old_duel and old_duel.get("escrowed"):
+                                await add_user_global_balance(db, user_id, old_duel.get("board_id", board_id), old_duel["amount"])
+                                await record_user_transaction(db, user_id, old_duel["amount"], 'duel', 'Возврат ставки: замена вызова')
 
             if duel_err_msg is None:
-                # Записываем время последнего вызова
                 _duel_cooldowns[user_id] = now
-
-                # Если у анона уже был активный вызов — возвращаем ставку старого вызова
-                if user_id in _active_duels:
-                    old_duel = _active_duels.pop(user_id, None)
-                    if old_duel and old_duel.get("escrowed"):
-                        async with db_lock:
-                            await add_user_global_balance(db, user_id, old_duel.get("board_id", board_id), old_duel["amount"])
-                            await record_user_transaction(db, user_id, old_duel["amount"], 'duel', 'Возврат ставки: замена вызова')
 
     if duel_err_msg:
         await message.answer(duel_err_msg)
@@ -12729,7 +13394,7 @@ async def _handle_duel_create(message: types.Message, board_id: str, args: list,
             f"👤 Вызывающий: <b>Анон [{get_anon_id(user_id)}]</b>\n"
             f"🎯 Цель: <b>Анон [{get_anon_id(target_id)}]</b>\n"
             f"💰 Ставка: <code>{amount:,} ₪</code>\n\n"
-            f"⏳ <i>Вызов активен 2 минуты. Принять может только Анон [{get_anon_id(target_id)}]!</i>"
+            f"⏳ <i>Вызов активен 10 минут. Принять может только Анон [{get_anon_id(target_id)}]!</i>"
         )
     else:
         duel_card_text = (
@@ -12737,7 +13402,7 @@ async def _handle_duel_create(message: types.Message, board_id: str, args: list,
             f"👤 Создатель: <b>Анон [{get_anon_id(user_id)}]</b>\n"
             f"💰 Ставка: <code>{amount:,} ₪</code>\n"
             f"🎲 Победитель забирает куш (шанс 50/50).\n\n"
-            f"⏳ <i>Вызов активен 2 минуты. Любой анон может нажать кнопку ниже:</i>"
+            f"⏳ <i>Вызов активен 10 минут. Любой анон может нажать кнопку ниже:</i>"
         )
 
     kb_duel_card = InlineKeyboardMarkup(inline_keyboard=[
@@ -12789,7 +13454,7 @@ async def _handle_duel_create(message: types.Message, board_id: str, args: list,
                 if user_id in _active_duels:
                     _active_duels[user_id]["broadcast_msgs"].append((target_id, bcast.message_id))
         except Exception as e:
-            logger.error("Failed to delete message: %s", e, exc_info=True)
+            logger.warning("Failed to send personal duel DM to %s: %s", target_id, e)
             pass
     else:
         # Открытый вызов — рассылаем активным юзерам борда (throttled background task)
@@ -12904,6 +13569,9 @@ async def cb_duel_decline(callback: types.CallbackQuery, board_id: str | None):
 async def cb_duel_lobby_bet(callback: types.CallbackQuery, board_id: str | None):
     """Updates the selected bet in the classic duel lobby."""
     board_id = board_id or "b"
+    if not _check_menu_owner(callback):
+        await safe_callback_answer(callback, "⛔ Это чужое лобби дуэли! Вызови /duel для себя.", show_alert=True)
+        return
     user_id = callback.from_user.id
     parts = callback.data.split(":")
     bet = int(parts[1]) if len(parts) > 1 and parts[1].isascii() and parts[1].isdecimal() else 100
@@ -12940,19 +13608,26 @@ async def cb_duel_lobby_bet(callback: types.CallbackQuery, board_id: str | None)
             InlineKeyboardButton(text="❌⭕ Крестики-Нолики", callback_data="cas:menu:ttt"),
             InlineKeyboardButton(text="🎲 Дайс-Дуэль", callback_data="cas:menu:dice"),
         ],
-        [InlineKeyboardButton(text="🔙 Меню Казино", callback_data="cas:hub")],
+        [
+            InlineKeyboardButton(text="◀️ Назад в Казино", callback_data="cas:hub"),
+            InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main"),
+        ],
     ])
-    try:
-        await callback.message.edit_text(
+    await safe_edit_message(
+        callback,
+        text=(
             f"⚔️ <b>PvP ДУЭЛЬ 50/50 НА ШЕКЕЛИ</b>\n\n"
             f"💳 <b>Твой баланс:</b> <code>{int(bal):,} ₪</code>\n"
             f"💰 <b>Ставка:</b> <code>{bet:,} ₪</code>\n\n"
-            f"Выбери ставку кнопками или напиши: <code>/duel 200</code>",
-            reply_markup=kb_lobby,
-            parse_mode="HTML"
-        )
-    except Exception:
-        pass
+            f"Правила:\n"
+            f"• Победитель забирает всю ставку, рандом 50/50.\n"
+            f"• Любой анон может принять: <code>/duel accept</code>\n"
+            f"• <i>Минимальная ставка: 50 ₪, максимальная: 100 000 ₪</i>\n\n"
+            f"Выбери ставку кнопками или напиши: <code>/duel 200</code>"
+        ),
+        reply_markup=kb_lobby,
+        parse_mode="HTML"
+    )
     try: await callback.answer()
     except Exception: pass
 
@@ -12962,8 +13637,16 @@ async def cb_duel_lobby_bet(callback: types.CallbackQuery, board_id: str | None)
 async def cb_duel_create_fast(callback: types.CallbackQuery, board_id: str | None):
     """Creates a classic duel challenge from the lobby button."""
     board_id = board_id or "b"
+    if not _check_menu_owner(callback):
+        await safe_callback_answer(callback, "⛔ Это чужое лобби дуэли! Вызови /duel для себя.", show_alert=True)
+        return
     parts = callback.data.split(":")
     amount = int(parts[1]) if len(parts) > 1 and parts[1].isascii() and parts[1].isdecimal() else 100
+
+    if not callback.message or isinstance(callback.message, types.InaccessibleMessage):
+        try: await callback.answer("❌ Сообщение устарело.", show_alert=True)
+        except Exception: pass
+        return
 
     # Build a minimal fake message to reuse _handle_duel_create
     class _FakeMsg:
@@ -12990,7 +13673,7 @@ async def cb_duel_create_fast(callback: types.CallbackQuery, board_id: str | Non
 # Classic Duel Watchdog & Live Dynamic Countdown Updates
 # -----------------------------------------------------------------------------
 async def classic_duel_watchdog_step(bot: Bot | None = None):
-    """Checks for expired classic /duel challenges (120s) and cleans them up with live updates, refunding escrow upon timeout or if creator is muted."""
+    """Checks for expired classic /duel challenges (10m / 600s) and cleans them up with live updates, refunding escrow upon timeout or if creator is muted."""
     now = time.time()
     expired_duels = []
     muted_duels = []
@@ -13001,14 +13684,17 @@ async def classic_duel_watchdog_step(bot: Bot | None = None):
     from common.bot_helpers import check_user_is_muted
 
     async with classic_duel_lock:
+        duel_snapshot = [(ch_id, duel.get("board_id", "b")) for ch_id, duel in _active_duels.items()]
+
+    muted_status: dict[int, tuple[bool, bool]] = {}
+    for ch_id, b_id in duel_snapshot:
+        is_shadow = await check_db_shadow_muted(ch_id, b_id, db=db)
+        is_public_muted = False if is_shadow else await check_user_is_muted(db, ch_id, b_id)
+        muted_status[ch_id] = (is_shadow, is_public_muted)
+
+    async with classic_duel_lock:
         for ch_id, duel in list(_active_duels.items()):
-            b_id = duel.get("board_id", "b")
-            is_shadow = await check_db_shadow_muted(ch_id, b_id, db=db)
-            is_public_muted = False if is_shadow else await check_user_is_muted(db, ch_id, b_id)
-            if is_shadow:
-                _active_duels.pop(ch_id, None)
-                expired_duels.append((ch_id, duel))
-                continue
+            _, is_public_muted = muted_status.get(ch_id, (False, False))
             if is_public_muted:
                 _active_duels.pop(ch_id, None)
                 muted_duels.append((ch_id, duel))
@@ -13025,14 +13711,16 @@ async def classic_duel_watchdog_step(bot: Bot | None = None):
                     duel["last_tick_ts"] = now
                     rem = max(0, int(_DUEL_TIMEOUT - elapsed))
                     if rem > 5 and bot and duel.get("chat_id") and duel.get("msg_id"):
-                        updates_to_send.append((duel["chat_id"], duel["msg_id"], ch_id, duel["amount"], rem))
+                        updates_to_send.append((duel["chat_id"], duel["msg_id"], ch_id, duel["amount"], rem, duel.get("target_id")))
 
     # Handle muted duels (immediate escrow refund)
     for ch_id, duel in muted_duels:
         if duel.get("escrowed"):
             try:
-                await add_user_global_balance(db, ch_id, duel.get("board_id", "b"), duel.get("amount", 0))
-                await record_user_transaction(db, ch_id, duel.get("amount", 0), 'duel', 'Возврат ставки: создатель замучен')
+                async with db_lock:
+                    async with db_transaction(db):
+                        await add_user_global_balance(db, ch_id, duel.get("board_id", "b"), duel.get("amount", 0))
+                        await record_user_transaction(db, ch_id, duel.get("amount", 0), 'duel', 'Возврат ставки: создатель замучен')
             except Exception as ex:
                 logger.error(f"Failed to refund muted duel bet to {ch_id}: {ex}")
 
@@ -13059,9 +13747,10 @@ async def classic_duel_watchdog_step(bot: Bot | None = None):
     for ch_id, duel in expired_duels:
         if duel.get("escrowed"):
             try:
-                db = await get_pool()
-                await add_user_global_balance(db, ch_id, duel.get("board_id", "b"), duel.get("amount", 0))
-                await record_user_transaction(db, ch_id, duel.get("amount", 0), 'duel', 'Возврат ставки: таймаут дуэли')
+                async with db_lock:
+                    async with db_transaction(db):
+                        await add_user_global_balance(db, ch_id, duel.get("board_id", "b"), duel.get("amount", 0))
+                        await record_user_transaction(db, ch_id, duel.get("amount", 0), 'duel', 'Возврат ставки: таймаут дуэли')
             except Exception as ex:
                 logger.error(f"Failed to refund expired duel bet to {ch_id}: {ex}")
 
@@ -13091,25 +13780,41 @@ async def classic_duel_watchdog_step(bot: Bot | None = None):
                 except Exception:
                     pass
 
-    for chat_id, msg_id, ch_id, amount, rem in updates_to_send:
+    for chat_id, msg_id, ch_id, amount, rem, target_id in updates_to_send:
         try:
+            duel_token = make_duel_token(ch_id)
             kb_duel = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="❌ Отменить вызов", callback_data=f"duel_cancel:{make_duel_token(ch_id)}")]
+                [
+                    InlineKeyboardButton(text="⚔️ Принять вызов!", callback_data=f"duel_accept:{duel_token}"),
+                    InlineKeyboardButton(text="❌ Отменить", callback_data=f"duel_cancel:{duel_token}"),
+                ]
             ])
-            await bot.edit_message_text(
-                chat_id=chat_id,
-                message_id=msg_id,
-                text=(
-                    f"⚔️ <b>ВЫЗОВ НА ДУЭЛЬ ВЫСТАВЛЕН!</b>\n\n"
+            if target_id:
+                tick_text = (
+                    f"⚔️ <b>ПЕРСОНАЛЬНЫЙ ВЫЗОВ НА ДУЭЛЬ!</b>\n\n"
+                    f"👤 Вызывающий: <b>Анон [{get_anon_id(ch_id)}]</b>\n"
+                    f"🎯 Цель: <b>Анон [{get_anon_id(target_id)}]</b>\n"
+                    f"💰 Ставка: <code>{amount:,} ₪</code>\n\n"
+                    f"⏳ <i>Вызов активен (осталось {rem} сек). Принять может только Анон [{get_anon_id(target_id)}]!</i>"
+                )
+            else:
+                tick_text = (
+                    f"⚔️ <b>ОТКРЫТЫЙ ВЫЗОВ НА ДУЭЛЬ!</b>\n\n"
+                    f"👤 Создатель: <b>Анон [{get_anon_id(ch_id)}]</b>\n"
                     f"💰 Ставка: <code>{amount:,} ₪</code>\n"
                     f"🎲 Победитель забирает куш (шанс 50/50).\n\n"
-                    f"⏳ <i>Вызов активен (осталось {rem} сек). Нажми кнопку или напиши <code>/duel accept</code>.</i>"
-                ),
+                    f"⏳ <i>Вызов активен (осталось {rem} сек). Любой анон может нажать кнопку ниже:</i>"
+                )
+            await safe_edit_message(
+                bot,
+                chat_id,
+                msg_id,
+                text=tick_text,
                 reply_markup=kb_duel,
-                parse_mode="HTML"
+                parse_mode="HTML",
             )
         except Exception as e:
-            logger.error("Failed to delete message: %s", e, exc_info=True)
+            logger.warning("Failed to update classic duel countdown for %s: %s", ch_id, e)
             pass
 
 
@@ -13642,29 +14347,37 @@ async def cb_fast_rescue(callback: types.CallbackQuery, board_id: str | None):
             if balance < cost:
                 answer_text = f"❌ Недостаточно шекелей! Нужно {cost} ₪, у тебя {int(balance)} ₪. Напиши /work."
             else:
-                await deduct_user_global_balance(db, user_id, board_id, cost)
-                DEBUFF_KEYS = ("shit_until", "vomit_until", "flag_ua_until", "flag_ru_until", "peppersprayed_until", "cursed_until", "schizo_pill_until", "schizo_until")
-                for k in DEBUFF_KEYS:
-                    user_items[k] = 0
+                DEBUFF_KEYS = ("shit_until", "vomit_until", "flag_ua_until", "flag_ru_until", "peppersprayed_until", "cursed_until", "schizo_pill_until", "schizo_until", "foamed_until", "disarmed_until", "chloroformed_until", "foamed_reveal_until")
                 async with db_transaction(db):
-                    await db.execute("UPDATE Users SET cursed_until = 0 WHERE user_id = ?", (user_id,))
-                    async with db.execute("SELECT board_id, active_items FROM Users WHERE user_id = ?", (user_id,)) as cur:
-                        user_rows = await cur.fetchall()
-                    for b_row_id, raw_items in user_rows:
-                        try:
-                            row_items = json.loads(raw_items) if raw_items else {}
-                        except Exception:
-                            row_items = {}
+                    ok, _ = await deduct_user_global_balance(db, user_id, board_id, cost)
+                    if ok:
                         for k in DEBUFF_KEYS:
-                            row_items.pop(k, None)
-                        await db.execute("UPDATE Users SET cursed_until = 0, active_items = ? WHERE user_id = ? AND board_id = ?",
-                                         (json.dumps(row_items), user_id, b_row_id))
-                answer_text = "💊 Аминазин принят! Все дебаффы (говно, блевота, флаги, понос, шиза) мгновенно смыты."
-                edit_html = (
-                    f"✨ <b>ТЫ ПОЛНОСТЬЮ ОЧИЩЕН!</b>\n\n"
-                    f"💊 Ты принял Аминазин за {cost} ₪. Все дебаффы и проклятия мгновенно сняты.\n"
-                    f"Для защиты от будущих атак надень Шапочку из фольги в <b>/shop</b>."
-                )
+                            user_items.pop(k, None)
+                        await db.execute("UPDATE Users SET cursed_until = 0 WHERE user_id = ?", (user_id,))
+                        async with db.execute("SELECT board_id, active_items FROM Users WHERE user_id = ?", (user_id,)) as cur:
+                            user_rows = await cur.fetchall()
+                        for b_row_id, raw_items in user_rows:
+                            try:
+                                row_items = json.loads(raw_items) if raw_items else {}
+                            except Exception:
+                                row_items = {}
+                            for k in DEBUFF_KEYS:
+                                row_items.pop(k, None)
+                            if b_row_id == board_id:
+                                row_items = user_items
+                            await db.execute("UPDATE Users SET cursed_until = 0, active_items = ? WHERE user_id = ? AND board_id = ?",
+                                             (json.dumps(row_items), user_id, b_row_id))
+                if ok:
+                    from shared_state import clear_combat_cooldown
+                    clear_combat_cooldown(user_id)
+                    answer_text = "💊 Аминазин принят! Все дебаффы (говно, блевота, флаги, понос, шиза) мгновенно смыты."
+                    edit_html = (
+                        f"✨ <b>ТЫ ПОЛНОСТЬЮ ОЧИЩЕН!</b>\n\n"
+                        f"💊 Ты принял Аминазин за {cost} ₪. Все дебаффы и проклятия мгновенно сняты.\n"
+                        f"Для защиты от будущих атак надень Шапочку из фольги в <b>/shop</b>."
+                    )
+                else:
+                    answer_text = "❌ Недостаточно шекелей!"
 
         elif action == "buy_bribe":
             from votemute_engine import is_user_under_unbribable_mute
@@ -13720,66 +14433,89 @@ async def cb_fast_rescue(callback: types.CallbackQuery, board_id: str | None):
                     if balance < cost:
                         answer_text = f"❌ Недостаточно шекелей на взятку! Нужно {cost} ₪, у тебя {int(balance)} ₪. Напиши /work."
                     else:
-                        await deduct_user_global_balance(db, user_id, board_id, cost)
                         async with db_transaction(db):
-                            await db.execute("DELETE FROM Mutes WHERE user_id = ? AND board_id = ? AND mute_type = 'mute'", (user_id, board_id))
-                        b_data.get('mutes', {}).pop(user_id, None)
-                        answer_text = "📜 Взятка передана! Ты досрочно освобожден из мута/КПЗ."
-                        edit_html = (
-                            f"🕊️ <b>ТЫ НА СВОБОДЕ!</b>\n\n"
-                            f"📜 Взятка в {cost} ₪ передана модератору. Мут и арест сняты досрочно. Ты снова можешь писать на доску!"
-                        )
+                            ok, _ = await deduct_user_global_balance(db, user_id, board_id, cost)
+                            if ok:
+                                await db.execute("DELETE FROM Mutes WHERE user_id = ? AND board_id = ? AND mute_type = 'mute'", (user_id, board_id))
+                        if ok:
+                            b_data.get('mutes', {}).pop(user_id, None)
+                            answer_text = "📜 Взятка передана! Ты досрочно освобожден из мута/КПЗ."
+                            edit_html = (
+                                f"🕊️ <b>ТЫ НА СВОБОДЕ!</b>\n\n"
+                                f"📜 Взятка в {cost} ₪ передана модератору. Мут и арест сняты досрочно. Ты снова можешь писать на доску!"
+                            )
+                        else:
+                            answer_text = "❌ Недостаточно шекелей!"
 
         elif action == "buy_tinfoil":
             cost = get_current_item_price('tinfoil', user_id=user_id, balance=balance)
             if balance < cost:
                 answer_text = f"❌ Недостаточно шекелей на Шапочку! Нужно {cost} ₪, у тебя {int(balance)} ₪."
             else:
-                await deduct_user_global_balance(db, user_id, board_id, cost)
-                user_items["tinfoil_hat"] = now + 6 * 3600
-                user_items["tinfoil_until"] = now + 6 * 3600
-                user_items["equipped_head"] = "hat_tinfoil"
                 async with db_transaction(db):
-                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-                                     (json.dumps(user_items), user_id, board_id))
-                answer_text = "👽 Шапочка из фольги надета на 6 часов!"
-                edit_html = (
-                    f"👽 <b>ШАПОЧКА ИЗ ФОЛЬГИ АКТИВИРОВАНА!</b>\n\n"
-                    f"Ты в безопасности на 6 часов за {cost} ₪. Будущие боевые атаки будут отражаться обратно в нападавших!"
-                )
+                    ok, _ = await deduct_user_global_balance(db, user_id, board_id, cost)
+                    if ok:
+                        user_items = await _get_user_active_items(db, user_id, board_id)
+                        user_items["tinfoil_hat"] = now + 6 * 3600
+                        user_items["tinfoil_until"] = now + 6 * 3600
+                        user_items["equipped_head"] = "hat_tinfoil"
+                        user_items["owned_hat_tinfoil"] = True
+                        await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                                         (json.dumps(user_items), user_id, board_id))
+                        await sync_cross_board_combat_state(db, user_id, board_id, user_items)
+                if ok:
+                    answer_text = "👽 Шапочка из фольги надета на 6 часов!"
+                    edit_html = (
+                        f"👽 <b>ШАПОЧКА ИЗ ФОЛЬГИ АКТИВИРОВАНА!</b>\n\n"
+                        f"Ты в безопасности на 6 часов за {cost} ₪. Будущие боевые атаки будут отражаться обратно в нападавших!"
+                    )
+                else:
+                    answer_text = "❌ Недостаточно шекелей!"
 
         elif action == "buy_shield":
             cost = get_current_item_price('shield', user_id=user_id, balance=balance)
             if balance < cost:
                 answer_text = f"❌ Недостаточно шекелей на Зеркальный Щит! Нужно {cost} ₪, у тебя {int(balance)} ₪."
             else:
-                await deduct_user_global_balance(db, user_id, board_id, cost)
-                user_items["reflect_shield_until"] = now + 6 * 3600
-                user_items["shield_until"] = now + 6 * 3600
                 async with db_transaction(db):
-                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-                                     (json.dumps(user_items), user_id, board_id))
-                answer_text = "🔰 Зеркальный Щит активирован на 6 часов!"
-                edit_html = (
-                    f"🔰 <b>ЗЕРКАЛЬНЫЙ ЩИТ АКТИВИРОВАН!</b>\n\n"
-                    f"Следующий выстрел из Мут-Гана полетит обратно в стрелка! Куплен за {cost} ₪."
-                )
+                    ok, _ = await deduct_user_global_balance(db, user_id, board_id, cost)
+                    if ok:
+                        user_items = await _get_user_active_items(db, user_id, board_id)
+                        user_items["reflect_shield_until"] = now + 6 * 3600
+                        user_items["shield_until"] = now + 6 * 3600
+                        await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                                         (json.dumps(user_items), user_id, board_id))
+                        await sync_cross_board_combat_state(db, user_id, board_id, user_items)
+                if ok:
+                    answer_text = "🔰 Зеркальный Щит активирован на 6 часов!"
+                    edit_html = (
+                        f"🔰 <b>ЗЕРКАЛЬНЫЙ ЩИТ АКТИВИРОВАН!</b>\n\n"
+                        f"Следующий выстрел из Мут-Гана полетит обратно в стрелка! Куплен за {cost} ₪."
+                    )
+                else:
+                    answer_text = "❌ Недостаточно шекелей!"
 
         elif action == "buy_knife":
             cost = get_current_item_price('knife', user_id=user_id, balance=balance)
             if balance < cost:
                 answer_text = f"❌ Недостаточно шекелей на Заточку! Нужно {cost} ₪, у тебя {int(balance)} ₪."
             else:
-                await deduct_user_global_balance(db, user_id, board_id, cost)
-                user_items["knife_gun"] = True
                 async with db_transaction(db):
-                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-                                     (json.dumps(user_items), user_id, board_id))
-                answer_text = "🔪 Заточка в кармане! Сделай Reply на обидчика с /rob."
-                edit_html = (
-                    f"🔪 <b>ЗАТОЧКА ПРИОБРЕТЕНА!</b>\n\n"
-                    f"Заточка приобретена за {cost} ₪. Сделай Reply на пост обидчика и напиши <code>/rob</code> для мести!"
-                )
+                    ok, _ = await deduct_user_global_balance(db, user_id, board_id, cost)
+                    if ok:
+                        user_items = await _get_user_active_items(db, user_id, board_id)
+                        user_items["knife_gun"] = True
+                        await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                                         (json.dumps(user_items), user_id, board_id))
+                        await sync_cross_board_combat_state(db, user_id, board_id, user_items)
+                if ok:
+                    answer_text = "🔪 Заточка в кармане! Сделай Reply на обидчика с /rob."
+                    edit_html = (
+                        f"🔪 <b>ЗАТОЧКА ПРИОБРЕТЕНА!</b>\n\n"
+                        f"Заточка приобретена за {cost} ₪. Сделай Reply на пост обидчика и напиши <code>/rob</code> для мести!"
+                    )
+                else:
+                    answer_text = "❌ Недостаточно шекелей!"
 
     if answer_text:
         try:
@@ -13827,25 +14563,15 @@ async def _build_work_card(user_id: int, board_id: str) -> tuple[str, InlineKeyb
             work_timers[_job] = 0
     total_shifts = items.get("work_shifts", 0)
 
-    # Cooldown reduction from slippers
-    cd_mult = 0.8 if items.get("equipped_feet") == "feet_slippers" else 1.0
-
-    # Gear / Set Salary Buff calculation (matches common/work_engine.py SSOT — no double-stacking Wasserman set)
-    salary_buff_pct = 0
-    try:
-        from wardrobe_engine import get_active_set_bonus
-        active_set = get_active_set_bonus(items)
-    except Exception:
-        active_set = None
-    active_set_id = active_set.get("id") if active_set else None
-    if active_set_id in ["set_wasserman", "set_onotole"]:
-        salary_buff_pct += 40
-    else:
-        if items.get("equipped_torso") == "body_wasserman": salary_buff_pct += 25
-        if items.get("equipped_face") == "face_wasserman_glasses": salary_buff_pct += 15
-    if items.get("equipped_head") == "hat_crown": salary_buff_pct += 20
-    if active_set_id in ["set_gop_skuf", "set_skuf"]: salary_buff_pct += 35
-    elif active_set_id == "set_neo": salary_buff_pct += 25
+    # Unified gear buff / cooldown calculation via common.work_engine SSOT
+    from common.work_engine import _resolve_work_gear_state, MAX_COMBINED_MULTIPLIER, is_night_shift_active
+    gear_state = _resolve_work_gear_state(items, "it_freelance", now)
+    cd_mult = gear_state["cooldown_mult"]
+    max_gear_salary = max(
+        (float(_resolve_work_gear_state(items, jid, now)["salary_mult"]) for jid in WORK_VACANCIES),
+        default=float(gear_state["salary_mult"]),
+    )
+    salary_buff_pct = int(round((min(MAX_COMBINED_MULTIPLIER, max_gear_salary) - 1.0) * 100))
 
     buff_str = f" 🔥 <b>+{salary_buff_pct}%</b>" if salary_buff_pct > 0 else " <i>нет баффов</i>"
 
@@ -13889,6 +14615,8 @@ async def _build_work_card(user_id: int, board_id: str) -> tuple[str, InlineKeyb
 
     kb_buttons = []
     row = []
+    night_active = is_night_shift_active(now)
+    night_mult = 1.5 if night_active else 1.0
 
     for job_id, job in WORK_VACANCIES.items():
         req_shifts = job.get("required_shifts", 0)
@@ -13905,10 +14633,8 @@ async def _build_work_card(user_id: int, board_id: str) -> tuple[str, InlineKeyb
             passed = now - last_time
 
         min_r, max_r = job["reward_range"]
-        from common.work_engine import is_night_shift_active
-        night_active = is_night_shift_active(now)
-        night_mult = 1.5 if night_active else 1.0
-        mult = (1.0 + (salary_buff_pct / 100.0)) * night_mult
+        job_gear = _resolve_work_gear_state(items, job_id, now)
+        mult = min(MAX_COMBINED_MULTIPLIER, float(job_gear["salary_mult"]) * night_mult)
         eff_min = int(min_r * mult)
         eff_max = int(max_r * mult)
 
@@ -14164,7 +14890,6 @@ async def cb_work_do(callback: types.CallbackQuery, board_id: str | None = None)
                     "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
                     (user_id, board_id, json.dumps(items))
                 )
-            ans_text = outcome_msg
 
     if ans_text:
         clean_toast = re.sub(r'<[^>]+>', '', ans_text)
@@ -14184,11 +14909,10 @@ async def cb_work_do(callback: types.CallbackQuery, board_id: str | None = None)
     # Trigger automatic notification when cooldown expires
     try:
         from work_alerts import schedule_work_cooldown_alert
-        from common.work_engine import WORK_VACANCIES
+        from common.work_engine import WORK_VACANCIES, _resolve_work_gear_state
         if job_id in WORK_VACANCIES:
-            job_cd = WORK_VACANCIES[job_id]["cooldown_sec"]
-            if items.get("equipped_feet") == "feet_slippers":
-                job_cd = int(job_cd * 0.8)
+            gear_cd = _resolve_work_gear_state(items, job_id, now)["cooldown_mult"]
+            job_cd = int(WORK_VACANCIES[job_id]["cooldown_sec"] * gear_cd)
             schedule_work_cooldown_alert(callback.bot, user_id, board_id, job_cd)
     except Exception:
         pass
@@ -20282,8 +21006,6 @@ class StackedAnimeHandler:
         if await self._check_hourly_limit(requested_count):
             return
 
-        self._increment_hourly_count(requested_count)
-
         if self.board_id == 'b' and await self._check_board_spam_limit():
             return
 
@@ -20291,6 +21013,7 @@ class StackedAnimeHandler:
         if not fetcher_tasks:
             return
 
+        self._increment_hourly_count(requested_count)
         if self.board_id == 'b':
             self._update_board_spam_tracker(len(fetcher_tasks))
 
@@ -23640,10 +24363,7 @@ async def _handle_quick_menu_anime(
             msg = "🚫 Limit reached. Wait." if lang == 'en' else "🚫 Лимит превышен. Ждите."
             await callback.message.answer(msg)
             return
-        current_time = time.time()
-        for _ in range(count): image_spam_tracker['b'].append(current_time)
 
-    user_hourly_image_count[user_id] += count
     fetcher_tasks = [fetcher_func] * count
 
     if lang == 'en':
@@ -23653,7 +24373,7 @@ async def _handle_quick_menu_anime(
     else:
         search_phrases = ANIME_CMD_SEARCHING_PHRASES
 
-    search_msg = await callback.message.answer(random.choice(search_phrases))
+    search_msg = await callback.message.answer(random.choice(search_phrases), disable_notification=True)
     gate_acquired = False
     try:
         gate_wait_started = time.time()
@@ -23685,6 +24405,11 @@ async def _handle_quick_menu_anime(
         if not successful_downloads:
             await search_msg.edit_text("Ничего не нашел или хосты не ответили :(" if lang != 'en' else "Nothing found or hosts timed out :(")
             return
+        user_hourly_image_count[user_id] += len(successful_downloads)
+        if board_id == 'b':
+            done_ts = time.time()
+            for _ in range(len(successful_downloads)):
+                image_spam_tracker['b'].append(done_ts)
         success_phrases = _pick_anime_success_phrases(flavor, lang)
         caption = f"<i>{random.choice(success_phrases)}</i>"
         content = _prepare_anime_content(successful_downloads, caption)
@@ -23693,6 +24418,13 @@ async def _handle_quick_menu_anime(
         b_data = board_data[board_id]
         shadow_mutes = b_data.get('shadow_mutes', {})
         is_shadow = (user_id in shadow_mutes and shadow_mutes[user_id] > datetime.now(UTC))
+        if not is_shadow:
+            try:
+                from common.database import is_shadow_muted as _check_db_sm_qm
+                db_qm = await get_pool()
+                is_shadow = bool(await _check_db_sm_qm(user_id, board_id, db=db_qm))
+            except Exception:
+                pass
         await process_new_post(NewPostParams(
             bot_instance=callback.bot,
             board_id=board_id,
@@ -28489,6 +29221,13 @@ async def _publish_anime_post(
     shadow_mutes = b_data.get('shadow_mutes', {})
     is_shadow_muted = (user_id in shadow_mutes and
                        shadow_mutes[user_id] > datetime.now(UTC))
+    if not is_shadow_muted:
+        try:
+            from common.database import is_shadow_muted as _check_db_sm_ap
+            db_ap = await get_pool()
+            is_shadow_muted = bool(await _check_db_sm_ap(user_id, board_id, db=db_ap))
+        except Exception:
+            pass
 
     if is_shadow_muted:
         await process_shadow_reject(ShadowRejectContext(
@@ -29007,8 +29746,9 @@ async def cmd_fine(message: types.Message, board_id: str | None):
         )
         return
 
+    from common.bot_helpers import _coerce_finite_ts
     target_items = await _get_user_active_items(db, target_id, board_id)
-    if target_items.get("reflect_shield_until", 0) > now or target_items.get("shield_until", 0) > now:
+    if max(_coerce_finite_ts(target_items.get("reflect_shield_until")), _coerce_finite_ts(target_items.get("shield_until"))) > now:
         cur_bal = await get_user_global_balance(db, user_id)
         act_fine = min(15.0, max(0.0, cur_bal))
         if act_fine > 0:
@@ -29302,7 +30042,7 @@ async def _process_stacked_anime_command(
         try: await message.delete()
         except TelegramBadRequest: pass
         searching_phrase = random.choice(ANIME_CMD_SEARCHING_PHRASES)
-        working_msg = await message.bot.send_message(message.chat.id, searching_phrase)
+        working_msg = await message.bot.send_message(message.chat.id, searching_phrase, disable_notification=True)
         gate_wait_started = time.time()
         await anime_media_gate.acquire()
         gate_acquired = True
@@ -29356,6 +30096,7 @@ async def _process_stacked_anime_command(
                 if isinstance(chunk_content, dict):
                     chunk_content.setdefault("is_nsfw", True)
                     if chunk_idx > 0:
+                        chunk_content["is_sage"] = True
                         chunk_content.setdefault("is_system_message", True)
                         chunk_content.setdefault("archive_allowed", True)
                 is_last_chunk = (chunk_idx == total_chunks - 1)
@@ -29554,13 +30295,18 @@ async def cmd_del(message: types.Message, board_id: str | None, stream: str = 'r
 
         # Защита фольгой
         if post_author_id:
-            target_items = await _get_user_active_items(db, post_author_id, board_id)
-            if target_items.get("tinfoil_hat", 0) > now:
-                destroyed, left_h, left_m, _ = apply_tinfoil_damage(target_items, int(now), hours_damage=4.0, burn_chance=0.15)
-                async with db_lock:
-                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-                                     (json.dumps(target_items), post_author_id, board_id))
-                    await db.commit()
+            async with db_lock:
+                async with db_transaction(db):
+                    target_items = await _get_user_active_items(db, post_author_id, board_id)
+                    if _coerce_finite_ts(target_items.get("tinfoil_hat")) > now:
+                        destroyed, left_h, left_m, _ = apply_tinfoil_damage(target_items, int(now), hours_damage=4.0, burn_chance=0.15)
+                        await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                                         (json.dumps(target_items), post_author_id, board_id))
+                        await sync_cross_board_combat_state(db, post_author_id, board_id, target_items)
+                        protected_by_tinfoil = True
+                    else:
+                        protected_by_tinfoil = False
+            if protected_by_tinfoil:
                 await message.answer("👽 <b>ШАПОЧКА ИЗ ФОЛЬГИ!</b>\nУ автора поста надета Шапочка из фольги! Метла дворника соскользнула, пост защищён от удаления.", parse_mode="HTML")
                 try: await message.delete()
                 except Exception: pass
@@ -29584,7 +30330,6 @@ async def cmd_del(message: types.Message, board_id: str | None, stream: str = 'r
             from shared_state import register_target_attack
             register_target_attack(user_id, duration_seconds=900)
             from achievements_engine import check_and_unlock_achievement
-            from common.db_pool import db_transaction
 
             async with db_lock:
                 async with db_transaction(db):
@@ -33345,8 +34090,8 @@ async def periodic_shop_broadcast():
         (
             "🛒 <b>ТЕНЕВОЙ МАГАЗИН ОБНОВЛЁН</b> 🛒\n\n"
             "Достал жирный шитпостер в ленте? Заходи в <code>/shop</code> и покупай власть за шекели:\n\n"
-            "🔫 <b>Мут-Ган</b> — выключи балабола на час\n"
-            "🚔 <b>Пативэн</b> — отправь врага в КПЗ на 12 часов\n"
+            "🔫 <b>Мут-Ган</b> — выключи балабола (15м → 1м с пробивом Токсичностью)\n"
+            "🚔 <b>Пативэн</b> — отправь врага в КПЗ (до 3ч; оспорить можно народным протестом)\n"
             "🎖️ <b>Ксива полковника</b> — иммунитет к облавам <code>/loli</code> и аресты <code>/arrest</code>\n"
             "🔰 <b>Фольга, броня &amp; перцовка</b> — спасут от грабежей и пси-излучения\n\n"
             "👉 Жми кнопки ниже или пиши <code>/shop</code>!"

@@ -570,7 +570,9 @@ async def create_bank_deposit(
 
         # Auto-clamp micro float discrepancy (epsilon tolerance up to 0.01)
         if amount > cur_bal and (amount - cur_bal) <= 0.01:
-            amount = cur_bal
+            amount = round(cur_bal, 2)
+        if amount < min_dep:
+            return False, None, f"Минимальная сумма для тарифа «{tier_info['short_name']}» составляет {min_dep:,.0f} ₪."
 
         ok, _ = await deduct_user_global_balance(db, user_id, b_id, amount)
         if not ok:
@@ -950,7 +952,16 @@ async def execute_abu_bank_haircut(
                 )
                 # Награждаем бесполезным трофеем «Инвестор МММ»
                 try:
-                    user_items = await _get_user_active_items(db, user_id, board_id or "b")
+                    from common.bot_helpers import sync_cross_board_combat_state
+                    target_b = board_id
+                    if not target_b:
+                        async with db.execute(
+                            "SELECT board_id FROM Users WHERE user_id = ? ORDER BY balance DESC LIMIT 1",
+                            (user_id,),
+                        ) as tb_c:
+                            tb_r = await tb_c.fetchone()
+                            target_b = tb_r[0] if tb_r and tb_r[0] else "b"
+                    user_items = await _get_user_active_items(db, user_id, target_b)
                     unlocked, _ = check_and_unlock_achievement(user_items, "ach_mmm_investor")
                     if unlocked:
                         await db.execute(
@@ -959,8 +970,9 @@ async def execute_abu_bank_haircut(
                             VALUES (?, ?, ?)
                             ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items
                             """,
-                            (user_id, board_id or "b", json.dumps(user_items))
+                            (user_id, target_b, json.dumps(user_items))
                         )
+                        await sync_cross_board_combat_state(db, user_id, target_b, user_items, keys=("achievements",))
                 except Exception as e:
                     logger.error(f"Error awarding ach_mmm_investor to {user_id}: {e}")
 
@@ -1333,10 +1345,24 @@ async def cmd_deposit(message: types.Message, board_id: str | None = None, strea
     user_id = message.from_user.id if message.from_user else message.chat.id
     db = await get_pool()
 
+    from common.database import is_shadow_muted as check_db_shadow_muted
     from common.bot_helpers import check_user_is_muted
+    if await check_db_shadow_muted(user_id, b_id, db=db):
+        return
     if await check_user_is_muted(db, user_id, b_id):
         await message.answer("⛔ <b>Операция отклонена:</b> Вы находитесь в муте!", parse_mode="HTML")
         return
+    try:
+        async with db.execute(
+            "SELECT MAX(COALESCE(is_isolated, 0)) FROM Users WHERE user_id = ?",
+            (user_id,),
+        ) as iso_c:
+            iso_row = await iso_c.fetchone()
+            if iso_row and iso_row[0]:
+                await message.answer("🧘 <b>Вы находитесь в режиме самоизоляции.</b> Операция заблокирована.", parse_mode="HTML")
+                return
+    except Exception:
+        pass
 
     raw_content = (message.text or "").strip()
     cmd_parts = raw_content.split(maxsplit=1)
@@ -1483,6 +1509,7 @@ async def cmd_withdraw(message: types.Message, board_id: str | None = None, stre
         total_interest = 0.0
         total_fees = 0.0
         withdrawn_cnt = 0
+        default_cnt = 0
         tier_breakdown: Dict[str, Dict[str, Any]] = {}
         last_err = ""
 
@@ -1494,6 +1521,8 @@ async def cmd_withdraw(message: types.Message, board_id: str | None = None, stre
                 total_interest += interest
                 total_fees += fee
                 withdrawn_cnt += 1
+                if is_def:
+                    default_cnt += 1
                 tid = d.get("tier_id", "sych")
                 if tid not in tier_breakdown:
                     tier_breakdown[tid] = {"cnt": 0, "payout": 0.0}
@@ -1519,6 +1548,8 @@ async def cmd_withdraw(message: types.Message, board_id: str | None = None, stre
         ]
         if total_fees > 0:
             lines.append(f"🏛 <b>Удержано комиссий:</b> <code>{total_fees:,.2f} ₪</code>")
+        if default_cnt > 0:
+            lines.append(f"🚨 <b>Облава ОБЭП (МММ Абу -50%):</b> сработала по {default_cnt} вкл.!")
         lines.append(f"💳 <b>Текущий баланс кошелька:</b> <code>{wallet_bal:,.2f} ₪</code>\n")
 
         lines.append("<b>Разбивка по тарифам:</b>")
@@ -1962,12 +1993,15 @@ async def cb_bank_withdraw_all_ready(callback: types.CallbackQuery, board_id: st
 
         total_withdrawn = 0.0
         withdrawn_cnt = 0
+        default_cnt = 0
         last_err = ""
         for d in ready_deposits:
             ok, payout, principal, interest, fee, is_def, err = await withdraw_bank_deposit(db, d["id"], user_id, b_id)
             if ok:
                 total_withdrawn += payout
                 withdrawn_cnt += 1
+                if is_def:
+                    default_cnt += 1
             else:
                 last_err = err
 
@@ -1976,7 +2010,8 @@ async def cb_bank_withdraw_all_ready(callback: types.CallbackQuery, board_id: st
             await safe_callback_answer(callback, f"❌ Не удалось снять вклады: {err_msg}", show_alert=True)
             answered = True
         else:
-            await safe_callback_answer(callback, f"✅ Успешно снято {withdrawn_cnt} вкладов на сумму {total_withdrawn:,.2f} ₪!", show_alert=True)
+            raid_note = f"\n🚨 Облава ОБЭП (-50%): {default_cnt} вкл." if default_cnt > 0 else ""
+            await safe_callback_answer(callback, f"✅ Успешно снято {withdrawn_cnt} вкладов на сумму {total_withdrawn:,.2f} ₪!{raid_note}", show_alert=True)
             answered = True
 
         _, _, remaining_deposits = await get_user_bank_summary(db, user_id)
@@ -2152,6 +2187,25 @@ async def handle_chat_deposit_amount(
     user_id = message.from_user.id if message.from_user else message.chat.id
     b_id = board_id or pending_deposit.get("board_id") or "b"
     db = await get_pool()
+
+    from common.database import is_shadow_muted as check_db_shadow_muted
+    from common.bot_helpers import check_user_is_muted
+    if await check_db_shadow_muted(user_id, b_id, db=db):
+        return
+    if await check_user_is_muted(db, user_id, b_id):
+        await message.answer("⛔ <b>Операция отклонена:</b> Вы находитесь в муте!", parse_mode="HTML")
+        return
+    try:
+        async with db.execute(
+            "SELECT MAX(COALESCE(is_isolated, 0)) FROM Users WHERE user_id = ?",
+            (user_id,),
+        ) as iso_c:
+            iso_row = await iso_c.fetchone()
+            if iso_row and iso_row[0]:
+                await message.answer("🧘 <b>Вы находитесь в режиме самоизоляции.</b> Операция заблокирована.", parse_mode="HTML")
+                return
+    except Exception:
+        pass
 
     wallet_balance = await get_user_global_balance(db, user_id)
     amount = parse_deposit_amount(amount_str, wallet_balance)

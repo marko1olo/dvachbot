@@ -5383,7 +5383,7 @@ async def _get_random_media_item(cache_dict: Dict[str, List[Tuple[int, int]]], a
     for _ in range(5):
         post = await get_post_by_num(pid)
 
-        if post and 'content' in post:
+        if post and 'content' in post and not post.get('is_shadow'):
             files = _extract_random_media_files(post['content'])
             if file_idx < len(files):
                 post['content']['files'] = files
@@ -5668,9 +5668,16 @@ async def apply_auto_censure(file_id: str, action: str) -> list[int]:
                             needs_update = True
 
                     elif action == 'blur':
+                        changed_here = False
                         # Ставим флаг цензуры в JSON, если его нет
                         if not content.get('is_censored'):
                             content['is_censored'] = True
+                            changed_here = True
+                        # Если пост был временно скрыт только на время DeepCheck, возвращаем видимость (остаётся блюр)
+                        if content.pop('deepcheck_temp_shadow', None):
+                            shadow_updates.append((0, post_num))
+                            changed_here = True
+                        if changed_here:
                             new_json = json.dumps(content, default=_json_serializer)
                             blur_updates.append((new_json, post_num))
                             needs_update = True
@@ -5679,7 +5686,10 @@ async def apply_auto_censure(file_id: str, action: str) -> list[int]:
                         affected_posts.append(post_num)
 
                 if shadow_updates:
-                    await db.executemany("UPDATE Posts SET is_shadow = 1 WHERE post_num = ?", shadow_updates)
+                    if action == 'shadow':
+                        await db.executemany("UPDATE Posts SET is_shadow = 1 WHERE post_num = ?", shadow_updates)
+                    else:
+                        await db.executemany("UPDATE Posts SET is_shadow = ? WHERE post_num = ?", shadow_updates)
 
                 if blur_updates:
                     await db.executemany("UPDATE Posts SET content = ? WHERE post_num = ?", blur_updates)
@@ -5704,6 +5714,83 @@ async def apply_auto_censure(file_id: str, action: str) -> list[int]:
                 break
 
     return []
+async def mark_temp_deepcheck_shadow(post_nums: list[int]) -> list[int]:
+    """Marks specific posts with deepcheck_temp_shadow=True in content JSON so DeepCheck clear can unshadow only temporary holds."""
+    from common.db_pool import get_pool, db_transaction
+    clean_pids = sorted({int(p) for p in (post_nums or []) if p and int(p) > 0})
+    if not clean_pids:
+        return []
+    marked: list[int] = []
+    try:
+        db = await get_pool()
+        if db is None or not hasattr(db, "execute"):
+            return []
+        async with db_transaction(db):
+            placeholders = ",".join("?" for _ in clean_pids)
+            async with db.execute(
+                f"SELECT post_num, content FROM Posts WHERE post_num IN ({placeholders})",
+                clean_pids,
+            ) as cursor:
+                rows = await cursor.fetchall()
+            updates = []
+            for p_num, raw_content in rows:
+                if not isinstance(raw_content, str):
+                    continue
+                try:
+                    content = json.loads(raw_content)
+                except Exception:
+                    continue
+                if not isinstance(content, dict) or content.get("deepcheck_temp_shadow"):
+                    continue
+                content["deepcheck_temp_shadow"] = True
+                updates.append((json.dumps(content, default=_json_serializer), p_num))
+                marked.append(int(p_num))
+            if updates:
+                await db.executemany("UPDATE Posts SET content = ? WHERE post_num = ?", updates)
+    except Exception as e:
+        print(f"⚠️ mark_temp_deepcheck_shadow note: {e}")
+    return marked
+
+
+async def clear_temp_deepcheck_shadow(file_id: str) -> list[int]:
+    """Clears temporary DeepCheck shadow hold ONLY on posts tagged with deepcheck_temp_shadow=True."""
+    from common.db_pool import get_pool, db_transaction
+    if not file_id:
+        return []
+    restored: list[int] = []
+    try:
+        db = await get_pool()
+        if db is None or not hasattr(db, "execute"):
+            return []
+        async with db_transaction(db):
+            query = """
+                SELECT post_num, content, is_shadow FROM Posts
+                WHERE post_num IN (
+                    SELECT post_num FROM PostFiles
+                    WHERE original_file_id = ? OR thumbnail_file_id = ?
+                )
+            """
+            async with db.execute(query, (file_id, file_id)) as cursor:
+                rows = await cursor.fetchall()
+            for p_num, raw_content, is_shadow in rows:
+                try:
+                    content = json.loads(raw_content) if isinstance(raw_content, str) and raw_content else {}
+                except Exception:
+                    continue
+                if not isinstance(content, dict) or not content.get("deepcheck_temp_shadow"):
+                    continue
+                content.pop("deepcheck_temp_shadow", None)
+                await db.execute(
+                    "UPDATE Posts SET is_shadow = 0, content = ? WHERE post_num = ?",
+                    (json.dumps(content, default=_json_serializer), p_num),
+                )
+                if is_shadow:
+                    restored.append(int(p_num))
+    except Exception as e:
+        print(f"⚠️ clear_temp_deepcheck_shadow note: {e}")
+    return restored
+
+
 async def get_recent_tags_summary(limit_files: int = 2000, top_n: int = 100) -> list[tuple[str, int]]:
     """
     Собирает статистику по тегам из последних limit_files файлов.

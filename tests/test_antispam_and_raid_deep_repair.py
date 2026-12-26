@@ -68,7 +68,7 @@ def test_combat_persistency():
     assert (1, 2) in _TARGET_PAIR_LAST_ATTACK, "Cooldown should be persistent"
 
 def test_conversational_betting_story_not_false_positive():
-    user_id = 9999999999
+    user_id = 5264555563
     posts_count = 100
     story = "Это всё наркомания и саморазрушение, что видеоигры, что ставки на спорт. Не проебите свою жизнь пока не поздно."
     is_spam, reason = check_link_or_ad_spam(user_id, "b", story, posts_count=posts_count)
@@ -76,7 +76,7 @@ def test_conversational_betting_story_not_false_positive():
 
     # Quoting the story should also not trigger
     quote = ">>12345 Это всё наркомания и саморазрушение, что видеоигры, что ставки на спорт.\nСогласен с аноном выше."
-    is_spam, reason = check_link_or_ad_spam(9999999999, "b", quote, posts_count=posts_count)
+    is_spam, reason = check_link_or_ad_spam(7547199874, "b", quote, posts_count=posts_count)
     assert is_spam is False, "Quoting post discussing betting must not trigger ad scam"
 
     # Real betting ad with promo code / channel hook must still be flagged
@@ -85,7 +85,7 @@ def test_conversational_betting_story_not_false_positive():
     assert is_spam is True, "Real promo with call-to-action hooks must be flagged"
 
 def test_casino_allowed_because_bot_has_casino():
-    user_id = 9999999999
+    user_id = 5264555563
     posts_count = 100
     casino_messages = [
         "казино",

@@ -314,14 +314,16 @@ def calculate_combat_duration_and_backfire(
     target_id: int,
     weapon_type: str,
     target_posts: int,
-    target_items: Optional[Union[Dict[str, Any], str]] = None
+    target_items: Optional[Union[Dict[str, Any], str]] = None,
+    attacker_toxicity: int = 0
 ) -> Tuple[int, bool, float]:
     """
     Calculates:
       1. Progressive mute duration (seconds) based on attacker's 24h frequency.
       2. Target activity resistance multiplier (posts_count reduction).
-      3. Wardrobe mute reduction (-50% for helmet, -70% for riot police).
-      4. Backfire chance & trigger (false report / gun explosion).
+      3. Attacker toxicity offensive bonus (+up to 30% duration & armor piercing).
+      4. Wardrobe mute reduction (-50% for helmet, -70% for riot police, minus toxicity pierce).
+      5. Backfire chance & trigger (false report / gun explosion).
 
     Returns:
       (final_duration_sec: int, is_backfire: bool, backfire_chance: float)
@@ -412,7 +414,13 @@ def calculate_combat_duration_and_backfire(
     if multiplier == 0.0:
         return 0, False, backfire_chance
 
-    final_duration = max(60, int(round(base_duration * multiplier)))
+    try:
+        tox_val = max(0, min(200, int(attacker_toxicity or 0)))
+    except (ValueError, TypeError):
+        tox_val = 0
+    tox_dur_mult = 1.0 + min(0.30, tox_val * 0.003)
+
+    final_duration = max(60, int(round(base_duration * multiplier * tox_dur_mult)))
 
     # 4. Wardrobe reductions & immunities (helmet -50%, riot police -70%, shit/schizo immunities)
     if target_items:
@@ -423,20 +431,24 @@ def calculate_combat_duration_and_backfire(
             # Special weapon immunities
             if w_type == "shit" and w_stats.get("shit_immunity"):
                 return 0, False, backfire_chance
-            if w_type == "curse" and w_stats.get("schizo_immunity"):
+            if w_type == "curse" and (w_stats.get("schizo_immunity") or w_stats.get("laxative_immunity")):
                 return 0, False, backfire_chance
 
-            # Mute reduction for silencing weapons
+            # Mute reduction for silencing weapons (partially pierced by attacker_toxicity)
             if w_type in ("partyvan", "shoot", "mute_gun"):
-                mute_red = w_stats.get("mute_reduction_pct", 0)
+                mute_red = int(w_stats.get("mute_reduction_pct", 0) or 0)
                 if mute_red > 0:
-                    final_duration = max(60, int(round(final_duration * (1.0 - mute_red / 100.0))))
+                    tox_pierce = min(25, int(tox_val * 0.25)) if tox_val > 0 else 0
+                    eff_mute_red = max(0, mute_red - tox_pierce)
+                    final_duration = max(60, int(round(final_duration * (1.0 - eff_mute_red / 100.0))))
 
-            # Debuff reduction for mental curses
+            # Debuff reduction for mental curses (partially pierced by attacker_toxicity)
             if w_type == "curse":
-                debuff_red = w_stats.get("debuff_reduction_pct", 0.0)
+                debuff_red = float(w_stats.get("debuff_reduction_pct", 0.0) or 0.0)
                 if debuff_red > 0:
-                    final_duration = max(60, int(round(final_duration * (1.0 - debuff_red))))
+                    tox_debuff_pierce = min(0.20, round(tox_val * 0.002, 4)) if tox_val > 0 else 0.0
+                    eff_debuff_red = max(0.0, debuff_red - tox_debuff_pierce)
+                    final_duration = max(60, int(round(final_duration * (1.0 - eff_debuff_red))))
         except Exception:
             pass
 

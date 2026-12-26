@@ -2912,7 +2912,7 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
 
             chunk_shadow_muted = is_shadow_muted
             if not chunk_shadow_muted and text_chunk and not is_admin(user_id, board_id):
-                if is_spam_filtered(text_chunk, board_id, user_id):
+                if is_spam_filtered(text_chunk, board_id, user_id, include_links=False):
                     chunk_shadow_muted = True
                 else:
                     spawn_task(check_and_send_contextual_reply(message.bot, user_id, text_chunk, board_id, stream=stream))
@@ -3188,7 +3188,7 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
                 pass
 
     if not is_shadow_muted and text_for_corpus and not is_admin(user_id, board_id):
-        if is_spam_filtered(text_for_corpus, board_id, user_id):
+        if is_spam_filtered(text_for_corpus, board_id, user_id, include_links=False):
             is_shadow_muted = True
 
     if text_for_corpus and not is_shadow_muted:
@@ -3472,12 +3472,24 @@ async def check_spam(user_id: int, msg: Message, board_id: str) -> bool:
         _is_forward = False
 
     # 1. Comprehensive auto-shadowmute evaluation (Flood, Link/Ad spam, Cross-board, 3+ Bayans in 3 min)
-    # Include media caption if present so captioned media cannot bypass text detectors.
+    # Include media caption and unforwarded hidden text_link entity URLs so hidden spam cannot bypass text detectors.
     msg_caption = getattr(msg, 'caption', None)
+    eval_base_text = msg_caption if (msg_caption and raw_content_type != 'text') else (
+        content if isinstance(content, str) and content != f_id else None
+    )
+    if not _is_forward and isinstance(eval_base_text, str):
+        raw_entities = getattr(msg, 'caption_entities', None) if (msg_caption and raw_content_type != 'text') else getattr(msg, 'entities', None)
+        if isinstance(raw_entities, (list, tuple)):
+            extra_urls = [
+                ent.url for ent in raw_entities
+                if isinstance(getattr(ent, 'url', None), str) and ent.url and ent.url not in eval_base_text
+            ]
+            if extra_urls:
+                eval_base_text = f"{eval_base_text}\n" + " ".join(extra_urls)
     eval_content: Any = (
-        {'caption': msg_caption, 'file_id': f_id, 'file_unique_id': f_uid}
+        {'caption': eval_base_text, 'file_id': f_id, 'file_unique_id': f_uid}
         if (msg_caption and raw_content_type != 'text')
-        else content
+        else (eval_base_text if eval_base_text is not None else content)
     )
     should_mute, mute_reason, mute_exp = await evaluate_message_for_autoshadowmute(
         user_id=user_id,
@@ -4045,6 +4057,7 @@ async def handle_media_group_init(message: Message, board_id: str | None, stream
             group.update({
                 'board_id': board_id, 'author_id': user_id, 'stream': stream,
                 'timestamp': datetime.now(UTC), 'raw_messages':[], 'caption': safe_caption_html,
+                'is_forward': bool(is_fwd_group),
                 'reply_to_post': reply_to_post, 'processed_messages': set(),
                 'source_message_ids': set(),
                 'reply_to_message_id': reply_to_mid
@@ -4098,6 +4111,7 @@ async def handle_media_group_init(message: Message, board_id: str | None, stream
                         group['reply_to_post'] = resolved_late_pnum
                         late_safe_html = "" if cleaned_late_cap == f">>{resolved_late_pnum}" else sanitize_html(cleaned_late_cap)
                 group['caption'] = late_safe_html
+                group['is_forward'] = bool(group.get('is_forward') or is_fwd_late)
 
     if group.get('status') == 'processing':
         # Never append to a group already being processed (item would be silently lost on pop).
@@ -4123,6 +4137,7 @@ async def handle_media_group_init(message: Message, board_id: str | None, stream
                 current_media_groups[overflow_key] = {
                     'board_id': board_id, 'author_id': user_id, 'stream': stream,
                     'timestamp': datetime.now(UTC), 'raw_messages': [], 'caption': late_safe_html,
+                    'is_forward': bool(is_fwd_late),
                     'reply_to_post': late_reply_to_post, 'processed_messages': set(),
                     'source_message_ids': set(),
                     'reply_to_message_id': late_reply_to_mid,

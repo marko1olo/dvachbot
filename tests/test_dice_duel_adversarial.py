@@ -875,3 +875,55 @@ async def test_anti_collusion_pair_cooldown(isolated_test_db):
     assert ok is True
     ok, _, _ = await accept_dice_challenge(new_gid, p2)
     assert ok is True
+
+
+@pytest.mark.asyncio
+async def test_dice_cross_board_isolation_and_lobby_owner_guard(isolated_test_db):
+    """Cross-board is_isolated blocks create/accept, and lobby callbacks reject non-owners."""
+    db = isolated_test_db
+    owner = 24001
+    stranger = 24002
+    isolated_user = 24003
+    await db.execute("INSERT OR IGNORE INTO Boards (board_id, name) VALUES ('po', 'Politota')")
+    await add_user_global_balance(db, owner, "b", 10_000)
+    await add_user_global_balance(db, stranger, "b", 10_000)
+    await db.execute(
+        "INSERT OR REPLACE INTO Users (user_id, board_id, balance, posts_count, active_items, is_isolated) "
+        "VALUES (?, 'po', 5000.0, 50, '{}', 1)",
+        (isolated_user,),
+    )
+    await db.commit()
+
+    # Cross-board isolated user cannot create on /b/ even though flag is set on /po/
+    ok_iso_c, err_iso_c, _ = await create_dice_challenge("b", isolated_user, 100)
+    assert ok_iso_c is False
+    assert "самоизоляции" in err_iso_c.lower()
+
+    # Owner creates open challenge; isolated user cannot accept it either
+    user_last_dice_created.clear()
+    ok_o, _, open_gid = await create_dice_challenge("b", owner, 100)
+    assert ok_o is True
+    ok_iso_a, err_iso_a, _ = await accept_dice_challenge(open_gid, isolated_user)
+    assert ok_iso_a is False
+    assert "самоизоляции" in err_iso_a.lower()
+
+    # Foreign user cannot change bet or create via owner's /dice lobby
+    from common.bot_helpers import track_menu_owner
+    cb_lobby_bet = _cb_handlers["cb_dice_lobby_bet"]
+    lobby_chat_id = -100888001
+    lobby_msg_id = 555001
+    track_menu_owner((lobby_chat_id, lobby_msg_id), owner)
+
+    foreign_cb = MagicMock()
+    foreign_cb.from_user = MagicMock(id=stranger)
+    foreign_cb.data = "dice_lobby_bet:500:0"
+    foreign_cb.message = MagicMock()
+    foreign_cb.message.chat = MagicMock(id=lobby_chat_id, type="supergroup")
+    foreign_cb.message.message_id = lobby_msg_id
+    foreign_cb.answer = AsyncMock()
+    await cb_lobby_bet(foreign_cb)
+    assert "чужое меню костей" in foreign_cb.answer.call_args.args[0].lower()
+
+    foreign_cb.data = "dice_create_fast:2d6:500:0"
+    await cb_dice_create_fast(foreign_cb, board_id="b")
+    assert "чужое меню костей" in foreign_cb.answer.call_args.args[0].lower()

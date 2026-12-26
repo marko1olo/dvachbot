@@ -200,29 +200,43 @@ async def buy_whale_safe(db: Any, user_id: int, board_id: str = "b") -> Dict[str
 
     async with db_lock:
         async with db_transaction(db):
-            # Fetch active_items
+            # Fetch cross-board active_items so daily 1.5x escalation & owned items cannot be bypassed on another board
+            from common.bot_helpers import _get_user_active_items, sync_cross_board_combat_state
+            ai = await _get_user_active_items(db, user_id, board_id)
+
+            max_day_opens = int(ai.get("whale_safes_opened_today", 0) or 0)
+            max_reset_ts = int(ai.get("whale_safes_reset_ts", 0) or 0)
             async with db.execute(
-                "SELECT active_items FROM Users WHERE user_id = ? AND board_id = ?",
-                (user_id, board_id)
+                "SELECT active_items FROM Users WHERE user_id = ?",
+                (user_id,),
             ) as c:
-                row = await c.fetchone()
-                raw_ai = row[0] if (row and row[0]) else {}
-                if isinstance(raw_ai, str):
-                    try:
-                        parsed = json.loads(raw_ai) if raw_ai.strip() else {}
-                        ai = parsed if isinstance(parsed, dict) else {}
-                    except Exception:
-                        ai = {}
-                elif isinstance(raw_ai, dict):
-                    ai = raw_ai
-                else:
-                    ai = {}
+                for (raw_ai,) in await c.fetchall():
+                    if isinstance(raw_ai, str) and raw_ai.strip():
+                        try:
+                            parsed = json.loads(raw_ai)
+                        except Exception:
+                            parsed = {}
+                    elif isinstance(raw_ai, dict):
+                        parsed = raw_ai
+                    else:
+                        parsed = {}
+                    if isinstance(parsed, dict):
+                        o_reset = int(parsed.get("whale_safes_reset_ts", 0) or 0)
+                        o_cnt = int(parsed.get("whale_safes_opened_today", 0) or 0)
+                        if o_reset > max_reset_ts:
+                            max_reset_ts = o_reset
+                            max_day_opens = o_cnt
+                        elif o_reset == max_reset_ts and o_cnt > max_day_opens:
+                            max_day_opens = o_cnt
 
             # Check daily escalation counter reset
-            reset_ts = ai.get("whale_safes_reset_ts", 0)
+            reset_ts = max_reset_ts
             if now >= reset_ts:
                 ai["whale_safes_opened_today"] = 0
                 ai["whale_safes_reset_ts"] = get_next_utc_midnight_ts(now)
+            else:
+                ai["whale_safes_opened_today"] = max_day_opens
+                ai["whale_safes_reset_ts"] = reset_ts
 
             n = ai.get("whale_safes_opened_today", 0)
             price = calculate_whale_safe_price(n)
@@ -261,7 +275,7 @@ async def buy_whale_safe(db: Any, user_id: int, board_id: str = "b") -> Dict[str
             # Increment daily open counter
             ai["whale_safes_opened_today"] = n + 1
 
-            # Save state reliably (UPSERT)
+            # Save state reliably (UPSERT) and sync across sibling board rows
             await db.execute(
                 """
                 INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?)
@@ -269,6 +283,7 @@ async def buy_whale_safe(db: Any, user_id: int, board_id: str = "b") -> Dict[str
                 """,
                 (user_id, board_id, json.dumps(ai, ensure_ascii=False))
             )
+            await sync_cross_board_combat_state(db, user_id, board_id, ai)
 
             if ai.get("custom_title") and ai.get("title_expires_at"):
                 await db.execute(
@@ -365,11 +380,15 @@ async def create_auction(
     if norm_type not in ALLOWED_AUCTION_LOT_TYPES:
         raise ValueError(f"Недопустимый тип лота: {lot_type}. Разрешены: {', '.join(sorted(ALLOWED_AUCTION_LOT_TYPES))}")
 
-    if not isinstance(start_price, (int, float)) or math.isnan(start_price) or math.isinf(start_price) or start_price < 1.0:
+    if not isinstance(start_price, (int, float)) or isinstance(start_price, bool) or math.isnan(start_price) or math.isinf(start_price) or start_price < 1.0:
         raise ValueError("Стартовая цена должна быть положительным числом не менее 1.0 ₪.")
+    if start_price > 10_000_000_000:
+        raise ValueError("Стартовая цена не может превышать 10 000 000 000 ₪.")
 
-    if not isinstance(min_bid_step, (int, float)) or math.isnan(min_bid_step) or math.isinf(min_bid_step) or min_bid_step < 1.0:
+    if not isinstance(min_bid_step, (int, float)) or isinstance(min_bid_step, bool) or math.isnan(min_bid_step) or math.isinf(min_bid_step) or min_bid_step < 1.0:
         raise ValueError("Минимальный шаг должен быть положительным числом не менее 1.0 ₪.")
+    if min_bid_step > 1_000_000_000:
+        raise ValueError("Минимальный шаг не может превышать 1 000 000 000 ₪.")
 
     if not isinstance(duration_sec, (int, float)) or math.isnan(duration_sec) or math.isinf(duration_sec) or duration_sec <= 0:
         raise ValueError("Длительность аукциона должна быть положительным числом больше 0 секунд.")
@@ -479,7 +498,15 @@ async def place_auction_bid(
 
             # 4. Refund previous winner 100% of their escrowed bid ONLY AFTER new bid is deducted
             if cur_winner is not None and cur_bid > 0:
-                await add_user_global_balance(db, cur_winner, board_id, cur_bid)
+                refund_board = board_id
+                async with db.execute(
+                    "SELECT board_id FROM Users WHERE user_id = ? ORDER BY (CASE WHEN board_id = ? THEN 0 ELSE 1 END), balance DESC LIMIT 1",
+                    (cur_winner, board_id),
+                ) as rb_cur:
+                    rb_row = await rb_cur.fetchone()
+                    if rb_row and rb_row[0]:
+                        refund_board = rb_row[0]
+                await add_user_global_balance(db, cur_winner, refund_board, cur_bid)
                 await record_user_transaction(
                     db, cur_winner, cur_bid, 'auction_refund',
                     f'Возврат ставки на аукционе #{auction_id} ({title})'
@@ -550,20 +577,27 @@ async def finish_active_auctions(
                         """, (now, auc_id))
 
                         if winner_id is not None and winning_bid > 0:
+                            from common.bot_helpers import sync_cross_board_combat_state
                             # 1. 100% Burn to Abu Yacht Fund
                             await add_to_abu_fund(db, winning_bid)
+
+                            reward_board = board_id or "b"
+                            async with db.execute(
+                                "SELECT board_id FROM Users WHERE user_id = ? ORDER BY (CASE WHEN board_id = ? THEN 0 ELSE 1 END), balance DESC LIMIT 1",
+                                (winner_id, reward_board),
+                            ) as wb_cur:
+                                wb_row = await wb_cur.fetchone()
+                                if wb_row and wb_row[0]:
+                                    reward_board = wb_row[0]
 
                             # 2. Award Reward
                             if norm_lot_type == "custom_role":
                                 # Award custom title prefix for 30 days
                                 exp = int(now + 30 * 86400)
                                 prefix_title = desc.strip() if desc.startswith("[") else f"[{desc.strip()}]"
-                                await db.execute("""
-                                    UPDATE Users SET custom_prefix = ?, prefix_expires_at = ? WHERE user_id = ?
-                                """, (prefix_title, exp, winner_id))
                                 async with db.execute(
                                     "SELECT active_items FROM Users WHERE user_id = ? AND board_id = ?",
-                                    (winner_id, board_id)
+                                    (winner_id, reward_board)
                                 ) as sc:
                                     srow = await sc.fetchone()
                                 ai = {}
@@ -585,14 +619,21 @@ async def finish_active_auctions(
                                         INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?)
                                         ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items
                                         """,
-                                        (winner_id, board_id, json.dumps(ai, ensure_ascii=False))
+                                        (winner_id, reward_board, json.dumps(ai, ensure_ascii=False))
                                     )
+                                    await sync_cross_board_combat_state(
+                                        db, winner_id, reward_board, ai,
+                                        keys=("custom_title", "title_expires_at"),
+                                    )
+                                await db.execute("""
+                                    UPDATE Users SET custom_prefix = ?, prefix_expires_at = ? WHERE user_id = ?
+                                """, (prefix_title, exp, winner_id))
 
                             elif norm_lot_type == "board_pin":
                                 # Award VIP pin voucher in active_items
                                 async with db.execute(
                                     "SELECT active_items FROM Users WHERE user_id = ? AND board_id = ?",
-                                    (winner_id, board_id)
+                                    (winner_id, reward_board)
                                 ) as sc:
                                     srow = await sc.fetchone()
                                 ai = {}
@@ -614,14 +655,18 @@ async def finish_active_auctions(
                                         INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?)
                                         ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items
                                         """,
-                                        (winner_id, board_id, json.dumps(ai, ensure_ascii=False))
+                                        (winner_id, reward_board, json.dumps(ai, ensure_ascii=False))
+                                    )
+                                    await sync_cross_board_combat_state(
+                                        db, winner_id, reward_board, ai,
+                                        keys=("vip_pin_voucher", "pin_vouchers"),
                                     )
 
                             elif norm_lot_type == "custom_badge":
                                 # Award custom badge in active_items
                                 async with db.execute(
                                     "SELECT active_items FROM Users WHERE user_id = ? AND board_id = ?",
-                                    (winner_id, board_id)
+                                    (winner_id, reward_board)
                                 ) as sc:
                                     srow = await sc.fetchone()
                                 ai = {}
@@ -642,7 +687,11 @@ async def finish_active_auctions(
                                         INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?)
                                         ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items
                                         """,
-                                        (winner_id, board_id, json.dumps(ai, ensure_ascii=False))
+                                        (winner_id, reward_board, json.dumps(ai, ensure_ascii=False))
+                                    )
+                                    await sync_cross_board_combat_state(
+                                        db, winner_id, reward_board, ai,
+                                        keys=("custom_badge",),
                                     )
 
                         finished_list.append({
@@ -697,7 +746,15 @@ async def cancel_auction(db: Any, auction_id: int) -> Dict[str, Any]:
 
             refunded = 0.0
             if cur_winner is not None and cur_bid > 0:
-                await add_user_global_balance(db, cur_winner, board_id, cur_bid)
+                refund_board = board_id or "b"
+                async with db.execute(
+                    "SELECT board_id FROM Users WHERE user_id = ? ORDER BY (CASE WHEN board_id = ? THEN 0 ELSE 1 END), balance DESC LIMIT 1",
+                    (cur_winner, refund_board),
+                ) as rb_cur:
+                    rb_row = await rb_cur.fetchone()
+                    if rb_row and rb_row[0]:
+                        refund_board = rb_row[0]
+                await add_user_global_balance(db, cur_winner, refund_board, cur_bid)
                 await record_user_transaction(
                     db, cur_winner, cur_bid, 'auction_refund',
                     f'Возврат ставки при отмене аукциона #{auction_id} ({title})'
@@ -1257,17 +1314,20 @@ async def execute_oligarch_raid(
                 else:
                     ai = {}
 
-            # Defense A: Diplomatic Passport (blocks raid completely)
-            if ai.get("diplomatic_passport_until", 0) > now or ai.get("diplomatic_passport"):
+            # Defense A: Diplomatic Passport (blocks raid completely; expired _until invalidates permanent flag)
+            dp_until = float(ai.get("diplomatic_passport_until") or 0)
+            has_dp = (dp_until > now) if dp_until > 0 else bool(ai.get("diplomatic_passport"))
+            if has_dp:
                 return {
                     "ok": False,
                     "blocked": True,
                     "error": "🛡️ Олигарх предъявил Дипломатический Паспорт! Рейд ОБЭП заблокирован дипломатическим иммунитетом."
                 }
 
-            # Defense B: ОБЭП Extinguisher (consumes 1 charge and blocks raid)
+            # Defense B: ОБЭП Extinguisher (consumes 1 charge across all boards and blocks raid)
             if ai.get("extinguisher_obep"):
-                charges = ai.get("extinguisher_obep_charges", 1) - 1
+                from common.bot_helpers import sync_cross_board_combat_state
+                charges = int(ai.get("extinguisher_obep_charges", 1) or 1) - 1
                 if charges <= 0:
                     ai.pop("extinguisher_obep", None)
                     ai.pop("extinguisher_obep_charges", None)
@@ -1277,6 +1337,10 @@ async def execute_oligarch_raid(
                 await db.execute(
                     "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
                     (json.dumps(ai), target_id, board_id)
+                )
+                await sync_cross_board_combat_state(
+                    db, target_id, board_id, ai,
+                    keys=("extinguisher_obep", "extinguisher_obep_charges"),
                 )
                 return {
                     "ok": False,

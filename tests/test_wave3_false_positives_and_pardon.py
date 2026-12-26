@@ -138,7 +138,7 @@ def test_art_game_satire_mythology_and_copro_exclusions_preserve_guro_contract()
     ok, cat, _ = classify_extreme_media("photo, real_life, anime, animal_abuse, dog")
     assert ok is True and cat == "ANIMAL_ABUSE"
 
-    # 2D anime / game copro (Dec 22 redacted-user pattern) -> NOT COPRO
+    # 2D anime / game copro (Dec 22 8983482049 pattern) -> NOT COPRO
     assert classify_extreme_media("anime, 2d, coprophilia, scat, defecation, 1girl") == (False, "", "")
     assert classify_extreme_media("video_game, screenshot, scat, feces, human") == (False, "", "")
 
@@ -436,3 +436,67 @@ async def test_snitch_pardon_preserves_loopback_ips(isolated_test_db):
     finally:
         for loopback in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
             site_security.IP_BAN_LIST.pop(loopback, None)
+
+
+@pytest.mark.asyncio
+async def test_snitch_pardon_cleans_banned_hash_even_after_post_deleted(isolated_test_db):
+    db = isolated_test_db
+    admin_id = next(iter(ADMIN_IDS))
+    target_id = 44556688
+    post_num = 91500
+    fid_fp = "fid_fp_deleted_post"
+    sha_fp = "f" * 64
+    sha_other = "e" * 64
+
+    await db.execute(
+        "INSERT INTO Users (user_id, board_id, role, shadow_ban_media, active_items) VALUES (?, 'b', 'user', 1, ?)",
+        (target_id, json.dumps({"extreme_strikes": [{"post_num": post_num, "category": "ANIMAL_ABUSE", "file_id": fid_fp, "ts": time.time()}]})),
+    )
+    await db.execute(
+        "INSERT INTO FileRegistry (sha256, file_id, file_type, created_at) VALUES (?, ?, 'photo', ?)",
+        (sha_fp, fid_fp, time.time()),
+    )
+    await db.execute(
+        "INSERT INTO BannedHashes (hash_value, hash_type, reason) VALUES (?, 'sha256', 'fp')",
+        (sha_fp,),
+    )
+    await db.execute(
+        "INSERT INTO BannedHashes (hash_value, hash_type, reason) VALUES (?, 'sha256', 'real')",
+        (sha_other,),
+    )
+    await db.commit()
+
+    cb = mock.AsyncMock(spec=types.CallbackQuery)
+    cb.bot = mock.AsyncMock()
+    cb.from_user = User(id=admin_id, is_bot=False, first_name="Admin", username="mod_root")
+    cb.data = f"snitch:pardon:{target_id}:b:{post_num}"
+    cb.answer = mock.AsyncMock()
+    cb.message = mock.AsyncMock(spec=types.Message)
+    cb.message.chat = Chat(id=admin_id, type="private")
+    cb.message.html_text = "🚨 <b>АВТО-ЗАЩИТА</b>"
+    cb.message.text = "АВТО-ЗАЩИТА"
+    cb.message.edit_text = mock.AsyncMock()
+
+    with mock.patch("admin_manager.is_admin", return_value=True), \
+         mock.patch("common.database.remove_global_mute", new=mock.AsyncMock()), \
+         mock.patch("common.database.add_or_activate_user", new=mock.AsyncMock()), \
+         mock.patch("extreme_defense_engine.get_pool", return_value=db), \
+         mock.patch("admin_manager.get_pool", return_value=db):
+        await admin_manager.handle_snitch_callback(cb)
+
+    async with db.execute("SELECT hash_value FROM BannedHashes") as cur:
+        hashes = {r[0] for r in await cur.fetchall()}
+    assert sha_fp not in hashes
+    assert sha_other in hashes
+
+
+def test_extreme_classifier_sculpture_game_war_and_negated_tag_guards():
+    """Sculptures/games/negated tags must not false-trigger CSAM, ANIMAL_ABUSE, or GURO."""
+    assert classify_extreme_media("photorealistic, child, statue, nude") == (False, "", "")
+    assert classify_extreme_media("unreal_engine, game, child, nude") == (False, "", "")
+    ok_real, cat_real, _ = classify_extreme_media("photorealistic, child, nude, explicit")
+    assert ok_real is True and cat_real == "CSAM"
+
+    assert classify_extreme_media("sculpture, dog, severed_head") == (False, "", "")
+    assert classify_extreme_media("statue, war, battlefield, decapitation") == (False, "", "")
+    assert classify_extreme_media("dog and no animal_abuse, wound") == (False, "", "")

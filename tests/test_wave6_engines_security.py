@@ -385,10 +385,24 @@ async def test_bank_callback_guards_and_html_handling(isolated_test_db):
             assert "<b>" not in alert_text
             assert "СЛУЖБА БЕЗОПАСНОСТИ" in alert_text
 
+    # cmd_deposit blocks cross-board self-isolation just like cb_bank_do_deposit
+    msg_d_iso = _make_msg(uid, "/deposit 500 sych")
+    with (
+        patch("bank_engine.get_pool", new=AsyncMock(return_value=db)),
+        patch("common.database.is_shadow_muted", new=AsyncMock(return_value=False)),
+        patch("common.bot_helpers.check_user_is_muted", new=AsyncMock(return_value=False)),
+        patch("bank_engine.create_bank_deposit", new=AsyncMock(return_value=(False, {}, html_err))),
+    ):
+        await cmd_deposit(msg_d_iso, board_id="b")
+    assert "самоизоляции" in msg_d_iso.answer.call_args.args[0].lower()
+
+    await db.execute("UPDATE Users SET is_isolated = 0 WHERE user_id = ?", (uid,))
+
     # cmd_deposit & cmd_withdraw preserve <b> instead of escaping to &lt;b&gt;
     msg_d = _make_msg(uid, "/deposit 500 sych")
     with (
         patch("bank_engine.get_pool", new=AsyncMock(return_value=db)),
+        patch("common.database.is_shadow_muted", new=AsyncMock(return_value=False)),
         patch("common.bot_helpers.check_user_is_muted", new=AsyncMock(return_value=False)),
         patch("bank_engine.create_bank_deposit", new=AsyncMock(return_value=(False, {}, html_err))),
     ):

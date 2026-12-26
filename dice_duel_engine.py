@@ -21,7 +21,7 @@ import math
 from typing import Dict, Optional, Tuple, Any, List
 from aiogram import F, Router
 from aiogram.filters import Command
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, Message, CallbackQuery
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, Message, CallbackQuery, InaccessibleMessage
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 
 import shared_state
@@ -576,6 +576,16 @@ async def create_dice_challenge(
     from common.bot_helpers import check_user_is_muted
     if await check_db_shadow_muted(challenger_id, board_id, db=db) or await check_user_is_muted(db, challenger_id, board_id):
         return False, "🔇 Замученным нельзя создавать дайс-дуэли.", None
+    try:
+        async with db.execute(
+            "SELECT MAX(COALESCE(is_isolated, 0)) FROM Users WHERE user_id = ?",
+            (challenger_id,),
+        ) as iso_c:
+            iso_row = await iso_c.fetchone()
+            if iso_row and iso_row[0]:
+                return False, "🧘 Режим самоизоляции запрещает азартные игры и дуэли.", None
+    except Exception:
+        pass
 
     async with db_lock:
         bal = await get_user_global_balance(db, challenger_id)
@@ -708,6 +718,17 @@ async def accept_dice_challenge(
     if await check_db_shadow_muted(acceptor_id, board_id, db=db) or await check_user_is_muted(db, acceptor_id, board_id):
         async with dice_engine_lock: _rollback_state()
         return False, "🔇 Замученным нельзя принимать дайс-дуэли.", None
+    try:
+        async with db.execute(
+            "SELECT MAX(COALESCE(is_isolated, 0)) FROM Users WHERE user_id = ?",
+            (acceptor_id,),
+        ) as iso_c:
+            iso_row = await iso_c.fetchone()
+            if iso_row and iso_row[0]:
+                async with dice_engine_lock: _rollback_state()
+                return False, "🧘 Режим самоизоляции запрещает азартные игры и дуэли.", None
+    except Exception:
+        pass
     if await check_db_shadow_muted(challenger_id, board_id, db=db) or await check_user_is_muted(db, challenger_id, board_id):
         async with dice_engine_lock: _cancel_game()
         return False, "🔇 Создатель дуэли находится в муте. Игра отменена.", None
@@ -944,10 +965,17 @@ async def _evaluate_and_finish_round(
 
         score1, combo1, flavor1 = evaluate_roll_combo(r1)
         score2, combo2, flavor2 = evaluate_roll_combo(r2)
+        is_combo1 = len(set(r1)) == 1
+        is_combo2 = len(set(r2)) == 1
 
-        # Tie Breaker / Overtime check
+        # Tie Breaker / Overtime check (Dubles/Triples beat non-combo equal sums!)
         if score1 == score2:
-            if round_num < 3:
+            if is_combo1 != is_combo2:
+                winner_id = p1 if is_combo1 else p2
+                loser_id = p2 if is_combo1 else p1
+                finish_reason = "win"
+                game["combo_tiebreak"] = True
+            elif round_num < 3:
                 game["round"] += 1
                 next_round = game["round"]
                 game["current_turn"] = p1 if secrets.randbelow(2) == 0 else p2
@@ -1050,17 +1078,35 @@ async def _finish_dice_game(
 
     else:
         total_pot = bet * 2
-        win_payout = int(total_pot * (1.0 - DICE_RAKE_PERCENT))
-        rake = total_pot - win_payout
-        rake_label = f"🏛️ Сбор борды (5%): {rake:,} ₪ сожжено в Фонд Абу"
+        last_round = game.get("round", 1)
+        w_rolls = None
+        if winner_id == p1:
+            w_rolls = (game.get("p1_rolls") or {}).get(last_round)
+        elif winner_id == p2:
+            w_rolls = (game.get("p2_rolls") or {}).get(last_round)
+        is_six_jackpot = bool(reason == "win" and w_rolls and len(w_rolls) >= 2 and len(set(w_rolls)) == 1 and w_rolls[0] == 6)
+
+        if is_six_jackpot:
+            rake = 0
+            win_payout = total_pot
+            rake_label = "👑 <b>ДЖЕКПОТ ДУБЛЬ-6: Сбор борды 0%!</b>"
+        else:
+            win_payout = int(total_pot * (1.0 - DICE_RAKE_PERCENT))
+            rake = total_pot - win_payout
+            rake_label = f"🏛️ Сбор борды (5%): {rake:,} ₪ сожжено в Фонд Абу"
 
         async with db_lock:
             async with db_transaction(db):
                 if winner_id:
                     await add_user_global_balance(db, winner_id, board_id, win_payout)
-                    tx_desc = f'Выигрыш в Дайс-Дуэль #{game_id} (сбор борды 5%: -{rake:,} ₪)'
+                    tx_desc = (
+                        f'Выигрыш в Дайс-Дуэль #{game_id} (Джекпот 6+6: 0% сбора)'
+                        if is_six_jackpot
+                        else f'Выигрыш в Дайс-Дуэль #{game_id} (сбор борды 5%: -{rake:,} ₪)'
+                    )
                     await record_user_transaction(db, winner_id, win_payout, 'dice_duel', tx_desc)
-                await add_to_abu_fund(db, rake, donor_id=winner_id or 0, reason=f'Сбор борды с Дайс-Дуэли #{game_id}')
+                if rake > 0:
+                    await add_to_abu_fund(db, rake, donor_id=winner_id or 0, reason=f'Сбор борды с Дайс-Дуэли #{game_id}')
 
         game["outcome"] = "win"
         game["winner"] = winner_id
@@ -1097,7 +1143,7 @@ async def _finish_dice_game(
                     f"👑 <b>ПОБЕДА В ДАЙС-ДУЭЛИ #{game_id}!</b>\n\n"
                     f"👤 Соперник: <b>Анон [{loser_anon}]</b>\n"
                     f"💰 Твой чистый выигрыш: <b>+{win_payout:,} ₪</b> зачислен на баланс!\n"
-                    f"🏛️ Сбор борды (5%): {rake:,} ₪ сожжено в Фонд Абу"
+                    f"{rake_label}"
                 )
                 spawn_task(send_pvp_direct_notification(bot, winner_id, win_notify_text), name="pvp_notify_dice_win")
             if loser_id:
@@ -1182,7 +1228,8 @@ def format_dice_game_message(game: Dict[str, Any]) -> str:
             f"👤 <b>Создатель:</b> Анон <code>[{p1_anon}]</code>\n"
             f"🎯 <b>Кому:</b> {target_str}\n"
             f"💰 <b>Ставка:</b> <code>{bet:,} ₪</code> | <b>Банк:</b> <code>{bet*2:,} ₪</code>\n"
-            f"⏳ <b>Время на принятие:</b> <code>{rem}с</code>\n\n"
+            f"⏳ <b>Время на принятие:</b> <code>{rem}с</code>\n"
+            f"💡 <i>Дубли побеждают при ничьей, 6+6 = 0% комиссии!</i>\n\n"
             f"<i>Жми кнопку ниже или напиши <code>/dice accept</code> в ответ на это сообщение!</i>"
         )
 
@@ -1215,14 +1262,16 @@ def format_dice_game_message(game: Dict[str, Any]) -> str:
             w_anon = get_anon_id(w) if w else "???"
             payout = game.get("payout", 0)
             rake = game.get("rake", 0)
+            rake_line = game.get("rake_label") or f"🏛️ Сбор борды (5%): {rake:,} ₪ сожжено в Фонд Абу"
             footer = (
                 f"👑 <b>Победитель: Анон [{w_anon}]!</b> Забрал <code>+{payout:,} ₪</code>!\n"
-                f"🏛️ Сбор борды (5%): {rake:,} ₪ сожжено в Фонд Абу"
+                f"{rake_line}"
             )
     else:
         footer = (
             f"👉 <b>Сейчас бросает:</b> Анон <code>[{turn_anon}]</code>\n"
-            f"⏱️ <b>Таймер на бросок:</b> <code>{turn_rem}с</code>\n\n"
+            f"⏱️ <b>Таймер на бросок:</b> <code>{turn_rem}с</code>\n"
+            f"💡 <i>Дубли побеждают при ничьей, 6+6 = 0% комиссии!</i>\n\n"
             f"<i>Нажми кнопку «🎲 Бросить кости!» ниже, чтобы бросить кубики.</i>"
         )
 
@@ -1533,9 +1582,10 @@ async def dice_watchdog_step(bot=None):
                             user_active_dice_game.pop(uid, None)
                 continue
             if game["state"] in ("playing", "rolling"):
-                if now > game["turn_deadline_ts"]:
+                grace_sec = 10.0 if game["state"] == "rolling" else 0.0
+                if now > game["turn_deadline_ts"] + grace_sec:
                     expired_games.append(gid)
-                else:
+                elif game["state"] == "playing":
                     # Live countdown auto-update every 15 seconds (prevents Telegram flood rate limit)
                     last_tick = game.get("last_tick_ts", game["turn_deadline_ts"] - DICE_TURN_TIMEOUT_SEC)
                     if now - last_tick >= 15.0:
@@ -1799,7 +1849,7 @@ def register_dice_duel_handlers(dp: Any):
             default_bet = 100 if user_bal >= 100 else (50 if user_bal >= 50 else MIN_DICE_BET)
             lobby_kb = get_dice_lobby_keyboard(balance=int(user_bal), current_bet=default_bet, target_id=target_user_id or 0)
             target_str = f"🎯 <b>Цель:</b> Анон <code>[{get_anon_id(target_user_id)}]</code>\n" if target_user_id else ""
-            await message.answer(
+            sent_lobby = await message.answer(
                 f"🎲 <b>PvP КОСТИ / ДАЙС-ДУЭЛЬ НА ШЕКЕЛИ</b>\n\n"
                 f"💰 <b>Твой баланс:</b> <code>{int(user_bal):,} ₪</code>\n"
                 f"💰 <b>Ставка:</b> <code>{default_bet:,} ₪</code>\n"
@@ -1807,6 +1857,7 @@ def register_dice_duel_handlers(dp: Any):
                 f"Правила честной игры:\n"
                 f"• Бросаем 2d6 (или 3d6) на честном генераторе с визуалом костей (⚀ ⚁ ⚂ ⚃ ⚄ ⚅).\n"
                 f"• Побеждает тот, у кого сумма очков выше. При ничьей — переброс (до 3 раз), затем возврат 100% ставок.\n"
+                f"• 💡 <b>Дубли побеждают при ничьей, 6+6 = 0% комиссии!</b>\n"
                 f"• Победитель забирает 95% банка (5% сбор борды в Фонд Абу).\n"
                 f"• Ставка: от {MIN_DICE_BET:,} ₪ до {MAX_DICE_BET:,} ₪ (не более 50% баланса).\n\n"
                 f"<b>Команды:</b>\n"
@@ -1816,6 +1867,9 @@ def register_dice_duel_handlers(dp: Any):
                 reply_markup=lobby_kb,
                 parse_mode="HTML"
             )
+            if sent_lobby and hasattr(sent_lobby, "message_id") and hasattr(sent_lobby, "chat"):
+                from common.bot_helpers import track_menu_owner
+                track_menu_owner((sent_lobby.chat.id, sent_lobby.message_id), user_id)
             return
 
         ok, err_or_msg, game_id = await create_dice_challenge(
@@ -2019,6 +2073,21 @@ def register_dice_duel_handlers(dp: Any):
 
             # Atomically lock this roll by transitioning to rolling
             game["state"] = "rolling"
+            roll_board = game.get("board_id", "b")
+
+        try:
+            db = await get_pool()
+            from common.database import is_shadow_muted as check_db_shadow_muted
+            from common.bot_helpers import check_user_is_muted
+            if await check_db_shadow_muted(user_id, roll_board, db=db) or await check_user_is_muted(db, user_id, roll_board):
+                async with dice_engine_lock:
+                    g = active_dice_games.get(game_id)
+                    if g and g.get("state") == "rolling":
+                        g["state"] = "playing"
+                await safe_callback_answer(callback, "🔇 Замученным нельзя бросать кости!", show_alert=True)
+                return
+        except Exception:
+            pass
 
         # Visual roll animation frames (caption-aware for photo banners)
         msg_obj = callback.message if isinstance(callback.message, Message) else None
@@ -2137,18 +2206,28 @@ def register_dice_duel_handlers(dp: Any):
                 await safe_callback_answer(callback, "❌ Ты не участвовал в этой дуэли!", show_alert=True)
                 return
 
+            if old_game.get("rematch_in_flight"):
+                await safe_callback_answer(callback, "⏳ Реванш уже создаётся...", show_alert=False)
+                return
+            old_game["rematch_in_flight"] = True
+
             bet = old_game["bet"]
             num_dice = old_game.get("num_dice", 2)
             board_id = old_game["board_id"]
             other_player = old_game["player_2"] if user_id == old_game["player_1"] else old_game["player_1"]
 
-        ok, err_or_msg, new_game_id = await create_dice_challenge(
-            board_id=board_id,
-            challenger_id=user_id,
-            bet=bet,
-            target_id=other_player,
-            num_dice=num_dice
-        )
+        try:
+            ok, err_or_msg, new_game_id = await create_dice_challenge(
+                board_id=board_id,
+                challenger_id=user_id,
+                bet=bet,
+                target_id=other_player,
+                num_dice=num_dice
+            )
+        finally:
+            async with dice_engine_lock:
+                if game_id in active_dice_games:
+                    active_dice_games[game_id].pop("rematch_in_flight", None)
         if not ok:
             await safe_callback_answer(callback, _strip_html(err_or_msg), show_alert=True)
             return
@@ -2161,7 +2240,8 @@ def register_dice_duel_handlers(dp: Any):
             msg_text = format_dice_game_message(new_game)
             kb = get_dice_challenge_keyboard(new_game_id)
 
-        msg_obj = callback.message if isinstance(callback.message, Message) else None
+        raw_msg = getattr(callback, "message", None)
+        msg_obj = raw_msg if (raw_msg is not None and not isinstance(raw_msg, InaccessibleMessage) and callable(getattr(raw_msg, "answer", None))) else None
         if not msg_obj:
             return
         try:
@@ -2191,6 +2271,10 @@ def register_dice_duel_handlers(dp: Any):
 
     @dp.callback_query(F.data.startswith("dice_lobby_bet:"))
     async def cb_dice_lobby_bet(callback: CallbackQuery):
+        from common.bot_helpers import check_menu_owner
+        if not check_menu_owner(callback):
+            await safe_callback_answer(callback, "⛔ Это чужое меню костей! Открой своё через /dice", show_alert=True)
+            return
         # Format: dice_lobby_bet:<bet>:<target_id>
         parts = (callback.data or "").split(":")
         bet = int(parts[1]) if len(parts) > 1 and _is_ascii_digits(parts[1]) else 100
@@ -2213,6 +2297,7 @@ def register_dice_duel_handlers(dp: Any):
                     f"💳 <b>Твой баланс:</b> <code>{int(user_bal):,} ₪</code>\n"
                     f"💰 <b>Ставка:</b> <code>{bet:,} ₪</code>\n"
                     f"{target_str}\n"
+                    f"💡 <i>Дубли побеждают при ничьей, 6+6 = 0% комиссии!</i>\n"
                     f"Выбери ставку и режим броска:"
                 )
                 if getattr(msg_obj, "photo", None):
@@ -2225,6 +2310,10 @@ def register_dice_duel_handlers(dp: Any):
 
     @dp.callback_query(F.data.startswith("dice_create_fast:"))
     async def cb_dice_create_fast(callback: CallbackQuery, board_id: str | None = None):
+        from common.bot_helpers import check_menu_owner
+        if not check_menu_owner(callback):
+            await safe_callback_answer(callback, "⛔ Это чужое меню костей! Открой своё через /dice", show_alert=True)
+            return
         # Format: dice_create_fast:<mode>:<bet>:<target_id>
         parts = (callback.data or "").split(":")
         mode_str = parts[1] if len(parts) > 1 else "2d6"
@@ -2253,7 +2342,8 @@ def register_dice_duel_handlers(dp: Any):
             msg_text = format_dice_game_message(game)
             kb = get_dice_challenge_keyboard(game_id)
 
-        msg_obj = callback.message if isinstance(callback.message, Message) else None
+        raw_msg = getattr(callback, "message", None)
+        msg_obj = raw_msg if (raw_msg is not None and not isinstance(raw_msg, InaccessibleMessage) and callable(getattr(raw_msg, "answer", None))) else None
         if not msg_obj:
             return
         try:
@@ -2322,6 +2412,7 @@ async def cb_menu_duel_alias(callback: CallbackQuery):
             f"🎲 <b>PvP КОСТИ / ДАЙС-ДУЭЛЬ НА ШЕКЕЛИ</b>\n\n"
             f"💳 <b>Твой баланс:</b> <code>{int(bal):,} ₪</code>\n"
             f"💰 <b>Ставка:</b> <code>100 ₪</code>\n\n"
+            f"💡 <i>Дубли побеждают при ничьей, 6+6 = 0% комиссии!</i>\n"
             f"Выбери ставку и режим броска:",
             reply_markup=kb_lobby,
             parse_mode="HTML"

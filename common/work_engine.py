@@ -5,10 +5,11 @@ Combines the authentic 9 imageboard career tiers with 100+ authentic chan phrase
 RPG wardrobe gear buffs, set bonuses, milestone achievements, and random item/lootbox drops.
 """
 
+import math
 import time
 import random
 import re
-from typing import Dict, Any, Tuple, Optional
+from typing import Dict, Any, Tuple, Optional, List, Set
 import threading
 
 _WORK_ENGINE_LOCK = threading.RLock()
@@ -16,6 +17,54 @@ _GLOBAL_JOB_TIMERS: Dict[Tuple[int, str], int] = {}
 
 MAX_COMBINED_MULTIPLIER: float = 2.25
 MAX_SHIFT_REWARD_CAP: int = 45000
+
+_CROWN_ELIGIBLE_JOBS = frozenset([
+    "courier", "deputy", "scam", "escort_sugar", "abu_consigliere",
+    "shadow_oligarch", "cam_model", "deep_state_operator",
+    "cheburnet_leviathan", "zog_chairman", "dvach_creator",
+])
+_INTEL_ELIGIBLE_JOBS = frozenset([
+    "captcha", "it_freelance", "spy", "crypto_wiper", "crypto_cartel",
+    "propaganda_troll", "matrix_architect", "mod_b",
+    "deep_state_operator", "cheburnet_leviathan", "zog_chairman", "dvach_creator",
+])
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, (int, float)):
+        num = float(val)
+        return default if (math.isnan(num) or math.isinf(num)) else num
+    if isinstance(val, str):
+        try:
+            num = float(val.strip())
+            return default if (math.isnan(num) or math.isinf(num)) else num
+        except (ValueError, TypeError):
+            return default
+    return default
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, int):
+        return val
+    num = _safe_float(val, default=float(default))
+    try:
+        return int(num)
+    except (ValueError, TypeError, OverflowError):
+        return default
+
+
+def _safe_bool(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes", "on")
+    if isinstance(val, (int, float)):
+        return math.isfinite(val) and val != 0
+    return bool(val)
 
 
 class JobResult(tuple):
@@ -45,7 +94,7 @@ class JobResult(tuple):
         instance.achievement = achievement
         instance.achievements = achievements or ([achievement] if achievement else [])
         instance.ach_bonus = sum(
-            max(0, int(a.get("reward_cash", 0)))
+            max(0, _safe_int(a.get("reward_cash", 0)))
             for a in instance.achievements
             if isinstance(a, dict)
         )
@@ -1761,15 +1810,23 @@ def is_night_shift_active(current_time: Optional[int] = None) -> bool:
     Checks if Night Shift bonus (x1.5 payout) is active.
     Night hours: 00:00 to 07:00 Moscow Time (MSK = UTC+3), i.e. 21:00 to 04:00 UTC.
     """
-    ts = current_time if current_time is not None else int(time.time())
+    if current_time is None or isinstance(current_time, bool):
+        ts = int(time.time())
+    else:
+        ts = _safe_int(current_time, default=int(time.time()))
     msk_hour = ((ts + 3 * 3600) % 86400) // 3600
     return 0 <= msk_hour < 7
 
 
 def format_fatigue_recovery_time(seconds: int | float) -> str:
     """Форматирует секунды восстановления усталости в понятное человеку время."""
+    if isinstance(seconds, bool):
+        return "0 сек."
     try:
-        sec = max(0, int(round(float(seconds))))
+        val = float(seconds)
+        if not math.isfinite(val):
+            return "0 сек."
+        sec = max(0, int(round(val)))
     except (ValueError, TypeError, OverflowError):
         return "0 сек."
     if sec <= 0:
@@ -1795,6 +1852,73 @@ def format_fatigue_recovery_time(seconds: int | float) -> str:
     return f"{h} ч."
 
 
+def _clean_recent_shifts(
+    recent_shifts: Any,
+    now_ts: float,
+    default_job_id: Optional[str] = None,
+) -> Tuple[Dict[str, List[float]], List[float]]:
+    """
+    Normalizes rolling 24h recent_shifts into ({job_id: [valid_ts, ...]}, flat_valid_ts),
+    filtering out bools, NaN/Inf, future timestamps, and entries >= 86400s old.
+    """
+    cleaned: Dict[str, List[float]] = {}
+    all_valid: List[float] = []
+
+    def _valid_ts(raw_ts: Any) -> Optional[float]:
+        if raw_ts is None or isinstance(raw_ts, bool):
+            return None
+        if isinstance(raw_ts, (int, float)):
+            v = float(raw_ts)
+        elif isinstance(raw_ts, str):
+            try:
+                v = float(raw_ts.strip())
+            except (ValueError, TypeError):
+                return None
+        else:
+            return None
+        if not math.isfinite(v):
+            return None
+        if 0 <= (now_ts - v) < 86400:
+            return v
+        return None
+
+    if isinstance(recent_shifts, dict):
+        for jid, timestamps in recent_shifts.items():
+            if not isinstance(jid, str):
+                continue
+            bucket: List[float] = []
+            if isinstance(timestamps, list):
+                for ts in timestamps:
+                    v = _valid_ts(ts)
+                    if v is not None:
+                        bucket.append(v)
+            else:
+                v = _valid_ts(timestamps)
+                if v is not None:
+                    bucket.append(v)
+            if bucket:
+                cleaned[jid] = bucket
+                all_valid.extend(bucket)
+    elif isinstance(recent_shifts, list):
+        bucket = []
+        for ts in recent_shifts:
+            v = _valid_ts(ts)
+            if v is not None:
+                bucket.append(v)
+        if bucket:
+            if default_job_id:
+                cleaned[default_job_id] = bucket
+            all_valid.extend(bucket)
+    elif isinstance(recent_shifts, (int, float)) and not isinstance(recent_shifts, bool):
+        v = _valid_ts(recent_shifts)
+        if v is not None:
+            if default_job_id:
+                cleaned[default_job_id] = [v]
+            all_valid.append(v)
+
+    return cleaned, all_valid
+
+
 def get_user_daily_fatigue_info(recent_shifts: Any, now: Optional[float] = None) -> Dict[str, Any]:
     """
     Returns daily fatigue metrics for the rolling 24-hour window across all vacancies.
@@ -1808,39 +1932,12 @@ def get_user_daily_fatigue_info(recent_shifts: Any, now: Optional[float] = None)
             'recovery_text': human_readable_recovery_time
         }
     """
-    if now is None:
-        now = time.time()
+    if now is None or isinstance(now, bool):
+        now_val = time.time()
+    else:
+        now_val = _safe_float(now, default=time.time())
 
-    all_valid = []
-
-    def _extract_valid_ts(ts):
-        if isinstance(ts, (int, float)):
-            if 0 <= (now - ts) < 86400:
-                all_valid.append(ts)
-                return True
-        elif isinstance(ts, str):
-            try:
-                v = float(ts)
-                if 0 <= (now - v) < 86400:
-                    all_valid.append(v)
-                    return True
-            except (ValueError, TypeError):
-                pass
-        return False
-
-    if isinstance(recent_shifts, dict):
-        for jid, timestamps in recent_shifts.items():
-            if isinstance(timestamps, list):
-                for ts in timestamps:
-                    _extract_valid_ts(ts)
-            else:
-                _extract_valid_ts(timestamps)
-    elif isinstance(recent_shifts, list):
-        for ts in recent_shifts:
-            _extract_valid_ts(ts)
-    elif isinstance(recent_shifts, (int, float)):
-        _extract_valid_ts(recent_shifts)
-
+    _, all_valid = _clean_recent_shifts(recent_shifts, now_val)
     total_shifts_today = len(all_valid)
 
     if total_shifts_today <= 3:
@@ -1868,7 +1965,7 @@ def get_user_daily_fatigue_info(recent_shifts: Any, now: Optional[float] = None)
     recovery_text = ""
     if all_valid and total_shifts_today > 3:
         oldest_ts = min(all_valid)
-        recovery_sec = max(0, int(oldest_ts + 86400 - now))
+        recovery_sec = max(0, int(oldest_ts + 86400 - now_val))
         if recovery_sec > 0:
             recovery_text = f"через {format_fatigue_recovery_time(recovery_sec)}"
 
@@ -1887,13 +1984,222 @@ def format_fatigue_badge(fatigue_info: Dict[str, Any]) -> str:
     Formats player-visible fatigue badge:
     `⚡ Смена за сутки: N | Эффективность: P%` (with recovery info when < 100%).
     """
-    shifts = fatigue_info.get("shifts_today", 0)
-    eff = fatigue_info.get("efficiency_pct", 100)
-    rec = fatigue_info.get("recovery_text", "")
+    if not isinstance(fatigue_info, dict):
+        fatigue_info = {}
+    shifts = max(0, _safe_int(fatigue_info.get("shifts_today", 0)))
+    eff = max(0, min(100, _safe_int(fatigue_info.get("efficiency_pct", 100), 100)))
+    rec = str(fatigue_info.get("recovery_text", "") or "")
     if eff < 100:
         rec_suffix = f" • спад {rec}" if rec else ""
         return f"⚡ Смена за сутки: {shifts} | Эффективность: {eff}% (усталость -{100 - eff}%{rec_suffix})"
     return f"⚡ Смена за сутки: {shifts} | Эффективность: {eff}%"
+
+
+def _resolve_work_gear_state(
+    current_items: Dict[str, Any],
+    job_id: str,
+    now: int,
+) -> Dict[str, Any]:
+    """
+    Unified SSOT resolver for work buffs, cooldown discounts, fine immunity, and drop rates.
+    Integrates wardrobe_engine helpers (`get_wardrobe_total_stats`, `get_equipped_gear`,
+    `get_active_set_bonuses`, `get_active_set_bonus`, `is_wardrobe_item_broken`) while
+    honoring durability/TTL checks and preserving legacy unit-test dicts without `_expires`.
+    """
+    try:
+        from wardrobe_engine import (
+            get_wardrobe_total_stats,
+            get_equipped_gear,
+            get_active_set_bonuses,
+            get_active_set_bonus,
+            is_wardrobe_item_broken,
+        )
+        w_stats = get_wardrobe_total_stats(current_items, current_time=now) or {}
+        equipped = get_equipped_gear(current_items, current_time=now) or {}
+        active_sets_list = list(get_active_set_bonuses(current_items, current_time=now) or [])
+        primary_mocked = get_active_set_bonus(current_items)
+        if isinstance(primary_mocked, dict) and primary_mocked.get("id"):
+            if all(s.get("id") != primary_mocked.get("id") for s in active_sets_list):
+                active_sets_list.insert(0, primary_mocked)
+    except Exception:
+        w_stats = {}
+        equipped = {}
+        active_sets_list = []
+        is_wardrobe_item_broken = None
+
+    def _item_broken(item_id: str) -> bool:
+        if is_wardrobe_item_broken is not None:
+            try:
+                return bool(is_wardrobe_item_broken(current_items, item_id))
+            except Exception:
+                pass
+        if _safe_bool(current_items.get(f"{item_id}_broken")):
+            return True
+        dur = current_items.get(f"{item_id}_durability")
+        if dur is not None and _safe_float(dur, default=100.0) <= 0.0:
+            return True
+        return False
+
+    def resolve_slot(slot: str) -> Optional[str]:
+        eq_item = equipped.get(slot)
+        if isinstance(eq_item, dict) and eq_item.get("id"):
+            if eq_item.get("is_broken") or eq_item.get("broken"):
+                return None
+            return str(eq_item["id"])
+        raw = current_items.get(f"equipped_{slot}")
+        if raw and isinstance(raw, str):
+            if _item_broken(raw):
+                return None
+            if _safe_bool(current_items.get(f"{raw}_is_permanent")):
+                return raw
+            exp_key = f"{raw}_expires"
+            if exp_key in current_items:
+                exp_val = current_items.get(exp_key)
+                if exp_val is None or isinstance(exp_val, bool):
+                    return None
+                exp_f = _safe_float(exp_val, default=0.0)
+                return raw if exp_f > now else None
+            # Legacy compatibility: dicts without _expires key remain usable unless explicitly expired/broken
+            return raw
+        return None
+
+    head = resolve_slot("head")
+    torso = resolve_slot("torso")
+    face = resolve_slot("face")
+    feet = resolve_slot("feet")
+
+    active_set_ids: Set[str] = {
+        str(s["id"]) for s in active_sets_list if isinstance(s, dict) and s.get("id")
+    }
+
+    # 1. Cooldown discount (SSOT + legacy fallback)
+    cd_mult = _safe_float(w_stats.get("cooldown_mult"), default=1.0)
+    if cd_mult <= 0.0 or cd_mult > 1.0:
+        cd_mult = 1.0
+    if feet == "feet_golden_sneakers":
+        cd_mult = min(cd_mult, 0.70)
+    elif feet == "feet_slippers":
+        cd_mult = min(cd_mult, 0.80)
+
+    if cd_mult <= 0.70 + 1e-6:
+        cd_note = " <i>(скидка 30% от золотых тяг)</i>"
+    elif cd_mult < 1.0:
+        cd_note = " <i>(скидка 20% от тапок)</i>"
+    else:
+        cd_note = ""
+
+    # 2. Salary & tips multipliers (preventing Wasserman double-stacking and keeping job eligibility)
+    salary_mult = 1.0
+    buff_notes: List[str] = []
+    dossier_synergies: List[str] = []
+
+    has_wasserman_set = bool({"set_wasserman", "set_onotole"} & active_set_ids)
+    if has_wasserman_set:
+        salary_mult += 0.40
+        buff_notes.append("🦺 Сет Онотоле: +40% ЗП")
+        dossier_synergies.append("🦺 Сет Онотоле (+40%)")
+    else:
+        if torso == "body_wasserman":
+            salary_mult += 0.25
+            buff_notes.append("🦺 Жилетка Вассермана: +25% ЗП")
+            dossier_synergies.append("🦺 Жилетка (+25%)")
+        if face == "face_wasserman_glasses" and job_id in _INTEL_ELIGIBLE_JOBS:
+            salary_mult += 0.15
+            buff_notes.append("👓 Очки Интеллекта: +15% ЗП")
+            dossier_synergies.append("👓 Очки (+15%)")
+
+    if head == "hat_golden_crown":
+        salary_mult += 0.30
+        buff_notes.append("👑👑 Золотая Корона: +30% чаевых")
+        dossier_synergies.append("👑👑 Золотая Корона (+30%)")
+    elif head == "hat_crown" and job_id in _CROWN_ELIGIBLE_JOBS:
+        salary_mult += 0.20
+        buff_notes.append("👑 Корона: +20% чаевых")
+        dossier_synergies.append("👑 Корона (+20%)")
+
+    if {"set_gop_skuf", "set_skuf"} & active_set_ids:
+        salary_mult += 0.35
+        buff_notes.append("🍺 Сет Сыча: +35% получки")
+        dossier_synergies.append("🍺 Сет Сыча (+35%)")
+    if "set_neo" in active_set_ids:
+        salary_mult += 0.25
+        buff_notes.append("😎 Сет Нео: +25% ЗП")
+        dossier_synergies.append("😎 Сет Нео (+25%)")
+    if "set_oligarch" in active_set_ids:
+        salary_mult += 0.30
+        buff_notes.append("👑👑 Сет Олигарха: +30% ЗП")
+        dossier_synergies.append("👑👑 Сет Олигарха (+30%)")
+
+    # Forward-compatibility for any future SET_BONUSES entry specifying salary_mult > 1.0
+    known_sal_sets = {"set_wasserman", "set_onotole", "set_gop_skuf", "set_skuf", "set_neo", "set_oligarch"}
+    for s in active_sets_list:
+        if not isinstance(s, dict):
+            continue
+        sid = str(s.get("id", ""))
+        if sid in known_sal_sets:
+            continue
+        s_mult = _safe_float(s.get("salary_mult"), default=1.0)
+        if s_mult > 1.0:
+            add_bonus = round(s_mult - 1.0, 4)
+            pct = int(round(add_bonus * 100))
+            s_name = str(s.get("name", sid))
+            salary_mult += add_bonus
+            buff_notes.append(f"{s_name}: +{pct}% ЗП")
+            dossier_synergies.append(f"{s_name} (+{pct}%)")
+
+    # 3. Work fine immunity (hat_helmet, set_riot_police/set_omon, body_cyber_suit)
+    has_riot_set = bool({"set_riot_police", "set_omon"} & active_set_ids)
+    has_fine_immunity = bool(
+        w_stats.get("work_fine_immunity")
+        or has_riot_set
+        or head == "hat_helmet"
+        or torso == "body_cyber_suit"
+    )
+    if head == "hat_helmet":
+        fine_note = "🪖 Шлем ОМОНа: 0% штрафов"
+        dossier_fine_label = "🪖 Шлема ОМОНа"
+    elif has_riot_set:
+        fine_note = "🪖 Спецназ: 0% штрафов"
+        dossier_fine_label = "🪖 Сета ОМОНа"
+    elif torso == "body_cyber_suit":
+        fine_note = "🦾 Кибер-Костюм: 0% штрафов"
+        dossier_fine_label = "🦾 Кибер-Костюма"
+    else:
+        fine_note = ""
+        dossier_fine_label = ""
+
+    # 4. Drop multipliers & hat_bag flat lootbox chance
+    drop_rate_mult = _safe_float(w_stats.get("lootbox_drop_mult"), default=1.0)
+    if drop_rate_mult < 1.0:
+        drop_rate_mult = 1.0
+    if {"set_anime", "set_anime_hikka"} & active_set_ids:
+        drop_rate_mult = max(drop_rate_mult, 2.0)
+    if head == "hat_bag":
+        drop_rate_mult *= 1.5
+    if torso == "body_tracksuit":
+        drop_rate_mult *= 2.0
+    bag_flat_chance = max(
+        _safe_float(w_stats.get("lootbox_flat_chance"), default=0.0),
+        0.08 if head == "hat_bag" else 0.0,
+    )
+
+    return {
+        "head": head,
+        "torso": torso,
+        "face": face,
+        "feet": feet,
+        "active_set_ids": active_set_ids,
+        "cooldown_mult": cd_mult,
+        "cooldown_note": cd_note,
+        "salary_mult": salary_mult,
+        "buff_notes": buff_notes,
+        "dossier_synergies": dossier_synergies,
+        "has_fine_immunity": has_fine_immunity,
+        "fine_note": fine_note,
+        "dossier_fine_label": dossier_fine_label,
+        "drop_rate_mult": drop_rate_mult,
+        "bag_flat_chance": bag_flat_chance,
+    }
 
 
 def format_vacancy_dossier(
@@ -1906,48 +2212,37 @@ def format_vacancy_dossier(
     - Название, тир и описание.
     - Стаж и статус доступности (сколько смен не хватает).
     - Диапазон зарплаты (с учетом текущего шмота и ночного тарифа).
-    - Время кулдауна (с учетом тапок).
-    - Риск и сумма штрафа при провале (с учетом защиты шлема/сета).
-    - Выпадение лута (название предмета и процент дропа).
+    - Время кулдауна (с учетом тапок / золотых тяг).
+    - Риск и сумма штрафа при провале (с учетом защиты шлема/кибер-костюма/сета).
+    - Выпадение лута (название предмета и процент дропа с учетом баффов).
     - Рекомендуемый шмот / синергии.
     """
     if job_id not in WORK_VACANCIES:
         return "❌ Вакансия не найдена."
 
     job = WORK_VACANCIES[job_id]
-    items = current_items or {}
+    items = current_items if isinstance(current_items, dict) else {}
 
     title = job.get("title", job_id)
     tier = job.get("tier", "Работа")
     desc = job.get("desc", "")
 
-    req_shifts = job.get("required_shifts", 0)
-    user_shifts = max(0, int(user_shifts or items.get("work_shifts", 0)))
+    req_shifts = max(0, _safe_int(job.get("required_shifts", 0)))
+    raw_shifts = user_shifts if user_shifts else items.get("work_shifts", items.get("shifts_done", 0))
+    user_shifts = max(0, _safe_int(raw_shifts))
     if user_shifts >= req_shifts:
         lock_status = "✅ <b>Доступно для работы</b>"
     else:
         left_shifts = req_shifts - user_shifts
         lock_status = f"🔒 <b>Заблокировано</b> (требуется {req_shifts} смен, у тебя {user_shifts}, осталось {left_shifts})"
 
-    r_min, r_max = job.get("reward_range", (0, 0))
-    gear_mult = 1.0
-    active_synergies = []
-    equipped_feet = items.get("equipped_feet")
-    equipped_torso = items.get("equipped_torso")
-    equipped_head = items.get("equipped_head")
-    equipped_face = items.get("equipped_face")
-
-    if equipped_torso == "body_wasserman":
-        gear_mult += 0.25
-        active_synergies.append("🦺 Жилетка (+25%)")
-    if equipped_head == "hat_crown" and job_id in ["courier", "deputy", "scam", "escort_sugar", "abu_consigliere", "shadow_oligarch", "cam_model", "deep_state_operator", "cheburnet_leviathan", "zog_chairman", "dvach_creator"]:
-        gear_mult += 0.20
-        active_synergies.append("👑 Корона (+20%)")
-    if equipped_face == "face_wasserman_glasses" and job_id in ["captcha", "it_freelance", "spy", "crypto_wiper", "crypto_cartel", "propaganda_troll", "matrix_architect", "mod_b", "deep_state_operator", "cheburnet_leviathan", "zog_chairman", "dvach_creator"]:
-        gear_mult += 0.15
-        active_synergies.append("👓 Очки (+15%)")
-
     now = int(time.time())
+    gear = _resolve_work_gear_state(items, job_id, now)
+
+    r_min, r_max = job.get("reward_range", (0, 0))
+    gear_mult = gear["salary_mult"]
+    active_synergies = list(gear["dossier_synergies"])
+
     if is_night_shift_active(now):
         gear_mult *= 1.5
         active_synergies.append("🌙 Ночь x1.5")
@@ -1961,54 +2256,54 @@ def format_vacancy_dossier(
     else:
         reward_txt = f"<b>{r_min:,} — {r_max:,} ₪</b>"
 
-    base_cd = job.get("cooldown_sec", 60)
-    if equipped_feet == "feet_slippers":
-        eff_cd = int(base_cd * 0.8)
-        cd_note = " <i>(скидка 20% от тапок)</i>"
-    else:
-        eff_cd = base_cd
-        cd_note = ""
-    cd_txt = format_fatigue_recovery_time(eff_cd) + cd_note
+    base_cd = max(1, _safe_int(job.get("cooldown_sec", 60), 60))
+    eff_cd = max(1, int(base_cd * gear["cooldown_mult"]))
+    cd_txt = format_fatigue_recovery_time(eff_cd) + gear["cooldown_note"]
 
-    risk_pct = float(job.get("risk_pct", 0.0)) * 100.0
-    penalty = job.get("penalty", 0)
-    has_fine_immunity = (equipped_head == "hat_helmet")
-    if has_fine_immunity:
-        risk_txt = "0% <i>(иммунитет от 🪖 Шлема ОМОНа)</i>"
+    risk_pct = max(0.0, _safe_float(job.get("risk_pct", 0.0))) * 100.0
+    penalty = max(0, _safe_int(job.get("penalty", 0)))
+    if gear["has_fine_immunity"]:
+        risk_txt = f"0% <i>(иммунитет от {gear['dossier_fine_label']})</i>"
     elif risk_pct <= 0:
         risk_txt = "0% (без риска)"
     else:
         risk_txt = f"{risk_pct:.0f}% (штраф при провале: -{penalty:,.0f} ₪)"
 
     drop_item = job.get("item_drop")
-    drop_chance = float(job.get("item_drop_chance", 0.0)) * 100.0
+    drop_chance = max(0.0, _safe_float(job.get("item_drop_chance", 0.0))) * 100.0 * gear["drop_rate_mult"]
+    drop_names = {
+        "trash_lootbox": "🗑️ Мусорный Лутбокс",
+        "gold_safe": "👑 Золотой Сейф",
+        "whale_safe": "🐋 Сейф Олигарха",
+        "janitor_broom": "🧹 Метла Дворника",
+        "knife_gun": "🔪 Заточка",
+        "shield_gun": "🔰 Зеркальный Щит",
+        "shield": "🔰 Зеркальный Щит",
+        "schizopill": "💊 Шизо-Таблетка",
+        "pepperspray": "🧯 Перцовый баллончик",
+        "megaphone": "📢 Мегафон",
+        "partyvan": "🚔 Пативэн-Ган",
+    }
     if drop_item and drop_chance > 0:
-        drop_names = {
-            "trash_lootbox": "🗑️ Мусорный Лутбокс",
-            "gold_safe": "👑 Золотой Сейф",
-            "whale_safe": "🐋 Сейф Олигарха",
-            "janitor_broom": "🧹 Метла Дворника",
-            "knife_gun": "🔪 Заточка",
-            "shield_gun": "🔰 Зеркальный Щит",
-            "shield": "🔰 Зеркальный Щит",
-            "schizopill": "💊 Шизо-Таблетка",
-            "pepperspray": "🧯 Перцовый баллончик",
-            "megaphone": "📢 Мегафон",
-            "partyvan": "🚔 Пативэн-Ган",
-        }
         item_label = drop_names.get(drop_item, f"📦 {drop_item}")
-        drop_txt = f"{item_label} (шанс: {drop_chance:.1f}%)"
+        drop_txt = f"{item_label} (шанс: {min(100.0, drop_chance):.1f}%)"
+        if gear["bag_flat_chance"] > 0 and drop_item != "trash_lootbox":
+            drop_txt += f" + 🗑️ Мусорный Лутбокс ({gear['bag_flat_chance']*100:.0f}%)"
+    elif gear["bag_flat_chance"] > 0:
+        drop_txt = f"🗑️ Мусорный Лутбокс (шанс: {gear['bag_flat_chance']*100:.0f}% от Пакета)"
     else:
         drop_txt = "нет"
 
     recs = []
-    if job.get("penalty", 0) > 0:
-        recs.append("🪖 Шлем ОМОНа (0% штрафов)")
+    if penalty > 0:
+        recs.append("🪖 Шлем ОМОНа / 🦾 Кибер-Костюм (0% штрафов)")
     if base_cd >= 1800:
-        recs.append("👟 Тапки Сыча (-20% к кулдауну)")
-    if job_id in ["courier", "deputy", "scam", "escort_sugar", "abu_consigliere", "shadow_oligarch", "cam_model", "deep_state_operator", "cheburnet_leviathan", "zog_chairman", "dvach_creator"]:
-        recs.append("👑 Корона (+20% чаевых)")
-    if job_id in ["captcha", "it_freelance", "spy", "crypto_wiper", "crypto_cartel", "propaganda_troll", "matrix_architect", "mod_b", "deep_state_operator", "cheburnet_leviathan", "zog_chairman", "dvach_creator"]:
+        recs.append("👟 Золотые Тяги (-30% КД) / Тапки (-20% КД)")
+    if job_id in _CROWN_ELIGIBLE_JOBS:
+        recs.append("👑 Корона (+20%) / 👑👑 Золотая Корона (+30%)")
+    else:
+        recs.append("👑👑 Золотая Корона (+30% чаевых)")
+    if job_id in _INTEL_ELIGIBLE_JOBS:
         recs.append("👓 Очки Вассермана (+15% ЗП)")
     recs.append("🦺 Жилетка Вассермана (+25% ЗП)")
 
@@ -2033,10 +2328,11 @@ def format_all_vacancies_summary(user_shifts: int = 0) -> str:
     """
     Возвращает краткий обзор всех доступных и заблокированных профессий с требованиями.
     """
+    safe_shifts = max(0, _safe_int(user_shifts))
     lines = ["📋 <b>СПИСОК ВСЕХ ПРОФЕССИЙ И ТРЕБОВАНИЙ:</b>\n"]
     for jid, job in WORK_VACANCIES.items():
-        req = job.get("required_shifts", 0)
-        status_icon = "✅" if user_shifts >= req else "🔒"
+        req = max(0, _safe_int(job.get("required_shifts", 0)))
+        status_icon = "✅" if safe_shifts >= req else "🔒"
         r_min, r_max = job.get("reward_range", (0, 0))
         lines.append(
             f"{status_icon} <b>{job['title']}</b>\n"
@@ -2058,7 +2354,7 @@ def execute_job_action(
     if not isinstance(current_items, dict):
         return JobResult(False, 0, "❌ Ошибка данных инвентаря.", None)
 
-    if job_id not in WORK_VACANCIES:
+    if not isinstance(job_id, str) or job_id not in WORK_VACANCIES:
         return JobResult(False, 0, "❌ Неизвестная вакансия.", None)
 
     with _WORK_ENGINE_LOCK:
@@ -2067,35 +2363,47 @@ def execute_job_action(
 
         # Energy & Health checks: prevent silent hangs or invalid shifts when depleted
         if "energy" in current_items:
-            try:
-                cur_energy = float(current_items["energy"])
-                if cur_energy <= 0:
-                    return JobResult(
-                        False, 0,
-                        "⚡ У тебя закончилась энергия (0⚡)! Хлебни Flash Ultra (/work overtime) или откисни на диване (/rest), пока не сдох у станка.",
-                        None
-                    )
-            except (ValueError, TypeError):
-                pass
+            raw_energy = current_items["energy"]
+            if raw_energy is False:
+                cur_energy = 0.0
+            elif isinstance(raw_energy, bool):
+                cur_energy = 1.0
+            else:
+                cur_energy = _safe_float(raw_energy, default=1.0)
+            if cur_energy <= 0:
+                return JobResult(
+                    False, 0,
+                    "⚡ У тебя закончилась энергия (0⚡)! Хлебни Flash Ultra (/work overtime) или откисни на диване (/rest), пока не сдох у станка.",
+                    None
+                )
 
         if "health" in current_items:
-            try:
-                cur_health = float(current_items["health"])
-                if cur_health <= 0:
-                    return JobResult(
-                        False, 0,
-                        "❤️ Твое здоровье на нуле (0 HP)! Куда ты лезешь к станку полудохлый? Вколи аминазин (/cure) или отлежись на диване (/rest)!",
-                        None
-                    )
-            except (ValueError, TypeError):
-                pass
+            raw_health = current_items["health"]
+            if raw_health is False:
+                cur_health = 0.0
+            elif isinstance(raw_health, bool):
+                cur_health = 1.0
+            else:
+                cur_health = _safe_float(raw_health, default=1.0)
+            if cur_health <= 0:
+                return JobResult(
+                    False, 0,
+                    "❤️ Твое здоровье на нуле (0 HP)! Куда ты лезешь к станку полудохлый? Вколи аминазин (/cure) или отлежись на диване (/rest)!",
+                    None
+                )
 
-        # Resolve user_id if passed or stored inside current_items
-        effective_uid = user_id
+        # Resolve user_id safely (rejecting bool / NaN / Inf)
+        effective_uid: Optional[int] = None
+        if user_id is not None and not isinstance(user_id, bool):
+            parsed_uid = _safe_int(user_id, default=-1)
+            if parsed_uid >= 0:
+                effective_uid = parsed_uid
         if effective_uid is None:
-            raw_uid = current_items.get("user_id") or current_items.get("uid")
-            if isinstance(raw_uid, (int, float)):
-                effective_uid = int(raw_uid)
+            raw_uid = current_items.get("user_id") if current_items.get("user_id") is not None else current_items.get("uid")
+            if raw_uid is not None and not isinstance(raw_uid, bool):
+                parsed_uid = _safe_int(raw_uid, default=-1)
+                if parsed_uid >= 0:
+                    effective_uid = parsed_uid
 
         # Ensure work_cooldowns is a valid dict
         work_timers = current_items.get("work_cooldowns")
@@ -2104,79 +2412,46 @@ def execute_job_action(
             current_items["work_cooldowns"] = work_timers
 
         # Synchronize with shared_state and global timer registry to prevent multi-board/parallel dupes
+        shared_cds: Dict[str, Any] = {}
+        set_user_work_cooldown_fn = None
         shared_ts = 0
+        force_cd_reset = False
         if effective_uid is not None:
             try:
-                from shared_state import get_user_work_cooldowns
+                from shared_state import get_user_work_cooldowns, set_user_work_cooldown as _set_uwc
+                set_user_work_cooldown_fn = _set_uwc
                 u_cds = get_user_work_cooldowns(effective_uid)
-                if job_id in u_cds:
-                    if u_cds[job_id] <= 0:
-                        shared_ts = 0
-                        work_timers[job_id] = 0
-                    else:
-                        shared_ts = u_cds[job_id]
+                if isinstance(u_cds, dict):
+                    shared_cds = u_cds
+                    if job_id in shared_cds:
+                        scd_val = _safe_int(shared_cds[job_id], default=0)
+                        if scd_val <= 0:
+                            shared_ts = 0
+                            work_timers[job_id] = 0
+                            _GLOBAL_JOB_TIMERS.pop((effective_uid, job_id), None)
+                            force_cd_reset = True
+                        else:
+                            shared_ts = scd_val
             except Exception:
                 shared_ts = 0
-            mem_ts = _GLOBAL_JOB_TIMERS.get((effective_uid, job_id), 0)
-            shared_ts = max(shared_ts, mem_ts)
+            if not force_cd_reset:
+                mem_ts = max(0, _safe_int(_GLOBAL_JOB_TIMERS.get((effective_uid, job_id), 0)))
+                shared_ts = max(shared_ts, mem_ts)
 
-        try:
-            local_ts = int(work_timers.get(job_id, 0))
-        except (ValueError, TypeError):
-            local_ts = 0
-
-        if effective_uid is not None:
-            try:
-                from shared_state import get_user_work_cooldowns
-                u_cds = get_user_work_cooldowns(effective_uid)
-                if job_id in u_cds and u_cds[job_id] <= 0:
-                    shared_ts = 0
-                    local_ts = 0
-                    work_timers[job_id] = 0
-            except Exception:
-                pass
-
+        local_ts = 0 if force_cd_reset else max(0, _safe_int(work_timers.get(job_id, 0)))
         last_time = max(local_ts, shared_ts)
 
-        # Resolve equipped items with durability / expiration validation
-        try:
-            from wardrobe_engine import get_equipped_gear
-            equipped = get_equipped_gear(current_items, current_time=now)
-        except Exception:
-            equipped = {}
+        # Resolve equipped items & sets via unified SSOT helper (TTL + durability/broken + legacy fallback)
+        gear = _resolve_work_gear_state(current_items, job_id, now)
+        head = gear["head"]
+        torso = gear["torso"]
 
-        def resolve_slot(slot: str) -> Optional[str]:
-            eq_item = equipped.get(slot)
-            if eq_item and isinstance(eq_item, dict) and eq_item.get("id"):
-                return eq_item["id"]
-            raw = current_items.get(f"equipped_{slot}")
-            if raw and isinstance(raw, str):
-                perm = bool(current_items.get(f"{raw}_is_permanent", False))
-                if perm:
-                    return raw
-                exp = current_items.get(f"{raw}_expires")
-                if exp is not None:
-                    try:
-                        return raw if float(exp) > now else None
-                    except (ValueError, TypeError):
-                        return None
-                return raw
-            return None
-
-        feet = resolve_slot("feet")
-        torso = resolve_slot("torso")
-        head = resolve_slot("head")
-        face = resolve_slot("face")
-
-        # Cooldown Buffs: Slippers reduce cooldown by 20%
-        base_cd = job["cooldown_sec"]
-        if feet == "feet_slippers":
-            base_cd = int(base_cd * 0.8)
+        # Cooldown Buffs: Golden Sneakers (-30% cd) or Slippers (-20% cd)
+        base_cd = max(1, int(max(1, _safe_int(job.get("cooldown_sec", 60), 60)) * gear["cooldown_mult"]))
 
         # Sanity check against future/corrupted timestamps to prevent eternal cooldown trap
         if last_time > now:
             if (last_time - now) <= base_cd:
-                # Timestamp was stored as expires_at; remaining cooldown is (last_time - now)
                 left_sec = last_time - now
                 if left_sec >= 3600:
                     h = left_sec // 3600
@@ -2192,11 +2467,12 @@ def execute_job_action(
                 last_time = 0
                 work_timers[job_id] = 0
                 if effective_uid is not None:
-                    try:
-                        from shared_state import set_user_work_cooldown
-                        set_user_work_cooldown(effective_uid, job_id, 0)
-                    except Exception:
-                        pass
+                    _GLOBAL_JOB_TIMERS.pop((effective_uid, job_id), None)
+                    if set_user_work_cooldown_fn is not None:
+                        try:
+                            set_user_work_cooldown_fn(effective_uid, job_id, 0)
+                        except Exception:
+                            pass
                 passed = base_cd
         else:
             passed = max(0, now - last_time) if last_time > 0 else base_cd
@@ -2214,13 +2490,15 @@ def execute_job_action(
             return JobResult(False, 0, f"⏳ Кулдаун! Эта смена будет доступна через {cd_str}.", None)
 
         # Check Requirements (Progressive shifts unlock)
-        try:
-            total_shifts = max(0, int(current_items.get("work_shifts", 0)))
-        except (ValueError, TypeError):
-            total_shifts = 0
+        raw_work_shifts = (
+            current_items.get("work_shifts")
+            if current_items.get("work_shifts") is not None
+            else current_items.get("shifts_done", 0)
+        )
+        total_shifts = max(0, _safe_int(raw_work_shifts, default=0))
         current_items["work_shifts"] = total_shifts
 
-        req_shifts = job.get("required_shifts", 0)
+        req_shifts = max(0, _safe_int(job.get("required_shifts", 0)))
         if total_shifts < req_shifts:
             left_shifts = req_shifts - total_shifts
             return JobResult(
@@ -2235,50 +2513,16 @@ def execute_job_action(
         work_timers[job_id] = now
         if effective_uid is not None:
             _GLOBAL_JOB_TIMERS[(effective_uid, job_id)] = now
-            try:
-                from shared_state import set_user_work_cooldown
-                set_user_work_cooldown(effective_uid, job_id, now)
-            except Exception:
-                pass
+            if set_user_work_cooldown_fn is not None:
+                try:
+                    set_user_work_cooldown_fn(effective_uid, job_id, now)
+                except Exception:
+                    pass
 
-        # Calculate Salary Multiplier from Gear & Sets (aligned with wardrobe_engine.py SSOT)
-        salary_mult = 1.0
-        buff_notes = []
+        # Salary Multiplier from Gear & Sets (plus Night Shift x1.5)
+        salary_mult = gear["salary_mult"]
+        buff_notes = list(gear["buff_notes"])
 
-        try:
-            from wardrobe_engine import get_active_set_bonus
-            active_set = get_active_set_bonus(current_items)
-        except Exception:
-            active_set = None
-
-        active_set_id = active_set.get("id") if isinstance(active_set, dict) else None
-        has_wasserman_set = active_set_id in ("set_wasserman", "set_onotole")
-
-        # Individual Gear Buffs (avoid double-stacking Wasserman pieces with set_wasserman)
-        if has_wasserman_set:
-            salary_mult += 0.40
-            buff_notes.append("🦺 Сет Онотоле: +40% ЗП")
-        else:
-            if torso == "body_wasserman":
-                salary_mult += 0.25
-                buff_notes.append("🦺 Жилетка Вассермана: +25% ЗП")
-            if face == "face_wasserman_glasses" and job_id in ["captcha", "it_freelance", "spy", "crypto_wiper", "crypto_cartel", "propaganda_troll", "matrix_architect", "mod_b", "deep_state_operator", "cheburnet_leviathan", "zog_chairman", "dvach_creator"]:
-                salary_mult += 0.15
-                buff_notes.append("👓 Очки Интеллекта: +15% ЗП")
-
-        if head == "hat_crown" and job_id in ["courier", "deputy", "scam", "escort_sugar", "abu_consigliere", "shadow_oligarch", "cam_model", "deep_state_operator", "cheburnet_leviathan", "zog_chairman", "dvach_creator"]:
-            salary_mult += 0.20
-            buff_notes.append("👑 Корона: +20% чаевых")
-
-        # Other Set Bonuses
-        if active_set_id in ("set_gop_skuf", "set_skuf"):
-            salary_mult += 0.35
-            buff_notes.append("🍺 Сет Сыча: +35% получки")
-        elif active_set_id == "set_neo":
-            salary_mult += 0.25
-            buff_notes.append("😎 Сет Нео: +25% ЗП")
-
-        # Night Shift Multiplier (x1.5 from 00:00 to 07:00 MSK)
         if is_night_shift_active(now):
             salary_mult *= 1.5
             buff_notes.append("🌙 Ночной тариф x1.5")
@@ -2286,33 +2530,19 @@ def execute_job_action(
         salary_mult = round(salary_mult, 2)
 
         # Global Daily Fatigue System (Cross-Vacancy, 24-Hour Rolling Window)
-        # Tracks ALL shifts completed by the user in the past 24 hours across all vacancies.
         # Scale:
         #   Shifts 1–3:  100% (mult = 1.00)
         #   Shifts 4–6:   80% (mult = 0.80)
         #   Shifts 7–10:  55% (mult = 0.55)
         #   Shifts 11–15: 35% (mult = 0.35)
         #   Shifts 16+:   20% (mult = 0.20 floor)
-        raw_recent = current_items.get("recent_shifts")
-        total_shifts_today = 0
-        cleaned_shifts = {}
-
-        if isinstance(raw_recent, dict):
-            for jid, timestamps in raw_recent.items():
-                if isinstance(timestamps, list):
-                    valid = [ts for ts in timestamps if isinstance(ts, (int, float)) and 0 <= (now - ts) < 86400]
-                    if valid:
-                        cleaned_shifts[jid] = valid
-                        total_shifts_today += len(valid)
-            current_items["recent_shifts"] = cleaned_shifts
-        elif isinstance(raw_recent, list):
-            valid = [ts for ts in raw_recent if isinstance(ts, (int, float)) and 0 <= (now - ts) < 86400]
-            total_shifts_today = len(valid)
-            cleaned_shifts = {job_id: list(valid)} if valid else {}
-            current_items["recent_shifts"] = cleaned_shifts
-        else:
-            current_items["recent_shifts"] = {}
-
+        cleaned_shifts, all_valid_ts = _clean_recent_shifts(
+            current_items.get("recent_shifts"),
+            now,
+            default_job_id=job_id,
+        )
+        current_items["recent_shifts"] = cleaned_shifts
+        total_shifts_today = len(all_valid_ts)
         current_shift_num = total_shifts_today + 1
 
         if current_shift_num <= 3:
@@ -2326,19 +2556,6 @@ def execute_job_action(
         else:
             fatigue_mult = 0.20
 
-        all_valid_ts = []
-        if isinstance(raw_recent, dict):
-            for jid, timestamps in raw_recent.items():
-                if isinstance(timestamps, list):
-                    for ts in timestamps:
-                        if isinstance(ts, (int, float)) and 0 <= (now - ts) < 86400:
-                            all_valid_ts.append(ts)
-        elif isinstance(raw_recent, list):
-            for ts in raw_recent:
-                if isinstance(ts, (int, float)) and 0 <= (now - ts) < 86400:
-                    all_valid_ts.append(ts)
-
-        rec_sec = 0
         rec_text = ""
         if all_valid_ts and current_shift_num > 3:
             oldest_ts = min(all_valid_ts)
@@ -2356,30 +2573,24 @@ def execute_job_action(
 
         def _record_shift_completion(jid: str):
             work_timers[jid] = now
-            shifts_dict = current_items.get("recent_shifts")
-            cleaned = {}
-            if isinstance(shifts_dict, dict):
-                for k, v in shifts_dict.items():
-                    if isinstance(v, list):
-                        valid = [ts for ts in v if isinstance(ts, (int, float)) and 0 <= (now - ts) < 86400]
-                        if valid:
-                            cleaned[k] = valid
-            elif isinstance(shifts_dict, list):
-                valid = [ts for ts in shifts_dict if isinstance(ts, (int, float)) and 0 <= (now - ts) < 86400]
-                if valid:
-                    cleaned[jid] = valid
-            cleaned.setdefault(jid, []).append(now)
-            current_items["recent_shifts"] = cleaned
+            recleaned, _ = _clean_recent_shifts(
+                current_items.get("recent_shifts"),
+                now,
+                default_job_id=jid,
+            )
+            recleaned.setdefault(jid, []).append(now)
+            current_items["recent_shifts"] = recleaned
 
         # Failure & Risk Calculation
-        risk_pct = max(0.0, float(job.get("risk_pct", 0.0)))
-        if (active_set and active_set.get("id") in ["set_riot_police", "set_omon"]) or head == "hat_helmet":
-            risk_pct = 0.0  # Riot police or helmet immunity to work fines
-            buff_notes.append("🪖 Шлем ОМОНа: 0% штрафов" if head == "hat_helmet" else "🪖 Спецназ: 0% штрафов")
+        risk_pct = max(0.0, _safe_float(job.get("risk_pct", 0.0)))
+        if gear["has_fine_immunity"]:
+            risk_pct = 0.0
+            if gear["fine_note"]:
+                buff_notes.append(gear["fine_note"])
 
         is_fail = (risk_pct > 0.0 and random.random() < risk_pct)
         if is_fail:
-            penalty = max(0, int(job.get("penalty", 30)))
+            penalty = max(0, _safe_int(job.get("penalty", 30)))
             _record_shift_completion(job_id)
             fail_list = list(job.get("fail_phrases", [])) + UNIVERSAL_WORK_FAIL_PHRASES
             if not fail_list:
@@ -2389,15 +2600,15 @@ def execute_job_action(
             return JobResult(False, penalty, f"{clean_fail}\n{fatigue_badge}", None)
 
         # Success & Reward Calculation
-        base_reward = random.randint(job["reward_range"][0], job["reward_range"][1])
+        r_min, r_max = job.get("reward_range", (1, 1))
+        r_min = max(1, _safe_int(r_min, 1))
+        r_max = max(r_min, _safe_int(r_max, r_min))
+        base_reward = random.randint(r_min, r_max)
         is_jackpot = random.random() < 0.04 and bool(job.get("jackpot_phrases"))
 
         # Multiplier Cap & Absolute Ceiling Enforcement:
         # 1. Multiplier product cap: salary_mult * jackpot_mult <= 2.25x
         # 2. Absolute payout ceiling: maximum 45,000 ₪
-        MAX_COMBINED_MULTIPLIER = 2.25
-        MAX_SHIFT_REWARD_CAP = 45000
-
         if is_jackpot:
             raw_jackpot_mult = random.randint(2, 3)
             combined_mult = min(MAX_COMBINED_MULTIPLIER, salary_mult * raw_jackpot_mult)
@@ -2441,7 +2652,7 @@ def execute_job_action(
                 if total_shifts >= req:
                     unlocked, ach_info = check_and_unlock_achievement(current_items, ach_key)
                     if unlocked and ach_info:
-                        ach_cash = max(0, int(ach_info.get('reward_cash', 0)))
+                        ach_cash = max(0, _safe_int(ach_info.get('reward_cash', 0)))
                         unlocked_ach = ach_info
                         unlocked_achs.append(ach_info)
                         # Note: We do NOT add ach_cash to reward!
@@ -2456,42 +2667,46 @@ def execute_job_action(
             current_items["unlocked_achievements_batch"] = unlocked_achs
 
         # Check Random Item Drop (Anime set 2x, Tracksuit 2x, Bag 1.5x / 8% flat)
-        drop_rate_mult = 2.0 if (active_set and active_set.get("id") in ["set_anime", "set_anime_hikka"]) else 1.0
-        if head == "hat_bag":
-            drop_rate_mult *= 1.5
-        if torso == "body_tracksuit":
-            drop_rate_mult *= 2.0
+        drop_rate_mult = gear["drop_rate_mult"]
+        bag_flat_chance = gear["bag_flat_chance"]
 
         dropped_item = None
+        item_drop_chance = max(0.0, _safe_float(job.get("item_drop_chance", 0.0)))
         if job.get("item_drop"):
-            if random.random() < (job.get("item_drop_chance", 0.0) * drop_rate_mult):
+            if random.random() < (item_drop_chance * drop_rate_mult):
                 dropped_item = job["item_drop"]
-            elif head == "hat_bag" and random.random() < 0.08:
+            elif bag_flat_chance > 0.0 and random.random() < bag_flat_chance:
                 dropped_item = "trash_lootbox"
-        elif head == "hat_bag" and random.random() < 0.08:
+        elif bag_flat_chance > 0.0 and random.random() < bag_flat_chance:
             dropped_item = "trash_lootbox"
 
         # Loan Defaulter Wage Garnishment (both heist loan_owed and economy microloan_debt)
-        if float(current_items.get("loan_owed", 0.0) or 0.0) > 0 or current_items.get("has_active_loan"):
+        loan_owed_val = max(0.0, _safe_float(current_items.get("loan_owed", 0.0)))
+        if loan_owed_val > 0.0 or _safe_bool(current_items.get("has_active_loan")):
+            current_items["loan_owed"] = loan_owed_val
             try:
                 from heist_and_loan_engine import garnish_wages_for_loan
                 garnished_reward, garnished_amt, _notice = garnish_wages_for_loan(current_items, reward)
                 if garnished_amt > 0:
-                    reward = garnished_reward
-                    debt_left = int(float(current_items.get("loan_owed", 0.0) or 0.0))
+                    reward = max(0, _safe_int(garnished_reward))
+                    debt_left = max(0, int(_safe_float(current_items.get("loan_owed", 0.0))))
                     buff_notes.append(f"👵 Коллекторы Пахома: -{int(garnished_amt):,} ₪ в счет долга (осталось {debt_left:,} ₪)")
             except Exception:
                 pass
-        if reward > 0 and int(float(current_items.get("microloan_debt", 0) or 0)) > 0:
-            micro_debt = int(float(current_items.get("microloan_debt", 0) or 0))
+
+        local_micro = max(0, _safe_int(current_items.get("microloan_debt", 0)))
+        shared_micro = max(0, _safe_int(shared_cds.get("microloan_debt", 0))) if shared_cds else 0
+        micro_debt = max(local_micro, shared_micro)
+        if reward > 0 and micro_debt > 0:
             micro_take = min(micro_debt, max(1, int(reward * 0.20)))
             micro_left = max(0, micro_debt - micro_take)
             reward = max(0, reward - micro_take)
             current_items["microloan_debt"] = micro_left
-            try:
-                set_user_work_cooldown(user_id, "microloan_debt", micro_left)
-            except Exception:
-                pass
+            if effective_uid is not None and set_user_work_cooldown_fn is not None:
+                try:
+                    set_user_work_cooldown_fn(effective_uid, "microloan_debt", micro_left)
+                except Exception:
+                    pass
             buff_notes.append(f"📑 БыстроДеньги: -{micro_take:,} ₪ в счёт микрозайма (осталось {micro_left:,} ₪)")
 
         buff_suffix = f" (Шмот: {', '.join(buff_notes)})" if buff_notes else ""

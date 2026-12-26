@@ -626,3 +626,97 @@ def test_pvp_duel_cards_have_zero_raw_telegram_ids():
     assert str(raw_uid1) not in ttt_card
     assert str(raw_uid2) not in ttt_card
     assert get_anon_id(raw_uid1) in ttt_card
+
+
+@pytest.mark.asyncio
+async def test_check_user_is_muted_excludes_shadow_mute(isolated_test_db):
+    """check_user_is_muted SQLite fallback must ignore mute_type='shadow' to avoid stealth leaks."""
+    from common.bot_helpers import check_user_is_muted
+    import shared_state
+
+    db = isolated_test_db
+    shared_state.board_data.setdefault("b", {}).setdefault("mutes", {}).clear()
+    shared_state.board_data.setdefault("ALL", {}).setdefault("mutes", {}).clear()
+
+    shadow_uid = 88001
+    public_uid = 88002
+    null_type_uid = 88003
+    expired_uid = 88004
+    future = time.time() + 3600
+    past = time.time() - 60
+
+    await db.execute(
+        "INSERT INTO Mutes (user_id, board_id, mute_type, expires_at) VALUES (?, 'b', 'shadow', ?)",
+        (shadow_uid, future),
+    )
+    await db.execute(
+        "INSERT INTO Mutes (user_id, board_id, mute_type, expires_at) VALUES (?, 'b', 'mute', ?)",
+        (public_uid, future),
+    )
+    await db.execute(
+        "INSERT INTO Mutes (user_id, board_id, mute_type, expires_at) VALUES (?, 'ALL', 'jail', ?)",
+        (null_type_uid, future),
+    )
+    await db.execute(
+        "INSERT INTO Mutes (user_id, board_id, mute_type, expires_at) VALUES (?, 'b', 'mute', ?)",
+        (expired_uid, past),
+    )
+    await db.commit()
+
+    assert await check_user_is_muted(db, shadow_uid, "b") is False
+    assert await check_user_is_muted(db, public_uid, "b") is True
+    assert await check_user_is_muted(db, null_type_uid, "b") is True
+    assert await check_user_is_muted(db, expired_uid, "b") is False
+
+
+@pytest.mark.asyncio
+async def test_accept_duel_logic_shadowmute_stealth_no_leak(isolated_test_db):
+    """Shadow-muted user accepting a duel must not receive 'Замученным нельзя принимать дуэли'."""
+    db = isolated_test_db
+    shared_state.board_data.setdefault("b", {}).setdefault("mutes", {}).clear()
+    shared_state.board_data.setdefault("b", {}).setdefault("shadow_mutes", {}).clear()
+
+    challenger_id = 88101
+    shadow_acceptor = 88102
+    public_acceptor = 88103
+    future = time.time() + 3600
+
+    await db.execute(
+        "INSERT INTO Mutes (user_id, board_id, mute_type, expires_at) VALUES (?, 'b', 'shadow', ?)",
+        (shadow_acceptor, future),
+    )
+    await db.execute(
+        "INSERT INTO Mutes (user_id, board_id, mute_type, expires_at) VALUES (?, 'b', 'mute', ?)",
+        (public_acceptor, future),
+    )
+    await db.commit()
+
+    async with classic_duel_lock:
+        _active_duels[challenger_id] = {
+            "board_id": "b",
+            "amount": 100,
+            "ts": time.time(),
+            "msg_id": 5001,
+            "chat_id": 100,
+            "broadcast_msgs": [],
+        }
+
+    try:
+        msg_shadow = AsyncMock()
+        msg_shadow.from_user = MagicMock(id=shadow_acceptor)
+        msg_shadow.answer = AsyncMock()
+        await accept_duel_logic(msg_shadow, challenger_id, "b", user_id=shadow_acceptor)
+        msg_shadow.answer.assert_called_once()
+        shadow_reply = msg_shadow.answer.call_args[0][0]
+        assert "Замученным" not in shadow_reply
+        assert "истекла" in shadow_reply
+
+        msg_public = AsyncMock()
+        msg_public.from_user = MagicMock(id=public_acceptor)
+        msg_public.answer = AsyncMock()
+        await accept_duel_logic(msg_public, challenger_id, "b", user_id=public_acceptor)
+        msg_public.answer.assert_called_once()
+        assert "Замученным нельзя принимать дуэли" in msg_public.answer.call_args[0][0]
+    finally:
+        async with classic_duel_lock:
+            _active_duels.pop(challenger_id, None)

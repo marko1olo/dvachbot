@@ -311,3 +311,105 @@ def test_moderation_config_toxic_replacements_eliminated():
     content = {"text": "этот пост полный баян и кал"}
     result = apply_shadow_autoreplace(content)
     assert result["text"] == "этот пост полный баян и кал"  # preserved, not corrupted!
+
+
+# =============================================================================
+# 9. FORWARDED QUOTES / ALBUM CHANNEL FOOTERS & ENTITY PARITY
+# =============================================================================
+
+@pytest.mark.asyncio
+async def test_forwarded_channel_quote_invite_not_false_positive_and_unforwarded_still_blocked():
+    """
+    Incident 1898974239 regression test:
+    - Forwarded channel album/post wrapped in <blockquote>...</blockquote> containing
+      <a href="https://t.me/+...">Подписаться</a> must NOT trigger 'Запрещенная инвайт-ссылка Telegram'.
+    - Unforwarded invite link, manual unforwarded <blockquote>, or invite outside quote must STILL trigger.
+    - Unforwarded hidden text_link entity must also be caught by message_router.check_spam.
+    """
+    quote_html = (
+        '<blockquote expandable>От защиты мнимых женских прав до неприкрытой ненависти к соотечественникам.\n\n'
+        '<a href="https://t.me/+k_Z9AGYLs7g5ZGUy">Поздняков. Подписаться</a></blockquote>'
+    )
+
+    is_spam, reason = sf.check_link_or_ad_spam(
+        1898974239, "b", quote_html, posts_count=10, is_forward=True
+    )
+    assert is_spam is False, f"Forwarded channel quote falsely flagged: {reason}"
+
+    with patch("common.database.is_shadow_muted", new=AsyncMock(return_value=False)), \
+         patch("common.database.apply_shadow_mute", new=AsyncMock()) as mock_mute:
+        muted, reason_eval, _ = await sf.evaluate_message_for_autoshadowmute(
+            user_id=1898974239,
+            board_id="b",
+            content={"caption": quote_html, "file_id": "BAAC_FWD_VIDEO", "file_unique_id": "FUID_FWD_VIDEO"},
+            msg_type="video",
+            raw_content_type="video",
+            file_unique_id="FUID_FWD_VIDEO",
+            file_id="BAAC_FWD_VIDEO",
+            now_ts=time.time(),
+            posts_count=10,
+            media_group_id="mg_1898974239",
+            is_forward=True,
+        )
+        assert muted is False, f"evaluate_message_for_autoshadowmute triggered: {reason_eval}"
+        mock_mute.assert_not_called()
+
+    # Own invite outside the forwarded blockquote must still be caught
+    with_own_invite = f"Вступайте в конфу t.me/+SecretOutsideQuote\n{quote_html}"
+    is_spam_own, _ = sf.check_link_or_ad_spam(
+        90001, "b", with_own_invite, posts_count=100, is_forward=True
+    )
+    assert is_spam_own is True
+
+    # Manual unforwarded <blockquote>t.me/+...</blockquote> must NOT bypass invite filter
+    is_spam_manual, _ = sf.check_link_or_ad_spam(
+        90002, "b", "<blockquote>t.me/+ManualBypass99</blockquote>", posts_count=100, is_forward=False
+    )
+    assert is_spam_manual is True
+
+    # Forwarded news quote with "Подпишись на канал" + channel link is exempt, unforwarded with link is caught
+    fwd_news_ad = '<blockquote>Новости дня! Подпишись на канал t.me/news_stream_demo</blockquote>'
+    assert sf.check_link_or_ad_spam(90003, "b", fwd_news_ad, posts_count=10, is_forward=True) == (False, "")
+    assert sf.check_link_or_ad_spam(
+        90003, "b", "Подпишись на канал https://scam-drop.example", posts_count=10, is_forward=False
+    )[0] is True
+
+    # Forwarded explicit casino scam brand + promo hook inside quote must remain blocked
+    fwd_casino = '<blockquote>Забирай бонус на 1xbet по промокоду WIN https://1xbet-scam.example</blockquote>'
+    assert sf.check_link_or_ad_spam(90004, "b", fwd_casino, posts_count=100, is_forward=True)[0] is True
+
+    # Entity parity: unforwarded hidden text_link entity in single message caught by check_spam
+    import handlers.message_router as mr
+    uid_ent = 919005
+    sf.clear_in_memory_shadow_mutes(uid_ent)
+    sf._user_request_timestamps.pop(uid_ent, None)
+    msg = MagicMock()
+    msg.from_user = MagicMock(id=uid_ent)
+    msg.text = "Нажми сюда"
+    msg.caption = None
+    msg.content_type = "text"
+    msg.date = MagicMock()
+    msg.date.timestamp.return_value = time.time()
+    msg.reply_to_message = None
+    msg.media_group_id = None
+    msg.entities = [MagicMock(type="text_link", url="https://t.me/+HiddenEntity777")]
+    msg.caption_entities = None
+    msg.forward_origin = None
+    msg.forward_from = None
+    msg.forward_from_chat = None
+    msg.forward_sender_name = None
+    msg.forward_date = None
+    msg.bot = MagicMock()
+
+    def _close_spawned(coro, *args, **kwargs):
+        if asyncio.iscoroutine(coro):
+            coro.close()
+        return MagicMock()
+
+    with patch("common.database.is_shadow_muted", new=AsyncMock(return_value=False)), \
+         patch("common.database.apply_shadow_mute", new=AsyncMock(return_value=time.time() + 1200.0)), \
+         patch("common.spam_filter.get_user_total_posts", new=AsyncMock(return_value=10)), \
+         patch("handlers.message_router.is_admin", return_value=False), \
+         patch("handlers.message_router.spawn_task", side_effect=_close_spawned):
+        assert await mr.check_spam(uid_ent, msg, "b") is True
+    sf.clear_in_memory_shadow_mutes(uid_ent)

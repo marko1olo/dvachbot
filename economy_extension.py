@@ -276,9 +276,10 @@ async def cb_work_action(callback: types.CallbackQuery, board_id: str | None = N
         active_items = await _get_user_active_items(db, user_id, board_id)
         shared_cooldowns = get_user_work_cooldowns(user_id)
 
-        # Gear buffs calculation
-        slippers = active_items.get("equipped_feet") == "feet_slippers"
-        cd_mult = 0.8 if slippers else 1.0
+        # Gear buffs calculation (unified with common.work_engine SSOT, ignores broken/expired items)
+        from common.work_engine import _resolve_work_gear_state
+        gear = _resolve_work_gear_state(active_items, "", now)
+        cd_mult = gear["cooldown_mult"]
         should_persist = False
 
         if action == "bottles":

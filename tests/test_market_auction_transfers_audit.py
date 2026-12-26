@@ -426,7 +426,7 @@ async def test_pay_wanted_stars_and_overflow_guards(isolated_test_db):
     assert amt is None
     assert err == "negative_or_zero"
 
-    amt, err = _parse_pay_amount("9999999999", 50000)
+    amt, err = _parse_pay_amount("999999999", 50000)
     assert amt is None
     assert err == "too_large"
 

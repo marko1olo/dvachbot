@@ -1033,3 +1033,379 @@ async def test_loan_hub_and_preset_from_photo_message_navigation(isolated_test_d
     msg_take.delete.assert_called_once()
     msg_take.answer.assert_called_once()
     cb_take.answer.assert_called_with("🪙 Займ 500 ₪ оформлен!", show_alert=False)
+
+
+def test_combat_gear_skips_broken_expired_dict_and_no_double_count():
+    """count_user_combat_gear handles corrupt/broken/expired dicts and deduplicates equipped keywords."""
+    now_ts = time.time()
+    # Equipped shit_gun + shit_gun inventory flag must count once, not twice
+    assert count_user_combat_gear({"equipped_weapon": "shit_gun", "shit_gun": True}) == 1
+    # Nested broken dict is excluded
+    assert count_user_combat_gear({"equipped_head": "hat_helmet", "hat_helmet": {"broken": True}}) == 0
+    # Flagged keyword broken is excluded
+    assert count_user_combat_gear({"hat_helmet": True, "hat_helmet_broken": True}) == 0
+    # Non-numeric durability string does not crash
+    assert count_user_combat_gear({"equipped_torso": "body_armor", "body_armor_durability": "corrupt"}) == 1
+    # Zero durability is excluded
+    assert count_user_combat_gear({"equipped_torso": "body_armor", "body_armor_durability": 0}) == 0
+    # Permanent flag overrides old expires
+    assert count_user_combat_gear({
+        "equipped_head": "hat_helmet",
+        "hat_helmet_is_permanent": True,
+        "hat_helmet_expires": now_ts - 100,
+    }) == 1
+
+
+@pytest.mark.asyncio
+async def test_heist_solo_cancel_clears_cooldown_win_caps_stars_and_hub_board(isolated_test_db):
+    """
+    1. Solo-cancelled heist clears _user_last_heist_ts and falls back to send_message if edit fails.
+    2. Winning heist caps wanted_stars at 5 and records wanted_updated_at.
+    3. cb_heist_hub forwards board_id to cmd_start_heist.
+    """
+    from aiogram import types
+    from heist_and_loan_engine import cb_heist_hub, _user_last_heist_ts
+
+    db = isolated_test_db
+    p1, p2 = 8901, 8902
+
+    # 1. Solo cancel clears cooldown and uses send_message fallback when edit_message_text fails
+    _user_last_heist_ts[p1] = time.time()
+    solo_lobby = HeistLobby(
+        lobby_id="heist_solo_cd_test",
+        chat_id=-1008901,
+        initiator_id=p1,
+        initiator_name="Анон1",
+        board_id="b",
+    )
+    solo_lobby.message_id = 401
+    active_heist_lobbies[solo_lobby.lobby_id] = solo_lobby
+    chat_active_heist[solo_lobby.chat_id] = solo_lobby.lobby_id
+
+    mock_bot = AsyncMock()
+    mock_bot.edit_message_text = AsyncMock(side_effect=RuntimeError("message deleted"))
+    mock_bot.send_message = AsyncMock()
+
+    res_cancel = await resolve_heist(solo_lobby.lobby_id, bot=mock_bot, db=db)
+    assert res_cancel["status"] == "cancelled"
+    assert p1 not in _user_last_heist_ts
+    mock_bot.send_message.assert_awaited_once()
+
+    # 2. Winning heist caps wanted_stars at 5 and sets wanted_updated_at
+    await save_user_active_items(db, p1, {"wanted_stars": 4, "bounty_pool": 20000.0}, "b")
+    await save_user_active_items(db, p2, {"wanted_stars": 1, "bounty_pool": 5000.0}, "b")
+    win_lobby = HeistLobby(
+        lobby_id="heist_win_cap_test",
+        chat_id=-1008902,
+        initiator_id=p1,
+        initiator_name="Анон1",
+        board_id="b",
+    )
+    win_lobby.participants = [p1, p2]
+    win_lobby.participant_names = {p1: "Анон1", p2: "Анон2"}
+    active_heist_lobbies[win_lobby.lobby_id] = win_lobby
+    chat_active_heist[win_lobby.chat_id] = win_lobby.lobby_id
+
+    res_win = await resolve_heist(win_lobby.lobby_id, bot=None, db=db, force_win=True, custom_loot_pool=500_000)
+    assert res_win["status"] == "won"
+    p1_items = await get_user_active_items(db, p1, "b")
+    assert p1_items["wanted_stars"] == 5
+    assert float(p1_items.get("wanted_updated_at", 0.0)) > 0.0
+
+    # 3. cb_heist_hub forwards board_id to cmd_start_heist
+    cb = MagicMock(spec=types.CallbackQuery)
+    cb.from_user = MagicMock(spec=types.User, id=p1)
+    cb.data = "heist_hub"
+    cb.answer = AsyncMock()
+    cb.bot = AsyncMock()
+    cb.message = MagicMock(spec=types.Message)
+
+    with patch("heist_and_loan_engine.cmd_start_heist", new=AsyncMock()) as mock_start:
+        await cb_heist_hub(cb, board_id="po")
+        mock_start.assert_awaited_once()
+        assert mock_start.call_args.kwargs.get("board_id") == "po"
+
+
+@pytest.mark.asyncio
+async def test_heist_multiboard_sync_zero_bal_confiscation_double_clicks_and_no_uid_leak(isolated_test_db):
+    """
+    1. Multi-board load/save in heist/launder reads dirty/gear/wanted from sibling boards ('a')
+       and writes updates to all non-corrupt sibling boards without touching corrupt rows.
+    2. Losing heist after spending casino balance to 0 or fractional amount leaves >= 0 balance.
+    3. Concurrent cb_heist_join / cb_heist_start clicks cannot duplicate crew or double-resolve.
+    4. Public heist result masks raw user_id using anon tag when display name is missing.
+    """
+    from aiogram import types
+    from common.anon_identity import get_anon_id
+    from heist_and_loan_engine import build_heist_keyboard, _user_last_heist_ts
+
+    db = isolated_test_db
+    u1, u2, u3 = 8951, 8952, 8953
+
+    for b_seed in ("a", "po"):
+        await db.execute(
+            "INSERT OR IGNORE INTO Boards (board_id, name, description) VALUES (?, ?, ?)",
+            (b_seed, b_seed, b_seed),
+        )
+    await db.commit()
+
+    # Seed u1 on board 'a' with dirty cash, 3★, shit_gun, active loan; empty '{}' on 'b'; corrupt on 'po'
+    await db.execute(
+        "INSERT INTO Users (user_id, board_id, balance, active_items) VALUES (?, 'a', 5000.0, ?)",
+        (u1, json.dumps({
+            "dirty_balance": 20_000.0,
+            "wanted_stars": 3,
+            "bounty_pool": 15000.0,
+            "equipped_weapon": "shit_gun",
+            "loan_owed": 600,
+            "has_active_loan": True,
+        })),
+    )
+    await db.execute(
+        "INSERT INTO Users (user_id, board_id, balance, active_items) VALUES (?, 'b', 0.0, '{}')",
+        (u1,),
+    )
+    await db.execute(
+        "INSERT INTO Users (user_id, board_id, balance, active_items) VALUES (?, 'po', 0.0, '{bad json')",
+        (u1,),
+    )
+    await save_user_active_items(db, u2, {"wanted_stars": 0}, "b")
+    await common.database.add_user_global_balance(db, u2, "b", 1000.0)
+    await db.commit()
+
+    # Launder invoked on 'b' finds dirty_balance from 'a' and zeroes 'a' too, preserving 'po' corrupt JSON
+    ok_l, _, meta_l = await process_money_laundering(db, u1, "all", board_id="b")
+    assert ok_l is True
+    assert meta_l["clean"] == 14000
+    async with db.execute("SELECT active_items FROM Users WHERE user_id = ? AND board_id = 'a'", (u1,)) as c:
+        a_dict = json.loads((await c.fetchone())[0])
+        assert a_dict["dirty_balance"] == 0.0
+    async with db.execute("SELECT active_items FROM Users WHERE user_id = ? AND board_id = 'po'", (u1,)) as c:
+        assert (await c.fetchone())[0] == "{bad json"
+
+    # Heist win on 'b' preserves u1's 'a' gear bonus, caps 3★+2★ -> 5★, and keeps loan_owed from 'a'
+    win_lobby = HeistLobby("heist_mb_win", -100895, u1, "Cap", board_id="b")
+    win_lobby.participants = [u1, u2]
+    # Intentionally omit u2 name from participant_names to verify raw user_id fallback uses Anon tag
+    win_lobby.participant_names = {u1: "Cap"}
+    active_heist_lobbies[win_lobby.lobby_id] = win_lobby
+    chat_active_heist[win_lobby.chat_id] = win_lobby.lobby_id
+
+    mock_bot = AsyncMock()
+    mock_bot.send_message = AsyncMock()
+    res_w = await resolve_heist(win_lobby.lobby_id, bot=mock_bot, db=db, force_win=True, custom_loot_pool=400_000)
+    assert res_w["status"] == "won"
+    assert res_w["win_chance"] == 0.50  # 45% base + 5% shit_gun on board 'a'
+    u1_a = await get_user_active_items(db, u1, "a")
+    assert u1_a["wanted_stars"] == 5
+    assert u1_a["loan_owed"] == 600
+    sent_win_text = mock_bot.send_message.call_args.args[1]
+    assert str(u2) not in sent_win_text
+    assert get_anon_id(u2) in sent_win_text
+
+    # Participant spends all cash down to 0 before heist loss -> balance stays >= 0
+    await common.database.deduct_user_global_balance(
+        db, u1, "b", await common.database.get_user_global_balance(db, u1)
+    )
+    await common.database.deduct_user_global_balance(
+        db, u2, "b", await common.database.get_user_global_balance(db, u2)
+    )
+    lose_lobby = HeistLobby("heist_zero_bal_lose", -100896, u1, "Cap", board_id="b")
+    lose_lobby.participants = [u1, u2]
+    lose_lobby.participant_names = {u1: "Cap"}
+    active_heist_lobbies[lose_lobby.lobby_id] = lose_lobby
+    chat_active_heist[lose_lobby.chat_id] = lose_lobby.lobby_id
+
+    res_l = await resolve_heist(lose_lobby.lobby_id, bot=mock_bot, db=db, force_win=False)
+    assert res_l["status"] == "lost"
+    assert await common.database.get_user_global_balance(db, u1) == 0.0
+    assert await common.database.get_user_global_balance(db, u2) == 0.0
+    sent_lose_text = mock_bot.send_message.call_args.args[1]
+    assert str(u2) not in sent_lose_text
+    assert get_anon_id(u2) in sent_lose_text
+
+    # Concurrent cb_heist_join and cb_heist_start cannot double-join or double-resolve
+    race_lobby = HeistLobby("heist_race_join_start", -100897, u1, "Cap", board_id="b")
+    active_heist_lobbies[race_lobby.lobby_id] = race_lobby
+    chat_active_heist[race_lobby.chat_id] = race_lobby.lobby_id
+
+    def _mk_cb(uid, data_str):
+        c = MagicMock(spec=types.CallbackQuery)
+        c.from_user = MagicMock(spec=types.User, id=uid, full_name=f"Fighter {uid}", first_name=f"F{uid}")
+        c.data = data_str
+        c.answer = AsyncMock()
+        c.bot = AsyncMock()
+        c.message = MagicMock(spec=types.Message)
+        c.message.photo = None
+        c.message.video = None
+        c.message.caption = None
+        c.message.edit_text = AsyncMock()
+        return c
+
+    # Muted loser (u2) is rejected from joining a new heist; unmuted u4 joins strictly once under race
+    u4 = 8954
+    j_muted = _mk_cb(u2, f"heist_join:{race_lobby.lobby_id}")
+    await cb_heist_join(j_muted)
+    assert u2 not in race_lobby.participants
+
+    j_cb1 = _mk_cb(u4, f"heist_join:{race_lobby.lobby_id}")
+    j_cb2 = _mk_cb(u4, f"heist_join:{race_lobby.lobby_id}")
+    await asyncio.gather(cb_heist_join(j_cb1), cb_heist_join(j_cb2))
+    assert race_lobby.participants.count(u4) == 1
+
+    s_cb1 = _mk_cb(u1, f"heist_start:{race_lobby.lobby_id}")
+    s_cb2 = _mk_cb(u1, f"heist_start:{race_lobby.lobby_id}")
+    with patch("heist_and_loan_engine.resolve_heist", new=AsyncMock(return_value={"status": "won"})) as mock_res:
+        await asyncio.gather(cb_heist_start(s_cb1), cb_heist_start(s_cb2))
+        assert mock_res.await_count == 1
+    active_heist_lobbies.pop(race_lobby.lobby_id, None)
+    chat_active_heist.pop(race_lobby.chat_id, None)
+
+    # cmd_start_heist cleans up lobby and cooldown if message.reply raises
+    _user_last_heist_ts.pop(u3, None)
+    fail_msg = MagicMock(spec=types.Message)
+    fail_msg.from_user = MagicMock(spec=types.User, id=u3, full_name=None, first_name=None)
+    fail_msg.chat = MagicMock(id=-100898)
+    fail_msg.reply = AsyncMock(side_effect=RuntimeError("Telegram down"))
+    fail_msg.bot = AsyncMock()
+    with pytest.raises(RuntimeError):
+        await cmd_start_heist(fail_msg, board_id="b")
+    assert -100898 not in chat_active_heist
+    assert u3 not in _user_last_heist_ts
+
+
+@pytest.mark.asyncio
+async def test_heist_cross_board_isolation_credit_rating_and_group_menu_owner(isolated_test_db):
+    """
+    Verifies B7 & B8 audit invariants:
+    1. check_participant_isolated checks all boards in DB & shared_state RAM.
+    2. _load_user_active_items_strict preserves penalized credit_rating < 100 against default 100 on other boards.
+    3. save_user_active_items logs error & leaves non-dict sibling JSON intact.
+    4. Group menu ownership blocks strangers on launder/loan buttons while allowing the menu owner.
+    """
+    import logging
+    import common.database
+    import shared_state
+    from aiogram import types
+    from common.bot_helpers import _MENU_MESSAGE_OWNERS
+    from heist_and_loan_engine import (
+        cb_launder_do_all,
+        cb_launder_do_half,
+        cb_launder_hub,
+        cb_loan_hub,
+        cb_loan_paydebt_full,
+        cb_loan_take_preset,
+        check_participant_isolated,
+        cmd_loan,
+        cmd_money_laundering,
+        get_user_active_items,
+        save_user_active_items,
+    )
+
+    db = isolated_test_db
+    owner_id, stranger_id = 8961, 8962
+    for b_seed in ("a", "po"):
+        await db.execute(
+            "INSERT OR IGNORE INTO Boards (board_id, name, description) VALUES (?, ?, ?)",
+            (b_seed, b_seed, b_seed),
+        )
+    await db.execute(
+        "INSERT OR IGNORE INTO Users (user_id, board_id, balance, active_items, is_isolated) VALUES (?, 'b', 100.0, ?, 0)",
+        (owner_id, json.dumps({"dirty_balance": 2000.0, "credit_rating": 65})),
+    )
+    await db.execute(
+        "INSERT OR IGNORE INTO Users (user_id, board_id, balance, active_items, is_isolated) VALUES (?, 'a', 0.0, ?, 1)",
+        (owner_id, json.dumps({"credit_rating": 100})),
+    )
+    await db.execute(
+        "INSERT OR IGNORE INTO Users (user_id, board_id, balance, active_items, is_isolated) VALUES (?, 'po', 0.0, '[1, 2, 3]', 0)",
+        (owner_id,),
+    )
+    await db.commit()
+
+    # 1. Cross-board DB isolation on 'a' blocks 'b'
+    assert await check_participant_isolated(db, owner_id, "b") is True
+
+    # 1b. Cross-board RAM isolation on 'a' blocks 'b' even when DB is_isolated=0
+    await db.execute("UPDATE Users SET is_isolated = 0 WHERE user_id = ?", (owner_id,))
+    await db.commit()
+    shared_state.board_data.setdefault("a", {}).setdefault("user_settings", {})[owner_id] = {"is_isolated": True}
+    try:
+        assert await check_participant_isolated(db, owner_id, "b") is True
+    finally:
+        shared_state.board_data.get("a", {}).get("user_settings", {}).pop(owner_id, None)
+
+    # 2. Penalized credit_rating < 100 is not erased by default 100 on sibling board 'a'
+    merged_a = await get_user_active_items(db, owner_id, "a")
+    assert merged_a.get("credit_rating") == 65
+
+    # 3. Non-dict sibling JSON logs error and remains untouched
+    with patch("heist_and_loan_engine.logger.error") as mock_err:
+        ok_save = await save_user_active_items(db, owner_id, {"dirty_balance": 2000.0, "credit_rating": 65}, "b")
+        assert ok_save is True
+        assert mock_err.called
+    async with db.execute("SELECT active_items FROM Users WHERE user_id = ? AND board_id = 'po'", (owner_id,)) as c:
+        assert (await c.fetchone())[0] == "[1, 2, 3]"
+
+    # 4. Group menu ownership blocks strangers across launder and loan callbacks
+    group_chat_id = -1009911
+    launder_msg_id, loan_msg_id = 5501, 5502
+
+    def _mk_cmd_msg(uid, msg_id, txt):
+        m = MagicMock(spec=types.Message)
+        m.from_user = MagicMock(spec=types.User, id=uid)
+        m.chat = MagicMock(id=group_chat_id, type="supergroup")
+        m.text = txt
+        sent_obj = MagicMock(chat=MagicMock(id=group_chat_id), message_id=msg_id)
+        m.reply = AsyncMock(return_value=sent_obj)
+        return m
+
+    with patch("common.db_pool.get_pool", AsyncMock(return_value=db)):
+        await cmd_money_laundering(_mk_cmd_msg(owner_id, launder_msg_id, "/launder"), board_id="b")
+        await cmd_loan(_mk_cmd_msg(owner_id, loan_msg_id, "/loan"), board_id="b")
+
+        def _mk_group_cb(uid, msg_id, data_str):
+            c = MagicMock(spec=types.CallbackQuery)
+            c.from_user = MagicMock(spec=types.User, id=uid)
+            c.data = data_str
+            c.answer = AsyncMock()
+            c.bot = AsyncMock()
+            c.message = MagicMock(spec=types.Message)
+            c.message.chat = MagicMock(id=group_chat_id, type="supergroup")
+            c.message.message_id = msg_id
+            c.message.photo = None
+            c.message.video = None
+            c.message.caption = None
+            c.message.edit_text = AsyncMock()
+            return c
+
+        try:
+            for fn, mid, data_str in [
+                (cb_launder_hub, launder_msg_id, "launder_hub"),
+                (cb_launder_do_all, launder_msg_id, "launder_do_all"),
+                (cb_launder_do_half, launder_msg_id, "launder_do_half"),
+                (cb_loan_hub, loan_msg_id, "loan_hub"),
+                (cb_loan_take_preset, loan_msg_id, "loan_take_500"),
+                (cb_loan_paydebt_full, loan_msg_id, "loan_paydebt_full"),
+            ]:
+                stranger_cb = _mk_group_cb(stranger_id, mid, data_str)
+                await fn(stranger_cb, board_id="b")
+                stranger_cb.answer.assert_called_once()
+                assert stranger_cb.answer.call_args.kwargs.get("show_alert") is True
+                stranger_cb.message.edit_text.assert_not_called()
+
+            # Owner can execute cb_launder_do_half & cb_loan_take_preset cleanly
+            owner_half = _mk_group_cb(owner_id, launder_msg_id, "launder_do_half")
+            await cb_launder_do_half(owner_half, board_id="b")
+            owner_half.message.edit_text.assert_called_once()
+
+            # Adjust balance <= 500 to allow loan_take_500 for owner
+            bal_now = await common.database.get_user_global_balance(db, owner_id)
+            if bal_now > 500:
+                await common.database.deduct_user_global_balance(db, owner_id, "b", bal_now - 100.0)
+            owner_loan = _mk_group_cb(owner_id, loan_msg_id, "loan_take_500")
+            await cb_loan_take_preset(owner_loan, board_id="b")
+            owner_loan.message.edit_text.assert_called_once()
+        finally:
+            _MENU_MESSAGE_OWNERS.pop((group_chat_id, launder_msg_id), None)
+            _MENU_MESSAGE_OWNERS.pop((group_chat_id, loan_msg_id), None)

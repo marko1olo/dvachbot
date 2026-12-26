@@ -331,7 +331,7 @@ def calculate_escalating_combat_cooldown(attacker_id: int, base_seconds: int = 3
     elif recent_fast_attacks == 2:
         return base_seconds * 2
     else:
-        return min(base_seconds * 3, 180) # Максимум 3 мин кулдауна
+        return min(base_seconds * 3, max(base_seconds, 180)) # Максимум 3 мин кулдауна (не режет базовые >= 300с)
 
 def get_combat_cooldown_remaining(user_id: int) -> int:
     """
@@ -576,13 +576,13 @@ async def check_shop_purchase_limit_async(db, user_id: int, item: str) -> tuple[
 
 
 _ATTACK_WINDOW_SEC = 3600 # 1 hour
-_MAX_TARGETS_PER_WINDOW = 5
+_MAX_TARGETS_PER_WINDOW = 8
 _ATTACKER_TARGET_HISTORY: dict[int, list[tuple[float, int]]] = BoundedDict(max_size=10000)
 _ATTACKER_ABUSE_WARNINGS: dict[int, int] = BoundedDict(max_size=10000)
 
 def check_attack_abuse_limit(attacker_id: int, target_id: int) -> tuple[bool, str, int]:
     """
-    Защита от массовых мутов и доносов (максимум 5 уникальных жертв за 1 час).
+    Защита от массовых мутов и доносов (максимум 8 уникальных жертв за 1 час).
     Возвращает: (is_blocked: bool, outcome: str, fine_amount: int)
       - 'allowed': действие разрешено.
       - 'warning': 1-я попытка превысить порог (предупреждение, действие заблокировано).

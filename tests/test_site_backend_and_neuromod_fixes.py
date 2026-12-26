@@ -505,3 +505,221 @@ async def test_deep_check_blurry_domestic_animal_false_positive_vs_real_cctv_ani
         assert ld_kwargs["offending_post_nums"] == [633999]
         assert ld_kwargs["file_id"] == "fid_cctv_kill"
         mock_defense2.assert_not_awaited()
+
+
+# =====================================================================
+# 7. SITE_TGACH/MAIN.PY: SITEMAP, BROADCAST SHADOW LEAKS, SSRF, MAKABA
+# =====================================================================
+
+@pytest.mark.asyncio
+async def test_site_sitemap_xml_excludes_shadow_archived_and_censored_images():
+    """Verify sitemap_xml excludes shadow/archived threads via SQL and skips is_censored images."""
+    import json
+    from site_tgach.main import sitemap_xml
+
+    captured_queries = []
+    rows = [
+        ("b", "101", 1700000000, json.dumps({"files": [{"type": "photo", "original_file_id": "ok_fid_1"}]})),
+        ("b", "102", 1700000001, json.dumps({"is_censored": True, "files": [{"type": "photo", "original_file_id": "nsfw_fid_2"}]})),
+    ]
+
+    class _FakeCursor:
+        def __init__(self, items):
+            self._items = iter(items)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            try:
+                return next(self._items)
+            except StopIteration as exc:
+                raise StopAsyncIteration from exc
+
+    class _FakeDB:
+        def execute(self, query):
+            captured_queries.append(query)
+            return _FakeCursor(rows)
+
+    fake_req = MagicMock()
+    with patch("site_tgach.main.get_pool", AsyncMock(return_value=_FakeDB())), \
+         patch("site_tgach.main.get_recent_tags_summary", AsyncMock(return_value=[])):
+        result = (
+            await sitemap_xml.__wrapped__(fake_req)
+            if hasattr(sitemap_xml, "__wrapped__")
+            else await sitemap_xml(fake_req)
+        )
+
+    body = result.body.decode("utf-8") if hasattr(result, "body") else str(result)
+    assert len(captured_queries) == 1
+    assert "COALESCE(p.is_shadow, 0) = 0" in captured_queries[0]
+    assert "COALESCE(t.is_archived, 0) = 0" in captured_queries[0]
+    assert "/files/ok_fid_1" in body
+    assert "nsfw_fid_2" not in body
+
+
+@pytest.mark.asyncio
+async def test_site_broadcast_queue_and_ws_skip_shadow_posts():
+    """Verify broadcast queue SQL filters out is_shadow and ConnectionManager.broadcast_post drops shadow posts."""
+    from site_tgach.main import (
+        ConnectionManager,
+        get_posts_from_broadcast_queue_by_post_num,
+    )
+
+    captured_queries = []
+
+    class _FakeCursor:
+        description = [("b_post_num",), ("post_num",), ("board_id",), ("content",)]
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def fetchall(self):
+            return []
+
+    class _FakeDB:
+        def execute(self, query, params=()):
+            captured_queries.append((query, params))
+            return _FakeCursor()
+
+    with patch("site_tgach.main.get_pool", AsyncMock(return_value=_FakeDB())):
+        posts, max_num = await get_posts_from_broadcast_queue_by_post_num(100)
+
+    assert posts == []
+    assert max_num == 100
+    assert len(captured_queries) == 1
+    assert "IFNULL(p.is_shadow, 0) = 0" in captured_queries[0][0]
+    assert "p.post_num IS NOT NULL" in captured_queries[0][0]
+
+    mgr = ConnectionManager()
+    fake_ws = AsyncMock()
+    mgr.active_connections["b/chat/ru"] = {fake_ws}
+    mgr.active_connections["b/threads/ru"] = {fake_ws}
+    await mgr.broadcast_post({"post_num": 500, "thread_id": 500, "board_id": "b", "stream": "ru", "is_shadow": 1}, "b")
+    fake_ws.send_text.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_site_download_image_with_proxy_blocks_ssrf_and_unsafe_redirects():
+    """Verify _download_image_with_proxy blocks loopback/metadata URLs and unsafe redirect hops."""
+    from site_tgach.main import _download_image_with_proxy
+
+    with patch("aiohttp.ClientSession") as mock_session_cls:
+        res = await _download_image_with_proxy("http://127.0.0.1:8000/secret.jpg")
+        assert res is None
+        mock_session_cls.assert_not_called()
+
+    mock_resp = MagicMock()
+    mock_resp.status = 302
+    mock_resp.headers = {"Location": "http://169.254.169.254/latest/meta-data/"}
+    mock_get_cm = AsyncMock()
+    mock_get_cm.__aenter__.return_value = mock_resp
+    mock_get_cm.__aexit__.return_value = None
+
+    mock_session = MagicMock()
+    mock_session.get = MagicMock(return_value=mock_get_cm)
+    mock_sess_cm = AsyncMock()
+    mock_sess_cm.__aenter__.return_value = mock_session
+    mock_sess_cm.__aexit__.return_value = None
+
+    with patch("site_tgach.main.is_safe_url", side_effect=[True, True, False]), \
+         patch("aiohttp.ClientSession", return_value=mock_sess_cm):
+        res2 = await _download_image_with_proxy("https://cdn.example.com/pic.jpg")
+        assert res2 is None
+        assert mock_session.get.call_count == 1
+        assert mock_session.get.call_args.kwargs.get("allow_redirects") is False
+
+
+@pytest.mark.asyncio
+async def test_site_makaba_incognito_masking_and_is_censored():
+    """Verify Makaba JSON endpoints mask incognito authors and expose is_censored/nsfw."""
+    from site_tgach.main import (
+        to_makaba_post,
+        api_makaba_index,
+        api_makaba_catalog,
+        api_makaba_thread,
+    )
+
+    censored_post = {
+        "id": 901,
+        "thread_id": 0,
+        "author_id": "abc123def456",
+        "anon_name": "Аноним",
+        "stream": "ru",
+        "is_isolated": 1,
+        "is_by_op": True,
+        "content": {
+            "text": "Spoiler media",
+            "is_censored": True,
+            "files": [{"filename": "img.jpg", "original_url": "/media/1.jpg", "thumbnail_url": "/t/1.jpg", "type": "image"}],
+        },
+        "timestamp": 1700000000.0,
+    }
+    makaba = to_makaba_post(censored_post, "b")
+    assert makaba["is_censored"] is True
+    assert makaba["files"][0]["nsfw"] == 1
+
+    raw_op = {
+        "id": 902,
+        "post_num": 902,
+        "thread_id": 0,
+        "board_id": "b",
+        "author_id": "secret_hash_902",
+        "stream": "ru",
+        "is_isolated": 1,
+        "is_op_post": True,
+        "is_by_op": True,
+        "reply_count": 1,
+        "latest_replies": [
+            {
+                "id": 903,
+                "post_num": 903,
+                "thread_id": 902,
+                "board_id": "b",
+                "author_id": "secret_hash_903",
+                "stream": "ru",
+                "is_isolated": 1,
+                "content": {"text": "incognito reply", "files": []},
+                "timestamp": 1700000010.0,
+            }
+        ],
+        "content": {"text": "incognito op", "files": []},
+        "timestamp": 1700000000.0,
+    }
+
+    fake_req = MagicMock()
+    with patch("site_tgach.main.get_op_posts_for_board", AsyncMock(return_value=[dict(raw_op)])), \
+         patch("site_tgach.main.get_isolated_user_hashes", AsyncMock(return_value=set())), \
+         patch("site_tgach.main.get_thread_op_by_post_num", AsyncMock(return_value=902)), \
+         patch("site_tgach.main.get_thread_by_op_post", AsyncMock(return_value=(dict(raw_op), [dict(raw_op["latest_replies"][0])]))):
+        idx = (
+            await api_makaba_index.__wrapped__(fake_req, "b", "index")
+            if hasattr(api_makaba_index, "__wrapped__")
+            else await api_makaba_index(fake_req, "b", "index")
+        )
+        assert idx["threads"][0]["posts"][0]["name"] == "Аноним"
+        assert idx["threads"][0]["posts"][1]["name"] == "Аноним"
+
+        cat = (
+            await api_makaba_catalog.__wrapped__("b")
+            if hasattr(api_makaba_catalog, "__wrapped__")
+            else await api_makaba_catalog("b")
+        )
+        assert cat["threads"][0]["name"] == "Аноним"
+
+        thr = (
+            await api_makaba_thread.__wrapped__("b", 902)
+            if hasattr(api_makaba_thread, "__wrapped__")
+            else await api_makaba_thread("b", 902)
+        )
+        assert thr["threads"][0]["posts"][0]["name"] == "Аноним"
+        assert thr["threads"][0]["posts"][1]["name"] == "Аноним"

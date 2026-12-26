@@ -39,7 +39,7 @@ from common.database import (
     apply_regular_mute
 )
 from common.anon_identity import get_anon_id
-from common.bot_helpers import safe_callback_answer
+from common.bot_helpers import safe_callback_answer, check_menu_owner, track_menu_owner
 from common.task_manager import spawn_task
 
 logger = logging.getLogger("runtime")
@@ -483,6 +483,12 @@ def format_rr_game_message(game: Dict[str, Any], last_action_text: Optional[str]
     rem_sec = max(0, int(game["turn_deadline_ts"] - time.time()))
 
     action_block = f"\n<i>{last_action_text}</i>\n" if last_action_text else ""
+    spin_used = game.get("spin_used") or {}
+    spin_hint_line = (
+        "\n💡 <i>Есть 1 прокрутка барабана (сбросит шанс до 1/6)</i>"
+        if cur_ch >= 1 and not spin_used.get(turn)
+        else ""
+    )
 
     text = (
         f"💀 <b>РУССКАЯ РУЛЕТКА: СМЕРТЕЛЬНЫЙ ПОЕДИНОК!</b>\n\n"
@@ -490,11 +496,11 @@ def format_rr_game_message(game: Dict[str, Any], last_action_text: Optional[str]
         f"👤 <b>Дуэлянт 1:</b> Анон <code>[{p1_anon}]</code>\n"
         f"👤 <b>Дуэлянт 2:</b> Анон <code>[{p2_anon}]</code>\n\n"
         f"🔫 <b>Барабан:</b> {drum_vis} (Камора {cur_ch + 1}/{RR_CHAMBERS_COUNT})\n"
-        f"⚠️ <b>Шанс выстрела в упор:</b> <b>{prob}%</b>\n"
+        f"⚠️ <b>Шанс выстрела в упор:</b> <b>{prob}%</b>{spin_hint_line}\n"
         f"{action_block}\n"
         f"👉 <b>Сейчас у виска револьвер держит:</b> Анон <b>[{turn_anon}]</b>\n"
         f"⏳ <b>Таймер на спуск:</b> <b>{rem_sec} сек</b> (при таймауте — авто-луз и мут)!\n\n"
-        f"<i>Жми «💥 Нажать на спуск!», если хватит духу!</i>"
+        f"<i>Жми «💥 СПУСТИТЬ КУРОК!», если хватит духу!</i>"
     )
     return text
 
@@ -594,7 +600,8 @@ def get_rr_game_keyboard(
     is_finished: bool = False,
     is_my_turn: bool = True,
     is_shared_chat: bool = False,
-    turn_anon: Optional[str] = None
+    turn_anon: Optional[str] = None,
+    can_spin: bool = False
 ) -> InlineKeyboardMarkup:
     """Keyboard during active game, personalized per player or shared in group."""
     if is_finished:
@@ -607,13 +614,14 @@ def get_rr_game_keyboard(
     else:
         shoot_btn = InlineKeyboardButton(text="⏳ Очередь соперника...", callback_data=f"rr_wait:{game_id}")
 
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [shoot_btn],
-        [
-            InlineKeyboardButton(text="🏳️ Сдаться / Зассать", callback_data=f"rr_surrender:{game_id}"),
-            InlineKeyboardButton(text="🔄 Обновить", callback_data=f"rr_refresh:{game_id}")
-        ]
+    action_row = []
+    if can_spin and (is_my_turn or is_shared_chat):
+        action_row.append(InlineKeyboardButton(text="🔄 Крутануть барабан (1x)", callback_data=f"rr_spin:{game_id}"))
+    action_row.extend([
+        InlineKeyboardButton(text="🏳️ Сдаться / Зассать", callback_data=f"rr_surrender:{game_id}"),
+        InlineKeyboardButton(text="🔄 Обновить", callback_data=f"rr_refresh:{game_id}")
     ])
+    return InlineKeyboardMarkup(inline_keyboard=[[shoot_btn], action_row])
 
 
 # -----------------------------------------------------------------------------
@@ -722,12 +730,17 @@ async def safe_edit_callback_message(
     reply_markup: Optional[InlineKeyboardMarkup] = None
 ) -> bool:
     """Safely edits the message associated with a CallbackQuery."""
-    if not callback or not callback.message:
+    inacc_cls = getattr(types, "InaccessibleMessage", None)
+    if not callback or not callback.message or (inacc_cls and isinstance(callback.message, inacc_cls)):
+        return False
+    chat_id = getattr(getattr(callback.message, "chat", None), "id", None)
+    message_id = getattr(callback.message, "message_id", None)
+    if chat_id is None or message_id is None:
         return False
     return await safe_edit_rr_message(
         bot=callback.bot,
-        chat_id=callback.message.chat.id,
-        message_id=callback.message.message_id,
+        chat_id=chat_id,
+        message_id=message_id,
         text=text,
         reply_markup=reply_markup
     )
@@ -872,12 +885,19 @@ async def sync_rr_screens(bot: Any, game: Dict[str, Any], last_action_text: Opti
         updated_locations.add(loc)
         chat_id, msg_id = loc
         is_my_turn = (uid == turn)
+        can_spin = bool(
+            not is_finished
+            and (is_my_turn or is_shared)
+            and game.get("current_chamber", 0) >= 1
+            and not (game.get("spin_used") or {}).get(turn)
+        )
         kb = get_rr_game_keyboard(
             game_id,
             is_finished=is_finished,
             is_my_turn=is_my_turn,
             is_shared_chat=is_shared,
-            turn_anon=turn_anon
+            turn_anon=turn_anon,
+            can_spin=can_spin
         )
         await safe_edit_rr_message(bot, chat_id, msg_id, game_text, kb)
 
@@ -902,6 +922,65 @@ async def sync_rr_screens(bot: Any, game: Dict[str, Any], last_action_text: Opti
 # Core Game Lifecycle & Business Logic
 # -----------------------------------------------------------------------------
 
+async def _query_scalar_flag(db: Any, sql: str, params: Tuple[Any, ...]) -> Optional[Any]:
+    """Executes a scalar SQL query safely across aiosqlite connections and AsyncMock stubs."""
+    try:
+        cursor_res = db.execute(sql, params)
+        if asyncio.iscoroutine(cursor_res):
+            cursor_res = await cursor_res
+        row = None
+        if hasattr(cursor_res, "__aenter__"):
+            async with cursor_res as cur:
+                row = await cur.fetchone()
+        elif hasattr(cursor_res, "fetchone"):
+            row = cursor_res.fetchone()
+            if asyncio.iscoroutine(row):
+                row = await row
+        if row is not None and not type(row).__name__.endswith("Mock"):
+            if isinstance(row, (tuple, list)) and len(row) > 0:
+                return row[0]
+    except Exception:
+        pass
+    return None
+
+
+async def _is_rr_user_restricted(db: Any, user_id: int, board_id: str) -> Optional[str]:
+    """
+    Checks whether user is muted, self-isolated, or banned.
+    Safely ignores missing columns/tables on minimal test DB schemas and mocked DBs.
+    """
+    from common.database import is_shadow_muted as check_db_shadow_muted
+    from common.bot_helpers import check_user_is_muted
+
+    if await check_db_shadow_muted(user_id, board_id, db=db) or await check_user_is_muted(db, user_id, board_id):
+        return "muted"
+
+    try:
+        from shared_state import board_data
+        if board_data.get(board_id, {}).get("user_settings", {}).get(user_id, {}).get("is_isolated", False):
+            return "isolated"
+    except Exception:
+        pass
+
+    if db is not None:
+        iso_val = await _query_scalar_flag(
+            db,
+            "SELECT MAX(COALESCE(is_isolated, 0)) FROM Users WHERE user_id = ?",
+            (user_id,),
+        )
+        if iso_val:
+            return "isolated"
+        ban_val = await _query_scalar_flag(
+            db,
+            "SELECT MAX(CASE WHEN LOWER(COALESCE(status, '')) = 'banned' THEN 1 ELSE 0 END) FROM Users WHERE user_id = ?",
+            (user_id,),
+        )
+        if ban_val:
+            return "banned"
+
+    return None
+
+
 async def create_rr_challenge(
     board_id: str,
     challenger_id: int,
@@ -925,10 +1004,13 @@ async def create_rr_challenge(
         return False, f"❌ Максимальная ставка: <b>{MAX_RR_BET:,} ₪</b>.", None
 
     db = await get_pool()
-    from common.database import is_shadow_muted as check_db_shadow_muted
-    from common.bot_helpers import check_user_is_muted
-    if await check_db_shadow_muted(challenger_id, board_id, db=db) or await check_user_is_muted(db, challenger_id, board_id):
+    ch_restrict = await _is_rr_user_restricted(db, challenger_id, board_id)
+    if ch_restrict == "muted":
         return False, "🔇 Замученным нельзя создавать дуэли в Русскую Рулетку.", None
+    if ch_restrict == "isolated":
+        return False, "🧘 В режиме самоизоляции нельзя создавать дуэли в Русскую Рулетку.", None
+    if ch_restrict == "banned":
+        return False, "⛔ Забаненным нельзя создавать дуэли в Русскую Рулетку.", None
 
     async with db_lock:
         bal = await get_user_global_balance(db, challenger_id)
@@ -964,7 +1046,8 @@ async def create_rr_challenge(
             "msg_id": None,
             "player_msgs": {},
             "broadcast_msgs": [],
-            "history": []
+            "history": [],
+            "spin_used": {}
         }
         user_active_rr_game[challenger_id] = game_id
 
@@ -1024,13 +1107,29 @@ async def accept_rr_challenge(game_id: str, acceptor_id: int, bot: Any = None) -
 
     # Escrow deduction
     db = await get_pool()
-    from common.database import is_shadow_muted as check_db_shadow_muted
-    from common.bot_helpers import check_user_is_muted
-    if await check_db_shadow_muted(acceptor_id, board_id, db=db) or await check_user_is_muted(db, acceptor_id, board_id):
+    acc_restrict = await _is_rr_user_restricted(db, acceptor_id, board_id)
+    if acc_restrict:
         async with rr_lock: _rr_rollback()
+        if acc_restrict == "isolated":
+            return False, "🧘 В режиме самоизоляции нельзя принимать дуэли в Русскую Рулетку.", None
+        if acc_restrict == "banned":
+            return False, "⛔ Забаненным нельзя принимать дуэли в Русскую Рулетку.", None
         return False, "🔇 Замученным нельзя принимать дуэли в Русскую Рулетку.", None
-    if await check_db_shadow_muted(challenger_id, board_id, db=db) or await check_user_is_muted(db, challenger_id, board_id):
-        async with rr_lock: _rr_cancel()
+
+    ch_restrict = await _is_rr_user_restricted(db, challenger_id, board_id)
+    if ch_restrict:
+        async with rr_lock:
+            was_escrowed = bool(game.get("escrowed"))
+            _rr_cancel()
+        if was_escrowed and bet > 0:
+            async with db_lock:
+                async with db_transaction(db):
+                    await add_user_global_balance(db, challenger_id, board_id, bet)
+                    await record_user_transaction(db, challenger_id, bet, 'rr_pvp', f'Возврат ставки: вызов #{game_id} аннулирован')
+        if ch_restrict == "isolated":
+            return False, "🧘 Создатель дуэли ушёл в самоизоляцию. Игра отменена.", None
+        if ch_restrict == "banned":
+            return False, "⛔ Создатель дуэли заблокирован. Игра отменена.", None
         return False, "🔇 Создатель дуэли находится в муте. Игра отменена.", None
 
     cancel_reason = ""
@@ -1155,6 +1254,42 @@ async def decline_or_cancel_rr_challenge(game_id: str, user_id: int, bot=None) -
             )
             spawn_task(send_pvp_direct_notification(bot, ch_id, dec_dm), name="pvp_notify_rr_declined")
         return True, f"❌ Вызов на дуэль отклонен Аноном [{get_anon_id(user_id)}]."
+
+
+async def spin_rr_drum(game_id: str, user_id: int) -> Tuple[bool, str, Dict[str, Any]]:
+    """
+    Allows the player on turn to spin the revolver drum ONCE per duel when >=1 empty chamber fired.
+    Resets current_chamber to 0 and randomizes bullet_chamber back to 1/6 odds.
+    """
+    async with rr_lock:
+        game = active_rr_games.get(game_id)
+        if not game:
+            return False, "❌ Игра не найдена.", {}
+        if game.get("state") != "playing" or game.get("finished"):
+            return False, "❌ Дуэль уже завершена.", game
+        if user_id not in (game.get("challenger_id"), game.get("acceptor_id")):
+            return False, "❌ Ты не участник этой дуэли!", game
+        if user_id != game.get("turn"):
+            return False, "⏳ Крутить барабан можно только в свой ход!", game
+        now = time.time()
+        deadline = float(game.get("turn_deadline_ts") or 0.0)
+        if deadline > 0 and now > deadline:
+            return False, "⏳ Время на ход вышло!", game
+        if game.get("current_chamber", 0) < 1:
+            return False, "🔫 Барабан уже заряжен на первую камору (шанс и так 1/6).", game
+        spin_used = game.setdefault("spin_used", {})
+        if spin_used.get(user_id):
+            return False, "⚠️ Ты уже крутил барабан в этой дуэли!", game
+
+        spin_used[user_id] = True
+        game["current_chamber"] = 0
+        game["bullet_chamber"] = random.randint(0, RR_CHAMBERS_COUNT - 1)
+        game["last_action_ts"] = now
+        # Give up to a 30s grace window if spun right before timeout without doubling a full 120s clock
+        game["turn_deadline_ts"] = min(now + RR_TURN_TIMEOUT_SEC, max(deadline, now + 30.0))
+        user_anon = get_anon_id(user_id)
+        msg = f"🔄 Анон [{user_anon}] нервно <b>прокрутил барабан</b>! Счётчик камор сброшен обратно до <b>1/6 (16.7%)</b>."
+        return True, msg, game
 
 
 async def pull_rr_trigger(game_id: str, user_id: int, bot=None) -> Tuple[bool, str, Dict[str, Any]]:
@@ -1453,24 +1588,33 @@ async def rr_watchdog_step(bot=None):
     for gid, ch_id, tgt_id, b_id, created_ts, escrowed, bet in pending_snapshots:
         try:
             db = await get_pool()
-            from common.database import is_shadow_muted as check_db_shadow_muted
-            from common.bot_helpers import check_user_is_muted
-            is_ch_muted = await check_db_shadow_muted(ch_id, b_id, db=db) or await check_user_is_muted(db, ch_id, b_id)
+            ch_restrict = await _is_rr_user_restricted(db, ch_id, b_id)
         except Exception:
-            is_ch_muted = False
+            ch_restrict = None
 
-        if is_ch_muted:
+        if ch_restrict:
+            should_refund_muted = False
             async with rr_lock:
                 game = active_rr_games.get(gid)
                 if game and game.get("state") == "pending" and not game.get("finished"):
                     game["finished"] = True
                     game["state"] = "cancelled"
                     game["finished_ts"] = now
+                    should_refund_muted = bool(game.get("escrowed") and ch_id and bet > 0)
                     if user_active_rr_game.get(ch_id) == gid:
                         user_active_rr_game.pop(ch_id, None)
                     if tgt_id and user_active_rr_game.get(tgt_id) == gid:
                         user_active_rr_game.pop(tgt_id, None)
-                    muted_pending.append(gid)
+                    muted_pending.append((gid, ch_restrict))
+            if should_refund_muted:
+                try:
+                    db_inst = await get_pool()
+                    async with db_lock:
+                        async with db_transaction(db_inst):
+                            await add_user_global_balance(db_inst, ch_id, b_id, bet)
+                            await record_user_transaction(db_inst, ch_id, bet, 'rr_pvp', f'Возврат ставки: вызов #{gid} аннулирован')
+                except Exception as ex_ref:
+                    logger.error(f"[RR] restricted refund error: {ex_ref}")
         elif now > (created_ts + RR_CHALLENGE_TIMEOUT_SEC):
             should_refund = False
             async with rr_lock:
@@ -1544,15 +1688,28 @@ async def rr_watchdog_step(bot=None):
             if bot:
                 await safe_edit_rr_message(bot, chat_id, msg_id, expired_text, reply_markup=None)
 
-    # 4. Clean and edit muted pending challenges
-    for gid in muted_pending:
-        game = active_rr_games.get(gid)
+    # 4. Clean and edit muted/isolated/banned pending challenges
+    for item in muted_pending:
+        gid, r_reason = item if isinstance(item, tuple) else (item, "muted")
+        async with rr_lock:
+            game = active_rr_games.get(gid)
         if not game:
             continue
-        muted_text = (
-            "🔇 <b>ВЫЗОВ В РУССКУЮ РУЛЕТКУ АННУЛИРОВАН</b>\n\n"
-            "Создатель вызова был замучен. Дуэль отменена, ставка не списана."
-        )
+        if r_reason == "isolated":
+            muted_text = (
+                "🧘 <b>ВЫЗОВ В РУССКУЮ РУЛЕТКУ АННУЛИРОВАН</b>\n\n"
+                "Создатель вызова ушёл в самоизоляцию. Дуэль отменена, ставка не списана."
+            )
+        elif r_reason == "banned":
+            muted_text = (
+                "⛔ <b>ВЫЗОВ В РУССКУЮ РУЛЕТКУ АННУЛИРОВАН</b>\n\n"
+                "Создатель вызова был заблокирован. Дуэль отменена, ставка не списана."
+            )
+        else:
+            muted_text = (
+                "🔇 <b>ВЫЗОВ В РУССКУЮ РУЛЕТКУ АННУЛИРОВАН</b>\n\n"
+                "Создатель вызова был замучен. Дуэль отменена, ставка не списана."
+            )
         ch_id = game.get("challenger_id")
         if bot and ch_id:
             spawn_task(send_pvp_direct_notification(bot, ch_id, muted_text), name="pvp_notify_rr_muted")
@@ -1667,10 +1824,15 @@ async def cmd_russian_roulette(message: types.Message, board_id: str | None = No
         return
 
     db = await get_pool()
-    from common.database import is_shadow_muted as check_db_shadow_muted
-    from common.bot_helpers import check_user_is_muted
-    if await check_db_shadow_muted(user_id, board_id, db=db) or await check_user_is_muted(db, user_id, board_id):
+    restrict_reason = await _is_rr_user_restricted(db, user_id, board_id)
+    if restrict_reason == "muted":
         await message.answer("🔇 Замученным нельзя играть в Русскую Рулетку.")
+        return
+    if restrict_reason == "isolated":
+        await message.answer("🧘 В режиме самоизоляции нельзя играть в Русскую Рулетку.")
+        return
+    if restrict_reason == "banned":
+        await message.answer("⛔ Забаненным нельзя играть в Русскую Рулетку.")
         return
 
     if not args:
@@ -1692,7 +1854,9 @@ async def cmd_russian_roulette(message: types.Message, board_id: str | None = No
             parse_mode="HTML"
         )
         if not sent:
-            await message.answer(lobby_text, reply_markup=lobby_kb, parse_mode="HTML")
+            sent = await message.answer(lobby_text, reply_markup=lobby_kb, parse_mode="HTML")
+        if sent is not None:
+            track_menu_owner(sent, user_id)
         return
 
     # ACCEPT SHORTCUT
@@ -1709,7 +1873,7 @@ async def cmd_russian_roulette(message: types.Message, board_id: str | None = No
             await message.answer("⚔️ Нет активных вызовов в Русскую Рулетку для тебя на этой борде.")
             return
 
-        ok, err_text, game = await accept_rr_challenge(found_gid, user_id)
+        ok, err_text, game = await accept_rr_challenge(found_gid, user_id, bot=message.bot)
         if not ok:
             await message.answer(err_text, parse_mode="HTML")
             return
@@ -1727,18 +1891,24 @@ async def cmd_russian_roulette(message: types.Message, board_id: str | None = No
     # DECLINE / CANCEL SHORTCUT
     if subcmd in ("decline", "отклонить", "cancel", "отмена", "отменить", "-"):
         found_gid = None
+        bcast_msgs: List[Tuple[int, int]] = []
         async with rr_lock:
             for gid, g in list(active_rr_games.items()):
                 if g["board_id"] == board_id and g["state"] == "pending":
                     if g["challenger_id"] == user_id or g.get("target_id") == user_id:
                         found_gid = gid
+                        bcast_msgs = list(g.get("broadcast_msgs", []))
                         break
 
         if not found_gid:
             await message.answer("⚔️ У тебя нет активных вызовов для отмены/отклонения.")
             return
 
-        ok, res_text = await decline_or_cancel_rr_challenge(found_gid, user_id)
+        ok, res_text = await decline_or_cancel_rr_challenge(found_gid, user_id, bot=message.bot)
+        if ok and bcast_msgs and message.bot:
+            cancel_text = f"⚔️ <b>{res_text}</b>"
+            for b_chat_id, b_msg_id in bcast_msgs:
+                await safe_edit_rr_message(message.bot, b_chat_id, b_msg_id, cancel_text, reply_markup=None)
         await message.answer(res_text, parse_mode="HTML")
         return
 
@@ -1763,7 +1933,9 @@ async def cmd_russian_roulette(message: types.Message, board_id: str | None = No
             parse_mode="HTML"
         )
         if not sent:
-            await message.answer(lobby_text, reply_markup=lobby_kb, parse_mode="HTML")
+            sent = await message.answer(lobby_text, reply_markup=lobby_kb, parse_mode="HTML")
+        if sent is not None:
+            track_menu_owner(sent, user_id)
         return
 
     ok, err_text, game_id = await create_rr_challenge(board_id, user_id, bet, target_id=target_id)
@@ -1847,6 +2019,9 @@ async def cmd_russian_roulette(message: types.Message, board_id: str | None = No
 @rr_router.callback_query(F.data.startswith("rr:lobby:"))
 async def cb_rr_lobby(callback: types.CallbackQuery, board_id: str | None = None):
     """Updates selected bet preset in Russian Roulette lobby."""
+    if not check_menu_owner(callback):
+        await safe_callback_answer(callback, "⛔ Это лобби открыл другой пользователь!", show_alert=True)
+        return
     parts = (callback.data or "").split(":")
     user_id = callback.from_user.id
     target_id = int(parts[3]) if len(parts) > 3 and _is_ascii_digits(parts[3]) and int(parts[3]) > 0 else None
@@ -1899,6 +2074,9 @@ async def cb_rr_lobby(callback: types.CallbackQuery, board_id: str | None = None
 @rr_router.callback_query(F.data.startswith("rr:create:"))
 async def cb_rr_create(callback: types.CallbackQuery, board_id: str | None = None):
     """Creates challenge from Russian Roulette lobby button."""
+    if not check_menu_owner(callback):
+        await safe_callback_answer(callback, "⛔ Это лобби открыл другой пользователь!", show_alert=True)
+        return
     board_id = _resolve_rr_board_id(board_id)
 
     parts = (callback.data or "").split(":")
@@ -1995,13 +2173,31 @@ async def cb_rr_accept(callback: types.CallbackQuery, board_id: str | None = Non
     ok, msg, game = await accept_rr_challenge(game_id, user_id, bot=callback.bot)
     if not ok:
         runtime_logger.warning(f"[RR] accept FAILED gid={game_id} uid={user_id}: {msg}")
+        async with rr_lock:
+            g_now = active_rr_games.get(game_id)
+            g_state = g_now.get("state") if g_now else None
+            is_dead = (g_now is None) or g_now.get("finished") or (g_state != "pending")
+        if is_dead:
+            dead_text = (
+                "⚔️ <b>ВЫЗОВ УЖЕ ПРИНЯТ!</b> Дуэль идёт на другой карточке."
+                if g_state == "playing"
+                else msg
+            )
+            await safe_edit_callback_message(callback, dead_text, reply_markup=None)
         await safe_callback_answer(callback, _strip_html(msg), show_alert=True)
         return
 
     # Transition screens: neutralize old cards & send fresh interactive game banner down to chat
-    msg_obj = callback.message if isinstance(callback.message, types.Message) else None
-    opp_chat_id = msg_obj.chat.id if msg_obj else None
-    opp_msg_id = msg_obj.message_id if msg_obj else None
+    inacc_cls = getattr(types, "InaccessibleMessage", None)
+    msg_obj = (
+        callback.message
+        if (callback.message and not (inacc_cls and isinstance(callback.message, inacc_cls)))
+        else None
+    )
+    raw_opp_chat = getattr(getattr(msg_obj, "chat", None), "id", None) if msg_obj else None
+    raw_opp_msg = getattr(msg_obj, "message_id", None) if msg_obj else None
+    opp_chat_id = raw_opp_chat if (isinstance(raw_opp_chat, int) and not isinstance(raw_opp_chat, bool)) else None
+    opp_msg_id = raw_opp_msg if (isinstance(raw_opp_msg, int) and not isinstance(raw_opp_msg, bool)) else None
     await start_active_rr_game_screens(
         bot=callback.bot,
         game=game,
@@ -2028,16 +2224,28 @@ async def cb_rr_decline(callback: types.CallbackQuery):
 
     ok, res_text = await decline_or_cancel_rr_challenge(game_id, user_id, bot=callback.bot)
     if not ok:
+        async with rr_lock:
+            g_now = active_rr_games.get(game_id)
+            is_dead = (g_now is None) or g_now.get("finished") or (g_now.get("state") != "pending")
+        if is_dead:
+            await safe_edit_callback_message(callback, res_text, reply_markup=None)
         await safe_callback_answer(callback, _strip_html(res_text), show_alert=True)
         return
 
     cancel_text = f"⚔️ <b>{res_text}</b>"
-    msg_obj = callback.message if isinstance(callback.message, types.Message) else None
+    inacc_cls = getattr(types, "InaccessibleMessage", None)
+    msg_obj = (
+        callback.message
+        if (callback.message and not (inacc_cls and isinstance(callback.message, inacc_cls)))
+        else None
+    )
+    msg_chat_id = getattr(getattr(msg_obj, "chat", None), "id", None) if msg_obj else None
+    msg_msg_id = getattr(msg_obj, "message_id", None) if msg_obj else None
     if msg_obj:
         await safe_edit_callback_message(callback, cancel_text, reply_markup=None)
 
     for chat_id, msg_id in bcast_msgs:
-        if msg_obj and chat_id == msg_obj.chat.id and msg_id == msg_obj.message_id:
+        if msg_obj and chat_id == msg_chat_id and msg_id == msg_msg_id:
             continue
         await safe_edit_rr_message(callback.bot, chat_id, msg_id, cancel_text, reply_markup=None)
 
@@ -2063,6 +2271,11 @@ async def cb_rr_shoot(callback: types.CallbackQuery):
 
     ok, action_text, game = await pull_rr_trigger(game_id, user_id, bot=callback.bot)
     if not ok:
+        async with rr_lock:
+            g_now = active_rr_games.get(game_id)
+            is_dead = (g_now is None) or g_now.get("finished") or (g_now.get("state") != "playing")
+        if is_dead:
+            await safe_edit_callback_message(callback, action_text, reply_markup=None)
         await safe_callback_answer(callback, _strip_html(action_text), show_alert=True)
         return
 
@@ -2073,6 +2286,40 @@ async def cb_rr_shoot(callback: types.CallbackQuery):
         await safe_callback_answer(callback, "💨 ЩЁЛК! Пустая камора!")
 
     await sync_rr_screens(callback.bot, game, last_action_text=action_text)
+
+
+@rr_router.callback_query(F.data.startswith("rr_spin:"))
+async def cb_rr_spin(callback: types.CallbackQuery):
+    """Callback to spin revolver drum once per match to reset bullet odds to 1/6."""
+    parts = (callback.data or "").split(":")
+    if len(parts) < 2 or not parts[1]:
+        await safe_callback_answer(callback, "Ошибка данных", show_alert=True)
+        return
+    game_id = parts[1]
+    user_id = callback.from_user.id
+    ok, spin_text, game = await spin_rr_drum(game_id, user_id)
+    if not ok:
+        async with rr_lock:
+            g_now = active_rr_games.get(game_id)
+            is_dead = (g_now is None) or g_now.get("finished") or (g_now.get("state") != "playing")
+            is_turn_expired = bool(
+                g_now
+                and not g_now.get("finished")
+                and g_now.get("state") == "playing"
+                and g_now.get("turn") == user_id
+                and float(g_now.get("turn_deadline_ts") or 0.0) > 0
+                and time.time() > float(g_now.get("turn_deadline_ts") or 0.0)
+            )
+        if is_turn_expired and callback.bot:
+            _, _, fin_game = await pull_rr_trigger(game_id, user_id, bot=callback.bot)
+            if fin_game:
+                await sync_rr_screens(callback.bot, fin_game)
+        elif is_dead:
+            await safe_edit_callback_message(callback, spin_text, reply_markup=None)
+        await safe_callback_answer(callback, _strip_html(spin_text), show_alert=True)
+        return
+    await safe_callback_answer(callback, "🔄 Барабан прокручен! Шанс сброшен до 1/6.")
+    await sync_rr_screens(callback.bot, game, last_action_text=spin_text)
 
 
 @rr_router.callback_query(F.data.startswith("rr_surrender:"))
@@ -2119,8 +2366,15 @@ async def cb_rr_refresh(callback: types.CallbackQuery):
     turn = game.get("turn")
     turn_anon = get_anon_id(turn) if turn else None
     is_my_turn = (callback.from_user.id == turn)
+    can_spin = bool(
+        not game.get("finished", False)
+        and (is_my_turn or is_shared)
+        and game.get("current_chamber", 0) >= 1
+        and not (game.get("spin_used") or {}).get(turn)
+    )
 
-    if isinstance(callback.message, types.Message):
+    inacc_cls = getattr(types, "InaccessibleMessage", None)
+    if callback.message and not (inacc_cls and isinstance(callback.message, inacc_cls)):
         await safe_edit_callback_message(
             callback,
             text=format_rr_game_message(game),
@@ -2129,7 +2383,8 @@ async def cb_rr_refresh(callback: types.CallbackQuery):
                 is_finished=game.get("finished", False),
                 is_my_turn=is_my_turn,
                 is_shared_chat=is_shared,
-                turn_anon=turn_anon
+                turn_anon=turn_anon,
+                can_spin=can_spin
             )
         )
     rem = max(0, int(game.get("turn_deadline_ts", 0) - time.time()))
