@@ -174,6 +174,21 @@ DICE_TIMEOUT_ANNOUNCEMENTS = [
     "🦥 <b>PvP ДАЙС: ЛЕНИВЕЦ ПРОИГРАЛ ТАЙМАУТ!</b>\n\n>даже ленивец успел бы кинуть за 120 секунд — этот нет\nАнон <code>[{loser_anon}]</code> побил рекорд ленивца по нерешительности!\n🏃 Анон <code>[{winner_anon}]</code> шустрее и получает <b>+{win_payout:,} ₪</b>!\n{rake_label}",
     "🎲 <b>PvP ДАЙС: КОСТИ ОБИДЕЛИСЬ НА ИГНОР!</b>\n\n>120 секунд — кости ждали, кости не дождались\n😤 Кости Анона <code>[{loser_anon}]</code> самостоятельно ушли к победителю!\n🎯 Анон <code>[{winner_anon}]</code> принял их с распростёртыми объятиями и <b>+{win_payout:,} ₪</b>!\n{rake_label}",
     "🏔️ <b>PvP ДАЙС: ГОРА РОДИЛА МЫШЬ, А ПОТОМ И ТУ НЕ РОДИЛА!</b>\n\n>120 секунд ожидания грандиозного броска — пшик\nАнон <code>[{loser_anon}]</code> ничем не разродился — технический нокаут!\n🦅 Анон <code>[{winner_anon}]</code> парит высоко: <b>+{win_payout:,} ₪</b>!\n{rake_label}",
+    "⏱️ <b>СГНИЛ ПОД СТОЛОМ НА 120-Й СЕКУНДЕ!</b>\n\n>даже парализованный червь уже бы ткнул бросок\nАнон <code>[{loser_anon}]</code> протух по таймауту, а <code>[{winner_anon}]</code> мародёрит <b>+{win_payout:,} ₪</b>!\n{rake_label}",
+    "💩 <b>ЗАХЛЕБНУЛСЯ ССАНИНОЙ ВМЕСТО БРОСКА!</b>\n\n>120 секунд тишины и вонь поноса из подштаников\n<code>[{loser_anon}]</code> уплыл по таймауту, пока <code>[{winner_anon}]</code> спокойно забирает <b>+{win_payout:,} ₪</b>!\n{rake_label}",
+    "🐔 <b>ОЧКО ЗАПАЯЛОСЬ НА ДВЕ МИНУТЫ!</b>\n\n>пялился на стакан, пока от ужаса не свело клешни\nАнон <code>[{loser_anon}]</code> просрал ход всухую — <code>[{winner_anon}]</code> снимает <b>+{win_payout:,} ₪</b>!\n{rake_label}",
+    "🪦 <b>ПОХОРОНЫ БЕЗ ЕДИНОГО БРОСКА!</b>\n\n>120 секунд молчания в эфире, только мухи жужжат над трупом\n<code>[{loser_anon}]</code> отдал банк просто так — <code>[{winner_anon}]</code> выгребает карманы: <b>+{win_payout:,} ₪</b>!\n{rake_label}",
+    "🧻 <b>ОТМЫВАЕТ СТУЛ ОТ ПОДЛИВЫ 120 СЕКУНД!</b>\n\n>стакан от костей пошёл под жидкий понос\nАнон <code>[{loser_anon}]</code> не вернулся к сукну, а <code>[{winner_anon}]</code> заносит <b>+{win_payout:,} ₪</b>!\n{rake_label}",
+    "🤮 <b>УПАЛ ЕБЛОМ В СОБСТВЕННУЮ БЛЕВОТИНУ!</b>\n\n>две минуты бульканья и тишина в ответ\n<code>[{loser_anon}]</code> пропустил ход по таймауту — <code>[{winner_anon}]</code> забирает халявные <b>+{win_payout:,} ₪</b>!\n{rake_label}",
+    "🐀 <b>ОПУЩЕНЕЦ ЗАБИЛСЯ ПОД ОБОССАННЫЙ ПЛИНТУС!</b>\n\n>увидел банк и моментально испарился в парашу\n<code>[{loser_anon}]</code> слился по таймауту, оставив <b>+{win_payout:,} ₪</b> для <code>[{winner_anon}]</code>!\n{rake_label}",
+    "💀 <b>ДВЕ МИНУТЫ КЛИНИЧЕСКОГО СТУПОРА!</b>\n\n>даже выебанный глист шевелится бодрее\n<code>[{loser_anon}]</code> не осилил нажать кнопку за 120 секунд — <code>[{winner_anon}]</code> берёт <b>+{win_payout:,} ₪</b>!\n{rake_label}",
+    "🚨 <b>ПРЯМАЯ ЛИНИЯ НА ЭКГ ДЕГЕНЕРАТА!</b>\n\n>120 секунд мозговой активности: ноль целых хуй десятых\n<code>[{loser_anon}]</code> отъехал рылом в клаву, а <code>[{winner_anon}]</code> мародёрит <b>+{win_payout:,} ₪</b>!\n{rake_label}",
+    "🐒 <b>ПАРАЛИЧ САЛЬНОЙ КУЛЬТИ!</b>\n\n>120 секунд тыкал мимо кнопки, пока не вытекли глаза\nАнон <code>[{loser_anon}]</code> проебал таймер — <code>[{winner_anon}]</code> лутает <b>+{win_payout:,} ₪</b>!\n{rake_label}",
+    "🚽 <b>СМЫТ В ПАРАШУ ПО ТАЙМАУТУ!</b>\n\n>120 секунд кружился в воронке собственного позора\n<code>[{loser_anon}]</code> уплыл в стояк без штанов, а <code>[{winner_anon}]</code> берёт <b>+{win_payout:,} ₪</b>!\n{rake_label}",
+    "🥶 <b>ОКОЧЕНЕЛ В ОБОССАННЫХ ТРЯПКАХ!</b>\n\n>пальцы отмёрзли от паники на все 120 секунд\n<code>[{loser_anon}]</code> даже шевельнуться не смог над костями — <code>[{winner_anon}]</code> забирает <b>+{win_payout:,} ₪</b>!\n{rake_label}",
+    "💥 <b>PvP ДАЙС: ВЫШИБЛО МОЗГИ ПО ТАЙМЕРУ!</b>\n\n>120 секунд пустой тишины — сбежал поджимать очко в угол\nАнон <code>[{loser_anon}]</code> просрал ход в ноль, и <code>[{winner_anon}]</code> взыскивает <b>+{win_payout:,} ₪</b>!\n{rake_label}",
+    "🕳️ <b>ПРОВАЛИЛСЯ В ВЫГРЕБНУЮ ЯМУ!</b>\n\n>120 секунд ни звука, ни яиц, ни пульса\n<code>[{loser_anon}]</code> растворился от страха прямо посреди партии — <code>[{winner_anon}]</code> уносит <b>+{win_payout:,} ₪</b>!\n{rake_label}",
+    "🔨 <b>ОМЕЖКУ ПЕРЕКЛИНИЛО НАД СТАКАНОМ!</b>\n\n>две минуты пускал слюни в экран, боясь кинуть кости\n<code>[{loser_anon}]</code> просрал таймер как терпила — <code>[{winner_anon}]</code> забирает <b>+{win_payout:,} ₪</b>!\n{rake_label}",
 ]
 
 DICE_SURRENDER_ANNOUNCEMENTS = [
@@ -202,6 +217,21 @@ DICE_SURRENDER_ANNOUNCEMENTS = [
     "😤 <b>PvP ДАЙС: ПЫХ — И СДАЛСЯ!</b>\n\n>выдохнул, надул щёки и нажал /surrender\nАнон <code>[{loser_anon}]</code> сдался с максимальным недовольством!\n😎 Анон <code>[{winner_anon}]</code> спокоен и богаче: <b>+{win_payout:,} ₪</b>!\n{rake_label}",
     "🎻 <b>PvP ДАЙС: РЕКВИЕМ ПО НАДЕЖДАМ — СДАЧА!</b>\n\n>музыка поражения заиграла раньше конца партии\nАнон <code>[{loser_anon}]</code> услышал похоронный марш и сдался!\n🥁 Анон <code>[{winner_anon}]</code> бьёт в барабаны победы: <b>+{win_payout:,} ₪</b>!\n{rake_label}",
     "🔓 <b>PvP ДАЙС: ВСКРЫЛСЯ КАК КОНСЕРВА — СДАЧА!</b>\n\n>давление внешней среды оказалось слишком высоким\nАнон <code>[{loser_anon}]</code> не выдержал и сдался!\n🥫 Анон <code>[{winner_anon}]</code> вскрыл банк ключом победы: <b>+{win_payout:,} ₪</b>!\n{rake_label}",
+    "🧻 <b>ОБОССАЛ ЛЯЖКИ И ПОЛЗЁТ К ПАРАШЕ!</b>\n\n>не докинул кости — побежал застирывать подштаники\n<code>[{loser_anon}]</code> позорно сдался, а <code>[{winner_anon}]</code> снимает куш <b>+{win_payout:,} ₪</b>!\n{rake_label}",
+    "💩 <b>ВЫПРОСИЛ ПОЩАДУ НА КОЛЕНЯХ!</b>\n\n>всхлипнул, вытер сопли о рукав и слез со стола с голой жопой\n<code>[{loser_anon}]</code> сдал свои {bet:,} ₪ — <code>[{winner_anon}]</code> плюёт в харю и забирает <b>+{win_payout:,} ₪</b>!\n{rake_label}",
+    "🐔 <b>КУРИНЫЙ ПОБЕГ С СУКНА!</b>\n\n>кукарекал про миллионы, а при виде кубиков обосрался в штаны\n<code>[{loser_anon}]</code> уполз в нору, пока <code>[{winner_anon}]</code> лутает <b>+{win_payout:,} ₪</b> без пота!\n{rake_label}",
+    "🏳️ <b>РАСПИСАЛСЯ В ПОЛНОЙ ИМПОТЕНЦИИ!</b>\n\n>жидкий дух не вынес даже звона костей\n<code>[{loser_anon}]</code> опустил лапки и отдал {bet:,} ₪ — <code>[{winner_anon}]</code> кладёт в карман <b>+{win_payout:,} ₪</b>!\n{rake_label}",
+    "😭 <b>ИСТЕРИКА НА ОБОССАННОМ ПОЛУ!</b>\n\n>выкинул белый флаг быстрее, чем успел моргнуть\n<code>[{loser_anon}]</code> вылетел из дуэли в слезах, а <code>[{winner_anon}]</code> берёт отступные <b>+{win_payout:,} ₪</b>!\n{rake_label}",
+    "🐀 <b>ПОПЯТИЛСЯ В ВЫГРЕБНУЮ ЯМУ!</b>\n\n>сам полез в драку, сам получил ссаной тряпкой по еблу\n<code>[{loser_anon}]</code> бросил белые трусы на стол — <code>[{winner_anon}]</code> забирает <b>+{win_payout:,} ₪</b>!\n{rake_label}",
+    "🪦 <b>ПОХОРОНЫ БЕЗ ВСКРЫТИЯ!</b>\n\n>даже кидать не стал — сразу полез в ящик на глубину два метра\n<code>[{loser_anon}]</code> сдался без боя на {bet:,} ₪, а <code>[{winner_anon}]</code> пьёт за упокой и берёт <b>+{win_payout:,} ₪</b>!\n{rake_label}",
+    "💥 <b>ПОНТЫ ЛОПНУЛИ КАК ГНИЛОЙ ЧИРЕЙ!</b>\n\n>грозился выебать сукно, а сам присел на бутылку сдачи\n<code>[{loser_anon}]</code> слился с громким пуком — <code>[{winner_anon}]</code> наказывает балабола на <b>+{win_payout:,} ₪</b>!\n{rake_label}",
+    "🚽 <b>САМОСМЫВ В КАНАЛИЗАЦИЮ!</b>\n\n>даже врагу марать руки не пришлось — червь сам утопился\n<code>[{loser_anon}]</code> слил {bet:,} ₪ в бачок, а <code>[{winner_anon}]</code> ловит чистые <b>+{win_payout:,} ₪</b>!\n{rake_label}",
+    "🤢 <b>НЕРВЫ СГНИЛИ В ТРУХУ!</b>\n\n>задрожал как шелудивый пёс и отдал всё даром\n<code>[{loser_anon}]</code> капитулировал за 0 секунд — <code>[{winner_anon}]</code> пакует <b>+{win_payout:,} ₪</b>!\n{rake_label}",
+    "🕳️ <b>ЗАБИЛСЯ ПОД СРАНУЮ ШКОНКУ!</b>\n\n>кубики оказались тяжелее его жалкого ебла\n<code>[{loser_anon}]</code> сдал матч под ржач борды — <code>[{winner_anon}]</code> выносит <b>+{win_payout:,} ₪</b>!\n{rake_label}",
+    "🩸 <b>СДАЛ БАНК В ЗУБАХ И УПОЛЗ РАКОМ!</b>\n\n>выбрал публичное унижение вместо честного броска\n<code>[{loser_anon}]</code> отдал {bet:,} ₪, и <code>[{winner_anon}]</code> принимает дань: <b>+{win_payout:,} ₪</b>!\n{rake_label}",
+    "🤮 <b>КИСЛЫЙ ДРИСТ НА СУКНЕ!</b>\n\n>морально протух ещё до того, как кости коснулись стола\n<code>[{loser_anon}]</code> нажал сдаться и ушёл выть в подушку — <code>[{winner_anon}]</code> забирает <b>+{win_payout:,} ₪</b>!\n{rake_label}",
+    "🛑 <b>ВЫЛЕТЕЛ ГОЛОВОЙ В ДЕРЬМО!</b>\n\n>сдался добровольно и без малейшего намёка на наличие яиц\n<code>[{loser_anon}]</code> слил партию, а <code>[{winner_anon}]</code> сгребает <b>+{win_payout:,} ₪</b>!\n{rake_label}",
+    "💨 <b>PvP ДАЙС: ЖИДКИЙ ПШИК ВМЕСТО ДУЭЛИ!</b>\n\n>пердел про стальные яйца, а перед броском выдохся в ноль\n<code>[{loser_anon}]</code> отдал {bet:,} ₪ без стука — <code>[{winner_anon}]</code> забирает халявные <b>+{win_payout:,} ₪</b>!\n{rake_label}",
 ]
 
 DICE_WIN_ANNOUNCEMENTS = [
@@ -234,6 +264,21 @@ DICE_WIN_ANNOUNCEMENTS = [
     "🚀 <b>PvP ДАЙС: ЗАПУСК УСПЕШЕН — ДРУГОЙ ОСТАЛСЯ НА ЗЕМЛЕ!</b>\n\n>один взлетел, другой смотрит в спину улетающему\n\n🛸 Анон <code>[{winner_anon}]</code>: {w_vis} ({w_combo}) — на орбите!\n🌍 Анон <code>[{loser_anon}]</code>: {l_vis} ({l_combo}) — в грязи на земле!\n\n🌌 Космический приз: <b>+{win_payout:,} ₪</b>!\n{rake_label}",
     "⚗️ <b>PvP ДАЙС: АЛХИМИЯ КУБИКОВ — ЗОЛОТО ПОЛУЧЕНО!</b>\n\n>реакция рандома прошла успешно только для одного\n\n🧪 Анон <code>[{winner_anon}]</code>: {w_vis} ({w_combo}) — синтезировал золото!\n💀 Анон <code>[{loser_anon}]</code>: {l_vis} ({l_combo}) — взрыв в лаборатории!\n\n💰 Алхимическое золото: <b>+{win_payout:,} ₪</b>!\n{rake_label}",
     "🎣 <b>PvP ДАЙС: РЫБАЛКА НА ШЕКЕЛИ — КРУПНАЯ РЫБА ПОЙМАНА!</b>\n\n>один закинул удочку, другой оказался на крючке\n\n🐟 Анон <code>[{winner_anon}]</code>: {w_vis} ({w_combo}) — щука!\n🪱 Анон <code>[{loser_anon}]</code>: {l_vis} ({l_combo}) — червяк на крючке!\n\n🏆 Улов дня: <b>+{win_payout:,} ₪</b>!\n{rake_label}",
+    "🦴 <b>РАЗДЕЛ НА ОРГАНЫ НА СУКНЕ!</b>\n\n>без наркоза и смазки — один кончает с баблом, второй глотает кровь с пола\n\n👑 Мясник <code>[{winner_anon}]</code>: {w_vis} — <i>{w_combo}</i>\n💀 Донор <code>[{loser_anon}]</code>: {l_vis} — <i>{l_combo}</i>\n\n💰 Ободрал до голых костей: из <code>{total_pot:,} ₪</code> уносит <b>+{win_payout:,} ₪</b>!\n{rake_label}",
+    "💩 <b>ОБОССАЛ И ОГРАБИЛ У ПАРАШИ!</b>\n\n>кости чётко показали, кто ебёт, а кто лижет грязный кафель\n\n🦁 <code>[{winner_anon}]</code>: {w_vis} ({w_combo})\n🧻 <code>[{loser_anon}]</code>: {l_vis} ({l_combo})\n\n💸 Чистая добыча: <b>+{win_payout:,} ₪</b> из котла <code>{total_pot:,} ₪</code>!\n{rake_label}",
+    "🔨 <b>ВЫБИЛ ЗУБЫ ВМЕСТЕ С ЧЕЛЮСТЬЮ НА СУКНЕ!</b>\n\n>один кончает победителем, второй глотает кровь и сопли у параши\n\n👑 <code>[{winner_anon}]</code>: {w_vis} — <i>{w_combo}</i>\n🦴 <code>[{loser_anon}]</code>: {l_vis} — <i>{l_combo}</i>\n\n💰 Забрал <b>+{win_payout:,} ₪</b> из котла <code>{total_pot:,} ₪</code>!\n{rake_label}",
+    "🚑 <b>ВЫНОСИТЕ БАНКРОТА С ПРОБИТЫМ ОЧКОМ!</b>\n\n>проигравшего выебали прямо на столе и сбросили под нары\n\n⚡ <code>[{winner_anon}]</code>: {w_vis} ({w_combo})\n🥀 <code>[{loser_anon}]</code>: {l_vis} ({l_combo})\n\n🏦 Из общего котла <code>{total_pot:,} ₪</code> уходит <b>+{win_payout:,} ₪</b>!\n{rake_label}",
+    "🔪 <b>СНЯЛ ШКУРУ С ОМЕГАНА ЖИВЬЁМ!</b>\n\n>прибил ебло к сукну и вытряс каждый шекель из трусов\n\n👑 <code>[{winner_anon}]</code>: {w_vis} — <i>{w_combo}</i>\n🩸 <code>[{loser_anon}]</code>: {l_vis} — <i>{l_combo}</i>\n\n💸 Победитель снимает <b>+{win_payout:,} ₪</b> (банк: <code>{total_pot:,} ₪</code>)!\n{rake_label}",
+    "🪦 <b>ВМАЗАЛ ЕБАЛОМ В ЖИДКОЕ ГОВНО!</b>\n\n>шансов не было с первой секунды — кости добили тупого ублюдка\n\n🔥 <code>[{winner_anon}]</code>: {w_vis} ({w_combo})\n⚰️ <code>[{loser_anon}]</code>: {l_vis} ({l_combo})\n\n💰 Из котла <code>{total_pot:,} ₪</code>: <b>+{win_payout:,} ₪</b> чемпиону!\n{rake_label}",
+    "💣 <b>ПОРВАЛ ОЧКО И ПОДЖЁГ ЖОПУ!</b>\n\n>один с полными карманами, второй скулит со спермой в усах\n\n🚀 <code>[{winner_anon}]</code>: {w_vis} — <i>{w_combo}</i>\n🔥 <code>[{loser_anon}]</code>: {l_vis} — <i>{l_combo}</i>\n\n🏆 Из <code>{total_pot:,} ₪</code> чистыми <b>+{win_payout:,} ₪</b>!\n{rake_label}",
+    "🐒 <b>ПОКАЗАТЕЛЬНОЕ ОПУСКАНИЕ В ПРЯМОМ ЭФИРЕ!</b>\n\n>рандом отсыпал денег одному и харкнул ссаниной в пасть другому\n\n👑 <code>[{winner_anon}]</code>: {w_vis} ({w_combo})\n💩 <code>[{loser_anon}]</code>: {l_vis} ({l_combo})\n\n💰 Банк <code>{total_pot:,} ₪</code> приносит <b>+{win_payout:,} ₪</b>!\n{rake_label}",
+    "⚡ <b>ПРОЛОМИЛ ЧЕРЕП КОСТЯНОЙ ДОМИНАЦИЕЙ!</b>\n\n>такого грязного изнасилования на сукне тред ещё не видел\n\n🥇 <code>[{winner_anon}]</code>: {w_vis} ({w_combo}) — казнь!\n🍼 <code>[{loser_anon}]</code>: {l_vis} ({l_combo}) — жалкий визг!\n\n💸 Занос <b>+{win_payout:,} ₪</b> из общака <code>{total_pot:,} ₪</code>!\n{rake_label}",
+    "🎰 <b>РАЗДЕЛ ДО ГОЛОЙ СРАКИ!</b>\n\n>теперь только стоять на коленях и глотать пыль\n\n💎 <code>[{winner_anon}]</code>: {w_vis} ({w_combo})\n🕳️ <code>[{loser_anon}]</code>: {l_vis} ({l_combo})\n\n💰 Выплата победителю: <b>+{win_payout:,} ₪</b> (банк: <code>{total_pot:,} ₪</code>)!\n{rake_label}",
+    "🥊 <b>СНЁС ПОЛ-ЕБАЛА ОДНИМ БРОСКОМ!</b>\n\n>гнилые зубы вылетели на пол, на сукне кровь, гной и сопли\n\n🏆 <code>[{winner_anon}]</code>: {w_vis} — <i>{w_combo}</i>\n🤕 <code>[{loser_anon}]</code>: {l_vis} — <i>{l_combo}</i>\n\n💸 Призовые: <b>+{win_payout:,} ₪</b> из <code>{total_pot:,} ₪</code>!\n{rake_label}",
+    "🌪️ <b>СМЫЛО В ВЫГРЕБНУЮ ЯМУ!</b>\n\n>один кончает в деньги, второй хлебает ссанину из грязной лужи\n\n✨ <code>[{winner_anon}]</code>: {w_vis} ({w_combo})\n🍂 <code>[{loser_anon}]</code>: {l_vis} ({l_combo})\n\n💰 Банк <code>{total_pot:,} ₪</code> отдаёт <b>+{win_payout:,} ₪</b> победителю!\n{rake_label}",
+    "🏴‍☠️ <b>СКИНУЛ ЗА БОРТ С ХУЕМ В ПАСТИ!</b>\n\n>захлебнулся блевотой на дне, а бабки упали в карман\n\n👑 <code>[{winner_anon}]</code>: {w_vis} ({w_combo})\n🌊 <code>[{loser_anon}]</code>: {l_vis} ({l_combo})\n\n💎 Добыча: <b>+{win_payout:,} ₪</b> (котёл: <code>{total_pot:,} ₪</code>)!\n{rake_label}",
+    "💀 <b>РАЗМАЗАЛ БИОМУСОР ПО АСФАЛЬТУ!</b>\n\n>пришёл за лёгким баблом — уполз с порванной жопой и пустым счётом\n\n🎯 <code>[{winner_anon}]</code>: {w_vis} — <i>{w_combo}</i>\n🪱 <code>[{loser_anon}]</code>: {l_vis} — <i>{l_combo}</i>\n\n💰 Забирает <b>+{win_payout:,} ₪</b> из <code>{total_pot:,} ₪</code>!\n{rake_label}",
+    "🔥 <b>PvP ДАЙС: ВЫЕБАЛ И ВЫБРОСИЛ НА МОРОЗ!</b>\n\n>кости вскрыли правду: один забирает куш, второй обтекает в грязи\n\n👑 <code>[{winner_anon}]</code>: {w_vis} ({w_combo})\n🩸 <code>[{loser_anon}]</code>: {l_vis} ({l_combo})\n\n💸 Чистыми <b>+{win_payout:,} ₪</b> (банк игры: <code>{total_pot:,} ₪</code>)!\n{rake_label}",
 ]
 
 DICE_DRAW_ANNOUNCEMENTS = [
@@ -258,6 +303,21 @@ DICE_DRAW_ANNOUNCEMENTS = [
     "🌊 <b>PvP ДАЙС: ВОЛНА РАЗБИЛАСЬ В НИЧЬЮ!</b>\n\n>прилив рандома одинаково накрыл обоих\nАнон <code>[{p1_anon}]</code> и Анон <code>[{p2_anon}]</code> при своих ({bet:,} ₪ ставка)!\n💧 Ничья. Ставки возвращены.",
     "🤖 <b>PvP ДАЙС: СИСТЕМА ЗАВИСЛА — НИЧЬЯ!</b>\n\n>процессор рандома выдал одинаковое значение для обоих\nАнон <code>[{p1_anon}]</code> vs Анон <code>[{p2_anon}]</code>: {bet:,} ₪ возвращены!\n⚙️ Системная ничья. Ставки возвращены без комиссии.",
     "🏔️ <b>PvP ДАЙС: ДВА АЛЬПИНИСТА НА ВЕРШИНЕ — НИЧЬЯ!</b>\n\n>оба добрались до одной точки одновременно\nАнон <code>[{p1_anon}]</code> и Анон <code>[{p2_anon}]</code> делят вершину на {bet:,} ₪!\n🌄 Горная ничья. Ставки возвращены в полном объёме.",
+    "💩 <b>БИТВА ДВУХ ИНВАЛИДОВ — НИЧЬЯ!</b>\n\n>кидали три раунда, но победителя даже под микроскопом не нащупать\n<code>[{p1_anon}]</code> и <code>[{p2_anon}]</code> остались при своих (<b>{refund_amt:,} ₪</b> из <b>{bet:,} ₪</b>)!\n🧻 Оба одинаково бездарны, расходитесь обтекать.",
+    "🤮 <b>ДВА САПОГА ОДНА ХУЙНЯ — НИЧЬЯ!</b>\n\n>даже кости охуели от вашей взаимной тупости\n<code>[{p1_anon}]</code> и <code>[{p2_anon}]</code> не вывезли {bet:,} ₪!\n💸 Вернули по <b>{refund_amt:,} ₪</b> — идите проебите их в другом месте.",
+    "🥱 <b>ОБОЮДНОЕ ИМПОТЕНТСТВО НА СУКНЕ!</b>\n\n>трясли стакан так долго, а кончить никто не осилил\n<code>[{p1_anon}]</code> vs <code>[{p2_anon}]</code>: стерильная ничья на {bet:,} ₪!\n💰 По <b>{refund_amt:,} ₪</b> обратно в потные ладошки.",
+    "🧻 <b>ДВЕ КАКАШКИ В ОДНОМ БАЧКЕ!</b>\n\n>кружились на равных и не утонул ни один\n<code>[{p1_anon}]</code> и <code>[{p2_anon}]</code> впустую сожгли время на {bet:,} ₪!\n🔄 Возврат <b>{refund_amt:,} ₪</b> без комиссии — идите отмывайтесь.",
+    "💀 <b>СМЕРТЬ ОТ СКУКИ НА КОСТЯХ!</b>\n\n>три раунда пустой дрочки, крови ноль\n<code>[{p1_anon}]</code> и <code>[{p2_anon}]</code> не осилили забрать {bet:,} ₪!\n💸 Каждому обратно по <b>{refund_amt:,} ₪</b> за зря потраченный воздух.",
+    "🐌 <b>ИНВАЛИД ПРОТИВ КАЛЕКИ — НИЧЬЯ!</b>\n\n>два обмудка тряслись над костями и не вывезли даже на полшишки\n<code>[{p1_anon}]</code> и <code>[{p2_anon}]</code> скатали ничью на {bet:,} ₪!\n💰 Ставка <b>{refund_amt:,} ₪</b> возвращена обоим до копейки.",
+    "🎲 <b>ОБОЮДНЫЙ ВЫКИДЫШ РАНДОМА!</b>\n\n>редчайший случай, когда обосрались абсолютно все\n<code>[{p1_anon}]</code> vs <code>[{p2_anon}]</code>: ничья на {bet:,} ₪!\n🔄 Полный возврат: <b>{refund_amt:,} ₪</b> — хватит позорить борду.",
+    "🍌 <b>АБУ ПЛЮНУЛ В ОБОИХ И ЗАКРЫЛ СТОЛ!</b>\n\n>три раунда порожняка — даже комиссию брать брезгливо\n<code>[{p1_anon}]</code> и <code>[{p2_anon}]</code> делят дырку от залупы на {bet:,} ₪!\n💸 Вернули по <b>{refund_amt:,} ₪</b>, брысь с глаз.",
+    "⚖️ <b>ЗЕРО К ЗЕРО И ДВА ТУПЫХ РЫЛА!</b>\n\n>столько пафоса, а по факту потрогали кости и разошлись ни с чем\n<code>[{p1_anon}]</code> и <code>[{p2_anon}]</code>: ничья на {bet:,} ₪!\n💰 Возвращено по <b>{refund_amt:,} ₪</b>.",
+    "🥶 <b>МЕРТВОРОЖДЁННАЯ НИЧЬЯ!</b>\n\n>ни мяса, ни слёз, ни заноса — зря сожгли ток\n<code>[{p1_anon}]</code> vs <code>[{p2_anon}]</code>: ставка {bet:,} ₪ откатана!\n🔄 На счетах снова по <b>{refund_amt:,} ₪</b>.",
+    "💩 <b>ДВА ОПУЩЕНЦА НЕ ПОДЕЛИЛИ ПАРАШУ!</b>\n\n>жадность и убожество уравновесились до нуля\n<code>[{p1_anon}]</code> и <code>[{p2_anon}]</code> не вырвали {bet:,} ₪!\n💸 Ставка <b>{refund_amt:,} ₪</b> возвращена обоим терпилам.",
+    "🌀 <b>ПЕРЕГНАЛИ ГОВНО ПО ТРУБАМ ВХОЛОСТУЮ!</b>\n\n>три захода впустую — хоть бы один красиво сгнил\n<code>[{p1_anon}]</code> и <code>[{p2_anon}]</code> разошлись без крови на {bet:,} ₪!\n💰 Возврат по <b>{refund_amt:,} ₪</b>.",
+    "🎪 <b>ЦИРК ДВУХ УРОДОВ ЗАКРЫТ НА УЧЁТ!</b>\n\n>выстрел холостыми в штаны с обеих сторон\n<code>[{p1_anon}]</code> vs <code>[{p2_anon}]</code>: шиш с маслом на {bet:,} ₪!\n🔄 Возвращено по <b>{refund_amt:,} ₪</b>.",
+    "🫠 <b>ОБА ПРОТУХЛИ ОДНОВРЕМЕННО!</b>\n\n>вселенная констатировала равенство двух круглых нулей\n<code>[{p1_anon}]</code> и <code>[{p2_anon}]</code>: ничья на {bet:,} ₪!\n💸 Полный возврат: <b>{refund_amt:,} ₪</b> каждому.",
+    "🔕 <b>PvP ДАЙС: ТИШИНА В МОРГЕ ПОСЛЕ ТРЁХ ПОПЫТОК!</b>\n\n>фортуна брезгливо вытерла руки и закрыла лавку\n<code>[{p1_anon}]</code> и <code>[{p2_anon}]</code> забирают свои {bet:,} ₪!\n💰 Возвращено по <b>{refund_amt:,} ₪</b>.",
 ]
 
 
@@ -575,7 +635,12 @@ async def create_dice_challenge(
     from common.database import is_shadow_muted as check_db_shadow_muted
     from common.bot_helpers import check_user_is_muted
     if await check_db_shadow_muted(challenger_id, board_id, db=db) or await check_user_is_muted(db, challenger_id, board_id):
-        return False, "🔇 Замученным нельзя создавать дайс-дуэли.", None
+        return False, random.choice([
+            "🔇 Замученным нельзя создавать дайс-дуэли — жуй тряпку молча.",
+            "🔇 Замученным нельзя создавать дайс-дуэли, пока кляп не вытащили из глотки.",
+            "🔇 Замученным нельзя создавать дайс-дуэли — сиди обтекай в углу до размута.",
+            "🔇 Замученным нельзя создавать дайс-дуэли — без голоса кости не кидают.",
+        ]), None
     try:
         async with db.execute(
             "SELECT MAX(COALESCE(is_isolated, 0)) FROM Users WHERE user_id = ?",
@@ -668,9 +733,19 @@ async def accept_dice_challenge(
                 return False, "❌ Дуэль была отозвана создателем.", None
             return False, "❌ Этот вызов уже принят или закрыт!", None
         if game["player_1"] == acceptor_id:
-            return False, "❌ Нельзя играть в кости с самим собой, шизофреник.", None
+            return False, random.choice([
+                "❌ Играть в кости с самим собой — пойди лучше передёрни в углу, шизик.",
+                "❌ Нельзя играть в кости с самим собой — оба твоих полушария и так проиграли.",
+                "❌ Вызов с самим собой отклонён: подрочи кубики в кармане бесплатно.",
+                "❌ Какой смысл играть с самим собой, если ты в любом случае проебёшь?",
+            ]), None
         if game.get("target_id") and game["target_id"] != acceptor_id:
-            return False, "❌ Этот вызов адресован персонально другому анону!", None
+            return False, random.choice([
+                "❌ Этот вызов брошен в рожу другому анону — не лезь не в своё корыто!",
+                "❌ Именная дуэль, мимо! Жди, пока кто-то решит об тебя ноги вытереть.",
+                "❌ Этот вызов адресован другому анону — отвали от сукна!",
+                "❌ Не для тебя стол накрыт, чухан — здесь ждут конкретного терпилу.",
+            ]), None
 
         # Anti-collusion pair cooldown check (30s)
         challenger_id = game["player_1"]
@@ -717,7 +792,12 @@ async def accept_dice_challenge(
     from common.bot_helpers import check_user_is_muted
     if await check_db_shadow_muted(acceptor_id, board_id, db=db) or await check_user_is_muted(db, acceptor_id, board_id):
         async with dice_engine_lock: _rollback_state()
-        return False, "🔇 Замученным нельзя принимать дайс-дуэли.", None
+        return False, random.choice([
+            "🔇 Замученным нельзя принимать дайс-дуэли — сиди с кляпом в зубах.",
+            "🔇 Замученным нельзя принимать дайс-дуэли, обтекай молча.",
+            "🔇 Замученным нельзя принимать дайс-дуэли — сначала выйди из-под шконки.",
+            "🔇 Замученным нельзя принимать дайс-дуэли — к столу опущенных не пускают.",
+        ]), None
     try:
         async with db.execute(
             "SELECT MAX(COALESCE(is_isolated, 0)) FROM Users WHERE user_id = ?",
@@ -906,7 +986,12 @@ async def execute_player_roll(
         if user_id != game.get("current_turn"):
             if game.get("state") == "rolling":
                 game["state"] = "playing"
-            return False, "⏳ Сейчас ход твоего соперника! Жди броска.", game
+            return False, random.choice([
+                "⏳ Сейчас ход соперника — убери потные клешни от стакана!",
+                "⏳ Не твоя очередь трясти костями, терпи и жди.",
+                "⏳ Сейчас бросает твой враг — не лезь вперёд батьки в петлю.",
+                "⏳ Очередь чужая! Дай сопернику спокойно обосраться первым.",
+            ]), game
 
         current_round = game["round"]
         num_dice = game.get("num_dice", 2)
@@ -1810,7 +1895,12 @@ def register_dice_duel_handlers(dp: Any):
         from common.database import is_shadow_muted as check_db_shadow_muted
         from common.bot_helpers import check_user_is_muted
         if await check_db_shadow_muted(user_id, board_id, db=db) or await check_user_is_muted(db, user_id, board_id):
-            await message.answer("🔇 Замученным нельзя играть в дайс-дуэли.")
+            await message.answer(random.choice([
+                "🔇 Замученным нельзя играть в дайс-дуэли — сначала вытащи кляп изо рта.",
+                "🔇 Замученным нельзя играть в дайс-дуэли — сиди в углу и не пукай.",
+                "🔇 Замученным нельзя играть в дайс-дуэли, позорник! Жди конца срока.",
+                "🔇 Замученным нельзя играть в дайс-дуэли — без голоса тут ставки не делают.",
+            ]))
             return
 
         async with db_lock:
@@ -2024,7 +2114,12 @@ def register_dice_duel_handlers(dp: Any):
                 return
 
             if user_id != game["player_1"] and (not game.get("target_id") or user_id != game.get("target_id")):
-                await safe_callback_answer(callback, "❌ Ты не можешь отменить чужой вызов!", show_alert=True)
+                await safe_callback_answer(callback, random.choice([
+                    "❌ Не твоя дуэль, не суй свой нос — отменить чужой вызов нельзя!",
+                    "❌ Руки прочь! Чужой вызов ты отменить не можешь, чухан.",
+                    "❌ Ты тут вообще мимо проходил — не лезь в чужие кнопки!",
+                    "❌ Нельзя отменить чужой вызов — иди крути свой за свой счёт.",
+                ]), show_alert=True)
                 return
             bcast_list = list(game.get("broadcast_msgs", []))
 
@@ -2041,7 +2136,12 @@ def register_dice_duel_handlers(dp: Any):
 
     @dp.callback_query(F.data.startswith("dice_wait:"))
     async def cb_dice_wait(callback: CallbackQuery):
-        await safe_callback_answer(callback, "⏳ Сейчас ход соперника! Жди пока он бросит кости.", show_alert=False)
+        await safe_callback_answer(callback, random.choice([
+            "⏳ Сейчас ход соперника! Сиди ровно и не дёргай стакан.",
+            "⏳ Очередь врага — жди, пока он кинет свои кости.",
+            "⏳ Не торопись проебать, сейчас бросает другой анон!",
+            "⏳ Убери палец с экрана — сейчас не твой ход!",
+        ]), show_alert=False)
 
     @dp.callback_query(F.data.startswith("dice_roll:"))
     async def cb_dice_roll(callback: CallbackQuery):
@@ -2068,7 +2168,12 @@ def register_dice_duel_handlers(dp: Any):
                 await safe_callback_answer(callback, "❌ Ты не участвуешь в этой дуэли!", show_alert=True)
                 return
             if user_id != game.get("current_turn"):
-                await safe_callback_answer(callback, "⏳ Сейчас не твой ход!", show_alert=True)
+                await safe_callback_answer(callback, random.choice([
+                    "⏳ Не твой ход, уёбище! Жди своей очереди позора.",
+                    "⏳ Сейчас бросает соперник — не тыкай впустую!",
+                    "⏳ Очередь не твоя! Отпусти стакан и жди.",
+                    "⏳ Терпи молча, сейчас не твой ход!",
+                ]), show_alert=True)
                 return
 
             # Atomically lock this roll by transitioning to rolling
@@ -2084,7 +2189,12 @@ def register_dice_duel_handlers(dp: Any):
                     g = active_dice_games.get(game_id)
                     if g and g.get("state") == "rolling":
                         g["state"] = "playing"
-                await safe_callback_answer(callback, "🔇 Замученным нельзя бросать кости!", show_alert=True)
+                await safe_callback_answer(callback, random.choice([
+                    "🔇 Замученным нельзя бросать кости — жуй кляп до конца срока!",
+                    "🔇 Замученным нельзя бросать кости — иди в угол молча обтекать.",
+                    "🔇 Замученным нельзя бросать кости! Сначала сними намордник.",
+                    "🔇 Замученным нельзя бросать кости — сиди с зашитой пастью.",
+                ]), show_alert=True)
                 return
         except Exception:
             pass

@@ -1161,16 +1161,15 @@ def _get_provider_pool(provider: str):
 def _build_models_cascade(model_preference: str | None) -> list[tuple[str, str]]:
     """Builds the ordered (model_name, provider) cascade for the given model_preference."""
     if model_preference in ("persona", "persona_gemini"):
-        # Free-tier quota & live benchmark (2026-12-26, 13 keys):
-        # 35% gemini-3-flash-preview (2.7s), 25% gemini-4-hydrogen (10.5s), 25% deepseek-v4.1-flash (14.1s), 15% gemini-helium (22s).
-        # Spreads 20-RPD pools (260 RPD each) before falling back to 3.8/3.6 Flash, Flash-Lite (500 RPD), Groq & Gemma 4 (14.4K RPD).
+        # Live combat probe (2026-12-26, 5 real /b/ posts + CYBERCHAD_DIRECT_ROAST_PROMPT):
+        # gemini-helium hit 5/5 safety refusal even at minimal; gemini-4-hydrogen hit 400 rejecting thinkingConfig
+        # followed by 4/5 ReadTimeout(>35s) + 1/5 503. Keep proven fast primaries in top_persona_pool and push
+        # hydrogen/helium to the tail of the fallback chain so 20-RPD quota isn't burned on refusals/timeouts.
         top_persona_pool = [
             ("gemini-3-flash-preview", "gemini"),
-            ("gemini-4-hydrogen", "gemini"),
             (DEFAULT_AGENTROUTER_MODEL, "agentrouter"),
-            ("gemini-helium", "gemini"),
         ]
-        chosen_first = random.choices(top_persona_pool, weights=[35, 25, 25, 15], k=1)[0]
+        chosen_first = random.choices(top_persona_pool, weights=[60, 40], k=1)[0]
         remaining_top = [m for m in top_persona_pool if m != chosen_first]
         # Keep the non-primary provider immediately at #2 so a single provider blip fails over fast.
         remaining_top.sort(key=lambda m: 0 if m[1] != chosen_first[1] else 1)
@@ -1186,6 +1185,8 @@ def _build_models_cascade(model_preference: str | None) -> list[tuple[str, str]]
             ("llama-3.1-8b-instant", "groq"),
             ("gemma-4-31b-it", "gemini"),
             ("gemma-4-26b-a4b-it", "gemini"),
+            ("gemini-4-hydrogen", "gemini"),
+            ("gemini-helium", "gemini"),
         ]
         logger.info(
             f"🎲 [persona] Primary model randomly selected: {chosen_first[0]} ({chosen_first[1]}). "
