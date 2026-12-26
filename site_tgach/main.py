@@ -136,7 +136,6 @@ from bs4 import BeautifulSoup
 from site_tgach.rss import generate_rss
 from slowapi.util import get_remote_address
 from common.config import ENABLE_MULTILANG
-from common.anon_identity import generate_anon_name, get_anon_id
 from common.database import (
     create_report,
     get_active_reports,
@@ -1237,101 +1236,7 @@ def safe_user_hash(val: Union[int, str, None]) -> str:
     return get_user_hash(val)
 
 
-# --- Детерминированные ники из хеша автора ---
-_SITE_NICK_PREFIXES = [
-    "Базированный",
-    "Всратый",
-    "Мамкин",
-    "Поехавший",
-    "Соевый",
-    "Диванный",
-    "Опущенный",
-    "Гойский",
-    "Толстый",
-    "Порватый",
-    "Латентный",
-    "Просветленный",
-    "Элитный",
-    "Подпивасный",
-    "Двачевский",
-    "Педальный",
-    "Токсичный",
-    "Обосранный",
-    "Аутичный",
-    "Думерский",
-    "Рядовой",
-    "Школьный",
-    "Отбитый",
-    "Метаироничный",
-    "Скрытый",
-    "Гнойный",
-    "Альфа",
-    "Омега",
-    "Сажный",
-    "Хуевый",
-    "Копиумный",
-    "Попущенный",
-    "Лютый",
-    "Абсолютный",
-    "Печальный",
-    "Нищуковский",
-    "Душный",
-    "Шизоидный",
-    "Паленый",
-    "Забивной",
-    "Плюшевый",
-    "Астральный",
-    "Комнатный",
-]
-_SITE_NICK_SUFFIXES = [
-    "Битард",
-    "Сыч",
-    "Шиз",
-    "Анон",
-    "Ньюфаг",
-    "Олдфаг",
-    "Омеган",
-    "Шитпостер",
-    "Сыч",
-    "Двачер",
-    "Чухан",
-    "Куколд",
-    "Рак",
-    "Гигачад",
-    "Подпивас",
-    "Ньюфаг",
-    "Бумер",
-    "Сояк",
-    "Инцел",
-    "Думер",
-    "Говноед",
-    "Симп",
-    "Чмоня",
-    "Байтер",
-    "Ноулайфер",
-    "Тролль",
-    "Моралфаг",
-    "Шкура",
-    "Дрочер",
-    "Школьник",
-    "Дед",
-    "Хиккан",
-    "Сычидон",
-    "Терпила",
-    "Вахтер",
-    "Тентакль",
-    "Мыслитель",
-    "Философ",
-    "Дворник",
-    "Эрудит",
-    "Чел",
-]
-
-
-_HASH_TO_ANON_NAME: dict[str, str] = {}
-_MAX_HASH_TO_ANON_CACHE: int = 100000
-
-
+# --- Анонимные подписи постов (без раскрытия/трекинга ID) ---
 def _plain_anon_label(stream: str = "ru") -> str:
     if stream in ("en", "int"):
         return "Anonymous"
@@ -5027,7 +4932,6 @@ templates.env.filters.update(
         "clean_title": clean_title_text,
         "nick_from_hash": nick_from_hash,
         "anon_name": nick_from_hash,
-        "anon_id": get_anon_id,
         "user_hash": safe_user_hash,
         "get_user_hash": safe_user_hash,
     }

@@ -2803,7 +2803,6 @@ const UIManager = {
         this.initScrollTop();
         this.initQuickQuote();
         this.initStickyVideo();
-        this.initUserFilter();
         this.initDoubleTap();
         this.initPostFilters();
         const expandBtn = document.getElementById('expand-all-btn');
@@ -3043,47 +3042,6 @@ const UIManager = {
         };
         bindFilter('my-posts-filter-btn', 'my-posts-view');
         bindFilter('replies-to-me-filter-btn', 'replies-to-me-view');
-    },
-    initUserFilter() {
-        let lastTapTime = 0;
-        let lastTappedId = null;
-
-        document.body.addEventListener('click', (e) => {
-            if (e.target.classList.contains('identicon')) {
-                const uid = e.target.dataset.userid;
-                if (window.innerWidth <= 768) {
-                    const now = Date.now();
-                    const isDoubleTap = (now - lastTapTime < 400) && (lastTappedId === uid);
-                    
-                    if (!isDoubleTap) {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        if (typeof SonicID !== 'undefined') SonicID.play(uid);
-                        lastTapTime = now;
-                        lastTappedId = uid;
-                        return;
-                    }
-                }
-
-                const isActive = document.body.dataset.filteredUser === uid;
-                
-                if (isActive) {
-                    delete document.body.dataset.filteredUser;
-                    document.body.classList.remove('filtering-by-id');
-                    document.querySelectorAll('.post.filter-highlight').forEach(p => p.classList.remove('filter-highlight'));
-                } else {
-                    document.body.dataset.filteredUser = uid;
-                    document.body.classList.add('filtering-by-id');
-                    document.querySelectorAll('.post').forEach(p => {
-                        if (p.querySelector(`.identicon[data-userid="${uid}"]`)) {
-                            p.classList.add('filter-highlight');
-                        } else {
-                            p.classList.remove('filter-highlight');
-                        }
-                    });
-                }
-            }
-        });
     },
     initDoubleTap() {
         let lastTap = 0;
@@ -3758,7 +3716,6 @@ const SettingsManager = {
         layoutMode: 'center',
         theme: null,
         soundEnabled: true,
-        showIdenticons: false,
         dimMode: false,
         selfCaptcha: false,
         showMascot: true,
@@ -3834,7 +3791,7 @@ const SettingsManager = {
             [...cl].forEach(c => {
                 if (/^(font-size-|preview-size-|layout-|theme-|density-|font-style-)/.test(c)) cl.remove(c);
             });
-            cl.remove('dim-mode', 'show-identicons', 'nsfw-mode');
+            cl.remove('dim-mode', 'nsfw-mode');
             if (this.current.dimMode) {
                 cl.add('dim-mode'); 
                 cl.add('nsfw-mode');
@@ -3845,13 +3802,11 @@ const SettingsManager = {
             if (this.current.fontStyle === 'b') cl.add('font-style-b');
             if (this.current.dimMode) cl.add('dim-mode');
             if (this.current.nsfwMode) cl.add('nsfw-mode'); // Добавляем nsfw-mode
-            cl.toggle('show-identicons', this.current.showIdenticons);
         });
         if (this.themeColors[this.current.theme]) {
             document.documentElement.style.backgroundColor = this.themeColors[this.current.theme];
         }
 
-        if (this.current.showIdenticons) setTimeout(generateIdenticons, 10);
         const themeBtn = document.getElementById('theme-toggle');
         const icons = { light: '☀️', dark: '🌙', crypto: '₿', cyberpunk: '🌃', sakura: '🌸', nord: '❄️', gruvbox: '☕', lain: '🌐', discord: '🎮', adventure: '⚔️', conan: '🩸', win95: '💾', gameboy: '👾', luxury: '🥂', toxic: '☢️',  shaft: '⛩️', ukraine: '🇺🇦', soviet: '☭', paper: '📜', terminal: '>_', ocean: '🌊', forest: '🌲', gothic: '🦇', noir: '⚫' };
         if (themeBtn) themeBtn.textContent = icons[this.current.theme] || '🌙';
@@ -4468,128 +4423,6 @@ const PoW = {
             };
             attempt();
         });
-    }
-};
-const SonicID = {
-    ctx: null,
-    masterGain: null,
-    init() {
-        if (!this.ctx) {
-            const AC = window.AudioContext || window.webkitAudioContext;
-            if (AC) {
-                this.ctx = new AC();
-                this.masterGain = this.ctx.createGain();
-                this.masterGain.connect(this.ctx.destination);
-            }
-        }
-    },
-    play(userId) {
-        if (!this.ctx) this.init();
-        if (!this.ctx) return;
-        if (window.SettingsManager && SettingsManager.current.soundEnabled === false) return;
-        if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
-
-        let h = 0;
-        for (let i = 0; i < userId.length; i++) {
-            h = Math.imul(31, h) + userId.charCodeAt(i) | 0;
-        }
-        const seed = Math.abs(h);
-        let s = seed;
-        const rnd = () => {
-            s = (s * 9301 + 49297) % 233280;
-            return s / 233280;
-        };
-
-        const now = this.ctx.currentTime;
-        let vol = window.globalVideoVolume;
-        if (typeof vol !== 'number' || !Number.isFinite(vol)) vol = 0.5;
-        
-        this.masterGain.gain.cancelScheduledValues(now);
-        this.masterGain.gain.setValueAtTime(Math.min(vol * 0.3, 0.3), now);
-
-        const scales = [
-            [0, 4, 7, 9],       
-            [0, 3, 7, 10],      
-            [0, 2, 7, 9],       
-            [0, 4, 7, 11, 14],  
-            [0, 3, 5, 6, 7, 10] 
-        ];
-        const scale = scales[seed % scales.length];
-        const rootKey = 60 + (seed % 12); 
-
-        const motifs = [
-            [0.1, 0.1, 0.2],         
-            [0.08, 0.08, 0.08, 0.08], 
-            [0.15, 0.3],             
-            [0.1, 0.1, 0.1, 0.4],    
-            [0.2, 0.2, 0.2]          
-        ];
-        const rhythm = motifs[seed % motifs.length];
-
-        const osc = this.ctx.createOscillator();
-        const gain = this.ctx.createGain();
-        
-        osc.type = (seed % 3 === 0) ? 'triangle' : 'square';
-        
-        osc.connect(gain);
-        gain.connect(this.masterGain);
-
-        let noteTime = now;
-        let scaleIdx = Math.floor(rnd() * scale.length); 
-
-        gain.gain.setValueAtTime(0, now);
-
-        for (let i = 0; i < rhythm.length; i++) {
-            const dur = rhythm[i];
-            
-            const move = Math.floor(rnd() * 3) - 1; 
-            const jump = (rnd() > 0.8) ? (Math.floor(rnd() * 4) - 2) : 0;
-            
-            scaleIdx += move + jump;
-            
-            const octave = Math.floor(scaleIdx / scale.length);
-            const idx = ((scaleIdx % scale.length) + scale.length) % scale.length;
-            const midi = rootKey + (octave * 12) + scale[idx];
-            
-            const freq = 440 * Math.pow(2, (midi - 69) / 12);
-            
-            osc.frequency.setValueAtTime(freq, noteTime);
-            
-            const attack = 0.01;
-            const release = 0.02;
-            const sustainDur = dur - attack - release;
-            
-            gain.gain.linearRampToValueAtTime(1.0, noteTime + attack);
-            if (sustainDur > 0) {
-                gain.gain.setValueAtTime(1.0, noteTime + attack + sustainDur);
-                gain.gain.linearRampToValueAtTime(0, noteTime + dur);
-            } else {
-                 gain.gain.linearRampToValueAtTime(0, noteTime + dur);
-            }
-
-            noteTime += dur;
-        }
-
-        osc.start(now);
-        osc.stop(noteTime + 0.1);
-
-        setTimeout(() => {
-            osc.disconnect();
-            gain.disconnect();
-        }, (noteTime - now + 0.5) * 1000);
-    },
-    attach() {
-        let lastTime = 0;
-        document.body.addEventListener('mouseenter', (e) => {
-            if (e.target.classList && e.target.classList.contains('identicon')) {
-                const now = Date.now();
-                if (now - lastTime > 150) {
-                    const uid = e.target.dataset.userid;
-                    if (uid) this.play(uid);
-                    lastTime = now;
-                }
-            }
-        }, true);
     }
 };
 const ServerPulse = {
@@ -12200,7 +12033,6 @@ window.initializePostFeatures = function(el) {
         });
 
         checkPostGet(el);
-        generateIdenticons(el);
         CrossBoardManager.resolve(el);
         
         if (window.UserState && window.UserState.postIds.has(el.id.replace('post-', ''))) {
@@ -12502,62 +12334,6 @@ function checkThreadLimit(threadContainer) {
             statsEl.after(icon);
         }
     }
-}
-const identiconCache = new Map();
-let identiconObserver = null;
-function generateIdenticons(scope = document) {
-    if (!SettingsManager.current.showIdenticons) return;
-    if (!identiconObserver) {
-        identiconObserver = new IntersectionObserver((entries) => {
-            entries.forEach(entry => {
-                if (entry.isIntersecting) {
-                    drawIdenticon(entry.target);
-                    identiconObserver.unobserve(entry.target);
-                }
-            });
-        }, { rootMargin: "200px" });
-    }
-
-    const canvases = scope.querySelectorAll('canvas.identicon:not([data-drawn])');
-    canvases.forEach(cvs => identiconObserver.observe(cvs));
-}
-
-function drawIdenticon(cvs) {
-    const id = cvs.dataset.userid;
-    if (!id) return;
-    if (identiconCache.has(id)) {
-        const ctx = cvs.getContext('2d');
-        const img = new Image();
-        img.onload = () => ctx.drawImage(img, 0, 0);
-        img.src = identiconCache.get(id);
-        cvs.dataset.drawn = 'true';
-        return;
-    }
-
-    const ctx = cvs.getContext('2d');
-    let hash = 0;
-    for (let i = 0; i < id.length; i++) hash = id.charCodeAt(i) + ((hash << 5) - hash);
-    const isCyber = document.body.classList.contains('theme-cyberpunk');
-    const color = isCyber 
-        ? `hsl(${Math.abs(hash % 360)}, 100%, 50%)` 
-        : '#' + (hash & 0xFFFFFF).toString(16).padStart(6, '0');
-    ctx.fillStyle = color;
-    const s = cvs.width / 5;
-    for (let x = 0; x < 3; x++) {
-        for (let y = 0; y < 5; y++) {
-            if ((hash >> (x * 5 + y)) & 1) {
-                ctx.fillRect(x * s, y * s, s, s);
-                if (x < 2) ctx.fillRect((4 - x) * s, y * s, s, s);
-            }
-        }
-    }
-    if (identiconCache.size > 500) {
-        identiconCache.clear();
-        console.log('🧹 [Memory] identiconCache cleared');
-    }
-
-    identiconCache.set(id, cvs.toDataURL());
-    cvs.dataset.drawn = 'true';
 }
 const wrapText = (textarea, tag) => {
     if (!textarea) return;
@@ -13674,7 +13450,7 @@ window.ImageRouletteManager = ImageRouletteManager;
 const GlobalMenu = {
     menu: null,
     activeTrigger: null,
-    ctx: { postNum: null, boardId: null, threadId: null, authorId: null },
+    ctx: { postNum: null, boardId: null, threadId: null },
     init() {
         this.menu = document.getElementById('global-action-menu');
         if (!this.menu) return;
@@ -13728,7 +13504,6 @@ const GlobalMenu = {
             postNum: trigger.dataset.postNum,
             boardId: trigger.dataset.boardId,
             threadId: trigger.dataset.threadId,
-            authorId: trigger.dataset.authorId,
             isOp: trigger.dataset.isOp === 'true',
             isHidden: trigger.dataset.isHidden === 'true'
         };
@@ -13742,11 +13517,6 @@ const GlobalMenu = {
                 viewBtn.style.display = 'block';
                 viewBtn.href = `/${this.ctx.boardId}/res/${this.ctx.threadId}.html#post-${this.ctx.postNum}`;
             }
-        }
-        const hideUserBtn = this.menu.querySelector('[data-action="user-hide"]');
-        if (hideUserBtn) {
-            const showIdenticons = document.body.classList.contains('show-identicons');
-            hideUserBtn.style.display = showIdenticons ? 'block' : 'none';
         }
         const opBtn = document.getElementById('menu-op-mod-btn');
         if (opBtn) {
@@ -13810,7 +13580,7 @@ const GlobalMenu = {
         trigger.classList.add('active');
     },
     handleAction(action) {
-        const { postNum, boardId, threadId, authorId, isHidden } = this.ctx;
+        const { postNum, boardId, threadId, isHidden } = this.ctx;
         if (!postNum) return;
         switch(action) {
             case 'fake-delete':
@@ -13860,28 +13630,6 @@ const GlobalMenu = {
                     rm.querySelector('input[name="post_num"]').value = postNum;
                     if(rm.querySelector('#report-post-num')) rm.querySelector('#report-post-num').textContent = '#'+postNum;
                     openModal('report-modal');
-                }
-                break;
-            case 'user-hide':
-                if (authorId) {
-                    const isActive = document.body.dataset.filteredUser === authorId;
-                    if (!isActive) {
-                        document.body.dataset.filteredUser = authorId;
-                        document.body.classList.add('filtering-by-id');
-                        document.querySelectorAll('.post').forEach(p => {
-                            if (p.querySelector(`.identicon[data-userid="${authorId}"]`)) {
-                                p.classList.add('filter-highlight');
-                            } else {
-                                p.classList.remove('filter-highlight');
-                            }
-                        });
-                        showToast(t('filter_enabled', 'Фильтр по ID включен'));
-                    } else {
-                        delete document.body.dataset.filteredUser;
-                        document.body.classList.remove('filtering-by-id');
-                        document.querySelectorAll('.post.filter-highlight').forEach(p => p.classList.remove('filter-highlight'));
-                        showToast(t('filter_disabled', 'Фильтр сброшен'));
-                    }
                 }
                 break;
             case 'hide':
@@ -14995,7 +14743,6 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (!window.isStaticMascotActive && !isIndexPage && !isLoginPage && !isAdminPage && !isUsefulPage && !isRoulettePage && !isGalleryPage && !isSearchPage) {
             safeInit('Mascot', () => MascotManager.init());
         }
-        safeInit('SonicID', () => SonicID.attach()); 
         safeInit('SystemDock', () => SystemDock.init());
         safeInit('Filters', () => FilterManager.init());
         safeInit('Bottle', () => BottleManager.init());

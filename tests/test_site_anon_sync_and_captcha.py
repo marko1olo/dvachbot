@@ -7,7 +7,6 @@ from site_tgach.main import (
     to_makaba_post,
     verify_captcha_solution,
     safe_user_hash,
-    _HASH_TO_ANON_NAME,
 )
 
 
