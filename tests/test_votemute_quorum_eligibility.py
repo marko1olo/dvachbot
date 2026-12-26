@@ -32,6 +32,7 @@ from votemute_engine import (
     QUORUM_ELIGIBILITY_ERROR,
     QUORUM_ACTIVITY_WINDOW_SEC,
     MIN_POSTS_REQUIRED_FOR_QUORUM,
+    VOTES_REQUIRED,
 )
 
 
@@ -216,7 +217,7 @@ async def test_anon_two_posts_within_48h_vote_accepted(isolated_test_db):
 
     mock_cb.answer.assert_called_once()
     assert "голос учтен" in mock_cb.answer.call_args[0][0]
-    assert "[2/3]" in mock_cb.answer.call_args[0][0]
+    assert f"[2/{VOTES_REQUIRED}]" in mock_cb.answer.call_args[0][0]
 
     # В БД стало 2 голоса
     async with db.execute("SELECT yes_votes FROM Votemutes WHERE target_id = ?", (target_id,)) as cur:
@@ -464,7 +465,7 @@ async def test_admin_zero_posts_initiates_and_votes_exempt(isolated_test_db):
 
         mock_cb.answer.assert_called_once()
         assert "голос учтен" in mock_cb.answer.call_args[0][0]
-        assert "[2/3]" in mock_cb.answer.call_args[0][0]
+        assert f"[2/{VOTES_REQUIRED}]" in mock_cb.answer.call_args[0][0]
 
         # В БД зафиксировано 2 голоса
         async with db.execute("SELECT yes_votes FROM Votemutes WHERE target_id = ?", (target_id,)) as cur:

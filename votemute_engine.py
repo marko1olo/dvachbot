@@ -50,13 +50,8 @@ DYNAMIC_QUORUM_ACTIVE_RATIO = 0.45
 NET_MARGIN_RATIO = 0.60
 ACTIVE_BOARD_WINDOW_SEC = 3600.0  # 60 min
 
-MIN_ACCOUNT_AGE_SEC = 7 * 86400.0  # >= 7 days
-MIN_POSTS_REQUIRED_FOR_QUORUM = 10  # >= 10 non-shadow posts in 7d
+MIN_POSTS_REQUIRED_FOR_QUORUM = 5  # >= 5 non-shadow posts in 7d
 QUORUM_ACTIVITY_WINDOW_SEC = 7 * 86400.0  # 7 days
-ALT_ACTIVITY_POSTS_14D = 20  # OR >= 20 non-shadow posts in 14d
-ALT_ACTIVITY_WINDOW_14D_SEC = 14 * 86400.0  # 14 days
-MIN_DISTINCT_ACTIVE_DAYS = 3  # >= 3 distinct calendar days
-MIN_FIRST_POST_AGE_BEFORE_VOTE_SEC = 600.0  # > 10 min since oldest non-shadow post
 SMALL_BOARD_ELIGIBLE_THRESHOLD = 10
 
 INITIATOR_COOLDOWN_SEC = 1800.0  # 30 min between starting new votemutes
@@ -79,10 +74,6 @@ BURST_QUORUM_BUMP = 2
 TARGET_IMMUNITY_EXECUTED_SEC = 6 * 3600.0  # 6h after execution
 TARGET_IMMUNITY_PARDONED_SEC = 12 * 3600.0  # 12h after admin pardon
 IMMUNITY_TYPE_VOTEMUTE = "votemute"
-
-PARDON_STRIKE_WINDOW_SEC = 7 * 86400.0
-PARDON_STRIKE_2_BAN_SEC = 48 * 3600.0  # >= 2 pardoned YES -> 48h ban
-PARDON_STRIKE_3_BAN_SEC = 7 * 86400.0  # >= 3 pardoned YES -> 7d ban
 
 UNBRIBABLE_MUTE_ERROR_TEXT = (
     "❌ <b>Этот мут наложен народом борды и не продается за взятки!</b>\n"
@@ -543,47 +534,6 @@ async def _get_account_created_and_oldest_post(db, user_id: int) -> Tuple[Option
     return created_ts, oldest_post
 
 
-async def _check_pardoned_strike_ban(db, voter_id: int, now: float) -> Tuple[bool, str]:
-    """
-    Admin-overturned (pardoned) voter strike ban via VotemuteVotes JOIN Votemutes over last 7d:
-    >= 2 pardoned YES votes => 48h ban; >= 3 => 7d ban.
-    """
-    cutoff = now - PARDON_STRIKE_WINDOW_SEC
-    try:
-        async with db.execute(
-            """SELECT COUNT(*), MAX(v.created_at)
-               FROM VotemuteVotes vv
-               JOIN Votemutes v ON v.vote_id = vv.vote_id
-               WHERE vv.voter_id = ?
-                 AND vv.vote_type = 'yes'
-                 AND v.status = 'pardoned'
-                 AND v.created_at >= ?""",
-            (voter_id, cutoff),
-        ) as cur:
-            row = await cur.fetchone()
-        cnt = int(row[0] or 0) if row else 0
-        last_ts = float(row[1] or 0.0) if (row and row[1] is not None) else 0.0
-    except Exception as e:
-        logger.debug(f"Error checking pardoned strike ban for {voter_id}: {e}")
-        return True, ""
-
-    if cnt >= 3:
-        ban_until = last_ts + PARDON_STRIKE_3_BAN_SEC
-        if now < ban_until:
-            return False, (
-                f"🚫 Вотумы закрыты ещё {_format_remaining_ru(ban_until - now)}: "
-                f"{cnt} твоих «ЗА» отменил админ."
-            )
-    elif cnt >= 2:
-        ban_until = last_ts + PARDON_STRIKE_2_BAN_SEC
-        if now < ban_until:
-            return False, (
-                f"🚫 Вотумы закрыты ещё {_format_remaining_ru(ban_until - now)}: "
-                f"{cnt} твоих «ЗА» отменил админ."
-            )
-    return True, ""
-
-
 async def _get_votemute_target_immunity_until(db, target_id: int) -> float:
     """Checks both persisted UserImmunity('votemute') and in-memory partyvan victim immunity."""
     until = 0.0
@@ -996,10 +946,15 @@ async def lift_unbribable_folk_mute(user_id: int, board_id: str, db=None) -> boo
                 (user_id, board_id)
             )
 
-            # 3. Update Votemutes status to 'pardoned'
+            # 3. Update ONLY active or recently executed (<= 1h) Votemutes to 'pardoned'
+            # so lifting one current mute never retroactively rewrites older sessions.
+            recent_exec_cutoff = now - 3600.0
             await db.execute(
-                "UPDATE Votemutes SET status = 'pardoned' WHERE board_id = ? AND target_id = ? AND status IN ('active', 'executed')",
-                (board_id, user_id)
+                """UPDATE Votemutes
+                   SET status = 'pardoned'
+                   WHERE board_id = ? AND target_id = ?
+                     AND (status = 'active' OR (status = 'executed' AND created_at >= ?))""",
+                (board_id, user_id, recent_exec_cutoff),
             )
 
             # 4. Persist 12-hour target immunity after admin pardon
@@ -1033,34 +988,23 @@ async def lift_unbribable_folk_mute(user_id: int, board_id: str, db=None) -> boo
 
 
 QUORUM_ELIGIBILITY_ERROR = (
-    "❌ Для вотума нужно: аккаунт ≥ 7 дн. и ≥ 10 постов за 7 дн. "
-    "(или ≥ 20 за 14 дн.) минимум в 3 разных дня!"
+    "❌ В Народном Вотуме могут участвовать только активные аноны борды "
+    "(не менее 5 постов за последние 7 дней)!"
 )
 
 
 async def _check_board_or_global_activity(db, voter_id: int, board_id: str, now: float) -> Tuple[bool, str]:
     cutoff_7d = now - QUORUM_ACTIVITY_WINDOW_SEC
-    cutoff_14d = now - ALT_ACTIVITY_WINDOW_14D_SEC
 
     async with db.execute(
-        """SELECT
-               SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END),
-               COUNT(*),
-               COUNT(DISTINCT CASE WHEN timestamp >= ? THEN date(timestamp, 'unixepoch') END),
-               COUNT(DISTINCT date(timestamp, 'unixepoch'))
+        """SELECT COUNT(*)
            FROM Posts
            WHERE author_id = ? AND board_id = ? AND timestamp >= ? AND IFNULL(is_shadow, 0) = 0""",
-        (cutoff_7d, cutoff_7d, voter_id, board_id, cutoff_14d),
+        (voter_id, board_id, cutoff_7d),
     ) as cur:
         row = await cur.fetchone()
     cnt_7d = int(row[0] or 0) if row else 0
-    cnt_14d = int(row[1] or 0) if row else 0
-    days_7d = int(row[2] or 0) if row else 0
-    days_14d = int(row[3] or 0) if row else 0
-
-    if (cnt_7d >= MIN_POSTS_REQUIRED_FOR_QUORUM and days_7d >= MIN_DISTINCT_ACTIVE_DAYS) or (
-        cnt_14d >= ALT_ACTIVITY_POSTS_14D and days_14d >= MIN_DISTINCT_ACTIVE_DAYS
-    ):
+    if cnt_7d >= MIN_POSTS_REQUIRED_FOR_QUORUM:
         return True, ""
 
     # Small-board fallback: avoid locking out tiny boards with < 10 locally eligible users
@@ -1069,60 +1013,32 @@ async def _check_board_or_global_activity(db, voter_id: int, board_id: str, now:
                SELECT author_id FROM Posts
                WHERE board_id = ? AND timestamp >= ? AND IFNULL(is_shadow, 0) = 0 AND author_id > 0
                GROUP BY author_id
-               HAVING (
-                   (SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END) >= ? AND COUNT(DISTINCT CASE WHEN timestamp >= ? THEN date(timestamp, 'unixepoch') END) >= ?)
-                   OR (COUNT(*) >= ? AND COUNT(DISTINCT date(timestamp, 'unixepoch')) >= ?)
-               )
+               HAVING COUNT(*) >= ?
            )""",
-        (
-            board_id,
-            cutoff_14d,
-            cutoff_7d,
-            MIN_POSTS_REQUIRED_FOR_QUORUM,
-            cutoff_7d,
-            MIN_DISTINCT_ACTIVE_DAYS,
-            ALT_ACTIVITY_POSTS_14D,
-            MIN_DISTINCT_ACTIVE_DAYS,
-        ),
+        (board_id, cutoff_7d, MIN_POSTS_REQUIRED_FOR_QUORUM),
     ) as bcur:
         brow = await bcur.fetchone()
         eligible_on_board = int(brow[0] or 0) if brow else 0
 
     if eligible_on_board < SMALL_BOARD_ELIGIBLE_THRESHOLD:
         async with db.execute(
-            """SELECT
-                   SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END),
-                   COUNT(*),
-                   COUNT(DISTINCT CASE WHEN timestamp >= ? THEN date(timestamp, 'unixepoch') END),
-                   COUNT(DISTINCT date(timestamp, 'unixepoch'))
+            """SELECT COUNT(*)
                FROM Posts
                WHERE author_id = ? AND timestamp >= ? AND IFNULL(is_shadow, 0) = 0""",
-            (cutoff_7d, cutoff_7d, voter_id, cutoff_14d),
+            (voter_id, cutoff_7d),
         ) as gcur:
             grow = await gcur.fetchone()
         g_cnt_7d = int(grow[0] or 0) if grow else 0
-        g_cnt_14d = int(grow[1] or 0) if grow else 0
-        g_days_7d = int(grow[2] or 0) if grow else 0
-        g_days_14d = int(grow[3] or 0) if grow else 0
-        if (g_cnt_7d >= MIN_POSTS_REQUIRED_FOR_QUORUM and g_days_7d >= MIN_DISTINCT_ACTIVE_DAYS) or (
-            g_cnt_14d >= ALT_ACTIVITY_POSTS_14D and g_days_14d >= MIN_DISTINCT_ACTIVE_DAYS
-        ):
+        if g_cnt_7d >= MIN_POSTS_REQUIRED_FOR_QUORUM:
             return True, ""
 
-    if cnt_7d >= MIN_POSTS_REQUIRED_FOR_QUORUM and days_7d < MIN_DISTINCT_ACTIVE_DAYS:
-        return False, "❌ Нужна активность минимум в 3 разных дня (набивать посты за день-два не прокатит)."
-    if cnt_14d >= ALT_ACTIVITY_POSTS_14D and days_14d < MIN_DISTINCT_ACTIVE_DAYS:
-        return False, "❌ Нужна активность минимум в 3 разных дня (набивать посты за день-два не прокатит)."
     return False, QUORUM_ELIGIBILITY_ERROR
 
 
 async def check_voter_eligibility(voter_id: int, board_id: str, db=None) -> Tuple[bool, str]:
     """
-    Anti-alt eligibility for votemute:
-    - Not under admin-overturned (pardoned) strike ban
-    - Account age >= 7 days (Users.created_at when non-null/non-zero, else MIN(Posts.timestamp))
-    - >= 10 non-shadow posts in 7d (or >= 20 in 14d) spread across >= 3 distinct calendar days
-    - At least one non-shadow post older than 10 minutes
+    Ensures voter has >= 5 non-shadow posts on this board in the last 7 days
+    (with global 7d activity fallback on small boards < 10 eligible users).
     Admins are exempt.
     """
     if not voter_id or voter_id <= 0:
@@ -1135,18 +1051,6 @@ async def check_voter_eligibility(voter_id: int, board_id: str, db=None) -> Tupl
     try:
         if db is None:
             db = await get_pool()
-
-        strike_ok, strike_msg = await _check_pardoned_strike_ban(db, voter_id, now)
-        if not strike_ok:
-            return False, strike_msg
-
-        created_ts, oldest_post = await _get_account_created_and_oldest_post(db, voter_id)
-        if created_ts is None or (now - created_ts) < MIN_ACCOUNT_AGE_SEC:
-            return False, "❌ Аккаунт слишком свежий: участвовать в вотуме можно с возраста ≥ 7 дней."
-
-        if oldest_post is None or (now - oldest_post) <= MIN_FIRST_POST_AGE_BEFORE_VOTE_SEC:
-            return False, "⏳ Первый пост должен быть старше 10 минут — сразу после входа голосовать нельзя."
-
         return await _check_board_or_global_activity(db, voter_id, board_id, now)
     except Exception as e:
         logger.error(f"Error checking voter eligibility for {voter_id} on /{board_id}/: {e}")
@@ -1320,10 +1224,6 @@ async def start_or_add_vote(
             # Anti-brigade / anti-retaliation / cooldown checks (for non-admin voters)
             if not voter_is_admin:
                 if not row or vote_type == "yes":
-                    strike_ok, strike_msg = await _check_pardoned_strike_ban(db, voter_id, now)
-                    if not strike_ok:
-                        return VoteResult(False, strike_msg, 0, False, is_new=False)
-
                     retal_ok, retal_msg = await _check_anti_retaliation(db, board_id, voter_id, target_id, now)
                     if not retal_ok:
                         return VoteResult(False, retal_msg, 0, False, is_new=False)
