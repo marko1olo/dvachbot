@@ -35,17 +35,18 @@ def test_cyberchad_coordinator_pacing_and_upfront_voice_reservation():
 
     cc.clear_coordinator_state()
     try:
-        assert cc.SPONTANEOUS_BOARD_COOLDOWN_SEC == 3600.0
-        assert cc.SPONTANEOUS_QUIET_HOURS_COOLDOWN_SEC == 7200.0
-        assert cc.SPONTANEOUS_MAX_PER_HOUR_PER_BOARD == 1
-        assert cc.VOICE_ROAST_BURST_MAX_PER_10M == 2
+        assert cc.SPONTANEOUS_BOARD_COOLDOWN_SEC == 2400.0
+        assert cc.SPONTANEOUS_QUIET_HOURS_COOLDOWN_SEC == 4500.0
+        assert cc.SPONTANEOUS_MAX_PER_HOUR_PER_BOARD == 2
+        assert cc.VOICE_ROAST_BURST_MAX_PER_10M == 3
 
         t0 = 1_700_000_000.0
         assert cc.try_reserve_voice_roast("b", now=t0) is True
         assert cc.try_reserve_voice_roast("b", now=t0 + 1.0) is True
-        assert cc.try_reserve_voice_roast("b", now=t0 + 2.0) is False
+        assert cc.try_reserve_voice_roast("b", now=t0 + 2.0) is True
+        assert cc.try_reserve_voice_roast("b", now=t0 + 3.0) is False
         # Isolated per board
-        assert cc.try_reserve_voice_roast("sex", now=t0 + 2.0) is True
+        assert cc.try_reserve_voice_roast("sex", now=t0 + 3.0) is True
     finally:
         cc.clear_coordinator_state()
 
@@ -101,11 +102,12 @@ async def test_concurrent_voice_roast_calls_do_not_bypass_burst_cap():
                 ai_manager.transcribe_and_roast_voice_note(bot, _make_msg(2), board_id="b", stream="ru", post_num=502),
                 ai_manager.transcribe_and_roast_voice_note(bot, _make_msg(3), board_id="b", stream="ru", post_num=503),
                 ai_manager.transcribe_and_roast_voice_note(bot, _make_msg(4), board_id="b", stream="ru", post_num=504),
+                ai_manager.transcribe_and_roast_voice_note(bot, _make_msg(5), board_id="b", stream="ru", post_num=505),
             )
 
-        # Strict burst cap (2 per 10m) must block calls #3 and #4 even concurrently
-        assert mock_llm.await_count == 2
-        assert mock_proc.await_count == 4  # 2 roasts * (text + voice)
+        # Strict burst cap (3 per 10m) must block calls #4 and #5 even concurrently
+        assert mock_llm.await_count == 3
+        assert mock_proc.await_count == 6  # 3 roasts * (text + voice)
         for call in mock_proc.call_args_list:
             assert call.args[0].content.get("is_sage") is True
     finally:

@@ -19,11 +19,11 @@ MIMICRY_UID_MIN: int = 770100001
 MIMICRY_UID_MAX: int = 770199999
 
 # Shared per-board spontaneous pacing budget (direct summons are exempt)
-SPONTANEOUS_BOARD_COOLDOWN_SEC: float = 3600.0      # >= 60 min active daytime
-SPONTANEOUS_QUIET_HOURS_COOLDOWN_SEC: float = 7200.0  # >= 120 min 03:00-09:00 MSK
-SPONTANEOUS_MAX_PER_HOUR_PER_BOARD: int = 1
+SPONTANEOUS_BOARD_COOLDOWN_SEC: float = 2400.0      # >= 40 min active daytime
+SPONTANEOUS_QUIET_HOURS_COOLDOWN_SEC: float = 4500.0  # >= 75 min 03:00-09:00 MSK
+SPONTANEOUS_MAX_PER_HOUR_PER_BOARD: int = 2
 SPONTANEOUS_SAME_ANON_COOLDOWN_SEC: float = 7200.0  # >= 2h before poking same anon uninvited
-VOICE_ROAST_BURST_MAX_PER_10M: int = 2
+VOICE_ROAST_BURST_MAX_PER_10M: int = 3
 VOICE_ROAST_BURST_WINDOW_SEC: float = 600.0
 
 EXCLUDED_BOARDS: frozenset[str] = frozenset({"trash"})
