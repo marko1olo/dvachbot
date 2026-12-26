@@ -11727,10 +11727,11 @@ const PostRenderer = {
         div.dataset.reports = data.report_count || 0;
         const isOverboard = location.pathname.includes('/overboard/');
         const boardTag = isOverboard ? `<a href="/${data.board_id}/" class="is-op-badge" style="background:var(--text-secondary); margin-right:5px; text-decoration:none;">/${data.board_id}/</a>` : '';
-        const icon = `<canvas class="identicon" data-userid="${data.author_id}" width="20" height="20"></canvas>`;
+        const icon = '';
         const youMarker = isMine ? '<span class="you-marker">(You)</span>' : '';
         const opMarker = data.is_by_op ? '<span class="is-op-badge" style="margin-left:5px;">OP</span>' : '';
-        let displayName = data.anon_name || t('anon_name');
+        const _hdrIsAi = Boolean(data.is_ai || (data.content && (data.content.is_cyberchad || data.content.is_ai_roast || data.content.is_ai || data.content.persona_id || data.content.is_anchor)));
+        let displayName = _hdrIsAi ? (data.anon_name || (document.documentElement.lang === 'en' ? 'Cyberchad' : 'Киберчед')) : (t('anon_name') || 'Аноним');
         if (data.board_id === 'wh40k') {
             const whNames = ['Гвардеец', 'Служитель', 'Сервитор', 'Еретик', 'Хаосит', 'Техножрец', 'Инквизитор'];
             displayName = whNames[Math.floor(Math.random() * whNames.length)];
@@ -11995,8 +11996,7 @@ const PostRenderer = {
                 <button class="action-menu-trigger"
                     data-post-num="${data.id}"
                     data-board-id="${data.board_id}"
-                    data-thread-id="${safeThreadId}"
-                    data-author-id="${data.author_id}">
+                    data-thread-id="${safeThreadId}">
                     ▶
                 </button>
             </div>`;

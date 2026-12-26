@@ -1332,14 +1332,18 @@ _HASH_TO_ANON_NAME: dict[str, str] = {}
 _MAX_HASH_TO_ANON_CACHE: int = 100000
 
 
+def _plain_anon_label(stream: str = "ru") -> str:
+    if stream in ("en", "int"):
+        return "Anonymous"
+    if stream == "jp":
+        return "名無し"
+    return "Аноним"
+
+
 def nick_from_hash(author_id: Union[str, int, None], stream: str = "ru") -> str:
-    """Детерминированный канонический ник автора: 'Анон [Шолтер5]' (RU) / 'Anon [Sholter5]' (EN). Без раскрытия identity."""
-    if not author_id or author_id in ("system", "0"):
-        return "Аноним" if stream not in ["en", "int"] else "Anonymous"
-    s_id = str(author_id)
-    if s_id in _HASH_TO_ANON_NAME:
-        return _HASH_TO_ANON_NAME[s_id]
-    return generate_anon_name(author_id, stream=stream)
+    """Анонимное отображаемое имя автора на сайте без раскрытия/трекинга ID."""
+    _ = author_id
+    return _plain_anon_label(stream=stream)
 
 
 def iso_ephemeral_author_hash(post_id: Union[int, str, None], base_author_hash: str) -> str:
@@ -4992,15 +4996,10 @@ def _convert_and_enrich_posts(posts: List[dict]) -> List[dict]:
                     ):
                         f_item["type"] = "voice"
                         f_item["is_ai_voice"] = True
-            elif "anon_name" not in post or not post["anon_name"]:
-                post["anon_name"] = generate_anon_name(raw_author_id, stream=stream)
+            else:
+                post["anon_name"] = _plain_anon_label(stream=stream)
             masked_author_id = safe_user_hash(raw_author_id)
             post["author_id"] = masked_author_id
-            if masked_author_id != "system":
-                _HASH_TO_ANON_NAME[str(masked_author_id)] = post["anon_name"]
-                if len(_HASH_TO_ANON_NAME) > _MAX_HASH_TO_ANON_CACHE:
-                    for k in list(_HASH_TO_ANON_NAME.keys())[:25000]:
-                        _HASH_TO_ANON_NAME.pop(k, None)
         if "user_id" in post:
             post["user_id"] = safe_user_hash(post["user_id"])
     return posts

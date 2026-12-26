@@ -302,14 +302,13 @@
             <a href="/{{ board_id }}/res/{{ op_post.id }}/export" download target="_blank">[Скачать HTML]</a>
         </nav>
     </header>
-    <main data-op-author-id="{{ op_post.author_id | user_hash }}">
+    <main>
         <div class="op-post">
             <div class="post {% if op_post.content.sage %}is-sage{% endif %}" id="post-{{ op_post.id }}" data-reports="{{ op_post.report_count }}">
                 <a id="p{{ op_post.id }}" class="post-anchor"></a>
                 <div class="post-header">
-                    <canvas class="identicon" data-userid="{{ op_post.author_id | user_hash }}" width="20" height="20"></canvas>
                     {% set _op_is_ai = op_post.is_ai or (op_post.content and (op_post.content.is_cyberchad or op_post.content.is_ai_roast or op_post.content.is_ai)) %}
-                    {% set _op_nick = (op_post.anon_name if (_op_is_ai and op_post.anon_name) else (('Cyberchad' if request.state.lang in ['en', 'int'] else 'Киберчед') if _op_is_ai else (op_post.author_id | nick_from_hash))) %}
+                    {% set _op_nick = (op_post.anon_name if (_op_is_ai and op_post.anon_name) else (('Cyberchad' if request.state.lang in ['en', 'int'] else 'Киберчед') if _op_is_ai else ('Anonymous' if request.state.lang in ['en', 'int'] else ('名無し' if request.state.lang == 'jp' else 'Аноним')))) %}
                     <span class="post-author" data-nick="{{ _op_nick }}">
                         {% if _op_is_ai %}
                             {{ _op_nick }}
@@ -344,7 +343,6 @@
                             data-post-num="{{ op_post.id }}" 
                             data-board-id="{{ board_id }}" 
                             data-thread-id="{{ op_post.id }}"
-                            data-author-id="{{ op_post.author_id | user_hash }}"
                             {% if op_post.is_op_yours %}data-is-op="true"{% endif %}
                             {% if op_post.is_op_hidden %}data-is-hidden="true"{% endif %}>
                             ▶
@@ -585,9 +583,8 @@
                     <div class="post {% if reply.content.sage %}is-sage{% endif %} {% if reply.is_yours or (request.state.user_hash and reply.author_id == request.state.user_hash) or (session.user and reply.author_id == session.user.id) %}is-yours{% endif %} {% if reply.is_reply_to_you %}reply-to-you{% endif %} {% if reply.author_id == op_post.author_id %}is-by-op{% endif %}" id="post-{{ reply.id }}" data-reports="{{ reply.report_count }}">
                         <a id="p{{ reply.id }}" class="post-anchor"></a>
                         <div class="post-header">
-                            <canvas class="identicon" data-userid="{{ reply.author_id | user_hash }}" width="20" height="20"></canvas>
                             {% set _reply_is_ai = reply.is_ai or (reply.content and (reply.content.is_cyberchad or reply.content.is_ai_roast or reply.content.is_ai)) %}
-                            {% set _reply_nick = (reply.anon_name if (_reply_is_ai and reply.anon_name) else (('Cyberchad' if request.state.lang in ['en', 'int'] else 'Киберчед') if _reply_is_ai else (reply.author_id | nick_from_hash))) %}
+                            {% set _reply_nick = (reply.anon_name if (_reply_is_ai and reply.anon_name) else (('Cyberchad' if request.state.lang in ['en', 'int'] else 'Киберчед') if _reply_is_ai else ('Anonymous' if request.state.lang in ['en', 'int'] else ('名無し' if request.state.lang == 'jp' else 'Аноним')))) %}
                             <span class="post-author" data-nick="{{ _reply_nick }}">
                                 {% if _reply_is_ai %}
                                     {{ _reply_nick }}
@@ -610,7 +607,6 @@
                                     data-post-num="{{ reply.id }}" 
                                     data-board-id="{{ board_id }}" 
                                     data-thread-id="{{ op_post.id }}"
-                                    data-author-id="{{ reply.author_id | user_hash }}"
                                     {% if op_post.is_op_yours %}data-is-op="true"{% endif %}
                                     {% if reply.is_op_hidden %}data-is-hidden="true"{% endif %}>
                                     ▶

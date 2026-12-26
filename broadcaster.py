@@ -581,7 +581,8 @@ class MessageBroadcaster:
             phase_budget_sec
         )
 
-        await self._save_copies_to_db()
+        _has_fid_now = isinstance(self.content, dict) and isinstance(self.content.get("file_id"), str) and bool(self.content.get("file_id").strip())
+        await self._save_copies_to_db(keep_volatile_bytes=bool(remaining_recipients_for_later and not _has_fid_now))
         await self._remove_blocked_users()
 
         self._broadcast_downloaded_fb = None
@@ -1361,7 +1362,7 @@ class MessageBroadcaster:
             )
 
 
-    async def _save_copies_to_db(self):
+    async def _save_copies_to_db(self, keep_volatile_bytes: bool = False):
         if self.post_num and self.post_num not in posts_pending_deletion and not self.content.get('is_shadow_reject'):
             copies_for_db = []
             trimmed_copy_posts = 0
@@ -1407,14 +1408,15 @@ class MessageBroadcaster:
                     else:
                         print(f"⚠️ Ошибка сохранения копий для #{self.post_num}: {e}")
 
-            # Free temporary media buffers so messages_storage doesn't hoard megabytes in RAM
+            # Free temporary media buffers once upload succeeded or no recipients remain
             self._broadcast_downloaded_fb = None
-            if hasattr(self, 'content') and isinstance(self.content, dict):
-                self.content.pop("image_bytes", None)
-                self.content.pop("voice_bytes", None)
-            if hasattr(self, 'content_for_common') and isinstance(self.content_for_common, dict):
-                self.content_for_common.pop("image_bytes", None)
-                self.content_for_common.pop("voice_bytes", None)
+            if not keep_volatile_bytes:
+                if hasattr(self, 'content') and isinstance(self.content, dict):
+                    self.content.pop("image_bytes", None)
+                    self.content.pop("voice_bytes", None)
+                if hasattr(self, 'content_for_common') and isinstance(self.content_for_common, dict):
+                    self.content_for_common.pop("image_bytes", None)
+                    self.content_for_common.pop("voice_bytes", None)
 
     async def _remove_blocked_users(self):
         if not self.blocked_users:
@@ -1812,7 +1814,7 @@ class MessageBroadcaster:
                 else:
                     voice_body_parts.append("🎤 <i>[Голосовое сообщение]</i>")
 
-                if ref_link:
+                if ref_link and reason != "missing_or_invalid_file_source":
                     voice_body_parts.append(f"🔗 <a href=\"{ref_link}\">{ref_link}</a>")
 
                 voice_body = "\n\n".join(voice_body_parts)
@@ -2313,6 +2315,8 @@ class MessageBroadcaster:
                         current_content.pop("voice_bytes", None)
                     elif self.content.get("file_id") and isinstance(self.content.get("file_id"), str) and not current_content.get("file_id"):
                         current_content["file_id"] = self.content["file_id"]
+                    elif not current_content.get("voice_bytes") and isinstance(self.content.get("voice_bytes"), (bytes, bytearray)) and not current_content.get("file_id"):
+                        current_content["voice_bytes"] = self.content["voice_bytes"]
                     elif not current_content.get("image_bytes") and isinstance(self.content.get("image_bytes"), (bytes, bytearray)) and not current_content.get("file_id"):
                         current_content["image_bytes"] = self.content["image_bytes"]
 
@@ -2349,11 +2353,49 @@ class MessageBroadcaster:
                                 ext = os.path.splitext(current_content["file_path"])[1].lstrip('.') or ("jpg" if ct == 'photo' else "dat")
                                 if ct == 'photo' and 10_485_760 < len(disk_bytes) <= 52_428_800:
                                     ct = 'document'
-                                file_source = BufferedInputFile(disk_bytes, filename=f"file.{ext}")
+                                _up_name = "roast.ogg" if ct == 'voice' else f"file.{ext}"
+                                file_source = BufferedInputFile(disk_bytes, filename=_up_name)
                         except Exception as fpe:
                             runtime_logger.warning("Error reading file_path in broadcaster: %s", fpe)
                     elif current_content.get("image_url") and isinstance(current_content.get("image_url"), str) and not current_content.get("image_url").strip().startswith('<'):
                         file_source = current_content["image_url"]
+                    if (
+                        (not file_source or (isinstance(file_source, str) and (file_source.strip().startswith('<') or not file_source.strip())))
+                        and ct == 'voice'
+                        and _is_ai_content(current_content)
+                        and current_content.get("roast_text")
+                        and not os.environ.get("PYTEST_CURRENT_TEST")
+                    ):
+                        async with self._media_heal_lock:
+                            healed_fid = self.content.get("file_id")
+                            healed_vb = self.content.get("voice_bytes")
+                            if isinstance(healed_fid, str) and healed_fid.strip() and not healed_fid.strip().startswith('<'):
+                                current_content["file_id"] = healed_fid
+                                file_source = healed_fid
+                            elif isinstance(healed_vb, (bytes, bytearray)) and healed_vb:
+                                current_content["voice_bytes"] = healed_vb
+                                file_source = BufferedInputFile(healed_vb, filename="roast.ogg")
+                            else:
+                                try:
+                                    from common.tts_engine import synthesize_cyberchad_voice_with_meta
+                                    _synth_bytes, _ = await synthesize_cyberchad_voice_with_meta(
+                                        str(current_content["roast_text"]),
+                                        allow_female_fallback=False,
+                                    )
+                                    if _synth_bytes:
+                                        self.content["voice_bytes"] = _synth_bytes
+                                        self.content_for_common["voice_bytes"] = _synth_bytes
+                                        current_content["voice_bytes"] = _synth_bytes
+                                        file_source = BufferedInputFile(_synth_bytes, filename="roast.ogg")
+                                        runtime_logger.info(
+                                            "delivery_ai_voice_resynthesized post=%s bytes=%s",
+                                            self.post_num, len(_synth_bytes),
+                                        )
+                                except Exception as _resynth_err:
+                                    runtime_logger.warning(
+                                        "delivery_ai_voice_resynth_failed post=%s err=%s",
+                                        self.post_num, _resynth_err,
+                                    )
                     if not file_source or (isinstance(file_source, str) and (file_source.strip().startswith('<') or not file_source.strip())):
                         return await _send_text_fallback("missing_or_invalid_file_source")
                     if self.media_url_text_fallback and current_content.get("image_url"):

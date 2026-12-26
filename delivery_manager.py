@@ -370,19 +370,87 @@ def _build_passive_queue_item(params: PassiveQueueItemParams) -> dict:
     return passive_item
 
 
+_DELIVERY_MEDIA_DIR = os.path.join("data", "delivery_media")
+
+
+def _spool_volatile_media_for_durable(post_num: int, content: dict) -> dict:
+    """Atomically persists raw voice_bytes/image_bytes to disk so durable DeliveryQueue survives restarts."""
+    if not isinstance(content, dict) or post_num <= 0:
+        return content
+    has_fid = isinstance(content.get("file_id"), str) and bool(content.get("file_id").strip())
+    if has_fid:
+        return content
+    raw_voice = content.get("voice_bytes")
+    raw_image = content.get("image_bytes")
+    ct = str(content.get("type") or "").split(".")[-1].lower()
+    if isinstance(raw_voice, (bytes, bytearray)) and raw_voice:
+        raw_bytes = bytes(raw_voice)
+        filename = f"voice_{post_num}.ogg"
+        drop_keys = ("voice_bytes",)
+    elif isinstance(raw_image, (bytes, bytearray)) and raw_image:
+        raw_bytes = bytes(raw_image)
+        ext = "ogg" if ct == "voice" else ("gif" if ct == "animation" else ("mp4" if ct == "video" else "jpg"))
+        filename = f"media_{post_num}.{ext}"
+        drop_keys = ("image_bytes",)
+    else:
+        return content
+    try:
+        os.makedirs(_DELIVERY_MEDIA_DIR, exist_ok=True)
+        target_path = os.path.abspath(os.path.join(_DELIVERY_MEDIA_DIR, filename))
+        if not os.path.isfile(target_path) or os.path.getsize(target_path) != len(raw_bytes):
+            tmp_path = f"{target_path}.tmp.{os.getpid()}"
+            with open(tmp_path, "wb") as f:
+                f.write(raw_bytes)
+            os.replace(tmp_path, target_path)
+        spooled = dict(content)
+        spooled["file_path"] = target_path
+        for k in drop_keys:
+            spooled.pop(k, None)
+        return spooled
+    except Exception as exc:
+        runtime_logger.warning("delivery_media_spool_failed post=%s err=%s", post_num, exc)
+        return content
+
+
+def _cleanup_delivery_media(post_num: int) -> None:
+    if post_num <= 0 or not os.path.isdir(_DELIVERY_MEDIA_DIR):
+        return
+    for prefix in (f"voice_{post_num}.", f"media_{post_num}."):
+        try:
+            for name in os.listdir(_DELIVERY_MEDIA_DIR):
+                if name.startswith(prefix):
+                    fp = os.path.join(_DELIVERY_MEDIA_DIR, name)
+                    if os.path.isfile(fp):
+                        os.remove(fp)
+        except Exception:
+            pass
+
+
 async def _persist_durable_delivery_item(board_id: str, item: dict, reason: str) -> int | None:
 
-    if not _queue_item_can_be_durable(item):
+    item_for_durable = item
+    content = item.get("content") if isinstance(item, dict) else None
+    if isinstance(content, dict) and _contains_volatile_payload(content):
+        try:
+            p_num = int(item.get("post_num") or 0)
+        except (ValueError, TypeError):
+            p_num = 0
+        if p_num > 0:
+            spooled_content = _spool_volatile_media_for_durable(p_num, content)
+            if spooled_content is not content:
+                item_for_durable = dict(item)
+                item_for_durable["content"] = spooled_content
+    if not _queue_item_can_be_durable(item_for_durable):
         return None
     durable_id = await upsert_delivery_queue_item(
         board_id=board_id,
-        post_num=int(item["post_num"]),
-        recipients=_durable_recipients_from_item(item),
-        content=item["content"],
-        delivery_phase=item.get("delivery_phase") or "full",
-        original_recipients=int(item.get("original_recipients") or 0),
-        thread_id=item.get("thread_id"),
-        enqueued_at=float(item.get("enqueued_at") or time.time()),
+        post_num=int(item_for_durable["post_num"]),
+        recipients=_durable_recipients_from_item(item_for_durable),
+        content=item_for_durable["content"],
+        delivery_phase=item_for_durable.get("delivery_phase") or "full",
+        original_recipients=int(item_for_durable.get("original_recipients") or 0),
+        thread_id=item_for_durable.get("thread_id"),
+        enqueued_at=float(item_for_durable.get("enqueued_at") or time.time()),
     )
     if durable_id:
         item["durable_delivery_id"] = durable_id
@@ -417,6 +485,11 @@ async def _delete_durable_delivery_item(item_or_id, reason: str) -> None:
         return
     if await delete_delivery_queue_item(int(durable_id)):
         durable_delivery_stats["deleted"] = durable_delivery_stats.get("deleted", 0) + 1
+        if isinstance(item_or_id, dict) and item_or_id.get("post_num"):
+            try:
+                _cleanup_delivery_media(int(item_or_id["post_num"]))
+            except (ValueError, TypeError):
+                pass
         runtime_logger.debug(
             "delivery_durable_deleted %s",
             json.dumps(

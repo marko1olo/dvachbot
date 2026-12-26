@@ -233,9 +233,8 @@
                 {% for post in posts %}
                 <div class="post {% if post.content.sage %}is-sage{% endif %} {% if post.is_yours or (request.state.user_hash and post.author_id == request.state.user_hash) or (session.user and post.author_id == session.user.id) %}is-yours{% endif %}" id="post-{{ post.id }}">
                     <div class="post-header">
-                        <canvas class="identicon" data-userid="{{ post.author_id | user_hash }}" width="20" height="20"></canvas>
                         {% set _post_is_ai = post.is_ai or (post.content and (post.content.is_cyberchad or post.content.is_ai_roast or post.content.is_ai or post.content.persona_id or post.content.is_anchor)) %}
-                        {% set _post_nick = (post.anon_name if (_post_is_ai and post.anon_name) else (('Cyberchad' if request.state.lang in ['en', 'int'] else 'Киберчед') if _post_is_ai else (post.author_id | nick_from_hash))) %}
+                        {% set _post_nick = (post.anon_name if (_post_is_ai and post.anon_name) else (('Cyberchad' if request.state.lang in ['en', 'int'] else 'Киберчед') if _post_is_ai else ('Anonymous' if request.state.lang in ['en', 'int'] else ('名無し' if request.state.lang == 'jp' else 'Аноним')))) %}
                         <span class="post-author" data-nick="{{ _post_nick }}">{{ _post_nick }}</span>
                         <span>
                             {% if post.thread_id %}
@@ -252,8 +251,7 @@
                             <button class="action-menu-trigger" aria-label="Меню действий поста" 
                                 data-post-num="{{ post.id }}" 
                                 data-board-id="{{ board_id }}" 
-                                data-thread-id="{{ post.thread_id or '' }}" 
-                                data-author-id="{{ post.author_id | user_hash }}">
+                                data-thread-id="{{ post.thread_id or '' }}">
                                 ▶
                             </button>
                         </div>

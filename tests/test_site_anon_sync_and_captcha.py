@@ -13,14 +13,13 @@ from site_tgach.main import (
 
 def test_anon_identity_sync_between_bot_and_site():
     """
-    Verifies that the anon identity calculated on the site matches
-    the Telegram bot's canonical anon name 100%, without double-hashing
-    the 12-char hex safe_user_hash.
+    Verifies that public site posts hide per-user anon IDs (all human posts render
+    as plain anonymous 'Аноним' / 'Anonymous'), while author_id stays safely hashed
+    server-side and AI persona posts keep their display name.
     """
-    test_uids = [9999999999, 123456789, 987654321, 42, 1000000001]
+    test_uids = [6557599214, 123456789, 987654321, 42, 1000000001]
 
     for uid in test_uids:
-        bot_name_ru = generate_anon_name(uid, stream="ru")
         expected_masked_hash = safe_user_hash(uid)
 
         raw_post = {
@@ -34,35 +33,28 @@ def test_anon_identity_sync_between_bot_and_site():
         enriched_posts = _convert_and_enrich_posts([raw_post])
         post = enriched_posts[0]
 
-        # 1. Post anon_name on site must match bot canonical name
-        assert post["anon_name"] == bot_name_ru, (
-            f"UID {uid}: Site anon_name '{post['anon_name']}' != Bot canonical '{bot_name_ru}'"
-        )
+        # 1. Human posts on the site must NOT expose per-user anon IDs
+        assert post["anon_name"] == "Аноним"
 
-        # 2. Post author_id must be safely masked with safe_user_hash
+        # 2. Post author_id must stay safely hashed server-side for is_yours / moderation
         assert post["author_id"] == expected_masked_hash
         assert len(post["author_id"]) == 12
 
-        # 3. Jinja template filter nick_from_hash on masked author_id must return canonical name
-        rendered_nick = nick_from_hash(post["author_id"], stream="ru")
-        assert rendered_nick == bot_name_ru, (
-            f"UID {uid}: nick_from_hash('{post['author_id']}') returned '{rendered_nick}', expected '{bot_name_ru}'"
-        )
+        # 3. Jinja template filter nick_from_hash must return plain anonymous label
+        assert nick_from_hash(post["author_id"], stream="ru") == "Аноним"
+        assert nick_from_hash(post["author_id"], stream="en") == "Anonymous"
 
-        # 4. Makaba export to_makaba_post must return canonical name
+        # 4. Makaba export to_makaba_post must return plain anonymous label
         makaba = to_makaba_post(post, "b")
-        assert makaba["name"] == bot_name_ru, (
-            f"UID {uid}: to_makaba_post['name'] '{makaba['name']}' != '{bot_name_ru}'"
-        )
+        assert makaba["name"] == "Аноним"
 
 
 def test_anon_identity_idempotency():
     """
     Verifies that running _convert_and_enrich_posts multiple times
-    is strictly idempotent and does not corrupt or re-hash author_id / anon_name.
+    is strictly idempotent and keeps human posts anonymous while preserving AI names.
     """
-    uid = 9999999999
-    bot_name = generate_anon_name(uid, stream="ru")
+    uid = 6557599214
     post = {
         "post_num": 555,
         "board_id": "b",
@@ -75,13 +67,22 @@ def test_anon_identity_idempotency():
     author_hash_1 = first_pass["author_id"]
     anon_name_1 = first_pass["anon_name"]
 
-    assert anon_name_1 == bot_name
+    assert anon_name_1 == "Аноним"
     assert author_hash_1 == safe_user_hash(uid)
 
-    # Second pass on the already enriched post
     second_pass = _convert_and_enrich_posts([first_pass])[0]
     assert second_pass["author_id"] == author_hash_1
-    assert second_pass["anon_name"] == anon_name_1
+    assert second_pass["anon_name"] == "Аноним"
+
+    ai_post = {
+        "post_num": 556,
+        "board_id": "b",
+        "author_id": 0,
+        "content": {"type": "voice", "is_ai": True, "is_cyberchad": True, "roast_text": "test"},
+        "timestamp": 1700000001,
+    }
+    enriched_ai = _convert_and_enrich_posts([ai_post])[0]
+    assert enriched_ai["anon_name"] == "Киберчед"
 
 
 def test_verify_captcha_solution_all_modes():
@@ -159,10 +160,9 @@ def test_main_js_captcha_lockout_fixes():
 
 def test_anon_identity_stream_en():
     """
-    Verifies that EN stream posts produce English transliterated anon names.
+    Verifies that EN stream posts render plain 'Anonymous' without per-user anon IDs.
     """
-    uid = 9999999999
-    bot_name_en = generate_anon_name(uid, stream="en")
+    uid = 6557599214
     post = {
         "post_num": 777,
         "board_id": "int",
@@ -173,9 +173,9 @@ def test_anon_identity_stream_en():
     }
 
     enriched = _convert_and_enrich_posts([post])[0]
-    assert enriched["anon_name"] == bot_name_en
-    assert nick_from_hash(enriched["author_id"], stream="en") == bot_name_en
-    assert to_makaba_post(enriched, "int")["name"] == bot_name_en
+    assert enriched["anon_name"] == "Anonymous"
+    assert nick_from_hash(enriched["author_id"], stream="en") == "Anonymous"
+    assert to_makaba_post(enriched, "int")["name"] == "Anonymous"
 
 
 def test_guest_chat_rejection_code_structure():
