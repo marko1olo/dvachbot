@@ -213,6 +213,8 @@ def _is_ai_content(content: dict | None) -> bool:
             or content.get('is_ai_roast')
             or content.get('is_ai')
             or content.get('persona_id')
+            or content.get('is_anchor')
+            or content.get('is_ai_persona')
         )
     )
 
@@ -881,90 +883,92 @@ class MessageBroadcaster:
             if new_fid in self._persisted_file_ids:
                 return
             try:
-                db_post = await get_post_by_num(self.post_num)
-                if not db_post:
-                    return
-                raw_content = db_post.get("content")
-                if isinstance(raw_content, str):
-                    db_content = json.loads(raw_content)
-                elif isinstance(raw_content, dict):
-                    db_content = dict(raw_content)
-                else:
-                    return
-                if not isinstance(db_content, dict):
-                    return
-                existing_fid = db_content.get("file_id")
-                has_existing_fid = isinstance(existing_fid, str) and bool(existing_fid.strip())
-                is_healing_failed = has_existing_fid and existing_fid in self._failed_media_ids
-                if has_existing_fid and existing_fid != new_fid and not is_healing_failed:
-                    if isinstance(self.content, dict):
-                        self.content["file_id"] = existing_fid
-                        self.content.pop("voice_bytes", None)
-                    if isinstance(self.content_for_common, dict):
-                        self.content_for_common["file_id"] = existing_fid
-                        self.content_for_common.pop("voice_bytes", None)
-                    self._persisted_file_ids.add(new_fid)
-                    self._persisted_file_ids.add(existing_fid)
-                    return
-
-                content_changed = (
-                    existing_fid != new_fid
-                    or "voice_bytes" in db_content
-                    or "image_bytes" in db_content
-                )
-                db_content["file_id"] = new_fid
-                db_content.pop("voice_bytes", None)
-                db_content.pop("image_bytes", None)
-                content_json = json.dumps(db_content, default=_json_serializer)
-
                 import hashlib
                 from common.db_pool import get_pool, db_lock, db_transaction
+                effective_fid = new_fid
                 sha_temp = hashlib.sha256(new_fid.encode("utf-8")).hexdigest()
                 async with db_lock:
                     db = await get_pool()
                     async with db_transaction(db):
-                        if content_changed:
-                            await db.execute(
-                                "UPDATE Posts SET content = ? WHERE post_num = ?",
-                                (content_json, self.post_num),
+                        async with db.execute(
+                            "SELECT content FROM Posts WHERE post_num = ? LIMIT 1",
+                            (self.post_num,),
+                        ) as cur_post:
+                            post_row = await cur_post.fetchone()
+                        if not post_row:
+                            return
+                        raw_content = post_row[0]
+                        if isinstance(raw_content, str):
+                            db_content = json.loads(raw_content)
+                        elif isinstance(raw_content, dict):
+                            db_content = dict(raw_content)
+                        else:
+                            return
+                        if not isinstance(db_content, dict):
+                            return
+                        existing_fid = db_content.get("file_id")
+                        has_existing_fid = isinstance(existing_fid, str) and bool(existing_fid.strip())
+                        is_healing_failed = has_existing_fid and existing_fid in self._failed_media_ids
+                        if has_existing_fid and existing_fid != new_fid and not is_healing_failed:
+                            effective_fid = existing_fid
+                        else:
+                            content_changed = (
+                                existing_fid != new_fid
+                                or "voice_bytes" in db_content
+                                or "image_bytes" in db_content
+                                or "file_path" in db_content
                             )
-                        await db.execute(
-                            "INSERT OR IGNORE INTO FileRegistry (sha256, file_id, thumbnail_id, file_type, created_at) "
-                            "VALUES (?, ?, ?, ?, ?)",
-                            (sha_temp, new_fid, None, "voice", time.time()),
-                        )
-                        cur_pf = await db.execute(
-                            "SELECT rowid, original_file_id FROM PostFiles WHERE post_num = ? AND (original_file_id = ? OR file_type = 'voice') LIMIT 1",
-                            (self.post_num, new_fid),
-                        )
-                        existing_pf = await cur_pf.fetchone()
-                        if existing_pf is None:
+                            db_content["file_id"] = new_fid
+                            db_content.pop("voice_bytes", None)
+                            db_content.pop("image_bytes", None)
+                            db_content.pop("file_path", None)
+                            content_json = json.dumps(db_content, default=_json_serializer)
+                            if content_changed:
+                                await db.execute(
+                                    "UPDATE Posts SET content = ? WHERE post_num = ?",
+                                    (content_json, self.post_num),
+                                )
                             await db.execute(
-                                "INSERT INTO PostFiles (post_num, file_type, original_file_id, thumbnail_file_id, original_url, thumbnail_url) "
-                                "VALUES (?, ?, ?, ?, ?, ?)",
-                                (self.post_num, "voice", new_fid, None, None, None),
+                                "INSERT OR IGNORE INTO FileRegistry (sha256, file_id, thumbnail_id, file_type, created_at) "
+                                "VALUES (?, ?, ?, ?, ?)",
+                                (sha_temp, new_fid, None, "voice", time.time()),
                             )
-                        elif is_healing_failed and existing_pf[1] != new_fid:
-                            await db.execute(
-                                "UPDATE PostFiles SET original_file_id = ? WHERE rowid = ?",
-                                (new_fid, existing_pf[0]),
+                            cur_pf = await db.execute(
+                                "SELECT rowid, original_file_id FROM PostFiles WHERE post_num = ? AND (original_file_id = ? OR file_type = 'voice') LIMIT 1",
+                                (self.post_num, new_fid),
                             )
+                            existing_pf = await cur_pf.fetchone()
+                            if existing_pf is None:
+                                await db.execute(
+                                    "INSERT INTO PostFiles (post_num, file_type, original_file_id, thumbnail_file_id, original_url, thumbnail_url) "
+                                    "VALUES (?, ?, ?, ?, ?, ?)",
+                                    (self.post_num, "voice", new_fid, None, None, None),
+                                )
+                            elif is_healing_failed and existing_pf[1] != new_fid:
+                                await db.execute(
+                                    "UPDATE PostFiles SET original_file_id = ? WHERE rowid = ?",
+                                    (new_fid, existing_pf[0]),
+                                )
 
                 async with storage_lock:
                     if self.post_num in messages_storage and isinstance(messages_storage[self.post_num], dict):
                         p_content = messages_storage[self.post_num].get("content")
                         if isinstance(p_content, dict):
-                            p_content["file_id"] = new_fid
+                            p_content["file_id"] = effective_fid
                             p_content.pop("voice_bytes", None)
                             p_content.pop("image_bytes", None)
+                            p_content.pop("file_path", None)
 
                 if isinstance(self.content, dict):
-                    self.content["file_id"] = new_fid
+                    self.content["file_id"] = effective_fid
                     self.content.pop("voice_bytes", None)
+                    self.content.pop("file_path", None)
                 if isinstance(self.content_for_common, dict):
-                    self.content_for_common["file_id"] = new_fid
+                    self.content_for_common["file_id"] = effective_fid
                     self.content_for_common.pop("voice_bytes", None)
+                    self.content_for_common.pop("file_path", None)
                 self._persisted_file_ids.add(new_fid)
+                self._persisted_file_ids.add(effective_fid)
             except Exception as exc:
                 runtime_logger.warning(
                     "persist_uploaded_voice_file_id_failed post=%s err=%s",
@@ -1083,6 +1087,7 @@ class MessageBroadcaster:
                 break
 
             if shared_state.is_shutting_down or shared_state.drain_shutdown_requested:
+                deferred_cnt = len(queue)
                 remaining_recipients_for_later.update(queue)
                 queue.clear()
                 interrupted_reason = "shutdown_drain"
@@ -1093,7 +1098,7 @@ class MessageBroadcaster:
                             "board_id": self.board_id,
                             "post_num": self.post_num,
                             "phase": self.delivery_phase,
-                            "remaining_recipients": len(queue),
+                            "remaining_recipients": deferred_cnt,
                         },
                         ensure_ascii=False,
                         separators=(",", ":"),
@@ -1121,8 +1126,14 @@ class MessageBroadcaster:
             is_media_post = is_album or has_raw_media or ct_queue in {
                 "photo", "video", "animation", "document", "audio", "voice", "sticker", "video_note"
             }
+            _has_cached_fid = (
+                isinstance(self.content.get("file_id"), str)
+                and bool(self.content.get("file_id").strip())
+                and self.content.get("file_id") not in self._failed_media_ids
+            )
             if (
-                self.stats['success'] > 0
+                (self.stats['success'] > 0 and not has_raw_media)
+                or _has_cached_fid
                 or getattr(self, "_broadcast_media_download_failed", False)
                 or getattr(self, "media_group_fallback_to_text", False)
                 or getattr(self, "media_url_text_fallback", False)
@@ -1834,7 +1845,7 @@ class MessageBroadcaster:
                 else:
                     voice_body_parts.append("🎤 <i>[Голосовое сообщение]</i>")
 
-                if ref_link and reason != "missing_or_invalid_file_source":
+                if ref_link and reason in ("voice_messages_forbidden", "voices_forbidden", "voice_messages_restricted"):
                     voice_body_parts.append(f"🔗 <a href=\"{ref_link}\">{ref_link}</a>")
 
                 voice_body = "\n\n".join(voice_body_parts)
@@ -2396,7 +2407,7 @@ class MessageBroadcaster:
                         async with self._media_heal_lock:
                             healed_fid = self.content.get("file_id")
                             healed_vb = self.content.get("voice_bytes")
-                            if isinstance(healed_fid, str) and healed_fid.strip() and not healed_fid.strip().startswith('<'):
+                            if isinstance(healed_fid, str) and healed_fid.strip() and not healed_fid.strip().startswith('<') and healed_fid not in self._failed_media_ids:
                                 current_content["file_id"] = healed_fid
                                 file_source = healed_fid
                             elif isinstance(healed_vb, (bytes, bytearray)) and healed_vb:
@@ -3041,6 +3052,8 @@ class MessageBroadcaster:
                     )
                     return await _send_plain_text_parts("webpage_media_empty_disabled_preview")
                 if any(k in err_low for k in ("photo_invalid_dimensions", "webpage_media_empty", "webpage_curl_failed", "image_process_failed")):
+                    if ct == "voice":
+                        return await _send_text_fallback("voice_media_error")
                     self.media_group_fallback_to_text = True
                     self.media_group_invalid_dimensions = True
                     return await _send_media_group_text_link_fallback("outer_photo_invalid_dimensions_or_webpage_empty")
@@ -3208,6 +3221,8 @@ class MessageBroadcaster:
 
                             if not need_retry_with_cached:
                                 fb = getattr(self, '_broadcast_downloaded_fb', None)
+                                if not fb and isinstance(current_content.get("voice_bytes"), (bytes, bytearray)) and current_content["voice_bytes"]:
+                                    fb = current_content["voice_bytes"]
                                 if not fb and isinstance(current_content.get("image_bytes"), (bytes, bytearray)):
                                     fb = current_content["image_bytes"]
                                 if not fb and current_content.get("file_path") and isinstance(current_content.get("file_path"), str) and os.path.isfile(current_content["file_path"]):

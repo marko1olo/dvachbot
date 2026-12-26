@@ -397,17 +397,24 @@ def _spool_volatile_media_for_durable(post_num: int, content: dict) -> dict:
     try:
         os.makedirs(_DELIVERY_MEDIA_DIR, exist_ok=True)
         target_path = os.path.abspath(os.path.join(_DELIVERY_MEDIA_DIR, filename))
+        tmp_path = None
         if not os.path.isfile(target_path) or os.path.getsize(target_path) != len(raw_bytes):
             tmp_path = f"{target_path}.tmp.{os.getpid()}"
             with open(tmp_path, "wb") as f:
                 f.write(raw_bytes)
             os.replace(tmp_path, target_path)
+            tmp_path = None
         spooled = dict(content)
         spooled["file_path"] = target_path
         for k in drop_keys:
             spooled.pop(k, None)
         return spooled
     except Exception as exc:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
         runtime_logger.warning("delivery_media_spool_failed post=%s err=%s", post_num, exc)
         return content
 
@@ -428,19 +435,33 @@ def _cleanup_delivery_media(post_num: int) -> None:
 
 async def _persist_durable_delivery_item(board_id: str, item: dict, reason: str) -> int | None:
 
+    if not isinstance(item, dict):
+        return None
     item_for_durable = item
-    content = item.get("content") if isinstance(item, dict) else None
+    content = item.get("content")
+    created_spool = False
+    p_num = 0
     if isinstance(content, dict) and _contains_volatile_payload(content):
         try:
             p_num = int(item.get("post_num") or 0)
         except (ValueError, TypeError):
             p_num = 0
-        if p_num > 0:
-            spooled_content = _spool_volatile_media_for_durable(p_num, content)
-            if spooled_content is not content:
-                item_for_durable = dict(item)
-                item_for_durable["content"] = spooled_content
+        # Check non-media durability preconditions BEFORE writing bytes to disk
+        if p_num <= 0 or item.get("keyboard") is not None or item.get("thread_id"):
+            return None
+        phase = item.get("delivery_phase")
+        if phase not in (None, "full", "priority", "passive", "passive_slice"):
+            return None
+        if not _durable_recipients_from_item(item):
+            return None
+        spooled_content = _spool_volatile_media_for_durable(p_num, content)
+        if spooled_content is not content:
+            item_for_durable = dict(item)
+            item_for_durable["content"] = spooled_content
+            created_spool = True
     if not _queue_item_can_be_durable(item_for_durable):
+        if created_spool and p_num > 0:
+            _cleanup_delivery_media(p_num)
         return None
     durable_id = await upsert_delivery_queue_item(
         board_id=board_id,
@@ -452,6 +473,8 @@ async def _persist_durable_delivery_item(board_id: str, item: dict, reason: str)
         thread_id=item_for_durable.get("thread_id"),
         enqueued_at=float(item_for_durable.get("enqueued_at") or time.time()),
     )
+    if not durable_id and created_spool and p_num > 0:
+        _cleanup_delivery_media(p_num)
     if durable_id:
         item["durable_delivery_id"] = durable_id
         durable_delivery_stats["persisted"] = durable_delivery_stats.get("persisted", 0) + 1
@@ -1332,6 +1355,12 @@ class MessageDeliveryTask:
                 passive_recipients_for_later.clear()
                 if self.msg_data.get("durable_delivery_id"):
                     await _delete_durable_delivery_item(self.msg_data, "post_pending_deletion")
+                if planned_passive_durable_id and planned_passive_durable_id != self.msg_data.get("durable_delivery_id"):
+                    await _delete_durable_delivery_item(
+                        {"durable_delivery_id": planned_passive_durable_id, "post_num": self.post_num},
+                        "post_pending_deletion_planned",
+                    )
+                _cleanup_delivery_media(int(self.post_num or 0))
                 cumulative_post_metrics.pop((self.board_id, self.post_num), None)
                 runtime_logger.info(f"[{self.board_id}] Доставка поста #{self.post_num} отменена: пост удален.")
                 return
