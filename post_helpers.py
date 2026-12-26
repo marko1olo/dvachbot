@@ -1291,8 +1291,19 @@ RE_MULTI_NEWLINES = re.compile(r'\n{2,}')
 
 _MEDIA_ERROR_TAGS = frozenset({
     'error', 'download_failed', 'dead', 'no_tags', 'format_unsupported',
-    'error_no_tags', 'error_too_large', 'unknown', 'none', 'null'
+    'error_no_tags', 'error_too_large', 'unknown', 'none', 'null',
+    'safety_rejected', 'safety_refusal', 'pending_deepcheck', 'refused',
+    'deepcheck_pending', 'vision_refusal',
 })
+
+_MEDIA_ERROR_DESC_SUBSTRINGS = (
+    'download_failed',
+    'vision api safety refusal',
+    'pending deepcheck',
+    'safety refusal',
+    'ai safety refusal',
+    'content safety triggered',
+)
 
 _BANNED_MEDIA_PROMPT_SYMBOLS = frozenset({
     'black_sun', 'sonnenrad', 'swastika', 'свастика', 'черное солнце', 'чёрное солнце',
@@ -1337,7 +1348,7 @@ def _format_media_context(
         d_lower = d_clean.lower()
         if (d_lower not in _MEDIA_ERROR_TAGS
                 and not d_lower.startswith('error')
-                and 'download_failed' not in d_lower):
+                and not any(sub in d_lower for sub in _MEDIA_ERROR_DESC_SUBSTRINGS)):
             for sym in _BANNED_MEDIA_PROMPT_SYMBOLS:
                 if sym in d_lower:
                     d_clean = re.sub(re.escape(sym), 'символ', d_clean, flags=re.IGNORECASE)
@@ -1358,7 +1369,7 @@ def _format_media_context(
             if (len(t) < 2
                     or t.endswith(('...', '…', '_', '-'))
                     or t_lower in _MEDIA_ERROR_TAGS or t_lower.startswith('error')
-                    or 'download_failed' in t_lower
+                    or any(sub in t_lower for sub in _MEDIA_ERROR_DESC_SUBSTRINGS)
                     or t_lower in _BANNED_MEDIA_PROMPT_SYMBOLS
                     or re.fullmatch(r'[\W_]+', t)):
                 continue

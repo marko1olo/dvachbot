@@ -58,7 +58,18 @@ _STOP_TOPIC_WORDS: frozenset[str] = frozenset({
     "завали", "заткнись", "омежка", "параша", "параши", "школьник", "школьники",
     "своей", "своего", "твоего", "твоей", "потом", "точно", "может", "будут",
     "один", "одна", "одно", "одни", "таким", "этим",
+    # HTML markup / Telegram formatting tokens
+    "blockquote", "strong", "italic", "spoiler", "tgspoiler", "href", "https", "media",
+    # Low-signal verbs/adjectives/adverbs & persona meta-slurs from live audit
+    "добавит", "хочешь", "услишать", "стало", "лучше", "первый", "профан",
+    "наберет", "хороший", "хорошо", "плохо", "совсем", "пошли", "назад",
+    "сделал", "написал", "сказал", "выглядит", "киберпук", "нейровыблядок",
 })
+
+_BLOCKQUOTE_RE = re.compile(r"<blockquote\b[^>]*>.*?</blockquote>", re.DOTALL | re.IGNORECASE)
+_UNCLOSED_BLOCKQUOTE_RE = re.compile(r"<blockquote\b[^>]*>.*$", re.DOTALL | re.IGNORECASE)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_LEADING_BLOCKQUOTE_PREFIX_RE = re.compile(r"(?i)^blockquote(?:\s+expandable)?\s+")
 
 # In-memory mirrors for zero-latency reads & test environments
 _RECENT_OUTPUTS_BY_BOARD: dict[str, deque[str]] = {}
@@ -107,12 +118,68 @@ async def ensure_persona_memory_table(db) -> None:
         logger.debug("[PersonaMemory] Table ensure skipped: %s", exc)
 
 
+def _strip_quotes_and_html(text: str) -> str:
+    """Drops <blockquote>...</blockquote> contents and full HTML tags before stray angle-bracket cleanup."""
+    cleaned = _BLOCKQUOTE_RE.sub(" ", text)
+    cleaned = _UNCLOSED_BLOCKQUOTE_RE.sub(" ", cleaned)
+    return _HTML_TAG_RE.sub(" ", cleaned)
+
+
+def _filter_topics(raw_topics: Any) -> list[str]:
+    if not isinstance(raw_topics, list):
+        return []
+    out: list[str] = []
+    for t in raw_topics:
+        if not isinstance(t, str):
+            continue
+        cleaned = t.strip()
+        norm = cleaned.lower().replace("ё", "е")
+        if not norm or norm in _STOP_TOPIC_WORDS or "blockquote" in norm:
+            continue
+        out.append(cleaned)
+        if len(out) >= MAX_TOPICS:
+            break
+    return out
+
+
+def _filter_quotes(raw_quotes: Any, recent_outputs: list[str]) -> list[str]:
+    if not isinstance(raw_quotes, list):
+        return []
+    is_echo_fn: Any = None
+    if recent_outputs:
+        try:
+            from common.persona_sanitizer import is_similar_recent_output as _is_echo
+            is_echo_fn = _is_echo
+        except Exception:
+            is_echo_fn = None
+    out: list[str] = []
+    for q in raw_quotes:
+        if not isinstance(q, str):
+            continue
+        cleaned = q.strip()
+        if cleaned.lower().startswith("blockquote "):
+            cleaned = _LEADING_BLOCKQUOTE_PREFIX_RE.sub("", cleaned).strip()
+        if len(cleaned) < 14:
+            continue
+        if is_echo_fn is not None:
+            try:
+                if is_echo_fn(cleaned, recent_outputs, dice_threshold=0.70):
+                    continue
+            except Exception:
+                pass
+        out.append(cleaned)
+        if len(out) >= MAX_QUOTES:
+            break
+    return out
+
+
 def extract_user_topics(text: str | None, max_items: int = 3) -> list[str]:
     """Deterministically extracts salient Russian/Latin topic words from an anon's own text."""
     if not text or not isinstance(text, str):
         return []
-    # Strip bracketed media/system labels & URLs & >>quotes
-    cleaned = re.sub(r"https?://\S+", " ", text)
+    # Strip <blockquote> foreign quotes & full HTML tags before URLs, >>quotes, and labels
+    cleaned = _strip_quotes_and_html(text)
+    cleaned = re.sub(r"https?://\S+", " ", cleaned)
     cleaned = re.sub(r">>\d+", " ", cleaned)
     cleaned = re.sub(r"\[[^\]]*\]", " ", cleaned)
     tokens = re.findall(r"[а-яА-ЯёЁa-zA-Z]{5,}", cleaned.lower())
@@ -126,7 +193,8 @@ def extract_user_topics(text: str | None, max_items: int = 3) -> list[str]:
 def _sanitize_verbatim_quote(text: str | None) -> str:
     if not text or not isinstance(text, str):
         return ""
-    cleaned = re.sub(r"https?://\S+", "", text)
+    cleaned = _strip_quotes_and_html(text)
+    cleaned = re.sub(r"https?://\S+", "", cleaned)
     cleaned = re.sub(r"\[[^\]]*\]", " ", cleaned)
     # Strip prompt-boundary / role-spoof markers so anon quotes can never spoof blocks
     cleaned = re.sub(r"={2,}|-{3,}|<{1,3}|>{1,3}|«|»", " ", cleaned)
@@ -164,8 +232,8 @@ def _merge_topics(existing: list[str], new_topics: list[str]) -> list[str]:
     for t in new_topics + existing:
         if not isinstance(t, str):
             continue
-        norm = t.strip().lower()
-        if len(norm) < 4:
+        norm = t.strip().lower().replace("ё", "е")
+        if len(norm) < 4 or norm in _STOP_TOPIC_WORDS or "blockquote" in norm:
             continue
         stem = norm[:6]
         if stem in seen_stems:
@@ -203,15 +271,23 @@ def _is_mem_stale(mem: Optional[dict[str, Any]], now: float | None = None) -> bo
 
 
 def _apply_staleness(mem: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
-    if not mem or not _is_mem_stale(mem):
+    if not mem:
         return mem
-    count = int(mem.get("interaction_count") or 0)
+    if _is_mem_stale(mem):
+        count = int(mem.get("interaction_count") or 0)
+        return {
+            **mem,
+            "affinity": "regular" if count >= 5 else "newcomer",
+            "topics": [],
+            "quotes": [],
+            "is_stale": True,
+        }
+    board_id = str(mem.get("board_id") or "")
+    recent_outputs = get_recent_persona_outputs(board_id) if board_id else []
     return {
         **mem,
-        "affinity": "regular" if count >= 5 else "newcomer",
-        "topics": [],
-        "quotes": [],
-        "is_stale": True,
+        "topics": _filter_topics(mem.get("topics") or []),
+        "quotes": _filter_quotes(mem.get("quotes") or [], recent_outputs),
     }
 
 
@@ -251,6 +327,7 @@ async def load_user_persona_memory(board_id: str, user_id: int, db=None) -> Opti
         updated_at = float(row[6] or 0.0)
         is_stale = updated_at > 0.0 and (time.time() - updated_at) > MEMORY_STALE_TTL_SEC
         count = int(row[0] or 0)
+        recent_outputs = get_recent_persona_outputs(board_id)
         mem = {
             "board_id": board_id,
             "user_id": user_id,
@@ -258,8 +335,8 @@ async def load_user_persona_memory(board_id: str, user_id: int, db=None) -> Opti
             "last_roast_ts": float(row[1] or 0.0),
             "last_persona": str(row[2] or "cyberchad"),
             "affinity": ("regular" if count >= 5 else "newcomer") if is_stale else str(row[3] or "regular"),
-            "topics": [] if is_stale else [str(t) for t in topics if isinstance(t, str)][:MAX_TOPICS],
-            "quotes": [] if is_stale else [str(q) for q in quotes if isinstance(q, str)][:MAX_QUOTES],
+            "topics": [] if is_stale else _filter_topics(topics),
+            "quotes": [] if is_stale else _filter_quotes(quotes, recent_outputs),
             "updated_at": updated_at,
             "is_stale": is_stale,
         }
@@ -293,6 +370,16 @@ async def record_anon_interaction(
             return None
     except Exception:
         pass
+
+    if anon_text:
+        recent_outputs = get_recent_persona_outputs(board_id)
+        if recent_outputs:
+            try:
+                from common.persona_sanitizer import is_similar_recent_output
+                if is_similar_recent_output(anon_text, recent_outputs, dice_threshold=0.70):
+                    return None
+            except Exception:
+                pass
 
     ts = time.time() if now is None else float(now)
     existing = await load_user_persona_memory(board_id, user_id, db=db)
@@ -369,8 +456,10 @@ def format_persona_memory_block(mem: Optional[dict[str, Any]]) -> str:
     if mem.get("is_stale") or _is_mem_stale(mem):
         return ""
     count = int(mem.get("interaction_count") or 0)
-    topics = mem.get("topics") or []
-    quotes = mem.get("quotes") or []
+    board_id = str(mem.get("board_id") or "")
+    recent_outputs = get_recent_persona_outputs(board_id) if board_id else []
+    topics = _filter_topics(mem.get("topics") or [])
+    quotes = _filter_quotes(mem.get("quotes") or [], recent_outputs)
     if count <= 1 and not topics:
         return ""
     aff_labels = {

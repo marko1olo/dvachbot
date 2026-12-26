@@ -3321,19 +3321,12 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
             def extract_msg_media_file_id(msg):
                 if not msg: return None
                 if getattr(msg, 'photo', None): return msg.photo[-1].file_id
-                if getattr(msg, 'video', None):
-                    thumb = getattr(msg.video, 'thumbnail', None) or getattr(msg.video, 'thumb', None)
-                    return thumb.file_id if thumb else msg.video.file_id
-                if getattr(msg, 'animation', None):
-                    thumb = getattr(msg.animation, 'thumbnail', None) or getattr(msg.animation, 'thumb', None)
-                    return thumb.file_id if thumb else msg.animation.file_id
-                if getattr(msg, 'video_note', None):
-                    thumb = getattr(msg.video_note, 'thumbnail', None) or getattr(msg.video_note, 'thumb', None)
-                    return thumb.file_id if thumb else msg.video_note.file_id
+                # FileRegistry keys on original_file_id (30/30 live match vs 0/30 for thumb.file_id)
+                if getattr(msg, 'video', None): return msg.video.file_id
+                if getattr(msg, 'animation', None): return msg.animation.file_id
+                if getattr(msg, 'video_note', None): return msg.video_note.file_id
                 if getattr(msg, 'sticker', None): return msg.sticker.file_id
-                if getattr(msg, 'document', None):
-                    thumb = getattr(msg.document, 'thumbnail', None) or getattr(msg.document, 'thumb', None)
-                    return thumb.file_id if thumb else msg.document.file_id
+                if getattr(msg, 'document', None): return msg.document.file_id
                 return None
             photo_id = extract_msg_media_file_id(message) or extract_msg_media_file_id(message.reply_to_message)
             if not reply_target_is_ai and not direct_cyberchad_candidate:

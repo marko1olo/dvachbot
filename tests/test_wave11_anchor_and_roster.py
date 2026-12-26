@@ -419,3 +419,133 @@ class TestWave11PersonaRosterAndTtsCap:
         assert len(seen_texts) == 1
         assert seen_texts[0].endswith("...")
         assert len(seen_texts[0]) <= 123
+
+
+class TestWave12PersonaMemoryRosterAndAnchorUpgrades:
+    def test_extract_topics_and_quote_strip_blockquote_html_and_stop_words(self):
+        raw = (
+            '<blockquote expandable>Чужая цитата про дизельный генератор и трактор '
+            '<a href="https://example.com/path">ссылка</a></blockquote> '
+            '<strong>Хочешь</strong> услишать, что <i>карбюратор</i> станет лучше, киберпук нейровыблядок?'
+        )
+        topics = persona_memory.extract_user_topics(raw, max_items=8)
+        assert "карбюратор" in topics
+        for bad in ("blockquote", "strong", "italic", "href", "https", "дизельный", "генератор", "трактор", "хочешь", "услишать", "лучше", "киберпук", "нейровыблядок"):
+            assert bad not in topics
+
+        quote = persona_memory._sanitize_verbatim_quote(raw)
+        assert "карбюратор" in quote
+        assert "blockquote" not in quote.lower()
+        assert "генератор" not in quote.lower()
+        assert "<" not in quote and ">" not in quote
+
+        unclosed = "<blockquote>Только чужая длинная цитата без закрытия"
+        assert persona_memory.extract_user_topics(unclosed) == []
+        assert persona_memory._sanitize_verbatim_quote(unclosed) == ""
+
+    @pytest.mark.asyncio
+    async def test_record_rejects_ai_echo_and_load_filters_topics_quotes(self, isolated_test_db):
+        ai_line = "Три года жрать хлеб с солью ради старого карбюратора в гараже — охуенный статус."
+        persona_memory.record_recent_persona_output("b", ai_line)
+
+        saved = await persona_memory.record_anon_interaction(
+            "b", 8801, ai_line, persona_id="cyberchad", db=isolated_test_db
+        )
+        assert saved is None
+        assert await persona_memory.load_user_persona_memory("b", 8801, db=isolated_test_db) is None
+
+        now_ts = time.time()
+        await isolated_test_db.execute(
+            """
+            INSERT INTO PersonaMemory
+                (board_id, user_id, interaction_count, last_roast_ts, last_persona, affinity, topics_json, quotes_json, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "b",
+                8802,
+                3,
+                now_ts,
+                "cyberchad",
+                "regular",
+                json.dumps(["blockquote", "добавит", "карбюратор", "киберпук"], ensure_ascii=False),
+                json.dumps([ai_line, "blockquote Нормальная фраза про зимнюю резину в гараже"], ensure_ascii=False),
+                now_ts,
+            ),
+        )
+        persona_memory.clear_memory_cache()
+        persona_memory.record_recent_persona_output("b", ai_line)
+        loaded = await persona_memory.load_user_persona_memory("b", 8802, db=isolated_test_db)
+        assert loaded is not None
+        assert loaded["topics"] == ["карбюратор"]
+        assert loaded["quotes"] == ["Нормальная фраза про зимнюю резину в гараже"]
+
+        # Verify empty filtered lists don't break dossier formatting
+        empty_block = persona_memory.format_persona_memory_block(
+            {
+                "board_id": "b",
+                "user_id": 8802,
+                "interaction_count": 3,
+                "last_persona": "cyberchad",
+                "affinity": "regular",
+                "topics": ["blockquote", "добавит"],
+                "quotes": [ai_line],
+                "updated_at": now_ts,
+            }
+        )
+        assert "ПАМЯТЬ О СОБЕСЕДНИКЕ" in empty_block
+        assert "Темы," not in empty_block
+        assert "Его прошлые фразы:" not in empty_block
+
+    def test_all_five_personas_have_grounded_few_shot_examples_without_bleed(self):
+        banned_all = ("подстилка", "хлеборез", "окончательно", "ебать ты")
+        banned_slang = ("кринж", "клоун", "вайб", "дофамин", "токсик", "ред флаг", "дединсайд", "сигма", "краш", "пикми")
+        for pid, spec in PERSONA_ROSTER.items():
+            assert "ПРИМЕРЫ ПОДАЧИ" in spec.system_prompt
+            assert spec.system_prompt.index("ПРИМЕРЫ ПОДАЧИ") < spec.system_prompt.index("ОБЩИЕ ПРАВИЛА ПОДАЧИ:")
+            examples_part = spec.system_prompt.split("ПРИМЕРЫ ПОДАЧИ", 1)[1].split("ОБЩИЕ ПРАВИЛА ПОДАЧИ:", 1)[0]
+            assert examples_part.count("- Пост:") == 3
+            low = examples_part.lower()
+            for tok in banned_all + banned_slang:
+                assert tok not in low, f"'{tok}' leaked into {pid} examples"
+            if pid != "bunker_schizo":
+                for tok in ("5g", "санитар", "пнд", "галоперидол"):
+                    assert tok not in low, f"'{tok}' leaked into {pid} examples"
+
+    @pytest.mark.asyncio
+    async def test_generate_anchor_reply_keeps_long_epic_without_600_chop(self):
+        sentence = "Старый карбюратор на подержанной бэхе гремит громче твоих оправданий в гараже."
+        epic = " ".join([sentence] * 9)  # > 600 chars, <= 920 chars and <= 150 words
+        assert 600 < len(epic) <= anchor_bot.ANCHOR_MAX_CHARS
+        assert len(epic.split()) <= anchor_bot.ANCHOR_MAX_WORDS
+        with patch("summarize.summarize_text_with_hf", new_callable=AsyncMock, return_value=epic):
+            reply = await anchor_bot.generate_anchor_reply(
+                ["Пост про бэху и карбюратор"],
+                board_id="b",
+                persona=PERSONA_ROSTER["cyberchad"],
+                recent_outputs=[],
+            )
+        assert reply == epic
+        assert not reply.endswith("...")
+
+    def test_context_preserves_long_media_desc_and_filters_system_announcements(self):
+        long_desc = "[Фото: " + ("серая гаражная стена с инструментами " * 8) + ". Теги: гараж, мотор] подпись в самом конце"
+        assert len(long_desc) > 300
+        block = (
+            "=== [БЛОК 3: ИСТОРИЯ ЧАТА (ПОСЛЕДНИЕ 8 СООБЩЕНИЙ В ПОТОКЕ)] ===\n"
+            "• >>2001 Анон [a1b2]: Апдейт /b/ вышел новый патч.\n"
+            "• >>2002 Анон [a1b2]: Заходите в /shop за защитой.\n"
+            "• >>2003 Анон [a1b2]: НАРОДНЫЙ ВОТУМ завершён.\n"
+            "• >>2004 Анон [a1b2]: АВТОСТУКАЧ зафиксировал нарушителя.\n"
+            "• >>2005 Анон [a1b2]: ЛОТЕРЕЯ стартует вечером.\n"
+            "• >>2006 Анон [a1b2]: РОЗЫГРЫШ В ШАПИТО АБУ ПРОДОЛЖАЕТСЯ.\n"
+            f"• >>2007 Анон [c3d4]: {long_desc}\n"
+            "• >>2008 Анон [e5f6]: [Аудио: «гитарный рифф с шумом»]\n"
+        )
+        data = anchor_bot._extract_context_data(block)
+        assert set(data["worthy_candidates"].keys()) == {2007, 2008}
+        prompt = anchor_bot._build_anchor_prompt(block, persona=PERSONA_ROSTER["cyberchad"])
+        assert "подпись в самом конце" in prompt
+        assert "гитарный рифф" in prompt
+        for noisy in ("2001", "2002", "2003", "2004", "2005", "2006"):
+            assert f">>{noisy}" not in prompt

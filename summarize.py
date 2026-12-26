@@ -791,6 +791,7 @@ async def _call_gemini_native_rest(
     timeout: float | httpx.Timeout = 90.0,
     presence_penalty: float | None = None,
     frequency_penalty: float | None = None,
+    thinking_level_override: str | None = None,
 ) -> tuple[str | None, str | None]:
     """
     Вызывает нативный REST API Google Gemini (generateContent) с BLOCK_NONE для полного снятия цензуры.
@@ -822,7 +823,7 @@ async def _call_gemini_native_rest(
         "gemini-3.6-flash": "medium",
         "gemini-helium": "low",
     }
-    thinking_level = _GEMINI_THINKING_LEVELS.get(model_name)
+    thinking_level = thinking_level_override or _GEMINI_THINKING_LEVELS.get(model_name)
     use_thinking_config = bool(thinking_level)
     
     for safety_settings in thresholds_to_try:
@@ -1495,7 +1496,12 @@ async def _summarize_inner(
                         write=15.0,
                         pool=15.0,
                     )
-                    raw_text, finish_reason = await _call_gemini_native_rest(
+                    _persona_thinking_override = (
+                        "minimal"
+                        if is_persona and model_name in ("gemini-4-hydrogen", "gemini-helium")
+                        else None
+                    )
+                    _rest_kwargs: dict[str, object] = dict(
                         http_client=http_client,
                         model_name=model_name,
                         api_key=api_key,
@@ -1506,6 +1512,9 @@ async def _summarize_inner(
                         presence_penalty=0.35 if is_persona else None,
                         frequency_penalty=0.45 if is_persona else None,
                     )
+                    if _persona_thinking_override is not None:
+                        _rest_kwargs["thinking_level_override"] = _persona_thinking_override
+                    raw_text, finish_reason = await _call_gemini_native_rest(**_rest_kwargs)  # type: ignore[arg-type]
                     if finish_reason == "context_too_large":
                         logger.warning(f"⏭️ Skipping {model_name}: input too large for model context/TPM limit.")
                         provider_exhausted_models.setdefault(provider, set()).add(model_name)

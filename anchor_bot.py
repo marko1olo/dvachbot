@@ -96,8 +96,10 @@ _CTX_POST_LINE_RE = re.compile(
 )
 _CTX_POST_NO_SENDER_RE = re.compile(r"^(?:[•\-*]\s*)?>>(\d+):\s*(.+)$")
 _CTX_PAST_OUTPUT_RE = re.compile(r"^(?:[•\-*]\s*)?#\d+:\s*(.+)$")
+_CTX_BODY_MAX_CHARS: int = 500     # matches ai_manager.build_cyberchad_context clean_body[:500]
+_CTX_DISPLAY_MAX_CHARS: int = 540  # keeps >>num + sender prefix without clipping Vision/voice desc
 _MEDIA_DESC_HINT_RE = re.compile(
-    r"\[(?:фото|картинк|изображен|видео|кружочек|голосовое|описани|стикер|анимац)",
+    r"\[(?:фото|картинк|изображен|видео|кружочек|голосовое|описани|стикер|анимац|аудио)",
     re.IGNORECASE,
 )
 
@@ -122,6 +124,12 @@ _SYSTEM_NOISE_MARKERS: tuple[str, ...] = (
     "нейронка",
     "/market",
     "/auction",
+    "/shop",
+    "апдейт /b/",
+    "народный вотум",
+    "автостукач",
+    "лотерея",
+    "розыгрыш в шапито",
     "рынок открыт",
     "лот #",
     "ставка принята",
@@ -387,7 +395,7 @@ def _extract_context_data(
             if not worthy:
                 continue
             worthy_candidates[pnum] = body
-            display_lines.append(f">>{pnum} {sender}: {body[:300]}")
+            display_lines.append(f">>{pnum} {sender}: {body[:_CTX_BODY_MAX_CHARS]}")
             continue
 
         m_short = _CTX_POST_NO_SENDER_RE.match(line)
@@ -412,7 +420,7 @@ def _extract_context_data(
             if not worthy:
                 continue
             worthy_candidates[pnum] = body
-            display_lines.append(f">>{pnum}: {body[:300]}")
+            display_lines.append(f">>{pnum}: {body[:_CTX_BODY_MAX_CHARS]}")
             continue
 
         if section == "block3":
@@ -521,7 +529,7 @@ def _build_anchor_prompt(
         context = "В треде тихо. Отпусти короткую злую матерную реплику про эту тишину в стиле /b/."
         target_sample = ""
     else:
-        context = "\n".join(f"• {m[:300]}" for m in tail)
+        context = "\n".join(f"• {m[:_CTX_DISPLAY_MAX_CHARS]}" for m in tail)
         target_sample = tail[-1]
 
     lore_block = ""
@@ -951,8 +959,11 @@ async def generate_anchor_reply(
             )
             reply = pick_non_repeating_fallback(spec.fallback_lines, recent)
 
-        if len(reply) > 600:
-            reply = reply[:597] + "..."
+        reply = trim_sniper_voice_text(
+            reply,
+            max_words=ANCHOR_MAX_WORDS,
+            max_chars=ANCHOR_MAX_CHARS,
+        )
         if reply:
             return reply
         return pick_non_repeating_fallback(spec.fallback_lines, recent) if allow_canned_fallback else None

@@ -352,3 +352,74 @@ async def test_groq_and_agentrouter_max_tokens_400_retry_without_penalty():
     assert res_ar == "AR recovered"
     assert ar_seen_max == [16384, 8192]
     mock_ar_penalize.assert_not_called()
+
+
+async def test_persona_lowers_thinking_level_only_for_hydrogen_and_helium():
+    """Persona mode sends thinkingLevel='minimal' for gemini-4-hydrogen & gemini-helium; others stay 'low'."""
+    import summarize
+
+    summarize._key_cooldowns.clear()
+    summarize._key_model_cooldowns.clear()
+    summarize._model_cooldowns.clear()
+
+    # 1. Direct _call_gemini_native_rest: override vs default
+    seen_levels: list[tuple[str, str | None]] = []
+
+    async def fake_post(url, json=None, timeout=None):
+        model = url.split("/models/")[1].split(":")[0]
+        level = (json.get("generationConfig") or {}).get("thinkingConfig", {}).get("thinkingLevel")
+        seen_levels.append((model, level))
+        r = MagicMock()
+        r.status_code = 200
+        r.text = ""
+        r.json.return_value = {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "ok"}]}}]}
+        return r
+
+    mock_http = AsyncMock()
+    mock_http.post.side_effect = fake_post
+    for m, ov in (
+        ("gemini-4-hydrogen", "minimal"),
+        ("gemini-helium", "minimal"),
+        ("gemini-4-hydrogen", None),
+        ("gemini-helium", None),
+        ("gemini-3-flash-preview", None),
+    ):
+        await _call_gemini_native_rest(
+            mock_http, m, "gk-test", "sys", "user", thinking_level_override=ov
+        )
+
+    assert seen_levels == [
+        ("gemini-4-hydrogen", "minimal"),
+        ("gemini-helium", "minimal"),
+        ("gemini-4-hydrogen", "low"),
+        ("gemini-helium", "low"),
+        ("gemini-3-flash-preview", "high"),
+    ]
+
+    # 2. _summarize_inner wires override ONLY for persona/persona_gemini
+    captured_overrides: list[tuple[str, str | None]] = []
+
+    async def spy_rest(http_client, model_name, api_key, system_instruction, user_text, *args, **kwargs):
+        captured_overrides.append((model_name, kwargs.get("thinking_level_override")))
+        return "ok", "stop"
+
+    with patch("summarize.google_pool.get_all_active_tokens", return_value=["gk-1"]), \
+         patch("summarize._call_gemini_native_rest", side_effect=spy_rest), \
+         patch("summarize._throttle_provider", new_callable=AsyncMock):
+        for pref, model in (
+            ("persona", "gemini-4-hydrogen"),
+            ("persona_gemini", "gemini-helium"),
+            ("persona", "gemini-3-flash-preview"),
+            ("gemini", "gemini-4-hydrogen"),
+            ("default", "gemini-helium"),
+        ):
+            with patch("summarize._build_models_cascade", return_value=[(model, "gemini")]):
+                await summarize._summarize_inner("sys", "dump", model_preference=pref)
+
+    assert captured_overrides == [
+        ("gemini-4-hydrogen", "minimal"),
+        ("gemini-helium", "minimal"),
+        ("gemini-3-flash-preview", None),
+        ("gemini-4-hydrogen", None),
+        ("gemini-helium", None),
+    ]
