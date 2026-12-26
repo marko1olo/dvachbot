@@ -2210,8 +2210,27 @@ async def process_complete_media_group(media_group_key: str, group: dict, bot_in
             is_reply_to_bot = is_ai_authored_post(parent_data)
 
         is_pure_audio_album = bool(audio_msgs and len(audio_msgs) == len(raw_msgs))
+        is_music_album_roast = bool(audio_msgs and not is_user_bot and board_id != 'trash' and MUSIC_ROASTS_ENABLED)
+        direct_album_text = (original_caption or "").strip()
+        has_direct_album_call = False
+        if not is_user_bot and board_id != 'trash' and not is_music_album_roast and (not is_pure_audio_album or direct_album_text or is_reply_to_bot):
+            from handlers.message_router import _is_direct_cyberchad_trigger, trigger_cyberchad_with_rate_limit
+            has_direct_album_call = await _is_direct_cyberchad_trigger(direct_album_text or None, reply_to_post_num)
+            if has_direct_album_call:
+                trigger_text = direct_album_text or "[альбом изображений]"
+                spawn_task(trigger_cyberchad_with_rate_limit(
+                    bot_instance,
+                    board_id,
+                    user_id,
+                    trigger_text,
+                    post_num=first_post_num,
+                    reply_to_post=reply_to_post_num,
+                    stream=stream,
+                    has_media=bool(all_media),
+                ))
+
         should_reply = False
-        if is_reply_to_bot:
+        if not has_direct_album_call and is_reply_to_bot:
             now_t = time.time()
             dialogue_dict = getattr(main, '_last_persona_dialogue_user_ts', None)
             if dialogue_dict is not None:
@@ -2219,7 +2238,7 @@ async def process_complete_media_group(media_group_key: str, group: dict, bot_in
                 if (now_t - last_user_t >= 45.0) and (random.random() < 0.35):
                     should_reply = True
                     dialogue_dict[user_id] = now_t
-        elif not is_user_bot and (not is_pure_audio_album or original_caption):
+        elif not has_direct_album_call and not is_user_bot and (not is_pure_audio_album or original_caption):
             album_worthy, _ = is_target_worthy_for_spontaneous(original_caption, has_media_desc=False)
             if album_worthy and can_fire_spontaneous(board_id, user_id)[0]:
                 if user_id in b_data.get('persona_favorites', {}):

@@ -38,10 +38,12 @@ _user_event_cooldowns: dict[tuple[int, str], float] = {}
 _user_event_instance_ts: dict[tuple[int, str, str], float] = {}
 _COOLDOWN_SEC = 300        # 5 минут между пушами одного типа на одного юзера
 _EVENT_TYPE_COOLDOWNS: dict[str, float] = {
-    "votemute_open": 60.0,  # 60с для разных вотумов (чтобы новый вотум #632055 не резался до bcast=3)
+    "votemute_open": 300.0,  # 5 минут между пушами вотумов (защита от DM-флуда и шторма API)
 }
 _INSTANCE_DEDUP_SEC = 1800.0  # 30 минут дедуп по одному event_id
 _MAX_RECIPIENTS = 300      # макс. ЛС за одно событие
+_VOTEMUTE_MAX_RECIPIENTS = 60          # макс. ЛС за один вотум
+_VOTEMUTE_ACTIVE_WINDOW_SEC = 24 * 3600.0  # только авторы за последние 24ч
 _SEND_DELAY_SEC = 0.05     # 50 ms между отправками
 _MAX_RETRY_AFTER_SEC = 5.0
 _ACTIVE_WINDOW_SEC = 7 * 86400.0
@@ -241,6 +243,74 @@ async def _prioritize_active_recipients(
     return ordered
 
 
+async def _filter_recent_board_posters(
+    candidates: list[int],
+    board_id: str,
+    window_sec: float = _VOTEMUTE_ACTIVE_WINDOW_SEC,
+    db: Any = None,
+) -> list[int]:
+    """Возвращает только незабаненных кандидатов, реально постивших на доске за window_sec."""
+    deduped: list[int] = []
+    seen_input: set[int] = set()
+    for uid in candidates:
+        if uid and uid > 0 and uid not in seen_input:
+            seen_input.add(uid)
+            deduped.append(uid)
+
+    if not deduped:
+        return []
+
+    if db is None:
+        try:
+            from common.db_pool import get_pool
+            db = await get_pool()
+        except Exception as e:
+            logger.warning(f"[event_push] БД недоступна при фильтрации активных авторов /{board_id}/: {e}")
+            return []
+
+    blocked_ids: set[int] = set()
+    try:
+        async with db.execute(
+            "SELECT user_id FROM Users WHERE board_id = ? AND status IN ('blocked', 'banned')",
+            (board_id,),
+        ) as cur:
+            for row in await cur.fetchall():
+                if row and row[0] is not None:
+                    blocked_ids.add(int(row[0]))
+    except Exception as e:
+        logger.debug(f"[event_push] Не удалось проверить blocked-юзеров /{board_id}/: {e}")
+
+    allowed_set = {uid for uid in deduped if uid not in blocked_ids}
+    if not allowed_set:
+        return []
+
+    cutoff_ts = time.time() - window_sec
+    ordered: list[int] = []
+    try:
+        async with db.execute(
+            """SELECT author_id, COUNT(*) AS cnt, MAX(timestamp) AS last_ts
+               FROM Posts
+               WHERE board_id = ?
+                 AND timestamp >= ?
+                 AND IFNULL(is_shadow, 0) = 0
+                 AND author_id > 0
+               GROUP BY author_id
+               ORDER BY last_ts DESC, cnt DESC""",
+            (board_id, cutoff_ts),
+        ) as cur:
+            for row in await cur.fetchall():
+                if not row or row[0] is None:
+                    continue
+                aid = int(row[0])
+                if aid in allowed_set:
+                    ordered.append(aid)
+    except Exception as e:
+        logger.warning(f"[event_push] Не удалось отфильтровать авторов за 24ч /{board_id}/: {e}")
+        return []
+
+    return ordered
+
+
 def _build_push_message(event_type: str, headline: str, body_lines: list[str]) -> str:
     """Собирает HTML-текст пуш-уведомления."""
     lines = [f"<b>{headline}</b>", ""]
@@ -336,10 +406,15 @@ async def push_event_to_board(
         candidates = [uid for uid in candidates if uid != exclude_uid]
 
     total_candidates = len(candidates)
-    if not _prioritized and candidates:
+    eff_max_recipients = _VOTEMUTE_MAX_RECIPIENTS if event_type == "votemute_open" else _MAX_RECIPIENTS
+    if event_type == "votemute_open" and candidates:
+        candidates = await _filter_recent_board_posters(
+            candidates, board_id, window_sec=_VOTEMUTE_ACTIVE_WINDOW_SEC
+        )
+    elif not _prioritized and candidates:
         candidates = await _prioritize_active_recipients(candidates, board_id)
 
-    # Фильтруем по кулдауну БЕЗ мутации до среза [:_MAX_RECIPIENTS]
+    # Фильтруем по кулдауну БЕЗ мутации до среза [:eff_max_recipients]
     after_cd = [
         uid for uid in candidates
         if _can_push(uid, event_type, record=False, event_id=event_id, cooldown_sec=cooldown_sec)
@@ -347,7 +422,7 @@ async def push_event_to_board(
     skipped_cd = max(0, len(candidates) - len(after_cd))
 
     # Ограничиваем количество получателей ПОСЛЕ приоритезации и фильтрации
-    eligible = after_cd[:_MAX_RECIPIENTS]
+    eligible = after_cd[:eff_max_recipients]
 
     if not eligible:
         logger.warning(
@@ -551,7 +626,7 @@ async def push_votemute_open(
     post_num: int,
     target_anon_id: Optional[str] = None,
     votes_count: int = 1,
-    votes_req: int = 3,
+    votes_req: int = 5,
     exclude_uid: Optional[int] = None,
     user_ids: Optional[list[int]] = None,
     reply_markup: Any = None,

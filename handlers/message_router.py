@@ -602,7 +602,8 @@ async def trigger_cyberchad_with_rate_limit(
     stream: str = 'ru',
     debounce: bool | None = None,
     debounce_seconds: float = 15.0,
-    silence_seconds: float = 4.0
+    silence_seconds: float = 2.5,
+    has_media: bool = False
 ) -> bool:
     """
     Manages Cyberchad rate-limiting, activation debounce (15s window), and trigger routing:
@@ -616,7 +617,7 @@ async def trigger_cyberchad_with_rate_limit(
       - Standard users get silent drop (zero public voice note bomb).
     - If >= cooldown (or not a direct trigger):
       - If debounce is enabled: starts 15-second accumulation window.
-        When window expires (or user goes silent for 4s, or 3 msgs reached),
+        When window expires (or user goes silent for 2.5s, or 3 msgs reached),
         flushes the entire batch to Gemini as one unified Cyberchad response!
       - If debounce is disabled: immediate intervention dispatch.
     """
@@ -646,7 +647,8 @@ async def trigger_cyberchad_with_rate_limit(
             post_num=post_num or 0,
             text=str(text),
             reply_to_post=reply_to_post,
-            now=time.time()
+            now=time.time(),
+            has_media=has_media or None
         )
         if absorbed:
             return True
@@ -712,12 +714,13 @@ async def trigger_cyberchad_with_rate_limit(
 
         if should_suppress or is_under_cooldown:
             last_reject = _CYBERCHAD_USER_LAST_REJECT.get((board_id, user_id), 0.0)
-            _CYBERCHAD_USER_LAST_REJECT[(board_id, user_id)] = now
             # Elimination of noisy public TTS voice bombing on rate limit
             # Only amulet holders get adoration voice note, ordinary chatters get clean silent rate limiting
             if has_caller_amulet and allow_voice and (now - last_reject >= 15.0):
                 reject_text = random.choice(CYBERCHAD_AMULET_RATE_LIMIT_REJECTIONS)
-                caption = '🧿 Благоговение Киберчеда перед Владыкой'
+                caption = f'>>{post_num}' if post_num else ''
+                _CYBERCHAD_USER_LAST_REJECT[(board_id, user_id)] = now
+                voice_sent = False
                 logger.info(f"⏳ [Cyberchad Rate Limit] Amulet holder {user_id} triggered adoration voice note.")
                 try:
                     voice_res = await asyncio.wait_for(
@@ -748,8 +751,11 @@ async def trigger_cyberchad_with_rate_limit(
                             is_shadow_muted=False,
                             stream=stream
                         ))
+                        voice_sent = True
                 except Exception as tts_err:
                     logger.warning(f"⚠️ [Cyberchad Rate Limit] Error synthesizing rejection voice: {tts_err}")
+                if not voice_sent and _CYBERCHAD_USER_LAST_REJECT.get((board_id, user_id)) == now:
+                    _CYBERCHAD_USER_LAST_REJECT[(board_id, user_id)] = last_reject
             else:
                 logger.info(f"⏳ [Cyberchad Rate Limit] User {user_id} (active={is_active_user}) rate limited ({now - last_direct:.1f}s < {user_cooldown}s). Silent drop (no public voice note bomb).")
             return False
@@ -784,7 +790,8 @@ async def trigger_cyberchad_with_rate_limit(
                 on_flush=_on_debounce_flush,
                 max_wait_seconds=debounce_seconds,
                 silence_seconds=silence_seconds,
-                now=now
+                now=now,
+                has_media=has_media or None
             )
             return True
 
@@ -2771,7 +2778,8 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
                         multi_cyberchad_triggered = True
                         spawn_task(trigger_cyberchad_with_rate_limit(
                             message.bot, board_id, user_id, text_chunk,
-                            post_num=post_num, reply_to_post=post_num_to_reply, stream=stream
+                            post_num=post_num, reply_to_post=post_num_to_reply, stream=stream,
+                            has_media=bool(attached_media_here)
                         ))
                     should_reply = False
                     if not multi_persona_triggered and not is_reply_to_bot:
@@ -3034,6 +3042,7 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
             )
         if post_num and user_id > 0 and not getattr(message.from_user, 'is_bot', False):
             is_music = (message.content_type == 'audio') or (message.content_type == 'document' and is_music_document(message.document))
+            voice_roast_fired = False
             if message.content_type in ('voice', 'video_note') and board_id != 'trash':
                 v_obj = message.voice if message.content_type == 'voice' else message.video_note
                 v_dur = getattr(v_obj, 'duration', 1) if v_obj else 0
@@ -3041,19 +3050,29 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
                 if (v_dur is not None and v_dur <= 0) or (v_sz is not None and v_sz <= 0):
                     logger.info(f"🔇 [Voice/VideoNote] Message {post_num} has empty/0 duration ({v_dur}s, {v_sz}b). Skipping voice roast.")
                 else:
+                    voice_roast_fired = True
                     spawn_task(transcribe_and_roast_voice_note(message.bot, message, board_id, stream=stream, post_num=post_num))
             elif is_music and board_id != 'trash':
                 if MUSIC_ROASTS_ENABLED:
                     spawn_task(handle_music_roast(message.bot, message, board_id, stream=stream, post_num=post_num))
 
-            if is_music:
+            if is_music or voice_roast_fired:
                 text_for_intervention = ""
             elif message.content_type in ('voice', 'video_note') and not (text_for_corpus or message.caption):
                 text_for_intervention = ""
             else:
                 text_for_intervention = text_for_corpus or message.text or message.caption or (f"[{message.content_type}]" if reply_to_post else "")
+            has_msg_media = message.content_type in ('photo', 'video', 'animation', 'sticker', 'document')
+            direct_cyberchad_fired = False
             if text_for_intervention and board_id != 'trash':
-                spawn_task(trigger_cyberchad_with_rate_limit(message.bot, board_id, user_id, text_for_intervention, post_num=post_num, reply_to_post=reply_to_post, stream=stream))
+                if not is_reply_to_bot and (
+                    reply_to_post
+                    or detect_requested_persona(text_for_intervention) is not None
+                    or "киберчед" in text_for_intervention.lower()
+                    or CYBERCHAD_DIRECT_TRIGGER_REGEX.search(text_for_intervention)
+                ):
+                    direct_cyberchad_fired = await _is_direct_cyberchad_trigger(text_for_intervention, reply_to_post)
+                spawn_task(trigger_cyberchad_with_rate_limit(message.bot, board_id, user_id, text_for_intervention, post_num=post_num, reply_to_post=reply_to_post, stream=stream, has_media=has_msg_media))
             should_reply = False
             def extract_msg_media_file_id(msg):
                 if not msg: return None
@@ -3073,7 +3092,7 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
                     return thumb.file_id if thumb else msg.document.file_id
                 return None
             photo_id = extract_msg_media_file_id(message) or extract_msg_media_file_id(message.reply_to_message)
-            if not is_reply_to_bot:
+            if not is_reply_to_bot and not direct_cyberchad_fired:
                 raw_passive_text = message.text or message.caption or ""
                 has_media_desc = bool(
                     content.get('image_description')
@@ -3448,10 +3467,6 @@ async def process_shadow_reject(ctx: shared_state.ShadowRejectContext):
     repost_count = ctx.content.get('repost_count')
     if isinstance(repost_count, int) and repost_count > 1:
         header_text = f"🪗 БАЯН ×{repost_count}\n{header_text}"
-    if ctx.content.get('is_cyberchad'):
-        prefix = "🔥 КИБЕРЧЕД 🔥" if ctx.stream != 'en' else "🔥 CYBERCHAD 🔥"
-        if prefix not in header_text:
-            header_text = f"{prefix}\n{header_text}"
 
     user_content = ctx.content.copy()
     user_content['header'] = header_text

@@ -67,13 +67,23 @@ MIN_INTERVAL_SEC: float = 1800.0  # no sooner than 30 min since last post (tuned
 MAX_PER_HOUR: int = 2             # hard cap: max posts per board per hour (tuned from 4)
 CONTEXT_WINDOW: int = 15          # how many recent messages to sample for context
 ANCHOR_TTS_TIMEOUT_SEC: float = 92.0  # > Edge 4-tier male (55.2s) + Piper (15s) + gTTS (12s) + FFmpeg DSP (8s)
-ANCHOR_CAPTION_MAX_LEN: int = 80   # short crisp persona header (<80 chars, matches broadcaster.py)
-ANCHOR_MAX_WORDS: int = 36
-ANCHOR_MAX_CHARS: int = 260
-ANCHOR_MAX_TTS_CHARS: int = 320
+ANCHOR_CAPTION_MAX_LEN: int = 80   # short crisp neutral ref (<80 chars, matches broadcaster.py)
+ANCHOR_MAX_WORDS: int = 42
+ANCHOR_MAX_CHARS: int = 320
+ANCHOR_MAX_TTS_CHARS: int = 380
+SMART_SILENCE_BACKOFF_SEC: float = 480.0  # avoid 3-in-3-min retry storm after smart silence
 
 _AI_SENDER_TITLES: frozenset[str] = frozenset(
-    {"киберчед", "cyberchad", "анкор", "anchor"}
+    {
+        "киберчед",
+        "cyberchad",
+        "анкор",
+        "anchor",
+        "дежурный по 5g",
+        "олдфаг-2007",
+        "батя-дознаватель",
+        "ночной думер",
+    }
     | {spec.title.lower() for spec in PERSONA_ROSTER.values()}
 )
 _CTX_BLOCK_HEADER_RE = re.compile(r"^===\s*\[([^\]]+)\]")
@@ -129,6 +139,7 @@ _SEEDED_BOARDS: set[str] = set()
 # ──────────────────────────────────────────
 _msg_counter: dict[str, int] = defaultdict(int)
 _last_anchor_ts: dict[str, float] = defaultdict(float)
+_last_silence_backoff_ts: dict[str, float] = {}
 _hourly_count: dict[str, deque] = defaultdict(lambda: deque())
 _in_flight_ts: dict[str, float] = {}
 _IN_FLIGHT_MAX_SEC: float = ANCHOR_TTS_TIMEOUT_SEC + 90.0
@@ -165,8 +176,14 @@ def _record_anchor_success(
     _prune_hourly(board_id, ts)
     _msg_counter[board_id] = 0
     _last_anchor_ts[board_id] = ts
+    _last_silence_backoff_ts.pop(board_id, None)
     _hourly_count[board_id].append(ts)
     record_spontaneous_fired(board_id, target_author_id, now=ts)
+
+
+def _record_smart_silence_backoff(board_id: str, now: float | None = None) -> None:
+    """Applies a short retry backoff without burning counters, hourly cap, or coordinator budget."""
+    _last_silence_backoff_ts[board_id] = time.time() if now is None else now
 
 
 def anchor_tick(board_id: str) -> bool:
@@ -184,6 +201,10 @@ def anchor_tick(board_id: str) -> bool:
 
     in_flight_since = _in_flight_ts.get(board_id)
     if in_flight_since is not None and (now - in_flight_since) < _IN_FLIGHT_MAX_SEC:
+        return False
+
+    last_backoff = _last_silence_backoff_ts.get(board_id, 0.0)
+    if last_backoff > 0.0 and (now - last_backoff) < SMART_SILENCE_BACKOFF_SEC:
         return False
 
     allowed, _reason = can_fire_spontaneous(board_id, enforce_same_anon=False, now=now)
@@ -434,7 +455,7 @@ def _build_anchor_prompt(
     ]
 
     if not tail:
-        context = "В треде тихо. Отпусти короткую злую матерную реплику про эту тишину строго в своём характере."
+        context = "В треде тихо. Отпусти короткую злую матерную реплику про эту тишину в стиле /b/."
         target_sample = ""
     else:
         context = "\n".join(f"• {m[:300]}" for m in tail)
@@ -459,14 +480,14 @@ def _build_anchor_prompt(
                 "Запрещено повторять их зачины, формулировки, образы или мораль — зайди с нового угла."
             )
 
-    persona_line = f"Ты сейчас в образе: {persona.title}." if persona else ""
+    _ = persona
     lore_section = f"\n\n{lore_block.rstrip()}" if lore_block else ""
     if worthy_candidates:
         id_list = ", ".join(str(n) for n in sorted(worthy_candidates))
         task_block = (
-            f"{persona_line} {length_hint} "
+            f"{length_hint} "
             "Выбери ОДИН самый живой, тупой или наглый пост из списка выше (по его точному номеру >>N) "
-            "и разнеси его по реальным словам и деталям сочным русским матом, злым двачерским угаром и чёрным юмором — 1-3 плотных предложения (до 36 слов, максимум 260 символов). "
+            "и разнеси его по реальным словам и деталям сочным русским матом, злым двачерским угаром и чёрным юмором — 1-3 плотных предложения (до 42 слов, максимум 320 символов). "
             "Крой хуями по делу, без вежливых обходов, без причёсанной морали, без пересказа и без училкиной душноты про орфографию/запятые.\n\n"
             f"Допустимые target_post_num: [{id_list}]\n"
             "Ответь СТРОГО одним JSON-объектом без markdown-обёрток:\n"
@@ -476,9 +497,9 @@ def _build_anchor_prompt(
         )
     else:
         task_block = (
-            f"{persona_line} {length_hint} "
-            "Отреагируй сочным отборным матом и злой двачерской иронией точно на конкретные слова или ситуацию из треда, строго в характере "
-            "(1-3 жёстких предложения, до 36 слов / 260 символов). "
+            f"{length_hint} "
+            "Отреагируй сочным отборным матом и злой двачерской иронией точно на конкретные слова или ситуацию из треда, в стиле /b/ "
+            "(1-3 жёстких предложения, до 42 слов / 320 символов). "
             "Без вежливой воды, без пересказа, без морали и без училкиной душноты про орфографию.\n\n"
             "ТВОЙ ОТВЕТ (только чистый текст реплики под озвучку):"
         )
@@ -588,11 +609,13 @@ def _format_anchor_caption(
     *,
     reply_to_post: int | None = None,
 ) -> str:
-    """Returns short crisp persona caption (<80 chars, NO <tg-spoiler> per broadcaster contract)."""
-    _ = reply_text  # full transcript stays in content['roast_text']
+    """Returns minimal neutral ref (NO persona theater, NO <tg-spoiler>)."""
+    _ = (spec, reply_text)  # full transcript stays in content['roast_text']
     base = pick_voice_caption(spec.persona_id).replace("<tg-spoiler>", "").replace("</tg-spoiler>", "").strip()
     if reply_to_post and isinstance(reply_to_post, int) and reply_to_post > 0:
-        suffix = f" (>>{reply_to_post})"
+        suffix = f">>{reply_to_post}" if not base else f" (>>{reply_to_post})"
+        if not base:
+            return suffix[: ANCHOR_CAPTION_MAX_LEN - 1]
         max_base = max(1, ANCHOR_CAPTION_MAX_LEN - len(suffix) - 1)
         return f"{base[:max_base].rstrip()}{suffix}"
     return base[: ANCHOR_CAPTION_MAX_LEN - 1].rstrip()
@@ -987,13 +1010,16 @@ async def fire_anchor_post(
             )
             if not raw_reply:
                 print(f"[Anchor:{spec.persona_id}] Smart silence: generation returned nothing for '{board_id}'", flush=True)
+                _record_smart_silence_backoff(board_id)
                 return False
             sanitized, status = _validate_and_sanitize_candidate(raw_reply, combined_recent)
             if status != "ok" or not sanitized:
                 print(f"[Anchor:{spec.persona_id}] Smart silence: late guard aborted ({status}).", flush=True)
+                _record_smart_silence_backoff(board_id)
                 return False
             if not check_specificity_gate(sanitized, context_text, context_text):
                 print(f"[Anchor:{spec.persona_id}] Smart silence: generic output failed specificity gate.", flush=True)
+                _record_smart_silence_backoff(board_id)
                 return False
             reply_text = trim_sniper_voice_text(
                 sanitized,
@@ -1002,9 +1028,11 @@ async def fire_anchor_post(
             )
             if len(reply_text) < 10 or is_similar_recent_output(reply_text, combined_recent):
                 print(f"[Anchor:{spec.persona_id}] Smart silence: trimmed output too short/duplicate.", flush=True)
+                _record_smart_silence_backoff(board_id)
                 return False
             if not check_specificity_gate(reply_text, context_text, context_text):
                 print(f"[Anchor:{spec.persona_id}] Smart silence: trimmed output failed specificity gate.", flush=True)
+                _record_smart_silence_backoff(board_id)
                 return False
         else:
             decision = await generate_anchor_decision(
@@ -1018,16 +1046,19 @@ async def fire_anchor_post(
                     f"[Anchor:{spec.persona_id}] Smart silence on '{board_id}' ({decision.get('reason', 'skipped')})",
                     flush=True,
                 )
+                _record_smart_silence_backoff(board_id)
                 return False
             picked_post_num = decision.get("target_post_num")
             picked_target_text = str(decision.get("target_text") or "")
             sanitized, status = _validate_and_sanitize_candidate(decision["text"], combined_recent)
             if status != "ok" or not sanitized:
                 print(f"[Anchor:{spec.persona_id}] Smart silence: late guard aborted ({status}).", flush=True)
+                _record_smart_silence_backoff(board_id)
                 return False
             gate_target = picked_target_text if picked_target_text else context_text
             if not check_specificity_gate(sanitized, gate_target, context_text):
                 print(f"[Anchor:{spec.persona_id}] Smart silence: generic output failed specificity gate.", flush=True)
+                _record_smart_silence_backoff(board_id)
                 return False
             reply_text = trim_sniper_voice_text(
                 sanitized,
@@ -1036,9 +1067,11 @@ async def fire_anchor_post(
             )
             if len(reply_text) < 10 or is_similar_recent_output(reply_text, combined_recent):
                 print(f"[Anchor:{spec.persona_id}] Smart silence: trimmed output too short/duplicate.", flush=True)
+                _record_smart_silence_backoff(board_id)
                 return False
             if not check_specificity_gate(reply_text, gate_target, context_text):
                 print(f"[Anchor:{spec.persona_id}] Smart silence: trimmed output failed specificity gate.", flush=True)
+                _record_smart_silence_backoff(board_id)
                 return False
 
         picked_author_id: int | None = None
@@ -1050,6 +1083,7 @@ async def fire_anchor_post(
             )
             if picked_is_ai:
                 print(f"[Anchor:{spec.persona_id}] Smart silence: target >>{picked_post_num} is AI-authored.", flush=True)
+                _record_smart_silence_backoff(board_id)
                 return False
             if picked_author_id and picked_author_id > 0:
                 u_ok, u_reason = can_fire_spontaneous(
@@ -1062,6 +1096,7 @@ async def fire_anchor_post(
                         f"[Anchor:{spec.persona_id}] Smart silence: target >>{picked_post_num} blocked ({u_reason}).",
                         flush=True,
                     )
+                    _record_smart_silence_backoff(board_id)
                     return False
 
         preset_key = pick_voice_preset_for_persona(spec.persona_id)
@@ -1096,6 +1131,7 @@ async def fire_anchor_post(
                 "Aborting post to prevent text leak.",
                 flush=True,
             )
+            _record_smart_silence_backoff(board_id)
             return False
 
         min_voice_size = 1 if in_test_env else 2500
@@ -1105,6 +1141,7 @@ async def fire_anchor_post(
                 "Aborting post to prevent text leak.",
                 flush=True,
             )
+            _record_smart_silence_backoff(board_id)
             return False
 
         content: dict[str, Any] = {

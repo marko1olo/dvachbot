@@ -55,6 +55,8 @@ class CyberchadPreset:
     piper_pre_atempo: float = 1.0
     piper_length_scale: float = 0.96
     piper_noise_scale: float = 0.68
+    piper_noise_w_scale: float = 0.80
+    piper_sentence_silence: float = 0.22
 
 
 # Aggressive masculine pitch-down filter for gTTS fallback (converts female voice to deep cyborg)
@@ -71,7 +73,7 @@ CYBERCHAD_GTTS_FALLBACK_FILTER = (
 #   ruslan ~120 Hz / 2495 Hz (1.18x, floored >= 0.88 -> ~106-128 Hz crisp natural baritone!)
 PIPER_MODEL_CANDIDATES: Tuple[Tuple[str, float], ...] = (
     ("ru_RU-denis-medium.onnx", 1.0),
-    ("ru_RU-dmitri-medium.onnx", 0.80),
+    ("ru_RU-dmitri-medium.onnx", 0.99),
     ("ru_RU-ruslan-medium.onnx", 1.04),
 )
 PIPER_MODEL_WEIGHTS: Dict[str, float] = {
@@ -86,7 +88,7 @@ _PIPER_MODEL_CLARITY_PREFIX: Dict[str, str] = {
 }
 PIPER_MODEL_MIN_FACTOR: Dict[str, float] = {
     "ru_RU-ruslan-medium.onnx": 0.89,
-    "ru_RU-dmitri-medium.onnx": 0.74,
+    "ru_RU-dmitri-medium.onnx": 0.85,
 }
 PIPER_SYNTH_TIMEOUT = 15.0
 PIPER_LOCK_WAIT_TIMEOUT = 0.45
@@ -97,8 +99,8 @@ _PIPER_SYNTH_LOCK = threading.Lock()
 _PIPER_IMPORT_WARNED = False
 _LAST_PIPER_MODEL: Optional[str] = None
 _RECENT_TTS_FALLBACKS: collections.deque[str] = collections.deque(maxlen=8)
-_PIPER_SYNTH_PARAMS: contextvars.ContextVar[Tuple[float, float]] = contextvars.ContextVar(
-    "_PIPER_SYNTH_PARAMS", default=(1.0, 0.667)
+_PIPER_SYNTH_PARAMS: contextvars.ContextVar[Tuple[float, float, float, float]] = contextvars.ContextVar(
+    "_PIPER_SYNTH_PARAMS", default=(1.0, 0.667, 0.80, 0.22)
 )
 _HELPLINE_CONTEXT_RE = re.compile(
     r"(?i)(?:психолог|помощ|довер|поддерж|кризис|суицид|позвон|обратит)"
@@ -110,7 +112,7 @@ class _PiperBusyError(RuntimeError):
 
 # Cache format version prefix (bump whenever voice synthesis backend or pitch changes)
 TTS_CACHE_VERSION = "v2_male_"
-_PIPER_CACHE_DSP_TAG = "mastered_v5"
+_PIPER_CACHE_DSP_TAG = "mastered_v7"
 
 # Pure-male Edge-TTS fallback voices (ZERO female voices allowed in cascade)
 EDGE_MALE_FALLBACK_VOICES: Tuple[str, ...] = (
@@ -145,14 +147,16 @@ CYBERCHAD_PRESETS: Dict[str, CyberchadPreset] = {
         voice="ru-RU-DmitryNeural",
         rate="+18%",
         pitch="-5Hz",
-        ffmpeg_filter="asetrate=24000*0.92,atempo=1.09,aresample=48000,highpass=f=70,bass=g=2.5:f=100,equalizer=f=3200:width_type=q:w=1.1:g=3.2,treble=g=2.2:f=6500,volume=1.15",
+        ffmpeg_filter="asetrate=24000*0.92,atempo=1.09,aresample=48000,highpass=f=70,bass=g=2.5:f=100,equalizer=f=3200:width_type=q:w=1.1:g=3.2,treble=g=2.2:f=6500,volume=0.80",
         weight=28,
         caption_title="🔥 Разъёб от Киберчеда",
         piper_pitch_factor=0.91,
-        piper_dsp_tail="highpass=f=70,bass=g=2.5:f=105,equalizer=f=310:width_type=q:w=1.4:g=-1.8,equalizer=f=3200:width_type=q:w=1.1:g=3.2,treble=g=2.2:f=6500,volume=1.12",
+        piper_dsp_tail="highpass=f=70,bass=g=2.5:f=105,equalizer=f=310:width_type=q:w=1.4:g=-1.8,equalizer=f=3200:width_type=q:w=1.1:g=3.2,treble=g=2.2:f=6500,volume=0.72",
         piper_pre_atempo=1.02,
         piper_length_scale=0.96,
         piper_noise_scale=0.66,
+        piper_noise_w_scale=0.80,
+        piper_sentence_silence=0.22,
     ),
     "heavy_bass": CyberchadPreset(
         key="heavy_bass",
@@ -161,14 +165,16 @@ CYBERCHAD_PRESETS: Dict[str, CyberchadPreset] = {
         voice="ru-RU-DmitryNeural",
         rate="+14%",
         pitch="-8Hz",
-        ffmpeg_filter="asetrate=24000*0.88,atempo=1.14,aresample=48000,highpass=f=65,bass=g=4.0:f=95,equalizer=f=300:width_type=q:w=1.4:g=-2.0,equalizer=f=3200:width_type=q:w=1.1:g=3.5,treble=g=2.4:f=6500,volume=1.15",
+        ffmpeg_filter="asetrate=24000*0.88,atempo=1.14,aresample=48000,highpass=f=65,bass=g=4.0:f=95,equalizer=f=300:width_type=q:w=1.4:g=-2.0,equalizer=f=3200:width_type=q:w=1.1:g=3.5,treble=g=2.4:f=6500,volume=0.80",
         weight=22,
         caption_title="🔥 Разъёб от Киберчеда",
         piper_pitch_factor=0.88,
-        piper_dsp_tail="highpass=f=65,bass=g=3.5:f=95,equalizer=f=300:width_type=q:w=1.4:g=-2.0,equalizer=f=3200:width_type=q:w=1.1:g=3.2,treble=g=2.2:f=6500,volume=1.12",
+        piper_dsp_tail="highpass=f=65,bass=g=3.5:f=95,equalizer=f=300:width_type=q:w=1.4:g=-2.0,equalizer=f=3200:width_type=q:w=1.1:g=3.2,treble=g=2.2:f=6500,volume=0.72",
         piper_pre_atempo=0.99,
         piper_length_scale=1.02,
         piper_noise_scale=0.62,
+        piper_noise_w_scale=0.78,
+        piper_sentence_silence=0.26,
     ),
     "cyborg": CyberchadPreset(
         key="cyborg",
@@ -177,14 +183,16 @@ CYBERCHAD_PRESETS: Dict[str, CyberchadPreset] = {
         voice="ru-RU-DmitryNeural",
         rate="+22%",
         pitch="-5Hz",
-        ffmpeg_filter="asetrate=24000*0.95,atempo=1.05,aresample=48000,highpass=f=80,equalizer=f=2400:width_type=q:w=1.5:g=2.4,aecho=0.9:0.4:14:0.12,treble=g=2.2:f=6000,volume=2.35",
+        ffmpeg_filter="asetrate=24000*0.95,atempo=1.05,aresample=48000,highpass=f=80,equalizer=f=2400:width_type=q:w=1.5:g=2.4,aecho=0.9:0.4:14:0.12,treble=g=2.2:f=6000,volume=1.35",
         weight=14,
         caption_title="🔥 Разъёб от Киберчеда",
         piper_pitch_factor=0.93,
-        piper_dsp_tail="highpass=f=80,bass=g=2.0:f=105,equalizer=f=2400:width_type=q:w=1.5:g=2.5,aecho=0.9:0.4:14:0.12,treble=g=2.2:f=6000,volume=2.35",
+        piper_dsp_tail="highpass=f=80,bass=g=2.0:f=105,equalizer=f=2400:width_type=q:w=1.5:g=2.5,aecho=0.9:0.4:14:0.12,treble=g=2.2:f=6000,volume=1.35",
         piper_pre_atempo=1.03,
         piper_length_scale=0.96,
         piper_noise_scale=0.58,
+        piper_noise_w_scale=0.74,
+        piper_sentence_silence=0.20,
     ),
     "intercom": CyberchadPreset(
         key="intercom",
@@ -193,14 +201,16 @@ CYBERCHAD_PRESETS: Dict[str, CyberchadPreset] = {
         voice="ru-RU-DmitryNeural",
         rate="+26%",
         pitch="+0Hz",
-        ffmpeg_filter="aresample=48000,highpass=f=130,lowpass=f=7600,equalizer=f=2600:width_type=q:w=1.2:g=3.5,bass=g=2.5:f=200,volume=1.20",
+        ffmpeg_filter="aresample=48000,highpass=f=130,lowpass=f=7600,equalizer=f=2600:width_type=q:w=1.2:g=3.5,bass=g=2.5:f=200,volume=0.80",
         weight=8,
         caption_title="🔥 Разъёб от Киберчеда",
         piper_pitch_factor=0.92,
-        piper_dsp_tail="highpass=f=130,lowpass=f=7600,equalizer=f=2600:width_type=q:w=1.2:g=3.5,bass=g=2.5:f=200,volume=1.22",
+        piper_dsp_tail="highpass=f=130,lowpass=f=7600,equalizer=f=2600:width_type=q:w=1.2:g=3.5,bass=g=2.5:f=200,volume=0.70",
         piper_pre_atempo=1.05,
         piper_length_scale=0.93,
         piper_noise_scale=0.68,
+        piper_noise_w_scale=0.82,
+        piper_sentence_silence=0.18,
     ),
     "fast_aggressive": CyberchadPreset(
         key="fast_aggressive",
@@ -209,14 +219,16 @@ CYBERCHAD_PRESETS: Dict[str, CyberchadPreset] = {
         voice="ru-RU-DmitryNeural",
         rate="+18%",
         pitch="-5Hz",
-        ffmpeg_filter="atempo=1.14,asetrate=24000*0.93,atempo=1.07,aresample=48000,highpass=f=75,bass=g=2.8:f=105,equalizer=f=3300:width_type=q:w=1.1:g=3.6,treble=g=2.6:f=6500,volume=1.15",
+        ffmpeg_filter="atempo=1.14,asetrate=24000*0.93,atempo=1.07,aresample=48000,highpass=f=75,bass=g=2.8:f=105,equalizer=f=3300:width_type=q:w=1.1:g=3.6,treble=g=2.6:f=6500,volume=0.80",
         weight=16,
         caption_title="🔥 Разъёб от Киберчеда",
         piper_pitch_factor=0.90,
-        piper_dsp_tail="highpass=f=75,bass=g=2.8:f=105,equalizer=f=3300:width_type=q:w=1.1:g=3.6,treble=g=2.5:f=6500,volume=1.12",
+        piper_dsp_tail="highpass=f=75,bass=g=2.8:f=105,equalizer=f=3300:width_type=q:w=1.1:g=3.6,treble=g=2.5:f=6500,volume=0.72",
         piper_pre_atempo=1.08,
         piper_length_scale=0.89,
         piper_noise_scale=0.72,
+        piper_noise_w_scale=0.86,
+        piper_sentence_silence=0.18,
     ),
     "overdrive": CyberchadPreset(
         key="overdrive",
@@ -225,14 +237,16 @@ CYBERCHAD_PRESETS: Dict[str, CyberchadPreset] = {
         voice="ru-RU-DmitryNeural",
         rate="+22%",
         pitch="-5Hz",
-        ffmpeg_filter="aresample=48000,highpass=f=75,bass=g=3.0:f=105,equalizer=f=3000:width_type=q:w=1.2:g=3.0,treble=g=2.4:f=6500,volume=1.15",
+        ffmpeg_filter="aresample=48000,highpass=f=75,bass=g=3.0:f=105,equalizer=f=3000:width_type=q:w=1.2:g=3.0,treble=g=2.4:f=6500,volume=0.80",
         weight=18,
         caption_title="🔥 Разъёб от Киберчеда",
         piper_pitch_factor=0.91,
-        piper_dsp_tail="highpass=f=75,bass=g=3.0:f=105,equalizer=f=300:width_type=q:w=1.4:g=-1.5,equalizer=f=3000:width_type=q:w=1.2:g=3.0,treble=g=2.4:f=6500,volume=1.14",
+        piper_dsp_tail="highpass=f=75,bass=g=3.0:f=105,equalizer=f=300:width_type=q:w=1.4:g=-1.5,equalizer=f=3000:width_type=q:w=1.2:g=3.0,treble=g=2.4:f=6500,volume=0.72",
         piper_pre_atempo=1.04,
         piper_length_scale=0.93,
         piper_noise_scale=0.70,
+        piper_noise_w_scale=0.84,
+        piper_sentence_silence=0.20,
     ),
     "infernal": CyberchadPreset(
         key="infernal",
@@ -241,14 +255,16 @@ CYBERCHAD_PRESETS: Dict[str, CyberchadPreset] = {
         voice="ru-RU-DmitryNeural",
         rate="+10%",
         pitch="-12Hz",
-        ffmpeg_filter="asetrate=24000*0.86,atempo=1.16,aresample=48000,highpass=f=65,bass=g=4.0:f=90,equalizer=f=280:width_type=q:w=1.4:g=-2.5,equalizer=f=3200:width_type=q:w=1.1:g=3.5,treble=g=2.8:f=6500,volume=1.15",
+        ffmpeg_filter="asetrate=24000*0.86,atempo=1.16,aresample=48000,highpass=f=65,bass=g=4.0:f=90,equalizer=f=280:width_type=q:w=1.4:g=-2.5,equalizer=f=3200:width_type=q:w=1.1:g=3.5,treble=g=2.8:f=6500,volume=0.80",
         weight=10,
         caption_title="🔥 Разъёб от Киберчеда",
         piper_pitch_factor=0.86,
-        piper_dsp_tail="highpass=f=65,bass=g=3.5:f=95,equalizer=f=280:width_type=q:w=1.4:g=-2.0,equalizer=f=3200:width_type=q:w=1.1:g=3.2,treble=g=2.4:f=6500,volume=1.12",
+        piper_dsp_tail="highpass=f=65,bass=g=3.5:f=95,equalizer=f=280:width_type=q:w=1.4:g=-2.0,equalizer=f=3200:width_type=q:w=1.1:g=3.2,treble=g=2.4:f=6500,volume=0.72",
         piper_pre_atempo=0.96,
         piper_length_scale=1.04,
         piper_noise_scale=0.60,
+        piper_noise_w_scale=0.74,
+        piper_sentence_silence=0.30,
     ),
     "drill_sergeant": CyberchadPreset(
         key="drill_sergeant",
@@ -257,14 +273,16 @@ CYBERCHAD_PRESETS: Dict[str, CyberchadPreset] = {
         voice="ru-RU-DmitryNeural",
         rate="+24%",
         pitch="-6Hz",
-        ffmpeg_filter="aresample=48000,highpass=f=90,bass=g=2.5:f=120,equalizer=f=2900:width_type=q:w=1.2:g=4.0,treble=g=2.6:f=6500,volume=1.16",
+        ffmpeg_filter="aresample=48000,highpass=f=90,bass=g=2.5:f=120,equalizer=f=2900:width_type=q:w=1.2:g=4.0,treble=g=2.6:f=6500,volume=0.80",
         weight=10,
         caption_title="🔥 Разъёб от Киберчеда",
         piper_pitch_factor=0.91,
-        piper_dsp_tail="highpass=f=90,bass=g=2.5:f=120,equalizer=f=2900:width_type=q:w=1.2:g=4.0,treble=g=2.6:f=6500,volume=1.14",
+        piper_dsp_tail="highpass=f=90,bass=g=2.5:f=120,equalizer=f=2900:width_type=q:w=1.2:g=4.0,treble=g=2.6:f=6500,volume=0.70",
         piper_pre_atempo=1.06,
         piper_length_scale=0.91,
         piper_noise_scale=0.70,
+        piper_noise_w_scale=0.84,
+        piper_sentence_silence=0.18,
     ),
     "bunker": CyberchadPreset(
         key="bunker",
@@ -273,14 +291,16 @@ CYBERCHAD_PRESETS: Dict[str, CyberchadPreset] = {
         voice="ru-RU-DmitryNeural",
         rate="+20%",
         pitch="-6Hz",
-        ffmpeg_filter="aresample=48000,highpass=f=80,bass=g=2.5:f=110,equalizer=f=3000:width_type=q:w=1.2:g=3.2,aecho=0.9:0.35:18:0.10,treble=g=2.4:f=6200,volume=2.55",
+        ffmpeg_filter="aresample=48000,highpass=f=80,bass=g=2.5:f=110,equalizer=f=3000:width_type=q:w=1.2:g=3.2,aecho=0.9:0.35:18:0.10,treble=g=2.4:f=6200,volume=1.35",
         weight=8,
         caption_title="🔥 Разъёб от Киберчеда",
         piper_pitch_factor=0.92,
-        piper_dsp_tail="highpass=f=80,bass=g=2.5:f=110,equalizer=f=3000:width_type=q:w=1.2:g=3.2,aecho=0.9:0.35:18:0.10,treble=g=2.4:f=6200,volume=2.55",
+        piper_dsp_tail="highpass=f=80,bass=g=2.5:f=110,equalizer=f=3000:width_type=q:w=1.2:g=3.2,aecho=0.9:0.35:18:0.10,treble=g=2.4:f=6200,volume=1.35",
         piper_pre_atempo=1.01,
         piper_length_scale=0.96,
         piper_noise_scale=0.65,
+        piper_noise_w_scale=0.76,
+        piper_sentence_silence=0.24,
     ),
     "studio_radio": CyberchadPreset(
         key="studio_radio",
@@ -289,14 +309,16 @@ CYBERCHAD_PRESETS: Dict[str, CyberchadPreset] = {
         voice="ru-RU-DmitryNeural",
         rate="+22%",
         pitch="-5Hz",
-        ffmpeg_filter="aresample=48000,highpass=f=75,bass=g=2.8:f=110,equalizer=f=3300:width_type=q:w=1.2:g=3.4,treble=g=2.6:f=6800,volume=1.15",
+        ffmpeg_filter="aresample=48000,highpass=f=75,bass=g=2.8:f=110,equalizer=f=3300:width_type=q:w=1.2:g=3.4,treble=g=2.6:f=6800,volume=0.80",
         weight=10,
         caption_title="🔥 Разъёб от Киберчеда",
         piper_pitch_factor=0.92,
-        piper_dsp_tail="highpass=f=75,bass=g=2.8:f=110,equalizer=f=3300:width_type=q:w=1.2:g=3.4,treble=g=2.6:f=6800,volume=1.14",
+        piper_dsp_tail="highpass=f=75,bass=g=2.8:f=110,equalizer=f=3300:width_type=q:w=1.2:g=3.4,treble=g=2.6:f=6800,volume=0.72",
         piper_pre_atempo=1.02,
         piper_length_scale=0.96,
         piper_noise_scale=0.64,
+        piper_noise_w_scale=0.80,
+        piper_sentence_silence=0.22,
     ),
 }
 
@@ -453,7 +475,8 @@ def _select_piper_model_order(
     """
     Orders installed male Piper models for synthesis:
     - If preferred_model is present, tries it first and appends remaining models shuffled.
-    - Else if rotate_models and >1 model installed, picks a weighted random model avoiding _LAST_PIPER_MODEL.
+    - Else if rotate_models and >1 model installed, applies a soft 0.3x weight penalty to
+      _LAST_PIPER_MODEL (instead of hard-excluding it, which causes 50/50 ping-pong).
     - Otherwise preserves PIPER_MODEL_CANDIDATES order.
     """
     if len(models) <= 1:
@@ -467,9 +490,13 @@ def _select_piper_model_order(
             return pref_matches + rest
     if not rotate_models:
         return list(models)
-    pool = [m for m in models if m[0] != _LAST_PIPER_MODEL] or list(models)
-    weights = [PIPER_MODEL_WEIGHTS.get(m[0], 0.25) for m in pool]
-    primary = random.choices(pool, weights=weights, k=1)[0]
+    weights = [
+        PIPER_MODEL_WEIGHTS.get(m[0], 0.25) * (0.3 if m[0] == _LAST_PIPER_MODEL else 1.0)
+        for m in models
+    ]
+    if sum(weights) <= 0:
+        weights = [1.0] * len(models)
+    primary = random.choices(models, weights=weights, k=1)[0]
     rest = [m for m in models if m[0] != primary[0]]
     random.shuffle(rest)
     return [primary] + rest
@@ -479,10 +506,12 @@ def build_piper_ffmpeg_filter(
     preset: CyberchadPreset,
     model_pitch_mult: float = 1.0,
     model_name: Optional[str] = None,
+    *,
+    strip_volume: bool = False,
 ) -> str:
     """
     Builds a crisp, un-muffled FFmpeg filter chain calibrated per Piper male model
-    so output sits cleanly inside 80-145 Hz without muddy bass or cut highs.
+    so output sits cleanly without muddy bass, cut highs, or WSOLA ring.
     Resamples to 48 kHz BEFORE EQ/treble so presence & air shelves never warp.
     """
     min_factor = PIPER_MODEL_MIN_FACTOR.get(model_name or "", 0.55)
@@ -498,15 +527,89 @@ def build_piper_ffmpeg_filter(
     if clarity_prefix:
         parts.append(clarity_prefix)
     if preset.piper_dsp_tail:
-        parts.append(preset.piper_dsp_tail)
+        tail = (
+            re.sub(r",?\s*volume=[0-9.]+", "", preset.piper_dsp_tail).strip(",")
+            if strip_volume
+            else preset.piper_dsp_tail
+        )
+        if tail:
+            parts.append(tail)
     return ",".join(parts)
+
+
+def _is_valid_wav_bytes(data: bytes) -> bool:
+    """Returns True when bytes contain a parseable 16-bit PCM RIFF WAV header with frames."""
+    if not data or len(data) < 64 or data[:4] != b"RIFF":
+        return False
+    try:
+        with wave.open(io.BytesIO(data), "rb") as wf:
+            return wf.getsampwidth() == 2 and wf.getframerate() > 0 and wf.getnframes() > 0
+    except Exception:
+        return False
+
+
+def _master_f32_pcm_to_wav(
+    f32_bytes: bytes,
+    sr: int = 48000,
+    *,
+    target_rms_db: float = -15.8,
+    ceiling: float = 0.58,
+) -> Optional[bytes]:
+    """
+    Post-EQ float32 PCM finalizer: levels active speech RMS to ~-15.8 dBFS and applies
+    a smooth tanh soft-knee peak ceiling at <= 0.58 (-4.73 dBFS) so neither the WAV nor
+    the lossy Opus decode (even on worst-case +3.2 dB plosive overshoot) can exceed -0.8 dBFS or clip.
+    """
+    if not f32_bytes or len(f32_bytes) < 1024:
+        return None
+    try:
+        import numpy as np
+        usable = len(f32_bytes) - (len(f32_bytes) % 4)
+        pcm = np.frombuffer(f32_bytes[:usable], dtype=np.float32).copy()
+        if pcm.size < 256 or not np.all(np.isfinite(pcm)):
+            pcm = np.nan_to_num(pcm, nan=0.0, posinf=0.0, neginf=0.0)
+        pcm = pcm - float(np.mean(pcm))
+
+        hop = max(64, int(sr * 0.005))
+        n_frames = max(1, (len(pcm) + hop - 1) // hop)
+        padded = np.pad(pcm, (0, n_frames * hop - len(pcm)))
+        frm_rms = np.sqrt(np.mean(padded.reshape(n_frames, hop) ** 2, axis=1) + 1e-10)
+        peak_frm = float(np.max(frm_rms))
+        if peak_frm < 1e-5:
+            return None
+        speech_thr = max(0.005, peak_frm * 0.12)
+        speech_frms = frm_rms[frm_rms >= speech_thr]
+        active_rms = float(np.sqrt(np.mean(speech_frms ** 2))) if speech_frms.size else float(np.sqrt(np.mean(pcm ** 2)))
+        if active_rms > 1e-5:
+            target_rms = 10.0 ** (target_rms_db / 20.0)
+            makeup = min(8.0, max(0.25, target_rms / active_rms))
+            pcm = pcm * makeup
+
+        knee = 0.40
+        abs_p = np.abs(pcm)
+        over = abs_p > knee
+        if np.any(over):
+            head = max(0.05, ceiling - knee)
+            pcm[over] = np.sign(pcm[over]) * (knee + head * np.tanh((abs_p[over] - knee) / head))
+        pcm = np.clip(pcm, -ceiling, ceiling)
+
+        out_i16 = np.rint(pcm * 32766.0).astype(np.int16)
+        out_buf = io.BytesIO()
+        with wave.open(out_buf, "wb") as wf_out:
+            wf_out.setnchannels(1)
+            wf_out.setsampwidth(2)
+            wf_out.setframerate(sr)
+            wf_out.writeframes(out_i16.tobytes())
+        return out_buf.getvalue()
+    except Exception:
+        return None
 
 
 def _master_piper_wav_pcm(
     wav_bytes: bytes,
     *,
-    target_rms_db: float = -12.5,
-    ceiling: float = 0.94,
+    target_rms_db: float = -16.0,
+    ceiling: float = 0.78,
 ) -> bytes:
     """Broadcast-grade speech compressor, active-RMS leveler, and soft-knee limiter for raw Piper WAV."""
     if not wav_bytes or len(wav_bytes) < 64:
@@ -591,12 +694,21 @@ def _synthesize_piper_wav_sync(
     model_path: str,
     length_scale: Optional[float] = None,
     noise_scale: Optional[float] = None,
+    noise_w_scale: Optional[float] = None,
+    sentence_silence: Optional[float] = None,
 ) -> bytes:
     """Synchronously synthesizes WAV bytes with a cached PiperVoice (bounded lock wait for espeak-ng safety)."""
     from piper_tts import SynthesisConfig
-    ctx_length, ctx_noise = _PIPER_SYNTH_PARAMS.get()
+    ctx_params = _PIPER_SYNTH_PARAMS.get()
+    if len(ctx_params) >= 4:
+        ctx_length, ctx_noise, ctx_noise_w, ctx_sent_silence = ctx_params
+    else:
+        ctx_length, ctx_noise = ctx_params[0], ctx_params[1]
+        ctx_noise_w, ctx_sent_silence = 0.80, 0.22
     eff_length = ctx_length if length_scale is None else length_scale
     eff_noise = ctx_noise if noise_scale is None else noise_scale
+    eff_noise_w = ctx_noise_w if noise_w_scale is None else noise_w_scale
+    eff_sent_silence = ctx_sent_silence if sentence_silence is None else sentence_silence
     voice = _load_piper_voice(model_path)
     buf = io.BytesIO()
     syn_cfg = SynthesisConfig(
@@ -604,6 +716,8 @@ def _synthesize_piper_wav_sync(
         volume=PIPER_VOLUME,
         length_scale=eff_length,
         noise_scale=eff_noise,
+        noise_w_scale=eff_noise_w,
+        sentence_silence=eff_sent_silence,
     )
     if not _PIPER_SYNTH_LOCK.acquire(timeout=PIPER_LOCK_WAIT_TIMEOUT):
         raise _PiperBusyError(f"Piper synth lock busy for >{PIPER_LOCK_WAIT_TIMEOUT:.2f}s")
@@ -613,6 +727,34 @@ def _synthesize_piper_wav_sync(
     finally:
         _PIPER_SYNTH_LOCK.release()
     return _master_piper_wav_pcm(buf.getvalue())
+
+
+async def _run_ffmpeg_eq_to_f32(
+    cmd: List[str],
+    stdin_bytes: bytes,
+    timeout: float = FFMPEG_DSP_TIMEOUT,
+) -> Tuple[int, bytes, bytes]:
+    """Runs FFmpeg EQ stage outputting unclipped 32-bit float PCM bytes to stdout."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(input=stdin_bytes), timeout=timeout)
+        rc = proc.returncode if isinstance(proc.returncode, int) else 0
+        return rc, stdout_bytes or b"", stderr_bytes or b""
+    except NotImplementedError:
+        def _run_sync() -> Tuple[int, bytes, bytes]:
+            res = subprocess.run(
+                cmd,
+                input=stdin_bytes,
+                capture_output=True,
+                timeout=timeout,
+            )
+            return res.returncode, res.stdout or b"", res.stderr or b""
+        return await asyncio.to_thread(_run_sync)
 
 
 async def _run_ffmpeg_dsp(
@@ -685,9 +827,12 @@ async def _try_piper_synthesis(
     per_model_timeout = min(timeout, PIPER_SYNTH_TIMEOUT)
     for fname, mpath, pitch_mult in models:
         try:
-            synth_token = _PIPER_SYNTH_PARAMS.set(
-                (active_preset.piper_length_scale, active_preset.piper_noise_scale)
-            )
+            synth_token = _PIPER_SYNTH_PARAMS.set((
+                active_preset.piper_length_scale,
+                active_preset.piper_noise_scale,
+                active_preset.piper_noise_w_scale,
+                active_preset.piper_sentence_silence,
+            ))
             try:
                 # Pass only (text, model_path) for backward compatibility with 2-arg mocks/callers;
                 # asyncio.to_thread propagates _PIPER_SYNTH_PARAMS ContextVar into worker threads.
@@ -702,23 +847,61 @@ async def _try_piper_synthesis(
                 continue
 
             if apply_dsp and ffmpeg_bin:
-                filter_chain = build_piper_ffmpeg_filter(
-                    active_preset,
-                    model_pitch_mult=pitch_mult,
-                    model_name=fname,
-                )
+                # Two-stage clipping-free mastering:
+                # 1) FFmpeg EQ/pitch/echo -> unclipped 32-bit float PCM (bundled FFmpeg lacks alimiter/acompressor)
+                # 2) Python/numpy RMS leveler (-14.5 dBFS) + soft tanh ceiling (<= -1.94 dBFS) -> clean Opus encode
+                encoded_input = wav_bytes
+                apply_single_pass_filter = True
+                if _is_valid_wav_bytes(wav_bytes):
+                    eq_filter = build_piper_ffmpeg_filter(
+                        active_preset,
+                        model_pitch_mult=pitch_mult,
+                        model_name=fname,
+                        strip_volume=True,
+                    )
+                    eq_cmd = [
+                        ffmpeg_bin, "-y",
+                        "-i", "pipe:0",
+                        "-af", eq_filter,
+                        "-ac", "1",
+                        "-ar", "48000",
+                        "-f", "f32le",
+                        "pipe:1",
+                    ]
+                    eq_rc, eq_f32, eq_err = await _run_ffmpeg_eq_to_f32(
+                        eq_cmd, stdin_bytes=wav_bytes, timeout=FFMPEG_DSP_TIMEOUT
+                    )
+                    if eq_rc == 0 and eq_f32:
+                        mastered_wav = await asyncio.to_thread(
+                            _master_f32_pcm_to_wav, eq_f32, 48000
+                        )
+                        if mastered_wav:
+                            encoded_input = mastered_wav
+                            apply_single_pass_filter = False
+                    else:
+                        eq_tail = (eq_err or b"").decode("utf-8", errors="ignore")[-200:]
+                        logger.warning(f"⚠️ [TTS] FFmpeg f32 EQ stage failed on {fname} (rc={eq_rc}): {eq_tail}")
+
                 cmd = [
                     ffmpeg_bin, "-y",
                     "-i", "pipe:0",
-                    "-af", filter_chain,
+                ]
+                if apply_single_pass_filter:
+                    filter_chain = build_piper_ffmpeg_filter(
+                        active_preset,
+                        model_pitch_mult=pitch_mult,
+                        model_name=fname,
+                    )
+                    cmd.extend(["-af", filter_chain])
+                cmd.extend([
                     "-ac", "1",
                     "-ar", "48000",
                     "-c:a", "libopus",
                     "-b:a", "64k",
                     "-application", "audio",
                     final_ogg,
-                ]
-                rc, stderr_bytes = await _run_ffmpeg_dsp(cmd, stdin_bytes=wav_bytes, timeout=FFMPEG_DSP_TIMEOUT)
+                ])
+                rc, stderr_bytes = await _run_ffmpeg_dsp(cmd, stdin_bytes=encoded_input, timeout=FFMPEG_DSP_TIMEOUT)
                 if rc == 0 and os.path.exists(final_ogg) and os.path.getsize(final_ogg) >= min_voice_size:
                     from common.async_file_io import read_file_bytes_async
                     data = await read_file_bytes_async(final_ogg)
@@ -1024,8 +1207,19 @@ def clean_tts_text(text: str, max_chars: int = 1000) -> str:
     for pat, repl in _PHONETIC_REPLACEMENTS:
         clean = re.sub(pat, repl, clean, flags=re.IGNORECASE)
 
-    # Strip unpronounceable symbol noise
-    clean = re.sub(r'[@#$%^~|\\/+=_{}\[\]]', ' ', clean)
+    # Strip unpronounceable symbol noise (keep numeric %, $, €, ₽, / for expansions below)
+    clean = re.sub(r'[@#^~|\\+=_{}\[\]]', ' ', clean)
+
+    # Numeric/currency/ratio expansions BEFORE stripping isolated currency/slash symbols
+    clean = re.sub(r'(\d+)\s*/\s*(\d+)', r'\1 из \2', clean)
+    clean = re.sub(r'(\d+(?:[.,]\d+)?)\s*%', r'\1 процентов', clean)
+    clean = re.sub(r'(\d+(?:[.,]\d+)?)\s*[кКkK](?![а-яА-ЯёЁa-zA-Z0-9])', r'\1 тысяч', clean)
+    clean = re.sub(r'(\d+(?:[.,]\d+)?)\s*(?:₽|руб\.?(?![а-яА-ЯёЁa-zA-Z]))', r'\1 рублей', clean, flags=re.IGNORECASE)
+    clean = re.sub(r'(\d+(?:[.,]\d+)?)\s*\$', r'\1 долларов', clean)
+    clean = re.sub(r'\$\s*(\d+(?:[.,]\d+)?)', r'\1 долларов', clean)
+    clean = re.sub(r'(\d+(?:[.,]\d+)?)\s*€', r'\1 евро', clean)
+    clean = re.sub(r'€\s*(\d+(?:[.,]\d+)?)', r'\1 евро', clean)
+    clean = re.sub(r'[$%€₽/]', ' ', clean)
 
     # Replace ampersands with ' и ' only when connecting words (e.g. Rock & Roll); strip isolated/repeated &
     clean = re.sub(r'(?<=\w)\s*&+(?:\s*amp;)?\s*(?=\w)', ' и ', clean)
@@ -1034,13 +1228,97 @@ def clean_tts_text(text: str, max_chars: int = 1000) -> str:
     # Strip surrogate pairs, zero-width chars, formatting symbols, and all emojis (astral + BMP emoji blocks)
     clean = re.sub(r'[\U00010000-\U0010ffff\u2600-\u27bf\u2300-\u23ff\u2b50\u2b55\u200b-\u200f\ufeff\u00ad\u00a0\ufe0e\ufe0f\u200d\u20e3]', '', clean)
 
+    # Natural prosody pauses for Piper/espeak-ng:
+    # - Parenthetical asides keep spoken content with comma pauses
+    # - Em/en dashes -> ', ' (espeak-ng reads '—' as abrupt ';')
+    # - Ellipsis -> ', ' before lowercase word, '. ' otherwise (espeak-ng swallows '...' with zero pause)
+    clean = re.sub(r'\(([^()]{1,120})\)', r', \1, ', clean)
+    clean = re.sub(r'[()]', ' ', clean)
+    clean = re.sub(r'\s*[—–]\s*', ', ', clean)
+    clean = clean.replace('…', '...')
+    clean = re.sub(r'\.{4,}', '...', clean)
+    clean = re.sub(r'\.{3}(?=\s+[а-яёa-z])', ', ', clean)
+    clean = re.sub(r'\.{3}', '. ', clean)
+
     # Collapse excessive punctuation and whitespace
     clean = re.sub(r'\s+([,.\?!;:])', r'\1', clean)
     clean = re.sub(r'\?{2,}', '?', clean)
     clean = re.sub(r'!{2,}', '!', clean)
-    clean = re.sub(r'\.{4,}', '...', clean)
+    clean = re.sub(r'(?:,\s*){2,}', ', ', clean)
+    clean = re.sub(r',\s*([.?!])', r'\1', clean)
+    clean = re.sub(r'([.?!])\s*,', r'\1', clean)
     clean = re.sub(r'-{2,}', '-', clean)
     clean = re.sub(r'\s+', ' ', clean).strip()
+    clean = re.sub(r'^[,;:\s]+', '', clean).strip()
+
+    # Russian/board stress overrides verified against installed espeak-ng/Piper phonemizer
+    # Note: keep natural board stress (бо́рда / бо́рды / на бо́рде) without forcing French-sounding борде́/борды́.
+    _STRESS_MAP: Tuple[Tuple[str, str], ...] = (
+        ("анон", "ано\u0301н"),
+        ("аноны", "ано\u0301ны"),
+        ("пиздишь", "пизди\u0301шь"),
+        ("пиздабол", "пиздабо\u0301л"),
+        ("пиздаболы", "пиздабо\u0301лы"),
+        ("пиздабола", "пиздабо\u0301ла"),
+        ("пиздаболу", "пиздабо\u0301лу"),
+        ("пиздаболов", "пиздабо\u0301лов"),
+        ("пиздежом", "пиздежо\u0301м"),
+        ("обмудок", "обму\u0301док"),
+        ("обмудка", "обму\u0301дка"),
+        ("обмудку", "обму\u0301дку"),
+        ("обмудком", "обму\u0301дком"),
+        ("обмудке", "обму\u0301дке"),
+        ("обмудки", "обму\u0301дки"),
+        ("обмудков", "обму\u0301дков"),
+        ("вертел", "верте\u0301л"),
+        ("омежек", "оме\u0301жек"),
+        ("киберчеда", "киберче\u0301да"),
+        ("киберчеду", "киберче\u0301ду"),
+        ("киберчедом", "киберче\u0301дом"),
+        ("киберчеде", "киберче\u0301де"),
+        ("инцел", "инце\u0301л"),
+        ("ебаный", "еба\u0301ный"),
+        ("ебаная", "еба\u0301ная"),
+        ("ебаное", "еба\u0301ное"),
+        ("ебаные", "еба\u0301ные"),
+        ("ебаного", "еба\u0301ного"),
+        ("ебаную", "еба\u0301ную"),
+        ("шиза", "шиза\u0301"),
+        ("шизу", "шизу\u0301"),
+        ("шизой", "шизо\u0301й"),
+        ("разъеб", "разъе\u0301б"),
+    )
+    for plain_w, stressed_w in _STRESS_MAP:
+        def _apply_stress(m: re.Match, _st: str = stressed_w) -> str:
+            orig = m.group(0)
+            if orig.isupper():
+                return _st.upper()
+            if orig[0].isupper():
+                return _st[0].upper() + _st[1:]
+            return _st
+        clean = re.sub(
+            rf'(?<![а-яА-ЯёЁ\u0301]){plain_w}(?![а-яА-ЯёЁ\u0301])',
+            _apply_stress,
+            clean,
+            flags=re.IGNORECASE,
+        )
+
+    # Restore 'ё' on никчемн* when LLM omits it so espeak-ng uses /ɵ/ instead of /e/
+    def _restore_nikchem_yo(m: re.Match) -> str:
+        orig = m.group(0)
+        repl = "никчёмн"
+        if orig.isupper():
+            return repl.upper()
+        if orig[0].isupper():
+            return repl[0].upper() + repl[1:]
+        return repl
+
+    clean = re.sub(
+        r'(?<![а-яА-ЯёЁ\u0301])никчемн(?=[а-яё])',
+        _restore_nikchem_yo,
+        clean,
+        flags=re.IGNORECASE,
+    )
 
     # If text is not speakable (fewer than 2 letters/digits or only symbols), return empty string
     if not is_speakable_tts_text(clean):
@@ -1067,7 +1345,7 @@ def sanitize_for_edge_tts(text: str) -> str:
     if not text:
         return ""
 
-    t = text
+    t = text.replace('\u0301', '')
     # Ampersand normalization
     t = re.sub(r'&(?:amp;)?', ' и ', t)
 

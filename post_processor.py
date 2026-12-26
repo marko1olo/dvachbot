@@ -316,14 +316,20 @@ class NewPostProcessor:
         except Exception:
             pass
 
-        try:
-            from common.forward_utils import contains_board_post_header, format_forwarded_quote
-            for field in ('text', 'caption'):
-                val = self.author_content.get(field)
-                if val and isinstance(val, str) and contains_board_post_header(val) and '<blockquote' not in val.lower():
-                    self.author_content[field] = format_forwarded_quote(val)
-        except Exception:
-            pass
+        is_skip_forward_quote = bool(
+            self.user_id <= 0
+            or self.content.get('is_system_message')
+            or self.content.get('is_bot_message')
+        )
+        if not is_skip_forward_quote:
+            try:
+                from common.forward_utils import contains_board_post_header, format_forwarded_quote
+                for field in ('text', 'caption'):
+                    val = self.author_content.get(field)
+                    if val and isinstance(val, str) and contains_board_post_header(val) and '<blockquote' not in val.lower():
+                        self.author_content[field] = format_forwarded_quote(val)
+            except Exception:
+                pass
 
         self.final_content = apply_shadow_autoreplace(self.author_content)
         self.final_content['reply_to_post'] = self.reply_to_post
@@ -435,14 +441,32 @@ class NewPostProcessor:
             }
         return True
 
+    def _is_system_post(self) -> bool:
+        is_web_post = bool(
+            self.content.get('is_from_site')
+            or self.content.get('from_site')
+            or self.content.get('is_web')
+        )
+        return bool(
+            self.content.get('is_system_message')
+            or self.content.get('is_bot_message')
+            or self.content.get('is_cyberchad')
+            or self.content.get('is_ai_roast')
+            or self.content.get('is_ai')
+            or self.content.get('is_anchor')
+            or self.user_id < 0
+            or (self.user_id == 0 and not is_web_post)
+        )
+
     async def _format_and_update_headers(self):
         try:
+            is_system_post = self._is_system_post()
             if self.thread_id:
                 thread_info = self.b_data.get('threads_data', {}).get(self.thread_id)
                 local_post_num = len(thread_info.get('posts', [])) + 1
                 header_text = await format_thread_post_header(self.board_id, local_post_num, self.user_id, thread_info, stream=self.stream, global_post_num=self.current_post_num)
             else:
-                header_text = await format_header(self.board_id, self.current_post_num, author_id=self.user_id, stream=self.stream)
+                header_text = await format_header(self.board_id, self.current_post_num, author_id=self.user_id, stream=self.stream, is_system=is_system_post)
             # Метка баяна идёт первой строкой заголовка. Заголовок и так собирается
             # здесь перед отправкой, поэтому это конкатенация строки — ни одного
             # лишнего запроса к Telegram (реакцией это стоило бы по вызову API
@@ -450,17 +474,6 @@ class NewPostProcessor:
             repost_count = self.content.get('repost_count')
             if isinstance(repost_count, int) and repost_count > 1:
                 header_text = f"🪗 БАЯН ×{repost_count}\n{header_text}"
-            _pid = self.content.get('persona_id') or self.final_content.get('persona_id')
-            _is_persona_post = bool(
-                self.content.get('is_cyberchad')
-                or self.final_content.get('is_cyberchad')
-                or _pid
-            )
-            if _is_persona_post:
-                from common.persona_roster import get_persona_banner
-                prefix = get_persona_banner(_pid or 'cyberchad', stream=self.stream)
-                if prefix not in header_text:
-                    header_text = f"{prefix}\n{header_text}"
             self.final_content['header'] = header_text
             self.author_content['header'] = header_text
             self.final_content.pop('exclude_recipients', None)
@@ -837,7 +850,7 @@ class NewPostProcessor:
                 site_url = f"{SITE_PUBLIC_BASE_URL}/{self.board_id}/res/{self.thread_id}.html#{self.current_post_num}"
 
                 board_content = dict(self.final_content)
-                board_content['header'] = await format_header(self.board_id, self.current_post_num, author_id=self.user_id, stream=self.stream)
+                board_content['header'] = await format_header(self.board_id, self.current_post_num, author_id=self.user_id, stream=self.stream, is_system=self._is_system_post())
 
                 thread_link_line = f"\n\n🧵 <a href=\"{site_url}\">[Тред: {safe_title}]</a>"
                 if board_content.get('text'):

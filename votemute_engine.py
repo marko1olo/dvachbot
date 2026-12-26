@@ -21,6 +21,7 @@ import asyncio
 import html
 import json
 import logging
+import math
 import random
 from datetime import datetime, timezone, timedelta
 from typing import Dict, Optional, Tuple, Any, Union, List
@@ -37,10 +38,51 @@ from common.task_manager import spawn_task
 
 logger = logging.getLogger("runtime")
 
-VOTES_REQUIRED = 3
+VOTES_REQUIRED = 5
 VOTE_WINDOW_SEC = 600.0  # 10 minutes voting window
 MUTE_DURATION_SEC = 1800  # 30 minutes iron mute
 UNBRIBABLE_FLAG_KEY = "unbribable_votemute_until"
+
+# Dynamic quorum & anti-brigade/anti-alt thresholds
+DYNAMIC_QUORUM_MIN = 5
+DYNAMIC_QUORUM_MAX = 9
+DYNAMIC_QUORUM_ACTIVE_RATIO = 0.45
+NET_MARGIN_RATIO = 0.60
+ACTIVE_BOARD_WINDOW_SEC = 3600.0  # 60 min
+
+MIN_ACCOUNT_AGE_SEC = 7 * 86400.0  # >= 7 days
+MIN_POSTS_REQUIRED_FOR_QUORUM = 10  # >= 10 non-shadow posts in 7d
+QUORUM_ACTIVITY_WINDOW_SEC = 7 * 86400.0  # 7 days
+ALT_ACTIVITY_POSTS_14D = 20  # OR >= 20 non-shadow posts in 14d
+ALT_ACTIVITY_WINDOW_14D_SEC = 14 * 86400.0  # 14 days
+MIN_DISTINCT_ACTIVE_DAYS = 3  # >= 3 distinct calendar days
+MIN_FIRST_POST_AGE_BEFORE_VOTE_SEC = 600.0  # > 10 min since oldest non-shadow post
+SMALL_BOARD_ELIGIBLE_THRESHOLD = 10
+
+INITIATOR_COOLDOWN_SEC = 1800.0  # 30 min between starting new votemutes
+INITIATOR_MAX_24H = 3
+VOTER_YES_COOLDOWN_SEC = 900.0  # 15 min between YES votes on different targets
+VOTER_YES_MAX_24H = 4
+BOARD_COOLDOWN_SEC = 900.0  # 15 min after executed votemute on board
+VOTER_TARGET_COOLDOWN_SEC = 24 * 3600.0  # 24h repeat YES block per (voter, target)
+RETALIATION_WINDOW_SEC = 3600.0  # 60 min anti-retaliation window
+
+COVOTE_LOOKBACK_SEC = 7 * 86400.0
+COVOTE_CLIQUE_THRESHOLD = 3
+COVOTE_MAX_BUMP = 3
+
+BURST_WINDOW_SEC = 20.0
+BURST_YES_COUNT = 3
+BURST_NEW_ACCOUNT_AGE_SEC = 14 * 86400.0
+BURST_QUORUM_BUMP = 2
+
+TARGET_IMMUNITY_EXECUTED_SEC = 6 * 3600.0  # 6h after execution
+TARGET_IMMUNITY_PARDONED_SEC = 12 * 3600.0  # 12h after admin pardon
+IMMUNITY_TYPE_VOTEMUTE = "votemute"
+
+PARDON_STRIKE_WINDOW_SEC = 7 * 86400.0
+PARDON_STRIKE_2_BAN_SEC = 48 * 3600.0  # >= 2 pardoned YES -> 48h ban
+PARDON_STRIKE_3_BAN_SEC = 7 * 86400.0  # >= 3 pardoned YES -> 7d ban
 
 UNBRIBABLE_MUTE_ERROR_TEXT = (
     "❌ <b>Этот мут наложен народом борды и не продается за взятки!</b>\n"
@@ -69,7 +111,7 @@ async def ensure_votemute_tables(db=None) -> None:
         status TEXT NOT NULL DEFAULT 'active',
         yes_votes INTEGER NOT NULL DEFAULT 1,
         no_votes INTEGER NOT NULL DEFAULT 0,
-        required_votes INTEGER NOT NULL DEFAULT 3,
+        required_votes INTEGER NOT NULL DEFAULT 5,
         card_chat_id INTEGER,
         card_message_id INTEGER,
         broadcast_msgs TEXT DEFAULT '[]'
@@ -86,6 +128,18 @@ async def ensure_votemute_tables(db=None) -> None:
     );
     """)
     try:
+        await db.execute("""
+        CREATE TABLE IF NOT EXISTS UserImmunity (
+            user_id INTEGER NOT NULL,
+            immunity_type TEXT NOT NULL,
+            expires_at REAL NOT NULL,
+            PRIMARY KEY (user_id, immunity_type)
+        );
+        """)
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_user_immunity_exp ON UserImmunity(expires_at);")
+    except Exception:
+        pass
+    try:
         await db.execute("CREATE INDEX IF NOT EXISTS idx_votemutes_target_status ON Votemutes(board_id, target_id, status);")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_votemutes_post_status ON Votemutes(post_num, status);")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_votemute_votes_voter ON VotemuteVotes(voter_id);")
@@ -97,45 +151,45 @@ async def ensure_votemute_tables(db=None) -> None:
 # Phrase Pools — публичные приговоры и отказы
 # -----------------------------------------------------------------------------
 VOTEMUTE_ANNOUNCEMENTS = [
-    "⚖️ <b>НАРОДНЫЙ ПРИГОВОР ВЫНЕСЕН И ПРИВЕДЕН В ИСПОЛНЕНИЕ!</b>\n\n👨‍⚖️ По итогам Народного Вотума (3 голоса анонов) за пост <b>#{post_num}</b>:\n🤐 <b>Автор поста <b>#{post_num}</b></b> признан злостным шизо-вайпером и отправлен в <b>ЖЕЛЕЗНЫЙ МУТ на 30 минут</b>!\n\n🔒 <i>Мут наложен волей народа борды: его НЕ СНЯТЬ взятками в /shop!</i>",
-    "🔨 <b>МОЛОТ НАРОДНОГО ПРАВОСУДИЯ ОПУСТИЛСЯ!</b>\n\n📜 Три анона борды единогласно приговорили <b>Автора поста <b>#{post_num}</b></b> (пост <b>#{post_num}</b>) к <b>ЖЕЛЕЗНОМУ МОЛЧАНИЮ на 30 минут</b>!\n\n🔒 <i>Взятки не принимаются. Адвокаты не нужны. Касса закрыта.</i>",
-    "🚨 <b>СИРЕНЫ БОРДЫ ВОЮТ — ШИЗ ИЗОЛИРОВАН!</b>\n\n🫵 Автор поста <b>#{post_num}</b> за пост <b>#{post_num}</b> набрал 3 голоса недоверия!\n🔒 <b>ПАРАША НА ЗАМКЕ. МУТ 30 МИНУТ. БЕСПОВОРОТНО.</b>\n\n<i>Бор-да сказала своё слово. Шиз — молчи.</i>",
-    "🏛️ <b>НАРОДНЫЙ СУД БОРДЫ ЗАСЕДАНИЕ ЗАВЕРШЕНО!</b>\n\n⚖️ Подсудимый Автор поста <b>#{post_num}</b> признан ВИНОВНЫМ по статье «Злостный вайп треда» (пост #{post_num}).\n📋 <b>Приговор: 30 минут образцово-показательного молчания.</b>\n🔒 Приговор обжалованию не подлежит. Взятки не работают.",
-    "🧟 <b>САНИТАРЫ ЗАФИКСИРОВАЛИ ПАЦИЕНТА!</b>\n\n🚑 Автор поста <b>#{post_num}</b> из поста <b>#{post_num}</b> признан общественно опасным. Три санитара провели фиксацию.\n😷 <b>Смирительная рубаха надета. Рот заклеен скотчем. 30 минут тишины.</b>\n<i>Галоперидол уже в системе.</i>",
-    "⚖️ <b>ТРИБУНАЛ БОРДЫ ЗАКРЫТ НА ЗАМОК!</b>\n\n🔨 Автор поста <b>#{post_num}</b> (пост #{post_num}) признан виновным в злостном вайпе треда.\n🔒 <b>ПРИГОВОР ИСПОЛНЕН: ЖЕЛЕЗНЫЙ МУТ 30 МИНУТ.</b>\nТри голоса анонов решили судьбу треда — вотум состоялся!",
-    "⚡ <b>ВАТНЫЙ/ШИЗОИДНЫЙ ПАРАЛИЧ АКТИВИРОВАН!</b>\n\n🔇 Автор поста <b>#{post_num}</b> за пост <b>#{post_num}</b> подвергся коллективному электрошоку от 3 анонов борды.\n💀 <b>Речевые центры отключены на 30 минут. Клавиатура заблокирована народом.</b>",
-    "🐒 <b>АБУ ЛИЧНО ОДОБРИЛ ПРИГОВОР НАРОДА!</b>\n\n📜 Три голоса анонов за пост <b>#{post_num}</b> и Автор поста <b>#{post_num}</b> идёт в ЖЕЛЕЗНЫЙ МУТ!\n💰 <b>Взятки Абу в данном случае не котируются. Народная воля превыше.</b>\n🔒 30 минут тишины. Вотум исполнен.",
-    "🔗 <b>СЫЧА СПЕЛЕНАЛИ В СМИРИТЕЛЬНУЮ РУБАХУ!</b>\n\nТри усталых анона объединились против Автора поста <b>#{post_num}</b> из поста <b>#{post_num}</b>.\n🏥 <b>Диагноз: хронический вайпер. Лечение: 30 минут ЖЕЛЕЗНОГО МОЛЧАНИЯ.</b>\n<i>Рецепт выписан. Галоперидол введён внутривенно.</i>",
-    "🗡️ <b>ЛИНЧ СОСТОЯЛСЯ. ПРИГОВОР ИСПОЛНЕН.</b>\n\n🔥 Автор поста <b>#{post_num}</b> (пост #{post_num}) был публично осуждён тремя гражданами борды за злостный шизо-вайп!\n⚔️ <b>Казнь: 30 минут железного молчания без права на помилование.</b>\n<i>Труп убирать некому. Пусть лежит тихо.</i>",
-    "📯 <b>ГЛАШАТАЙ БОРДЫ ОБЪЯВЛЯЕТ ПРИГОВОР!</b>\n\nОйе! Автор поста <b>#{post_num}</b> за пост <b>#{post_num}</b> осуждён народным вотумом (3/3 голосов)!\n🔒 <b>ЖЕЛЕЗНЫЙ МУТ НА 30 МИНУТ. ВЗЯТКИ НЕ ПРИНИМАЕМ. АПЕЛЛЯЦИЙ НЕТ.</b>",
-    "🧊 <b>КРИОКАМЕРА ЗАПЕЧАТАНА!</b>\n\n❄️ Автор поста <b>#{post_num}</b> из поста <b>#{post_num}</b> заморожен волей народа борды на 30 минут.\n🔒 <b>Размораживание только после истечения срока. Взятки — в мусор.</b>\n<i>Нечего было вайпать тред, ублюдок.</i>",
-    "🎪 <b>ЦИРК ЗАКРЫВАЕТСЯ — БАЛАБОЛ ИЗОЛИРОВАН!</b>\n\n🤐 Автор поста <b>#{post_num}</b> (пост #{post_num}) устроил несанкционированное шоу в треде. 3 анона поддержали вотум.\n🎭 <b>Антракт 30 минут. Шут в клетке. Взятки не работают.</b>",
-    "💀 <b>РОТ ЗАТКНУТ НАРОДОМ БОРДЫ!</b>\n\n🗳️ Три анона выразили волю коллектива: Автор поста <b>#{post_num}</b> (пост #{post_num}) — злостный вайпер.\n🔒 <b>30 минут абсолютной тишины. ЖЕЛЕЗНЫЙ МУТ. Непродаваем.</b>",
-    "🏴‍☠️ <b>ПИРАТСКИЙ ТРИБУНАЛ БОРДЫ ЗАСЕДАНИЕ ЗАВЕРШЕНО!</b>\n\n⚓ Автор поста <b>#{post_num}</b> за пост <b>#{post_num}</b> приговорён к хождению по доске!\n🌊 <b>30 минут в пучине молчания. Вотум исполнен. Выкуп не принимается.</b>",
-    "🦠 <b>КАРАНТИН ОБЪЯВЛЕН. ИСТОЧНИК ЗАРАЗЫ ИЗОЛИРОВАН!</b>\n\n😷 Три санитарных инспектора борды признали Автора поста <b>#{post_num}</b> (пост #{post_num}) биологически опасным для треда.\n🔬 <b>КАРАНТИН 30 МИНУТ. ВАКЦИНЫ ОТ ВОТУМА НЕТ.</b>",
-    "🎯 <b>ОХОТА УДАЛАСЬ — ЦЕЛЬ ПОРАЖЕНА!</b>\n\n🔫 Три охотника борды вычислили и нейтрализовали вайпера Автора поста <b>#{post_num}</b> (пост #{post_num}).\n🏆 <b>Трофей: 30 минут тишины в треде. МУТ НЕОБРАТИМ.</b>",
-    "⚗️ <b>АЛХИМИКИ БОРДЫ ПРЕВРАТИЛИ ВАЙПЕРА В МОЛЧАНИЕ!</b>\n\n🧪 Народный реагент (3 голоса) вступил в реакцию с Автором поста <b>#{post_num}</b> из поста <b>#{post_num}</b>.\n💥 <b>Результат реакции: 30 минут ЖЕЛЕЗНОГО МОЛЧАНИЯ. Антидота нет.</b>",
-    "🔔 <b>НАБАТ! ВАЙПЕР ОБЕЗВРЕЖЕН!</b>\n\n📣 Колокола борды возвестили: Автор поста <b>#{post_num}</b> (пост #{post_num}) осуждён тремя голосами народа!\n⛪ <b>Приговор: 30 минут тишины. Исповедь не принимается. Взятки — ересь.</b>",
-    "🚔 <b>МАЙОР ДОИГРАЛЕС ОДОБРЯЕТ АРЕСТ!</b>\n\n👮 По итогам гражданского вотума Автор поста <b>#{post_num}</b> (пост #{post_num}) задержан силами самоорганизации борды.\n🔒 <b>Срок: 30 минут административного молчания. Взятки переданы в Казну Абу. Смотри не шали.</b>",
-    "🌋 <b>ВУЛКАН НАРОДНОГО ГНЕВА НАКРЫЛ ВАЙПЕРА!</b>\n\n🔥 Три анона не выдержали — вотум прошёл! Автор поста <b>#{post_num}</b> (пост #{post_num}) погребён под лавой народного правосудия.\n💀 <b>30 минут в пепле молчания. Воскрешение за взятки недоступно.</b>",
-    "🗺️ <b>ИНКВИЗИЦИЯ БОРДЫ ВЫНЕСЛА ВЕРДИКТ!</b>\n\nПо доносу трёх праведных анонов еретик Автор поста <b>#{post_num}</b> (пост #{post_num}) отправлен на аутодафе!\n🕯️ <b>30 минут публичного молчания. Индульгенции в /shop сгорели вместе с еретиком.</b>",
-    "🧲 <b>НАРОДНЫЙ МАГНИТ ПРИТЯНУЛ ВАЙПЕРА К ЗЕМЛЕ!</b>\n\n⬇️ Автор поста <b>#{post_num}</b> (пост #{post_num}) накрыт общественной гравитацией (3 голоса).\n🔒 <b>ПРИДАВЛЕН. ЗАМОЛЧАН. 30 МИНУТ НЕОТВРАТИМО.</b>",
-    "🪖 <b>ВОЕННО-ПОЛЕВОЙ СУД БОРДЫ ПОСТАНОВИЛ!</b>\n\nЗа дезертирство от нормального общения: расстрел речевых центров Автора поста <b>#{post_num}</b> (пост #{post_num}) по вотуму 3 анонов.\n🔇 <b>30 минут посмертного молчания. Помилования нет.</b>",
-    "🌑 <b>ЧЁРНАЯ МЕТКА ПОЛУЧЕНА!</b>\n\n☠️ Три пирата борды передали чёрную метку Автору поста <b>#{post_num}</b> (пост #{post_num}).\n⚓ <b>Приговор капитана народа: 30 минут в трюме молчания. Выкуп не принимается.</b>",
-    "🤖 <b>СИСТЕМА САМООЧИЩЕНИЯ БОРДЫ АКТИВИРОВАНА!</b>\n\n⚙️ Алгоритм народного вотума (3/3 голосов) идентифицировал Автора поста <b>#{post_num}</b> (пост #{post_num}) как ВРЕДОНОСНЫЙ ЭЛЕМЕНТ.\n🔒 <b>НЕЙТРАЛИЗАЦИЯ: 30 МИНУТ ЖЕЛЕЗНОГО МОЛЧАНИЯ. ОБХОД НЕВОЗМОЖЕН.</b>",
-    "🎻 <b>РЕКВИЕМ ПО СВОБОДЕ СЛОВА ВАЙПЕРА!</b>\n\n🎶 Три анона борды сыграли похоронный марш по болтовне Автора поста <b>#{post_num}</b> (пост #{post_num}).\n⚰️ <b>Упокоился в тишине на 30 минут. Воскрешение взятками запрещено религией Абу.</b>",
-    "🦅 <b>ОРЁЛ НАРОДНОГО ПРАВОСУДИЯ ПОЙМАЛ МЫШЬ!</b>\n\n🦅 Три зорких анона засекли вайпера Автора поста <b>#{post_num}</b> (пост #{post_num}) и нажали вотум.\n🔒 <b>Добыча в когтях закона: 30 минут железного молчания. Выкуп у орла не работает.</b>",
-    "🧠 <b>КОЛЛЕКТИВНЫЙ РАЗУМ БОРДЫ РЕШИЛ!</b>\n\n🤯 Три нейрона народной сети единогласно: Автор поста <b>#{post_num}</b> (пост #{post_num}) — нейронный мусор.\n🔒 <b>ДЕФРАГМЕНТАЦИЯ ТРЕКА: 30 МИНУТ ТИШИНЫ. /shop НЕ ПОМОЖЕТ.</b>",
-    "🏰 <b>ЗАМОК БОРДЫ ОПУСТИЛ РЕШЁТКУ НА ВАЙПЕРА!</b>\n\n⚔️ Три рыцаря анонов провели успешный штурм болтовни Автора поста <b>#{post_num}</b> (пост #{post_num}).\n🔒 <b>В застенках: 30 минут. Золото на выкуп сгорело в топке вотума.</b>",
-    "🩸 <b>КРОВАВЫЙ ЧЕТВЕРГ ДЛЯ ВАЙПЕРА — ВОТУМ ПРОШЁЛ!</b>\n\n💉 Три анона вонзили коллективный нож в болтовню Автора поста <b>#{post_num}</b> (пост #{post_num}).\n🔒 <b>30 минут кровоточащего молчания. Перевязка за взятки не предусмотрена.</b>",
-    "🎩 <b>ФОКУСНИК ИСЧЕЗ — МУТ ПРИМЕНЁН!</b>\n\n🪄 Три волшебника борды взмахнули палочками народного вотума и стёрли болтовню Автора поста <b>#{post_num}</b> (пост #{post_num}).\n✨ <b>30 минут магического молчания. Антизаклинание за шекели недоступно.</b>",
-    "🐍 <b>ЗМЕЯ УКУШЕНА МАНГУСТАМИ БОРДЫ!</b>\n\n🦴 Три мангуста (анона) загнали Автора поста <b>#{post_num}</b> (пост #{post_num}) в нору молчания вотумом 3/3!\n🔒 <b>Нора запечатана на 30 минут. Выход за шекели заварен цементом.</b>",
-    "🎬 <b>СТОП-КАДР! ВАЙПЕР ЗАМОРОЖЕН НАРОДОМ!</b>\n\n📽️ Режиссёры борды (3 анона) остановили нежелательную сцену с участием Автора поста <b>#{post_num}</b> (пост #{post_num}).\n✂️ <b>Вырезано в монтаже: 30 минут. Права на восстановление кадра выкупить нельзя.</b>",
-    "🌪️ <b>ВИХРЬ НАРОДНОГО ГНЕВА УНЁС ВАЙПЕРА!</b>\n\n💨 Торнадо из 3 голосов смёл Автора поста <b>#{post_num}</b> (пост #{post_num}) в безмолвную пустыню!\n🏜️ <b>30 минут в тишине Сахары. Оазис взяток не существует.</b>",
-    "🥊 <b>НОКАУТ ПЕРВОГО РАУНДА НАРОДНОГО БОКСЁРСТВА!</b>\n\n🏆 Три боксёра-анона отправили Автора поста <b>#{post_num}</b> (пост #{post_num}) в нокаут вотумом!\n💫 <b>В отключке: 30 минут. Нашатырь за шекели недоступен.</b>",
-    "🗳️ <b>СУД ЛИНЧА СОСТОЯЛСЯ — ПРИГОВОР ИСПОЛНЕН!</b>\n\n⚖️ Аноны решили, что Автор поста <b>#{post_num}</b> (пост #{post_num}) слишком громко хрюкал.\n🤐 <b>3 голоса собрано: нарушитель отправлен в мут на 30 минут без права откупа!</b>",
-    "🗳️ <b>ГОЛОСОВАНИЕ ЗА ОБОССЫВАНИЕ ЗАВЕРШЕНО!</b>\n\n🍾 Автор поста <b>#{post_num}</b> (пост #{post_num}) заебал всех своим тухлым калом.\n🔒 <b>3 анона проголосовали ЗА: 30 минут на бутылке молчания без взяток!</b>",
-    "🗳️ <b>МУТ-РЕФЕРЕНДУМ УСПЕШНО ЗАКРЫТ!</b>\n\n📌 Автор поста <b>#{post_num}</b> (пост #{post_num}) открыл помойку не в том районе.\n🤐 <b>3 подписи собрано — пасть зашита на 30 минут! /shop бессилен.</b>"
+    "⚖️ <b>НАРОДНЫЙ ПРИГОВОР ВЫНЕСЕН И ПРИВЕДЕН В ИСПОЛНЕНИЕ!</b>\n\n👨‍⚖️ По итогам Народного Вотума ({yes_votes}/{votes_req}):\n🤐 <b>Автор поста #{post_num}</b> признан злостным шизо-вайпером и отправлен в <b>ЖЕЛЕЗНЫЙ МУТ на 30 минут</b>!\n\n🔒 <i>Мут наложен волей народа борды: его НЕ СНЯТЬ взятками в /shop!</i>",
+    "🔨 <b>МОЛОТ НАРОДНОГО ПРАВОСУДИЯ ОПУСТИЛСЯ!</b>\n\n📜 Кворум борды ({yes_votes}/{votes_req}) единогласно приговорил <b>Автора поста #{post_num}</b> к <b>ЖЕЛЕЗНОМУ МОЛЧАНИЮ на 30 минут</b>!\n\n🔒 <i>Взятки не принимаются. Адвокаты не нужны. Касса закрыта.</i>",
+    "🚨 <b>СИРЕНЫ БОРДЫ ВОЮТ — ШИЗ ИЗОЛИРОВАН!</b>\n\n🫵 <b>Автор поста #{post_num}</b> набрал {yes_votes}/{votes_req} голосов недоверия!\n🔒 <b>ПАРАША НА ЗАМКЕ. МУТ 30 МИНУТ. БЕСПОВОРОТНО.</b>\n\n<i>Борда сказала своё слово. Шиз — молчи.</i>",
+    "🏛️ <b>НАРОДНЫЙ СУД БОРДЫ: ЗАСЕДАНИЕ ЗАВЕРШЕНО!</b>\n\n⚖️ Подсудимый <b>Автор поста #{post_num}</b> признан ВИНОВНЫМ по статье «Злостный вайп треда» ({yes_votes}/{votes_req}).\n📋 <b>Приговор: 30 минут образцово-показательного молчания.</b>\n🔒 Приговор обжалованию не подлежит. Взятки не работают.",
+    "🧟 <b>САНИТАРЫ ЗАФИКСИРОВАЛИ ПАЦИЕНТА!</b>\n\n🚑 <b>Автор поста #{post_num}</b> признан общественно опасным. Санитары ({yes_votes}/{votes_req}) провели фиксацию.\n😷 <b>Смирительная рубаха надета. Рот заклеен скотчем. 30 минут тишины.</b>\n<i>Галоперидол уже в системе.</i>",
+    "⚖️ <b>ТРИБУНАЛ БОРДЫ ЗАКРЫТ НА ЗАМОК!</b>\n\n🔨 <b>Автор поста #{post_num}</b> признан виновным в злостном вайпе треда.\n🔒 <b>ПРИГОВОР ИСПОЛНЕН: ЖЕЛЕЗНЫЙ МУТ 30 МИНУТ.</b>\nСобрано {yes_votes}/{votes_req} голосов — вотум состоялся!",
+    "⚡ <b>ВАТНЫЙ/ШИЗОИДНЫЙ ПАРАЛИЧ АКТИВИРОВАН!</b>\n\n🔇 <b>Автор поста #{post_num}</b> подвергся коллективному электрошоку от анонов борды ({yes_votes}/{votes_req}).\n💀 <b>Речевые центры отключены на 30 минут. Клавиатура заблокирована народом.</b>",
+    "🐒 <b>АБУ ЛИЧНО ОДОБРИЛ ПРИГОВОР НАРОДА!</b>\n\n📜 Вотум набрал {yes_votes}/{votes_req}, и <b>Автор поста #{post_num}</b> идёт в ЖЕЛЕЗНЫЙ МУТ!\n💰 <b>Взятки Абу в данном случае не котируются. Народная воля превыше.</b>\n🔒 30 минут тишины. Вотум исполнен.",
+    "🔗 <b>СЫЧА СПЕЛЕНАЛИ В СМИРИТЕЛЬНУЮ РУБАХУ!</b>\n\nУсталые аноны ({yes_votes}/{votes_req}) объединились против <b>Автора поста #{post_num}</b>.\n🏥 <b>Диагноз: хронический вайпер. Лечение: 30 минут ЖЕЛЕЗНОГО МОЛЧАНИЯ.</b>\n<i>Рецепт выписан. Галоперидол введён внутривенно.</i>",
+    "🗡️ <b>ЛИНЧ СОСТОЯЛСЯ. ПРИГОВОР ИСПОЛНЕН.</b>\n\n🔥 <b>Автор поста #{post_num}</b> публично осуждён анонами борды ({yes_votes}/{votes_req}) за злостный шизо-вайп!\n⚔️ <b>Казнь: 30 минут железного молчания без права на помилование.</b>\n<i>Труп убирать некому. Пусть лежит тихо.</i>",
+    "📯 <b>ГЛАШАТАЙ БОРДЫ ОБЪЯВЛЯЕТ ПРИГОВОР!</b>\n\nОйе! <b>Автор поста #{post_num}</b> осуждён народным вотумом ({yes_votes}/{votes_req} голосов)!\n🔒 <b>ЖЕЛЕЗНЫЙ МУТ НА 30 МИНУТ. ВЗЯТКИ НЕ ПРИНИМАЕМ. АПЕЛЛЯЦИЙ НЕТ.</b>",
+    "🧊 <b>КРИОКАМЕРА ЗАПЕЧАТАНА!</b>\n\n❄️ <b>Автор поста #{post_num}</b> заморожен волей народа борды ({yes_votes}/{votes_req}) на 30 минут.\n🔒 <b>Размораживание только после истечения срока. Взятки — в мусор.</b>\n<i>Нечего было вайпать тред, ублюдок.</i>",
+    "🎪 <b>ЦИРК ЗАКРЫВАЕТСЯ — БАЛАБОЛ ИЗОЛИРОВАН!</b>\n\n🤐 <b>Автор поста #{post_num}</b> устроил несанкционированное шоу в треде. Кворум {yes_votes}/{votes_req} поддержал вотум.\n🎭 <b>Антракт 30 минут. Шут в клетке. Взятки не работают.</b>",
+    "💀 <b>РОТ ЗАТКНУТ НАРОДОМ БОРДЫ!</b>\n\n🗳️ Аноны выразили волю коллектива ({yes_votes}/{votes_req}): <b>Автор поста #{post_num}</b> — злостный вайпер.\n🔒 <b>30 минут абсолютной тишины. ЖЕЛЕЗНЫЙ МУТ. Непродаваем.</b>",
+    "🏴‍☠️ <b>ПИРАТСКИЙ ТРИБУНАЛ БОРДЫ: ЗАСЕДАНИЕ ЗАВЕРШЕНО!</b>\n\n⚓ <b>Автор поста #{post_num}</b> приговорён ({yes_votes}/{votes_req}) к хождению по доске!\n🌊 <b>30 минут в пучине молчания. Вотум исполнен. Выкуп не принимается.</b>",
+    "🦠 <b>КАРАНТИН ОБЪЯВЛЕН. ИСТОЧНИК ЗАРАЗЫ ИЗОЛИРОВАН!</b>\n\n😷 Санитарные инспекторы борды ({yes_votes}/{votes_req}) признали <b>Автора поста #{post_num}</b> биологически опасным для треда.\n🔬 <b>КАРАНТИН 30 МИНУТ. ВАКЦИНЫ ОТ ВОТУМА НЕТ.</b>",
+    "🎯 <b>ОХОТА УДАЛАСЬ — ЦЕЛЬ ПОРАЖЕНА!</b>\n\n🔫 Охотники борды ({yes_votes}/{votes_req}) вычислили и нейтрализовали <b>Автора поста #{post_num}</b>.\n🏆 <b>Трофей: 30 минут тишины в треде. МУТ НЕОБРАТИМ.</b>",
+    "⚗️ <b>АЛХИМИКИ БОРДЫ ПРЕВРАТИЛИ ВАЙПЕРА В МОЛЧАНИЕ!</b>\n\n🧪 Народный реагент ({yes_votes}/{votes_req}) вступил в реакцию с <b>Автором поста #{post_num}</b>.\n💥 <b>Результат реакции: 30 минут ЖЕЛЕЗНОГО МОЛЧАНИЯ. Антидота нет.</b>",
+    "🔔 <b>НАБАТ! ВАЙПЕР ОБЕЗВРЕЖЕН!</b>\n\n📣 Колокола борды возвестили: <b>Автор поста #{post_num}</b> осуждён кворумом ({yes_votes}/{votes_req})!\n⛪ <b>Приговор: 30 минут тишины. Исповедь не принимается. Взятки — ересь.</b>",
+    "🚔 <b>МАЙОР ДОИГРАЛЕС ОДОБРЯЕТ АРЕСТ!</b>\n\n👮 По итогам гражданского вотума ({yes_votes}/{votes_req}) <b>Автор поста #{post_num}</b> задержан силами самоорганизации борды.\n🔒 <b>Срок: 30 минут административного молчания. Взятки переданы в Казну Абу. Смотри не шали.</b>",
+    "🌋 <b>ВУЛКАН НАРОДНОГО ГНЕВА НАКРЫЛ ВАЙПЕРА!</b>\n\n🔥 Кворум ({yes_votes}/{votes_req}) не выдержал — вотум прошёл! <b>Автор поста #{post_num}</b> погребён под лавой народного правосудия.\n💀 <b>30 минут в пепле молчания. Воскрешение за взятки недоступно.</b>",
+    "🗺️ <b>ИНКВИЗИЦИЯ БОРДЫ ВЫНЕСЛА ВЕРДИКТ!</b>\n\nПо приговору праведных анонов ({yes_votes}/{votes_req}) еретик <b>Автор поста #{post_num}</b> отправлен на аутодафе!\n🕯️ <b>30 минут публичного молчания. Индульгенции в /shop сгорели вместе с еретиком.</b>",
+    "🧲 <b>НАРОДНЫЙ МАГНИТ ПРИТЯНУЛ ВАЙПЕРА К ЗЕМЛЕ!</b>\n\n⬇️ <b>Автор поста #{post_num}</b> накрыт общественной гравитацией ({yes_votes}/{votes_req}).\n🔒 <b>ПРИДАВЛЕН. ЗАМОЛЧАН. 30 МИНУТ НЕОТВРАТИМО.</b>",
+    "🪖 <b>ВОЕННО-ПОЛЕВОЙ СУД БОРДЫ ПОСТАНОВИЛ!</b>\n\nЗа дезертирство от нормального общения: расстрел речевых центров <b>Автора поста #{post_num}</b> ({yes_votes}/{votes_req}).\n🔇 <b>30 минут посмертного молчания. Помилования нет.</b>",
+    "🌑 <b>ЧЁРНАЯ МЕТКА ПОЛУЧЕНА!</b>\n\n☠️ Пираты борды ({yes_votes}/{votes_req}) передали чёрную метку <b>Автору поста #{post_num}</b>.\n⚓ <b>Приговор капитана народа: 30 минут в трюме молчания. Выкуп не принимается.</b>",
+    "🤖 <b>СИСТЕМА САМООЧИЩЕНИЯ БОРДЫ АКТИВИРОВАНА!</b>\n\n⚙️ Алгоритм народного вотума ({yes_votes}/{votes_req}) идентифицировал <b>Автора поста #{post_num}</b> как ВРЕДОНОСНЫЙ ЭЛЕМЕНТ.\n🔒 <b>НЕЙТРАЛИЗАЦИЯ: 30 МИНУТ ЖЕЛЕЗНОГО МОЛЧАНИЯ. ОБХОД НЕВОЗМОЖЕН.</b>",
+    "🎻 <b>РЕКВИЕМ ПО СВОБОДЕ СЛОВА ВАЙПЕРА!</b>\n\n🎶 Аноны борды ({yes_votes}/{votes_req}) сыграли похоронный марш по болтовне <b>Автора поста #{post_num}</b>.\n⚰️ <b>Упокоился в тишине на 30 минут. Воскрешение взятками запрещено религией Абу.</b>",
+    "🦅 <b>ОРЁЛ НАРОДНОГО ПРАВОСУДИЯ ПОЙМАЛ МЫШЬ!</b>\n\n🦅 Зоркие аноны ({yes_votes}/{votes_req}) засекли <b>Автора поста #{post_num}</b> и нажали вотум.\n🔒 <b>Добыча в когтях закона: 30 минут железного молчания. Выкуп у орла не работает.</b>",
+    "🧠 <b>КОЛЛЕКТИВНЫЙ РАЗУМ БОРДЫ РЕШИЛ!</b>\n\n🤯 Нейросеть народа ({yes_votes}/{votes_req}) единогласно: <b>Автор поста #{post_num}</b> — нейронный мусор.\n🔒 <b>ДЕФРАГМЕНТАЦИЯ ТРЕДА: 30 МИНУТ ТИШИНЫ. /shop НЕ ПОМОЖЕТ.</b>",
+    "🏰 <b>ЗАМОК БОРДЫ ОПУСТИЛ РЕШЁТКУ НА ВАЙПЕРА!</b>\n\n⚔️ Аноны ({yes_votes}/{votes_req}) провели успешный штурм болтовни <b>Автора поста #{post_num}</b>.\n🔒 <b>В застенках: 30 минут. Золото на выкуп сгорело в топке вотума.</b>",
+    "🩸 <b>КРОВАВЫЙ ЧЕТВЕРГ ДЛЯ ВАЙПЕРА — ВОТУМ ПРОШЁЛ!</b>\n\n💉 Аноны ({yes_votes}/{votes_req}) вонзили коллективный нож в болтовню <b>Автора поста #{post_num}</b>.\n🔒 <b>30 минут кровоточащего молчания. Перевязка за взятки не предусмотрена.</b>",
+    "🎩 <b>ФОКУСНИК ИСЧЕЗ — МУТ ПРИМЕНЁН!</b>\n\n🪄 Волшебники борды ({yes_votes}/{votes_req}) взмахнули палочками народного вотума и стёрли болтовню <b>Автора поста #{post_num}</b>.\n✨ <b>30 минут магического молчания. Антизаклинание за шекели недоступно.</b>",
+    "🐍 <b>ЗМЕЯ УКУШЕНА МАНГУСТАМИ БОРДЫ!</b>\n\n🦴 Мангусты-аноны загнали <b>Автора поста #{post_num}</b> в нору молчания вотумом {yes_votes}/{votes_req}!\n🔒 <b>Нора запечатана на 30 минут. Выход за шекели заварен цементом.</b>",
+    "🎬 <b>СТОП-КАДР! ВАЙПЕР ЗАМОРОЖЕН НАРОДОМ!</b>\n\n📽️ Режиссёры борды ({yes_votes}/{votes_req}) остановили нежелательную сцену с участием <b>Автора поста #{post_num}</b>.\n✂️ <b>Вырезано в монтаже: 30 минут. Права на восстановление кадра выкупить нельзя.</b>",
+    "🌪️ <b>ВИХРЬ НАРОДНОГО ГНЕВА УНЁС ВАЙПЕРА!</b>\n\n💨 Торнадо из {yes_votes}/{votes_req} голосов смёл <b>Автора поста #{post_num}</b> в безмолвную пустыню!\n🏜️ <b>30 минут в тишине Сахары. Оазис взяток не существует.</b>",
+    "🥊 <b>НОКАУТ ПЕРВОГО РАУНДА!</b>\n\n🏆 Боксёры-аноны ({yes_votes}/{votes_req}) отправили <b>Автора поста #{post_num}</b> в нокаут вотумом!\n💫 <b>В отключке: 30 минут. Нашатырь за шекели недоступен.</b>",
+    "🗳️ <b>СУД ЛИНЧА СОСТОЯЛСЯ — ПРИГОВОР ИСПОЛНЕН!</b>\n\n⚖️ Аноны решили, что <b>Автор поста #{post_num}</b> слишком громко хрюкал.\n🤐 <b>Собрано {yes_votes}/{votes_req}: нарушитель отправлен в мут на 30 минут без права откупа!</b>",
+    "🗳️ <b>ГОЛОСОВАНИЕ ЗА ОБОССЫВАНИЕ ЗАВЕРШЕНО!</b>\n\n🍾 <b>Автор поста #{post_num}</b> заебал всех своим тухлым калом.\n🔒 <b>Кворум {yes_votes}/{votes_req} ЗА: 30 минут на бутылке молчания без взяток!</b>",
+    "🗳️ <b>МУТ-РЕФЕРЕНДУМ УСПЕШНО ЗАКРЫТ!</b>\n\n📌 <b>Автор поста #{post_num}</b> открыл помойку не в том районе.\n🤐 <b>Собрано {yes_votes}/{votes_req} подписей — пасть зашита на 30 минут! /shop бессилен.</b>"
 ]
 
 votemute_router = Router(name="votemute_router")
@@ -182,7 +236,7 @@ async def resolve_votemute_token(token: str) -> Optional[Tuple[int, int]]:
         db = await get_pool()
         await ensure_votemute_tables(db)
         async with db.execute(
-            """SELECT vote_id, board_id, target_id, post_num, initiator_id, created_at, expires_at, status, yes_votes, no_votes, required_votes, broadcast_msgs
+            """SELECT vote_id, board_id, target_id, post_num, initiator_id, created_at, expires_at, status, yes_votes, no_votes, required_votes, card_chat_id, card_message_id, broadcast_msgs
                FROM Votemutes
                WHERE post_num = ?
                ORDER BY created_at DESC LIMIT 1""",
@@ -202,7 +256,7 @@ async def resolve_votemute_token(token: str) -> Optional[Tuple[int, int]]:
                         pass
                     bcast = []
                     try:
-                        bcast = json.loads(row[11]) if row[11] else []
+                        bcast = json.loads(row[13]) if row[13] else []
                     except Exception:
                         pass
                     async with votemute_lock:
@@ -218,10 +272,13 @@ async def resolve_votemute_token(token: str) -> Optional[Tuple[int, int]]:
                             "status": row[7],
                             "yes_votes": row[8],
                             "no_votes": row[9],
-                            "required_votes": row[10],
+                            "required_votes": max(1, int(row[10] or VOTES_REQUIRED)),
+                            "card_chat_id": row[11],
+                            "card_message_id": row[12],
                             "voters": voters,
                             "executed": row[7] == 'executed',
                             "rejected": row[7] == 'rejected',
+                            "expired": row[7] == 'expired',
                             "broadcast_msgs": bcast
                         }
                     return t_id, post_num
@@ -408,6 +465,275 @@ def get_votemute_status(target_id: int, post_num: int) -> Optional[Dict[str, Any
     return active_votemutes.get(vm_key)
 
 
+def _is_admin_safe(user_id: int) -> bool:
+    try:
+        from admin_manager import is_admin
+        return bool(is_admin(user_id))
+    except Exception:
+        return False
+
+
+def _format_remaining_ru(seconds: float) -> str:
+    sec = max(1, int(seconds))
+    if sec >= 86400:
+        days = (sec + 86399) // 86400
+        return f"{days} дн."
+    if sec >= 3600:
+        hours = (sec + 3599) // 3600
+        return f"{hours} ч."
+    mins = max(1, (sec + 59) // 60)
+    return f"{mins} мин."
+
+
+async def compute_dynamic_quorum(db, board_id: str, now: Optional[float] = None) -> int:
+    """
+    Computes dynamic quorum based on distinct non-shadow authors on board_id in the last 60 min:
+    max(5, min(9, ceil(active_1h * 0.45)))
+    """
+    ts = float(now if now is not None else time.time())
+    cutoff = ts - ACTIVE_BOARD_WINDOW_SEC
+    active_1h = 0
+    try:
+        async with db.execute(
+            """SELECT COUNT(DISTINCT author_id) FROM Posts
+               WHERE board_id = ? AND timestamp >= ? AND IFNULL(is_shadow, 0) = 0 AND author_id > 0""",
+            (board_id, cutoff),
+        ) as cur:
+            row = await cur.fetchone()
+            active_1h = int(row[0] or 0) if row else 0
+    except Exception as e:
+        logger.debug(f"Error computing dynamic quorum for /{board_id}/: {e}")
+    return max(DYNAMIC_QUORUM_MIN, min(DYNAMIC_QUORUM_MAX, math.ceil(active_1h * DYNAMIC_QUORUM_ACTIVE_RATIO)))
+
+
+async def _get_account_created_and_oldest_post(db, user_id: int) -> Tuple[Optional[float], Optional[float]]:
+    """
+    Returns (account_created_ts, oldest_non_shadow_post_ts).
+    Uses Users.created_at when non-null/non-zero, falling back to MIN(Posts.timestamp).
+    """
+    users_created: Optional[float] = None
+    oldest_post: Optional[float] = None
+    try:
+        async with db.execute(
+            "SELECT MIN(NULLIF(created_at, 0)) FROM Users WHERE user_id = ?",
+            (user_id,),
+        ) as cur:
+            row = await cur.fetchone()
+            if row and row[0] is not None:
+                val = float(row[0])
+                if val > 0:
+                    users_created = val
+    except Exception:
+        users_created = None
+
+    try:
+        async with db.execute(
+            "SELECT MIN(timestamp) FROM Posts WHERE author_id = ? AND IFNULL(is_shadow, 0) = 0",
+            (user_id,),
+        ) as cur:
+            row = await cur.fetchone()
+            if row and row[0] is not None:
+                val = float(row[0])
+                if val > 0:
+                    oldest_post = val
+    except Exception:
+        oldest_post = None
+
+    created_ts = users_created if users_created is not None else oldest_post
+    return created_ts, oldest_post
+
+
+async def _check_pardoned_strike_ban(db, voter_id: int, now: float) -> Tuple[bool, str]:
+    """
+    Admin-overturned (pardoned) voter strike ban via VotemuteVotes JOIN Votemutes over last 7d:
+    >= 2 pardoned YES votes => 48h ban; >= 3 => 7d ban.
+    """
+    cutoff = now - PARDON_STRIKE_WINDOW_SEC
+    try:
+        async with db.execute(
+            """SELECT COUNT(*), MAX(v.created_at)
+               FROM VotemuteVotes vv
+               JOIN Votemutes v ON v.vote_id = vv.vote_id
+               WHERE vv.voter_id = ?
+                 AND vv.vote_type = 'yes'
+                 AND v.status = 'pardoned'
+                 AND v.created_at >= ?""",
+            (voter_id, cutoff),
+        ) as cur:
+            row = await cur.fetchone()
+        cnt = int(row[0] or 0) if row else 0
+        last_ts = float(row[1] or 0.0) if (row and row[1] is not None) else 0.0
+    except Exception as e:
+        logger.debug(f"Error checking pardoned strike ban for {voter_id}: {e}")
+        return True, ""
+
+    if cnt >= 3:
+        ban_until = last_ts + PARDON_STRIKE_3_BAN_SEC
+        if now < ban_until:
+            return False, (
+                f"🚫 Вотумы закрыты ещё {_format_remaining_ru(ban_until - now)}: "
+                f"{cnt} твоих «ЗА» отменил админ."
+            )
+    elif cnt >= 2:
+        ban_until = last_ts + PARDON_STRIKE_2_BAN_SEC
+        if now < ban_until:
+            return False, (
+                f"🚫 Вотумы закрыты ещё {_format_remaining_ru(ban_until - now)}: "
+                f"{cnt} твоих «ЗА» отменил админ."
+            )
+    return True, ""
+
+
+async def _get_votemute_target_immunity_until(db, target_id: int) -> float:
+    """Checks both persisted UserImmunity('votemute') and in-memory partyvan victim immunity."""
+    until = 0.0
+    try:
+        from shared_state import get_partyvan_victim_immunity
+        until = max(until, float(get_partyvan_victim_immunity(target_id) or 0.0))
+    except Exception:
+        pass
+    if db is not None:
+        try:
+            async with db.execute(
+                "SELECT expires_at FROM UserImmunity WHERE user_id = ? AND immunity_type = ? LIMIT 1",
+                (target_id, IMMUNITY_TYPE_VOTEMUTE),
+            ) as cur:
+                row = await cur.fetchone()
+                if row and row[0] is not None:
+                    until = max(until, float(row[0]))
+        except Exception as e:
+            logger.debug(f"Error reading UserImmunity for {target_id}: {e}")
+    return until
+
+
+async def _get_board_execution_cooldown_remaining(db, board_id: str, now: float) -> float:
+    """Returns remaining seconds on board cooldown after the most recent executed votemute."""
+    cutoff = now - BOARD_COOLDOWN_SEC
+    try:
+        async with db.execute(
+            """SELECT MAX(
+                   COALESCE(
+                       (SELECT MAX(vv.voted_at) FROM VotemuteVotes vv WHERE vv.vote_id = v.vote_id AND vv.vote_type = 'yes'),
+                       v.created_at
+                   )
+               )
+               FROM Votemutes v
+               WHERE v.board_id = ? AND v.status = 'executed'""",
+            (board_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        last_exec = float(row[0]) if (row and row[0] is not None) else 0.0
+        if last_exec > cutoff:
+            return max(0.0, (last_exec + BOARD_COOLDOWN_SEC) - now)
+    except Exception as e:
+        logger.debug(f"Error checking board execution cooldown for /{board_id}/: {e}")
+    return 0.0
+
+
+async def _has_referral_cluster_conflict(db, voter_id: int, peer_ids: List[int]) -> bool:
+    """
+    Checks Referrals table for any link between voter_id and initiator/existing YES voters:
+    - direct referral (voter referred peer or peer referred voter)
+    - shared referrer_id
+    """
+    peers = sorted({int(p) for p in peer_ids if p and int(p) > 0 and int(p) != voter_id})
+    if not peers:
+        return False
+    try:
+        for i in range(0, len(peers), 400):
+            chunk = peers[i:i + 400]
+            ph = ",".join("?" for _ in chunk)
+            params: List[Any] = [voter_id, *chunk, voter_id, *chunk, voter_id, *chunk]
+            async with db.execute(
+                f"""SELECT 1 FROM Referrals r1
+                    WHERE (r1.referred_id = ? AND r1.referrer_id IN ({ph}))
+                       OR (r1.referrer_id = ? AND r1.referred_id IN ({ph}))
+                       OR (r1.referred_id = ? AND r1.referrer_id IN (
+                           SELECT r2.referrer_id FROM Referrals r2 WHERE r2.referred_id IN ({ph})
+                       ))
+                    LIMIT 1""",
+                params,
+            ) as cur:
+                if await cur.fetchone():
+                    return True
+    except Exception as e:
+        logger.debug(f"Error checking referral cluster conflict for {voter_id}: {e}")
+    return False
+
+
+async def _count_shared_yes_targets(db, user_a: int, user_b: int, since_ts: float, exclude_vote_id: str) -> int:
+    """Counts distinct target_ids where user_a and user_b both voted YES since since_ts (excluding current session)."""
+    if not user_a or not user_b or user_a == user_b:
+        return 0
+    try:
+        async with db.execute(
+            """SELECT COUNT(DISTINCT v.target_id)
+               FROM VotemuteVotes v1
+               JOIN VotemuteVotes v2 ON v1.vote_id = v2.vote_id
+               JOIN Votemutes v ON v.vote_id = v1.vote_id
+               WHERE v1.voter_id = ? AND v1.vote_type = 'yes'
+                 AND v2.voter_id = ? AND v2.vote_type = 'yes'
+                 AND v1.voted_at >= ?
+                 AND v.vote_id != ?""",
+            (user_a, user_b, since_ts, exclude_vote_id),
+        ) as cur:
+            row = await cur.fetchone()
+            return int(row[0] or 0) if row else 0
+    except Exception as e:
+        logger.debug(f"Error counting shared YES targets for ({user_a}, {user_b}): {e}")
+        return 0
+
+
+async def _check_anti_retaliation(db, board_id: str, voter_id: int, target_id: int, now: float) -> Tuple[bool, str]:
+    """Blocks voting YES/initiating if voter has an open votemute against them or target voted against voter in last 60m."""
+    try:
+        async with db.execute(
+            """SELECT 1 FROM Votemutes
+               WHERE board_id = ? AND target_id = ? AND status = 'active' AND expires_at > ?
+               LIMIT 1""",
+            (board_id, voter_id, now),
+        ) as cur:
+            if await cur.fetchone():
+                return False, "⚔️ Пока против тебя открыт вотум, начинать свои и жать «ЗА» нельзя."
+
+        retal_cutoff = now - RETALIATION_WINDOW_SEC
+        async with db.execute(
+            """SELECT 1 FROM Votemutes v
+               LEFT JOIN VotemuteVotes vv ON vv.vote_id = v.vote_id
+               WHERE v.target_id = ?
+                 AND (
+                     (v.initiator_id = ? AND v.created_at >= ?)
+                     OR (vv.voter_id = ? AND vv.vote_type = 'yes' AND vv.voted_at >= ?)
+                 )
+               LIMIT 1""",
+            (voter_id, target_id, retal_cutoff, target_id, retal_cutoff),
+        ) as cur:
+            if await cur.fetchone():
+                return False, "⚔️ Ответный вотум заблокирован: этот анон голосовал против тебя меньше часа назад."
+    except Exception as e:
+        logger.debug(f"Error checking anti-retaliation for {voter_id} vs {target_id}: {e}")
+    return True, ""
+
+
+def get_votemute_compact_terminal_text(
+    post_num: int,
+    is_executed: bool = False,
+    is_rejected: bool = False,
+    is_expired: bool = False,
+    is_pardoned: bool = False,
+) -> str:
+    """Compact 1-line terminal summary for pushed DM cards."""
+    if is_pardoned:
+        return f"🛡 Закрыто: #{post_num} — отменено админом"
+    if is_executed:
+        return f"🔒 Закрыто: #{post_num} — мут 30м"
+    if is_rejected:
+        return f"🟢 Закрыто: #{post_num} — оправдан"
+    if is_expired:
+        return "⌛ Закрыто: кворум не набран"
+    return f"🔒 Закрыто: #{post_num}"
+
+
 def get_votemute_keyboard(
     target_id: int,
     post_num: int,
@@ -415,11 +741,23 @@ def get_votemute_keyboard(
     is_executed: bool = False,
     no_votes: int = 0,
     is_rejected: bool = False,
-    is_expired: bool = False
+    is_expired: bool = False,
+    required_votes: Optional[int] = None,
+    is_pardoned: bool = False,
 ) -> InlineKeyboardMarkup:
     """Builds inline keyboard for active, completed, or expired votemute."""
+    req = max(1, int(required_votes if required_votes is not None else VOTES_REQUIRED))
     token = get_votemute_callback_token(target_id, post_num)
-    if is_executed or votes_count >= VOTES_REQUIRED:
+    if is_pardoned:
+        return InlineKeyboardMarkup(inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🛡 ОТМЕНЕНО АДМИНОМ",
+                    callback_data=f"vm_info:{token}"
+                )
+            ]
+        ])
+    if is_executed:
         return InlineKeyboardMarkup(inline_keyboard=[
             [
                 InlineKeyboardButton(
@@ -449,7 +787,7 @@ def get_votemute_keyboard(
     return InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(
-                text=f"🔨 За: [{votes_count}/{VOTES_REQUIRED}]",
+                text=f"🔨 За: [{votes_count}/{req}]",
                 callback_data=f"vm_vote:yes:{token}"
             ),
             InlineKeyboardButton(
@@ -468,19 +806,33 @@ def get_votemute_card_text(
     is_executed: bool = False,
     no_votes: int = 0,
     is_rejected: bool = False,
-    is_expired: bool = False
+    is_expired: bool = False,
+    required_votes: Optional[int] = None,
+    is_pardoned: bool = False,
 ) -> str:
     """Formats 2ch-style HTML text for the votemute card oriented strictly by post number."""
+    req = max(1, int(required_votes if required_votes is not None else VOTES_REQUIRED))
+    margin_req = math.ceil(req * NET_MARGIN_RATIO)
     now = time.time()
     time_left_sec = max(0, int(VOTE_WINDOW_SEC - (now - created_ts)))
     time_left_min = (time_left_sec + 59) // 60
 
-    if is_executed or votes_count >= VOTES_REQUIRED:
+    if is_pardoned:
+        return (
+            "🛡 <b>НАРОДНЫЙ ВОТУМ ОТМЕНЕН АДМИНИСТРАЦИЕЙ</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"🎯 <b>Пост:</b> <code>#{post_num}</code>\n"
+            f"📊 <b>Итог:</b> 🔨 За: <b>{votes_count}/{req}</b> | 🕊️ Против: <b>{no_votes}</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "✨ <i>Мут снят, претензии аннулированы.</i>"
+        )
+
+    if is_executed:
         return (
             "⚖️ <b>НАРОДНЫЙ ВОТУМ ЗАВЕРШЕН — ПРИГОВОР ИСПОЛНЕН!</b>\n"
             "━━━━━━━━━━━━━━━━━━\n"
             f"🎯 <b>Пост:</b> <code>#{post_num}</code>\n"
-            f"📊 <b>Итог:</b> Собрано <b>{VOTES_REQUIRED}/{VOTES_REQUIRED}</b> голосов анонов!\n"
+            f"📊 <b>Итог:</b> Собрано <b>{votes_count}/{req}</b> голосов анонов (против: {no_votes})!\n"
             "━━━━━━━━━━━━━━━━━━\n"
             "🔒 <b>Вердикт:</b> <b>ЖЕЛЕЗНЫЙ НАРОДНЫЙ МУТ на 30 минут</b>.\n"
             "<i>Этот мут не снимается взятками в /shop и защищен от помилований.</i>"
@@ -491,7 +843,7 @@ def get_votemute_card_text(
             "🕊️ <b>НАРОДНЫЙ СУД: АНОН ОПРАВДАН!</b>\n"
             "━━━━━━━━━━━━━━━━━━\n"
             f"🎯 <b>Пост:</b> <code>#{post_num}</code>\n"
-            f"📊 <b>Итог:</b> 🕊️ Отклонено большинством анонов ({no_votes} против).\n"
+            f"📊 <b>Итог:</b> 🕊️ Отклонено большинством анонов ({no_votes}/{req} против).\n"
             "━━━━━━━━━━━━━━━━━━\n"
             "✨ <i>Претензии сняты, вотум закрыт. Нарушений не выявлено.</i>"
         )
@@ -501,7 +853,7 @@ def get_votemute_card_text(
             "⏳ <b>НАРОДНЫЙ ВОТУМ ОТКЛОНЕН — ВРЕМЯ ВЫШЛО!</b>\n"
             "━━━━━━━━━━━━━━━━━━\n"
             f"🎯 <b>Пост:</b> <code>#{post_num}</code>\n"
-            f"📊 <b>Итог:</b> Кворум не набран за отведенное время ({votes_count}/{VOTES_REQUIRED} за, {no_votes} против).\n"
+            f"📊 <b>Итог:</b> Кворум не набран за отведенное время ({votes_count}/{req} за, {no_votes} против).\n"
             "━━━━━━━━━━━━━━━━━━\n"
             "🕊️ <i>Голосование закрыто, претензии аннулированы.</i>"
         )
@@ -510,11 +862,11 @@ def get_votemute_card_text(
         "⚖️ <b>НАРОДНЫЙ ВОТУМ НЕДОВЕРИЯ / ШИЗО-МУТ</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f"🎯 <b>Выдвинут пост:</b> <code>#{post_num}</code>\n"
-        f"📊 <b>Голосование:</b> 🔨 За: <b>{votes_count}/{VOTES_REQUIRED}</b> | 🕊️ Против: <b>{no_votes}</b>\n"
+        f"📊 <b>Голосование:</b> 🔨 За: <b>{votes_count}/{req}</b> | 🕊️ Против: <b>{no_votes}</b>\n"
         f"⏳ <b>Осталось времени:</b> ~<b>{time_left_min} мин.</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
-        f"<i>Жми кнопку ниже (За {votes_count}/{VOTES_REQUIRED}, осталось {time_left_min} мин.). При наборе {VOTES_REQUIRED} голосов «ЗА» на автора поста наложится "
-        "ЖЕЛЕЗНЫЙ МУТ на 30 минут, который нельзя снять за взятки в /shop!</i>"
+        f"<i>Жми кнопку ниже (За {votes_count}/{req}, осталось {time_left_min} мин.). При наборе {req} голосов «ЗА» "
+        f"(перевес ≥ {margin_req}) на автора поста наложится ЖЕЛЕЗНЫЙ МУТ на 30 минут, который нельзя снять за взятки в /shop!</i>"
     )
 
 
@@ -582,30 +934,59 @@ async def check_user_unbribable_mute(user_id: int, board_id: str) -> Tuple[bool,
 async def lift_unbribable_folk_mute(user_id: int, board_id: str, db=None) -> bool:
     """
     Administratively pardons / lifts an unbribable folk mute for target user.
-    Clears unbribable_votemute_until flag from Users active_items, removes iron mute
-    from Mutes table, clears in-memory state, and marks any active/executed Votemutes as pardoned.
+    Clears unbribable_votemute_until flag from Users active_items, cleans legacy
+    polluted Users.cursed_until ONLY if it matches unbribable_votemute_until,
+    removes iron mute from Mutes table, marks active/executed Votemutes as pardoned,
+    and persists 12h target immunity in UserImmunity.
     """
     if not user_id:
         return False
     if db is None:
         db = await get_pool()
+    now = time.time()
+    immunity_until = now + TARGET_IMMUNITY_PARDONED_SEC
     try:
         async with db_transaction(db):
-            # 1. Clear unbribable flag from Users.active_items
-            async with db.execute(
-                "SELECT active_items FROM Users WHERE user_id = ? AND board_id = ?",
-                (user_id, board_id)
-            ) as cur:
-                row = await cur.fetchone()
+            # 1. Clear unbribable flag from Users.active_items (and legacy polluted cursed_until if exact match)
+            has_cursed_col = True
+            try:
+                async with db.execute(
+                    "SELECT active_items, cursed_until FROM Users WHERE user_id = ? AND board_id = ?",
+                    (user_id, board_id)
+                ) as cur:
+                    row = await cur.fetchone()
+            except Exception:
+                has_cursed_col = False
+                async with db.execute(
+                    "SELECT active_items FROM Users WHERE user_id = ? AND board_id = ?",
+                    (user_id, board_id)
+                ) as cur:
+                    row = await cur.fetchone()
+
             if row and row[0]:
                 try:
                     items = json.loads(row[0]) if isinstance(row[0], str) else dict(row[0])
+                    cur_cursed = row[1] if (has_cursed_col and len(row) > 1) else None
                     if UNBRIBABLE_FLAG_KEY in items:
-                        del items[UNBRIBABLE_FLAG_KEY]
-                        await db.execute(
-                            "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-                            (json.dumps(items), user_id, board_id)
-                        )
+                        legacy_mute_until = items.pop(UNBRIBABLE_FLAG_KEY, 0)
+                        should_clear_cursed = False
+                        if has_cursed_col and cur_cursed and legacy_mute_until:
+                            try:
+                                should_clear_cursed = (
+                                    int(round(float(cur_cursed))) == int(round(float(legacy_mute_until)))
+                                )
+                            except (TypeError, ValueError):
+                                should_clear_cursed = False
+                        if should_clear_cursed:
+                            await db.execute(
+                                "UPDATE Users SET active_items = ?, cursed_until = 0 WHERE user_id = ? AND board_id = ?",
+                                (json.dumps(items), user_id, board_id)
+                            )
+                        else:
+                            await db.execute(
+                                "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                                (json.dumps(items), user_id, board_id)
+                            )
                 except Exception as ex:
                     logger.warning(f"Error updating active_items in lift_unbribable_folk_mute: {ex}")
 
@@ -620,14 +1001,15 @@ async def lift_unbribable_folk_mute(user_id: int, board_id: str, db=None) -> boo
                 "UPDATE Votemutes SET status = 'pardoned' WHERE board_id = ? AND target_id = ? AND status IN ('active', 'executed')",
                 (board_id, user_id)
             )
-            # 4. Grant 1-hour victim immunity after pardoning/mute lifting
-            try:
-                from shared_state import set_partyvan_victim_immunity
-                set_partyvan_victim_immunity(user_id, int(time.time()) + 3600)
-            except Exception:
-                pass
 
-        # 4. Clear in-memory caches
+            # 4. Persist 12-hour target immunity after admin pardon
+            try:
+                from common.database import record_user_immunity
+                await record_user_immunity(db, user_id, IMMUNITY_TYPE_VOTEMUTE, immunity_until)
+            except Exception as imm_err:
+                logger.debug(f"Error persisting pardon immunity for {user_id}: {imm_err}")
+
+        # 5. Clear in-memory caches
         try:
             import shared_state
             b_data = shared_state.board_data.get(board_id)
@@ -641,7 +1023,8 @@ async def lift_unbribable_folk_mute(user_id: int, board_id: str, db=None) -> boo
                 if vm.get("target_id") == user_id and vm.get("board_id") == board_id:
                     vm["status"] = "pardoned"
                     vm["executed"] = False
-                    vm["rejected"] = True
+                    vm["rejected"] = False
+                    vm["pardoned"] = True
 
         return True
     except Exception as e:
@@ -649,71 +1032,122 @@ async def lift_unbribable_folk_mute(user_id: int, board_id: str, db=None) -> boo
         return False
 
 
-MIN_POSTS_REQUIRED_FOR_QUORUM = 5  # User must have >= 5 posts
-QUORUM_ACTIVITY_WINDOW_SEC = 7 * 86400.0  # 7 days
-SMALL_BOARD_ELIGIBLE_THRESHOLD = 10  # Fall back to global 7d activity if board has < 10 eligible voters
 QUORUM_ELIGIBILITY_ERROR = (
-    "❌ В Народном Вотуме могут участвовать только активные аноны борды "
-    "(не менее 5 постов за последние 7 дней)!"
+    "❌ Для вотума нужно: аккаунт ≥ 7 дн. и ≥ 10 постов за 7 дн. "
+    "(или ≥ 20 за 14 дн.) минимум в 3 разных дня!"
 )
+
+
+async def _check_board_or_global_activity(db, voter_id: int, board_id: str, now: float) -> Tuple[bool, str]:
+    cutoff_7d = now - QUORUM_ACTIVITY_WINDOW_SEC
+    cutoff_14d = now - ALT_ACTIVITY_WINDOW_14D_SEC
+
+    async with db.execute(
+        """SELECT
+               SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END),
+               COUNT(*),
+               COUNT(DISTINCT CASE WHEN timestamp >= ? THEN date(timestamp, 'unixepoch') END),
+               COUNT(DISTINCT date(timestamp, 'unixepoch'))
+           FROM Posts
+           WHERE author_id = ? AND board_id = ? AND timestamp >= ? AND IFNULL(is_shadow, 0) = 0""",
+        (cutoff_7d, cutoff_7d, voter_id, board_id, cutoff_14d),
+    ) as cur:
+        row = await cur.fetchone()
+    cnt_7d = int(row[0] or 0) if row else 0
+    cnt_14d = int(row[1] or 0) if row else 0
+    days_7d = int(row[2] or 0) if row else 0
+    days_14d = int(row[3] or 0) if row else 0
+
+    if (cnt_7d >= MIN_POSTS_REQUIRED_FOR_QUORUM and days_7d >= MIN_DISTINCT_ACTIVE_DAYS) or (
+        cnt_14d >= ALT_ACTIVITY_POSTS_14D and days_14d >= MIN_DISTINCT_ACTIVE_DAYS
+    ):
+        return True, ""
+
+    # Small-board fallback: avoid locking out tiny boards with < 10 locally eligible users
+    async with db.execute(
+        """SELECT COUNT(*) FROM (
+               SELECT author_id FROM Posts
+               WHERE board_id = ? AND timestamp >= ? AND IFNULL(is_shadow, 0) = 0 AND author_id > 0
+               GROUP BY author_id
+               HAVING (
+                   (SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END) >= ? AND COUNT(DISTINCT CASE WHEN timestamp >= ? THEN date(timestamp, 'unixepoch') END) >= ?)
+                   OR (COUNT(*) >= ? AND COUNT(DISTINCT date(timestamp, 'unixepoch')) >= ?)
+               )
+           )""",
+        (
+            board_id,
+            cutoff_14d,
+            cutoff_7d,
+            MIN_POSTS_REQUIRED_FOR_QUORUM,
+            cutoff_7d,
+            MIN_DISTINCT_ACTIVE_DAYS,
+            ALT_ACTIVITY_POSTS_14D,
+            MIN_DISTINCT_ACTIVE_DAYS,
+        ),
+    ) as bcur:
+        brow = await bcur.fetchone()
+        eligible_on_board = int(brow[0] or 0) if brow else 0
+
+    if eligible_on_board < SMALL_BOARD_ELIGIBLE_THRESHOLD:
+        async with db.execute(
+            """SELECT
+                   SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END),
+                   COUNT(*),
+                   COUNT(DISTINCT CASE WHEN timestamp >= ? THEN date(timestamp, 'unixepoch') END),
+                   COUNT(DISTINCT date(timestamp, 'unixepoch'))
+               FROM Posts
+               WHERE author_id = ? AND timestamp >= ? AND IFNULL(is_shadow, 0) = 0""",
+            (cutoff_7d, cutoff_7d, voter_id, cutoff_14d),
+        ) as gcur:
+            grow = await gcur.fetchone()
+        g_cnt_7d = int(grow[0] or 0) if grow else 0
+        g_cnt_14d = int(grow[1] or 0) if grow else 0
+        g_days_7d = int(grow[2] or 0) if grow else 0
+        g_days_14d = int(grow[3] or 0) if grow else 0
+        if (g_cnt_7d >= MIN_POSTS_REQUIRED_FOR_QUORUM and g_days_7d >= MIN_DISTINCT_ACTIVE_DAYS) or (
+            g_cnt_14d >= ALT_ACTIVITY_POSTS_14D and g_days_14d >= MIN_DISTINCT_ACTIVE_DAYS
+        ):
+            return True, ""
+
+    if cnt_7d >= MIN_POSTS_REQUIRED_FOR_QUORUM and days_7d < MIN_DISTINCT_ACTIVE_DAYS:
+        return False, "❌ Нужна активность минимум в 3 разных дня (набивать посты за день-два не прокатит)."
+    if cnt_14d >= ALT_ACTIVITY_POSTS_14D and days_14d < MIN_DISTINCT_ACTIVE_DAYS:
+        return False, "❌ Нужна активность минимум в 3 разных дня (набивать посты за день-два не прокатит)."
+    return False, QUORUM_ELIGIBILITY_ERROR
 
 
 async def check_voter_eligibility(voter_id: int, board_id: str, db=None) -> Tuple[bool, str]:
     """
-    Ensures voter has >= 5 non-shadow posts on this board in the last 7 days.
-    On small boards where fewer than 10 users meet the local threshold, falls back
-    to global >= 5 non-shadow posts in the last 7 days across all boards.
+    Anti-alt eligibility for votemute:
+    - Not under admin-overturned (pardoned) strike ban
+    - Account age >= 7 days (Users.created_at when non-null/non-zero, else MIN(Posts.timestamp))
+    - >= 10 non-shadow posts in 7d (or >= 20 in 14d) spread across >= 3 distinct calendar days
+    - At least one non-shadow post older than 10 minutes
     Admins are exempt.
     """
     if not voter_id or voter_id <= 0:
         return False, "❌ Некорректный ID пользователя."
 
-    try:
-        from admin_manager import is_admin
-        if is_admin(voter_id):
-            return True, ""
-    except Exception:
-        pass
+    if _is_admin_safe(voter_id):
+        return True, ""
 
+    now = time.time()
     try:
         if db is None:
             db = await get_pool()
-        cutoff_ts = time.time() - QUORUM_ACTIVITY_WINDOW_SEC
-        async with db.execute(
-            """SELECT COUNT(*) FROM Posts
-               WHERE author_id = ? AND board_id = ? AND timestamp >= ? AND IFNULL(is_shadow, 0) = 0""",
-            (voter_id, board_id, cutoff_ts)
-        ) as cur:
-            row = await cur.fetchone()
-            count = int(row[0]) if row and row[0] is not None else 0
-            if count >= MIN_POSTS_REQUIRED_FOR_QUORUM:
-                return True, ""
 
-        # Small-board fallback: avoid mathematically locking out boards with < 10 eligible voters
-        async with db.execute(
-            """SELECT COUNT(*) FROM (
-                   SELECT author_id FROM Posts
-                   WHERE board_id = ? AND timestamp >= ? AND IFNULL(is_shadow, 0) = 0 AND author_id > 0
-                   GROUP BY author_id
-                   HAVING COUNT(*) >= ?
-               )""",
-            (board_id, cutoff_ts, MIN_POSTS_REQUIRED_FOR_QUORUM)
-        ) as bcur:
-            brow = await bcur.fetchone()
-            eligible_on_board = int(brow[0]) if brow and brow[0] is not None else 0
+        strike_ok, strike_msg = await _check_pardoned_strike_ban(db, voter_id, now)
+        if not strike_ok:
+            return False, strike_msg
 
-        if eligible_on_board < SMALL_BOARD_ELIGIBLE_THRESHOLD:
-            async with db.execute(
-                """SELECT COUNT(*) FROM Posts
-                   WHERE author_id = ? AND timestamp >= ? AND IFNULL(is_shadow, 0) = 0""",
-                (voter_id, cutoff_ts)
-            ) as gcur:
-                grow = await gcur.fetchone()
-                global_count = int(grow[0]) if grow and grow[0] is not None else 0
-                if global_count >= MIN_POSTS_REQUIRED_FOR_QUORUM:
-                    return True, ""
+        created_ts, oldest_post = await _get_account_created_and_oldest_post(db, voter_id)
+        if created_ts is None or (now - created_ts) < MIN_ACCOUNT_AGE_SEC:
+            return False, "❌ Аккаунт слишком свежий: участвовать в вотуме можно с возраста ≥ 7 дней."
 
-        return False, QUORUM_ELIGIBILITY_ERROR
+        if oldest_post is None or (now - oldest_post) <= MIN_FIRST_POST_AGE_BEFORE_VOTE_SEC:
+            return False, "⏳ Первый пост должен быть старше 10 минут — сразу после входа голосовать нельзя."
+
+        return await _check_board_or_global_activity(db, voter_id, board_id, now)
     except Exception as e:
         logger.error(f"Error checking voter eligibility for {voter_id} on /{board_id}/: {e}")
         return False, "❌ Ошибка проверки активности на борде."
@@ -723,11 +1157,20 @@ class VoteResult(tuple):
     """
     Subclass of 4-tuple (ok, message, current_yes_votes, is_executed)
     preserving 100% backward compatibility with all 4-tuple unpacking
-    while carrying the `is_new` flag for cmd_votemute deduplication.
+    while carrying `is_new` and `required_votes`.
     """
-    def __new__(cls, ok: bool, message: str, current_yes_votes: int, is_executed: bool, is_new: bool = False):
+    def __new__(
+        cls,
+        ok: bool,
+        message: str,
+        current_yes_votes: int,
+        is_executed: bool,
+        is_new: bool = False,
+        required_votes: int = VOTES_REQUIRED,
+    ):
         inst = super().__new__(cls, (ok, message, current_yes_votes, is_executed))
         inst.is_new = is_new
+        inst.required_votes = required_votes
         return inst
 
     @property
@@ -758,7 +1201,9 @@ async def start_or_add_vote(
 ) -> Tuple[bool, str, int, bool]:
     """
     Starts a new votemute session or casts/switches a vote in an existing one.
-    Guarantees atomic recording in SQLite and memory cache.
+    Guarantees atomic recording in SQLite and memory cache with dynamic quorum,
+    anti-alt, anti-brigade, anti-retaliation, referral cluster, clique dampening,
+    and synchronized burst protections.
     Returns: (ok: bool, message: str, current_yes_votes: int, is_executed: bool)
     """
     clean_expired_votemutes()
@@ -782,15 +1227,15 @@ async def start_or_add_vote(
     if bot and target_id == getattr(bot, "id", None):
         return False, "❌ Ты пытаешься замутить бота? У меня нет голосовых связок.", 0, False
 
-    # Check if target has victim immunity from recent votemute/partyvan
-    try:
-        from shared_state import get_partyvan_victim_immunity
-        victim_immunity = get_partyvan_victim_immunity(target_id)
-        if victim_immunity > time.time():
-            rem_min = max(1, int((victim_immunity - time.time() + 59) // 60))
-            return False, f"🛡 У этого анона временный иммунитет от травли и вотемута (осталось {rem_min} мин.)!", 0, False
-    except Exception:
-        pass
+    db = await get_pool()
+    await ensure_votemute_tables(db)
+
+    now = time.time()
+
+    # Check if target has victim immunity (persisted DB UserImmunity + in-memory partyvan)
+    victim_immunity = await _get_votemute_target_immunity_until(db, target_id)
+    if victim_immunity > now:
+        return False, f"🛡 У этого анона временный иммунитет от вотума (осталось {_format_remaining_ru(victim_immunity - now)})!", 0, False
 
     # Check if target is already serving an iron mute
     is_unbribable, remaining_sec = await check_user_unbribable_mute(target_id, board_id)
@@ -798,15 +1243,13 @@ async def start_or_add_vote(
         rem_min = max(1, (remaining_sec + 59) // 60)
         return False, f"⚠️ Этот анон уже отбывает Народный Мут! Осталось: {rem_min} мин.", VOTES_REQUIRED, True
 
-    db = await get_pool()
-    await ensure_votemute_tables(db)
+    voter_is_admin = _is_admin_safe(voter_id)
 
     if check_eligibility:
         is_eligible, elig_reason = await check_voter_eligibility(voter_id, board_id, db=db)
         if not is_eligible:
             return False, elig_reason, 0, False
 
-    now = time.time()
     is_new_session = False
     iron_mute_args = None
     vote_result: Optional[VoteResult] = None
@@ -817,7 +1260,7 @@ async def start_or_add_vote(
             primary_key = generate_votemute_key(target_id, post_num)
             row = None
             async with db.execute(
-                """SELECT vote_id, board_id, target_id, post_num, initiator_id, created_at, expires_at, status, yes_votes, no_votes, required_votes, broadcast_msgs
+                """SELECT vote_id, board_id, target_id, post_num, initiator_id, created_at, expires_at, status, yes_votes, no_votes, required_votes, card_chat_id, card_message_id, broadcast_msgs
                    FROM Votemutes
                    WHERE vote_id = ? OR (board_id = ? AND target_id = ? AND status = 'active')
                    ORDER BY created_at DESC LIMIT 1""",
@@ -832,15 +1275,20 @@ async def start_or_add_vote(
                 created_at = row[5]
                 expires_at = row[6]
                 status = row[7]
-                yes_votes = row[8]
-                no_votes = row[9]
-                required_votes = row[10]
+                yes_votes = int(row[8] or 0)
+                no_votes = int(row[9] or 0)
+                required_votes = max(1, int(row[10] or VOTES_REQUIRED))
+                card_chat_id = row[11]
+                card_message_id = row[12]
 
                 if status == 'executed':
-                    return VoteResult(False, "⚖️ Приговор по этому посту уже вынесен и приведен в исполнение!", yes_votes, True, is_new=False)
+                    return VoteResult(False, "⚖️ Приговор по этому посту уже вынесен и приведен в исполнение!", yes_votes, True, is_new=False, required_votes=required_votes)
 
                 if status == 'rejected':
-                    return VoteResult(False, "🕊️ Этот анон уже оправдан народом борды!", yes_votes, False, is_new=False)
+                    return VoteResult(False, "🕊️ Этот анон уже оправдан народом борды!", yes_votes, False, is_new=False, required_votes=required_votes)
+
+                if status == 'pardoned':
+                    return VoteResult(False, "🛡 Этот вотум был отменен администрацией.", yes_votes, False, is_new=False, required_votes=required_votes)
 
                 if now > expires_at or status == 'expired':
                     await db.execute("UPDATE Votemutes SET status = 'expired' WHERE vote_id = ?", (vote_id,))
@@ -848,9 +1296,154 @@ async def start_or_add_vote(
                         if primary_key in active_votemutes:
                             active_votemutes[primary_key]["status"] = "expired"
                             active_votemutes[primary_key]["expired"] = True
-                        return VoteResult(False, "⏳ Срок действия этого голосования истек. Кворум не набран.", yes_votes, False, is_new=False)
-                    # Old session for different post expired -> allow fresh session on new post to start cleanly
+                        return VoteResult(False, "⏳ Срок действия этого голосования истек. Кворум не набран.", yes_votes, False, is_new=False, required_votes=required_votes)
                     row = None
+
+            # Inspect previous vote in existing session BEFORE cooldown checks
+            prev_vote_row = None
+            if row:
+                async with db.execute(
+                    "SELECT vote_type FROM VotemuteVotes WHERE vote_id = ? AND voter_id = ?",
+                    (vote_id, voter_id)
+                ) as vcur:
+                    prev_vote_row = await vcur.fetchone()
+                if prev_vote_row and prev_vote_row[0] == vote_type:
+                    return VoteResult(
+                        False,
+                        f"⚠️ Ты уже отдал свой голос! Текущий сбор: [{yes_votes}/{required_votes}]",
+                        yes_votes,
+                        False,
+                        is_new=False,
+                        required_votes=required_votes,
+                    )
+
+            # Anti-brigade / anti-retaliation / cooldown checks (for non-admin voters)
+            if not voter_is_admin:
+                if not row or vote_type == "yes":
+                    strike_ok, strike_msg = await _check_pardoned_strike_ban(db, voter_id, now)
+                    if not strike_ok:
+                        return VoteResult(False, strike_msg, 0, False, is_new=False)
+
+                    retal_ok, retal_msg = await _check_anti_retaliation(db, board_id, voter_id, target_id, now)
+                    if not retal_ok:
+                        return VoteResult(False, retal_msg, 0, False, is_new=False)
+
+                if not row:
+                    # Starting a NEW votemute: enforce board cooldown + per-initiator cooldowns
+                    board_cd_rem = await _get_board_execution_cooldown_remaining(db, board_id, now)
+                    if board_cd_rem > 0:
+                        return VoteResult(
+                            False,
+                            f"⏳ На доске кулдаун после прошлого вотума: подожди {_format_remaining_ru(board_cd_rem)}.",
+                            0,
+                            False,
+                            is_new=False,
+                        )
+                    async with db.execute(
+                        "SELECT MAX(created_at), SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) FROM Votemutes WHERE initiator_id = ?",
+                        (now - 86400.0, voter_id),
+                    ) as icur:
+                        irow = await icur.fetchone()
+                    last_init = float(irow[0]) if (irow and irow[0] is not None) else 0.0
+                    init_24h = int(irow[1] or 0) if irow else 0
+                    if last_init > 0 and (now - last_init) < INITIATOR_COOLDOWN_SEC:
+                        rem = INITIATOR_COOLDOWN_SEC - (now - last_init)
+                        return VoteResult(False, f"⏳ Кулдаун запуска вотума: подожди ещё {_format_remaining_ru(rem)}.", 0, False, is_new=False)
+                    if init_24h >= INITIATOR_MAX_24H:
+                        return VoteResult(False, f"⏳ Лимит: не больше {INITIATOR_MAX_24H} новых вотумов за 24 часа.", 0, False, is_new=False)
+
+                if vote_type == "yes":
+                    cur_vote_id = vote_id if row else primary_key
+                    # Per-(voter, target) 24h repeat YES block on other sessions
+                    async with db.execute(
+                        """SELECT MAX(vv.voted_at)
+                           FROM VotemuteVotes vv
+                           JOIN Votemutes v ON v.vote_id = vv.vote_id
+                           WHERE vv.voter_id = ? AND vv.vote_type = 'yes'
+                             AND v.target_id = ? AND v.vote_id != ? AND vv.voted_at >= ?""",
+                        (voter_id, target_id, cur_vote_id, now - VOTER_TARGET_COOLDOWN_SEC),
+                    ) as vtcur:
+                        vtrow = await vtcur.fetchone()
+                    if vtrow and vtrow[0] is not None:
+                        rem = VOTER_TARGET_COOLDOWN_SEC - (now - float(vtrow[0]))
+                        return VoteResult(
+                            False,
+                            f"⏳ Против этого анона ты уже голосовал «ЗА» за последние 24ч (ещё {_format_remaining_ru(rem)}).",
+                            0,
+                            False,
+                            is_new=False,
+                        )
+
+                    # Per-voter YES cooldown (15m on different targets) + 24h YES cap (4)
+                    async with db.execute(
+                        """SELECT MAX(vv.voted_at)
+                           FROM VotemuteVotes vv
+                           JOIN Votemutes v ON v.vote_id = vv.vote_id
+                           WHERE vv.voter_id = ? AND vv.vote_type = 'yes'
+                             AND v.target_id != ? AND vv.voted_at >= ?""",
+                        (voter_id, target_id, now - VOTER_YES_COOLDOWN_SEC),
+                    ) as vcdcur:
+                        vcdrow = await vcdcur.fetchone()
+                    if vcdrow and vcdrow[0] is not None:
+                        rem = VOTER_YES_COOLDOWN_SEC - (now - float(vcdrow[0]))
+                        return VoteResult(
+                            False,
+                            f"⏳ Кулдаун на «ЗА» по другим целям: подожди ещё {_format_remaining_ru(rem)}.",
+                            0,
+                            False,
+                            is_new=False,
+                        )
+
+                    async with db.execute(
+                        "SELECT COUNT(*) FROM VotemuteVotes WHERE voter_id = ? AND vote_type = 'yes' AND voted_at >= ?",
+                        (voter_id, now - 86400.0),
+                    ) as capcur:
+                        caprow = await capcur.fetchone()
+                    yes_24h = int(caprow[0] or 0) if caprow else 0
+                    if yes_24h >= VOTER_YES_MAX_24H:
+                        return VoteResult(
+                            False,
+                            f"⏳ Лимит: не больше {VOTER_YES_MAX_24H} голосов «ЗА» за 24 часа.",
+                            0,
+                            False,
+                            is_new=False,
+                        )
+
+                    # Referral cluster limit: max 1 counted YES vote per referral cluster in same session
+                    if row:
+                        cluster_peers: List[int] = [initiator_id] if initiator_id and initiator_id != voter_id else []
+                        async with db.execute(
+                            "SELECT voter_id FROM VotemuteVotes WHERE vote_id = ? AND vote_type = 'yes' AND voter_id != ?",
+                            (vote_id, voter_id),
+                        ) as ycur:
+                            for yrow in await ycur.fetchall():
+                                if yrow and yrow[0]:
+                                    cluster_peers.append(int(yrow[0]))
+                        if await _has_referral_cluster_conflict(db, voter_id, cluster_peers):
+                            return VoteResult(
+                                False,
+                                "⚠️ Один голос на реферальную связку — ваш кластер уже голосовал «ЗА» здесь.",
+                                yes_votes,
+                                False,
+                                is_new=False,
+                                required_votes=required_votes,
+                            )
+
+                    # Board execution cooldown check before a vote triggers execution
+                    if row:
+                        projected_yes = yes_votes + 1
+                        projected_no = max(0, no_votes - 1) if (prev_vote_row and prev_vote_row[0] == "no") else no_votes
+                        if projected_yes >= required_votes and (projected_yes - projected_no) >= math.ceil(required_votes * NET_MARGIN_RATIO):
+                            board_cd_rem = await _get_board_execution_cooldown_remaining(db, board_id, now)
+                            if board_cd_rem > 0:
+                                return VoteResult(
+                                    False,
+                                    f"⏳ На доске кулдаун после прошлого вотума: подожди {_format_remaining_ru(board_cd_rem)}.",
+                                    yes_votes,
+                                    False,
+                                    is_new=False,
+                                    required_votes=required_votes,
+                                )
 
             if not row:
                 if voter_id == target_id:
@@ -863,7 +1456,9 @@ async def start_or_add_vote(
                 expires_at = now + VOTE_WINDOW_SEC
                 yes_votes = 0
                 no_votes = 0
-                required_votes = VOTES_REQUIRED
+                required_votes = await compute_dynamic_quorum(db, board_id, now=now)
+                card_chat_id = None
+                card_message_id = None
                 status = 'active'
                 await db.execute(
                     """INSERT INTO Votemutes (vote_id, board_id, target_id, post_num, initiator_id, created_at, expires_at, status, yes_votes, no_votes, required_votes, broadcast_msgs)
@@ -879,25 +1474,15 @@ async def start_or_add_vote(
                            yes_votes = 0,
                            no_votes = 0,
                            required_votes = excluded.required_votes,
+                           card_chat_id = NULL,
+                           card_message_id = NULL,
                            broadcast_msgs = '[]'""",
                     (vote_id, board_id, target_id, post_num, initiator_id, created_at, expires_at, required_votes)
                 )
                 await db.execute("DELETE FROM VotemuteVotes WHERE vote_id = ?", (vote_id,))
 
-            # Check previous vote by voter in this session
-            prev_vote_row = None
-            async with db.execute(
-                "SELECT vote_type FROM VotemuteVotes WHERE vote_id = ? AND voter_id = ?",
-                (vote_id, voter_id)
-            ) as vcur:
-                prev_vote_row = await vcur.fetchone()
-
             if prev_vote_row:
                 prev_vote = prev_vote_row[0]
-                if prev_vote == vote_type:
-                    return VoteResult(False, f"⚠️ Ты уже отдал свой голос! Текущий сбор: [{yes_votes}/{VOTES_REQUIRED}]", yes_votes, False, is_new=False)
-
-                # Vote switch!
                 if prev_vote == "yes" and vote_type == "no":
                     yes_votes = max(0, yes_votes - 1)
                     no_votes += 1
@@ -913,13 +1498,7 @@ async def start_or_add_vote(
                     "UPDATE Votemutes SET yes_votes = ?, no_votes = ? WHERE vote_id = ?",
                     (yes_votes, no_votes, vote_id)
                 )
-                resp_msg = (
-                    f"🔄 Твой голос изменен на ПРОТИВ! [🔨 {yes_votes}/{VOTES_REQUIRED} | 🕊️ {no_votes}]"
-                    if vote_type == "no" else
-                    f"🔄 Твой голос изменен на ЗА! [🔨 {yes_votes}/{VOTES_REQUIRED} | 🕊️ {no_votes}]"
-                )
             else:
-                # First vote by voter
                 if vote_type == "yes":
                     yes_votes += 1
                 else:
@@ -937,34 +1516,139 @@ async def start_or_add_vote(
                     "UPDATE Votemutes SET yes_votes = ?, no_votes = ? WHERE vote_id = ?",
                     (yes_votes, no_votes, vote_id)
                 )
-                resp_msg = f"⚖️ Твой голос учтен! Собрано: [{yes_votes}/{VOTES_REQUIRED}]"
 
             # Sync in-memory cache
             vm_mem = active_votemutes.get(vote_id)
-            if not vm_mem:
+            if not vm_mem or is_new_session:
+                prior_clique: set[int] = set()
+                if not is_new_session and initiator_id:
+                    try:
+                        async with db.execute(
+                            "SELECT voter_id FROM VotemuteVotes WHERE vote_id = ? AND vote_type = 'yes' AND voter_id != ? AND voter_id != ?",
+                            (vote_id, initiator_id, voter_id),
+                        ) as pcur:
+                            for prow in await pcur.fetchall():
+                                pv = int(prow[0])
+                                if await _count_shared_yes_targets(db, initiator_id, pv, now - COVOTE_LOOKBACK_SEC, vote_id) >= COVOTE_CLIQUE_THRESHOLD:
+                                    prior_clique.add(pv)
+                    except Exception:
+                        pass
                 vm_mem = {
                     "key": vote_id,
                     "vote_id": vote_id,
                     "board_id": board_id,
                     "target_id": target_id,
                     "post_num": session_post_num,
+                    "initiator_id": initiator_id,
                     "created_ts": created_at,
+                    "expires_at": expires_at,
+                    "status": "active",
+                    "required_votes": required_votes,
+                    "card_chat_id": card_chat_id,
+                    "card_message_id": card_message_id,
                     "voters": set(),
                     "executed": False,
                     "rejected": False,
+                    "expired": False,
+                    "pardoned": False,
+                    "clique_bumped_voters": prior_clique,
+                    "burst_bumped": False,
                     "broadcast_msgs": []
                 }
                 active_votemutes[vote_id] = vm_mem
 
+            # Repeat co-voter clique dampening & synchronized burst protection on YES votes
+            req_bumped = False
+            if vote_type == "yes" and not is_new_session:
+                clique_bumped = vm_mem.setdefault("clique_bumped_voters", set())
+                if (
+                    initiator_id
+                    and voter_id != initiator_id
+                    and voter_id not in clique_bumped
+                    and len(clique_bumped) < COVOTE_MAX_BUMP
+                ):
+                    shared_targets = await _count_shared_yes_targets(
+                        db, initiator_id, voter_id, now - COVOTE_LOOKBACK_SEC, vote_id
+                    )
+                    if shared_targets >= COVOTE_CLIQUE_THRESHOLD:
+                        clique_bumped.add(voter_id)
+                        required_votes += 1
+                        req_bumped = True
+                        logger.info(
+                            "[votemute] Clique dampening on %s: initiator=%s voter=%s shared_targets=%d -> required_votes=%d",
+                            vote_id, initiator_id, voter_id, shared_targets, required_votes,
+                        )
+
+                if not vm_mem.get("burst_bumped"):
+                    burst_cutoff = now - BURST_WINDOW_SEC
+                    try:
+                        async with db.execute(
+                            "SELECT voter_id FROM VotemuteVotes WHERE vote_id = ? AND vote_type = 'yes' AND voted_at >= ?",
+                            (vote_id, burst_cutoff),
+                        ) as bcur:
+                            burst_voters = [int(r[0]) for r in await bcur.fetchall() if r and r[0]]
+                    except Exception:
+                        burst_voters = []
+                    if len(burst_voters) >= BURST_YES_COUNT:
+                        risky_voters: List[int] = []
+                        covote_since = now - COVOTE_LOOKBACK_SEC
+                        for bv in burst_voters:
+                            bv_created, _ = await _get_account_created_and_oldest_post(db, bv)
+                            is_young = bv_created is None or (now - bv_created) < BURST_NEW_ACCOUNT_AGE_SEC
+                            has_covote = False
+                            if not is_young:
+                                if initiator_id and bv != initiator_id:
+                                    if await _count_shared_yes_targets(db, initiator_id, bv, covote_since, vote_id) >= 1:
+                                        has_covote = True
+                                if not has_covote:
+                                    for other in burst_voters:
+                                        if other != bv and await _count_shared_yes_targets(db, bv, other, covote_since, vote_id) >= 1:
+                                            has_covote = True
+                                            break
+                            if is_young or has_covote:
+                                risky_voters.append(bv)
+                        if len(risky_voters) >= BURST_YES_COUNT:
+                            vm_mem["burst_bumped"] = True
+                            required_votes += BURST_QUORUM_BUMP
+                            req_bumped = True
+                            logger.warning(
+                                "[votemute] Burst protection on %s: %d risky YES votes in %.0fs -> required_votes=%d",
+                                vote_id, len(risky_voters), BURST_WINDOW_SEC, required_votes,
+                            )
+
+                if req_bumped:
+                    await db.execute(
+                        "UPDATE Votemutes SET required_votes = ? WHERE vote_id = ?",
+                        (required_votes, vote_id),
+                    )
+
             vm_mem["yes_votes"] = yes_votes
             vm_mem["no_votes"] = no_votes
+            vm_mem["required_votes"] = required_votes
             vm_mem["voters"].add(voter_id)
 
-            # Check Quorum
-            if yes_votes >= VOTES_REQUIRED and not vm_mem.get("executed"):
+            if prev_vote_row:
+                resp_msg = (
+                    f"🔄 Твой голос изменен на ПРОТИВ! [🔨 {yes_votes}/{required_votes} | 🕊️ {no_votes}]"
+                    if vote_type == "no" else
+                    f"🔄 Твой голос изменен на ЗА! [🔨 {yes_votes}/{required_votes} | 🕊️ {no_votes}]"
+                )
+            else:
+                resp_msg = f"⚖️ Твой голос учтен! Собрано: [{yes_votes}/{required_votes}]"
+            if req_bumped:
+                resp_msg += f" (порог повышен до {required_votes})"
+
+            # Check Quorum with net margin requirement
+            net_margin_req = math.ceil(required_votes * NET_MARGIN_RATIO)
+            if (
+                yes_votes >= required_votes
+                and (yes_votes - no_votes) >= net_margin_req
+                and not vm_mem.get("executed")
+            ):
                 vm_mem["executed"] = True
+                vm_mem["status"] = "executed"
                 await db.execute("UPDATE Votemutes SET status = 'executed' WHERE vote_id = ?", (vote_id,))
-                iron_mute_args = (board_id, target_id, session_post_num, bot)
+                iron_mute_args = (board_id, target_id, session_post_num, bot, yes_votes, required_votes)
                 try:
                     from common.board_lore import record_lore_event
                     record_lore_event(
@@ -976,9 +1660,17 @@ async def start_or_add_vote(
                     )
                 except Exception:
                     pass
-                vote_result = VoteResult(True, "⚖️ ГОЛОС ПРИНЯТ! ПОРОГ ДОСТИГНУТ: ШИЗ ОТПРАВЛЯЕТСЯ В ЖЕЛЕЗНЫЙ МУТ НА 30 МИНУТ!", yes_votes, True, is_new=is_new_session)
-            elif no_votes >= VOTES_REQUIRED and not vm_mem.get("rejected"):
+                vote_result = VoteResult(
+                    True,
+                    "⚖️ ГОЛОС ПРИНЯТ! ПОРОГ ДОСТИГНУТ: ШИЗ ОТПРАВЛЯЕТСЯ В ЖЕЛЕЗНЫЙ МУТ НА 30 МИНУТ!",
+                    yes_votes,
+                    True,
+                    is_new=is_new_session,
+                    required_votes=required_votes,
+                )
+            elif no_votes >= required_votes and not vm_mem.get("rejected"):
                 vm_mem["rejected"] = True
+                vm_mem["status"] = "rejected"
                 await db.execute("UPDATE Votemutes SET status = 'rejected' WHERE vote_id = ?", (vote_id,))
                 try:
                     from common.board_lore import record_lore_event
@@ -991,9 +1683,23 @@ async def start_or_add_vote(
                     )
                 except Exception:
                     pass
-                vote_result = VoteResult(True, "🕊️ ГОЛОС ПРИНЯТ! АНОН ОПРАВДАН НАРОДОМ: ДЕЛО ЗАКРЫТО!", yes_votes, False, is_new=is_new_session)
+                vote_result = VoteResult(
+                    True,
+                    "🕊️ ГОЛОС ПРИНЯТ! АНОН ОПРАВДАН НАРОДОМ: ДЕЛО ЗАКРЫТО!",
+                    yes_votes,
+                    False,
+                    is_new=is_new_session,
+                    required_votes=required_votes,
+                )
             else:
-                vote_result = VoteResult(True, resp_msg, yes_votes, False, is_new=is_new_session)
+                vote_result = VoteResult(
+                    True,
+                    resp_msg,
+                    yes_votes,
+                    False,
+                    is_new=is_new_session,
+                    required_votes=required_votes,
+                )
 
     if iron_mute_args is not None:
         spawn_task(_apply_unbribable_iron_mute(*iron_mute_args))
@@ -1001,25 +1707,33 @@ async def start_or_add_vote(
     return vote_result
 
 
-async def _apply_unbribable_iron_mute(board_id: str, target_id: int, post_num: int, bot=None):
+async def _apply_unbribable_iron_mute(
+    board_id: str,
+    target_id: int,
+    post_num: int,
+    bot=None,
+    yes_votes: Optional[int] = None,
+    required_votes: Optional[int] = None,
+):
     """Applies the unbribable 30-minute iron folk mute in DB, in-memory state, and broadcasts verdict."""
     now = int(time.time())
     mute_until = now + MUTE_DURATION_SEC
+    eff_req = max(1, int(required_votes if required_votes is not None else VOTES_REQUIRED))
+    eff_yes = int(yes_votes if yes_votes is not None else eff_req)
+    immunity_until = float(now) + TARGET_IMMUNITY_EXECUTED_SEC
 
-    # 1. Update SQLite database
+    # 1. Update SQLite database (NEVER pollute Users.cursed_until — that is strictly for /curse!)
     db = await get_pool()
     try:
         async with db_transaction(db):
             async with db.execute(
-                "SELECT cursed_until, active_items FROM Users WHERE user_id = ? AND board_id = ?",
+                "SELECT active_items FROM Users WHERE user_id = ? AND board_id = ?",
                 (target_id, board_id)
             ) as cur:
                 row = await cur.fetchone()
 
             if row:
-                current_cursed = row[0] or 0
-                new_cursed = max(current_cursed, mute_until)
-                raw_items = row[1]
+                raw_items = row[0]
                 items_dict = {}
                 if raw_items:
                     try:
@@ -1028,17 +1742,16 @@ async def _apply_unbribable_iron_mute(board_id: str, target_id: int, post_num: i
                         items_dict = {}
                 items_dict[UNBRIBABLE_FLAG_KEY] = mute_until
                 await db.execute(
-                    "UPDATE Users SET cursed_until = ?, active_items = ? WHERE user_id = ? AND board_id = ?",
-                    (new_cursed, json.dumps(items_dict), target_id, board_id)
+                    "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                    (json.dumps(items_dict), target_id, board_id)
                 )
             else:
                 items_dict = {UNBRIBABLE_FLAG_KEY: mute_until}
                 await db.execute(
-                    """INSERT INTO Users (user_id, board_id, cursed_until, active_items) VALUES (?, ?, ?, ?)
+                    """INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?)
                        ON CONFLICT(user_id, board_id) DO UPDATE SET
-                           cursed_until = excluded.cursed_until,
                            active_items = excluded.active_items""",
-                    (target_id, board_id, mute_until, json.dumps(items_dict))
+                    (target_id, board_id, json.dumps(items_dict))
                 )
 
             # Insert / update Mutes table
@@ -1050,6 +1763,13 @@ async def _apply_unbribable_iron_mute(board_id: str, target_id: int, post_num: i
                 "INSERT INTO Mutes (user_id, board_id, mute_type, expires_at) VALUES (?, ?, 'mute', ?)",
                 (target_id, board_id, float(mute_until))
             )
+
+            # Persist 6h post-votemute immunity in UserImmunity
+            try:
+                from common.database import record_user_immunity
+                await record_user_immunity(db, target_id, IMMUNITY_TYPE_VOTEMUTE, immunity_until)
+            except Exception as imm_err:
+                logger.debug(f"Error persisting votemute immunity for {target_id}: {imm_err}")
     except Exception as e:
         logger.error(f"Error persisting unbribable mute for user {target_id}: {e}", exc_info=True)
 
@@ -1065,7 +1785,10 @@ async def _apply_unbribable_iron_mute(board_id: str, target_id: int, post_num: i
     # 3. Publish public verdict across the board
     target_anon = f"#{post_num}"
     announcement = random.choice(VOTEMUTE_ANNOUNCEMENTS).format(
-        post_num=post_num, target_anon=target_anon
+        post_num=post_num,
+        target_anon=target_anon,
+        yes_votes=eff_yes,
+        votes_req=eff_req,
     )
 
     if bot:
@@ -1077,7 +1800,7 @@ async def _apply_unbribable_iron_mute(board_id: str, target_id: int, post_num: i
         from extreme_defense_engine import send_auto_snitch_alert
         spawn_task(log_global_event(
             'bot',
-            f"🗳️ VOTEMUTE: Народный мут 30 мин юзера {target_id} на /{board_id}/ (пост #{post_num})"
+            f"🗳️ VOTEMUTE: Народный мут 30 мин юзера {target_id} на /{board_id}/ (пост #{post_num}, {eff_yes}/{eff_req})"
         ))
         if bot:
             spawn_task(send_auto_snitch_alert(
@@ -1085,19 +1808,12 @@ async def _apply_unbribable_iron_mute(board_id: str, target_id: int, post_num: i
                 user_id=target_id,
                 board_id=board_id,
                 post_num=post_num,
-                reason=f"Народный вотемут (кворум {VOTES_REQUIRED}/{VOTES_REQUIRED} голосов)",
+                reason=f"Народный вотемут (кворум {eff_yes}/{eff_req} голосов)",
                 details=f"Автор поста #{post_num} получил 30-минутный народный мут.",
                 extra_info="Вы можете отменить вотемут одной кнопкой [🔓 Ошибка! Размутить] или ужесточить наказание."
             ))
     except Exception as vm_alert_err:
         logger.warning(f"Failed to log/alert votemute: {vm_alert_err}")
-
-    # 5. Grant 1-hour victim immunity after votemute to prevent repeated harassment
-    try:
-        from shared_state import set_partyvan_victim_immunity
-        set_partyvan_victim_immunity(target_id, now + 3600)
-    except Exception as imm_err:
-        logger.error(f"Error setting victim immunity for user {target_id}: {imm_err}")
 
 
 # ============================================================================
@@ -1257,7 +1973,7 @@ async def cmd_votemute(message: types.Message, board_id: Optional[str] = None):
             "⚠️ <b>Как использовать Народный Вотум (/votemute, /voteban):</b>\n\n"
             "1. Ответь командой <code>/votemute</code> на пост нарушителя (реплаем).\n"
             "2. Или напиши <code>/votemute &lt;номер_поста&gt;</code>.\n\n"
-            f"⚖️ При сборе <b>{VOTES_REQUIRED} голосов анонов за 10 минут</b> нарушитель отправляется в <b>ЖЕЛЕЗНЫЙ МУТ на 30 минут</b> "
+            f"⚖️ При сборе <b>динамического кворума (от {VOTES_REQUIRED} до {DYNAMIC_QUORUM_MAX} голосов анонов за 10 минут)</b> нарушитель отправляется в <b>ЖЕЛЕЗНЫЙ МУТ на 30 минут</b> "
             "(не продается за взятки в /shop!).",
             parse_mode="HTML"
         )
@@ -1296,25 +2012,28 @@ async def cmd_votemute(message: types.Message, board_id: Optional[str] = None):
         existing_vm = await get_active_votemute_for_target(board_id, target_id, db=db)
         if existing_vm:
             active_post = existing_vm.get("post_num", post_num)
-            fake_votes = min(VOTES_REQUIRED - 1, max(1, int(existing_vm.get("yes_votes", 1)) + 1))
+            fake_req = max(1, int(existing_vm.get("required_votes", VOTES_REQUIRED) or VOTES_REQUIRED))
+            fake_votes = min(fake_req - 1, max(1, int(existing_vm.get("yes_votes", 1)) + 1))
             fake_text = (
                 f"⚖️ <b>Голосование по посту <code>#{active_post}</code> уже активно!</b>\n"
                 f"━━━━━━━━━━━━━━━━━━\n"
-                f"📊 <b>Текущий сбор:</b> 🔨 <b>{fake_votes}/{VOTES_REQUIRED}</b>\n"
+                f"📊 <b>Текущий сбор:</b> 🔨 <b>{fake_votes}/{fake_req}</b>\n"
                 f"━━━━━━━━━━━━━━━━━━\n"
                 f"✅ <b>Твой голос 'ЗА' добавлен в активный вотум!</b>"
             )
             fake_kb = None
         else:
+            fake_req = await compute_dynamic_quorum(db, board_id)
             fake_text = get_votemute_card_text(
                 post_num=post_num,
                 target_id=target_id,
                 votes_count=1,
                 created_ts=time.time(),
                 is_executed=False,
-                no_votes=0
+                no_votes=0,
+                required_votes=fake_req,
             )
-            fake_kb = get_votemute_keyboard(target_id, post_num, 1, False, no_votes=0)
+            fake_kb = get_votemute_keyboard(target_id, post_num, 1, False, no_votes=0, required_votes=fake_req)
 
         if is_group_chat:
             try:
@@ -1344,20 +2063,15 @@ async def cmd_votemute(message: types.Message, board_id: Optional[str] = None):
         await message.answer(elig_reason, parse_mode="HTML")
         return
 
-    # Check if target has victim immunity
-    try:
-        from shared_state import get_partyvan_victim_immunity
-        victim_immunity = get_partyvan_victim_immunity(target_id)
-        if victim_immunity > time.time():
-            rem_min = max(1, int((victim_immunity - time.time() + 59) // 60))
-            await message.answer(
-                f"🛡 <b>Автор поста <code>#{post_num}</code> имеет временный иммунитет от травли и вотемута!</b>\n"
-                f"Осталось действия иммунитета: ~<b>{rem_min} мин.</b>",
-                parse_mode="HTML"
-            )
-            return
-    except Exception:
-        pass
+    # Check if target has victim immunity (persisted DB UserImmunity + in-memory partyvan)
+    victim_immunity = await _get_votemute_target_immunity_until(db, target_id)
+    if victim_immunity > time.time():
+        await message.answer(
+            f"🛡 <b>Автор поста <code>#{post_num}</code> имеет временный иммунитет от травли и вотемута!</b>\n"
+            f"Осталось действия иммунитета: ~<b>{_format_remaining_ru(victim_immunity - time.time())}</b>",
+            parse_mode="HTML"
+        )
+        return
 
     # Check if already in unbribable mute
     is_unbribable, remaining_sec = await check_user_unbribable_mute(target_id, board_id)
@@ -1377,7 +2091,7 @@ async def cmd_votemute(message: types.Message, board_id: Optional[str] = None):
     if existing_vm:
         # Cast voter's vote in existing active session without spawning duplicate cards
         active_post = existing_vm.get("post_num", post_num)
-        ok, msg, current_votes, is_executed = await start_or_add_vote(
+        vote_res = await start_or_add_vote(
             board_id=board_id,
             target_id=target_id,
             post_num=active_post,
@@ -1385,6 +2099,8 @@ async def cmd_votemute(message: types.Message, board_id: Optional[str] = None):
             bot=message.bot,
             vote_type="yes"
         )
+        ok, msg, current_votes, is_executed = vote_res
+        req_votes = max(1, int(getattr(vote_res, "required_votes", existing_vm.get("required_votes", VOTES_REQUIRED)) or VOTES_REQUIRED))
         if ok:
             status_note = "✅ <b>Твой голос 'ЗА' добавлен в активный вотум!</b>"
         else:
@@ -1394,7 +2110,7 @@ async def cmd_votemute(message: types.Message, board_id: Optional[str] = None):
         await message.answer(
             f"⚖️ <b>Голосование по посту <code>#{active_post}</code> уже активно!</b>\n"
             f"━━━━━━━━━━━━━━━━━━\n"
-            f"📊 <b>Текущий сбор:</b> 🔨 <b>{current_votes}/{VOTES_REQUIRED}</b>\n"
+            f"📊 <b>Текущий сбор:</b> 🔨 <b>{current_votes}/{req_votes}</b>\n"
             f"━━━━━━━━━━━━━━━━━━\n"
             f"{status_note}",
             parse_mode="HTML",
@@ -1417,6 +2133,12 @@ async def cmd_votemute(message: types.Message, board_id: Optional[str] = None):
         vote_type="yes"
     )
     ok, msg, current_votes, is_executed = vote_res
+    req_votes = max(1, int(getattr(vote_res, "required_votes", VOTES_REQUIRED) or VOTES_REQUIRED))
+
+    if not ok:
+        target_reply_id = message.reply_to_message.message_id if message.reply_to_message else None
+        await message.answer(html.escape(str(msg)), parse_mode="HTML", reply_to_message_id=target_reply_id)
+        return
 
     # Concurrency guard: if another concurrent /votemute just created this session,
     # do NOT spawn a duplicate card or duplicate broadcast!
@@ -1426,7 +2148,7 @@ async def cmd_votemute(message: types.Message, board_id: Optional[str] = None):
         await message.answer(
             f"⚖️ <b>Голосование по посту <code>#{post_num}</code> уже активно!</b>\n"
             f"━━━━━━━━━━━━━━━━━━\n"
-            f"📊 <b>Текущий сбор:</b> 🔨 <b>{current_votes}/{VOTES_REQUIRED}</b>\n"
+            f"📊 <b>Текущий сбор:</b> 🔨 <b>{current_votes}/{req_votes}</b>\n"
             f"━━━━━━━━━━━━━━━━━━\n"
             f"{status_note}",
             parse_mode="HTML",
@@ -1444,9 +2166,10 @@ async def cmd_votemute(message: types.Message, board_id: Optional[str] = None):
         votes_count=current_votes,
         created_ts=time.time(),
         is_executed=is_executed,
-        no_votes=0
+        no_votes=0,
+        required_votes=req_votes,
     )
-    keyboard = get_votemute_keyboard(target_id, post_num, current_votes, is_executed, no_votes=0)
+    keyboard = get_votemute_keyboard(target_id, post_num, current_votes, is_executed, no_votes=0, required_votes=req_votes)
 
     # Determine post message_id to send the votemute card strictly as a reply
     target_reply_id = None
@@ -1521,6 +2244,8 @@ async def cmd_votemute(message: types.Message, board_id: Optional[str] = None):
         async with votemute_lock:
             vm_rec = active_votemutes.get(vm_key)
             if vm_rec:
+                vm_rec["card_chat_id"] = sent.chat.id
+                vm_rec["card_message_id"] = sent.message_id
                 b_msgs = vm_rec.setdefault("broadcast_msgs", [])
                 b_pair = (sent.chat.id, sent.message_id)
                 if b_pair not in b_msgs:
@@ -1608,7 +2333,7 @@ async def cmd_votemute(message: types.Message, board_id: Optional[str] = None):
                         post_num=post_num,
                         target_anon_id=get_anon_id(target_id),
                         votes_count=current_votes,
-                        votes_req=VOTES_REQUIRED,
+                        votes_req=req_votes,
                         exclude_uid=voter_id,
                         user_ids=recipients,
                         reply_markup=keyboard,
@@ -1636,7 +2361,7 @@ async def cmd_votemute(message: types.Message, board_id: Optional[str] = None):
         spawn_task(_do_votemute_broadcast())
 
 
-async def _edit_single_votemute_card(bot, chat_id: int, msg_id: int, new_text: str, new_kb: InlineKeyboardMarkup) -> None:
+async def _edit_single_votemute_card(bot, chat_id: int, msg_id: int, new_text: str, new_kb: Optional[InlineKeyboardMarkup]) -> None:
     """Edits a single votemute card (caption or text) with 1 retry on TelegramRetryAfter."""
     for attempt in (0, 1):
         try:
@@ -1681,20 +2406,30 @@ async def _edit_single_votemute_card(bot, chat_id: int, msg_id: int, new_text: s
 
 
 async def _sync_all_votemute_cards(bot, vm_key: str, target_id: int, post_num: int, skip_msg: Optional[Tuple[int, int]] = None, is_expired: bool = False):
-    """Synchronizes UI and button counters across all broadcast copies of a votemute card."""
+    """Synchronizes UI and button counters across all broadcast copies of a votemute card.
+
+    On terminal states (executed/rejected/expired/pardoned), keeps the full verdict text
+    ONLY on the origin board-reply card and edits pushed DM cards to a compact 1-line summary.
+    """
     if not bot:
         return
     async with votemute_lock:
         vm = active_votemutes.get(vm_key)
-        need_db_bcast = not vm or not vm.get("broadcast_msgs")
+        need_db_row = (
+            not vm
+            or not vm.get("broadcast_msgs")
+            or not vm.get("card_chat_id")
+            or not vm.get("card_message_id")
+            or not vm.get("required_votes")
+        )
 
     db_row = None
-    if need_db_bcast:
-        # Resilient DB fallback if bot was restarted or in-memory cache lacked broadcast_msgs
+    if need_db_row:
         try:
             db = await get_pool()
             async with db.execute(
-                "SELECT yes_votes, no_votes, status, created_at, broadcast_msgs, card_chat_id, card_message_id FROM Votemutes WHERE vote_id = ?",
+                """SELECT yes_votes, no_votes, status, created_at, required_votes, broadcast_msgs, card_chat_id, card_message_id
+                   FROM Votemutes WHERE vote_id = ?""",
                 (vm_key,)
             ) as cur:
                 db_row = await cur.fetchone()
@@ -1704,37 +2439,59 @@ async def _sync_all_votemute_cards(bot, vm_key: str, target_id: int, post_num: i
     async with votemute_lock:
         vm = active_votemutes.get(vm_key)
         db_bcast: List[Any] = []
+        db_origin_pair: Optional[Tuple[int, int]] = None
         if db_row:
             try:
-                db_bcast = json.loads(db_row[4]) if db_row[4] else []
+                db_bcast = json.loads(db_row[5]) if db_row[5] else []
             except Exception:
                 db_bcast = []
-            if db_row[5] and db_row[6]:
-                card_pair = [db_row[5], db_row[6]]
-                if card_pair not in db_bcast and tuple(card_pair) not in db_bcast:
-                    db_bcast.append(card_pair)
+            if db_row[6] and db_row[7]:
+                db_origin_pair = (int(db_row[6]), int(db_row[7]))
+                if [db_row[6], db_row[7]] not in db_bcast and db_origin_pair not in db_bcast:
+                    db_bcast.append(db_origin_pair)
 
         if not vm and db_row:
             vm = {
                 "created_ts": db_row[3],
                 "yes_votes": db_row[0],
                 "no_votes": db_row[1],
+                "required_votes": db_row[4],
                 "executed": db_row[2] == 'executed',
                 "rejected": db_row[2] == 'rejected',
                 "expired": db_row[2] == 'expired',
+                "pardoned": db_row[2] == 'pardoned',
                 "status": db_row[2],
+                "card_chat_id": db_row[6],
+                "card_message_id": db_row[7],
                 "broadcast_msgs": db_bcast,
             }
         elif not vm:
             vm = {}
 
         created_ts = vm.get("created_ts", db_row[3] if db_row else time.time())
-        yes_votes = vm.get("yes_votes", db_row[0] if db_row else 0)
-        no_votes = vm.get("no_votes", db_row[1] if db_row else 0)
-        executed = vm.get("executed", (db_row[2] == 'executed') if db_row else False)
-        rejected = vm.get("rejected", (db_row[2] == 'rejected') if db_row else False)
-        expired = is_expired or vm.get("expired", False) or vm.get("status") == "expired" or (db_row is not None and db_row[2] == 'expired') or (time.time() - created_ts > VOTE_WINDOW_SEC and not executed and not rejected)
+        yes_votes = int(vm.get("yes_votes", db_row[0] if db_row else 0) or 0)
+        no_votes = int(vm.get("no_votes", db_row[1] if db_row else 0) or 0)
+        required_votes = max(1, int(vm.get("required_votes") or (db_row[4] if db_row else VOTES_REQUIRED) or VOTES_REQUIRED))
+        pardoned = bool(vm.get("pardoned", False) or vm.get("status") == "pardoned" or (db_row is not None and db_row[2] == 'pardoned'))
+        executed = bool(not pardoned and (vm.get("executed", False) or vm.get("status") == "executed" or (db_row is not None and db_row[2] == 'executed')))
+        rejected = bool(not pardoned and not executed and (vm.get("rejected", False) or vm.get("status") == "rejected" or (db_row is not None and db_row[2] == 'rejected')))
+        expired = bool(not pardoned and not executed and not rejected and (
+            is_expired
+            or vm.get("expired", False)
+            or vm.get("status") == "expired"
+            or (db_row is not None and db_row[2] == 'expired')
+            or (time.time() - created_ts > VOTE_WINDOW_SEC)
+        ))
+
+        origin_pair: Optional[Tuple[int, int]] = None
+        if vm.get("card_chat_id") and vm.get("card_message_id"):
+            origin_pair = (int(vm["card_chat_id"]), int(vm["card_message_id"]))
+        elif db_origin_pair is not None:
+            origin_pair = db_origin_pair
+
         raw_bcast = list(vm.get("broadcast_msgs", [])) or db_bcast
+        if origin_pair is not None and origin_pair not in raw_bcast and list(origin_pair) not in raw_bcast:
+            raw_bcast.append(origin_pair)
         all_bcast: List[Tuple[int, int]] = []
         seen_pairs: set[Tuple[int, int]] = set()
         for entry in raw_bcast:
@@ -1744,13 +2501,27 @@ async def _sync_all_votemute_cards(bot, vm_key: str, target_id: int, post_num: i
                     seen_pairs.add(pair)
                     all_bcast.append(pair)
 
-    new_text = get_votemute_card_text(post_num, target_id, yes_votes, created_ts, executed, no_votes, rejected, is_expired=expired)
-    new_kb = get_votemute_keyboard(target_id, post_num, yes_votes, executed, no_votes, rejected, is_expired=expired)
+    is_terminal = executed or rejected or expired or pardoned
+    full_text = get_votemute_card_text(
+        post_num, target_id, yes_votes, created_ts, executed, no_votes, rejected,
+        is_expired=expired, required_votes=required_votes, is_pardoned=pardoned,
+    )
+    full_kb = get_votemute_keyboard(
+        target_id, post_num, yes_votes, executed, no_votes, rejected,
+        is_expired=expired, required_votes=required_votes, is_pardoned=pardoned,
+    )
+    compact_text = get_votemute_compact_terminal_text(
+        post_num, is_executed=executed, is_rejected=rejected, is_expired=expired, is_pardoned=pardoned
+    ) if is_terminal else full_text
 
     for chat_id, msg_id in all_bcast:
         if skip_msg and chat_id == skip_msg[0] and msg_id == skip_msg[1]:
             continue
-        await _edit_single_votemute_card(bot, chat_id, msg_id, new_text, new_kb)
+        is_origin = origin_pair is not None and chat_id == origin_pair[0] and msg_id == origin_pair[1]
+        if is_terminal and not is_origin:
+            await _edit_single_votemute_card(bot, chat_id, msg_id, compact_text, None)
+        else:
+            await _edit_single_votemute_card(bot, chat_id, msg_id, full_text, full_kb)
         await asyncio.sleep(0.035)
 
 
@@ -1824,26 +2595,51 @@ async def callback_votemute_vote(callback: types.CallbackQuery, board_id: Option
         created_ts = vm_data.get("created_ts", time.time())
         yes_votes = vm_data.get("yes_votes", current_votes)
         no_votes = vm_data.get("no_votes", 0)
-        executed = vm_data.get("executed", is_executed)
-        rejected = vm_data.get("rejected", False)
-        expired = vm_data.get("expired", False) or vm_data.get("status") == "expired" or (not ok and "истек" in str(msg).lower())
+        required_votes = max(1, int(vm_data.get("required_votes", VOTES_REQUIRED) or VOTES_REQUIRED))
+        pardoned = bool(vm_data.get("pardoned", False) or vm_data.get("status") == "pardoned")
+        executed = bool(not pardoned and vm_data.get("executed", is_executed))
+        rejected = bool(not pardoned and not executed and vm_data.get("rejected", False))
+        expired = bool(not pardoned and not executed and not rejected and (
+            vm_data.get("expired", False) or vm_data.get("status") == "expired" or (not ok and "истек" in str(msg).lower())
+        ))
+        origin_pair = (
+            (int(vm_data["card_chat_id"]), int(vm_data["card_message_id"]))
+            if vm_data.get("card_chat_id") and vm_data.get("card_message_id")
+            else None
+        )
 
-    new_text = get_votemute_card_text(post_num, target_id, yes_votes, created_ts, executed, no_votes, rejected, is_expired=expired)
-    new_kb = get_votemute_keyboard(target_id, post_num, yes_votes, executed, no_votes, rejected, is_expired=expired)
+    is_terminal = executed or rejected or expired or pardoned
+    new_text = get_votemute_card_text(
+        post_num, target_id, yes_votes, created_ts, executed, no_votes, rejected,
+        is_expired=expired, required_votes=required_votes, is_pardoned=pardoned,
+    )
+    new_kb: Optional[InlineKeyboardMarkup] = get_votemute_keyboard(
+        target_id, post_num, yes_votes, executed, no_votes, rejected,
+        is_expired=expired, required_votes=required_votes, is_pardoned=pardoned,
+    )
 
     skip_pair = None
     from aiogram.types import Message
     if callback.message and isinstance(callback.message, Message):
         skip_pair = (callback.message.chat.id, callback.message.message_id)
+        is_origin_clicked = origin_pair is not None and skip_pair == origin_pair
+        if is_terminal and not is_origin_clicked:
+            edit_text = get_votemute_compact_terminal_text(
+                post_num, is_executed=executed, is_rejected=rejected, is_expired=expired, is_pardoned=pardoned
+            )
+            edit_kb = None
+        else:
+            edit_text = new_text
+            edit_kb = new_kb
         try:
             if getattr(callback.message, "caption", None) is not None or getattr(callback.message, "photo", None):
-                await callback.message.edit_caption(caption=new_text, reply_markup=new_kb, parse_mode="HTML")
+                await callback.message.edit_caption(caption=edit_text, reply_markup=edit_kb, parse_mode="HTML")
             else:
-                await callback.message.edit_text(text=new_text, reply_markup=new_kb, parse_mode="HTML")
+                await callback.message.edit_text(text=edit_text, reply_markup=edit_kb, parse_mode="HTML")
         except TelegramBadRequest as e:
             if "message is not modified" not in str(e).lower():
                 try:
-                    await callback.message.edit_reply_markup(reply_markup=new_kb)
+                    await callback.message.edit_reply_markup(reply_markup=edit_kb)
                 except Exception:
                     pass
         except Exception as e:
@@ -1864,8 +2660,14 @@ async def callback_votemute_info(callback: types.CallbackQuery):
         vm_key = generate_votemute_key(target_id, post_num)
         async with votemute_lock:
             vm = active_votemutes.get(vm_key, {})
+        if vm.get("pardoned") or vm.get("status") == "pardoned":
+            await safe_callback_answer(callback, "🛡 Этот вотум был отменен администрацией.", show_alert=True)
+            return
         if vm.get("rejected"):
             await safe_callback_answer(callback, "🕊️ Этот анон был полностью оправдан народным судом!", show_alert=True)
+            return
+        if vm.get("expired") or vm.get("status") == "expired":
+            await safe_callback_answer(callback, "⌛ Кворум не набран, голосование закрыто.", show_alert=True)
             return
 
     await safe_callback_answer(
@@ -1883,7 +2685,7 @@ async def callback_menu_votemute(callback: types.CallbackQuery):
         "━━━━━━━━━━━━━━━━━━\n"
         "Демократический инструмент саморегуляции борды:\n"
         "• Ответь <code>/votemute</code> или <code>/voteban</code> на пост нарушителя.\n"
-        f"• Если <b>{VOTES_REQUIRED} уникальных анона</b> нажмут «За» в течение 10 минут — нарушитель получит "
+        f"• Если <b>{VOTES_REQUIRED}–{DYNAMIC_QUORUM_MAX} уникальных проверенных анонов</b> (динамический кворум по активности борды) нажмут «За» в течение 10 минут — нарушитель получит "
         "<b>ЖЕЛЕЗНЫЙ МУТ на 30 минут</b>.\n"
         "• 🚫 <b>Особенность:</b> Этот мут НЕЛЬЗЯ снять за шекели через /shop (взятки заблокированы) и админские команды!"
     )

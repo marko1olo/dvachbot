@@ -19,6 +19,7 @@ from common.database import (
     get_file_mirrors,
     add_file_mirror,
     register_file_owner,
+    _json_serializer,
 )
 from common.bot_helpers import get_telegram_utf16_len
 def is_ai_slop_content(content: dict | None = None, text: str | None = None) -> bool:
@@ -163,59 +164,104 @@ def _format_reactions_block(post_data: dict) -> str | None:
         return "\n".join(reaction_lines)
     return None
 
-_AI_PERSONA_BANNERS: dict[str, str] = {
-    "cyberchad": "🔥 КИБЕРЧЕД 🔥",
-    "bunker_schizo": "📻 ДЕЖУРНЫЙ ПО 5G 📻",
-    "oldfag_2007": "📼 ОЛДФАГ-2007 📼",
-    "interrogator": "🪖 БАТЯ-ДОЗНАВАТЕЛЬ 🪖",
-    "night_doomer": "🚬 НОЧНОЙ ДУМЕР 🚬",
-}
+_THEATRICAL_PERSONA_BANNERS: tuple[str, ...] = (
+    "🔥 КИБЕРЧЕД 🔥",
+    "🔥 CYBERCHAD 🔥",
+    "📻 ДЕЖУРНЫЙ ПО 5G 📻",
+    "📻 5G WATCHMAN 📻",
+    "📼 ОЛДФАГ-2007 📼",
+    "📼 OLDFAG-2007 📼",
+    "🪖 БАТЯ-ДОЗНАВАТЕЛЬ 🪖",
+    "🪖 SGT. INTERROGATOR 🪖",
+    "🚬 НОЧНОЙ ДУМЕР 🚬",
+    "🚬 NIGHT DOOMER 🚬",
+)
+
+_THEATRICAL_CAPTION_RE = re.compile(
+    r"(?i)(?:"
+    r"разъ[её]б\s+(?:плейлиста\s+)?от\s+киберчеда|"
+    r"приговор\s+киберчеда|"
+    r"похороны\s+шиза\s+от\s+киберчеда|"
+    r"выжигание\s+бреда\s+от\s+киберчеда|"
+    r"голосовой\s+пропиздон\s+от\s+киберчеда|"
+    r"карательный\s+войс\s+от\s+киберчеда|"
+    r"голосовой\s+разбор\s+говнотрека\s+от\s+киберчеда|"
+    r"прожарка\s+треклиста\s+от\s+киберчеда|"
+    r"благоговение\s+киберчеда|"
+    r"салют\s+киберчеда|"
+    r"поч[её]тный\s+залп\s+киберчеда|"
+    r"защита\s+владыки\s+от\s+киберчеда|"
+    r"карательный\s+щит\s+киберчеда|"
+    r"встречный\s+залп\s+киберчеда|"
+    r"киберчед\s+(?:сн[её]с\s+ебало|обоссал\s+тейк|проехался\s+по|вытер\s+ноги|втащил\s+по|накрыл\s+тред|похоронил\s+твой|вырвал\s+наушники|прикрывает\s+тыл|зачистил\s+быканувшего)|"
+    r"дежурн\w*\s+по\s+5[gг]|"
+    r"дежурн\w*\s+из\s+бункера|"
+    r"олдфаг\w*[\s-]*(?:с\s+)?2007|"
+    r"бат[яиь]-?дознавател|"
+    r"разнос\s+по\s+уставу\s+от\s+бати|"
+    r"ночн\w*\s+думер\w*|"
+    r"т[её]мн\w*\s+владык"
+    r")"
+)
+
+
+def _is_ai_content(content: dict | None) -> bool:
+    return bool(
+        isinstance(content, dict)
+        and (
+            content.get('is_cyberchad')
+            or content.get('is_ai_roast')
+            or content.get('is_ai')
+            or content.get('persona_id')
+        )
+    )
 
 
 def _is_ai_voice_content(content: dict | None) -> bool:
     return bool(
         isinstance(content, dict)
         and content.get('type') == 'voice'
-        and (content.get('is_cyberchad') or content.get('is_ai_roast') or content.get('is_ai'))
+        and _is_ai_content(content)
     )
 
 
 def _normalize_ai_voice_header(header_text: str, content: dict | None) -> str:
-    if not header_text or not _is_ai_voice_content(content):
+    if not header_text or not _is_ai_content(content):
         return header_text
-    persona_id = content.get('persona_id') if isinstance(content, dict) else None
-    if persona_id and persona_id != 'cyberchad' and persona_id in _AI_PERSONA_BANNERS:
-        banner = _AI_PERSONA_BANNERS[persona_id]
-        if header_text.startswith("🔥 КИБЕРЧЕД 🔥"):
-            return banner + header_text[len("🔥 КИБЕРЧЕД 🔥"):]
-        if header_text.startswith("🔥 CYBERCHAD 🔥"):
-            return banner + header_text[len("🔥 CYBERCHAD 🔥"):]
-    return header_text
+    prefix = ""
+    cleaned = header_text
+    m_bayan = re.match(r"^(🪗\s*БАЯН\s*×\d+\s*\r?\n+)", cleaned)
+    if m_bayan:
+        prefix = m_bayan.group(1)
+        cleaned = cleaned[m_bayan.end():]
+    for banner in _THEATRICAL_PERSONA_BANNERS:
+        if cleaned.startswith(banner):
+            cleaned = cleaned[len(banner):].lstrip("\r\n ")
+            break
+    if prefix and not cleaned:
+        return prefix.rstrip("\r\n ")
+    return f"{prefix}{cleaned}"
 
 
-def _resolve_ai_voice_fallback_caption(content: dict) -> str:
-    persona_id = content.get('persona_id')
-    if persona_id:
-        try:
-            from common.persona_roster import pick_voice_caption
-            return pick_voice_caption(persona_id)
-        except Exception:
-            pass
+def _is_theatrical_persona_caption(caption: str) -> bool:
+    if not caption:
+        return True
     try:
-        from common.persona_roster import pick_voice_caption
-        return pick_voice_caption("cyberchad")
+        from common.persona_roster import all_persona_voice_captions
+        if caption in set(all_persona_voice_captions()):
+            return True
     except Exception:
-        return "🔥 Разъёб от Киберчеда"
+        pass
+    return bool(_THEATRICAL_CAPTION_RE.search(caption))
 
 
 def _format_main_text(content: dict) -> str | None:
-    # Для голосовых сообщений Киберчеда/персон подпись содержит короткий заголовок
-    # (без спойлерного транскрипта и без дубля >>N, если _format_reply_line уже выводит >>N).
+    # Для голосовых сообщений Киберчеда не добавляем описания персонажей,
+    # баннеры ролей или спойлерные транскрипты — только ссылка на тред/ответ при наличии.
     if _is_ai_voice_content(content):
-        fallback_cap = _resolve_ai_voice_fallback_caption(content)
         raw_cap = content.get('caption')
         if not raw_cap or not isinstance(raw_cap, str):
-            return fallback_cap
+            return None
 
         clean_cap = raw_cap.strip()
         if "<tg-spoiler>" in clean_cap:
@@ -230,7 +276,7 @@ def _format_main_text(content: dict) -> str | None:
         reply_to_post = content.get('reply_to_post')
         if reply_to_post and clean_cap:
             clean_cap = re.sub(
-                rf'\s*\(>>{re.escape(str(reply_to_post))}(?:\s*\(You\))?\)\s*$',
+                rf'\s*\((?:>>|&gt;&gt;){re.escape(str(reply_to_post))}(?:\s*\(You\))?\)\s*$',
                 '',
                 clean_cap,
             ).strip()
@@ -246,18 +292,26 @@ def _format_main_text(content: dict) -> str | None:
                 or len(clean_cap) > 160
             )
         )
+        m_trailing_reply = re.search(r'\s*\(((?:>>|&gt;&gt;)\d+(?:\s*\(You\))?)\)\s*$', clean_cap)
+        cap_check = clean_cap[:m_trailing_reply.start()].strip() if m_trailing_reply else clean_cap
         if not clean_cap or is_transcript_dump:
-            base_cap = fallback_cap
+            base_cap = ""
+        elif _is_theatrical_persona_caption(cap_check):
+            if not reply_to_post and m_trailing_reply:
+                ref_raw = html.unescape(m_trailing_reply.group(1))
+                base_cap = f"<code>{escape_html(ref_raw)}</code>"
+            else:
+                base_cap = ""
         else:
             base_cap = convert_site_tags_to_telegram(clean_cap).strip()
             if "<tg-spoiler>" in base_cap:
                 base_cap = re.sub(r'\s*<tg-spoiler>.*?</tg-spoiler>', '', base_cap, flags=re.DOTALL).strip()
-            if not base_cap:
-                base_cap = fallback_cap
 
-        if thread_suffix:
+        if base_cap and thread_suffix:
             return f"{base_cap}\n\n{thread_suffix}"
-        return base_cap
+        if thread_suffix:
+            return thread_suffix
+        return base_cap or None
 
     main_text_raw = content.get('text') or content.get('caption') or ''
     if not main_text_raw:
@@ -458,7 +512,7 @@ class MessageBroadcaster:
         self.final_keyboard = self.keyboard
         self.post_num = self.content.get('post_num')
         self.base_header_text = _normalize_ai_voice_header(self.content.get('header', ''), self.content)
-        self.base_head_html = f"<i>{escape_html(html.unescape(self.base_header_text or ''))}</i>"
+        self.base_head_html = f"<i>{escape_html(html.unescape(self.base_header_text))}</i>" if self.base_header_text else ""
         self.raw_text = self.content.get('text') or self.content.get('caption') or ''
         # Переопределяется в _prepare_content_and_mentions, когда известен header.
         self.hide_check_text = (str(self.base_header_text or '') + " " + str(self.raw_text or '')).lower()
@@ -467,6 +521,7 @@ class MessageBroadcaster:
         self._media_heal_lock = asyncio.Lock()
         self._media_probe_done = False
         self._healed_media_cache = {}
+        self._persisted_file_ids = set()
         self._failed_media_ids = set()
 
     async def broadcast(self) -> list:
@@ -619,8 +674,8 @@ class MessageBroadcaster:
         elif "Post" in highlight_header_text:
             highlight_header_text = highlight_header_text.replace("Post", "🔴 Post", 1)
 
-        self.base_head_html = f"<i>{escape_html(html.unescape(self.base_header_text or ''))}</i>"
-        self.highlight_head_html = f"<i>{escape_html(html.unescape(highlight_header_text or ''))}</i>"
+        self.base_head_html = f"<i>{escape_html(html.unescape(self.base_header_text))}</i>" if self.base_header_text else ""
+        self.highlight_head_html = f"<i>{escape_html(html.unescape(highlight_header_text))}</i>" if highlight_header_text else ""
 
         has_reply_markers = ">>" in self.raw_text
         self.users_settings = self.b_data.get('user_settings', {}) if self.b_data else {}
@@ -805,6 +860,85 @@ class MessageBroadcaster:
             pass
         return None
 
+    async def _persist_uploaded_voice_file_id(self, new_fid: str) -> None:
+        """Атомарно сохраняет Telegram file_id загруженного voice_bytes в Posts.content, FileRegistry и PostFiles."""
+        if not self.post_num or not new_fid or not isinstance(new_fid, str):
+            return
+        async with self._media_heal_lock:
+            if new_fid in self._persisted_file_ids:
+                return
+            try:
+                db_post = await get_post_by_num(self.post_num)
+                if not db_post:
+                    return
+                raw_content = db_post.get("content")
+                if isinstance(raw_content, str):
+                    db_content = json.loads(raw_content)
+                elif isinstance(raw_content, dict):
+                    db_content = dict(raw_content)
+                else:
+                    return
+                if not isinstance(db_content, dict):
+                    return
+                existing_fid = db_content.get("file_id")
+                has_existing_fid = isinstance(existing_fid, str) and bool(existing_fid.strip())
+                if has_existing_fid and not _is_ai_content(db_content):
+                    self._persisted_file_ids.add(new_fid)
+                    return
+
+                content_changed = (
+                    existing_fid != new_fid
+                    or "voice_bytes" in db_content
+                    or "image_bytes" in db_content
+                )
+                db_content["file_id"] = new_fid
+                db_content.pop("voice_bytes", None)
+                db_content.pop("image_bytes", None)
+                content_json = json.dumps(db_content, default=_json_serializer)
+
+                import hashlib
+                from common.db_pool import get_pool, db_lock, db_transaction
+                sha_temp = hashlib.sha256(new_fid.encode("utf-8")).hexdigest()
+                async with db_lock:
+                    db = await get_pool()
+                    async with db_transaction(db):
+                        if content_changed:
+                            await db.execute(
+                                "UPDATE Posts SET content = ? WHERE post_num = ?",
+                                (content_json, self.post_num),
+                            )
+                        await db.execute(
+                            "INSERT OR IGNORE INTO FileRegistry (sha256, file_id, thumbnail_id, file_type, created_at) "
+                            "VALUES (?, ?, ?, ?, ?)",
+                            (sha_temp, new_fid, None, "voice", time.time()),
+                        )
+                        cur_pf = await db.execute(
+                            "SELECT 1 FROM PostFiles WHERE post_num = ? AND original_file_id = ? LIMIT 1",
+                            (self.post_num, new_fid),
+                        )
+                        if (await cur_pf.fetchone()) is None:
+                            await db.execute(
+                                "INSERT INTO PostFiles (post_num, file_type, original_file_id, thumbnail_file_id, original_url, thumbnail_url) "
+                                "VALUES (?, ?, ?, ?, ?, ?)",
+                                (self.post_num, "voice", new_fid, None, None, None),
+                            )
+
+                async with storage_lock:
+                    if self.post_num in messages_storage and isinstance(messages_storage[self.post_num], dict):
+                        p_content = messages_storage[self.post_num].get("content")
+                        if isinstance(p_content, dict):
+                            p_content["file_id"] = new_fid
+                            p_content.pop("voice_bytes", None)
+                            p_content.pop("image_bytes", None)
+
+                self._persisted_file_ids.add(new_fid)
+            except Exception as exc:
+                runtime_logger.warning(
+                    "persist_uploaded_voice_file_id_failed post=%s err=%s",
+                    self.post_num,
+                    exc,
+                )
+
     async def _record_healed_file_id(self, old_fid: str | None, new_fid: str, banner_filename: str | None = None) -> None:
         if not new_fid or not isinstance(new_fid, str):
             return
@@ -819,6 +953,9 @@ class MessageBroadcaster:
                     spawn_task(add_file_mirror(old_fid, f"tg_bot_{target_bot_id}", new_fid))
         except Exception:
             pass
+        ct = str(self.content.get("type") or "").split('.')[-1].lower()
+        if self.post_num and ct == "voice" and (not old_fid or _is_ai_content(self.content)):
+            await self._persist_uploaded_voice_file_id(new_fid)
         self._update_banner_cache_after_heal(new_fid, banner_filename)
 
     async def _prewarm_cross_bot_media(self) -> None:
@@ -1364,9 +1501,10 @@ class MessageBroadcaster:
                 lang_local = 'en' if self.board_id == 'int' else 'ru'
                 placeholder = "🛡 Message hidden" if lang_local == 'en' else "🛡 Сообщение скрыто"
                 try:
+                    hide_text = f"{self.base_head_html}\n{placeholder}" if self.base_head_html else placeholder
                     res = await self.bot_instance.send_message(
                         uid,
-                        f"{self.base_head_html}\n{placeholder}",
+                        hide_text,
                         parse_mode="HTML",
                         request_timeout=request_timeout,
                     )
@@ -1447,7 +1585,7 @@ class MessageBroadcaster:
                 quote_info=current_content.get('quote_info')
             )
 
-        full_text = f"{head}\n\n{body}" if body else head
+        full_text = f"{head}\n\n{body}" if (head and body) else (head or body)
         reply_to_mid = None
         if self.reply_info:
             raw = self.reply_info.get(uid)
@@ -1481,11 +1619,11 @@ class MessageBroadcaster:
         def _plain_delivery_text() -> str:
             plain_head = html.unescape(clean_html_tags(head or ""))
             plain_body = html.unescape(clean_html_tags(body or ""))
-            if plain_body:
+            if plain_head and plain_body:
                 text = f"{plain_head}\n\n{plain_body}"
             else:
-                text = plain_head
-            return text.strip() or "."
+                text = plain_head or plain_body
+            return text.strip()
 
         def _log_plain_fallback(reason: str) -> None:
             if self.html_plain_fallback_logged:
@@ -1919,6 +2057,20 @@ class MessageBroadcaster:
                         res = await send_method(**common_plain_kwargs)
                     else:
                         raise
+                if res:
+                    fid = None
+                    if getattr(res, 'photo', None): fid = res.photo[-1].file_id
+                    elif getattr(res, 'video', None): fid = res.video.file_id
+                    elif getattr(res, 'animation', None): fid = res.animation.file_id
+                    elif getattr(res, 'voice', None): fid = res.voice.file_id
+                    elif getattr(res, 'audio', None): fid = res.audio.file_id
+                    elif getattr(res, 'document', None): fid = res.document.file_id
+                    if fid and isinstance(fid, str):
+                        old_fid_val = current_content.get("original_file_id") or current_content.get("file_id")
+                        self.content['file_id'] = fid
+                        self.content_for_common['file_id'] = fid
+                        current_content['file_id'] = fid
+                        await self._record_healed_file_id(old_fid_val, fid, current_content.get("banner_filename"))
                 _log_plain_fallback(reason)
                 self.stats['success'] += 1
                 return res

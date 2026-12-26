@@ -1033,12 +1033,16 @@ async def format_thread_post_header(board_id: str, local_post_num: int, author_i
     else:
         return zw_prefix + f"{author_prefix}{circle}{prefix}Пост №{post_num_formatted}"
 
-async def format_header(board_id: str, post_num: int, author_id: int = 0, stream: str = 'ru') -> str:
+async def format_header(board_id: str, post_num: int, author_id: int = 0, stream: str = 'ru', is_system: bool = False) -> str:
     """
     Форматирование заголовка с поддержкой VIP префиксов из Теневого Магазина и экипированных бейджей.
+    При is_system=True возвращает чистый нейтральный заголовок без случайных кружков и префиксов.
     """
+    if is_system:
+        res = await _format_header_inner(board_id, post_num, stream, is_system=True)
+        return encode_post_num_zw(post_num) + res
     custom_prefix = await _get_author_prefix(author_id, board_id)
-    res = await _format_header_inner(board_id, post_num, stream)
+    res = await _format_header_inner(board_id, post_num, stream, is_system=False)
     return encode_post_num_zw(post_num) + custom_prefix + res
 
 def apply_shadow_autoreplace(content: dict) -> dict:
@@ -1110,20 +1114,9 @@ def check_post_numerals(post_num: int) -> int | None:
         return count
     return None
 
-_AUTO_ROAST_CAPTIONS_RU: tuple[str, ...] = (
-    "🔥 Разъёб треда от Киберчеда",
-    "🔥 Киберчед ворвался в тред",
-    "⚡ Приговор Киберчеда по палате",
-    "🔥 Киберчед раздал базы по фактам",
-    "⚡ Срочное включение Киберчеда",
-    "🔥 Киберчед опустил занавес в треде",
-)
+_AUTO_ROAST_CAPTIONS_RU: tuple[str, ...] = ("",)
 
-_AUTO_ROAST_CAPTIONS_EN: tuple[str, ...] = (
-    "🔥 Cyberchad Thread Roast",
-    "🔥 Cyberchad Dropped In",
-    "⚡ Cyberchad Verdict",
-)
+_AUTO_ROAST_CAPTIONS_EN: tuple[str, ...] = ("",)
 
 
 async def execute_auto_roast(board_id: str, stream: str = 'ru', bot_instance=None):
@@ -1190,13 +1183,13 @@ async def execute_auto_roast(board_id: str, stream: str = 'ru', bot_instance=Non
             return
         roast_text, san_status = sanitize_persona_output(
             roast_text,
-            strip_slang=True,
-            check_safety=True,
+            strip_slang=False,
+            check_safety=False,
         )
         if san_status != "ok" or not roast_text or len(roast_text) < 5:
             print(f"🛡️ [Auto-Roast] Вывод отклонён санитайзером (status={san_status}). Тихая отмена.")
             return
-        roast_text = trim_sniper_voice_text(roast_text, max_words=28, max_chars=220)
+        roast_text = trim_sniper_voice_text(roast_text, max_words=42, max_chars=320)
         if not roast_text or len(roast_text) < 5:
             return
 
@@ -1255,8 +1248,8 @@ async def execute_auto_roast(board_id: str, stream: str = 'ru', bot_instance=Non
             stream=stream
         )
         if pnum:
-            header = await format_header(board_id, pnum, 0)
-            content_payload['header'] = f"🔥 КИБЕРЧЕД 🔥\n{header}" if stream == 'ru' else f"🔥 CYBERCHAD 🔥\n{header}"
+            header = await format_header(board_id, pnum, 0, is_system=True)
+            content_payload['header'] = header
             await update_post_content(pnum, content_payload)
             async with storage_lock:
                 messages_storage[pnum] = {'author_id': 0, 'timestamp': datetime.now(UTC), 'content': content_payload, 'board_id': board_id}
@@ -1313,7 +1306,14 @@ def _format_media_context(
         return None
 
     if 'formatted' in media_meta and max_desc_len == 150 and max_tags_len == 80:
-        return media_meta['formatted']
+        cached_fmt = media_meta['formatted']
+        if not (
+            isinstance(cached_fmt, str)
+            and ". Теги:" in cached_fmt
+            and isinstance(media_meta.get('description'), str)
+            and media_meta['description'].strip()
+        ):
+            return cached_fmt
 
     raw_desc = media_meta.get('description')
     raw_tags = media_meta.get('tags')
@@ -1343,9 +1343,12 @@ def _format_media_context(
 
         for t in tag_items:
             t_lower = t.lower()
-            if (t_lower in _MEDIA_ERROR_TAGS or t_lower.startswith('error')
+            if (len(t) < 2
+                    or t.endswith(('...', '…', '_', '-'))
+                    or t_lower in _MEDIA_ERROR_TAGS or t_lower.startswith('error')
                     or 'download_failed' in t_lower
-                    or t_lower in _BANNED_MEDIA_PROMPT_SYMBOLS):
+                    or t_lower in _BANNED_MEDIA_PROMPT_SYMBOLS
+                    or re.fullmatch(r'[\W_]+', t)):
                 continue
             clean_tags_list.append(t)
 
@@ -1365,11 +1368,9 @@ def _format_media_context(
                 d_short = cut + "..."
         else:
             d_short = desc
+        desc_and_tags = d_short
     else:
-        d_short = ""
-
-    # Truncate tags by whole items up to max_tags_len without cutting tags mid-word
-    if clean_tags_list:
+        # Only fall back to short whole-tag summary when description is completely empty
         chosen_tags = []
         cur_t_len = 0
         for tag in clean_tags_list:
@@ -1378,22 +1379,11 @@ def _format_media_context(
                 break
             chosen_tags.append(tag)
             cur_t_len += item_len
-        if chosen_tags:
-            t_short = ", ".join(chosen_tags)
-            if len(chosen_tags) < len(clean_tags_list):
-                t_short += "..."
-        else:
-            t_short = clean_tags_list[0][:max_tags_len].rstrip() + "..."
-    else:
-        t_short = ""
-
-    d_short_clean = d_short.rstrip('.').rstrip()
-    if d_short_clean and t_short:
-        desc_and_tags = f"{d_short_clean}. Теги: {t_short}"
-    elif d_short_clean:
-        desc_and_tags = d_short
-    else:
-        desc_and_tags = t_short
+        if not chosen_tags:
+            if max_desc_len == 150 and max_tags_len == 80:
+                media_meta['formatted'] = None
+            return None
+        desc_and_tags = ", ".join(chosen_tags)
 
     formatted = f"[Фото: {desc_and_tags}]"
     if max_desc_len == 150 and max_tags_len == 80:
@@ -2012,11 +2002,19 @@ def _get_random_header_prefix(lang: str = 'ru') -> str:
     if rand_prefix < 0.188: return "Херобрин - "
     return ""
 
-async def _format_header_inner(board_id: str, post_num: int, stream: str = 'ru') -> str:
+async def _format_header_inner(board_id: str, post_num: int, stream: str = 'ru', is_system: bool = False) -> str:
     b_data = board_data.setdefault(board_id, {})
     b_data.setdefault('board_post_count', 0)
     b_data['board_post_count'] += 1
     post_num_formatted = escape_html(str(post_num))
+    if is_system:
+        if board_id == 'int':
+            return f"投稿 #{post_num_formatted}" if stream == 'jp' else f"Post #{post_num_formatted}"
+        if stream == 'en':
+            return f"Post #{post_num_formatted}"
+        if stream == 'jp':
+            return f"投稿 #{post_num_formatted}"
+        return f"Пост №{post_num_formatted}"
     msk_now = datetime.now(UTC) + timedelta(hours=3)
     hour = msk_now.hour
     is_night = hour >= 23 or hour < 6

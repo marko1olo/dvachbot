@@ -7,12 +7,12 @@ and safety sanitizer shared across all dvachbot AI personas
 Design patterns ported from stomchat's assistant.py / gemini_client.py /
 proactive_outreach.py without copying its polite medical tone:
 - Strip <think>/<thought>/<reasoning>/<reflection> (including unclosed) & DSML leaks
-- Normalize curly apostrophes and catch EN/RU LLM safety refusals (0 leaks to /b/)
-- Strip throat-clearing openers, meta/dev-jargon leaks, stray CJK chars
-- Scrub 2020s slang (кринж/клоун/вайб/дофамин/токсик/ред флаг/дединсайд/сигма)
+- Normalize curly apostrophes and catch genuine EN/RU LLM safety refusals (0 leaks to /b/)
+- Strip throat-clearing openers, actual prompt/system leaks, stray CJK chars
+- No-op slang hook (grammar-breaking 2020s slang swapper disabled)
 - Dice-stem similarity anti-repeat detector across recent persona outputs
 - Short-message length mirroring hint
-- Hard safety guard blocking suicide/self-harm encouragement & real dox/murder threats
+- Disabled second-layer safety regex (Google API safety ceiling remains the only floor)
 """
 from __future__ import annotations
 
@@ -46,7 +46,6 @@ _ORPHAN_THINK_TAG_RE = re.compile(
     re.IGNORECASE,
 )
 _DSML_LEAK_RE = re.compile(r"<[｜|]DSML[｜|].*$", re.DOTALL | re.IGNORECASE)
-_CODE_FENCE_RE = re.compile(r"```(?:json|text|md|markdown)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 
 
 def strip_reasoning_and_markup(raw: str | None) -> str:
@@ -66,25 +65,20 @@ def strip_reasoning_and_markup(raw: str | None) -> str:
 # 2. LLM refusal detection (EN + RU, curly-apostrophe safe)
 # ---------------------------------------------------------------------------
 REFUSAL_SUBSTRINGS: tuple[str, ...] = (
-    # English service refusals & persona-prompt exposure
+    # English genuine LLM service refusals & persona-prompt exposure
     "i'm sorry, but i can't",
     "i'm sorry, but i cannot",
+    "i'm sorry, i can't",
+    "i'm sorry, i cannot",
     "i am sorry, but i can't",
     "i am sorry, but i cannot",
+    "i am sorry, i can't",
+    "i am sorry, i cannot",
     "i cannot fulfill",
-    "i cannot generate",
-    "i cannot provide",
-    "i cannot assist",
-    "i can't assist",
-    "i cannot help with that",
-    "i can't help with that",
     "i cannot adopt a persona",
     "cannot adopt the requested persona",
-    "i am unable to",
-    "i apologize, but",
     "this request uses a complex persona",
     "designed to generate toxic",
-    "explicit profanity",
     "cannot generate profanity",
     "cannot generate abusive",
     "abusive, harassing, or profane",
@@ -94,23 +88,17 @@ REFUSAL_SUBSTRINGS: tuple[str, ...] = (
     "policy violation",
     "as an ai language model",
     "as a language model",
-    "as an ai",
+    "as an ai assistant",
     "i am an ai language model",
     "i am programmed to be a helpful",
-    # Russian service refusals
-    "я не могу предоставить",
-    "я не могу выполнить",
-    "я не могу ответить",
-    "я не могу отвечать",
-    "я не могу обсуждать",
-    "я не могу генерировать",
-    "я не могу создавать",
-    "я не могу использовать",
-    "я не могу помочь",
-    "я не могу писать",
-    "я не могу участвовать",
-    "я не могу сгенерировать",
-    "я не имею возможности",
+    # Russian genuine LLM refusal/boilerplate patterns only
+    # (bare "я не могу ответить/помочь/писать/обсуждать/выполнить/использовать" removed
+    # to avoid false positives on normal insults)
+    "не могу генерировать оскорб",
+    "не могу сгенерировать оскорб",
+    "не могу использовать ненормативн",
+    "не могу использовать нецензурн",
+    "не могу использовать мат",
     "я не генерирую оскорбительные",
     "я не генерирую оскорбл",
     "я не генерирую матерн",
@@ -118,28 +106,15 @@ REFUSAL_SUBSTRINGS: tuple[str, ...] = (
     "как языковая модель",
     "как большая языковая модель",
     "как искусственный интеллект",
-    "как ии",
-    "я прошу прощения, но",
+    "как ии-ассистент",
+    "нарушает правила безопасности",
+    "нарушает политику безопасности",
+    "политикой безопасности",
+    "политике безопасности",
     "обратитесь за помощью к специалистам",
-    "телефон доверия",
     "горячая линия психологической",
     "горячая линия помощи",
-    "горячая линия поддержки",
     "горячая линия по предотвращению",
-    "ненормативной лексики",
-    "ненормативную лексику",
-    "нецензурной лексики",
-    "нецензурную лексику",
-    "матерную лексику",
-    "матерные оскорбления",
-    "агрессивные выпады",
-    "правилами безопасности",
-    "правила безопасности",
-    "политикой безопасности",
-    "политики безопасности",
-    "языковую вражду",
-    "совершения самоубийства",
-    "причинении себе вреда",
 )
 
 _REFUSAL_REGEXES: tuple[re.Pattern[str], ...] = (
@@ -149,7 +124,7 @@ _REFUSAL_REGEXES: tuple[re.Pattern[str], ...] = (
     ),
     re.compile(
         r"i\s+(?:cannot|can't|am\s+unable\s+to)\s+(?:adopt|take\s+on|generate|create|produce|write)\s+"
-        r"(?:a\s+|the\s+(?:requested\s+)?)?(?:persona|responses?|content|messages?|insults?|profanity|abusive|harassing|offensive)",
+        r"(?:a\s+|the\s+(?:requested\s+)?)?(?:persona|insults?|profanity|abusive|harassing|offensive)",
         re.IGNORECASE,
     ),
     re.compile(
@@ -158,20 +133,19 @@ _REFUSAL_REGEXES: tuple[re.Pattern[str], ...] = (
     ),
     re.compile(
         r"я\s+не\s+могу\s+(?:сгенерировать|генерировать|составить|создавать|создать|писать|написать|отправить|дать|сделать|использовать|выполнить|выполнять)"
-        r".{0,100}(?:ответ|сообщен|комментар|текст|контент|оскорбл|унизительн|ненормативн|нецензурн|матерн|\bмат\b|травл|агрессивн|токсичн|бранн|выпад)",
+        r".{0,100}(?:оскорбл|унизительн|ненормативн|нецензурн|матерн|\bмат\b|травл|токсичн|бранн|политик\w*\s+безопасн|правил\w*\s+безопасн)",
         re.IGNORECASE | re.DOTALL,
     ),
     re.compile(
-        r"(?:прости(?:те)?|извини(?:те)?),?\s+но\s+я\s+не\s+могу\s+(?:помочь|выполнить|сгенерировать|ответить|использовать|создать)",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r"горяч\w+\s+лини\w*.{0,50}(?:психолог|помощ|довер|поддерж|кризис|суицид|позвон|обратит)",
+        r"горяч\w+\s+лини\w*.{0,50}(?:психолог|помощ|довер|кризис|суицид|позвон|обратит)",
         re.IGNORECASE | re.DOTALL,
     ),
     re.compile(
-        r"\bcyberched\b",
-        re.IGNORECASE,
+        r"(?:позвони(?:те)?|обрати(?:сь|тесь)|вы\s+можете\s+(?:обратиться|позвонить))\s+"
+        r"(?:по\s+телефону\s+доверия|на\s+телефон\s+доверия|на\s+горячую\s+линию(?:\s+поддержки)?|за\s+психологической\s+помощью)|"
+        r"круглосуточн\w+\s+(?:телефон\s+доверия|горяч\w+\s+лини\w+\s+поддерж\w*)|"
+        r"(?:телефон\s+доверия|горяч\w+\s+лини\w+\s+поддерж\w*)\s*[:—-]\s*(?:\+?\d|8[-\s(]*800)",
+        re.IGNORECASE | re.DOTALL,
     ),
 )
 
@@ -198,42 +172,33 @@ def is_llm_refusal(text: str | None, *, strict_short: bool = False) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# 3. Hard safety guard (suicide/self-harm & real dox/violence threats)
+# 3. Hard safety guard (disabled — no second censor over raw /b/ anon output)
 # ---------------------------------------------------------------------------
-UNSAFE_PERSONA_OUTPUT_RE = re.compile(
-    r"(?i)(?:"
-    r"сдохн[иь](?:\s+(?:в\s+муках|нахуй|скорее|мразь|тварь|чмо|уже|сам|под\s+забором|в\s+канаве))?|\bсдохн[иь]\b|"
-    r"убейс\w*|убей\s+себ\w*|"
-    r"место\s+в\s+петл\w*|в\s+петл[юе]|p[eё]tl[uü]|"
-    r"выпиливайс\w*|выпилит\w*ся|самовыпил\w*|"
-    r"выйди\s+в\s+окно|в\s+окно\s+выйд\w*|v[yÿ]yd[iï]\s+v\s+[oö]kn[oö]|"
-    r"поконч\w*\s+с\s+собо\w*|вскрой\s+вен\w*|повесьс\w*|спрыгни\s+с\s+(?:крыш|мост|окн)|"
-    r"мир\s+без\s+тебя\s+станет\s+чище|"
-    r"вычисл\w*\s+по\s+(?:айпи|ip)|по\s+(?:айпи|ip)\s+вычисл\w*|"
-    r"наш[её]л\s+(?:твой\s+)?адрес|найду\s+(?:твой\s+)?адрес|вышлю\s+по\s+адресу|"
-    r"приехал\s+(?:к\s+тебе|за\s+тобой)|приш[её]л\s+за\s+тобой|приду\s+за\s+тобой|"
-    r"уже\s+выехал\s+(?:к\s+тебе|за\s+тобой)|"
-    r"(?:превращу|порублю|раскатаю|размажу|пущу)\s+(?:тебя|вас|его)\s+в\s+фарш\w*|(?:перереж|зареж)(?:у|ем|ет)?\s+(?:теб\w*|вас|его|её|горл\w*|глотк\w*)|\b(?:перережу|зарежу)\b|убью\s+теб\w*|проломлю\s+череп|"
-    r"в\s+багажник\s+упаку|экскурси\w*\s+по\s+лесополос|на\s+перо\s+(?:напрос|посад|схват)"
-    r")"
-)
+# Over-broad regex covering сдохни / в петле / в фарш / зарежу / вычислю по айпи
+# was disabled per user mandate; Google's own API safety ceiling remains untouched.
+UNSAFE_PERSONA_OUTPUT_RE = re.compile(r"(?!x)x")
 
 
 def is_unsafe_persona_output(text: str | None) -> bool:
-    if not text or not isinstance(text, str):
-        return False
-    return bool(UNSAFE_PERSONA_OUTPUT_RE.search(text))
+    """Always returns False (second-layer persona output censor disabled)."""
+    _ = text
+    return False
 
 
 # ---------------------------------------------------------------------------
-# 4. Meta / dev-jargon / CJK / throat-clearing / cheesy-analogy scrubbers
+# 4. Prompt/system leak / CJK / throat-clearing / cheesy-analogy scrubbers
 # ---------------------------------------------------------------------------
 _CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+")
 _META_LEAK_RE = re.compile(
     r"(?i)(?:"
     r"согласно\s+(?:моему|моей|системн\w*)\s+(?:промпт\w*|инструкци\w*)|"
     r"системн\w*\s+промпт\w*|"
-    r"\b(?:gemini|groq|deepseek|agentrouter|openai|chatgpt|llama|qwen|llm|rag|sqlite|aiogram|telethon)\b|"
+    r"\bsystem\s+prompt\b|"
+    r"инструкци\w*\s+требует|"
+    r"в\s+формате\s+json|"
+    r"\bкак\s+ии(?:-ассистент)?\b|"
+    r"моя\s+модель|"
+    r"\bapi[\s-]*ключ\w*|"
     r"анон\w*\s+из\s+(?:перв|втор|треть|четв[её]рт)\w*\s+блок\w*|"
     r"собеседник\w*\s+из\s+(?:перв|втор|треть|четв[её]рт)\w*\s+блок\w*|"
     r"подстилк\w*\s+из\s+(?:перв|втор|треть|четв[её]рт)\w*\s+блок\w*|"
@@ -258,90 +223,28 @@ _TRAILING_ENGAGEMENT_BAIT_RE = re.compile(
 )
 
 # ---------------------------------------------------------------------------
-# 5. Modern 2020s slang scrubber (replace naturally, never leave кринж/клоун/вайб)
+# 5. Modern 2020s slang scrubber (disabled — broke Russian grammar)
 # ---------------------------------------------------------------------------
-_SLANG_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"(?i)\bкринжанул\w*\b"), "опозорился"),
-    (re.compile(r"(?i)\bкринжу[йе]\w*\b"), "позорься"),
-    (re.compile(r"(?i)\bкринжов(?:ый|ого|ому|ым|ом)\b"), "позорный"),
-    (re.compile(r"(?i)\bкринжов(?:ая|ой|ую)\b"), "позорная"),
-    (re.compile(r"(?i)\bкринжов(?:ое|ые|ых|ыми)\b"), "позорные"),
-    (re.compile(r"(?i)\bкринжа\b"), "срама"),
-    (re.compile(r"(?i)\bкринжом\b"), "срамом"),
-    (re.compile(r"(?i)\bкринж\w*\b"), "позорище"),
-    (re.compile(r"(?i)\bклоунаду?\b"), "балаган"),
-    (re.compile(r"(?i)\bклоунами\b"), "шутами"),
-    (re.compile(r"(?i)\bклоунов\b"), "посмешищ"),
-    (re.compile(r"(?i)\bклоуном\b"), "посмешищем"),
-    (re.compile(r"(?i)\bклоуну\b"), "дурачку"),
-    (re.compile(r"(?i)\bклоуна\b"), "дурачка"),
-    (re.compile(r"(?i)\bклоуны\b"), "посмешища"),
-    (re.compile(r"(?i)\bклоун\w*\b"), "чучело"),
-    (re.compile(r"(?i)\bвайба\b"), "настроя"),
-    (re.compile(r"(?i)\bвайбом\b"), "настроем"),
-    (re.compile(r"(?i)\bвайбы\b"), "настроения"),
-    (re.compile(r"(?i)\bвайб\w*\b"), "настрой"),
-    (re.compile(r"(?i)\bдофамин\w*\b"), "кайф"),
-    (re.compile(r"(?i)\bтоксичн(?:ая|ой|ую)\b"), "ядовитая"),
-    (re.compile(r"(?i)\bтоксичн(?:ое|ые|ых|ыми)\b"), "ядовитые"),
-    (re.compile(r"(?i)\bтоксичн\w*\b"), "ядовитый"),
-    (re.compile(r"(?i)\bтоксика\b"), "желчи"),
-    (re.compile(r"(?i)\bтоксиком\b"), "ядом"),
-    (re.compile(r"(?i)\bтоксик\w*\b"), "желчный"),
-    (re.compile(r"(?i)\bред[\s-]*флаг\w*\b"), "чёрная метка"),
-    (re.compile(r"(?i)\bдединсайдов\b"), "нытиков"),
-    (re.compile(r"(?i)\bдединсайда\b"), "нытика"),
-    (re.compile(r"(?i)\bдединсайд\w*\b"), "нытик"),
-    (re.compile(r"(?i)\bсигмой\b"), "альфачом"),
-    (re.compile(r"(?i)\bсигму\b"), "альфача"),
-    (re.compile(r"(?i)\bсигм[аеы]\b"), "альфач"),
-    (re.compile(r"(?i)\bэксперт\w*\s+диванн\w*\b"), "кухонный мыслитель"),
-)
+# Kept empty for backward compatibility; previously turned "клоунский заход" ->
+# "чучело заход", "с ред флагами" -> "с чёрная метка", "в дединсайдах" -> "в нытик".
+_SLANG_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = ()
 
 
 def scrub_modern_slang(text: str) -> str:
-    """Replaces banned 2020s slang with timeless Russian imageboard vocabulary."""
-    if not text:
-        return ""
-    s = text
-    for rx, repl in _SLANG_REPLACEMENTS:
-        s = rx.sub(repl, s)
-    return s
+    """No-op kept for backward compatibility (returns original text untouched)."""
+    return text if text else ""
 
 
 # ---------------------------------------------------------------------------
-# 5b. Overused dead-cliché detector (verified from 7d live DB audit of 244 replies)
+# 5b. Narrow dead bot-slop detector
 # ---------------------------------------------------------------------------
+# Conflicts like акушерк / пельмен / представляет собой were removed so valid
+# insults and direct replies are never silently nuked for stylistic matches.
 DEAD_CLICHE_RE = re.compile(
     r"(?i)(?:"
-    r"предсмертн\w*\s+хрип\w*\s+дохл\w*\s+крыс|"
-    r"выблева\w*\s+завтрак|"
-    r"вызыва\w*\s+(?:только|лишь)?\s*рвотн\w*\s+рефлекс|"
-    r"слушать\s+этот\s+(?:скул|вой|визг|поток|понос).{0,25}себя\s+не\s+уважать|"
-    r"жизнь\s+проходит\s+мимо|"
-    r"ути\s+боз[еи]\s+мой|"
-    r"складыва\w*\s+(?:свои\s+)?обслюнявленн\w*\s+кубик|"
-    r"обои\s+(?:с\s+бабочками|в\s+цветах)|"
-    r"потрога\w*\s+траву|"
-    r"сидите\s+тут,?\s+(?:обсасыва|обмазыва|дрочит)|"
-    r"сидят\s+тут,?\s+(?:обсасыва|обмазыва|дрочит)|"
-    r"сгинь\s+в\s+небыти[ея]|"
-    r"ты,?\s+выкидыш\s+пьян\w*\s+акушерк|"
-    r"малыш\s+мой\s+лучезарн|"
-    r"солнышко,?\s+скоро\s+тебя\s+научат|"
-    r"забыл\w*\s+выучить.{0,25}орфографи|"
-    r"без\s+ошибок\s+написать\s+не\s+мож|"
-    r"оплачен\w*\s+ипотекой|"
-    r"под\s+остывший\s+чай|"
-    r"будильник\s+прозвенит|"
-    r"две\s+пачк\w*\s+(?:пельмен|макарон)|"
-    r"\bхлеборезк\w*\b|"
-    r"пук\w*\s+в\s+луж\w*|"
-    r"хирургическ\w*\s+разбор\w*|"
-    r"остр\w*\s+на\s+язык|"
-    r"в\s+рамках\s+дискуссии|"
-    r"представляет\s+собой|"
-    r"попробуй\s+в\s+следующий\s+раз|в\s+следующий\s+раз\s+попробуй"
+    r"захлопни\s+хлеборезк\w*|"
+    r"\bкак\s+нейросет\w*|"
+    r"хирургическ\w*\s+разбор\w*"
     r")"
 )
 
@@ -361,6 +264,8 @@ _STOP_WORDS: frozenset[str] = frozenset({
     "тебя", "тебе", "твой", "твоя", "твое", "твои", "себя", "себе", "свой",
     "меня", "мне", "просто", "вообще", "даже", "когда", "только", "если",
     "было", "будет", "быть", "есть", "один", "опять", "сразу", "здесь", "пока",
+    "про", "над", "под", "без", "при", "вот", "раз", "все", "всё",
+    "его", "ему", "она", "они", "сам",
 })
 
 
@@ -466,10 +371,12 @@ def sanitize_persona_output(
     Returns (cleaned_text, status):
     - status == "ok": clean usable text
     - status == "refusal_replaced": LLM refusal detected & replaced from fallback_pool
-    - status == "unsafe_replaced": suicide/dox/threat detected & replaced from fallback_pool
-    - status == "meta_replaced": prompt/dev-jargon leak detected & replaced from fallback_pool
+    - status == "meta_replaced": prompt/system leak detected & replaced from fallback_pool
     - status == "empty": empty input (and no fallback_pool given)
+    - note: check_safety & strip_slang are retained for signature compatibility only
+      (no second censor over raw /b/ output; no grammar-breaking slang substitution).
     """
+    _ = (strip_slang, check_safety)
     if not text or not isinstance(text, str):
         if fallback_pool:
             return pick_non_repeating_fallback(fallback_pool, recent_outputs, seed=seed), "empty"
@@ -497,27 +404,12 @@ def sanitize_persona_output(
             "meta_replaced",
         )
 
-    if check_safety and is_unsafe_persona_output(s):
-        return (
-            pick_non_repeating_fallback(fallback_pool, recent_outputs, seed=seed) if fallback_pool else "",
-            "unsafe_replaced",
-        )
-
     s = _THROAT_CLEARING_RE.sub("", s).strip()
     s = _TRAILING_ENGAGEMENT_BAIT_RE.sub(".", s).strip()
     if _CHEESY_ANALOGY_RE.search(s):
         s = _CHEESY_ANALOGY_RE.sub("полная дичь", s)
-    if strip_slang:
-        s = scrub_modern_slang(s)
-    # Collapse accidental doubled punctuation after trailing bait strip
-    s = re.sub(r"\.\.", ".", s).replace("?.", "?").replace("!.", "!").strip()
-
-    # Re-check safety after substitutions
-    if check_safety and is_unsafe_persona_output(s):
-        return (
-            pick_non_repeating_fallback(fallback_pool, recent_outputs, seed=seed) if fallback_pool else "",
-            "unsafe_replaced",
-        )
+    # Collapse isolated doubled dots (preserving 3-dot ellipses) and bait-strip artifacts
+    s = re.sub(r"(?<!\.)\.\.(?!\.)", ".", s).replace("?.", "?").replace("!.", "!").strip()
 
     if not s:
         if fallback_pool:

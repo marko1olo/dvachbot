@@ -13,8 +13,6 @@ from collections import deque
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Optional
 
-from common.persona_sanitizer import compute_stem_set
-
 # Canonical AI / system author IDs
 AI_AUTHOR_IDS: frozenset[int] = frozenset({0, 777, 1488148800})
 MIMICRY_UID_MIN: int = 770100001
@@ -40,7 +38,28 @@ _NOISE_PLACEHOLDER_RE = re.compile(
     r"стикер|animation|гифка|альбом(?:\s+изображений)?|contenttype\.[a-z_]+|медиа)\]\s*$",
     re.IGNORECASE,
 )
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+")
+_SENTENCE_SPLIT_RE = re.compile(
+    r"(?<!\bт\.д\.)(?<!\bт\.е\.)(?<!\bт\.п\.)(?<!\bт\. д\.)(?<!\bт\. е\.)(?<!\bт\. п\.)"
+    r"(?<!\bсм\.)(?<!\bдр\.)(?<!\bпр\.)(?<!\bул\.)(?<!\bг\.)"
+    r"(?:"
+    r"(?<=\.\.\.)\s+(?![а-яёa-z])"
+    r"|(?<=…)\s+(?![а-яёa-z])"
+    r"|(?<=[.!?][»\"')\]}])\s+(?![а-яёa-z])"
+    r"|(?<=\bт\.)\s+(?![деп]\.)"
+    r"|(?<!\bт\.)(?<=[.!?])(?<!\.\.)\s+"
+    r")"
+)
+
+
+_DEGENERATE_GENERIC_RE = re.compile(
+    r"^\s*(?:ок|окей|ok|okay|понятно|ясно|ага|угу|да|нет|хз|лол|кек|база|плюс|\++|\.+)\s*[.!?…)]*\s*$",
+    re.IGNORECASE,
+)
+
+
+def _has_terminal_punct(text: str) -> bool:
+    stripped = text.rstrip('»"\')]}')
+    return bool(stripped and stripped[-1] in ".!?…")
 
 
 def is_mimicry_uid(user_id: Any) -> bool:
@@ -245,41 +264,38 @@ def check_specificity_gate(
     context_text: str | None = None,
 ) -> bool:
     """
-    Returns True if an uninvited roast references at least 1 concrete stem from the
-    target/context (or when target/context itself has < 2 meaningful stems).
-    Blocks generic abstract insult soup on uninvited shots.
+    Allows contextual/synonym roasts without requiring exact 4-char prefix overlap
+    with the source post, while still rejecting empty, tiny, or pure generic
+    1-word garbage (e.g. 'ок', 'понятно', '+++').
     """
-    if not output_text or len(output_text.strip()) < 10:
+    _ = (target_text, context_text)
+    if not output_text or not isinstance(output_text, str):
         return False
-    target_stems = compute_stem_set(target_text)
-    if len(target_stems) < 2 and context_text:
-        target_stems = target_stems | compute_stem_set(context_text)
-    if len(target_stems) < 2:
-        return True
-    out_stems = compute_stem_set(output_text)
-    if not out_stems:
+    cleaned = output_text.strip()
+    if len(cleaned) < 10:
         return False
-    # Exact 6-char stem overlap OR shared 4-char root prefix for Russian inflections
-    if out_stems & target_stems:
-        return True
-    out_roots = {s[:4] for s in out_stems if len(s) >= 4}
-    tgt_roots = {s[:4] for s in target_stems if len(s) >= 4}
-    return bool(out_roots & tgt_roots)
+    if _DEGENERATE_GENERIC_RE.match(cleaned):
+        return False
+    words = re.findall(r"[а-яА-ЯёЁa-zA-Z0-9]{2,}", cleaned)
+    return len(words) >= 2
 
 
 def trim_sniper_voice_text(
     text: str | None,
     *,
-    max_words: int = 28,
-    max_chars: int = 220,
+    max_words: int = 42,
+    max_chars: int = 320,
 ) -> str:
     """
-    Trims persona voice lines cleanly at sentence boundaries so TTS lands as a
-    punchy 4-9s sniper shot (13-28 words) instead of a 35s monologue.
+    Trims persona voice lines greedily at whole-sentence boundaries while they fit
+    within max_words and max_chars. Hard-truncates on a word boundary only if the
+    very first sentence alone exceeds max_words or max_chars.
     """
     if not text:
         return ""
     s = re.sub(r"\s+", " ", text.strip())
+    if not s:
+        return ""
     if len(s.split()) <= max_words and len(s) <= max_chars:
         return s
 
@@ -287,31 +303,28 @@ def trim_sniper_voice_text(
     acc: list[str] = []
     for sent in sentences:
         candidate = " ".join(acc + [sent]).strip()
+        if len(candidate.split()) <= max_words and len(candidate) <= max_chars:
+            acc.append(sent)
+            continue
         if not acc:
-            # Always keep at least the first sentence (word-trim if single sentence is massive)
-            if len(candidate.split()) > max_words + 6 or len(candidate) > max_chars + 40:
-                words: list[str] = []
-                for w in sent.split()[:max_words]:
-                    nxt = " ".join(words + [w])
-                    if words and len(nxt) > max_chars - 1:
-                        break
-                    words.append(w)
-                clipped = " ".join(words).rstrip(",;:-—")
-                if len(clipped) > max_chars:
-                    clipped = clipped[: max_chars - 1].rsplit(" ", 1)[0].rstrip(",;:-—")
-                if clipped and clipped[-1] not in ".!?…":
-                    clipped += "."
-                return clipped
-            acc.append(sent)
-            if len(candidate.split()) >= 14 or len(candidate) >= int(max_chars * 0.65):
-                break
-        elif len(candidate.split()) <= max_words and len(candidate) <= max_chars:
-            acc.append(sent)
-        else:
-            break
+            # First sentence alone exceeds max_words or max_chars -> hard-truncate on word boundary
+            words: list[str] = []
+            for w in sent.split()[:max_words]:
+                nxt = " ".join(words + [w])
+                if words and len(nxt) > max_chars - 1:
+                    break
+                words.append(w)
+            clipped = " ".join(words).rstrip(",;:-—")
+            if len(clipped) > max_chars - 1:
+                cut = clipped[: max_chars - 1]
+                clipped = cut.rsplit(" ", 1)[0].rstrip(",;:-—") if " " in cut else cut.rstrip(",;:-—")
+            if clipped and not _has_terminal_punct(clipped):
+                clipped += "."
+            return clipped
+        break
 
     result = " ".join(acc).strip()
-    if result and result[-1] not in ".!?…":
+    if result and not _has_terminal_punct(result):
         result += "."
     return result
 

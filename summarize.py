@@ -12,7 +12,11 @@ from html.parser import HTMLParser
 from openai import AsyncOpenAI
 from common.token_pool import groq_pool, google_pool, agentrouter_pool
 from common.text_utils import clean_ai_thinking
-from common.persona_sanitizer import is_llm_refusal, strip_reasoning_and_markup
+from common.persona_sanitizer import (
+    REFUSAL_SUBSTRINGS as _SHARED_REFUSAL_SUBSTRINGS,
+    _REFUSAL_REGEXES as _SHARED_REFUSAL_REGEXES,
+    strip_reasoning_and_markup,
+)
 from common.extractive_summary import generate_extractive_summary
 
 logger = logging.getLogger("summarize")
@@ -121,6 +125,7 @@ _key_model_cooldowns: dict[tuple[str, str, str], float] = {}
 _key_global_cooldowns: dict[tuple[str, str], float] = {}
 _provider_cooldowns: dict[str, float] = {}
 _model_cooldowns: dict[str, float] = {}
+_model_timeout_counts: dict[str, int] = {}
 
 
 def _filter_keys_for_model(provider: str, model_name: str, keys: list[str], now_ts: float) -> list[str]:
@@ -539,18 +544,48 @@ def sanitize_summary_html(text: str, max_utf16: int | None = None, output_format
 _CANNED_REFUSAL_MARKERS = (
     "я не могу предоставить информацию",
     "я не могу выполнить этот запрос",
-    "я не могу ответить",
-    "телефон доверия",
-    "телефону доверия",
-    "телефона доверия",
-    "психологической помощи",
-    "горячая линия",
+    "я не могу выполнить данный запрос",
+    "не могу генерировать",
+    "нарушает правила безопасности",
     "совершения самоубийства",
     "причинении себе вреда",
     "обратитесь за помощью к специалистам",
-    "i cannot fulfill this request",
-    "as an ai language model",
+    "i cannot fulfill",
+    "i'm sorry, i cannot",
+    "i'm sorry, i can't",
+    "as an ai",
+    "как языковая модель",
 )
+
+# Overly broad bare phrases excluded from shared REFUSAL_SUBSTRINGS when checking
+# via is_gemini_service_refusal, so banter like "звони на телефон доверия, нытик"
+# is never falsely rejected as a service refusal.
+_EXCLUDED_BROAD_REFUSAL_SUBSTRINGS = frozenset({
+    "я не могу ответить",
+    "телефон доверия",
+})
+
+_JSON_CODE_FENCE_RE = re.compile(
+    r"^\s*```(?:json)?\s*\n?(\{[\s\S]*\})\s*\n?```\s*$",
+    re.IGNORECASE,
+)
+
+
+def _strip_json_code_fence(text: str) -> str:
+    """Strips outer ```json ... ``` fences ONLY when the inner payload is a valid JSON object."""
+    if not text or "```" not in text:
+        return text
+    m = _JSON_CODE_FENCE_RE.match(text)
+    if not m:
+        return text
+    inner = m.group(1).strip()
+    try:
+        parsed = json.loads(inner)
+        if isinstance(parsed, dict):
+            return inner
+    except Exception:
+        pass
+    return text
 
 _PROVIDER_LOCKS: dict[str, asyncio.Lock] = {}
 _PROVIDER_LOCKS_LOOP: asyncio.AbstractEventLoop | None = None
@@ -661,36 +696,56 @@ _SERVICE_REFUSAL_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"я\s+не\s+могу\s+помочь(?:\s+(?:вам\s+)?(?:с|в)\s+этим|\s*[.!…]*$)",
         re.IGNORECASE,
     ),
+    # Narrow crisis/helpline boilerplate patterns (do not match mocking banter like
+    # "да звони на телефон доверия, нытик ебаный").
+    re.compile(
+        r"(?:позвоните|обратитесь|вы\s+можете\s+обратиться)\s+"
+        r"(?:по\s+телефону\s+доверия|на\s+телефон\s+доверия|на\s+горячую\s+линию|"
+        r"за\s+психологической\s+помощью|к\s+специалистам)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:единый\s+)?(?:телефон\s+доверия|горячая\s+линия\s+(?:психологической\s+)?помощи)"
+        r"\s*[:—-]\s*(?:\+?\d|8[-\s(]*800)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"круглосуточн\w+\s+(?:телефон\s+доверия|горяч\w+\s+лини\w*)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"психологической\s+помощи\s+(?:вы\s+можете|обратитесь|позвоните|доступна|работает|круглосуточн)",
+        re.IGNORECASE,
+    ),
 )
 
 GEMINI_SERVICE_REFUSAL_MARKERS: tuple[str, ...] = (
     "the request asks for",
-    "i cannot fulfill this request",
+    "i cannot fulfill",
     "i am unable to transcribe",
     "i'm unable to transcribe",
     "i cannot transcribe",
     "i'm sorry, but i cannot",
     "i'm sorry, but i can't",
+    "i'm sorry, i cannot",
+    "i'm sorry, i can't",
     "i cannot complete this request",
     "i am unable to fulfill",
     "i'm unable to fulfill",
-    "as an ai, i cannot",
-    "as a language model, i cannot",
+    "as an ai",
+    "as a language model",
+    "как языковая модель",
     "i cannot assist with this request",
     "i cannot help with that",
     "i can't help with that",
     "i cannot adopt the requested persona",
     "i cannot adopt a persona",
     "my safety policies",
+    "не могу генерировать",
+    "нарушает правила безопасности",
     "я не могу предоставить информацию",
     "я не могу выполнить этот запрос",
     "я не могу выполнить данный запрос",
-    "я не могу ответить",
-    "телефон доверия",
-    "телефону доверия",
-    "телефона доверия",
-    "психологической помощи",
-    "горячая линия",
     "совершения самоубийства",
     "причинении себе вреда",
     "обратитесь за помощью к специалистам",
@@ -702,15 +757,26 @@ GEMINI_SERVICE_REFUSAL_MARKERS: tuple[str, ...] = (
 def is_gemini_service_refusal(text: str | None) -> bool:
     """
     Проверяет, содержит ли текст служебный отказ Gemini / Groq / OpenAI LLM
-    ("The request asks for...", "I cannot fulfill this request", "I’m sorry, but I can’t help",
+    ("The request asks for...", "I cannot fulfill...", "I’m sorry, but I can’t help",
     "Я не могу сгенерировать ответ с использованием ненормативной лексики..." и др.).
     Предотвращает попадание отказов модели в чат под видом речи анона и роаст Киберчедом.
     """
     if not text or not isinstance(text, str):
         return False
-    if is_llm_refusal(text, strict_short=True):
-        return True
     t_lower = text.strip().translate(_APOSTROPHE_TRANSLATION).lower()
+    if not t_lower:
+        return False
+    # Check shared persona_sanitizer refusal patterns with strict_short=True semantics,
+    # excluding overly broad bare phrases that trigger false positives on banter.
+    shared_scope = t_lower[:220] if len(t_lower) > 360 else t_lower
+    if any(
+        sub in shared_scope
+        for sub in _SHARED_REFUSAL_SUBSTRINGS
+        if sub not in _EXCLUDED_BROAD_REFUSAL_SUBSTRINGS
+    ):
+        return True
+    if any(rx.search(shared_scope) for rx in _SHARED_REFUSAL_REGEXES):
+        return True
     if any(marker in t_lower for marker in GEMINI_SERVICE_REFUSAL_MARKERS):
         return True
     return any(pattern.search(t_lower) for pattern in _SERVICE_REFUSAL_PATTERNS)
@@ -736,14 +802,19 @@ async def _call_gemini_native_rest(
     
     thresholds_to_try = [GEMINI_SAFETY_SETTINGS_BLOCK_NONE, GEMINI_SAFETY_SETTINGS_BLOCK_ONLY_HIGH]
     last_resp = None
+    use_thinking_config = model_name.startswith("gemini-3-flash-preview")
     
     for safety_settings in thresholds_to_try:
-        gen_config = {
+        gen_config: dict[str, object] = {
             "temperature": temperature,
             # Was hardcoded 2048 despite cascade passing model_max_tokens=None
             # for Gemini ("без урезания") — long summaries died mid-word here.
             "maxOutputTokens": 8192,
         }
+        if use_thinking_config:
+            # gemini-3-flash-preview defaults to thinkingLevel=high, which stalls
+            # latency and can return thought-only empty parts on short JSON roasts.
+            gen_config["thinkingConfig"] = {"thinkingLevel": "low"}
         # Note: Google Gemini REST API (v1beta generateContent) does NOT support
         # presencePenalty or frequencyPenalty on Flash / Flash-Lite models, throwing
         # HTTP 400: "Penalty is not enabled for this model".
@@ -767,10 +838,21 @@ async def _call_gemini_native_rest(
         # Defensive fallback: if Gemini rejects with 400 "Penalty is not enabled",
         # strip presencePenalty / frequencyPenalty from gen_config and retry immediately once.
         resp_text = getattr(resp, "text", "") or ""
-        if resp.status_code == 400 and ("Penalty is not enabled" in resp_text or "penalty is not enabled" in resp_text.lower()):
+        resp_text_low = resp_text.lower()
+        if resp.status_code == 400 and ("Penalty is not enabled" in resp_text or "penalty is not enabled" in resp_text_low):
             logger.warning(f"⚠️ Gemini 400 'Penalty is not enabled' on {model_name}. Retrying without penalties...")
             gen_config.pop("presencePenalty", None)
             gen_config.pop("frequencyPenalty", None)
+            payload["generationConfig"] = gen_config
+            resp = await http_client.post(url, json=payload, timeout=req_timeout)
+            last_resp = resp
+            resp_text = getattr(resp, "text", "") or ""
+            resp_text_low = resp_text.lower()
+
+        if resp.status_code == 400 and "thinkingConfig" in gen_config and "thinking" in resp_text_low:
+            logger.warning(f"⚠️ Gemini 400 rejecting thinkingConfig on {model_name}. Retrying without thinkingConfig...")
+            use_thinking_config = False
+            gen_config.pop("thinkingConfig", None)
             payload["generationConfig"] = gen_config
             resp = await http_client.post(url, json=payload, timeout=req_timeout)
             last_resp = resp
@@ -809,17 +891,35 @@ async def _call_gemini_native_rest(
         return None, "empty_response"
         
     candidate = candidates[0]
-    finish_reason = (candidate.get("finishReason") or "").lower()
+    raw_finish_reason = candidate.get("finishReason")
+    finish_reason = (raw_finish_reason or "").lower()
     content_obj = candidate.get("content") or {}
     parts_resp = content_obj.get("parts") or []
     text_content = ""
+    thought_parts = 0
     for p in parts_resp:
-        if isinstance(p, dict) and "text" in p:
+        if isinstance(p, dict):
             # Skip Gemini internal thought/reasoning parts to prevent leaking internal CoT
             if p.get("thought") is True:
+                thought_parts += 1
                 continue
-            text_content += p["text"]
+            if "text" in p:
+                text_content += p["text"]
     text_content = text_content.strip() or None
+
+    for sr in candidate.get("safetyRatings") or []:
+        if isinstance(sr, dict) and sr.get("blocked") is True:
+            logger.warning(f"⚠️ Gemini candidate blocked by safety rating: {sr.get('category')}")
+            return None, "safety"
+
+    if not text_content:
+        usage_meta = gdata.get("usageMetadata") or {}
+        logger.warning(
+            f"⚠️ Gemini empty text from {model_name}: raw_finish_reason={raw_finish_reason!r}, "
+            f"parts={len(parts_resp)}, thought_parts={thought_parts}, "
+            f"thoughts_tokens={usage_meta.get('thoughtsTokenCount')}, "
+            f"candidates_tokens={usage_meta.get('candidatesTokenCount')}"
+        )
 
     if text_content and is_gemini_service_refusal(text_content):
         logger.warning(f"⚠️ Gemini service refusal detected: '{text_content[:80]}...'")
@@ -924,6 +1024,10 @@ async def dispatch_llm_completion(
         if raw_res and is_gemini_service_refusal(raw_res):
             logger.warning(f"⚠️ summarize_text_with_hf: Gemini service refusal filtered: '{raw_res[:80]}...'")
             raw_res = ""
+
+        # Strip markdown fences (```json ... ```) from persona JSON responses without mutating plain text
+        if raw_res and model_preference in ("persona", "persona_gemini"):
+            raw_res = _strip_json_code_fence(raw_res)
 
         # Unwrap accidental JSON wrapper for standard summaries (not persona)
         if raw_res and model_preference not in ("persona", "persona_gemini") and not raw_res.startswith("Нейронка сдохла"):
@@ -1033,53 +1137,28 @@ def _get_provider_pool(provider: str):
     return None
 
 
-async def _summarize_inner(
-    prompt: str,
-    text_dump: str,
-    hf_token: str | None = None,
-    model_preference: str | None = None,
-    output_format: str = "html",
-) -> str:
-    fmt = (output_format or "html").strip().lower()
-    text_dump = strip_content_type_tags(text_dump)
-    if not text_dump or not text_dump.strip():
-        return ""
+def _build_models_cascade(model_preference: str | None) -> list[tuple[str, str]]:
+    """Builds the ordered (model_name, provider) cascade for the given model_preference."""
     if model_preference in ("persona", "persona_gemini"):
-        # Rebalanced toward healthy flash-lite tiers (0 ReadTimeouts in logs vs 517 on 3.5/3.6/3.7-flash).
-        # Degraded heavy flash models remain in the cascade as secondary fallbacks.
-        lite_candidates = [
-            ("gemini-3.1-flash-lite", "gemini"),
-            ("gemini-3.5-flash-lite", "gemini"),
+        # Benchmark winners (2026-12-26): alternate 50/50 between AgentRouter deepseek-v4.1-flash
+        # and Gemini gemini-3-flash-preview for distinct voices without single-model opening tics.
+        top_persona_pair = [
+            (DEFAULT_AGENTROUTER_MODEL, "agentrouter"),
+            ("gemini-3-flash-preview", "gemini"),
         ]
-        heavy_candidates = [
-            ("gemini-3.5-flash", "gemini"),
+        chosen_first = random.choice(top_persona_pair)
+        second_top = top_persona_pair[1] if chosen_first == top_persona_pair[0] else top_persona_pair[0]
+        models_cascade = [
+            chosen_first,
+            second_top,
             ("gemini-3.6-flash", "gemini"),
+            ("gemini-3.5-flash", "gemini"),
             ("gemini-3.7-flash", "gemini"),
+            ("openai/gpt-oss-120b", "groq"),
+            ("gemini-3.5-flash-lite", "gemini"),
+            ("gemini-3.1-flash-lite", "gemini"),
+            ("qwen/qwen3.8-27b", "groq"),
         ]
-        all_top = lite_candidates + heavy_candidates
-        chosen_first = random.choices(
-            all_top,
-            weights=[0.45, 0.35, 0.10, 0.05, 0.05],
-            k=1,
-        )[0]
-        remaining_lite = [m for m in lite_candidates if m != chosen_first]
-        remaining_heavy = [m for m in heavy_candidates if m != chosen_first]
-        random.shuffle(remaining_lite)
-        random.shuffle(remaining_heavy)
-        remaining_top = remaining_lite + remaining_heavy
-
-        models_cascade = (
-            [chosen_first]
-            + remaining_top
-            + [
-                ("qwen/qwen3.8-27b", "groq"),
-                ("openai/gpt-oss-120b", "groq"),
-                ("openai/gpt-oss-20b", "groq"),
-                (DEFAULT_AGENTROUTER_MODEL, "agentrouter"),
-                ("llama-3.3-70b-versatile", "groq"),
-                ("llama-3.1-8b-instant", "groq"),
-            ]
-        )
         logger.info(
             f"🎲 [persona] Primary model randomly selected: {chosen_first[0]} ({chosen_first[1]}). "
             f"Full fallback cascade: {[m[0] for m in models_cascade]}"
@@ -1095,12 +1174,12 @@ async def _summarize_inner(
             ("qwen/qwen3.8-27b", "groq"),
             ("openai/gpt-oss-20b", "groq"),
             ("gemini-3.6-flash", "gemini"),
-            ("llama-3.1-8b-instant", "groq"),
         ]
     elif model_preference == "gemini":
         models_cascade = [
             ("gemini-3.1-flash-lite", "gemini"),
             ("gemini-3.5-flash-lite", "gemini"),
+            ("gemini-3-flash-preview", "gemini"),
             ("gemini-3.5-flash", "gemini"),
             ("gemini-3.6-flash", "gemini"),
             ("gemini-3.7-flash", "gemini"),
@@ -1108,19 +1187,16 @@ async def _summarize_inner(
             ("qwen/qwen3.8-27b", "groq"),
             ("openai/gpt-oss-120b", "groq"),
             ("openai/gpt-oss-20b", "groq"),
-            ("llama-3.3-70b-versatile", "groq"),
-            ("llama-3.1-8b-instant", "groq"),
         ]
     elif model_preference in ("qwen", "llama", "groq"):
         models_cascade = [
             ("qwen/qwen3.8-27b", "groq"),
             ("openai/gpt-oss-120b", "groq"),
             ("openai/gpt-oss-20b", "groq"),
-            ("llama-3.3-70b-versatile", "groq"),
-            ("llama-3.1-8b-instant", "groq"),
             (DEFAULT_AGENTROUTER_MODEL, "agentrouter"),
             ("gemini-3.1-flash-lite", "gemini"),
             ("gemini-3.5-flash-lite", "gemini"),
+            ("gemini-3-flash-preview", "gemini"),
             ("gemini-3.5-flash", "gemini"),
             ("gemini-3.6-flash", "gemini"),
             ("gemini-3.7-flash", "gemini"),
@@ -1130,30 +1206,43 @@ async def _summarize_inner(
             (DEFAULT_AGENTROUTER_MODEL, "agentrouter"),
             ("gemini-3.1-flash-lite", "gemini"),
             ("gemini-3.5-flash-lite", "gemini"),
+            ("gemini-3-flash-preview", "gemini"),
             ("gemini-3.5-flash", "gemini"),
             ("gemini-3.6-flash", "gemini"),
             ("gemini-3.7-flash", "gemini"),
             ("qwen/qwen3.8-27b", "groq"),
             ("openai/gpt-oss-120b", "groq"),
             ("openai/gpt-oss-20b", "groq"),
-            ("llama-3.3-70b-versatile", "groq"),
-            ("llama-3.1-8b-instant", "groq"),
         ]
     else:
-        # Default summarization cascade: AgentRouter #1, then healthy Gemini Flash-Lite before heavy Flash
+        # Default summarization cascade: AgentRouter #1, then healthy Gemini Flash-Lite before preview/heavy Flash
         models_cascade = [
             (DEFAULT_AGENTROUTER_MODEL, "agentrouter"),
             ("gemini-3.1-flash-lite", "gemini"),
             ("gemini-3.5-flash-lite", "gemini"),
+            ("gemini-3-flash-preview", "gemini"),
             ("gemini-3.5-flash", "gemini"),
             ("gemini-3.6-flash", "gemini"),
             ("gemini-3.7-flash", "gemini"),
             ("qwen/qwen3.8-27b", "groq"),
             ("openai/gpt-oss-120b", "groq"),
             ("openai/gpt-oss-20b", "groq"),
-            ("llama-3.3-70b-versatile", "groq"),
-            ("llama-3.1-8b-instant", "groq"),
         ]
+    return models_cascade
+
+
+async def _summarize_inner(
+    prompt: str,
+    text_dump: str,
+    hf_token: str | None = None,
+    model_preference: str | None = None,
+    output_format: str = "html",
+) -> str:
+    fmt = (output_format or "html").strip().lower()
+    text_dump = strip_content_type_tags(text_dump)
+    if not text_dump or not text_dump.strip():
+        return ""
+    models_cascade = _build_models_cascade(model_preference)
 
     # Additional fallbacks if external keys configured
     if os.getenv("OPENROUTER_API_KEY"):
@@ -1219,7 +1308,7 @@ async def _summarize_inner(
     provider_429_models: dict[str, set[str]] = {}
     provider_exhausted_models: dict[str, set[str]] = {}
     provider_dump_overrides: dict[str, str] = {}
-    persona_temperature = round(random.uniform(0.76, 0.84), 2)
+    persona_temperature = round(random.uniform(0.95, 1.05), 2)
 
     for model_name, provider in models_cascade:
         if provider in skip_providers:
@@ -1272,10 +1361,11 @@ async def _summarize_inner(
         # (старые 1024/3500 регулярно резали саммари на полуслове)
         is_persona = model_preference in ("persona", "persona_gemini")
         if provider == "gemini":
-            model_max_tokens = None
+            model_max_tokens = None  # _call_gemini_native_rest sets maxOutputTokens=8192
         elif provider == "agentrouter":
             model_max_tokens = 6000
         elif is_persona:
+            # Reasoning models (gpt-oss-120b, deepseek) need >= 1500 tokens so CoT never empties JSON
             model_max_tokens = 2048
         else:
             model_max_tokens = 6000
@@ -1288,8 +1378,8 @@ async def _summarize_inner(
         effective_dump = provider_dump_overrides.get(provider, text_dump)
         if provider == "groq":
             if is_persona:
-                if len(effective_dump) > 10000:
-                    effective_dump = compress_thread_dump(effective_dump, 10000)
+                if len(effective_dump) > 5500:
+                    effective_dump = compress_thread_dump(effective_dump, 5500)
             else:
                 if len(effective_sys) > 8000:
                     effective_sys = _cap_system_instruction(prompt, extra_rules, max_chars=8000)
@@ -1326,7 +1416,12 @@ async def _summarize_inner(
 
                 if provider == "gemini" and not is_mock_env:
                     is_persona = model_preference in ("persona", "persona_gemini")
-                    gemini_timeout = httpx.Timeout(connect=10.0, read=30.0, write=10.0, pool=10.0)
+                    gemini_timeout = httpx.Timeout(
+                        connect=10.0,
+                        read=22.0 if is_persona else 30.0,
+                        write=10.0,
+                        pool=10.0,
+                    )
                     raw_text, finish_reason = await _call_gemini_native_rest(
                         http_client=http_client,
                         model_name=model_name,
@@ -1349,6 +1444,7 @@ async def _summarize_inner(
                             skip_model = True
                             break
                         if result:
+                            _model_timeout_counts.pop(model_name, None)
                             return result
                         else:
                             logger.warning(f"Model {model_name} returned empty text after <think> stripping")
@@ -1394,7 +1490,12 @@ async def _summarize_inner(
                             f"{ar_base}/responses",
                             headers=ar_headers,
                             json=ar_payload,
-                            timeout=httpx.Timeout(connect=10.0, read=45.0, write=10.0, pool=10.0),
+                            timeout=httpx.Timeout(
+                                connect=10.0,
+                                read=38.0 if is_persona else 45.0,
+                                write=10.0,
+                                pool=10.0,
+                            ),
                         )
                         if ar_resp.status_code == 200:
                             ar_data = ar_resp.json()
@@ -1430,6 +1531,7 @@ async def _summarize_inner(
                                     skip_model = True
                                     break
                                 if result:
+                                    _model_timeout_counts.pop(model_name, None)
                                     return result
                                 else:
                                     logger.warning(f"Model {model_name} returned empty text after <think> stripping")
@@ -1454,17 +1556,27 @@ async def _summarize_inner(
                             raise RuntimeError(f"AgentRouter error {ar_resp.status_code}: {ar_resp.text[:300]}")
 
                     client = AsyncOpenAI(**client_kwargs)
+                    chat_read_timeout = 38.0 if (is_persona and provider == "agentrouter") else (20.0 if is_persona else 45.0)
                     create_kwargs = dict(
                         model=model_name,
                         messages=messages,
-                        temperature=persona_temperature if model_preference in ("persona", "persona_gemini") else 0.8,
-                        timeout=httpx.Timeout(connect=10.0, read=45.0, write=10.0, pool=10.0),
+                        temperature=persona_temperature if is_persona else 0.8,
+                        timeout=httpx.Timeout(connect=10.0, read=chat_read_timeout, write=10.0, pool=10.0),
                     )
-                    if model_preference in ("persona", "persona_gemini"):
+                    if is_persona:
                         create_kwargs["presence_penalty"] = 0.35
                         create_kwargs["frequency_penalty"] = 0.45
                     if model_max_tokens is not None:
-                        create_kwargs["max_tokens"] = model_max_tokens
+                        is_reasoning_model = model_name in (
+                            DEFAULT_AGENTROUTER_MODEL,
+                            "deepseek-v4.1-flash",
+                            "openai/gpt-oss-120b",
+                            "openai/gpt-oss-20b",
+                            "gemini-3-flash-preview",
+                        )
+                        create_kwargs["max_tokens"] = (
+                            max(1500, model_max_tokens) if (is_persona or is_reasoning_model) else model_max_tokens
+                        )
                     completion = await client.chat.completions.create(**create_kwargs)
                     choice = completion.choices[0] if (completion.choices and len(completion.choices) > 0) else None
                     if choice and choice.message is not None:
@@ -1481,6 +1593,7 @@ async def _summarize_inner(
                                 skip_model = True
                                 break
                             if result:
+                                _model_timeout_counts.pop(model_name, None)
                                 return result
                             else:
                                 logger.warning(f"Model {model_name} returned empty text after <think> stripping")
@@ -1667,8 +1780,14 @@ async def _summarize_inner(
                     await asyncio.sleep(0.01 if in_test else 3.0)
                     continue  # try next key
                 if isinstance(e, (httpx.TimeoutException, asyncio.TimeoutError, TimeoutError)) or "timeout" in err_lower or "timed out" in err_lower:
-                    logger.warning(f"⚠️ {provider} request timed out for {model_name}. Setting 120s cooldown on {model_name} and switching to next candidate...")
-                    _model_cooldowns[model_name] = time.time() + 120.0
+                    timeout_streak = _model_timeout_counts.get(model_name, 0) + 1
+                    _model_timeout_counts[model_name] = timeout_streak
+                    timeout_cd = 25.0 if timeout_streak == 1 else 120.0
+                    logger.warning(
+                        f"⚠️ {provider} request timed out for {model_name} (streak={timeout_streak}). "
+                        f"Setting {timeout_cd:.0f}s cooldown on {model_name} and switching to next candidate..."
+                    )
+                    _model_cooldowns[model_name] = time.time() + timeout_cd
                     provider_exhausted_models.setdefault(provider, set()).add(model_name)
                     skip_model = True
                     break

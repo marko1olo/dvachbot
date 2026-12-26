@@ -114,10 +114,10 @@ def is_copypasta_looping(board_id: str, user_id: int, text: str, now: Optional[f
 def get_user_progressive_cooldown(board_id: str, user_id: int, now: float, base_cooldown: Optional[float] = None) -> float:
     """
     Calculates adaptive cooldown for a user based on trigger frequency in the last 15 minutes:
-    - 1-2 triggers: base cooldown (default 30s, or 10s for active users)
-    - 3 triggers: 300s (5 min) cooldown
-    - 4 triggers: 600s (10 min) cooldown
-    - 5+ triggers: 1800s (30 min) cooldown
+    - 1-2 triggers: base cooldown (default 30s, or 10s for active users / 5s amulet)
+    - 3 triggers: 45s cooldown
+    - 4 triggers: 90s cooldown
+    - 5+ triggers: 180s cooldown
     """
     key = (board_id, user_id)
     base = base_cooldown if base_cooldown is not None else 30.0
@@ -132,11 +132,11 @@ def get_user_progressive_cooldown(board_id: str, user_id: int, now: float, base_
     if count <= 2:
         return base
     elif count == 3:
-        return 300.0
+        return max(base, 45.0)
     elif count == 4:
-        return 600.0
+        return max(base, 90.0)
     else:
-        return 1800.0
+        return max(base, 180.0)
 
 
 def check_cyberchad_abuse_and_suppress(

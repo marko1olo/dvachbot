@@ -21,8 +21,8 @@ logger = logging.getLogger(__name__)
 # User directive constants:
 # Wait up to 15 seconds after activation
 MAX_DEBOUNCE_SECONDS: float = 15.0
-# Silence delay: if user stopped typing for 4.0 seconds, flush early
-DEFAULT_SILENCE_SECONDS: float = 4.0
+# Silence delay: if user stopped typing for 2.5 seconds, flush early
+DEFAULT_SILENCE_SECONDS: float = 2.5
 # Maximum messages in batch: 1 initial summon + up to 2 follow-up messages = 3
 MAX_BATCH_MESSAGES: int = 3
 
@@ -33,6 +33,7 @@ class CyberchadDebounceItem:
     text: str
     reply_to_post: Optional[int]
     timestamp: float
+    has_media: bool = False
 
 
 @dataclass
@@ -72,13 +73,26 @@ def get_debounce_session(board_id: str, user_id: int) -> Optional[CyberchadDebou
     return None
 
 
+def _text_suggests_media(text: str) -> bool:
+    """Fallback media detection when callers omit explicit has_media flag."""
+    if not text:
+        return False
+    low = text.strip().lower()
+    return any(tok in low for tok in (
+        "[photo]", "[фото]", "[image]", "[video]", "[видео]",
+        "[animation]", "[gif]", "[гиф]", "[sticker]", "[стикер]",
+        "[document]", "[документ]", "[альбом", "[album", "[media]", "[медиа]",
+    ))
+
+
 async def add_message_to_debounce(
     board_id: str,
     user_id: int,
     post_num: int,
     text: str,
     reply_to_post: Optional[int] = None,
-    now: Optional[float] = None
+    now: Optional[float] = None,
+    has_media: Optional[bool] = None,
 ) -> bool:
     """
     Appends a follow-up message to an active debounce session.
@@ -95,7 +109,8 @@ async def add_message_to_debounce(
             post_num=post_num,
             text=text,
             reply_to_post=reply_to_post,
-            timestamp=now_ts
+            timestamp=now_ts,
+            has_media=bool(has_media) if has_media is not None else _text_suggests_media(text),
         )
         session.messages.append(item)
         session.last_message_at = now_ts
@@ -209,6 +224,21 @@ async def flush_session(
 
     latest_msg = session.messages[-1]
     target_post_num = latest_msg.post_num
+    # Preserve the first media message's post_num when follow-up is short text (<=80 chars) without media
+    # and is not explicitly replying to a different post.
+    first_media_msg = next((m for m in session.messages if m.has_media and m.post_num), None)
+    is_different_reply = (
+        first_media_msg is not None
+        and latest_msg.reply_to_post is not None
+        and latest_msg.reply_to_post != first_media_msg.reply_to_post
+    )
+    if (
+        first_media_msg is not None
+        and not latest_msg.has_media
+        and not is_different_reply
+        and len(latest_msg.text.strip()) <= 80
+    ):
+        target_post_num = first_media_msg.post_num
     reply_to_post = session.initial_reply_to or next(
         (m.reply_to_post for m in session.messages if m.reply_to_post), None
     )
@@ -237,12 +267,35 @@ def start_debounce_session(
     max_wait_seconds: float = MAX_DEBOUNCE_SECONDS,
     silence_seconds: float = DEFAULT_SILENCE_SECONDS,
     max_messages: int = MAX_BATCH_MESSAGES,
-    now: Optional[float] = None
+    now: Optional[float] = None,
+    has_media: Optional[bool] = None,
 ) -> CyberchadDebounceSession:
     """
     Initializes a new debounce session for (board_id, user_id) and schedules the worker task.
     """
     now_ts = now if now is not None else time.time()
+    key = (board_id, user_id)
+    new_item = CyberchadDebounceItem(
+        post_num=post_num,
+        text=text,
+        reply_to_post=reply_to_post,
+        timestamp=now_ts,
+        has_media=bool(has_media) if has_media is not None else _text_suggests_media(text),
+    )
+
+    existing = _DEBOUNCE_SESSIONS.get(key)
+    if existing and not existing.flushed:
+        existing.messages.append(new_item)
+        existing.last_message_at = now_ts
+        if reply_to_post and not existing.initial_reply_to:
+            existing.initial_reply_to = reply_to_post
+        existing.event.set()
+        logger.info(
+            f"📥 [Cyberchad Debounce] Merged concurrent start #{post_num} into active session "
+            f"for user {user_id} on /{board_id}/ (batch size: {len(existing.messages)}/{existing.max_messages})"
+        )
+        return existing
+
     session = CyberchadDebounceSession(
         board_id=board_id,
         user_id=user_id,
@@ -254,15 +307,10 @@ def start_debounce_session(
         max_wait_seconds=max_wait_seconds,
         silence_seconds=silence_seconds,
         max_messages=max_messages,
-        messages=[CyberchadDebounceItem(
-            post_num=post_num,
-            text=text,
-            reply_to_post=reply_to_post,
-            timestamp=now_ts
-        )]
+        messages=[new_item],
     )
 
-    _DEBOUNCE_SESSIONS[(board_id, user_id)] = session
+    _DEBOUNCE_SESSIONS[key] = session
 
     if on_flush:
         session.timer_task = asyncio.create_task(_debounce_worker(session, on_flush))

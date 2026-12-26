@@ -234,7 +234,9 @@
                 <div class="post {% if post.content.sage %}is-sage{% endif %} {% if post.is_yours or (request.state.user_hash and post.author_id == request.state.user_hash) or (session.user and post.author_id == session.user.id) %}is-yours{% endif %}" id="post-{{ post.id }}">
                     <div class="post-header">
                         <canvas class="identicon" data-userid="{{ post.author_id | user_hash }}" width="20" height="20"></canvas>
-                        <span class="post-author">{{ post.author_id | nick_from_hash }}</span>
+                        {% set _post_is_ai = post.is_ai or (post.content and (post.content.is_cyberchad or post.content.is_ai_roast or post.content.is_ai or post.content.persona_id or post.content.is_anchor)) %}
+                        {% set _post_nick = (post.anon_name if (_post_is_ai and post.anon_name) else (('Cyberchad' if request.state.lang in ['en', 'int'] else 'Киберчед') if _post_is_ai else (post.author_id | nick_from_hash))) %}
+                        <span class="post-author" data-nick="{{ _post_nick }}">{{ _post_nick }}</span>
                         <span>
                             {% if post.thread_id %}
                                 <a href="/{{ board_id }}/res/{{ post.thread_id }}.html#post-{{ post.id }}" class="post-num-link" data-post-num="{{ post.id }}">#{{ post.id }}</a>
@@ -332,13 +334,37 @@
                                         {% set file_orig_src = file.original_url or (file.original_file_id and '/files/' ~ file.original_file_id) %}
                                         {% if file.type == 'audio' or file.type == 'voice' %}
                                             {% set unique_id = 'audio-' ~ post.id ~ '-' ~ loop.index %}
-                                            <div class="custom-audio-player" id="player-{{ unique_id }}" data-src="{{ file_orig_src }}">
-                                                <audio id="{{ unique_id }}" preload="none"><source src="{{ file_orig_src }}" type="{{ file.mime_type or 'audio/mpeg' }}"></audio>
+                                            {% set lower_name = (file.filename or '').lower() %}
+                                            {% set clean_name = (file.filename or '').rsplit('.', 1)[0] | replace('_', ' ') %}
+                                            {% set _post_is_ai = post.is_ai or (post.content and (post.content.is_cyberchad or post.content.is_ai_roast or post.content.is_ai or post.content.persona_id or post.content.is_anchor)) %}
+                                            {% set _is_voice_file = (file.type == 'voice') or file.is_ai_voice or lower_name.startswith('voice_') or lower_name.startswith('voice ') or ('audiorecord' in lower_name) or (lower_name == 'roast.ogg') or (_post_is_ai and lower_name.endswith('.ogg')) %}
+                                            {% set _is_ai_voice = _is_voice_file and _post_is_ai %}
+                                            <div class="custom-audio-player" id="player-{{ unique_id }}" data-src="{{ file_orig_src }}" data-file-type="{{ 'voice' if _is_voice_file else file.type }}" data-author-ai="{{ 'true' if _is_ai_voice else 'false' }}">
+                                                <audio id="{{ unique_id }}" preload="none"><source src="{{ file_orig_src }}" type="{{ file.mime_type or ('audio/ogg' if _is_voice_file else 'audio/mpeg') }}"></audio>
                                                 <button class="cap-play-btn" data-target="{{ unique_id }}" type="button">▶</button>
-                                                <div class="cap-info"><span class="cap-time">00:00</span></div>
-                                                <div class="cap-progress-container" data-target="{{ unique_id }}"><div class="cap-wave-base"></div><div class="cap-wave-progress"></div></div>
-                                                <div class="cap-info"><button class="cap-speed-btn" data-target="{{ unique_id }}" type="button">1x</button></div>
-                                                <a href="{{ file_orig_src }}" download="{{ file.filename }}" class="cap-download-btn">⬇</a>
+                                                <div class="cap-body">
+                                                    <div class="cap-title" title="{{ file.filename }}">
+                                                        {% if _is_voice_file %}
+                                                            <span class="cap-artist">{{ ('Cyberchad' if request.state.lang in ['en', 'int'] else 'Киберчед') if _is_ai_voice else (request.state.t('audio_voice_label') or 'Голосовое сообщение') }}</span>
+                                                            <span class="cap-track">{{ (request.state.t('audio_voice_label') or 'Голосовое сообщение') if _is_ai_voice else clean_name }}</span>
+                                                        {% else %}
+                                                            {% set name_parts = clean_name.split(' - ') %}
+                                                            {% if name_parts|length >= 2 %}
+                                                                <span class="cap-artist">{{ name_parts[0] }}</span>
+                                                                <span class="cap-track">{{ name_parts[1:]|join(' - ') }}</span>
+                                                            {% else %}
+                                                                <span class="cap-artist">{{ request.state.t('audio_random_artists') | random }}</span>
+                                                                <span class="cap-track">{{ clean_name if clean_name.lower() != 'audio' else request.state.t('audio_random_tracks') | random }}</span>
+                                                            {% endif %}
+                                                        {% endif %}
+                                                    </div>
+                                                    <div class="cap-controls-row">
+                                                        <div class="cap-info"><span class="cap-time">00:00</span></div>
+                                                        <div class="cap-progress-container" data-target="{{ unique_id }}"><div class="cap-wave-base"></div><div class="cap-wave-progress"></div></div>
+                                                        <div class="cap-info"><button class="cap-speed-btn" data-target="{{ unique_id }}" type="button">1x</button></div>
+                                                        <a href="{{ file_orig_src }}" download="{{ file.filename }}" class="cap-download-btn">⬇</a>
+                                                    </div>
+                                                </div>
                                             </div>
                                         {% elif file.type == 'document' %}
                                             <div style="margin-top:5px;">

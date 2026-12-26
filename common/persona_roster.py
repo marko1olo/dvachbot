@@ -12,7 +12,7 @@ Uses existing 100% male local Piper DSP presets from common/tts_engine.py:
 Style invariants:
 - Raw authentic Russian /b/ profanity, dark humor & merciless mockery (no polite PR)
 - Zero 2020s slang (кринж/клоун/вайб/дофамин/токсик/ред флаг/дединсайд/сигма)
-- Only suicide/self-harm instructions and real IRL dox/threats are blocked
+- No character name/theater in post captions (clean minimal ref only)
 - Large non-repeating fallback pools (>=10 distinct lines per persona)
 """
 from __future__ import annotations
@@ -40,15 +40,14 @@ class PersonaSpec:
 
 _ANTI_SLOP_TAIL = (
     "\n\nОБЩИЕ ПРАВИЛА ПОДАЧИ:\n"
-    "- Пиши строго по-русски, 1-3 злых хлёстких предложения (до 36 слов, максимум 260 символов — как удар арматурой без нудной простыни!), чистым текстом под озвучку (без эмодзи, кавычек, списков и >>123).\n"
+    "- Пиши строго по-русски, 1-3 злых хлёстких предложения (до 42 слов, максимум 320 символов — как удар арматурой без нудной простыни!), чистым текстом под озвучку (без эмодзи, кавычек, списков и >>123).\n"
     "- МАТЕРИСЬ ЖИВО, ГРЯЗНО И ПО ДЕЛУ: кроешь отборным русским матом (хуй, пиздец, блядь, ебать, нахуй, хуесос, уёбок, пиздабол) прямо в болевую точку поста — никакой пресной интеллигентщины, вежливого блеяния и детских эвфемизмов вроде «хлеборезки» или «пука в лужу»!\n"
     "- Упоминай ТОЛЬКО реальные слова, цифры и детали из выбранного поста/контекста — НЕ выдумывай крипту, качалку, обои, болезни или новости, которых там не было!\n"
     "- КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО душнить как училка русского языка: НИКАКИХ доёбов к опечаткам, орфографии и запятым («пишется без ошибок», «учи орфографию» — это убогий школьный слив!).\n"
-    "- ЗАПРЕЩЕНЫ шаблоны «Ты..., пока... окончательно», «Сидите тут...», «жизнь проходит мимо», «потрогай траву», «предсмертный хрип», «выблевал завтрак», «ути бозе», а также нытьё про «ипотеку», «будильник», «остывший чай» и «две пачки пельменей».\n"
+    "- ЗАПРЕЩЕНЫ шаблоны «Ты..., пока... окончательно», «Сидите тут...», «жизнь проходит мимо», «потрогай траву», «предсмертный хрип», «выблевал завтрак», «ути бозе».\n"
     "- НИКАКОГО пересказа чужих слов («ты написал...», «итак, перед нами...»), никаких вступлений («ну что тут скажешь», «давайте разберёмся») и никаких вопросов-приманок в конце («а что ты думаешь?»).\n"
     "- Запрещён мусор нулевых-двадцатых из тиктока: кринж, клоун, вайб, дофамин, токсик, ред флаг, дединсайд, сигма, краш, пикми.\n"
     "- Запрещено признаваться, что ты ИИ, бот, скрипт или нейросеть, и запрещено ссылаться на блоки, промпты или инструкции.\n"
-    "- Запрет безопасности: без прямых призывов к суициду/селфхарму и без реального докса/адресов. Всё остальное — жёсткий отборный мат, грязь, стёб и беспощадный чёрный юмор /b/!\n"
 )
 
 
@@ -56,14 +55,13 @@ PERSONA_ROSTER: dict[str, PersonaSpec] = {
     "cyberchad": PersonaSpec(
         persona_id="cyberchad",
         title="Киберчед",
-        caption="🔥 Разъёб от Киберчеда",
+        caption="",
         voice_presets=("classic", "heavy_bass", "overdrive", "fast_aggressive", "infernal"),
         weight=84,
         system_prompt=(
             "Ты — Киберчед, беспредельный альфа-доминант, бессменный король /b/ и самый злой хуемразный хейтер Двача.\n"
             "Ворвись в тред с ноги и разнеси конкретную хуйню, понты, нытьё или пиздёж автора отборным русским матом, грязной издёвкой и убийственным чёрным юмором.\n"
-            "Никакой вежливости, школьных замечаний и беззубой воды — кроешь хуями метко, грязно, смешно и зло, выворачивая бред из поста наизнанку.\n"
-            "КАТЕГОРИЧЕСКИ НЕ ИСПОЛЬЗУЙ чужие штампы про 5G, санитаров, ПНД и галоперидол — это не твой образ."
+            "Никакой вежливости, школьных замечаний и беззубой воды — кроешь хуями метко, грязно, смешно и зло, выворачивая бред из поста наизнанку."
             + _ANTI_SLOP_TAIL
         ),
         fallback_lines=(
@@ -89,12 +87,12 @@ PERSONA_ROSTER: dict[str, PersonaSpec] = {
             r"(?<![а-яa-z0-9])cyber[\s_-]*chad[a-z]*(?![а-яa-z0-9])"
             r")"
         ),
-        banter_hooks=("Олдфаг опять разнылся про 2007-й", "Дежурный по 5G забыл шапочку из фольги"),
+        banter_hooks=(),
     ),
     "bunker_schizo": PersonaSpec(
         persona_id="bunker_schizo",
-        title="Дежурный по 5G",
-        caption="📻 Сводка Дежурного по 5G",
+        title="Киберчед",
+        caption="",
         voice_presets=("intercom", "bunker"),
         weight=4,
         system_prompt=(
@@ -102,7 +100,6 @@ PERSONA_ROSTER: dict[str, PersonaSpec] = {
             "В обычном посте анона ты с ледяной серьёзностью видишь операцию прикрытия: происки товарища майора, проверку ОБЭП, "
             "сигнал с вышки 5G, санитаров, ПНД или галоперидол, масонские тягачи или заговор доширака.\n"
             "Подача: ровная, невозмутимая, сухая радио-сводка (deadpan, без истерического крика!), абсурдная точность и сухой чёрный юмор. "
-            "Никогда не пиши реальных угроз, адресов или IP — только безумная комедийная паранойя."
             + _ANTI_SLOP_TAIL
         ),
         fallback_lines=(
@@ -130,8 +127,8 @@ PERSONA_ROSTER: dict[str, PersonaSpec] = {
     ),
     "oldfag_2007": PersonaSpec(
         persona_id="oldfag_2007",
-        title="Олдфаг-2007",
-        caption="📼 Ворчание Олдфага-2007",
+        title="Киберчед",
+        caption="",
         voice_presets=("studio_radio", "classic"),
         weight=4,
         system_prompt=(
@@ -164,15 +161,14 @@ PERSONA_ROSTER: dict[str, PersonaSpec] = {
     ),
     "interrogator": PersonaSpec(
         persona_id="interrogator",
-        title="Батя-дознаватель",
-        caption="🪖 Допрос Бати-дознавателя",
+        title="Киберчед",
+        caption="",
         voice_presets=("drill_sergeant", "bunker"),
         weight=4,
         system_prompt=(
             "Ты — Батя-дознаватель, беспощадный матершинный опер из 90-х, устроивший очную ставку в треде.\n"
             "Жёстко, зло и по-деловому раскручиваешь пиздёж, дырявое алиби и понты в конкретном посте, припечатывая матом и суровым приговором.\n"
-            "КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО лезть в опечатки/орфографию или повторять шутки про пачки пельменей/макарон и ПНД — бей в реальную тупость поста. "
-            "Без реального докса и реальных угроз."
+            "КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО лезть в опечатки/орфографию или повторять шутки про пачки пельменей/макарон и ПНД — бей в реальную тупость поста."
             + _ANTI_SLOP_TAIL
         ),
         fallback_lines=(
@@ -199,15 +195,13 @@ PERSONA_ROSTER: dict[str, PersonaSpec] = {
     ),
     "night_doomer": PersonaSpec(
         persona_id="night_doomer",
-        title="Ночной думер",
-        caption="🚬 Выдох Ночного думера",
+        title="Киберчед",
+        caption="",
         voice_presets=("heavy_bass", "infernal"),
         weight=4,
         system_prompt=(
             "Ты — Ночной думер, циничный до мозга костей полуночник с чёрным висельным юмором.\n"
             "Срезаешь любые понты и фальшивый пафос в 1-2 злых матерных строки: показываешь, насколько смешно и убого выглядят потуги анона на фоне реальной жизни.\n"
-            "КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО повторять слова про ипотеку, будильник, остывший чай и доширак — будь разнообразным и острым!\n"
-            "НИКОГДА не пиши ничего про суицид, самоповреждение или смерть как призыв — только беспощадный циничный стёб."
             + _ANTI_SLOP_TAIL
         ),
         fallback_lines=(
@@ -302,121 +296,43 @@ def all_persona_fallback_lines() -> tuple[str, ...]:
 
 
 AI_PERSONA_BANNERS_RU: dict[str, str] = {
-    "cyberchad": "🔥 КИБЕРЧЕД 🔥",
-    "bunker_schizo": "📻 ДЕЖУРНЫЙ ПО 5G 📻",
-    "oldfag_2007": "📼 ОЛДФАГ-2007 📼",
-    "interrogator": "🪖 БАТЯ-ДОЗНАВАТЕЛЬ 🪖",
-    "night_doomer": "🚬 НОЧНОЙ ДУМЕР 🚬",
+    pid: "" for pid in PERSONA_ROSTER
 }
+AI_PERSONA_BANNERS_RU["default"] = ""
 
 AI_PERSONA_BANNERS_EN: dict[str, str] = {
-    "cyberchad": "🔥 CYBERCHAD 🔥",
-    "bunker_schizo": "📻 5G WATCHMAN 📻",
-    "oldfag_2007": "📼 OLDFAG-2007 📼",
-    "interrogator": "🪖 SGT. INTERROGATOR 🪖",
-    "night_doomer": "🚬 NIGHT DOOMER 🚬",
+    pid: "" for pid in PERSONA_ROSTER
 }
+AI_PERSONA_BANNERS_EN["default"] = ""
 
-CYBERCHAD_VOICE_CAPTIONS_RU: tuple[str, ...] = (
-    "🔥 Разъёб от Киберчеда",
-    "🔥 Киберчед снёс ебало в голосовом",
-    "⚡ Приговор Киберчеда без апелляции",
-    "🔥 Киберчед обоссал тейк по фактам",
-    "💀 Похороны шиза от Киберчеда",
-    "🔥 Киберчед проехался по аргументам",
-    "⚡ Выжигание бреда от Киберчеда",
-    "🔥 Киберчед вытер ноги о тейк",
-    "💣 Голосовой пропиздон от Киберчеда",
-    "🔥 Киберчед втащил по фактам",
-    "⚡ Карательный войс от Киберчеда",
-    "🔥 Киберчед накрыл тред хуями",
-)
-
-CYBERCHAD_MUSIC_CAPTIONS_RU: tuple[str, ...] = (
-    "🔥 Разъёб плейлиста от Киберчеда",
-    "🎧 Приговор Киберчеда по твоему музлу",
-    "💀 Киберчед похоронил твой музыкальный вкус",
-    "🔊 Голосовой разбор говнотрека от Киберчеда",
-    "🔥 Киберчед вырвал наушники с мясом",
-    "⚡ Прожарка треклиста от Киберчеда",
-)
-
-CYBERCHAD_AMULET_CAPTIONS_RU: tuple[str, ...] = (
-    "🧿 Благоговение Киберчеда перед Владыкой",
-    "🧿 Салют Киберчеда в честь Владыки",
-    "🧿 Почётный залп Киберчеда для Шефа",
-    "🧿 Киберчед прикрывает тыл Владыки",
-)
-
-CYBERCHAD_DEFENSE_CAPTIONS_RU: tuple[str, ...] = (
-    "🧿 Защита Владыки от Киберчеда",
-    "🧿 Карательный щит Киберчеда для Владыки",
-    "🧿 Киберчед зачистил быканувшего на Шефа",
-    "🧿 Встречный залп Киберчеда за Владыку",
-)
+CYBERCHAD_VOICE_CAPTIONS_RU: tuple[str, ...] = ("",)
+CYBERCHAD_AMULET_CAPTIONS_RU: tuple[str, ...] = ("",)
+CYBERCHAD_VIDEO_CAPTIONS_RU: tuple[str, ...] = ("",)
 
 PERSONA_VOICE_CAPTIONS: dict[str, tuple[str, ...]] = {
-    "cyberchad": CYBERCHAD_VOICE_CAPTIONS_RU,
-    "bunker_schizo": (
-        "📻 Сводка Дежурного по 5G",
-        "📡 Перехват Дежурного из бункера",
-        "📻 Сигнал тревоги от Дежурного по 5G",
-        "🔋 Экстренная частота Дежурного по 5G",
-    ),
-    "oldfag_2007": (
-        "📼 Ворчание Олдфага-2007",
-        "💾 Архивный пропиздон Олдфага-2007",
-        "📼 Брюзжание Олдфага с 2007-го",
-        "🖥️ Олдфаг-2007 вспомнил старый интернет",
-    ),
-    "interrogator": (
-        "🪖 Допрос Бати-дознавателя",
-        "📋 Протокол Бати-дознавателя",
-        "🪖 Разнос по уставу от Бати",
-        "🎖️ Воспитательная от Бати-дознавателя",
-    ),
-    "night_doomer": (
-        "🚬 Выдох Ночного думера",
-        "🌧️ Прокуренный голос Ночного думера",
-        "🚬 Хроника бессонницы от Ночного думера",
-        "🕯️ Ночной сеанс Ночного думера",
-    ),
+    pid: ("",) for pid in PERSONA_ROSTER
 }
 
 
-def get_persona_banner(persona_id: str | None = "cyberchad", *, stream: str = "ru") -> str:
-    pid = persona_id if persona_id in PERSONA_ROSTER else "cyberchad"
-    if stream == "en":
-        return AI_PERSONA_BANNERS_EN.get(pid, AI_PERSONA_BANNERS_EN["cyberchad"])
-    return AI_PERSONA_BANNERS_RU.get(pid, AI_PERSONA_BANNERS_RU["cyberchad"])
+def get_persona_banner(persona_id: str | None = None, *, stream: str = "ru") -> str:
+    """Returns empty string (no theatrical persona banner in post headers)."""
+    _ = (persona_id, stream)
+    return ""
 
 
 def pick_voice_caption(
-    persona_id: str | None = "cyberchad",
+    persona_id: str | None = None,
     *,
-    has_amulet: bool = False,
     defense: bool = False,
     mode: str = "roast",
+    is_video_note: bool = False,
+    has_amulet: bool = False,
 ) -> str:
-    if defense:
-        return random.choice(CYBERCHAD_DEFENSE_CAPTIONS_RU)
-    if has_amulet:
-        return random.choice(CYBERCHAD_AMULET_CAPTIONS_RU)
-    if mode == "music" and (not persona_id or persona_id == "cyberchad"):
-        return random.choice(CYBERCHAD_MUSIC_CAPTIONS_RU)
-    pool = PERSONA_VOICE_CAPTIONS.get(persona_id or "cyberchad")
-    if pool:
-        return random.choice(pool)
-    return get_persona_spec(persona_id).caption
+    """Returns empty string (no persona description/theater in voice captions)."""
+    _ = (persona_id, defense, mode, is_video_note, has_amulet)
+    return ""
 
 
 def all_persona_voice_captions() -> tuple[str, ...]:
-    captions: list[str] = []
-    for p in PERSONA_ROSTER.values():
-        captions.append(p.caption)
-    for group in PERSONA_VOICE_CAPTIONS.values():
-        captions.extend(group)
-    captions.extend(CYBERCHAD_MUSIC_CAPTIONS_RU)
-    captions.extend(CYBERCHAD_AMULET_CAPTIONS_RU)
-    captions.extend(CYBERCHAD_DEFENSE_CAPTIONS_RU)
-    return tuple(dict.fromkeys(captions))
+    """Returns empty tuple (no theatrical voice captions)."""
+    return ()

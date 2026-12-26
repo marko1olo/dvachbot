@@ -511,17 +511,40 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                 f"}}\n"
                 f"Do not wrap in markdown (```). Output ONLY the raw JSON object."
             )
-            # Vision cascade: Groq Qwen Vision prioritized for TAGGER (zero safety-block waste on booru/anime),
-            # Gemini Flash prioritized for user/site inspection with Groq fallback.
+            # Vision cascade: Gemini Flash prioritized for SFW TAGGER and user/site inspection
+            # (12 Gemini keys vs 7 shared Groq keys — keeps Groq quota free for Cyberchad).
+            # High-skin-ratio TAGGER images route Groq-first to protect Gemini keys and avoid terminal safety_rejected.
+            high_skin_tagger = False
             if source == "TAGGER":
-                models_cascade = [
-                    ("qwen/qwen3.8-27b", "groq"),
-                    ("gemini-3.1-flash-lite", "gemini"),
-                    ("gemini-3.5-flash-lite", "gemini"),
-                    ("gemini-3.5-flash", "gemini"),
-                    ("gemini-3.6-flash", "gemini"),
-                    ("gemini-3.7-flash", "gemini"),
-                ]
+                for img_bytes in images_data:
+                    try:
+                        if detect_high_skin_ratio(img_bytes, threshold=0.45):
+                            high_skin_tagger = True
+                            break
+                    except Exception:
+                        pass
+            if source == "TAGGER":
+                if high_skin_tagger:
+                    logger.info(
+                        f"🔞 [VISION] [{source}] High skin ratio detected; routing Groq-first to protect Gemini keys."
+                    )
+                    models_cascade = [
+                        ("qwen/qwen3.8-27b", "groq"),
+                        ("gemini-3.1-flash-lite", "gemini"),
+                        ("gemini-3.5-flash-lite", "gemini"),
+                        ("gemini-3.5-flash", "gemini"),
+                        ("gemini-3.6-flash", "gemini"),
+                        ("gemini-3.7-flash", "gemini"),
+                    ]
+                else:
+                    models_cascade = [
+                        ("gemini-3.1-flash-lite", "gemini"),
+                        ("gemini-3.5-flash-lite", "gemini"),
+                        ("gemini-3.5-flash", "gemini"),
+                        ("gemini-3.6-flash", "gemini"),
+                        ("gemini-3.7-flash", "gemini"),
+                        ("qwen/qwen3.8-27b", "groq"),
+                    ]
             else:
                 models_cascade = [
                     ("gemini-3.1-flash-lite", "gemini"),

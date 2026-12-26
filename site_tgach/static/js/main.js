@@ -10680,7 +10680,7 @@ const GalleryManager = {
     },
 };
 const AudioManager = {
-    parseAudioName(filename) {
+    parseAudioName(filename, fileType = '', isAi = false) {
         let artists = t('audio_random_artists');
         let tracks = t('audio_random_tracks');
         if (!Array.isArray(artists)) artists = ["Австрийский художник"];
@@ -10692,14 +10692,36 @@ const AudioManager = {
         };
         const seed = filename || "trash";
         const rnd = (arr) => arr[getSeededIdx(seed, arr.length)];
+        const ft = String(fileType || '').toLowerCase();
+        const voiceLabel = t('audio_voice_label', 'Голосовое сообщение');
+        const aiArtist = (typeof document !== 'undefined' && document.documentElement && /^en/i.test(document.documentElement.lang || ''))
+            ? 'Cyberchad'
+            : 'Киберчед';
 
-        if (!filename) return { artist: rnd(artists), track: rnd(tracks), isVoice: false };
+        if (!filename) {
+            if (ft === 'voice' || isAi) {
+                return { artist: isAi ? aiArtist : voiceLabel, track: voiceLabel, isVoice: true };
+            }
+            return { artist: rnd(artists), track: rnd(tracks), isVoice: false };
+        }
 
-        const isVoice = filename.toLowerCase().startsWith('voice_') || filename.toLowerCase().includes('audiorecord');
+        const lowerName = String(filename).toLowerCase();
+        const isVoice = ft === 'voice'
+            || (isAi && lowerName.endsWith('.ogg'))
+            || (ft !== 'audio' && (
+                lowerName.startsWith('voice_')
+                || lowerName.startsWith('voice ')
+                || lowerName.includes('audiorecord')
+                || lowerName === 'roast.ogg'
+            ));
         const cleanName = filename.replace(/\.[^/.]+$/, "").replace(/_/g, " ");
 
         if (isVoice) {
-            return { artist: t('audio_voice_label', 'Голосовое сообщение'), track: cleanName, isVoice: true };
+            return {
+                artist: isAi ? aiArtist : voiceLabel,
+                track: isAi ? voiceLabel : cleanName,
+                isVoice: true
+            };
         }
 
         const parts = cleanName.split(/ - | — | – /);
@@ -10853,29 +10875,39 @@ const AudioManager = {
             const href = link.getAttribute('href');
             if (href && CONSTANTS.AUDIO_EXTENSIONS.test(href)) {
                 const name = link.dataset.filename || link.innerText.trim();
-                this.createPlayer(link, href, name);
+                const fileType = link.dataset.fileType || '';
+                const isAi = link.dataset.authorAi === 'true' || Boolean(link.closest('.post[data-author-ai="true"]'));
+                this.createPlayer(link, href, name, fileType, isAi);
                 link.dataset.upgraded = 'true';
             }
         });
         scope.querySelectorAll('audio:not(.custom-audio-player audio)').forEach(audio => {
             const src = audio.currentSrc || audio.src || audio.querySelector('source')?.src;
-            if (src) this.createPlayer(audio, src, 'Audio');
+            if (src) {
+                const fileType = audio.dataset.fileType || '';
+                const isAi = audio.dataset.authorAi === 'true' || Boolean(audio.closest('.post[data-author-ai="true"]'));
+                const name = audio.dataset.filename || src.split('/').pop().split('?')[0] || 'Audio';
+                this.createPlayer(audio, src, name, fileType, isAi);
+            }
         });
         scope.querySelectorAll('.custom-audio-player').forEach(player => {
             this.initPlayer(player);
         });
     },
-    createPlayer(oldEl, src, name) {
+    createPlayer(oldEl, src, name, fileType = '', isAi = false) {
         const safeName = (name || t('audio_def_name', 'Audio'))
             .replace(/<[^>]*>?/gm, '')
             .replace(/"/g, '&quot;');
             
-        const info = this.parseAudioName(safeName);
+        const info = this.parseAudioName(safeName, fileType, isAi);
+        const effType = info.isVoice ? 'voice' : (fileType || 'audio');
         const uid = 'aud-' + Math.random().toString(36).substr(2, 9);
         const div = document.createElement('div');
         div.className = 'custom-audio-player';
+        div.dataset.fileType = effType;
+        div.dataset.authorAi = isAi ? 'true' : 'false';
         div.innerHTML = `
-            <audio id="${uid}" preload="metadata" playsinline webkit-playsinline><source src="${src}"></audio>
+            <audio id="${uid}" preload="metadata" playsinline webkit-playsinline><source src="${src}"${info.isVoice ? ' type="audio/ogg"' : ''}></audio>
             <button class="cap-play-btn" data-target="${uid}" type="button">▶</button>
             <div class="cap-body">
                 <div class="cap-title" title="${safeName}">
@@ -11830,9 +11862,12 @@ const PostRenderer = {
 
                 if (['audio', 'voice'].includes(f.type)) {
                      const uniqueId = `audio-${data.id}-${Math.random().toString(36).substr(2, 5)}`;
-                     const audioInfo = AudioManager.parseAudioName(filename);
-                     audContent += `<div class="custom-audio-player" id="player-${uniqueId}" data-src="${safeUrl}">
-                        <audio id="${uniqueId}" preload="none"><source src="${safeUrl}" type="${esc(f.mime_type) || 'audio/mpeg'}"></audio>
+                     const postIsAi = Boolean(data.is_ai || (data.content && (data.content.is_cyberchad || data.content.is_ai_roast || data.content.is_ai || data.content.persona_id || data.content.is_anchor)));
+                     const isAiVoice = Boolean(f.is_ai_voice || (postIsAi && (f.type === 'voice' || String(filename).toLowerCase().endsWith('.ogg'))));
+                     const effType = isAiVoice ? 'voice' : f.type;
+                     const audioInfo = AudioManager.parseAudioName(filename, effType, isAiVoice);
+                     audContent += `<div class="custom-audio-player" id="player-${uniqueId}" data-src="${safeUrl}" data-file-type="${esc(effType)}" data-author-ai="${isAiVoice ? 'true' : 'false'}">
+                        <audio id="${uniqueId}" preload="none"><source src="${safeUrl}" type="${esc(f.mime_type) || (effType === 'voice' ? 'audio/ogg' : 'audio/mpeg')}"></audio>
                         <button class="cap-play-btn" data-target="${uniqueId}" type="button">▶</button>
                         <div class="cap-body">
                             <div class="cap-title" title="${filename}">
@@ -14514,10 +14549,12 @@ const SystemDock = {
                     }
                 }
                 
-                const info = AudioManager.parseAudioName(rawName);
+                const fileType = player.dataset.fileType || '';
+                const isAi = player.dataset.authorAi === 'true';
+                const info = AudioManager.parseAudioName(rawName, fileType, isAi);
                 const displayName = info.artist ? `${info.artist} — ${info.track}` : info.track;
                 
-                this.playlist.push({ url: src, name: displayName });
+                this.playlist.push({ url: src, name: displayName, rawName, fileType, isAi });
             }
         });
         const audioRegex = /\.(mp3|ogg|wav|m4a|opus)(\?.*)?$/i;
@@ -14528,10 +14565,17 @@ const SystemDock = {
                 const absoluteUrl = tempLink.href;
                 if (!seen.has(absoluteUrl)) {
                     seen.add(absoluteUrl);
-                    const name = a.textContent.trim() || a.dataset.filename || absoluteUrl.split('/').pop().split('?')[0];
+                    const rawName = a.dataset.filename || a.download || a.textContent.trim() || absoluteUrl.split('/').pop().split('?')[0];
+                    const fileType = a.dataset.fileType || a.closest('.custom-audio-player')?.dataset.fileType || '';
+                    const isAi = a.dataset.authorAi === 'true' || Boolean(a.closest('.custom-audio-player[data-author-ai="true"], .post[data-author-ai="true"]'));
+                    const info = AudioManager.parseAudioName(rawName, fileType, isAi);
+                    const displayName = info.artist ? `${info.artist} — ${info.track}` : info.track;
                     this.playlist.push({
                         url: absoluteUrl,
-                        name: name
+                        name: displayName,
+                        rawName,
+                        fileType: info.isVoice ? 'voice' : fileType,
+                        isAi
                     });
                 }
             }
@@ -14574,7 +14618,7 @@ const SystemDock = {
         const artistEl = document.getElementById('dc-artist');
         const trackEl = document.getElementById('dc-track');
         
-        const parsed = AudioManager.parseAudioName(track.name);
+        const parsed = AudioManager.parseAudioName(track.rawName || track.name, track.fileType || '', Boolean(track.isAi));
         if (infoPanel && artistEl && trackEl) {
             artistEl.textContent = parsed.artist;
             trackEl.textContent = parsed.track;
@@ -14606,6 +14650,16 @@ const SystemDock = {
         
         if (this.audio.paused) {
             if (typeof AudioManager !== 'undefined') AudioManager.stopOthers(this.audio);
+            const curTrack = this.playlist[this.currentIndex];
+            const infoPanel = document.getElementById('dp-current-info');
+            const artistEl = document.getElementById('dc-artist');
+            const trackEl = document.getElementById('dc-track');
+            if (curTrack && infoPanel && artistEl && trackEl && infoPanel.style.display === 'none') {
+                const parsed = AudioManager.parseAudioName(curTrack.rawName || curTrack.name, curTrack.fileType || '', Boolean(curTrack.isAi));
+                artistEl.textContent = parsed.artist;
+                trackEl.textContent = parsed.track;
+                infoPanel.style.display = 'flex';
+            }
             
             const playPromise = this.audio.src ? this.audio.play() : this.playTrack(this.currentIndex);
             

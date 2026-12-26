@@ -1325,7 +1325,7 @@ _MAX_HASH_TO_ANON_CACHE: int = 100000
 
 def nick_from_hash(author_id: Union[str, int, None], stream: str = "ru") -> str:
     """Детерминированный канонический ник автора: 'Анон [Шолтер5]' (RU) / 'Anon [Sholter5]' (EN). Без раскрытия identity."""
-    if not author_id or author_id == "system":
+    if not author_id or author_id in ("system", "0"):
         return "Аноним" if stream not in ["en", "int"] else "Anonymous"
     s_id = str(author_id)
     if s_id in _HASH_TO_ANON_NAME:
@@ -4636,6 +4636,72 @@ def _process_media_group(content: dict) -> None:
         content["text"] = found_caption
 
 
+_SITE_THEATRICAL_CAPTION_RE = re.compile(
+    r"(?i)(?:"
+    r"разъ[её]б\s+(?:плейлиста\s+)?от\s+киберчеда|"
+    r"приговор\s+киберчеда|"
+    r"похороны\s+шиза\s+от\s+киберчеда|"
+    r"выжигание\s+бреда\s+от\s+киберчеда|"
+    r"голосовой\s+пропиздон\s+от\s+киберчеда|"
+    r"карательный\s+войс\s+от\s+киберчеда|"
+    r"голосовой\s+разбор\s+говнотрека\s+от\s+киберчеда|"
+    r"прожарка\s+треклиста\s+от\s+киберчеда|"
+    r"благоговение\s+киберчеда|"
+    r"салют\s+киберчеда|"
+    r"поч[её]тный\s+залп\s+киберчеда|"
+    r"защита\s+владыки\s+от\s+киберчеда|"
+    r"карательный\s+щит\s+киберчеда|"
+    r"встречный\s+залп\s+киберчеда|"
+    r"киберчед\s+(?:сн[её]с\s+ебало|обоссал\s+тейк|проехался\s+по|вытер\s+ноги|втащил\s+по|накрыл\s+тред|похоронил\s+твой|вырвал\s+наушники|прикрывает\s+тыл|зачистил\s+быканувшего)|"
+    r"дежурн\w*\s+по\s+5[gг]|"
+    r"дежурн\w*\s+из\s+бункера|"
+    r"олдфаг\w*[\s-]*(?:с\s+)?2007|"
+    r"бат[яиь]-?дознавател|"
+    r"разнос\s+по\s+уставу\s+от\s+бати|"
+    r"ночн\w*\s+думер\w*|"
+    r"т[её]мн\w*\s+владык|"
+    r"сводка\s+из\s+бункера|"
+    r"перехват\s+дежурного|"
+    r"архивный\s+пропиздон|"
+    r"брюзжание\s+олдфага|"
+    r"допрос\s+бат|"
+    r"протокол\s+бат|"
+    r"выдох\s+ночного|"
+    r"прокуренный\s+голос|"
+    r"хроника\s+бессонницы|"
+    r"ночной\s+сеанс"
+    r")"
+)
+
+
+def _sanitize_voice_caption_for_site(raw_caption: object) -> str:
+    if not isinstance(raw_caption, str) or not raw_caption.strip():
+        return ""
+    cleaned = raw_caption.strip()
+    cleaned = re.sub(
+        r"\s*<tg-spoiler>.*?</tg-spoiler>",
+        "",
+        cleaned,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r"(?:\r?\n)*🧵\s*(?:<|&lt;)a\s+href=[^>]+(?:>|&gt;).*?(?:<|&lt;)/a(?:>|&gt;)",
+        "",
+        cleaned,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    cleaned = re.sub(r"<[^>]+>", "", cleaned)
+    cleaned = html.unescape(cleaned).strip()
+    cleaned = re.sub(r"\s*\((?:>>\d+(?:\s*\(You\))?)\)\s*$", "", cleaned).strip()
+    if not cleaned:
+        return ""
+    if _SITE_THEATRICAL_CAPTION_RE.search(cleaned):
+        return ""
+    if re.match(r"^[🔥📻📼🪖🚬⚡💀💣🧿📡🔋💾🖥️📋🎖️🌧️🕯️🎧🔊]\s+", cleaned) and len(cleaned) <= 80:
+        return ""
+    return cleaned
+
+
 def _process_single_media(content: dict) -> None:
     file_info = {"type": content["type"]}
     ctype = content["type"]
@@ -4657,6 +4723,12 @@ def _process_single_media(content: dict) -> None:
             file_info["type"] = "video"
         if f_id:
             file_info["original_file_id"] = f_id
+    if ctype == "voice" and not str(content.get("text") or "").strip():
+        voice_text = content.get("roast_text")
+        if not (isinstance(voice_text, str) and voice_text.strip()):
+            voice_text = _sanitize_voice_caption_for_site(content.get("caption"))
+        if isinstance(voice_text, str) and voice_text.strip():
+            content["text"] = voice_text.strip()
     if file_info.get("original_file_id"):
         content["files"] = [file_info]
 
@@ -4701,7 +4773,11 @@ def _process_files_list(content: dict) -> None:
             prefix = (
                 "vid"
                 if ftype in ["video", "animation", "video_note", "gif"]
-                else ("aud" if ftype in ["audio", "voice"] else "img")
+                else (
+                    "voice"
+                    if ftype == "voice"
+                    else ("aud" if ftype == "audio" else "img")
+                )
             )
             short_id = oid[:8] if oid else str(int(time.time()))
             file_info["filename"] = f"{prefix}_{short_id}.{ext}"
@@ -4784,7 +4860,18 @@ def _convert_and_enrich_posts(posts: List[dict]) -> List[dict]:
         if raw_text is None:
             raw_text = ""
             content["text"] = ""
-        elif raw_text:
+        is_voice_post = current_type == "voice" or any(
+            isinstance(f, dict) and f.get("type") == "voice"
+            for f in (content.get("files") or [])
+        )
+        if is_voice_post and not str(raw_text).strip():
+            voice_text = content.get("roast_text")
+            if not (isinstance(voice_text, str) and voice_text.strip()):
+                voice_text = _sanitize_voice_caption_for_site(content.get("caption"))
+            if isinstance(voice_text, str) and voice_text.strip():
+                raw_text = voice_text.strip()
+                content["text"] = raw_text
+        if raw_text:
             raw_text = re.sub(r'(?:\r?\n)*🧵\s*(?:<|&lt;)a\s+href=[^>]+(?:>|&gt;).*?(?:<|&lt;)/a(?:>|&gt;)', '', raw_text, flags=re.IGNORECASE)
             content["text"] = raw_text
         has_files = bool(content.get("files"))
@@ -4797,14 +4884,42 @@ def _convert_and_enrich_posts(posts: List[dict]) -> List[dict]:
         if "author_id" in post:
             raw_author_id = post["author_id"]
             stream = post.get("stream", "ru")
-            if "anon_name" not in post or not post["anon_name"]:
+            is_system_author = (
+                (raw_author_id in (0, "0") and not isinstance(raw_author_id, bool))
+                or raw_author_id in ("system", None)
+            )
+            is_ai_content = bool(
+                content.get("is_cyberchad")
+                or content.get("is_ai_roast")
+                or content.get("is_ai")
+                or content.get("persona_id")
+                or content.get("persona_title")
+                or content.get("is_anchor")
+            )
+            if is_system_author and is_ai_content:
+                post["is_ai"] = True
+                post["anon_name"] = "Cyberchad" if stream in ["en", "int"] else "Киберчед"
+                for f_item in content.get("files") or []:
+                    if not isinstance(f_item, dict):
+                        continue
+                    f_name_low = str(f_item.get("filename") or "").lower()
+                    f_url_low = str(f_item.get("original_url") or "").lower().split("?", 1)[0]
+                    if (
+                        f_item.get("type") == "voice"
+                        or f_name_low.endswith(".ogg")
+                        or f_url_low.endswith(".ogg")
+                    ):
+                        f_item["type"] = "voice"
+                        f_item["is_ai_voice"] = True
+            elif "anon_name" not in post or not post["anon_name"]:
                 post["anon_name"] = generate_anon_name(raw_author_id, stream=stream)
             masked_author_id = safe_user_hash(raw_author_id)
             post["author_id"] = masked_author_id
-            _HASH_TO_ANON_NAME[str(masked_author_id)] = post["anon_name"]
-            if len(_HASH_TO_ANON_NAME) > _MAX_HASH_TO_ANON_CACHE:
-                for k in list(_HASH_TO_ANON_NAME.keys())[:25000]:
-                    _HASH_TO_ANON_NAME.pop(k, None)
+            if masked_author_id != "system":
+                _HASH_TO_ANON_NAME[str(masked_author_id)] = post["anon_name"]
+                if len(_HASH_TO_ANON_NAME) > _MAX_HASH_TO_ANON_CACHE:
+                    for k in list(_HASH_TO_ANON_NAME.keys())[:25000]:
+                        _HASH_TO_ANON_NAME.pop(k, None)
         if "user_id" in post:
             post["user_id"] = safe_user_hash(post["user_id"])
     return posts
@@ -4927,6 +5042,11 @@ async def queue_listener(manager: "ConnectionManager"):
                     for tid in affected_threads:
                         THREAD_VERSIONS[tid] = now
 
+                    for p in new_posts:
+                        if not isinstance(p.get("content"), dict):
+                            p["content"] = {"text": "", "type": "text"}
+                        if not isinstance(p["content"].get("files"), list):
+                            p["content"]["files"] = []
                     await enrich_extra_data(new_posts, is_ru=True)
 
                     for post in new_posts:

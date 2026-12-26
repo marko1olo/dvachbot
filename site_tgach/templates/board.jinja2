@@ -339,11 +339,15 @@
                         <a id="p{{ post.id }}" class="post-anchor"></a>
                             <div class="post-header">
                                 <canvas class="identicon" data-userid="{{ post.author_id | user_hash }}" width="20" height="20"></canvas>
-                                <span class="post-author" data-nick="{{ post.author_id | nick_from_hash }}">
-                                    {% if board_id == 'wh40k' %}
+                                {% set _post_is_ai = post.is_ai or (post.content and (post.content.is_cyberchad or post.content.is_ai_roast or post.content.is_ai)) %}
+                                {% set _post_nick = (post.anon_name if (_post_is_ai and post.anon_name) else (('Cyberchad' if request.state.lang in ['en', 'int'] else 'Киберчед') if _post_is_ai else (post.author_id | nick_from_hash))) %}
+                                <span class="post-author" data-nick="{{ _post_nick }}">
+                                    {% if _post_is_ai %}
+                                        {{ _post_nick }}
+                                    {% elif board_id == 'wh40k' %}
                                         {{ ['Гвардеец', 'Служитель', 'Сервитор', 'Еретик', 'Хаосит', 'Техножрец', 'Инквизитор'] | random }}
                                     {% else %}
-                                        {{ post.author_id | nick_from_hash }}
+                                        {{ _post_nick }}
                                     {% endif %}
                                 </span>
                                 <span>
@@ -461,16 +465,18 @@
                                                 {% set file_orig_src = file.original_url or (file.original_file_id and '/files/' ~ file.original_file_id) %}
                                                 {% if file.type == 'audio' or file.type == 'voice' %}
                                                     {% set unique_id = 'audio-' ~ post.id ~ '-' ~ loop.index %}
-                                                    <div class="custom-audio-player" id="player-{{ unique_id }}" data-src="{{ file_orig_src }}">
-                                                        <audio id="{{ unique_id }}" preload="none"><source src="{{ file_orig_src }}" type="{{ file.mime_type or 'audio/mpeg' }}"></audio>
+                                                    {% set lower_name = (file.filename or '').lower() %}
+                                                    {% set clean_name = (file.filename or '').rsplit('.', 1)[0] | replace('_', ' ') %}
+                                                    {% set _is_voice_file = (file.type == 'voice') or lower_name.startswith('voice_') or lower_name.startswith('voice ') or ('audiorecord' in lower_name) or (lower_name == 'roast.ogg') %}
+                                                    {% set _is_ai_voice = _is_voice_file and (post.is_ai or (post.content and (post.content.is_cyberchad or post.content.is_ai_roast or post.content.is_ai))) %}
+                                                    <div class="custom-audio-player" id="player-{{ unique_id }}" data-src="{{ file_orig_src }}" data-file-type="{{ file.type }}" data-author-ai="{{ 'true' if _is_ai_voice else 'false' }}">
+                                                        <audio id="{{ unique_id }}" preload="none"><source src="{{ file_orig_src }}" type="{{ file.mime_type or ('audio/ogg' if _is_voice_file else 'audio/mpeg') }}"></audio>
                                                         <button class="cap-play-btn" data-target="{{ unique_id }}" type="button">▶</button>
                                                         <div class="cap-body">
                                                             <div class="cap-title" title="{{ file.filename }}">
-                                                                {% set lower_name = (file.filename or '').lower() %}
-                                                                {% set clean_name = (file.filename or '').rsplit('.', 1)[0] | replace('_', ' ') %}
-                                                                {% if lower_name.startswith('voice_') or 'audiorecord' in lower_name %}
-                                                                    <span class="cap-artist">{{ request.state.t('audio_voice_label') or 'Голосовое сообщение' }}</span>
-                                                                    <span class="cap-track">{{ clean_name }}</span>
+                                                                {% if _is_voice_file %}
+                                                                    <span class="cap-artist">{{ ('Cyberchad' if request.state.lang in ['en', 'int'] else 'Киберчед') if _is_ai_voice else (request.state.t('audio_voice_label') or 'Голосовое сообщение') }}</span>
+                                                                    <span class="cap-track">{{ (request.state.t('audio_voice_label') or 'Голосовое сообщение') if _is_ai_voice else clean_name }}</span>
                                                                 {% else %}
                                                                     {% set name_parts = clean_name.split(' - ') %}
                                                                     {% if name_parts|length >= 2 %}
@@ -515,11 +521,15 @@
                                         <a id="p{{ reply.id }}" class="post-anchor"></a>
                                 <div class="post-header">
                                     <canvas class="identicon" data-userid="{{ reply.author_id | user_hash }}" width="20" height="20"></canvas>
-                                    <span class="post-author" data-nick="{{ reply.author_id | nick_from_hash }}">
-                                        {% if board_id == 'wh40k' %}
+                                    {% set _reply_is_ai = reply.is_ai or (reply.content and (reply.content.is_cyberchad or reply.content.is_ai_roast or reply.content.is_ai)) %}
+                                    {% set _reply_nick = (reply.anon_name if (_reply_is_ai and reply.anon_name) else (('Cyberchad' if request.state.lang in ['en', 'int'] else 'Киберчед') if _reply_is_ai else (reply.author_id | nick_from_hash))) %}
+                                    <span class="post-author" data-nick="{{ _reply_nick }}">
+                                        {% if _reply_is_ai %}
+                                            {{ _reply_nick }}
+                                        {% elif board_id == 'wh40k' %}
                                             {{ ['Гвардеец', 'Служитель', 'Сервитор', 'Еретик', 'Хаосит', 'Техножрец', 'Инквизитор'] | random }}
                                         {% else %}
-                                            {{ reply.author_id | nick_from_hash }}
+                                            {{ _reply_nick }}
                                         {% endif %}
                                     </span>
                                     <span>
@@ -622,16 +632,18 @@
                                                     {% set file_orig_src = file.original_url or (file.original_file_id and '/files/' ~ file.original_file_id) %}
                                                     {% if file.type == 'audio' or file.type == 'voice' %}
                                                         {% set unique_id = 'audio-' ~ reply.id ~ '-' ~ loop.index %}
-                                                        <div class="custom-audio-player" id="player-{{ unique_id }}" data-src="{{ file_orig_src }}">
-                                                            <audio id="{{ unique_id }}" preload="none"><source src="{{ file_orig_src }}" type="{{ file.mime_type or 'audio/mpeg' }}"></audio>
+                                                        {% set lower_name = (file.filename or '').lower() %}
+                                                        {% set clean_name = (file.filename or '').rsplit('.', 1)[0] | replace('_', ' ') %}
+                                                        {% set _is_voice_file = (file.type == 'voice') or lower_name.startswith('voice_') or lower_name.startswith('voice ') or ('audiorecord' in lower_name) or (lower_name == 'roast.ogg') %}
+                                                        {% set _is_ai_voice = _is_voice_file and (reply.is_ai or (reply.content and (reply.content.is_cyberchad or reply.content.is_ai_roast or reply.content.is_ai))) %}
+                                                        <div class="custom-audio-player" id="player-{{ unique_id }}" data-src="{{ file_orig_src }}" data-file-type="{{ file.type }}" data-author-ai="{{ 'true' if _is_ai_voice else 'false' }}">
+                                                            <audio id="{{ unique_id }}" preload="none"><source src="{{ file_orig_src }}" type="{{ file.mime_type or ('audio/ogg' if _is_voice_file else 'audio/mpeg') }}"></audio>
                                                             <button class="cap-play-btn" data-target="{{ unique_id }}" type="button">▶</button>
                                                             <div class="cap-body">
                                                                 <div class="cap-title" title="{{ file.filename }}">
-                                                                    {% set lower_name = (file.filename or '').lower() %}
-                                                                    {% set clean_name = (file.filename or '').rsplit('.', 1)[0] | replace('_', ' ') %}
-                                                                    {% if lower_name.startswith('voice_') or 'audiorecord' in lower_name %}
-                                                                        <span class="cap-artist">{{ request.state.t('audio_voice_label') or 'Голосовое сообщение' }}</span>
-                                                                        <span class="cap-track">{{ clean_name }}</span>
+                                                                    {% if _is_voice_file %}
+                                                                        <span class="cap-artist">{{ ('Cyberchad' if request.state.lang in ['en', 'int'] else 'Киберчед') if _is_ai_voice else (request.state.t('audio_voice_label') or 'Голосовое сообщение') }}</span>
+                                                                        <span class="cap-track">{{ (request.state.t('audio_voice_label') or 'Голосовое сообщение') if _is_ai_voice else clean_name }}</span>
                                                                     {% else %}
                                                                         {% set name_parts = clean_name.split(' - ') %}
                                                                         {% if name_parts|length >= 2 %}
