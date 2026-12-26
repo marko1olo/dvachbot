@@ -540,6 +540,7 @@ from common.cyberchad_coordinator import (
 )
 from common.cyberchad_decision import (
     evaluate_cyberchad_trigger,
+    extract_all_inferred_parent_post_nums,
     extract_inferred_parent_post_num,
     pre_gate_cyberchad_candidate,
 )
@@ -692,9 +693,9 @@ async def _maybe_send_amulet_cooldown_voice(
     voice_sent = False
     logger.info(f"⏳ [Cyberchad Rate Limit] Amulet holder {user_id} triggered adoration voice note.")
     try:
-        # 90.0s generous timeout under 50s voice + Gemini TTS -> Piper fallback
+        # 90.0s generous outer timeout under 50s voice + Gemini TTS -> Piper fallback (inner timeout=65.0s)
         voice_res = await asyncio.wait_for(
-            synthesize_cyberchad_voice_with_meta(reject_text, allow_female_fallback=False),
+            synthesize_cyberchad_voice_with_meta(reject_text, timeout=65.0, allow_female_fallback=False),
             timeout=90.0,
         )
         voice_bytes = voice_res[0] if isinstance(voice_res, tuple) else voice_res
@@ -774,6 +775,7 @@ async def trigger_cyberchad_with_rate_limit(
             reply_to_post=reply_to_post,
             now=time.time(),
             has_media=has_media or None,
+            has_media_desc=has_media_desc,
         )
         if absorbed:
             return True
@@ -827,12 +829,24 @@ async def trigger_cyberchad_with_rate_limit(
         eval_reply_to: int | None,
         eval_stream: str,
         eval_now: float,
+        eval_has_media_desc: bool = has_media_desc,
     ) -> bool:
-        inf_parent = extract_inferred_parent_post_num(eval_text, self_post_num=eval_post_num)
+        # Prefer the latest inline >>num when user adds a second target inside a debounced batch
+        all_inf_parents = extract_all_inferred_parent_post_nums(eval_text, self_post_num=eval_post_num)
+        inf_parent = all_inf_parents[-1] if all_inf_parents else None
         eff_parent = eval_reply_to or inf_parent
         p_data, p_c, p_rl, p_is_ai = await _load_reply_target_meta(eff_parent)
         if p_rl:
             return False
+
+        # P2 #8: If replying to an AI post while explicitly referencing >>human_post in text
+        # (e.g. "киберчед разъеби >>500"), inspect the referenced post so parent_is_ai doesn't
+        # force target_mode="caller" away from the human target.
+        if p_is_ai and inf_parent and inf_parent != eff_parent:
+            inf_data, inf_c, inf_rl, inf_is_ai = await _load_reply_target_meta(inf_parent)
+            if inf_data is not None and not inf_rl and not inf_is_ai:
+                eff_parent = inf_parent
+                p_data, p_c, p_rl, p_is_ai = inf_data, inf_c, inf_rl, inf_is_ai
 
         has_caller_amulet = False
         is_active_user = False
@@ -859,12 +873,12 @@ async def trigger_cyberchad_with_rate_limit(
             board_id=eval_board,
             user_id=eval_uid,
             post_num=eval_post_num,
-            reply_to_post=eval_reply_to,
+            reply_to_post=eff_parent,
             parent_text=_extract_parent_text_snippet(p_data, p_c),
             parent_is_ai=p_is_ai,
             has_caller_amulet=has_caller_amulet,
             has_target_amulet=has_target_amulet,
-            has_media_desc=has_media_desc,
+            has_media_desc=eval_has_media_desc,
             recent_fight_active=fight_active,
             recent_board_lines=board_lines,
         )
@@ -906,10 +920,9 @@ async def trigger_cyberchad_with_rate_limit(
                     )
                 return False
 
-            _CYBERCHAD_USER_LAST_DIRECT[(eval_board, eval_uid)] = eval_now
-            record_cyberchad_trigger_approved(eval_board, eval_uid, eval_text, now=eval_now)
-
-        await register_post_and_maybe_trigger_cyberchad_intervention(
+        # Commit direct cooldown ONLY after intervention returns non-False
+        # (so busy _ACTIVE_CHAD_BOARDS skips/errors never burn the user's 30s cooldown).
+        intervene_res = await register_post_and_maybe_trigger_cyberchad_intervention(
             eval_bot,
             eval_board,
             eval_uid,
@@ -921,6 +934,11 @@ async def trigger_cyberchad_with_rate_limit(
             decision=decision,
             inferred_parent_post=inf_parent,
         )
+        if intervene_res is False:
+            return False
+        if is_direct:
+            _CYBERCHAD_USER_LAST_DIRECT[(eval_board, eval_uid)] = eval_now
+            record_cyberchad_trigger_approved(eval_board, eval_uid, eval_text, now=eval_now)
         return True
 
     # Non-mutating pre-debounce check: only block active shadow ignore or hard safety bait
@@ -946,6 +964,7 @@ async def trigger_cyberchad_with_rate_limit(
             await _evaluate_and_dispatch(
                 session.bot, session.board_id, session.user_id, combined_text,
                 target_pnum, parent_pnum, session.stream, time.time(),
+                eval_has_media_desc=bool(getattr(session, "has_media_desc", has_media_desc)),
             )
 
         start_debounce_session(
@@ -961,6 +980,7 @@ async def trigger_cyberchad_with_rate_limit(
             silence_seconds=silence_seconds,
             now=now,
             has_media=has_media or None,
+            has_media_desc=has_media_desc,
         )
         return True
 
@@ -2727,7 +2747,7 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
                     from summarize import dispatch_llm_completion
                     prompt = "Перепиши этот текст от лица человека, у которого прямо во время речи начался взрывной понос. Прерывай предложения многоточиями, вставляй крики боли (ААА, БЛЯЯ, УУУФ), звуки бульканья в животе (БУРЛК-БУРЛК) и панику. Обязательно сохрани изначальный смысл текста, но пропусти его через призму невыносимой боли в животе и попыток сдержать кал. Пиши грязно, сыро, без ИИ-шаблонов. Текст жертвы:"
                     try:
-                        rewritten = await asyncio.wait_for(dispatch_llm_completion(prompt, original_text, model_preference="fast"), timeout=8.0)
+                        rewritten = await asyncio.wait_for(dispatch_llm_completion(prompt, original_text, model_preference="fast"), timeout=30.0)
                         if len(rewritten) > 1000:
                             rewritten = rewritten[:1000]
                     except Exception:
@@ -2752,7 +2772,7 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
                     from summarize import dispatch_llm_completion
                     prompt = "Перепиши этот текст от лица абсолютно поехавшего шизофреника, конспиролога и параноика. Везде заговоры, рептилоиды, ЦРУ, излучение от вышек 5G и массоны. Перескакивай с мысли на мысль, пиши капсом случайные СЛОВА, используй много восклицательных знаков и вопросов. Сохрани изначальный смысл текста, но пропусти его через шизофазию и паранойю. Текст пациента:"
                     try:
-                        rewritten = await asyncio.wait_for(dispatch_llm_completion(prompt, original_text, model_preference="fast"), timeout=8.0)
+                        rewritten = await asyncio.wait_for(dispatch_llm_completion(prompt, original_text, model_preference="fast"), timeout=30.0)
                         if len(rewritten) > 1000:
                             rewritten = rewritten[:1000]
                     except Exception:
@@ -2947,6 +2967,21 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
                             increment=False,
                         )
                         multi_repost_backfilled = True
+                    chunk_direct_candidate = False
+                    if text_chunk and board_id != 'trash':
+                        _mc_cand, _mc_reason, _ = pre_gate_cyberchad_candidate(
+                            text_chunk,
+                            user_id=user_id,
+                            board_id=board_id,
+                            reply_to_post=post_num_to_reply,
+                            parent_is_ai=bool(is_reply_to_bot),
+                            has_media_desc=False,
+                            recent_fight_active=False,
+                            self_post_num=post_num,
+                        )
+                        chunk_direct_candidate = _mc_cand and _mc_reason in (
+                            "reply_to_ai", "soft_alias", "reply_call_or_question"
+                        )
                     if (
                         not multi_cyberchad_triggered
                         and text_chunk
@@ -2961,7 +2996,7 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
                             has_media=bool(attached_media_here)
                         ))
                     should_reply = False
-                    if not multi_persona_triggered and not is_reply_to_bot:
+                    if not multi_persona_triggered and not is_reply_to_bot and not chunk_direct_candidate:
                         chunk_worthy, _ = is_target_worthy_for_spontaneous(text_chunk, has_media_desc=False)
                         if chunk_worthy and can_fire_spontaneous(board_id, user_id)[0]:
                             if _is_persona_favorite(b_data, user_id):
@@ -3261,12 +3296,21 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
             if text_for_intervention and board_id != 'trash':
                 # Only treat reply_to_bot as suppressing direct summons when replying to an actual AI post;
                 # replies to newspaper/bank/game bot posts must NOT silence direct summons!
+                # Use semantic pre_gate_cyberchad_candidate (not legacy narrow regex) so bare "чед"/"кч"/">>123 кто прав?"
+                # never trigger schedule_persona_reply concurrently with trigger_cyberchad_with_rate_limit.
                 if reply_target_is_ai or (not _is_bare_media_placeholder_text(text_for_intervention)):
-                    direct_cyberchad_candidate = bool(
-                        reply_target_is_ai
-                        or detect_requested_persona(text_for_intervention) is not None
-                        or "киберчед" in text_for_intervention.lower()
-                        or CYBERCHAD_DIRECT_TRIGGER_REGEX.search(text_for_intervention)
+                    _pg_ok, _pg_reason, _ = pre_gate_cyberchad_candidate(
+                        text_for_intervention,
+                        user_id=user_id,
+                        board_id=board_id,
+                        reply_to_post=reply_to_post,
+                        parent_is_ai=reply_target_is_ai,
+                        has_media_desc=has_media_desc,
+                        recent_fight_active=False,
+                        self_post_num=post_num,
+                    )
+                    direct_cyberchad_candidate = _pg_ok and _pg_reason in (
+                        "reply_to_ai", "soft_alias", "reply_call_or_question"
                     )
                 spawn_task(trigger_cyberchad_with_rate_limit(
                     message.bot, board_id, user_id, text_for_intervention,

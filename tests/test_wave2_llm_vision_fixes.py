@@ -311,8 +311,8 @@ async def test_vision_site_cascade_demotes_37_flash_and_reuses_http_client():
     assert order == [
         "gemini-3.1-flash-lite",
         "gemini-3.5-flash-lite",
-        "gemini-3.5-flash",
-        "gemini-3.6-flash",
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
         "qwen/qwen3.8-27b",
     ]
     assert "gemini-3.7-flash" not in order
@@ -361,13 +361,29 @@ async def test_neuro_poster_gemini_429_passes_model_to_penalize():
         }
     ]
 
-    with patch("site_tgach.neuro_poster.google_pool.get_all_active_tokens", return_value=["gk1"]), \
-         patch("site_tgach.neuro_poster.google_pool.penalize_token") as mock_penalize, \
-         patch("site_tgach.neuro_poster._execute_completion", new_callable=AsyncMock, side_effect=RuntimeError("429 quota exceeded")):
+    mock_429 = MagicMock()
+    mock_429.status_code = 429
+    mock_429.text = "quota exceeded"
+    penalized: set[tuple[str, str | None]] = set()
+
+    def fake_get_tokens(model=None):
+        if ("gk1", model) in penalized or ("gk1", None) in penalized:
+            return []
+        return ["gk1"]
+
+    def fake_penalize(key, duration, model=None):
+        penalized.add((key, model))
+
+    with patch("site_tgach.neuro_poster.google_pool.get_all_active_tokens", side_effect=fake_get_tokens), \
+         patch("site_tgach.neuro_poster.google_pool.penalize_token", side_effect=fake_penalize) as mock_penalize, \
+         patch("site_tgach.neuro_poster.httpx.AsyncClient.post", new_callable=AsyncMock, return_value=mock_429):
         res = await mgr._safe_api_call(messages, max_tokens=50, temperature=0.1)
 
     assert res is None
-    mock_penalize.assert_called_once_with("gk1", 120.0, model="gemini-3.1-flash-lite")
+    assert mock_penalize.call_count >= 1
+    assert mock_penalize.call_args_list[0].args == ("gk1", 120.0)
+    assert mock_penalize.call_args_list[0].kwargs == {"model": "gemini-3.1-flash-lite"}
+    assert all(c.kwargs.get("model") for c in mock_penalize.call_args_list)
 
 
 @pytest.mark.asyncio

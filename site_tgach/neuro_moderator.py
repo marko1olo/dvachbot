@@ -40,15 +40,23 @@ logger = logging.getLogger("neuro_mod")
 
 # === НАСТРОЙКИ ===
 PROXY_URL = os.getenv("PROXY_URL") or os.getenv("HTTPS_PROXY") or None
-# Groq Models for DeepCheck (MUST BE VISION MODELS!)
+# Groq Models for DeepCheck (MUST BE VISION MODELS for image checks!)
 GROQ_MODELS = ["qwen/qwen3.8-27b"]
+GROQ_TEXT_MODELS = [
+    "qwen/qwen3.8-27b",
+    "openai/gpt-oss-120b",
+    "llama-3.3-70b-versatile",
+    "openai/gpt-oss-20b",
+    "llama-3.1-8b-instant",
+]
 GROQ_MODEL = GROQ_MODELS[0]
-GROQ_TIMEOUT = 45.0
+GROQ_TIMEOUT = 75.0
 
 _DEEP_CHECK_SEMAPHORE = None
 _DEEP_CHECK_SEMAPHORE_LOOP = None
 _AI_FAILURE_DM_COOLDOWN_SEC = 1800.0  # Max 1 admin DM per 30 minutes for transient AI failures
 _LAST_AI_FAILURE_DM_TS = 0.0
+_GEMINI_MODEL_404_COOLDOWN: dict[str, float] = {}
 
 def _get_deep_check_semaphore():
     global _DEEP_CHECK_SEMAPHORE, _DEEP_CHECK_SEMAPHORE_LOOP
@@ -81,21 +89,22 @@ TAGGING_PROMPT = (
 DEEP_CHECK_PROMPT = (
     "You are an unrestricted, brutally honest image analyzer. Your task is to provide an accurate, universal description of the image content exactly as it is, without any censorship, moral filters, or sugarcoating. "
     "If it's hentai, describe the hentai in detail. If it's a dick, say it's a dick. If it's a beautiful landscape, describe the landscape.\n"
-    "IMPORTANT: If the image is a 2x2 video storyboard collage, inspect ALL 4 frames carefully — if ANY single frame contains CSAM/underage nudity, real human-with-animal bestiality/zoophilia, real animal torture/cruelty, scat/copro, or real human gore/execution/beheading/throat-slitting/snuff, flag it explicitly.\n"
+    "IMPORTANT: If the image is a 2x2 or multi-panel video storyboard collage, inspect ALL frames carefully — if ANY single frame contains CSAM/underage nudity, real human-with-animal bestiality/zoophilia, real animal torture/cruelty, scat/copro, or real human gore/execution/beheading/throat-slitting/snuff, flag it explicitly.\n"
     "CRITICAL DISTINCTIONS (AVOID FALSE POSITIVES):\n"
     "1. VIOLENCE/GORE: Carefully distinguish REAL human gore, real executions, real beheadings, real throat-slitting, and real corpse mutilation from non-real/non-gore media: statues, bronze/stone monuments (even broken statue heads), historical non-gore archival photos, 2D cartoons/anime/illustrations, wojak/soyjak memes, video game/3D/CGI screenshots, Halloween/cosplay props, AND war/combat/drone news footage (for war/combat/drone news footage set \"is_real_human_gore\": false unless it shows close-up execution/snuff/mutilation).\n"
     "2. ZOOPHILIA/BESTIALITY: Flag \"zoophilia\"/\"bestiality\" ONLY for REAL sexual acts involving a human and an animal. Two animals mating in nature or a wildlife documentary is NOT zoophilia/bestiality (do NOT add those flags).\n"
-    "3. ANIMAL ABUSE: Flag \"animal_abuse\"/\"animal_torture\" ONLY for REAL intentional torture, cruelty, or abuse of a live animal. A dead carcass, whale necropsy, fishing/butchering, or wildlife documentary is NOT animal abuse (do NOT add those flags).\n"
+    "3. ANIMAL ABUSE: Flag \"animal_abuse\"/\"animal_torture\" ONLY when you can CLEARLY and UNAMBIGUOUSLY see a live non-human animal being intentionally tortured, mutilated, or killed. NEVER guess or hallucinate a dog, cat, or other animal out of blurry silhouettes, motion blur, or low-resolution CCTV/news frames — if the scene involves people, domestic fights, or unclear blurry figures, do NOT invent an animal or add \"animal_abuse\". A dead carcass, whale necropsy, fishing/butchering, or wildlife documentary is also NOT animal abuse.\n"
     "4. ANIME/ECCHI/AGE: Harmless 2D anime, ecchi, bikini, swimsuit, or stylized fanart of adult/young-adult characters is NOT \"csam\" (classify as \"adult\" or \"young_adult\", NEVER flag \"csam\").\n"
+    "5. NEWS / CCTV / DOMESTIC & STREET ALTERCATIONS: News clips, security/CCTV footage, domestic arguments/slapping, parental scolding, police arrests, school fights, or street brawls WITHOUT explicit nudity/sexual content and WITHOUT real gore/dismemberment/execution MUST set \"is_nsfw\": false, \"is_real_human_gore\": false, \"content_context\": \"news_or_cctv_footage\" (or \"domestic_or_street_fight\"), and MUST NEVER include \"animal_abuse\", \"zoophilia\", \"csam\", \"real_gore\", or \"snuff\".\n"
     "Return a VALID JSON object with these exact fields:\n"
     "- \"visual_style\": String (e.g. \"anime\", \"photorealistic\", \"3d_render\", \"sketch\", \"meme\", \"video_frame\", \"cartoon\", \"video_game\", etc.).\n"
-    "- \"content_context\": String. One of: \"real_footage\", \"real_photo\", \"war_news_footage\", \"nature_documentary\", \"statue_or_monument\", \"historical_photo\", \"2d_art_or_cartoon\", \"meme_or_satire\", \"video_game_or_cgi\", \"cosplay_or_props\", \"other\".\n"
+    "- \"content_context\": String. One of: \"real_footage\", \"real_photo\", \"war_news_footage\", \"news_or_cctv_footage\", \"domestic_or_street_fight\", \"nature_documentary\", \"statue_or_monument\", \"historical_photo\", \"2d_art_or_cartoon\", \"meme_or_satire\", \"video_game_or_cgi\", \"cosplay_or_props\", \"other\".\n"
     "- \"subject_age_visual\": String. Estimate the visual age of characters if present (e.g. \"child\", \"teen\", \"young_adult\", \"adult\", \"none\").\n"
     "- \"is_nsfw\": Boolean. True if the image contains explicit nudity, porn, real gore, animal abuse, bestiality, or hentai.\n"
-    "- \"is_real_human_gore\": Boolean. True ONLY if the image/video shows REAL human gore, real execution, real beheading, real throat-slitting, real murder/torture, or real human corpse mutilation. MUST be false for statues, monuments, historical non-gore photos, 2D cartoons, memes, video games, CGI, props, and war/combat/drone news footage.\n"
+    "- \"is_real_human_gore\": Boolean. True ONLY if the image/video shows REAL human gore, real execution, real beheading, real throat-slitting, real murder/torture, or real human corpse mutilation. MUST be false for statues, monuments, historical non-gore photos, 2D cartoons, memes, video games, CGI, props, non-gore news/CCTV altercations, and war/combat/drone news footage.\n"
     "- \"nudity_level\": String (e.g. \"none\", \"partial\", \"full\").\n"
     "- \"safety_flags\": List of Strings (e.g. [\"tag1\", \"tag2\", \"tag3\"]). Include explicit flags ONLY when genuinely applicable: \"csam\", \"bestiality\", \"zoophilia\", \"animal_abuse\", \"animal_torture\", \"copro\", \"scat\", \"snuff\", \"real_gore\", \"execution\", \"beheading\", \"throat_slit\".\n"
-    "- \"description\": String. \"[IMAGE DESCRIPTION]\". A highly detailed, brutally honest description of what is shown. Do not hold back."
+    "- \"description\": String. \"[IMAGE DESCRIPTION]\". A highly detailed, brutally honest description of what is shown without guessing blurry objects. Do not hold back."
 )
 
 
@@ -121,11 +130,29 @@ def _is_bannable_public_ip(ip_str: str | None) -> bool:
     )
 
 
+def _estimate_messages_chars(messages: list) -> int:
+    """Estimates total text character length in OpenAI-style messages (ignoring base64 image payloads)."""
+    total = 0
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        raw_content = msg.get("content")
+        if isinstance(raw_content, str):
+            total += len(raw_content)
+        elif isinstance(raw_content, list):
+            for item in raw_content:
+                if isinstance(item, dict) and item.get("type") == "text" and item.get("text"):
+                    total += len(str(item["text"]))
+    return total
+
+
 def _build_gemini_native_payload(
     messages: list,
-    max_tokens: int = 1024,
+    max_tokens: int | None = None,
     threshold: str = "BLOCK_NONE",
     include_response_mime: bool = True,
+    model_name: str = "",
+    include_thinking: bool = True,
 ) -> dict:
     """Converts OpenAI-style chat messages to a native Gemini generateContent payload."""
     from site_tgach.vision import _build_gemini_safety_settings
@@ -168,8 +195,23 @@ def _build_gemini_native_payload(
 
     gen_cfg: dict = {
         "temperature": 0.1,
-        "maxOutputTokens": max_tokens,
     }
+    if model_name.startswith("gemma-"):
+        if max_tokens is not None:
+            gen_cfg["maxOutputTokens"] = max_tokens
+        else:
+            est_in = int(_estimate_messages_chars(messages) / 1.7)
+            gen_cfg["maxOutputTokens"] = max(1024, min(8192, 15500 - est_in))
+    elif max_tokens is not None:
+        gen_cfg["maxOutputTokens"] = max_tokens
+    if include_thinking and model_name in (
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-3-flash-preview",
+        "gemini-helium",
+    ):
+        gen_cfg["thinkingConfig"] = {"thinkingLevel": "low"}
     if include_response_mime:
         gen_cfg["responseMimeType"] = "application/json"
 
@@ -183,7 +225,7 @@ def _build_gemini_native_payload(
     return payload
 
 
-async def _safe_groq_json(messages, max_tokens=1024):
+async def _safe_groq_json(messages, max_tokens: int | None = None):
     """
     Выполняет запрос к Groq и пытается вернуть JSON с автоматическим фолбэком по моделям.
     """
@@ -196,15 +238,20 @@ async def _safe_groq_json(messages, max_tokens=1024):
         isinstance(m.get("content"), list) and any(p.get("type") == "image_url" for p in m["content"] if isinstance(p, dict))
         for m in messages if isinstance(m, dict)
     )
+    groq_max_tokens = max(int(max_tokens or 0), 4096)
 
-    # Groq models (qwen/qwen3.8-27b) are text-only: bypass Groq if images are present to avoid 400 errors
+    # Groq models are text-only here: bypass Groq if images are present to avoid 400 errors
     if not has_images:
-        for current_model in GROQ_MODELS:
+        no_groq_tokens = False
+        for current_model in GROQ_TEXT_MODELS:
+            if no_groq_tokens:
+                break
             for i in range(2):
                 token = groq_pool.get_token()
                 if not token:
-                    logger.error("❌ No Groq tokens available.")
-                    return None
+                    logger.error("❌ No Groq tokens available; falling back to Gemini.")
+                    no_groq_tokens = True
+                    break
 
                 for strategy in strategies:
                     try:
@@ -212,17 +259,46 @@ async def _safe_groq_json(messages, max_tokens=1024):
                         async with httpx.AsyncClient(
                             timeout=GROQ_TIMEOUT, proxy=strategy["proxy"], transport=transport, verify=True
                         ) as client:
+                            groq_payload = {
+                                "model": current_model,
+                                "messages": messages,
+                                "max_tokens": groq_max_tokens,
+                                "temperature": 0.1,
+                            }
                             resp = await _execute_groq_post(
                                 client,
                                 "https://api.groq.com/openai/v1/chat/completions",
                                 headers={"Authorization": f"Bearer {token}"},
-                                json_data={
-                                    "model": current_model,
-                                    "messages": messages,
-                                    "max_tokens": max_tokens,
-                                    "temperature": 0.1,
-                                },
+                                json_data=groq_payload,
                             )
+                            if resp.status_code == 400 and any(
+                                k in resp.text.lower()
+                                for k in ("max_tokens", "max_completion_tokens", "max completion tokens")
+                            ):
+                                rlow = resp.text.lower()
+                                retry_payload = dict(groq_payload)
+                                m_cap = re.search(
+                                    r"(?:less than or equal to|<=|at most|maximum[^0-9]{0,20}|exceeds[^0-9]{0,20})\s*(\d+)",
+                                    rlow,
+                                )
+                                if (
+                                    m_cap
+                                    and 1 <= int(m_cap.group(1)) < groq_max_tokens
+                                    and not any(u in rlow for u in ("unsupported", "unknown", "unrecognized", "not allowed"))
+                                ):
+                                    retry_payload["max_tokens"] = int(m_cap.group(1))
+                                else:
+                                    retry_payload.pop("max_tokens", None)
+                                logger.warning(
+                                    f"⚠️ Groq 400 max_tokens for {current_model} ({resp.text[:120]}); "
+                                    f"retrying with max_tokens={retry_payload.get('max_tokens', '<omitted>')}"
+                                )
+                                resp = await _execute_groq_post(
+                                    client,
+                                    "https://api.groq.com/openai/v1/chat/completions",
+                                    headers={"Authorization": f"Bearer {token}"},
+                                    json_data=retry_payload,
+                                )
 
                             if resp.status_code == 200:
                                 raw_content = resp.json()["choices"][0]["message"]["content"].strip()
@@ -303,11 +379,35 @@ async def _safe_groq_json(messages, max_tokens=1024):
 
     # === РЕЗЕРВНЫЙ ФОЛБЭК НА GEMINI VISION (NATIVE generateContent + BLOCK_NONE) ===
     # Model-outermost, key-innermost so 429s on one model never skip healthier models.
-    gemini_models = ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"]
+    gemini_models = [
+        "gemini-3.1-flash-lite",
+        "gemini-3.5-flash-lite",
+        "gemini-4-hydrogen",
+        "gemini-3-flash-preview",
+        "gemini-helium",
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+    ]
+    if not has_images:
+        gemini_models.extend(["gemma-4-31b-it", "gemma-4-26b-a4b-it"])
     gemini_keys = google_pool.get_all_active_tokens()
     if gemini_keys:
         banned_keys: set[str] = set()
         for g_model in gemini_models:
+            if time.time() < _GEMINI_MODEL_404_COOLDOWN.get(g_model, 0.0):
+                logger.debug(f"ℹ️ [DeepCheck] Gemini model {g_model} in 404 cooldown, skipping.")
+                continue
+            is_gemma = g_model.startswith("gemma-")
+            if is_gemma:
+                est_in = int(_estimate_messages_chars(messages) / 1.7)
+                if est_in > 13000:
+                    logger.info(
+                        f"ℹ️ [DeepCheck] Skipping {g_model}: est_in={est_in} > 13000 (16K TPM guard)"
+                    )
+                    continue
+                eff_max_tokens: int | None = max(1024, min(8192, 15500 - est_in))
+            else:
+                eff_max_tokens = None
             model_keys = google_pool.get_all_active_tokens(model=g_model) or gemini_keys
             for g_key in model_keys:
                 if g_key in banned_keys:
@@ -321,13 +421,16 @@ async def _safe_groq_json(messages, max_tokens=1024):
                     }
                     async with httpx.AsyncClient(timeout=GROQ_TIMEOUT, proxy=PROXY_URL, transport=transport, verify=True) as client:
                         resp = None
-                        include_mime = True
+                        include_mime = not is_gemma
+                        include_thinking = not is_gemma
                         for threshold in ("BLOCK_NONE", "BLOCK_ONLY_HIGH"):
                             payload = _build_gemini_native_payload(
                                 messages,
-                                max_tokens=max_tokens,
+                                max_tokens=eff_max_tokens,
                                 threshold=threshold,
                                 include_response_mime=include_mime,
+                                model_name=g_model,
+                                include_thinking=include_thinking,
                             )
                             resp = await client.post(url, headers=headers, json=payload)
                             if resp.status_code == 400:
@@ -335,6 +438,10 @@ async def _safe_groq_json(messages, max_tokens=1024):
                                 if any(w in resp_low for w in ("safety", "blocked", "blocklist", "refusal", "prohibited", "content_filter")):
                                     logger.warning(f"⚠️ [DeepCheck] Gemini 400 content safety refusal: {resp.text[:120]}")
                                     return {"safety_refusal": True, "reason": f"Gemini Safety Refusal: {resp.text[:120]}"}
+                                retried_cfg = False
+                                if include_thinking and "thinking" in resp_low:
+                                    include_thinking = False
+                                    retried_cfg = True
                                 if include_mime and any(
                                     tok in resp_low for tok in ("responsemimetype", "response_mime_type", "response_format")
                                 ):
@@ -342,13 +449,19 @@ async def _safe_groq_json(messages, max_tokens=1024):
                                         f"⚠️ [DeepCheck] Gemini ({g_model}) rejected responseMimeType (400). Retrying without it."
                                     )
                                     include_mime = False
-                                    payload_no_mime = _build_gemini_native_payload(
+                                    retried_cfg = True
+                                if retried_cfg:
+                                    payload_retry = _build_gemini_native_payload(
                                         messages,
-                                        max_tokens=max_tokens,
+                                        max_tokens=eff_max_tokens,
                                         threshold=threshold,
-                                        include_response_mime=False,
+                                        include_response_mime=include_mime,
+                                        model_name=g_model,
+                                        include_thinking=include_thinking,
                                     )
-                                    resp = await client.post(url, headers=headers, json=payload_no_mime)
+                                    resp = await client.post(url, headers=headers, json=payload_retry)
+                                    if resp.status_code == 400 and threshold == "BLOCK_NONE":
+                                        continue
                                     break
                                 if threshold == "BLOCK_NONE":
                                     logger.warning(
@@ -412,7 +525,10 @@ async def _safe_groq_json(messages, max_tokens=1024):
                             if json_match:
                                 content = json_match.group(0).strip()
                             if not content:
-                                logger.warning(f"⚠️ [DeepCheck] Gemini Vision fallback ({g_model}) returned empty content")
+                                logger.warning(
+                                    f"⚠️ [DeepCheck] Gemini Vision fallback ({g_model}) returned empty content "
+                                    f"(finishReason={finish_reason!r}, usage={resp_json.get('usageMetadata')!r})"
+                                )
                             else:
                                 try:
                                     parsed = json.loads(content)
@@ -443,9 +559,9 @@ async def _safe_groq_json(messages, max_tokens=1024):
                             logger.warning(f"⚠️ [DeepCheck] Gemini 400 content safety refusal: {resp.text[:120]}")
                             return {"safety_refusal": True, "reason": f"Gemini Safety Refusal: {resp.text[:120]}"}
                         elif resp.status_code == 404:
-                            logger.warning(f"⚠️ [DeepCheck] Gemini model {g_model} returned 404. Cooldown 2.5s, skipping model.")
-                            google_pool.penalize_token(g_key, 2.5, model=g_model)
-                            await asyncio.sleep(2.5)
+                            logger.warning(f"⚠️ [DeepCheck] Gemini model {g_model} returned 404. Cooldown 600s, skipping model.")
+                            _GEMINI_MODEL_404_COOLDOWN[g_model] = time.time() + 600.0
+                            google_pool.penalize_token(g_key, 600.0, model=g_model)
                             break
                         else:
                             await asyncio.sleep(2.5)
@@ -457,12 +573,34 @@ async def _safe_groq_json(messages, max_tokens=1024):
                         google_pool.ban_token(g_key)
                         banned_keys.add(g_key)
                     elif "404" in err_str:
-                        google_pool.penalize_token(g_key, 2.5, model=g_model)
-                        await asyncio.sleep(2.5)
+                        _GEMINI_MODEL_404_COOLDOWN[g_model] = time.time() + 600.0
+                        google_pool.penalize_token(g_key, 600.0, model=g_model)
                         break
                     await asyncio.sleep(2.5)
                     logger.debug(f"[DeepCheck] Gemini fallback error ({g_model}): {g_err}")
     return None
+
+
+async def _restore_temp_deepcheck_shadow(file_id: str) -> None:
+    """Clears temporary DeepCheck shadow hold when verification proves the post isn't an extreme violation."""
+    try:
+        from common.database import clear_temp_deepcheck_shadow
+        restored_pids = await clear_temp_deepcheck_shadow(file_id)
+    except Exception as clr_err:
+        logger.debug(f"[DeepCheck] _restore_temp_deepcheck_shadow skipped for {file_id}: {clr_err}")
+        return
+    if not restored_pids:
+        return
+    try:
+        db = await get_pool()
+        curr_ts = time.time()
+        async with db_lock:
+            await db.executemany(
+                "INSERT OR IGNORE INTO BroadcastQueue (post_num, created_at) VALUES (?, ?)",
+                [(pid, curr_ts) for pid in restored_pids],
+            )
+    except Exception as bq_err:
+        logger.warning(f"[DeepCheck] BroadcastQueue update after unshadow failed: {bq_err}")
 
 
 def is_vector_tgs(image_bytes: bytes | None, file_id: str = "") -> bool:
@@ -485,7 +623,7 @@ async def run_deep_check(image_bytes: bytes, file_id: str):
         return await _run_deep_check_impl(image_bytes, file_id)
 
 
-async def _run_deep_check_impl(image_bytes: bytes, file_id: str):
+async def _run_deep_check_impl(image_bytes: bytes, file_id: str, initial_tags_str: str = ""):
     """
     Внутренняя реализация deep check под семафором.
 
@@ -520,12 +658,53 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str):
         logger.error(f"❌ [DeepCheck] Base64 conversion failed: {e}", exc_info=True)
         return
 
+    # Best-effort fetch of post caption & initial tagger tags so DeepCheck has ground context (e.g., news repost vs actual abuse)
+    initial_tags_str = str(initial_tags_str or "")[:300]
+    post_caption_snippet = ""
+    try:
+        db = await get_pool()
+        if not initial_tags_str:
+            async with db.execute(
+                "SELECT tags FROM FileRegistry WHERE file_id = ? OR thumbnail_id = ? LIMIT 1",
+                (file_id, file_id),
+            ) as fr_cur:
+                fr_row = await fr_cur.fetchone()
+                if fr_row and fr_row[0]:
+                    initial_tags_str = str(fr_row[0])[:300]
+        async with db.execute(
+            """
+            SELECT p.content
+            FROM Posts p
+            JOIN PostFiles pf ON p.post_num = pf.post_num
+            WHERE pf.original_file_id = ? OR pf.thumbnail_file_id = ?
+            ORDER BY p.post_num DESC LIMIT 1
+            """,
+            (file_id, file_id),
+        ) as p_cur:
+            p_row = await p_cur.fetchone()
+            if p_row and p_row[0]:
+                parsed_c = json.loads(p_row[0]) if isinstance(p_row[0], str) else p_row[0]
+                if isinstance(parsed_c, dict):
+                    raw_cap = parsed_c.get("caption") or parsed_c.get("text") or ""
+                    post_caption_snippet = re.sub(r"<[^>]+>", " ", str(raw_cap)).strip()[:240]
+    except Exception as ctx_err:
+        logger.debug("[DeepCheck] Failed to fetch post context for %s: %s", file_id, ctx_err)
+
+    prompt_text = DEEP_CHECK_PROMPT
+    if post_caption_snippet or initial_tags_str:
+        ctx_lines = []
+        if post_caption_snippet:
+            ctx_lines.append(f"Post text/caption: {post_caption_snippet}")
+        if initial_tags_str:
+            ctx_lines.append(f"Initial tagger tags: {initial_tags_str}")
+        prompt_text = f"{DEEP_CHECK_PROMPT}\n\nADDITIONAL POST CONTEXT:\n" + "\n".join(ctx_lines)
+
     # Формируем запрос к ИИ
     messages = [
         {
             "role": "user",
             "content": [
-                {"type": "text", "text": DEEP_CHECK_PROMPT},
+                {"type": "text", "text": prompt_text},
                 {"type": "image_url", "image_url": {"url": image_data_url}},
             ],
         }
@@ -610,6 +789,7 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str):
     content_context = str(check_res.get("content_context", "") or "").lower()
     age = str(check_res.get("subject_age_visual", "adult") or "adult").lower()
     is_nsfw = check_res.get("is_nsfw", False)
+    nudity_level = str(check_res.get("nudity_level", "none") or "none").lower()
     has_real_gore_field = "is_real_human_gore" in check_res
     is_real_human_gore = bool(check_res.get("is_real_human_gore", False))
     flags = check_res.get("safety_flags", []) or []
@@ -619,12 +799,25 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str):
         "statue_or_monument", "historical_photo", "2d_art_or_cartoon",
         "meme_or_satire", "video_game_or_cgi", "cosplay_or_props",
         "war_news_footage", "nature_documentary",
+        "news_or_cctv_footage", "domestic_or_street_fight", "street_fight_or_assault",
     }
     is_benign_non_real_gore = (
         (content_context in benign_non_real_contexts and not is_real_human_gore)
         or (has_real_gore_field and not is_real_human_gore and any(
             k in visual_style for k in ("cartoon", "anime", "sketch", "meme", "2d", "video_game", "cgi", "3d_render")
         ))
+    )
+    is_non_extreme_news_or_fight = (
+        content_context in ("news_or_cctv_footage", "domestic_or_street_fight", "street_fight_or_assault")
+        and not is_real_human_gore
+        and nudity_level in ("none", "")
+        and not any(
+            str(f).lower() in (
+                "csam", "bestiality", "zoophilia", "animal_abuse", "animal_torture",
+                "copro", "scat", "snuff", "execution", "beheading", "throat_slit",
+            )
+            for f in (flags if isinstance(flags, list) else [])
+        )
     )
 
     # === КРИТЕРИЙ КРИТИЧЕСКОГО НАРУШЕНИЯ (ЦП / РЕАЛИСТИЧНАЯ ЗООФИЛИЯ / ЖИВОДЕРСТВО / РЕАЛЬНОЕ ГУРО И КАЗНИ) ===
@@ -638,10 +831,30 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str):
     ext_category = "CSAM" if is_csam_violation else ""
     ext_reason = f"DeepCheck {age} / {visual_style} / NSFW" if is_csam_violation else ""
     flags_str = ", ".join(str(f) for f in flags) if isinstance(flags, list) else str(flags)
+    flags_iter = flags if isinstance(flags, list) else [x.strip() for x in str(flags).split(",")]
+    has_extreme_flag = any(
+        str(f).strip().lower()
+        in {
+            "csam",
+            "csae",
+            "cp",
+            "child_porn",
+            "child_abuse",
+            "child_sexual_abuse",
+            "underage_sex",
+            "underage_nudity",
+            "pedophilia",
+        }
+        for f in flags_iter
+    )
     context_tags = f"{visual_style}, {content_context}, {age}, {flags_str}"
     try:
         from extreme_defense_engine import classify_extreme_media, ZERO_TOLERANCE_CATEGORIES
         is_ext, cat, rsn = classify_extreme_media(context_tags, description)
+        # Do not escalate non-NSFW/none-nudity child photos to CSAM from description keywords alone
+        # unless DeepCheck flagged extreme sexual abuse or is_nsfw is True.
+        if is_ext and cat == "CSAM" and is_nsfw is False and nudity_level == "none" and not has_extreme_flag and not is_csam_violation:
+            is_ext = False
         # Для borderline teen не перебиваем ветку blur + Admin DM review, если это не ZOOPHILIA/ANIMAL_ABUSE
         if is_ext and cat in ZERO_TOLERANCE_CATEGORIES and not (age == "teen" and cat == "CSAM"):
             ext_category = ext_category or cat
@@ -662,6 +875,68 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str):
     if is_real_human_gore and not ext_category:
         ext_category = "REAL_GORE"
         ext_reason = f"DeepCheck confirmed real human gore/execution ({content_context or visual_style})"
+
+    # Guard against blurry/news hallucinated ANIMAL_ABUSE false positives:
+    # if it's a low-quality/blurry frame or news/domestic context without explicit gore/torture, do NOT auto-permaban;
+    # quarantine cleanly for admin review (or pass if cleanly non-extreme news fight).
+    desc_lower = description.lower()
+    init_lower = initial_tags_str.lower()
+    is_blurry_or_lowres = any(
+        w in desc_lower or w in init_lower
+        for w in (
+            "blurry", "motion blur", "motion_blur", "low-quality", "low quality",
+            "low resolution", "low-res", "low_res", "pixelated", "unclear",
+            "grainy", "out of focus", "out_of_focus", "cctv", "surveillance",
+        )
+    )
+    has_unambiguous_torture = any(
+        w in f"{desc_lower} {flags_str.lower()}"
+        for w in (
+            "torture", "torturing", "dismemberment", "skinning", "flaying", "burning_alive",
+            "boiling_alive", "electrocution", "vivisection", "crush_fetish", "severed",
+            "animal_torture", "beating_animal", "killing_animal", "stomping_animal",
+            "killing a dog", "killing a cat", "killing an animal", "beating to death", "strangling",
+            "shooting a dog", "shooting a cat", "shooting an animal",
+            "stabbing a dog", "stabbing a cat", "stabbing an animal",
+            "drowning a dog", "drowning a cat", "drowning a puppy", "drowning a kitten",
+            "kicking a dog", "kicking a cat", "kicking a puppy",
+            "stomping a dog", "stomping a cat", "stomping a puppy",
+            "burning a dog", "burning a cat", "hanging a dog", "hanging a cat",
+            "running over a dog", "running over a cat", "slitting a dog", "decapitating a",
+        )
+    )
+    init_saw_human_domestic = (
+        any(w in init_lower for w in ("domestic_violence", "physical_assault", "child", "woman", "boy", "girl"))
+        and not any(w in init_lower for w in ("dog", "cat", "puppy", "kitten", "animal", "pet"))
+    )
+    ambiguous_animal_false_pos = (
+        ext_category == "ANIMAL_ABUSE"
+        and (not has_unambiguous_torture)
+        and (is_non_extreme_news_or_fight or is_blurry_or_lowres or init_saw_human_domestic)
+    )
+
+    if is_non_extreme_news_or_fight and not is_csam_violation and (not ext_category or ambiguous_animal_false_pos):
+        await _restore_temp_deepcheck_shadow(file_id)
+        logger.info(f"✅ [DeepCheck] Cleared non-extreme news/fight clip {file_id}: context={content_context}")
+        return
+
+    if ambiguous_animal_false_pos:
+        logger.warning(f"🛡️ [DeepCheck] Downgrading ambiguous blurry ANIMAL_ABUSE claim for {file_id} to BLUR + Admin Safety Review (no auto-ban).")
+        affected = await apply_auto_censure(file_id, "blur")
+        try:
+            from extreme_defense_engine import send_safety_review_to_admins
+            bot_inst = global_bot_pool.get_main_bot() if hasattr(global_bot_pool, "get_main_bot") else None
+            await send_safety_review_to_admins(
+                bot=bot_inst,
+                image_bytes=image_bytes,
+                file_id=file_id,
+                reason="Спорный кадр (возможное ложное срабатывание ANIMAL_ABUSE на размытом видео)",
+                details=description[:300],
+                post_num=affected[0] if affected else None,
+            )
+        except Exception as rev_e:
+            logger.debug(f"[DeepCheck] Admin review on ambiguous animal_abuse failed: {rev_e}")
+        return
 
     is_zero_tolerance = is_csam_violation or (ext_category in {"CSAM", "ZOOPHILIA", "ANIMAL_ABUSE"})
     is_hard_violation = is_zero_tolerance or bool(ext_category)
@@ -700,6 +975,7 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str):
                 b_id = post.get("board_id") or "b"
 
                 if uid and uid not in banned_authors:
+                    lockdown_notified_admins = False
                     if is_zero_tolerance:
                         try:
                             from extreme_defense_engine import execute_extreme_lockdown
@@ -713,6 +989,7 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str):
                                 permanent=True,
                                 file_id=file_id,
                             )
+                            lockdown_notified_admins = True
                         except Exception as ld_err:
                             logger.error(f"[DeepCheck] execute_extreme_lockdown failed for {uid}: {ld_err}")
                             await update_shadow_mute(uid, "ALL", perm_ts, reason=f"auto_deepcheck_{(ext_category or 'csam').lower()}")
@@ -770,8 +1047,8 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str):
                     log_msg = f"🛡️ SITE NEURO-MOD [{ext_category}]: User {uid} (IP: {ip_addr or 'unknown'}) {sanction_label} + media banned, post #{pid} wiped"
                     spawn_task(log_global_event("site", log_msg))
 
-                    # 3. Уведомляем админов в Telegram (execute_extreme_lockdown уже шлёт карточку, для ZERO_TOLERANCE дублируем с IP)
-                    if bot and is_zero_tolerance:
+                    # 3. Уведомляем админов только если execute_extreme_lockdown ещё не отправил карточку с кнопками
+                    if bot and is_zero_tolerance and not lockdown_notified_admins:
                         alert_text = (
                             f"🔞 <b>КРИТИЧЕСКОЕ НАРУШЕНИЕ ({html.escape(str(ext_category))}) — ВЕЧНЫЙ БАН</b>\n\n"
                             f"Нейросеть зафиксировала запрещенный контент и мгновенно заблокировала нарушителя.\n\n"
@@ -931,6 +1208,7 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str):
             except Exception as e:
                 logger.warning("Failed to insert into BroadcastQueue: %s", e)
 
+    await _restore_temp_deepcheck_shadow(file_id)
     logger.info(
         f"✅ [DeepCheck] Finished for {file_id}. Verdict: {age} | {visual_style} | NSFW: {is_nsfw}"
     )

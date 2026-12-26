@@ -350,50 +350,53 @@ def extract_video_frame_cpu(video_bytes: bytes) -> bytes | None:
         except Exception:
             duration = 0.0
 
-        # 2. Если длительность >= 1.2с, делаем 4 мгновенных seek-кадра и клеим 2x2 коллаж в PIL
-        if duration >= 1.2:
-            timestamps = [duration * p for p in (0.10, 0.35, 0.65, 0.85)]
-            frames: list[Image.Image] = []
-            for ts in timestamps:
-                cmd_f = [
-                    "ffmpeg",
-                    "-y",
-                    "-ss", f"{ts:.3f}",
-                    "-i", tmp_v_path,
-                    "-vframes", "1",
-                    "-vf", "scale=384:384:force_original_aspect_ratio=decrease",
-                    "-f", "image2pipe",
-                    "-vcodec", "mjpeg",
-                    "-q:v", "5",
-                    "-",
-                ]
-                res_f = subprocess.run(
-                    cmd_f, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=8
-                )
-                if res_f.returncode == 0 and res_f.stdout and len(res_f.stdout) > 100:
-                    try:
-                        im = Image.open(io.BytesIO(res_f.stdout)).convert("RGB")
-                        frames.append(im)
-                    except Exception:
-                        pass
+        # 2. Делаем 4 мгновенных seek-кадра (в т.ч. для коротких роликов >= 0.25с и WebM без длительности) и клеим 2x2 коллаж в PIL
+        timestamps = (
+            [duration * p for p in (0.10, 0.35, 0.65, 0.85)]
+            if duration >= 0.25
+            else [0.05, 0.25, 0.50, 0.85]
+        )
+        frames: list[Image.Image] = []
+        for ts in timestamps:
+            cmd_f = [
+                "ffmpeg",
+                "-y",
+                "-ss", f"{ts:.3f}",
+                "-i", tmp_v_path,
+                "-vframes", "1",
+                "-vf", "scale=384:384:force_original_aspect_ratio=decrease",
+                "-f", "image2pipe",
+                "-vcodec", "mjpeg",
+                "-q:v", "5",
+                "-",
+            ]
+            res_f = subprocess.run(
+                cmd_f, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=8
+            )
+            if res_f.returncode == 0 and res_f.stdout and len(res_f.stdout) > 100:
+                try:
+                    im = Image.open(io.BytesIO(res_f.stdout)).convert("RGB")
+                    frames.append(im)
+                except Exception as frame_err:
+                    logger.debug(f"[tagging_worker] Failed to decode storyboard frame: {frame_err}")
 
-            if len(frames) >= 2:
-                # Добиваем до 4 кадров, если какой-то seek не вернул кадр
-                while len(frames) < 4:
-                    frames.append(frames[-1])
-                cell = 384
-                grid = Image.new("RGB", (cell * 2, cell * 2), (0, 0, 0))
-                positions = [(0, 0), (cell, 0), (0, cell), (cell, cell)]
-                for im, (px, py) in zip(frames[:4], positions):
-                    im.thumbnail((cell, cell), Image.Resampling.LANCZOS)
-                    ox = px + (cell - im.width) // 2
-                    oy = py + (cell - im.height) // 2
-                    grid.paste(im, (ox, oy))
-                out_buf = io.BytesIO()
-                grid.save(out_buf, format="JPEG", quality=82, optimize=True)
-                collage_bytes = out_buf.getvalue()
-                if len(collage_bytes) > 500:
-                    return collage_bytes
+        if len(frames) >= 2:
+            # Добиваем до 4 кадров, если какой-то seek не вернул кадр
+            while len(frames) < 4:
+                frames.append(frames[-1])
+            cell = 384
+            grid = Image.new("RGB", (cell * 2, cell * 2), (0, 0, 0))
+            positions = [(0, 0), (cell, 0), (0, cell), (cell, cell)]
+            for im, (px, py) in zip(frames[:4], positions):
+                im.thumbnail((cell, cell), Image.Resampling.LANCZOS)
+                ox = px + (cell - im.width) // 2
+                oy = py + (cell - im.height) // 2
+                grid.paste(im, (ox, oy))
+            out_buf = io.BytesIO()
+            grid.save(out_buf, format="JPEG", quality=82, optimize=True)
+            collage_bytes = out_buf.getvalue()
+            if len(collage_bytes) > 500:
+                return collage_bytes
 
         # 3. Fallback: одиночный кадр на 0.5с, затем на 0.0с
         cmd = [
@@ -910,11 +913,17 @@ async def download_file_with_fallback(
             if global_bot_pool:
                 global_bot_pool.mark_bot_cooldown_by_bot(b, duration_sec=retry_secs)
             continue
-        except (TelegramForbiddenError, TelegramUnauthorizedError) as e:
+        except TelegramUnauthorizedError as e:
             all_not_found = False
             logger.error(f"🚨 [TAGGER] Bot {b_id or '?'} unauthorized/logged out: {e}")
             if global_bot_pool and hasattr(b, "token"):
                 global_bot_pool.mark_bot_dead_by_token(b.token)
+            continue
+        except TelegramForbiddenError as e:
+            all_not_found = False
+            logger.warning(f"⚠️ [TAGGER] Bot {b_id or '?'} forbidden (60s cooldown, NOT marking dead): {e}")
+            if global_bot_pool:
+                global_bot_pool.mark_bot_cooldown_by_bot(b, duration_sec=60.0)
             continue
         except TelegramBadRequest as e:
             err_msg = str(e).lower()
@@ -1131,8 +1140,10 @@ async def dispatch_post_tag_moderation(
     if should_deep_check:
         if not run_extreme_now and is_zero_tolerance_tag_match(tags, description or ""):
             try:
-                from common.database import apply_auto_censure
-                await apply_auto_censure(file_id, "shadow")
+                from common.database import apply_auto_censure, mark_temp_deepcheck_shadow
+                shadowed_pids = await apply_auto_censure(file_id, "shadow")
+                if shadowed_pids:
+                    await mark_temp_deepcheck_shadow(shadowed_pids)
                 logger.warning(f"🕶️ [BG_TAGGER] Temporarily shadowed {file_id[:16]} pending DeepCheck verification (ZERO_TOLERANCE tag match).")
             except Exception as sh_err:
                 logger.warning(f"Temp shadow censure failed for {file_id[:16]}: {sh_err}")

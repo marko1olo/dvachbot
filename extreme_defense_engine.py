@@ -436,7 +436,7 @@ def classify_extreme_media(tags_str: str, desc_str: str = "") -> Tuple[bool, str
             return True, "CSAM", f"Explicit CSAM/safety refusal tag matched: '{kw}'"
 
     if is_photorealistic and not has_art_context and not has_satire_or_meme:
-        cleaned_csam_text = _CHARON_BABY_RE.sub('', full_clean)
+        cleaned_csam_text = _CHARON_BABY_RE.sub('', unnegated_full)
         has_child_age = _any_token(cleaned_csam_text, CSAM_AGE_TAGS)
         has_explicit_nsfw = _any_token(cleaned_csam_text, CSAM_NSFW_CONTEXT)
         if has_child_age and has_explicit_nsfw:
@@ -483,8 +483,14 @@ def classify_extreme_media(tags_str: str, desc_str: str = "") -> Tuple[bool, str
         or bool(_VET_RU_RE.search(unnegated_full))
     )
     has_active_animal_torture = _any_context_token(unnegated_full, ANIMAL_ACTIVE_TORTURE_TAGS)
+    has_war_combat_news = _any_context_token(unnegated_full, WAR_COMBAT_NEWS_CONTEXT)
     is_pure_animal_carcass_necropsy = (
         has_carcass_or_necropsy_context
+        and not has_explicit_animal_abuse_tag
+        and not has_active_animal_torture
+    )
+    is_passive_war_animal_casualty = (
+        has_war_combat_news
         and not has_explicit_animal_abuse_tag
         and not has_active_animal_torture
     )
@@ -493,6 +499,7 @@ def classify_extreme_media(tags_str: str, desc_str: str = "") -> Tuple[bool, str
         not has_anthro_or_food_context
         and not has_non_real_gore_context
         and not is_pure_animal_carcass_necropsy
+        and not is_passive_war_animal_casualty
     ):
         if _any_token(t_unnegated, ANIMAL_SUBJECT_TAGS) and _any_token(unnegated_full, ANIMAL_VIOLENCE_CONTEXT):
             return True, "ANIMAL_ABUSE", "Real/video animal subject combined with torture/mutilation/gore"
@@ -664,13 +671,32 @@ async def _persist_user_strikes(db: Any, author_id: int, board_id: str, strikes:
                 )
 
 
-async def register_extreme_strike(author_id: int, post_num: int, category: str, file_id: str, board_id: str) -> int:
+async def register_extreme_strike(
+    author_id: int,
+    post_num: int,
+    category: str,
+    file_id: str,
+    board_id: str,
+    extra_file_ids: Optional[List[str]] = None,
+    offending_ips: Optional[List[str]] = None,
+) -> int:
     """
     Регистрирует страйк за экстремальный контент для пользователя (идемпотентно).
     Синхронизирует в памяти и в SQLite (Users.active_items['extreme_strikes']).
     Дедуплицирует по post_num (>0) или file_id в течение 120с.
     Возвращает актуальное количество страйков за последние 48 часов.
     """
+    clean_file_ids: List[str] = []
+    for raw_fid in ([file_id] if file_id else []) + list(extra_file_ids or []):
+        s_fid = str(raw_fid or "").strip()
+        if s_fid and s_fid not in clean_file_ids:
+            clean_file_ids.append(s_fid)
+    clean_ips: List[str] = []
+    for raw_ip in (offending_ips or []):
+        s_ip = str(raw_ip or "").strip()
+        if s_ip and s_ip not in clean_ips:
+            clean_ips.append(s_ip)
+
     async with _get_user_strike_lock(author_id):
         now = time.time()
         min_ts = now - STRIKE_WINDOW_SECONDS
@@ -714,25 +740,44 @@ async def register_extreme_strike(author_id: int, post_num: int, category: str, 
 
         dup = _find_duplicate_strike(merged, post_num, file_id, now)
         if dup is not None:
-            updated_post_num = False
+            updated_meta = False
             if post_num and post_num > 0 and not dup.get("post_num"):
                 dup["post_num"] = post_num
-                updated_post_num = True
+                updated_meta = True
+            existing_fids = list(dup.get("file_ids") or ([dup["file_id"]] if dup.get("file_id") else []))
+            for fid_val in clean_file_ids:
+                if fid_val not in existing_fids:
+                    existing_fids.append(fid_val)
+                    updated_meta = True
+            if existing_fids:
+                dup["file_ids"] = existing_fids
+            existing_ips = list(dup.get("ips") or ([dup["ip"]] if dup.get("ip") else []))
+            for ip_val in clean_ips:
+                if ip_val not in existing_ips:
+                    existing_ips.append(ip_val)
+                    updated_meta = True
+            if existing_ips:
+                dup["ips"] = existing_ips
             _EXTREME_STRIKES_CACHE[author_id] = merged
-            if updated_post_num and db is not None:
+            if updated_meta and db is not None:
                 try:
                     await _persist_user_strikes(db, author_id, board_id, merged)
                 except Exception as e:
-                    logger.warning(f"Failed to update extreme strike post_num for user {author_id}: {e}")
+                    logger.warning(f"Failed to update extreme strike metadata for user {author_id}: {e}")
             return len(merged)
 
-        merged.append({
+        entry_obj: Dict[str, Any] = {
             "post_num": post_num,
             "category": category,
-            "file_id": file_id,
+            "file_id": file_id or (clean_file_ids[0] if clean_file_ids else ""),
             "board_id": board_id,
             "ts": now,
-        })
+        }
+        if clean_file_ids:
+            entry_obj["file_ids"] = clean_file_ids
+        if clean_ips:
+            entry_obj["ips"] = clean_ips
+        merged.append(entry_obj)
         _EXTREME_STRIKES_CACHE[author_id] = merged
 
         if db is not None:
@@ -1124,6 +1169,7 @@ async def execute_extreme_lockdown(
         s_fid = s.get("file_id") if isinstance(s, dict) else None
         if s_fid and s_fid not in candidate_file_ids:
             candidate_file_ids.append(s_fid)
+    candidate_ips: List[str] = []
     clean_post_nums = [int(p) for p in offending_post_nums if p and int(p) > 0]
     if clean_post_nums:
         try:
@@ -1137,11 +1183,34 @@ async def execute_extreme_lockdown(
                     for fid in (orig_fid, thumb_fid):
                         if fid and fid not in candidate_file_ids:
                             candidate_file_ids.append(fid)
+            async with db.execute(
+                f"SELECT ip FROM Posts WHERE post_num IN ({placeholders}) AND ip IS NOT NULL AND ip != ''",
+                clean_post_nums,
+            ) as ip_cur:
+                for (raw_p_ip,) in await ip_cur.fetchall():
+                    clean_p_ip = str(raw_p_ip or "").strip()
+                    if clean_p_ip and clean_p_ip not in candidate_ips:
+                        candidate_ips.append(clean_p_ip)
         except Exception as pf_err:
-            logger.debug(f"[BannedHashes] PostFiles lookup error during lockdown: {pf_err}")
+            logger.debug(f"[BannedHashes] PostFiles/Posts lookup error during lockdown: {pf_err}")
 
     for fid in candidate_file_ids:
         await _ban_file_hash_in_db(fid, category, reason)
+
+    # Ensure offender's file_id(s) & IP(s) stay recorded on extreme_strikes so snitch:pardon can unban BannedHashes & IP even after Posts deletion
+    try:
+        target_pnum = clean_post_nums[-1] if clean_post_nums else 0
+        await register_extreme_strike(
+            author_id,
+            target_pnum,
+            category,
+            file_id or (candidate_file_ids[0] if candidate_file_ids else ""),
+            board_id,
+            extra_file_ids=candidate_file_ids,
+            offending_ips=candidate_ips,
+        )
+    except Exception:
+        pass
 
     # 1. Авто-тоггл медиа (shadow_ban_media = 1; nsfw_spoiler НЕ трогаем, чтобы не палить шедоубан входящими спойлерами!)
     try:
@@ -1211,11 +1280,19 @@ async def execute_extreme_lockdown(
         ):
             main_mod = None
         if main_mod is None:
-            # Не импортируем бот-модуль main вслепую внутри процесса site_tgach (uvicorn/FastAPI)
+            main_entry = sys.modules.get('__main__')
+            if main_entry is not None and (
+                hasattr(main_entry, 'delete_user_posts') or hasattr(main_entry, 'delete_single_post')
+            ):
+                main_mod = main_entry
+        if main_mod is None:
+            # Не импортируем бот-модуль main вслепую внутри процесса/воркера site_tgach
             main_entry = sys.modules.get('__main__')
             main_file = str(getattr(main_entry, '__file__', '') or '').replace('\\', '/')
             is_site_runtime = (
                 'site_tgach.main' in sys.modules
+                or 'site_tgach.tagging_worker' in sys.modules
+                or 'site_tgach.neuro_moderator' in sys.modules
                 or 'uvicorn' in sys.modules
                 or 'site_tgach/' in main_file
             )

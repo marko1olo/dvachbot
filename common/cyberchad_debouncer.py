@@ -34,6 +34,7 @@ class CyberchadDebounceItem:
     reply_to_post: Optional[int]
     timestamp: float
     has_media: bool = False
+    has_media_desc: bool = False
 
 
 @dataclass
@@ -46,6 +47,8 @@ class CyberchadDebounceSession:
     last_message_at: float
     messages: list[CyberchadDebounceItem] = field(default_factory=list)
     initial_reply_to: Optional[int] = None
+    last_reply_to: Optional[int] = None
+    has_media_desc: bool = False
     event: asyncio.Event = field(default_factory=asyncio.Event)
     timer_task: Optional[asyncio.Task] = None
     flushed: bool = False
@@ -107,6 +110,7 @@ async def add_message_to_debounce(
     reply_to_post: Optional[int] = None,
     now: Optional[float] = None,
     has_media: Optional[bool] = None,
+    has_media_desc: bool = False,
 ) -> bool:
     """
     Appends a follow-up message to an active debounce session.
@@ -125,11 +129,16 @@ async def add_message_to_debounce(
             reply_to_post=reply_to_post,
             timestamp=now_ts,
             has_media=bool(has_media) if has_media is not None else _text_suggests_media(text),
+            has_media_desc=bool(has_media_desc),
         )
         session.messages.append(item)
         session.last_message_at = now_ts
-        if reply_to_post and not session.initial_reply_to:
-            session.initial_reply_to = reply_to_post
+        if reply_to_post:
+            if not session.initial_reply_to:
+                session.initial_reply_to = reply_to_post
+            session.last_reply_to = reply_to_post
+        if has_media_desc:
+            session.has_media_desc = True
 
         logger.info(
             f"📥 [Cyberchad Debounce] Absorbed message #{post_num} from user {user_id} on /{board_id}/ "
@@ -253,8 +262,9 @@ async def flush_session(
         and len(latest_msg.text.strip()) <= 80
     ):
         target_post_num = first_media_msg.post_num
-    reply_to_post = session.initial_reply_to or next(
-        (m.reply_to_post for m in session.messages if m.reply_to_post), None
+    # Prefer latest explicit reply_to_post so a follow-up targeting >>500 overrides msg #1's >>100
+    reply_to_post = session.last_reply_to or session.initial_reply_to or next(
+        (m.reply_to_post for m in reversed(session.messages) if m.reply_to_post), None
     )
     combined_text = format_debounce_batch_text(session.messages)
 
@@ -283,6 +293,7 @@ def start_debounce_session(
     max_messages: int = MAX_BATCH_MESSAGES,
     now: Optional[float] = None,
     has_media: Optional[bool] = None,
+    has_media_desc: bool = False,
 ) -> CyberchadDebounceSession:
     """
     Initializes a new debounce session for (board_id, user_id) and schedules the worker task.
@@ -295,14 +306,19 @@ def start_debounce_session(
         reply_to_post=reply_to_post,
         timestamp=now_ts,
         has_media=bool(has_media) if has_media is not None else _text_suggests_media(text),
+        has_media_desc=bool(has_media_desc),
     )
 
     existing = _DEBOUNCE_SESSIONS.get(key)
     if existing and not existing.flushed:
         existing.messages.append(new_item)
         existing.last_message_at = now_ts
-        if reply_to_post and not existing.initial_reply_to:
-            existing.initial_reply_to = reply_to_post
+        if reply_to_post:
+            if not existing.initial_reply_to:
+                existing.initial_reply_to = reply_to_post
+            existing.last_reply_to = reply_to_post
+        if has_media_desc:
+            existing.has_media_desc = True
         existing.event.set()
         logger.info(
             f"📥 [Cyberchad Debounce] Merged concurrent start #{post_num} into active session "
@@ -318,6 +334,8 @@ def start_debounce_session(
         created_at=now_ts,
         last_message_at=now_ts,
         initial_reply_to=reply_to_post,
+        last_reply_to=reply_to_post,
+        has_media_desc=bool(has_media_desc),
         max_wait_seconds=max_wait_seconds,
         silence_seconds=silence_seconds,
         max_messages=max_messages,
@@ -330,8 +348,8 @@ def start_debounce_session(
         session.timer_task = asyncio.create_task(_debounce_worker(session, on_flush))
 
     logger.info(
-        f"⏳ [Cyberchad Debounce] Started 15s debounce window for user {user_id} on /{board_id}/ "
-        f"(initial post #{post_num})"
+        f"⏳ [Cyberchad Debounce] Started {max_wait_seconds:g}s/{silence_seconds:g}s debounce window "
+        f"for user {user_id} on /{board_id}/ (initial post #{post_num})"
     )
     return session
 

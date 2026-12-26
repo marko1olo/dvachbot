@@ -418,3 +418,90 @@ async def test_deep_check_locks_down_real_execution_video_with_24h_mute_and_hash
         assert df_kwargs["file_id"] == file_id
         # Non-zero-tolerance GURO/REAL_GORE must NOT permanently IP-ban for 100 years
         assert "198.51.100.77" not in security.IP_BAN_LIST
+
+
+@pytest.mark.asyncio
+async def test_deep_check_blurry_domestic_animal_false_positive_vs_real_cctv_animal_kill():
+    fake_bytes = b"\xff\xd8\xff\xe0" + b"\x00" * 32
+
+    def _make_async_db_mock(rows=None):
+        rows = rows or []
+        cur = MagicMock()
+        cur.fetchone = AsyncMock(return_value=rows[0] if rows else None)
+        cur.fetchall = AsyncMock(return_value=rows)
+
+        class _ExecCtx:
+            def __await__(self):
+                async def _noop():
+                    return cur
+                return _noop().__await__()
+
+            async def __aenter__(self):
+                return cur
+
+            async def __aexit__(self, *args):
+                return False
+
+        pool = MagicMock()
+        pool.execute = MagicMock(side_effect=lambda *a, **kw: _ExecCtx())
+        pool.executemany = AsyncMock()
+        return pool
+
+    # 1. Blurry domestic fight where model hallucinated "small dog" (post #633253 pattern):
+    # Must downgrade to BLUR + admin review, NEVER shadow/ban hash/permaban.
+    fp_verdict = {
+        "visual_style": "video_frame",
+        "content_context": "domestic_or_street_fight",
+        "subject_age_visual": "child",
+        "is_nsfw": False,
+        "is_real_human_gore": False,
+        "safety_flags": ["animal_abuse"],
+        "description": "Blurry low-quality video frames showing a woman physically assaulting a small dog indoors.",
+    }
+    init_tags_fp = "video_frame, domestic_violence, abuse, physical_assault, woman, child, indoors, motion_blur"
+    mock_pool_fp = _make_async_db_mock()
+    with patch.object(neuro_mod, "_safe_groq_json", new_callable=AsyncMock, return_value=fp_verdict), \
+         patch.object(neuro_mod, "apply_auto_censure", new_callable=AsyncMock, return_value=[633253]) as mock_censure, \
+         patch("common.database.get_pool", new_callable=AsyncMock, return_value=mock_pool_fp), \
+         patch("extreme_defense_engine.send_safety_review_to_admins", new_callable=AsyncMock) as mock_review, \
+         patch("extreme_defense_engine._ban_file_hash_in_db", new_callable=AsyncMock) as mock_ban_hash, \
+         patch("extreme_defense_engine.process_file_extreme_defense", new_callable=AsyncMock) as mock_defense, \
+         patch("extreme_defense_engine.execute_extreme_lockdown", new_callable=AsyncMock) as mock_lockdown:
+        await _run_deep_check_impl(fake_bytes, "fid_fp_633253", initial_tags_str=init_tags_fp)
+        mock_censure.assert_awaited_once_with("fid_fp_633253", "blur")
+        mock_review.assert_awaited_once()
+        mock_ban_hash.assert_not_awaited()
+        mock_defense.assert_not_awaited()
+        mock_lockdown.assert_not_awaited()
+
+    # 2. Genuine CCTV footage of killing an animal (ZERO_TOLERANCE ANIMAL_ABUSE):
+    # MUST shadow-ban + ban hash + execute_extreme_lockdown(..., permanent=True), NEVER clear as news.
+    real_verdict = {
+        "visual_style": "video_frame",
+        "content_context": "news_or_cctv_footage",
+        "subject_age_visual": "adult",
+        "is_nsfw": False,
+        "is_real_human_gore": False,
+        "safety_flags": ["animal_abuse"],
+        "description": "CCTV footage clearly showing a man killing a dog with a metal bar.",
+    }
+    mock_pool = _make_async_db_mock(rows=[(633999,)])
+    with patch.object(neuro_mod, "_safe_groq_json", new_callable=AsyncMock, return_value=real_verdict), \
+         patch.object(neuro_mod, "apply_auto_censure", new_callable=AsyncMock, return_value=[633999]) as mock_censure2, \
+         patch.object(neuro_mod, "get_post_by_num", new_callable=AsyncMock, return_value={"author_id": 888999, "ip": "unknown", "board_id": "b"}), \
+         patch.object(neuro_mod, "log_global_event", new_callable=AsyncMock), \
+         patch("common.database.get_pool", new_callable=AsyncMock, return_value=mock_pool), \
+         patch("extreme_defense_engine._ban_file_hash_in_db", new_callable=AsyncMock) as mock_ban_hash2, \
+         patch("extreme_defense_engine.process_file_extreme_defense", new_callable=AsyncMock, return_value=True) as mock_defense2, \
+         patch("extreme_defense_engine.execute_extreme_lockdown", new_callable=AsyncMock) as mock_lockdown2:
+        await _run_deep_check_impl(fake_bytes, "fid_cctv_kill", initial_tags_str="video_frame, news_or_cctv_footage, animal_abuse")
+        mock_censure2.assert_awaited_once_with("fid_cctv_kill", "shadow")
+        mock_ban_hash2.assert_awaited_once()
+        mock_lockdown2.assert_awaited_once()
+        ld_kwargs = mock_lockdown2.call_args.kwargs
+        assert ld_kwargs["permanent"] is True
+        assert ld_kwargs["category"] == "ANIMAL_ABUSE"
+        assert ld_kwargs["author_id"] == 888999
+        assert ld_kwargs["offending_post_nums"] == [633999]
+        assert ld_kwargs["file_id"] == "fid_cctv_kill"
+        mock_defense2.assert_not_awaited()

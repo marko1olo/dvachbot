@@ -717,8 +717,12 @@ async def is_audio_silent_or_empty(audio_bytes: bytes, is_video_note: bool = Fal
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE
         )
-        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=8.0)
+        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=20.0)
         err_out = stderr.decode('utf-8', errors='ignore')
+
+        if "no such filter" in err_out.lower() and "volumedetect" in err_out.lower():
+            logger.debug("[SilenceDetect] ffmpeg lacks volumedetect filter; treating audio as non-silent.")
+            return False
 
         if "does not contain any audio stream" in err_out or "Output file is empty" in err_out:
             return True
@@ -1174,7 +1178,17 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
                                     transcript = candidate_text
                                     logger.info(f"✅ [STT Fallback] Успешная расшифровка через Groq Whisper ({duration}с, {len(transcript)} симв.)")
                                     break
-                            elif resp.status_code in (413, 429, 500, 502, 503):
+                            elif resp.status_code == 429:
+                                logger.warning("⚠️ [STT Fallback] Groq Whisper 429; penalizing key for whisper-large-v3-turbo (90s)...")
+                                if hasattr(groq_pool, "penalize_token"):
+                                    groq_pool.penalize_token(token, 90.0, model="whisper-large-v3-turbo")
+                                continue
+                            elif resp.status_code in (401, 403):
+                                logger.warning(f"⛔ [STT Fallback] Groq Whisper {resp.status_code}; banning key...")
+                                if hasattr(groq_pool, "ban_token"):
+                                    groq_pool.ban_token(token)
+                                continue
+                            elif resp.status_code in (413, 500, 502, 503):
                                 logger.warning(f"⚠️ [STT Fallback] Groq status {resp.status_code}, пробуем следующий ключ...")
                                 continue
                     except httpx.TimeoutException:
@@ -5047,15 +5061,16 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
     is_rate_checked: bool = False,
     decision: Any = None,
     inferred_parent_post: int | None = None,
-) -> None:
+) -> bool:
     """
     Отслеживает срачи в чате и прямые реплаи на посты Киберчеда.
     Киберчед самостоятельно врывается в тред СТРОГО ГОЛОСОВЫМ СООБЩЕНИЕМ (без текста!).
     Кулдаун спонтанных интервенций синхронизирован с effective_spontaneous_cooldown().
     Прямые ответы Киберчеду обрабатываются независимо от кулдауна доски с личным анти-флудом.
+    Возвращает True, если AI-пост реально создан/отправлен (или отправлен оффлайн-отлуп), иначе False.
     """
     if not text or not user_id or user_id <= 0 or user_id == 1488148800 or board_id == 'trash':
-        return
+        return False
 
     # Пропускаем пустые посты, тишину и медиа-заглушки без реального текста
     text_stripped = str(text).strip()
@@ -5064,17 +5079,17 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
         '[невнятное мычание/тишина]', '[тишина/пустота]'
     ):
         logger.debug(f"[CyberchadIntervention] Skipping silent/ambient post text='{text}'")
-        return
+        return False
 
     # Никогда не роастим сообщения про суицид/селфхарм/передоз — молча пропускаем
     if is_self_harm_or_suicide_content(text_stripped):
         logger.info("🛡️ [CyberchadIntervention] Self-harm/suicide content detected — silently skipping roast.")
-        return
+        return False
 
     # Защита от самороаста: пропускаем текст, совпадающий с недавним выводом Киберчеда
     if _is_recent_cyberchad_output(text_stripped):
         logger.info("🔁 [CyberchadIntervention] Text matches recent Cyberchad output — skipping self-roast loop.")
-        return
+        return False
 
     now = time.time()
     if board_id not in _BOARD_FIGHT_TRACKER:
@@ -5111,7 +5126,7 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
                 # Suppress Cyberchad self-roasting loops on rate-limit rejection posts
                 if await is_rate_limit_rejection_target(effective_parent_pnum, target_post_data):
                     logger.debug(f"[CyberchadRateLimit] Target post {effective_parent_pnum} is rate_limit_rejection. Suppressing self-roast intervention.")
-                    return
+                    return False
 
                 c_dict = target_post_data.get("content", {})
                 if isinstance(c_dict, str):
@@ -5209,6 +5224,7 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
             is_under_cooldown = (0.5 < (now - last_user_direct) < user_direct_cd)
 
             if should_suppress or is_under_cooldown:
+                _reject_sent = False
                 last_reject = _LAST_REJECT_USER_TS.get((board_id, user_id), 0.0)
                 if allow_voice and (now - last_reject >= 15.0):
                     _LAST_REJECT_USER_TS[(board_id, user_id)] = now
@@ -5253,9 +5269,12 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
                                 is_shadow_muted=False,
                                 stream=stream
                             ))
+                            _reject_sent = True
+                            if post_num:
+                                _persona_processed_posts.add(post_num)
                     except Exception as tts_err:
                         logger.warning(f"⚠️ [Cyberchad Rate Limit] Ошибка синтеза отлупа: {tts_err}")
-                return
+                return _reject_sent
 
             # Commit rate-guard approval only after the roast actually sends (prevents busy-board/failure drop)
 
@@ -5393,7 +5412,7 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
         # Спонтанная интервенция в срач — синхронизирована с effective_spontaneous_cooldown() (1200с днём / 2400с ночью)
         last_interv = _LAST_SPONTANEOUS_CYBERCHAD_INTERVENTION.get(board_id, 0.0)
         if now - last_interv < effective_spontaneous_cooldown(now):
-            return
+            return False
 
         if len(recent_entries) >= 4:
             # Проверяем наличие как минимум 2 разных участников и агрессивных маркеров срача
@@ -5417,11 +5436,11 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
                     )
                     if not _spont_worthy:
                         logger.info(f"🤫 [Cyberchad Intervention] Unworthy spontaneous target ({_spont_worthy_reason}) on /{board_id}/ — silent skip.")
-                        return
+                        return False
                     _can_spont, _spont_cd_reason = can_fire_spontaneous(board_id, _spont_target_uid, now=now)
                     if not _can_spont:
                         logger.info(f"⏳ [Cyberchad Intervention] Shared spontaneous budget blocked ({_spont_cd_reason}) on /{board_id}/ — silent skip.")
-                        return
+                        return False
 
                     should_intervene = True
                     is_direct_mode = False
@@ -5483,7 +5502,7 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
                 now_curr = time.time()
             if board_id in _ACTIVE_CHAD_BOARDS:
                 logger.info(f"⏳ [Cyberchad Intervention] Генерация всё ещё идёт на /{board_id}/. Пропуск без сжигания кулдауна.")
-                return
+                return False
 
         effective_board_cd = 5.0 if (is_direct_mode or is_explicit_name_call) else CHAD_BOARD_COOLDOWN_SEC
         last_board_ts = _LAST_CHAD_POST_TS.get(board_id, 0.0)
@@ -5492,7 +5511,7 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
             if 0.0 <= elapsed < effective_board_cd:
                 rem_cd = effective_board_cd - elapsed
                 logger.info(f"⏳ [Cyberchad Intervention] Доска /{board_id}/ в кулдауне Киберчеда ({rem_cd:.1f}с, direct={is_direct_mode}). Пропуск.")
-                return
+                return False
 
         _ACTIVE_CHAD_BOARDS.add(board_id)
         try:
@@ -5507,7 +5526,7 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
                 and is_user_on_roast_cooldown(_roast_target_uid, now=now_curr)
             ):
                 logger.info(f"⏳ [Cyberchad Intervention] Пользователь {_roast_target_uid} на кулдауне роастов (>={int(_USER_ROAST_COOLDOWN_SEC)}с). Пропуск.")
-                return
+                return False
             # Defer _LAST_DIRECT_ROAST_USER_TS & guard commit until post succeeds
 
             logger.info(f"💥 [Cyberchad Intervention] Запуск голосового разъёба на /{board_id}/ (direct: {is_direct_mode}, defense: {is_defense_mode})...")
@@ -5526,7 +5545,7 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
                     parsed = {"reply": True, "text": fallback_roast}
                 else:
                     logger.info("🤫 [Cyberchad Intervention] Провайдер недоступен на спонтанном выстреле — тихий отбой (Smart Silence).")
-                    return
+                    return False
             else:
                 parsed = parse_cyberchad_response(
                     raw,
@@ -5549,7 +5568,7 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
                     parsed["reply"] = True
                 else:
                     logger.info(f"ℹ️ [Cyberchad Intervention] Модель отказалась от ответа (reply=False). Причина: {parsed.get('reason_if_skipped', 'не указана')}")
-                    return
+                    return False
 
             roast_text = (parsed.get("text") or "").strip()
             if not roast_text or len(roast_text) < 3:
@@ -5565,20 +5584,20 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
                         )
                 else:
                     logger.warning("⚠️ [Cyberchad Intervention] Ответ персонажа пустой или слишком короткий после парсинга.")
-                    return
+                    return False
 
             roast_text, _was_sanitized = sanitize_cyberchad_output(roast_text, board_id=board_id, persona_id=persona_id)
             if is_uninvited and _was_sanitized:
                 logger.info("🤫 [Cyberchad Intervention] Спонтанный ответ перехвачен санитайзером (refusal/meta/unsafe) — тихий отбой.")
-                return
+                return False
             if is_uninvited and has_dead_cliche(roast_text):
                 logger.info("🤫 [Cyberchad Intervention] Спонтанный ответ содержит мёртвое NPC-клише — тихий отбой.")
-                return
+                return False
             if is_uninvited:
                 _gate_target = recent_entries[-1][2] if recent_entries else text
                 if not check_specificity_gate(roast_text, _gate_target, rich_fight_context):
                     logger.info("🤫 [Cyberchad Intervention] Спонтанный ответ не прошёл specificity gate — тихий отбой.")
-                    return
+                    return False
 
             roast_text = trim_sniper_voice_text(
                 roast_text,
@@ -5586,12 +5605,12 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
                 max_chars=active_len_profile["max_chars"],
             )
             if not roast_text:
-                return
+                return False
             if is_uninvited:
                 _gate_target_post = recent_entries[-1][2] if recent_entries else text
                 if not check_specificity_gate(roast_text, _gate_target_post, rich_fight_context):
                     logger.info("🤫 [Cyberchad Intervention] Спонтанный ответ после trim не прошёл specificity gate — тихий отбой.")
-                    return
+                    return False
 
             if parsed.get("generate_image"):
                 logger.info(f"🎨 [Cyberchad Intervention] Запрошена генерация изображения: '{parsed.get('image_prompt')}'")
@@ -5780,15 +5799,23 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
                             )
                         except Exception as _mem_save_err:
                             logger.debug(f"[Cyberchad Intervention] PersonaMemory save skipped: {_mem_save_err}")
+                if post_num:
+                    _persona_processed_posts.add(post_num)
+                if target_post_ref:
+                    _persona_processed_posts.add(target_post_ref)
                 if not (has_caller_amulet and is_adoration_mode) and not is_defense_mode:
                     record_user_roast(_roast_target_uid, now=now_curr)
                 logger.info(f"✅ [Cyberchad Intervention] Голосовой разъёб успешно отправлен на /{board_id}/ (caption={caption})")
+                return True
             else:
                 logger.warning("⚠️ [Cyberchad Intervention] Аудиофайл пустой или слишком мал (<2500 байт). Отмена отправки.")
+                return False
         except Exception as interv_err:
             logger.warning(f"⚠️ [Cyberchad Intervention] Ошибка интервенции: {interv_err}")
+            return False
         finally:
             _ACTIVE_CHAD_BOARDS.discard(board_id)
+    return False
 
 
 async def build_reply_chain_context(target_post_num: int, max_depth: int = 25) -> str:

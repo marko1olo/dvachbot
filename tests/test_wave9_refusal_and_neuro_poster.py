@@ -204,13 +204,16 @@ async def test_neuro_poster_generate_text_rejects_bad_ru_outputs(bad_output: str
 async def test_neuro_poster_generate_text_scrubs_slang_cjk_and_keeps_jp():
     nm = neuro_poster.NeuroManager(bot=None)
 
+    # scrub_modern_slang() is intentionally a no-op (prevents broken Russian grammar);
+    # CJK and unclosed <think> tags must still be stripped cleanly for RU/EN while preserving JP.
     dirty_ru = "Ну ты и кринж, клоун, сломал вайб и дофамин, чистый токсик 你好<think>секрет"
     with patch.object(nm, "_safe_api_call", new_callable=AsyncMock, return_value=dirty_ru):
         res_ru = await nm._generate_text("ctx", "instr", "style", stream="ru")
     assert res_ru is not None
     low = res_ru.lower()
-    for slang in ("кринж", "клоун", "вайб", "дофамин", "токсик", "секрет", "<think>", "你好"):
-        assert slang not in low, f"Found leaked term '{slang}' in: {res_ru}"
+    for leaked in ("секрет", "<think>", "你好"):
+        assert leaked not in low, f"Found leaked term '{leaked}' in: {res_ru}"
+    assert "кринж" in low
 
     jp_text = "草、それは無理だろｗ"
     with patch.object(nm, "_safe_api_call", new_callable=AsyncMock, return_value=jp_text):
@@ -235,13 +238,12 @@ async def test_neuro_poster_generate_summary_sanitizes_both_paths():
         assert await nm.generate_summary("длинный тред", stream="ru") is None
         mock_fb.assert_not_called()
 
-    # Primary clean with slang & CJK -> scrubbed
+    # Primary clean with CJK -> CJK stripped (slang scrubber is intentionally a no-op)
     with patch("summarize.summarize_text_with_hf", new_callable=AsyncMock, return_value="ОП устроил кринж и вайб 你好"):
         res_primary = await nm.generate_summary("длинный тред", stream="ru")
     assert res_primary is not None
-    assert "кринж" not in res_primary.lower()
-    assert "вайб" not in res_primary.lower()
     assert "你好" not in res_primary
+    assert "ОП устроил" in res_primary
 
     # Fallback unsafe/meta -> None
     with patch("summarize.summarize_text_with_hf", side_effect=RuntimeError("down")), \
@@ -283,13 +285,15 @@ async def test_database_create_tables_persona_memory_exact_schema_parity():
         # Functional round-trip against the table created by common.database._create_tables
         # (Uses exact column list from common/persona_memory.py; avoids calling
         # record_anon_interaction until its db_transaction(label=...) bug is fixed.)
+        import time as _time
+        now_ts = _time.time()
         await db_core.execute(
             """
             INSERT INTO PersonaMemory
                 (board_id, user_id, interaction_count, last_roast_ts, last_persona, affinity, topics_json, quotes_json, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            ("b", 42, 1, 1234.5, "cyberchad", "newcomer", '["сервер"]', '["Опять этот сервер падает"]', 1234.5),
+            ("b", 42, 1, now_ts, "cyberchad", "newcomer", '["сервер"]', '["Опять этот сервер падает"]', now_ts),
         )
         persona_memory.clear_memory_cache()
         loaded = await persona_memory.load_user_persona_memory("b", 42, db=db_core)

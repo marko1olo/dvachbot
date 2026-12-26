@@ -216,7 +216,7 @@ async def test_wealth_tax_isolation_ignores_blocked_boards_and_blocks_all_dead_e
 
 
 @pytest.mark.asyncio
-async def test_message_router_tts_outer_timeout_is_25s():
+async def test_message_router_tts_outer_timeout_is_90s():
     captured_timeouts: list[float | None] = []
     real_wait_for = asyncio.wait_for
 
@@ -257,7 +257,7 @@ async def test_message_router_tts_outer_timeout_is_25s():
         )
 
     assert res is False
-    assert 25.0 in captured_timeouts
+    assert 90.0 in captured_timeouts
 
 
 @pytest.mark.asyncio

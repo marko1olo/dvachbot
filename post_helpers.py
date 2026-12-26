@@ -1218,6 +1218,7 @@ async def execute_auto_roast(board_id: str, stream: str = 'ru', bot_instance=Non
             voice_res = await synthesize_cyberchad_voice_with_meta(
                 roast_text,
                 preset=_preset,
+                timeout=65.0,
                 allow_female_fallback=False,
             )
             if isinstance(voice_res, tuple):

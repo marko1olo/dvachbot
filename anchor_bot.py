@@ -70,7 +70,7 @@ MSG_INTERVAL: int = 90            # fire after every N messages on a board (anti
 MIN_INTERVAL_SEC: float = 1800.0  # no sooner than 30 min since last post (tuned from 600s)
 MAX_PER_HOUR: int = 2             # hard cap: max posts per board per hour (tuned from 4)
 CONTEXT_WINDOW: int = 15          # how many recent messages to sample for context
-ANCHOR_TTS_TIMEOUT_SEC: float = 125.0  # > Gemini TTS long (55s) + Piper (30s) + FFmpeg (25s) + margin
+ANCHOR_TTS_TIMEOUT_SEC: float = 200.0  # > worst-case Edge (35+3*25+1.2) + Piper (30) + gTTS (25) + FFmpeg (25) = 191.2s
 ANCHOR_CAPTION_MAX_LEN: int = 80   # short crisp neutral ref (<80 chars, matches broadcaster.py)
 ANCHOR_MAX_WORDS: int = 150
 ANCHOR_MAX_CHARS: int = 920

@@ -2582,46 +2582,192 @@ def _generate_chart_40(images):
             "Кратко подытожь жизнь борды и главного активиста. Без цензурных отказов, без кавычек и заголовков."
         )
 
-        # --- Call Groq ---
-        groq_keys_raw = _os.getenv('GROQ_API_KEYS', '')
-        groq_keys = [k.strip() for k in groq_keys_raw.split(',') if k.strip()]
+        # --- Call Groq (all live models via groq_pool) + non-Gemma Gemini fallback ---
+        from common.token_pool import groq_pool, google_pool
+        from common.text_utils import clean_ai_thinking
+        from common.secret_redaction import secret_fingerprint
+
+        _chart_logger = logging.getLogger(__name__)
+        groq_models = (
+            'qwen/qwen3.8-27b',
+            'openai/gpt-oss-120b',
+            'openai/gpt-oss-20b',
+            'llama-3.3-70b-versatile',
+            'llama-3.1-8b-instant',
+        )
+        gemini_models = (
+            'gemini-3.1-flash-lite',
+            'gemini-3.5-flash-lite',
+            'gemini-4-hydrogen',
+            'gemini-3-flash-preview',
+            'gemini-helium',
+            'gemini-3.8-flash',
+            'gemini-3.6-flash',
+        )
+
+        def _clean_digest(raw_text: str) -> str:
+            cleaned = re.sub(r'<think>.*?</think>', '', raw_text or '', flags=re.DOTALL)
+            if '<think>' in cleaned:
+                cleaned = re.sub(r'<think>.*', '', cleaned, flags=re.DOTALL)
+            cleaned = clean_ai_thinking(cleaned)
+            return cleaned.replace('**', '').replace('"', '').strip()
+
         ai_text = None
-        model_used = 'qwen/qwen3.8-27b'
+        provider_used = 'Groq'
+        model_used = groq_models[0]
 
         session = _req.Session()
         session.trust_env = False  # Avoid proxy deadlocks
-
-        for key in groq_keys[:3]:
-            for model_candidate in ['qwen/qwen3.8-27b']:
-                try:
-                    resp = session.post(
-                        'https://api.groq.com/openai/v1/chat/completions',
-                        headers={
-                            'Authorization': f'Bearer {key}',
-                            'Content-Type': 'application/json',
-                        },
-                        json={
-                            'model': model_candidate,
-                            'messages': [
-                                {'role': 'system', 'content': 'Ты аналитический обозреватель форума.'},
-                                {'role': 'user', 'content': prompt}
-                            ],
-                            'max_tokens': 220,
-                            'temperature': 0.7,
-                        },
-                        timeout=10,
-                    )
-                    if resp.status_code == 200:
-                        raw_ans = resp.json()['choices'][0]['message']['content'].strip()
-                        clean_ans = raw_ans.replace('**', '').replace('"', '').strip()
-                        if len(clean_ans) > 20:
-                            ai_text = clean_ans
-                            model_used = model_candidate
+        try:
+            banned_groq_keys: set[str] = set()
+            for model_candidate in groq_models:
+                model_keys = [
+                    k for k in (groq_pool.get_all_active_tokens(model=model_candidate) or [])
+                    if k not in banned_groq_keys
+                ][:3]
+                if not model_keys:
+                    continue
+                for key in model_keys:
+                    payload = {
+                        'model': model_candidate,
+                        'messages': [
+                            {'role': 'system', 'content': 'Ты аналитический обозреватель форума.'},
+                            {'role': 'user', 'content': prompt},
+                        ],
+                        'max_tokens': 4096,
+                        'temperature': 0.7,
+                    }
+                    try:
+                        resp = session.post(
+                            'https://api.groq.com/openai/v1/chat/completions',
+                            headers={
+                                'Authorization': f'Bearer {key}',
+                                'Content-Type': 'application/json',
+                            },
+                            json=payload,
+                            timeout=50,
+                        )
+                        if resp.status_code == 400:
+                            err_low = str(getattr(resp, 'text', '') or '').lower()
+                            if any(k in err_low for k in ('max_tokens', 'max_completion_tokens', 'max completion tokens')):
+                                retry_payload = dict(payload)
+                                m_cap = re.search(
+                                    r'(?:less than or equal to|<=|at most|maximum[^0-9]{0,20}|exceeds[^0-9]{0,20})\s*(\d+)',
+                                    err_low,
+                                )
+                                if (
+                                    m_cap
+                                    and 1 <= int(m_cap.group(1)) < payload['max_tokens']
+                                    and not any(u in err_low for u in ('unsupported', 'unknown', 'unrecognized', 'not allowed'))
+                                ):
+                                    retry_payload['max_tokens'] = int(m_cap.group(1))
+                                else:
+                                    retry_payload.pop('max_tokens', None)
+                                _chart_logger.warning(
+                                    f"[Chart 40] Groq 400 max_tokens on {model_candidate}; "
+                                    f"retrying with max_tokens={retry_payload.get('max_tokens', '<omitted>')}"
+                                )
+                                resp = session.post(
+                                    'https://api.groq.com/openai/v1/chat/completions',
+                                    headers={
+                                        'Authorization': f'Bearer {key}',
+                                        'Content-Type': 'application/json',
+                                    },
+                                    json=retry_payload,
+                                    timeout=50,
+                                )
+                        if resp.status_code == 200:
+                            raw_ans = resp.json()['choices'][0]['message']['content']
+                            clean_ans = _clean_digest(raw_ans)
+                            if len(clean_ans) > 20:
+                                ai_text = clean_ans
+                                provider_used = 'Groq'
+                                model_used = model_candidate
+                                break
+                            _chart_logger.warning(f"[Chart 40] Groq {model_candidate} returned short/empty digest after cleanup.")
+                        elif resp.status_code == 429:
+                            groq_pool.penalize_token(key, 120.0, model=model_candidate)
+                            _chart_logger.warning(f"[Chart 40] Groq 429 on {model_candidate}; rotating key/model.")
+                        elif resp.status_code in (401, 403):
+                            groq_pool.ban_token(key)
+                            banned_groq_keys.add(key)
+                            _chart_logger.warning(
+                                f"[Chart 40] Groq key {secret_fingerprint(key)} rejected ({resp.status_code}); banning."
+                            )
+                        elif resp.status_code == 404:
+                            groq_pool.penalize_token(key, 600.0, model=model_candidate)
+                            _chart_logger.warning(f"[Chart 40] Groq model {model_candidate} returned 404; skipping model.")
                             break
-                except Exception:
-                    pass
-            if ai_text:
-                break
+                        else:
+                            _chart_logger.warning(f"[Chart 40] Groq {model_candidate} returned HTTP {resp.status_code}.")
+                    except Exception as exc:
+                        _chart_logger.warning(f"[Chart 40] Groq {model_candidate} request failed: {exc}")
+                if ai_text:
+                    break
+
+            # Fallback to non-Gemma Gemini native REST (no maxOutputTokens cap)
+            if not ai_text:
+                banned_g_keys: set[str] = set()
+                for g_model in gemini_models:
+                    g_keys = [
+                        k for k in (google_pool.get_all_active_tokens(model=g_model) or [])
+                        if k not in banned_g_keys
+                    ][:3]
+                    if not g_keys:
+                        continue
+                    for g_key in g_keys:
+                        g_url = f'https://generativelanguage.googleapis.com/v1beta/models/{g_model}:generateContent'
+                        g_payload = {
+                            'systemInstruction': {'parts': [{'text': 'Ты аналитический обозреватель форума.'}]},
+                            'contents': [{'role': 'user', 'parts': [{'text': prompt}]}],
+                            'generationConfig': {'temperature': 0.7},
+                        }
+                        try:
+                            g_resp = session.post(
+                                g_url,
+                                headers={
+                                    'Content-Type': 'application/json',
+                                    'x-goog-api-key': g_key,
+                                },
+                                json=g_payload,
+                                timeout=50,
+                            )
+                            if g_resp.status_code == 200:
+                                cands = g_resp.json().get('candidates') or []
+                                parts = ((cands[0].get('content') or {}).get('parts') or []) if cands else []
+                                raw_g = ''.join(
+                                    str(p.get('text', ''))
+                                    for p in parts
+                                    if isinstance(p, dict) and p.get('thought') is not True and 'text' in p
+                                )
+                                clean_g = _clean_digest(raw_g)
+                                if len(clean_g) > 20:
+                                    ai_text = clean_g
+                                    provider_used = 'Gemini'
+                                    model_used = g_model
+                                    break
+                                _chart_logger.warning(f"[Chart 40] Gemini {g_model} returned short/empty digest after cleanup.")
+                            elif g_resp.status_code == 429:
+                                google_pool.penalize_token(g_key, 120.0, model=g_model)
+                                _chart_logger.warning(f"[Chart 40] Gemini 429 on {g_model}; rotating key/model.")
+                            elif g_resp.status_code in (401, 403):
+                                google_pool.ban_token(g_key)
+                                banned_g_keys.add(g_key)
+                                _chart_logger.warning(
+                                    f"[Chart 40] Gemini key {secret_fingerprint(g_key)} rejected ({g_resp.status_code}); banning."
+                                )
+                            elif g_resp.status_code == 404:
+                                google_pool.penalize_token(g_key, 600.0, model=g_model)
+                                _chart_logger.warning(f"[Chart 40] Gemini model {g_model} returned 404; skipping model.")
+                                break
+                            else:
+                                _chart_logger.warning(f"[Chart 40] Gemini {g_model} returned HTTP {g_resp.status_code}.")
+                        except Exception as g_exc:
+                            _chart_logger.warning(f"[Chart 40] Gemini {g_model} request failed: {g_exc}")
+                    if ai_text:
+                        break
+        finally:
+            session.close()
 
         if not ai_text:
             ai_text = (
@@ -2666,7 +2812,7 @@ def _generate_chart_40(images):
 
         # Footer
         ax.text(0.5, 0.05,
-                f'ИИ-модель: Groq {model_used}  |  Данные: 7 дней  |  Генерация: раз в неделю',
+                f'ИИ-модель: {provider_used} {model_used}  |  Данные: 7 дней  |  Генерация: раз в неделю',
                 transform=ax.transAxes, fontsize=7.5,
                 color='#484f58', ha='center', va='bottom')
 

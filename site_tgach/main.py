@@ -11016,7 +11016,7 @@ async def api_transcribe_voice(file_id: str, request: Request):
             logger.warning(f"🛡️ SSRF BLOCKED voice transcription mirror URL: {catbox}")
         else:
             try:
-                async with httpx.AsyncClient(verify=False, timeout=30.0) as client:
+                async with httpx.AsyncClient(verify=True, timeout=30.0) as client:
                     resp = await client.get(catbox)
                     if resp.status_code == 200:
                         audio_bytes = resp.content
@@ -11030,7 +11030,7 @@ async def api_transcribe_voice(file_id: str, request: Request):
             path, token = info
             url = f"https://api.telegram.org/file/bot{token}/{path}"
             try:
-                async with httpx.AsyncClient(verify=False, timeout=30.0) as client:
+                async with httpx.AsyncClient(verify=True, timeout=30.0) as client:
                     resp = await client.get(url)
                     if resp.status_code == 200:
                         audio_bytes = resp.content
@@ -11040,15 +11040,17 @@ async def api_transcribe_voice(file_id: str, request: Request):
     if not audio_bytes:
         raise HTTPException(status_code=404, detail="Audio file not found or unavailable.")
 
-    # 3. Вызываем Gemini API с соблюдением безопасных кулдаунов и ротации
+    # 3. Вызываем Gemini API (все живые мультимодальные модели) с фолбэком на Groq Whisper
     import base64
     import time
-    from common.token_pool import google_pool
+    from common.token_pool import google_pool, groq_pool
 
     active_tokens = google_pool.get_all_active_tokens()
-    if not active_tokens:
-        raise HTTPException(status_code=500, detail="Gemini API config missing.")
+    groq_tokens = groq_pool.get_all_active_tokens() or []
+    if not active_tokens and not groq_tokens:
+        raise HTTPException(status_code=500, detail="Transcription API config missing.")
 
+    req_timeout = 120.0 if len(audio_bytes) > 500_000 else 60.0
     b64_data = base64.b64encode(audio_bytes).decode('utf-8')
     payload = {
         "contents": [
@@ -11069,47 +11071,117 @@ async def api_transcribe_voice(file_id: str, request: Request):
     }
 
     transcription_text = None
-    transcribe_models = ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
-    max_attempts = min(3, len(active_tokens))
+    transcribe_models = (
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-3-flash-preview",
+        "gemini-4-hydrogen",
+        "gemini-helium",
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+    )
 
-    for attempt_idx in range(max_attempts):
-        t_model = transcribe_models[attempt_idx % len(transcribe_models)]
-        key, wait_sec = await google_pool.acquire_token_async(min_interval=3.0, max_wait=10.0, model=t_model)
-        if not key:
-            continue
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{t_model}:generateContent?key={key}"
+    if active_tokens:
         proxies_to_try = [None] + ([PROXY_URL] if PROXY_URL else [])
-        for proxy in proxies_to_try:
-            try:
-                async with httpx.AsyncClient(proxy=proxy, verify=False, timeout=30.0) as client:
-                    resp = await client.post(url, json=payload)
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        candidates = data.get('candidates') or []
-                        if candidates:
-                            parts = candidates[0].get('content', {}).get('parts', [])
-                            text_parts = [
-                                p.get('text', '')
-                                for p in parts
-                                if isinstance(p, dict) and p.get('thought') is not True and isinstance(p.get('text'), str)
-                            ]
-                            if text_parts:
-                                transcription_text = "".join(text_parts).strip()
-                                break
-                    elif resp.status_code == 429:
-                        logger.warning(f"Gemini API rate limit exceeded (429) during transcription ({t_model}). Penalizing token for model.")
-                        google_pool.penalize_token(key, 60.0, model=t_model)
-                        await asyncio.sleep(2.5)
-                        break
-                    elif resp.status_code in (401, 403):
-                        logger.warning(f"Gemini API key rejected ({resp.status_code}). Banning token.")
-                        google_pool.ban_token(key)
-                        break
-            except Exception as e:
-                logger.warning(f"Gemini API call failed with proxy={proxy}: {e}")
+        for t_model in transcribe_models:
+            key, _wait_sec = await google_pool.acquire_token_async(
+                min_interval=3.0, max_wait=10.0, model=t_model
+            )
+            if not key:
                 continue
-        if transcription_text:
-            break
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{t_model}:generateContent"
+            headers = {"Content-Type": "application/json", "x-goog-api-key": key}
+            for proxy in proxies_to_try:
+                try:
+                    async with httpx.AsyncClient(proxy=proxy, verify=True, timeout=req_timeout) as client:
+                        resp = await client.post(url, headers=headers, json=payload)
+                        if resp.status_code == 200:
+                            data = resp.json()
+                            candidates = data.get('candidates') or []
+                            if candidates:
+                                parts = candidates[0].get('content', {}).get('parts', [])
+                                text_parts = [
+                                    p.get('text', '')
+                                    for p in parts
+                                    if isinstance(p, dict) and p.get('thought') is not True and isinstance(p.get('text'), str)
+                                ]
+                                if text_parts:
+                                    transcription_text = "".join(text_parts).strip()
+                                    break
+                        elif resp.status_code == 429:
+                            logger.warning(f"Gemini API rate limit exceeded (429) during transcription ({t_model}). Penalizing token for model.")
+                            google_pool.penalize_token(key, 60.0, model=t_model)
+                            await asyncio.sleep(2.5)
+                            break
+                        elif resp.status_code == 404:
+                            logger.warning(f"Gemini API model not found (404) during transcription ({t_model}). Skipping model.")
+                            google_pool.penalize_token(key, 600.0, model=t_model)
+                            break
+                        elif resp.status_code in (401, 403):
+                            logger.warning(f"Gemini API key rejected ({resp.status_code}). Banning token.")
+                            google_pool.ban_token(key)
+                            break
+                except Exception as e:
+                    from common.secret_redaction import redact_secrets
+                    logger.warning(f"Gemini API call failed ({t_model}, proxy={redact_secrets(str(proxy))}): {redact_secrets(str(e))}")
+                    continue
+            if transcription_text:
+                break
+
+    if not transcription_text and groq_tokens:
+        whisper_hallucinations = (
+            "дима торжок",
+            "dimatorzhok",
+            "dima torzhok",
+            "субтитры сделал",
+            "редактор субтитров",
+            "синецкая",
+        )
+        proxies_to_try = [None] + ([PROXY_URL] if PROXY_URL else [])
+        for g_key in groq_tokens:
+            if not g_key:
+                continue
+            g_headers = {"Authorization": f"Bearer {g_key}"}
+            g_files = {"file": ("speech.ogg", audio_bytes, "audio/ogg")}
+            g_data = {
+                "model": "whisper-large-v3-turbo",
+                "response_format": "json",
+                "prompt": "Разговорная речь на русском языке, без субтитров и титров.",
+            }
+            for proxy in proxies_to_try:
+                try:
+                    async with httpx.AsyncClient(proxy=proxy, verify=True, timeout=req_timeout) as client:
+                        g_resp = await client.post(
+                            "https://api.groq.com/openai/v1/audio/transcriptions",
+                            headers=g_headers,
+                            files=g_files,
+                            data=g_data,
+                        )
+                        if g_resp.status_code == 200:
+                            cand = (g_resp.json().get("text") or "").strip()
+                            if cand and any(h in cand.lower() for h in whisper_hallucinations):
+                                cand = ""
+                            if cand:
+                                transcription_text = cand
+                                break
+                        elif g_resp.status_code == 429:
+                            logger.warning("Groq Whisper rate limit (429) during transcription. Penalizing key.")
+                            groq_pool.penalize_token(g_key, 60.0, model="whisper-large-v3-turbo")
+                            await asyncio.sleep(2.5)
+                            break
+                        elif g_resp.status_code in (401, 403):
+                            logger.warning(f"Groq key rejected ({g_resp.status_code}) during transcription. Penalizing key.")
+                            groq_pool.penalize_token(g_key, 900.0)
+                            break
+                        elif g_resp.status_code == 404:
+                            logger.warning("Groq whisper-large-v3-turbo returned 404 during transcription.")
+                            break
+                except Exception as ge:
+                    from common.secret_redaction import redact_secrets
+                    logger.warning(f"Groq Whisper call failed (proxy={redact_secrets(str(proxy))}): {redact_secrets(str(ge))}")
+                    continue
+            if transcription_text:
+                break
 
     if not transcription_text:
         raise HTTPException(status_code=500, detail="Transcription service unavailable.")

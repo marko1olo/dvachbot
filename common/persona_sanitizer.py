@@ -242,7 +242,7 @@ def scrub_modern_slang(text: str) -> str:
 # insults and direct replies are never silently nuked for stylistic matches.
 DEAD_CLICHE_RE = re.compile(
     r"(?i)(?:"
-    r"захлопни\s+хлеборезк\w*|"
+    r"\bхлеборез\w*|"
     r"\bкак\s+нейросет\w*|"
     r"хирургическ\w*\s+разбор\w*"
     r")"

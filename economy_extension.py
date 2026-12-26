@@ -704,25 +704,37 @@ async def cmd_heist(message: types.Message, board_id: str | None = None):
     # Check target defenses
     t_items = await _get_user_active_items(db, target_id, board_id)
     now_ts = int(time.time())
+    from common.bot_helpers import _coerce_finite_ts, sync_cross_board_combat_state
+    from common.db_pool import db_transaction
 
     if t_items.get("pepperspray_charges", 0) > 0:
-        t_items["pepperspray_charges"] -= 1
-        active_items["peppersprayed_until"] = now_ts + 3600
-        active_items["knife_gun"] = False
         async with db_lock:
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(t_items), target_id, board_id))
-            await db.commit()
+            async with db_transaction(db):
+                t_items = await _get_user_active_items(db, target_id, board_id)
+                active_items = await _get_user_active_items(db, user_id, board_id)
+                if t_items.get("pepperspray_charges", 0) > 0:
+                    t_items["pepperspray_charges"] -= 1
+                    active_items["peppersprayed_until"] = now_ts + 3600
+                    active_items["knife_gun"] = False
+                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
+                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(t_items), target_id, board_id))
+                    await sync_cross_board_combat_state(db, user_id, board_id, active_items)
+                    await sync_cross_board_combat_state(db, target_id, board_id, t_items)
         await message.reply("🧯 <b>СТРУЯ В ЕБАЛО!</b> Жертва применила перцовый баллончик! Глаза залиты на 1 час, заточка сломана!", parse_mode="HTML")
         return
 
-    if t_items.get("tinfoil_hat", 0) > now_ts:
-        destroyed, _, _, _ = apply_tinfoil_damage(t_items, now_ts, hours_damage=4.0, burn_chance=0.15)
-        active_items["knife_gun"] = False
+    t_tinfoil_ts = max(_coerce_finite_ts(t_items.get("tinfoil_hat")), _coerce_finite_ts(t_items.get("tinfoil_until")))
+    if t_tinfoil_ts > now_ts:
         async with db_lock:
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
-            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(t_items), target_id, board_id))
-            await db.commit()
+            async with db_transaction(db):
+                t_items = await _get_user_active_items(db, target_id, board_id)
+                active_items = await _get_user_active_items(db, user_id, board_id)
+                destroyed, _, _, _ = apply_tinfoil_damage(t_items, now_ts, hours_damage=4.0, burn_chance=0.15)
+                active_items["knife_gun"] = False
+                await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
+                await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(t_items), target_id, board_id))
+                await sync_cross_board_combat_state(db, user_id, board_id, active_items)
+                await sync_cross_board_combat_state(db, target_id, board_id, t_items)
         foil_msg = "Шапочка жертвы спасла её, но сгорела дотла!" if destroyed else "Шапочка из фольги отразила твой налёт!"
         await message.reply(f"👽 <b>ШАПОЧКА ИЗ ФОЛЬГИ!</b> {foil_msg} Заточка сломана!", parse_mode="HTML")
         return
@@ -731,44 +743,141 @@ async def cmd_heist(message: types.Message, board_id: str | None = None):
 
     try:
         from common.token_pool import groq_pool
+        from common.text_utils import clean_ai_thinking
+        from common.secret_redaction import secret_fingerprint
         prompt = (
             "Ты — строгий, саркастичный ИИ-судья имиджборды. Игрок пытается ограбить другого игрока.\n"
             f"План: {clean_plan}\n"
             "Оцени реалистичность и юмор плана. Строго верни JSON без markdown: {\"score\": 0.0-1.0, \"narrative\": \"Комментарий на 2 предложения.\"}"
         )
-        token = groq_pool.get_token() or os.getenv("GROQ_API_KEY")
+        groq_models = (
+            "qwen/qwen3.8-27b",
+            "openai/gpt-oss-120b",
+            "openai/gpt-oss-20b",
+            "llama-3.3-70b-versatile",
+            "llama-3.1-8b-instant",
+        )
+        first_token = groq_pool.get_token()
+        tokens_to_try: list[str] = []
+        if first_token:
+            tokens_to_try.append(first_token)
+            for extra_tok in (groq_pool.get_all_active_tokens() or []):
+                if extra_tok and extra_tok not in tokens_to_try:
+                    tokens_to_try.append(extra_tok)
+        else:
+            env_token = os.getenv("GROQ_API_KEY")
+            if env_token:
+                tokens_to_try.append(env_token)
+
+        def _parse_judge_json(raw_text: str) -> dict | None:
+            cleaned = re.sub(r"<think>.*?</think>", "", raw_text or "", flags=re.DOTALL)
+            if "<think>" in cleaned:
+                cleaned = re.sub(r"<think>.*", "", cleaned, flags=re.DOTALL)
+            cleaned = clean_ai_thinking(cleaned).strip()
+            if "```" in cleaned:
+                match = re.search(r"```(?:json)?(.*?)```", cleaned, re.DOTALL)
+                if match:
+                    cleaned = match.group(1).strip()
+            json_match = re.search(r"\{.*\}", cleaned, re.DOTALL)
+            if json_match:
+                cleaned = json_match.group(0).strip()
+            if not cleaned:
+                return None
+            parsed = json.loads(cleaned)
+            if isinstance(parsed, dict) and "score" in parsed:
+                return parsed
+            return None
+
         result = None
-        if token:
-            headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-            data = {
-                "model": "qwen/qwen3.8-27b",
-                "messages": [{"role": "user", "content": prompt}],
-                "max_tokens": 150,
-                "temperature": 0.7
-            }
+        if tokens_to_try:
+            from summarize import get_shared_http_client
+            client = get_shared_http_client()
+            banned_groq_keys: set[str] = set()
+            for model_name in groq_models:
+                model_tokens = [t for t in tokens_to_try if t not in banned_groq_keys][:2]
+                if not model_tokens:
+                    break
+                for token in model_tokens:
+                    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+                    data = {
+                        "model": model_name,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "max_tokens": 4096,
+                        "temperature": 0.7,
+                    }
+                    try:
+                        resp = await client.post(
+                            "https://api.groq.com/openai/v1/chat/completions",
+                            headers=headers,
+                            json=data,
+                            timeout=50.0,
+                        )
+                        if resp.status_code == 400:
+                            err_txt = str(getattr(resp, "text", "") or "")
+                            err_low = err_txt.lower()
+                            if any(k in err_low for k in ("max_tokens", "max_completion_tokens", "max completion tokens")):
+                                retry_data = dict(data)
+                                m_cap = re.search(
+                                    r"(?:less than or equal to|<=|at most|maximum[^0-9]{0,20}|exceeds[^0-9]{0,20})\s*(\d+)",
+                                    err_low,
+                                )
+                                if (
+                                    m_cap
+                                    and 1 <= int(m_cap.group(1)) < data["max_tokens"]
+                                    and not any(u in err_low for u in ("unsupported", "unknown", "unrecognized", "not allowed"))
+                                ):
+                                    retry_data["max_tokens"] = int(m_cap.group(1))
+                                else:
+                                    retry_data.pop("max_tokens", None)
+                                logger.warning(
+                                    f"⚠️ [Economy] Groq 400 max_tokens on {model_name}; "
+                                    f"retrying with max_tokens={retry_data.get('max_tokens', '<omitted>')}"
+                                )
+                                resp = await client.post(
+                                    "https://api.groq.com/openai/v1/chat/completions",
+                                    headers=headers,
+                                    json=retry_data,
+                                    timeout=50.0,
+                                )
+                        if resp.status_code == 200:
+                            raw_json = resp.json()["choices"][0]["message"]["content"]
+                            parsed = _parse_judge_json(raw_json)
+                            if parsed is not None:
+                                result = parsed
+                                break
+                            logger.warning(f"⚠️ [Economy] Groq rob judge ({model_name}) returned unparseable JSON.")
+                        elif resp.status_code == 429:
+                            groq_pool.penalize_token(token, 120.0, model=model_name)
+                            logger.warning(f"⚠️ [Economy] Groq 429 on {model_name}; switching key/model.")
+                        elif resp.status_code in (401, 403):
+                            groq_pool.ban_token(token)
+                            banned_groq_keys.add(token)
+                            logger.warning(f"⚠️ [Economy] Groq key {secret_fingerprint(token)} rejected ({resp.status_code}); banning.")
+                        elif resp.status_code == 404:
+                            groq_pool.penalize_token(token, 600.0, model=model_name)
+                            logger.warning(f"⚠️ [Economy] Groq model {model_name} returned 404; skipping model.")
+                            break
+                        else:
+                            logger.warning(f"⚠️ [Economy] Groq rob judge ({model_name}) HTTP {resp.status_code}.")
+                    except Exception as e:
+                        logger.warning(f"⚠️ [Economy] Groq rob judge ({model_name}) request failed: {e}")
+                if result is not None:
+                    break
+
+        if result is None and not (os.environ.get("PYTEST_CURRENT_TEST") and not tokens_to_try):
             try:
-                from summarize import get_shared_http_client
-                client = get_shared_http_client()
-                resp = await client.post(
-                    "https://api.groq.com/openai/v1/chat/completions",
-                    headers=headers,
-                    json=data,
-                    timeout=8.0,
+                from summarize import dispatch_llm_completion
+                fallback_raw = await dispatch_llm_completion(
+                    "Ты — строгий, саркастичный ИИ-судья имиджборды. Оцени реалистичность и юмор плана ограбления. "
+                    "Строго верни JSON без markdown: {\"score\": 0.0-1.0, \"narrative\": \"Комментарий на 2 предложения.\"}",
+                    f"План: {clean_plan}",
+                    model_preference="default",
+                    output_format="json",
                 )
-                if resp.status_code == 200:
-                    raw_json = resp.json()["choices"][0]["message"]["content"].strip()
-                    if "<think>" in raw_json:
-                        raw_json = re.sub(r'<think>.*?</think>', '', raw_json, flags=re.DOTALL).strip()
-                    if "```" in raw_json:
-                        match = re.search(r"```(?:json)?(.*?)```", raw_json, re.DOTALL)
-                        if match:
-                            raw_json = match.group(1).strip()
-                    json_match = re.search(r"\{.*\}", raw_json, re.DOTALL)
-                    if json_match:
-                        raw_json = json_match.group(0).strip()
-                    result = json.loads(raw_json)
-            except Exception as e:
-                logger.warning(f"⚠️ [Economy] Groq rob judge request failed: {e}")
+                if fallback_raw:
+                    result = _parse_judge_json(fallback_raw)
+            except Exception as fb_err:
+                logger.warning(f"⚠️ [Economy] Fallback LLM rob judge failed: {fb_err}")
 
         if not result:
             result = {"score": random.uniform(0.1, 0.85), "narrative": "ИИ-Судья недоступен, исход определен волей рандома."}
@@ -780,26 +889,35 @@ async def cmd_heist(message: types.Message, board_id: str | None = None):
         if score > 0.7:
             stolen = 0
             heist_notify_robber_anon = None
+            lost_knife = False
             async with db_lock:
-                t_balance = await get_user_global_balance(db, target_id)
-                if t_balance > 0:
-                    stolen = min(int(t_balance * 0.3), 1000)
-                    if stolen > 0:
-                        ok, _ = await deduct_user_global_balance(db, target_id, board_id, stolen)
-                        if ok:
-                            active_items["knife_gun"] = False
-                            await add_user_global_balance(db, user_id, board_id, stolen)
-                            from common.anon_identity import generate_anon_name
-                            robber_anon = generate_anon_name(user_id)
-                            victim_anon = generate_anon_name(target_id)
-                            await record_user_transaction(db, target_id, -stolen, 'heist', f'Теневое ограбление аноном {robber_anon}')
-                            await record_user_transaction(db, user_id, stolen, 'heist', f'Успешный heist у анона {victim_anon}')
-                            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
-                            await db.commit()
-                            set_victim_rob_cooldown(target_id, 1800)
-                            heist_notify_robber_anon = robber_anon
-                        else:
-                            stolen = 0
+                async with db_transaction(db):
+                    active_items = await _get_user_active_items(db, user_id, board_id)
+                    if not active_items.get("knife_gun"):
+                        lost_knife = True
+                    else:
+                        t_balance = await get_user_global_balance(db, target_id)
+                        if t_balance > 0:
+                            stolen = min(int(t_balance * 0.3), 1000)
+                            if stolen > 0:
+                                ok, _ = await deduct_user_global_balance(db, target_id, board_id, stolen)
+                                if ok:
+                                    active_items["knife_gun"] = False
+                                    await add_user_global_balance(db, user_id, board_id, stolen)
+                                    from common.anon_identity import generate_anon_name
+                                    robber_anon = generate_anon_name(user_id)
+                                    victim_anon = generate_anon_name(target_id)
+                                    await record_user_transaction(db, target_id, -stolen, 'heist', f'Теневое ограбление аноном {robber_anon}')
+                                    await record_user_transaction(db, user_id, stolen, 'heist', f'Успешный heist у анона {victim_anon}')
+                                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
+                                    await sync_cross_board_combat_state(db, user_id, board_id, active_items)
+                                    set_victim_rob_cooldown(target_id, 1800)
+                                    heist_notify_robber_anon = robber_anon
+                                else:
+                                    stolen = 0
+            if lost_knife:
+                await message.reply("🔪 Твоя заточка уже потерялась во время подготовки!")
+                return
 
             if stolen > 0 and heist_notify_robber_anon:
                 try:

@@ -603,14 +603,15 @@ def _get_tts_semaphore() -> asyncio.Semaphore:
 
 # Timeout budget constants: every Edge-TTS attempt timeout strictly exceeds connect_timeout
 # so slow-but-healthy TLS/WebSocket handshakes (and William/Brian multilingual clusters) complete.
-# Worst-case Edge (4 male tiers): 18.0 + 3*12.0 + 1.2 (pauses) = 55.2s;
-# conservative ceiling with Piper (15s) or gTTS (12s) + FFmpeg (8s) = 90.2s (< ANCHOR_TTS_TIMEOUT_SEC).
+# Worst-case Edge (4 male tiers): 35.0 + 3*25.0 + 1.2 (pauses) = 111.2s;
+# conservative ceiling with Piper (30s) or gTTS (25s) + FFmpeg (25s) = 191.2s
+# (note: callers using asyncio.wait_for should size ceiling >= 195s if full cascade is enabled).
 EDGE_TTS_CONNECT_TIMEOUT = 7
 EDGE_TTS_RECEIVE_TIMEOUT = 20
-EDGE_TTS_PRIMARY_ATTEMPT_TIMEOUT = 18.0
-EDGE_TTS_FALLBACK_ATTEMPT_TIMEOUT = 12.0
+EDGE_TTS_PRIMARY_ATTEMPT_TIMEOUT = 35.0
+EDGE_TTS_FALLBACK_ATTEMPT_TIMEOUT = 25.0
 EDGE_TTS_COOLDOWN_SEC = 300.0
-GTTS_FALLBACK_TIMEOUT = 12.0
+GTTS_FALLBACK_TIMEOUT = 25.0
 FFMPEG_DSP_TIMEOUT = 25.0
 _edge_tts_cooldown_until: float = 0.0
 
@@ -1750,7 +1751,7 @@ async def synthesize_cyberchad_voice_with_meta(
     voice: Optional[str] = None,
     preset: Optional[str | CyberchadPreset] = None,
     apply_dsp: bool = True,
-    timeout: float = 25.0,
+    timeout: float = 65.0,
     allow_female_fallback: bool = True,
     preferred_model: Optional[str] = None,
     rotate_models: bool = True,
@@ -2099,7 +2100,7 @@ async def synthesize_cyberchad_voice(
     voice: Optional[str] = None,
     preset: Optional[str | CyberchadPreset] = None,
     apply_dsp: bool = True,
-    timeout: float = 25.0,
+    timeout: float = 65.0,
     allow_female_fallback: bool = True,
     preferred_model: Optional[str] = None,
     rotate_models: bool = True,

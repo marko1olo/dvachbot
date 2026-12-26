@@ -295,7 +295,8 @@ async def test_full_fallback_cascade_and_gemma_no_mime_and_isolation():
         assert d.should_respond is True
         assert d.source == "fallback_llm:gemma-4-31b-it"
         assert d.duration_tier == "rant_35s"
-        assert ("gemini-decision-2", "*") in dec_mod._DECISION_KEY_COOLDOWNS
+        assert ("gemini-decision-2", "gk1") in dec_mod._DECISION_KEY_COOLDOWNS
+        assert ("gemini-decision-2", "*") not in dec_mod._DECISION_KEY_COOLDOWNS
         assert ("gemini-decision-1", "gk1") in dec_mod._DECISION_KEY_COOLDOWNS
         g_pen.assert_not_called()
         g_ban.assert_not_called()
@@ -392,9 +393,14 @@ async def test_token_budgets_gemma_tpm_guard_retries_and_truncation():
 
     assert dec_mod._TIER1_READ_TIMEOUT_SEC == 15.0
     assert dec_mod._TIER1_BUDGET_SEC == 30.0
-    assert dec_mod._FAST_FALLBACK_READ_SEC == 30.0
+    assert dec_mod._TIER1_MODEL_RESERVE_SEC == 3.0
+    assert dec_mod._FAST_FALLBACK_READ_SEC == 45.0
     assert dec_mod._REASONING_FALLBACK_READ_SEC == 50.0
-    assert dec_mod._FALLBACK_TOTAL_BUDGET_SEC == 90.0
+    assert dec_mod._TIER2_BUDGET_SEC == 25.0
+    assert dec_mod._TIER3_BUDGET_SEC == 25.0
+    assert dec_mod._TIER4_BUDGET_SEC == 40.0
+    assert dec_mod._TIER5_BUDGET_SEC == 40.0
+    assert dec_mod._FALLBACK_TOTAL_BUDGET_SEC == 110.0
     assert dec_mod._FALLBACK_CHAT_MAX_TOKENS == 4096
     assert dec_mod._FALLBACK_AR_MAX_TOKENS == 8192
 
@@ -670,8 +676,218 @@ async def test_router_no_early_commit_and_sticker_skip_and_debounce_once():
         recorded_timeout.append(timeout)
         return await orig_wait_for(aw, timeout=timeout, **kw)
 
-    with mock.patch("handlers.message_router.synthesize_cyberchad_voice_with_meta", new=mock.AsyncMock(return_value=(b"ogg", {}))), \
+    with mock.patch("handlers.message_router.synthesize_cyberchad_voice_with_meta", new=mock.AsyncMock(return_value=(b"ogg", {}))) as m_tts, \
          mock.patch("handlers.message_router.process_new_post", new=mock.AsyncMock()), \
          mock.patch("handlers.message_router.asyncio.wait_for", side_effect=_spy_wait_for):
         await mr._maybe_send_amulet_cooldown_voice(bot, "b", 560, 50, "ru", 5000.0)
     assert recorded_timeout == [90.0]
+    assert m_tts.await_args.kwargs.get("timeout") == 65.0
+
+
+# ---------------------------------------------------------------------------
+# 7. Audit regression tests: P0/P1/P2 fixes
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_cool_isolated_thresholds_global_auth_timeout_and_prune():
+    import time as _t
+
+    # 404: 1st key does NOT blackhole model; 2nd distinct key sets (model, "*")
+    assert dec_mod._cool_isolated("m-404", "k1", 404) is False
+    assert ("m-404", "k1") in dec_mod._DECISION_KEY_COOLDOWNS
+    assert ("m-404", "*") not in dec_mod._DECISION_KEY_COOLDOWNS
+    assert dec_mod._cool_isolated("m-404", "k2", 404) is True
+    assert ("m-404", "*") in dec_mod._DECISION_KEY_COOLDOWNS
+
+    # 5xx: 1st key returns False; 2nd distinct key returns True
+    assert dec_mod._cool_isolated("m-500", "k1", 503) is False
+    assert dec_mod._cool_isolated("m-500", "k2", 500) is True
+
+    # 401/403: cools ("*", key) globally across all models
+    assert dec_mod._cool_isolated("gemini-3.5-flash-lite", "bad-key", 403) is False
+    assert ("*", "bad-key") in dec_mod._DECISION_KEY_COOLDOWNS
+    assert dec_mod._filter_available_keys("gemini-3-flash-preview", ["bad-key", "good-key"], _t.time()) == ["good-key"]
+
+    # Timeout cooldown = 20s
+    t_now = _t.time()
+    dec_mod._cool_timeout("m-to", "k1")
+    exp_to = dec_mod._DECISION_KEY_COOLDOWNS[("m-to", "k1")]
+    assert 15.0 <= (exp_to - t_now) <= 22.0
+
+    # Prune removes expired entries while keeping live ones
+    dec_mod._DECISION_KEY_COOLDOWNS[("old-m", "k0")] = t_now - 10.0
+    dec_mod._prune_decision_cooldowns(t_now)
+    assert ("old-m", "k0") not in dec_mod._DECISION_KEY_COOLDOWNS
+    assert ("m-to", "k1") in dec_mod._DECISION_KEY_COOLDOWNS
+
+
+@pytest.mark.asyncio
+async def test_tier1_reserve_multikey_retry_and_ar_fallthrough():
+    import time as _t
+
+    # A) Tier 1 reserves 3.0s for gemini-decision-1 when gemini-decision-2 times out past model_deadline
+    seen_models: list[str] = []
+    fake_now = [1000.0]
+
+    async def _t1_handler(url: str, kw: dict[str, Any]):
+        m = kw["json"]["model"]
+        seen_models.append(m)
+        if m == "gemini-decision-2":
+            # Simulate 29.0s elapsed -> exceeds model_deadline (1030 - 3 = 1027), leaves ~1.0s? Wait: leave 2.0s!
+            fake_now[0] = 1027.5
+            raise httpx.ReadTimeout("timeout")
+        return _FakeResponse(200, {"answers": _make_decisions_answers(should_respond=0.91)})
+
+    with mock.patch.object(httpx, "AsyncClient", side_effect=lambda *a, **kw: _FakeAsyncClient(_t1_handler, *a, **kw)), \
+         mock.patch.object(dec_mod, "_get_google_keys_readonly", return_value=["gk1", "gk2"]), \
+         mock.patch.object(dec_mod.time, "time", side_effect=lambda: fake_now[0]):
+        answers, err = await dec_mod._call_google_decisions_api("test", deadline=1030.0)
+    assert answers is not None and err == ""
+    assert seen_models == ["gemini-decision-2", "gemini-decision-1"]
+
+    # B) Tier 2 retries 2nd Gemini key on 429 before skipping model
+    dec_mod.clear_decision_state()
+    json_ok = json.dumps({"should_respond": True, "trigger_kind": "direct_summon", "target_mode": "caller"})
+    g_urls: list[str] = []
+
+    async def _g2_handler(url: str, kw: dict[str, Any]):
+        assert "?key=" not in url
+        g_urls.append(url)
+        if kw.get("headers", {}).get("x-goog-api-key") == "gk1":
+            return _FakeResponse(429)
+        return _FakeResponse(200, {"candidates": [{"content": {"parts": [{"text": json_ok}]}}]})
+
+    parsed_g, src_g = await dec_mod._try_gemini_models(
+        _FakeAsyncClient(_g2_handler), ("gemini-3.5-flash-lite",), ["gk1", "gk2"], "киберчед",
+        deadline=_t.time() + 25.0, read_timeout=45.0,
+    )
+    assert parsed_g is not None and src_g == "fallback_llm:gemini-3.5-flash-lite"
+    assert len(g_urls) == 2
+
+    # C) AgentRouter: /responses exception falls through to /chat/completions
+    dec_mod.clear_decision_state()
+    ar_calls: list[str] = []
+
+    async def _ar_exc_handler(url: str, kw: dict[str, Any]):
+        ar_calls.append(url)
+        if "/responses" in url:
+            raise httpx.ReadTimeout("slow responses")
+        return _FakeResponse(200, {"choices": [{"message": {"content": json_ok}}]})
+
+    parsed_ar1, src_ar1 = await dec_mod._try_agentrouter(
+        _FakeAsyncClient(_ar_exc_handler), ["ark1"], "киберчед", deadline=_t.time() + 40.0
+    )
+    assert parsed_ar1 is not None and src_ar1 == f"fallback_llm:{dec_mod.DEFAULT_AGENTROUTER_MODEL}"
+    assert any("/responses" in u for u in ar_calls) and any("/chat/completions" in u for u in ar_calls)
+
+    # D) AgentRouter: /responses 429 skips failed key and tries 2nd AR key
+    dec_mod.clear_decision_state()
+    ar_auths: list[tuple[str, str]] = []
+
+    async def _ar_429_handler(url: str, kw: dict[str, Any]):
+        auth = kw["headers"]["Authorization"]
+        ar_auths.append((url, auth))
+        if auth == "Bearer ark1":
+            return _FakeResponse(429)
+        return _FakeResponse(200, {"output": [{"type": "message", "content": [{"text": json_ok}]}]})
+
+    parsed_ar2, _ = await dec_mod._try_agentrouter(
+        _FakeAsyncClient(_ar_429_handler), ["ark1", "ark2"], "киберчед", deadline=_t.time() + 40.0
+    )
+    assert parsed_ar2 is not None
+    assert len(ar_auths) == 2
+    assert ar_auths[0][1] == "Bearer ark1" and ar_auths[1][1] == "Bearer ark2"
+
+
+@pytest.mark.asyncio
+async def test_debounce_override_reply_to_quote_block_and_ukrainian_homoglyph():
+    import logging as _log
+
+    # 1. Ukrainian homoglyph 'і' matches soft alias
+    ok_ua, reason_ua, _ = dec_mod.pre_gate_cyberchad_candidate(
+        "кібeрчeд глянь", user_id=42, board_id="b", reply_to_post=None,
+        parent_is_ai=False, has_media_desc=False, recent_fight_active=False,
+    )
+    assert ok_ua is True and reason_ua == "soft_alias"
+
+    # 2. _split_quote_and_body strips debounce bullet prefix '• #123: ' before checking '>'
+    body, quote = dec_mod._split_quote_and_body(
+        "• #633290: > киберчед разъеби его\n• #633291: только не зовите киберчеда"
+    )
+    assert "> киберчед разъеби его" in quote
+    assert "киберчед разъеби его" not in body
+    assert "только не зовите киберчеда" in body
+
+    # 3. Debouncer prefers latest reply_to_post (#500 overrides #100), merges has_media_desc, logs real timers
+    flushed: list[tuple[str, int, int | None, bool]] = []
+
+    async def _on_flush(session, combined, target_pnum, parent_pnum):
+        flushed.append((combined, target_pnum, parent_pnum, session.has_media_desc))
+
+    with mock.patch.object(debouncer.logger, "info") as m_log:
+        debouncer.start_debounce_session(
+            bot=mock.AsyncMock(), board_id="b", user_id=77, post_num=101, text="киберчед",
+            reply_to_post=100, stream="ru", on_flush=_on_flush,
+            max_wait_seconds=0.2, silence_seconds=0.05, has_media_desc=False,
+        )
+        start_msg = m_log.call_args[0][0]
+        assert "0.2s/0.05s" in start_msg and "15s" not in start_msg
+        await debouncer.add_message_to_debounce(
+            board_id="b", user_id=77, post_num=102, text="лучше разъеби его",
+            reply_to_post=500, has_media_desc=True,
+        )
+        await asyncio.sleep(0.15)
+    assert len(flushed) == 1
+    assert flushed[0][2] == 500
+    assert flushed[0][3] is True
+
+
+@pytest.mark.asyncio
+async def test_router_rollback_on_false_and_ai_reply_with_inline_human_ref():
+    bot = mock.AsyncMock()
+    true_dec = dec_mod.CyberchadDecision(
+        should_respond=True, trigger_kind="direct_summon", target_mode="target",
+        want_voice=True, situation_tone="roast_burn", duration_tier="medium_22s",
+        source="decisions_api", target_post_num=500,
+    )
+
+    # A) ai_manager returning False MUST NOT burn user's 30s cooldown
+    with mock.patch("handlers.message_router.evaluate_cyberchad_trigger", new=mock.AsyncMock(return_value=true_dec)), \
+         mock.patch("handlers.message_router.register_post_and_maybe_trigger_cyberchad_intervention", new=mock.AsyncMock(return_value=False)), \
+         mock.patch("time.time", return_value=7000.0):
+        res_f = await mr.trigger_cyberchad_with_rate_limit(
+            bot, "b", 801, "киберчед разъеби >>500", post_num=601, debounce=False
+        )
+        assert res_f is False
+        assert ("b", 801) not in mr._CYBERCHAD_USER_LAST_DIRECT
+        assert ("b", 801) not in guard._USER_TRIGGER_HISTORY
+
+    # B) ai_manager returning None (legacy mock) MUST still commit cooldown
+    with mock.patch("handlers.message_router.evaluate_cyberchad_trigger", new=mock.AsyncMock(return_value=true_dec)), \
+         mock.patch("handlers.message_router.register_post_and_maybe_trigger_cyberchad_intervention", new=mock.AsyncMock(return_value=None)), \
+         mock.patch("time.time", return_value=7100.0):
+        res_n = await mr.trigger_cyberchad_with_rate_limit(
+            bot, "b", 802, "киберчед разъеби >>500", post_num=602, debounce=False
+        )
+        assert res_n is True
+        assert mr._CYBERCHAD_USER_LAST_DIRECT[("b", 802)] == 7100.0
+
+    # C) P2 #8: replying to AI post (#90) while citing human post >>500 switches eval context to human target
+    async def _fake_meta(pnum):
+        if pnum == 90:
+            return {"author_id": 0, "content": {"is_ai": True, "text": "я бот"}}, {"is_ai": True, "text": "я бот"}, False, True
+        if pnum == 500:
+            return {"author_id": 12345, "content": {"text": "тупой тейк"}}, {"text": "тупой тейк"}, False, False
+        return None, None, False, False
+
+    eval_spy = mock.AsyncMock(return_value=true_dec)
+    with mock.patch("handlers.message_router._load_reply_target_meta", side_effect=_fake_meta), \
+         mock.patch("handlers.message_router.evaluate_cyberchad_trigger", new=eval_spy), \
+         mock.patch("handlers.message_router.register_post_and_maybe_trigger_cyberchad_intervention", new=mock.AsyncMock(return_value=True)), \
+         mock.patch("time.time", return_value=7200.0):
+        res_p8 = await mr.trigger_cyberchad_with_rate_limit(
+            bot, "b", 803, "киберчед разъеби >>500", post_num=603, reply_to_post=90, debounce=False
+        )
+    assert res_p8 is True
+    assert eval_spy.await_args.kwargs["parent_is_ai"] is False
+    assert eval_spy.await_args.kwargs["reply_to_post"] == 500
+    assert "тупой тейк" in eval_spy.await_args.kwargs["parent_text"]

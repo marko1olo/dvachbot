@@ -53,7 +53,7 @@
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <link rel="apple-touch-icon" href="/static/icons/icon-192.png">
 </head>
-<body class="page-index" {% if session.user %}data-user-id="{{ request.state.user_hash }}"{% endif %} data-site-mode="{{ site_mode }}"data-lockdown="{{ 'true' if request.state.is_lockdown else 'false' }}">
+<body class="page-index" {% if session.user %}data-user-id="{{ request.state.user_hash }}"{% endif %} data-site-mode="{{ site_mode }}" data-lockdown="{{ 'true' if request.state.is_lockdown else 'false' }}">
     <script>
         (function() {
             try {
