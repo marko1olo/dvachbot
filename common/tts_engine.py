@@ -112,7 +112,7 @@ class _PiperBusyError(RuntimeError):
 
 # Cache format version prefix (bump whenever voice synthesis backend or pitch changes)
 TTS_CACHE_VERSION = "v2_male_"
-_PIPER_CACHE_DSP_TAG = "mastered_v7"
+_PIPER_CACHE_DSP_TAG = "mastered_v8_dry"
 
 # Pure-male Edge-TTS fallback voices (ZERO female voices allowed in cascade)
 EDGE_MALE_FALLBACK_VOICES: Tuple[str, ...] = (
@@ -143,17 +143,17 @@ CYBERCHAD_PRESETS: Dict[str, CyberchadPreset] = {
     "classic": CyberchadPreset(
         key="classic",
         name="Cyberchad Classic",
-        description="Плотный громкий баритон Киберчеда",
+        description="Плотный сухой баритон Киберчеда",
         voice="ru-RU-DmitryNeural",
         rate="+18%",
         pitch="-5Hz",
-        ffmpeg_filter="asetrate=24000*0.92,atempo=1.09,aresample=48000,highpass=f=70,bass=g=2.5:f=100,equalizer=f=3200:width_type=q:w=1.1:g=3.2,treble=g=2.2:f=6500,volume=0.80",
+        ffmpeg_filter="aresample=48000,highpass=f=75,equalizer=f=300:width_type=q:w=1.4:g=-1.2,equalizer=f=3200:width_type=q:w=1.2:g=1.6,treble=g=1.5:f=6500,volume=0.80",
         weight=28,
         caption_title="🔥 Разъёб от Киберчеда",
-        piper_pitch_factor=0.91,
-        piper_dsp_tail="highpass=f=70,bass=g=2.5:f=105,equalizer=f=310:width_type=q:w=1.4:g=-1.8,equalizer=f=3200:width_type=q:w=1.1:g=3.2,treble=g=2.2:f=6500,volume=0.72",
-        piper_pre_atempo=1.02,
-        piper_length_scale=0.96,
+        piper_pitch_factor=1.0,
+        piper_dsp_tail="highpass=f=75,equalizer=f=300:width_type=q:w=1.4:g=-1.2,equalizer=f=3200:width_type=q:w=1.2:g=1.5,volume=0.72",
+        piper_pre_atempo=1.0,
+        piper_length_scale=0.94,
         piper_noise_scale=0.66,
         piper_noise_w_scale=0.80,
         piper_sentence_silence=0.22,
@@ -161,35 +161,35 @@ CYBERCHAD_PRESETS: Dict[str, CyberchadPreset] = {
     "heavy_bass": CyberchadPreset(
         key="heavy_bass",
         name="Heavy Bass Boss",
-        description="Тяжёлый грудной голос и чёткая атака",
+        description="Тёплый грудной баритон без эха",
         voice="ru-RU-DmitryNeural",
         rate="+14%",
         pitch="-8Hz",
-        ffmpeg_filter="asetrate=24000*0.88,atempo=1.14,aresample=48000,highpass=f=65,bass=g=4.0:f=95,equalizer=f=300:width_type=q:w=1.4:g=-2.0,equalizer=f=3200:width_type=q:w=1.1:g=3.5,treble=g=2.4:f=6500,volume=0.80",
+        ffmpeg_filter="aresample=48000,highpass=f=65,bass=g=2.2:f=100,equalizer=f=300:width_type=q:w=1.4:g=-1.5,equalizer=f=3200:width_type=q:w=1.2:g=1.4,volume=0.80",
         weight=22,
         caption_title="🔥 Разъёб от Киберчеда",
-        piper_pitch_factor=0.88,
-        piper_dsp_tail="highpass=f=65,bass=g=3.5:f=95,equalizer=f=300:width_type=q:w=1.4:g=-2.0,equalizer=f=3200:width_type=q:w=1.1:g=3.2,treble=g=2.2:f=6500,volume=0.72",
-        piper_pre_atempo=0.99,
-        piper_length_scale=1.02,
+        piper_pitch_factor=1.0,
+        piper_dsp_tail="highpass=f=65,bass=g=2.2:f=100,equalizer=f=300:width_type=q:w=1.4:g=-1.5,equalizer=f=3200:width_type=q:w=1.2:g=1.4,volume=0.72",
+        piper_pre_atempo=1.0,
+        piper_length_scale=0.98,
         piper_noise_scale=0.62,
         piper_noise_w_scale=0.78,
-        piper_sentence_silence=0.26,
+        piper_sentence_silence=0.25,
     ),
     "cyborg": CyberchadPreset(
         key="cyborg",
         name="Cybernetic Borg",
-        description="Панчевый кибер-баритон с лёгким металлом",
+        description="Сухой собранный баритон с лёгким презенсом",
         voice="ru-RU-DmitryNeural",
         rate="+22%",
         pitch="-5Hz",
-        ffmpeg_filter="asetrate=24000*0.95,atempo=1.05,aresample=48000,highpass=f=80,equalizer=f=2400:width_type=q:w=1.5:g=2.4,aecho=0.9:0.4:14:0.12,treble=g=2.2:f=6000,volume=1.35",
-        weight=14,
+        ffmpeg_filter="aresample=48000,highpass=f=85,equalizer=f=2600:width_type=q:w=1.4:g=2.0,treble=g=1.4:f=6000,volume=0.80",
+        weight=12,
         caption_title="🔥 Разъёб от Киберчеда",
-        piper_pitch_factor=0.93,
-        piper_dsp_tail="highpass=f=80,bass=g=2.0:f=105,equalizer=f=2400:width_type=q:w=1.5:g=2.5,aecho=0.9:0.4:14:0.12,treble=g=2.2:f=6000,volume=1.35",
-        piper_pre_atempo=1.03,
-        piper_length_scale=0.96,
+        piper_pitch_factor=1.0,
+        piper_dsp_tail="highpass=f=85,equalizer=f=320:width_type=q:w=1.4:g=-1.5,equalizer=f=2600:width_type=q:w=1.4:g=2.0,treble=g=1.2:f=6000,volume=0.72",
+        piper_pre_atempo=1.0,
+        piper_length_scale=0.93,
         piper_noise_scale=0.58,
         piper_noise_w_scale=0.74,
         piper_sentence_silence=0.20,
@@ -197,125 +197,125 @@ CYBERCHAD_PRESETS: Dict[str, CyberchadPreset] = {
     "intercom": CyberchadPreset(
         key="intercom",
         name="Toxic Megaphone",
-        description="Пробивной громкий радиорупор",
+        description="Чёткая узкая середина без эха",
         voice="ru-RU-DmitryNeural",
         rate="+26%",
         pitch="+0Hz",
-        ffmpeg_filter="aresample=48000,highpass=f=130,lowpass=f=7600,equalizer=f=2600:width_type=q:w=1.2:g=3.5,bass=g=2.5:f=200,volume=0.80",
+        ffmpeg_filter="aresample=48000,highpass=f=120,lowpass=f=7600,equalizer=f=2600:width_type=q:w=1.3:g=2.2,volume=0.80",
         weight=8,
         caption_title="🔥 Разъёб от Киберчеда",
-        piper_pitch_factor=0.92,
-        piper_dsp_tail="highpass=f=130,lowpass=f=7600,equalizer=f=2600:width_type=q:w=1.2:g=3.5,bass=g=2.5:f=200,volume=0.70",
-        piper_pre_atempo=1.05,
-        piper_length_scale=0.93,
-        piper_noise_scale=0.68,
-        piper_noise_w_scale=0.82,
-        piper_sentence_silence=0.18,
+        piper_pitch_factor=1.0,
+        piper_dsp_tail="highpass=f=120,lowpass=f=7600,equalizer=f=2600:width_type=q:w=1.3:g=2.2,volume=0.72",
+        piper_pre_atempo=1.0,
+        piper_length_scale=0.91,
+        piper_noise_scale=0.66,
+        piper_noise_w_scale=0.80,
+        piper_sentence_silence=0.19,
     ),
     "fast_aggressive": CyberchadPreset(
         key="fast_aggressive",
         name="Fast Aggressive Roast",
-        description="Быстрый агрессивный напор без мыла",
+        description="Быстрый сухой напор без мыла",
         voice="ru-RU-DmitryNeural",
         rate="+18%",
         pitch="-5Hz",
-        ffmpeg_filter="atempo=1.14,asetrate=24000*0.93,atempo=1.07,aresample=48000,highpass=f=75,bass=g=2.8:f=105,equalizer=f=3300:width_type=q:w=1.1:g=3.6,treble=g=2.6:f=6500,volume=0.80",
+        ffmpeg_filter="aresample=48000,highpass=f=75,bass=g=1.4:f=105,equalizer=f=3200:width_type=q:w=1.2:g=2.0,treble=g=1.4:f=6500,volume=0.80",
         weight=16,
         caption_title="🔥 Разъёб от Киберчеда",
-        piper_pitch_factor=0.90,
-        piper_dsp_tail="highpass=f=75,bass=g=2.8:f=105,equalizer=f=3300:width_type=q:w=1.1:g=3.6,treble=g=2.5:f=6500,volume=0.72",
-        piper_pre_atempo=1.08,
-        piper_length_scale=0.89,
-        piper_noise_scale=0.72,
-        piper_noise_w_scale=0.86,
-        piper_sentence_silence=0.18,
+        piper_pitch_factor=1.0,
+        piper_dsp_tail="highpass=f=75,equalizer=f=300:width_type=q:w=1.4:g=-1.2,equalizer=f=3200:width_type=q:w=1.2:g=2.0,treble=g=1.2:f=6500,volume=0.72",
+        piper_pre_atempo=1.0,
+        piper_length_scale=0.88,
+        piper_noise_scale=0.70,
+        piper_noise_w_scale=0.82,
+        piper_sentence_silence=0.20,
     ),
     "overdrive": CyberchadPreset(
         key="overdrive",
         name="Cyberchad Overdrive",
-        description="Максимальный презенс и плотный низ",
+        description="Панчевый презенс без перегруза и эха",
         voice="ru-RU-DmitryNeural",
         rate="+22%",
         pitch="-5Hz",
-        ffmpeg_filter="aresample=48000,highpass=f=75,bass=g=3.0:f=105,equalizer=f=3000:width_type=q:w=1.2:g=3.0,treble=g=2.4:f=6500,volume=0.80",
-        weight=18,
+        ffmpeg_filter="aresample=48000,highpass=f=75,bass=g=1.8:f=105,equalizer=f=3000:width_type=q:w=1.2:g=1.8,treble=g=1.4:f=6500,volume=0.80",
+        weight=14,
         caption_title="🔥 Разъёб от Киберчеда",
-        piper_pitch_factor=0.91,
-        piper_dsp_tail="highpass=f=75,bass=g=3.0:f=105,equalizer=f=300:width_type=q:w=1.4:g=-1.5,equalizer=f=3000:width_type=q:w=1.2:g=3.0,treble=g=2.4:f=6500,volume=0.72",
-        piper_pre_atempo=1.04,
-        piper_length_scale=0.93,
-        piper_noise_scale=0.70,
-        piper_noise_w_scale=0.84,
-        piper_sentence_silence=0.20,
+        piper_pitch_factor=1.0,
+        piper_dsp_tail="highpass=f=75,bass=g=1.6:f=105,equalizer=f=300:width_type=q:w=1.4:g=-1.4,equalizer=f=3000:width_type=q:w=1.2:g=1.8,volume=0.72",
+        piper_pre_atempo=1.0,
+        piper_length_scale=0.91,
+        piper_noise_scale=0.68,
+        piper_noise_w_scale=0.82,
+        piper_sentence_silence=0.22,
     ),
     "infernal": CyberchadPreset(
         key="infernal",
         name="Infernal Titan",
-        description="Мощный тёмный баритон без мути",
+        description="Низкий размеренный баритон без мути",
         voice="ru-RU-DmitryNeural",
         rate="+10%",
         pitch="-12Hz",
-        ffmpeg_filter="asetrate=24000*0.86,atempo=1.16,aresample=48000,highpass=f=65,bass=g=4.0:f=90,equalizer=f=280:width_type=q:w=1.4:g=-2.5,equalizer=f=3200:width_type=q:w=1.1:g=3.5,treble=g=2.8:f=6500,volume=0.80",
+        ffmpeg_filter="aresample=48000,highpass=f=65,bass=g=2.6:f=95,equalizer=f=280:width_type=q:w=1.4:g=-1.8,equalizer=f=3200:width_type=q:w=1.2:g=1.5,volume=0.80",
         weight=10,
         caption_title="🔥 Разъёб от Киберчеда",
-        piper_pitch_factor=0.86,
-        piper_dsp_tail="highpass=f=65,bass=g=3.5:f=95,equalizer=f=280:width_type=q:w=1.4:g=-2.0,equalizer=f=3200:width_type=q:w=1.1:g=3.2,treble=g=2.4:f=6500,volume=0.72",
-        piper_pre_atempo=0.96,
-        piper_length_scale=1.04,
+        piper_pitch_factor=1.0,
+        piper_dsp_tail="highpass=f=65,bass=g=2.5:f=95,equalizer=f=280:width_type=q:w=1.4:g=-1.6,equalizer=f=3200:width_type=q:w=1.2:g=1.5,volume=0.72",
+        piper_pre_atempo=1.0,
+        piper_length_scale=1.02,
         piper_noise_scale=0.60,
         piper_noise_w_scale=0.74,
-        piper_sentence_silence=0.30,
+        piper_sentence_silence=0.28,
     ),
     "drill_sergeant": CyberchadPreset(
         key="drill_sergeant",
         name="Drill Sergeant",
-        description="Резкий громкий командный голос",
+        description="Резкий сухой командный голос",
         voice="ru-RU-DmitryNeural",
         rate="+24%",
         pitch="-6Hz",
-        ffmpeg_filter="aresample=48000,highpass=f=90,bass=g=2.5:f=120,equalizer=f=2900:width_type=q:w=1.2:g=4.0,treble=g=2.6:f=6500,volume=0.80",
+        ffmpeg_filter="aresample=48000,highpass=f=90,bass=g=1.5:f=120,equalizer=f=2900:width_type=q:w=1.3:g=2.2,treble=g=1.4:f=6500,volume=0.80",
         weight=10,
         caption_title="🔥 Разъёб от Киберчеда",
-        piper_pitch_factor=0.91,
-        piper_dsp_tail="highpass=f=90,bass=g=2.5:f=120,equalizer=f=2900:width_type=q:w=1.2:g=4.0,treble=g=2.6:f=6500,volume=0.70",
-        piper_pre_atempo=1.06,
-        piper_length_scale=0.91,
-        piper_noise_scale=0.70,
-        piper_noise_w_scale=0.84,
-        piper_sentence_silence=0.18,
+        piper_pitch_factor=1.0,
+        piper_dsp_tail="highpass=f=90,bass=g=1.5:f=120,equalizer=f=2900:width_type=q:w=1.3:g=2.2,volume=0.72",
+        piper_pre_atempo=1.0,
+        piper_length_scale=0.90,
+        piper_noise_scale=0.68,
+        piper_noise_w_scale=0.82,
+        piper_sentence_silence=0.20,
     ),
     "bunker": CyberchadPreset(
         key="bunker",
         name="Bunker PA",
-        description="Громкая чёткая связь бункера",
+        description="Сухая собранная связь без реверберации",
         voice="ru-RU-DmitryNeural",
         rate="+20%",
         pitch="-6Hz",
-        ffmpeg_filter="aresample=48000,highpass=f=80,bass=g=2.5:f=110,equalizer=f=3000:width_type=q:w=1.2:g=3.2,aecho=0.9:0.35:18:0.10,treble=g=2.4:f=6200,volume=1.35",
+        ffmpeg_filter="aresample=48000,highpass=f=95,lowpass=f=7800,equalizer=f=2800:width_type=q:w=1.3:g=2.0,volume=0.80",
         weight=8,
         caption_title="🔥 Разъёб от Киберчеда",
-        piper_pitch_factor=0.92,
-        piper_dsp_tail="highpass=f=80,bass=g=2.5:f=110,equalizer=f=3000:width_type=q:w=1.2:g=3.2,aecho=0.9:0.35:18:0.10,treble=g=2.4:f=6200,volume=1.35",
-        piper_pre_atempo=1.01,
-        piper_length_scale=0.96,
-        piper_noise_scale=0.65,
+        piper_pitch_factor=1.0,
+        piper_dsp_tail="highpass=f=95,lowpass=f=7800,equalizer=f=2800:width_type=q:w=1.3:g=2.0,volume=0.72",
+        piper_pre_atempo=1.0,
+        piper_length_scale=0.94,
+        piper_noise_scale=0.64,
         piper_noise_w_scale=0.76,
         piper_sentence_silence=0.24,
     ),
     "studio_radio": CyberchadPreset(
         key="studio_radio",
         name="Studio Broadcaster",
-        description="Мощный студийный голос без бубнежа",
+        description="Чистый сухой студийный голос",
         voice="ru-RU-DmitryNeural",
         rate="+22%",
         pitch="-5Hz",
-        ffmpeg_filter="aresample=48000,highpass=f=75,bass=g=2.8:f=110,equalizer=f=3300:width_type=q:w=1.2:g=3.4,treble=g=2.6:f=6800,volume=0.80",
+        ffmpeg_filter="aresample=48000,highpass=f=75,bass=g=1.5:f=110,equalizer=f=3200:width_type=q:w=1.2:g=1.8,treble=g=1.5:f=6800,volume=0.80",
         weight=10,
         caption_title="🔥 Разъёб от Киберчеда",
-        piper_pitch_factor=0.92,
-        piper_dsp_tail="highpass=f=75,bass=g=2.8:f=110,equalizer=f=3300:width_type=q:w=1.2:g=3.4,treble=g=2.6:f=6800,volume=0.72",
-        piper_pre_atempo=1.02,
-        piper_length_scale=0.96,
+        piper_pitch_factor=1.0,
+        piper_dsp_tail="highpass=f=75,bass=g=1.5:f=110,equalizer=f=300:width_type=q:w=1.4:g=-1.2,equalizer=f=3200:width_type=q:w=1.2:g=1.8,volume=0.72",
+        piper_pre_atempo=1.0,
+        piper_length_scale=0.94,
         piper_noise_scale=0.64,
         piper_noise_w_scale=0.80,
         piper_sentence_silence=0.22,
@@ -510,28 +510,20 @@ def build_piper_ffmpeg_filter(
     strip_volume: bool = False,
 ) -> str:
     """
-    Builds a crisp, un-muffled FFmpeg filter chain calibrated per Piper male model
-    so output sits cleanly without muddy bass, cut highs, or WSOLA ring.
-    Resamples to 48 kHz BEFORE EQ/treble so presence & air shelves never warp.
+    Builds a dry, phase-clean FFmpeg EQ chain with ZERO WSOLA atempo/asetrate/aecho
+    (double atempo caused hollow comb-filter doubling/echo on raw 22.05 kHz Piper speech).
+    Pacing is controlled natively inside Piper via length_scale.
     """
-    min_factor = PIPER_MODEL_MIN_FACTOR.get(model_name or "", 0.55)
-    factor = max(min_factor, min(1.06, preset.piper_pitch_factor * model_pitch_mult))
-    atempo_comp = round(1.0 / factor, 4)
-    parts = ["aresample=24000"]
-    if abs(preset.piper_pre_atempo - 1.0) > 1e-3:
-        parts.append(f"atempo={preset.piper_pre_atempo:.3f}")
-    parts.append(f"asetrate=24000*{factor:.4f}")
-    parts.append(f"atempo={atempo_comp:.4f}")
-    parts.append("aresample=48000")
+    _ = (model_pitch_mult,)
+    parts = ["aresample=48000"]
     clarity_prefix = _PIPER_MODEL_CLARITY_PREFIX.get(model_name or "")
     if clarity_prefix:
         parts.append(clarity_prefix)
     if preset.piper_dsp_tail:
-        tail = (
-            re.sub(r",?\s*volume=[0-9.]+", "", preset.piper_dsp_tail).strip(",")
-            if strip_volume
-            else preset.piper_dsp_tail
-        )
+        tail = re.sub(r",?\s*aecho=[^,]+", "", preset.piper_dsp_tail)
+        if strip_volume:
+            tail = re.sub(r",?\s*volume=[0-9.]+", "", tail)
+        tail = re.sub(r",+", ",", tail).strip(",")
         if tail:
             parts.append(tail)
     return ",".join(parts)
@@ -592,6 +584,14 @@ def _master_f32_pcm_to_wav(
             head = max(0.05, ceiling - knee)
             pcm[over] = np.sign(pcm[over]) * (knee + head * np.tanh((abs_p[over] - knee) / head))
         pcm = np.clip(pcm, -ceiling, ceiling)
+
+        # Gentle 15 ms tail fade-out + 60 ms trailing silence so last syllable never cuts abruptly
+        fade_len = min(len(pcm), int(sr * 0.015))
+        if fade_len > 1:
+            pcm[-fade_len:] *= np.linspace(1.0, 0.0, fade_len, dtype=np.float32)
+        tail_pad = int(sr * 0.060)
+        if tail_pad > 0:
+            pcm = np.pad(pcm, (0, tail_pad))
 
         out_i16 = np.rint(pcm * 32766.0).astype(np.int16)
         out_buf = io.BytesIO()
@@ -898,7 +898,7 @@ async def _try_piper_synthesis(
                     "-ar", "48000",
                     "-c:a", "libopus",
                     "-b:a", "64k",
-                    "-application", "audio",
+                    "-application", "voip",
                     final_ogg,
                 ])
                 rc, stderr_bytes = await _run_ffmpeg_dsp(cmd, stdin_bytes=encoded_input, timeout=FFMPEG_DSP_TIMEOUT)
