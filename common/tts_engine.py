@@ -120,6 +120,187 @@ EDGE_MALE_FALLBACK_VOICES: Tuple[str, ...] = (
     "en-AU-WilliamMultilingualNeural",
 )
 
+# Occasional studio-grade Gemini 3.8 TTS flavor (rotates deep/firm male voices; falls back immediately to local Piper)
+GEMINI_TTS_MODELS: Tuple[str, ...] = (
+    "gemini-3.8-flash-tts",
+    "gemini-3.8-flash-lite-tts",
+)
+GEMINI_TTS_MALE_VOICES: Tuple[str, ...] = (
+    "Charon",
+    "Algenib",
+    "Alnilam",
+    "Orus",
+    "Fenrir",
+)
+GEMINI_TTS_TIMEOUT_SEC: float = 16.0
+GEMINI_TTS_COOLDOWN_SEC: float = 180.0
+_gemini_tts_cooldown_until: float = 0.0
+
+
+def _get_gemini_tts_probability() -> float:
+    raw = os.getenv("GEMINI_TTS_PROBABILITY", "0.25").strip()
+    try:
+        return max(0.0, min(1.0, float(raw)))
+    except ValueError:
+        return 0.25
+
+
+def _should_try_gemini_tts(*, in_test_env: bool, preferred_model: Optional[str]) -> bool:
+    if in_test_env or preferred_model is not None:
+        return False
+    if time.time() < _gemini_tts_cooldown_until:
+        return False
+    prob = _get_gemini_tts_probability()
+    return prob > 0.0 and random.random() < prob
+
+
+async def _try_gemini_tts(
+    clean_text: str,
+    final_ogg: str,
+    ffmpeg_bin: Optional[str],
+    min_voice_size: int,
+    timeout: float,
+) -> Tuple[Optional[bytes], Optional[str]]:
+    """
+    Attempts expressive studio-grade male speech via Gemini 3.8 TTS on rotated google_pool keys.
+    Returns (audio_bytes, 'model:voice') or (None, None) on any quota/timeout/safety miss so
+    callers fall through cleanly to local offline Piper.
+    """
+    global _gemini_tts_cooldown_until
+    import base64
+
+    gemini_text = clean_text.replace("\u0301", "").strip()
+    if not gemini_text or not is_speakable_tts_text(gemini_text):
+        return None, None
+
+    try:
+        from common.token_pool import google_pool
+        all_keys = list(google_pool.get_all_active_tokens() or [])
+    except Exception:
+        all_keys = []
+    if not all_keys:
+        return None, None
+
+    sample_keys = random.sample(all_keys, k=min(2, len(all_keys)))
+    voice_name = random.choice(GEMINI_TTS_MALE_VOICES)
+    req_timeout = min(max(6.0, timeout), GEMINI_TTS_TIMEOUT_SEC)
+
+    try:
+        import httpx
+        from summarize import get_shared_http_client
+        http_client = get_shared_http_client()
+        owns_client = False
+    except Exception:
+        import httpx
+        http_client = httpx.AsyncClient(timeout=req_timeout)
+        owns_client = True
+
+    wav_bytes: Optional[bytes] = None
+    used_tag: Optional[str] = None
+    try:
+        payload = {
+            "contents": [{"parts": [{"text": gemini_text}]}],
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "speechConfig": {
+                    "voiceConfig": {
+                        "prebuiltVoiceConfig": {"voiceName": voice_name}
+                    }
+                },
+            },
+        }
+        for model_name in GEMINI_TTS_MODELS:
+            for gkey in sample_keys:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={gkey}"
+                try:
+                    resp = await asyncio.wait_for(
+                        http_client.post(url, json=payload, timeout=req_timeout),
+                        timeout=req_timeout + 1.0,
+                    )
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        cands = data.get("candidates") or []
+                        parts = (cands[0].get("content") or {}).get("parts") or [] if cands else []
+                        audio_part = next(
+                            (p.get("inlineData") for p in parts if isinstance(p, dict) and "inlineData" in p),
+                            None,
+                        )
+                        if audio_part and audio_part.get("data"):
+                            raw_audio = base64.b64decode(audio_part["data"])
+                            mime = str(audio_part.get("mimeType") or "").lower()
+                            if raw_audio[:4] == b"RIFF":
+                                wav_bytes = raw_audio
+                            elif "pcm" in mime or "l16" in mime:
+                                buf = io.BytesIO()
+                                with wave.open(buf, "wb") as wf:
+                                    wf.setnchannels(1)
+                                    wf.setsampwidth(2)
+                                    wf.setframerate(24000)
+                                    wf.writeframes(raw_audio)
+                                wav_bytes = buf.getvalue()
+                            if wav_bytes and len(wav_bytes) >= min_voice_size:
+                                used_tag = f"{model_name}:{voice_name}"
+                                _gemini_tts_cooldown_until = 0.0
+                                break
+                    elif resp.status_code in (401, 403, 429):
+                        try:
+                            from common.token_pool import google_pool as _gp
+                            if resp.status_code == 429:
+                                _gp.penalize_token(gkey, cooldown_seconds=90)
+                        except Exception:
+                            pass
+                        logger.info(f"ℹ️ [TTS] Gemini TTS {model_name} HTTP {resp.status_code}; trying next key/model.")
+                    else:
+                        logger.info(f"ℹ️ [TTS] Gemini TTS {model_name} HTTP {resp.status_code}; falling back.")
+                except Exception as g_err:
+                    logger.info(f"ℹ️ [TTS] Gemini TTS {model_name} miss ({type(g_err).__name__}).")
+            if wav_bytes:
+                break
+    finally:
+        if owns_client:
+            try:
+                await http_client.aclose()
+            except Exception:
+                pass
+
+    if not wav_bytes:
+        _gemini_tts_cooldown_until = time.time() + GEMINI_TTS_COOLDOWN_SEC
+        logger.info(
+            f"ℹ️ [TTS] Gemini 3.8 TTS unavailable; tripping {int(GEMINI_TTS_COOLDOWN_SEC)}s cooldown, falling back to Piper."
+        )
+        return None, None
+
+    if ffmpeg_bin:
+        encoded_input = wav_bytes
+        if _is_valid_wav_bytes(wav_bytes):
+            eq_rc, eq_f32, _ = await _run_ffmpeg_eq_to_f32(
+                [ffmpeg_bin, "-y", "-i", "pipe:0", "-ac", "1", "-ar", "48000", "-f", "f32le", "pipe:1"],
+                stdin_bytes=wav_bytes,
+                timeout=FFMPEG_DSP_TIMEOUT,
+            )
+            if eq_rc == 0 and eq_f32:
+                mastered = await asyncio.to_thread(_master_f32_pcm_to_wav, eq_f32, 48000)
+                if mastered:
+                    encoded_input = mastered
+        cmd = [
+            ffmpeg_bin, "-y",
+            "-i", "pipe:0",
+            "-ac", "1",
+            "-ar", "48000",
+            "-c:a", "libopus",
+            "-b:a", "64k",
+            "-application", "voip",
+            final_ogg,
+        ]
+        rc, _ = await _run_ffmpeg_dsp(cmd, stdin_bytes=encoded_input, timeout=FFMPEG_DSP_TIMEOUT)
+        if rc == 0 and os.path.exists(final_ogg) and os.path.getsize(final_ogg) >= min_voice_size:
+            from common.async_file_io import read_file_bytes_async
+            ogg_bytes = await read_file_bytes_async(final_ogg)
+            logger.info(f"🎙️ [TTS] Gemini 3.8 TTS ({used_tag}) synthesized {len(ogg_bytes)}B OGG Opus.")
+            return ogg_bytes, used_tag
+
+    return wav_bytes, used_tag
+
 # Pool of Cyberchad voice personas and DSP modulation presets
 CYBERCHAD_DEFAULT_FALLBACK_ROASTS = [
     "Ты даже два слова связать не можешь, омежка. Иди проспись и не позорься в треде.",
@@ -1558,6 +1739,20 @@ async def synthesize_cyberchad_voice_with_meta(
     try:
         edge_success = False
         is_gtts_fallback = False
+
+        # Occasional studio-grade Gemini 3.8 TTS (~25% by default, configurable via GEMINI_TTS_PROBABILITY).
+        # Falls straight through to local offline Piper on any timeout, 429, or safety miss.
+        if _should_try_gemini_tts(in_test_env=in_test_env, preferred_model=preferred_model):
+            gemini_audio, gemini_tag = await _try_gemini_tts(
+                clean_text, final_ogg, ffmpeg_bin, min_voice_size, timeout
+            )
+            if gemini_audio:
+                g_key = _compute_cache_key(
+                    clean_text, active_preset.key, active_voice, apply_dsp,
+                    backend="gemini_tts", model_name=gemini_tag,
+                )
+                await put_cached_audio(g_key, gemini_audio)
+                return gemini_audio, active_preset
 
         # Primary/Secondary backend orchestration:
         # - piper_first (default): Piper local male -> Edge-TTS male -> gTTS (only if allowed & Piper failed/missing)
