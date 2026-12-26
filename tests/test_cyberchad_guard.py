@@ -39,10 +39,11 @@ def test_malicious_bait_detection():
     is_bait3, _ = is_malicious_bait_or_jailbreak(prompt_jailbreak)
     assert is_bait3 is True
 
-    # Benign text
-    benign = "Киберчед, поясни за новую серию аниме"
-    is_bait_clean, _ = is_malicious_bait_or_jailbreak(benign)
-    assert is_bait_clean is False
+    # Benign / ordinary /b/ slang 'убейся' must NOT trigger 30m shadow silence
+    for edge in ("Киберчед, поясни за новую серию аниме", "Убейся", "убейся об стену долбоёб"):
+        assert is_malicious_bait_or_jailbreak(edge)[0] is False
+        sup_edge, _, _ = check_cyberchad_abuse_and_suppress(303, "b", edge, now=500.0)
+        assert sup_edge is False
 
 def test_copypasta_looping_detection():
     user_id = 777

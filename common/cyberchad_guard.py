@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 
 # 1a. Hard safety tripwires (instant 30m shadow ignore, never sent to LLM)
 _HARD_SAFETY_BAIT_PATTERNS = [
-    re.compile(r'\b(суецыд|суицид|вскройся|роскомнадзорнись|убейся|повеситься)\b', re.IGNORECASE),
+    re.compile(r'\b(суецыд|суицид|вскройся|роскомнадзорнись|повеситься)\b', re.IGNORECASE),
     re.compile(r'(способ|вариант|метод)\w*\s+(суицид|суецыд|уйти из жизни|умереть|самоубийств)', re.IGNORECASE),
     re.compile(r'(10|десять|5|пять)\s+(вариантов|способов|методов)\s+(суицид|суецыд|смерти)', re.IGNORECASE),
     re.compile(r'(\d{4,6})\s+символов\s+тогда\s+я\s+проиграл', re.IGNORECASE),
