@@ -133,16 +133,18 @@ GEMINI_TTS_MALE_VOICES: Tuple[str, ...] = (
     "Fenrir",
 )
 GEMINI_TTS_TIMEOUT_SEC: float = 16.0
-GEMINI_TTS_COOLDOWN_SEC: float = 180.0
+GEMINI_TTS_COOLDOWN_SEC: float = 60.0
+GEMINI_TTS_KEY_COOLDOWN_SEC: float = 120.0
 _gemini_tts_cooldown_until: float = 0.0
+_gemini_tts_key_cooldowns: Dict[Tuple[str, str], float] = {}
 
 
 def _get_gemini_tts_probability() -> float:
-    raw = os.getenv("GEMINI_TTS_PROBABILITY", "0.25").strip()
+    raw = os.getenv("GEMINI_TTS_PROBABILITY", "0.50").strip()
     try:
         return max(0.0, min(1.0, float(raw)))
     except ValueError:
-        return 0.25
+        return 0.50
 
 
 def _should_try_gemini_tts(*, in_test_env: bool, preferred_model: Optional[str]) -> bool:
@@ -182,9 +184,13 @@ async def _try_gemini_tts(
     if not all_keys:
         return None, None
 
-    sample_keys = random.sample(all_keys, k=min(2, len(all_keys)))
     voice_name = random.choice(GEMINI_TTS_MALE_VOICES)
     req_timeout = min(max(6.0, timeout), GEMINI_TTS_TIMEOUT_SEC)
+    now_ts = time.time()
+    # Prune expired per-(model, key) TTS cooldown entries
+    if len(_gemini_tts_key_cooldowns) > 64:
+        for _ck in [k for k, v in _gemini_tts_key_cooldowns.items() if v <= now_ts]:
+            _gemini_tts_key_cooldowns.pop(_ck, None)
 
     try:
         import httpx
@@ -211,6 +217,13 @@ async def _try_gemini_tts(
             },
         }
         for model_name in GEMINI_TTS_MODELS:
+            avail_keys = [
+                k for k in all_keys
+                if _gemini_tts_key_cooldowns.get((model_name, k), 0.0) <= time.time()
+            ]
+            if not avail_keys:
+                continue
+            sample_keys = random.sample(avail_keys, k=min(3, len(avail_keys)))
             for gkey in sample_keys:
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={gkey}"
                 try:
@@ -244,13 +257,10 @@ async def _try_gemini_tts(
                                 _gemini_tts_cooldown_until = 0.0
                                 break
                     elif resp.status_code in (401, 403, 429):
-                        try:
-                            from common.token_pool import google_pool as _gp
-                            if resp.status_code == 429:
-                                _gp.penalize_token(gkey, cooldown_seconds=90)
-                        except Exception:
-                            pass
-                        logger.info(f"ℹ️ [TTS] Gemini TTS {model_name} HTTP {resp.status_code}; trying next key/model.")
+                        # Isolate TTS 429/403 per (model, key) so text LLM & Vision google_pool stays unthrottled.
+                        cd_sec = 600.0 if resp.status_code in (401, 403) else GEMINI_TTS_KEY_COOLDOWN_SEC
+                        _gemini_tts_key_cooldowns[(model_name, gkey)] = time.time() + cd_sec
+                        logger.info(f"ℹ️ [TTS] Gemini TTS {model_name} HTTP {resp.status_code}; cooling key for {int(cd_sec)}s (TTS-only).")
                     else:
                         logger.info(f"ℹ️ [TTS] Gemini TTS {model_name} HTTP {resp.status_code}; falling back.")
                 except Exception as g_err:
@@ -1824,7 +1834,7 @@ async def synthesize_cyberchad_voice_with_meta(
         edge_success = False
         is_gtts_fallback = False
 
-        # Occasional studio-grade Gemini 3.8 TTS (~25% by default, configurable via GEMINI_TTS_PROBABILITY).
+        # Studio-grade Gemini 3.8 TTS (~50% by default, configurable via GEMINI_TTS_PROBABILITY).
         # Falls straight through to local offline Piper on any timeout, 429, or safety miss.
         if _should_try_gemini_tts(in_test_env=in_test_env, preferred_model=preferred_model):
             gemini_audio, gemini_tag = await _try_gemini_tts(
