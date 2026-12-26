@@ -580,7 +580,17 @@ def _pump_child_output(process: subprocess.Popen, stdout_fh) -> None:
     writer.start()
 
     try:
+        from common.secret_redaction import redact_secrets as _redact_line
+    except Exception:
+        _redact_line = None
+
+    try:
         for line in stream:
+            if _redact_line is not None:
+                try:
+                    line = _redact_line(line)
+                except Exception:
+                    pass
             # Always write to file — this must never be skipped.
             try:
                 stdout_fh.write(line)

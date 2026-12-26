@@ -7586,7 +7586,7 @@ async def api_get_my_posts_content(
     is_admin = bool(user and user.get("is_admin"))
 
     ids_str = ",".join(map(str, unique_ids))
-    cache_key = f"myposts_v3:{hashlib.sha256(ids_str.encode()).hexdigest()}"
+    cache_key = f"myposts_v4:{hashlib.sha256(ids_str.encode()).hexdigest()}"
     backend = _get_cache_backend_safe()
     if backend and not is_admin and not viewer_id:
         cached_data = await backend.get(cache_key)
@@ -7606,6 +7606,7 @@ async def api_get_my_posts_content(
 
     is_ru = await is_request_from_ru(request)
     await enrich_extra_data(posts, is_ru=is_ru)
+    _strip_public_author_ids(posts)
     if backend and not has_shadow_visible and not is_admin:
         await backend.set(cache_key, orjson.dumps(posts), expire=60)
     return posts
@@ -9885,6 +9886,7 @@ async def api_create_post(
         spawn_task(add_post_to_random_cache(copy.deepcopy(broadcast_post)))
         enriched_resp = _convert_and_enrich_posts([copy.deepcopy(broadcast_post)])
         await apply_incognito_masking(enriched_resp, viewer_id=author_id)
+        _strip_public_author_ids(enriched_resp)
         return enriched_resp[0]
 
     fallback_resp = {
@@ -9898,6 +9900,7 @@ async def api_create_post(
         "is_op_post": post_mode == "new_thread",
     }
     await apply_incognito_masking([fallback_resp], viewer_id=author_id)
+    _strip_public_author_ids([fallback_resp])
     return fallback_resp
 
 
@@ -11070,10 +11073,10 @@ async def api_transcribe_voice(file_id: str, request: Request):
     max_attempts = min(3, len(active_tokens))
 
     for attempt_idx in range(max_attempts):
-        key, wait_sec = await google_pool.acquire_token_async(min_interval=3.0, max_wait=10.0)
-        if not key:
-            break
         t_model = transcribe_models[attempt_idx % len(transcribe_models)]
+        key, wait_sec = await google_pool.acquire_token_async(min_interval=3.0, max_wait=10.0, model=t_model)
+        if not key:
+            continue
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{t_model}:generateContent?key={key}"
         proxies_to_try = [None] + ([PROXY_URL] if PROXY_URL else [])
         for proxy in proxies_to_try:
@@ -11085,8 +11088,13 @@ async def api_transcribe_voice(file_id: str, request: Request):
                         candidates = data.get('candidates') or []
                         if candidates:
                             parts = candidates[0].get('content', {}).get('parts', [])
-                            if parts and 'text' in parts[0]:
-                                transcription_text = parts[0]['text'].strip()
+                            text_parts = [
+                                p.get('text', '')
+                                for p in parts
+                                if isinstance(p, dict) and p.get('thought') is not True and isinstance(p.get('text'), str)
+                            ]
+                            if text_parts:
+                                transcription_text = "".join(text_parts).strip()
                                 break
                     elif resp.status_code == 429:
                         logger.warning(f"Gemini API rate limit exceeded (429) during transcription ({t_model}). Penalizing token for model.")
@@ -11174,6 +11182,7 @@ async def api_get_chat_posts(
 
     is_ru = await is_request_from_ru(request)
     await enrich_extra_data(posts, is_ru=is_ru)
+    _strip_public_author_ids(posts)
     return posts
 
 
@@ -13248,6 +13257,7 @@ async def api_get_favourite_threads(
                 post["reply_count"] = 0
                 post["posts_count"] = 1
                 post["anon_count"] = 1
+            _strip_public_author_ids(posts)
             return posts
     except Exception as e:
         logger.error(f"🔴 Ошибка API избранного: {e}", exc_info=True)

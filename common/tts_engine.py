@@ -209,6 +209,7 @@ async def _try_gemini_tts(
 
     wav_bytes: Optional[bytes] = None
     used_tag: Optional[str] = None
+    had_uncooled_keys = False
     deadline = time.time() + min(GEMINI_TTS_TOTAL_BUDGET_SEC, max(10.0, timeout))
     try:
         payload = {
@@ -235,6 +236,7 @@ async def _try_gemini_tts(
             ]
             if not avail_keys:
                 continue
+            had_uncooled_keys = True
             sample_k = 1 if remaining < 12.0 else min(2, len(avail_keys))
             sample_keys = random.sample(avail_keys, k=sample_k)
             for gkey in sample_keys:
@@ -252,31 +254,41 @@ async def _try_gemini_tts(
                         data = resp.json()
                         cands = data.get("candidates") or []
                         parts = (cands[0].get("content") or {}).get("parts") or [] if cands else []
-                        audio_part = next(
-                            (p.get("inlineData") for p in parts if isinstance(p, dict) and "inlineData" in p),
-                            None,
-                        )
+                        audio_part = None
+                        for _p in parts:
+                            if not isinstance(_p, dict) or _p.get("thought") is True:
+                                continue
+                            _cand_inline = _p.get("inlineData") or _p.get("inline_data")
+                            if isinstance(_cand_inline, dict) and _cand_inline.get("data"):
+                                audio_part = _cand_inline
+                                break
                         if audio_part and audio_part.get("data"):
                             raw_audio = base64.b64decode(audio_part["data"])
-                            mime = str(audio_part.get("mimeType") or "").lower()
+                            mime = str(audio_part.get("mimeType") or audio_part.get("mime_type") or "").lower()
                             if raw_audio[:4] == b"RIFF":
                                 wav_bytes = raw_audio
                             elif "pcm" in mime or "l16" in mime:
                                 rate_m = re.search(r"rate=(\d+)", mime)
                                 sample_rate = int(rate_m.group(1)) if rate_m else 24000
-                                buf = io.BytesIO()
-                                with wave.open(buf, "wb") as wf:
-                                    wf.setnchannels(1)
-                                    wf.setsampwidth(2)
-                                    wf.setframerate(sample_rate)
-                                    wf.writeframes(raw_audio)
-                                wav_bytes = buf.getvalue()
+                                if not (8000 <= sample_rate <= 96000):
+                                    sample_rate = 24000
+                                if len(raw_audio) % 2 == 1:
+                                    raw_audio = raw_audio[:-1]
+                                if raw_audio:
+                                    buf = io.BytesIO()
+                                    with wave.open(buf, "wb") as wf:
+                                        wf.setnchannels(1)
+                                        wf.setsampwidth(2)
+                                        wf.setframerate(sample_rate)
+                                        wf.writeframes(raw_audio)
+                                    wav_bytes = buf.getvalue()
                             else:
                                 logger.info(f"ℹ️ [TTS] Gemini TTS {model_name} unexpected mime={mime!r} (head={raw_audio[:4]!r}).")
                             if wav_bytes and len(wav_bytes) >= min_voice_size:
                                 used_tag = f"{model_name}:{voice_name}"
                                 _gemini_tts_cooldown_until = 0.0
                                 break
+                            wav_bytes = None
                     elif resp.status_code in (401, 403, 429):
                         # Isolate TTS 429/403 per (model, key) so text LLM & Vision google_pool stays unthrottled.
                         cd_sec = 600.0 if resp.status_code in (401, 403) else GEMINI_TTS_KEY_COOLDOWN_SEC
@@ -286,15 +298,19 @@ async def _try_gemini_tts(
                         _gemini_tts_model_cooldowns[model_name] = time.time() + 600.0
                         logger.info(f"ℹ️ [TTS] Gemini TTS {model_name} HTTP 404; cooling model for 600s.")
                         break
+                    elif resp.status_code == 400:
+                        logger.info(f"ℹ️ [TTS] Gemini TTS {model_name} HTTP 400; skipping model.")
+                        break
                     else:
                         logger.info(f"ℹ️ [TTS] Gemini TTS {model_name} HTTP {resp.status_code}; falling back.")
                         if resp.status_code == 503:
                             _gemini_tts_model_cooldowns[model_name] = time.time() + 90.0
                             break
                 except Exception as g_err:
+                    logger.info(f"ℹ️ [TTS] Gemini TTS {model_name} miss ({type(g_err).__name__}).")
                     if isinstance(g_err, (asyncio.TimeoutError, TimeoutError)):
                         _gemini_tts_model_cooldowns[model_name] = time.time() + GEMINI_TTS_MODEL_COOLDOWN_SEC
-                    logger.info(f"ℹ️ [TTS] Gemini TTS {model_name} miss ({type(g_err).__name__}).")
+                        break
             if wav_bytes:
                 break
     finally:
@@ -305,40 +321,48 @@ async def _try_gemini_tts(
                 pass
 
     if not wav_bytes:
-        _gemini_tts_cooldown_until = time.time() + GEMINI_TTS_COOLDOWN_SEC
-        logger.info(
-            f"ℹ️ [TTS] Gemini 3.8 TTS unavailable; tripping {int(GEMINI_TTS_COOLDOWN_SEC)}s cooldown, falling back to Piper."
-        )
+        if not had_uncooled_keys:
+            _gemini_tts_cooldown_until = time.time() + GEMINI_TTS_COOLDOWN_SEC
+            logger.info(
+                f"ℹ️ [TTS] All Gemini TTS models/keys cooling; tripping {int(GEMINI_TTS_COOLDOWN_SEC)}s cooldown, falling back to Piper."
+            )
+        else:
+            logger.info("ℹ️ [TTS] Gemini TTS attempt missed; falling back to Piper without global cooldown.")
         return None, None
 
     if ffmpeg_bin:
-        encoded_input = wav_bytes
-        if _is_valid_wav_bytes(wav_bytes):
-            eq_rc, eq_f32, _ = await _run_ffmpeg_eq_to_f32(
-                [ffmpeg_bin, "-y", "-i", "pipe:0", "-ac", "1", "-ar", "48000", "-f", "f32le", "pipe:1"],
-                stdin_bytes=wav_bytes,
-                timeout=FFMPEG_DSP_TIMEOUT,
-            )
-            if eq_rc == 0 and eq_f32:
-                mastered = await asyncio.to_thread(_master_f32_pcm_to_wav, eq_f32, 48000)
-                if mastered:
-                    encoded_input = mastered
-        cmd = [
-            ffmpeg_bin, "-y",
-            "-i", "pipe:0",
-            "-ac", "1",
-            "-ar", "48000",
-            "-c:a", "libopus",
-            "-b:a", "64k",
-            "-application", "voip",
-            final_ogg,
-        ]
-        rc, _ = await _run_ffmpeg_dsp(cmd, stdin_bytes=encoded_input, timeout=FFMPEG_DSP_TIMEOUT)
-        if rc == 0 and os.path.exists(final_ogg) and os.path.getsize(final_ogg) >= min_voice_size:
-            from common.async_file_io import read_file_bytes_async
-            ogg_bytes = await read_file_bytes_async(final_ogg)
-            logger.info(f"🎙️ [TTS] Gemini 3.8 TTS ({used_tag}) synthesized {len(ogg_bytes)}B OGG Opus.")
-            return ogg_bytes, used_tag
+        try:
+            encoded_input = wav_bytes
+            if _is_valid_wav_bytes(wav_bytes):
+                eq_rc, eq_f32, _ = await _run_ffmpeg_eq_to_f32(
+                    [ffmpeg_bin, "-y", "-i", "pipe:0", "-ac", "1", "-ar", "48000", "-f", "f32le", "pipe:1"],
+                    stdin_bytes=wav_bytes,
+                    timeout=FFMPEG_DSP_TIMEOUT,
+                )
+                if eq_rc == 0 and eq_f32:
+                    mastered = await asyncio.to_thread(_master_f32_pcm_to_wav, eq_f32, 48000)
+                    if mastered:
+                        encoded_input = mastered
+            cmd = [
+                ffmpeg_bin, "-y",
+                "-i", "pipe:0",
+                "-ac", "1",
+                "-ar", "48000",
+                "-c:a", "libopus",
+                "-b:a", "64k",
+                "-application", "voip",
+                final_ogg,
+            ]
+            rc, _ = await _run_ffmpeg_dsp(cmd, stdin_bytes=encoded_input, timeout=FFMPEG_DSP_TIMEOUT)
+            if rc == 0 and os.path.exists(final_ogg) and os.path.getsize(final_ogg) >= min_voice_size:
+                from common.async_file_io import read_file_bytes_async
+                ogg_bytes = await read_file_bytes_async(final_ogg)
+                logger.info(f"🎙️ [TTS] Gemini 3.8 TTS ({used_tag}) synthesized {len(ogg_bytes)}B OGG Opus.")
+                return ogg_bytes, used_tag
+            logger.warning(f"⚠️ [TTS] Gemini TTS {used_tag} ffmpeg encode failed (rc={rc}); falling back to Piper.")
+        except Exception as ff_err:
+            logger.warning(f"⚠️ [TTS] Gemini TTS {used_tag} ffmpeg error ({type(ff_err).__name__}: {ff_err}); falling back to Piper.")
+        return None, None
 
     return wav_bytes, used_tag
 
@@ -957,6 +981,7 @@ async def _run_ffmpeg_eq_to_f32(
     timeout: float = FFMPEG_DSP_TIMEOUT,
 ) -> Tuple[int, bytes, bytes]:
     """Runs FFmpeg EQ stage outputting unclipped 32-bit float PCM bytes to stdout."""
+    proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -977,6 +1002,17 @@ async def _run_ffmpeg_eq_to_f32(
             )
             return res.returncode, res.stdout or b"", res.stderr or b""
         return await asyncio.to_thread(_run_sync)
+    except BaseException:
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                await proc.wait()
+            except Exception:
+                pass
+        raise
 
 
 async def _run_ffmpeg_dsp(
@@ -988,6 +1024,7 @@ async def _run_ffmpeg_dsp(
     Runs FFmpeg asynchronously. Falls back to asyncio.to_thread(subprocess.run, ...)
     on event loops that do not support subprocesses (e.g., WindowsSelectorEventLoopPolicy).
     """
+    proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -1011,6 +1048,17 @@ async def _run_ffmpeg_dsp(
             )
             return res.returncode, res.stderr or b""
         return await asyncio.to_thread(_run_sync)
+    except BaseException:
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                await proc.wait()
+            except Exception:
+                pass
+        raise
 
 
 async def _try_piper_synthesis(
@@ -1680,6 +1728,7 @@ async def synthesize_cyberchad_voice_with_meta(
     preferred_model: Optional[str] = None,
     rotate_models: bool = True,
     max_tts_chars: int = 1000,
+    allow_gemini: bool = True,
 ) -> Tuple[Optional[bytes], CyberchadPreset]:
     """
     Synthesizes speech from text using Edge-TTS with DSP modulation and multi-tier cascading fallbacks,
@@ -1866,16 +1915,11 @@ async def synthesize_cyberchad_voice_with_meta(
 
         # Studio-grade Gemini 3.8 TTS (~50% by default, configurable via GEMINI_TTS_PROBABILITY).
         # Falls straight through to local offline Piper on any timeout, 429, or safety miss.
-        if _should_try_gemini_tts(in_test_env=in_test_env, preferred_model=preferred_model):
-            gemini_audio, gemini_tag = await _try_gemini_tts(
+        if allow_gemini and _should_try_gemini_tts(in_test_env=in_test_env, preferred_model=preferred_model):
+            gemini_audio, _gemini_tag = await _try_gemini_tts(
                 clean_text, final_ogg, ffmpeg_bin, min_voice_size, timeout
             )
             if gemini_audio:
-                g_key = _compute_cache_key(
-                    clean_text, active_preset.key, active_voice, apply_dsp,
-                    backend="gemini_tts", model_name=gemini_tag,
-                )
-                await put_cached_audio(g_key, gemini_audio)
                 return gemini_audio, active_preset
 
         # Primary/Secondary backend orchestration:

@@ -950,12 +950,16 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
                 models_to_try = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"]
                 banned_vg_keys: set[str] = set()
                 for model_name in models_to_try:
-                    for gkey in google_keys:
+                    model_keys = (google_pool.get_all_active_tokens(model=model_name) if hasattr(google_pool, "get_all_active_tokens") else []) or google_keys
+                    skip_v_model = False
+                    for gkey in model_keys:
+                        if skip_v_model:
+                            break
                         if gkey in banned_vg_keys:
                             continue
                         _v_gen_cfg = {
                             "temperature": 0.7,
-                            "maxOutputTokens": 2048 if model_name in _VOICE_THINKING_MODELS else 800,
+                            "maxOutputTokens": 3072 if model_name in _VOICE_THINKING_MODELS else 800,
                         }
                         if model_name in _VOICE_THINKING_MODELS:
                             _v_gen_cfg["thinkingConfig"] = {"thinkingLevel": "low"}
@@ -1068,7 +1072,12 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
                                             google_pool.ban_token(gkey)
                                         banned_vg_keys.add(gkey)
                                         break
-                            except Exception:
+                                    elif resp.status_code == 404:
+                                        logger.warning(f"⚠️ [Voice 1-Step] Модель {model_name} не найдена (404); пропуск модели.")
+                                        skip_v_model = True
+                                        break
+                            except Exception as _v_err:
+                                logger.debug(f"[Voice 1-Step] Req error ({model_name}): {_v_err}")
                                 continue
                         if transcript:
                             break
@@ -2702,13 +2711,16 @@ async def handle_music_roast_batch(
             for model_name in models_to_try:
                 _m_gen_cfg = {
                     "temperature": 0.75,
-                    "maxOutputTokens": 2560 if model_name in _MUSIC_THINKING_MODELS else 1600,
+                    "maxOutputTokens": 4096 if model_name in _MUSIC_THINKING_MODELS else 1600,
                 }
                 if model_name in _MUSIC_THINKING_MODELS:
                     _m_gen_cfg["thinkingConfig"] = {"thinkingLevel": "low"}
                 gemini_payload["generationConfig"] = _m_gen_cfg
                 model_keys = (google_pool.get_all_active_tokens(model=model_name) if hasattr(google_pool, "get_all_active_tokens") else []) or active_keys
+                skip_m_model = False
                 for gkey in model_keys:
+                    if skip_m_model:
+                        break
                     if gkey in banned_mg_keys:
                         continue
                     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={gkey}"
@@ -2753,7 +2765,8 @@ async def handle_music_roast_batch(
                                     banned_mg_keys.add(gkey)
                                     break
                                 elif resp.status_code == 404:
-                                    # Модель не найдена на этом эндпоинте, пробуем следующую модель
+                                    logger.warning(f"⚠️ [Music Gemini] Модель {model_name} не найдена (404); пропуск модели.")
+                                    skip_m_model = True
                                     break
                         except Exception as req_err:
                             logger.debug(f"[Music Gemini] Req error ({model_name}): {req_err}")

@@ -57,7 +57,7 @@ async def test_gemini_gen_config_never_sends_penalties():
     assert "presencePenalty" not in gen_config
     assert "frequencyPenalty" not in gen_config
     assert gen_config["temperature"] == 0.85
-    assert gen_config["maxOutputTokens"] == 2048
+    assert gen_config["maxOutputTokens"] == 8192
 
 
 async def test_gemini_penalty_400_fallback_retries_and_succeeds():

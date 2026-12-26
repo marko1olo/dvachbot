@@ -162,7 +162,8 @@ class TestCyberchadTTSEngine:
         """Validates that when Piper and Edge fail and allow_female_fallback=False, gTTS is strictly blocked."""
         text = "Тест блокировки женского голоса в продакшене."
 
-        with patch("common.tts_engine._try_piper_synthesis", new_callable=AsyncMock, return_value=None), \
+        with patch("common.tts_engine._should_try_gemini_tts", return_value=False), \
+             patch("common.tts_engine._try_piper_synthesis", new_callable=AsyncMock, return_value=None), \
              patch("common.tts_engine.asyncio.sleep", new_callable=AsyncMock), \
              patch("edge_tts.Communicate", side_effect=RuntimeError("Edge WebSocket Error")):
             with patch.dict(os.environ, {"PYTEST_CURRENT_TEST": ""}):
@@ -271,7 +272,8 @@ class TestCyberchadTTSEngine:
     async def test_edge_tts_failure_falls_back_to_gtts(self):
         text = "Резервный синтез речи через Google."
 
-        with patch("common.tts_engine._try_piper_synthesis", new_callable=AsyncMock, return_value=None), \
+        with patch("common.tts_engine._should_try_gemini_tts", return_value=False), \
+             patch("common.tts_engine._try_piper_synthesis", new_callable=AsyncMock, return_value=None), \
              patch("common.tts_engine.asyncio.sleep", new_callable=AsyncMock), \
              patch("edge_tts.Communicate", side_effect=RuntimeError("Edge WebSocket Error")):
             with patch("gtts.gTTS") as mock_gtts_cls:

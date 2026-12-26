@@ -2437,6 +2437,7 @@ class MessageBroadcaster:
                                     _synth_bytes, _ = await synthesize_cyberchad_voice_with_meta(
                                         str(current_content["roast_text"]),
                                         allow_female_fallback=False,
+                                        allow_gemini=False,
                                     )
                                     if _synth_bytes:
                                         self.content["voice_bytes"] = _synth_bytes

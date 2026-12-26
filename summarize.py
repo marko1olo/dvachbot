@@ -1438,9 +1438,14 @@ async def _summarize_inner(
 
                 if provider == "gemini" and not is_mock_env:
                     is_persona = model_preference in ("persona", "persona_gemini")
+                    _deep_think_persona = is_persona and model_name in (
+                        "gemini-3-flash-preview",
+                        "gemini-3.8-flash",
+                        "gemini-3.6-flash",
+                    )
                     gemini_timeout = httpx.Timeout(
                         connect=10.0,
-                        read=22.0 if is_persona else 30.0,
+                        read=35.0 if (_deep_think_persona or not is_persona) else 22.0,
                         write=10.0,
                         pool=10.0,
                     )

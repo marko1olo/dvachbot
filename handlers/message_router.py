@@ -725,7 +725,7 @@ async def trigger_cyberchad_with_rate_limit(
                 try:
                     voice_res = await asyncio.wait_for(
                         synthesize_cyberchad_voice_with_meta(reject_text, allow_female_fallback=False),
-                        timeout=25.0
+                        timeout=45.0
                     )
                     voice_bytes = voice_res[0] if isinstance(voice_res, tuple) else voice_res
                     if voice_bytes:

@@ -407,10 +407,10 @@ def _spool_volatile_media_for_durable(post_num: int, content: dict) -> dict:
         drop_keys = ("image_bytes",)
     else:
         return content
+    tmp_path = None
     try:
         os.makedirs(_DELIVERY_MEDIA_DIR, exist_ok=True)
         target_path = os.path.abspath(os.path.join(_DELIVERY_MEDIA_DIR, filename))
-        tmp_path = None
         if not os.path.isfile(target_path) or os.path.getsize(target_path) != len(raw_bytes):
             tmp_path = f"{target_path}.tmp.{os.getpid()}"
             with open(tmp_path, "wb") as f:

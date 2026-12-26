@@ -108,13 +108,29 @@ try:
 except ImportError:
     pass
 
+GEMINI_BLOCK_MSG = (
+    "CRITICAL: Real HTTP call to generativelanguage.googleapis.com attempted in pytest! "
+    "Mock the LLM/TTS client (or set ALLOW_LIVE_GEMINI_TESTS=1 only when explicitly requested)."
+)
+
+
+def _assert_test_url_allowed(url_value) -> None:
+    url_str = str(url_value)
+    if "api.telegram.org" in url_str:
+        raise RuntimeError(CRITICAL_ERROR_MSG)
+    if (
+        "generativelanguage.googleapis.com" in url_str
+        and os.environ.get("ALLOW_LIVE_GEMINI_TESTS") != "1"
+    ):
+        raise RuntimeError(GEMINI_BLOCK_MSG)
+
+
 try:
     import aiohttp
     _orig_aiohttp_request = aiohttp.ClientSession._request
 
     async def guarded_aiohttp_request(self, method, str_or_url, *args, **kwargs):
-        if "api.telegram.org" in str(str_or_url):
-            raise RuntimeError(CRITICAL_ERROR_MSG)
+        _assert_test_url_allowed(str_or_url)
         return await _orig_aiohttp_request(self, method, str_or_url, *args, **kwargs)
 
     aiohttp.ClientSession._request = guarded_aiohttp_request
@@ -126,8 +142,7 @@ try:
     _orig_requests_send = requests.Session.send
 
     def guarded_requests_send(self, request, **kwargs):
-        if "api.telegram.org" in str(getattr(request, "url", "")):
-            raise RuntimeError(CRITICAL_ERROR_MSG)
+        _assert_test_url_allowed(getattr(request, "url", ""))
         return _orig_requests_send(self, request, **kwargs)
 
     requests.Session.send = guarded_requests_send
@@ -139,8 +154,7 @@ try:
     _orig_httpx_send = httpx.Client.send
 
     def guarded_httpx_send(self, request, **kwargs):
-        if "api.telegram.org" in str(getattr(request, "url", "")):
-            raise RuntimeError(CRITICAL_ERROR_MSG)
+        _assert_test_url_allowed(getattr(request, "url", ""))
         return _orig_httpx_send(self, request, **kwargs)
 
     httpx.Client.send = guarded_httpx_send
@@ -148,8 +162,7 @@ try:
     _orig_httpx_async_send = httpx.AsyncClient.send
 
     async def guarded_httpx_async_send(self, request, **kwargs):
-        if "api.telegram.org" in str(getattr(request, "url", "")):
-            raise RuntimeError(CRITICAL_ERROR_MSG)
+        _assert_test_url_allowed(getattr(request, "url", ""))
         return await _orig_httpx_async_send(self, request, **kwargs)
 
     httpx.AsyncClient.send = guarded_httpx_async_send
@@ -162,8 +175,7 @@ try:
 
     def guarded_urlopen(url, *args, **kwargs):
         req_url = getattr(url, "full_url", str(url))
-        if "api.telegram.org" in str(req_url):
-            raise RuntimeError(CRITICAL_ERROR_MSG)
+        _assert_test_url_allowed(req_url)
         return _orig_urlopen(url, *args, **kwargs)
 
     urllib.request.urlopen = guarded_urlopen

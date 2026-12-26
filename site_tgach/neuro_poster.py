@@ -179,15 +179,17 @@ logger = logging.getLogger("neuro_poster")
 
 _PROVIDER_LAST_CALL = {"groq": 0.0, "gemini": 0.0}
 _PROVIDER_PACE_LOCK: asyncio.Lock | None = None
+_PROVIDER_PACE_LOCK_LOOP: asyncio.AbstractEventLoop | None = None
 
 def _get_poster_pace_lock() -> asyncio.Lock:
-    global _PROVIDER_PACE_LOCK
+    global _PROVIDER_PACE_LOCK, _PROVIDER_PACE_LOCK_LOOP
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         loop = None
-    if _PROVIDER_PACE_LOCK is None or getattr(_PROVIDER_PACE_LOCK, "_loop", None) is not loop:
+    if _PROVIDER_PACE_LOCK is None or _PROVIDER_PACE_LOCK_LOOP is not loop:
         _PROVIDER_PACE_LOCK = asyncio.Lock()
+        _PROVIDER_PACE_LOCK_LOOP = loop
     return _PROVIDER_PACE_LOCK
 
 async def _throttle_poster_provider(provider: str, min_interval: float = 2.5) -> None:
@@ -290,9 +292,12 @@ class NeuroManager:
             g_strategies = ([{"proxy": PROXY_URL, "name": "Proxy"}, {"proxy": None, "name": "Direct"}] if PROXY_URL else [{"proxy": None, "name": "Direct"}])
             banned_g_keys: set[str] = set()
             for g_model in gemini_models:
-                eff_max_tokens = max(max_tokens, 1024) if g_model in _thinking_models else max_tokens
+                eff_max_tokens = max(max_tokens, 2048) if g_model in _thinking_models else max_tokens
                 model_keys = google_pool.get_all_active_tokens(model=g_model) or gemini_keys
+                skip_g_model = False
                 for g_key in model_keys[:5]:
+                    if skip_g_model:
+                        break
                     if g_key in banned_g_keys:
                         continue
                     url = f"https://generativelanguage.googleapis.com/v1beta/models/{g_model}:generateContent"
@@ -347,6 +352,10 @@ class NeuroManager:
                                     banned_g_keys.add(g_key)
                                     await asyncio.sleep(0.01 if os.environ.get("PYTEST_CURRENT_TEST") else 2.5)
                                     logger.warning(f"⚠️ Gemini key {secret_fingerprint(g_key)} banned for {g_model}. Switching key.")
+                                    break
+                                elif resp is not None and resp.status_code == 404:
+                                    logger.warning(f"⚠️ Gemini model {g_model} not found (404); skipping model.")
+                                    skip_g_model = True
                                     break
                                 else:
                                     code_s = resp.status_code if resp is not None else "None"
@@ -416,7 +425,7 @@ class NeuroManager:
 
         result = await self._safe_api_call(
             messages=messages,
-            max_tokens=10,
+            max_tokens=256,
             temperature=0.3
         )
 
@@ -572,7 +581,7 @@ class NeuroManager:
 
             result = await self._safe_api_call(
                 messages=messages,
-                max_tokens=150,
+                max_tokens=512,
                 temperature=1.1
             )
 
@@ -647,7 +656,7 @@ class NeuroManager:
         logger.info(f"🎭 Neuro-Persona [{stream}]: {persona_key.upper()}")
         text = await self._safe_api_call(
             messages=messages,
-            max_tokens=150,
+            max_tokens=512,
             temperature=AI_CONFIG["temperature"]
         )
 

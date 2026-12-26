@@ -380,7 +380,7 @@ async def _call_gemini_native(
     for threshold in thresholds_to_try:
         gen_cfg = {
             "responseMimeType": "application/json",
-            "maxOutputTokens": 2048,
+            "maxOutputTokens": 3072,
             "temperature": 0.2,
         }
         if use_thinking_low:
@@ -641,15 +641,18 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                             )
                             for k in keys
                         )
-                        if min_cd > now + 15.0:
+                        provider_exhausted_models.setdefault(provider, set()).add(model_name)
+                        all_provider_models_exhausted = (
+                            len(provider_exhausted_models[provider]) >= provider_model_counts.get(provider, 1)
+                        )
+                        if all_provider_models_exhausted and min_cd > now + 15.0:
                             async with _get_key_rate_lock():
                                 if provider == "groq":
                                     _GLOBAL_GROQ_LAST_CALL = max(_GLOBAL_GROQ_LAST_CALL, min(min_cd, now + 300.0))
                                 else:
                                     _GLOBAL_GEMINI_LAST_CALL = max(_GLOBAL_GEMINI_LAST_CALL, min(min_cd, now + 180.0))
                         logger.info(f"ℹ️ [VISION] [{source}] All keys for {provider} ({model_name}) are in cooldown. Skipping model.")
-                        provider_exhausted_models.setdefault(provider, set()).add(model_name)
-                        if len(provider_exhausted_models[provider]) >= provider_model_counts.get(provider, 1):
+                        if all_provider_models_exhausted:
                             if provider == "groq":
                                 skip_groq_models = True
                             else:

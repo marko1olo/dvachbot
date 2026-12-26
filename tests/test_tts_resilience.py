@@ -226,6 +226,7 @@ class TestMultiTierCascadeResilience:
         text = "Тест резервного синтеза через gTTS с фильтром Киберчеда."
 
         with patch.dict(os.environ, {"PYTEST_CURRENT_TEST": ""}), \
+             patch("common.tts_engine._should_try_gemini_tts", return_value=False), \
              patch("common.tts_engine._try_piper_synthesis", new_callable=AsyncMock, return_value=None), \
              patch("common.tts_engine.asyncio.sleep", new_callable=AsyncMock), \
              patch("edge_tts.Communicate", side_effect=RuntimeError("Total Edge Outage")):
