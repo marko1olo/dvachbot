@@ -11185,8 +11185,8 @@ async def api_transcribe_voice(file_id: str, request: Request):
                                 transcription_text = parts[0]['text'].strip()
                                 break
                     elif resp.status_code == 429:
-                        logger.warning("Gemini API rate limit exceeded (429) during transcription. Penalizing token.")
-                        google_pool.penalize_token(key, 60.0)
+                        logger.warning(f"Gemini API rate limit exceeded (429) during transcription ({t_model}). Penalizing token for model.")
+                        google_pool.penalize_token(key, 60.0, model=t_model)
                         await asyncio.sleep(2.5)
                         break
                     elif resp.status_code in (401, 403):

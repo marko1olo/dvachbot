@@ -583,8 +583,22 @@ class MessageBroadcaster:
             phase_budget_sec
         )
 
-        _has_fid_now = isinstance(self.content, dict) and isinstance(self.content.get("file_id"), str) and bool(self.content.get("file_id").strip())
-        await self._save_copies_to_db(keep_volatile_bytes=bool(remaining_recipients_for_later and not _has_fid_now))
+        _has_fid_now = (
+            isinstance(self.content, dict)
+            and isinstance(self.content.get("file_id"), str)
+            and bool(self.content.get("file_id").strip())
+            and not self.content.get("file_id").strip().startswith("<")
+        )
+        _keep_volatile = bool(
+            not _has_fid_now
+            and (
+                remaining_recipients_for_later
+                or self.stats["errors"] > 0
+                or self.stats["timeouts"] > 0
+                or interrupted_reason
+            )
+        )
+        await self._save_copies_to_db(keep_volatile_bytes=_keep_volatile)
         await self._remove_blocked_users()
 
         self._broadcast_downloaded_fb = None
@@ -907,7 +921,11 @@ class MessageBroadcaster:
                         if not isinstance(db_content, dict):
                             return
                         existing_fid = db_content.get("file_id")
-                        has_existing_fid = isinstance(existing_fid, str) and bool(existing_fid.strip())
+                        has_existing_fid = (
+                            isinstance(existing_fid, str)
+                            and bool(existing_fid.strip())
+                            and not existing_fid.strip().startswith("<")
+                        )
                         is_healing_failed = has_existing_fid and existing_fid in self._failed_media_ids
                         if has_existing_fid and existing_fid != new_fid and not is_healing_failed:
                             effective_fid = existing_fid

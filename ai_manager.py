@@ -945,10 +945,21 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
                     "generationConfig": {"temperature": 0.7, "maxOutputTokens": 800},
                     "safetySettings": GEMINI_SAFETY_SETTINGS_BLOCK_NONE
                 }
+                _VOICE_THINKING_MODELS = {"gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"}
                 gemini_timeout = max(35.0, min(180.0, float(duration) * 0.7 + 25.0))
                 models_to_try = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"]
-                for gkey in google_keys:
-                    for model_name in models_to_try:
+                banned_vg_keys: set[str] = set()
+                for model_name in models_to_try:
+                    for gkey in google_keys:
+                        if gkey in banned_vg_keys:
+                            continue
+                        _v_gen_cfg = {
+                            "temperature": 0.7,
+                            "maxOutputTokens": 2048 if model_name in _VOICE_THINKING_MODELS else 800,
+                        }
+                        if model_name in _VOICE_THINKING_MODELS:
+                            _v_gen_cfg["thinkingConfig"] = {"thinkingLevel": "low"}
+                        gemini_payload["generationConfig"] = _v_gen_cfg
                         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={gkey}"
                         for proxy in [None, proxy_url] if proxy_url else [None]:
                             try:
@@ -961,6 +972,9 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
                                 )
                                 async with _client_ctx as client:
                                     resp = await client.post(url, json=gemini_payload, timeout=gemini_timeout)
+                                    if resp.status_code == 400 and "thinkingConfig" in _v_gen_cfg and "thinking" in resp.text.lower():
+                                        _v_gen_cfg.pop("thinkingConfig", None)
+                                        resp = await client.post(url, json=gemini_payload, timeout=gemini_timeout)
                                     if resp.status_code == 200:
                                         gdata = resp.json()
                                         cands = gdata.get("candidates") or []
@@ -1046,6 +1060,13 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
                                             logger.info(f"✅ [Voice 1-Step] Успешная обработка через {model_name} (STT: {len(transcript)} симв., Roast: {len(roast)} симв.)")
                                             break
                                     elif resp.status_code == 429:
+                                        if hasattr(google_pool, "penalize_token"):
+                                            google_pool.penalize_token(gkey, 90.0, model=model_name)
+                                        break
+                                    elif resp.status_code in (401, 403):
+                                        if hasattr(google_pool, "ban_token"):
+                                            google_pool.ban_token(gkey)
+                                        banned_vg_keys.add(gkey)
                                         break
                             except Exception:
                                 continue
@@ -2673,12 +2694,23 @@ async def handle_music_roast_batch(
             "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"
         ]
 
+        _MUSIC_THINKING_MODELS = {"gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"}
         raw_music_res = None
         active_keys = (google_pool.get_all_active_tokens() if hasattr(google_pool, "get_all_active_tokens") else []) or google_keys
+        banned_mg_keys: set[str] = set()
         if active_keys and any(item[1] for item in downloaded_items):
-            for gkey in active_keys:
-                key_exhausted = False
-                for model_name in models_to_try:
+            for model_name in models_to_try:
+                _m_gen_cfg = {
+                    "temperature": 0.75,
+                    "maxOutputTokens": 2560 if model_name in _MUSIC_THINKING_MODELS else 1600,
+                }
+                if model_name in _MUSIC_THINKING_MODELS:
+                    _m_gen_cfg["thinkingConfig"] = {"thinkingLevel": "low"}
+                gemini_payload["generationConfig"] = _m_gen_cfg
+                model_keys = (google_pool.get_all_active_tokens(model=model_name) if hasattr(google_pool, "get_all_active_tokens") else []) or active_keys
+                for gkey in model_keys:
+                    if gkey in banned_mg_keys:
+                        continue
                     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={gkey}"
                     for proxy in [None, proxy_url] if proxy_url else [None]:
                         try:
@@ -2691,6 +2723,9 @@ async def handle_music_roast_batch(
                             )
                             async with _m_client_ctx as client:
                                 resp = await client.post(url, json=gemini_payload, timeout=gemini_timeout)
+                                if resp.status_code == 400 and "thinkingConfig" in _m_gen_cfg and "thinking" in resp.text.lower():
+                                    _m_gen_cfg.pop("thinkingConfig", None)
+                                    resp = await client.post(url, json=gemini_payload, timeout=gemini_timeout)
                                 if resp.status_code == 200:
                                     gdata = resp.json()
                                     cands = gdata.get("candidates") or []
@@ -2707,16 +2742,15 @@ async def handle_music_roast_batch(
                                         break
                                     logger.warning(f"⚠️ [Music Gemini] Пустой ответ от {model_name}. finishReason={cand.get('finishReason')}")
                                 elif resp.status_code == 429:
-                                    logger.warning(f"⚠️ [Music Gemini] 429 Quota Exceeded for key ...{gkey[-6:]}")
+                                    logger.warning(f"⚠️ [Music Gemini] 429 Quota Exceeded for key ...{gkey[-6:]} ({model_name})")
                                     if hasattr(google_pool, "penalize_token"):
-                                        google_pool.penalize_token(gkey, 90.0)
-                                    key_exhausted = True
+                                        google_pool.penalize_token(gkey, 90.0, model=model_name)
                                     break
                                 elif resp.status_code in (401, 403):
                                     logger.warning(f"⛔ [Music Gemini] {resp.status_code} Auth error for key ...{gkey[-6:]}")
                                     if hasattr(google_pool, "ban_token"):
                                         google_pool.ban_token(gkey)
-                                    key_exhausted = True
+                                    banned_mg_keys.add(gkey)
                                     break
                                 elif resp.status_code == 404:
                                     # Модель не найдена на этом эндпоинте, пробуем следующую модель
@@ -2724,7 +2758,7 @@ async def handle_music_roast_batch(
                         except Exception as req_err:
                             logger.debug(f"[Music Gemini] Req error ({model_name}): {req_err}")
                             continue
-                    if raw_music_res or key_exhausted:
+                    if raw_music_res:
                         break
                 if raw_music_res:
                     break

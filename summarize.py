@@ -807,7 +807,7 @@ async def _call_gemini_native_rest(
         "gemini-4-hydrogen": "low",
         "gemini-3.8-flash": "medium",
         "gemini-3.6-flash": "medium",
-        "gemini-helium": "high",
+        "gemini-helium": "low",
     }
     thinking_level = _GEMINI_THINKING_LEVELS.get(model_name)
     use_thinking_config = bool(thinking_level)

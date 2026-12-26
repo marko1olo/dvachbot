@@ -134,11 +134,14 @@ GEMINI_TTS_MALE_VOICES: Tuple[str, ...] = (
     "Orus",
     "Fenrir",
 )
-GEMINI_TTS_TIMEOUT_SEC: float = 16.0
+GEMINI_TTS_TIMEOUT_SEC: float = 12.0
+GEMINI_TTS_TOTAL_BUDGET_SEC: float = 24.0
 GEMINI_TTS_COOLDOWN_SEC: float = 60.0
 GEMINI_TTS_KEY_COOLDOWN_SEC: float = 120.0
+GEMINI_TTS_MODEL_COOLDOWN_SEC: float = 120.0
 _gemini_tts_cooldown_until: float = 0.0
 _gemini_tts_key_cooldowns: Dict[Tuple[str, str], float] = {}
+_gemini_tts_model_cooldowns: Dict[str, float] = {}
 
 
 def _get_gemini_tts_probability() -> float:
@@ -206,6 +209,7 @@ async def _try_gemini_tts(
 
     wav_bytes: Optional[bytes] = None
     used_tag: Optional[str] = None
+    deadline = time.time() + min(GEMINI_TTS_TOTAL_BUDGET_SEC, max(10.0, timeout))
     try:
         payload = {
             "contents": [{"parts": [{"text": gemini_text}]}],
@@ -219,19 +223,30 @@ async def _try_gemini_tts(
             },
         }
         for model_name in GEMINI_TTS_MODELS:
+            now_loop = time.time()
+            remaining = deadline - now_loop
+            if remaining < 5.0:
+                break
+            if _gemini_tts_model_cooldowns.get(model_name, 0.0) > now_loop:
+                continue
             avail_keys = [
                 k for k in all_keys
-                if _gemini_tts_key_cooldowns.get((model_name, k), 0.0) <= time.time()
+                if _gemini_tts_key_cooldowns.get((model_name, k), 0.0) <= now_loop
             ]
             if not avail_keys:
                 continue
-            sample_keys = random.sample(avail_keys, k=min(2, len(avail_keys)))
+            sample_k = 1 if remaining < 12.0 else min(2, len(avail_keys))
+            sample_keys = random.sample(avail_keys, k=sample_k)
             for gkey in sample_keys:
+                rem_call = deadline - time.time()
+                if rem_call < 4.0:
+                    break
+                call_timeout = min(req_timeout, max(4.0, rem_call))
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={gkey}"
                 try:
                     resp = await asyncio.wait_for(
-                        http_client.post(url, json=payload, timeout=req_timeout),
-                        timeout=req_timeout + 1.0,
+                        http_client.post(url, json=payload, timeout=call_timeout),
+                        timeout=call_timeout + 1.0,
                     )
                     if resp.status_code == 200:
                         data = resp.json()
@@ -247,13 +262,17 @@ async def _try_gemini_tts(
                             if raw_audio[:4] == b"RIFF":
                                 wav_bytes = raw_audio
                             elif "pcm" in mime or "l16" in mime:
+                                rate_m = re.search(r"rate=(\d+)", mime)
+                                sample_rate = int(rate_m.group(1)) if rate_m else 24000
                                 buf = io.BytesIO()
                                 with wave.open(buf, "wb") as wf:
                                     wf.setnchannels(1)
                                     wf.setsampwidth(2)
-                                    wf.setframerate(24000)
+                                    wf.setframerate(sample_rate)
                                     wf.writeframes(raw_audio)
                                 wav_bytes = buf.getvalue()
+                            else:
+                                logger.info(f"ℹ️ [TTS] Gemini TTS {model_name} unexpected mime={mime!r} (head={raw_audio[:4]!r}).")
                             if wav_bytes and len(wav_bytes) >= min_voice_size:
                                 used_tag = f"{model_name}:{voice_name}"
                                 _gemini_tts_cooldown_until = 0.0
@@ -263,9 +282,18 @@ async def _try_gemini_tts(
                         cd_sec = 600.0 if resp.status_code in (401, 403) else GEMINI_TTS_KEY_COOLDOWN_SEC
                         _gemini_tts_key_cooldowns[(model_name, gkey)] = time.time() + cd_sec
                         logger.info(f"ℹ️ [TTS] Gemini TTS {model_name} HTTP {resp.status_code}; cooling key for {int(cd_sec)}s (TTS-only).")
+                    elif resp.status_code == 404:
+                        _gemini_tts_model_cooldowns[model_name] = time.time() + 600.0
+                        logger.info(f"ℹ️ [TTS] Gemini TTS {model_name} HTTP 404; cooling model for 600s.")
+                        break
                     else:
                         logger.info(f"ℹ️ [TTS] Gemini TTS {model_name} HTTP {resp.status_code}; falling back.")
+                        if resp.status_code == 503:
+                            _gemini_tts_model_cooldowns[model_name] = time.time() + 90.0
+                            break
                 except Exception as g_err:
+                    if isinstance(g_err, (asyncio.TimeoutError, TimeoutError)):
+                        _gemini_tts_model_cooldowns[model_name] = time.time() + GEMINI_TTS_MODEL_COOLDOWN_SEC
                     logger.info(f"ℹ️ [TTS] Gemini TTS {model_name} miss ({type(g_err).__name__}).")
             if wav_bytes:
                 break

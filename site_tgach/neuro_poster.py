@@ -281,34 +281,76 @@ class NeuroManager:
 
                         continue
 
-        # Fallback to Google Gemini (or primary path for image analysis)
+        # Fallback to Google Gemini native generateContent (model-outermost, key-innermost)
         gemini_keys = google_pool.get_all_active_tokens()
         if gemini_keys:
+            from site_tgach.neuro_moderator import _build_gemini_native_payload
             gemini_models = ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"]
+            _thinking_models = {"gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"}
             g_strategies = ([{"proxy": PROXY_URL, "name": "Proxy"}, {"proxy": None, "name": "Direct"}] if PROXY_URL else [{"proxy": None, "name": "Direct"}])
-            for g_key in gemini_keys[:5]:
-                for g_model in gemini_models:
-                    key_exhausted = False
+            banned_g_keys: set[str] = set()
+            for g_model in gemini_models:
+                eff_max_tokens = max(max_tokens, 1024) if g_model in _thinking_models else max_tokens
+                model_keys = google_pool.get_all_active_tokens(model=g_model) or gemini_keys
+                for g_key in model_keys[:5]:
+                    if g_key in banned_g_keys:
+                        continue
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{g_model}:generateContent"
+                    headers = {"Content-Type": "application/json", "x-goog-api-key": g_key}
                     for g_strat in g_strategies:
                         try:
                             await _throttle_poster_provider("gemini", min_interval=2.5)
                             async with httpx.AsyncClient(proxy=g_strat["proxy"], verify=True, timeout=25.0) as http_client:
-                                async with AsyncOpenAI(
-                                    api_key=g_key,
-                                    base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
-                                    http_client=http_client,
-                                    max_retries=0
-                                ) as g_client:
-                                    completion = await _execute_completion(g_client, g_model, messages, max_tokens, temperature)
-                                    if completion.choices and len(completion.choices) > 0 and completion.choices[0].message is not None:
-                                        raw_content = completion.choices[0].message.content
-                                        if raw_content:
-                                            content = clean_ai_thinking(raw_content).strip()
-                                            if content:
-                                                logger.info(f"✅ Neuro-poster success via Gemini ({g_model})")
-                                                return content
-                                            else:
-                                                logger.warning(f"⚠️ Gemini model {g_model} returned empty text after stripping thinking.")
+                                include_thinking = g_model in _thinking_models
+                                resp = None
+                                for threshold in ("BLOCK_NONE", "BLOCK_ONLY_HIGH"):
+                                    payload = _build_gemini_native_payload(
+                                        messages,
+                                        max_tokens=eff_max_tokens,
+                                        threshold=threshold,
+                                        include_response_mime=False,
+                                        model_name=g_model,
+                                        include_thinking=include_thinking,
+                                    )
+                                    payload["generationConfig"]["temperature"] = temperature
+                                    resp = await http_client.post(url, headers=headers, json=payload)
+                                    if resp.status_code == 400:
+                                        rlow = resp.text.lower()
+                                        if include_thinking and "thinking" in rlow:
+                                            include_thinking = False
+                                            payload["generationConfig"].pop("thinkingConfig", None)
+                                            resp = await http_client.post(url, headers=headers, json=payload)
+                                        if resp.status_code == 400 and threshold == "BLOCK_NONE":
+                                            continue
+                                    break
+                                if resp is not None and resp.status_code == 200:
+                                    gdata = resp.json()
+                                    cands = gdata.get("candidates") or []
+                                    parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
+                                    raw_content = "".join(
+                                        p.get("text", "") for p in parts if isinstance(p, dict) and p.get("text") and not p.get("thought")
+                                    )
+                                    if raw_content:
+                                        content = clean_ai_thinking(raw_content).strip()
+                                        if content:
+                                            logger.info(f"✅ Neuro-poster success via Gemini ({g_model})")
+                                            return content
+                                        logger.warning(f"⚠️ Gemini model {g_model} returned empty text after stripping thinking.")
+                                    break
+                                elif resp is not None and resp.status_code == 429:
+                                    google_pool.penalize_token(g_key, 120.0, model=g_model)
+                                    await asyncio.sleep(0.01 if os.environ.get("PYTEST_CURRENT_TEST") else 2.5)
+                                    logger.warning(f"⚠️ Gemini key rate limited (429) for {g_model}. Switching key.")
+                                    break
+                                elif resp is not None and resp.status_code in (401, 403):
+                                    google_pool.ban_token(g_key)
+                                    banned_g_keys.add(g_key)
+                                    await asyncio.sleep(0.01 if os.environ.get("PYTEST_CURRENT_TEST") else 2.5)
+                                    logger.warning(f"⚠️ Gemini key {secret_fingerprint(g_key)} banned for {g_model}. Switching key.")
+                                    break
+                                else:
+                                    code_s = resp.status_code if resp is not None else "None"
+                                    logger.warning(f"⚠️ Gemini fallback failed for {g_model}: HTTP {code_s}")
                                     break
                         except Exception as g_err:
                             err_str = str(g_err).lower()
@@ -316,13 +358,12 @@ class NeuroManager:
                                 google_pool.penalize_token(g_key, 120.0, model=g_model)
                                 await asyncio.sleep(0.01 if os.environ.get("PYTEST_CURRENT_TEST") else 2.5)
                                 logger.warning(f"⚠️ Gemini key rate limited (429) for {g_model}. Switching key.")
-                                key_exhausted = True
                                 break
                             elif "401" in err_str or "403" in err_str:
                                 google_pool.ban_token(g_key)
+                                banned_g_keys.add(g_key)
                                 await asyncio.sleep(0.01 if os.environ.get("PYTEST_CURRENT_TEST") else 2.5)
                                 logger.warning(f"⚠️ Gemini key {secret_fingerprint(g_key)} banned for {g_model}. Switching key.")
-                                key_exhausted = True
                                 break
                             if g_strat["proxy"] is not None:
                                 logger.warning(f"⚠️ Gemini fallback proxy failed ({g_model}), trying Direct...")
@@ -330,8 +371,6 @@ class NeuroManager:
                             await asyncio.sleep(0.01 if os.environ.get("PYTEST_CURRENT_TEST") else 2.5)
                             logger.warning(f"⚠️ Gemini fallback failed for {g_model}: {g_err}")
                             break
-                    if key_exhausted:
-                        break
 
         logger.error("❌ Groq & Gemini: All attempts failed.")
         return None

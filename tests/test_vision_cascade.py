@@ -453,13 +453,14 @@ class TestVisionCascade:
         assert is_nsfw_text(caption="A cute cat on a chair", file_paths="/uploads/cat.jpg") is False
 
     @pytest.mark.asyncio
+    @patch("site_tgach.vision.detect_high_skin_ratio", return_value=True)
     @patch("site_tgach.vision.prepare_image_for_analysis", return_value=(b"fake_jpeg_bytes", None))
     @patch("site_tgach.vision._call_gemini_native")
     @patch("site_tgach.vision.AsyncOpenAI")
     @patch("site_tgach.vision.google_pool.get_all_active_tokens", return_value=["test-gemini-key"])
     @patch("site_tgach.vision.groq_pool")
     async def test_groq_tpd_instant_fallback_to_gemini_tagger(
-        self, mock_groq_pool, mock_google_pool, mock_openai_cls, mock_gemini_call, mock_prep
+        self, mock_groq_pool, mock_google_pool, mock_openai_cls, mock_gemini_call, mock_prep, _mock_skin
     ):
         """When source='TAGGER' and Groq hits TPD, cascade immediately falls back to Gemini without delay."""
         import site_tgach.vision as v
@@ -489,13 +490,14 @@ class TestVisionCascade:
         assert v._GLOBAL_GROQ_LAST_CALL > 0.0
 
     @pytest.mark.asyncio
+    @patch("site_tgach.vision.detect_high_skin_ratio", return_value=True)
     @patch("site_tgach.vision.prepare_image_for_analysis", return_value=(b"fake_jpeg_bytes", None))
     @patch("site_tgach.vision._call_gemini_native")
     @patch("site_tgach.vision.AsyncOpenAI")
     @patch("site_tgach.vision.google_pool.get_all_active_tokens", return_value=["test-gemini-key"])
     @patch("site_tgach.vision.groq_pool")
     async def test_all_groq_keys_in_cooldown_skips_groq_immediately(
-        self, mock_groq_pool, mock_google_pool, mock_openai_cls, mock_gemini_call, mock_prep
+        self, mock_groq_pool, mock_google_pool, mock_openai_cls, mock_gemini_call, mock_prep, _mock_skin
     ):
         """When all Groq keys are on cooldown, Groq is skipped instantly and Gemini is called without sleep."""
         import time
