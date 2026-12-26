@@ -112,7 +112,7 @@ class _PiperBusyError(RuntimeError):
 
 # Cache format version prefix (bump whenever voice synthesis backend or pitch changes)
 TTS_CACHE_VERSION = "v2_male_"
-_PIPER_CACHE_DSP_TAG = "mastered_v8_dry"
+_PIPER_CACHE_DSP_TAG = "mastered_v9_stress"
 
 # Pure-male Edge-TTS fallback voices (ZERO female voices allowed in cascade)
 EDGE_MALE_FALLBACK_VOICES: Tuple[str, ...] = (
@@ -146,8 +146,9 @@ def _get_gemini_tts_probability() -> float:
 
 
 def _should_try_gemini_tts(*, in_test_env: bool, preferred_model: Optional[str]) -> bool:
-    if in_test_env or preferred_model is not None:
+    if in_test_env:
         return False
+    _ = preferred_model  # Anchor passes a Piper fallback model; Gemini 3.8 TTS flavor still rolls independently
     if time.time() < _gemini_tts_cooldown_until:
         return False
     prob = _get_gemini_tts_probability()
@@ -1384,23 +1385,36 @@ def clean_tts_text(text: str, max_chars: int = 1000) -> str:
         (r'(?<![а-яА-ЯёЁa-zA-Z0-9])FPS(?![а-яА-ЯёЁa-zA-Z0-9])', 'фэпээс'),
         (r'(?<![а-яА-ЯёЁa-zA-Z0-9])IP(?![а-яА-ЯёЁa-zA-Z0-9])', 'айпи'),
         (r'(?<![а-яА-ЯёЁa-zA-Z0-9])VPN(?![а-яА-ЯёЁa-zA-Z0-9])', 'вэпээн'),
+        (r'(?<![а-яА-ЯёЁa-zA-Z0-9])TTS(?![а-яА-ЯёЁa-zA-Z0-9])', 'тэтээс'),
+        (r'(?<![а-яА-ЯёЁa-zA-Z0-9])PDF(?![а-яА-ЯёЁa-zA-Z0-9])', 'пэдээф'),
+        (r'(?<![а-яА-ЯёЁa-zA-Z0-9])LLM(?![а-яА-ЯёЁa-zA-Z0-9])', 'элэлэм'),
     )
     for pat, repl in _PHONETIC_REPLACEMENTS:
         clean = re.sub(pat, repl, clean, flags=re.IGNORECASE)
 
-    # Strip unpronounceable symbol noise (keep numeric %, $, €, ₽, / for expansions below)
+    # Strip unpronounceable symbol noise (keep numeric %, $, €, ₽, ₪, / for expansions below)
     clean = re.sub(r'[@#^~|\\+=_{}\[\]]', ' ', clean)
 
     # Numeric/currency/ratio expansions BEFORE stripping isolated currency/slash symbols
+    clean = re.sub(r'\b2000-?[хx](?![а-яА-ЯёЁa-zA-Z0-9])', 'двухтысячных', clean, flags=re.IGNORECASE)
     clean = re.sub(r'(\d+)\s*/\s*(\d+)', r'\1 из \2', clean)
     clean = re.sub(r'(\d+(?:[.,]\d+)?)\s*%', r'\1 процентов', clean)
+    clean = re.sub(r'(\d+(?:[.,]\d+)?)\s*[кКkK]\s*₪', r'\1 тысяч шекелей', clean)
+    clean = re.sub(r'₪\s*(\d+(?:[.,]\d+)?)\s*[кКkK](?![а-яА-ЯёЁa-zA-Z0-9])', r'\1 тысяч шекелей', clean)
+    clean = re.sub(r'(\d+(?:[.,]\d+)?)\s*[кКkK]\s*(?:₽|руб\.?(?![а-яА-ЯёЁa-zA-Z]))', r'\1 тысяч рублей', clean, flags=re.IGNORECASE)
+    clean = re.sub(r'(\d+(?:[.,]\d+)?)\s*[кКkK]\s*\$', r'\1 тысяч долларов', clean)
+    clean = re.sub(r'\$\s*(\d+(?:[.,]\d+)?)\s*[кКkK](?![а-яА-ЯёЁa-zA-Z0-9])', r'\1 тысяч долларов', clean)
+    clean = re.sub(r'(\d+(?:[.,]\d+)?)\s*[кКkK]\s*€', r'\1 тысяч евро', clean)
+    clean = re.sub(r'€\s*(\d+(?:[.,]\d+)?)\s*[кКkK](?![а-яА-ЯёЁa-zA-Z0-9])', r'\1 тысяч евро', clean)
     clean = re.sub(r'(\d+(?:[.,]\d+)?)\s*[кКkK](?![а-яА-ЯёЁa-zA-Z0-9])', r'\1 тысяч', clean)
+    clean = re.sub(r'(\d+(?:[.,]\d+)?)\s*₪', r'\1 шекелей', clean)
+    clean = re.sub(r'₪\s*(\d+(?:[.,]\d+)?)', r'\1 шекелей', clean)
     clean = re.sub(r'(\d+(?:[.,]\d+)?)\s*(?:₽|руб\.?(?![а-яА-ЯёЁa-zA-Z]))', r'\1 рублей', clean, flags=re.IGNORECASE)
     clean = re.sub(r'(\d+(?:[.,]\d+)?)\s*\$', r'\1 долларов', clean)
     clean = re.sub(r'\$\s*(\d+(?:[.,]\d+)?)', r'\1 долларов', clean)
     clean = re.sub(r'(\d+(?:[.,]\d+)?)\s*€', r'\1 евро', clean)
     clean = re.sub(r'€\s*(\d+(?:[.,]\d+)?)', r'\1 евро', clean)
-    clean = re.sub(r'[$%€₽/]', ' ', clean)
+    clean = re.sub(r'[$%€₽₪/]', ' ', clean)
 
     # Replace ampersands with ' и ' only when connecting words (e.g. Rock & Roll); strip isolated/repeated &
     clean = re.sub(r'(?<=\w)\s*&+(?:\s*amp;)?\s*(?=\w)', ' и ', clean)
@@ -1431,6 +1445,7 @@ def clean_tts_text(text: str, max_chars: int = 1000) -> str:
     clean = re.sub(r'-{2,}', '-', clean)
     clean = re.sub(r'\s+', ' ', clean).strip()
     clean = re.sub(r'^[,;:\s]+', '', clean).strip()
+    clean = re.sub(r'[,;:\s]+$', '', clean).strip()
 
     # Russian/board stress overrides verified against installed espeak-ng/Piper phonemizer
     # Note: keep natural board stress (бо́рда / бо́рды / на бо́рде) without forcing French-sounding борде́/борды́.
@@ -1451,12 +1466,51 @@ def clean_tts_text(text: str, max_chars: int = 1000) -> str:
         ("обмудке", "обму\u0301дке"),
         ("обмудки", "обму\u0301дки"),
         ("обмудков", "обму\u0301дков"),
+        ("обдристанный", "обдри\u0301станный"),
+        ("обдристанная", "обдри\u0301станная"),
+        ("обдристанное", "обдри\u0301станное"),
+        ("обдристанного", "обдри\u0301станного"),
+        ("обдристанную", "обдри\u0301станную"),
+        ("обдристанным", "обдри\u0301станным"),
+        ("обдристанном", "обдри\u0301станном"),
+        ("обдристанной", "обдри\u0301станной"),
+        ("обдристанными", "обдри\u0301станными"),
+        ("обдристанные", "обдри\u0301станные"),
+        ("ебальник", "еба\u0301льник"),
+        ("ебальника", "еба\u0301льника"),
+        ("ебальнику", "еба\u0301льнику"),
+        ("ебальником", "еба\u0301льником"),
+        ("ебальнике", "еба\u0301льнике"),
+        ("ебальники", "еба\u0301льники"),
+        ("ебальников", "еба\u0301льников"),
+        ("выблядок", "вы\u0301блядок"),
+        ("выблядка", "вы\u0301блядка"),
+        ("выблядку", "вы\u0301блядку"),
+        ("выблядком", "вы\u0301блядком"),
+        ("выблядке", "вы\u0301блядке"),
+        ("выблядки", "вы\u0301блядки"),
+        ("выблядков", "вы\u0301блядков"),
+        ("съебись", "съеби\u0301сь"),
+        ("доебался", "доеба\u0301лся"),
+        ("доебалась", "доеба\u0301лась"),
+        ("доебались", "доеба\u0301лись"),
+        ("приебался", "приеба\u0301лся"),
+        ("приебалась", "приеба\u0301лась"),
+        ("приебались", "приеба\u0301лись"),
+        ("звездобол", "звездобо\u0301л"),
+        ("зашкваренный", "зашква\u0301ренный"),
+        ("зашкваренная", "зашква\u0301ренная"),
         ("вертел", "верте\u0301л"),
         ("омежек", "оме\u0301жек"),
+        ("долбоебизм", "долбоеби\u0301зм"),
         ("киберчеда", "киберче\u0301да"),
         ("киберчеду", "киберче\u0301ду"),
         ("киберчедом", "киберче\u0301дом"),
         ("киберчеде", "киберче\u0301де"),
+        ("киберчада", "киберча\u0301да"),
+        ("киберчаду", "киберча\u0301ду"),
+        ("киберчадом", "киберча\u0301дом"),
+        ("киберчаде", "киберча\u0301де"),
         ("инцел", "инце\u0301л"),
         ("ебаный", "еба\u0301ный"),
         ("ебаная", "еба\u0301ная"),
@@ -1467,7 +1521,6 @@ def clean_tts_text(text: str, max_chars: int = 1000) -> str:
         ("шиза", "шиза\u0301"),
         ("шизу", "шизу\u0301"),
         ("шизой", "шизо\u0301й"),
-        ("разъеб", "разъе\u0301б"),
     )
     for plain_w, stressed_w in _STRESS_MAP:
         def _apply_stress(m: re.Match, _st: str = stressed_w) -> str:
@@ -1484,22 +1537,53 @@ def clean_tts_text(text: str, max_chars: int = 1000) -> str:
             flags=re.IGNORECASE,
         )
 
-    # Restore 'ё' on никчемн* when LLM omits it so espeak-ng uses /ɵ/ instead of /e/
-    def _restore_nikchem_yo(m: re.Match) -> str:
-        orig = m.group(0)
-        repl = "никчёмн"
-        if orig.isupper():
-            return repl.upper()
-        if orig[0].isupper():
-            return repl[0].upper() + repl[1:]
-        return repl
-
-    clean = re.sub(
-        r'(?<![а-яА-ЯёЁ\u0301])никчемн(?=[а-яё])',
-        _restore_nikchem_yo,
-        clean,
-        flags=re.IGNORECASE,
+    # Restore 'ё' on unambiguous words where LLMs commonly drop 'ё' (never touch ambiguous 'все'/'всё'!)
+    _YO_RESTORES: Tuple[Tuple[str, str], ...] = (
+        (r"никчемн(?=[а-яё])", "никчёмн"),
+        (r"пиздеж(?![а-яё\u0301])", "пиздёж"),
+        (r"долбоеб(?=(?:а|у|ом|е|ы|ов|ам|ами|ах|ка|ки|ку|кой|ке)?(?![а-яё\u0301]))", "долбоёб"),
+        (r"уебищ(?=[а-яё])", "уёбищ"),
+        (r"хуеплет(?=[а-яё\u0301]*)", "хуеплёт"),
+        (r"подъеб(?=(?:а|ом|е|ы|ов|ам|ами|ах)?(?![а-яё\u0301]))", "подъёб"),
+        (r"разъеб(?=(?:а|ом|е|ы|ов|ам|ами|ах)?(?![а-яё\u0301]))", "разъёб"),
+        (r"выебыва(?=[а-яё])", "выёбыва"),
+        (r"хрущевк(?=[а-яё])", "хрущёвк"),
+        (r"решетк(?=[а-яё])", "решётк"),
+        (r"дешевк(?=[а-яё])", "дешёвк"),
+        (r"кошелек(?![а-яё\u0301])", "кошелёк"),
+        (r"нытье(?![а-яё\u0301])", "нытьё"),
+        (r"серь?езн(?=[а-яё])", "серьёзн"),
+        (r"передерн(?=[а-яё])", "передёрн"),
+        (r"пошел(?![а-яё\u0301])", "пошёл"),
+        (r"нашел(?![а-яё\u0301])", "нашёл"),
+        (r"пришел(?![а-яё\u0301])", "пришёл"),
+        (r"прошел(?![а-яё\u0301])", "прошёл"),
+        (r"ушел(?![а-яё\u0301])", "ушёл"),
+        (r"жестк(?=[а-яё])", "жёстк"),
+        (r"желчн(?=[а-яё])", "жёлчн"),
+        (r"тепл(?=(?:ый|ая|ое|ые|ого|ому|ым|ом|ой|ую|ых|ыми|еньк[а-яё]*)(?![а-яё\u0301]))", "тёпл"),
+        (r"слезы(?![а-яё\u0301])", "слёзы"),
+        (r"щеки(?![а-яё\u0301])", "щёки"),
+        (r"счет(?![а-яё\u0301])", "счёт"),
+        (r"принес(?![а-яё\u0301])", "принёс"),
+        (r"занес(?![а-яё\u0301])", "занёс"),
+        (r"поднес(?![а-яё\u0301])", "поднёс"),
+        (r"снес(?![а-яё\u0301])", "снёс"),
     )
+    for _yo_pat, _yo_repl in _YO_RESTORES:
+        def _apply_yo(m: re.Match, _r: str = _yo_repl) -> str:
+            orig = m.group(0)
+            if orig.isupper():
+                return _r.upper()
+            if orig[0].isupper():
+                return _r[0].upper() + _r[1:]
+            return _r
+        clean = re.sub(
+            rf'(?<![а-яА-ЯёЁ\u0301]){_yo_pat}',
+            _apply_yo,
+            clean,
+            flags=re.IGNORECASE,
+        )
 
     # If text is not speakable (fewer than 2 letters/digits or only symbols), return empty string
     if not is_speakable_tts_text(clean):

@@ -21,7 +21,7 @@ import time
 from collections import defaultdict, deque
 from typing import TYPE_CHECKING, Any, Union
 
-from common.board_lore import format_board_lore_block
+from common.board_lore import detect_recurring_thread_memes, format_board_lore_block
 from common.cyberchad_coordinator import (
     AI_AUTHOR_IDS,
     EXCLUDED_BOARDS,
@@ -34,9 +34,12 @@ from common.cyberchad_coordinator import (
     trim_sniper_voice_text,
 )
 from common.persona_memory import (
+    format_persona_memory_block,
     get_recent_persona_outputs,
+    load_user_persona_memory,
     record_anon_interaction,
     record_recent_persona_output,
+    seed_recent_persona_outputs,
 )
 from common.persona_roster import (
     PERSONA_ROSTER,
@@ -237,8 +240,6 @@ async def _seed_recent_outputs_from_db(board_id: str, *, db=None) -> int:
     Restart-proof anti-repeat: seeds recent persona outputs from the last 8 Anchor/Cyberchad
     posts via read-only SELECT when in-memory history is empty.
     """
-    import json
-
     seeded = 0
     try:
         if db is None:
@@ -257,6 +258,7 @@ async def _seed_recent_outputs_from_db(board_id: str, *, db=None) -> int:
             (board_id,),
         ) as cur:
             rows = await cur.fetchall()
+        _SEEDED_BOARDS.add(board_id)
         texts: list[str] = []
         for row in rows:
             raw_c = row[0] if row else None
@@ -271,9 +273,10 @@ async def _seed_recent_outputs_from_db(board_id: str, *, db=None) -> int:
             txt = str(c.get("roast_text") or c.get("text") or "").strip()
             if len(txt) >= 10:
                 texts.append(txt)
-        for txt in reversed(texts):
-            record_recent_persona_output(board_id, txt)
-            seeded += 1
+        ordered = list(reversed(texts))
+        if ordered and not get_recent_persona_outputs(board_id):
+            seed_recent_persona_outputs(board_id, ordered)
+            seeded = len(ordered)
     except Exception as exc:
         print(f"[Anchor] Recent output DB seed skipped for '{board_id}': {exc}", flush=True)
     return seeded
@@ -312,6 +315,8 @@ def _extract_context_data(
     display_lines: list[str] = []
     worthy_candidates: dict[int, str] = {}
     extra_recent_outputs: list[str] = []
+    lore_lines: list[str] = []
+    memory_lines: list[str] = []
 
     for item in raw_lines:
         if not isinstance(item, str):
@@ -327,11 +332,23 @@ def _extract_context_data(
                 section = "block3"
             elif "блок 5" in hdr_low:
                 section = "block5"
+            elif "блок лора доски" in hdr_low or "лора доски" in hdr_low:
+                section = "lore"
+            elif "память о собеседнике" in hdr_low or "память" in hdr_low:
+                section = "memory"
             else:
                 section = "skip"
             continue
 
         if section == "skip":
+            continue
+
+        if section == "lore":
+            lore_lines.append(line)
+            continue
+
+        if section == "memory":
+            memory_lines.append(line)
             continue
 
         if section == "block5":
@@ -418,8 +435,52 @@ def _extract_context_data(
         "display_lines": display_lines,
         "worthy_candidates": worthy_candidates,
         "extra_recent_outputs": extra_recent_outputs,
+        "lore_lines": lore_lines,
+        "memory_lines": memory_lines,
         "saw_post_ids": saw_post_ids,
     }
+
+
+def _extract_meme_pairs(lines: list[str]) -> list[tuple[int, str]]:
+    """Maps non-AI context lines to (synthetic_author_id, text) pairs for recurring-meme detection."""
+    pairs: list[tuple[int, str]] = []
+    sender_uids: dict[str, int] = {}
+    next_uid = 1
+    for line in lines:
+        if not isinstance(line, str):
+            continue
+        stripped = line.strip()
+        if not stripped:
+            continue
+        m_post = _CTX_POST_LINE_RE.match(stripped)
+        if m_post:
+            sender = m_post.group(2).strip()
+            body = m_post.group(3).strip()
+            if _is_ai_sender_label(sender):
+                continue
+            sender_norm = sender.lower()
+            if "[" in sender_norm and "]" in sender_norm:
+                uid = sender_uids.get(sender_norm)
+                if uid is None:
+                    uid = next_uid
+                    sender_uids[sender_norm] = uid
+                    next_uid += 1
+            else:
+                uid = next_uid
+                next_uid += 1
+            if body:
+                pairs.append((uid, body))
+            continue
+        m_short = _CTX_POST_NO_SENDER_RE.match(stripped)
+        if m_short:
+            body = m_short.group(2).strip()
+            if body:
+                pairs.append((next_uid, body))
+                next_uid += 1
+            continue
+        pairs.append((next_uid, stripped))
+        next_uid += 1
+    return pairs
 
 
 def _filter_context_lines(
@@ -437,6 +498,7 @@ def _build_anchor_prompt(
     recent_outputs: list[str] | None = None,
     board_id: str | None = None,
     context_data: dict[str, Any] | None = None,
+    memory_block: str = "",
 ) -> str:
     ctx = context_data if context_data is not None else _extract_context_data(messages, recent_outputs=recent_outputs)
     tail: list[str] = ctx["display_lines"][-CONTEXT_WINDOW:]
@@ -462,11 +524,37 @@ def _build_anchor_prompt(
         target_sample = tail[-1]
 
     lore_block = ""
+    meme_words: list[str] = []
+    if tail:
+        try:
+            meme_pairs = _extract_meme_pairs(tail)
+            meme_words = detect_recurring_thread_memes(meme_pairs)
+        except Exception:
+            meme_words = []
     if board_id:
         try:
-            lore_block = format_board_lore_block(board_id, max_items=3)
+            lore_block = format_board_lore_block(board_id, max_items=3, meme_words=meme_words)
         except Exception:
             lore_block = ""
+    passed_lore_lines = [l.strip() for l in ctx.get("lore_lines", []) if l and l.strip()]
+    if passed_lore_lines:
+        if lore_block:
+            existing_low = lore_block.lower()
+            extra_lore = [l for l in passed_lore_lines if l.lower() not in existing_low]
+            if extra_lore:
+                lore_block = lore_block.rstrip() + "\n" + "\n".join(extra_lore) + "\n\n"
+        else:
+            lore_block = (
+                "=== [БЛОК ЛОРА ДОСКИ — упоминай ТОЛЬКО если смешно и в тему, не тяни за уши] ===\n"
+                + "\n".join(passed_lore_lines)
+                + "\n\n"
+            )
+
+    effective_memory = (memory_block or "").strip()
+    if not effective_memory:
+        passed_mem_lines = [l.strip() for l in ctx.get("memory_lines", []) if l and l.strip()]
+        if passed_mem_lines:
+            effective_memory = "=== [ПАМЯТЬ О СОБЕСЕДНИКЕ] ===\n" + "\n".join(passed_mem_lines)
 
     length_hint = build_length_mirror_hint(target_sample)
     recent_block = ""
@@ -482,6 +570,7 @@ def _build_anchor_prompt(
 
     _ = persona
     lore_section = f"\n\n{lore_block.rstrip()}" if lore_block else ""
+    memory_section = f"\n\n{effective_memory}" if effective_memory else ""
     if worthy_candidates:
         id_list = ", ".join(str(n) for n in sorted(worthy_candidates))
         task_block = (
@@ -507,6 +596,7 @@ def _build_anchor_prompt(
     return (
         f"=== ПОСЛЕДНИЕ СООБЩЕНИЯ В ТРЕДЕ ===\n{context}"
         f"{lore_section}"
+        f"{memory_section}"
         f"{recent_block}\n\n"
         "=== ЗАДАЧА ===\n"
         f"{task_block}"
@@ -726,12 +816,33 @@ async def generate_anchor_decision(
         from summarize import summarize_text_with_hf
 
         prompt = spec.system_prompt
+        target_memory_block = ""
+        if not ctx_for_prompt.get("memory_lines") and len(worthy_candidates) == 1:
+            only_pnum = next(iter(worthy_candidates))
+            try:
+                t_aid, _t_text, t_is_ai = await _resolve_target_post_meta(
+                    board_id,
+                    only_pnum,
+                    in_test_env=bool(os.environ.get("PYTEST_CURRENT_TEST")),
+                )
+                if (
+                    t_aid is not None
+                    and t_aid > 0
+                    and not t_is_ai
+                    and t_aid not in AI_AUTHOR_IDS
+                    and not is_mimicry_uid(t_aid)
+                ):
+                    _mem = await load_user_persona_memory(board_id, t_aid)
+                    target_memory_block = format_persona_memory_block(_mem)
+            except Exception as mem_err:
+                print(f"[Anchor:{spec.persona_id}] PersonaMemory load skipped: {mem_err}", flush=True)
         user_text = _build_anchor_prompt(
             context_messages,
             persona=spec,
             recent_outputs=combined_recent,
             board_id=board_id,
             context_data=ctx_for_prompt,
+            memory_block=target_memory_block,
         )
 
         raw_primary = await summarize_text_with_hf(
@@ -980,7 +1091,6 @@ async def fire_anchor_post(
         in_test_env = bool(os.environ.get("PYTEST_CURRENT_TEST"))
         recent = get_recent_persona_outputs(board_id)
         if not recent and not in_test_env and board_id not in _SEEDED_BOARDS:
-            _SEEDED_BOARDS.add(board_id)
             await _seed_recent_outputs_from_db(board_id)
             recent = get_recent_persona_outputs(board_id)
         msg_count_info = len(recent_messages) if isinstance(recent_messages, list) else len(recent_messages.splitlines())

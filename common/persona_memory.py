@@ -29,6 +29,7 @@ MAX_QUOTES = 4
 MAX_QUOTE_LEN = 80
 MAX_DOSSIER_CHARS = 600
 MAX_MEM_CACHE = 2000
+MEMORY_STALE_TTL_SEC = 30 * 86400.0
 
 _STOP_TOPIC_WORDS: frozenset[str] = frozenset({
     "привет", "пока", "давай", "просто", "вообще", "конечно", "сейчас", "сегодня",
@@ -36,15 +37,18 @@ _STOP_TOPIC_WORDS: frozenset[str] = frozenset({
     "какое", "какие", "здесь", "там", "туда", "сюда", "когда", "только", "чтобы",
     "можно", "нужно", "надо", "очень", "даже", "будет", "было", "были", "теперь",
     "опять", "если", "хотя", "между", "через", "после", "перед", "около", "более",
-    "менее", "нибудь", "такой", "такая", "такое", "такие", "меня", "тебя", "тебе",
-    "него", "неё", "них", "этого", "этой", "этом", "этих", "свой", "свои", "твой",
-    "твоя", "твои", "хватит", "думаю", "знаю", "скажи", "поясни", "глянь",
-    "киберчед", "киберчат", "киберпидор", "гигачад", "анкор", "олдфаг", "шизик",
+    "менее", "нибудь", "такой", "такая", "такое", "такие", "такую", "такого", "таких",
+    "меня", "тебя", "тебе", "него", "неё", "них", "этого", "этой", "этом", "этих",
+    "этот", "этими", "свой", "свои", "своих", "свою", "своем", "твой", "твоя", "твои",
+    "хватит", "думаю", "знаю", "скажи", "поясни", "глянь", "тогда", "слишком",
+    "помню", "начнут", "начнем", "начнешь", "купил", "купили", "палится", "музыка",
+    "киберчед", "киберчад", "киберчат", "киберпидор", "гигачад", "анкор", "олдфаг", "шизик",
     "дознаватель", "думер", "анон", "аноны", "тред", "треде", "борда", "борде",
     "пост", "посты", "сообщение", "вопрос", "ответ", "ничего", "никто", "всегда",
     "никогда", "делать", "сделать", "буду", "хочу", "могу", "пишу", "писал",
     "говорят", "говорит", "говорил", "человек", "люди", "жизнь", "время", "место",
     "ладно", "допустим", "значит", "кажется", "вроде", "реально", "короче",
+    "каждый", "самый", "самая", "самое", "самые", "себя", "себе", "хочет", "хотят",
     # Common profanity / generic insults add zero topic signal to memory dossiers
     "нахуй", "похуй", "охуенно", "хуйня", "хуйни", "хуесос", "хуесосы", "ебаный",
     "ебать", "ебало", "еблан", "уебок", "уебище", "блять", "блядь", "бляди",
@@ -53,7 +57,7 @@ _STOP_TOPIC_WORDS: frozenset[str] = frozenset({
     "высер", "высеры", "тупой", "тупая", "тупые", "дебил", "идиот", "даун",
     "завали", "заткнись", "омежка", "параша", "параши", "школьник", "школьники",
     "своей", "своего", "твоего", "твоей", "потом", "точно", "может", "будут",
-    "один", "одна", "одно", "таким", "этим",
+    "один", "одна", "одно", "одни", "таким", "этим",
 })
 
 # In-memory mirrors for zero-latency reads & test environments
@@ -136,12 +140,19 @@ def _sanitize_verbatim_quote(text: str | None) -> str:
     return cleaned
 
 
-def _infer_affinity(interaction_count: int, text: str | None, has_amulet: bool) -> str:
+def _infer_affinity(
+    interaction_count: int,
+    text: str | None,
+    has_amulet: bool,
+    existing_affinity: str | None = None,
+) -> str:
     if has_amulet:
         return "respect"
     low = (text or "").lower()
     if any(w in low for w in ("ебал", "пидор", "заткнись", "хуесос", "бот тупой", "не нужен")):
         return "rival"
+    if existing_affinity == "rival":
+        return existing_affinity
     if interaction_count >= 5:
         return "regular"
     return "newcomer"
@@ -183,6 +194,27 @@ def _merge_quotes(existing: list[str], new_quote: str) -> list[str]:
     return merged
 
 
+def _is_mem_stale(mem: Optional[dict[str, Any]], now: float | None = None) -> bool:
+    if not mem:
+        return False
+    updated_at = float(mem.get("updated_at") or 0.0)
+    ts = time.time() if now is None else float(now)
+    return updated_at > 0.0 and (ts - updated_at) > MEMORY_STALE_TTL_SEC
+
+
+def _apply_staleness(mem: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    if not mem or not _is_mem_stale(mem):
+        return mem
+    count = int(mem.get("interaction_count") or 0)
+    return {
+        **mem,
+        "affinity": "regular" if count >= 5 else "newcomer",
+        "topics": [],
+        "quotes": [],
+        "is_stale": True,
+    }
+
+
 async def load_user_persona_memory(board_id: str, user_id: int, db=None) -> Optional[dict[str, Any]]:
     """Loads persisted persona memory for (board_id, user_id), returning None if absent."""
     if not board_id or not user_id or user_id <= 0:
@@ -193,7 +225,7 @@ async def load_user_persona_memory(board_id: str, user_id: int, db=None) -> Opti
             from common.db_pool import get_pool
             db = await get_pool()
         except Exception:
-            return cached
+            return _apply_staleness(cached)
     try:
         await ensure_persona_memory_table(db)
         async with db.execute(
@@ -206,7 +238,8 @@ async def load_user_persona_memory(board_id: str, user_id: int, db=None) -> Opti
         ) as cur:
             row = await cur.fetchone()
         if not row:
-            return cached
+            _MEM_CACHE.pop((board_id, user_id), None)
+            return None
         try:
             topics = json.loads(row[4]) if row[4] else []
         except Exception:
@@ -215,22 +248,26 @@ async def load_user_persona_memory(board_id: str, user_id: int, db=None) -> Opti
             quotes = json.loads(row[5]) if row[5] else []
         except Exception:
             quotes = []
+        updated_at = float(row[6] or 0.0)
+        is_stale = updated_at > 0.0 and (time.time() - updated_at) > MEMORY_STALE_TTL_SEC
+        count = int(row[0] or 0)
         mem = {
             "board_id": board_id,
             "user_id": user_id,
-            "interaction_count": int(row[0] or 0),
+            "interaction_count": count,
             "last_roast_ts": float(row[1] or 0.0),
             "last_persona": str(row[2] or "cyberchad"),
-            "affinity": str(row[3] or "regular"),
-            "topics": [str(t) for t in topics if isinstance(t, str)][:MAX_TOPICS],
-            "quotes": [str(q) for q in quotes if isinstance(q, str)][:MAX_QUOTES],
-            "updated_at": float(row[6] or 0.0),
+            "affinity": ("regular" if count >= 5 else "newcomer") if is_stale else str(row[3] or "regular"),
+            "topics": [] if is_stale else [str(t) for t in topics if isinstance(t, str)][:MAX_TOPICS],
+            "quotes": [] if is_stale else [str(q) for q in quotes if isinstance(q, str)][:MAX_QUOTES],
+            "updated_at": updated_at,
+            "is_stale": is_stale,
         }
         _cache_put((board_id, user_id), mem)
         return mem
     except Exception as exc:
         logger.debug("[PersonaMemory] load error (%s, %s): %s", board_id, user_id, exc)
-        return cached
+        return _apply_staleness(cached)
 
 
 async def record_anon_interaction(
@@ -259,14 +296,16 @@ async def record_anon_interaction(
 
     ts = time.time() if now is None else float(now)
     existing = await load_user_persona_memory(board_id, user_id, db=db)
+    existing_is_stale = bool(existing and (existing.get("is_stale") or _is_mem_stale(existing, now=ts)))
     count = (existing["interaction_count"] if existing else 0) + 1
-    old_topics = existing["topics"] if existing else []
-    old_quotes = existing["quotes"] if existing else []
+    old_topics = [] if existing_is_stale or not existing else existing["topics"]
+    old_quotes = [] if existing_is_stale or not existing else existing["quotes"]
+    old_affinity = None if existing_is_stale or not existing else existing["affinity"]
 
     new_topics = _merge_topics(old_topics, extract_user_topics(anon_text))
     new_quote = _sanitize_verbatim_quote(anon_text)
     new_quotes = _merge_quotes(old_quotes, new_quote)
-    affinity = _infer_affinity(count, anon_text, has_amulet)
+    affinity = _infer_affinity(count, anon_text, has_amulet, existing_affinity=old_affinity)
 
     mem = {
         "board_id": board_id,
@@ -279,7 +318,6 @@ async def record_anon_interaction(
         "quotes": new_quotes,
         "updated_at": ts,
     }
-    _cache_put((board_id, user_id), mem)
 
     if db is None:
         try:
@@ -318,6 +356,7 @@ async def record_anon_interaction(
                     ts,
                 ),
             )
+        _cache_put((board_id, user_id), mem)
     except Exception as exc:
         logger.warning("[PersonaMemory] save skipped: %s", exc)
     return mem
@@ -326,6 +365,8 @@ async def record_anon_interaction(
 def format_persona_memory_block(mem: Optional[dict[str, Any]]) -> str:
     """Formats a compact anti-forced-callback memory dossier block for LLM context."""
     if not mem:
+        return ""
+    if mem.get("is_stale") or _is_mem_stale(mem):
         return ""
     count = int(mem.get("interaction_count") or 0)
     topics = mem.get("topics") or []
@@ -363,6 +404,18 @@ def record_recent_persona_output(board_id: str, text: str | None) -> None:
 def get_recent_persona_outputs(board_id: str) -> list[str]:
     dq = _RECENT_OUTPUTS_BY_BOARD.get(board_id)
     return list(dq) if dq else []
+
+
+def seed_recent_persona_outputs(board_id: str, texts: list[str]) -> None:
+    """Seeds an empty board ring after restart without overwriting live entries."""
+    if not board_id or not texts:
+        return
+    dq = _RECENT_OUTPUTS_BY_BOARD.setdefault(board_id, deque(maxlen=40))
+    if dq:
+        return
+    for t in texts:
+        if isinstance(t, str) and len(t.strip()) >= 10:
+            dq.append(t.strip())
 
 
 def clear_memory_cache() -> None:

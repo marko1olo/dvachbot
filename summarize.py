@@ -1140,13 +1140,13 @@ def _get_provider_pool(provider: str):
 def _build_models_cascade(model_preference: str | None) -> list[tuple[str, str]]:
     """Builds the ordered (model_name, provider) cascade for the given model_preference."""
     if model_preference in ("persona", "persona_gemini"):
-        # Benchmark winners (2026-12-26): alternate 50/50 between AgentRouter deepseek-v4.1-flash
-        # and Gemini gemini-3-flash-preview for distinct voices without single-model opening tics.
+        # Benchmark winners (2026-12-26): 70% Gemini gemini-3-flash-preview (avg 5.1s, 6/6)
+        # / 30% AgentRouter deepseek-v4.1-flash (avg 14.1s, 6/6) for distinct voices with lower median latency.
         top_persona_pair = [
-            (DEFAULT_AGENTROUTER_MODEL, "agentrouter"),
             ("gemini-3-flash-preview", "gemini"),
+            (DEFAULT_AGENTROUTER_MODEL, "agentrouter"),
         ]
-        chosen_first = random.choice(top_persona_pair)
+        chosen_first = random.choices(top_persona_pair, weights=[70, 30], k=1)[0]
         second_top = top_persona_pair[1] if chosen_first == top_persona_pair[0] else top_persona_pair[0]
         models_cascade = [
             chosen_first,

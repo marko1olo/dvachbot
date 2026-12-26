@@ -40,6 +40,7 @@ from common.persona_memory import (
     format_persona_memory_block,
     record_recent_persona_output,
     get_recent_persona_outputs,
+    seed_recent_persona_outputs,
 )
 from common.cyberchad_coordinator import (
     is_ai_authored_post,
@@ -2888,7 +2889,7 @@ async def handle_music_roast_batch(
                     for m in tracks_meta_list
                     if (m.get('artist') or m.get('title'))
                 ]
-                _music_mem_snippet = "Музыка: " + "; ".join(_track_snippets[:3]) if _track_snippets else ""
+                _music_mem_snippet = "; ".join(_track_snippets[:3]) if _track_snippets else ""
                 if _music_mem_snippet and author_id > 0:
                     await record_anon_interaction(
                         board_id,
@@ -3088,11 +3089,14 @@ CYBERCHAD_SYSTEM_JSON_PROMPT = (
     '- "text" (string): Чистый сочный текст для озвучки TTS (от 1 до 4 плотных предложений, до 42 слов; без эмодзи, кавычек, списков и >>123). Если reply=false — "".\n'
     '- "reason_if_skipped" (string): Причина пропуска при reply=false, иначе "".\n'
     "\n"
-    "КОНТЕКСТ (БЛОКИ 1-4):\n"
+    "КОНТЕКСТ (БЛОКИ):\n"
+    "- [БЛОК 0: НАСТРОЕНИЕ] — текущий эмоциональный окрас и угол атаки.\n"
+    "- [БЛОК ЛОРА ДОСКИ] — свежие события и мемы доски (вплетай только по делу).\n"
     "- [БЛОК 1: ЦЕЛЕВОЕ СООБЩЕНИЕ] — конкретный пост анона, на который ты отвечаешь.\n"
     "- [БЛОК 2: ЦИТИРУЕМЫЙ РОДИТЕЛЬСКИЙ ПОСТ] — реплика, на которую отвечает цель.\n"
     "- [БЛОК 3: ИСТОРИЯ ЧАТА] — живая хронология доски.\n"
     "- [БЛОК 4: ПРОШЛЫЕ СООБЩЕНИЯ ЭТОГО ЮЗЕРА] — реферальная связность: лови пиздабола на переобувании ТОЛЬКО по сути спора.\n"
+    "- [ПАМЯТЬ О СОБЕСЕДНИКЕ] (и [ПАМЯТЬ О ЦЕЛИ], если есть) — прошлые стычки/темы: упоминай ТОЛЬКО если органично ложится в тему, не приплетай силой!\n"
     "\n"
     "ЖЕЛЕЗНАЯ ПОДАЧА, ГРЯЗЬ И ЗАПРЕТЫ:\n"
     "- ЖИВОЙ ОТБОРНЫЙ МАТ И ГРЯЗЬ ДВАЧА (ОБЯЗАТЕЛЬНО): крой отборным русским матом и злой грязью, как прожжённый битард с /b/! НЕ гоняй одни и те же заученные обзывательства по кругу — каждый раз придумывай свежий, злой и смешной подъёб прямо из конкретных слов и деталей поста, бей активными глаголами (обоссал, харкнул, окунул, размозжил, забил)!\n"
@@ -3163,7 +3167,7 @@ CYBERCHAD_SYSTEM_JSON_PROMPT_GROQ = (
     "}\n"
     '- "reply" (boolean): Твоё волевое решение. Отвечай (true), если есть фактура или тупость. Молчи (false), если пустой мусор ("1", "+", ")))").\n'
     "\n"
-    "КОНТЕКСТ: БЛОК 1 (цель), БЛОК 2 (родитель), БЛОК 3 (история чата), БЛОК 4 (прошлые посты юзера).\n"
+    "КОНТЕКСТ: БЛОК 0 (настроение), БЛОК ЛОРА ДОСКИ (события/мемы по делу), БЛОК 1 (цель), БЛОК 2 (родитель), БЛОК 3 (история чата), БЛОК 4 (прошлые посты юзера), ПАМЯТЬ О СОБЕСЕДНИКЕ/ЦЕЛИ (прошлые стычки — упоминай ТОЛЬКО если органично ложится в тему, не приплетай силой!).\n"
     "ПРАВИЛА:\n"
     "1. GROUNDING LOCK: упоминай ТОЛЬКО то, что реально есть в [БЛОК 1] (цель) или [БЛОК 2] (родитель). ЗАПРЕЩЕНО выдумывать гантели, 200 кг, крипту, обои, зубы, болезни или новости, если их не было в тексте/тегах!\n"
     "2. МАТЕРИСЬ ЖИВО, ГРЯЗНО И ЗЛО — придумывай свежие подъёбы прямо из слов поста, НЕ зацикливайся на заученных штампах, БЕЗ пресной вежливости, БЕЗ училкиного душнилова про орфографию и запятые, БЕЗ эвфемизмов («хлеборезка», «пук в лужу»), БЕЗ «Ты X, пока Y окончательно не Z», «Сидите тут...», «жизнь проходит мимо», «потрогай траву», «ути бозе мой/малыш/солнышко/кубики».\n"
@@ -4066,9 +4070,21 @@ async def build_cyberchad_context(
                 if isinstance(m, dict) and m.get('file_id') and isinstance(m.get('file_id'), str):
                     file_ids.add(m.get('file_id'))
 
+    _MEDIA_NEG_CACHE_TTL_SEC = 60.0
+
+    def _needs_media_refresh(fid_key: str) -> bool:
+        cached = _MEDIA_DESC_CACHE.get(fid_key)
+        if cached is None:
+            return True
+        if isinstance(cached, dict):
+            miss_ts = cached.get('_miss_ts')
+            if miss_ts is not None:
+                return (time.time() - float(miss_ts)) > _MEDIA_NEG_CACHE_TTL_SEC
+        return False
+
     media_meta_map = {}
     if file_ids and not in_test_env:
-        missing_file_ids = [fid for fid in file_ids if fid not in _MEDIA_DESC_CACHE]
+        missing_file_ids = [fid for fid in file_ids if _needs_media_refresh(fid)]
         if missing_file_ids:
             try:
                 db = await get_pool()
@@ -4084,9 +4100,10 @@ async def build_cyberchad_context(
                         _format_media_context(meta)
                         _MEDIA_DESC_CACHE[fid_val] = meta
                         found_fids.add(fid_val)
+                    _miss_now = time.time()
                     for fid_val in missing_file_ids:
                         if fid_val not in found_fids:
-                            _MEDIA_DESC_CACHE[fid_val] = {'tags': '', 'description': '', 'formatted': None}
+                            _MEDIA_DESC_CACHE[fid_val] = {'tags': '', 'description': '', 'formatted': None, '_miss_ts': _miss_now}
             except Exception as meta_err:
                 logger.debug(f"[CyberchadContext] Media meta load error: {meta_err}")
 
@@ -4151,7 +4168,7 @@ async def build_cyberchad_context(
             if t_fids:
                 _missing_t_fids = [
                     _f for _f in t_fids
-                    if _f not in media_meta_map and _f not in _MEDIA_DESC_CACHE
+                    if _f not in media_meta_map and _needs_media_refresh(_f)
                 ]
                 if _missing_t_fids and not in_test_env:
                     try:
@@ -4168,9 +4185,10 @@ async def build_cyberchad_context(
                                 _format_media_context(_rmeta)
                                 _MEDIA_DESC_CACHE[_rfid] = _rmeta
                                 _found_t_fids.add(_rfid)
+                            _t_miss_now = time.time()
                             for _mf in _missing_t_fids:
                                 if _mf not in _found_t_fids:
-                                    _MEDIA_DESC_CACHE[_mf] = {'tags': '', 'description': '', 'formatted': None}
+                                    _MEDIA_DESC_CACHE[_mf] = {'tags': '', 'description': '', 'formatted': None, '_miss_ts': _t_miss_now}
                     except Exception as _tmeta_err:
                         logger.debug(f"[CyberchadContext] Target media meta load error: {_tmeta_err}")
                 for _f in t_fids:
@@ -4271,13 +4289,7 @@ async def build_cyberchad_context(
                     p_clean = "[Голосовое сообщение/медиа]"
 
             p_aid = parent_data.get('author_id', -1)
-            is_parent_chad = bool(
-                p_aid in (0, 1488148800)
-                or pc.get('is_ai')
-                or pc.get('is_cyberchad')
-                or pc.get('is_anchor')
-                or pc.get('persona_id') in PERSONA_ROSTER
-            )
+            is_parent_chad = is_ai_authored_post(parent_data, pc if isinstance(pc, dict) else None)
             p_sender = (pc.get('persona_title') or "Киберчед") if is_parent_chad else f"Анон [{get_anon_id(p_aid)}]"
 
             if p_clean:
@@ -4345,6 +4357,8 @@ async def build_cyberchad_context(
     # === [БЛОК 3: ИСТОРИЯ ЧАТА (ПОСЛЕДНИЕ N СООБЩЕНИЙ В ПОТОКЕ)] ===
     board_lines = []
     for pnum, pdata in recent_board_posts:
+        if target_post_num and pnum == target_post_num:
+            continue
         c = pdata.get('content', {})
         if isinstance(c, str):
             try:
@@ -4408,6 +4422,8 @@ async def build_cyberchad_context(
                 pdata = messages_storage.get(pnum)
                 if not pdata or pdata.get('author_id') != author_id:
                     continue
+                if pdata.get('board_id') != board_id:
+                    continue
                 if target_post_num and pnum == target_post_num:
                     continue
                 p_ts = pdata.get('timestamp')
@@ -4451,17 +4467,19 @@ async def build_cyberchad_context(
                 ex_clause = f"AND post_num NOT IN ({','.join('?' for _ in exclude_nums)})" if exclude_nums else ""
                 query = (
                     f"SELECT post_num, text_content, content FROM Posts "
-                    f"WHERE author_id = ? AND timestamp >= ? {ex_clause} "
+                    f"WHERE author_id = ? AND board_id = ? AND timestamp >= ? {ex_clause} "
                     f"ORDER BY post_num DESC LIMIT ?"
                 )
-                params = [author_id, cutoff_ts] + exclude_nums + [needed]
+                params = [author_id, board_id, cutoff_ts] + exclude_nums + [needed]
                 async with db.execute(query, tuple(params)) as cursor:
                     for row in await cursor.fetchall():
                         pnum_db, t_db, c_raw = row
                         txt_val = t_db
                         if not txt_val and c_raw:
                             try:
-                                txt_val = json.loads(c_raw).get('text', '')
+                                _c_parsed = json.loads(c_raw)
+                                if isinstance(_c_parsed, dict):
+                                    txt_val = _c_parsed.get('text') or _c_parsed.get('caption') or _c_parsed.get('transcription') or ''
                             except Exception:
                                 pass
                         if txt_val:
@@ -4507,7 +4525,6 @@ async def build_cyberchad_context(
         "заткни пасть",
         "завали пасть",
         "разинул пасть",
-        "пасть",
         "в тряпочку",
         "не отсвечивай",
         "собака",
@@ -4530,7 +4547,7 @@ async def build_cyberchad_context(
             or c_val.get('is_cyberchad')
             or c_val.get('is_ai_roast')
             or c_val.get('is_ai_persona')
-            or any(spec.caption in _cap for spec in PERSONA_ROSTER.values())
+            or any(spec.caption and spec.caption in _cap for spec in PERSONA_ROSTER.values())
             or "КИБЕРЧЕД" in c_val.get('header', '')
             or "🔥 КИБЕРЧЕД 🔥" in c_val.get('header', '')
         )
@@ -4654,6 +4671,8 @@ async def build_cyberchad_context(
                 logger.debug(f"[CyberchadContext] Error fetching past chad posts: {e}")
 
         if chad_past_posts:
+            if not get_recent_persona_outputs(board_id):
+                seed_recent_persona_outputs(board_id, [t for _, t in reversed(chad_past_posts)])
             cp_lines = [f"• #{cp[0]}: {cp[1][:800]}" for cp in chad_past_posts[:limit_chad]]
             block5 = (
                 "=== [БЛОК 5: ТВОИ ПРОШЛЫЕ ОТВЕТЫ (ЗАПРЕТ САМОПОВТОРОВ)] ===\n"
@@ -4700,7 +4719,28 @@ async def build_cyberchad_context(
         except Exception as _mem_err:
             logger.debug(f"[CyberchadContext] PersonaMemory load skipped: {_mem_err}")
 
-    return f"{block_mood}{lore_block}{block1}{block2}{block3}{block4}{memory_block}{block5}".strip()
+    target_memory_block = ""
+    if (
+        isinstance(p_aid, int)
+        and not isinstance(p_aid, bool)
+        and p_aid > 0
+        and p_aid != author_id
+        and not is_parent_chad
+        and not is_mimicry_uid(p_aid)
+    ):
+        try:
+            target_mem = await load_user_persona_memory(board_id, p_aid)
+            _raw_target_mem_block = format_persona_memory_block(target_mem)
+            if _raw_target_mem_block:
+                target_memory_block = _raw_target_mem_block.replace(
+                    "=== [ПАМЯТЬ О СОБЕСЕДНИКЕ] ===",
+                    "=== [ПАМЯТЬ О ЦЕЛИ] ===",
+                    1,
+                )
+        except Exception as _tmem_err:
+            logger.debug(f"[CyberchadContext] Target PersonaMemory load skipped: {_tmem_err}")
+
+    return f"{block_mood}{lore_block}{block1}{block2}{block3}{block4}{memory_block}{target_memory_block}{block5}".strip()
 
 
 _LAST_REJECT_USER_TS: dict[tuple[str, int], float] = {}
@@ -5429,6 +5469,48 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
                     record_spontaneous_fired(board_id, _roast_target_uid, now=now_curr)
                 _mem_uid = user_id if is_direct_mode else _roast_target_uid
                 _mem_text = text if is_direct_mode else (recent_entries[-1][2] if recent_entries else "")
+                _mem_has_amulet = has_caller_amulet if is_direct_mode else False
+                if (
+                    has_caller_amulet
+                    and isinstance(target_author_id, int)
+                    and not isinstance(target_author_id, bool)
+                    and target_author_id > 0
+                    and target_author_id not in (777, 1488148800, user_id)
+                    and not is_ai_authored_post(target_post_data)
+                ):
+                    _parent_mem_text = ""
+                    if isinstance(target_post_data, dict):
+                        _tpc = target_post_data.get("content", {})
+                        if isinstance(_tpc, str):
+                            try:
+                                _tpc = json.loads(_tpc)
+                            except Exception:
+                                _tpc = {"text": _tpc}
+                        if isinstance(_tpc, dict):
+                            _parent_mem_text = (
+                                _tpc.get("text")
+                                or _tpc.get("caption")
+                                or _tpc.get("transcription")
+                                or ""
+                            )
+                        if not _parent_mem_text:
+                            _parent_mem_text = str(target_post_data.get("text_content") or target_post_data.get("text") or "")
+                    _mem_uid = target_author_id
+                    _mem_text = _parent_mem_text
+                    _mem_has_amulet = has_target_amulet
+                elif is_defense_mode and not is_direct_mode:
+                    _opp_mem_entry = next(
+                        (e for e in reversed(recent_entries) if e[3] == defense_target_post and e[1] not in (0, 777, 1488148800)),
+                        None,
+                    )
+                    if _opp_mem_entry:
+                        _mem_uid = _opp_mem_entry[1]
+                        _mem_text = _opp_mem_entry[2]
+                        _mem_has_amulet = False
+                elif is_defense_mode and defense_target_post == post_num:
+                    _mem_uid = user_id
+                    _mem_text = text
+                    _mem_has_amulet = False
                 if (
                     isinstance(_mem_uid, int)
                     and not isinstance(_mem_uid, bool)
@@ -5441,8 +5523,8 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
                         await record_anon_interaction(
                             board_id, _mem_uid, _mem_text,
                             persona_id=_eff_persona_id,
-                            has_amulet=(has_caller_amulet if is_direct_mode else False),
-                            now=now_curr,
+                            has_amulet=_mem_has_amulet,
+                            now=time.time(),
                         )
                     except Exception as _mem_save_err:
                         logger.debug(f"[Cyberchad Intervention] PersonaMemory save skipped: {_mem_save_err}")
