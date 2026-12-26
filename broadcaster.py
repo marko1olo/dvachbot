@@ -895,8 +895,16 @@ class MessageBroadcaster:
                     return
                 existing_fid = db_content.get("file_id")
                 has_existing_fid = isinstance(existing_fid, str) and bool(existing_fid.strip())
-                if has_existing_fid and not _is_ai_content(db_content):
+                is_healing_failed = has_existing_fid and existing_fid in self._failed_media_ids
+                if has_existing_fid and existing_fid != new_fid and not is_healing_failed:
+                    if isinstance(self.content, dict):
+                        self.content["file_id"] = existing_fid
+                        self.content.pop("voice_bytes", None)
+                    if isinstance(self.content_for_common, dict):
+                        self.content_for_common["file_id"] = existing_fid
+                        self.content_for_common.pop("voice_bytes", None)
                     self._persisted_file_ids.add(new_fid)
+                    self._persisted_file_ids.add(existing_fid)
                     return
 
                 content_changed = (
@@ -926,14 +934,20 @@ class MessageBroadcaster:
                             (sha_temp, new_fid, None, "voice", time.time()),
                         )
                         cur_pf = await db.execute(
-                            "SELECT 1 FROM PostFiles WHERE post_num = ? AND original_file_id = ? LIMIT 1",
+                            "SELECT rowid, original_file_id FROM PostFiles WHERE post_num = ? AND (original_file_id = ? OR file_type = 'voice') LIMIT 1",
                             (self.post_num, new_fid),
                         )
-                        if (await cur_pf.fetchone()) is None:
+                        existing_pf = await cur_pf.fetchone()
+                        if existing_pf is None:
                             await db.execute(
                                 "INSERT INTO PostFiles (post_num, file_type, original_file_id, thumbnail_file_id, original_url, thumbnail_url) "
                                 "VALUES (?, ?, ?, ?, ?, ?)",
                                 (self.post_num, "voice", new_fid, None, None, None),
+                            )
+                        elif is_healing_failed and existing_pf[1] != new_fid:
+                            await db.execute(
+                                "UPDATE PostFiles SET original_file_id = ? WHERE rowid = ?",
+                                (new_fid, existing_pf[0]),
                             )
 
                 async with storage_lock:
@@ -944,6 +958,12 @@ class MessageBroadcaster:
                             p_content.pop("voice_bytes", None)
                             p_content.pop("image_bytes", None)
 
+                if isinstance(self.content, dict):
+                    self.content["file_id"] = new_fid
+                    self.content.pop("voice_bytes", None)
+                if isinstance(self.content_for_common, dict):
+                    self.content_for_common["file_id"] = new_fid
+                    self.content_for_common.pop("voice_bytes", None)
                 self._persisted_file_ids.add(new_fid)
             except Exception as exc:
                 runtime_logger.warning(
@@ -2321,10 +2341,17 @@ class MessageBroadcaster:
                         current_content["image_bytes"] = self.content["image_bytes"]
 
                     file_source = None
-                    if current_content.get("voice_bytes") and isinstance(current_content.get("voice_bytes"), (bytes, bytearray)):
+                    _cur_fid = current_content.get("file_id")
+                    _cur_fid_valid = (
+                        isinstance(_cur_fid, str)
+                        and bool(_cur_fid.strip())
+                        and not _cur_fid.strip().startswith('<')
+                        and _cur_fid not in self._failed_media_ids
+                    )
+                    if _cur_fid_valid:
+                        file_source = _cur_fid
+                    elif current_content.get("voice_bytes") and isinstance(current_content.get("voice_bytes"), (bytes, bytearray)):
                         file_source = BufferedInputFile(current_content["voice_bytes"], filename="roast.ogg")
-                    elif current_content.get("file_id") and isinstance(current_content.get("file_id"), str) and not current_content.get("file_id").strip().startswith('<'):
-                        file_source = current_content["file_id"]
                     elif current_content.get("image_bytes") and isinstance(current_content.get("image_bytes"), (bytes, bytearray)):
                         ib_len = len(current_content["image_bytes"])
                         if ct == 'photo':
