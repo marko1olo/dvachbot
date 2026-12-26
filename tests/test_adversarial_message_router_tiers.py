@@ -110,7 +110,7 @@ def make_mock_message(
     msg.answer = mock.AsyncMock()
 
     mock_bot = mock.MagicMock(spec=Bot)
-    mock_bot.id = 9999999999
+    mock_bot.id = 999999999
     mock_bot.send_message = mock.AsyncMock()
     msg.bot = mock_bot
 

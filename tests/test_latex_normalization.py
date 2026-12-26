@@ -55,7 +55,7 @@ class TestLatexNormalization:
         # snake_case identifiers must NOT be mangled
         assert normalize_latex("def get_user_id(chat_id): return user_id") == "def get_user_id(chat_id): return user_id"
         assert normalize_latex("post_num = 12345") == "post_num = 12345"
-        assert normalize_latex(r"C:\Users\testuser\Desktop") == r"C:\Users\testuser\Desktop"
+        assert normalize_latex(r"C:\Users\danat\Desktop") == r"C:\Users\danat\Desktop"
 
     def test_bbcode_integration(self):
         # convert_site_tags_to_telegram should handle both BB-codes and LaTeX

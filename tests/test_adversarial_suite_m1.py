@@ -8,7 +8,6 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 from site_tgach.main import format_post_text as format_post_text_site
-from Dubsite_tgach.main import format_post_text as format_post_text_dubsite
 
 class TestAdversarialSuiteM1Backend(unittest.TestCase):
 
@@ -16,14 +15,11 @@ class TestAdversarialSuiteM1Backend(unittest.TestCase):
         """CRITICAL REGRESSION: URLs with & query parameters get truncated at &"""
         raw_text = "Check URL: https://example.com/search?q=cat&lang=ru&page=2"
         res_site = format_post_text_site(raw_text)
-        res_dub = format_post_text_dubsite(raw_text)
 
         # Expected full URL in href: https://example.com/search?q=cat&amp;lang=ru&amp;page=2
         # Or at least containing lang=ru and page=2 in the href attribute
         self.assertIn('lang=ru', res_site, f"Query param lang=ru missing from link in site_tgach: {res_site}")
         self.assertIn('href="https://example.com/search?q=cat&amp;lang=ru&amp;page=2"', res_site, f"Truncated URL in site_tgach href: {res_site}")
-
-        self.assertIn('lang=ru', res_dub, f"Query param lang=ru missing from link in Dubsite_tgach: {res_dub}")
 
     def test_02_fragment_anchors_truncated(self):
         """CRITICAL REGRESSION: URLs with # fragment anchors get truncated at #"""

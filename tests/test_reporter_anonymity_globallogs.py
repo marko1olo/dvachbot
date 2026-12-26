@@ -72,7 +72,7 @@ class TestReporterAnonymityAndGlobalLogsPII(unittest.IsolatedAsyncioTestCase):
     # -------------------------------------------------------------------------
     def test_safe_user_hash_determinism_and_length(self):
         """Проверка детерминизма, формата (12-hex) и уникальности для разных юзеров."""
-        uid1 = 9999999999
+        uid1 = 6557599214
         uid2 = 8501205401
 
         h1 = safe_user_hash(uid1)
@@ -108,7 +108,7 @@ class TestReporterAnonymityAndGlobalLogsPII(unittest.IsolatedAsyncioTestCase):
         # Подготавливаем пост
         await self.db.execute("INSERT INTO Posts (post_num, report_count) VALUES (589429, 0)")
 
-        raw_reporter_id = "9999999999"
+        raw_reporter_id = "6557599214"
         expected_hash = safe_user_hash(raw_reporter_id)
 
         res = await common.database.create_report(
@@ -155,7 +155,7 @@ class TestReporterAnonymityAndGlobalLogsPII(unittest.IsolatedAsyncioTestCase):
     # -------------------------------------------------------------------------
     async def test_log_global_event_eradicates_raw_telegram_ids(self):
         """Проверка централизованной маскировки 7-12 значных ID в событиях GlobalLogs."""
-        user_a = 9999999999
+        user_a = 6557599214
         user_b = 8501205401
 
         # Сырая строка события с незамаскированными ID (как было раньше)

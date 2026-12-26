@@ -154,7 +154,7 @@ async def test_daily_limits_survives_bot_restart_via_sync(isolated_test_db):
     Purchases saved to DB are rehydrated into shared_state._DAILY_SHOP_PURCHASES via sync_daily_limits_from_db.
     """
     db = isolated_test_db
-    uid = 9999999999  # Bot user from report_r4
+    uid = 8858659148  # Bot user from report_r4
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
     # Simulate purchasing 40 gold safes (the daily limit)

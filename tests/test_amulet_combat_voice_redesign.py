@@ -3,15 +3,12 @@
 Tests for redesigned Cyberchad Amulet combat defense, voice/circle processing, and rate-limit rejections.
 """
 
+import importlib.util
 import sys
 import os
 import pytest
 
-import importlib.util
-import os
-import pytest
-
-_scratch_path = os.path.expandvars(r"C:\Users\%USERNAME%\.gemini\antigravity\brain\8da18977-910b-4fec-b437-6072f419cad8\scratch\amulet_combat_voice_redesign.py")
+_scratch_path = r"C:\Users\danat\.gemini\antigravity\brain\8da18977-910b-4fec-b437-6072f419cad8\scratch\amulet_combat_voice_redesign.py"
 spec = importlib.util.spec_from_file_location("amulet_combat_voice_redesign", _scratch_path)
 acvr = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(acvr)

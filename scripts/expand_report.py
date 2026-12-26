@@ -1,7 +1,7 @@
 import sqlite3
 import json
 
-db_path = "dvach_bot.db"
+db_path = "c:/Users/danat/Desktop/dvachbot/dvach_bot.db"
 conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
 conn.row_factory = sqlite3.Row
 cursor = conn.cursor()
@@ -59,11 +59,11 @@ for idx, item in enumerate(negativity, 1):
     md_content += f"- **Цитата:**\n> {item['text'].replace(chr(10), chr(10)+'> ')}\n\n"
 
 # Append this to the existing report
-existing_report = open("REPORT_USER_SENTIMENT_LAST_48H.md", "r", encoding="utf-8").read()
+existing_report = open("c:/Users/danat/Desktop/dvachbot/REPORT_USER_SENTIMENT_LAST_48H.md", "r", encoding="utf-8").read()
 
 final_report = existing_report + "\n\n---\n\n" + md_content
 
-with open("REPORT_USER_SENTIMENT_LAST_48H.md", "w", encoding="utf-8") as f:
+with open("c:/Users/danat/Desktop/dvachbot/REPORT_USER_SENTIMENT_LAST_48H.md", "w", encoding="utf-8") as f:
     f.write(final_report)
 
 print(f"Added {len(negativity)} negative outbursts to the report.")

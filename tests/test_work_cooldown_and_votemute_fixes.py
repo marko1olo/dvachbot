@@ -34,7 +34,6 @@ async def test_flash_ultra_atomic_reset_and_no_resurrection(isolated_test_db):
     4. Work can be executed immediately after drinking Flash Ultra.
     """
     user_id = 777123
-    board_id = "b"
     job_id = "bottles"
     db = isolated_test_db
 

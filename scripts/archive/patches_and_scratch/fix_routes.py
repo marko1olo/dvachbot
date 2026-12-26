@@ -1,6 +1,6 @@
 import re
 
-path = r'site_tgach\main.py'
+path = r'C:\Users\danat\Desktop\dvachbot\site_tgach\main.py'
 with open(path, 'r', encoding='utf-8') as f:
     content = f.read()
 

@@ -7,13 +7,13 @@ import aiohttp
 from PIL import Image
 
 sys.stdout.reconfigure(encoding='utf-8', errors='replace')
-sys.path.insert(0, r".")
+sys.path.insert(0, r"C:\Users\danat\Desktop\dvachbot")
 
 from japanese_translator import fetch_nekobot_nsfw, fetch_4chan_live_image
 from media_utils import _download_image_with_proxy
 
-SAMPLE_DIR = r"sample_brand_new"
-GALLERY_FILE = r"brand_new_engines_gallery.md"
+SAMPLE_DIR = r"C:\Users\danat\.gemini\antigravity\brain\bb9002fc-4860-4e2b-86f2-07f2a02f02fc\sample_brand_new"
+GALLERY_FILE = r"C:\Users\danat\.gemini\antigravity\brain\bb9002fc-4860-4e2b-86f2-07f2a02f02fc\brand_new_engines_gallery.md"
 os.makedirs(SAMPLE_DIR, exist_ok=True)
 
 HEADERS = {

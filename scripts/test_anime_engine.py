@@ -7,7 +7,7 @@ from typing import Optional
 from PIL import Image
 
 sys.stdout.reconfigure(encoding='utf-8', errors='replace')
-sys.path.insert(0, r".")
+sys.path.insert(0, r"C:\Users\danat\Desktop\dvachbot")
 
 from japanese_translator import (
     get_random_anime_image,
@@ -18,8 +18,8 @@ from japanese_translator import (
 )
 from media_utils import _download_image_with_proxy
 
-SAMPLE_DIR = r"sample_anime"
-GALLERY_FILE = r"anime_gallery.md"
+SAMPLE_DIR = r"C:\Users\danat\.gemini\antigravity\brain\bb9002fc-4860-4e2b-86f2-07f2a02f02fc\sample_anime"
+GALLERY_FILE = r"C:\Users\danat\.gemini\antigravity\brain\bb9002fc-4860-4e2b-86f2-07f2a02f02fc\anime_gallery.md"
 os.makedirs(SAMPLE_DIR, exist_ok=True)
 
 async def test_and_download(name: str, fetch_func, prefix: str) -> Optional[dict]:

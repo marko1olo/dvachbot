@@ -102,7 +102,7 @@ async def test_jackpot_news_filters():
     mock_bot.get_me.return_value = MagicMock(username="tgach_bot")
 
     with patch("news_channel_publisher.get_target_channels", return_value=(-100123, -100123)), \
-         patch("news_channel_publisher.send_channel_content", new_callable=AsyncMock, return_value=777) as mock_send:
+         patch("news_channel_publisher.send_channel_content", new_callable=AsyncMock, return_value=777):
 
         # 1. Win < 300k must be rejected
         res_slots_low = await publish_casino_jackpot_news(

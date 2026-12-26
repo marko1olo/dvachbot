@@ -1,8 +1,8 @@
 import ast
 import sys
 
-source_file = r'main.py'
-target_file = r'post_helpers.py'
+source_file = r'C:/Users/danat/Desktop/dvachbot/main.py'
+target_file = r'C:/Users/danat/Desktop/dvachbot/post_helpers.py'
 
 with open(source_file, 'r', encoding='utf-8') as f:
     source_lines = f.readlines()

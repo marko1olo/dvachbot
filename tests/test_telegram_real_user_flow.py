@@ -522,17 +522,8 @@ async def test_callback_debounce_subsequent_click_after_threshold_passes():
 # =============================================================================
 
 from ai_manager import parse_cyberchad_response, is_cyberchad_refusal
-from common.tts_engine import clean_tts_text
 from post_helpers import extract_post_num_from_message, encode_post_num_zw
-from main import (
-    cmd_report,
-    process_report_pipeline,
-    cmd_passport,
-    cmd_dossier,
-    cmd_help,
-    cmd_boards,
-    _REPORT_USER_COOLDOWNS,
-)
+from main import _REPORT_USER_COOLDOWNS
 
 
 def test_post_num_extraction_with_zero_width_and_banners():
@@ -607,7 +598,7 @@ async def test_cmd_report_with_reply():
     )
 
     _REPORT_USER_COOLDOWNS.clear()
-    with patch("main.get_post_by_num", new_callable=AsyncMock) as mock_get_post, \
+    with patch("main.get_post_by_num", new_callable=AsyncMock), \
          patch("main.get_pool", new_callable=AsyncMock) as mock_get_pool, \
          patch("main.spawn_task") as mock_spawn:
 

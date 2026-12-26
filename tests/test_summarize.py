@@ -1,18 +1,19 @@
 import asyncio
 import pytest
+import pytest_asyncio
 from unittest.mock import patch, MagicMock, AsyncMock
 from summarize import summarize_text_with_hf
 
-@pytest.fixture(autouse=True)
-def reset_summarize_module_state():
+@pytest_asyncio.fixture(autouse=True)
+async def reset_summarize_module_state():
     import summarize
     summarize._key_cooldowns.clear()
-    summarize._SHARED_HTTP_CLIENT = None
+    await summarize.close_shared_http_client()
     if hasattr(summarize, "_provider_cooldowns"):
         summarize._provider_cooldowns.clear()
     yield
     summarize._key_cooldowns.clear()
-    summarize._SHARED_HTTP_CLIENT = None
+    await summarize.close_shared_http_client()
     if hasattr(summarize, "_provider_cooldowns"):
         summarize._provider_cooldowns.clear()
 

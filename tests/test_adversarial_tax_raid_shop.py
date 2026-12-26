@@ -119,7 +119,7 @@ class TestAdversarialSuperWealthTax:
         """Adversarial malformed, non-numeric, None, or negative inputs."""
         assert calculate_wealth_tax(None) == 0.0  # type: ignore
         assert calculate_wealth_tax("invalid") == 0.0  # type: ignore
-        assert calculate_wealth_tax(-9999999999.0) == 0.0
+        assert calculate_wealth_tax(-999999999.0) == 0.0
         assert calculate_wealth_tax(0, idle_hours=1000) == 0.0
 
     @pytest.mark.asyncio

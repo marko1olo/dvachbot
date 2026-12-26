@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 scripts/apply_economy_sanctions.py — Database Sanitization & Confiscation Script
-1. Resets illicit balances of bot abusers (9999999999, 9999999999, 9999999999) to baseline 500 ₪.
+1. Resets illicit balances of bot abusers (8802107011, 8669887559, 8858659148) to baseline 500 ₪.
 2. Caps inflated invulnerability and protective timers (shield/tinfoil) to maximum 7 days.
 3. Переводит изъятые шекели в Казну Абу (abu_yacht_fund).
 4. Записывает транзакции конфискации в UserTransactions.
@@ -19,7 +19,7 @@ import time
 sys.stdout.reconfigure(encoding='utf-8')
 
 DEFAULT_DB_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "dvach_bot.db")
-BOT_ABUSER_IDS = [9999999999, 9999999999, 9999999999]
+BOT_ABUSER_IDS = [8802107011, 8669887559, 8858659148]
 
 
 def sanitize_active_items(items_raw: str, max_cap: int) -> tuple[str, bool]:

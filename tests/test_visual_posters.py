@@ -112,7 +112,7 @@ def test_wrapped_card_rendering_active_user():
 
 def test_wrapped_card_rendering_ghost_user():
     """Verify Wrapped card handles new users with 0 activity gracefully without throwing TypeError."""
-    buf = my_wrapped_generator.generate_my_wrapped_poster(9999999999)
+    buf = my_wrapped_generator.generate_my_wrapped_poster(999999999)
     assert isinstance(buf, io.BytesIO)
     im = Image.open(buf)
     assert im.format == "PNG"

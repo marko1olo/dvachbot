@@ -2,7 +2,7 @@ import sqlite3
 import json
 from datetime import datetime, timezone
 
-db_path = 'file:dvach_bot.db?mode=ro'
+db_path = 'file:c:/Users/danat/Desktop/dvachbot/dvach_bot.db?mode=ro'
 conn = sqlite3.connect(db_path, uri=True)
 conn.row_factory = sqlite3.Row
 c = conn.cursor()
@@ -42,7 +42,7 @@ for p in posts:
     p['clean_text'] = clean_text
 
 # Write to json for report builder
-with open('latest_posts_clean.json', 'w', encoding='utf-8') as f:
+with open('c:/Users/danat/Desktop/dvachbot/latest_posts_clean.json', 'w', encoding='utf-8') as f:
     json.dump(posts, f, ensure_ascii=False, indent=2)
 
 print("Data extracted cleanly.")

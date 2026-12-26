@@ -32,7 +32,7 @@ class TestSiteHealthMirrorBackupFixes:
 
         async def fake_send_document(chat_id, document, caption, parse_mode, request_timeout):
             sent_to.append((chat_id, document.filename))
-            if chat_id == 9999999999:
+            if chat_id == 7716348189:
                 raise TelegramForbiddenError(
                     method=MagicMock(),
                     message="Forbidden: user is deactivated",
@@ -46,7 +46,7 @@ class TestSiteHealthMirrorBackupFixes:
 
         backup_mod._DISABLED_BACKUP_ADMINS.clear()
         with (
-            patch.object(backup_mod, "ADMIN_IDS", [9999999999, 100001]),
+            patch.object(backup_mod, "ADMIN_IDS", [7716348189, 100001]),
             patch.object(
                 backup_mod.aiosqlite,
                 "connect",
@@ -61,10 +61,10 @@ class TestSiteHealthMirrorBackupFixes:
         ):
             ok1 = await backup_mod.create_db_backup(bot)
             assert ok1 is True
-            assert 9999999999 in backup_mod._DISABLED_BACKUP_ADMINS
+            assert 7716348189 in backup_mod._DISABLED_BACKUP_ADMINS
             # Deactivated admin tried once (part 1 only), active admin got both parts.
             assert sent_to == [
-                (9999999999, "backup_test.zip.001"),
+                (7716348189, "backup_test.zip.001"),
                 (100001, "backup_test.zip.001"),
                 (100001, "backup_test.zip.002"),
             ]

@@ -149,9 +149,9 @@ def test_check_flood_unclamped_for_oldfags():
         )
         assert not is_fl, f"Message {i+1} falsely blocked for oldfag: {reason}"
 
-    # Meanwhile, newbie (posts_count=0) with burst_limit clamped to 5 is blocked on the 6th message
+    # Meanwhile, newbie (posts_count=0) with burst_limit=8 is blocked on the 9th message
     newbie_id = 44444
-    for i in range(5):
+    for i in range(8):
         is_fl, _ = check_flood(
             user_id=newbie_id,
             board_id=board_id,
@@ -162,16 +162,16 @@ def test_check_flood_unclamped_for_oldfags():
         )
         assert not is_fl
 
-    is_fl_newbie_6, reason_6 = check_flood(
+    is_fl_newbie_9, reason_9 = check_flood(
         user_id=newbie_id,
         board_id=board_id,
-        now_ts=base_ts + 1.2,
+        now_ts=base_ts + 1.8,
         posts_count=0,
         is_media=False,
         media_group_id=None
     )
-    assert is_fl_newbie_6 is True, "Newbie must be burst limited at 6th message!"
-    assert "Burst флуд" in reason_6
+    assert is_fl_newbie_9 is True, "Newbie must be burst limited at 9th message!"
+    assert "Burst флуд" in reason_9
 
 
 @pytest.mark.asyncio
@@ -198,7 +198,7 @@ async def test_process_shadow_reject_stealth_and_increment():
     )
 
     with mock.patch("handlers.message_router.send_message_to_users", mock.AsyncMock()) as mock_send, \
-         mock.patch("handlers.message_router.format_header", mock.AsyncMock(side_effect=lambda b, p, u, stream='ru': f"Пост #{p}")) as mock_header, \
+         mock.patch("handlers.message_router.format_header", mock.AsyncMock(side_effect=lambda b, p, u, stream='ru': f"Пост #{p}")), \
          mock.patch("asyncio.sleep", mock.AsyncMock()) as mock_sleep:
 
         # 1st shadow post
@@ -240,7 +240,7 @@ def test_baklop5_spammer_detection():
     - Keysmash words: 'fgh', 'fhgx' -> detected by is_actual_keysmash_or_gibberish
     - Rapid 15 msgs / 2 sec burst -> caught by check_flood at 6th message
     """
-    baklop_uid = 9999999999
+    baklop_uid = 6199965905
     board_id = "b"
     base_ts = 3000.0
 
@@ -248,13 +248,13 @@ def test_baklop5_spammer_detection():
     assert is_actual_keysmash_or_gibberish("fgh") is True
     assert is_actual_keysmash_or_gibberish("fhgx") is True
 
-    # 2. Burst flood: 15 messages in 2 seconds
-    for i in range(5):
+    # 2. Burst flood: 15 messages in 2 seconds (burst_limit=8 -> 9th message triggers)
+    for i in range(8):
         is_fl, _ = check_flood(baklop_uid, board_id, now_ts=base_ts + (i * 0.1), posts_count=0)
         assert not is_fl
 
-    is_fl_6, reason = check_flood(baklop_uid, board_id, now_ts=base_ts + 0.6, posts_count=0)
-    assert is_fl_6 is True
+    is_fl_9, reason = check_flood(baklop_uid, board_id, now_ts=base_ts + 0.9, posts_count=0)
+    assert is_fl_9 is True
     assert "Burst флуд" in reason
 
 
@@ -275,7 +275,7 @@ def test_kibana7_spammer_detection():
         now_ts=base_ts
     )
     assert is_spam is True
-    assert "Telegram ссылка/паблик" in reason or "Авто-шедоумут" in reason
+    assert "Telegram ссылка/паблик" in reason or "Telegram-канала" in reason or "Авто-шедоумут" in reason
 
 
 def test_stop_words_consecutive_violation_triggers_one_hour_shadowmute():
@@ -310,3 +310,253 @@ def test_stop_words_consecutive_violation_triggers_one_hour_shadowmute():
     assert fl3 is True
     assert "Спам запрещенными словами из стоп-листа" in reason3
     assert dur3 == 3600
+
+
+@pytest.mark.asyncio
+async def test_process_shadow_reject_syncs_with_db_max_post_num(isolated_test_db):
+    """
+    When state['post_counter'] lags behind live DB MAX(post_num) (e.g. due to a system post),
+    process_shadow_reject must sync with live Posts MAX(post_num) so it never collides backwards.
+    """
+    db = isolated_test_db
+    await db.execute("INSERT OR IGNORE INTO Boards (board_id, name) VALUES ('b', 'b')")
+    await db.execute(
+        "INSERT INTO Posts (post_num, board_id, author_id, content, timestamp) VALUES (500, 'b', 0, '{}', ?)",
+        (time.time(),),
+    )
+    await db.commit()
+
+    shared_state.state['post_counter'] = 100
+    user_id = 55667
+    ctx = shared_state.ShadowRejectContext(
+        bot=mock.AsyncMock(),
+        board_id="b",
+        user_id=user_id,
+        content={"type": "text", "text": "Тест синхронизации"},
+        reply_to_post=None,
+        stream="ru",
+        reply_to_message_id=None,
+    )
+
+    with mock.patch("handlers.message_router.send_message_to_users", mock.AsyncMock()) as mock_send, \
+         mock.patch("handlers.message_router.format_header", mock.AsyncMock(side_effect=lambda b, p, u, stream='ru': f"Пост #{p}")), \
+         mock.patch("asyncio.sleep", mock.AsyncMock()):
+        await process_shadow_reject(ctx)
+
+    mock_send.assert_called_once()
+    b_config = mock_send.call_args[0][0]
+    assert b_config.content["post_num"] == 501
+    assert shared_state.state["post_counter"] == 501
+
+
+@pytest.mark.asyncio
+async def test_early_shadow_drop_preserves_reply_to_real_and_own_fake_post(isolated_test_db):
+    """
+    Early shadow-muted reply must resolve reply_to_post and pass the replied-to message_id
+    (not the deleted user message's id), and support replying to the user's own previous fake post.
+    """
+    from datetime import datetime, timedelta, UTC
+    from handlers.message_router import (
+        handle_message,
+        _last_shadow_echo_ts,
+        _shadow_message_to_post,
+        _shadow_post_to_mid,
+        _shadow_fake_posts,
+    )
+
+    db = isolated_test_db
+    user_id = 55668
+    board_id = "b"
+    real_post_num = 700
+    real_copy_mid = 4242
+
+    await db.execute("INSERT OR IGNORE INTO Boards (board_id, name) VALUES (?, ?)", (board_id, board_id))
+    await db.execute(
+        "INSERT INTO Posts (post_num, board_id, author_id, content, timestamp) VALUES (?, ?, 999, '{\"type\":\"text\",\"text\":\"Real\"}', ?)",
+        (real_post_num, board_id, time.time()),
+    )
+    await db.execute(
+        "INSERT INTO PostCopies (post_num, recipient_id, message_id) VALUES (?, ?, ?)",
+        (real_post_num, user_id, real_copy_mid),
+    )
+    await db.commit()
+
+    shared_state.board_data[board_id] = {
+        "shadow_mutes": {user_id: datetime.now(UTC) + timedelta(hours=1)},
+        "user_settings": {},
+        "users": {"active": set(), "banned": set()},
+    }
+    _last_shadow_echo_ts.clear()
+    _shadow_message_to_post.clear()
+    _shadow_post_to_mid.clear()
+    _shadow_fake_posts.clear()
+
+    # 1. Reply to real post copy in early shadow drop
+    msg_reply_real = mock.MagicMock()
+    msg_reply_real.from_user.id = user_id
+    msg_reply_real.chat.id = user_id
+    msg_reply_real.message_id = 99001
+    msg_reply_real.bot = mock.AsyncMock()
+    msg_reply_real.content_type = "text"
+    msg_reply_real.text = "ответ на реальный пост"
+    msg_reply_real.html_text = None
+    msg_reply_real.caption = None
+    msg_reply_real.delete = mock.AsyncMock()
+    msg_reply_real.reply_to_message = mock.MagicMock()
+    msg_reply_real.reply_to_message.message_id = real_copy_mid
+    msg_reply_real.reply_to_message.chat.id = user_id
+    msg_reply_real.reply_to_message.from_user = None
+
+    captured_ctxs = []
+    async def capture_shadow(s_ctx):
+        captured_ctxs.append(s_ctx)
+
+    def immediate_spawn(coro):
+        if asyncio.iscoroutine(coro):
+            coro.close()
+        return mock.MagicMock()
+
+    with mock.patch("handlers.message_router.is_admin", return_value=False), \
+         mock.patch("handlers.message_router.process_shadow_reject", side_effect=capture_shadow), \
+         mock.patch("handlers.message_router.spawn_task", side_effect=lambda c: asyncio.create_task(c)):
+        await handle_message(msg_reply_real, board_id)
+        await asyncio.sleep(0.05)
+
+    assert len(captured_ctxs) == 1
+    assert captured_ctxs[0].reply_to_post == real_post_num
+    assert captured_ctxs[0].reply_to_message_id == real_copy_mid
+    assert captured_ctxs[0].reply_to_message_id != msg_reply_real.message_id
+
+    # 2. Record a fake post delivered to user (mid=8888, post_num=701) and reply to it
+    fake_sent_msg = mock.MagicMock()
+    fake_sent_msg.message_id = 8888
+    with mock.patch("handlers.message_router.send_message_to_users", mock.AsyncMock(return_value=[(user_id, fake_sent_msg)])), \
+         mock.patch("handlers.message_router.format_header", mock.AsyncMock(return_value="Пост #701")), \
+         mock.patch("asyncio.sleep", mock.AsyncMock()):
+        await process_shadow_reject(captured_ctxs[0])
+
+    assert _shadow_message_to_post[(user_id, 8888)] == 701
+
+    _last_shadow_echo_ts.clear()
+    captured_ctxs.clear()
+
+    msg_reply_fake = mock.MagicMock()
+    msg_reply_fake.from_user.id = user_id
+    msg_reply_fake.chat.id = user_id
+    msg_reply_fake.message_id = 99002
+    msg_reply_fake.bot = mock.AsyncMock()
+    msg_reply_fake.content_type = "text"
+    msg_reply_fake.text = "ответ на свой фейковый пост"
+    msg_reply_fake.html_text = None
+    msg_reply_fake.caption = None
+    msg_reply_fake.delete = mock.AsyncMock()
+    msg_reply_fake.reply_to_message = mock.MagicMock()
+    msg_reply_fake.reply_to_message.message_id = 8888
+    msg_reply_fake.reply_to_message.chat.id = user_id
+    msg_reply_fake.reply_to_message.from_user = None
+
+    with mock.patch("handlers.message_router.is_admin", return_value=False), \
+         mock.patch("handlers.message_router.process_shadow_reject", side_effect=capture_shadow), \
+         mock.patch("handlers.message_router.spawn_task", side_effect=lambda c: asyncio.create_task(c)):
+        await handle_message(msg_reply_fake, board_id)
+        await asyncio.sleep(0.05)
+
+    assert len(captured_ctxs) == 1
+    assert captured_ctxs[0].reply_to_post == 701
+    assert captured_ctxs[0].reply_to_message_id == 8888
+
+
+@pytest.mark.asyncio
+async def test_shadow_reject_reserves_post_num_no_collision(isolated_test_db):
+    from datetime import datetime, UTC
+    from unittest.mock import AsyncMock, patch
+    from handlers.message_router import process_shadow_reject
+    from shared_state import ShadowRejectContext, shadow_fake_post_counters
+    from common.database import create_post
+
+    board_id = "b"
+    shadow_uid = 920001
+    normal_uid = 920002
+
+    first_num = await create_post(
+        board_id=board_id,
+        author_id=normal_uid,
+        content={"type": "text", "text": "Initial real post"},
+        timestamp=datetime.now(UTC),
+        stream="ru",
+    )
+
+    shadow_fake_post_counters.clear()
+    captured = []
+
+    async def fake_send(cfg):
+        captured.append(cfg.content)
+
+    ctx = ShadowRejectContext(
+        bot=AsyncMock(),
+        board_id=board_id,
+        user_id=shadow_uid,
+        content={"type": "text", "text": "Shadow post"},
+        reply_to_post=None,
+        stream="ru",
+    )
+
+    with patch("handlers.message_router.asyncio.sleep", new_callable=AsyncMock), \
+         patch("handlers.message_router.send_message_to_users", side_effect=fake_send):
+        await process_shadow_reject(ctx)
+
+    assert len(captured) == 1
+    fake_num = captured[0]["post_num"]
+    assert fake_num > first_num
+
+    next_real_num = await create_post(
+        board_id=board_id,
+        author_id=normal_uid,
+        content={"type": "text", "text": "Next real post after shadow"},
+        timestamp=datetime.now(UTC),
+        stream="ru",
+    )
+    assert next_real_num > fake_num, (
+        f"Real post #{next_real_num} collided with or trailed shadow fake post #{fake_num}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_pay_ignores_shadow_mute(isolated_test_db):
+    import time
+    from unittest.mock import AsyncMock, patch
+    from main import cmd_pay
+
+    db = isolated_test_db
+    sender_id = 920010
+    target_id = 920011
+    board_id = "b"
+    post_num = 820011
+
+    await db.execute("INSERT OR REPLACE INTO Users (user_id, board_id, balance) VALUES (?, ?, ?)", (sender_id, board_id, 500))
+    await db.execute("INSERT OR REPLACE INTO Users (user_id, board_id, balance) VALUES (?, ?, ?)", (target_id, board_id, 100))
+    await db.execute(
+        "INSERT INTO Posts (post_num, board_id, author_id, content, timestamp) VALUES (?, ?, ?, ?, ?)",
+        (post_num, board_id, target_id, '{"type":"text","text":"Pay target"}', 1000.0),
+    )
+    expires_ts = time.time() + 1800.0
+    await db.execute(
+        "INSERT INTO Mutes (user_id, board_id, mute_type, thread_id, expires_at) VALUES (?, ?, ?, ?, ?)",
+        (sender_id, board_id, "shadow", "", expires_ts),
+    )
+    await db.commit()
+
+    msg = AsyncMock()
+    msg.from_user.id = sender_id
+    msg.text = f"/pay >>{post_num} 50"
+    msg.reply_to_message = None
+    msg.bot = AsyncMock()
+    msg.answer = AsyncMock()
+    msg.reply = AsyncMock()
+
+    with patch("main.get_pool", new_callable=AsyncMock, return_value=db):
+        await cmd_pay(msg, board_id, stream="ru")
+
+    all_texts = [c[0][0] for c in msg.answer.call_args_list if c[0]] + [c[0][0] for c in msg.reply.call_args_list if c[0]]
+    for txt in all_texts:
+        assert "муте" not in txt.lower(), f"/pay leaked shadow mute: {txt}"

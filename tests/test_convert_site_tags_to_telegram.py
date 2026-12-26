@@ -79,5 +79,101 @@ class TestConvertSiteTagsToTelegram(unittest.TestCase):
         self.assertEqual(convert_site_tags_to_telegram(text), expected)
 
 
+class TestCommonParsersAndSanitizersEdgeCases(unittest.TestCase):
+    def test_balance_html_tags_edge_cases(self):
+        from common.html_utils import balance_html_tags
+
+        self.assertEqual(balance_html_tags("<b><i>text</b>"), "<b><i>text</i></b>")
+        self.assertEqual(balance_html_tags("</b></i>hello<b>"), "hello<b></b>")
+        self.assertEqual(balance_html_tags("<b/>hello"), "<b/>hello")
+        self.assertEqual(
+            balance_html_tags("<tg-spoiler>secret"),
+            "<tg-spoiler>secret</tg-spoiler>",
+        )
+
+    def test_sanitize_html_edge_cases(self):
+        from common.text_utils import sanitize_html
+
+        # Space after < in <a or </a and slash-separated attributes must be neutralized
+        self.assertNotIn("onclick", sanitize_html('<b/onclick=alert(1)>hi</b>').lower())
+        self.assertNotIn("style=", sanitize_html('<b/style=position:fixed>hi</b>').lower())
+        res_spaced_a = sanitize_html('< a onclick="alert(1)" href="https://example.com">link</ a>')
+        self.assertNotIn("onclick", res_spaced_a.lower())
+        self.assertEqual(res_spaced_a, '<a href="https://example.com">link</a>')
+        # Hex numeric entities preserved
+        self.assertEqual(sanitize_html("emoji &#x1F600; ok"), "emoji &#x1F600; ok")
+
+    def test_clean_html_for_tg_edge_cases(self):
+        from common.text_utils import clean_html_for_tg
+
+        self.assertEqual(
+            clean_html_for_tg("<tg-spoiler>hidden</tg-spoiler>"),
+            "<tg-spoiler>hidden</tg-spoiler>",
+        )
+        self.assertEqual(clean_html_for_tg("`*args, **kwargs`"), "<code>*args, **kwargs</code>")
+        cleaned_xss = clean_html_for_tg('<b onclick="alert(1)">bold</b> <a href="javascript:alert(1)">click</a>')
+        self.assertNotIn("onclick", cleaned_xss.lower())
+        self.assertNotIn("javascript:", cleaned_xss.lower())
+        self.assertEqual(cleaned_xss, "<b>bold</b> click")
+
+    def test_text_chunker_utf16_and_tag_boundaries(self):
+        from common.text_chunker import (
+            chunk_html_message,
+            count_tg_utf16_units,
+            safe_html_truncate,
+        )
+        from common.html_utils import balance_html_tags
+
+        # Astral emoji UTF-16 counting & chunking
+        emoji_html = "<b>" + ("🔥" * 40) + "</b>"
+        chunks = chunk_html_message(emoji_html, max_chars=30)
+        self.assertGreater(len(chunks), 1)
+        for ch in chunks:
+            self.assertLessEqual(count_tg_utf16_units(ch), 30)
+            self.assertEqual(ch, balance_html_tags(ch))
+            self.assertNotEqual(ch, "<b></b>")
+
+        # Long <a> tag + entities must never be sliced mid-tag/entity
+        long_link = '<a href="https://example.com/' + ("a" * 35) + '">click</a> &amp; ' + ("word " * 20)
+        link_chunks = chunk_html_message(long_link, max_chars=45)
+        for ch in link_chunks:
+            self.assertEqual(ch, balance_html_tags(ch))
+            self.assertNotIn("<a href=\"https://example.com/aaaa\n", ch)
+
+        # safe_html_truncate on small max_units and leading tag
+        self.assertEqual(safe_html_truncate("<b>hello world</b>", max_units=8), "<b>…</b>")
+        self.assertEqual(safe_html_truncate("<b>hello world</b>", max_units=9), "<b>h…</b>")
+        self.assertNotIn("<…", safe_html_truncate('<a href="https://very-long-url.example.com">x</a>', max_units=10))
+
+    def test_latex_forward_json_http_edge_cases(self):
+        import json
+        import httpx
+        from common.latex_utils import normalize_latex
+        from common.forward_utils import format_forwarded_quote
+        from common.json_utils import fast_json_dumps, fast_json_loads
+        from common.http_utils import is_retryable_error
+
+        self.assertEqual(normalize_latex(r"\sqrt[3]{8} + \frac{\frac{1}{2}}{3}"), "³√(8) + ((1)/(2))/(3)")
+        self.assertEqual(normalize_latex(r"C:\to\in\file.txt"), r"C:\to\in\file.txt")
+
+        # Two separate blockquotes must not trick outer blockquote detector
+        two_quotes = "<blockquote>A</blockquote>\n\n🟣 Пост №123\nтекст\n<blockquote>B</blockquote>"
+        wrapped = format_forwarded_quote(two_quotes, is_forward=True, expandable=False)
+        self.assertTrue(wrapped.startswith("<blockquote>"))
+        self.assertIn("<i>«A»</i>", wrapped)
+
+        # JSON utils: int dict keys + empty vs broken JSON
+        dumped = fast_json_dumps({1: "тест"})
+        self.assertEqual(fast_json_loads(dumped), {"1": "тест"})
+        self.assertIsNone(fast_json_loads(""))
+        with self.assertRaises(json.JSONDecodeError):
+            fast_json_loads("{broken")
+
+        # HTTP utils: HTTPStatusError with response=None must not raise AttributeError
+        req = httpx.Request("GET", "https://example.com")
+        err = httpx.HTTPStatusError("no resp", request=req, response=None)  # type: ignore[arg-type]
+        self.assertFalse(is_retryable_error(err))
+
+
 if __name__ == '__main__':
     unittest.main()

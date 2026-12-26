@@ -12,7 +12,7 @@ files = [
 ]
 
 for f in files:
-    path = os.path.join(r'.', f)
+    path = os.path.join(r'C:\Users\danat\Desktop\dvachbot', f)
     if os.path.exists(path):
         with open(path, 'r', encoding='utf-8') as file:
             content = file.read()

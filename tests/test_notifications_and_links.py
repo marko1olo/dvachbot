@@ -566,7 +566,7 @@ async def test_tg_board_reply_to_notification_and_thread_broadcast(isolated_test
     async with storage_lock:
         notify_post_num = max(messages_storage.keys())
 
-    from post_processor import NewPostProcessor, NewPostContext
+    from post_processor import NewPostContext
     from shared_state import board_data
     board_data[board_id] = b_data
 

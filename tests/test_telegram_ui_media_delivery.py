@@ -182,7 +182,7 @@ class TestMediaGroupPruningAndSequentialFallback(unittest.IsolatedAsyncioTestCas
             delivery_phase='full'
         )
         broadcaster = MessageBroadcaster(cfg)
-        res = await broadcaster.broadcast()
+        await broadcaster.broadcast()
 
         self.assertEqual(broadcaster.stats['success'], 1)
         self.assertEqual(broadcaster.stats['errors'], 0)
@@ -219,7 +219,7 @@ class TestMediaGroupPruningAndSequentialFallback(unittest.IsolatedAsyncioTestCas
             delivery_phase='full'
         )
         broadcaster = MessageBroadcaster(cfg)
-        res = await broadcaster.broadcast()
+        await broadcaster.broadcast()
 
         self.assertEqual(broadcaster.stats['success'], 1)
         self.assertEqual(broadcaster.stats['errors'], 0)
@@ -235,7 +235,6 @@ class TestWatchdogLoadSpikeProtection(unittest.TestCase):
         if stdout_age < LOG_STALE_SEC (i.e. child is actively writing logs during broadcast),
         the watchdog MUST NOT kill the process unless force_restart limit (12) is reached.
         """
-        HEALTH_FAIL_LIMIT = 4
         FORCE_FAIL_LIMIT = 12
         LOG_STALE_SEC = 120.0
 
@@ -261,7 +260,6 @@ class TestWatchdogLoadSpikeProtection(unittest.TestCase):
         When heartbeat is stale AND logs have gone silent (>= 120s),
         genuine deadlock is confirmed and should_restart becomes True.
         """
-        HEALTH_FAIL_LIMIT = 4
         FORCE_FAIL_LIMIT = 12
         LOG_STALE_SEC = 120.0
 

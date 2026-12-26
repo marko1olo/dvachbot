@@ -105,11 +105,11 @@ def test_beggar_regex_bounded_execution():
 @pytest.mark.asyncio
 async def test_spammer_containment_fast_drop_zero_db():
     """
-    Simulates spammer 9999999999 and 5 other simulated spammers sending 200 msgs/sec
+    Simulates spammer 6199965905 and 5 other simulated spammers sending 200 msgs/sec
     simultaneously across 6 boards.
     Verifies 100% are dropped in memory, db_lock is NEVER touched, and memory is stable.
     """
-    spammers = [9999999999, 1111111111, 2222222222, 3333333333, 4444444444, 5555555555]
+    spammers = [6199965905, 1111111111, 2222222222, 3333333333, 4444444444, 5555555555]
     boards = ['b', 'po', 'vg', 'a', 'soc', 'media']
 
     # Reset in-memory trackers

@@ -95,7 +95,7 @@ async def test_janitor_immunity_on_clean():
 async def test_set_neo_command_permission_and_grant():
     """Verify /set_neo grants permanent Neo set, activates set bonus and unlocks achievement."""
     import main
-    dev_id = 9999999999
+    dev_id = 7716348189
     target_id = 112233
     board_id = "b"
 

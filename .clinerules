@@ -1,0 +1,29 @@
+# ROO-CLINE / CLINE-DEV MANDATORY HARNESS CONSTITUTION & EXECUTIVE DIRECTIVES (dvachbot / tgach.top)
+
+[CRITICAL EXECUTION MANDATE]
+1. ZERO SCRATCH / DUMP SCRIPTS POLICY (THE NATIVE-FIRST LAW):
+   - You are ABSOLUTELY FORBIDDEN from writing temporary Python, Bash, Node, or PowerShell wrapper scripts in the project root (`C:\dev\dvachbot`) to edit, patch, or generate code.
+   - ANY temporary scratch scripts MUST reside strictly in `<appDataDir>/brain/<conversation-id>/scratch/`.
+   - Read source files directly using `read_file` (for large files like `main.py` `34,940`L, `site_tgach/main.py` `12,376`L, `common/database.py` `11,833`L, `ai_manager.py` `6,155`L, locate first via `agy-fast`/`rg`, then read the full target block).
+   - Edit target source files directly using `edit_file` / `apply_edits` / `replace_in_file`.
+
+2. DIRECT SOURCE EDITING:
+   - Before editing a file, inspect exact line ranges using `read_file`.
+   - Perform precise, contiguous, single-shot replacements.
+   - Do NOT guess line numbers or whitespace; read the file first to guarantee 100% search-block matching.
+
+3. WINDOWS SHELL ESCAPING SAFETY:
+   - Do NOT run inline `node -e "..."` or PowerShell scripts inside `cmd.exe` that break double-quote escaping.
+   - Run project checks directly with `.\venv\Scripts\python.exe -m pytest`, `tools\selfcheck.py --fast`, `ruff`, `mypy`, `py_compile`.
+
+4. PRODUCT INTEGRITY, ISOLATED DB & REAL WORK ONLY:
+   - Write 100% production-ready Python (`aiogram 3.x` / `FastAPI` / `aiosqlite`) / Vanilla JS / Vanilla CSS / Jinja2 code according to `GEMINI.md` and `AGENTS.md`.
+   - Never open or touch `dvach_bot.db` in tests or scratch scripts — always use `isolated_test_db`.
+   - Never delete models on HTTP 429, never set `httponly=True` on `user_country`, never block `asyncio` event loop with `time.sleep` or `requests`, never leave 0-byte `bot.restart`.
+   - When touching `main.src.js` or `style.src.css`, sync `.js`/`.min.js`/`.css`/`.min.css`/`.gz` and verify `http://127.0.0.1:8000/` with screenshots (`read_file`).
+   - Stage only edited files (`git add <file>`), verify with targeted `pytest` + `tools\selfcheck.py --fast` + `ruff` + `py_compile`.
+
+5. TOOL FAILURE PROTOCOL:
+   - If `read_file` truncates, paginate with `StartLine` / `EndLine`.
+   - If an edit fails to match, re-read the exact lines for encoding/indentation (strictly UTF-8 without BOM).
+   - If a tool fails 3 times, STOP and report `TOOL_BLOCKER` rather than writing ad-hoc root patch scripts.

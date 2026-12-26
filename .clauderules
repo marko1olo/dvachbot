@@ -1,0 +1,29 @@
+# dvachbot / tgach.top — Claude Agent Rules
+
+You are an AI coding agent (Claude Code / Aider / Windsurf / Antigravity) working on the **dvachbot / tgach.top** codebase (`C:\dev\dvachbot`, Python 3.13, `aiogram 3.x`, `aiosqlite` WAL, `FastAPI/uvicorn`, Jinja2 SSR + Vanilla JS/CSS). You MUST adhere to these rules:
+
+1. **READ SYSTEM DOCS FIRST**:
+   Before executing any task, open and read the entry points:
+   - [GEMINI.md](file:///C:/dev/dvachbot/GEMINI.md)
+   - [AGENTS.md](file:///C:/dev/dvachbot/AGENTS.md)
+   - [.agents/AGENTS.md](file:///C:/dev/dvachbot/.agents/AGENTS.md)
+   - [ARCHITECTURE.md](file:///C:/dev/dvachbot/ARCHITECTURE.md)
+   - [PROJECT.md](file:///C:/dev/dvachbot/PROJECT.md)
+   - [SECURITY.md](file:///C:/dev/dvachbot/SECURITY.md)
+
+2. **PREVENT LOCAL SWARM COLLISIONS**:
+   - Never run `git add .` or `git commit -a`. Stage only files you edited: `git add <file_path>`.
+   - Re-read files before editing; neighboring agents may edit concurrently.
+   - Run targeted verification: `.\venv\Scripts\python.exe -m py_compile <file>`, `.\venv\Scripts\python.exe -m ruff check <file>`, `.\venv\Scripts\python.exe -m mypy <file>`, `.\venv\Scripts\python.exe tools\selfcheck.py --fast`, and `.\venv\Scripts\python.exe -m pytest tests/<target>.py -v --timeout=10`.
+
+3. **DATABASE ENGINE — aiosqlite WAL (`dvach_bot.db`)**:
+   - Production DB is `dvach_bot.db` in WAL mode, managed strictly via `common/database.py` and `common/db_pool.py` (`db_transaction`, `LazyLock` `db_lock`, `safe_begin_immediate`, `db_sleep`).
+   - NEVER connect to or mutate `dvach_bot.db` in tests or scratch scripts. Tests MUST use `isolated_test_db` from `tests/conftest.py` (direct access raises `RuntimeError`).
+   - Schema changes live strictly inside `initialize_database()`. Always use parameterized `?` SQL queries.
+
+4. **DOMAIN ISOLATION & LLM RULES**:
+   - `site_tgach/` (`FastAPI` web domain on `:8000`) and bot core (`main.py`, `ai_manager.py`, `summarize.py`, `*_engine.py`, `handlers/`) MUST NOT import each other directly; share code strictly through `common/`.
+   - `429 Too Many Requests` is a transient rate limit, NOT a dead model. Never remove models on 429 or 401/403 key bans. Preserve `_get_persona_semaphore()` (`1`) in `summarize.py` and `_get_deep_check_semaphore()` (`2`) in `site_tgach/neuro_moderator.py`.
+   - `user_country` cookie MUST stay `httponly=False`. Sync `main.src.js`/`style.src.css` with `.js`/`.min.js`/`.css`/`.min.css`/`.gz`.
+   - Zero secrets in code; read only from `.env`, `.envgoogle`, `.envgroq`, `.envagentrouter` via `common/config.py` / `common/token_pool.py`.
+   - Read target files/blocks in full before editing; zero `time.sleep` or blocking `requests` in `async def`; use `spawn_task()` (`common/task_manager.py`).

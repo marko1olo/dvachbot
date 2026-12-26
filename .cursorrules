@@ -1,0 +1,35 @@
+# dvachbot / tgach.top — Cursor & Agent Rules
+
+You are an AI coding agent working on **dvachbot / tgach.top** (`C:\dev\dvachbot`). You MUST follow these rules to ensure stability, prevent merge conflicts in the local swarm, and match the architecture.
+
+---
+
+## 📖 MANDATORY INGESTION
+Before making any changes, you **MUST** read the modular documentation:
+* **Supreme Mandates:** [GEMINI.md](file:///C:/dev/dvachbot/GEMINI.md)
+* **Project Constitution & Map:** [AGENTS.md](file:///C:/dev/dvachbot/AGENTS.md)
+* **.agents Router:** [.agents/AGENTS.md](file:///C:/dev/dvachbot/.agents/AGENTS.md)
+* **Database Layer:** [.agents/DATABASE.md](file:///C:/dev/dvachbot/.agents/DATABASE.md)
+* **LLM Cascade & Moderation:** [.agents/LLM_CASCADE_AND_MODERATION.md](file:///C:/dev/dvachbot/.agents/LLM_CASCADE_AND_MODERATION.md)
+* **Economy & RTP:** [.agents/ECONOMY_AND_RTP.md](file:///C:/dev/dvachbot/.agents/ECONOMY_AND_RTP.md)
+* **CLI & Tests:** [.agents/COMMANDS_AND_TESTS.md](file:///C:/dev/dvachbot/.agents/COMMANDS_AND_TESTS.md)
+* **Security:** [SECURITY.md](file:///C:/dev/dvachbot/SECURITY.md)
+
+---
+
+## 🚨 CRITICAL LOCAL SWARM INSTRUCTIONS
+1. **NO `git add .`**: Stage files surgically: `git add path/to/file.py`.
+2. **RE-READ FILES BEFORE EDITING**: Check live disk state before modifying.
+3. **RUN TARGETED TESTS, SELFCHECK & LINTERS**: Run `.\venv\Scripts\python.exe -m py_compile <file>`, `.\venv\Scripts\python.exe -m ruff check <file>`, `.\venv\Scripts\python.exe -m mypy <file>`, `.\venv\Scripts\python.exe tools\selfcheck.py --fast`, and `.\venv\Scripts\python.exe -m pytest tests/<target>.py -v --timeout=10`. Never run all 438 test files for one local edit.
+4. **UTF-8 ONLY**: Write Russian text with UTF-8 file tools (`write_file` / `edit_file`). Never use PowerShell here-strings for Cyrillic.
+
+---
+
+## 🏗️ SYSTEM LOCKS
+* **Database (`dvach_bot.db`, aiosqlite WAL):** All multi-table writes must use `db_transaction` + `LazyLock` (`db_lock`, `WATCHDOG_TIMEOUT_SEC = 35.0`) from `common/db_pool.py`. Tests MUST use `isolated_test_db` (`tests/conftest.py`). Never write to `dvach_bot.db` from scripts or tests.
+* **Domain Boundary (`bot` vs `site_tgach/`):** Never import bot-core handlers/`Dispatcher`/`ai_manager.py` directly into `site_tgach/` or vice versa; share only via `common/`.
+* **God Files (`main.py` `34,940`L, `site_tgach/main.py` `12,376`L, `common/database.py` `11,833`L, `ai_manager.py` `6,155`L):** Search with `rg` / `agy-fast` first, read target block in full, edit surgically.
+* **LLM & Semaphore Lock:** `429` is transient rate-limit (do NOT delete models); keep `_get_persona_semaphore()` (`1`) in `summarize.py`, `_get_deep_check_semaphore()` (`2`) in `site_tgach/neuro_moderator.py`, and `vision.describe_image` / `neuro_moderator.run_deep_check` boundaries.
+* **Geo Cookie & Static Sync Lock:** `user_country` MUST remain `httponly=False`. Changes to `main.src.js`/`style.src.css` require syncing `.js`/`.min.js`/`.css`/`.min.css`/`.gz` and `http://127.0.0.1:8000/` visual proof.
+* **RTP/EV & Economy Lock:** Trash (`150 ₪`) & Gold (`500 ₪`) RTP `<= 85%` (`50%` burn), Whale Safe (`50000 * 1.5^n`) RTP `<= 65%` (`70%` burn), Auctions (`100%` burn), Wealth Tax (`100%` burn), `/raid_oligarch` (`70%` burn / `30%` proletarians), Wardrobe `/rob` deflect `min(0.75|0.85, tot_def * 0.005)`. Verify with `N >= 5000` Monte-Carlo tests.
+* **Asyncio Non-Blocking & Watchdog:** Zero `time.sleep` or sync `requests` in `async def`; use `spawn_task()`; never leave 0-byte `bot.restart`.

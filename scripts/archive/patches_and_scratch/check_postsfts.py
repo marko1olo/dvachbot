@@ -1,6 +1,6 @@
 import sqlite3
 import time
-conn = sqlite3.connect(r'dvach_bot.db')
+conn = sqlite3.connect(r'C:\Users\danat\Desktop\dvachbot\dvach_bot.db')
 cursor = conn.cursor()
 fid = 'BAACAgIAAxkBAAFvspNqasDODXYAAcEVMqrRy7U6fg_lNuoAAr-rAAK6SFBLQd6XoElHgXo9BA'
 

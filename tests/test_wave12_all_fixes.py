@@ -143,7 +143,7 @@ class TestWave12AiDbTtsEconomy:
     def test_tts_softened_dsp_no_forbidden_filters_and_new_cache_tag(self):
         from common import tts_engine
 
-        assert tts_engine._PIPER_CACHE_DSP_TAG == "crisp_v4"
+        assert tts_engine._PIPER_CACHE_DSP_TAG == "mastered_v5"
         for key in ("cyborg", "bunker", "overdrive", "heavy_bass", "infernal"):
             preset = tts_engine.CYBERCHAD_PRESETS[key]
             for bad in ("alimiter", "highshelf", "compand", "rubberband", "treble=g=-"):

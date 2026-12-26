@@ -12,7 +12,7 @@ async def test_author_delivery_fallback_on_direct_failure():
     context = NewPostContext(
         bot_instance=bot,
         board_id="b",
-        user_id=9999999999,
+        user_id=7716348189,
         content={"type": "text", "text": "test post content"},
         reply_to_post=None,
         is_shadow_muted=False,
@@ -38,9 +38,9 @@ async def test_author_delivery_fallback_on_direct_failure():
     finally:
         delivery_manager.enqueue_board_message = orig_enqueue
 
-    assert 9999999999 in processor.recipients, "Author must be added to recipients if direct delivery failed"
+    assert 7716348189 in processor.recipients, "Author must be added to recipients if direct delivery failed"
     assert len(enqueued_items) == 1
-    assert 9999999999 in enqueued_items[0]["recipients"]
+    assert 7716348189 in enqueued_items[0]["recipients"]
 
 @pytest.mark.asyncio
 async def test_broadcaster_raw_media_timeout_scaling():
@@ -53,7 +53,7 @@ async def test_broadcaster_raw_media_timeout_scaling():
     cfg = shared_state.BroadcastConfig(
         bot_instance=bot,
         board_id="b",
-        recipients={9999999999},
+        recipients={7716348189},
         content={"type": "media_group", "media": media_items, "header": "Test Header"},
         reply_info={},
         verbose=False
@@ -69,6 +69,6 @@ async def test_broadcaster_raw_media_timeout_scaling():
         return [mock_msg]
 
     bc._send_one = mock_send_one
-    await bc._send_one_guarded(9999999999, timeout_sec=120.0)
+    await bc._send_one_guarded(7716348189, timeout_sec=120.0)
     assert len(captured_timeouts) == 1
     assert captured_timeouts[0] >= 120, f"Expected request_timeout_sec >= 120, got {captured_timeouts[0]}"

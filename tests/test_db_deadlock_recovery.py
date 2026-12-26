@@ -195,7 +195,7 @@ async def test_concurrent_heavy_cleanup_and_rapid_create_posts():
             # Concurrently launch 10 rapid user posts
             async def make_post(idx):
                 p_num = await create_post(
-                    author_id=9999999999 + idx,
+                    author_id=7716348189 + idx,
                     board_id="b",
                     content={"text": f"Adversarial stress post {idx}"},
                     timestamp=time.time()
@@ -245,7 +245,7 @@ async def test_post_processor_retry_and_rescue():
     ctx = NewPostContext(
         bot_instance=mock_bot,
         board_id="b",
-        user_id=9999999999,
+        user_id=7716348189,
         content={"text": "Test retry post"},
         reply_to_post=None,
         is_shadow_muted=False,
@@ -256,7 +256,7 @@ async def test_post_processor_retry_and_rescue():
 
     with patch("post_processor.create_post", side_effect=mock_create_post_failing_twice), \
          patch("post_processor.update_post_content", AsyncMock()), \
-         patch("post_processor.send_message_to_users", AsyncMock(return_value=[(9999999999, [AsyncMock(message_id=123)])])), \
+         patch("post_processor.send_message_to_users", AsyncMock(return_value=[(7716348189, [AsyncMock(message_id=123)])])), \
          patch("post_processor.enqueue_board_message", AsyncMock()):
 
         result = await processor.execute()

@@ -8,12 +8,12 @@ from typing import Optional
 from PIL import Image
 
 sys.stdout.reconfigure(encoding='utf-8', errors='replace')
-sys.path.insert(0, r".")
+sys.path.insert(0, r"C:\Users\danat\Desktop\dvachbot")
 
 from media_utils import _download_image_with_proxy
 
-SAMPLE_DIR = r"sample_nsfw"
-GALLERY_FILE = r"nsfw_gallery.md"
+SAMPLE_DIR = r"C:\Users\danat\.gemini\antigravity\brain\bb9002fc-4860-4e2b-86f2-07f2a02f02fc\sample_nsfw"
+GALLERY_FILE = r"C:\Users\danat\.gemini\antigravity\brain\bb9002fc-4860-4e2b-86f2-07f2a02f02fc\nsfw_gallery.md"
 os.makedirs(SAMPLE_DIR, exist_ok=True)
 
 HEADERS = {

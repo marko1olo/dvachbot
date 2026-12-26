@@ -67,7 +67,7 @@ def test_kroleposter_batch_with_veteran_limits():
     With veteran tier (burst=12) and media bonus (+6 = 18),
     all 12 videos MUST pass without triggering burst flood!
     """
-    user_id = 9999999999
+    user_id = 400193164
     board_id = "sex"
     base_ts = time.time()
 
@@ -115,7 +115,7 @@ def test_mute_grace_period_prevents_compounding():
     When shadow mute is applied, in-flight messages within 4 seconds
     are recognized as in grace period, preventing exponential compounding.
     """
-    user_id = 9999999999
+    user_id = 400193164
     now = time.time()
 
     record_shadow_mute_applied(user_id, now_ts=now)

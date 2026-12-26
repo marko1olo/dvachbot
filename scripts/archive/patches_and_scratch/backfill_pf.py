@@ -1,7 +1,7 @@
 import sqlite3
 import time
 import json
-conn = sqlite3.connect(r'dvach_bot.db')
+conn = sqlite3.connect(r'C:\Users\danat\Desktop\dvachbot\dvach_bot.db')
 cursor = conn.cursor()
 
 cursor.execute('CREATE TABLE IF NOT EXISTS PostFiles (id INTEGER PRIMARY KEY AUTOINCREMENT, post_num INTEGER, file_type TEXT, original_file_id TEXT, thumbnail_file_id TEXT, original_url TEXT, thumbnail_url TEXT)')

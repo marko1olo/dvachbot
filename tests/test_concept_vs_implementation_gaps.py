@@ -213,7 +213,7 @@ async def test_anime_timeout_bounds_and_early_partial_delivery():
     with patch("main._run_bounded_anime_url_fetches", side_effect=tracked_fetch), \
          patch("main._run_bounded_anime_downloads", side_effect=mock_bounded_downloads), \
          patch("japanese_translator.record_served_image"):
-        collected = await main._collect_stacked_anime_downloads(fetchers, "sex", 9999999999, "command")
+        collected = await main._collect_stacked_anime_downloads(fetchers, "sex", 7414244332, "command")
     elapsed = time.monotonic() - t0
 
     assert len(collected) == 8

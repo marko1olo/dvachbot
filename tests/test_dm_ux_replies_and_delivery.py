@@ -51,7 +51,7 @@ async def test_cross_bot_wrong_file_id_singleflight_and_chunk_probe(tmp_path):
     banner_file.write_bytes(b"JPEG_BANNER_BYTES_123")
 
     bot = AsyncMock()
-    bot.id = 9999999999
+    bot.id = 8330160701
 
     call_log = []
     next_mid = 1000
@@ -80,7 +80,7 @@ async def test_cross_bot_wrong_file_id_singleflight_and_chunk_probe(tmp_path):
         "header": "Аноним №1",
     }
 
-    fake_cache = {"9999999999:shop_test_banner.jpg": old_fid, "7823520763:shop_test_banner.jpg": old_fid}
+    fake_cache = {"8330160701:shop_test_banner.jpg": old_fid, "7823520763:shop_test_banner.jpg": old_fid}
     fake_by_fname = {fname: old_fid}
     fake_board = {"thread": {"users": {"active": set(recipients), "banned": set()}, "user_settings": {}}}
 
@@ -115,9 +115,9 @@ async def test_cross_bot_wrong_file_id_singleflight_and_chunk_probe(tmp_path):
     assert len(old_fid_failures) == 1
     assert len(buf_uploads) == 1
     assert len(healed_deliveries) == 24
-    assert fake_cache["9999999999:shop_test_banner.jpg"] == new_fid
+    assert fake_cache["8330160701:shop_test_banner.jpg"] == new_fid
     assert fname not in fake_by_fname
-    reg_owner_mock.assert_any_call(new_fid, 9999999999)
+    reg_owner_mock.assert_any_call(new_fid, 8330160701)
     add_mirror_mock.assert_any_call(old_fid, "tg_bot_8330160701", new_fid)
 
 
@@ -134,7 +134,7 @@ async def test_prewarm_cross_bot_media_uses_existing_file_mirror():
     old_fid = "OLD_BOT_A_FID"
     mirror_fid = "MIRROR_BOT_B_FID"
     bot = AsyncMock()
-    bot.id = 9999999999
+    bot.id = 8330160701
     bot.send_photo = AsyncMock(return_value=_make_sent_msg(555, file_id=mirror_fid))
 
     content = {"type": "photo", "file_id": old_fid, "text": "Mirror test", "header": "Аноним"}
@@ -177,7 +177,7 @@ async def test_media_group_cross_bot_file_id_healed_without_losing_items():
     healed_1 = "ALBUM_NEW_1"
     healed_2 = "ALBUM_NEW_2"
     bot = AsyncMock()
-    bot.id = 9999999999
+    bot.id = 8330160701
 
     attempt_sources = []
 

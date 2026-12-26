@@ -3,7 +3,7 @@ import re
 import json
 from collections import defaultdict
 
-db_uri = 'file:dvach_bot.db?mode=ro'
+db_uri = 'file:c:/Users/danat/Desktop/dvachbot/dvach_bot.db?mode=ro'
 conn = sqlite3.connect(db_uri, uri=True)
 conn.row_factory = sqlite3.Row
 cursor = conn.cursor()
@@ -88,5 +88,5 @@ for author_id, user_complaints in complaints.items():
 
     report_md += "---\n\n"
 
-with open('draft_report.md', 'w', encoding='utf-8') as f:
+with open('c:/Users/danat/Desktop/dvachbot/draft_report.md', 'w', encoding='utf-8') as f:
     f.write(report_md)

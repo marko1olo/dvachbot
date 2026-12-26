@@ -124,7 +124,7 @@ async def test_transient_create_post_retry_success():
     Verifies jittered retry logic kicks in and resolves cleanly.
     """
     board_id = "b"
-    user_id = 9999999999
+    user_id = 7716348189
     call_attempts = [0]
 
     async def flaky_create_post(*args, **kwargs):

@@ -2,7 +2,7 @@ import sqlite3
 import re
 import json
 
-db_uri = 'file:dvach_bot.db?mode=ro'
+db_uri = 'file:c:/Users/danat/Desktop/dvachbot/dvach_bot.db?mode=ro'
 
 keywords = {
     'Bugs': [r'баг', r'лаг', r'ошибк', r'глюк', r'завис', r'не работает', r'не пришло', r'пропал', r'вылетел', r'сбросил', r'не засчитал'],
@@ -65,7 +65,7 @@ for cat in findings:
             mutes = []
         item['mutes'] = mutes
 
-with open('feedback_analysis.json', 'w', encoding='utf-8') as f:
+with open('c:/Users/danat/Desktop/dvachbot/feedback_analysis.json', 'w', encoding='utf-8') as f:
     json.dump(findings, f, ensure_ascii=False, indent=2)
 
 print("Analysis saved to feedback_analysis.json")

@@ -3,7 +3,7 @@ import os
 import re
 
 target_files = ['post_helpers.py', 'bot_helpers.py', 'ai_manager.py', 'stats_manager.py']
-repo_dir = r"."
+repo_dir = r"C:\Users\danat\Desktop\dvachbot"
 
 def get_funcs(filepath):
     try:

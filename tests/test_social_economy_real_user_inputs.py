@@ -217,7 +217,7 @@ class TestRobTinfoilAndDualNotifications:
         3. Robber receives PM explaining the mishap.
         4. Zero raw Telegram user IDs leaked.
         """
-        robber_id = 9999999999
+        robber_id = 7547199874
         victim_id = 9063021869
 
         mock_msg = MagicMock()

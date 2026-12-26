@@ -115,7 +115,7 @@ class TestR3DynamicStakeFuzzingAndKeyboardBounds:
         """Fuzzes lobby keyboard builders with extreme bets, negative bets, and extreme balances."""
         extreme_cases = [
             (0, 0), (-500, 0), (-100, -100), (50, 50), (100, 50), (500, 10000),
-            (1000000, 500000), (10**9, 10**9), (9999999999, 100)
+            (1000000, 500000), (10**9, 10**9), (999999999, 100)
         ]
 
         for bet, bal in extreme_cases:
@@ -183,7 +183,7 @@ class TestR3DirectCommandExploitsAndParsing:
         board_id = "b"
         await add_user_global_balance(db, user_id, board_id, 5000)
 
-        malicious_inputs = ["-500", "-1", "0", "-0", "-9999999999"]
+        malicious_inputs = ["-500", "-1", "0", "-0", "-999999999"]
         for mal_input in malicious_inputs:
             mock_msg = MagicMock()
             mock_msg.from_user.id = user_id

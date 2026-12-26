@@ -35,14 +35,14 @@ from bank_engine import (
 from common.database import get_user_global_balance, add_user_global_balance, deduct_user_global_balance
 
 
-TOP_POSTER_USER_ID = 9999999999
+TOP_POSTER_USER_ID = 5264555563
 TOP_POSTER_RAW_BALANCE_B = 8360232.399999999
 TOP_POSTER_RAW_BALANCE_SEX = 223624.0
 MICROLOAN_DEBT = 268438
 
 
 async def _seed_top_poster(db, multi_board: bool = False):
-    """Сеет в изолированную тестовую БД точное состояние пользователя 9999999999."""
+    """Сеет в изолированную тестовую БД точное состояние пользователя 5264555563."""
     active_items = {
         "work_cooldowns": {
             "last_microloan": 1793209664,

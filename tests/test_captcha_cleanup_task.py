@@ -5,7 +5,7 @@ import time
 import sys
 import os
 
-sys.modules['bjoern'] = MagicMock()
+# bjoern mocked locally around import below so sys.modules stays clean
 
 os.environ["SECRET_KEY"] = "test"
 os.environ["BOT_TOKEN"] = "test"
@@ -15,7 +15,8 @@ os.environ["DB_PASS"] = "test"
 os.environ["DB_HOST"] = "test"
 os.environ["DB_NAME"] = "test"
 
-import Dubsite_tgach.main as main
+with patch.dict('sys.modules', {'bjoern': MagicMock()}):
+    import site_tgach.main as main
 
 class TestCaptchaCleanupTask(unittest.IsolatedAsyncioTestCase):
     async def test_captcha_cleanup_task(self):
@@ -38,7 +39,7 @@ class TestCaptchaCleanupTask(unittest.IsolatedAsyncioTestCase):
     async def test_captcha_cleanup_task_exception(self):
         main.CAPTCHA_SESSIONS.clear()
 
-        with patch('asyncio.sleep') as mock_sleep, patch('time.time') as mock_time, patch('Dubsite_tgach.main.logger.error') as mock_log_error:
+        with patch('asyncio.sleep') as mock_sleep, patch('time.time') as mock_time, patch.object(main.logger, 'error') as mock_log_error:
             mock_sleep.side_effect = [None, asyncio.CancelledError()]
             mock_time.side_effect = Exception("Test Error")
 

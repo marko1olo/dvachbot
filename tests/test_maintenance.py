@@ -25,7 +25,7 @@ class TestMaintenance(unittest.TestCase):
     @patch('maintenance.sqlite3.connect')
     def test_run_maintenance_success(self, mock_connect, mock_print, mock_exists):
         """Test happy path: DB file exists, maintenance runs successfully."""
-        mock_exists.return_value = True
+        mock_exists.side_effect = lambda p: p == DB_NAME
 
         mock_con = MagicMock()
         mock_connect.return_value = mock_con
@@ -33,7 +33,7 @@ class TestMaintenance(unittest.TestCase):
 
         run_maintenance()
 
-        mock_exists.assert_called_once_with(DB_NAME)
+        mock_exists.assert_any_call(DB_NAME)
         mock_connect.assert_called_once_with(DB_NAME, timeout=15.0)
 
         # Check that both VACUUM and ANALYZE are called
@@ -50,14 +50,14 @@ class TestMaintenance(unittest.TestCase):
     @patch('maintenance.sqlite3.connect')
     def test_run_maintenance_exception(self, mock_connect, mock_print, mock_exists):
         """Test error condition: An exception is raised during maintenance."""
-        mock_exists.return_value = True
+        mock_exists.side_effect = lambda p: p == DB_NAME
 
         error_msg = "Test Database Error"
         mock_connect.side_effect = Exception(error_msg)
 
         run_maintenance()
 
-        mock_exists.assert_called_once_with(DB_NAME)
+        mock_exists.assert_any_call(DB_NAME)
         mock_connect.assert_called_once_with(DB_NAME, timeout=15.0)
 
         # Verify that the critical error message is printed
@@ -91,9 +91,13 @@ class TestMaintenance(unittest.TestCase):
         mock_cur = MagicMock()
         mock_con.cursor.return_value = mock_cur
         mock_cur.fetchone.return_value = (500000,)
+        mock_cur.rowcount = 1
 
         clean_old_postcopies(mock_con, retention_days=3)
-        mock_cur.execute.assert_any_call("DELETE FROM PostCopies WHERE post_num < ?", (500000,))
+        mock_cur.execute.assert_any_call(
+            "DELETE FROM PostCopies WHERE rowid IN (SELECT rowid FROM PostCopies WHERE post_num < ? LIMIT ?)",
+            (500000, 2000),
+        )
         mock_con.commit.assert_called_once()
 
 if __name__ == '__main__':

@@ -12,7 +12,6 @@ import shared_state
 import archive_manager
 from invite_image_generator import _decode_and_verify_image
 import site_tgach.main as site_main
-import Dubsite_tgach.main as dub_site_main
 
 
 @pytest.mark.asyncio
@@ -107,15 +106,11 @@ def test_archive_manager_shared_state_binding():
 
 
 def test_ssl_contexts_non_blocking():
-    """Verify site_tgach and Dubsite_tgach use non-blocking _NO_VERIFY_SSL context."""
+    """Verify site_tgach uses non-blocking _NO_VERIFY_SSL context."""
     import ssl
     assert isinstance(site_main._NO_VERIFY_SSL, ssl.SSLContext)
     assert site_main._NO_VERIFY_SSL.check_hostname is False
     assert site_main._NO_VERIFY_SSL.verify_mode == ssl.CERT_NONE
-
-    assert isinstance(dub_site_main._NO_VERIFY_SSL, ssl.SSLContext)
-    assert dub_site_main._NO_VERIFY_SSL.check_hostname is False
-    assert dub_site_main._NO_VERIFY_SSL.verify_mode == ssl.CERT_NONE
 
 
 def test_pillow_decode_and_verify_helper():

@@ -90,3 +90,15 @@ async def test_sentiment_moderation_forensics(isolated_test_db):
     assert "ФОРЕНЗИК-ОТЧЕТ" in text_report
     assert "Киберчед" in text_report
     assert "База" in text_report
+
+    # Add two more robbery fines so robbery_fines_count (3) != false_report_arrests (1)
+    for idx in range(2):
+        await db.execute(
+            "INSERT INTO UserTransactions (user_id, amount, category, description, timestamp) VALUES (?, ?, ?, ?, ?)",
+            (555 + idx, -250.0, "rob", "Попытка ограбить Киберчеда (штраф за наглость)", int(now_ts - 900 - idx))
+        )
+    await db.commit()
+
+    text_report_2 = generate_forensics_report_text(db_path=db_uri, days=7)
+    assert "Арестов за ложные доносы: <code>1</code>" in text_report_2
+    assert "Штрафов за наглый грабеж: <code>3</code> шт (<code>1,000.0 ₪</code>)" in text_report_2

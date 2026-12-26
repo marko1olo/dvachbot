@@ -1,4 +1,4 @@
-path = r'site_tgach\static\css\style.css'
+path = r'C:\Users\danat\Desktop\dvachbot\site_tgach\static\css\style.css'
 with open(path, 'rb') as f:
     content = f.read()
     

@@ -507,7 +507,7 @@ class TestCyberchadMoodFlavors:
     def test_select_cyberchad_mood_override(self):
         m = select_cyberchad_mood(board_id="b", mood_override="bored_alpha")
         assert m["id"] == "bored_alpha"
-        assert m["title"] == "Усталое пресыщение"
+        assert m["title"] == "Усталый альфач"
 
     def test_select_cyberchad_mood_context_bias(self):
         # Test whining text triggers cold_scalpel or bored_alpha
@@ -539,7 +539,7 @@ class TestCyberchadMoodFlavors:
 
         # Verify Block 0 with mood is injected (Wave 11: scrubbed old 'ТОКСИЧНЫЙ' label)
         assert "=== [БЛОК 0: ТВОЁ ТЕКУЩЕЕ НАСТРОЕНИЕ (ЭМОЦИОНАЛЬНЫЙ ФОКУС):" in context
-        assert "ХОЛОДНЫЙ НИГИЛИЗМ" in context
+        assert "ЦИНИЧНЫЙ НИГИЛИСТ" in context
         # Verify subsequent blocks 1-5 remain intact
         assert "=== [БЛОК 1: ЦЕЛЕВОЕ СООБЩЕНИЕ ДЛЯ ОТВЕТА (ЦЕЛЬ)] ===" in context
         assert "какой смысл в этом чате" in context

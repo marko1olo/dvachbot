@@ -1,0 +1,62 @@
+# .geminiignore — исключает тяжёлые бинари, БД, бэкапы и логи из индексации Antigravity / Gemini (dvachbot)
+
+# --- Виртуальное окружение и кэши ---
+venv/
+**/__pycache__/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+
+# --- SQLite базы данных, WAL/SHM и дампы ---
+*.db
+*.db-*
+*.db.*
+*.sqlite
+*.sqlite3
+*.sql
+*.dump
+*.backup
+*.bak
+*.bak2
+*.bak_*
+*.before_merge
+
+# --- Архивы, сжатые ассеты и бэкапы ---
+*.rar
+*.zip
+*.zip.*
+*.tar.gz
+*.7z
+*.gz
+TGACH_Backup_*
+_archive/
+_logs/
+_reports/
+logs/
+backups/
+
+# --- Медиа, превью, сессии, логи ---
+last_100_lol_pics/
+data/thumbnails/
+data/invite_cards/
+sessions/
+*.session
+*.session-journal
+*.log
+*.log.*
+*.mp3
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.mmdb
+
+# --- Шумовые артефакты прошлых воркеров в .agents ---
+.agents/auditor_*/
+.agents/audit_worker_*/
+.agents/challenger_*/
+.agents/worker_*/
+.agents/explorer_*/
+.mem_subagent_*.json
+.mem_global_recon_dossier.json
+audit_mypy.txt

@@ -9,7 +9,6 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 from site_tgach.main import format_post_text as format_post_text_site
-from Dubsite_tgach.main import format_post_text as format_post_text_dubsite
 
 class TestChallengerM1DeepStress(unittest.TestCase):
 
@@ -23,15 +22,12 @@ class TestChallengerM1DeepStress(unittest.TestCase):
         ]
         for url in test_cases:
             res_site = format_post_text_site(f"Link: {url}")
-            res_dub = format_post_text_dubsite(f"Link: {url}")
 
             # HTML escaped expected URL
             escaped_url = html.escape(url)
 
             # Check site_tgach
             self.assertIn(f'href="{escaped_url}"', res_site, f"Site href mismatch for {url}: {res_site}")
-            # Check Dubsite_tgach
-            self.assertIn(f'href="{escaped_url}"', res_dub, f"Dubsite href mismatch for {url}: {res_dub}")
 
     def test_02_corrupted_trailing_quotes_entities_and_text(self):
         """Test corrupted URL trailing quotes, HTML entities, and Cyrillic text"""
@@ -44,11 +40,9 @@ class TestChallengerM1DeepStress(unittest.TestCase):
         ]
         for raw, expected_href, expected_suffix_end in test_cases:
             res_site = format_post_text_site(raw)
-            res_dub = format_post_text_dubsite(raw)
 
             # Assert clean href
             self.assertIn(f'href="{expected_href}"', res_site, f"Site failed clean href for {raw}: {res_site}")
-            self.assertIn(f'href="{expected_href}"', res_dub, f"Dubsite failed clean href for {raw}: {res_dub}")
 
             # Assert href does not contain trailing entity / quote leakage
             href_match = re.search(r'href="(https://[^"]+)"', res_site)

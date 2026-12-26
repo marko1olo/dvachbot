@@ -32,8 +32,8 @@ class TestNotifyAdmins(unittest.IsolatedAsyncioTestCase):
             asyncio.set_event_loop(loop)
 
         # Now import the module
-        import Dubsite_tgach.main
-        cls.main_module = Dubsite_tgach.main
+        import site_tgach.main
+        cls.main_module = site_tgach.main
 
         # We must add the exception types because they are not imported in main.py
         from aiogram.exceptions import TelegramRetryAfter, TelegramForbiddenError
@@ -41,7 +41,7 @@ class TestNotifyAdmins(unittest.IsolatedAsyncioTestCase):
         cls.main_module.TelegramForbiddenError = TelegramForbiddenError
 
         # Mock ADMIN_IDS specifically for this test
-        cls.original_admin_ids = getattr(Dubsite_tgach.main, 'ADMIN_IDS', [])
+        cls.original_admin_ids = getattr(site_tgach.main, 'ADMIN_IDS', [])
         cls.main_module.ADMIN_IDS = [1, 2, 3]
 
     @classmethod

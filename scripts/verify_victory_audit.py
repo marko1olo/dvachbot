@@ -143,21 +143,21 @@ def check_db_data_and_forensics():
     act_cursed = cur.fetchone()[0]
     print(f"Active shadowbans in Users: media={act_media}, sticker={act_sticker}, gif={act_gif}, cursed_until={act_cursed}")
 
-    # 3. User 9999999999 lootbox & stats audit
-    print("\n--- User 9999999999 Audit ---")
-    cur.execute("SELECT user_id, board_id, balance, posts_count, active_items FROM Users WHERE user_id = 9999999999")
+    # 3. User 8858659148 lootbox & stats audit
+    print("\n--- User 8858659148 Audit ---")
+    cur.execute("SELECT user_id, board_id, balance, posts_count, active_items FROM Users WHERE user_id = 8858659148")
     user_rows = cur.fetchall()
-    print(f"Rows for 9999999999: {len(user_rows)}")
+    print(f"Rows for 8858659148: {len(user_rows)}")
     for r in user_rows:
         print(f"  board={r[1]}, balance={r[2]}, posts={r[3]}, items={r[4][:100] if r[4] else None}")
 
-    cur.execute("SELECT COUNT(*), SUM(amount) FROM UserTransactions WHERE user_id = 9999999999 AND category = 'lootbox'")
+    cur.execute("SELECT COUNT(*), SUM(amount) FROM UserTransactions WHERE user_id = 8858659148 AND category = 'lootbox'")
     lb_tx = cur.fetchone()
-    print(f"  User 9999999999 lootbox transactions: count={lb_tx[0]}, sum={lb_tx[1]}")
+    print(f"  User 8858659148 lootbox transactions: count={lb_tx[0]}, sum={lb_tx[1]}")
 
-    cur.execute("SELECT id, amount, category, description, timestamp FROM UserTransactions WHERE user_id = 9999999999 ORDER BY timestamp DESC LIMIT 5")
+    cur.execute("SELECT id, amount, category, description, timestamp FROM UserTransactions WHERE user_id = 8858659148 ORDER BY timestamp DESC LIMIT 5")
     recent_tx = cur.fetchall()
-    print(f"  Recent transactions for 9999999999: {recent_tx}")
+    print(f"  Recent transactions for 8858659148: {recent_tx}")
 
     # 4. Macroeconomy: 48h balance, Abu Yacht Fund, BankDeposits
     print("\n--- Macroeconomy 48h Audit ---")

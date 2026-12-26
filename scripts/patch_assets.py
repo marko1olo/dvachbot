@@ -4,7 +4,7 @@ import sys
 
 sys.stdout.reconfigure(encoding='utf-8')
 
-json_path = r"data\text_assets.json"
+json_path = r"C:\Users\danat\Desktop\dvachbot\data\text_assets.json"
 backup_path = json_path + ".bak3"
 
 # Create a backup first

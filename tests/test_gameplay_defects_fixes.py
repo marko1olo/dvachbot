@@ -92,7 +92,7 @@ async def test_bank_deposit_limit_expanded_to_100(isolated_test_db):
     """Verify bank deposit limit is expanded from 15 to 100, letting users with 54 deposits open more."""
     db = isolated_test_db
     from bank_engine import create_bank_deposit
-    uid = 9999999999  # Nikolay Romanov
+    uid = 5264555563  # Nikolay Romanov
     await db.execute("INSERT INTO Users (user_id, board_id, balance) VALUES (?, 'b', 10000000)", (uid,))
     await db.commit()
 

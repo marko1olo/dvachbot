@@ -71,11 +71,25 @@ def _make_mock_bot(bot_id: int, username: str = "testbot"):
 
 @pytest.fixture(autouse=True)
 def clean_archive_state():
+    saved_arch = archive_manager.ARCHIVE_CHANNEL_ID
+    saved_mirrors = list(archive_manager.MIRROR_CHANNELS)
+    saved_shared_arch = shared_state.ARCHIVE_CHANNEL_ID
+    saved_shared_mirrors = list(shared_state.MIRROR_CHANNELS)
+    saved_last_arch = archive_manager._LAST_SYNCED_ARCHIVE_CHANNEL_ID
+    saved_last_mirrors = archive_manager._LAST_SYNCED_MIRROR_CHANNELS
     _BOT_INACCESSIBLE_CHANNELS.clear()
     _INACCESSIBLE_CHANNELS.clear()
+    archive_manager._LAST_CHANNEL_ERRORS.clear()
     yield
     _BOT_INACCESSIBLE_CHANNELS.clear()
     _INACCESSIBLE_CHANNELS.clear()
+    archive_manager._LAST_CHANNEL_ERRORS.clear()
+    archive_manager.ARCHIVE_CHANNEL_ID = saved_arch
+    archive_manager.MIRROR_CHANNELS = saved_mirrors
+    shared_state.ARCHIVE_CHANNEL_ID = saved_shared_arch
+    shared_state.MIRROR_CHANNELS[:] = saved_shared_mirrors
+    archive_manager._LAST_SYNCED_ARCHIVE_CHANNEL_ID = saved_last_arch
+    archive_manager._LAST_SYNCED_MIRROR_CHANNELS = saved_last_mirrors
 
 
 # =========================================================================
@@ -687,3 +701,324 @@ async def test_money_drop_retry_after_resilience(isolated_test_db):
     await main._update_all_drop_messages(mock_bot, drop_id, "New text")
     assert mock_bot.edit_message_caption.call_count == 2
 
+
+# =========================================================================
+# 6. 4-Tier Archive Cluster, Failover Promotion, Dead Suppression & Unified Deletion
+# =========================================================================
+
+@pytest.mark.asyncio
+async def test_seed_four_tier_archive_roles_and_dead_suppression(isolated_test_db):
+    """
+    Seeding 4 roles (1 public_open + 1 private_storage + 2 standby_private) populates
+    ArchiveChannels, updates SystemSettings + runtime accessors, and suppresses known dead channels.
+    """
+    from common.config import DEAD_ARCHIVE_CHANNEL_IDS, STORAGE_CHANNELS
+    from common.database import (
+        get_active_archive_channels,
+        get_system_setting,
+        list_archive_channels,
+        seed_archive_channels_from_config,
+    )
+
+    seed_cfg = {
+        "public_open": -1009001,
+        "private_storage": -1009002,
+        "standby_private": [-1009003, -1009004],
+        "dead_channels": sorted(DEAD_ARCHIVE_CHANNEL_IDS),
+    }
+    res = await seed_archive_channels_from_config(db=isolated_test_db, seed_config=seed_cfg)
+    assert res["seeded"] == 4
+    assert res["banned_seeded"] == len(DEAD_ARCHIVE_CHANNEL_IDS)
+
+    active = await get_active_archive_channels(db=isolated_test_db)
+    assert [c["channel_id"] for c in active] == [-1009001, -1009002, -1009003, -1009004]
+    assert [c["role"] for c in active] == [
+        "public_open",
+        "private_storage",
+        "standby_private",
+        "standby_private",
+    ]
+
+    banned = await list_archive_channels(status="banned", db=isolated_test_db)
+    assert {c["channel_id"] for c in banned} == set(DEAD_ARCHIVE_CHANNEL_IDS)
+
+    orig_ru = STORAGE_CHANNELS.get("ru")
+    try:
+        runtime = await archive_manager.sync_runtime_archive_targets(db=isolated_test_db)
+        assert runtime["public_open"] == -1009001
+        assert runtime["private_storage"] == -1009002
+        assert runtime["standby_private"] == [-1009003, -1009004]
+        assert archive_manager.ARCHIVE_CHANNEL_ID == -1009001
+        assert shared_state.ARCHIVE_CHANNEL_ID == -1009001
+        assert STORAGE_CHANNELS["ru"] == -1009002
+        assert await get_system_setting("active_public_archive_channel_id") == "-1009001"
+        assert await get_system_setting("active_private_storage_channel_id") == "-1009002"
+        assert json.loads(await get_system_setting("active_standby_archive_channels")) == [-1009003, -1009004]
+    finally:
+        STORAGE_CHANNELS["ru"] = orig_ru
+
+
+@pytest.mark.asyncio
+async def test_public_channel_ban_triggers_standby_failover_and_admin_alert(isolated_test_db):
+    """
+    When public_open fails across all bots with Forbidden/kicked:
+      - Dead channel is marked 'banned' and never retried on subsequent posts.
+      - Healthiest standby_private is automatically promoted to public_open (never private_storage).
+      - Runtime targets and SystemSettings are updated.
+      - ADMIN_IDS receive an actionable failover notification.
+    """
+    from common.config import STORAGE_CHANNELS
+    from common.database import (
+        get_archive_channel,
+        get_system_setting,
+        seed_archive_channels_from_config,
+    )
+
+    db = isolated_test_db
+    ch_pub = -1008101
+    ch_stor = -1008102
+    ch_sb1 = -1008103
+    ch_sb2 = -1008104
+
+    await seed_archive_channels_from_config(
+        db=db,
+        seed_config={
+            "public_open": ch_pub,
+            "private_storage": ch_stor,
+            "standby_private": [ch_sb1, ch_sb2],
+            "dead_channels": [],
+        },
+    )
+    orig_ru = STORAGE_CHANNELS.get("ru")
+    try:
+        await archive_manager.sync_runtime_archive_targets(db=db)
+
+        bot1 = _make_mock_bot(1)
+        bot2 = _make_mock_bot(2)
+        sent_by_channel: dict[int, int] = {}
+
+        async def _send_side_effect(chat_id, *args, **kwargs):
+            if chat_id == ch_pub:
+                raise TelegramForbiddenError(method=MagicMock(), message="Forbidden: bot was kicked from the channel chat")
+            sent_by_channel[chat_id] = sent_by_channel.get(chat_id, 0) + 1
+            return _make_mock_message(message_id=5000 + abs(chat_id) % 1000)
+
+        bot1.send_message.side_effect = _send_side_effect
+        bot2.send_message.side_effect = _send_side_effect
+
+        await db.execute(
+            "INSERT INTO Posts (post_num, board_id, author_id, content, timestamp) VALUES (9501, 'b', 10, '{}', ?)",
+            (time.time(),),
+        )
+        await db.execute(
+            "INSERT INTO Posts (post_num, board_id, author_id, content, timestamp) VALUES (9502, 'b', 10, '{}', ?)",
+            (time.time(),),
+        )
+
+        with patch.object(shared_state, "GLOBAL_BOTS", {"b": bot1, "test": bot2}), \
+             patch.object(archive_manager, "GLOBAL_BOTS", {"b": bot1, "test": bot2}), \
+             patch.object(archive_manager, "ADMIN_IDS", {999001}):
+
+            # Post 1: ch_pub is banned across both bots -> failover promotes ch_sb1
+            await _forward_post_to_realtime_archive(bot1, "b", 9501, {"type": "text", "text": "Post 1"}, False)
+
+            dead_row = await get_archive_channel(ch_pub, db=db)
+            assert dead_row is not None and dead_row["status"] == "banned"
+            assert ch_pub in _INACCESSIBLE_CHANNELS
+
+            promoted_row = await get_archive_channel(ch_sb1, db=db)
+            assert promoted_row is not None and promoted_row["role"] == "public_open"
+            assert promoted_row["status"] == "active"
+
+            stor_row = await get_archive_channel(ch_stor, db=db)
+            assert stor_row is not None and stor_row["role"] == "private_storage"
+
+            assert archive_manager.ARCHIVE_CHANNEL_ID == ch_sb1
+            assert shared_state.ARCHIVE_CHANNEL_ID == ch_sb1
+            assert await get_system_setting("active_public_archive_channel_id") == str(ch_sb1)
+            assert json.loads(await get_system_setting("active_standby_archive_channels")) == [ch_sb2]
+
+            # Admin received alert mentioning dead channel, promoted channel, and remaining standby count (1/2)
+            assert sent_by_channel.get(999001, 0) == 1
+            admin_alert_calls = [
+                c for c in bot1.send_message.call_args_list + bot2.send_message.call_args_list
+                if (c.args[0] if c.args else c.kwargs.get("chat_id")) == 999001
+            ]
+            alert_text = admin_alert_calls[0].args[1]
+            assert str(ch_pub) in alert_text
+            assert str(ch_sb1) in alert_text
+            assert "1/2" in alert_text
+
+            # Simulate restart by clearing in-memory caches; DB banned state must still suppress retries!
+            _INACCESSIBLE_CHANNELS.clear()
+            _BOT_INACCESSIBLE_CHANNELS.clear()
+            bot1.send_message.reset_mock()
+            bot2.send_message.reset_mock()
+
+            # Post 2: ch_pub MUST NOT be called at all
+            await _forward_post_to_realtime_archive(bot1, "b", 9502, {"type": "text", "text": "Post 2"}, False)
+
+            called_chats = {
+                (c.args[0] if c.args else c.kwargs.get("chat_id"))
+                for c in bot1.send_message.call_args_list + bot2.send_message.call_args_list
+            }
+            assert ch_pub not in called_chats
+            assert {ch_sb1, ch_stor, ch_sb2}.issubset(called_chats)
+    finally:
+        STORAGE_CHANNELS["ru"] = orig_ru
+
+
+@pytest.mark.asyncio
+async def test_consecutive_failure_threshold_and_success_reset(isolated_test_db):
+    """Consecutive errors below threshold do not ban; success resets counter; reaching threshold bans & promotes."""
+    from common.database import (
+        get_archive_channel,
+        record_archive_channel_failure,
+        record_archive_channel_success,
+        seed_archive_channels_from_config,
+    )
+
+    db = isolated_test_db
+    await seed_archive_channels_from_config(
+        db=db,
+        seed_config={
+            "public_open": -1007101,
+            "private_storage": -1007102,
+            "standby_private": [-1007103, -1007104],
+            "dead_channels": [],
+        },
+    )
+
+    r1 = await record_archive_channel_failure(-1007101, "Forbidden 1", all_bots_inaccessible=False, failure_threshold=3, db=db)
+    assert r1["banned"] is False
+    assert r1["consecutive_failures"] == 1
+
+    await record_archive_channel_success(-1007101, db=db)
+    ch = await get_archive_channel(-1007101, db=db)
+    assert ch["consecutive_failures"] == 0
+
+    for idx in range(2):
+        r = await record_archive_channel_failure(-1007101, f"Err {idx}", all_bots_inaccessible=False, failure_threshold=3, db=db)
+        assert r["banned"] is False
+    r3 = await record_archive_channel_failure(-1007101, "Err 3", all_bots_inaccessible=False, failure_threshold=3, db=db)
+    assert r3["banned"] is True
+    assert r3["failover"]["promoted"] is True
+    assert r3["failover"]["new_public_channel_id"] == -1007103
+
+
+@pytest.mark.asyncio
+async def test_post_special_num_failover_delivers_to_promoted_channel(isolated_test_db):
+    """If public_open dies during post_special_num_to_channel, standby_private is promoted and receives the post."""
+    from common.database import get_archive_channel, seed_archive_channels_from_config
+
+    db = isolated_test_db
+    ch_pub = -1006101
+    ch_sb1 = -1006103
+    await seed_archive_channels_from_config(
+        db=db,
+        seed_config={"public_open": ch_pub, "private_storage": -1006102, "standby_private": [ch_sb1], "dead_channels": []},
+    )
+    await archive_manager.sync_runtime_archive_targets(db=db)
+    await db.execute("INSERT INTO Posts (post_num, board_id, author_id, content, timestamp) VALUES (8888, 'b', 42, '{}', ?)", (time.time(),))
+
+    bot = _make_mock_bot(1)
+
+    async def _send_msg(chat_id, *args, **kwargs):
+        if chat_id == ch_pub:
+            raise TelegramForbiddenError(method=MagicMock(), message="Forbidden: bot was kicked")
+        return _make_mock_message(message_id=4444)
+
+    bot.send_message.side_effect = _send_msg
+
+    with patch.object(shared_state, "GLOBAL_BOTS", {"b": bot}), \
+         patch.object(archive_manager, "GLOBAL_BOTS", {"b": bot}), \
+         patch.object(archive_manager, "ADMIN_IDS", set()):
+        await post_special_num_to_channel({"b": bot}, "b", 8888, 4, {"type": "text", "text": "Quad!"}, 42)
+
+    assert (await get_archive_channel(ch_pub, db=db))["status"] == "banned"
+    assert (await get_archive_channel(ch_sb1, db=db))["role"] == "public_open"
+    async with db.execute("SELECT channel_id, message_id FROM ChannelCopies WHERE post_num = 8888") as cur:
+        rows = await cur.fetchall()
+        assert (ch_sb1, 4444) in rows
+
+
+@pytest.mark.asyncio
+async def test_unified_deletion_and_admin_archive_commands(isolated_test_db):
+    """
+    Verifies:
+      1. Posting mirrors to all 4 channels and records 4 ChannelCopies rows.
+      2. delete_post_from_all_channels deletes from all 4 channels in 1 call.
+      3. admin_manager.cmd_sdel removes PM + all ChannelCopies.
+      4. admin_manager /archive add / promote / status commands work end-to-end.
+    """
+    import admin_manager
+    from common.database import get_archive_channel, seed_archive_channels_from_config
+
+    db = isolated_test_db
+    ch_pub, ch_stor, ch_sb1, ch_sb2 = -1005101, -1005102, -1005103, -1005104
+    await seed_archive_channels_from_config(
+        db=db,
+        seed_config={"public_open": ch_pub, "private_storage": ch_stor, "standby_private": [ch_sb1, ch_sb2], "dead_channels": []},
+    )
+    await archive_manager.sync_runtime_archive_targets(db=db)
+
+    bot = _make_mock_bot(1)
+    bot.delete_message = AsyncMock(return_value=True)
+    msg_counter = {"n": 100}
+
+    async def _send(chat_id, *args, **kwargs):
+        msg_counter["n"] += 1
+        return _make_mock_message(message_id=msg_counter["n"])
+
+    bot.send_message.side_effect = _send
+
+    await db.execute("INSERT INTO Posts (post_num, board_id, author_id, content, timestamp) VALUES (9601, 'b', 77, '{}', ?)", (time.time(),))
+    with patch.object(shared_state, "GLOBAL_BOTS", {"b": bot}), \
+         patch.object(archive_manager, "GLOBAL_BOTS", {"b": bot}):
+        await _forward_post_to_realtime_archive(bot, "b", 9601, {"type": "text", "text": "Mirror all 4"}, False)
+
+    async with db.execute("SELECT channel_id, message_id FROM ChannelCopies WHERE post_num = 9601") as cur:
+        copies = await cur.fetchall()
+    assert {c[0] for c in copies} == {ch_pub, ch_stor, ch_sb1, ch_sb2}
+
+    # Test admin_manager.cmd_sdel deletes PM + all 4 ChannelCopies
+    await db.execute("INSERT INTO PostCopies (post_num, recipient_id, message_id) VALUES (9601, 555, 7001)")
+    await db.execute("INSERT INTO PostCopies (post_num, recipient_id, message_id) VALUES (9601, 77, 7002)")
+
+    sdel_msg = MagicMock()
+    sdel_msg.from_user = MagicMock(id=999001)
+    sdel_msg.chat = MagicMock(id=555)
+    sdel_msg.reply_to_message = MagicMock(message_id=7001)
+    sdel_msg.bot = bot
+    sdel_msg.answer = AsyncMock(return_value=MagicMock(delete=AsyncMock()))
+    sdel_msg.delete = AsyncMock()
+
+    with patch.object(admin_manager, "is_admin", return_value=True), \
+         patch.object(admin_manager, "GLOBAL_BOTS", {"b": bot}), \
+         patch.object(shared_state, "GLOBAL_BOTS", {"b": bot}), \
+         patch.object(archive_manager, "GLOBAL_BOTS", {"b": bot}):
+        await admin_manager.cmd_sdel(sdel_msg, "b")
+
+    del_targets = {(c.kwargs.get("chat_id") or c.args[0]) for c in bot.delete_message.call_args_list}
+    assert {ch_pub, ch_stor, ch_sb1, ch_sb2, 555}.issubset(del_targets)
+    assert 77 not in del_targets  # author's own PM copy preserved in sdel
+    async with db.execute("SELECT * FROM ChannelCopies WHERE post_num = 9601") as cur:
+        assert await cur.fetchall() == []
+
+    # Test /archive promote & /archive add
+    arch_msg = MagicMock()
+    arch_msg.from_user = MagicMock(id=999001)
+    arch_msg.bot = bot
+    arch_msg.answer = AsyncMock()
+    arch_msg.caption = None
+
+    with patch.object(admin_manager, "is_admin", return_value=True), \
+         patch.object(admin_manager, "GLOBAL_BOTS", {"b": bot}):
+        arch_msg.text = "/archive promote"
+        await admin_manager.cmd_archive_manage(arch_msg, "b")
+        assert (await get_archive_channel(ch_sb1, db=db))["role"] == "public_open"
+
+        arch_msg.text = "/archive add -1005105 standby_private NewReserve"
+        await admin_manager.cmd_archive_manage(arch_msg, "b")
+        added = await get_archive_channel(-1005105, db=db)
+        assert added is not None and added["role"] == "standby_private" and added["status"] == "active"

@@ -1,4 +1,4 @@
-path = r'site_tgach\static\js\main.src.js'
+path = r'C:\Users\danat\Desktop\dvachbot\site_tgach\static\js\main.src.js'
 with open(path, 'rb') as f:
     raw = f.read()
 

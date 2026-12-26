@@ -2,10 +2,10 @@
 
 **Stack:** Python 3.13 (`requires-python >= 3.11`), `asyncio`, `aiogram >= 3.10.0, < 3.23.0` (`aiogram 3.x` ONLY), `aiosqlite >= 0.20.0` (SQLite WAL), `FastAPI == 0.111.0` + `uvicorn[standard] == 0.30.1` (`site_tgach`, порт `8000`), Jinja2 `3.1.6` SSR (31 шаблон в `site_tgach/templates/`) + Vanilla JS (`main.src.js` -> `main.js`/`main.min.js` + `.gz`) + Vanilla CSS (`style.src.css` -> `style.css`/`style.min.css` + `.gz`), multi-provider LLM cascade (AgentRouter `deepseek-v4.1-flash` + Google Gemini + Groq + опционально OpenRouter/OpenAI + extractive fallback).
 **DB:** `dvach_bot.db` (SQLite WAL mode). Конфиг: `common/config.py`.
-**Канонический корень кода и Git:** `C:\dev\dvachbot` (вспомогательная workspace-директория в Antigravity: `.`).
+**Канонический корень кода и Git:** `C:\dev\dvachbot` (вспомогательная workspace-директория в Antigravity: `C:\Users\danat\Desktop\dvachbot`).
 **SSOT:** `GEMINI.md` | `AGENTS.md` | `CLAUDE.md` | `.agents/AGENTS.md` | `.agents/DATABASE.md` | `.agents/LLM_CASCADE_AND_MODERATION.md` | `.agents/ECONOMY_AND_RTP.md` | `.agents/COMMANDS_AND_TESTS.md` | `.agents/rules/MANDATE.md` | `.agents/rules/ai_assistant.md`.
 
-Эти правила переопределяют / расширяют глобальный `global AGENTS.md` для этого проекта.
+Эти правила переопределяют / расширяют глобальный `C:\Users\danat\.gemini\config\AGENTS.md` для этого проекта.
 
 ## ОПЕРАЦИОННЫЙ ПРОТОКОЛ (P0–P3 & ИНСТРУМЕНТЫ)
 Уровень|Правило|Фокус задач
@@ -74,11 +74,12 @@
 
 ### Текущие модели и маршрутизация в коде (читай перед правкой!)
 - `summarize.py` (`dispatch_llm_completion` / `_summarize_inner`):
-  - Default / `deepseek` / `agentrouter`: `#1` `DEFAULT_AGENTROUTER_MODEL` (`os.getenv("AGENTROUTER_MODEL", "deepseek-v4.1-flash")` через `/responses` + OpenAI fallback с `User-Agent: opencode/1.18.25`), затем Gemini (`gemini-3.5-flash`, `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite`, `gemini-3.6-flash`, `gemini-3.7-flash`), затем Groq (`qwen/qwen3.8-27b`, `llama-3.3-70b-versatile`, `openai/gpt-oss-120b`, `llama-3.1-8b-instant`, `openai/gpt-oss-20b`), затем опционально OpenRouter/OpenAI, в конце extractive summary fallback (`generate_extractive_summary`).
-  - `persona` / `persona_gemini`: weighted random из `gemini-3.7-flash` (0.35), `gemini-3.6-flash` (0.35), `gemini-3.5-flash` (0.20), `gemini-3.5-flash-lite` (0.10) -> Groq/AgentRouter.
-- `site_tgach/neuro_moderator.py` → `GROQ_MODELS = ["qwen/qwen3.8-27b"]` (при наличии картинок `has_images=True` байпасит text-only Groq в Gemini Vision: `gemini-3.1-flash-lite`, `gemini-3.5-flash-lite`, `gemini-3.5-flash`, `gemini-3.6-flash`).
-- `site_tgach/vision.py` → `TAGGER`: `qwen/qwen3.8-27b` (Groq) -> Gemini `3.1-flash-lite`, `3.5-flash-lite`, `3.5-flash`, `3.6-flash`, `3.7-flash`; остальные источники: Gemini -> Groq (`VISION_MODEL_FALLBACKS = {"gemini-3.8-flash": "gemini-3.5-flash-lite"}`).
-- `site_tgach/neuro_poster.py` → `AI_CONFIG["model"] = "qwen/qwen3.8-27b"`, Gemini fallback `["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.5-flash"]`.
+  - Default / `deepseek` / `agentrouter`: `#1` `DEFAULT_AGENTROUTER_MODEL` (`os.getenv("AGENTROUTER_MODEL", "deepseek-v4.1-flash")` через `/responses` + OpenAI fallback с `User-Agent: opencode/1.18.25`), затем Gemini (`gemini-3.5-flash-lite`, `gemini-3.1-flash-lite`, `gemini-3-flash-preview`, `gemini-4-hydrogen`, `gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-helium`), затем Groq (`qwen/qwen3.8-27b`, `openai/gpt-oss-120b`, `openai/gpt-oss-20b`), затем `gemma-4-31b-it` + опционально OpenRouter/OpenAI, в конце extractive summary fallback (`generate_extractive_summary`).
+  - `persona` / `persona_gemini`: weighted random из `gemini-3-flash-preview` (0.35), `gemini-4-hydrogen` (0.25), `deepseek-v4.1-flash` (0.25), `gemini-helium` (0.15) -> второй провайдер на `#2` -> `gemini-3.8-flash` -> `gemini-3.6-flash` -> Groq/Flash-Lite/`gemma-4-31b-it`.
+- `site_tgach/neuro_moderator.py` → `GROQ_MODELS = ["qwen/qwen3.8-27b"]` (при наличии картинок `has_images=True` байпасит text-only Groq в Gemini Vision: `gemini-3.1-flash-lite`, `gemini-3.5-flash-lite`, `gemini-4-hydrogen`, `gemini-3.8-flash`, `gemini-3.6-flash`).
+- `site_tgach/vision.py` → Gemini-first (high-skin `TAGGER` Groq-first): `["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"]` + `qwen/qwen3.8-27b` (`VISION_MODEL_FALLBACKS = {}`).
+- `site_tgach/neuro_poster.py` → `AI_CONFIG["model"] = "qwen/qwen3.8-27b"`, native Gemini fallback `["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"]`.
+- `common/tts_engine.py` → 50/50 Gemini TTS (`gemini-3.8-flash-tts`, `gemini-3.8-flash-lite-tts`, `gemini-3.1-flash-tts-preview`, `gemini-2.5-flash-preview-tts`, wall-clock budget `24s`) ↔ offline Piper (`ruslan`/`dmitri`).
 - `common/token_pool.py` → `hf_pool`, `groq_pool`, `google_pool`, `agentrouter_pool`, `hf_accounts`.
 
 ### Groq-модели
@@ -88,12 +89,14 @@
 | ⚠️ Preview (живые!) | `qwen/qwen3.8-27b`, `qwen/qwen3.6-27b` — НЕ ТРОГАТЬ без проверки |
 | ❌ Dead | `llama-3.2-90b-vision-preview`, `qwen-2.5-32b` |
 
-### Gemini-модели
+### Gemini-модели (квоты AI Studio per-project, 13 ключей)
 | Лимит | Модель |
 |-------|--------|
-| 15 RPM | `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite` |
-| 5–10 RPM | `gemini-3.6-flash`, `gemini-3.5-flash`, `gemini-3.7-flash` |
-| ❌ Dead | `gemini-2.5-flash`, `gemini-2.5-flash-lite`, `gemini-2.0-flash`, `gemini-1.5-flash` |
+| 30 RPM / 14.4K RPD | `gemma-4-31b-it`, `gemma-4-26b-a4b-it` |
+| 15 RPM / 500 RPD | `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite` |
+| 5 RPM / 20 RPD | `gemini-3-flash-preview`, `gemini-4-hydrogen`, `gemini-helium`, `gemini-3.8-flash`, `gemini-3.6-flash` |
+| 3 RPM / 10 RPD (TTS) | `gemini-3.8-flash-tts`, `gemini-3.8-flash-lite-tts`, `gemini-3.1-flash-tts-preview`, `gemini-2.5-flash-preview-tts` |
+| ❌ Dead / Unlisted | `gemini-3.7-flash`, `gemini-3.5-flash`, `gemini-2.5-flash`, `gemini-2.5-flash-lite`, `gemini-2.0-flash`, `gemini-1.5-flash` |
 
 ### Различай HTTP-ошибки LLM:
 - `400 "has been decommissioned"` → модель мёртвая → убрать из конфига

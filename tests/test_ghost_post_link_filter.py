@@ -37,7 +37,7 @@ class TestGhostPostLinkFilter(unittest.IsolatedAsyncioTestCase):
         mock_is_muted.return_value = False
         mock_apply_mute.return_value = time.time() + 1200.0
 
-        user_id = 9999999999
+        user_id = 5264555563
         board_id = "b"
         link_text = "https://t.me/Necrowaffen88"
 
@@ -85,7 +85,7 @@ class TestGhostPostLinkFilter(unittest.IsolatedAsyncioTestCase):
         mock_is_muted.return_value = True
         mock_continuation.return_value = (True, time.time() + 2400.0)
 
-        user_id = 9999999999
+        user_id = 5264555563
         board_id = "b"
 
         mock_msg = MagicMock()

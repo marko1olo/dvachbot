@@ -1,5 +1,5 @@
 import sqlite3
-db_uri = 'file:dvach_bot.db?mode=ro'
+db_uri = 'file:c:/Users/danat/Desktop/dvachbot/dvach_bot.db?mode=ro'
 conn = sqlite3.connect(db_uri, uri=True)
 cursor = conn.cursor()
 cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")

@@ -1,5 +1,5 @@
 import json
-log_file = r'.system_generated\logs\transcript_full.jsonl'
+log_file = r'C:\Users\danat\.gemini\antigravity\brain\82f2f388-caea-40cb-8d4d-5262433981c5\.system_generated\logs\transcript_full.jsonl'
 user_code = ''
 admin_code = ''
 with open(log_file, 'r', encoding='utf-8') as f:

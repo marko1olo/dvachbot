@@ -44,6 +44,15 @@ from reaction_mimicry_engine import (
 )
 
 
+@pytest.fixture(autouse=True)
+def isolated_mimicry_engine_state(tmp_path, monkeypatch):
+    """Isolates state file per test so tests never touch production data/reaction_mimicry_state.json."""
+    test_state_file = str(tmp_path / "reaction_mimicry_state.json")
+    monkeypatch.setattr("reaction_mimicry_engine.STATE_FILE_PATH", test_state_file)
+    monkeypatch.setattr("reaction_mimicry_engine._ACTIVE_STATE", None)
+    yield
+
+
 # =============================================================================
 # PART 1: PERSONAS CONFIGURATION & INTEGRITY
 # =============================================================================
@@ -232,6 +241,10 @@ def test_parse_llm_json_response_malformed():
     assert _parse_llm_json_response("Some random text without json") is None
     assert _parse_llm_json_response('{"persona": "unknown_alien"}') is None
     assert _parse_llm_json_response('{"persona": "based_chad", "reactions": []}') is None
+
+    # Think block with braces before real JSON must not break parsing
+    raw_think = '<think>Maybe {"persona": "toxic_oldfag"}</think>\n{"persona": "based_chad", "reactions": ["👍"]}'
+    assert _parse_llm_json_response(raw_think) == ("based_chad", ["👍"])
 
 
 @pytest.mark.asyncio
@@ -447,26 +460,29 @@ async def test_apply_mimicry_reaction_lifecycle(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_history_cap_at_1000():
-    """State trims processed_post_nums to max 1000 items."""
+async def test_history_cap_at_5000():
+    """State trims processed_post_nums to max MAX_PROCESSED_POSTS_HISTORY (5000) items."""
+    from reaction_mimicry_engine import MAX_PROCESSED_POSTS_HISTORY
+
+    assert MAX_PROCESSED_POSTS_HISTORY == 5000
     state = get_default_state()
-    # Pre-fill with 1000 items
-    state["processed_post_nums"] = list(range(1, 1001))
+    # Pre-fill with 5000 items
+    state["processed_post_nums"] = list(range(1, MAX_PROCESSED_POSTS_HISTORY + 1))
 
     with patch("common.database.add_reaction_to_queue", AsyncMock()):
         await apply_mimicry_reaction(
-            post_num=1001,
+            post_num=MAX_PROCESSED_POSTS_HISTORY + 1,
             board_id="b",
             post_data={"text": "Новый пост"},
             state=state,
             save_after=False
         )
 
-    # Size must be exactly 1000
-    assert len(state["processed_post_nums"]) == 1000
-    # Oldest item (1) was pruned, newest (1001) is present
+    # Size must be exactly 5000
+    assert len(state["processed_post_nums"]) == MAX_PROCESSED_POSTS_HISTORY
+    # Oldest item (1) was pruned, newest (5001) is present
     assert 1 not in state["processed_post_nums"]
-    assert 1001 in state["processed_post_nums"]
+    assert (MAX_PROCESSED_POSTS_HISTORY + 1) in state["processed_post_nums"]
 
 
 @pytest.mark.asyncio

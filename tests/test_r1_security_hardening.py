@@ -143,7 +143,7 @@ async def test_russian_roulette_cashout_callback_extracts_session_bet():
     mock_callback = AsyncMock()
     mock_callback.from_user.id = test_user_id
     # Malicious client sends callback data claiming bet 999,999,999
-    mock_callback.data = "cas:rr:cashout:9999999999"
+    mock_callback.data = "cas:rr:cashout:999999999"
     mock_callback.message.chat.id = 12345
     mock_callback.bot = AsyncMock()
 

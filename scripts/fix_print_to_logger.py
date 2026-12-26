@@ -8,7 +8,7 @@ Does NOT touch print() calls that are inside f-string expressions or multiline c
 """
 import re, sys, shutil, pathlib
 
-TARGET = pathlib.Path(r"main.py")
+TARGET = pathlib.Path(r"C:\Users\danat\Desktop\dvachbot\main.py")
 BACKUP = TARGET.with_suffix(".py.bak_print")
 
 # Backup

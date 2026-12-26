@@ -352,7 +352,7 @@ def save_merge_summary(merged_successfully, conflicts, syntax_failures, test_fai
 
 
 def main():
-    repo_path = "."
+    repo_path = "C:\\Users\\danat\\Desktop\\dvachbot"
     print("=== Step 1: Gathering unmerged branches ===")
     try:
         branches = get_unmerged_branches()

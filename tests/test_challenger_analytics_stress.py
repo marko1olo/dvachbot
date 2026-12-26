@@ -326,12 +326,12 @@ class TestAnalyticsChallengerStress(unittest.TestCase):
         orig_wrapped_db = my_wrapped_generator.connect_ro_db
         my_wrapped_generator.connect_ro_db = lambda: orig_wrapped_db(self.db_uri_ro)
         try:
-            data = my_wrapped_generator.fetch_user_wrapped_data(9999999999)
+            data = my_wrapped_generator.fetch_user_wrapped_data(999999999)
             self.assertEqual(data['total_posts'], 0)
             self.assertEqual(data['balance'], 0)
             self.assertIn("Одинокий Волк", data['top_partner'])
 
-            buf = my_wrapped_generator.generate_my_wrapped_poster(9999999999)
+            buf = my_wrapped_generator.generate_my_wrapped_poster(999999999)
             self.assertIsInstance(buf, io.BytesIO)
             self.assertGreater(buf.getbuffer().nbytes, 1000)
             self.assertEqual(len(plt.get_fignums()), 0)

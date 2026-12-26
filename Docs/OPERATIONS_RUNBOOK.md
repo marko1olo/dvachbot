@@ -1,6 +1,6 @@
 # Operations Runbook
 
-Scope: `.`  
+Scope: `C:\Users\danat\Desktop\dvachbot`  
 Date: 2026-05-12
 
 ## Safe Rules
@@ -19,19 +19,19 @@ Date: 2026-05-12
 Bot:
 
 ```powershell
-start_bot.bat
+C:\Users\danat\Desktop\dvachbot\start_bot.bat
 ```
 
 Site:
 
 ```powershell
-start_site.bat
+C:\Users\danat\Desktop\dvachbot\start_site.bat
 ```
 
 Stomchat:
 
 ```powershell
-<sister-project>\start.bat
+C:\Users\danat\Desktop\stomchat\start.bat
 ```
 
 ## Process Inspection
@@ -68,7 +68,7 @@ Use readonly mode:
 @'
 import sqlite3
 from pathlib import Path
-p = Path(r"dvach_bot.db")
+p = Path(r"C:\Users\danat\Desktop\dvachbot\dvach_bot.db")
 con = sqlite3.connect(f"file:{p.as_posix()}?mode=ro", uri=True, timeout=10)
 con.execute("PRAGMA query_only=ON")
 for table in ["Posts", "PostCopies", "Users", "BroadcastQueue", "ChannelCopies"]:
@@ -101,7 +101,7 @@ LIMIT 50;
 Run after Python edits:
 
 ```powershell
-cd .
+cd C:\Users\danat\Desktop\dvachbot
 python -m py_compile main.py common\database.py common\config.py
 ```
 
@@ -124,7 +124,7 @@ Example:
 
 ```powershell
 Get-CimInstance Win32_Process |
-  Where-Object { $_.CommandLine -match 'start_bot.bat|python main.py' } |
+  Where-Object { $_.CommandLine -match 'C:\\Users\\danat\\Desktop\\dvachbot\\start_bot.bat|python main.py' } |
   Select-Object ProcessId,ParentProcessId,Name,CommandLine
 ```
 
@@ -435,7 +435,7 @@ Likely suspects:
 - orphan `multiprocessing.spawn` children from old site image-processing process pools; cleaned once and source removed
 - large PIL/image buffers during media commands
 - SQLite cache in both bot and site
-- stomchat OpenCV/Groq/Telethon process growth; now track with `runtime_memory` in `<sister-project>\bot.log`
+- stomchat OpenCV/Groq/Telethon process growth; now track with `runtime_memory` in `C:\Users\danat\Desktop\stomchat\bot.log`
 
 Garbage collection note:
 

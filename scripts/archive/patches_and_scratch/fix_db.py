@@ -1,7 +1,7 @@
 import re
 import os
 
-path = r'common\database.py'
+path = r'C:\Users\danat\Desktop\dvachbot\common\database.py'
 with open(path, 'r', encoding='utf-8') as f:
     content = f.read()
 

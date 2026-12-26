@@ -38,9 +38,9 @@ def clean_spam_mitigation_state():
 
 def test_spammer_30_day_mute_verification_in_db():
     """
-    Task 1: Verify that spammer 9999999999 has a 30-day shadow mute in dvach_bot.db.
+    Task 1: Verify that spammer 6199965905 has a 30-day shadow mute in dvach_bot.db.
     Checks:
-    - User 9999999999 has records in Mutes table with mute_type = 'shadow'.
+    - User 6199965905 has records in Mutes table with mute_type = 'shadow'.
     - Contains 'ALL' and board-specific records with reason 'macro_keysmash_flood_dos'.
     - Expiration is approximately 30 days in the future.
     """
@@ -52,7 +52,7 @@ def test_spammer_30_day_mute_verification_in_db():
         cur = conn.cursor()
         cur.execute(
             "SELECT board_id, mute_type, expires_at, reason FROM Mutes WHERE user_id = ?",
-            (9999999999,)
+            (6199965905,)
         )
         rows = cur.fetchall()
         assert len(rows) >= 28, f"Expected at least 28 board records, got {len(rows)}"
@@ -77,22 +77,22 @@ def test_spammer_30_day_mute_verification_in_db():
 def test_in_memory_preload_from_db():
     """
     Verifies that load_active_shadow_mutes_from_db reads active mutes from SQLite
-    in read-only mode and registers spammer 9999999999 into _in_memory_shadow_muted_users.
+    in read-only mode and registers spammer 6199965905 into _in_memory_shadow_muted_users.
     """
     clear_in_memory_shadow_mutes()
-    assert is_user_in_memory_shadow_muted(9999999999) is False
+    assert is_user_in_memory_shadow_muted(6199965905) is False
 
     loaded_count = load_active_shadow_mutes_from_db()
     assert loaded_count > 0, "Expected at least 1 mute loaded from DB"
-    assert is_user_in_memory_shadow_muted(9999999999) is True
-    assert is_user_in_memory_shadow_muted(9999999999, 'b') is True
-    assert is_user_in_memory_shadow_muted(9999999999, 'ALL') is True
+    assert is_user_in_memory_shadow_muted(6199965905) is True
+    assert is_user_in_memory_shadow_muted(6199965905, 'b') is True
+    assert is_user_in_memory_shadow_muted(6199965905, 'ALL') is True
 
 
 @pytest.mark.asyncio
 async def test_100_rapid_messages_zero_database_locks_and_contention():
     """
-    Task 2 & 4: Adversarial test simulating 100 rapid messages from a shadow-muted spammer (9999999999).
+    Task 2 & 4: Adversarial test simulating 100 rapid messages from a shadow-muted spammer (6199965905).
     Asserts:
     1. Zero database lock acquisitions (db_lock.acquire called 0 times).
     2. Zero database connection or queries (get_pool / db.execute called 0 times).
@@ -100,7 +100,7 @@ async def test_100_rapid_messages_zero_database_locks_and_contention():
     4. 100 messages deleted immediately via message.delete.
     5. Execution takes < 0.1ms per message on average.
     """
-    spammer_id = 9999999999
+    spammer_id = 6199965905
     board_id = "b"
 
     # Pre-condition: user is in in-memory shadow mute cache (expires in 30 days)
@@ -264,7 +264,7 @@ async def test_media_group_init_spammer_drops_without_db():
     Verifies that handle_media_group_init drops incoming media groups from
     a shadow-muted spammer immediately without hitting SQLite.
     """
-    spammer_id = 9999999999
+    spammer_id = 6199965905
     board_id = "b"
     set_in_memory_shadow_mute(spammer_id, 'ALL', duration_seconds=86400)
 
@@ -290,7 +290,7 @@ async def test_cross_board_rapid_flood_instant_in_memory_drop():
     Simulates a spammer flooding across 5 different boards simultaneously ('a', 'b', 'vg', 'po', 'tech').
     Asserts all 100 messages across all boards drop instantly via _in_memory_shadow_muted_users.
     """
-    spammer_id = 9999999999
+    spammer_id = 6199965905
     boards = ['a', 'b', 'vg', 'po', 'tech']
     set_in_memory_shadow_mute(spammer_id, 'ALL', duration_seconds=86400)
 

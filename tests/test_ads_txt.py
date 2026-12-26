@@ -17,7 +17,7 @@ if PROJECT_ROOT not in sys.path:
 async def test_ads_txt():
     """Test that the /ads.txt endpoint returns the expected content and status."""
     # Test the ads_txt function directly to avoid TestClient issues
-    from Dubsite_tgach.main import ads_txt
+    from site_tgach.main import ads_txt
 
     response = await ads_txt()
 

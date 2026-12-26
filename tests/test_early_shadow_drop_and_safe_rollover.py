@@ -47,7 +47,7 @@ async def test_safe_rotating_file_handler_cooldown(tmp_path):
 @pytest.mark.asyncio
 async def test_is_user_shadow_muted_early_ram_and_admin():
     board_id = "b"
-    user_id = 9999999999
+    user_id = 6199965905
     admin_id = 1234567
 
     shared_state.board_data[board_id] = {
@@ -81,7 +81,7 @@ async def test_is_user_shadow_muted_early_ram_and_admin():
 @pytest.mark.asyncio
 async def test_handle_message_early_shadow_drop():
     board_id = "b"
-    user_id = 9999999999
+    user_id = 6199965905
 
     shared_state.board_data[board_id] = {
         'shadow_mutes': {

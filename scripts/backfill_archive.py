@@ -8,7 +8,7 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.exceptions import TelegramRetryAfter
 
 sys.stdout.reconfigure(encoding='utf-8')
-sys.path.insert(0, r'.')
+sys.path.insert(0, r'C:\Users\danat\Desktop\dvachbot')
 
 from common.board_config import BOARD_CONFIG
 from shared_state import MIRROR_CHANNELS
@@ -32,7 +32,7 @@ async def run_archive_backfill(start_post_num: int = 492000, max_posts: int = 10
     archive_manager.GLOBAL_BOTS = bots
     bot_b = bots.get('b')
 
-    conn = sqlite3.connect(r'dvach_bot.db')
+    conn = sqlite3.connect(r'C:\Users\danat\Desktop\dvachbot\dvach_bot.db')
     c = conn.cursor()
 
     primary_channel = MIRROR_CHANNELS[0]

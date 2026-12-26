@@ -248,7 +248,7 @@ async def test_auto_snitch_pardon_lifts_unbribable_folk_mute(isolated_test_db):
     - check_user_unbribable_mute confirms the user is completely unmuted.
     """
     db = isolated_test_db
-    target_id = 9999999999  # Real target user from database complaints
+    target_id = 6557599214  # Real target user from database complaints
     board_id = "b"
     now = time.time()
     mute_until = int(now + 1800)
@@ -272,7 +272,7 @@ async def test_auto_snitch_pardon_lifts_unbribable_folk_mute(isolated_test_db):
     # Setup Votemutes row
     await db.execute(
         "INSERT OR REPLACE INTO Votemutes (vote_id, board_id, target_id, post_num, initiator_id, created_at, expires_at, status) "
-        "VALUES ('vm_folk_test', ?, ?, 589429, 9999999999, ?, ?, 'active')",
+        "VALUES ('vm_folk_test', ?, ?, 589429, 5264555563, ?, ?, 'active')",
         (board_id, target_id, now - 60, now + 540)
     )
     await db.commit()

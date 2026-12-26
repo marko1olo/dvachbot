@@ -2,7 +2,7 @@ import sqlite3
 import json
 import collections
 
-db_path = "dvach_bot.db"
+db_path = "c:/Users/danat/Desktop/dvachbot/dvach_bot.db"
 conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
 conn.row_factory = sqlite3.Row
 cursor = conn.cursor()
@@ -69,7 +69,7 @@ for p in posts:
 
 results["threads_summary"] = sorted(results["threads_summary"], key=lambda x: x["post_count"], reverse=True)[:10]
 
-with open("analysis_out.json", "w", encoding="utf-8") as f:
+with open("c:/Users/danat/Desktop/dvachbot/analysis_out.json", "w", encoding="utf-8") as f:
     json.dump(results, f, ensure_ascii=False, indent=2)
 
 print(f"Analyzed {len(posts)} posts. Wrote to analysis_out.json")

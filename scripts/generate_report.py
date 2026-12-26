@@ -2,13 +2,13 @@ import json
 from collections import defaultdict
 
 # Load data
-with open('latest_posts.json', encoding='utf-8') as f:
+with open('c:/Users/danat/Desktop/dvachbot/latest_posts.json', encoding='utf-8') as f:
     posts = json.load(f)
 
-with open('recent_mutes.json', encoding='utf-8') as f:
+with open('c:/Users/danat/Desktop/dvachbot/recent_mutes.json', encoding='utf-8') as f:
     mutes = json.load(f)
 
-with open('recent_logs.json', encoding='utf-8') as f:
+with open('c:/Users/danat/Desktop/dvachbot/recent_logs.json', encoding='utf-8') as f:
     logs = json.load(f)
 
 # Sort posts from oldest to newest for chronological reading
@@ -93,7 +93,7 @@ for thread_id, thread_posts in sorted(threads.items(), key=lambda x: len(x[1]), 
          report.append(f"- **#{p['post_num']}** ({p['author_id']}): {p['clean_content']}")
     report.append("\n")
 
-with open('REPORT_NEWEST_POSTS_BREAKDOWN.md', 'w', encoding='utf-8') as f:
+with open('c:/Users/danat/Desktop/dvachbot/REPORT_NEWEST_POSTS_BREAKDOWN.md', 'w', encoding='utf-8') as f:
     f.write("\n".join(report))
 
 print("Report generated successfully.")

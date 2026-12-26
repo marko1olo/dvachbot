@@ -1,7 +1,7 @@
 # TGACH Bot/Site Architecture
 
 Date: 2026-05-12  
-Scope: `.`
+Scope: `C:\Users\danat\Desktop\dvachbot`
 
 This document describes the Python Telegram bot and the FastAPI site as they exist now. It separates logical posts on the site from physical Telegram message copies in the bot. That distinction is critical.
 
@@ -353,7 +353,7 @@ The old `Dubsite_tgach` copy is not the active site package, but its image proce
 
 ## Stomchat Notes
 
-`<sister-project>` is a separate Telethon/OpenCV/Groq summary bot, not the dvachbot fanout process. It has its own databases:
+`C:\Users\danat\Desktop\stomchat` is a separate Telethon/OpenCV/Groq summary bot, not the dvachbot fanout process. It has its own databases:
 
 - `stomat_bot.db`
 - `stomat_archive.db`

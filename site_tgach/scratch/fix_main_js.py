@@ -3,7 +3,7 @@ Apply the same catalog video fix to main.js.
 """
 import sys, gzip, os
 
-path = r'site_tgach\static\js\main.js'
+path = r'C:\Users\danat\Desktop\dvachbot\site_tgach\static\js\main.js'
 
 with open(path, 'rb') as f:
     raw = f.read()

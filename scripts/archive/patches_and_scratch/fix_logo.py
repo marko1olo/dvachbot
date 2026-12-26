@@ -13,7 +13,7 @@ css_addition = '''
 '''
 
 for f in ['style.css', 'style.min.css', 'style.src.css']:
-    path = os.path.join(r'site_tgach\static\css', f)
+    path = os.path.join(r'C:\Users\danat\Desktop\dvachbot\site_tgach\static\css', f)
     with open(path, 'r', encoding='utf-8') as file:
         content = file.read()
     

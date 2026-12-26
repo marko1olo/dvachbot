@@ -1,9 +1,9 @@
 import json
 
-with open('found_posts.json', 'r', encoding='utf-8') as f:
+with open('c:/Users/danat/Desktop/dvachbot/found_posts.json', 'r', encoding='utf-8') as f:
     posts = json.load(f)
 
-with open('all_complaints.txt', 'w', encoding='utf-8') as out:
+with open('c:/Users/danat/Desktop/dvachbot/all_complaints.txt', 'w', encoding='utf-8') as out:
     for p in posts:
         text = p['text'].replace('\n', ' ')
         if len(text) > 15:

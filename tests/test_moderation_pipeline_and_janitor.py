@@ -62,7 +62,7 @@ async def test_cmd_janitor_del_success_and_copies_purged(isolated_test_db):
     """
     db = isolated_test_db
     board_id = "b"
-    janitor_uid = 9999999999
+    janitor_uid = 5264555563
     author_uid = 2002
 
     # 1. Setup janitor user in DB with 3 deletes
@@ -163,7 +163,7 @@ async def test_cmd_janitor_del_already_deleted_post_preserves_ticket(isolated_te
     """
     db = isolated_test_db
     board_id = "b"
-    janitor_uid = 9999999999
+    janitor_uid = 5264555563
     ghost_post_num = 999999
 
     initial_items = {
@@ -217,7 +217,7 @@ async def test_janitor_id_masked_in_logs_and_anonymity(isolated_test_db):
     """
     db = isolated_test_db
     board_id = "b"
-    raw_janitor_uid = 9999999999
+    raw_janitor_uid = 5264555563
     author_uid = 3003
 
     initial_items = {

@@ -31,7 +31,7 @@ def test_pick_daily_winners_small_pool():
 
 
 def test_format_daily_board_announcement():
-    winners = [9999999999, 9999999999, 9999999999]
+    winners = [5264555563, 7414244332, 123605834]
     text = format_daily_board_announcement(winners, pool_size=15, payout=5000)
     assert "5,000 ₪" in text
     assert "3 из 15" in text

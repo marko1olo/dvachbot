@@ -34,10 +34,21 @@ class TestCmdMega(unittest.IsolatedAsyncioTestCase):
         self.message.reply_to_message = MagicMock()
         self.message.reply_to_message.message_id = 789
 
-    async def test_missing_board_id(self):
-        result = await cmd_mega(self.message, board_id=None)
-        self.assertIsNone(result)
-        self.message.reply.assert_not_called()
+    @patch("economy_extension.get_reply_target", return_value=123)
+    @patch("economy_extension.get_pool")
+    async def test_missing_board_id(self, mock_get_pool, mock_get_reply_target):
+        mock_db = MagicMock()
+        mock_cursor = AsyncMock()
+        mock_cursor.fetchone.return_value = ("{}",)
+        mock_db.execute.return_value = MockExecuteCM(mock_cursor)
+        mock_get_pool.return_value = mock_db
+
+        await cmd_mega(self.message, board_id=None)
+        mock_db.execute.assert_any_call(
+            "SELECT active_items FROM Users WHERE user_id = ? AND board_id = ?",
+            (123, "b")
+        )
+        self.message.reply.assert_called_once_with("У тебя нет рупора! Купи его в /shop.")
 
     @patch("economy_extension.get_reply_target", return_value=None)
     async def test_missing_reply_target(self, mock_get_reply_target):

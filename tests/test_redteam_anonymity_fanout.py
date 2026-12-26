@@ -269,3 +269,168 @@ async def test_pepperspray_dual_channel_mirror_reflection():
         assert "ЗЕРКАЛЬНЫЙ ЩИТ ОТРАЗИЛ ПЕРЦОВКУ" in victim_dm_text
         assert generate_anon_name(attacker_id) in victim_dm_text
         assert str(attacker_id) not in victim_dm_text
+
+
+@pytest.mark.asyncio
+async def test_user_manager_report_and_shadowmute_mask_raw_ids():
+    """user_manager.cmd_report and cmd_shadowmute must mask numeric user IDs in messages and global logs."""
+    import user_manager
+
+    reporter_id = 91919191
+    offender_id = 82828282
+    mod_id = 73737373
+
+    rep_msg = make_mock_message(user_id=reporter_id, chat_id=-100555, text="/report спам", message_id=42)
+    target_msg = MagicMock()
+    target_msg.message_id = 41
+    target_msg.from_user = MagicMock(id=offender_id, is_bot=False)
+    target_msg.text = "подозрительный пост"
+    target_msg.caption = None
+    rep_msg.reply_to_message = target_msg
+    rep_msg.bot = MagicMock()
+    rep_msg.bot.send_message = AsyncMock()
+    rep_msg.delete = AsyncMock()
+
+    with patch.dict(user_manager.BOARD_CONFIG, {"b": {"admins": {mod_id}, "name": "Бред"}}, clear=False), \
+         patch.object(user_manager, "get_author_id_by_reply", new=AsyncMock(return_value=offender_id)), \
+         patch.object(user_manager, "storage_lock", new=asyncio.Lock()), \
+         patch.object(user_manager, "message_to_post", {(rep_msg.chat.id, 41): 123}):
+        await user_manager.cmd_report(rep_msg, board_id="b", stream="ru")
+
+    assert rep_msg.bot.send_message.called
+    admin_report_text = rep_msg.bot.send_message.call_args.args[1]
+    assert str(reporter_id) not in admin_report_text
+    assert str(offender_id) not in admin_report_text
+    assert get_anon_id(reporter_id) in admin_report_text
+    assert get_anon_id(offender_id) in admin_report_text
+
+    sm_msg = make_mock_message(user_id=mod_id, chat_id=-100555, text=f"/shadowmute {offender_id} 1h", message_id=43)
+    sm_msg.delete = AsyncMock()
+    mock_log = AsyncMock()
+    with patch.object(user_manager, "is_admin", return_value=True), \
+         patch.object(user_manager, "update_shadow_mute", new=AsyncMock()), \
+         patch.object(user_manager, "log_global_event", mock_log), \
+         patch.dict(user_manager.board_data, {"b": {"shadow_mutes": {}}}, clear=False), \
+         patch.dict(user_manager.BOARD_CONFIG, {"b": {"name": "Бред"}}, clear=False):
+        await user_manager.cmd_shadowmute(sm_msg, board_id="b", stream="ru")
+
+    assert sm_msg.answer.called
+    sm_reply = sm_msg.answer.call_args.args[0]
+    assert str(offender_id) not in sm_reply
+    assert get_anon_id(offender_id, stream="ru") in sm_reply
+    log_entry = mock_log.call_args.args[1]
+    assert str(mod_id) not in log_entry
+    assert str(offender_id) not in log_entry
+
+
+@pytest.mark.asyncio
+async def test_stats_generator_cross_board_scoping_and_isolation(isolated_test_db):
+    """fetch_user_stats_data must scope stats to target board and redact isolated users."""
+    import stats_generator
+
+    db = isolated_test_db
+    uid = 445566
+    other_uid = 445577
+    now_ts = int(time.time())
+
+    await db.execute(
+        "INSERT OR IGNORE INTO Boards (board_id, name, description) VALUES ('a', 'Аниме', 'Anime')"
+    )
+    await db.execute(
+        "INSERT INTO Users (user_id, board_id, balance, role, created_at, is_isolated) VALUES (?, 'b', 100.0, 'user', ?, 0)",
+        (uid, now_ts),
+    )
+    await db.execute(
+        "INSERT INTO Users (user_id, board_id, balance, role, created_at, is_isolated) VALUES (?, 'a', 9000.0, 'mod', ?, 0)",
+        (uid, now_ts),
+    )
+    await db.execute(
+        "INSERT INTO Posts (post_num, board_id, author_id, timestamp, content, is_shadow) VALUES (1, 'b', ?, ?, '{\"text\": \"on b\"}', 0)",
+        (uid, now_ts),
+    )
+    await db.execute(
+        "INSERT INTO Posts (post_num, board_id, author_id, timestamp, content, is_shadow) VALUES (2, 'a', ?, ?, '{\"text\": \"secret on a\"}', 0)",
+        (uid, now_ts),
+    )
+    await db.execute(
+        "INSERT INTO Posts (post_num, board_id, author_id, timestamp, content, is_shadow) VALUES (3, 'a', ?, ?, '{\"text\": \"shadow\"}', 1)",
+        (uid, now_ts),
+    )
+    await db.execute(
+        "INSERT INTO Users (user_id, board_id, balance, role, created_at, is_isolated) VALUES (?, 'b', 500.0, 'user', ?, 1)",
+        (other_uid, now_ts),
+    )
+    await db.execute(
+        "INSERT INTO Posts (post_num, board_id, author_id, timestamp, content, is_shadow) VALUES (4, 'b', ?, ?, '{\"text\": \"isolated post\"}', 0)",
+        (other_uid, now_ts),
+    )
+    await db.commit()
+
+    # Non-isolated user on /b/: must NOT see /a/'s balance (9000) or /a/'s posts or fav_board='a'
+    res_b = stats_generator.fetch_user_stats_data(uid, "b")
+    assert res_b["balance"] == 100.0
+    assert res_b["posts_count"] == 1
+    assert res_b["fav_board"] == "b"
+
+    # Isolated user: completely redacted
+    res_iso = stats_generator.fetch_user_stats_data(other_uid, "b")
+    assert res_iso.get("is_isolated") is True
+    assert res_iso["balance"] == 0.0
+    assert res_iso["posts_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_stats_hub_wrapped_filename_and_global_top_privacy(isolated_test_db):
+    """stats_hub_router hides user_id in PNG filenames; cmd_global_top hides isolated users & shadow posts."""
+    import io
+    import stats_hub_router
+    import user_manager
+
+    uid = 61080301
+    iso_uid = 61080302
+    db = isolated_test_db
+    now_ts = int(time.time())
+
+    await db.execute("INSERT INTO Users (user_id, board_id, balance, is_isolated) VALUES (?, 'b', 300.0, 0)", (uid,))
+    await db.execute("INSERT INTO Users (user_id, board_id, balance, is_isolated) VALUES (?, 'b', 99999.0, 1)", (iso_uid,))
+    await db.execute("INSERT INTO Posts (post_num, board_id, author_id, timestamp, content, is_shadow) VALUES (10, 'b', ?, ?, '{}', 0)", (uid, now_ts))
+    await db.execute("INSERT INTO Posts (post_num, board_id, author_id, timestamp, content, is_shadow) VALUES (11, 'b', ?, ?, '{}', 0)", (iso_uid, now_ts))
+    await db.commit()
+
+    # 1. stats_hub_router filename
+    msg = make_mock_message(user_id=uid, text="/my_wrapped")
+    status_mock = MagicMock()
+    status_mock.delete = AsyncMock()
+    msg.reply = AsyncMock(return_value=status_mock)
+    msg.reply_photo = AsyncMock()
+    with patch.object(stats_hub_router.my_wrapped_generator, "generate_my_wrapped_poster", return_value=io.BytesIO(b"PNG")):
+        await stats_hub_router.cmd_my_wrapped(msg)
+    sent_photo = msg.reply_photo.call_args.kwargs["photo"]
+    assert str(uid) not in sent_photo.filename
+    assert get_anon_id(uid) in sent_photo.filename
+
+    # 2. cmd_global_top excludes isolated users
+    top_msg = make_mock_message(user_id=uid, text="/global_top")
+    wait_mock = MagicMock()
+    wait_mock.delete = AsyncMock()
+    top_answers = []
+
+    async def capture_ans(text, **kwargs):
+        top_answers.append(text)
+        return wait_mock
+
+    top_msg.answer = AsyncMock(side_effect=capture_ans)
+    await user_manager.cmd_global_top(top_msg, board_id="b", stream="ru")
+    leaderboard_html = top_answers[-1]
+    assert generate_anon_name(uid) in leaderboard_html
+    assert generate_anon_name(iso_uid) not in leaderboard_html
+
+
+def test_deanonymizer_no_double_html_escape():
+    """deanonymizer templates must not double-escape HTML entities or concatenate list items."""
+    import deanonymizer
+
+    for _ in range(40):
+        out = deanonymizer.generate_deanon_info(lang="ru")
+        assert "&amp;quot;" not in out
+        assert "</b><b>" not in out

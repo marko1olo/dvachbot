@@ -25,13 +25,19 @@ if PROJECT_ROOT not in sys.path:
 try:
     import asyncio
     asyncio.set_event_loop(asyncio.new_event_loop())
-    import Dubsite_tgach.main
-    Dubsite_tgach.main.ADMIN_IDS = [12345, 67890]
-    from Dubsite_tgach.main import check_perm
+    import site_tgach.main
+    _orig_admin_ids = list(getattr(site_tgach.main, 'ADMIN_IDS', []))
+    site_tgach.main.ADMIN_IDS = [12345, 67890]
+    from site_tgach.main import check_perm
 except ImportError as e:
+    _orig_admin_ids = []
     print(f"ImportError: {e}")
 
 class TestCheckPerm(unittest.TestCase):
+    @classmethod
+    def tearDownClass(cls):
+        import site_tgach.main
+        site_tgach.main.ADMIN_IDS = _orig_admin_ids
     def test_empty_user(self):
         self.assertFalse(check_perm({}, 'user'))
         self.assertFalse(check_perm(None, 'user'))

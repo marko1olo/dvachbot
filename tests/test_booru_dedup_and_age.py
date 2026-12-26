@@ -1,6 +1,6 @@
 import sys
 import asyncio
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from pathlib import Path
 sys.stdout.reconfigure(encoding='utf-8')
@@ -89,7 +89,7 @@ async def test_collect_refill():
         return "https://example.com/final_fallback.jpg"
 
     dummy_bytes = b"JPEG_BYTES_UNIQUE_"
-    async def mock_downloader(urls_to_download, board_id, user_id, source):
+    async def mock_downloader(urls_to_download, board_id, user_id, source, *args, **kwargs):
         results = []
         for i, u in enumerate(urls_to_download):
             b = dummy_bytes + u.encode('utf-8')
@@ -104,6 +104,96 @@ async def test_collect_refill():
         all_payloads = [item[0] for item in res]
         assert len(set(all_payloads)) == 3, "All collected payloads must be distinct!"
         print("✅ In-batch dedup and refill successfully yielded full 3 unique images.")
+
+
+@pytest.mark.asyncio
+async def test_init_anime_dedup_cache_and_persist(isolated_test_db):
+    import japanese_translator as jt
+    from common.db_pool import get_pool
+
+    conn = await get_pool()
+    await jt.init_anime_dedup_cache()
+
+    test_url = "https://example.com/persisted_anime_art.jpg"
+    test_hash = "deadbeef1234567890"
+    jt.record_served_image(url=test_url, content_hash=test_hash, category="loli")
+    await asyncio.sleep(0.1)
+
+    async with conn.execute(
+        "SELECT media_hash, url, category FROM ServedAnimeMedia WHERE media_hash = ?",
+        (test_hash,),
+    ) as cur:
+        row = await cur.fetchone()
+    assert row == (test_hash, test_url, "loli")
+
+    # Simulate fresh process RAM reset and reload from SQLite
+    jt._RECENT_SERVED_HASHES.clear()
+    jt._RECENT_SERVED_HASHES_SET.clear()
+    jt._RECENT_SERVED_URLS.clear()
+    jt._RECENT_SERVED_URLS_SET.clear()
+    assert jt.is_image_recent(url=test_url, content_hash=test_hash) is False
+
+    await jt.init_anime_dedup_cache()
+    assert jt.is_image_recent(url=test_url, content_hash=test_hash) is True
+
+
+@pytest.mark.asyncio
+async def test_booru_tag_limits_and_no_duplicate_bypass():
+    import json
+    import japanese_translator as jt
+
+    captured_params = []
+
+    class FakeResp:
+        def __init__(self, status, payload):
+            self.status = status
+            self._payload = payload
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            return False
+        async def json(self):
+            return self._payload
+        async def read(self):
+            return json.dumps(self._payload).encode("utf-8")
+
+    # 1. Verify Konachan receives <= 6 tags and never bypasses duplicate filter
+    seen_url = "https://konachan.net/image/already_seen.jpg"
+    jt.record_served_image(url=seen_url, content_hash="seenhash1")
+    konachan_payload = [
+        {"sample_url": seen_url, "md5": "seenhash1", "tags": "loli 1girl", "created_at": 1700000000},
+        {"sample_url": "https://konachan.net/image/bad_shota.jpg", "md5": "badshota", "tags": "loli shota", "created_at": 1700000000},
+    ]
+
+    mock_session = MagicMock()
+    mock_session.closed = False
+    def fake_get(url, params=None, **kwargs):
+        captured_params.append((url, dict(params or {})))
+        return FakeResp(200, konachan_payload)
+    mock_session.get = fake_get
+
+    res = await jt._fetch_from_yandere_paginated(
+        mock_session, {},
+        base_tags="loli",
+        rating_tag="rating:s",
+        max_page=10,
+        site_url="https://konachan.net/post.json",
+        negative_tags=["-shota", "-yaoi", "-gore", "-3d", "-comic", "-monochrome", "-lowres"],
+    )
+    assert res is None, "Must return None when only seen/blocked images exist (no duplicate bypass)"
+    assert captured_params
+    for _, p in captured_params:
+        assert len(p["tags"].split()) <= 6, f"Moebooru query exceeded 6 tags: {p['tags']}"
+
+    # 2. Verify Danbooru query stays strictly <= 2 tags even if apply_negative_tags=True
+    captured_params.clear()
+    bp = jt.BooruAPIParams(api_type="danbooru", base_tags="1girl solo", rating_tag="rating:s", apply_negative_tags=True)
+    res_dan = await jt._fetch_from_booru_api(mock_session, {}, bp)
+    assert res_dan is None
+    assert captured_params
+    dan_tags = captured_params[0][1]["tags"].split()
+    assert len(dan_tags) <= 2, f"Danbooru query exceeded 2 tags: {dan_tags}"
+
 
 if __name__ == "__main__":
     asyncio.run(test_collect_refill())

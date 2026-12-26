@@ -157,9 +157,12 @@ class TestCombatDurationsAndWeaponInteractions(unittest.TestCase):
         self.assertEqual(dur1, 1800)  # 30m
 
         # Target with schizo_immunity (Ward 6: body_straitjacket + hat_tinfoil, or hat_golden_foil)
+        now = int(time.time())
         immune_items = {
             "equipped_torso": "body_straitjacket",
+            "body_straitjacket_expires": now + 3600,
             "equipped_head": "hat_tinfoil",
+            "hat_tinfoil_expires": now + 3600,
         }
         dur_immune, is_back, _ = calculate_combat_duration_and_backfire(
             attacker, target, "curse", target_posts=300, target_items=immune_items
@@ -176,8 +179,10 @@ class TestCombatDurationsAndWeaponInteractions(unittest.TestCase):
         self.assertEqual(dur1, 600)  # 10m
 
         # Target with boots has shit_immunity
+        now = int(time.time())
         boots_items = {
             "equipped_feet": "feet_boots",
+            "feet_boots_expires": now + 3600,
             "feet_boots_durability": 100.0,
         }
         dur_immune, _, _ = calculate_combat_duration_and_backfire(
@@ -202,8 +207,10 @@ class TestCombatDurationsAndWeaponInteractions(unittest.TestCase):
         """Target with helmet (-50% mute) or riot police (-70% mute) takes reduced duration."""
         attacker = 306
         target = 406
+        now = int(time.time())
         helmet_items = {
             "equipped_head": "hat_helmet",
+            "hat_helmet_expires": now + 3600,
             "hat_helmet_durability": 100.0,
         }
         dur_pv_helmet, _, _ = calculate_combat_duration_and_backfire(

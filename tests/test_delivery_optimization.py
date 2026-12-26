@@ -142,7 +142,6 @@ class TestDeliveryOptimization(unittest.IsolatedAsyncioTestCase):
         failed_uids = set()
 
         async def fake_send_guarded(uid, timeout_sec):
-            nonlocal failed_uids
             if uid == 5 and uid not in failed_uids:
                 failed_uids.add(uid)
                 # transient flood wait for 1 user on 1st attempt

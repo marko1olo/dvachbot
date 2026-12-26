@@ -1,6 +1,6 @@
 import sqlite3
 
-db_path = 'file:dvach_bot.db?mode=ro'
+db_path = 'file:c:/Users/danat/Desktop/dvachbot/dvach_bot.db?mode=ro'
 
 try:
     conn = sqlite3.connect(db_path, uri=True)

@@ -17,7 +17,7 @@ class TestMainPsutilFallback(unittest.TestCase):
         return env
 
     def test_psutil_missing_fallback(self):
-        """Test that main.py gracefully falls back to None when psutil is missing in an isolated process."""
+        """Test that site_tgach.main gracefully falls back to None when psutil is missing in an isolated process."""
         script = """
 import sys
 
@@ -25,7 +25,7 @@ import sys
 sys.modules['psutil'] = None
 
 try:
-    import Dubsite_tgach.main as main
+    import site_tgach.main as main
     assert getattr(main, 'psutil', ...) is None, "main.psutil should be None when psutil is missing"
     print("SUCCESS")
 except Exception as e:
@@ -41,7 +41,7 @@ except Exception as e:
         self.assertIn("SUCCESS", result.stdout)
 
     def test_psutil_present(self):
-        """Test that main.py correctly assigns psutil when it is available in an isolated process."""
+        """Test that site_tgach.main correctly assigns psutil when it is available in an isolated process."""
         script = """
 import sys
 import types
@@ -52,7 +52,7 @@ dummy_psutil.__name__ = 'psutil'
 sys.modules['psutil'] = dummy_psutil
 
 try:
-    import Dubsite_tgach.main as main
+    import site_tgach.main as main
     assert getattr(main, 'psutil', ...) is dummy_psutil, "main.psutil should be dummy_psutil when available"
     print("SUCCESS")
 except Exception as e:

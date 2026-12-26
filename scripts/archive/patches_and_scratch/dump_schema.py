@@ -1,7 +1,7 @@
 import sqlite3
 
 def dump_schema():
-    conn = sqlite3.connect('dvach_bot.db')
+    conn = sqlite3.connect('C:/Users/danat/Desktop/dvachbot/dvach_bot.db')
     cursor = conn.cursor()
     cursor.execute("SELECT name, sql FROM sqlite_master WHERE type='table'")
     tables = cursor.fetchall()

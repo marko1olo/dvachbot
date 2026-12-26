@@ -29,7 +29,7 @@ from handlers.message_router import check_spam
 
 class TestShadowmuteTrapAndWhitelist(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.user_id = 9999999999
+        self.user_id = 1163970492
         self.board_id = "b"
         shared_state.board_data['b'] = {
             'shadow_mutes': {},

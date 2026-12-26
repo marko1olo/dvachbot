@@ -9,7 +9,7 @@ from starlette.responses import Response
 
 # Use mock environment variables when importing main
 with patch.dict('os.environ', {'SECRET_KEY': 'test', 'DB_USER': 'test', 'DB_PASS': 'test', 'DB_HOST': 'localhost', 'DB_NAME': 'test'}):
-    from Dubsite_tgach.main import country_cookie_middleware
+    from site_tgach.main import country_cookie_middleware
 
 class TestCountryCookieMiddleware(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -30,8 +30,8 @@ class TestCountryCookieMiddleware(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.body, b"ok")
         self.assertEqual(response.headers.get("set-cookie"), None)
 
-    @patch("Dubsite_tgach.main.get_real_ip")
-    @patch("Dubsite_tgach.main.get_country_by_ip")
+    @patch("site_tgach.main.get_real_ip")
+    @patch("site_tgach.main.get_country_by_ip")
     async def test_country_cookie_set(self, mock_get_country, mock_get_ip):
         self.scope["path"] = "/test_path"
         request = Request(self.scope)
@@ -46,12 +46,14 @@ class TestCountryCookieMiddleware(unittest.IsolatedAsyncioTestCase):
         mock_get_ip.assert_called_once_with(request)
         mock_get_country.assert_called_once_with("1.2.3.4")
 
-        self.assertIn("user_country=US;", response.headers.get("set-cookie", ""))
-        self.assertIn("Max-Age=3600", response.headers.get("set-cookie", ""))
-        self.assertIn("HttpOnly", response.headers.get("set-cookie", ""))
-        self.assertIn("SameSite=lax", response.headers.get("set-cookie", ""))
+        set_cookie = response.headers.get("set-cookie", "")
+        self.assertIn("user_country=US;", set_cookie)
+        self.assertIn("Max-Age=3600", set_cookie)
+        # AGENTS.md invariant: user_country MUST stay httponly=False for VpnManager JS
+        self.assertNotIn("HttpOnly", set_cookie)
+        self.assertIn("SameSite=lax", set_cookie)
 
-    @patch("Dubsite_tgach.main.get_real_ip")
+    @patch("site_tgach.main.get_real_ip")
     async def test_exception_handled(self, mock_get_ip):
         self.scope["path"] = "/test_path"
         request = Request(self.scope)

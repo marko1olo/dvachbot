@@ -44,11 +44,11 @@ def test_generate_anon_name_different_users():
     assert name1 != name2
 
 def test_referral_code():
-    code = get_referral_code(9999999999)
+    code = get_referral_code(7716348189)
     assert len(code) == 7
     assert code.isalnum()
     assert code[-1].isdigit()
-    print(f"Test referral code for 9999999999: {code}")
+    print(f"Test referral code for 7716348189: {code}")
 
 if __name__ == "__main__":
     test_generate_anon_name_empty_user_id()

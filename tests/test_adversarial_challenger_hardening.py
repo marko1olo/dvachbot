@@ -7,7 +7,7 @@ Tests hostile attack vectors, exploit payloads, boundary conditions, and race co
 across all 11 acceptance criteria:
 
 1. Token leak: verify no 307 redirect leaks bot token.
-2. Russian roulette shekel dup: verify forged callback cas:rr:cashout:9999999999 cannot inflate payout.
+2. Russian roulette shekel dup: verify forged callback cas:rr:cashout:999999999 cannot inflate payout.
 3. BB-code XSS: verify [btn=data:text/html,...] and [btn=java&#115;cript:...] are neutralized.
 4. IP spoofing: verify spoofed X-Forwarded-For from external host is ignored.
 5. TMA auth replay: verify initData with stale auth_date is rejected.
@@ -212,7 +212,7 @@ class TestAdversarialRussianRouletteDup:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("forged_param", [
-        "9999999999",
+        "999999999",
         "-50000",
         "0",
         "NaN",

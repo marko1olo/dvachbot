@@ -1,94 +1,118 @@
-import pytest
-from unittest.mock import AsyncMock, patch
+import json
 import os
 import sys
+import time
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+import pytest
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
-import sys
-from pathlib import Path
-# scripts/ moved here after refactor
 _scripts_dir = str(Path(__file__).resolve().parents[1] / 'scripts')
 if _scripts_dir not in sys.path:
     sys.path.insert(0, _scripts_dir)
 
-from delete_user_posts import delete_user_posts
+from delete_user_posts import delete_user_posts  # noqa: E402
+import post_helpers  # noqa: E402
+import archive_manager  # noqa: E402
+
 
 @pytest.mark.asyncio
-async def test_delete_user_posts_basic():
+async def test_delete_user_posts_basic(isolated_test_db):
+    """Real SQLite test: delete_user_posts removes posts, threads, PM copies, and all ChannelCopies."""
+    db = isolated_test_db
     bot = AsyncMock()
-    bot.delete_message = AsyncMock()
+    bot.id = 101
+    bot.delete_message = AsyncMock(return_value=True)
 
-    class MockDB:
-        def __init__(self):
-            self.execute_calls = []
+    now = time.time()
+    await db.execute(
+        "INSERT INTO Posts (post_num, board_id, author_id, content, timestamp, thread_id) "
+        "VALUES (1, 'b', 123, ?, ?, '1')",
+        (json.dumps({"type": "text", "text": "op"}), now),
+    )
+    await db.execute(
+        "INSERT INTO Threads (thread_id, board_id, thread_num, op_id, title, created_at, last_updated_at) "
+        "VALUES ('1', 'b', 1, 123, 't1', ?, ?)",
+        (now, now),
+    )
+    await db.execute(
+        "INSERT INTO Posts (post_num, board_id, author_id, content, timestamp, thread_id) "
+        "VALUES (2, 'b', 999, ?, ?, '1')",
+        (json.dumps({"type": "text", "text": "reply"}), now),
+    )
+    await db.execute(
+        "INSERT INTO Posts (post_num, board_id, author_id, content, timestamp) VALUES (3, 'b', 123, ?, ?)",
+        (json.dumps({"type": "text", "text": "standalone"}), now),
+    )
 
-        def execute(self, query, *args):
-            self.execute_calls.append((query, args))
+    # PM copies
+    await db.execute("INSERT INTO PostCopies (post_num, recipient_id, message_id) VALUES (1, 501, 4001)")
+    await db.execute("INSERT INTO PostCopies (post_num, recipient_id, message_id) VALUES (3, 502, 4003)")
 
-            class MockContextManager:
-                async def __aenter__(self):
-                    return mock_cursor
-                async def __aexit__(self, exc_type, exc, tb):
-                    pass
-                def __await__(self):
-                    # Mock the case where someone incorrectly await db.execute instead of async with
-                    # delete_user_posts actually does `await db.execute(...)` for some statements (DELETEs etc)
-                    # and `async with db.execute(...)` for SELECTs.
-                    # We need to handle both
-                    async def _dummy(): pass
-                    return _dummy().__await__()
-            return MockContextManager()
+    # Channel copies across all 4 tiers (public_open, private_storage, standby_1, standby_2)
+    channels = [-10010, -10020, -10030, -10040]
+    for pnum in (1, 2, 3):
+        for idx, cid in enumerate(channels):
+            await db.execute(
+                "INSERT INTO ChannelCopies (post_num, channel_id, message_id) VALUES (?, ?, ?)",
+                (pnum, cid, pnum * 100 + idx),
+            )
 
-    mock_db = MockDB()
-    mock_cursor = AsyncMock()
-    mock_cursor.fetchall = AsyncMock()
+    spawned = []
+    with patch.object(post_helpers, "GLOBAL_BOTS", {"b": bot, "test": bot}), \
+         patch.object(post_helpers, "spawn_task", side_effect=lambda coro: spawned.append(coro)):
+        deleted_count = await delete_user_posts(bot, 123, 60, "b")
+        for c in spawned:
+            await c
 
-    call_count = 0
-    async def mock_fetchall():
-        nonlocal call_count
-        call_count += 1
-        if call_count == 1:
-            return [(1,), (2,)] # user_posts
-        elif call_count == 2:
-            return [("t1",)] # threads_to_delete
-        elif call_count == 3:
-            return [(1,), (2,), (3,)] # posts_to_delete_set (t_ids query)
-        elif call_count == 4:
-            return [(123, 456, "b")] # messages_to_delete_from_api
-        elif call_count == 5:
-            return [] # channel_messages_to_delete
-        return []
+    assert deleted_count == 3
 
-    mock_cursor.fetchall.side_effect = mock_fetchall
+    async with db.execute("SELECT post_num FROM Posts WHERE post_num IN (1, 2, 3)") as cur:
+        assert await cur.fetchall() == []
+    async with db.execute("SELECT channel_id, message_id FROM ChannelCopies WHERE post_num IN (1, 2, 3)") as cur:
+        assert await cur.fetchall() == []
+    async with db.execute("SELECT thread_id FROM Threads WHERE thread_id = '1'") as cur:
+        assert await cur.fetchall() == []
 
-    class DummyAsyncLock:
-        async def __aenter__(self): pass
-        async def __aexit__(self, exc_type, exc, tb): pass
+    deleted_calls = {
+        (call.kwargs.get("chat_id") or call.args[0], call.kwargs.get("message_id") or call.args[1])
+        for call in bot.delete_message.call_args_list
+    }
+    for pnum in (1, 2, 3):
+        for idx, cid in enumerate(channels):
+            assert (cid, pnum * 100 + idx) in deleted_calls
+    assert (501, 4001) in deleted_calls
+    assert (502, 4003) in deleted_calls
 
-    async def mock_get_pool():
-        return mock_db
 
-    with patch('delete_user_posts.get_pool', side_effect=mock_get_pool), \
-         patch('delete_user_posts.db_lock', DummyAsyncLock()), \
-         patch('delete_user_posts.storage_lock', DummyAsyncLock(), create=True), \
-         patch('delete_user_posts.messages_storage', {}, create=True), \
-         patch('delete_user_posts.board_data', {}, create=True), \
-         patch('delete_user_posts.post_to_messages', {}, create=True), \
-         patch('delete_user_posts.message_to_post', {}, create=True), \
-         patch('delete_user_posts.GLOBAL_BOTS', {'b': bot}, create=True), \
-         patch('delete_user_posts.THREAD_BOARDS', set(), create=True), \
-         patch('delete_user_posts.ARCHIVE_POSTING_BOT_ID', 'archive', create=True), \
-         patch('delete_user_posts.bot_instance', bot, create=True), \
-         patch('common.database._THREAD_CACHE', {}, create=True), \
-         patch('common.database._VIDEO_CACHE', {}, create=True), \
-         patch('common.database._IMAGE_CACHE', {}, create=True):
+@pytest.mark.asyncio
+async def test_unified_single_post_deletion_across_all_archive_tiers(isolated_test_db):
+    """1-click delete_single_post and archive_manager.delete_post_from_all_channels wipe all linked channels."""
+    db = isolated_test_db
+    bot = AsyncMock()
+    bot.id = 202
+    bot.delete_message = AsyncMock(return_value=True)
 
-         deleted_count = await delete_user_posts(bot, 123, 60, "b")
+    await db.execute(
+        "INSERT INTO Posts (post_num, board_id, author_id, content, timestamp) VALUES (7777, 'b', 456, ?, ?)",
+        (json.dumps({"type": "text", "text": "bad content"}), time.time()),
+    )
+    tier_channels = [-100111, -100222, -100333, -100444]
+    for i, cid in enumerate(tier_channels):
+        await db.execute(
+            "INSERT INTO ChannelCopies (post_num, channel_id, message_id) VALUES (7777, ?, ?)",
+            (cid, 8000 + i),
+        )
 
-         assert deleted_count == 1
-         bot.delete_message.assert_called_once_with(123, 456)
+    res = await archive_manager.delete_post_from_all_channels(
+        7777,
+        bots={"b": bot},
+        delete_db_copies=True,
+    )
+    assert res["total_copies"] == 4
+    assert res["deleted"] == 4
+    assert res["failed"] == 0
+    assert set(res["channels"]) == set(tier_channels)
 
-         json_each_calls = [c for c in mock_db.execute_calls if 'json_each' in c[0]]
-         assert len(json_each_calls) == 2
-         assert "SELECT thread_id FROM Threads WHERE thread_id IN (SELECT value FROM json_each(?))" in json_each_calls[0][0]
-         assert "SELECT post_num FROM Posts WHERE thread_id IN (SELECT value FROM json_each(?))" in json_each_calls[1][0]
+    async with db.execute("SELECT * FROM ChannelCopies WHERE post_num = 7777") as cur:
+        assert await cur.fetchall() == []

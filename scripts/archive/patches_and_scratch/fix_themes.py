@@ -58,9 +58,9 @@ html.theme-terminal .header-group a, html.theme-cyberpunk .header-group a {
 '''
 
 files = [
-    r'site_tgach\static\css\style.src.css',
-    r'site_tgach\static\css\style.css',
-    r'site_tgach\static\css\style.min.css'
+    r'C:\Users\danat\Desktop\dvachbot\site_tgach\static\css\style.src.css',
+    r'C:\Users\danat\Desktop\dvachbot\site_tgach\static\css\style.css',
+    r'C:\Users\danat\Desktop\dvachbot\site_tgach\static\css\style.min.css'
 ]
 
 for path in files:

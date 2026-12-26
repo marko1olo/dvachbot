@@ -24,6 +24,35 @@ async def test_cmd_dossier_insufficient_funds():
         assert "ОТКАЗ В ДОСТУПЕ" in args[0]
         assert "750" in args[0]
 
+def _mock_dossier_stats():
+    return {
+        "balance": 420.0,
+        "role": "user",
+        "created_at": 1700000000.0,
+        "custom_prefix": None,
+        "posts_count": 42,
+        "rx_received": 15,
+        "rx_given": 10,
+        "mutes_count": 1,
+        "rank": 3,
+        "total_users": 25,
+        "cringe_factor": 12,
+        "fav_board": "b",
+        "chronotype": "Ночной сыч (02:00)",
+        "post_style": "Базовые мысли",
+        "avg_len": 60,
+        "approval_pct": 85,
+        "badges": ["Анон"],
+        "active_items": {},
+        "duel_wins": 0,
+        "duel_losses": 0,
+        "gear_defense": 0,
+        "gear_toxicity": 0,
+        "gear_charisma": 0,
+        "gear_luck": 0,
+    }
+
+
 @pytest.mark.asyncio
 async def test_cmd_dossier_all_error_modes():
     import main
@@ -59,6 +88,7 @@ async def test_cmd_dossier_all_error_modes():
              patch("main.deduct_user_global_balance", new_callable=AsyncMock, return_value=(True, 4250)), \
              patch("main.record_user_transaction", new_callable=AsyncMock), \
              patch("main.add_to_abu_fund", new_callable=AsyncMock), \
+             patch("stats_generator.fetch_user_stats_data", return_value=_mock_dossier_stats()), \
              patch("main.spawn_task"), \
              patch("banner_manager.send_banner_message", new_callable=AsyncMock) as mock_send_banner:
 
@@ -101,6 +131,7 @@ async def test_legendary_profiles_variety():
              patch("main.deduct_user_global_balance", new_callable=AsyncMock, return_value=(True, 4250)), \
              patch("main.record_user_transaction", new_callable=AsyncMock), \
              patch("main.add_to_abu_fund", new_callable=AsyncMock), \
+             patch("stats_generator.fetch_user_stats_data", return_value=_mock_dossier_stats()), \
              patch("main.spawn_task"), \
              patch("banner_manager.send_banner_message", new_callable=AsyncMock) as mock_send_banner, \
              patch("random.random", return_value=0.10), \

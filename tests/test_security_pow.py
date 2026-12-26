@@ -1,4 +1,5 @@
 import hashlib
+import time
 import unittest
 import sys
 import os
@@ -8,10 +9,11 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-# test_main.py globally mocks site_tgach modules, which breaks this test if run in the same session.
-# We must remove the mock from sys.modules to load the real module.
+# Only evict mocked site_tgach entries left by legacy mock tests; never reload live module objects
+# during collection because earlier tests hold references to the real module instances.
+from unittest.mock import NonCallableMock
 for mod in list(sys.modules.keys()):
-    if mod.startswith("site_tgach") or mod == "site_tgach":
+    if (mod.startswith("site_tgach") or mod == "site_tgach") and isinstance(sys.modules.get(mod), NonCallableMock):
         del sys.modules[mod]
 
 from site_tgach.security import verify_pow
@@ -26,7 +28,7 @@ class TestVerifyPow(unittest.TestCase):
         self.assertTrue(verify_pow("chal", "nonce", difficulty=0))
 
     def test_empty_inputs(self):
-        security.POW_CACHE["valid_chal"] = 1234567890
+        security.POW_CACHE["valid_chal"] = time.time() + 600
 
         self.assertFalse(verify_pow("", "nonce", difficulty=2))
         self.assertFalse(verify_pow("valid_chal", "", difficulty=2))
@@ -39,7 +41,7 @@ class TestVerifyPow(unittest.TestCase):
 
     def test_invalid_nonce(self):
         chal = "my_challenge"
-        security.POW_CACHE[chal] = 1234567890
+        security.POW_CACHE[chal] = time.time() + 600
 
         # Finding a known invalid nonce
         nonce = "invalid"
@@ -53,7 +55,7 @@ class TestVerifyPow(unittest.TestCase):
 
     def test_valid_nonce(self):
         chal = "my_challenge_2"
-        security.POW_CACHE[chal] = 1234567890
+        security.POW_CACHE[chal] = time.time() + 600
 
         difficulty = 2
         target = "0" * difficulty

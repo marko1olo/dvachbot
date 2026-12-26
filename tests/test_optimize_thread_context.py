@@ -11,7 +11,7 @@ os.environ['OPENAI_API_KEY'] = 'test_openai_api_key'
 loop = asyncio.new_event_loop()
 asyncio.set_event_loop(loop)
 
-from Dubsite_tgach.main import optimize_thread_context
+from site_tgach.main import optimize_thread_context
 
 class TestOptimizeThreadContext(unittest.TestCase):
 

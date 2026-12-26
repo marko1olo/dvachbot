@@ -6,7 +6,7 @@ import subprocess
 class TestMainJapaneseTranslatorFallback(unittest.TestCase):
     def test_japanese_translator_missing_subprocess(self):
         """
-        Verify that Dubsite_tgach/main.py correctly handles the missing
+        Verify that site_tgach/main.py correctly handles the missing
         japanese_translator module by catching ImportError and printing a warning,
         instead of crashing the application startup.
         """
@@ -26,7 +26,7 @@ import contextlib
 stdout = io.StringIO()
 with contextlib.redirect_stdout(stdout):
     try:
-        import Dubsite_tgach.main
+        import site_tgach.main
     except Exception as e:
         import traceback; traceback.print_exc()
 

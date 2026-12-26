@@ -81,7 +81,7 @@ async def test_apply_mimic_reaction_atomic_save_and_sync():
     mock_bot = AsyncMock()
 
     with patch("handlers.message_router.update_post_content", new_callable=AsyncMock) as mock_upd, \
-         patch("handlers.message_router.spawn_task", side_effect=lambda coro: asyncio.create_task(coro)) as mock_spawn:
+         patch("handlers.message_router.spawn_task", side_effect=lambda coro: asyncio.create_task(coro)):
 
         success = await apply_mimic_reaction_to_post(
             post_num=post_num,

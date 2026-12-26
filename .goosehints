@@ -1,0 +1,26 @@
+# dvachbot / tgach.top Goose Protocol
+
+## Shell Rules (CRITICAL — saves 20-30% wasted turns)
+- This is Windows (`C:\dev\dvachbot`). Default shell is `cmd.exe`, NOT PowerShell.
+- FORBIDDEN commands: `Get-Content`, `Select-Object`, `Get-Location`, `Get-ChildItem`, `Write-Host`, `Test-Path`, `head`, `tail`, `wc`.
+- USE INSTEAD: `type`, `dir`, `cd /d`, `echo`, and `.\venv\Scripts\python.exe`.
+- For searching: ALWAYS use `rg` (ripgrep) or `agy-fast` `batch_search`.
+- For AST search: use `sg` (`@ast-grep/cli`).
+
+## Context Management
+- `main.py` (`34,940`L, `~1.9 MB`), `site_tgach/main.py` (`12,376`L), `common/database.py` (`11,833`L, `~542 KB`), `ai_manager.py` (`6,155`L, `~480 KB`) are huge. NEVER dump whole mega-files into context; search with `rg -n` / `quick_outline` first, then read the relevant block completely.
+- Use `codebase-memory` (`trace_path`, `search_graph`) for call chains across bot <-> `common/` <-> `site_tgach/`.
+
+## Project Law
+1. **Supreme Law**: `C:\dev\dvachbot\GEMINI.md` and `C:\dev\dvachbot\AGENTS.md`.
+2. **Database Architecture**: `aiosqlite` WAL (`dvach_bot.db`) via `common/db_pool.py` (`db_transaction`, `LazyLock` `db_lock`). Tests strictly via `isolated_test_db`.
+3. **Mandatory Guardrails**:
+   - Strict separation between bot core (`aiogram 3.x`) and `site_tgach/` (`FastAPI` on `:8000`) — share only via `common/`.
+   - Never delete LLM models on `429`; check `git log --oneline -20` before editing model configs.
+   - `user_country` cookie MUST have `httponly=False`; sync `.src.` -> `.min.`/`.gz` on JS/CSS edits.
+   - Economy/Lootbox/Whale/Wardrobe RTP/EV formulas require Monte-Carlo (`N >= 5000`) verification.
+   - Zero `time.sleep()` or synchronous `requests` inside `async def`; use `spawn_task()`.
+
+## Quality Gates
+- Before claiming success: run `.\venv\Scripts\python.exe -m py_compile`, `ruff check`, `mypy`, `.\venv\Scripts\python.exe tools\selfcheck.py --fast`, and targeted `.\venv\Scripts\python.exe -m pytest tests/<target>.py -v --timeout=10`.
+- Never report "plausible" as "verified". Split into ПРОВЕРЕНО / НЕ ПРОВЕРЕНО.
