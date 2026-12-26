@@ -35,9 +35,9 @@ def test_cyberchad_coordinator_pacing_and_upfront_voice_reservation():
 
     cc.clear_coordinator_state()
     try:
-        assert cc.SPONTANEOUS_BOARD_COOLDOWN_SEC == 2400.0
-        assert cc.SPONTANEOUS_QUIET_HOURS_COOLDOWN_SEC == 4500.0
-        assert cc.SPONTANEOUS_MAX_PER_HOUR_PER_BOARD == 2
+        assert cc.SPONTANEOUS_BOARD_COOLDOWN_SEC == 1200.0
+        assert cc.SPONTANEOUS_QUIET_HOURS_COOLDOWN_SEC == 2400.0
+        assert cc.SPONTANEOUS_MAX_PER_HOUR_PER_BOARD == 3
         assert cc.VOICE_ROAST_BURST_MAX_PER_10M == 3
 
         t0 = 1_700_000_000.0

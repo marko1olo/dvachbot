@@ -332,6 +332,18 @@ class NewPostProcessor:
                 pass
 
         self.final_content = apply_shadow_autoreplace(self.author_content)
+        # Keep separate media list/item dicts so author-send mutations (e.g. prune_round
+        # before a timeout) cannot corrupt final_content queued for DeliveryQueue.
+        if self.final_content is self.author_content:
+            self.final_content = self.author_content.copy()
+        if isinstance(self.final_content.get('media'), list):
+            self.final_content['media'] = [
+                dict(m) if isinstance(m, dict) else m for m in self.final_content['media']
+            ]
+        if isinstance(self.author_content.get('media'), list):
+            self.author_content['media'] = [
+                dict(m) if isinstance(m, dict) else m for m in self.author_content['media']
+            ]
         self.final_content['reply_to_post'] = self.reply_to_post
         self.author_content['reply_to_post'] = self.reply_to_post
 
@@ -696,6 +708,7 @@ class NewPostProcessor:
             return
         sent_messages = self.author_results[0][1]
         messages_to_process = sent_messages if isinstance(sent_messages, list) else [sent_messages]
+        media_entries_for_db: list[tuple[str, str]] = []
         if self.final_content.get('type') == 'media_group' and messages_to_process:
             new_media_items = []
             for msg in messages_to_process:
@@ -712,7 +725,9 @@ class NewPostProcessor:
                     item = {'type': 'document', 'file_id': d_attr.file_id}
                 elif a_attr and hasattr(a_attr, 'file_id') and isinstance(a_attr.file_id, str):
                     item = {'type': 'audio', 'file_id': a_attr.file_id}
-                if item: new_media_items.append(item)
+                if item:
+                    new_media_items.append(item)
+                    media_entries_for_db.append((item['type'], item['file_id']))
             if new_media_items:
                 self.final_content['media'] = new_media_items
                 self.final_content.pop('image_url', None)
@@ -726,6 +741,7 @@ class NewPostProcessor:
         elif messages_to_process:
             msg = messages_to_process[0]
             file_id_to_persist = None
+            file_type_to_persist = str(self.final_content.get('type') or '').split('.')[-1].lower()
             p_attr = getattr(msg, 'photo', None)
             v_attr = getattr(msg, 'video', None)
             anim_attr = getattr(msg, 'animation', None)
@@ -733,20 +749,55 @@ class NewPostProcessor:
             a_attr = getattr(msg, 'audio', None)
             if p_attr and hasattr(p_attr[-1], 'file_id') and isinstance(p_attr[-1].file_id, str):
                 file_id_to_persist = p_attr[-1].file_id
+                file_type_to_persist = file_type_to_persist or 'photo'
             elif v_attr and hasattr(v_attr, 'file_id') and isinstance(v_attr.file_id, str):
                 file_id_to_persist = v_attr.file_id
+                file_type_to_persist = file_type_to_persist or 'video'
             elif anim_attr and hasattr(anim_attr, 'file_id') and isinstance(anim_attr.file_id, str):
                 file_id_to_persist = anim_attr.file_id
+                file_type_to_persist = file_type_to_persist or 'animation'
             elif voice_attr and hasattr(voice_attr, 'file_id') and isinstance(voice_attr.file_id, str):
                 file_id_to_persist = voice_attr.file_id
+                file_type_to_persist = 'voice'
             elif a_attr and hasattr(a_attr, 'file_id') and isinstance(a_attr.file_id, str):
                 file_id_to_persist = a_attr.file_id
+                file_type_to_persist = file_type_to_persist or 'audio'
             if file_id_to_persist:
                 self.final_content['file_id'] = file_id_to_persist
                 self.final_content.pop('image_url', None)
                 self.final_content.pop('image_bytes', None)
                 self.final_content.pop('voice_bytes', None)
+                media_entries_for_db.append((file_type_to_persist or 'photo', file_id_to_persist))
         await update_post_content(self.current_post_num, self.final_content)
+        if self.current_post_num and media_entries_for_db:
+            try:
+                import hashlib
+                from common.db_pool import get_pool, db_lock, db_transaction
+                now_ts = time.time()
+                async with db_lock:
+                    db = await get_pool()
+                    async with db_transaction(db):
+                        for m_type, m_fid in media_entries_for_db:
+                            if not (isinstance(m_fid, str) and m_fid.strip() and not m_fid.strip().startswith('<')):
+                                continue
+                            sha_temp = hashlib.sha256(m_fid.encode('utf-8')).hexdigest()
+                            await db.execute(
+                                "INSERT OR IGNORE INTO FileRegistry (sha256, file_id, thumbnail_id, file_type, created_at) "
+                                "VALUES (?, ?, ?, ?, ?)",
+                                (sha_temp, m_fid, None, m_type, now_ts),
+                            )
+                            async with db.execute(
+                                "SELECT 1 FROM PostFiles WHERE post_num = ? AND original_file_id = ? LIMIT 1",
+                                (self.current_post_num, m_fid),
+                            ) as cur_pf:
+                                if (await cur_pf.fetchone()) is None:
+                                    await db.execute(
+                                        "INSERT INTO PostFiles (post_num, file_type, original_file_id, thumbnail_file_id, original_url, thumbnail_url) "
+                                        "VALUES (?, ?, ?, ?, ?, ?)",
+                                        (self.current_post_num, m_type, m_fid, None, None, None),
+                                    )
+            except Exception as pf_err:
+                logger.warning("Failed to persist PostFiles for post #%s: %s", self.current_post_num, pf_err)
         author_message_ids_to_archive = [
             m.message_id if hasattr(m, 'message_id') else int(m)
             for m in messages_to_process if m is not None

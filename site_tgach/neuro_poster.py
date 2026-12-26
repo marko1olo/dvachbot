@@ -7,7 +7,7 @@ import json
 import re
 import httpx
 from openai import AsyncOpenAI
-from common.token_pool import groq_pool, google_pool
+from common.token_pool import groq_pool, google_pool, agentrouter_pool
 from common.secret_redaction import secret_fingerprint
 from common.text_utils import clean_ai_thinking
 from common.persona_sanitizer import sanitize_persona_output
@@ -24,6 +24,15 @@ from common.database import (
 # === НАСТРОЙКА ПРОКСИ ===
 PROXY_URL = os.getenv("PROXY_URL") or os.getenv("HTTPS_PROXY") or None
 # ========================
+
+GROQ_TEXT_MODELS = [
+    "qwen/qwen3.8-27b",
+    "openai/gpt-oss-120b",
+    "llama-3.3-70b-versatile",
+    "openai/gpt-oss-20b",
+    "llama-3.1-8b-instant",
+]
+DEFAULT_AGENTROUTER_MODEL = os.getenv("AGENTROUTER_MODEL", "deepseek-v4.1-flash")
 
 AI_CONFIG = {
     "provider": "groq",
@@ -168,7 +177,7 @@ async def _execute_completion(client, model, messages, max_tokens, temperature):
         messages=messages,
         max_tokens=max_tokens,
         temperature=temperature,
-        timeout=30.0
+        timeout=60.0
     )
 
 async def _execute_groq_post(client, url: str, headers: dict, json_data: dict):
@@ -177,7 +186,7 @@ async def _execute_groq_post(client, url: str, headers: dict, json_data: dict):
 
 logger = logging.getLogger("neuro_poster")
 
-_PROVIDER_LAST_CALL = {"groq": 0.0, "gemini": 0.0}
+_PROVIDER_LAST_CALL = {"groq": 0.0, "agentrouter": 0.0, "gemini": 0.0}
 _PROVIDER_PACE_LOCK: asyncio.Lock | None = None
 _PROVIDER_PACE_LOCK_LOOP: asyncio.AbstractEventLoop | None = None
 
@@ -221,74 +230,226 @@ class NeuroManager:
 
         target_model = model or AI_CONFIG["model"]
 
-        # Если в запросе нет картинок — пробуем Groq (текстовая генерация)
+        # Если в запросе нет картинок — пробуем все живые текстовые модели Groq, затем AgentRouter
         if not has_images:
-            for i in range(3):
-                api_key = groq_pool.get_token()
-                if not api_key:
-                    logger.error("❌ No Groq API keys available.")
+            groq_models_to_try = [target_model] + [m for m in GROQ_TEXT_MODELS if m != target_model]
+            strategies = []
+            if PROXY_URL:
+                strategies.append({"proxy": PROXY_URL, "name": "Proxy"})
+            strategies.append({"proxy": None, "name": "Direct"})
+
+            no_groq_tokens = False
+            for current_groq_model in groq_models_to_try:
+                if no_groq_tokens:
                     break
+                for i in range(2):
+                    api_key = groq_pool.get_token()
+                    if not api_key:
+                        logger.error("❌ No Groq API keys available.")
+                        no_groq_tokens = True
+                        break
 
-                # Стратегии подключения: Прокси (если задан) -> Прямое
-                strategies = []
-                if PROXY_URL:
-                    strategies.append({"proxy": PROXY_URL, "name": "Proxy"})
-                strategies.append({"proxy": None, "name": "Direct"})
+                    skip_groq_model = False
+                    for strategy in strategies:
+                        try:
+                            await _throttle_poster_provider("groq", min_interval=2.5)
+                            # local_address="0.0.0.0" фиксит проблемы с TUN на Windows
+                            transport = httpx.AsyncHTTPTransport(local_address="0.0.0.0", retries=1)
 
-                for strategy in strategies:
-                    try:
-                        await _throttle_poster_provider("groq", min_interval=2.5)
-                        # local_address="0.0.0.0" фиксит проблемы с TUN на Windows
-                        transport = httpx.AsyncHTTPTransport(local_address="0.0.0.0", retries=1)
+                            async with httpx.AsyncClient(
+                                proxy=strategy["proxy"],
+                                transport=transport,
+                                verify=True,
+                                timeout=60.0
+                            ) as http_client:
 
-                        async with httpx.AsyncClient(
-                            proxy=strategy["proxy"],
-                            transport=transport,
-                            verify=True,
-                            timeout=40.0
-                        ) as http_client:
+                                async with AsyncOpenAI(
+                                    api_key=api_key,
+                                    base_url=AI_CONFIG["base_url"],
+                                    http_client=http_client,
+                                    max_retries=0
+                                ) as client:
+                                    completion = await _execute_completion(client, current_groq_model, messages, max_tokens, temperature)
+                                    if completion.choices and len(completion.choices) > 0 and completion.choices[0].message is not None:
+                                        raw_content = completion.choices[0].message.content
+                                        if raw_content:
+                                            content = clean_ai_thinking(raw_content).strip()
+                                            if content:
+                                                return content
+                                            else:
+                                                logger.warning(f"⚠️ Groq model {current_groq_model} returned empty text after stripping thinking.")
 
-                            async with AsyncOpenAI(
-                                api_key=api_key,
-                                base_url=AI_CONFIG["base_url"],
-                                http_client=http_client,
-                                max_retries=0
-                            ) as client:
-                                 completion = await _execute_completion(client, target_model, messages, max_tokens, temperature)
-                                 if completion.choices and len(completion.choices) > 0 and completion.choices[0].message is not None:
-                                     raw_content = completion.choices[0].message.content
-                                     if raw_content:
-                                         content = clean_ai_thinking(raw_content).strip()
-                                         if content:
-                                             return content
-                                         else:
-                                             logger.warning(f"⚠️ Groq model {target_model} returned empty text after stripping thinking.")
+                        except Exception as e:
+                            err_str = str(e)
+                            err_low = err_str.lower()
+                            if "429" in err_str or "rate limit" in err_low:
+                                logger.warning(f"⚠️ Groq Rate Limit ({current_groq_model}) via {strategy['name']}. Penalizing key...")
+                                groq_pool.penalize_token(api_key, 120.0)
+                                await asyncio.sleep(0.01 if os.environ.get("PYTEST_CURRENT_TEST") else 2.5)
+                                break
 
-                    except Exception as e:
-                        err_str = str(e)
-                        if "429" in err_str or "rate limit" in err_str.lower():
-                            logger.warning(f"⚠️ Groq Rate Limit via {strategy['name']}. Penalizing key...")
-                            groq_pool.penalize_token(api_key, 120.0)
-                            await asyncio.sleep(0.01 if os.environ.get("PYTEST_CURRENT_TEST") else 2.5)
+                            if (
+                                re.search(r'\b401\b', err_str)
+                                or "unauthorized" in err_low
+                                or "invalid api key" in err_low
+                            ) and "413" not in err_str:
+                                logger.warning(f"⚠️ Groq key {secret_fingerprint(api_key)} is unauthorized (401). Setting 15m cooldown.")
+                                groq_pool.penalize_token(api_key, 900.0)
+                                break
+
+                            if "404" in err_str or "model_not_found" in err_low or "decommissioned" in err_low:
+                                logger.warning(f"⚠️ Groq model {current_groq_model} unavailable; switching to next model.")
+                                skip_groq_model = True
+                                break
+
+                            continue
+                    if skip_groq_model:
+                        break
+
+            # Fallback to AgentRouter (text-only DeepSeek) before Gemini
+            ar_keys = agentrouter_pool.get_all_active_tokens()
+            if ar_keys:
+                ar_model = os.getenv("AGENTROUTER_MODEL", DEFAULT_AGENTROUTER_MODEL)
+                ar_base = os.getenv("AGENTROUTER_BASE_URL", "https://agentrouter.org/v1").rstrip("/")
+                ar_strategies = (
+                    [{"proxy": PROXY_URL, "name": "Proxy"}, {"proxy": None, "name": "Direct"}]
+                    if PROXY_URL
+                    else [{"proxy": None, "name": "Direct"}]
+                )
+                ar_input = "\n\n".join(
+                    str(m.get("content", "")) for m in messages if isinstance(m, dict) and isinstance(m.get("content"), str) and m.get("content")
+                )
+                ar_eff_max = max(int(max_tokens or 512), 2048)
+                for ar_key in ar_keys[:3]:
+                    skip_ar_model = False
+                    for ar_strat in ar_strategies:
+                        try:
+                            await _throttle_poster_provider("agentrouter", min_interval=2.5)
+                            transport = httpx.AsyncHTTPTransport(local_address="0.0.0.0", retries=1)
+                            async with httpx.AsyncClient(
+                                proxy=ar_strat["proxy"],
+                                transport=transport,
+                                verify=True,
+                                timeout=60.0,
+                            ) as http_client:
+                                ar_headers = {
+                                    "Authorization": f"Bearer {ar_key}",
+                                    "User-Agent": "opencode/1.18.25",
+                                    "Content-Type": "application/json",
+                                }
+                                ar_resp = await http_client.post(
+                                    f"{ar_base}/responses",
+                                    headers=ar_headers,
+                                    json={
+                                        "model": ar_model,
+                                        "input": ar_input,
+                                        "max_output_tokens": ar_eff_max,
+                                    },
+                                )
+                                if ar_resp.status_code == 200:
+                                    ar_data = ar_resp.json()
+                                    extracted_txt = None
+                                    for out_item in ar_data.get("output", []):
+                                        if not isinstance(out_item, dict) or out_item.get("type") != "message":
+                                            continue
+                                        msg_content = out_item.get("content", [])
+                                        if isinstance(msg_content, list):
+                                            for c_item in msg_content:
+                                                if isinstance(c_item, dict) and c_item.get("text"):
+                                                    extracted_txt = c_item.get("text")
+                                                    break
+                                                elif isinstance(c_item, str) and c_item:
+                                                    extracted_txt = c_item
+                                                    break
+                                        elif isinstance(msg_content, str):
+                                            extracted_txt = msg_content
+                                        if extracted_txt:
+                                            break
+                                    if not extracted_txt and ar_data.get("text"):
+                                        extracted_txt = ar_data.get("text")
+                                    if extracted_txt:
+                                        content = clean_ai_thinking(extracted_txt).strip()
+                                        if content:
+                                            logger.info(f"✅ Neuro-poster success via AgentRouter ({ar_model})")
+                                            return content
+                                    break
+                                if ar_resp.status_code == 429:
+                                    agentrouter_pool.penalize_token(ar_key, 120.0)
+                                    await asyncio.sleep(0.01 if os.environ.get("PYTEST_CURRENT_TEST") else 2.5)
+                                    break
+                                if ar_resp.status_code == 401:
+                                    agentrouter_pool.penalize_token(ar_key, 900.0)
+                                    break
+                                if (
+                                    ar_resp.status_code == 503
+                                    or "无可用渠道" in ar_resp.text
+                                    or "no available channel" in ar_resp.text.lower()
+                                    or "no channel available" in ar_resp.text.lower()
+                                ):
+                                    logger.warning(f"⚠️ AgentRouter ({ar_model}) unavailable ({ar_resp.status_code}); skipping to Gemini.")
+                                    skip_ar_model = True
+                                    break
+                                if ar_resp.status_code in (400, 404) or any(
+                                    phrase in ar_resp.text.lower() for phrase in ("not support", "unsupported", "unknown model")
+                                ):
+                                    async with AsyncOpenAI(
+                                        api_key=ar_key,
+                                        base_url=ar_base,
+                                        http_client=http_client,
+                                        max_retries=0,
+                                        default_headers={"User-Agent": "opencode/1.18.25"},
+                                    ) as ar_client:
+                                        completion = await _execute_completion(
+                                            ar_client, ar_model, messages, ar_eff_max, temperature
+                                        )
+                                        if completion.choices and completion.choices[0].message is not None:
+                                            raw_content = completion.choices[0].message.content
+                                            if raw_content:
+                                                content = clean_ai_thinking(raw_content).strip()
+                                                if content:
+                                                    logger.info(f"✅ Neuro-poster success via AgentRouter chat ({ar_model})")
+                                                    return content
+                                break
+                        except Exception as ar_err:
+                            err_str = str(ar_err)
+                            err_low = err_str.lower()
+                            if "429" in err_str or "rate limit" in err_low:
+                                agentrouter_pool.penalize_token(ar_key, 120.0)
+                                await asyncio.sleep(0.01 if os.environ.get("PYTEST_CURRENT_TEST") else 2.5)
+                                break
+                            if re.search(r'\b401\b', err_str) or "unauthorized" in err_low:
+                                agentrouter_pool.penalize_token(ar_key, 900.0)
+                                break
+                            if ar_strat["proxy"] is not None:
+                                logger.warning(f"⚠️ AgentRouter fallback proxy failed ({ar_model}), trying Direct...")
+                                continue
+                            logger.warning(f"⚠️ AgentRouter fallback failed for {ar_model}: {ar_err}")
                             break
-
-                        if (
-                            re.search(r'\b401\b', err_str)
-                            or "unauthorized" in err_str.lower()
-                            or "invalid api key" in err_str.lower()
-                        ) and "413" not in err_str:
-                            logger.warning(f"⚠️ Groq key {secret_fingerprint(api_key)} is unauthorized (401). Setting 15m cooldown.")
-                            groq_pool.penalize_token(api_key, 900.0)
-                            break
-
-                        continue
+                    if skip_ar_model:
+                        break
 
         # Fallback to Google Gemini native generateContent (model-outermost, key-innermost)
         gemini_keys = google_pool.get_all_active_tokens()
         if gemini_keys:
             from site_tgach.neuro_moderator import _build_gemini_native_payload
-            gemini_models = ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"]
-            _thinking_models = {"gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"}
+            gemini_models = [
+                "gemini-3.1-flash-lite",
+                "gemini-3.5-flash-lite",
+                "gemini-4-hydrogen",
+                "gemini-3-flash-preview",
+                "gemini-helium",
+                "gemini-3.8-flash",
+                "gemini-3.6-flash",
+            ]
+            if not has_images:
+                gemini_models.extend(["gemma-4-31b-it", "gemma-4-26b-a4b-it"])
+            _thinking_models = {
+                "gemini-4-hydrogen",
+                "gemini-3-flash-preview",
+                "gemini-helium",
+                "gemini-3.8-flash",
+                "gemini-3.6-flash",
+            }
             g_strategies = ([{"proxy": PROXY_URL, "name": "Proxy"}, {"proxy": None, "name": "Direct"}] if PROXY_URL else [{"proxy": None, "name": "Direct"}])
             banned_g_keys: set[str] = set()
             for g_model in gemini_models:
@@ -305,7 +466,7 @@ class NeuroManager:
                     for g_strat in g_strategies:
                         try:
                             await _throttle_poster_provider("gemini", min_interval=2.5)
-                            async with httpx.AsyncClient(proxy=g_strat["proxy"], verify=True, timeout=25.0) as http_client:
+                            async with httpx.AsyncClient(proxy=g_strat["proxy"], verify=True, timeout=55.0) as http_client:
                                 include_thinking = g_model in _thinking_models
                                 resp = None
                                 for threshold in ("BLOCK_NONE", "BLOCK_ONLY_HIGH"):
@@ -381,7 +542,7 @@ class NeuroManager:
                             logger.warning(f"⚠️ Gemini fallback failed for {g_model}: {g_err}")
                             break
 
-        logger.error("❌ Groq & Gemini: All attempts failed.")
+        logger.error("❌ Groq, AgentRouter & Gemini: All attempts failed.")
         return None
 
     async def run_cycle(self):

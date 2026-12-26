@@ -30,6 +30,7 @@ from common.cyberchad_coordinator import (
     is_ai_authored_post,
     is_mimicry_uid,
     is_target_worthy_for_spontaneous,
+    pick_voice_length_profile,
     record_spontaneous_fired,
     trim_sniper_voice_text,
 )
@@ -69,11 +70,11 @@ MSG_INTERVAL: int = 90            # fire after every N messages on a board (anti
 MIN_INTERVAL_SEC: float = 1800.0  # no sooner than 30 min since last post (tuned from 600s)
 MAX_PER_HOUR: int = 2             # hard cap: max posts per board per hour (tuned from 4)
 CONTEXT_WINDOW: int = 15          # how many recent messages to sample for context
-ANCHOR_TTS_TIMEOUT_SEC: float = 92.0  # > Edge 4-tier male (55.2s) + Piper (15s) + gTTS (12s) + FFmpeg DSP (8s)
+ANCHOR_TTS_TIMEOUT_SEC: float = 125.0  # > Gemini TTS long (55s) + Piper (30s) + FFmpeg (25s) + margin
 ANCHOR_CAPTION_MAX_LEN: int = 80   # short crisp neutral ref (<80 chars, matches broadcaster.py)
-ANCHOR_MAX_WORDS: int = 42
-ANCHOR_MAX_CHARS: int = 320
-ANCHOR_MAX_TTS_CHARS: int = 380
+ANCHOR_MAX_WORDS: int = 150
+ANCHOR_MAX_CHARS: int = 920
+ANCHOR_MAX_TTS_CHARS: int = 980
 SMART_SILENCE_BACKOFF_SEC: float = 480.0  # avoid 3-in-3-min retry storm after smart silence
 
 _AI_SENDER_TITLES: frozenset[str] = frozenset(
@@ -102,10 +103,10 @@ _MEDIA_DESC_HINT_RE = re.compile(
 
 # Distinct male Piper voice model hints per character (auto-falls back if a model is absent)
 PERSONA_PREFERRED_MODELS: dict[str, tuple[str | None, ...]] = {
-    "cyberchad": ("ru_RU-ruslan-medium.onnx", "ru_RU-dmitri-medium.onnx"),
-    "bunker_schizo": ("ru_RU-dmitri-medium.onnx",),
+    "cyberchad": ("ru_RU-ruslan-medium.onnx",),
+    "bunker_schizo": ("ru_RU-ruslan-medium.onnx",),
     "oldfag_2007": ("ru_RU-ruslan-medium.onnx",),
-    "interrogator": ("ru_RU-ruslan-medium.onnx", "ru_RU-dmitri-medium.onnx"),
+    "interrogator": ("ru_RU-ruslan-medium.onnx",),
     "night_doomer": ("ru_RU-ruslan-medium.onnx",),
 }
 
@@ -556,7 +557,12 @@ def _build_anchor_prompt(
         if passed_mem_lines:
             effective_memory = "=== [ПАМЯТЬ О СОБЕСЕДНИКЕ] ===\n" + "\n".join(passed_mem_lines)
 
-    length_hint = build_length_mirror_hint(target_sample)
+    anchor_len_profile = pick_voice_length_profile(
+        target_mode="thread",
+        source_text=target_sample,
+        is_spontaneous=True,
+    )
+    length_hint = build_length_mirror_hint(target_sample, length_profile=anchor_len_profile)
     recent_block = ""
     if combined_recent:
         recent_lines = [r.strip()[:180] for r in combined_recent[-6:] if r and r.strip()]
@@ -576,7 +582,8 @@ def _build_anchor_prompt(
         task_block = (
             f"{length_hint} "
             "Выбери ОДИН самый живой, тупой или наглый пост из списка выше (по его точному номеру >>N) "
-            "и разнеси его по реальным словам и деталям сочным русским матом, злым двачерским угаром и чёрным юмором — 1-3 плотных предложения (до 42 слов, максимум 320 символов). "
+            "и разнеси его по реальным словам и деталям сочным русским матом, злым двачерским угаром и чёрным юмором — "
+            f"держи указанный объём ({anchor_len_profile['label']}, до {anchor_len_profile['max_words']} слов). "
             "Крой хуями по делу, без вежливых обходов, без причёсанной морали, без пересказа и без училкиной душноты про орфографию/запятые.\n\n"
             f"Допустимые target_post_num: [{id_list}]\n"
             "Ответь СТРОГО одним JSON-объектом без markdown-обёрток:\n"
@@ -588,7 +595,7 @@ def _build_anchor_prompt(
         task_block = (
             f"{length_hint} "
             "Отреагируй сочным отборным матом и злой двачерской иронией точно на конкретные слова или ситуацию из треда, в стиле /b/ "
-            "(1-3 жёстких предложения, до 42 слов / 320 символов). "
+            f"({anchor_len_profile['label']}, до {anchor_len_profile['max_words']} слов). "
             "Без вежливой воды, без пересказа, без морали и без училкиной душноты про орфографию.\n\n"
             "ТВОЙ ОТВЕТ (только чистый текст реплики под озвучку):"
         )
@@ -1226,7 +1233,7 @@ async def fire_anchor_post(
                 synthesize_cyberchad_voice_with_meta(
                     reply_text,
                     preset=preset_key,
-                    timeout=45.0,
+                    timeout=65.0,
                     allow_female_fallback=False,
                     preferred_model=preferred_model,
                     max_tts_chars=ANCHOR_MAX_TTS_CHARS,

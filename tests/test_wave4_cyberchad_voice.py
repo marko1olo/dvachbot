@@ -109,9 +109,14 @@ class TestPiperLocalMaleSynthesis:
     def test_piper_models_installed_and_available(self):
         assert tts_engine.is_piper_available() is True
         found_names = [name for name, _, _ in tts_engine._available_piper_models()]
+        assert "ru_RU-ruslan-medium.onnx" in found_names
         assert "ru_RU-denis-medium.onnx" in found_names
         assert "ru_RU-dmitri-medium.onnx" in found_names
-        # Denis (natively ~147 Hz male) must be ordered ahead of Dmitri (natively ~185 Hz)
+        # Primary weight must stay strictly on native baritone ruslan (~116 Hz, zero WSOLA shift)
+        assert tts_engine.PIPER_MODEL_WEIGHTS["ru_RU-ruslan-medium.onnx"] == 1.0
+        assert tts_engine.PIPER_MODEL_WEIGHTS["ru_RU-dmitri-medium.onnx"] == 0.0
+        assert tts_engine.PIPER_MODEL_WEIGHTS["ru_RU-denis-medium.onnx"] == 0.0
+        # Denis (natively ~147 Hz male) stays ordered ahead of Dmitri (natively ~185 Hz) in candidate fallback list
         assert found_names.index("ru_RU-denis-medium.onnx") < found_names.index("ru_RU-dmitri-medium.onnx")
 
     @pytest.mark.asyncio
@@ -121,7 +126,11 @@ class TestPiperLocalMaleSynthesis:
         with patch("edge_tts.Communicate") as mock_edge, \
              patch("gtts.gTTS") as mock_gtts:
             audio, used_preset = await tts_engine.synthesize_cyberchad_voice_with_meta(
-                phrase, preset=preset_key, apply_dsp=True, allow_female_fallback=True
+                phrase,
+                preset=preset_key,
+                apply_dsp=True,
+                allow_female_fallback=False,
+                preferred_model="ru_RU-ruslan-medium.onnx",
             )
             mock_edge.assert_not_called()
             mock_gtts.assert_not_called()
@@ -130,17 +139,21 @@ class TestPiperLocalMaleSynthesis:
         assert audio is not None and len(audio) > 5000
         assert audio[:4] == b"OggS"
         med_f0, clip_pct = _measure_f0_yin(_decode_audio_to_f32(audio))
-        assert 80.0 <= med_f0 < 145.0, f"Preset {preset_key} F0={med_f0:.1f}Hz outside genuine male range!"
+        assert 80.0 <= med_f0 < 145.0, f"Preset {preset_key} (ruslan) F0={med_f0:.1f}Hz outside genuine male range!"
         assert clip_pct < 1.0, f"Preset {preset_key} clipping too high: {clip_pct:.2f}%"
 
     @pytest.mark.asyncio
     async def test_secondary_dmitri_fallback_male_f0(self):
         phrase = "Привет мир, проверка связи. Слушай сюда, анон, хватит ныть в треде."
-        with patch.object(tts_engine, "PIPER_MODEL_CANDIDATES", (("ru_RU-dmitri-medium.onnx", 0.79),)), \
+        with patch.object(tts_engine, "PIPER_MODEL_CANDIDATES", (("ru_RU-dmitri-medium.onnx", 0.75),)), \
              patch("edge_tts.Communicate") as mock_edge, \
              patch("gtts.gTTS") as mock_gtts:
             audio, _ = await tts_engine.synthesize_cyberchad_voice_with_meta(
-                phrase, preset="classic", apply_dsp=True, allow_female_fallback=False
+                phrase,
+                preset="classic",
+                apply_dsp=True,
+                allow_female_fallback=False,
+                preferred_model="ru_RU-dmitri-medium.onnx",
             )
             mock_edge.assert_not_called()
             mock_gtts.assert_not_called()
@@ -148,6 +161,27 @@ class TestPiperLocalMaleSynthesis:
         assert audio[:4] == b"OggS"
         med_f0, clip_pct = _measure_f0_yin(_decode_audio_to_f32(audio))
         assert 80.0 <= med_f0 < 145.0, f"Dmitri fallback F0={med_f0:.1f}Hz outside genuine male range!"
+        assert clip_pct < 1.0
+
+    @pytest.mark.asyncio
+    async def test_secondary_denis_fallback_male_f0(self):
+        phrase = "Привет мир, проверка связи. Слушай сюда, анон, хватит ныть в треде."
+        with patch.object(tts_engine, "PIPER_MODEL_CANDIDATES", (("ru_RU-denis-medium.onnx", 1.0),)), \
+             patch("edge_tts.Communicate") as mock_edge, \
+             patch("gtts.gTTS") as mock_gtts:
+            audio, _ = await tts_engine.synthesize_cyberchad_voice_with_meta(
+                phrase,
+                preset="classic",
+                apply_dsp=True,
+                allow_female_fallback=False,
+                preferred_model="ru_RU-denis-medium.onnx",
+            )
+            mock_edge.assert_not_called()
+            mock_gtts.assert_not_called()
+        assert audio is not None and len(audio) > 5000
+        assert audio[:4] == b"OggS"
+        med_f0, clip_pct = _measure_f0_yin(_decode_audio_to_f32(audio))
+        assert 80.0 <= med_f0 < 145.0, f"Denis fallback F0={med_f0:.1f}Hz outside genuine male range!"
         assert clip_pct < 1.0
 
     def test_overdrive_preset_avoids_crashing_compand(self):

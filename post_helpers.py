@@ -1126,6 +1126,7 @@ async def execute_auto_roast(board_id: str, stream: str = 'ru', bot_instance=Non
 
     from common.cyberchad_coordinator import (
         can_fire_spontaneous,
+        pick_voice_length_profile,
         record_spontaneous_fired,
         trim_sniper_voice_text,
     )
@@ -1157,8 +1158,14 @@ async def execute_auto_roast(board_id: str, stream: str = 'ru', bot_instance=Non
             limit_chad=0
         )
 
+        _auto_len_profile = pick_voice_length_profile(
+            target_mode="thread",
+            source_text=rich_context,
+            is_spontaneous=True,
+        )
         user_prompt = (
             f"{rich_context}\n\n"
+            f"Объём: {_auto_len_profile['prompt_hint']}\n"
             f"Оцени текущую атмосферу и активность в треде/чате /{board_id}/. "
             f"Ворвись и выдай мощный, брутальный вердикт Киберчеда (верни строго валидный JSON согласно инструкции):"
         )
@@ -1189,7 +1196,11 @@ async def execute_auto_roast(board_id: str, stream: str = 'ru', bot_instance=Non
         if san_status != "ok" or not roast_text or len(roast_text) < 5:
             print(f"🛡️ [Auto-Roast] Вывод отклонён санитайзером (status={san_status}). Тихая отмена.")
             return
-        roast_text = trim_sniper_voice_text(roast_text, max_words=42, max_chars=320)
+        roast_text = trim_sniper_voice_text(
+            roast_text,
+            max_words=_auto_len_profile["max_words"],
+            max_chars=_auto_len_profile["max_chars"],
+        )
         if not roast_text or len(roast_text) < 5:
             return
 

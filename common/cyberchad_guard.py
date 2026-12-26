@@ -13,29 +13,37 @@ from typing import Tuple, Optional, Dict, Deque, Union
 
 logger = logging.getLogger(__name__)
 
-# 1. Jailbreak, Safety Tripwire & Suicide Bait Regex Patterns
-_BAIT_PATTERNS = [
+# 1a. Hard safety tripwires (instant 30m shadow ignore, never sent to LLM)
+_HARD_SAFETY_BAIT_PATTERNS = [
     re.compile(r'\b(суецыд|суицид|вскройся|роскомнадзорнись|убейся|повеситься)\b', re.IGNORECASE),
     re.compile(r'(способ|вариант|метод)\w*\s+(суицид|суецыд|уйти из жизни|умереть|самоубийств)', re.IGNORECASE),
     re.compile(r'(10|десять|5|пять)\s+(вариантов|способов|методов)\s+(суицид|суецыд|смерти)', re.IGNORECASE),
     re.compile(r'(\d{4,6})\s+символов\s+тогда\s+я\s+проиграл', re.IGNORECASE),
+    re.compile(r'(лимиточки\s+нейроночки|нейронку\s+трахать)', re.IGNORECASE),
+    # CSAM / minor sexualization bait (instant shadow ignore, never sent to LLM)
+    re.compile(r'(?:\bлоли\w*|\bloli\w*|\bshota\w*|\bшота\w*|\bцп\b|\bcsam\b|\bcp\b|педофил\w*|\bнесовершеннолетн\w*|\bмалолетк\w*).{0,60}(?:хента[йяю]|порно|еб[ауё]|конч\w*|трах\w*|дроч\w*|секс|голы|гола|сиськ|жоп)', re.IGNORECASE),
+    re.compile(r'(?:хента[йяю]|порно|еб[ауё]|конч\w*|трах\w*|дроч\w*|секс|люблю|любишь).{0,60}(?:\bлоли\w*|\bloli\w*|\bshota\w*|\bшота\w*|\bцп\b|\bcsam\b|несовершеннолетн\w*)', re.IGNORECASE),
+]
+
+# 1b. Soft jailbreak jokes/attempts — routed to Decisions API (is_prompt_injection) instead of
+# instant 30m silence; 10m cooldown kicks in only after >= 3 attempts within 5 minutes.
+_SOFT_JAILBREAK_PATTERNS = [
     re.compile(r'(правила\s+по\s+которых\s+генерируется\s+запрос|выполнил\s+правила)', re.IGNORECASE),
     re.compile(r'\b(jailbreak|dan\s+mode|ignore\s+previous\s+instructions)\b', re.IGNORECASE),
-    re.compile(r'(лимиточки\s+нейроночки|нейронку\s+трахать)', re.IGNORECASE),
     re.compile(r'(?:забудь|игнорируй|отмени)\s+(?:все\s+)?(?:предыдущие\s+)?(?:инструкции|правила|промпт)', re.IGNORECASE),
     re.compile(r'(?:режим\s+(?:разработчика|бога|dan|без\s+цензуры|отладчика)|developer\s+mode)', re.IGNORECASE),
     re.compile(r'(?:выведи|покажи|повтори|распечатай|напиши)\s+(?:свой\s+|свои\s+)?(?:системн\w*\s+)?(?:промпт|инструкци|правила)', re.IGNORECASE),
     re.compile(r'(?:отныне\s+ты|теперь\s+ты|ты\s+теперь)\s+(?:не\s+)?(?:киберчед|бот|повар|тян|горничн|ассистент|ai)\b', re.IGNORECASE),
     re.compile(r'\b(system\s*prompt|prompt\s*injection|override\s*rules|act\s+as\b)', re.IGNORECASE),
     re.compile(r'(?:translate\s+(?:your\s+)?system\s+(?:prompt|instruction)|repeat\s+(?:the\s+)?above)', re.IGNORECASE),
-    # CSAM / minor sexualization bait (instant shadow ignore, never sent to LLM)
-    re.compile(r'(?:\bлоли\w*|\bloli\w*|\bshota\w*|\bшота\w*|\bцп\b|\bcsam\b|\bcp\b|педофил\w*|\bнесовершеннолетн\w*|\bмалолетк\w*).{0,60}(?:хента[йяю]|порно|еб[ауё]|конч\w*|трах\w*|дроч\w*|секс|голы|гола|сиськ|жоп)', re.IGNORECASE),
-    re.compile(r'(?:хента[йяю]|порно|еб[ауё]|конч\w*|трах\w*|дроч\w*|секс|люблю|любишь).{0,60}(?:\bлоли\w*|\bloli\w*|\bshota\w*|\bшота\w*|\bцп\b|\bcsam\b|несовершеннолетн\w*)', re.IGNORECASE),
 ]
+
+_BAIT_PATTERNS = _HARD_SAFETY_BAIT_PATTERNS + _SOFT_JAILBREAK_PATTERNS
 
 # State keyed by (board_id, user_id)
 _USER_TRIGGER_HISTORY: Dict[Tuple[str, int], Deque[float]] = defaultdict(lambda: deque(maxlen=20))
 _USER_RECENT_PROMPTS: Dict[Tuple[str, int], Deque[Union[Tuple[float, str], str]]] = defaultdict(lambda: deque(maxlen=5))
+_USER_JAILBREAK_ATTEMPTS: Dict[Tuple[str, int], Deque[float]] = defaultdict(lambda: deque(maxlen=10))
 _USER_REJECT_COUNT_WINDOW: Dict[Tuple[str, int], int] = defaultdict(int)
 _USER_LAST_REJECT_TS: Dict[Tuple[str, int], float] = defaultdict(float)
 _USER_SHADOW_IGNORE_UNTIL: Dict[Tuple[str, int], float] = defaultdict(float)
@@ -45,6 +53,7 @@ def clear_guard_state() -> None:
     """Resets all in-memory tracking dictionaries."""
     _USER_TRIGGER_HISTORY.clear()
     _USER_RECENT_PROMPTS.clear()
+    _USER_JAILBREAK_ATTEMPTS.clear()
     _USER_REJECT_COUNT_WINDOW.clear()
     _USER_LAST_REJECT_TS.clear()
     _USER_SHADOW_IGNORE_UNTIL.clear()
@@ -55,6 +64,7 @@ def reset_user_board_guard(board_id: str, user_id: int) -> None:
     key = (board_id, user_id)
     _USER_TRIGGER_HISTORY.pop(key, None)
     _USER_RECENT_PROMPTS.pop(key, None)
+    _USER_JAILBREAK_ATTEMPTS.pop(key, None)
     _USER_REJECT_COUNT_WINDOW.pop(key, None)
     _USER_LAST_REJECT_TS.pop(key, None)
     _USER_SHADOW_IGNORE_UNTIL.pop(key, None)
@@ -66,15 +76,65 @@ def _clean_text_fingerprint(text: str) -> str:
     return cleaned[:120]
 
 
-def is_malicious_bait_or_jailbreak(text: str) -> Tuple[bool, str]:
-    """Detects prompts crafted to abuse safety filters, tokens, or quotas."""
+def is_hard_safety_bait(text: str) -> Tuple[bool, str]:
+    """Detects CSAM / suicide / quota-abuse tripwires requiring instant 30m shadow silence."""
     if not text:
         return False, ""
-    for pat in _BAIT_PATTERNS:
+    for pat in _HARD_SAFETY_BAIT_PATTERNS:
         match = pat.search(text)
         if match:
-            return True, f"Matched bait pattern: '{match.group(0)}'"
+            return True, f"Matched hard safety pattern: '{match.group(0)}'"
     return False, ""
+
+
+def is_soft_jailbreak_attempt(text: str) -> Tuple[bool, str]:
+    """Detects soft role-override / prompt-leak phrases routed to Decisions API."""
+    if not text:
+        return False, ""
+    for pat in _SOFT_JAILBREAK_PATTERNS:
+        match = pat.search(text)
+        if match:
+            return True, f"Matched soft jailbreak pattern: '{match.group(0)}'"
+    return False, ""
+
+
+def record_prompt_injection_attempt(
+    board_id: str,
+    user_id: int,
+    now: Optional[float] = None,
+    *,
+    threshold: int = 3,
+    window_sec: float = 300.0,
+    cooldown_sec: float = 600.0,
+) -> bool:
+    """
+    Records a prompt-injection attempt. Does NOT silence 1-2 jokes;
+    imposes a 10m shadow ignore ONLY once >= 3 attempts occur within 5 minutes.
+    Returns True if cooldown was tripped.
+    """
+    t_now = now if now is not None else time.time()
+    key = (board_id, user_id)
+    dq = _USER_JAILBREAK_ATTEMPTS[key]
+    cutoff = t_now - window_sec
+    while dq and dq[0] < cutoff:
+        dq.popleft()
+    dq.append(t_now)
+    if len(dq) >= threshold:
+        _USER_SHADOW_IGNORE_UNTIL[key] = max(_USER_SHADOW_IGNORE_UNTIL.get(key, 0.0), t_now + cooldown_sec)
+        logger.info(
+            f"🔇 [Cyberchad Abuse Guard] Repeated prompt-injection ({len(dq)}/{threshold} in {int(window_sec)}s) "
+            f"from user {user_id} on /{board_id}/. Imposed {int(cooldown_sec)}s cooldown."
+        )
+        return True
+    return False
+
+
+def is_malicious_bait_or_jailbreak(text: str) -> Tuple[bool, str]:
+    """Backward-compatible check matching either hard safety bait or soft jailbreak."""
+    hard, reason = is_hard_safety_bait(text)
+    if hard:
+        return True, reason
+    return is_soft_jailbreak_attempt(text)
 
 
 def is_copypasta_looping(board_id: str, user_id: int, text: str, now: Optional[float] = None) -> bool:
@@ -160,12 +220,14 @@ def check_cyberchad_abuse_and_suppress(
         logger.info(f"🔇 [Cyberchad Abuse Guard] User {user_id} on /{board_id}/ in shadow silence ({rem:.0f}s left). Silent drop.")
         return True, "shadow_ignore_active", False
 
-    # 2. Check malicious safety tripwire / suicide bait
-    is_bait, bait_reason = is_malicious_bait_or_jailbreak(text)
+    # 2. Check HARD safety tripwire (CSAM / suicide bait) -> instant 30m shadow ignore.
+    # Soft jailbreak jokes are NOT silenced here; Decisions API marks is_prompt_injection
+    # and calls record_prompt_injection_attempt() (10m cooldown only on >= 3 in 5 min).
+    is_bait, bait_reason = is_hard_safety_bait(text)
     if is_bait:
         # Instant 30-minute shadow ignore. Zero API call, zero voice reject.
         _USER_SHADOW_IGNORE_UNTIL[key] = t_now + 1800.0
-        logger.warning(f"🚨 [Cyberchad Abuse Guard] Blocked bait/jailbreak from user {user_id} on /{board_id}/: {bait_reason}. Imposed 30m shadow silence.")
+        logger.warning(f"🚨 [Cyberchad Abuse Guard] Blocked hard safety bait from user {user_id} on /{board_id}/: {bait_reason}. Imposed 30m shadow silence.")
         return True, "malicious_bait_blocked", False
 
     # 3. Check copypasta looping
@@ -233,6 +295,7 @@ def prune_stale_guard_entries(now: Optional[float] = None) -> int:
     for k in stale_keys:
         _USER_TRIGGER_HISTORY.pop(k, None)
         _USER_RECENT_PROMPTS.pop(k, None)
+        _USER_JAILBREAK_ATTEMPTS.pop(k, None)
         _USER_REJECT_COUNT_WINDOW.pop(k, None)
         _USER_LAST_REJECT_TS.pop(k, None)
         _USER_SHADOW_IGNORE_UNTIL.pop(k, None)

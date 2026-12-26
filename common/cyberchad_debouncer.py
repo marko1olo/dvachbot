@@ -56,7 +56,21 @@ class CyberchadDebounceSession:
 
 # Global registry of active debounce sessions: (board_id, user_id) -> CyberchadDebounceSession
 _DEBOUNCE_SESSIONS: dict[tuple[str, int], CyberchadDebounceSession] = {}
-_DEBOUNCE_LOCK: asyncio.Lock = asyncio.Lock()
+_DEBOUNCE_LOCK: asyncio.Lock | None = None
+_DEBOUNCE_LOCK_LOOP: asyncio.AbstractEventLoop | None = None
+
+
+def _get_debounce_lock() -> asyncio.Lock:
+    """Returns a loop-aware asyncio.Lock for debounce registry mutations."""
+    global _DEBOUNCE_LOCK, _DEBOUNCE_LOCK_LOOP
+    try:
+        cur_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        cur_loop = None
+    if _DEBOUNCE_LOCK is None or _DEBOUNCE_LOCK_LOOP is not cur_loop:
+        _DEBOUNCE_LOCK = asyncio.Lock()
+        _DEBOUNCE_LOCK_LOOP = cur_loop
+    return _DEBOUNCE_LOCK
 
 
 def is_user_debouncing(board_id: str, user_id: int) -> bool:
@@ -99,7 +113,7 @@ async def add_message_to_debounce(
     Returns True if absorbed into the batch, False if no active session.
     """
     now_ts = now if now is not None else time.time()
-    async with _DEBOUNCE_LOCK:
+    async with _get_debounce_lock():
         session = _DEBOUNCE_SESSIONS.get((board_id, user_id))
         if not session or session.flushed:
             return False
@@ -211,7 +225,7 @@ async def flush_session(
     """
     Flushes the debounce session, removing it from registry and invoking on_flush.
     """
-    async with _DEBOUNCE_LOCK:
+    async with _get_debounce_lock():
         if session.flushed:
             return
         session.flushed = True

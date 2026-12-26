@@ -321,18 +321,30 @@ def is_similar_recent_output(
 # ---------------------------------------------------------------------------
 # 7. Short-message length mirroring hint (stomchat adaptive pacing)
 # ---------------------------------------------------------------------------
-def build_length_mirror_hint(target_text: str | None) -> str:
-    """Matches reply punchiness to incoming post length — no essays for 2-word baits."""
+def build_length_mirror_hint(
+    target_text: str | None,
+    length_profile: dict | None = None,
+) -> str:
+    """Matches reply length to semantic duration profile (10s–50s) or incoming post length."""
+    if isinstance(length_profile, dict):
+        hint = str(length_profile.get("prompt_hint") or "").strip()
+        target_words = str(length_profile.get("target_words") or "").strip()
+        if hint:
+            return f"Объём: {hint}"
+        if target_words:
+            return f"Объём: {target_words} слов плотного матерного текста под озвучку."
     if not target_text:
-        return "Объём: 1-2 плотных хлёстких предложения."
+        return "Объём: 1-3 плотных хлёстких предложения (от 10 до 25 секунд речи)."
     cleaned = re.sub(r"\[[^\]]*\]", " ", target_text).strip()
     words = [w for w in cleaned.split() if len(w) >= 1]
     wc = len(words)
     if wc <= 5:
-        return "Объём: короткий убойный залп в 1-2 хлёстких матерных предложения (без простыни и без вопроса в конце)."
+        return "Объём: короткий убойный залп в 1-2 хлёстких матерных предложения на 10-15 секунд (без вопроса в конце)."
     if wc <= 25:
-        return "Объём: 1-3 злых плотных предложения с крепким матом прямо в цель."
-    return "Объём: 2-3 беспощадных матерных предложения по главной дичи поста (не пересказывай его слова)."
+        return "Объём: плотный разнос в 2-4 злых предложения на 18-26 секунд с крепким матом прямо в цель."
+    if wc <= 60:
+        return "Объём: развёрнутый гневный разбор на 30-38 секунд (4-6 предложений) по косякам поста."
+    return "Объём: полный разгром на 40-50 секунд (5-8 предложений) по главным дырам поста (не пересказывай его слова)."
 
 
 # ---------------------------------------------------------------------------

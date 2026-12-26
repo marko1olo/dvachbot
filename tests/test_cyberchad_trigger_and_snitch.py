@@ -71,7 +71,9 @@ def test_cyberchad_trigger_regex_inflections_and_negatives():
 
 @pytest.mark.asyncio
 async def test_is_direct_cyberchad_trigger_inflections():
-    """Проверяет функцию _is_direct_cyberchad_trigger: только киберчед/производные тригерят, голый 'чед'/'чеду' игнорируются."""
+    """Проверяет legacy _is_direct_cyberchad_trigger и новый pre_gate_cyberchad_candidate."""
+    from common.cyberchad_decision import pre_gate_cyberchad_candidate
+
     assert await _is_direct_cyberchad_trigger("чед поясни за жизнь", None) is False
     assert await _is_direct_cyberchad_trigger("поясни чеду", None) is False
     assert await _is_direct_cyberchad_trigger("чедик выходи", None) is False
@@ -82,28 +84,68 @@ async def test_is_direct_cyberchad_trigger_inflections():
     assert await _is_direct_cyberchad_trigger("стоял в очереди два часа", None) is False
     assert await _is_direct_cyberchad_trigger("хороший человек", None) is False
 
+    # Semantic pre-gate forwards short/typo aliases to Decisions API, rejects non-candidates
+    for cand in ("чед поясни за жизнь", "к.ч. рассуди", "кибэрчед глянь", "kибepчeд тут?"):
+        ok, reason, _ = pre_gate_cyberchad_candidate(
+            cand, user_id=456, board_id="b", reply_to_post=None,
+            parent_is_ai=False, has_media_desc=False, recent_fight_active=False,
+        )
+        assert ok is True and reason == "soft_alias", f"Expected soft_alias for {cand!r}, got {(ok, reason)}"
+    for skip in ("стоял в очереди два часа", "хороший человек", "+++"):
+        ok, _, _ = pre_gate_cyberchad_candidate(
+            skip, user_id=456, board_id="b", reply_to_post=None,
+            parent_is_ai=False, has_media_desc=False, recent_fight_active=False,
+        )
+        assert ok is False, f"Expected pre-gate skip for {skip!r}"
+
 
 @pytest.mark.asyncio
 async def test_trigger_cyberchad_passes_is_rate_checked_flag():
-    """Проверяет, что router передает is_rate_checked=True при прямом зове."""
+    """Проверяет, что router передает is_rate_checked=True, decision и inferred_parent_post."""
+    from common.cyberchad_decision import CyberchadDecision
+
     mock_bot = mock.AsyncMock()
     now = 500000.0
+    fake_dec = CyberchadDecision(
+        should_respond=True,
+        trigger_kind="direct_summon",
+        target_mode="caller",
+        want_voice=True,
+        situation_tone="roast_burn",
+        duration_tier="medium_22s",
+        is_prompt_injection=False,
+        confidence=0.95,
+        source="decisions_api",
+        target_post_num=5555,
+        persona_hint="cyberchad",
+    )
 
     with mock.patch("handlers.message_router.register_post_and_maybe_trigger_cyberchad_intervention", new=mock.AsyncMock()) as mock_intervene, \
+         mock.patch("handlers.message_router.evaluate_cyberchad_trigger", new=mock.AsyncMock(return_value=fake_dec)) as mock_eval, \
          mock.patch("time.time", return_value=now):
 
         res = await trigger_cyberchad_with_rate_limit(
             bot=mock_bot,
             board_id="b",
             user_id=456,
-            text="киберчед поясни",
+            text="киберчед поясни >>4444",
             post_num=5555,
             reply_to_post=None,
-            stream="ru"
+            stream="ru",
         )
         assert res is True
+        mock_eval.assert_awaited_once()
         mock_intervene.assert_called_once_with(
-            mock_bot, "b", 456, "киберчед поясни", post_num=5555, reply_to_post=None, stream="ru", is_rate_checked=True
+            mock_bot,
+            "b",
+            456,
+            "киберчед поясни >>4444",
+            post_num=5555,
+            reply_to_post=None,
+            stream="ru",
+            is_rate_checked=True,
+            decision=fake_dec,
+            inferred_parent_post=4444,
         )
 
 
@@ -209,7 +251,7 @@ async def test_send_auto_snitch_alert():
 async def test_handle_snitch_callback_permission_denied():
     """Проверяет отказ в доступе для не-админа при клике по кнопкам Автостукача."""
     cb = mock.AsyncMock(spec=types.CallbackQuery)
-    cb.from_user = mock.MagicMock(id=9999999999, username="random_user")
+    cb.from_user = mock.MagicMock(id=999999999, username="random_user")
     cb.data = "snitch:ban:111222:b:500"
     cb.answer = mock.AsyncMock()
 
@@ -238,7 +280,7 @@ async def test_handle_snitch_callback_burn30d_and_duration_mutes_no_ban(isolated
 
     cb = mock.AsyncMock(spec=types.CallbackQuery)
     cb.bot = mock.AsyncMock()
-    cb.from_user = mock.MagicMock(id=admin_id, username="testadmin")
+    cb.from_user = mock.MagicMock(id=admin_id, username="danata")
     cb.data = f"snitch:burn30d:{target_id}:{board_id}:777"
     cb.answer = mock.AsyncMock()
     cb.message = mock.AsyncMock(spec=types.Message)
@@ -261,12 +303,12 @@ async def test_handle_snitch_callback_burn30d_and_duration_mutes_no_ban(isolated
         edited_text = cb.message.edit_text.call_args[0][0]
         assert "Решение принято:" in edited_text
         assert "Сжёг посты и выдал мут 30д" in edited_text
-        assert "@testadmin" in edited_text
+        assert "@danata" in edited_text
         assert cb.message.edit_text.call_args[1].get("reply_markup") is None
 
     # Проверка защиты от target_id == 0 (анонимный пользователь сайта)
     cb_zero = mock.AsyncMock(spec=types.CallbackQuery)
-    cb_zero.from_user = mock.MagicMock(id=admin_id, username="testadmin")
+    cb_zero.from_user = mock.MagicMock(id=admin_id, username="danata")
     cb_zero.data = "snitch:burn30d:0:b:777"
     cb_zero.answer = mock.AsyncMock()
     with mock.patch("post_helpers.delete_user_posts", new=mock.AsyncMock()) as mock_del_zero:

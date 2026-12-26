@@ -387,15 +387,90 @@ _DELIVERY_MEDIA_DIR = os.path.join("data", "delivery_media")
 
 
 def _spool_volatile_media_for_durable(post_num: int, content: dict) -> dict:
-    """Atomically persists raw voice_bytes/image_bytes to disk so durable DeliveryQueue survives restarts."""
+    """Atomically persists raw voice_bytes/image_bytes (and media_group binary items) to disk so durable DeliveryQueue survives restarts."""
     if not isinstance(content, dict) or post_num <= 0:
         return content
+    ct = str(content.get("type") or "").split(".")[-1].lower()
+    if ct == "media_group" and isinstance(content.get("media"), list):
+        from aiogram.types import BufferedInputFile, InputFile
+        new_media = []
+        spooled_any = False
+        tmp_path = None
+        try:
+            for idx, item in enumerate(content["media"]):
+                if not isinstance(item, dict):
+                    new_media.append(item)
+                    continue
+                item_fid = item.get("file_id")
+                has_item_fid = (
+                    isinstance(item_fid, str)
+                    and bool(item_fid.strip())
+                    and not item_fid.strip().startswith("<")
+                )
+                if has_item_fid:
+                    new_media.append(dict(item))
+                    continue
+                m_val = item.get("media")
+                ib_val = item.get("image_bytes")
+                raw_bytes = None
+                orig_name = item.get("filename") or ""
+                if isinstance(m_val, (BufferedInputFile, InputFile)):
+                    m_data = getattr(m_val, "data", None)
+                    if isinstance(m_data, (bytes, bytearray)) and m_data:
+                        raw_bytes = bytes(m_data)
+                        orig_name = getattr(m_val, "filename", "") or orig_name
+                elif isinstance(m_val, (bytes, bytearray)) and m_val:
+                    raw_bytes = bytes(m_val)
+                elif isinstance(ib_val, (bytes, bytearray)) and ib_val:
+                    raw_bytes = bytes(ib_val)
+                if not raw_bytes:
+                    new_media.append(dict(item))
+                    continue
+                m_type = str(item.get("type") or "photo").split(".")[-1].lower()
+                ext_from_name = os.path.splitext(str(orig_name))[1].lstrip(".").lower()
+                if ext_from_name and ext_from_name.isalnum() and len(ext_from_name) <= 5:
+                    ext = ext_from_name
+                else:
+                    ext = "mp4" if m_type in ("video", "animation") else ("mp3" if m_type == "audio" else ("ogg" if m_type == "voice" else "jpg"))
+                os.makedirs(_DELIVERY_MEDIA_DIR, exist_ok=True)
+                target_path = os.path.abspath(os.path.join(_DELIVERY_MEDIA_DIR, f"mg_{post_num}_{idx}.{ext}"))
+                if not os.path.isfile(target_path) or os.path.getsize(target_path) != len(raw_bytes):
+                    tmp_path = f"{target_path}.tmp.{os.getpid()}"
+                    with open(tmp_path, "wb") as f:
+                        f.write(raw_bytes)
+                    os.replace(tmp_path, target_path)
+                    tmp_path = None
+                spooled_item = dict(item)
+                spooled_item["file_path"] = target_path
+                if orig_name and not spooled_item.get("filename"):
+                    spooled_item["filename"] = orig_name
+                spooled_item.pop("image_bytes", None)
+                if isinstance(m_val, (BufferedInputFile, InputFile, bytes, bytearray)):
+                    spooled_item.pop("media", None)
+                new_media.append(spooled_item)
+                spooled_any = True
+            if spooled_any:
+                spooled = dict(content)
+                spooled["media"] = new_media
+                spooled.pop("image_bytes", None)
+                spooled.pop("voice_bytes", None)
+                return spooled
+            return content
+        except Exception as exc:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            _cleanup_delivery_media(post_num)
+            runtime_logger.warning("delivery_media_spool_failed post=%s err=%s", post_num, exc)
+            return content
+
     has_fid = isinstance(content.get("file_id"), str) and bool(content.get("file_id").strip())
     if has_fid:
         return content
     raw_voice = content.get("voice_bytes")
     raw_image = content.get("image_bytes")
-    ct = str(content.get("type") or "").split(".")[-1].lower()
     if isinstance(raw_voice, (bytes, bytearray)) and raw_voice:
         raw_bytes = bytes(raw_voice)
         filename = f"voice_{post_num}.ogg"
@@ -435,7 +510,7 @@ def _spool_volatile_media_for_durable(post_num: int, content: dict) -> dict:
 def _cleanup_delivery_media(post_num: int) -> None:
     if post_num <= 0 or not os.path.isdir(_DELIVERY_MEDIA_DIR):
         return
-    for prefix in (f"voice_{post_num}.", f"media_{post_num}."):
+    for prefix in (f"voice_{post_num}.", f"media_{post_num}.", f"mg_{post_num}_"):
         try:
             for name in os.listdir(_DELIVERY_MEDIA_DIR):
                 if name.startswith(prefix):
@@ -2415,14 +2490,14 @@ async def process_complete_media_group(media_group_key: str, group: dict, bot_in
                 if user_id in b_data.get('persona_favorites', {}):
                     now_t_fav = time.time()
                     board_ts_dict = getattr(main, '_last_persona_board_ts', None)
-                    # Фавориты Чеда (альбом): 1.2%
-                    if board_ts_dict is not None and (now_t_fav - board_ts_dict.get(board_id, 0) >= 90.0) and random.random() < 0.012:
+                    # Фавориты Чеда (альбом): 3%
+                    if board_ts_dict is not None and (now_t_fav - board_ts_dict.get(board_id, 0) >= 90.0) and random.random() < 0.03:
                         should_reply = True
                 else:
-                    # Глобальный пассивный тригер (альбом): 0.6%
+                    # Глобальный пассивный тригер (альбом): 1.8%
                     now_t_glob = time.time()
                     board_ts_dict = getattr(main, '_last_persona_board_ts', None)
-                    if board_ts_dict is not None and (now_t_glob - board_ts_dict.get(board_id, 0) >= 120.0) and random.random() < 0.006:
+                    if board_ts_dict is not None and (now_t_glob - board_ts_dict.get(board_id, 0) >= 120.0) and random.random() < 0.018:
                         should_reply = True
 
         if should_reply and not (is_pure_audio_album and not original_caption):

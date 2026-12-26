@@ -66,19 +66,22 @@ CYBERCHAD_GTTS_FALLBACK_FILTER = (
 )
 
 # Local Piper TTS backend configuration (native Russian male models in data/tts_models/)
-# Order matters: ru_RU-denis-medium is ordered ahead of ru_RU-dmitri-medium, followed by ru_RU-ruslan-medium.
-# Measured raw median F0 / spectral centroid:
-#   denis  ~148 Hz / 1339 Hz (darker raw -> needs extra clarity trim)
-#   dmitri ~188 Hz / 2574 Hz (0.79x -> ~120-135 Hz)
-#   ruslan ~120 Hz / 2495 Hz (1.18x, floored >= 0.88 -> ~106-128 Hz crisp natural baritone!)
+# Order matters: ru_RU-ruslan-medium (~116 Hz baritone) is 100% pure dry native male with zero WSOLA.
+# Measured raw median F0 (task-240 / task-270):
+#   ruslan ~116-118 Hz (clean deep baritone, native 1.0x, zero pitch-shift artifacts!)
+#   denis  ~148-152 Hz (darker raw, high centroid drop)
+#   dmitri ~185-186 Hz (high young tenor; lowering to <142 Hz requires asetrate=0.74-0.76x,
+#                       which dulls centroid 2996->2206 Hz and introduces WSOLA phase smear).
+# Voice variety now comes cleanly from ruslan's 10 dry DSP presets + 5 Gemini TTS male voices
+# (Charon, Algenib, Alnilam, Orus, Fenrir) with 50/50 rotation — zero high-pitched tenor drift!
 PIPER_MODEL_CANDIDATES: Tuple[Tuple[str, float], ...] = (
     ("ru_RU-denis-medium.onnx", 1.0),
-    ("ru_RU-dmitri-medium.onnx", 0.99),
+    ("ru_RU-dmitri-medium.onnx", 0.75),
     ("ru_RU-ruslan-medium.onnx", 1.04),
 )
 PIPER_MODEL_WEIGHTS: Dict[str, float] = {
-    "ru_RU-ruslan-medium.onnx": 0.78,
-    "ru_RU-dmitri-medium.onnx": 0.22,
+    "ru_RU-ruslan-medium.onnx": 1.0,
+    "ru_RU-dmitri-medium.onnx": 0.0,
     "ru_RU-denis-medium.onnx": 0.0,
 }
 # Per-model brightness restoration before preset tail (NO alimiter / highshelf / compand — unsupported/broken in bundled ffmpeg!)
@@ -88,10 +91,10 @@ _PIPER_MODEL_CLARITY_PREFIX: Dict[str, str] = {
 }
 PIPER_MODEL_MIN_FACTOR: Dict[str, float] = {
     "ru_RU-ruslan-medium.onnx": 0.89,
-    "ru_RU-dmitri-medium.onnx": 0.85,
+    "ru_RU-dmitri-medium.onnx": 0.74,
 }
-PIPER_SYNTH_TIMEOUT = 15.0
-PIPER_LOCK_WAIT_TIMEOUT = 0.45
+PIPER_SYNTH_TIMEOUT = 30.0
+PIPER_LOCK_WAIT_TIMEOUT = 10.0
 PIPER_VOLUME = 1.0
 _PIPER_VOICES: Dict[str, Any] = {}
 _PIPER_LOAD_LOCK = threading.Lock()
@@ -134,8 +137,11 @@ GEMINI_TTS_MALE_VOICES: Tuple[str, ...] = (
     "Orus",
     "Fenrir",
 )
-GEMINI_TTS_TIMEOUT_SEC: float = 12.0
-GEMINI_TTS_TOTAL_BUDGET_SEC: float = 24.0
+GEMINI_TTS_TIMEOUT_SEC: float = 20.0
+GEMINI_TTS_LONG_TIMEOUT_SEC: float = 30.0
+GEMINI_TTS_TOTAL_BUDGET_SEC: float = 40.0
+GEMINI_TTS_LONG_TOTAL_BUDGET_SEC: float = 55.0
+GEMINI_TTS_LONG_CHAR_THRESHOLD: int = 450
 GEMINI_TTS_COOLDOWN_SEC: float = 60.0
 GEMINI_TTS_KEY_COOLDOWN_SEC: float = 120.0
 GEMINI_TTS_MODEL_COOLDOWN_SEC: float = 120.0
@@ -190,7 +196,10 @@ async def _try_gemini_tts(
         return None, None
 
     voice_name = random.choice(GEMINI_TTS_MALE_VOICES)
-    req_timeout = min(max(6.0, timeout), GEMINI_TTS_TIMEOUT_SEC)
+    is_long_tts = len(gemini_text) > GEMINI_TTS_LONG_CHAR_THRESHOLD
+    eff_req_cap = GEMINI_TTS_LONG_TIMEOUT_SEC if is_long_tts else GEMINI_TTS_TIMEOUT_SEC
+    eff_budget_cap = GEMINI_TTS_LONG_TOTAL_BUDGET_SEC if is_long_tts else GEMINI_TTS_TOTAL_BUDGET_SEC
+    req_timeout = min(max(10.0, timeout), eff_req_cap)
     now_ts = time.time()
     # Prune expired per-(model, key) TTS cooldown entries
     if len(_gemini_tts_key_cooldowns) > 64:
@@ -210,7 +219,7 @@ async def _try_gemini_tts(
     wav_bytes: Optional[bytes] = None
     used_tag: Optional[str] = None
     had_uncooled_keys = False
-    deadline = time.time() + min(GEMINI_TTS_TOTAL_BUDGET_SEC, max(10.0, timeout))
+    deadline = time.time() + eff_budget_cap
     try:
         payload = {
             "contents": [{"parts": [{"text": gemini_text}]}],
@@ -602,7 +611,7 @@ EDGE_TTS_PRIMARY_ATTEMPT_TIMEOUT = 18.0
 EDGE_TTS_FALLBACK_ATTEMPT_TIMEOUT = 12.0
 EDGE_TTS_COOLDOWN_SEC = 300.0
 GTTS_FALLBACK_TIMEOUT = 12.0
-FFMPEG_DSP_TIMEOUT = 8.0
+FFMPEG_DSP_TIMEOUT = 25.0
 _edge_tts_cooldown_until: float = 0.0
 
 # ==============================================================================
@@ -722,7 +731,7 @@ def _select_piper_model_order(
     Orders installed male Piper models for synthesis:
     - If preferred_model is present, tries it first and appends remaining models shuffled.
     - Else if rotate_models and >1 model installed, applies a soft 0.3x weight penalty to
-      _LAST_PIPER_MODEL (instead of hard-excluding it, which causes 50/50 ping-pong).
+      _LAST_PIPER_MODEL while strictly skipping 0-weight models (e.g. high-pitched dmitri/denis).
     - Otherwise preserves PIPER_MODEL_CANDIDATES order.
     """
     if len(models) <= 1:
@@ -736,10 +745,16 @@ def _select_piper_model_order(
             return pref_matches + rest
     if not rotate_models:
         return list(models)
-    weights = [
-        PIPER_MODEL_WEIGHTS.get(m[0], 0.25) * (0.3 if m[0] == _LAST_PIPER_MODEL else 1.0)
-        for m in models
-    ]
+    raw_weights = [PIPER_MODEL_WEIGHTS.get(m[0], 0.25) for m in models]
+    positive_count = sum(1 for w in raw_weights if w > 0.0)
+    if positive_count == 1:
+        # Keep the single positive-weight baritone (ruslan) primary without forcing 0-weight fallbacks
+        weights = raw_weights
+    else:
+        weights = [
+            w * (0.3 if (w > 0.0 and m[0] == _LAST_PIPER_MODEL) else 1.0)
+            for m, w in zip(models, raw_weights)
+        ]
     if sum(weights) <= 0:
         weights = [1.0] * len(models)
     primary = random.choices(models, weights=weights, k=1)[0]
@@ -756,12 +771,24 @@ def build_piper_ffmpeg_filter(
     strip_volume: bool = False,
 ) -> str:
     """
-    Builds a dry, phase-clean FFmpeg EQ chain with ZERO WSOLA atempo/asetrate/aecho
-    (double atempo caused hollow comb-filter doubling/echo on raw 22.05 kHz Piper speech).
-    Pacing is controlled natively inside Piper via length_scale.
+    Builds a dry, phase-clean FFmpeg EQ chain with ZERO double WSOLA / aecho.
+    For ruslan (native ~116 Hz baritone): pure dry 48 kHz EQ with zero pitch shifting.
+    For explicitly requested fallback models whose native F0 sits too high (dmitri ~185 Hz),
+    applies a single-pass asetrate=22050*0.75 + atempo=1.3333 correction (native 22.05 kHz,
+    keeping F0 cleanly inside ~138-142 Hz male range).
     """
-    _ = (model_pitch_mult,)
-    parts = ["aresample=48000"]
+    parts: List[str] = []
+    if model_name == "ru_RU-dmitri-medium.onnx":
+        fac = max(0.74, min(0.76, float(model_pitch_mult or 0.75)))
+        at_comp = round(1.0 / fac, 4)
+        parts.append(f"asetrate=22050*{fac:.4f}")
+        parts.append(f"atempo={at_comp:.4f}")
+    elif model_name == "ru_RU-denis-medium.onnx":
+        fac = 0.90
+        at_comp = round(1.0 / fac, 4)
+        parts.append(f"asetrate=22050*{fac:.4f}")
+        parts.append(f"atempo={at_comp:.4f}")
+    parts.append("aresample=48000")
     clarity_prefix = _PIPER_MODEL_CLARITY_PREFIX.get(model_name or "")
     if clarity_prefix:
         parts.append(clarity_prefix)

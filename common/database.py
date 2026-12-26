@@ -2601,15 +2601,18 @@ async def create_post(
                             m_type = content_obj.get('type')
                             f_id = content_obj.get('file_id')
                             orig_url = content_obj.get('original_url')
-                            if (f_id or orig_url) and m_type in {'photo', 'image', 'video', 'animation', 'gif', 'video_note', 'sticker', 'document'}:
-                                if f_id:
-                                    sha_temp = hashlib.sha256(f_id.encode('utf-8')).hexdigest()
-                                    files_to_register.append((sha_temp, f_id, None, m_type, timestamp))
-                                post_files_inserts.append((post_num, m_type or 'photo', f_id, content_obj.get('thumbnail_file_id'), orig_url, content_obj.get('thumbnail_url')))
+                            if (f_id or orig_url) and m_type in {'photo', 'image', 'video', 'animation', 'gif', 'video_note', 'sticker', 'document', 'voice', 'audio'}:
+                                clean_fid = f_id if (isinstance(f_id, str) and f_id.strip() and not f_id.strip().startswith('<')) else None
+                                if clean_fid or orig_url:
+                                    if clean_fid:
+                                        sha_temp = hashlib.sha256(clean_fid.encode('utf-8')).hexdigest()
+                                        files_to_register.append((sha_temp, clean_fid, None, m_type, timestamp))
+                                    post_files_inserts.append((post_num, m_type or 'photo', clean_fid, content_obj.get('thumbnail_file_id'), orig_url, content_obj.get('thumbnail_url')))
                             elif content_obj.get('media') and isinstance(content_obj['media'], list):
                                 for item in content_obj['media']:
                                     if isinstance(item, dict):
-                                        fid = item.get('file_id') or item.get('original_file_id')
+                                        raw_fid = item.get('file_id') or item.get('original_file_id')
+                                        fid = raw_fid if (isinstance(raw_fid, str) and raw_fid.strip() and not raw_fid.strip().startswith('<')) else None
                                         i_url = item.get('original_url')
                                         i_type = item.get('type', 'photo')
                                         if fid or i_url:

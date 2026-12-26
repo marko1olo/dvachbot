@@ -9,8 +9,8 @@ const MAX_IMAGES = 50;
 const STATIC_ASSETS = [
     '/',
     '/static/offline.html',
-    '/static/css/style.css',
-    '/static/js/main.js',
+    '/static/css/style.min.css',
+    '/static/js/main.min.js',
     '/static/favicon.ico',
     '/static/logo.png',
     '/static/sounds/not.mp3',

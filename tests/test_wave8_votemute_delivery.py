@@ -115,20 +115,25 @@ async def test_cooldown_not_mutated_past_max_recipients(isolated_test_db):
 
 
 @pytest.mark.asyncio
-async def test_second_distinct_votemute_247s_later_not_blocked_by_300s_cooldown(isolated_test_db):
+async def test_distinct_votemute_respects_300s_cooldown_and_24h_activity(isolated_test_db):
+    """Distinct votemute_open pushes require 24h board posts and obey the 300s cooldown."""
     event_push_engine._user_event_cooldowns.clear()
     event_push_engine._user_event_instance_ts.clear()
 
     clock = [1000.0]
     mock_bot = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=1)))
     recipients = [101, 102, 103]
+    for uid in recipients:
+        await _seed_posts(isolated_test_db, uid, "b", 1, age_sec=3600.0)
+    stale_uid = 104
+    await _seed_posts(isolated_test_db, stale_uid, "b", 1, age_sec=48 * 3600.0)
 
     with patch.object(event_push_engine.time, "monotonic", side_effect=lambda: clock[0]), \
          patch.object(event_push_engine, "_SEND_DELAY_SEC", 0.0), \
          patch("common.db_pool.get_pool", return_value=isolated_test_db):
-        # First votemute #632030
+        # First votemute #632030 reaches only 24h-active posters (stale_uid excluded)
         s1 = await event_push_engine.push_votemute_open(
-            bot=mock_bot, board_id="b", post_num=632030, user_ids=recipients, event_id="vm_1_632030"
+            bot=mock_bot, board_id="b", post_num=632030, user_ids=recipients + [stale_uid], event_id="vm_1_632030"
         )
         assert s1 == 3
 
@@ -139,14 +144,21 @@ async def test_second_distinct_votemute_247s_later_not_blocked_by_300s_cooldown(
         )
         assert s_dup == 0
 
-        # Distinct votemute #632055 247s later -> allowed (NOT blocked by old 300s cooldown)
+        # Distinct votemute #632055 247s later -> blocked by 300s votemute_open cooldown
+        s2_blocked = await event_push_engine.push_votemute_open(
+            bot=mock_bot, board_id="b", post_num=632055, user_ids=recipients, event_id="vm_2_632055"
+        )
+        assert s2_blocked == 0
+
+        # Distinct votemute #632055 at 301s -> allowed once 300s cooldown expires
+        clock[0] = 1301.0
         s2 = await event_push_engine.push_votemute_open(
             bot=mock_bot, board_id="b", post_num=632055, user_ids=recipients, event_id="vm_2_632055"
         )
         assert s2 == 3
 
-        # Third distinct votemute only 10s later -> throttled by 60s anti-spam window
-        clock[0] = 1257.0
+        # Third distinct votemute only 10s later -> throttled by 300s anti-spam window
+        clock[0] = 1311.0
         s3 = await event_push_engine.push_votemute_open(
             bot=mock_bot, board_id="b", post_num=632099, user_ids=recipients, event_id="vm_3_632099"
         )
@@ -256,9 +268,10 @@ async def test_build_deeplink_and_reply_markup_forwarded(isolated_test_db):
             assert mock_push.call_args.kwargs["start_payload"] == "sp_1"
 
 
-def test_push_votemute_open_default_votes_req_is_3():
+def test_push_votemute_open_default_votes_req_is_5():
     sig = inspect.signature(event_push_engine.push_votemute_open)
-    assert sig.parameters["votes_req"].default == 3
+    assert sig.parameters["votes_req"].default == 5
+    assert sig.parameters["votes_req"].default == votemute_engine.VOTES_REQUIRED
 
 
 # ---------------------------------------------------------------------------
@@ -389,8 +402,10 @@ async def test_sweep_expired_votemutes_updates_expired_cards_and_handles_retry_a
 
     assert swept == 1
     assert len(edited_calls) == 2
-    assert {(c[0], c[1]) for c in edited_calls} == {(111, 222), (333, 444)}
-    assert all("ВРЕМЯ ВЫШЛО" in c[2] for c in edited_calls)
+    by_msg = {(c[0], c[1]): c[2] for c in edited_calls}
+    assert set(by_msg.keys()) == {(111, 222), (333, 444)}
+    assert "ВРЕМЯ ВЫШЛО" in by_msg[(111, 222)]
+    assert by_msg[(333, 444)] == "⌛ Закрыто: кворум не набран"
 
 
 # ---------------------------------------------------------------------------

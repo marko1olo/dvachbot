@@ -59,7 +59,7 @@ def get_shared_http_client() -> httpx.AsyncClient:
         return httpx.AsyncClient(
             proxy=None,
             verify=True,
-            timeout=httpx.Timeout(connect=10.0, read=60.0, write=10.0, pool=10.0),
+            timeout=httpx.Timeout(connect=15.0, read=90.0, write=15.0, pool=15.0),
             trust_env=False,
             limits=httpx.Limits(max_keepalive_connections=50, max_connections=100),
         )
@@ -76,7 +76,7 @@ def get_shared_http_client() -> httpx.AsyncClient:
         _SHARED_HTTP_CLIENT = httpx.AsyncClient(
             proxy=None,
             verify=True,
-            timeout=httpx.Timeout(connect=10.0, read=60.0, write=10.0, pool=10.0),
+            timeout=httpx.Timeout(connect=15.0, read=90.0, write=15.0, pool=15.0),
             trust_env=False,
             limits=httpx.Limits(max_keepalive_connections=50, max_connections=100)
         )
@@ -788,7 +788,7 @@ async def _call_gemini_native_rest(
     system_instruction: str,
     user_text: str,
     temperature: float = 0.8,
-    timeout: float | httpx.Timeout = 45.0,
+    timeout: float | httpx.Timeout = 60.0,
     presence_penalty: float | None = None,
     frequency_penalty: float | None = None,
 ) -> tuple[str | None, str | None]:
@@ -798,7 +798,7 @@ async def _call_gemini_native_rest(
     """
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
     
-    req_timeout = timeout if isinstance(timeout, httpx.Timeout) else httpx.Timeout(connect=10.0, read=float(timeout), write=10.0, pool=10.0)
+    req_timeout = timeout if isinstance(timeout, httpx.Timeout) else httpx.Timeout(connect=15.0, read=float(timeout), write=15.0, pool=15.0)
     
     thresholds_to_try = [GEMINI_SAFETY_SETTINGS_BLOCK_NONE, GEMINI_SAFETY_SETTINGS_BLOCK_ONLY_HIGH]
     last_resp = None
@@ -1168,7 +1168,11 @@ def _build_models_cascade(model_preference: str | None) -> list[tuple[str, str]]
             ("gemini-3.5-flash-lite", "gemini"),
             ("gemini-3.1-flash-lite", "gemini"),
             ("qwen/qwen3.8-27b", "groq"),
+            ("llama-3.3-70b-versatile", "groq"),
+            ("openai/gpt-oss-20b", "groq"),
+            ("llama-3.1-8b-instant", "groq"),
             ("gemma-4-31b-it", "gemini"),
+            ("gemma-4-26b-a4b-it", "gemini"),
         ]
         logger.info(
             f"🎲 [persona] Primary model randomly selected: {chosen_first[0]} ({chosen_first[1]}). "
@@ -1184,10 +1188,17 @@ def _build_models_cascade(model_preference: str | None) -> list[tuple[str, str]]
         models_cascade = [chosen_fast] + remaining_fast + [
             ("qwen/qwen3.8-27b", "groq"),
             ("openai/gpt-oss-20b", "groq"),
+            ("llama-3.1-8b-instant", "groq"),
+            ("llama-3.3-70b-versatile", "groq"),
+            ("openai/gpt-oss-120b", "groq"),
+            ("gemini-3-flash-preview", "gemini"),
             ("gemini-4-hydrogen", "gemini"),
             ("gemini-3.8-flash", "gemini"),
             ("gemini-3.6-flash", "gemini"),
+            ("gemini-helium", "gemini"),
             ("gemma-4-31b-it", "gemini"),
+            ("gemma-4-26b-a4b-it", "gemini"),
+            (DEFAULT_AGENTROUTER_MODEL, "agentrouter"),
         ]
     elif model_preference == "gemini":
         models_cascade = [
@@ -1201,14 +1212,19 @@ def _build_models_cascade(model_preference: str | None) -> list[tuple[str, str]]
             (DEFAULT_AGENTROUTER_MODEL, "agentrouter"),
             ("qwen/qwen3.8-27b", "groq"),
             ("openai/gpt-oss-120b", "groq"),
+            ("llama-3.3-70b-versatile", "groq"),
             ("openai/gpt-oss-20b", "groq"),
+            ("llama-3.1-8b-instant", "groq"),
             ("gemma-4-31b-it", "gemini"),
+            ("gemma-4-26b-a4b-it", "gemini"),
         ]
     elif model_preference in ("qwen", "llama", "groq"):
         models_cascade = [
             ("qwen/qwen3.8-27b", "groq"),
             ("openai/gpt-oss-120b", "groq"),
+            ("llama-3.3-70b-versatile", "groq"),
             ("openai/gpt-oss-20b", "groq"),
+            ("llama-3.1-8b-instant", "groq"),
             (DEFAULT_AGENTROUTER_MODEL, "agentrouter"),
             ("gemini-3.5-flash-lite", "gemini"),
             ("gemini-3.1-flash-lite", "gemini"),
@@ -1218,6 +1234,7 @@ def _build_models_cascade(model_preference: str | None) -> list[tuple[str, str]]
             ("gemini-3.6-flash", "gemini"),
             ("gemini-helium", "gemini"),
             ("gemma-4-31b-it", "gemini"),
+            ("gemma-4-26b-a4b-it", "gemini"),
         ]
     elif model_preference in ("deepseek", "agentrouter"):
         models_cascade = [
@@ -1231,11 +1248,14 @@ def _build_models_cascade(model_preference: str | None) -> list[tuple[str, str]]
             ("gemini-helium", "gemini"),
             ("qwen/qwen3.8-27b", "groq"),
             ("openai/gpt-oss-120b", "groq"),
+            ("llama-3.3-70b-versatile", "groq"),
             ("openai/gpt-oss-20b", "groq"),
+            ("llama-3.1-8b-instant", "groq"),
             ("gemma-4-31b-it", "gemini"),
+            ("gemma-4-26b-a4b-it", "gemini"),
         ]
     else:
-        # Default summarization cascade: AgentRouter #1, then 500-RPD Gemini Flash-Lite pair before 20-RPD Flash/4/Helium
+        # Default summarization cascade: AgentRouter #1, then 500-RPD Gemini Flash-Lite pair before 20-RPD Flash/4/Helium, Groq & Gemma 4
         models_cascade = [
             (DEFAULT_AGENTROUTER_MODEL, "agentrouter"),
             ("gemini-3.5-flash-lite", "gemini"),
@@ -1247,8 +1267,11 @@ def _build_models_cascade(model_preference: str | None) -> list[tuple[str, str]]
             ("gemini-helium", "gemini"),
             ("qwen/qwen3.8-27b", "groq"),
             ("openai/gpt-oss-120b", "groq"),
+            ("llama-3.3-70b-versatile", "groq"),
             ("openai/gpt-oss-20b", "groq"),
+            ("llama-3.1-8b-instant", "groq"),
             ("gemma-4-31b-it", "gemini"),
+            ("gemma-4-26b-a4b-it", "gemini"),
         ]
     return models_cascade
 
@@ -1440,14 +1463,16 @@ async def _summarize_inner(
                     is_persona = model_preference in ("persona", "persona_gemini")
                     _deep_think_persona = is_persona and model_name in (
                         "gemini-3-flash-preview",
+                        "gemini-4-hydrogen",
+                        "gemini-helium",
                         "gemini-3.8-flash",
                         "gemini-3.6-flash",
                     )
                     gemini_timeout = httpx.Timeout(
-                        connect=10.0,
-                        read=35.0 if (_deep_think_persona or not is_persona) else 22.0,
-                        write=10.0,
-                        pool=10.0,
+                        connect=15.0,
+                        read=60.0 if (_deep_think_persona or not is_persona) else 45.0,
+                        write=15.0,
+                        pool=15.0,
                     )
                     raw_text, finish_reason = await _call_gemini_native_rest(
                         http_client=http_client,
@@ -1518,10 +1543,10 @@ async def _summarize_inner(
                             headers=ar_headers,
                             json=ar_payload,
                             timeout=httpx.Timeout(
-                                connect=10.0,
-                                read=38.0 if is_persona else 45.0,
-                                write=10.0,
-                                pool=10.0,
+                                connect=15.0,
+                                read=75.0 if is_persona else 90.0,
+                                write=15.0,
+                                pool=15.0,
                             ),
                         )
                         if ar_resp.status_code == 200:
@@ -1583,12 +1608,12 @@ async def _summarize_inner(
                             raise RuntimeError(f"AgentRouter error {ar_resp.status_code}: {ar_resp.text[:300]}")
 
                     client = AsyncOpenAI(**client_kwargs)
-                    chat_read_timeout = 38.0 if (is_persona and provider == "agentrouter") else (20.0 if is_persona else 45.0)
+                    chat_read_timeout = 75.0 if (is_persona and provider == "agentrouter") else (60.0 if is_persona else 90.0)
                     create_kwargs = dict(
                         model=model_name,
                         messages=messages,
                         temperature=persona_temperature if is_persona else 0.8,
-                        timeout=httpx.Timeout(connect=10.0, read=chat_read_timeout, write=10.0, pool=10.0),
+                        timeout=httpx.Timeout(connect=15.0, read=chat_read_timeout, write=15.0, pool=15.0),
                     )
                     if is_persona:
                         create_kwargs["presence_penalty"] = 0.35

@@ -154,7 +154,7 @@ def _env_int(name, default):
 
 
 VISION_CONCURRENCY = max(1, _env_int("STOMCHAT_VISION_CONCURRENCY", 3))
-GROQ_HTTP_TIMEOUT_SECONDS = max(5, _env_int("STOMCHAT_GROQ_HTTP_TIMEOUT_SECONDS", 30))
+GROQ_HTTP_TIMEOUT_SECONDS = max(5, _env_int("STOMCHAT_GROQ_HTTP_TIMEOUT_SECONDS", 60))
 VISION_IMAGE_PREP_TIMEOUT_SECONDS = max(5, _env_int("STOMCHAT_VISION_IMAGE_PREP_TIMEOUT_SECONDS", 45))
 
 
@@ -347,7 +347,7 @@ async def _call_gemini_native(
     api_key: str,
     prompt_text: str,
     images_data: list[bytes],
-    timeout: float = 25.0,
+    timeout: float = 60.0,
     source: str = "SITE",
 ) -> tuple[str | None, str | None]:
     """
@@ -376,7 +376,13 @@ async def _call_gemini_native(
 
     thresholds_to_try = ["BLOCK_NONE", "BLOCK_ONLY_HIGH"]
     last_resp = None
-    use_thinking_low = model_name in ("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash")
+    use_thinking_low = model_name in (
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-3-flash-preview",
+        "gemini-helium",
+    )
     for threshold in thresholds_to_try:
         gen_cfg = {
             "responseMimeType": "application/json",
@@ -543,6 +549,8 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                         ("gemini-4-hydrogen", "gemini"),
                         ("gemini-3.8-flash", "gemini"),
                         ("gemini-3.6-flash", "gemini"),
+                        ("gemini-3-flash-preview", "gemini"),
+                        ("gemini-helium", "gemini"),
                     ]
                 else:
                     models_cascade = [
@@ -551,6 +559,8 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                         ("gemini-4-hydrogen", "gemini"),
                         ("gemini-3.8-flash", "gemini"),
                         ("gemini-3.6-flash", "gemini"),
+                        ("gemini-3-flash-preview", "gemini"),
+                        ("gemini-helium", "gemini"),
                         ("qwen/qwen3.8-27b", "groq"),
                     ]
             else:
@@ -561,6 +571,8 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                     ("gemini-3.8-flash", "gemini"),
                     ("qwen/qwen3.8-27b", "groq"),
                     ("gemini-3.6-flash", "gemini"),
+                    ("gemini-3-flash-preview", "gemini"),
+                    ("gemini-helium", "gemini"),
                 ]
 
             skip_gemini_models = False
@@ -740,7 +752,7 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                         if sleep_time > 0:
                             await asyncio.sleep(sleep_time)
 
-                        req_timeout = 25.0 if provider == "gemini" else min(25.0, GROQ_HTTP_TIMEOUT_SECONDS)
+                        req_timeout = 60.0 if provider == "gemini" else float(GROQ_HTTP_TIMEOUT_SECONDS)
                         try:
                             content = None
                             finish_reason = None

@@ -305,15 +305,20 @@ def _format_main_text(content: dict) -> str | None:
         if not clean_cap or is_transcript_dump:
             base_cap = ""
         elif m_bare_reply:
-            if not reply_to_post:
-                ref_raw = html.unescape(m_bare_reply.group(1))
-                base_cap = f"<code>{escape_html(ref_raw)}</code>"
-            else:
+            ref_raw = html.unescape(m_bare_reply.group(1))
+            m_num = re.search(r'(\d+)', ref_raw)
+            if reply_to_post and m_num and m_num.group(1) == str(reply_to_post):
                 base_cap = ""
-        elif _is_theatrical_persona_caption(cap_check):
-            if not reply_to_post and m_trailing_reply:
-                ref_raw = html.unescape(m_trailing_reply.group(1))
+            else:
                 base_cap = f"<code>{escape_html(ref_raw)}</code>"
+        elif _is_theatrical_persona_caption(cap_check):
+            if m_trailing_reply:
+                ref_raw = html.unescape(m_trailing_reply.group(1))
+                m_num = re.search(r'(\d+)', ref_raw)
+                if reply_to_post and m_num and m_num.group(1) == str(reply_to_post):
+                    base_cap = ""
+                else:
+                    base_cap = f"<code>{escape_html(ref_raw)}</code>"
             else:
                 base_cap = ""
         else:
@@ -537,6 +542,7 @@ class MessageBroadcaster:
         self._healed_media_cache = {}
         self._persisted_file_ids = set()
         self._failed_media_ids = set()
+        self._mg_orig_indices: list[int] | None = None
 
     async def broadcast(self) -> list:
         if not self.recipients or not self.content or 'type' not in self.content:
@@ -888,6 +894,116 @@ class MessageBroadcaster:
         except Exception:
             pass
         return None
+
+    async def _persist_uploaded_media_group_file_ids(self, uploaded_items: list[tuple[int, str, str]]) -> bool:
+        """Атомарно заменяет заглушки/file_path в Posts.content['media'] на Telegram file_id и пишет FileRegistry + PostFiles."""
+        if not self.post_num or not uploaded_items:
+            return False
+        valid_items = [
+            (idx, str(m_type or "photo").split(".")[-1].lower(), fid)
+            for idx, m_type, fid in uploaded_items
+            if isinstance(idx, int) and idx >= 0 and isinstance(fid, str) and fid.strip() and not fid.strip().startswith("<")
+        ]
+        if not valid_items:
+            return False
+        async with self._media_heal_lock:
+            pending_items = [t for t in valid_items if t[2] not in self._persisted_file_ids]
+            if not pending_items:
+                return True
+            try:
+                import hashlib
+                from common.db_pool import get_pool, db_lock, db_transaction
+                now_ts = time.time()
+                async with db_lock:
+                    db = await get_pool()
+                    async with db_transaction(db):
+                        async with db.execute(
+                            "SELECT content FROM Posts WHERE post_num = ? LIMIT 1",
+                            (self.post_num,),
+                        ) as cur_post:
+                            post_row = await cur_post.fetchone()
+                        if not post_row:
+                            return False
+                        raw_content = post_row[0]
+                        if isinstance(raw_content, str):
+                            db_content = json.loads(raw_content)
+                        elif isinstance(raw_content, dict):
+                            db_content = dict(raw_content)
+                        else:
+                            return False
+                        if not isinstance(db_content, dict):
+                            return False
+                        db_media = list(db_content.get("media") or []) if isinstance(db_content.get("media"), list) else []
+                        content_changed = False
+                        pf_rows_to_check: list[tuple[str, str]] = []
+                        for idx, m_type, fid in pending_items:
+                            pf_rows_to_check.append((m_type, fid))
+                            while len(db_media) <= idx:
+                                db_media.append({"type": m_type})
+                                content_changed = True
+                            cur_it = db_media[idx] if isinstance(db_media[idx], dict) else {"type": m_type}
+                            existing_fid = cur_it.get("file_id") or cur_it.get("original_file_id")
+                            existing_media = cur_it.get("media")
+                            has_valid_existing = (
+                                isinstance(existing_fid, str)
+                                and bool(existing_fid.strip())
+                                and not existing_fid.strip().startswith("<")
+                                and existing_fid not in self._failed_media_ids
+                            )
+                            if has_valid_existing and existing_fid != fid:
+                                continue
+                            new_it = dict(cur_it)
+                            new_it["type"] = m_type or new_it.get("type") or "photo"
+                            new_it["file_id"] = fid
+                            if isinstance(existing_media, str) and existing_media.strip().startswith("<"):
+                                new_it.pop("media", None)
+                            elif "media" in new_it and not (isinstance(existing_media, str) and not existing_media.strip().startswith("<")):
+                                new_it.pop("media", None)
+                            new_it.pop("file_path", None)
+                            new_it.pop("image_bytes", None)
+                            if new_it != cur_it:
+                                db_media[idx] = new_it
+                                content_changed = True
+                        if content_changed:
+                            db_content["media"] = db_media
+                            db_content.pop("image_bytes", None)
+                            db_content.pop("file_path", None)
+                            await db.execute(
+                                "UPDATE Posts SET content = ? WHERE post_num = ?",
+                                (json.dumps(db_content, default=_json_serializer), self.post_num),
+                            )
+                        for m_type, fid in pf_rows_to_check:
+                            sha_temp = hashlib.sha256(fid.encode("utf-8")).hexdigest()
+                            await db.execute(
+                                "INSERT OR IGNORE INTO FileRegistry (sha256, file_id, thumbnail_id, file_type, created_at) "
+                                "VALUES (?, ?, ?, ?, ?)",
+                                (sha_temp, fid, None, m_type, now_ts),
+                            )
+                            async with db.execute(
+                                "SELECT 1 FROM PostFiles WHERE post_num = ? AND original_file_id = ? LIMIT 1",
+                                (self.post_num, fid),
+                            ) as cur_pf:
+                                if (await cur_pf.fetchone()) is None:
+                                    await db.execute(
+                                        "INSERT INTO PostFiles (post_num, file_type, original_file_id, thumbnail_file_id, original_url, thumbnail_url) "
+                                        "VALUES (?, ?, ?, ?, ?, ?)",
+                                        (self.post_num, m_type, fid, None, None, None),
+                                    )
+                async with storage_lock:
+                    if self.post_num in messages_storage and isinstance(messages_storage[self.post_num], dict):
+                        p_content = messages_storage[self.post_num].get("content")
+                        if isinstance(p_content, dict):
+                            p_content["media"] = [dict(x) if isinstance(x, dict) else x for x in db_media]
+                for _, _, fid in pending_items:
+                    self._persisted_file_ids.add(fid)
+                return True
+            except Exception as exc:
+                runtime_logger.warning(
+                    "persist_uploaded_media_group_failed post=%s err=%s",
+                    self.post_num,
+                    exc,
+                )
+                return False
 
     async def _persist_uploaded_voice_file_id(self, new_fid: str) -> None:
         """Атомарно сохраняет Telegram file_id загруженного voice_bytes в Posts.content, FileRegistry и PostFiles."""
@@ -2592,8 +2708,12 @@ class MessageBroadcaster:
                     can_fit_caption = get_telegram_utf16_len(full_text) <= 1024
                     caption_for_group = full_text if can_fit_caption else None
 
+                    raw_media_list = current_content.get('media') or []
+                    if self._mg_orig_indices is None or len(self._mg_orig_indices) != len(raw_media_list):
+                        self._mg_orig_indices = list(range(len(raw_media_list)))
                     media_group_build = []
-                    for idx, item in enumerate(current_content.get('media') or []):
+                    media_group_orig_indices: list[int] = []
+                    for idx, item in enumerate(raw_media_list):
                         if not isinstance(item, dict):
                             if isinstance(item, str) and item.strip() and not item.strip().startswith('<'):
                                 media_src = item
@@ -2602,24 +2722,46 @@ class MessageBroadcaster:
                                 continue
                         else:
                             media_src = item.get('media') or item.get('file_id')
+                            m_type = str(item.get('type') or '').split('.')[-1].lower() or 'photo'
+                            if isinstance(media_src, str) and (media_src.strip().startswith('<') or not media_src.strip()):
+                                media_src = None
+                            if not media_src:
+                                item_bytes = item.get('image_bytes')
+                                item_fp = item.get('file_path')
+                                if isinstance(item_bytes, (bytes, bytearray)) and item_bytes:
+                                    ext = "mp4" if m_type in ("video", "animation") else ("mp3" if m_type == "audio" else "jpg")
+                                    media_src = BufferedInputFile(bytes(item_bytes), filename=item.get('filename') or f"album_{idx}.{ext}")
+                                elif isinstance(item_fp, str) and os.path.isfile(item_fp):
+                                    try:
+                                        def _read_mg_fp(p: str) -> bytes:
+                                            with open(p, "rb") as f:
+                                                return f.read()
+                                        disk_bytes = await asyncio.to_thread(_read_mg_fp, item_fp)
+                                        if disk_bytes:
+                                            ext = os.path.splitext(item_fp)[1].lstrip('.') or ("mp4" if m_type in ("video", "animation") else ("mp3" if m_type == "audio" else "jpg"))
+                                            media_src = BufferedInputFile(disk_bytes, filename=item.get('filename') or f"album_{idx}.{ext}")
+                                    except Exception as mg_fpe:
+                                        runtime_logger.warning("Error reading media_group file_path post=%s idx=%s: %s", self.post_num, idx, mg_fpe)
                             if not media_src:
                                 continue
-                            if isinstance(media_src, str) and (media_src.strip().startswith('<') or not media_src.strip()):
-                                continue
-                            m_type = str(item.get('type') or '').split('.')[-1].lower() or 'photo'
 
-                        cap = caption_for_group if idx == 0 else None
+                        cap = caption_for_group if not media_group_build else None
 
                         if m_type == 'photo':
                             media_group_build.append(InputMediaPhoto(media=media_src, caption=cap, parse_mode="HTML" if cap else None, has_spoiler=has_spoiler))
+                            media_group_orig_indices.append(self._mg_orig_indices[idx])
                         elif m_type == 'video':
                             media_group_build.append(InputMediaVideo(media=media_src, caption=cap, parse_mode="HTML" if cap else None, has_spoiler=has_spoiler, supports_streaming=True))
+                            media_group_orig_indices.append(self._mg_orig_indices[idx])
                         elif m_type == 'document':
                             media_group_build.append(InputMediaDocument(media=media_src, caption=cap, parse_mode="HTML" if cap else None))
+                            media_group_orig_indices.append(self._mg_orig_indices[idx])
                         elif m_type == 'audio':
                             media_group_build.append(InputMediaAudio(media=media_src, caption=cap, parse_mode="HTML" if cap else None))
+                            media_group_orig_indices.append(self._mg_orig_indices[idx])
 
                     media_group_build = media_group_build[:10]
+                    media_group_orig_indices = media_group_orig_indices[:10]
                     if len(media_group_build) < 1:
                         runtime_logger.warning(f"⚠️ [MEDIA_GROUP] Post #{self.post_num} has 0 valid media items. Falling back to text to preserve post.")
                         self.media_group_fallback_to_text = True
@@ -2807,8 +2949,11 @@ class MessageBroadcaster:
                                             if fb_mg:
                                                 buf_mg = BufferedInputFile(fb_mg, filename=fn_mg or f"album_{h_idx}.dat")
                                                 cur_item.media = buf_mg
-                                                if self.content.get("media") and h_idx < len(self.content["media"]) and isinstance(self.content["media"][h_idx], dict):
-                                                    self.content["media"][h_idx].setdefault("original_file_id", cur_src)
+                                                h_orig = media_group_orig_indices[h_idx] if h_idx < len(media_group_orig_indices) else None
+                                                if h_orig is not None and self._mg_orig_indices and h_orig in self._mg_orig_indices:
+                                                    h_pos = self._mg_orig_indices.index(h_orig)
+                                                    if self.content.get("media") and h_pos < len(self.content["media"]) and isinstance(self.content["media"][h_pos], dict):
+                                                        self.content["media"][h_pos].setdefault("original_file_id", cur_src)
                                                 healed_any = True
                                             else:
                                                 self._failed_media_ids.add(cur_src)
@@ -2824,11 +2969,15 @@ class MessageBroadcaster:
                                     )
                                     had_caption = bool(getattr(media_group_build[bad_idx], 'caption', None))
                                     media_group_build.pop(bad_idx)
-                                    if self.content.get('media') and bad_idx < len(self.content['media']):
-                                        self.content['media'].pop(bad_idx)
-                                    if self.content_for_common.get('media') is not self.content.get('media'):
-                                        if self.content_for_common.get('media') and bad_idx < len(self.content_for_common['media']):
-                                            self.content_for_common['media'].pop(bad_idx)
+                                    pop_orig = media_group_orig_indices.pop(bad_idx) if bad_idx < len(media_group_orig_indices) else None
+                                    if pop_orig is not None and self._mg_orig_indices and pop_orig in self._mg_orig_indices:
+                                        src_pos = self._mg_orig_indices.index(pop_orig)
+                                        if self.content.get('media') and src_pos < len(self.content['media']):
+                                            self.content['media'].pop(src_pos)
+                                        self._mg_orig_indices.pop(src_pos)
+                                        if self.content_for_common.get('media') is not self.content.get('media'):
+                                            if self.content_for_common.get('media') and src_pos < len(self.content_for_common['media']):
+                                                self.content_for_common['media'].pop(src_pos)
                                     if had_caption and media_group_build and can_fit_caption:
                                         media_group_build[0].caption = full_text
                                         media_group_build[0].parse_mode = "HTML"
@@ -2849,11 +2998,15 @@ class MessageBroadcaster:
                                     )
                                     had_caption = bool(getattr(media_group_build[bad_idx], 'caption', None))
                                     media_group_build.pop(bad_idx)
-                                    if self.content.get('media') and bad_idx < len(self.content['media']):
-                                        self.content['media'].pop(bad_idx)
-                                    if self.content_for_common.get('media') is not self.content.get('media'):
-                                        if self.content_for_common.get('media') and bad_idx < len(self.content_for_common['media']):
-                                            self.content_for_common['media'].pop(bad_idx)
+                                    pop_orig = media_group_orig_indices.pop(bad_idx) if bad_idx < len(media_group_orig_indices) else None
+                                    if pop_orig is not None and self._mg_orig_indices and pop_orig in self._mg_orig_indices:
+                                        src_pos = self._mg_orig_indices.index(pop_orig)
+                                        if self.content.get('media') and src_pos < len(self.content['media']):
+                                            self.content['media'].pop(src_pos)
+                                        self._mg_orig_indices.pop(src_pos)
+                                        if self.content_for_common.get('media') is not self.content.get('media'):
+                                            if self.content_for_common.get('media') and src_pos < len(self.content_for_common['media']):
+                                                self.content_for_common['media'].pop(src_pos)
                                     if had_caption and media_group_build and can_fit_caption:
                                         media_group_build[0].caption = full_text
                                         media_group_build[0].parse_mode = "HTML"
@@ -2864,10 +3017,13 @@ class MessageBroadcaster:
                             )
                             break
 
+                    sent_orig_indices: list[int] | None = None
                     if not res and media_group_build:
                         sent_individual_msgs = []
+                        sent_orig_indices = []
                         caption_delivered = False
                         for idx, m_item in enumerate(list(media_group_build)):
+                            orig_slot = media_group_orig_indices[idx] if idx < len(media_group_orig_indices) else idx
                             m_type = 'photo' if isinstance(m_item, InputMediaPhoto) else (
                                 'video' if isinstance(m_item, InputMediaVideo) else (
                                     'document' if isinstance(m_item, InputMediaDocument) else 'audio'
@@ -2895,6 +3051,7 @@ class MessageBroadcaster:
                                 sent_m = await send_fn(**item_kwargs)
                                 if sent_m:
                                     sent_individual_msgs.append(sent_m)
+                                    sent_orig_indices.append(orig_slot)
                                     if cap:
                                         caption_delivered = True
                             except TelegramBadRequest as ind_err:
@@ -2908,6 +3065,7 @@ class MessageBroadcaster:
                                         sent_m = await self.bot_instance.send_document(**doc_kwargs)
                                         if sent_m:
                                             sent_individual_msgs.append(sent_m)
+                                            sent_orig_indices.append(orig_slot)
                                             if cap:
                                                 caption_delivered = True
                                             continue
@@ -2945,22 +3103,56 @@ class MessageBroadcaster:
 
                     # Cache file_ids from Telegram response so subsequent recipients in the broadcast
                     # send pre-warmed file_id references instead of re-uploading raw bytes.
-                    if isinstance(res, list) and self.content.get('media'):
-                        for idx, sent_m in enumerate(res):
-                            if idx < len(self.content['media']):
-                                item = self.content['media'][idx]
-                                if not isinstance(item, dict):
-                                    continue
-                                fid = None
-                                if getattr(sent_m, 'photo', None): fid = sent_m.photo[-1].file_id
-                                elif getattr(sent_m, 'video', None): fid = sent_m.video.file_id
-                                elif getattr(sent_m, 'document', None): fid = sent_m.document.file_id
-                                elif getattr(sent_m, 'audio', None): fid = sent_m.audio.file_id
-                                if fid and isinstance(fid, str):
+                    res_msgs = res if isinstance(res, list) else ([res] if res is not None else [])
+                    if res_msgs and self.content.get('media'):
+                        effective_orig_indices = sent_orig_indices if sent_orig_indices is not None else media_group_orig_indices
+                        uploaded_mg_items: list[tuple[int, str, str]] = []
+                        updated_positions: list[int] = []
+                        build_idx = 0
+                        for sent_m in res_msgs:
+                            fid = None
+                            m_type_sent = None
+                            if getattr(sent_m, 'photo', None):
+                                fid = sent_m.photo[-1].file_id
+                                m_type_sent = 'photo'
+                            elif getattr(sent_m, 'video', None):
+                                fid = sent_m.video.file_id
+                                m_type_sent = 'video'
+                            elif getattr(sent_m, 'document', None):
+                                fid = sent_m.document.file_id
+                                m_type_sent = 'document'
+                            elif getattr(sent_m, 'audio', None):
+                                fid = sent_m.audio.file_id
+                                m_type_sent = 'audio'
+                            if not (fid and isinstance(fid, str)):
+                                continue
+                            orig_idx = effective_orig_indices[build_idx] if build_idx < len(effective_orig_indices) else None
+                            cur_pos = None
+                            if orig_idx is not None and self._mg_orig_indices and orig_idx in self._mg_orig_indices:
+                                cur_pos = self._mg_orig_indices.index(orig_idx)
+                            elif build_idx < len(self.content['media']):
+                                cur_pos = build_idx
+                                orig_idx = self._mg_orig_indices[cur_pos] if (self._mg_orig_indices and cur_pos < len(self._mg_orig_indices)) else build_idx
+                            if cur_pos is not None and cur_pos < len(self.content['media']):
+                                item = self.content['media'][cur_pos]
+                                if isinstance(item, dict):
                                     old_item_fid = item.get('original_file_id') or (item.get('file_id') if isinstance(item.get('file_id'), str) else None)
+                                    if isinstance(old_item_fid, str) and old_item_fid.strip().startswith('<'):
+                                        old_item_fid = None
+                                    eff_type = m_type_sent or str(item.get('type') or 'photo').split('.')[-1].lower()
                                     item['media'] = fid
                                     item['file_id'] = fid
+                                    uploaded_mg_items.append((int(orig_idx), eff_type, fid))
+                                    updated_positions.append(cur_pos)
                                     await self._record_healed_file_id(old_item_fid, fid)
+                            build_idx += 1
+                        if uploaded_mg_items:
+                            persisted_ok = await self._persist_uploaded_media_group_file_ids(uploaded_mg_items)
+                            if persisted_ok:
+                                for pos in updated_positions:
+                                    if pos < len(self.content['media']) and isinstance(self.content['media'][pos], dict):
+                                        self.content['media'][pos].pop('file_path', None)
+                                        self.content['media'][pos].pop('image_bytes', None)
                         if self.content_for_common.get('media'):
                             self.content_for_common['media'] = self.content['media']
 

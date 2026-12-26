@@ -7,6 +7,7 @@ shared across Cyberchad, 5-persona cast, Anchor, passive replies, and auto-roast
 from __future__ import annotations
 
 import json
+import random
 import re
 import time
 from collections import deque
@@ -19,12 +20,131 @@ MIMICRY_UID_MIN: int = 770100001
 MIMICRY_UID_MAX: int = 770199999
 
 # Shared per-board spontaneous pacing budget (direct summons are exempt)
-SPONTANEOUS_BOARD_COOLDOWN_SEC: float = 2400.0      # >= 40 min active daytime
-SPONTANEOUS_QUIET_HOURS_COOLDOWN_SEC: float = 4500.0  # >= 75 min 03:00-09:00 MSK
-SPONTANEOUS_MAX_PER_HOUR_PER_BOARD: int = 2
-SPONTANEOUS_SAME_ANON_COOLDOWN_SEC: float = 7200.0  # >= 2h before poking same anon uninvited
+SPONTANEOUS_BOARD_COOLDOWN_SEC: float = 1200.0      # >= 20 min active daytime
+SPONTANEOUS_QUIET_HOURS_COOLDOWN_SEC: float = 2400.0  # >= 40 min 03:00-09:00 MSK
+SPONTANEOUS_MAX_PER_HOUR_PER_BOARD: int = 3
+SPONTANEOUS_SAME_ANON_COOLDOWN_SEC: float = 2700.0  # >= 45m before poking same anon uninvited
 VOICE_ROAST_BURST_MAX_PER_10M: int = 3
 VOICE_ROAST_BURST_WINDOW_SEC: float = 600.0
+
+# Variable voice duration profiles (10s quick punch -> 50s epic breakdown)
+VOICE_LENGTH_PROFILES: dict[str, dict[str, Any]] = {
+    "short_10s": {
+        "tier": "short_10s",
+        "label": "10–15с",
+        "max_words": 40,
+        "max_chars": 260,
+        "target_words": "18-36",
+        "prompt_hint": "Короткий убойный удар на 10-15 секунд (1-2 плотных предложения, до 36 слов).",
+    },
+    "medium_22s": {
+        "tier": "medium_22s",
+        "label": "18–26с",
+        "max_words": 78,
+        "max_chars": 490,
+        "target_words": "45-72",
+        "prompt_hint": "Плотный классический разнос на 18-26 секунд (2-4 предложения, 45-72 слова).",
+    },
+    "rant_35s": {
+        "tier": "rant_35s",
+        "label": "30–38с",
+        "max_words": 118,
+        "max_chars": 740,
+        "target_words": "80-110",
+        "prompt_hint": "Развёрнутый гневный разбор на 30-38 секунд (4-6 предложений, 80-110 слов).",
+    },
+    "epic_50s": {
+        "tier": "epic_50s",
+        "label": "40–50с",
+        "max_words": 155,
+        "max_chars": 950,
+        "target_words": "115-150",
+        "prompt_hint": "Полный разгром на 40-50 секунд с разбором всех косяков (5-8 предложений, 115-150 слов).",
+    },
+}
+
+
+def pick_voice_length_profile(
+    duration_tier: str | None = None,
+    *,
+    target_mode: str = "caller",
+    source_text: str = "",
+    is_spontaneous: bool = False,
+) -> dict[str, Any]:
+    """
+    Combines semantic duration_tier, situation cues (target_mode='both', long source text),
+    and weighted randomness so Cyberchad alternates organically across 10s–50s voice notes.
+    """
+    tiers = ("short_10s", "medium_22s", "rant_35s", "epic_50s")
+    raw_len = len(str(source_text or "").strip())
+
+    # Base weights: organic variety
+    weights = {
+        "short_10s": 22.0,
+        "medium_22s": 40.0,
+        "rant_35s": 26.0,
+        "epic_50s": 12.0,
+    }
+
+    if is_spontaneous:
+        weights = {
+            "short_10s": 34.0,
+            "medium_22s": 42.0,
+            "rant_35s": 18.0,
+            "epic_50s": 6.0,
+        }
+
+    # Shift strongly toward longer tiers when judging both sides or answering a long post
+    if target_mode == "both" or raw_len >= 320:
+        weights["short_10s"] *= 0.25
+        weights["medium_22s"] *= 0.70
+        weights["rant_35s"] *= 2.0
+        weights["epic_50s"] *= 2.6
+    elif raw_len <= 25 and target_mode == "caller":
+        weights["short_10s"] *= 1.9
+        weights["epic_50s"] *= 0.35
+
+    tier_alias = {
+        "short_10s": "short_10s",
+        "medium_22s": "medium_22s",
+        "medium_25s": "medium_22s",
+        "rant_35s": "rant_35s",
+        "long_45s": "epic_50s",
+        "epic_50s": "epic_50s",
+    }
+    norm_tier = tier_alias.get(str(duration_tier or "").strip())
+    if norm_tier in weights:
+        weights[norm_tier] *= 3.5
+
+    chosen = random.choices(tiers, weights=[weights[t] for t in tiers], k=1)[0]
+    return dict(VOICE_LENGTH_PROFILES[chosen])
+
+
+def resolve_reply_anchors(
+    target_mode: str,
+    caller_post_num: int | None,
+    parent_post_num: int | None,
+) -> tuple[int | None, str]:
+    """
+    Maps target_mode -> (reply_to_post, caption_extra_ref) with ZERO duplicate >>num anchors.
+    - caller: replies to caller, empty caption
+    - target: replies to parent (or caller fallback), empty caption
+    - both:   replies to caller, caption carries >>parent (only if distinct from caller!)
+    - thread: replies to parent or caller, empty caption
+    """
+    mode = str(target_mode or "caller").strip().lower()
+    if mode == "target":
+        return (parent_post_num or caller_post_num, "")
+    if mode == "both":
+        extra = (
+            f">>{parent_post_num}"
+            if (parent_post_num and parent_post_num != caller_post_num)
+            else ""
+        )
+        return (caller_post_num or parent_post_num, extra)
+    if mode == "thread":
+        return (parent_post_num or caller_post_num, "")
+    return (caller_post_num, "")
 
 EXCLUDED_BOARDS: frozenset[str] = frozenset({"trash"})
 
@@ -292,8 +412,8 @@ def check_specificity_gate(
 def trim_sniper_voice_text(
     text: str | None,
     *,
-    max_words: int = 42,
-    max_chars: int = 320,
+    max_words: int = 155,
+    max_chars: int = 950,
 ) -> str:
     """
     Trims persona voice lines greedily at whole-sentence boundaries while they fit

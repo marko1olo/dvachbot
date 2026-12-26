@@ -538,6 +538,11 @@ from common.cyberchad_coordinator import (
     is_ai_authored_post,
     is_target_worthy_for_spontaneous,
 )
+from common.cyberchad_decision import (
+    evaluate_cyberchad_trigger,
+    extract_inferred_parent_post_num,
+    pre_gate_cyberchad_candidate,
+)
 
 _INLINE_RE_FLAG_PREFIX = re.compile(r"^\(\?[aiLmsux]+\)")
 CYBERCHAD_DIRECT_TRIGGER_REGEX = re.compile(
@@ -549,38 +554,87 @@ CYBERCHAD_DIRECT_TRIGGER_REGEX = re.compile(
 )
 
 
+async def _load_reply_target_meta(reply_to_post: int | None) -> tuple[dict | None, dict | None, bool, bool]:
+    """Loads (target_post_data, content_dict, is_rate_limit_rejection, is_ai_authored)."""
+    if not reply_to_post:
+        return None, None, False, False
+    try:
+        target_post_data = None
+        async with storage_lock:
+            target_post_data = messages_storage.get(reply_to_post)
+        if not target_post_data:
+            target_post_data = await get_post_by_num(reply_to_post)
+        if not target_post_data:
+            return None, None, False, False
+        if await is_rate_limit_rejection_target(reply_to_post, target_post_data):
+            return target_post_data, None, True, False
+        c_dict = target_post_data.get("content", {})
+        if isinstance(c_dict, str):
+            try:
+                import json
+                c_dict = json.loads(c_dict)
+            except Exception:
+                c_dict = {'text': c_dict}
+        c_obj = c_dict if isinstance(c_dict, dict) else None
+        return target_post_data, c_obj, False, is_ai_authored_post(target_post_data, c_obj)
+    except Exception as e:
+        logger.debug(f"[CyberchadRateLimit] Error checking target post {reply_to_post}: {e}")
+        return None, None, False, False
+
+
+def _extract_parent_text_snippet(target_post_data: dict | None, c_obj: dict | None) -> str:
+    parts: list[str] = []
+    if isinstance(c_obj, dict):
+        for k in ("image_description", "media_description", "vision_desc", "transcription", "text", "caption"):
+            v = c_obj.get(k)
+            if isinstance(v, str) and v.strip():
+                parts.append(v.strip())
+    if not parts and isinstance(target_post_data, dict):
+        tc = target_post_data.get("text_content") or target_post_data.get("text") or ""
+        if isinstance(tc, str) and tc.strip():
+            parts.append(tc.strip())
+    return " ".join(parts)[:450]
+
+
+def _check_recent_fight_active(board_id: str, now_ts: float) -> tuple[bool, list[str]]:
+    """Checks whether recent board messages show an active multi-author discussion (no bare >>num aggro!)."""
+    try:
+        from ai_manager import _BOARD_FIGHT_TRACKER
+        entries = _BOARD_FIGHT_TRACKER.get(board_id) or []
+        fresh = [e for e in entries if (now_ts - e[0]) <= 180.0]
+        authors = {e[1] for e in fresh if isinstance(e[1], int) and e[1] > 0 and e[1] not in (777, 1488148800)}
+        lines = [f">>{e[3]} anon_{abs(hash(str(e[1]))) % 10000}: {str(e[2])[:140]}" for e in fresh[-6:]]
+        return (len(fresh) >= 4 and len(authors) >= 2), lines
+    except Exception:
+        return False, []
+
+
+def _is_bare_media_placeholder_text(text: str | None) -> bool:
+    if not text:
+        return True
+    s = str(text).strip().lower()
+    if not s:
+        return True
+    return s in (
+        '[тишина]', '[голос]', '[видео]', '[voice]', '[video_note]', '[audio]', '[аудио]',
+        '[невнятное мычание/тишина]', '[тишина/пустота]',
+        '[sticker]', '[стикер]', '[photo]', '[фото]', '[animation]', '[gif]', '[гифка]',
+        '[video]', '[document]', '[документ]', '[media_group]', '[медиа]',
+    )
+
+
 async def _is_direct_cyberchad_trigger(text: str | None, reply_to_post: int | None) -> bool:
     """
-    Checks whether a message is a direct trigger to any AI persona in the cast:
-    - Text matches any persona trigger via persona_roster.detect_requested_persona or CYBERCHAD_DIRECT_TRIGGER_REGEX.
-    - Reply-to post was authored by an AI persona (author_id 0 or 1488148800) or carries persona_id / is_anchor / AI tags.
-    - Explicitly returns False if the reply-to post is an automated rate-limit rejection message.
+    Backward-compatible direct trigger helper (used by legacy callers/tests).
+    Checks AI-authored reply target (ignoring rate-limit rejections) or persona regex/name.
     """
     if reply_to_post:
-        try:
-            target_post_data = None
-            async with storage_lock:
-                target_post_data = messages_storage.get(reply_to_post)
-            if not target_post_data:
-                target_post_data = await get_post_by_num(reply_to_post)
-            if target_post_data:
-                # Suppress Cyberchad self-roasting loops on rate-limit rejection posts
-                if await is_rate_limit_rejection_target(reply_to_post, target_post_data):
-                    logger.debug(f"[CyberchadRateLimit] Target post {reply_to_post} is rate_limit_rejection. Suppressing direct trigger.")
-                    return False
-
-                c_dict = target_post_data.get("content", {})
-                if isinstance(c_dict, str):
-                    try:
-                        import json
-                        c_dict = json.loads(c_dict)
-                    except Exception:
-                        c_dict = {'text': c_dict}
-
-                if is_ai_authored_post(target_post_data, c_dict if isinstance(c_dict, dict) else None):
-                    return True
-        except Exception as e:
-            logger.debug(f"[CyberchadRateLimit] Error checking target post {reply_to_post}: {e}")
+        _, _, is_rl_target, parent_is_ai = await _load_reply_target_meta(reply_to_post)
+        if is_rl_target:
+            logger.debug(f"[CyberchadRateLimit] Target post {reply_to_post} is rate_limit_rejection. Suppressing direct trigger.")
+            return False
+        if parent_is_ai:
+            return True
 
     if text:
         if detect_requested_persona(text) is not None:
@@ -590,6 +644,88 @@ async def _is_direct_cyberchad_trigger(text: str | None, reply_to_post: int | No
             return True
 
     return False
+
+
+async def _load_user_chad_flags(db_am, user_id: int, board_id: str, now_ts: float) -> tuple[bool, bool]:
+    """Returns (has_caller_amulet, is_active_user) safely."""
+    is_active_user = False
+    has_caller_amulet = False
+    try:
+        from common.bot_helpers import _get_user_active_items
+        u_items = await _get_user_active_items(db_am, user_id, board_id)
+        am_exp = u_items.get("cyberchad_amulet_expires", 0)
+        am_enabled = u_items.get("cyberchad_amulet_enabled", True)
+        if not am_enabled:
+            has_caller_amulet = False
+        elif am_exp > 0:
+            has_caller_amulet = (am_exp > now_ts)
+        else:
+            has_caller_amulet = bool(u_items.get("cyberchad_amulet"))
+        cur = await db_am.execute("SELECT posts_count, is_verified_b FROM Users WHERE user_id = ? AND board_id = ?", (user_id, board_id))
+        try:
+            row = await cur.fetchone()
+            if row:
+                p_cnt, is_v = row
+                if (p_cnt and p_cnt >= 10) or (is_v and is_v == 1):
+                    is_active_user = True
+        finally:
+            if hasattr(cur, 'close'):
+                await cur.close()
+    except Exception as e:
+        logger.debug(f"[Cyberchad] User checks error in router: {e}")
+    return has_caller_amulet, is_active_user
+
+
+async def _maybe_send_amulet_cooldown_voice(
+    bot: Bot,
+    board_id: str,
+    user_id: int,
+    post_num: int | None,
+    stream: str,
+    now_ts: float,
+) -> None:
+    last_reject = _CYBERCHAD_USER_LAST_REJECT.get((board_id, user_id), 0.0)
+    if now_ts - last_reject < 15.0:
+        return
+    reject_text = random.choice(CYBERCHAD_AMULET_RATE_LIMIT_REJECTIONS)
+    _CYBERCHAD_USER_LAST_REJECT[(board_id, user_id)] = now_ts
+    voice_sent = False
+    logger.info(f"⏳ [Cyberchad Rate Limit] Amulet holder {user_id} triggered adoration voice note.")
+    try:
+        # 90.0s generous timeout under 50s voice + Gemini TTS -> Piper fallback
+        voice_res = await asyncio.wait_for(
+            synthesize_cyberchad_voice_with_meta(reject_text, allow_female_fallback=False),
+            timeout=90.0,
+        )
+        voice_bytes = voice_res[0] if isinstance(voice_res, tuple) else voice_res
+        if voice_bytes:
+            await process_new_post(shared_state.NewPostParams(
+                bot_instance=bot,
+                board_id=board_id,
+                user_id=0,
+                content={
+                    'type': 'voice',
+                    'voice_bytes': voice_bytes,
+                    'caption': '',
+                    'roast_text': reject_text,
+                    'text': reject_text,
+                    'transcription': reject_text,
+                    'is_ai_roast': True,
+                    'is_ai': True,
+                    'is_cyberchad': True,
+                    'is_rate_limit_rejection': True,
+                    'rate_limit_rejection': True,
+                    'reply_to': post_num,
+                },
+                reply_to_post=post_num,
+                is_shadow_muted=False,
+                stream=stream,
+            ))
+            voice_sent = True
+    except Exception as tts_err:
+        logger.warning(f"⚠️ [Cyberchad Rate Limit] Error synthesizing rejection voice: {tts_err}")
+    if not voice_sent and _CYBERCHAD_USER_LAST_REJECT.get((board_id, user_id)) == now_ts:
+        _CYBERCHAD_USER_LAST_REJECT[(board_id, user_id)] = last_reject
 
 
 async def trigger_cyberchad_with_rate_limit(
@@ -603,37 +739,26 @@ async def trigger_cyberchad_with_rate_limit(
     debounce: bool | None = None,
     debounce_seconds: float = 15.0,
     silence_seconds: float = 2.5,
-    has_media: bool = False
+    has_media: bool = False,
+    has_media_desc: bool = False,
 ) -> bool:
     """
-    Manages Cyberchad rate-limiting, activation debounce (15s window), and trigger routing:
-    - Normalizes direct triggers (replying to Cyberchad post or text mentioning 'киберчед').
-    - If user is currently in an active 15s debounce window on this board:
-      accumulates follow-up messages into a single context batch.
-    - Limits direct triggers to 1 per 30s per user per board (10s active, 5s amulet).
-    - If triggered < cooldown:
-      - Suppresses Gemini LLM call.
-      - If amulet holder and >= 15s since last reject: synthesizes offline adoration voice note.
-      - Standard users get silent drop (zero public voice note bomb).
-    - If >= cooldown (or not a direct trigger):
-      - If debounce is enabled: starts 15-second accumulation window.
-        When window expires (or user goes silent for 2.5s, or 3 msgs reached),
-        flushes the entire batch to Gemini as one unified Cyberchad response!
-      - If debounce is disabled: immediate intervention dispatch.
+    Semantic Cyberchad trigger router with 15s debounce batching and dynamic cooldowns:
+    - Absorbs follow-ups into active debounce window before evaluating semantics ONCE on flush.
+    - Uses pre_gate_cyberchad_candidate + evaluate_cyberchad_trigger (Decisions API + full fallback cascade).
+    - NEVER commits _CYBERCHAD_USER_LAST_DIRECT or record_cyberchad_trigger_approved until
+      decision.should_respond is True!
+    - Passes decision and inferred_parent_post to register_post_and_maybe_trigger_cyberchad_intervention.
     """
     if not text or not user_id or user_id <= 0 or board_id == 'trash':
         return False
 
     text_s = str(text).strip()
-    if not text_s or SILENCE_TRANSCRIPT_PATTERNS.match(text_s) or text_s.lower() in (
-        '[тишина]', '[голос]', '[видео]', '[voice]', '[video_note]', '[audio]', '[аудио]',
-        '[невнятное мычание/тишина]', '[тишина/пустота]'
-    ):
+    if not text_s or SILENCE_TRANSCRIPT_PATTERNS.match(text_s):
+        return False
+    if not has_media_desc and _is_bare_media_placeholder_text(text_s):
         return False
 
-    # 1. DEBOUNCE ACCUMULATION CHECK:
-    # If this user is ALREADY in an active debounce window on this board,
-    # accumulate this follow-up message into their existing batch!
     from common.cyberchad_debouncer import (
         is_user_debouncing,
         add_message_to_debounce,
@@ -648,164 +773,198 @@ async def trigger_cyberchad_with_rate_limit(
             text=str(text),
             reply_to_post=reply_to_post,
             now=time.time(),
-            has_media=has_media or None
+            has_media=has_media or None,
         )
         if absorbed:
             return True
 
-    # Check if target post being replied to is an automated rate-limit rejection message.
-    # If so, suppress Cyberchad self-roasting loops completely: never reply to or auto-roast our own rate-limit warnings!
-    if reply_to_post:
-        if await is_rate_limit_rejection_target(reply_to_post):
-            logger.debug(f"[CyberchadRateLimit] Target post {reply_to_post} is rate_limit_rejection. Suppressing self-roast loop.")
+    inferred_parent = extract_inferred_parent_post_num(text_s, self_post_num=post_num)
+    effective_parent = reply_to_post or inferred_parent
+
+    parent_post_data, parent_c_obj, is_rl_target, parent_is_ai = await _load_reply_target_meta(effective_parent)
+    if is_rl_target:
+        logger.debug(f"[CyberchadRateLimit] Target post {effective_parent} is rate_limit_rejection. Suppressing self-roast loop.")
+        return False
+
+    now = time.time()
+    recent_fight_active, recent_board_lines = _check_recent_fight_active(board_id, now)
+
+    is_candidate, gate_reason, gate_parent = pre_gate_cyberchad_candidate(
+        text_s,
+        user_id=user_id,
+        board_id=board_id,
+        reply_to_post=reply_to_post,
+        parent_is_ai=parent_is_ai,
+        has_media_desc=has_media_desc,
+        recent_fight_active=recent_fight_active,
+        self_post_num=post_num,
+    )
+    if not is_candidate:
+        return False
+
+    effective_parent = gate_parent or effective_parent
+    if effective_parent and parent_post_data is None:
+        parent_post_data, parent_c_obj, is_rl_target, parent_is_ai = await _load_reply_target_meta(effective_parent)
+        if is_rl_target:
             return False
 
-    is_direct = await _is_direct_cyberchad_trigger(text, reply_to_post)
-    now = time.time()
+    from common.cyberchad_guard import (
+        check_cyberchad_abuse_and_suppress,
+        is_hard_safety_bait,
+        record_cyberchad_trigger_approved,
+        record_prompt_injection_attempt,
+        reset_user_board_guard,
+        _USER_JAILBREAK_ATTEMPTS,
+        _USER_SHADOW_IGNORE_UNTIL,
+    )
 
-    if is_direct:
-        from common.cyberchad_guard import (
-            check_cyberchad_abuse_and_suppress,
-            record_cyberchad_trigger_approved,
-            reset_user_board_guard
-        )
-        if (board_id, user_id) not in _CYBERCHAD_USER_LAST_DIRECT:
-            reset_user_board_guard(board_id, user_id)
+    async def _evaluate_and_dispatch(
+        eval_bot: Bot,
+        eval_board: str,
+        eval_uid: int,
+        eval_text: str,
+        eval_post_num: int | None,
+        eval_reply_to: int | None,
+        eval_stream: str,
+        eval_now: float,
+    ) -> bool:
+        inf_parent = extract_inferred_parent_post_num(eval_text, self_post_num=eval_post_num)
+        eff_parent = eval_reply_to or inf_parent
+        p_data, p_c, p_rl, p_is_ai = await _load_reply_target_meta(eff_parent)
+        if p_rl:
+            return False
 
-        is_active_user = False
         has_caller_amulet = False
+        is_active_user = False
         try:
             from common.db_pool import get_pool
-            from common.bot_helpers import _get_user_active_items
             db_am = await get_pool()
-            u_items = await _get_user_active_items(db_am, user_id, board_id)
-            am_exp = u_items.get("cyberchad_amulet_expires", 0)
-            am_enabled = u_items.get("cyberchad_amulet_enabled", True)
-            if not am_enabled:
-                has_caller_amulet = False
-            elif am_exp > 0:
-                has_caller_amulet = (am_exp > now)
-            else:
-                has_caller_amulet = bool(u_items.get("cyberchad_amulet"))
-            cur = await db_am.execute("SELECT posts_count, is_verified_b FROM Users WHERE user_id = ? AND board_id = ?", (user_id, board_id))
-            try:
-                row = await cur.fetchone()
-                if row:
-                    p_cnt, is_v = row
-                    if (p_cnt and p_cnt >= 10) or (is_v and is_v == 1):
-                        is_active_user = True
-            finally:
-                if hasattr(cur, 'close'):
-                    await cur.close()
+            has_caller_amulet, is_active_user = await _load_user_chad_flags(db_am, eval_uid, eval_board, eval_now)
         except Exception as e:
-            logger.debug(f"[Cyberchad] User checks error in router: {e}")
+            logger.debug(f"[Cyberchad] DB pool check error in router: {e}")
 
-        # Dynamic cooldown: 30s base (down from 60s), 10s for active users (>=10 posts or is_verified_b), 5s for amulet
-        user_cooldown = 10.0 if is_active_user else 30.0
-        if has_caller_amulet:
-            user_cooldown = 5.0
+        has_target_amulet = False
+        target_uid = (p_data.get("author_id") or p_data.get("author")) if isinstance(p_data, dict) else None
+        if isinstance(target_uid, int) and target_uid > 0 and target_uid != eval_uid and not p_is_ai:
+            try:
+                from common.db_pool import get_pool
+                db_am2 = await get_pool()
+                has_target_amulet, _ = await _load_user_chad_flags(db_am2, target_uid, eval_board, eval_now)
+            except Exception:
+                has_target_amulet = False
 
-        should_suppress, guard_reason, allow_voice = check_cyberchad_abuse_and_suppress(
-            user_id=user_id, board_id=board_id, text=text, now=now, base_cooldown=user_cooldown
+        fight_active, board_lines = _check_recent_fight_active(eval_board, eval_now)
+        decision = await evaluate_cyberchad_trigger(
+            eval_text,
+            board_id=eval_board,
+            user_id=eval_uid,
+            post_num=eval_post_num,
+            reply_to_post=eval_reply_to,
+            parent_text=_extract_parent_text_snippet(p_data, p_c),
+            parent_is_ai=p_is_ai,
+            has_caller_amulet=has_caller_amulet,
+            has_target_amulet=has_target_amulet,
+            has_media_desc=has_media_desc,
+            recent_fight_active=fight_active,
+            recent_board_lines=board_lines,
         )
 
-        last_direct = _CYBERCHAD_USER_LAST_DIRECT.get((board_id, user_id), 0.0)
-        is_under_cooldown = (now - last_direct < user_cooldown)
-
-        if should_suppress or is_under_cooldown:
-            last_reject = _CYBERCHAD_USER_LAST_REJECT.get((board_id, user_id), 0.0)
-            # Elimination of noisy public TTS voice bombing on rate limit
-            # Only amulet holders get adoration voice note, ordinary chatters get clean silent rate limiting
-            if has_caller_amulet and allow_voice and (now - last_reject >= 15.0):
-                reject_text = random.choice(CYBERCHAD_AMULET_RATE_LIMIT_REJECTIONS)
-                caption = ''
-                _CYBERCHAD_USER_LAST_REJECT[(board_id, user_id)] = now
-                voice_sent = False
-                logger.info(f"⏳ [Cyberchad Rate Limit] Amulet holder {user_id} triggered adoration voice note.")
-                try:
-                    voice_res = await asyncio.wait_for(
-                        synthesize_cyberchad_voice_with_meta(reject_text, allow_female_fallback=False),
-                        timeout=45.0
-                    )
-                    voice_bytes = voice_res[0] if isinstance(voice_res, tuple) else voice_res
-                    if voice_bytes:
-                        await process_new_post(shared_state.NewPostParams(
-                            bot_instance=bot,
-                            board_id=board_id,
-                            user_id=0,
-                            content={
-                                'type': 'voice',
-                                'voice_bytes': voice_bytes,
-                                'caption': caption,
-                                'roast_text': reject_text,
-                                'text': reject_text,
-                                'transcription': reject_text,
-                                'is_ai_roast': True,
-                                'is_ai': True,
-                                'is_cyberchad': True,
-                                'is_rate_limit_rejection': True,
-                                'rate_limit_rejection': True,
-                                'reply_to': post_num
-                            },
-                            reply_to_post=post_num,
-                            is_shadow_muted=False,
-                            stream=stream
-                        ))
-                        voice_sent = True
-                except Exception as tts_err:
-                    logger.warning(f"⚠️ [Cyberchad Rate Limit] Error synthesizing rejection voice: {tts_err}")
-                if not voice_sent and _CYBERCHAD_USER_LAST_REJECT.get((board_id, user_id)) == now:
-                    _CYBERCHAD_USER_LAST_REJECT[(board_id, user_id)] = last_reject
-            else:
-                logger.info(f"⏳ [Cyberchad Rate Limit] User {user_id} (active={is_active_user}) rate limited ({now - last_direct:.1f}s < {user_cooldown}s). Silent drop (no public voice note bomb).")
+        if not decision.should_respond:
+            # Never commit _CYBERCHAD_USER_LAST_DIRECT or guard approval when decision says NO!
             return False
 
-        # Determine debounce activation:
-        # In production, debounce is always active (True).
-        # In legacy unit tests running under pytest, defaults to False so synchronous mock assertions pass,
-        # unless explicitly set to True by debounce test suite.
-        if debounce is None:
-            in_test_env = bool(os.environ.get("PYTEST_CURRENT_TEST"))
-            debounce = not in_test_env
+        is_direct = decision.trigger_kind in ("direct_summon", "reply_to_ai")
+        if is_direct:
+            if (
+                (eval_board, eval_uid) not in _CYBERCHAD_USER_LAST_DIRECT
+                and _USER_SHADOW_IGNORE_UNTIL.get((eval_board, eval_uid), 0.0) <= eval_now
+                and not _USER_JAILBREAK_ATTEMPTS.get((eval_board, eval_uid))
+            ):
+                reset_user_board_guard(eval_board, eval_uid)
 
-        if debounce:
-            async def _on_debounce_flush(session, combined_text, target_pnum, parent_pnum):
-                flush_now = time.time()
-                _CYBERCHAD_USER_LAST_DIRECT[(session.board_id, session.user_id)] = flush_now
-                record_cyberchad_trigger_approved(session.board_id, session.user_id, combined_text, now=flush_now)
-                await register_post_and_maybe_trigger_cyberchad_intervention(
-                    session.bot, session.board_id, session.user_id, combined_text,
-                    post_num=target_pnum, reply_to_post=parent_pnum, stream=session.stream,
-                    is_rate_checked=True
-                )
+        if decision.is_prompt_injection:
+            record_prompt_injection_attempt(eval_board, eval_uid, now=eval_now)
 
-            start_debounce_session(
-                bot=bot,
-                board_id=board_id,
-                user_id=user_id,
-                post_num=post_num or 0,
-                text=str(text),
-                reply_to_post=reply_to_post,
-                stream=stream,
-                on_flush=_on_debounce_flush,
-                max_wait_seconds=debounce_seconds,
-                silence_seconds=silence_seconds,
-                now=now,
-                has_media=has_media or None
+        if is_direct:
+            user_cooldown = 10.0 if is_active_user else 30.0
+            if has_caller_amulet:
+                user_cooldown = 5.0
+
+            should_suppress, _, allow_voice = check_cyberchad_abuse_and_suppress(
+                user_id=eval_uid, board_id=eval_board, text=eval_text, now=eval_now, base_cooldown=user_cooldown
             )
-            return True
+            last_direct = _CYBERCHAD_USER_LAST_DIRECT.get((eval_board, eval_uid), 0.0)
+            is_under_cooldown = (eval_now - last_direct < user_cooldown)
 
-        # If approved without debounce: record timestamps in both structures
-        _CYBERCHAD_USER_LAST_DIRECT[(board_id, user_id)] = now
-        record_cyberchad_trigger_approved(board_id, user_id, text, now=now)
+            if should_suppress or is_under_cooldown:
+                if has_caller_amulet and allow_voice:
+                    await _maybe_send_amulet_cooldown_voice(eval_bot, eval_board, eval_uid, eval_post_num, eval_stream, eval_now)
+                else:
+                    logger.info(
+                        f"⏳ [Cyberchad Rate Limit] User {eval_uid} (active={is_active_user}) rate limited "
+                        f"({eval_now - last_direct:.1f}s < {user_cooldown}s). Silent drop."
+                    )
+                return False
 
-    # Normal intervention handler invocation (for non-direct triggers or when debounce=False)
-    await register_post_and_maybe_trigger_cyberchad_intervention(
-        bot, board_id, user_id, text,
-        post_num=post_num, reply_to_post=reply_to_post, stream=stream,
-        is_rate_checked=is_direct
-    )
-    return True
+            _CYBERCHAD_USER_LAST_DIRECT[(eval_board, eval_uid)] = eval_now
+            record_cyberchad_trigger_approved(eval_board, eval_uid, eval_text, now=eval_now)
+
+        await register_post_and_maybe_trigger_cyberchad_intervention(
+            eval_bot,
+            eval_board,
+            eval_uid,
+            eval_text,
+            post_num=eval_post_num,
+            reply_to_post=eval_reply_to,
+            stream=eval_stream,
+            is_rate_checked=is_direct,
+            decision=decision,
+            inferred_parent_post=inf_parent,
+        )
+        return True
+
+    # Non-mutating pre-debounce check: only block active shadow ignore or hard safety bait
+    # (CSAM / suicide / quota-abuse). Normal/active/amulet rate-limiting runs inside
+    # _evaluate_and_dispatch ONLY after decision.should_respond == True.
+    if _USER_SHADOW_IGNORE_UNTIL.get((board_id, user_id), 0.0) > now:
+        return False
+    is_hard, _ = is_hard_safety_bait(text_s)
+    if is_hard:
+        check_cyberchad_abuse_and_suppress(
+            user_id=user_id, board_id=board_id, text=text_s, now=now, base_cooldown=30.0
+        )
+        return False
+
+    if debounce is None:
+        in_test_env = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+        debounce = not in_test_env
+
+    # Start debounce for explicit/direct-looking candidates so multi-message batches
+    # get evaluated ONCE on flush with the full combined_text.
+    if debounce and gate_reason in ("reply_to_ai", "soft_alias", "reply_call_or_question"):
+        async def _on_debounce_flush(session, combined_text, target_pnum, parent_pnum):
+            await _evaluate_and_dispatch(
+                session.bot, session.board_id, session.user_id, combined_text,
+                target_pnum, parent_pnum, session.stream, time.time(),
+            )
+
+        start_debounce_session(
+            bot=bot,
+            board_id=board_id,
+            user_id=user_id,
+            post_num=post_num or 0,
+            text=text_s,
+            reply_to_post=reply_to_post,
+            stream=stream,
+            on_flush=_on_debounce_flush,
+            max_wait_seconds=debounce_seconds,
+            silence_seconds=silence_seconds,
+            now=now,
+            has_media=has_media or None,
+        )
+        return True
+
+    return await _evaluate_and_dispatch(bot, board_id, user_id, text_s, post_num, reply_to_post, stream, now)
 
 
 handle_cyberchad_rate_limit_and_trigger = trigger_cyberchad_with_rate_limit
@@ -2807,13 +2966,13 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
                         if chunk_worthy and can_fire_spontaneous(board_id, user_id)[0]:
                             if _is_persona_favorite(b_data, user_id):
                                 now_t_fav = time.time()
-                                # Фавориты Чеда (multi-reply): 1.5%
-                                if (now_t_fav - last_persona_board_ts.get(board_id, 0) >= 120.0) and random.random() < 0.015:
+                                # Фавориты Чеда (multi-reply): 4.0% (ограничено общим бюджетом 20m/40m, 3/час)
+                                if (now_t_fav - last_persona_board_ts.get(board_id, 0) >= 120.0) and random.random() < 0.04:
                                     should_reply = True
                             else:
-                                # Глобальный пассивный тригер: 0.8%
+                                # Глобальный пассивный тригер: 2.5%
                                 now_t_glob = time.time()
-                                if (now_t_glob - last_persona_board_ts.get(board_id, 0) >= 180.0) and random.random() < 0.008:
+                                if (now_t_glob - last_persona_board_ts.get(board_id, 0) >= 180.0) and random.random() < 0.025:
                                     should_reply = True
                     if should_reply:
                         multi_persona_triggered = True
@@ -3081,23 +3240,39 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
                 if MUSIC_ROASTS_ENABLED:
                     spawn_task(handle_music_roast(message.bot, message, board_id, stream=stream, post_num=post_num))
 
+            has_media_desc = bool(
+                content.get('image_description')
+                or content.get('media_description')
+                or content.get('vision_desc')
+            )
             if is_music or voice_roast_fired:
                 text_for_intervention = ""
             elif message.content_type in ('voice', 'video_note') and not (text_for_corpus or message.caption):
                 text_for_intervention = ""
             else:
-                text_for_intervention = text_for_corpus or message.text or message.caption or (f"[{message.content_type}]" if reply_to_post else "")
+                raw_interv = text_for_corpus or message.text or message.caption or ""
+                # Do NOT roast bare [sticker]/[photo] placeholders unless Vision description exists
+                text_for_intervention = raw_interv if (raw_interv or (has_media_desc and reply_to_post)) else ""
             has_msg_media = message.content_type in ('photo', 'video', 'animation', 'sticker', 'document')
-            direct_cyberchad_fired = False
+            reply_target_is_ai = False
+            if reply_to_post:
+                _, _, _is_rl_tgt, reply_target_is_ai = await _load_reply_target_meta(reply_to_post)
+            direct_cyberchad_candidate = False
             if text_for_intervention and board_id != 'trash':
-                if not is_reply_to_bot and (
-                    reply_to_post
-                    or detect_requested_persona(text_for_intervention) is not None
-                    or "киберчед" in text_for_intervention.lower()
-                    or CYBERCHAD_DIRECT_TRIGGER_REGEX.search(text_for_intervention)
-                ):
-                    direct_cyberchad_fired = await _is_direct_cyberchad_trigger(text_for_intervention, reply_to_post)
-                spawn_task(trigger_cyberchad_with_rate_limit(message.bot, board_id, user_id, text_for_intervention, post_num=post_num, reply_to_post=reply_to_post, stream=stream, has_media=has_msg_media))
+                # Only treat reply_to_bot as suppressing direct summons when replying to an actual AI post;
+                # replies to newspaper/bank/game bot posts must NOT silence direct summons!
+                if reply_target_is_ai or (not _is_bare_media_placeholder_text(text_for_intervention)):
+                    direct_cyberchad_candidate = bool(
+                        reply_target_is_ai
+                        or detect_requested_persona(text_for_intervention) is not None
+                        or "киберчед" in text_for_intervention.lower()
+                        or CYBERCHAD_DIRECT_TRIGGER_REGEX.search(text_for_intervention)
+                    )
+                spawn_task(trigger_cyberchad_with_rate_limit(
+                    message.bot, board_id, user_id, text_for_intervention,
+                    post_num=post_num, reply_to_post=reply_to_post, stream=stream,
+                    has_media=has_msg_media, has_media_desc=has_media_desc,
+                ))
             should_reply = False
             def extract_msg_media_file_id(msg):
                 if not msg: return None
@@ -3117,24 +3292,19 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
                     return thumb.file_id if thumb else msg.document.file_id
                 return None
             photo_id = extract_msg_media_file_id(message) or extract_msg_media_file_id(message.reply_to_message)
-            if not is_reply_to_bot and not direct_cyberchad_fired:
+            if not reply_target_is_ai and not direct_cyberchad_candidate:
                 raw_passive_text = message.text or message.caption or ""
-                has_media_desc = bool(
-                    content.get('image_description')
-                    or content.get('media_description')
-                    or content.get('vision_desc')
-                )
                 target_worthy, _ = is_target_worthy_for_spontaneous(raw_passive_text, has_media_desc=has_media_desc)
                 if target_worthy and can_fire_spontaneous(board_id, user_id)[0]:
                     if _is_persona_favorite(b_data, user_id):
                         now_t_fav = time.time()
-                        # Фавориты Чеда: шанс 1.5%, кулдаун 180 секунд
-                        if (now_t_fav - last_persona_board_ts.get(board_id, 0) >= 180.0) and random.random() < 0.015:
+                        # Фавориты Чеда: шанс 4.0%, кулдаун 180 секунд (режется общим бюджетом 20m/40m, 3/час)
+                        if (now_t_fav - last_persona_board_ts.get(board_id, 0) >= 180.0) and random.random() < 0.04:
                             should_reply = True
                     else:
-                        # Глобальный пассивный тригер: шанс 0.8%, кулдаун 240 секунд
+                        # Глобальный пассивный тригер: шанс 2.5%, кулдаун 240 секунд
                         now_t_glob = time.time()
-                        if (now_t_glob - last_persona_board_ts.get(board_id, 0) >= 240.0) and random.random() < 0.008:
+                        if (now_t_glob - last_persona_board_ts.get(board_id, 0) >= 240.0) and random.random() < 0.025:
                             should_reply = True
             if should_reply:
                 last_persona_board_ts[board_id] = time.time()  # race guard

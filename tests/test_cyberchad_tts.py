@@ -115,7 +115,7 @@ class TestCyberchadTTSEngine:
         assert "🔥" not in clean
         assert "💩" not in clean
         assert "🤖" not in clean
-        assert "Слышь, анон! Твой трек — кал. Удали." in clean
+        assert "Слышь, ано́н! Твой трек, кал. Удали." in clean
 
     def test_clean_tts_text_truncation(self):
         long_text = "а" * 1500
@@ -135,7 +135,7 @@ class TestCyberchadTTSEngine:
 
         broken_json = '"thought": "мысли вслух",\n"text": "Пошел вон из треда!",\n"generate_image": true}'
         cleaned2 = clean_tts_text(broken_json)
-        assert cleaned2 == "Пошел вон из треда!"
+        assert cleaned2 == "Пошёл вон из треда!"
 
     def test_parse_cyberchad_response_incident_recovery(self):
         """Validates that parse_cyberchad_response extracts speech text from unbraced JSON without leaking metadata."""
@@ -385,7 +385,7 @@ class TestVoiceRoastCyberchadIntegration:
         mock_synth_meta.assert_called_once()
         mock_msg.reply_voice.assert_called_once()
         _, kwargs = mock_msg.reply_voice.call_args
-        assert kwargs.get("caption") == "🔥 Разъёб от Киберчеда"
+        assert kwargs.get("caption") == ""
 
     @pytest.mark.asyncio
     @patch("ai_manager.MUSIC_ROASTS_ENABLED", True)
@@ -402,7 +402,21 @@ class TestVoiceRoastCyberchadIntegration:
         mock_http_client = AsyncMock()
         mock_resp = MagicMock()
         mock_resp.status_code = 200
-        mock_resp.json.return_value = {"text": "Семпл трека"}
+        mock_resp.json.return_value = {
+            "text": "Семпл трека",
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": "ТРЕК #1: OG Buda — Бандит\nОЦЕНКА: 1/10 (Кал)\nВЕРДИКТ: Бессвязный мамкин рэпчик."
+                            }
+                        ]
+                    },
+                    "finishReason": "STOP",
+                }
+            ],
+        }
         mock_http_client.post.return_value = mock_resp
         mock_httpx_cls.return_value.__aenter__.return_value = mock_http_client
 
@@ -420,13 +434,15 @@ class TestVoiceRoastCyberchadIntegration:
         preset = CYBERCHAD_PRESETS["cyborg"]
         mock_synth_meta.return_value = (b"CYBERCHAD_MUSIC_VOICE", preset)
 
-        await handle_music_roast(mock_bot, mock_msg, board_id="b", stream="ru")
+        with patch("summarize.get_shared_http_client", return_value=mock_http_client), \
+             patch("common.token_pool.google_pool.get_all_active_tokens", return_value=["mock-gkey"]):
+            await handle_music_roast(mock_bot, mock_msg, board_id="b", stream="ru")
 
         mock_msg.reply.assert_called_once()
         mock_synth_meta.assert_called_once()
         mock_msg.reply_voice.assert_called_once()
         _, kwargs = mock_msg.reply_voice.call_args
-        assert kwargs.get("caption") == "🔥 Разъёб от Киберчеда"
+        assert kwargs.get("caption") == ""
 
     @pytest.mark.asyncio
     @patch("common.tts_engine.synthesize_cyberchad_voice_with_meta", new_callable=AsyncMock)
@@ -463,7 +479,7 @@ class TestVoiceRoastCyberchadIntegration:
 
         mock_msg.reply_voice.assert_called_once()
         mock_msg.answer_voice.assert_called_once()
-        assert mock_msg.answer_voice.call_args[1].get("caption") == "🔥 Разъёб от Киберчеда"
+        assert mock_msg.answer_voice.call_args[1].get("caption") == ""
 
     @pytest.mark.asyncio
     @patch("ai_manager.MUSIC_ROASTS_ENABLED", True)
@@ -481,7 +497,21 @@ class TestVoiceRoastCyberchadIntegration:
         mock_http_client = AsyncMock()
         mock_resp = MagicMock()
         mock_resp.status_code = 200
-        mock_resp.json.return_value = {"text": "Трек"}
+        mock_resp.json.return_value = {
+            "text": "Трек",
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": "ТРЕК #1: Artist — Track\nОЦЕНКА: 0/10 (Кал)\nВЕРДИКТ: Унылый мусор."
+                            }
+                        ]
+                    },
+                    "finishReason": "STOP",
+                }
+            ],
+        }
         mock_http_client.post.return_value = mock_resp
         mock_httpx_cls.return_value.__aenter__.return_value = mock_http_client
 
@@ -500,11 +530,13 @@ class TestVoiceRoastCyberchadIntegration:
         preset = CYBERCHAD_PRESETS["infernal"]
         mock_synth_meta.return_value = (b"CYBERCHAD_VOICE_BYTES", preset)
 
-        await handle_music_roast(mock_bot, mock_msg, board_id="b", stream="ru")
+        with patch("summarize.get_shared_http_client", return_value=mock_http_client), \
+             patch("common.token_pool.google_pool.get_all_active_tokens", return_value=["mock-gkey"]):
+            await handle_music_roast(mock_bot, mock_msg, board_id="b", stream="ru")
 
         mock_msg.reply_voice.assert_called_once()
         mock_msg.answer_voice.assert_called_once()
-        assert mock_msg.answer_voice.call_args[1].get("caption") == "🔥 Разъёб от Киберчеда"
+        assert mock_msg.answer_voice.call_args[1].get("caption") == ""
 
     @pytest.mark.asyncio
     @patch("ai_manager.MUSIC_ROASTS_ENABLED", True)
@@ -650,7 +682,7 @@ class TestCyberchadBoardBroadcast:
             assert call_voice_params.reply_to_post == 777
             assert call_voice_params.content["type"] == "voice"
             assert call_voice_params.content["voice_bytes"] == b"CYBERCHAD_VOICE_OGG"
-            assert call_voice_params.content["caption"] == "🔥 Разъёб от Киберчеда (>>777)"
+            assert call_voice_params.content["caption"] == ""
             assert call_voice_params.content["is_ai_roast"] is True
             assert call_voice_params.content["is_ai"] is True
             assert call_voice_params.content["reply_to"] == 777
@@ -670,7 +702,21 @@ class TestCyberchadBoardBroadcast:
         mock_http_client = AsyncMock()
         mock_resp = MagicMock()
         mock_resp.status_code = 200
-        mock_resp.json.return_value = {"text": "Текст песни"}
+        mock_resp.json.return_value = {
+            "text": "Текст песни",
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": "ТРЕК #1: OG Buda — Бандит\nОЦЕНКА: 0/10 (Кал)\nВЕРДИКТ: Мамкин рэпчик."
+                            }
+                        ]
+                    },
+                    "finishReason": "STOP",
+                }
+            ],
+        }
         mock_http_client.post.return_value = mock_resp
         mock_httpx_cls.return_value.__aenter__.return_value = mock_http_client
 
@@ -689,7 +735,9 @@ class TestCyberchadBoardBroadcast:
         preset = CYBERCHAD_PRESETS["cyborg"]
         mock_synth_meta.return_value = (b"CYBERCHAD_MUSIC_OGG", preset)
 
-        with patch("common.bot_helpers.process_new_post", new_callable=AsyncMock) as mock_process_post:
+        with patch("common.bot_helpers.process_new_post", new_callable=AsyncMock) as mock_process_post, \
+             patch("summarize.get_shared_http_client", return_value=mock_http_client), \
+             patch("common.token_pool.google_pool.get_all_active_tokens", return_value=["mock-gkey"]):
             await handle_music_roast(mock_bot, mock_msg, board_id="b", stream="ru", post_num=888)
 
             assert mock_process_post.call_count == 2
@@ -701,7 +749,7 @@ class TestCyberchadBoardBroadcast:
             call_voice_params = mock_process_post.call_args_list[1][0][0]
             assert call_voice_params.content["type"] == "voice"
             assert call_voice_params.content["voice_bytes"] == b"CYBERCHAD_MUSIC_OGG"
-            assert call_voice_params.content["caption"] == "🔥 Разъёб от Киберчеда"
+            assert call_voice_params.content["caption"] == ""
             assert call_voice_params.content["is_ai_roast"] is True
             assert call_voice_params.content["is_ai"] is True
             assert call_voice_params.content["reply_to"] == 888
