@@ -661,12 +661,40 @@ async def execute_weekly_airdrop(db, bots: dict[str, Bot]) -> dict:
         remaining_fund=remaining_fund,
         surplus_bonus=surplus_bonus,
     )
+    fname, fid, img_bytes = "", None, None
+    media_type = "text"
+    try:
+        from banner_manager import get_banner_delivery_payload_async, is_video_banner
+        b_bot = (bots.get("b") if bots else None) or (next(iter(bots.values()), None) if isinstance(bots, dict) else None)
+        raw_bid = getattr(b_bot, "id", None)
+        b_bot_id = raw_bid if isinstance(raw_bid, int) and not isinstance(raw_bid, bool) else None
+        fname, fid, img_bytes = await get_banner_delivery_payload_async(category="airdrop", bot_id=b_bot_id)
+        if fid or img_bytes:
+            media_type = "video" if is_video_banner(fname) else "photo"
+    except Exception:
+        fname, fid, img_bytes, media_type = "", None, None, "text"
+
+    is_media = media_type in ("photo", "video")
     content = {
-        "type": "text",
+        "type": media_type,
+        "file_id": fid if is_media else None,
+        "image_bytes": img_bytes if is_media else None,
+        "banner_filename": fname if is_media else None,
+        "caption": announcement_text if is_media else None,
         "text": announcement_text,
         "is_system_message": True,
         "archive_allowed": True
     }
+    airdrop_kb = None
+    try:
+        from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+        airdrop_kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="💳 Кошелёк (/wallet)", callback_data="prof_wallet"),
+            InlineKeyboardButton(text="🛒 Магазин (/shop)", callback_data="prof_shop"),
+            InlineKeyboardButton(text="💰 Экономика", callback_data="help:economy"),
+        ]])
+    except Exception:
+        airdrop_kb = None
     # Публикуем каноничный пост один раз, чтобы избежать дублирования post_num в Posts
     canonical_pnum = await create_post(
         author_id=0,
@@ -697,7 +725,7 @@ async def execute_weekly_airdrop(db, bots: dict[str, Bot]) -> dict:
                                 'content': content,
                                 'timestamp': time.time()
                             }
-                    await enqueue_board_message(target_board, {
+                    enqueue_payload = {
                         "recipients": active_users,
                         "board_id": target_board,
                         "post_num": pnum,
@@ -706,7 +734,10 @@ async def execute_weekly_airdrop(db, bots: dict[str, Bot]) -> dict:
                         "content": content,
                         "reply_to": None,
                         "is_op": False
-                    })
+                    }
+                    if airdrop_kb is not None:
+                        enqueue_payload["keyboard"] = airdrop_kb
+                    await enqueue_board_message(target_board, enqueue_payload)
                 if pnum:
                     try:
                         from archive_manager import _forward_post_to_realtime_archive

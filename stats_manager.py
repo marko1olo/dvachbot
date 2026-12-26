@@ -26,6 +26,10 @@ import logging
 logger = logging.getLogger(__name__)
 from common.db_pool import get_pool, db_lock
 from text_assets import DVACH_STATS_CAPTIONS, DVACH_STATS_CAPTIONS_EN, DVACH_STATS_CAPTIONS_JP
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from common.board_config import BOARD_CONFIG
+from common.database import get_stream_active_users
+from banner_manager import get_banner_delivery_payload_async, is_video_banner
 from post_helpers import update_post_content, create_post, format_header
 from delivery_manager import enqueue_board_message, get_board_activity_last_hours
 
@@ -277,7 +281,40 @@ async def board_statistics_broadcaster():
                             recipients = b_data['users']['active'] - b_data['users']['banned']
                     if not recipients: continue
                     full_stats_text, header_title = format_board_statistics(stream, posts_per_hour, board_data, BOARD_CONFIG)
-                    content = {"type": "text", "text": full_stats_text, "is_system_message": True, "archive_allowed": True}
+                    target_bot = GLOBAL_BOTS.get(board_id) or GLOBAL_BOTS.get('b')
+                    b_bot_id = getattr(target_bot, "id", None)
+                    fname, fid, img_bytes = "", None, None
+                    try:
+                        fname, fid, img_bytes = await get_banner_delivery_payload_async(category="stats", bot_id=b_bot_id)
+                    except Exception:
+                        fname, fid, img_bytes = "", None, None
+                    is_media = bool(fid or img_bytes)
+                    media_type = ('video' if is_video_banner(fname) else 'photo') if is_media else 'text'
+                    if stream == 'en':
+                        stats_kb = InlineKeyboardMarkup(inline_keyboard=[[
+                            InlineKeyboardButton(text="📊 Analytics (/stats_hub)", callback_data="help:ai"),
+                            InlineKeyboardButton(text="⚡ Quick Menu", callback_data="menu_main"),
+                        ]])
+                    elif stream == 'jp':
+                        stats_kb = InlineKeyboardMarkup(inline_keyboard=[[
+                            InlineKeyboardButton(text="📊 分析 (/stats_hub)", callback_data="help:ai"),
+                            InlineKeyboardButton(text="⚡ メニュー", callback_data="menu_main"),
+                        ]])
+                    else:
+                        stats_kb = InlineKeyboardMarkup(inline_keyboard=[[
+                            InlineKeyboardButton(text="📊 Пульс (/stats_hub)", callback_data="help:ai"),
+                            InlineKeyboardButton(text="⚡ Быстрое меню", callback_data="menu_main"),
+                        ]])
+                    content = {
+                        "type": media_type,
+                        "file_id": fid if is_media else None,
+                        "image_bytes": img_bytes if is_media else None,
+                        "banner_filename": fname if is_media else None,
+                        "caption": full_stats_text if is_media else None,
+                        "text": full_stats_text,
+                        "is_system_message": True,
+                        "archive_allowed": True,
+                    }
                     post_num = await create_post(
                         board_id=board_id, author_id=0, content=content,
                         timestamp=now.timestamp(), is_from_site=False, stream=stream
@@ -293,7 +330,8 @@ async def board_statistics_broadcaster():
                         messages_storage[post_num] = {'author_id': 0, 'timestamp': now, 'content': content, 'board_id': board_id}
                     await enqueue_board_message(board_id, {
                         "recipients": recipients, "content": content,
-                        "post_num": post_num, "board_id": board_id
+                        "post_num": post_num, "board_id": board_id,
+                        "keyboard": stats_kb,
                     })
                     print(f"✅ [{board_id}] Статистика ({stream}) #{post_num} добавлена в очередь.")
         except Exception as e:

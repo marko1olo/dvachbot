@@ -55,13 +55,17 @@ def secret_fingerprint(value: Any) -> str:
 
 class SecretRedactionFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
-        record.msg = redact_secrets(record.msg)
+        redact_fn = globals().get("redact_secrets")
+        redact_arg_fn = globals().get("redact_log_arg")
+        if redact_fn is None or redact_arg_fn is None:
+            return True
+        record.msg = redact_fn(record.msg)
         if isinstance(record.args, dict):
-            record.args = {key: redact_log_arg(value) for key, value in record.args.items()}
+            record.args = {key: redact_arg_fn(value) for key, value in record.args.items()}
         elif isinstance(record.args, tuple):
-            record.args = tuple(redact_log_arg(value) for value in record.args)
+            record.args = tuple(redact_arg_fn(value) for value in record.args)
         elif record.args:
-            record.args = redact_log_arg(record.args)
+            record.args = redact_arg_fn(record.args)
         return True
 
 

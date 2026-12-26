@@ -122,6 +122,12 @@ def test_no_soy_or_neuroslop_in_help_text():
         "MODE_INFO_TEXT_RU",
         "CHANNEL_PROMO_TEXT_RU",
         "MECHANICS_INFO_TEXT_RU",
+        "HENTAI_INFO_TEXT_RU",
+        "HENTAI_INFO_TEXT_EN",
+        "HENTAI_INFO_TEXT_JP",
+        "CRIME_INFO_TEXT_RU",
+        "CRIME_INFO_TEXT_EN",
+        "CRIME_INFO_TEXT_JP",
     ]:
         all_blocks.extend(_collect_strings(getattr(help_text, attr)))
 
@@ -260,6 +266,23 @@ def test_telegram_html_validity_across_modules():
     ]:
         for key, text in pages.items():
             assert_valid_telegram_html(text, f"help_text.{lang}.{key}")
+
+    for pool_name in (
+        "HELP_TEXT_COMMANDS",
+        "HELP_TEXT_EN_COMMANDS",
+        "HELP_TEXT_JP_COMMANDS",
+        "MODE_INFO_TEXT_RU",
+        "CHANNEL_PROMO_TEXT_RU",
+        "MECHANICS_INFO_TEXT_RU",
+        "HENTAI_INFO_TEXT_RU",
+        "HENTAI_INFO_TEXT_EN",
+        "HENTAI_INFO_TEXT_JP",
+        "CRIME_INFO_TEXT_RU",
+        "CRIME_INFO_TEXT_EN",
+        "CRIME_INFO_TEXT_JP",
+    ):
+        for i, text in enumerate(getattr(help_text, pool_name)):
+            assert_valid_telegram_html(text, f"help_text.{pool_name}[{i}]")
 
     for i, text in enumerate(work_alerts.WORK_ALERT_50_PHRASES):
         assert_valid_telegram_html(text, f"work_alerts.50[{i}]")

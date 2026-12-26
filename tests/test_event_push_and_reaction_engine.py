@@ -74,3 +74,23 @@ async def test_reaction_broadcast_blocked_users_excluded(isolated_test_db):
         assert 101 in recipients
         assert 303 in recipients
         assert 202 not in recipients
+
+
+@pytest.mark.asyncio
+async def test_send_single_reaction_motivation_uses_reactions_pool_and_keyboard():
+    mock_bot = AsyncMock()
+    with patch("reaction_broadcast_engine.send_banner_message", new_callable=AsyncMock) as mock_send:
+        mock_send.return_value = MagicMock(message_id=42)
+        status = await reaction_broadcast_engine.send_single_reaction_motivation(
+            bot=mock_bot,
+            user_id=123456,
+            text="<b>Test promo</b>",
+        )
+        assert status == "delivered"
+        kw = mock_send.call_args.kwargs
+        assert kw["category"] == "reactions"
+        kb = kw["reply_markup"]
+        assert kb is not None
+        cbs = [btn.callback_data for row in kb.inline_keyboard for btn in row if btn.callback_data]
+        assert "menu_main" in cbs
+        assert "help:ai" in cbs

@@ -78,7 +78,7 @@ IMAGE_SLOGANS = [
     {
         "badge": "ТГАЧЕРЕЗКА",
         "headline": "ХОЧЕШЬ ОБЩЕНИЯ, СКОТИНА?",
-        "subline": "Тгач зовет: срачи, лампота, вайфу, хентай и бесконечная ебля мозгов."
+        "subline": "Тгач зовет: срачи, лампота, лоли, хентай и бесконечная ебля мозгов."
     },
     {
         "badge": "ПРИГЛАШЕНИЕ В АД",
@@ -375,6 +375,39 @@ AUTO_POST_COMPANION_TEXTS = [
         "и полная свобода самовыражения. Вступай в крупнейшую анонимную сеть телеграма прямо сейчас.\n\n"
         "👉 <i>Сканируй QR и присоединяйся:</i>"
     )
+]
+
+AUTO_POST_COMPANION_TEXTS_EN = [
+    (
+        "🔥 <b>Dispatches from the TGACH underground:</b>\n\n"
+        "While normie feeds drown in ads and hall monitors, raw threads, chaotic debates, "
+        "and unfiltered humor run 24/7 right here. Don't lurk in boring group chats — jump in!\n\n"
+        "👉 <i>Save this card, send it to friends, or scan the QR code:</i>"
+    ),
+    (
+        "⚡ <b>Portal to anonymous freedom:</b>\n\n"
+        "Zero phone-number logs, zero profiles, pure anonymous textboard energy straight inside Telegram. "
+        "Post texts, memes, voice roasts, or roll 18+ art with zero censorship.\n\n"
+        "👉 <i>Your QR invite ticket into @dvach_chatbot:</i>"
+    ),
+    (
+        "💀 <b>Late-night board roll call:</b>\n\n"
+        "Tired of sterile feeds and petty bans? Here every message stands on its own without avatars or cliques.\n\n"
+        "👉 <i>Grab the poster and drop into the stream:</i>"
+    ),
+]
+
+AUTO_POST_COMPANION_TEXTS_JP = [
+    (
+        "🔥 <b>TGちゃん地下掲示板からの緊急通信:</b>\n\n"
+        "退屈なSNSの監視を抜け出して、完全匿名のカオスと本音の議論へ飛び込め！\n\n"
+        "👉 <i>QRコードをスキャンするか、このカードを仲間に共有せよ:</i>"
+    ),
+    (
+        "⚡ <b>登録不要・電話番号不要の匿名ネットワーク:</b>\n\n"
+        "プロフィールもアイコンも一切なし。言葉とネタだけで戦うリアルタイム掲示板がTelegram上で稼働中。\n\n"
+        "👉 <i>今すぐ @dvach_chatbot に参戦しよう:</i>"
+    ),
 ]
 
 EMOJI_PATTERN = re.compile(
@@ -2507,13 +2540,23 @@ async def generate_invite_image_async(
         )
     )
 
-def get_random_auto_invite_content(board_id: str = "b", bot_username: str = "@dvach_chatbot") -> Tuple[Dict[str, str], str]:
+def get_random_auto_invite_content(
+    board_id: str = "b",
+    bot_username: str = "@dvach_chatbot",
+    stream: str = "ru",
+) -> Tuple[Dict[str, str], str]:
     """
     Returns a pair of (image_slogan_dict, companion_caption_text)
     guaranteeing that on-image text and message caption are distinct and unique.
     """
     slogan = random.choice(IMAGE_SLOGANS)
-    caption = random.choice(AUTO_POST_COMPANION_TEXTS)
+    if stream == "en":
+        pool = AUTO_POST_COMPANION_TEXTS_EN
+    elif stream == "jp":
+        pool = AUTO_POST_COMPANION_TEXTS_JP
+    else:
+        pool = AUTO_POST_COMPANION_TEXTS
+    caption = random.choice(pool)
     caption = caption.replace("@dvach_chatbot", bot_username).replace("@tgchan_chatbot", bot_username)
     return slogan, caption
 

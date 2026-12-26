@@ -112,6 +112,37 @@ class TestBannerManager(unittest.TestCase):
             self.assertTrue(fname, f"Subsection {sub} returned empty banner filename")
             self.assertTrue((BANNERS_DIR / fname).exists(), f"Banner {fname} does not exist")
 
+    def test_missing_banner_in_category_fallback_resilience(self):
+        """Verify that if a banner chosen from a category is missing from disk, it falls back to a valid banner without crashing."""
+        missing_name = "ghost_missing_banner_not_on_disk.jpg"
+        banner_manager._CATEGORY_DECKS["start"].appendleft(missing_name)
+        try:
+            fname, payload = get_banner_file(category="start", strict=True)
+            self.assertTrue(fname, "Expected a valid banner filename from fallback")
+            self.assertNotEqual(fname, missing_name, "Should have avoided the missing banner and picked a valid one")
+            self.assertTrue(payload, "Expected valid payload")
+            self.assertTrue((BANNERS_DIR / fname).exists() or (banner_manager.resolve_banner_path(fname) is not None))
+        finally:
+            banner_manager.reload_banners()
+
+    def test_corrupt_banner_quarantine_and_fallback(self):
+        """Verify that a corrupted local banner is quarantined and cleanly falls back to a healthy banner."""
+        corrupt_name = "corrupt_damaged_banner_temp.jpg"
+        corrupt_path = BANNERS_DIR / corrupt_name
+        corrupt_path.write_text("corrupted non-image byte garbage", encoding="utf-8")
+        banner_manager._CATEGORY_DECKS["start"].appendleft(corrupt_name)
+        try:
+            fname, payload = get_banner_file(category="start", strict=True)
+            self.assertIn(corrupt_name, banner_manager.QUARANTINED_BANNERS)
+            self.assertTrue(fname)
+            self.assertNotEqual(fname, corrupt_name)
+            self.assertTrue(payload)
+        finally:
+            if corrupt_path.exists():
+                corrupt_path.unlink()
+            banner_manager.QUARANTINED_BANNERS.discard(corrupt_name)
+            banner_manager.reload_banners()
+
 
 class TestBannerGalleryAsync(unittest.IsolatedAsyncioTestCase):
 
@@ -251,6 +282,18 @@ class TestBannerGalleryAsync(unittest.IsolatedAsyncioTestCase):
         sent_text = bot.send_message.call_args.args[1] if len(bot.send_message.call_args.args) > 1 else bot.send_message.call_args.kwargs.get("text", "")
         self.assertIn("❌ Ошибка отправки баннеров", sent_text)
 
+    async def test_send_banner_message_missing_file_text_fallback_without_crash(self):
+        """Verify that send_banner_message handles missing media gracefully via fallback text message."""
+        from banner_manager import send_banner_message
+        bot = AsyncMock()
+        bot.id = 888999
+        chat_id = 123456789
+        # Calling with a banner name not in cache and not on disk
+        await send_banner_message(bot, chat_id=chat_id, caption="<b>Test notification</b>", banner_name="ghost_not_on_disk.jpg", category="none")
+        bot.send_message.assert_called_once()
+        self.assertEqual(bot.send_message.call_args.kwargs["chat_id"], chat_id)
+        self.assertIn("Test notification", bot.send_message.call_args.kwargs["text"])
+
 
     async def test_send_banners_page_alpha_vs_random_sorting(self):
         bot = AsyncMock()
@@ -335,7 +378,7 @@ class TestBannerGalleryAsync(unittest.IsolatedAsyncioTestCase):
         callback = AsyncMock()
         callback.bot = bot
         callback.message.chat.id = 123456789
-        callback.from_user.id = 9999999999
+        callback.from_user.id = 597708036
         callback.data = "menu_banners"
 
         with patch("main._send_banners_page") as mock_send:
@@ -430,7 +473,7 @@ class TestBannerCacheDebounce(unittest.TestCase):
         test_banner = BANNERS_DIR / "test_cyberpunk_neon_temp_banner.jpg"
         test_banner.write_text("fake image data")
         try:
-            total = banner_manager.reload_banners()
+            banner_manager.reload_banners()
             self.assertIn("test_cyberpunk_neon_temp_banner.jpg", _CATEGORIZED_BANNERS["all"])
             self.assertIn("test_cyberpunk_neon_temp_banner.jpg", _CATEGORIZED_BANNERS["start"])
             self.assertIn("test_cyberpunk_neon_temp_banner.jpg", _CATEGORIZED_BANNERS["cyberpunk"])
@@ -563,9 +606,12 @@ class TestBannerCacheDebounce(unittest.TestCase):
     def test_subsection_categories_reactions_and_votemute(self):
         """Verify that new subsections resolve to rich multi-category candidate pools."""
         from banner_manager import resolve_category_candidates
-        for sub in ("reaction", "reactions", "votemute", "crime", "heist", "event"):
+        for sub in ("reaction", "reactions", "votemute", "crime", "heist", "event", "hentai", "nsfw", "spicy", "airdrop"):
             cands = resolve_category_candidates(sub, strict=False)
             self.assertGreaterEqual(len(cands), 3, f"Expected rich candidate pool for {sub}")
+        self.assertGreaterEqual(len(_CATEGORIZED_BANNERS.get("spicy", [])), 700)
+        self.assertIn("spicy", resolve_category_candidates("hentai", strict=False))
+        self.assertIn("spicy", resolve_category_candidates("reactions", strict=False))
 
 
 if __name__ == "__main__":

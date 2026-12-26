@@ -101,7 +101,13 @@ def test_string_constants_types():
         CHANNEL_PROMO_TEXT_JP,
         MECHANICS_INFO_TEXT_RU,
         MECHANICS_INFO_TEXT_EN,
-        MECHANICS_INFO_TEXT_JP
+        MECHANICS_INFO_TEXT_JP,
+        HENTAI_INFO_TEXT_RU,
+        HENTAI_INFO_TEXT_EN,
+        HENTAI_INFO_TEXT_JP,
+        CRIME_INFO_TEXT_RU,
+        CRIME_INFO_TEXT_EN,
+        CRIME_INFO_TEXT_JP,
     )
 
     lists_to_check = [
@@ -122,7 +128,13 @@ def test_string_constants_types():
         CHANNEL_PROMO_TEXT_JP,
         MECHANICS_INFO_TEXT_RU,
         MECHANICS_INFO_TEXT_EN,
-        MECHANICS_INFO_TEXT_JP
+        MECHANICS_INFO_TEXT_JP,
+        HENTAI_INFO_TEXT_RU,
+        HENTAI_INFO_TEXT_EN,
+        HENTAI_INFO_TEXT_JP,
+        CRIME_INFO_TEXT_RU,
+        CRIME_INFO_TEXT_EN,
+        CRIME_INFO_TEXT_JP,
     ]
 
     for string_list in lists_to_check:
@@ -296,7 +308,7 @@ def test_main_help_page_length():
 def test_all_23_help_categories_exist():
     import help_text
     expected_23 = [
-        "main", "chat", "economy", "media", "ai", "modes", "actions", "settings", "all", "boards",
+        "main", "chat", "economy", "media", "hentai", "ai", "modes", "actions", "settings", "all", "boards",
         "work", "shop", "casino", "duel", "dice_duel", "cases", "lootbox",
         "crime", "darknet", "loan", "loans", "heist", "heists"
     ]
@@ -306,6 +318,40 @@ def test_all_23_help_categories_exist():
             assert isinstance(content, str)
             assert len(content) > 50, f"Page {cat} ({lang}) too short"
             assert "[Текст сокращен]" not in content
+
+    for alias in ("anime", "18+", "nsfw", "fap", "loli", "neko", "хентай", "аниме"):
+        for lang in ('ru', 'en', 'jp'):
+            assert help_text.get_help_hub_page(alias, lang=lang) == help_text.get_help_hub_page("hentai", lang=lang)
+
+
+@pytest.mark.asyncio
+async def test_hentai_help_keyboard_and_cmd_help_subpage():
+    from unittest.mock import AsyncMock, MagicMock
+    import main
+    import help_text
+
+    for lang in ("ru", "en", "jp"):
+        kb_main = main.get_help_keyboard("main", "b", lang)
+        main_cbs = [btn.callback_data for row in kb_main.inline_keyboard for btn in row]
+        assert "help:hentai" in main_cbs
+
+        kb_hent = main.get_help_keyboard("hentai", "b", lang)
+        hent_cbs = [btn.callback_data for row in kb_hent.inline_keyboard for btn in row]
+        assert {"menu_hent", "menu_neko", "menu_loli", "help:main", "menu_main"}.issubset(set(hent_cbs))
+
+    msg = MagicMock()
+    msg.text = "/help hentai"
+    msg.caption = None
+    msg.chat = MagicMock(id=555111)
+    msg.bot = AsyncMock()
+    msg.delete = AsyncMock()
+    with patch("banner_manager.send_banner_message", new=AsyncMock()) as mock_send:
+        await main.cmd_help(msg, board_id="b", stream="ru")
+        mock_send.assert_awaited_once()
+        kw = mock_send.call_args.kwargs
+        assert kw["caption"] == help_text.get_help_hub_page("hentai", lang="ru")
+        cbs = [btn.callback_data for row in kw["reply_markup"].inline_keyboard for btn in row]
+        assert "menu_hent" in cbs and "menu_loli" in cbs
 
 
 @pytest.mark.asyncio
@@ -347,3 +393,84 @@ async def test_banner_manager_help_no_truncation():
         assert "[Текст сокращен]" not in sent_text
         assert "[Текст сокращён]" not in sent_text
         assert len(sent_text) == len(long_caption)
+
+
+def test_periodic_broadcast_pools_fit_banner_captions():
+    import help_text
+    for pool_name in (
+        "HELP_TEXT_COMMANDS",
+        "HELP_TEXT_EN_COMMANDS",
+        "HELP_TEXT_JP_COMMANDS",
+        "THREAD_PROMO_TEXT_RU",
+        "THREAD_PROMO_TEXT_EN",
+        "THREAD_PROMO_TEXT_JP",
+        "MODE_INFO_TEXT_RU",
+        "MODE_INFO_TEXT_EN",
+        "MODE_INFO_TEXT_JP",
+        "CHANNEL_PROMO_TEXT_RU",
+        "CHANNEL_PROMO_TEXT_EN",
+        "CHANNEL_PROMO_TEXT_JP",
+        "MECHANICS_INFO_TEXT_RU",
+        "MECHANICS_INFO_TEXT_EN",
+        "MECHANICS_INFO_TEXT_JP",
+        "HENTAI_INFO_TEXT_RU",
+        "HENTAI_INFO_TEXT_EN",
+        "HENTAI_INFO_TEXT_JP",
+        "CRIME_INFO_TEXT_RU",
+        "CRIME_INFO_TEXT_EN",
+        "CRIME_INFO_TEXT_JP",
+    ):
+        pool = getattr(help_text, pool_name)
+        for i, item in enumerate(pool):
+            assert len(item) <= 950, f"{pool_name}[{i}] exceeds single-banner caption comfort ceiling ({len(item)} chars)"
+
+
+@pytest.mark.asyncio
+async def test_board_help_worker_attaches_hentai_and_crime_banners_and_keyboards():
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+    import delivery_manager
+    import help_text
+    import main
+
+    for target_choice, expected_cat, expected_texts, expected_cbs in (
+        (7, ["hentai", "spicy", "maid"], help_text.HENTAI_INFO_TEXT_RU, {"menu_hent", "menu_neko", "menu_loli", "help:hentai"}),
+        (8, ["crime", "gothic", "duel", "night"], help_text.CRIME_INFO_TEXT_RU, {"help:crime", "help:darknet", "help:heist"}),
+    ):
+        enqueued = []
+
+        async def _fake_enqueue(bid, item):
+            enqueued.append((bid, item))
+
+        sleep_calls = 0
+
+        async def _fake_sleep(_sec):
+            nonlocal sleep_calls
+            sleep_calls += 1
+            if sleep_calls >= 3:
+                raise asyncio.CancelledError
+
+        bot_mock = MagicMock(id=777111)
+        b_data_mock = {"b": {"users": {"active": {101}, "banned": set()}}}
+        with patch.object(delivery_manager, "board_data", b_data_mock), \
+             patch.object(delivery_manager, "ENABLE_MULTILANG", False), \
+             patch.object(delivery_manager, "message_queues", {}), \
+             patch.object(delivery_manager, "current_deliveries", set()), \
+             patch.object(delivery_manager, "create_post", new=AsyncMock(return_value=9001)), \
+             patch.object(delivery_manager, "format_header", new=AsyncMock(return_value="Аноним #9001")), \
+             patch.object(delivery_manager, "update_post_content", new=AsyncMock()), \
+             patch.object(delivery_manager, "enqueue_board_message", side_effect=_fake_enqueue), \
+             patch.object(delivery_manager.shared_state, "GLOBAL_BOTS", {"b": bot_mock}), \
+             patch.object(main, "get_board_activity_last_hours", new=AsyncMock(return_value=10)), \
+             patch("banner_manager.get_banner_delivery_payload_async", new=AsyncMock(return_value=("hot.jpg", "fid_99", None))) as mock_banner, \
+             patch("random.randint", return_value=target_choice), \
+             patch("asyncio.sleep", side_effect=_fake_sleep):
+            await delivery_manager.board_help_worker("b")
+
+        assert len(enqueued) == 1
+        _bid, payload = enqueued[0]
+        assert mock_banner.call_args.kwargs["category"] == expected_cat
+        assert payload["content"]["banner_filename"] == "hot.jpg"
+        assert payload["content"]["caption"] in expected_texts
+        cbs = {btn.callback_data for row in payload["keyboard"].inline_keyboard for btn in row}
+        assert expected_cbs.issubset(cbs)

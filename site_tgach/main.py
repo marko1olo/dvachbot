@@ -117,6 +117,15 @@ try:
         get_monogatari_image,
         get_nsfw_anime_image,
         get_furry_image,
+        get_neko_nsfw_image,
+        get_yuri_image,
+        get_ahegao_image,
+        get_oppai_image,
+        get_ass_thigh_image,
+        get_maid_bikini_image,
+        get_milf_image,
+        get_femboy_image,
+        get_succubus_image,
     )
 except ImportError:
     print(
@@ -1649,31 +1658,55 @@ class BytesUploadFile:
 
 
 ANIME_COMMAND_MAP = {
-    "fap": get_random_anime_image,
-    "Fap": get_random_anime_image,
-    "FAP": get_random_anime_image,
-    "hent": get_random_anime_image,
-    "hentai": get_random_anime_image,
-    "hentay": get_random_anime_image,
-    "Hent": get_random_anime_image,
-    "Hentai": get_random_anime_image,
-    "Hentay": get_random_anime_image,
+    "fap": get_nsfw_anime_image,
+    "hent": get_nsfw_anime_image,
+    "hentai": get_nsfw_anime_image,
+    "hentay": get_nsfw_anime_image,
     "nsfw": get_nsfw_anime_image,
-    "NSFW": get_nsfw_anime_image,
-    "Nsfw": get_nsfw_anime_image,
+    "ecchi": get_nsfw_anime_image,
+    "ero": get_nsfw_anime_image,
+    "lewd": get_nsfw_anime_image,
+    "neko": get_neko_nsfw_image,
+    "hneko": get_neko_nsfw_image,
+    "неко": get_neko_nsfw_image,
+    "yuri": get_yuri_image,
+    "юри": get_yuri_image,
+    "ahegao": get_ahegao_image,
+    "ахегао": get_ahegao_image,
+    "oppai": get_oppai_image,
+    "оппай": get_oppai_image,
+    "boobs": get_oppai_image,
+    "сиськи": get_oppai_image,
+    "paizuri": get_oppai_image,
+    "ass": get_ass_thigh_image,
+    "жопа": get_ass_thigh_image,
+    "thigh": get_ass_thigh_image,
+    "чулки": get_ass_thigh_image,
+    "pantsu": get_ass_thigh_image,
+    "панцу": get_ass_thigh_image,
+    "maid": get_maid_bikini_image,
+    "горничная": get_maid_bikini_image,
+    "bikini": get_maid_bikini_image,
+    "бикини": get_maid_bikini_image,
+    "milf": get_milf_image,
+    "милфа": get_milf_image,
+    "trap": get_femboy_image,
+    "трап": get_femboy_image,
+    "femboy": get_femboy_image,
+    "фембой": get_femboy_image,
+    "succubus": get_succubus_image,
+    "суккуб": get_succubus_image,
     "gatari": get_monogatari_image,
     "monogatari": get_monogatari_image,
-    "Monogatari": get_monogatari_image,
-    "MONOGATARI": get_monogatari_image,
-    "Gatari": get_monogatari_image,
     "furry": get_furry_image,
-    "Furry": get_furry_image,
-    "FURRY": get_furry_image,
-    "фурри": get_furry_image,
-    "Фурри": get_furry_image,
-    "ФУРРИ": get_furry_image,
     "furri": get_furry_image,
-    "Furri": get_furry_image,
+    "фурри": get_furry_image,
+    "waifu": get_random_anime_image,
+    "вайфу": get_random_anime_image,
+    "art": get_random_anime_image,
+    "арт": get_random_anime_image,
+    "animepic": get_random_anime_image,
+    "анимепик": get_random_anime_image,
 }
 
 _ANIME_KEYS_SORTED = sorted(ANIME_COMMAND_MAP.keys(), key=len, reverse=True)
@@ -1764,6 +1797,7 @@ async def _download_image_with_proxy(
     if depth > 3:
         return None
     import socket
+    from urllib.parse import urlparse
     import aiohttp
 
     current_proxy = None
@@ -1776,11 +1810,51 @@ async def _download_image_with_proxy(
     timeout_config = aiohttp.ClientTimeout(
         total=timeout, connect=30, sock_connect=30, sock_read=timeout
     )
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-        "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+    parsed = urlparse(url)
+    domain_l = (parsed.netloc or "").lower()
+    scheme = parsed.scheme or "https"
+    if "gelbooru" in domain_l:
+        referer = "https://gelbooru.com/"
+    elif "konachan.net" in domain_l:
+        referer = "https://konachan.net/"
+    elif "konachan" in domain_l:
+        referer = "https://konachan.com/"
+    elif "yande.re" in domain_l:
+        referer = "https://yande.re/"
+    elif "danbooru" in domain_l or "donmai.us" in domain_l:
+        referer = "https://danbooru.donmai.us/"
+    elif "aibooru" in domain_l:
+        referer = "https://aibooru.online/"
+    elif "safebooru" in domain_l:
+        referer = "https://safebooru.org/"
+    elif "nekobot" in domain_l:
+        referer = "https://nekobot.xyz/"
+    elif "nekos.best" in domain_l:
+        referer = "https://nekos.best/"
+    elif "pic.re" in domain_l:
+        referer = "https://pic.re/"
+    elif "e621" in domain_l or "e926" in domain_l:
+        referer = "https://e621.net/"
+    else:
+        referer = f"{scheme}://{parsed.netloc}/"
+
+    bot_headers = {
+        "User-Agent": "DvachBot/2.0 (imageboard telegram bot; contact: admin@tgach.top)",
+        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Accept-Encoding": "gzip, deflate",
+        "Referer": referer,
     }
+    browser_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Accept-Encoding": "gzip, deflate",
+        "Referer": referer,
+    }
+    use_browser = False
     for attempt in range(2):
+        headers = browser_headers if use_browser else bot_headers
         connector = aiohttp.TCPConnector(
             family=socket.AF_INET, ssl=_NO_VERIFY_SSL, force_close=True
         )
@@ -1814,14 +1888,21 @@ async def _download_image_with_proxy(
                                 return None
                             if len(data) > 0:
                                 return data, len(data)
-                except (aiohttp.ClientConnectorError, asyncio.TimeoutError, OSError):
+                        elif response.status in (403, 406) and not use_browser and attempt == 0:
+                            use_browser = True
+                            continue
+                except (aiohttp.ClientConnectorError, aiohttp.ServerDisconnectedError, asyncio.TimeoutError, OSError):
                     if current_proxy:
                         async with session.get(
                             url, allow_redirects=True, proxy=None
                         ) as response:
                             if response.status == 200:
+                                content_type = response.headers.get("Content-Type", "").lower()
+                                if "text/html" in content_type or "application/json" in content_type:
+                                    return None
                                 data = await response.read()
-                                return data, len(data)
+                                if len(data) > 0:
+                                    return data, len(data)
         except Exception:
             continue
     return None

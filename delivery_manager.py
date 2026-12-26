@@ -1671,45 +1671,52 @@ async def board_help_worker(board_id: str, extended_interval: bool = False):
                 if not recipients:
                     continue
                 message_text = ""
-                choice = random.randint(1, 6)
+                choice = random.randint(1, 8)
                 if stream == 'en':
                     if choice == 1: message_text = random.choice(main.HELP_TEXT_EN_COMMANDS)
                     elif choice == 2: message_text = main.generate_boards_list(BOARD_CONFIG, 'en')
                     elif choice == 3: message_text = random.choice(main.THREAD_PROMO_TEXT_EN)
                     elif choice == 4: message_text = random.choice(main.MODE_INFO_TEXT_EN)
                     elif choice == 5: message_text = random.choice(main.CHANNEL_PROMO_TEXT_EN)
-                    else: message_text = random.choice(main.MECHANICS_INFO_TEXT_EN)
+                    elif choice == 6: message_text = random.choice(main.MECHANICS_INFO_TEXT_EN)
+                    elif choice == 7: message_text = random.choice(main.HENTAI_INFO_TEXT_EN)
+                    else: message_text = random.choice(main.CRIME_INFO_TEXT_EN)
                 elif stream == 'jp':
                     if choice == 1: message_text = random.choice(main.HELP_TEXT_JP_COMMANDS)
                     elif choice == 2: message_text = main.generate_boards_list(BOARD_CONFIG, 'jp')
                     elif choice == 3: message_text = random.choice(main.THREAD_PROMO_TEXT_JP)
                     elif choice == 4: message_text = random.choice(main.MODE_INFO_TEXT_JP)
                     elif choice == 5: message_text = random.choice(main.CHANNEL_PROMO_TEXT_JP)
-                    else: message_text = random.choice(main.MECHANICS_INFO_TEXT_JP)
+                    elif choice == 6: message_text = random.choice(main.MECHANICS_INFO_TEXT_JP)
+                    elif choice == 7: message_text = random.choice(main.HENTAI_INFO_TEXT_JP)
+                    else: message_text = random.choice(main.CRIME_INFO_TEXT_JP)
                 else: # ru
                     if choice == 1: message_text = random.choice(main.HELP_TEXT_COMMANDS)
                     elif choice == 2: message_text = main.generate_boards_list(BOARD_CONFIG, 'ru')
                     elif choice == 3: message_text = random.choice(main.THREAD_PROMO_TEXT_RU)
                     elif choice == 4: message_text = random.choice(main.MODE_INFO_TEXT_RU)
                     elif choice == 5: message_text = random.choice(main.CHANNEL_PROMO_TEXT_RU)
-                    else: message_text = random.choice(main.MECHANICS_INFO_TEXT_RU)
+                    elif choice == 6: message_text = random.choice(main.MECHANICS_INFO_TEXT_RU)
+                    elif choice == 7: message_text = random.choice(main.HENTAI_INFO_TEXT_RU)
+                    else: message_text = random.choice(main.CRIME_INFO_TEXT_RU)
                 now_dt = datetime.now(UTC)
-                from banner_manager import get_banner_file, is_video_banner
+                from banner_manager import get_banner_delivery_payload_async, is_video_banner, resolve_banner_path
+                import banner_manager
                 cat_map = {
                     1: ["summary", "stats", "newspaper"],
                     2: ["newspaper", "digest", "retro"],
                     3: ["night", "gothic", "calm", "cyberpunk"],
                     4: ["schizo", "matrix", "cyberpunk"],
                     5: ["digest", "summary", "anime", "chill"],
-                    6: ["shop", "market", "maid", "wallet"],
+                    6: ["shop", "market", "duel", "wallet"],
+                    7: ["hentai", "spicy", "maid"],
+                    8: ["crime", "gothic", "duel", "night"],
                 }
                 banner_cat = cat_map.get(choice, "start")
-                import banner_manager
-                from banner_manager import get_banner_delivery_payload
                 g_bots = getattr(shared_state, 'GLOBAL_BOTS', {}) or {}
                 target_bot = g_bots.get(board_id) or g_bots.get('b')
                 b_bot_id = getattr(target_bot, 'id', None)
-                fname, fid, img_bytes = get_banner_delivery_payload(category=banner_cat, bot_id=b_bot_id)
+                fname, fid, img_bytes = await get_banner_delivery_payload_async(category=banner_cat, bot_id=b_bot_id)
                 # Ensure fid isn't a foreign bot's cached file_id from _CACHE_BY_FILENAME
                 if fid and b_bot_id and fname:
                     scoped_fid = (
@@ -1719,7 +1726,7 @@ async def board_help_worker(board_id: str, extended_interval: bool = False):
                     if scoped_fid:
                         fid = scoped_fid
                     else:
-                        local_p = banner_manager.BANNERS_DIR / fname
+                        local_p = resolve_banner_path(fname) or (banner_manager.BANNERS_DIR / fname)
                         if local_p.exists():
                             try:
                                 def _read_banner_bytes(p_obj) -> bytes:
@@ -1729,6 +1736,52 @@ async def board_help_worker(board_id: str, extended_interval: bool = False):
                                 fid = None
                             except Exception:
                                 pass
+
+                # Интерактивные кнопки под каждый тематический блок рассылки
+                if stream == 'en':
+                    kb_by_choice = {
+                        1: [[InlineKeyboardButton(text="📚 Help Hub", callback_data="help:main"), InlineKeyboardButton(text="⚡ Quick Menu", callback_data="menu_main")]],
+                        2: [[InlineKeyboardButton(text="🌐 Boards Hub", callback_data="help:boards"), InlineKeyboardButton(text="🌐 tgach.top", url="https://tgach.top")]],
+                        3: [[InlineKeyboardButton(text="⚡ Quick Menu", callback_data="menu_main"), InlineKeyboardButton(text="🖼 Banner Gallery", callback_data="menu_banners")]],
+                        4: [[InlineKeyboardButton(text="🎭 Speech Modes", callback_data="help:modes"), InlineKeyboardButton(text="⚡ Quick Menu", callback_data="menu_main")]],
+                        5: [[InlineKeyboardButton(text="📢 @tgach_bot", url="https://t.me/tgach_bot"), InlineKeyboardButton(text="🗄 Archive", url="https://t.me/tgchan_archive")]],
+                        6: [[InlineKeyboardButton(text="💰 Economy", callback_data="help:economy"), InlineKeyboardButton(text="⚔️ PvP & Actions", callback_data="help:actions")]],
+                        7: [
+                            [InlineKeyboardButton(text="🔞 Hentai (/fap)", callback_data="menu_hent"), InlineKeyboardButton(text="🐱 Neko / Waifu", callback_data="menu_neko")],
+                            [InlineKeyboardButton(text="🍭 Loli (/loli)", callback_data="menu_loli"), InlineKeyboardButton(text="📖 18+ Guide", callback_data="help:hentai")],
+                        ],
+                        8: [[InlineKeyboardButton(text="🕵️ Crime", callback_data="help:crime"), InlineKeyboardButton(text="🏴‍☠️ Darknet", callback_data="help:darknet"), InlineKeyboardButton(text="🦹 Heist", callback_data="help:heist")]],
+                    }
+                elif stream == 'jp':
+                    kb_by_choice = {
+                        1: [[InlineKeyboardButton(text="📚 ヘルプ一覧", callback_data="help:main"), InlineKeyboardButton(text="⚡ メニュー", callback_data="menu_main")]],
+                        2: [[InlineKeyboardButton(text="🌐 板＆リンク", callback_data="help:boards"), InlineKeyboardButton(text="🌐 tgach.top", url="https://tgach.top")]],
+                        3: [[InlineKeyboardButton(text="⚡ メニュー", callback_data="menu_main"), InlineKeyboardButton(text="🖼 バナーギャラリー", callback_data="menu_banners")]],
+                        4: [[InlineKeyboardButton(text="🎭 会話モード", callback_data="help:modes"), InlineKeyboardButton(text="⚡ メニュー", callback_data="menu_main")]],
+                        5: [[InlineKeyboardButton(text="📢 @tgach_bot", url="https://t.me/tgach_bot"), InlineKeyboardButton(text="🗄 アーカイブ", url="https://t.me/tgchan_archive")]],
+                        6: [[InlineKeyboardButton(text="💰 経済・稼ぎ", callback_data="help:economy"), InlineKeyboardButton(text="⚔️ PvP・対戦", callback_data="help:actions")]],
+                        7: [
+                            [InlineKeyboardButton(text="🔞 ヘンタイ (/fap)", callback_data="menu_hent"), InlineKeyboardButton(text="🐱 ネコ / 嫁", callback_data="menu_neko")],
+                            [InlineKeyboardButton(text="🍭 ロリ (/loli)", callback_data="menu_loli"), InlineKeyboardButton(text="📖 18+ガイド", callback_data="help:hentai")],
+                        ],
+                        8: [[InlineKeyboardButton(text="🕵️ 犯罪", callback_data="help:crime"), InlineKeyboardButton(text="🏴‍☠️ 闇ネット", callback_data="help:darknet"), InlineKeyboardButton(text="🦹 強盗", callback_data="help:heist")]],
+                    }
+                else:
+                    kb_by_choice = {
+                        1: [[InlineKeyboardButton(text="📚 Справка /help", callback_data="help:main"), InlineKeyboardButton(text="⚡ Быстрое меню", callback_data="menu_main")]],
+                        2: [[InlineKeyboardButton(text="🌐 Доски & Каналы", callback_data="help:boards"), InlineKeyboardButton(text="🌐 tgach.top", url="https://tgach.top")]],
+                        3: [[InlineKeyboardButton(text="⚡ Быстрое меню", callback_data="menu_main"), InlineKeyboardButton(text="🖼 Галерея баннеров", callback_data="menu_banners")]],
+                        4: [[InlineKeyboardButton(text="🎭 Шизо-Режимы", callback_data="help:modes"), InlineKeyboardButton(text="⚡ Быстрое меню", callback_data="menu_main")]],
+                        5: [[InlineKeyboardButton(text="📢 @tgach_bot", url="https://t.me/tgach_bot"), InlineKeyboardButton(text="🗄 Архив", url="https://t.me/tgchan_archive")]],
+                        6: [[InlineKeyboardButton(text="💰 Экономика", callback_data="help:economy"), InlineKeyboardButton(text="⚔️ PvP & Разборки", callback_data="help:actions")]],
+                        7: [
+                            [InlineKeyboardButton(text="🔞 Хентай (/fap)", callback_data="menu_hent"), InlineKeyboardButton(text="🐱 Нэко / Вайфу", callback_data="menu_neko")],
+                            [InlineKeyboardButton(text="🍭 Лоли (/loli)", callback_data="menu_loli"), InlineKeyboardButton(text="📖 Гайд 18+", callback_data="help:hentai")],
+                        ],
+                        8: [[InlineKeyboardButton(text="🕵️ Криминал", callback_data="help:crime"), InlineKeyboardButton(text="🏴‍☠️ Даркнет", callback_data="help:darknet"), InlineKeyboardButton(text="🦹 Налёт", callback_data="help:heist")]],
+                    }
+                help_kb = InlineKeyboardMarkup(inline_keyboard=kb_by_choice.get(choice, kb_by_choice[1]))
+
                 is_photo = bool(fid or img_bytes)
                 media_type = ('video' if is_video_banner(fname) else 'photo') if is_photo else 'text'
                 content = {
@@ -1758,7 +1811,8 @@ async def board_help_worker(board_id: str, extended_interval: bool = False):
                         _trim_messages_storage_unlocked(MAX_MESSAGES_IN_MEMORY)
                 await enqueue_board_message(board_id, {
                     'recipients': recipients, 'content': content,
-                    'post_num': post_num, 'board_id': board_id
+                    'post_num': post_num, 'board_id': board_id,
+                    'keyboard': help_kb,
                 })
                 runtime_logger.info(f"✅ [{board_id}] Помощь ({stream}) #{post_num} отправлена в очередь.")
         except asyncio.CancelledError:

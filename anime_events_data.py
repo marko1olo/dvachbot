@@ -755,18 +755,190 @@ ANIME_EVENTS = [
         "nsfw_tags": "uraraka_ochako"
     }
 ]
-# Sanitized: strictly SFW-only general anime motifs (no minor/child characters, no NSFW tags).
 LOLI_EVENTS = [
-    {"name": "Maid", "sfw_tags": "maid", "nsfw_tags": "", "sfw_only": True},
-    {"name": "Shrine Maiden", "sfw_tags": "miko", "nsfw_tags": "", "sfw_only": True},
-    {"name": "Cat Ears", "sfw_tags": "cat_ears", "nsfw_tags": "", "sfw_only": True},
-    {"name": "Fox Ears", "sfw_tags": "fox_ears", "nsfw_tags": "", "sfw_only": True},
-    {"name": "Witch", "sfw_tags": "witch", "nsfw_tags": "", "sfw_only": True},
-    {"name": "Elf", "sfw_tags": "elf", "nsfw_tags": "", "sfw_only": True},
-    {"name": "Kimono", "sfw_tags": "kimono", "nsfw_tags": "", "sfw_only": True},
-    {"name": "Sundress", "sfw_tags": "sundress", "nsfw_tags": "", "sfw_only": True},
-    {"name": "Glasses", "sfw_tags": "glasses", "nsfw_tags": "", "sfw_only": True},
-    {"name": "Knight", "sfw_tags": "armor", "nsfw_tags": "", "sfw_only": True},
-    {"name": "Office Lady", "sfw_tags": "office_lady", "nsfw_tags": "", "sfw_only": True},
-    {"name": "Yukata", "sfw_tags": "yukata", "nsfw_tags": "", "sfw_only": True},
+    {
+        "name": "Klee",
+        "sfw_tags": "klee_(genshin_impact)",
+        "nsfw_tags": "klee_(genshin_impact)"
+    },
+    {
+        "name": "Nahida",
+        "sfw_tags": "nahida_(genshin_impact)",
+        "nsfw_tags": "nahida_(genshin_impact)"
+    },
+    {
+        "name": "Qiqi",
+        "sfw_tags": "qiqi_(genshin_impact)",
+        "nsfw_tags": "qiqi_(genshin_impact)"
+    },
+    {
+        "name": "Diona",
+        "sfw_tags": "diona_(genshin_impact)",
+        "nsfw_tags": "diona_(genshin_impact)"
+    },
+    {
+        "name": "Sayu",
+        "sfw_tags": "sayu_(genshin_impact)",
+        "nsfw_tags": "sayu_(genshin_impact)"
+    },
+    {
+        "name": "Yaoyao",
+        "sfw_tags": "yaoyao_(genshin_impact)",
+        "nsfw_tags": "yaoyao_(genshin_impact)"
+    },
+    {
+        "name": "Sigewinne",
+        "sfw_tags": "sigewinne_(genshin_impact)",
+        "nsfw_tags": "sigewinne_(genshin_impact)"
+    },
+    {
+        "name": "Illya",
+        "sfw_tags": "illyasviel_von_einzbern",
+        "nsfw_tags": "illyasviel_von_einzbern"
+    },
+    {
+        "name": "Kanna",
+        "sfw_tags": "kanna_kamui",
+        "nsfw_tags": "kanna_kamui"
+    },
+    {
+        "name": "Shiro",
+        "sfw_tags": "shiro_(no_game_no_life)",
+        "nsfw_tags": "shiro_(no_game_no_life)"
+    },
+    {
+        "name": "Hoshino",
+        "sfw_tags": "takanashi_hoshino",
+        "nsfw_tags": "takanashi_hoshino"
+    },
+    {
+        "name": "Aris",
+        "sfw_tags": "tendou_aris",
+        "nsfw_tags": "tendou_aris"
+    },
+    {
+        "name": "Mutsuki",
+        "sfw_tags": "asagi_mutsuki",
+        "nsfw_tags": "asagi_mutsuki"
+    },
+    {
+        "name": "Hina",
+        "sfw_tags": "sorasaki_hina",
+        "nsfw_tags": "sorasaki_hina"
+    },
+    {
+        "name": "Iroha",
+        "sfw_tags": "natsume_iroha",
+        "nsfw_tags": "natsume_iroha"
+    },
+    {
+        "name": "Ibuki",
+        "sfw_tags": "niwa_ibuki",
+        "nsfw_tags": "niwa_ibuki"
+    },
+    {
+        "name": "Midori",
+        "sfw_tags": "saiba_midori",
+        "nsfw_tags": "saiba_midori"
+    },
+    {
+        "name": "Momoi",
+        "sfw_tags": "saiba_momoi",
+        "nsfw_tags": "saiba_momoi"
+    },
+    {
+        "name": "Kokona",
+        "sfw_tags": "shun_kokona",
+        "nsfw_tags": "shun_kokona"
+    },
+    {
+        "name": "Clara",
+        "sfw_tags": "clara_(honkai:_star_rail)",
+        "nsfw_tags": "clara_(honkai:_star_rail)"
+    },
+    {
+        "name": "Bailu",
+        "sfw_tags": "bailu_(honkai:_star_rail)",
+        "nsfw_tags": "bailu_(honkai:_star_rail)"
+    },
+    {
+        "name": "Huohuo",
+        "sfw_tags": "huohuo_(honkai:_star_rail)",
+        "nsfw_tags": "huohuo_(honkai:_star_rail)"
+    },
+    {
+        "name": "Sparkle",
+        "sfw_tags": "sparkle_(honkai:_star_rail)",
+        "nsfw_tags": "sparkle_(honkai:_star_rail)"
+    },
+    {
+        "name": "Megumin",
+        "sfw_tags": "megumin_(konosuba)",
+        "nsfw_tags": "megumin_(konosuba)"
+    },
+    {
+        "name": "Renge",
+        "sfw_tags": "miyauchi_renge",
+        "nsfw_tags": "miyauchi_renge"
+    },
+    {
+        "name": "Beatrice",
+        "sfw_tags": "beatrice_(re:zero)",
+        "nsfw_tags": "beatrice_(re:zero)"
+    },
+    {
+        "name": "Filo",
+        "sfw_tags": "filo_(shield_hero)",
+        "nsfw_tags": "filo_(shield_hero)"
+    },
+    {
+        "name": "Kisaki",
+        "sfw_tags": "kisaki_(blue_archive)",
+        "nsfw_tags": "kisaki_(blue_archive)"
+    },
+    {
+        "name": "Soukaku",
+        "sfw_tags": "soukaku_(zenless_zone_zero)",
+        "nsfw_tags": "soukaku_(zenless_zone_zero)"
+    },
+    {
+        "name": "Lucy",
+        "sfw_tags": "lucy_(zenless_zone_zero)",
+        "nsfw_tags": "lucy_(zenless_zone_zero)"
+    },
+    {
+        "name": "Piper",
+        "sfw_tags": "piper_wheel_(zenless_zone_zero)",
+        "nsfw_tags": "piper_wheel_(zenless_zone_zero)"
+    },
+    {
+        "name": "Tanya",
+        "sfw_tags": "tanya_degurechaff",
+        "nsfw_tags": "tanya_degurechaff"
+    },
+    {
+        "name": "Kuro",
+        "sfw_tags": "chloe_von_einzbern",
+        "nsfw_tags": "chloe_von_einzbern"
+    },
+    {
+        "name": "Miyu",
+        "sfw_tags": "edelfelt_miyu",
+        "nsfw_tags": "edelfelt_miyu"
+    },
+    {
+        "name": "Nezuko",
+        "sfw_tags": "kamado_nezuko",
+        "nsfw_tags": "kamado_nezuko"
+    },
+    {
+        "name": "Platelet",
+        "sfw_tags": "ketsuikei_(hataraku_saibou)",
+        "nsfw_tags": "ketsuikei_(hataraku_saibou)"
+    },
+    {
+        "name": "Anya",
+        "sfw_tags": "anya_forger",
+        "nsfw_tags": "anya_forger"
+    }
 ]

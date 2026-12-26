@@ -2823,7 +2823,12 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
 
         if limit_hit:
             try:
-                await message.bot.send_message(user_id, "Replies limit reached (3 max).", disable_notification=True)
+                limit_text = (
+                    "Replies limit reached (3 max)."
+                    if board_id == 'int' or stream == 'en'
+                    else ("返信上限に達しました（最大3件）。" if stream == 'jp' else "⚠️ Лимит мульти-ответов (максимум 3 за раз).")
+                )
+                await message.bot.send_message(user_id, limit_text, disable_notification=True)
             except TelegramForbiddenError:
                 try:
                     if hasattr(main, 'purge_users_from_board_ram'):

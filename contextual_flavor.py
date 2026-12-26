@@ -89,7 +89,7 @@ CONTEXTUAL_REPLY_EXTENSIONS_RU: list[tuple[re.Pattern[str], list[str]]] = [
         ],
     ),
     (
-        re.compile(r"\b(картинк[аиу]|аниме|арты?|booru|gelbooru|yande|yande\.re|konachan|danbooru|api|скачал|download|timeout|source|rating|тег[иов]?)\b", re.IGNORECASE),
+        re.compile(r"\b(картинк[аиу]|аниме|лоли|booru|gelbooru|yande|yande\.re|konachan|danbooru|api|скачал|download|timeout|source|rating|тег[иов]?)\b", re.IGNORECASE),
         [
             "Где пикчи, сука? Бура опять сдохла.",
             "Аниме-девочки не пройдут, модер бдит.",
@@ -216,7 +216,7 @@ CONTEXTUAL_REPLY_EXTENSIONS_RU: list[tuple[re.Pattern[str], list[str]]] = [
 
 _CONTEXTUAL_REPLY_EXTRA_20260515_RU: list[tuple[re.Pattern[str], list[str]]] = [
     (
-        re.compile(r"\b(сколько запросил|количеств[оа]|добить|недодал|картинк[аиу]|аниме|арты?|booru|gelbooru|yande|konachan|rating|рейтинг|тег[иов]?|source|fallback|фолб[еэ]к)\b", re.IGNORECASE),
+        re.compile(r"\b(сколько запросил|количеств[оа]|добить|недодал|картинк[аиу]|аниме|лоли|booru|gelbooru|yande|konachan|rating|рейтинг|тег[иов]?|source|fallback|фолб[еэ]к)\b", re.IGNORECASE),
         [
             "Сколько просили картинок — столько и дай, хули ты недоливы устраиваешь.",
             "Теги без приказа не трогай, руки оторву.",

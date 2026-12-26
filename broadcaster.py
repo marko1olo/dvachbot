@@ -2030,24 +2030,41 @@ class MessageBroadcaster:
                     common_plain_kwargs['supports_streaming'] = True
                 send_method = getattr(self.bot_instance, f"send_{ct}")
                 if get_telegram_utf16_len(plain_text) > 1024:
-                    common_plain_kwargs[ct] = file_source
+                    media_plain_kwargs = dict(common_plain_kwargs)
+                    media_plain_kwargs.pop('reply_markup', None)
+                    media_plain_kwargs[ct] = file_source
                     try:
-                        media_msg = await send_method(**common_plain_kwargs)
+                        media_msg = await send_method(**media_plain_kwargs)
                     except TelegramBadRequest as bad_req:
-                        if "reply" in str(bad_req).lower() and common_plain_kwargs.get('reply_to_message_id'):
-                            common_plain_kwargs['reply_to_message_id'] = None
-                            media_msg = await send_method(**common_plain_kwargs)
+                        if "reply" in str(bad_req).lower() and media_plain_kwargs.get('reply_to_message_id'):
+                            media_plain_kwargs['reply_to_message_id'] = None
+                            media_msg = await send_method(**media_plain_kwargs)
                         else:
                             raise
+                    if media_msg:
+                        fid = None
+                        if getattr(media_msg, 'photo', None): fid = media_msg.photo[-1].file_id
+                        elif getattr(media_msg, 'video', None): fid = media_msg.video.file_id
+                        elif getattr(media_msg, 'animation', None): fid = media_msg.animation.file_id
+                        elif getattr(media_msg, 'voice', None): fid = media_msg.voice.file_id
+                        elif getattr(media_msg, 'audio', None): fid = media_msg.audio.file_id
+                        elif getattr(media_msg, 'document', None): fid = media_msg.document.file_id
+                        if fid and isinstance(fid, str):
+                            old_fid_val = current_content.get("original_file_id") or current_content.get("file_id")
+                            self.content['file_id'] = fid
+                            self.content_for_common['file_id'] = fid
+                            current_content['file_id'] = fid
+                            await self._record_healed_file_id(old_fid_val, fid, current_content.get("banner_filename"))
                     fb_res = await _send_plain_text_parts(
                         reason,
                         plain_text,
                         reply_to_id=media_msg.message_id,
-                        include_keyboard=False,
+                        include_keyboard=bool(self.final_keyboard),
                     )
                     fb_list = fb_res if isinstance(fb_res, list) else ([fb_res] if fb_res else [])
                     return [media_msg] + fb_list
-                common_plain_kwargs['caption'] = plain_text
+                if plain_text:
+                    common_plain_kwargs['caption'] = plain_text
                 common_plain_kwargs[ct] = file_source
                 try:
                     res = await send_method(**common_plain_kwargs)
@@ -2132,13 +2149,15 @@ class MessageBroadcaster:
                             common_single_kwargs[single_type] = single_src
                             res = await send_method(**common_single_kwargs)
                         else:
-                            common_single_kwargs[single_type] = single_src
-                            media_msg = await send_method(**common_single_kwargs)
+                            media_single_kwargs = dict(common_single_kwargs)
+                            media_single_kwargs.pop('reply_markup', None)
+                            media_single_kwargs[single_type] = single_src
+                            media_msg = await send_method(**media_single_kwargs)
                             fb_res = await _send_plain_text_parts(
                                 reason,
                                 plain_text,
                                 reply_to_id=media_msg.message_id,
-                                include_keyboard=False,
+                                include_keyboard=bool(self.final_keyboard),
                             )
                             fb_list = fb_res if isinstance(fb_res, list) else ([fb_res] if fb_res else [])
                             res = [media_msg] + fb_list
@@ -2337,9 +2356,11 @@ class MessageBroadcaster:
                         common_kwargs.pop('has_spoiler', None)
                     force_split_caption = bool(current_content.pop("_force_split_caption", False))
                     if force_split_caption or get_telegram_utf16_len(full_text) > 1024:
-                        common_kwargs[ct] = file_source
+                        media_kwargs = dict(common_kwargs)
+                        media_kwargs.pop('reply_markup', None)
+                        media_kwargs[ct] = file_source
                         send_method = getattr(self.bot_instance, f"send_{ct}")
-                        media_msg = await send_method(**common_kwargs)
+                        media_msg = await send_method(**media_kwargs)
                         if media_msg:
                             fid = None
                             if getattr(media_msg, 'photo', None): fid = media_msg.photo[-1].file_id
@@ -2359,10 +2380,12 @@ class MessageBroadcaster:
                         reply_anchor = getattr(media_msg, "message_id", None)
                         try:
                             for idx_part, part in enumerate(text_parts):
+                                part_kb = self.final_keyboard if idx_part == len(text_parts) - 1 else None
                                 try:
                                     txt_m = await self.bot_instance.send_message(
                                         chat_id=uid, text=part, parse_mode="HTML",
                                         reply_to_message_id=reply_anchor,
+                                        reply_markup=part_kb,
                                         disable_notification=is_sage,
                                         link_preview_options=LinkPreviewOptions(is_disabled=False, prefer_large_media=True),
                                         request_timeout=request_timeout,
@@ -2375,6 +2398,7 @@ class MessageBroadcaster:
                                             txt_m = await self.bot_instance.send_message(
                                                 chat_id=uid, text=part, parse_mode="HTML",
                                                 reply_to_message_id=None,
+                                                reply_markup=part_kb,
                                                 disable_notification=is_sage,
                                                 link_preview_options=LinkPreviewOptions(is_disabled=False, prefer_large_media=True),
                                                 request_timeout=request_timeout,
@@ -2384,6 +2408,7 @@ class MessageBroadcaster:
                                                 txt_m = await self.bot_instance.send_message(
                                                     chat_id=uid, text=part, parse_mode="HTML",
                                                     reply_to_message_id=None,
+                                                    reply_markup=part_kb,
                                                     disable_notification=is_sage,
                                                     link_preview_options=LinkPreviewOptions(is_disabled=True),
                                                     request_timeout=request_timeout,
@@ -2398,6 +2423,7 @@ class MessageBroadcaster:
                                         txt_m = await self.bot_instance.send_message(
                                             chat_id=uid, text=part, parse_mode="HTML",
                                             reply_to_message_id=reply_anchor,
+                                            reply_markup=part_kb,
                                             disable_notification=is_sage,
                                             link_preview_options=LinkPreviewOptions(is_disabled=True),
                                             request_timeout=request_timeout,
@@ -2412,7 +2438,7 @@ class MessageBroadcaster:
                                     "telegram_rejected_html_after_media",
                                     _plain_delivery_text(),
                                     reply_to_id=reply_anchor,
-                                    include_keyboard=False,
+                                    include_keyboard=bool(self.final_keyboard),
                                 )
                                 fb_list = fb_res if isinstance(fb_res, list) else ([fb_res] if fb_res else [])
                                 return [media_msg] + fb_list
@@ -2549,8 +2575,10 @@ class MessageBroadcaster:
                                     common_single_kwargs[single_type] = single_src
                                     res = await send_method(**common_single_kwargs)
                                 else:
-                                    common_single_kwargs[single_type] = single_src
-                                    media_msg = await send_method(**common_single_kwargs)
+                                    media_single_kwargs = dict(common_single_kwargs)
+                                    media_single_kwargs.pop('reply_markup', None)
+                                    media_single_kwargs[single_type] = single_src
+                                    media_msg = await send_method(**media_single_kwargs)
                                     text_parts = split_text(full_text, 4096)
                                     sent_followups = []
                                     for p_idx, part in enumerate(text_parts):
@@ -2583,6 +2611,7 @@ class MessageBroadcaster:
                                             doc_kwargs['parse_mode'] = "HTML"
                                             res = await self.bot_instance.send_document(**doc_kwargs)
                                         else:
+                                            doc_kwargs.pop('reply_markup', None)
                                             media_msg = await self.bot_instance.send_document(**doc_kwargs)
                                             text_parts = split_text(full_text, 4096)
                                             sent_followups = []

@@ -230,3 +230,136 @@ async def test_broadcaster_delivers_from_file_path(tmp_path):
     # And file_id should be cached in content
     assert content.get("file_id") == "new_cached_fid_123"
 
+
+def test_get_random_auto_invite_content_multilang():
+    from invite_image_generator import (
+        get_random_auto_invite_content,
+        IMAGE_SLOGANS,
+        AUTO_POST_COMPANION_TEXTS,
+        AUTO_POST_COMPANION_TEXTS_EN,
+        AUTO_POST_COMPANION_TEXTS_JP,
+    )
+    pools = {
+        "ru": AUTO_POST_COMPANION_TEXTS,
+        "en": AUTO_POST_COMPANION_TEXTS_EN,
+        "jp": AUTO_POST_COMPANION_TEXTS_JP,
+    }
+    for stream, expected_pool in pools.items():
+        slogan, caption = get_random_auto_invite_content(board_id="sex", bot_username="@dvach_sex_chatbot", stream=stream)
+        assert slogan in IMAGE_SLOGANS
+        assert len(caption) > 30
+        assert "@dvach_chatbot" not in caption and "@tgchan_chatbot" not in caption
+        assert "2ch" not in caption.lower() and "двач" not in caption.lower()
+        assert caption.replace("@dvach_sex_chatbot", "@dvach_chatbot") in expected_pool or caption in expected_pool
+
+
+@pytest.mark.asyncio
+async def test_stats_broadcaster_and_market_event_attach_banners_and_keyboards(isolated_test_db):
+    import stats_manager
+    import market_event
+
+    # 1. stats_manager.board_statistics_broadcaster
+    stats_enqueued = []
+
+    async def _fake_stats_enqueue(bid, item):
+        stats_enqueued.append((bid, item))
+
+    sleep_s = 0
+
+    async def _stats_sleep(_sec):
+        nonlocal sleep_s
+        sleep_s += 1
+        if sleep_s >= 3:
+            raise asyncio.CancelledError
+
+    with patch.object(stats_manager, "BOARDS", ["b"]), \
+         patch.object(stats_manager, "BOARD_CONFIG", {"b": {"name": "/b/", "username": "@dvach_chatbot"}}), \
+         patch.object(stats_manager, "board_data", {"b": {"users": {"active": {11}, "banned": set()}, "board_post_count": 5}}), \
+         patch.object(stats_manager, "GLOBAL_BOTS", {"b": MagicMock(id=77)}), \
+         patch.object(stats_manager, "ENABLE_MULTILANG", False), \
+         patch.object(stats_manager, "messages_storage", {}), \
+         patch.object(stats_manager, "get_board_activity_last_hours", new=AsyncMock(return_value=120)), \
+         patch.object(stats_manager, "get_banner_delivery_payload_async", new=AsyncMock(return_value=("stats_art.jpg", "fid_stats", None))), \
+         patch.object(stats_manager, "create_post", new=AsyncMock(return_value=333)), \
+         patch.object(stats_manager, "format_header", new=AsyncMock(return_value="hdr")), \
+         patch.object(stats_manager, "update_post_content", new=AsyncMock()), \
+         patch.object(stats_manager, "enqueue_board_message", side_effect=_fake_stats_enqueue), \
+         patch("asyncio.sleep", side_effect=_stats_sleep):
+        try:
+            await stats_manager.board_statistics_broadcaster()
+        except asyncio.CancelledError:
+            pass
+
+    assert len(stats_enqueued) == 1
+    assert stats_enqueued[0][1]["content"]["banner_filename"] == "stats_art.jpg"
+    assert stats_enqueued[0][1]["content"]["type"] == "photo"
+    stats_cbs = {b.callback_data for r in stats_enqueued[0][1]["keyboard"].inline_keyboard for b in r}
+    assert {"help:ai", "menu_main"}.issubset(stats_cbs)
+
+    # 2. market_event.market_event_generator (on isolated_test_db)
+    db = isolated_test_db
+    now_ts = time.time()
+    for i in range(65):
+        await db.execute(
+            "INSERT INTO Posts (board_id, author_id, content, timestamp, is_shadow) VALUES ('b', 901, '{\"text\":\"p\"}', ?, 0)",
+            (now_ts - i,),
+        )
+    await db.commit()
+
+    market_enqueued = []
+
+    async def _fake_market_enqueue(bid, item):
+        market_enqueued.append((bid, item))
+
+    with patch.object(market_event, "BOARDS", ["b"]), \
+         patch.object(market_event, "board_data", {"b": {"users": {"active": {11}, "banned": set()}}}), \
+         patch.object(market_event, "messages_storage", {}), \
+         patch.object(market_event, "post_to_messages", {}), \
+         patch.object(market_event, "restore_market_state_from_db", new=AsyncMock()), \
+         patch.object(market_event, "summarize_text_with_hf", new=AsyncMock(return_value="")), \
+         patch.object(market_event, "enqueue_board_message", side_effect=_fake_market_enqueue), \
+         patch("common.db_pool.get_pool", new=AsyncMock(return_value=db)), \
+         patch("common.database.create_post", new=AsyncMock(return_value=444)), \
+         patch("banner_manager.get_banner_delivery_payload_async", new=AsyncMock(return_value=("mkt.jpg", "fid_mkt", None))), \
+         patch("shared_state.GLOBAL_BOTS", {"b": MagicMock(id=77)}), \
+         patch("event_push_engine.push_market_event", new=AsyncMock()), \
+         patch("asyncio.sleep", side_effect=[None, asyncio.CancelledError]):
+        try:
+            await market_event.market_event_generator()
+        except asyncio.CancelledError:
+            pass
+
+    assert len(market_enqueued) == 1
+    assert market_enqueued[0][1]["content"]["banner_filename"] == "mkt.jpg"
+    mkt_cbs = {b.callback_data for r in market_enqueued[0][1]["keyboard"].inline_keyboard for b in r}
+    assert {"prof_shop", "help:darknet"}.issubset(mkt_cbs)
+
+
+@pytest.mark.asyncio
+async def test_broadcaster_split_caption_moves_keyboard_to_text():
+    from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+    from broadcaster import MessageBroadcaster
+    from shared_state import BroadcastConfig
+
+    bot_mock = AsyncMock()
+    bot_mock.id = 12345
+    photo_res = MagicMock(message_id=501, photo=[MagicMock(file_id="healed_fid_1")])
+    bot_mock.send_photo = AsyncMock(return_value=photo_res)
+    bot_mock.send_message = AsyncMock(return_value=MagicMock(message_id=502))
+
+    long_text = "А" * 1150
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔥 Go", callback_data="menu_main")]])
+    content = {"type": "photo", "file_id": "fid_init", "caption": long_text, "text": long_text, "header": ""}
+    config = BroadcastConfig(bot_instance=bot_mock, board_id="b", recipients={777111}, content=content, keyboard=kb)
+
+    broadcaster = MessageBroadcaster(config)
+    broadcaster.users_settings = {}
+    broadcaster.common_formatted_body = long_text
+    await broadcaster._send_one(777111, 10)
+
+    bot_mock.send_photo.assert_awaited_once()
+    assert "reply_markup" not in bot_mock.send_photo.call_args.kwargs
+    bot_mock.send_message.assert_awaited()
+    assert bot_mock.send_message.call_args_list[-1].kwargs.get("reply_markup") == kb
+
+

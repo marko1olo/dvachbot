@@ -3,6 +3,7 @@
 
 import ast
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
@@ -99,42 +100,58 @@ async def test_mode_transformer_suka_blyat_preserves_newlines_tokens_and_html():
         _restore_board_modes(snapshot, "b")
 
 
-def test_anime_command_map_excludes_minor_keys():
+def test_anime_command_map_supports_restored_loli_keys():
     lowered = {k.lower() for k in main.ANIME_COMMAND_MAP.keys()}
-    for forbidden in ("loli", "lolicon", "lolis", "lol1", "lolico", "лоли", "лоликон", "дщдш", "дщдшсщт"):
-        assert forbidden not in lowered
+    for restored in ("loli", "lolicon", "lolis", "лоли", "лоликон"):
+        assert restored in lowered
 
 
 @pytest.mark.asyncio
-async def test_loli_reward_and_disabled_command_refuse_cleanly():
+async def test_loli_reward_and_risk_runs_safely(isolated_test_db):
     msg = MagicMock()
     msg.from_user = MagicMock(id=123456)
+    msg.bot = AsyncMock()
+    msg.bot.send_message = AsyncMock()
     msg.delete = AsyncMock()
     msg.answer = AsyncMock()
 
-    with patch.object(main, "get_pool", new_callable=AsyncMock) as mock_pool:
+    main.USER_LOLI_REWARD_COOLDOWN.pop(123456, None)
+    with patch.object(main.random, "random", return_value=0.99):
         await main._process_loli_reward_and_risk(msg, "b", 123456, 5)
-        mock_pool.assert_not_called()
     msg.answer.assert_awaited_once()
-    assert "отключена" in msg.answer.call_args[0][0].lower()
-
-    msg.answer.reset_mock()
-    await main.handle_disabled_loli_command(msg, "b", "ru")
-    msg.answer.assert_awaited_once()
-    assert "отключена" in msg.answer.call_args[0][0].lower()
 
 
 @pytest.mark.asyncio
-async def test_quick_menu_anime_refuses_loli_action():
+async def test_quick_menu_anime_accepts_loli_action():
     cb = MagicMock()
+    cb.from_user = SimpleNamespace(id=123456)
+    cb.bot = AsyncMock()
+    cb.message = MagicMock()
+    cb.message.chat = SimpleNamespace(id=123456)
+    search_msg = AsyncMock()
+    cb.message.answer = AsyncMock(return_value=search_msg)
     cb.answer = AsyncMock()
-    await main._handle_quick_menu_anime(cb, "b", "loli", "ru")
-    cb.answer.assert_awaited_once()
-    assert "отключ" in cb.answer.call_args[0][0].lower()
+
+    main.board_data.setdefault("b", {
+        "users": {"active": set(), "banned": set()},
+        "mutes": {},
+        "shadow_mutes": {},
+        "user_settings": {},
+    })
+    main.user_hourly_image_count[123456] = 0
+    main.user_hourly_image_reset[123456] = 0.0
+
+    fake_downloads = [(b"\xff\xd8\xff\xe0img1", "photo", "jpg")]
+    with patch("main._collect_stacked_anime_downloads", new=AsyncMock(return_value=fake_downloads)), \
+         patch("main.process_new_post", new=AsyncMock(return_value=999)) as mock_post:
+        await main._handle_quick_menu_anime(cb, "b", "loli", "ru")
+
+    mock_post.assert_awaited_once()
+    search_msg.delete.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-async def test_stacked_anime_bonus_drop_forces_is_loli_false():
+async def test_stacked_anime_bonus_drop_preserves_is_loli():
     msg = MagicMock()
     msg.from_user = MagicMock(id=123456)
     msg.chat = MagicMock(id=-1001)
@@ -154,9 +171,9 @@ async def test_stacked_anime_bonus_drop_forces_is_loli_false():
          patch.object(main.random, "random", return_value=0.01):
         await main._process_stacked_anime_command(msg, "b", [mock_fetch], "", "ru", is_loli=True)
 
-    mock_reward.assert_not_called()
+    mock_reward.assert_called_once()
     mock_events.assert_awaited_once()
-    assert mock_events.call_args.kwargs["is_loli"] is False
+    assert mock_events.call_args.kwargs["is_loli"] is True
 
 
 @pytest.mark.asyncio

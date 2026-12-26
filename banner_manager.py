@@ -224,7 +224,13 @@ CATEGORY_PATTERNS = {
     ],
     "stream_ru": [
         "ru_", "panelka", "partyvan", "abu", "stairwell", "taiga", "dva", "двач"
-    ]
+    ],
+    "spicy": [
+        "spicy", "bikini", "swimsuit", "lingerie", "underwear", "panties", "cleavage",
+        "ecchi", "succubus", "maid", "bunny", "stockings", "thighhighs", "seductive",
+        "alluring", "onsen", "bath", "bedroom", "blush", "lewd", "wet", "garter",
+        "arched_back", "friction", "crawling", "pressing_against"
+    ],
 }
 
 _BANNER_PATHS: Dict[str, Path] = {}
@@ -412,6 +418,37 @@ def _init_banners():
             except Exception as e:
                 logger.warning(f"[banner_manager] Failed to persist new banner categories: {e}")
 
+    # Hydrate newly added CATEGORY_PATTERNS keys (e.g. 'spicy') from filenames + banner_tags.json
+    empty_cats = [c for c in CATEGORY_PATTERNS if c != "start" and not _CATEGORIZED_BANNERS.get(c)]
+    if empty_cats and all_files:
+        tags_map: Dict[str, Any] = {}
+        tags_file = PROJECT_ROOT / "data" / "banner_tags.json"
+        if tags_file.exists():
+            try:
+                with open(tags_file, "r", encoding="utf-8") as tf:
+                    loaded_tags = json.load(tf)
+                if isinstance(loaded_tags, dict):
+                    tags_map = loaded_tags
+            except Exception as tag_err:
+                logger.warning(f"[banner_manager] Failed to load banner_tags.json: {tag_err}")
+
+        valid_files_set = set(all_files)
+        for cat in empty_cats:
+            kws = CATEGORY_PATTERNS.get(cat, [])
+            matched: List[str] = []
+            seen_m: Set[str] = set()
+            for fname in all_files:
+                if fname not in valid_files_set or fname in seen_m:
+                    continue
+                fn_low = fname.lower()
+                tag_entry = tags_map.get(fname)
+                tags_blob = " ".join(tag_entry.get("tags", [])).lower() if isinstance(tag_entry, dict) else ""
+                if any(kw in fn_low or kw in tags_blob for kw in kws):
+                    seen_m.add(fname)
+                    matched.append(fname)
+            if matched:
+                _CATEGORIZED_BANNERS[cat] = matched
+
     # Ensure no empty categories and populate initial shuffle decks
     _CATEGORY_DECKS.clear()
     for cat in _CATEGORIZED_BANNERS:
@@ -565,13 +602,16 @@ SUBSECTION_CATEGORIES: Dict[str, List[str]] = {
     "summary": ["summary", "digest", "newspaper", "stats", "calm"],
     "stats": ["stats", "summary", "matrix", "retro", "cyberpunk"],
 
-    # Атмосферные режимы
+    # Атмосферные режимы и 18+ подборки
     "schizo": ["schizo", "matrix", "gothic", "cyberpunk", "night"],
     "night": ["night", "gothic", "calm", "cyberpunk", "retro"],
     "gothic": ["gothic", "night", "duel", "schizo", "cyberpunk"],
     "cyberpunk": ["cyberpunk", "matrix", "retro", "games", "night"],
-    "anime": ["maid", "chill", "retro", "calm", "night"],
-    "maid": ["maid", "chill", "shop", "retro", "calm"],
+    "anime": ["spicy", "maid", "chill", "retro", "calm", "night"],
+    "hentai": ["spicy", "maid", "night", "anime"],
+    "nsfw": ["spicy", "maid", "night", "anime"],
+    "spicy": ["spicy", "maid", "night", "anime"],
+    "maid": ["maid", "spicy", "chill", "shop", "retro"],
     "retro": ["retro", "games", "cards", "shop", "maid"],
     "matrix": ["matrix", "cyberpunk", "schizo", "stats", "retro"],
     "games": ["games", "cards", "roulette", "retro", "cyberpunk"],
@@ -583,8 +623,8 @@ SUBSECTION_CATEGORIES: Dict[str, List[str]] = {
     "heist": ["cyberpunk", "matrix", "night", "duel", "games"],
     "syndicate": ["cyberpunk", "matrix", "gothic", "duel", "cards"],
     "event": ["duel", "schizo", "games", "roulette", "cyberpunk"],
-    "reaction": ["calm", "chill", "maid", "retro", "anime"],
-    "reactions": ["calm", "chill", "maid", "retro", "anime"],
+    "reaction": ["spicy", "maid", "cyberpunk", "retro", "duel", "night"],
+    "reactions": ["spicy", "maid", "cyberpunk", "retro", "duel", "night"],
 
     # Региональные режимы (stream: ua, jp, int, ru)
     "stream_ua": ["stream_ua", "ua", "cyberpunk", "duel", "gothic"],

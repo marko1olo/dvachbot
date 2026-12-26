@@ -242,18 +242,14 @@ async def test_auto_memory_cleaner_calls_prune_shared_state():
     prune_mock.assert_called_once()
 
 
-@pytest.mark.asyncio
-async def test_disabled_loli_command_explains_reason_and_alternatives():
-    msg = MagicMock()
-    msg.from_user = MagicMock(id=123456)
-    msg.delete = AsyncMock()
-    msg.answer = AsyncMock()
+def test_restored_loli_command_in_map_and_help():
+    from help_text import get_help_hub_page
 
-    await main.handle_disabled_loli_command(msg, "b", "ru")
-    msg.answer.assert_awaited_once()
-    text = msg.answer.call_args.args[0]
-    assert "политика безопасности платформы" in text
-    assert "/anime" in text and "/waifu" in text and "/neko" in text
+    assert "loli" in main.ANIME_COMMAND_MAP
+    assert "lolicon" in main.ANIME_COMMAND_MAP
+    assert "/loli" in get_help_hub_page("media", lang="ru")
+    assert "/hentai" in get_help_hub_page("hentai", lang="ru")
+    assert main.RE_ANIME_STACK.findall("/loli 5") == [("loli", "", "5")]
 
 
 def test_duel_broadcast_uses_spawn_task_and_neo_allowlist_intact():

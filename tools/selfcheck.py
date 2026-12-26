@@ -731,6 +731,15 @@ def check_menu(report):
                                     else [e.value for e in getattr(a, "elts", [])
                                           if isinstance(e, ast.Constant)])
                             handled.update(v.lower() for v in vals if isinstance(v, str))
+                    elif isinstance(c, ast.Call) and getattr(c.func, "attr", "") == "regexp":
+                        if c.args and isinstance(c.args[0], ast.Constant) and isinstance(c.args[0].value, str):
+                            pat = c.args[0].value
+                            m_re = re.match(r"^\^/\(([^)]+)\)", pat)
+                            if m_re:
+                                for tok in m_re.group(1).split("|"):
+                                    tok = tok.strip()
+                                    if re.fullmatch(r"[a-zA-Z0-9_а-яА-ЯёЁ]+", tok):
+                                        handled.add(tok.lower())
 
     # команды, которые ловит регулярный фильтр вместо фильтра Command
     for node in ast.walk(tree):

@@ -46,7 +46,7 @@ from post_helpers import (
     _get_cached_anon_name, RE_MULTI_NEWLINES,
     safe_edit_message, safe_delete_message,
 )
-from media_utils import _download_image_with_proxy, _resize_image_if_needed
+from media_utils import _download_image_with_proxy, _resize_image_if_needed, prepare_gif_for_media_group
 
 import shared_state
 from shared_state import *
@@ -184,6 +184,7 @@ from text_assets import (
     ANIME_CMD_SUCCESS_PHRASES, ANIME_CMD_SUCCESS_PHRASES_EN, ANIME_CMD_SUCCESS_PHRASES_JP,
     FAP_SUCCESS_PHRASES, FAP_SUCCESS_PHRASES_EN, FAP_SUCCESS_PHRASES_JP,
     GATARI_SUCCESS_PHRASES, GATARI_SUCCESS_PHRASES_EN, GATARI_SUCCESS_PHRASES_JP,
+    LOLI_SUCCESS_PHRASES, LOLI_SUCCESS_PHRASES_EN, LOLI_SUCCESS_PHRASES_JP,
     FURRY_SUCCESS_PHRASES, FURRY_SUCCESS_PHRASES_EN, FURRY_SUCCESS_PHRASES_JP,
     DEANON_COOLDOWN_PHRASES,
     MOTIVATIONAL_MESSAGES, MOTIVATIONAL_MESSAGES_EN, MOTIVATIONAL_MESSAGES_JP,
@@ -278,11 +279,16 @@ from help_text import (
     MODE_INFO_TEXT_RU, MODE_INFO_TEXT_EN, MODE_INFO_TEXT_JP,
     CHANNEL_PROMO_TEXT_RU, CHANNEL_PROMO_TEXT_EN, CHANNEL_PROMO_TEXT_JP,
     MECHANICS_INFO_TEXT_RU, MECHANICS_INFO_TEXT_EN, MECHANICS_INFO_TEXT_JP,
+    HENTAI_INFO_TEXT_RU, HENTAI_INFO_TEXT_EN, HENTAI_INFO_TEXT_JP,
+    CRIME_INFO_TEXT_RU, CRIME_INFO_TEXT_EN, CRIME_INFO_TEXT_JP,
 )
 from japanese_translator import (
     anime_transform, get_monogatari_image,
-    get_nsfw_anime_image, get_furry_image, get_event_anime_images, classify_media_url,
-    get_random_anime_image, init_anime_dedup_cache
+    get_nsfw_anime_image, get_loli_image, get_furry_image, get_event_anime_images, classify_media_url,
+    get_random_anime_image, init_anime_dedup_cache,
+    get_neko_nsfw_image, get_yuri_image, get_ahegao_image,
+    get_oppai_image, get_ass_thigh_image, get_maid_bikini_image,
+    get_milf_image, get_femboy_image, get_succubus_image,
 )
 from summarize import summarize_text_with_hf, create_telegraph_page_async, is_gemini_service_refusal
 from thread_texts import thread_messages
@@ -311,50 +317,72 @@ from typing import Callable, Dict, Awaitable, Optional
 from roulette_logic import load_roulette_data, get_random_event, ROULETTE_COOLDOWN_PHRASES, ROULETTE_RESULT_PHRASES
 ANIME_COMMAND_MAP = {
     "fap": get_nsfw_anime_image,
-    "Fap": get_nsfw_anime_image,
-    "FAP": get_nsfw_anime_image,
     "hent": get_nsfw_anime_image,
     "hentai": get_nsfw_anime_image,
     "hentay": get_nsfw_anime_image,
-    "Hent": get_nsfw_anime_image,
-    "Hentai": get_nsfw_anime_image,
-    "Hentay": get_nsfw_anime_image,
     "nsfw": get_nsfw_anime_image,
-    "NSFW": get_nsfw_anime_image,
-    "Nsfw": get_nsfw_anime_image,
     "ecchi": get_nsfw_anime_image,
-    "Ecchi": get_nsfw_anime_image,
-    "ECCHI": get_nsfw_anime_image,
     "ero": get_nsfw_anime_image,
-    "Ero": get_nsfw_anime_image,
-    "ERO": get_nsfw_anime_image,
+    "lewd": get_nsfw_anime_image,
+    "neko": get_neko_nsfw_image,
+    "hneko": get_neko_nsfw_image,
+    "неко": get_neko_nsfw_image,
+    "yuri": get_yuri_image,
+    "юри": get_yuri_image,
+    "ahegao": get_ahegao_image,
+    "ахегао": get_ahegao_image,
+    "oppai": get_oppai_image,
+    "оппай": get_oppai_image,
+    "boobs": get_oppai_image,
+    "сиськи": get_oppai_image,
+    "paizuri": get_oppai_image,
+    "ass": get_ass_thigh_image,
+    "жопа": get_ass_thigh_image,
+    "thigh": get_ass_thigh_image,
+    "чулки": get_ass_thigh_image,
+    "pantsu": get_ass_thigh_image,
+    "панцу": get_ass_thigh_image,
+    "maid": get_maid_bikini_image,
+    "горничная": get_maid_bikini_image,
+    "bikini": get_maid_bikini_image,
+    "бикини": get_maid_bikini_image,
+    "milf": get_milf_image,
+    "милфа": get_milf_image,
+    "trap": get_femboy_image,
+    "трап": get_femboy_image,
+    "femboy": get_femboy_image,
+    "фембой": get_femboy_image,
+    "succubus": get_succubus_image,
+    "суккуб": get_succubus_image,
     "gatari": get_monogatari_image,
     "monogatari": get_monogatari_image,
-    "Monogatari": get_monogatari_image,
-    "MONOGATARI": get_monogatari_image,
-    "Gatari": get_monogatari_image,
+    "loli": get_loli_image,
+    "lolicon": get_loli_image,
+    "lolis": get_loli_image,
+    "Loli": get_loli_image,
+    "Lolicon": get_loli_image,
+    "Lolis": get_loli_image,
+    "LOLI": get_loli_image,
+    "LOLICON": get_loli_image,
+    "LOLIS": get_loli_image,
+    "lol1": get_loli_image,
+    "lolico": get_loli_image,
+    "Lol1": get_loli_image,
+    "Lolico": get_loli_image,
+    "LOL1": get_loli_image,
+    "LOLICO": get_loli_image,
+    "лоли": get_loli_image,
+    "лоликон": get_loli_image,
+    "дщдш": get_loli_image,
+    "дщдшсщт": get_loli_image,
     "furry": get_furry_image,
-    "Furry": get_furry_image,
-    "FURRY": get_furry_image,
-    "фурри": get_furry_image,
-    "Фурри": get_furry_image,
-    "ФУРРИ": get_furry_image,
     "furri": get_furry_image,
-    "Furri": get_furry_image,
+    "фурри": get_furry_image,
     "waifu": get_random_anime_image,
-    "Waifu": get_random_anime_image,
-    "WAIFU": get_random_anime_image,
     "вайфу": get_random_anime_image,
-    "Вайфу": get_random_anime_image,
-    "ВАЙФУ": get_random_anime_image,
     "art": get_random_anime_image,
-    "Art": get_random_anime_image,
-    "ART": get_random_anime_image,
     "арт": get_random_anime_image,
-    "Арт": get_random_anime_image,
-    "АРТ": get_random_anime_image,
     "animepic": get_random_anime_image,
-    "Animepic": get_random_anime_image,
     "анимепик": get_random_anime_image,
 }
 from common.text_utils import clean_html_tags, sanitize_html, clean_html_for_tg, generate_poll_text_display, clean_ai_thinking
@@ -18895,7 +18923,7 @@ async def _send_motivation_message(board_id: str, stream: str, recipients: set):
     if rand_choice < 0.80:
         # 1. Автоматическая генерация графической инвайт-карточки ("Позови друзей", 80% приоритет)
         from invite_image_generator import generate_invite_image_async, get_random_auto_invite_content
-        slogan, companion_caption = get_random_auto_invite_content(board_id=board_id, bot_username=board_username)
+        slogan, companion_caption = get_random_auto_invite_content(board_id=board_id, bot_username=board_username, stream=stream)
         site_btn = "🌐 Web Version" if stream == 'en' else ("🌐 ウェブ版" if stream == 'jp' else "🌐 Веб-версия")
         pic_btn = "🖼 Graphic Invite" if stream == 'en' else ("🖼 QR画像" if stream == 'jp' else "🖼 Картинка с QR")
 
@@ -18967,21 +18995,27 @@ async def _send_motivation_message(board_id: str, stream: str, recipients: set):
         if stream == 'en':
             text_body = random.choice(SITE_PROMO_PHRASES_EN)
             btn_text = "🔗 Open Website"
+            menu_btn_text = "⚡ Quick Menu"
         elif stream == 'jp':
             text_body = random.choice(SITE_PROMO_PHRASES_JP)
             btn_text = "🔗 サイトを開く"
+            menu_btn_text = "⚡ メニュー"
         else:
             text_body = random.choice(SITE_PROMO_PHRASES)
             btn_text = "🔗 Перейти на сайт"
+            menu_btn_text = "⚡ Быстрое меню"
 
         message_text = f"{text_body}\n\n👉 <a href='{site_url}'>{site_url}</a>"
         keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text=btn_text, url=site_url)]
+            [
+                InlineKeyboardButton(text=btn_text, url=site_url),
+                InlineKeyboardButton(text=menu_btn_text, callback_data="menu_main"),
+            ]
         ])
-        from banner_manager import get_banner_delivery_payload, is_video_banner, BANNERS_DIR
+        from banner_manager import get_banner_delivery_payload_async, is_video_banner, BANNERS_DIR
         target_bot = GLOBAL_BOTS.get(board_id) or shared_state.GLOBAL_BOTS.get(board_id) or GLOBAL_BOTS.get('b')
         b_bot_id = getattr(target_bot, "id", None)
-        fname, fid, img_bytes = get_banner_delivery_payload(category="motivation", bot_id=b_bot_id)
+        fname, fid, img_bytes = await get_banner_delivery_payload_async(category="motivation", bot_id=b_bot_id)
         media_type = ('video' if is_video_banner(fname) else 'photo') if (fid or img_bytes) else 'text'
         banner_path = str(BANNERS_DIR / fname) if (fname and (BANNERS_DIR / fname).exists()) else None
         content = {
@@ -18989,6 +19023,7 @@ async def _send_motivation_message(board_id: str, stream: str, recipients: set):
             'file_id': fid,
             'image_bytes': img_bytes,
             'file_path': banner_path,
+            'banner_filename': fname,
             'caption': message_text,
             'text': message_text,
             'is_system_message': True,
@@ -19015,6 +19050,7 @@ async def _send_motivation_message(board_id: str, stream: str, recipients: set):
             copy_lbl = "Скопируй и отправь анончикам:"
             site_btn = "🌐 Веб-версия"
             pic_btn = "🖼 Картинка с QR"
+        invite_text = invite_text.replace("@dvach_chatbot", board_username).replace("@tgchan_chatbot", board_username)
 
         message_text = (
             f"💭 {motivation}\n\n"
@@ -19027,16 +19063,17 @@ async def _send_motivation_message(board_id: str, stream: str, recipients: set):
                 InlineKeyboardButton(text=pic_btn, callback_data=f"gen_invite_pic:{board_id}")
             ]
         ])
-        from banner_manager import get_banner_delivery_payload, is_video_banner
+        from banner_manager import get_banner_delivery_payload_async, is_video_banner
         target_bot = GLOBAL_BOTS.get(board_id) or shared_state.GLOBAL_BOTS.get(board_id) or GLOBAL_BOTS.get('b')
         b_bot_id = getattr(target_bot, "id", None)
-        fname, file_id, img_bytes = get_banner_delivery_payload(category="motivation", bot_id=b_bot_id)
+        fname, file_id, img_bytes = await get_banner_delivery_payload_async(category="motivation", bot_id=b_bot_id)
         media_type = ('video' if is_video_banner(fname) else 'photo') if (file_id or img_bytes) else 'text'
 
         content = {
             'type': media_type,
             'file_id': file_id,
             'image_bytes': img_bytes,
+            'banner_filename': fname,
             'caption': message_text,
             'text': message_text,
             'is_system_message': True,
@@ -19359,7 +19396,10 @@ async def dvach_thread_poster():
             fname, fid, img_bytes = await get_banner_delivery_payload_async(category="digest", bot_id=b_bot_id)
 
             keyboard = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="🔗 Открыть на 2ch.hk", url=link)]
+                [
+                    InlineKeyboardButton(text="🔗 Открыть на 2ch.hk", url=link),
+                    InlineKeyboardButton(text="⚡ Быстрое меню", callback_data="menu_main"),
+                ]
             ])
 
             media_type = ('video' if is_video_banner(fname) else 'photo') if (fid or img_bytes) else 'text'
@@ -19367,6 +19407,7 @@ async def dvach_thread_poster():
                 'type': media_type,
                 'file_id': fid,
                 'image_bytes': img_bytes,
+                'banner_filename': fname if (fid or img_bytes) else None,
                 'caption': thread_text,
                 'text': thread_text,
                 'is_system_message': True,
@@ -20230,7 +20271,7 @@ class StackedAnimeHandler:
 
         final_caption = self._generate_caption(command_counts)
 
-        is_loli_cmd = False
+        is_loli_cmd = 'loli' in command_counts
         await _process_stacked_anime_command(
             message=self.message,
             board_id=self.board_id,
@@ -20356,10 +20397,21 @@ class StackedAnimeHandler:
         command_counts = defaultdict(int)
 
         canonical_map = {
-            **{k: 'fap' for k in ["fap", "hent", "hentai", "hentay", "nsfw", "ecchi", "ero", "FAP", "HENT", "HENTAI", "HENTAY", "NSFW", "ECCHI", "ERO"]},
-            **{k: 'gatari' for k in ["gatari", "monogatari", "GATARI", "MONOGATARI"]},
-            **{k: 'furry' for k in ["furry", "фурри", "furri", "Furry", "Фурри", "FURRY", "ФУРРИ", "Furri"]},
-            **{k: 'waifu' for k in ["waifu", "вайфу", "art", "арт", "animepic", "анимепик", "Waifu", "Вайфу", "Art", "Арт", "Animepic", "WAIFU", "ВАЙФУ", "ART", "АРТ"]},
+            **{
+                k: 'fap'
+                for k in (
+                    "fap", "hent", "hentai", "hentay", "nsfw", "ecchi", "ero", "lewd",
+                    "neko", "hneko", "неко", "yuri", "юри", "ahegao", "ахегао",
+                    "oppai", "оппай", "boobs", "сиськи", "paizuri",
+                    "ass", "жопа", "thigh", "чулки", "pantsu", "панцу",
+                    "maid", "горничная", "bikini", "бикини", "milf", "милфа",
+                    "trap", "трап", "femboy", "фембой", "succubus", "суккуб",
+                )
+            },
+            **{k: 'gatari' for k in ("gatari", "monogatari")},
+            **{k: 'loli' for k in ("loli", "lolicon", "lolis", "лоли", "лоликон", "дщдш", "дщдшсщт")},
+            **{k: 'furry' for k in ("furry", "furri", "фурри")},
+            **{k: 'waifu' for k in ("waifu", "вайфу", "art", "арт", "animepic", "анимепик")},
         }
 
         for command, num_no_space, num_with_space in self.matches:
@@ -20409,10 +20461,18 @@ class StackedAnimeHandler:
                 if self.lang == 'en': phrase_list = GATARI_SUCCESS_PHRASES_EN
                 elif self.lang == 'jp': phrase_list = GATARI_SUCCESS_PHRASES_JP
                 else: phrase_list = GATARI_SUCCESS_PHRASES
+            elif chosen_category == 'loli':
+                if self.lang == 'en': phrase_list = LOLI_SUCCESS_PHRASES_EN
+                elif self.lang == 'jp': phrase_list = LOLI_SUCCESS_PHRASES_JP
+                else: phrase_list = LOLI_SUCCESS_PHRASES
             elif chosen_category == 'furry':
                 if self.lang == 'en': phrase_list = FURRY_SUCCESS_PHRASES_EN
                 elif self.lang == 'jp': phrase_list = FURRY_SUCCESS_PHRASES_JP
                 else: phrase_list = FURRY_SUCCESS_PHRASES
+            elif chosen_category == 'waifu':
+                if self.lang == 'en': phrase_list = ANIME_CMD_SUCCESS_PHRASES_EN
+                elif self.lang == 'jp': phrase_list = ANIME_CMD_SUCCESS_PHRASES_JP
+                else: phrase_list = ANIME_CMD_SUCCESS_PHRASES
 
             if phrase_list:
                 random_phrase = random.choice(phrase_list)
@@ -20420,6 +20480,51 @@ class StackedAnimeHandler:
 
         return final_caption
 
+
+@dp.message(
+    Command("nsfw", ignore_case=True, ignore_mention=True),
+    F.text.regexp(r"(?i)^/nsfw(?:@\w+)?\s+(?:on|off|enable|disable|1|0|вкл|выкл|status)(?:\s|$)"),
+)
+async def cmd_nsfw(message: types.Message, board_id: str | None, stream: str = 'ru'):
+    if not board_id:
+        return
+    args = (message.text or message.caption or "").split()
+    user_id = message.from_user.id
+    lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
+    b_data = board_data[board_id]
+    if user_id not in b_data.get('user_settings', {}):
+        b_data.setdefault('user_settings', {})[user_id] = {'nsfw': False, 'hide': set(), 'disable_ai_roasts': False, 'hide_ai_slop': False}
+    current_status = b_data['user_settings'][user_id]['nsfw']
+    action = args[1].lower() if len(args) >= 2 else "status"
+    if action == "status":
+        status_on = "ON"
+        status_off = "OFF"
+        if lang == 'en':
+            msg = f"Current NSFW Spoiler status: <b>{status_on if current_status else status_off}</b>.\nUsage: <code>/nsfw on</code> or <code>/nsfw off</code>"
+        elif lang == 'jp':
+            msg = f"現在のNSFW設定: <b>{status_on if current_status else status_off}</b>\n使い方: <code>/nsfw on</code> または <code>/nsfw off</code>"
+        else:
+            msg = f"Текущий статус NSFW спойлера: <b>{status_on if current_status else status_off}</b>.\nИспользование: <code>/nsfw on</code> или <code>/nsfw off</code>"
+        await message.answer(msg, parse_mode="HTML")
+        return
+    new_status = None
+    if action in ['on', 'enable', '1', 'вкл']:
+        new_status = True
+    elif action in ['off', 'disable', '0', 'выкл']:
+        new_status = False
+    if new_status is not None:
+        b_data['user_settings'][user_id]['nsfw'] = new_status
+        spawn_task(update_user_settings_db(user_id, board_id, nsfw=1 if new_status else 0))
+        if lang == 'en':
+            reply = "✅ NSFW Spoilers enabled." if new_status else "☑️ NSFW Spoilers disabled."
+        elif lang == 'jp':
+            reply = "✅ NSFWスポイラーを有効にしました。" if new_status else "☑️ NSFWスポイラーを無効にしました。"
+        else:
+            reply = "✅ Спойлеры для картинок включены." if new_status else "☑️ Спойлеры для картинок выключены."
+        await message.answer(reply)
+    else:
+        err = "Error: Use 'on' or 'off'." if lang != 'ru' else "Ошибка: Используйте 'on' или 'off'."
+        await message.answer(err)
 
 
 @dp.message(F.text.regexp(rf"(?i)^/({_ANIME_CMDS_PATTERN})(?:@\w+)?(?=\s|\d|$)"))
@@ -20433,22 +20538,6 @@ async def handle_stacked_anime_commands(message: types.Message, board_id: str | 
 
     handler = StackedAnimeHandler(message, board_id, stream)
     await handler.process()
-
-@dp.message(F.text.regexp(r"(?i)^/(?:lolicon|lolis|lolico|loli|lol1|лоликон|лоли|дщдшсщт|дщдш)(?:@\w+)?\d*(?=\s|$)"))
-async def handle_disabled_loli_command(message: types.Message, board_id: str | None = None, stream: str = 'ru'):
-    """Refuse disabled /loli commands cleanly without fetching images or awarding rewards."""
-    runtime_logger.info("loli_command_blocked user_id=%s board_id=%s", getattr(message.from_user, "id", None), board_id)
-    try:
-        await message.delete()
-    except TelegramBadRequest:
-        pass
-    try:
-        await message.answer(
-            "⛔ Команда отключена (политика безопасности платформы). Попробуй /anime, /waifu или /neko.",
-            parse_mode="HTML",
-        )
-    except Exception as err:
-        runtime_logger.warning(f"Could not send disabled command notice: {err}")
 
 @dp.message(Command("debug_memory"))
 async def cmd_debug_memory(message: types.Message, board_id: str | None, stream: str = 'ru'):
@@ -21703,15 +21792,35 @@ async def cq_tagcloud_menu(callback: types.CallbackQuery):
 async def cmd_help(message: types.Message, board_id: str | None = None, stream: str = 'ru'):
     board_id = board_id or "b"
     lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
-    from help_text import get_help_hub_page
-    start_text = get_help_hub_page("main", lang=lang)
+    raw_text = getattr(message, "text", None)
+    if not isinstance(raw_text, str):
+        raw_caption = getattr(message, "caption", None)
+        raw_text = raw_caption if isinstance(raw_caption, str) else ""
+    raw_parts = raw_text.split(maxsplit=1)
+    requested_cat = raw_parts[1].strip().lower() if len(raw_parts) > 1 else "main"
     await _send_thread_info_if_applicable(message, board_id)
+
+    if requested_cat in ("boards", "board", "доски", "борды", "каналы"):
+        counts_30d = await get_board_menu_counts()
+        _, quiet_boards = partition_boards_for_menu(BOARD_CONFIG, counts_30d)
+        start_text = format_boards_menu_text(BOARD_CONFIG, counts_30d, lang=lang, show_quiet=False)
+        kb = get_help_keyboard("boards", board_id, stream, quiet_count=len(quiet_boards))
+    else:
+        from help_text import get_help_hub_page
+        start_text = get_help_hub_page(requested_cat, lang=lang)
+        resolved_cat = "main" if start_text == get_help_hub_page("main", lang=lang) and requested_cat != "main" else requested_cat
+        if resolved_cat in ("anime", "18+", "nsfw", "fap", "loli", "neko", "хентай", "аниме", "арты"):
+            resolved_cat = "hentai"
+        elif resolved_cat not in ("main", "chat", "economy", "media", "hentai", "ai", "modes", "actions", "settings", "all"):
+            resolved_cat = "main"
+        kb = get_help_keyboard(resolved_cat, board_id, stream)
+
     from banner_manager import send_banner_message
     await send_banner_message(
         bot=message.bot,
         chat_id=message.chat.id,
         caption=start_text,
-        reply_markup=get_help_keyboard("main", board_id, stream),
+        reply_markup=kb,
         category="help",
         parse_mode="HTML"
     )
@@ -23324,9 +23433,6 @@ async def _handle_quick_menu_admin(callback, lang: str):
     await callback.message.answer(msg_text, reply_markup=kb)
 
 async def _handle_quick_menu_anime(callback, board_id: str, action: str, lang: str):
-    if action == "loli":
-        await safe_callback_answer(callback, "⛔ Этот раздел отключён правилами безопасности.", show_alert=True)
-        return
     user_id = callback.from_user.id
     count = random.randint(1, 2)
     current_time = time.time()
@@ -23346,7 +23452,12 @@ async def _handle_quick_menu_anime(callback, board_id: str, action: str, lang: s
     user_hourly_image_count[user_id] += count
 
     fetcher_tasks = []
-    fetcher_func = ANIME_COMMAND_MAP["fap"]
+    if action == "loli":
+        fetcher_func = ANIME_COMMAND_MAP["loli"]
+    elif action == "neko":
+        fetcher_func = ANIME_COMMAND_MAP["neko"]
+    else:
+        fetcher_func = get_nsfw_anime_image
     for _ in range(count):
         fetcher_tasks.append(fetcher_func)
 
@@ -23401,13 +23512,19 @@ async def _handle_quick_menu_anime(callback, board_id: str, action: str, lang: s
         if not successful_downloads:
             await search_msg.edit_text("Ничего не нашел или хосты не ответили :(" if lang != 'en' else "Nothing found or hosts timed out :(")
             return
-        if lang == 'en': success_phrases = ANIME_CMD_SUCCESS_PHRASES_EN
-        elif lang == 'jp': success_phrases = ANIME_CMD_SUCCESS_PHRASES_JP
-        else: success_phrases = ANIME_CMD_SUCCESS_PHRASES
+        if action == "hent":
+            if lang == 'en': success_phrases = FAP_SUCCESS_PHRASES_EN
+            elif lang == 'jp': success_phrases = FAP_SUCCESS_PHRASES_JP
+            else: success_phrases = FAP_SUCCESS_PHRASES
+        else:
+            if lang == 'en': success_phrases = ANIME_CMD_SUCCESS_PHRASES_EN
+            elif lang == 'jp': success_phrases = ANIME_CMD_SUCCESS_PHRASES_JP
+            else: success_phrases = ANIME_CMD_SUCCESS_PHRASES
         caption = f"<i>{random.choice(success_phrases)}</i>"
         content = _prepare_anime_content(successful_downloads, caption)
         b_data = board_data[board_id]
-        is_shadow = (user_id in b_data['shadow_mutes'] and b_data['shadow_mutes'][user_id] > datetime.now(UTC))
+        shadow_mutes = b_data.get('shadow_mutes', {})
+        is_shadow = (user_id in shadow_mutes and shadow_mutes[user_id] > datetime.now(UTC))
         await process_new_post(NewPostParams(
             bot_instance=callback.bot,
             board_id=board_id,
@@ -23417,6 +23534,26 @@ async def _handle_quick_menu_anime(callback, board_id: str, action: str, lang: s
             is_shadow_muted=is_shadow
         ))
         await search_msg.delete()
+        if lang == 'en':
+            more_hent_btn, more_neko_btn, back_btn = "🔥 More Hentai", "🐱 Neko / Waifu", "🔙 Menu"
+            more_prompt = "<i>Want another drop?</i>"
+        elif lang == 'jp':
+            more_hent_btn, more_neko_btn, back_btn = "🔥 もっとヘンタイ", "🐱 ネコ / 嫁", "🔙 メニュー"
+            more_prompt = "<i>おかわり？</i>"
+        else:
+            more_hent_btn, more_neko_btn, back_btn = "🔥 Ещё хентая", "🐱 Нэко / Вайфу", "🔙 Меню"
+            more_prompt = "<i>Ещё подгон?</i>"
+        follow_kb = InlineKeyboardMarkup(inline_keyboard=[
+            [
+                InlineKeyboardButton(text=more_hent_btn, callback_data="menu_hent"),
+                InlineKeyboardButton(text=more_neko_btn, callback_data="menu_neko"),
+            ],
+            [InlineKeyboardButton(text=back_btn, callback_data="menu_main")],
+        ])
+        try:
+            await callback.message.answer(more_prompt, reply_markup=follow_kb, parse_mode="HTML")
+        except Exception:
+            pass
     except Exception as e:
         print(f"Error in menu anime: {e}")
         try:
@@ -23580,8 +23717,12 @@ async def handle_quick_menu_click(callback: types.CallbackQuery, state: FSMConte
         await _handle_quick_menu_invite(callback, board_id, lang)
     elif action == "admin":
         await _handle_quick_menu_admin(callback, lang)
-    elif action in ["hent", "loli"]:
-        await _handle_quick_menu_anime(callback, board_id, action, lang)
+    elif action == "hent":
+        await _handle_quick_menu_anime(callback, board_id, "hent", lang)
+    elif action == "neko":
+        await _handle_quick_menu_anime(callback, board_id, "neko", lang)
+    elif action == "loli":
+        await _handle_quick_menu_anime(callback, board_id, "loli", lang)
     elif action == "banners":
         try:
             await callback.answer()
@@ -24250,6 +24391,8 @@ def get_quick_menu_keyboard(board_id: str, stream: str = 'ru') -> InlineKeyboard
         btn_drop = "💸 Drop"
         btn_roll = "🎲 Roll 0-100"
         btn_hent = "🔞 Hentai"
+        btn_neko = "🐱 Neko / Waifu"
+        btn_loli = "🍭 Loli"
         btn_rates = "📈 Rates"
         btn_stats = "📊 Stats"
         btn_personal = "⚙️ Settings"
@@ -24269,6 +24412,8 @@ def get_quick_menu_keyboard(board_id: str, stream: str = 'ru') -> InlineKeyboard
         btn_drop = "💸 ドロップ"
         btn_roll = "🎲 ロール"
         btn_hent = "🔞 ヘンタイ"
+        btn_neko = "🐱 ネコ / 嫁"
+        btn_loli = "🍭 ロリ"
         btn_rates = "📈 相場"
         btn_stats = "📊 統計"
         btn_personal = "⚙️ 設定"
@@ -24288,6 +24433,8 @@ def get_quick_menu_keyboard(board_id: str, stream: str = 'ru') -> InlineKeyboard
         btn_drop = "💸 Дроп шекелей"
         btn_roll = "🎲 Ролл 0-100"
         btn_hent = "🔞 Хентай"
+        btn_neko = "🐱 Нэко / Вайфу"
+        btn_loli = "🍭 Лоли"
         btn_rates = "📈 Курсы валют"
         btn_stats = "📊 Статистика"
         btn_personal = "⚙️ Настройки"
@@ -24303,7 +24450,7 @@ def get_quick_menu_keyboard(board_id: str, stream: str = 'ru') -> InlineKeyboard
         [InlineKeyboardButton(text=btn_shop, callback_data="menu_shop"), InlineKeyboardButton(text=btn_inv, callback_data="menu_inv")],
         [InlineKeyboardButton(text=btn_profile, callback_data="menu_profile"), InlineKeyboardButton(text=btn_threads, callback_data="menu_threads")],
         [InlineKeyboardButton(text=btn_drop, callback_data="cas:menu:drop"), InlineKeyboardButton(text=btn_roll, callback_data="menu_roll")],
-        [InlineKeyboardButton(text=btn_hent, callback_data="menu_hent")],
+        [InlineKeyboardButton(text=btn_hent, callback_data="menu_hent"), InlineKeyboardButton(text=btn_neko, callback_data="menu_neko"), InlineKeyboardButton(text=btn_loli, callback_data="menu_loli")],
         [InlineKeyboardButton(text=btn_rates, callback_data="menu_rates"), InlineKeyboardButton(text=btn_stats, callback_data="menu_stats")],
         [InlineKeyboardButton(text=btn_banners, callback_data="menu_banners"), InlineKeyboardButton(text=btn_token, callback_data="menu_token")],
         [InlineKeyboardButton(text=btn_personal, callback_data="menu_personal"), InlineKeyboardButton(text=btn_invite, callback_data="menu_invite")],
@@ -26431,47 +26578,6 @@ async def cmd_shadowmute(message: Message, board_id: str | None, stream: str = '
         await message.delete()
     except Exception:
         pass
-@dp.message(Command("nsfw"))
-async def cmd_nsfw(message: types.Message, board_id: str | None, stream: str = 'ru'):
-
-    if not board_id: return
-    args = (message.text or message.caption or "").split()
-    user_id = message.from_user.id
-    lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
-    b_data = board_data[board_id]
-    if user_id not in b_data.get('user_settings', {}):
-        b_data.setdefault('user_settings', {})[user_id] = {'nsfw': False, 'hide': set(), 'disable_ai_roasts': False, 'hide_ai_slop': False}
-    current_status = b_data['user_settings'][user_id]['nsfw']
-    if len(args) < 2:
-        status_on = "ON"
-        status_off = "OFF"
-        if lang == 'en':
-            msg = f"Current NSFW Spoiler status: <b>{status_on if current_status else status_off}</b>.\nUsage: <code>/nsfw on</code> or <code>/nsfw off</code>"
-        elif lang == 'jp':
-            msg = f"現在のNSFW設定: <b>{status_on if current_status else status_off}</b>\n使い方: <code>/nsfw on</code> または <code>/nsfw off</code>"
-        else:
-            msg = f"Текущий статус NSFW спойлера: <b>{status_on if current_status else status_off}</b>.\nИспользование: <code>/nsfw on</code> или <code>/nsfw off</code>"
-        await message.answer(msg, parse_mode="HTML")
-        return
-    action = args[1].lower()
-    new_status = None
-    if action in ['on', 'enable', '1', 'вкл']:
-        new_status = True
-    elif action in ['off', 'disable', '0', 'выкл']:
-        new_status = False
-    if new_status is not None:
-        b_data['user_settings'][user_id]['nsfw'] = new_status
-        spawn_task(update_user_settings_db(user_id, board_id, nsfw=1 if new_status else 0))
-        if lang == 'en':
-            reply = "✅ NSFW Spoilers enabled." if new_status else "☑️ NSFW Spoilers disabled."
-        elif lang == 'jp':
-            reply = "✅ NSFWスポイラーを有効にしました。" if new_status else "☑️ NSFWスポイラーを無効にしました。"
-        else:
-            reply = "✅ Спойлеры для картинок включены." if new_status else "☑️ Спойлеры для картинок выключены."
-        await message.answer(reply)
-    else:
-        err = "Error: Use 'on' or 'off'." if lang != 'ru' else "Ошибка: Используйте 'on' или 'off'."
-        await message.answer(err)
 @dp.message(Command("hide"))
 async def cmd_hide(message: types.Message, board_id: str | None, stream: str = 'ru'):
 
@@ -28029,7 +28135,12 @@ async def _collect_stacked_anime_downloads(
         if urls:
             dl_quorum = early_accept_min if len(urls) >= 3 else None
             download_results = await _run_bounded_anime_downloads(
-                urls, board_id, user_id, round_source, min_success_quorum=dl_quorum
+                urls,
+                board_id,
+                user_id,
+                round_source,
+                min_success_quorum=dl_quorum,
+                quorum_grace_sec=4.5,
             )
             for local_index, orig_url, res in download_results:
                 if local_index >= len(url_slots):
@@ -28045,14 +28156,26 @@ async def _collect_stacked_anime_downloads(
                         next_slots.append(slot)
                         continue
 
-                    try:
-                        ext = orig_url.split('.')[-1].split('?')[0].lower()
-                        if len(ext) > 4:
-                            ext = 'jpg'
-                    except Exception:
-                        ext = 'jpg'
                     processed_bytes = await loop.run_in_executor(None, _resize_image_if_needed, image_bytes)
                     real_type = detect_media_type(processed_bytes, orig_url)
+                    header_p = processed_bytes[:12]
+                    if header_p[:3] == b"\xff\xd8\xff":
+                        ext = "jpg"
+                    elif header_p[:8] == b"\x89PNG\r\n\x1a\n":
+                        ext = "png"
+                    elif header_p[:6] in (b"GIF87a", b"GIF89a"):
+                        ext = "gif"
+                    elif b"ftyp" in header_p:
+                        ext = "mp4"
+                    else:
+                        try:
+                            ext = orig_url.split('.')[-1].split('?')[0].lower()
+                            if not ext or len(ext) > 4:
+                                ext = 'jpg'
+                        except Exception:
+                            ext = 'jpg'
+                    if target_count > 1 and real_type == "animation":
+                        processed_bytes, real_type, ext = await prepare_gif_for_media_group(processed_bytes)
                     successful_by_slot[slot] = (processed_bytes, real_type, ext)
                     new_in_round += 1
                     batch_seen_urls.add(orig_url)
@@ -28219,20 +28342,244 @@ async def _process_loli_reward_and_risk(
     user_id: int,
     pic_count: int
 ) -> None:
-    """Disabled: /loli rewards and questionable/explicit minor-character content are prohibited."""
-    runtime_logger.info("loli_reward_blocked user_id=%s board_id=%s count=%s", user_id, board_id, pic_count)
+    """
+    Механика рулетки и наград за команду /loli (1-10 пикч) не чаще 1 раза в час:
+    - 1-2 пикчи: +15 ₪ (риск 0%)
+    - 3-5 пикч: +50 ₪ (риск 15%, штраф 30 ₪)
+    - 6-8 пикч: +120 ₪ (риск 30%, штраф 100 ₪)
+    - 9-10 пикч: +250 ₪ ДЖЕКПОТ (риск 50%, штраф 200 ₪)
+    - Ксива полковника: 100% спасение от облавы и штрафа!
+    - Объяснительная: инлайн-кнопка при облаве с шансом вернуть 50% штрафа.
+    """
+    if not user_id or user_id <= 0:
+        return
+
+    now = time.time()
+    last_reward = USER_LOLI_REWARD_COOLDOWN.get(user_id, 0.0)
+    if now - last_reward < LOLI_REWARD_COOLDOWN_SEC:
+        return
+
+    USER_LOLI_REWARD_COOLDOWN[user_id] = now
+    count = min(10, max(1, pic_count))
+    db = await get_pool()
+
+    if count <= 2:
+        reward = 15.0
+        risk_pct = 0.0
+        fine = 0.0
+    elif count <= 5:
+        reward = 50.0
+        risk_pct = 0.15
+        fine = 30.0
+    elif count <= 8:
+        reward = 120.0
+        risk_pct = 0.30
+        fine = 100.0
+    else:  # 9-10
+        reward = 250.0
+        risk_pct = 0.50
+        fine = 200.0
+
+    is_busted = (risk_pct > 0.0 and random.random() < risk_pct)
+
+    if is_busted:
+        active_items = await _get_user_active_items(db, user_id, board_id)
+        ksiva_charges = active_items.get("ksiva_polkovnik", 0)
+        if ksiva_charges > 0:
+            active_items["ksiva_polkovnik"] = ksiva_charges - 1
+            async with db_transaction(db):
+                await db.execute(
+                    "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                    (json.dumps(active_items), user_id, board_id)
+                )
+            new_bal = await add_user_global_balance(db, user_id, board_id, reward)
+            await record_user_transaction(db, user_id, reward, "admin", "Награда /loli (ксива полковника)")
+            text = (
+                f"🎖️ <b>ТОЛЬКО ДЛЯ СЛУЖЕБНОГО ПОЛЬЗОВАНИЯ!</b>\n\n"
+                f"Товарищ майор нагрянул с облавой на <b>{count} лолей</b>, но ты небрежно бросил на стол <b>Ксиву полковника юстиции</b>!\n"
+                f"🫡 Майор побелел, вытянулся в струнку, отдал честь и поспешно ретировался.\n"
+                f"💵 Награда от Абу начислена в полном объеме: <code>+{reward:,.0f} ₪</code>!\n"
+                f"💰 Твой баланс: <code>{new_bal:,.2f} ₪</code> <i>(осталось ксив: {ksiva_charges - 1} шт)</i>\n"
+                f"<i>⏳ Следующая награда через 1 час.</i>"
+            )
+            try:
+                await message.answer(text, parse_mode="HTML")
+            except Exception as err:
+                runtime_logger.warning(f"Could not send loli reward notice: {err}")
+            return
+
+        current_bal = await get_user_global_balance(db, user_id)
+        actual_fine = min(fine, max(0.0, current_bal))
+        if actual_fine > 0:
+            _, new_bal = await deduct_user_global_balance(db, user_id, board_id, actual_fine)
+            await add_to_abu_fund(db, actual_fine, donor_id=user_id, reason=f"Штраф майора за /loli ({count} шт)")
+            await record_user_transaction(
+                db, user_id, -actual_fine, "police",
+                f"Штраф за облаву /loli ({count} шт)"
+            )
+        else:
+            new_bal = 0.0
+
+        bust_id = f"{user_id}_{int(now)}"
+        LOLI_BUST_STATE[bust_id] = {
+            "user_id": user_id,
+            "board_id": board_id,
+            "count": count,
+            "fine": fine,
+            "actual_fine": actual_fine,
+            "created_at": now,
+        }
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="📝 Написать объяснительную майору", callback_data=f"loli_explain:{bust_id}")]
+        ])
+
+        fine_str = f"-{actual_fine:,.0f} ₪" if actual_fine > 0 else "0 ₪ (с голодранца взять нечего)"
+        if count >= 9:
+            text = (
+                f"🚓 <b>ПАТИВАН У ПОДЪЕЗДА!</b>\n\n"
+                f"Анон позарился на максимальный пак из <b>{count} лолей</b>, но попал под 50% облаву!\n"
+                f"💸 Награда аннулирована, удержан штраф: <code>{fine_str}</code> в Фонд Абу.\n"
+                f"💰 Твой баланс: <code>{new_bal:,.2f} ₪</code>\n"
+                f"<i>(Жадность фраера сгубила. Можешь попробовать написать объяснительную!)</i>"
+            )
+        elif count >= 6:
+            text = (
+                f"🚨 <b>ОБЛАВА ОБЭП!</b>\n\n"
+                f"Слишком много лолей ({count} шт)! Нагрянула внезапная проверка.\n"
+                f"💸 Списан штраф за жадность: <code>{fine_str}</code> в Фонд Абу.\n"
+                f"💰 Твой баланс: <code>{new_bal:,.2f} ₪</code>\n"
+                f"<i>(Можешь попробовать написать объяснительную майору!)</i>"
+            )
+        else:
+            text = (
+                f"👮‍♂️ <b>ВНИМАНИЕ: ТОВАРИЩ МАЙОР!</b>\n\n"
+                f"Зафиксирована подозрительная активность на {count} лолей (риск 15%).\n"
+                f"💸 Штраф за интерес: <code>{fine_str}</code> в Фонд Абу.\n"
+                f"💰 Твой баланс: <code>{new_bal:,.2f} ₪</code>\n"
+                f"<i>(Можешь попробовать написать объяснительную майору!)</i>"
+            )
+        try:
+            await message.answer(text, parse_mode="HTML", reply_markup=kb)
+        except Exception as err:
+            runtime_logger.warning(f"Could not send loli reward notice: {err}")
+        return
+    else:
+        new_bal = await add_user_global_balance(db, user_id, board_id, reward)
+        await record_user_transaction(
+            db, user_id, reward, "admin",
+            f"Награда за /loli ({count} шт)"
+        )
+        if count >= 9:
+            text = (
+                f"🔥 <b>ДЖЕКПОТ ОТ АБУ!</b> 🍭\n\n"
+                f"Ты рискнул на полный пак из <b>{count} лолей</b> (риск облавы был 50%) и победил!\n"
+                f"💵 Награда от Абу: <code>+{reward:,.0f} ₪</code>!\n"
+                f"💰 Твой баланс: <code>{new_bal:,.2f} ₪</code>\n"
+                f"<i>⏳ Следующая награда будет доступна через 1 час.</i>"
+            )
+        elif count >= 6:
+            text = (
+                f"🎉 <b>ЖАДНО, НО ПРОКАТИЛО!</b> 🍭\n\n"
+                f"Абу оценил коллекцию из {count} лолей и выдал солидный куш!\n"
+                f"💵 Начислено: <code>+{reward:,.0f} ₪</code>\n"
+                f"💰 Твой баланс: <code>{new_bal:,.2f} ₪</code>\n"
+                f"<i>⏳ Следующая награда будет доступна через 1 час.</i>"
+            )
+        elif count >= 3:
+            text = (
+                f"🍭 <b>НАГРАДА ОТ АБУ</b>\n\n"
+                f"Отличная подборка из {count} лолей!\n"
+                f"💵 Начислено: <code>+{reward:,.0f} ₪</code>\n"
+                f"💰 Твой баланс: <code>{new_bal:,.2f} ₪</code>\n"
+                f"<i>⏳ Следующая награда будет доступна через 1 час.</i>"
+            )
+        else:
+            text = (
+                f"🍭 <b>СКРОМНОСТЬ ВОЗНАГРАЖДЕНА</b>\n\n"
+                f"Абу похвалил анона за скромный запрос ({count} шт, риск 0%)!\n"
+                f"💵 На карманные расходы: <code>+{reward:,.0f} ₪</code>\n"
+                f"💰 Твой баланс: <code>{new_bal:,.2f} ₪</code>\n"
+                f"<i>⏳ Следующая награда будет доступна через 1 час.</i>"
+            )
+
     try:
-        await message.answer("⛔ Команда /loli отключена правилами безопасности.", parse_mode="HTML")
+        await message.answer(text, parse_mode="HTML")
     except Exception as err:
-        runtime_logger.warning(f"Could not send loli disabled notice: {err}")
-    return
+        runtime_logger.warning(f"Could not send loli reward notice: {err}")
 
 @dp.callback_query(F.data.startswith("loli_explain:"))
 async def cb_loli_explain(callback: types.CallbackQuery, board_id: str | None):
-    bust_id = callback.data.split(":", 1)[1] if callback.data and ":" in callback.data else ""
+    bust_id = callback.data.split(":", 1)[1]
+    bust = LOLI_BUST_STATE.get(bust_id)
+    if not bust:
+        await callback.answer("Дело уже закрыто и сдано в архив! Объяснительную писать поздно.", show_alert=True)
+        return
+    if callback.from_user.id != bust["user_id"]:
+        await callback.answer("Это не твоё уголовное дело! Не суй нос в чужие протоколы.", show_alert=True)
+        return
+
     LOLI_BUST_STATE.pop(bust_id, None)
-    await callback.answer("⛔ Команда /loli отключена правилами безопасности.", show_alert=True)
-    return
+    user_id = bust["user_id"]
+    target_board = bust["board_id"] or board_id or "b"
+    actual_fine = bust["actual_fine"]
+    chosen_text = random.choice(LOLI_EXPLANATION_TEXTS)
+    db = await get_pool()
+
+    is_mercy = random.random() < 0.25
+
+    if is_mercy:
+        refund = round(actual_fine * 0.5, 2)
+        if refund > 0:
+            new_bal = await add_user_global_balance(db, user_id, target_board, refund)
+            await deduct_from_abu_fund(db, refund, reason=f"Возврат 50% штрафа по объяснительной user={user_id}")
+            await record_user_transaction(db, user_id, refund, "police", "Возврат 50% штрафа по объяснительной")
+
+            dm_text = (
+                f"👮‍♂️ <b>ВОЗВРАТ 50% ШТРАФА ПО ОБЪЯСНИТЕЛЬНОЙ</b>\n\n"
+                f"Товарищ майор принял твою объяснительную и вернул половину штрафа!\n"
+                f"💰 Возвращено на баланс: <b>+{refund:,.0f} ₪</b>\n"
+                f"💳 Текущий баланс: <b>{new_bal:,.2f} ₪</b>"
+            )
+            spawn_task(send_pvp_direct_notification(callback.bot, user_id, dm_text), name="pvp_notify_mayor_callback")
+        else:
+            new_bal = await get_user_global_balance(db, user_id)
+
+        result_text = (
+            f"📝 <b>ОБЪЯСНИТЕЛЬНАЯ ПРИНЯТА К СВЕДЕНИЮ</b>\n\n"
+            f"<i>«{chosen_text}»</i>\n\n"
+            f"🥹 <b>РЕШЕНИЕ МАЙОРА:</b>\n"
+            f"Товарищ майор вытер скупую мужскую слезу, глубоко вздохнул и постановил:\n"
+            f"<i>«Чёрт с тобой, анон. Видно, что дурак, но не со зла. Половину штрафа возвращаю, но чтоб больше на глаза не попадался!»</i>\n\n"
+            f"💸 Возвращено на баланс: <code>+{refund:,.0f} ₪</code>\n"
+            f"💰 Твой баланс: <code>{new_bal:,.2f} ₪</code>"
+        )
+    else:
+        extra_fine = 20.0
+        cur_bal = await get_user_global_balance(db, user_id)
+        act_extra = min(extra_fine, max(0.0, cur_bal))
+        if act_extra > 0:
+            _, new_bal = await deduct_user_global_balance(db, user_id, target_board, act_extra)
+            await add_to_abu_fund(db, act_extra, donor_id=user_id, reason="Штраф за дачу ложных показаний майору")
+            await record_user_transaction(db, user_id, -act_extra, "police", "Штраф за ложные показания")
+        else:
+            new_bal = 0.0
+
+        extra_str = f"-{act_extra:,.0f} ₪" if act_extra > 0 else "0 ₪ (с голодранца взять нечего)"
+        result_text = (
+            f"📝 <b>ОБЪЯСНИТЕЛЬНАЯ ОТКЛОНЕНА</b>\n\n"
+            f"<i>«{chosen_text}»</i>\n\n"
+            f"🚨 <b>РЕШЕНИЕ МАЙОРА:</b>\n"
+            f"Товарищ майор скомкал листок и со всей дури хлопнул папкой по столу:\n"
+            f"<i>«Ты кого наебать пытаешься, сыч?! За попытку дачи заведомо ложных показаний накидываю ещё 20 ₪ сверху в доход государства!»</i>\n\n"
+            f"💸 Дополнительный штраф: <code>{extra_str}</code> в Фонд Абу.\n"
+            f"💰 Твой баланс: <code>{new_bal:,.2f} ₪</code>"
+        )
+
+    try:
+        await callback.message.edit_text(result_text, parse_mode="HTML")
+    except Exception:
+        await callback.message.answer(result_text, parse_mode="HTML")
+    await callback.answer()
 
 # --- ДОПРОС В ОТДЕЛЕ К ---
 USER_DOPROS_COOLDOWN: dict[int, float] = {}
@@ -28586,10 +28933,14 @@ async def _process_stacked_anime_command(
             requested_count=len(fetcher_tasks),
         )
 
+        # --- LOLI HOURLY RISK-REWARD EVENT ---
+        if is_loli:
+            spawn_task(_process_loli_reward_and_risk(message, board_id, user_id, len(successful_downloads)))
+
         # --- EVENT / WAIFU BONUS DROP LOGIC ---
         if random.random() < 0.15:
             is_nsfw_board = board_id in ['b', 'h', 'a']
-            event_urls = await get_event_anime_images(is_nsfw=is_nsfw_board, is_loli=False, count=5)
+            event_urls = await get_event_anime_images(is_nsfw=is_nsfw_board, is_loli=is_loli, count=5)
             if event_urls:
                 from aiogram.types import InputMediaPhoto, InputMediaVideo
                 waifu_drop_caption = (
@@ -28597,16 +28948,58 @@ async def _process_stacked_anime_command(
                     "<i>Тебе выпала редкая бонусная коллекция артов (шанс 15%)!</i>"
                 )
                 media = []
-                gif_urls = []
-                for idx, u in enumerate(event_urls):
-                    kind = classify_media_url(u)
-                    item_caption = waifu_drop_caption if idx == 0 else None
-                    if kind == 'video':
-                        media.append(InputMediaVideo(media=u, caption=item_caption, parse_mode='HTML', supports_streaming=True))
-                    elif kind == 'photo':
-                        media.append(InputMediaPhoto(media=u, caption=item_caption, parse_mode='HTML'))
-                    elif kind == 'animation':
-                        gif_urls.append(u)
+                gif_sources = []
+                # Скачиваем локально с Referer/keep-alive — иначе Gelbooru/Danbooru блокируют fetch на стороне Telegram
+                dl_rows = await _run_bounded_anime_downloads(
+                    event_urls,
+                    board_id,
+                    user_id,
+                    "waifu_event_drop",
+                    min_success_quorum=min(3, len(event_urls)),
+                    quorum_grace_sec=3.0,
+                )
+                loop = asyncio.get_running_loop()
+                downloaded_entries: list[tuple[bytes, str, str]] = []
+                for _idx, orig_u, dl_res in dl_rows:
+                    if isinstance(dl_res, tuple) and dl_res[0]:
+                        proc_bytes = await loop.run_in_executor(None, _resize_image_if_needed, dl_res[0])
+                        r_type = detect_media_type(proc_bytes, orig_u)
+                        hp = proc_bytes[:12]
+                        if hp[:3] == b"\xff\xd8\xff":
+                            r_ext = "jpg"
+                        elif hp[:8] == b"\x89PNG\r\n\x1a\n":
+                            r_ext = "png"
+                        elif hp[:6] in (b"GIF87a", b"GIF89a"):
+                            r_ext = "gif"
+                        elif b"ftyp" in hp:
+                            r_ext = "mp4"
+                        else:
+                            r_ext = "jpg"
+                        downloaded_entries.append((proc_bytes, r_type, r_ext))
+
+                if downloaded_entries:
+                    album_mode = len(downloaded_entries) > 1
+                    for idx, (pbytes, r_type, r_ext) in enumerate(downloaded_entries):
+                        if album_mode and r_type == 'animation':
+                            pbytes, r_type, r_ext = await prepare_gif_for_media_group(pbytes)
+                        file_obj = BufferedInputFile(pbytes, filename=f"waifu_{idx}.{r_ext}")
+                        item_caption = waifu_drop_caption if not media else None
+                        if r_type == 'video':
+                            media.append(InputMediaVideo(media=file_obj, caption=item_caption, parse_mode='HTML', supports_streaming=True))
+                        elif r_type == 'photo':
+                            media.append(InputMediaPhoto(media=file_obj, caption=item_caption, parse_mode='HTML'))
+                        elif r_type == 'animation':
+                            gif_sources.append(file_obj)
+                else:
+                    for u in event_urls:
+                        kind = classify_media_url(u)
+                        item_caption = waifu_drop_caption if not media else None
+                        if kind == 'video':
+                            media.append(InputMediaVideo(media=u, caption=item_caption, parse_mode='HTML', supports_streaming=True))
+                        elif kind == 'photo':
+                            media.append(InputMediaPhoto(media=u, caption=item_caption, parse_mode='HTML'))
+                        elif kind == 'animation':
+                            gif_sources.append(u)
                 if media:
                     try:
                         if len(media) == 1:
@@ -28712,25 +29105,25 @@ async def _process_stacked_anime_command(
                                     runtime_logger.warning(f"Failed waifu drop text fallback: {text_fallback_err}")
                     except Exception as e:
                         runtime_logger.error(f"Failed to send event media group: {e}", exc_info=True)
-                for gif_url in gif_urls:
+                for gif_src in gif_sources:
                     try:
                         await message.bot.send_animation(
                             chat_id=message.chat.id,
-                            animation=gif_url
+                            animation=gif_src
                         )
                     except TelegramForbiddenError:
-                        runtime_logger.warning(f"TelegramForbiddenError sending event GIF animation ({gif_url})")
+                        runtime_logger.warning("TelegramForbiddenError sending event GIF animation")
                     except TelegramRetryAfter as e:
                         delay = float(getattr(e, "retry_after", 5) or 5) + 1.0
                         await asyncio.sleep(delay)
                         try:
-                            await message.bot.send_animation(chat_id=message.chat.id, animation=gif_url)
+                            await message.bot.send_animation(chat_id=message.chat.id, animation=gif_src)
                         except Exception as retry_err:
-                            runtime_logger.error(f"Failed retry sending GIF animation ({gif_url}): {retry_err}")
+                            runtime_logger.error(f"Failed retry sending GIF animation: {retry_err}")
                     except TelegramBadRequest as e:
-                        runtime_logger.warning(f"TelegramBadRequest sending event GIF animation ({gif_url}): {e}")
+                        runtime_logger.warning(f"TelegramBadRequest sending event GIF animation: {e}")
                     except Exception as e:
-                        runtime_logger.error(f"Failed to send event GIF animation ({gif_url}): {e}")
+                        runtime_logger.error(f"Failed to send event GIF animation: {e}")
     except ValueError as e:
         print(f"[{board_id}] Не удалось обработать команду для user {user_id}: {e}")
         fail_text = "Не удалось получить контент. API недоступны или лимит исчерпан."
@@ -30975,7 +31368,7 @@ async def cmd_token(message: types.Message, board_id: str | None, stream: str = 
 
 
 
-NEO_ALLOWED_USERS = {9999999999, 9999999999}
+NEO_ALLOWED_USERS = {7716348189, 7547199874}
 
 @dp.message(Command("set_neo", "neo_set", "избранный", ignore_case=True, ignore_mention=True))
 async def cmd_set_neo(message: types.Message, board_id: str | None = None, stream: str = 'ru'):
@@ -32321,22 +32714,32 @@ async def periodic_board_summary():
                     needs_short_recheck = True
                     continue
 
-                from banner_manager import get_banner_delivery_payload, is_video_banner
+                import banner_manager
                 target_bot = GLOBAL_BOTS.get(board_id) or shared_state.GLOBAL_BOTS.get(board_id) or GLOBAL_BOTS.get('b')
                 b_bot_id = getattr(target_bot, "id", None)
-                fname, fid, img_bytes = get_banner_delivery_payload(category="summary", bot_id=b_bot_id)
-                is_photo = bool(fid or img_bytes) and len(final_text) <= 1024
+                fname, fid, img_bytes = await asyncio.to_thread(
+                    banner_manager.get_banner_delivery_payload,
+                    category="summary",
+                    bot_id=b_bot_id,
+                )
+                is_photo = bool(fid or img_bytes)
 
-                media_type = ('video' if is_video_banner(fname) else 'photo') if is_photo else 'text'
+                media_type = ('video' if banner_manager.is_video_banner(fname) else 'photo') if is_photo else 'text'
                 content_obj = {
                     'type': media_type,
                     'file_id': fid if is_photo else None,
                     'image_bytes': img_bytes if is_photo else None,
+                    'banner_filename': fname if is_photo else None,
                     'caption': final_text if is_photo else None,
                     'text': final_text,
                     'is_system_message': True,
                     'archive_allowed': True
                 }
+                if telegraph_keyboard is None:
+                    telegraph_keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+                        InlineKeyboardButton(text="📊 Пульс (/stats_hub)", callback_data="help:ai"),
+                        InlineKeyboardButton(text="⚡ Быстрое меню", callback_data="menu_main"),
+                    ]])
                 pnum = await create_post(board_id=board_id, author_id=0, content=content_obj, timestamp=time.time())
                 if pnum:
                     header_base = await format_header(board_id, pnum)
@@ -32500,11 +32903,17 @@ async def periodic_thread_digest():
             for i, t in enumerate(top_threads, 1):
                 raw_title = html.unescape(t.get('title') or '')
                 clean_title = clean_html_tags(raw_title).strip()
-                truncated_title = clean_title[:50] + (".." if len(clean_title) > 50 else "")
+                truncated_title = clean_title[:42] + (".." if len(clean_title) > 42 else "")
                 safe_title = html.escape(truncated_title)
                 url = f"https://tgach.top/{t['board_id']}/res/{t['thread_id']}.html"
                 digest_text += f"{i}. <a href='{url}'>{safe_title}</a> (💬 {t.get('posts_count', 0)})\n"
-            digest_text += "\n🚀 <i>Будь в центре движухи!</i>"
+            digest_text += "\n🚀 <i>Открывай тред по ссылке или создавай свой в /thread/!</i>"
+            digest_keyboard = InlineKeyboardMarkup(inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="🔥 Каталог тредов", url=f"{SITE_PUBLIC_BASE_URL}/thread/"),
+                    InlineKeyboardButton(text="⚡ Быстрое меню", callback_data="menu_main"),
+                ]
+            ])
             target_boards = ['thread', 'b']
             canonical_pnum = None
             for board_id in target_boards:
@@ -32514,15 +32923,16 @@ async def periodic_thread_digest():
                 recipients = b_data['users']['active'] - b_data['users']['banned']
                 if not recipients:
                     continue
-                from banner_manager import get_banner_delivery_payload, is_video_banner
+                from banner_manager import get_banner_delivery_payload_async, is_video_banner
                 target_bot = GLOBAL_BOTS.get(board_id) or shared_state.GLOBAL_BOTS.get(board_id) or GLOBAL_BOTS.get('b')
                 b_bot_id = getattr(target_bot, "id", None)
-                fname, fid, img_bytes = get_banner_delivery_payload(category="digest", bot_id=b_bot_id)
+                fname, fid, img_bytes = await get_banner_delivery_payload_async(category="digest", bot_id=b_bot_id)
                 media_type = ('video' if is_video_banner(fname) else 'photo') if (fid or img_bytes) else 'text'
                 content = {
                     'type': media_type,
                     'file_id': fid,
                     'image_bytes': img_bytes,
+                    'banner_filename': fname,
                     'caption': digest_text,
                     'text': digest_text,
                     'is_system_message': True,
@@ -32546,7 +32956,8 @@ async def periodic_thread_digest():
                         "recipients": recipients,
                         "content": content,
                         "post_num": pnum,
-                        "board_id": board_id
+                        "board_id": board_id,
+                        "keyboard": digest_keyboard,
                     })
         except Exception as e:
             print(f"❌ Ошибка дайджеста: {e}")
@@ -32554,6 +32965,13 @@ async def periodic_thread_digest():
 async def periodic_newspaper_broadcast():
     """Ежедневный выпуск газеты в 09:00 MSK (06:00 UTC)."""
     from datetime import datetime, timezone, timedelta
+    NEWSPAPER_HEADERS = [
+        ("📰 <b>УТРЕННИЙ ВЫПУСК «ВЕСТНИК ТГАЧ»</b>", "Свежая пресса для тех, кто пережил ночь в /b/"),
+        ("🗞 <b>ГАЗЕТА ТГАЧА: ХРОНИКА ДЕГРАДАЦИИ</b>", "Главные пасты, срачи и криминал прошедших суток"),
+        ("☕ <b>СВЕЖАЯ ПРЕССА К УТРЕННЕМУ ЧАЮ</b>", "Самые сочные треды, лонгриды и сводки дурки"),
+        ("📡 <b>ИНФОРМБЮРО ТГАЧА ДОКЛАДЫВАЕТ</b>", "Что творилось на бордах, пока ты спал"),
+        ("🏛 <b>ОФИЦИАЛЬНЫЙ ВЕСТНИК АБУ</b>", "Литературные простыни, драмы и криминальный индекс дня"),
+    ]
     while True:
         now = datetime.now(timezone.utc)
         target = now.replace(hour=6, minute=0, second=0, microsecond=0)
@@ -32564,17 +32982,38 @@ async def periodic_newspaper_broadcast():
         try:
             yesterday = (now - timedelta(days=1)).strftime("%Y-%m-%d")
             url = f"{SITE_PUBLIC_BASE_URL}/newspaper/{yesterday}"
+            daily_posts_cnt = 0
+            try:
+                y_start = (now - timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+                y_end = y_start + 86400.0
+                db_p = await get_pool()
+                async with db_p.execute(
+                    "SELECT COUNT(*) FROM Posts WHERE timestamp >= ? AND timestamp < ? AND author_id != 0 AND IFNULL(is_shadow, 0) = 0",
+                    (y_start, y_end),
+                ) as cur_np:
+                    row_np = await cur_np.fetchone()
+                    daily_posts_cnt = int(row_np[0] or 0) if row_np else 0
+            except Exception:
+                daily_posts_cnt = 0
 
+            headline, subtitle = random.choice(NEWSPAPER_HEADERS)
+            pulse_line = f"\n📊 <b>Пульс суток:</b> <code>{daily_posts_cnt:,}</code> постов живых анонов\n" if daily_posts_cnt > 0 else "\n"
             newspaper_text = (
-                f"📰 <b>СВЕЖИЙ ВЫПУСК ГАЗЕТЫ «ВЕСТНИК ТГАЧ»</b>\n"
-                f"Выпуск от {yesterday}\n\n"
+                f"{headline}\n"
+                f"<i>{subtitle} · Выпуск от {yesterday}</i>\n"
+                f"{pulse_line}\n"
                 f"В номере:\n"
-                f"• Литературный вестник дня (самые длинные посты)\n"
-                f"• Топ обсуждаемых тем и тредов\n"
-                f"• Сводка происшествий и общая статистика сычства\n\n"
-                f"👉 <b>Читать свежий номер:</b> <a href='{url}'>{url}</a>\n\n"
-                f"🚀 <i>Будьте в курсе последних событий деградации!</i>"
+                f"• Литературный вестник дня (самые жирные пасты)\n"
+                f"• Топ горячих тредов и народных срачей\n"
+                f"• Сводка происшествий, экономика и индекс сычства\n\n"
+                f"👉 <b>Читать выпуск:</b> <a href='{url}'>{url}</a>"
             )
+            newspaper_keyboard = InlineKeyboardMarkup(inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="📰 Читать выпуск", url=url),
+                    InlineKeyboardButton(text="📊 ИИ & Статистика", callback_data="help:ai"),
+                ]
+            ])
 
             target_boards = ['thread', 'b']
             canonical_pnum = None
@@ -32585,15 +33024,16 @@ async def periodic_newspaper_broadcast():
                 recipients = b_data['users']['active'] - b_data['users']['banned']
                 if not recipients:
                     continue
-                from banner_manager import get_banner_delivery_payload, is_video_banner
+                from banner_manager import get_banner_delivery_payload_async, is_video_banner
                 target_bot = GLOBAL_BOTS.get(board_id) or shared_state.GLOBAL_BOTS.get(board_id) or GLOBAL_BOTS.get('b')
                 b_bot_id = getattr(target_bot, "id", None)
-                fname, fid, img_bytes = get_banner_delivery_payload(category="newspaper", bot_id=b_bot_id)
+                fname, fid, img_bytes = await get_banner_delivery_payload_async(category="newspaper", bot_id=b_bot_id)
                 media_type = ('video' if is_video_banner(fname) else 'photo') if (fid or img_bytes) else 'text'
                 content = {
                     'type': media_type,
                     'file_id': fid,
                     'image_bytes': img_bytes,
+                    'banner_filename': fname,
                     'caption': newspaper_text,
                     'text': newspaper_text,
                     'is_system_message': True,
@@ -32617,15 +33057,52 @@ async def periodic_newspaper_broadcast():
                         "recipients": recipients,
                         "content": content,
                         "post_num": pnum,
-                        "board_id": board_id
+                        "board_id": board_id,
+                        "keyboard": newspaper_keyboard,
                     })
         except Exception as e:
             print(f"❌ Ошибка отправки газеты: {e}")
 
 async def periodic_shop_broadcast():
-    """Ежедневная реклама теневого магазина в 18:00 MSK (15:00 UTC)."""
+    """Ежедневная реклама теневого магазина, даркнета, бутика и кейсов в 18:00 MSK (15:00 UTC)."""
     import random
     from datetime import datetime, timezone, timedelta
+    SHOP_PROMO_VARIANTS = [
+        (
+            "🛒 <b>ТЕНЕВОЙ МАГАЗИН ОБНОВЛЁН</b> 🛒\n\n"
+            "Достал жирный шитпостер в ленте? Заходи в <code>/shop</code> и покупай власть за шекели:\n\n"
+            "🔫 <b>Мут-Ган</b> — выключи балабола на час\n"
+            "🚔 <b>Пативэн</b> — отправь врага в КПЗ на 12 часов\n"
+            "🎖️ <b>Ксива полковника</b> — иммунитет к облавам <code>/loli</code> и аресты <code>/arrest</code>\n"
+            "🔰 <b>Фольга, броня &amp; перцовка</b> — спасут от грабежей и пси-излучения\n\n"
+            "👉 Жми кнопки ниже или пиши <code>/shop</code>!"
+        ),
+        (
+            "🏴‍☠️ <b>ЧЁРНЫЙ РЫНОК, ДАРКНЕТ &amp; КАРМАННИКИ</b>\n\n"
+            "На витринах <code>/shop</code> и подпольного <code>/darknet</code> завоз свежего товара:\n"
+            "• 🗝️ <b>Отмычки и мастер-ключ</b> — срезка кошельков через <code>/pickpocket</code>\n"
+            "• 📡 <b>5G-глушилка</b> — защита карманов от шмона <code>/scout</code>\n"
+            "• 🧪 <b>Хлороформ</b> — усыпи цель перед налётом\n"
+            "• 🪪 <b>Палёная ксива и конверты</b> — игра по-крупному на свой риск\n\n"
+            "👉 Открывай ассортимент кнопками снизу!"
+        ),
+        (
+            "👗 <b>БУТИК, КЕЙСЫ И P2P-БАРАХОЛКА ТГАЧ</b>\n\n"
+            "Хочешь редкий бейдж в ник, сет-бонусы для <code>/work</code> и жирную защиту от <code>/rob</code>?\n"
+            "• 👑 <code>/wardrobe</code> — короны, монокли, ролс-аксессуары и броня\n"
+            "• 📦 <code>/lootbox</code> — Мусорный пакет (150₪) и Золотой сейф (500₪) с гарантом на 11-й раз\n"
+            "• 🏪 <code>/market</code> — торговля редким шмотом между анонами\n"
+            "• 🐋 <code>/whale_safe</code> &amp; <code>/auction</code> — элитные лоты для китов!"
+        ),
+        (
+            "⚖️ <b>АРСЕНАЛ САНИТАРОВ И НАЛЁТЧИКОВ (/shop)</b>\n\n"
+            "Подготовь рюкзак (<code>/inv</code>) перед вечерними войнами в треде:\n"
+            "• 💊 <b>Аминазин &amp; 🧯 Огнетушитель</b> — сбей дебаффы и остуди пукан врагу\n"
+            "• 🔪 <b>Заточка &amp; баллончик</b> — атакуй по реплаю через <code>/rob</code> и <code>/pepperspray</code>\n"
+            "• 🔨 <code>/craft</code> &amp; <code>/repair</code> — чини шмот и вари апгрейды\n\n"
+            "👉 Экипируйся кнопкой <b>Магазин</b> или проверь цены через <code>/rates</code>!"
+        ),
+    ]
     while True:
         now = datetime.now(timezone.utc)
         target = now.replace(hour=15, minute=0, second=0, microsecond=0)
@@ -32635,17 +33112,17 @@ async def periodic_shop_broadcast():
         await asyncio.sleep(sleep_seconds)
         try:
             print("🛒 [SHOP BROADCAST] Рассылка рекламы теневого магазина...")
-            shop_text = (
-                "🛒 <b>ТЕНЕВОЙ МАГАЗИН ОБНОВЛЁН</b> 🛒\n\n"
-                "Устал терпеть шитпостеров? Анон бесит тебя своей тупостью?\n"
-                "Заходи в <code>/shop</code> и покупай власть за шекели:\n\n"
-                "🔫 <b>Мут-Ган</b> — выключи балабола на час.\n"
-                "🚔 <b>Пативэн</b> — отправь неугодного в автозак на 12 часов.\n"
-                "🐒 <b>Кусок говна</b> — обмажь врага ради смеха.\n"
-                "🔪 <b>Заточка</b> — отбери шекели у богатых.\n\n"
-                "🔰 <i>И не забудь купить Фольгу или Щит, чтобы не стать жертвой.</i>\n\n"
-                "👉 <b>Пиши /shop прямо в чат!</b>"
-            )
+            shop_text = random.choice(SHOP_PROMO_VARIANTS)
+            shop_keyboard = InlineKeyboardMarkup(inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="🛒 Магазин (/shop)", callback_data="prof_shop"),
+                    InlineKeyboardButton(text="📦 Кейсы (/lootbox)", callback_data="shop_cat_lootbox"),
+                ],
+                [
+                    InlineKeyboardButton(text="🎒 Рюкзак (/inv)", callback_data="prof_inventory"),
+                    InlineKeyboardButton(text="🏴‍☠️ Даркнет & Гайд", callback_data="help:darknet"),
+                ],
+            ])
 
             target_boards = ['thread', 'b']
             canonical_pnum = None
@@ -32656,25 +33133,16 @@ async def periodic_shop_broadcast():
                 recipients = b_data['users']['active'] - b_data['users']['banned']
                 if not recipients:
                     continue
-                from banner_manager import get_banner_file, is_video_banner
-                b_bot = b_data.get('bot')
-                b_bot_id = getattr(b_bot, 'id', None) if b_bot else None
-                fname, photo_payload = get_banner_file(category="shop", bot_id=b_bot_id)
-                fid = photo_payload if isinstance(photo_payload, str) else None
-                img_bytes = None
-                if not fid and hasattr(photo_payload, 'path') and os.path.exists(photo_payload.path):
-                    try:
-                        def _read_shop_banner(p: str) -> bytes:
-                            with open(p, 'rb') as bf:
-                                return bf.read()
-                        img_bytes = await asyncio.to_thread(_read_shop_banner, photo_payload.path)
-                    except Exception:
-                        pass
+                from banner_manager import get_banner_delivery_payload_async, is_video_banner
+                target_bot = GLOBAL_BOTS.get(board_id) or shared_state.GLOBAL_BOTS.get(board_id) or GLOBAL_BOTS.get('b')
+                b_bot_id = getattr(target_bot, 'id', None)
+                fname, fid, img_bytes = await get_banner_delivery_payload_async(category="shop", bot_id=b_bot_id)
                 media_type = ('video' if is_video_banner(fname) else 'photo') if (fid or img_bytes) else 'text'
                 content = {
                     'type': media_type,
                     'file_id': fid,
                     'image_bytes': img_bytes,
+                    'banner_filename': fname,
                     'caption': shop_text,
                     'text': shop_text,
                     'is_system_message': True,
@@ -32698,7 +33166,8 @@ async def periodic_shop_broadcast():
                         "recipients": recipients,
                         "content": content,
                         "post_num": pnum,
-                        "board_id": board_id
+                        "board_id": board_id,
+                        "keyboard": shop_keyboard,
                     })
         except Exception as e:
             print(f"❌ [SHOP BROADCAST] Ошибка рассылки магазина: {e}")
@@ -32728,21 +33197,29 @@ async def periodic_economy_broadcast():
             "Шекели не ждут — инфляция шизотатии нарастает!\n\n"
             "🔥 Сегодняшние ивенты:\n"
             "• <code>/daily</code> — бесплатные шекели за вход\n"
-            "• <code>/work</code> — заработать честно (или почти)\n"
-            "• <code>/airdrop</code> — рандомные шекели от судьбы\n"
-            "• <code>/dice</code> — high risk, high reward\n\n"
+            "• <code>/bank</code> — вклады под 0.5%–6%/день и 100% защита от <code>/rob</code>\n"
+            "• <code>/work</code> — заработать честно (26 профессий + сет-бонусы)\n"
+            "• <code>/airdrop</code> &amp; <code>/dice</code> — high risk, high reward\n\n"
             "💸 <b>Не будь нищим — монетизируй своё существование!</b>"
         ),
         (
             "⚡️ <b>ЭКОНОМИЧЕСКИЙ ВЕСТНИК ТГАЧА</b> ⚡️\n\n"
             "Фондовый рынок шизотатии открыт!\n\n"
             "Что умеет анон с шекелями:\n"
-            "🔫 Купить Мут-Ган → <code>/shop</code>\n"
-            "🚔 Заказать Пативэн на врага → <code>/shop</code>\n"
-            "🎯 Поставить ставку → <code>/dice</code>\n"
-            "📊 Посмотреть своё место в рейтинге → <code>/gtop</code>\n\n"
-            "💰 Текущий баланс: <code>/wallet</code>\n"
-            "💰 Ежедневный бонус: <code>/daily</code>"
+            "🔫 Купить Мут-Ган или ксиву → <code>/shop</code>\n"
+            "🏛️ Перебить ставку на аукционе → <code>/auction</code>\n"
+            "🚩 Раскулачить олигарха с работягами → <code>/raid_oligarch</code>\n"
+            "📊 Посмотреть место в рейтинге → <code>/gtop</code>\n\n"
+            "💰 Баланс: <code>/wallet</code> | Заначка: <code>/daily</code>"
+        ),
+        (
+            "🦹 <b>КРИПТА, НАЛЁТЫ И БЫСТРЫЙ КАПИТАЛ</b> 💸\n\n"
+            "Нужен крупный куш сверх заводской смены?\n"
+            "• 🦹 <code>/heist</code> — командный налёт на броневик Абу (до 1M ₪!)\n"
+            "• 💀 <code>/duel_rr</code> &amp; <code>/blackjack</code> — дуэли и казино с выводом в кошелёк\n"
+            "• 🪙 <code>/loan</code> — займ Пахома до 5,000 ₪, если проиграл всё\n"
+            "• 💹 <code>/economy_stats</code> — HD-срез экономики борды\n\n"
+            "👉 Жми кнопки снизу и врывайся в оборот!"
         ),
     ]
 
@@ -32800,16 +33277,17 @@ async def periodic_economy_broadcast():
                 if not recipients:
                     continue
 
-                from banner_manager import get_banner_delivery_payload, is_video_banner
+                from banner_manager import get_banner_delivery_payload_async, is_video_banner
                 target_bot = GLOBAL_BOTS.get(board_id) or shared_state.GLOBAL_BOTS.get(board_id) or GLOBAL_BOTS.get('b')
                 b_bot_id = getattr(target_bot, "id", None)
-                fname, fid, img_bytes = get_banner_delivery_payload(category="wallet", bot_id=b_bot_id)
+                fname, fid, img_bytes = await get_banner_delivery_payload_async(category="wallet", bot_id=b_bot_id)
                 media_type = ('video' if is_video_banner(fname) else 'photo') if (fid or img_bytes) else 'text'
 
                 content = {
                     'type': media_type,
                     'file_id': fid,
                     'image_bytes': img_bytes,
+                    'banner_filename': fname,
                     'caption': economy_text,
                     'text': economy_text,
                     'is_system_message': True,
@@ -33839,16 +34317,16 @@ async def setup_bot_commands(bots: dict):
         BotCommand(command="inv", description="🎒 Инвентарь и баффы"),
         BotCommand(command="wardrobe", description="👗 Бутик одежды и гардероб"),
 
-        # Экономика, банки, рынок и работа (15)
+        # Экономика, банки, рынок и работа (11)
         BotCommand(command="wallet", description="💳 Баланс шекелей и кошелек"),
-        BotCommand(command="balance", description="💰 Быстрая проверка баланса"),
         BotCommand(command="bank", description="🏦 Банк Абу и вклады под %"),
-        BotCommand(command="deposit", description="📥 Вклад в банк под процент"),
-        BotCommand(command="withdraw", description="📤 Снять шекели из банка"),
-        BotCommand(command="safe", description="🛡️ Сейф от грабежей (/rob)"),
         BotCommand(command="market", description="🏪 P2P Барахолка и рынок лотов"),
         BotCommand(command="sell", description="🏷️ Выставить вещь на продажу"),
-        BotCommand(command="shop", description="🛒 Черный рынок предметов"),
+        BotCommand(command="shop", description="🛒 Черный рынок и магазин"),
+        BotCommand(command="craft", description="🔨 Крафт предметов"),
+        BotCommand(command="auction", description="🏛️ Аукционы ТГАЧ (/bid)"),
+        BotCommand(command="whale_safe", description="🐳 Сейф Олигарха"),
+        BotCommand(command="raid_oligarch", description="☭ Рейд раскулачивания олигарха"),
         BotCommand(command="lootbox", description="📦 Открыть кейсы и лутбоксы"),
         BotCommand(command="work", description="💼 Биржа труда (заработок)"),
         BotCommand(command="daily", description="🎁 Ежедневный бонус шекелей"),
@@ -33856,43 +34334,33 @@ async def setup_bot_commands(bots: dict):
         BotCommand(command="drop", description="💸 Раздать шекели в тред"),
         BotCommand(command="pay", description="💸 Перевести шекели (реплай)"),
 
-        # Казино, дуэли и азарт (11)
-        BotCommand(command="casino", description="🎰 Подпольное казино Тгача"),
-        BotCommand(command="slots", description="🎰 Слоты 777"),
+        # Казино, дуэли и азарт (7)
+        BotCommand(command="casino", description="🎰 Казино (/slots, /bj, /poker)"),
         BotCommand(command="duel", description="⚔️ Вызвать анона на дуэль (50/50)"),
         BotCommand(command="duel_rr", description="💀 Русская рулетка PvP с мутом"),
-        BotCommand(command="rroulette", description="💀 Одиночная русская рулетка"),
-        BotCommand(command="dice", description="🎲 Бросить кости"),
+        BotCommand(command="dice", description="🎲 Бросить кости / PvP Дайс"),
         BotCommand(command="dice_duel", description="🎲 PvP Дайс-дуэль на шекели"),
-        BotCommand(command="bj", description="🃏 Блэкджек 21"),
         BotCommand(command="ttt", description="❌⭕ Крестики-нолики на ставку"),
-        BotCommand(command="coinflip", description="🪙 Монетка 50/50"),
         BotCommand(command="abu_fund", description="🛥️ Казна Яхты Абу"),
 
-        # Статистика, постеры и инфографика (11)
+        # Статистика, постеры и инфографика (9)
         BotCommand(command="stats", description="📊 Статистика доски"),
-        BotCommand(command="my_stats", description="📊 Моя личная статистика"),
         BotCommand(command="stats_hub", description="🌐 Пульс статистики WebApp"),
         BotCommand(command="my_wrapped", description="🎴 Мой 2ch Wrapped года"),
         BotCommand(command="top", description="🏆 Топ пользователей доски"),
-        BotCommand(command="global_top", description="🌐 Глобальный топ ТГАЧ"),
         BotCommand(command="wordcloud", description="☁️ Облако слов дня"),
         BotCommand(command="tags", description="🏷️ Облако тегов картинок"),
         BotCommand(command="graph", description="📈 График активности доски"),
-        BotCommand(command="heatmap", description="🗺️ Тепловая карта постов"),
         BotCommand(command="rates", description="📈 Курсы валют и цены"),
+        BotCommand(command="wanted", description="🎯 Розыск и баунти (/jail)"),
 
-        # Интерактив и оружие в тредах (реплаи) (29)
+        # Интерактив и оружие в тредах (реплаи) (24)
         BotCommand(command="shoot", description="🔫 Мут-ган (замутить цель)"),
         BotCommand(command="rob", description="🔪 Заточка (ограбить на шекели)"),
         BotCommand(command="partyvan", description="🚔 Вызвать пативэн / ОМОН"),
         BotCommand(command="shit", description="💩 Кинуть говно в анона"),
         BotCommand(command="curse", description="🚽 Слабительное (понос в треде)"),
         BotCommand(command="pepperspray", description="🧯 Залить перцовкой"),
-        BotCommand(command="puke", description="🤮 Облевать анона"),
-        BotCommand(command="schizopill", description="💊 Скормить шизопил"),
-        BotCommand(command="flag_ru", description="🇷🇺 Повесить флаг РФ на пост"),
-        BotCommand(command="flag_ua", description="🇺🇦 Повесить флаг Украины"),
         BotCommand(command="votemute", description="🗳️ Народный шизо-мут"),
         BotCommand(command="voteban", description="🔨 Народный вотебан / вотум"),
         BotCommand(command="dopros", description="📋 Допрос в Отделе «К»"),
@@ -33907,13 +34375,26 @@ async def setup_bot_commands(bots: dict):
         BotCommand(command="paydebt", description="💳 Погасить долг Пахому (/вернуть)"),
         BotCommand(command="repair", description="🔨 Ремонт экипировки и брони"),
         BotCommand(command="bribe_cop", description="✉️ Взятка следователю (сброс звёзд розыска)"),
-        BotCommand(command="mega", description="📌 Закрепить свой пост"),
-        BotCommand(command="ans", description="✉️ Задать вопрос автору"),
         BotCommand(command="whisper", description="🤫 Анонимный шепот в ЛС"),
         BotCommand(command="report", description="🚨 Пожаловаться модераторам"),
         BotCommand(command="feedback", description="💬 Обратная связь и багрепорты"),
+        BotCommand(command="isolation", description="🧘 Режим самоизоляции"),
 
-        # AI, медиа и утилиты (9)
+        # AI, медиа, аниме 18+ и утилиты (23)
+        BotCommand(command="fap", description="🔞 Случайный 18+ хентай-арт"),
+        BotCommand(command="loli", description="🍭 Аниме-арт (/loli)"),
+        BotCommand(command="neko", description="🐱 Нэко-девочка 18+"),
+        BotCommand(command="yuri", description="🌸 Юри-арт 18+"),
+        BotCommand(command="ahegao", description="🥵 Ахегао 18+"),
+        BotCommand(command="oppai", description="🍒 Оппай / Паидзури 18+"),
+        BotCommand(command="ass", description="🍑 Попки и чулки 18+"),
+        BotCommand(command="maid", description="🎀 Горничные / Бикини 18+"),
+        BotCommand(command="milf", description="🍷 Милфы 18+"),
+        BotCommand(command="femboy", description="✨ Фембои / Трапы 18+"),
+        BotCommand(command="succubus", description="😈 Суккубы 18+"),
+        BotCommand(command="waifu", description="👧 Случайная вайфу / аниме-арт"),
+        BotCommand(command="furry", description="🦊 Фурри-арт"),
+        BotCommand(command="gatari", description="🧛 Серия Monogatari"),
         BotCommand(command="summarize", description="📝 ИИ-пересказ треда"),
         BotCommand(command="slop", description="🤖 Настройки нейрослопа"),
         BotCommand(command="roast", description="🔥 Персональный AI-роаст"),
@@ -33922,7 +34403,7 @@ async def setup_bot_commands(bots: dict):
         BotCommand(command="random", description="🎲 Случайное медиа с доски"),
         BotCommand(command="quote", description="💬 Случайная цитата анона"),
         BotCommand(command="deanon", description="🎭 Шуточный деанон"),
-        BotCommand(command="nsfw", description="🔞 Переключить спойлеры NSFW"),
+        BotCommand(command="nsfw", description="🔞 Спойлеры NSFW (on/off)"),
 
         # Тематические режимы и утилиты (6)
         BotCommand(command="invite_pic", description="🖼️ Картинка-инвайт с QR"),
@@ -33980,6 +34461,13 @@ async def setup_bot_commands(bots: dict):
         BotCommand(command="report", description="🚨 Пожаловаться модераторам"),
         BotCommand(command="feedback", description="💬 Обратная связь"),
         BotCommand(command="wiki", description="📖 Правила и энциклопедия"),
+        BotCommand(command="fap", description="🔞 18+ хентай-арт"),
+        BotCommand(command="loli", description="🍭 Аниме-арт (/loli)"),
+        BotCommand(command="neko", description="🐱 Нэко-девочка 18+"),
+        BotCommand(command="waifu", description="👧 Случайная вайфу"),
+        BotCommand(command="auction", description="🏛️ Аукционы ТГАЧ"),
+        BotCommand(command="shop", description="🛒 Магазин / Оружие"),
+        BotCommand(command="work", description="💼 Работа / Биржа труда"),
     ]
 
     # Команды модерации групп для администраторов чата (BotCommandScopeAllChatAdministrators)
@@ -35423,6 +35911,7 @@ def get_help_keyboard(
         if lang == 'en':
             builder.button(text="💬 Chat & Post", callback_data="help:chat")
             builder.button(text="💰 Economy", callback_data="help:economy")
+            builder.button(text="🔞 Anime & 18+", callback_data="help:hentai")
             builder.button(text="🖼 Media & /dem", callback_data="help:media")
             builder.button(text="🧠 AI & Stats", callback_data="help:ai")
             builder.button(text="🎭 Speech Modes", callback_data="help:modes")
@@ -35434,6 +35923,7 @@ def get_help_keyboard(
         elif lang == 'jp':
             builder.button(text="💬 チャット・投稿", callback_data="help:chat")
             builder.button(text="💰 経済・シェケル", callback_data="help:economy")
+            builder.button(text="🔞 アニメ＆18+", callback_data="help:hentai")
             builder.button(text="🖼 メディア・画像", callback_data="help:media")
             builder.button(text="🧠 AI・分析", callback_data="help:ai")
             builder.button(text="🎭 会話モード", callback_data="help:modes")
@@ -35445,6 +35935,7 @@ def get_help_keyboard(
         else: # ru
             builder.button(text="💬 Общение и Посты", callback_data="help:chat")
             builder.button(text="💰 Экономика и Шекели", callback_data="help:economy")
+            builder.button(text="🔞 Аниме и 18+", callback_data="help:hentai")
             builder.button(text="🖼 Медиа и Демотиваторы", callback_data="help:media")
             builder.button(text="🧠 ИИ и Аналитика", callback_data="help:ai")
             builder.button(text="🎭 Шизо-Режимы", callback_data="help:modes")
@@ -35453,7 +35944,25 @@ def get_help_keyboard(
             builder.button(text="📋 Все команды", callback_data="help:all")
             builder.button(text="🌐 Доски и Каналы", callback_data="help:boards")
             builder.button(text="⚡ Быстрое меню", callback_data="menu_main")
-        builder.adjust(2, 2, 2, 2, 2)
+        builder.adjust(2, 2, 2, 2, 2, 1)
+    elif category == "hentai":
+        btn_back = "⬅️ Back to Help" if lang == 'en' else ("⬅️ ヘルプ一覧" if lang == 'jp' else "⬅️ Назад в Справку")
+        btn_menu = "⚡ Quick Menu" if lang == 'en' else ("⚡ クイックメニュー" if lang == 'jp' else "⚡ Быстрое меню")
+        if lang == 'en':
+            builder.button(text="🔞 Hentai (/fap)", callback_data="menu_hent")
+            builder.button(text="🐱 Neko / Waifu", callback_data="menu_neko")
+            builder.button(text="🍭 Loli (/loli)", callback_data="menu_loli")
+        elif lang == 'jp':
+            builder.button(text="🔞 ヘンタイ (/fap)", callback_data="menu_hent")
+            builder.button(text="🐱 ネコ / 嫁", callback_data="menu_neko")
+            builder.button(text="🍭 ロリ (/loli)", callback_data="menu_loli")
+        else:
+            builder.button(text="🔞 Хентай (/fap)", callback_data="menu_hent")
+            builder.button(text="🐱 Нэко / Вайфу", callback_data="menu_neko")
+            builder.button(text="🍭 Лоли (/loli)", callback_data="menu_loli")
+        builder.button(text=btn_back, callback_data="help:main")
+        builder.button(text=btn_menu, callback_data="menu_main")
+        builder.adjust(3, 2)
     elif category == "economy":
         btn_back = "⬅️ Back to Help" if lang == 'en' else ("⬅️ ヘルプ一覧" if lang == 'jp' else "⬅️ Назад в Справку")
         btn_menu = "⚡ Quick Menu" if lang == 'en' else ("⚡ クイックメニュー" if lang == 'jp' else "⚡ Быстрое меню")
@@ -35737,14 +36246,56 @@ async def cmd_wordcloud(message: types.Message, board_id: str | None, stream: st
         await status_message.edit_text(f"Произошла ошибка при генерации облака слов: {e}", parse_mode=None)
 
 _INLINE_MEDIA_CMDS = {
-    "fap": ("Случайная аниме-картинка", "fap"),
-    "hent": ("Хентай-картинка", "hent"),
-    "hentai": ("Хентай-картинка", "hent"),
-    "loli": ("Лоли-картинка", "loli"),
-    "lolicon": ("Лоли-картинка", "loli"),
+    "fap": ("18+ Хентай-пикча", "fap"),
+    "hent": ("18+ Хентай-пикча", "hent"),
+    "hentai": ("18+ Хентай-пикча", "hentai"),
+    "hentay": ("18+ Хентай-пикча", "hent"),
+    "nsfw": ("18+ NSFW-пикча", "nsfw"),
+    "ecchi": ("Этти 18+", "ecchi"),
+    "ero": ("Эротика 18+", "ero"),
+    "lewd": ("18+ NSFW-пикча", "lewd"),
+    "neko": ("18+ Нэко-девочка", "neko"),
+    "hneko": ("18+ Нэко-девочка", "neko"),
+    "неко": ("18+ Нэко-девочка", "neko"),
+    "yuri": ("18+ Юри-арт", "yuri"),
+    "юри": ("18+ Юри-арт", "yuri"),
+    "ahegao": ("18+ Ахегао", "ahegao"),
+    "ахегао": ("18+ Ахегао", "ahegao"),
+    "oppai": ("18+ Оппай / Паидзури", "oppai"),
+    "оппай": ("18+ Оппай / Паидзури", "oppai"),
+    "boobs": ("18+ Оппай / Грудь", "oppai"),
+    "сиськи": ("18+ Оппай / Грудь", "oppai"),
+    "paizuri": ("18+ Паидзури", "paizuri"),
+    "ass": ("18+ Попки и чулки", "ass"),
+    "жопа": ("18+ Попки и чулки", "ass"),
+    "thigh": ("18+ Чулки и бёдра", "thigh"),
+    "чулки": ("18+ Чулки и бёдра", "thigh"),
+    "pantsu": ("18+ Панцу", "pantsu"),
+    "панцу": ("18+ Панцу", "pantsu"),
+    "maid": ("18+ Горничные", "maid"),
+    "горничная": ("18+ Горничные", "maid"),
+    "bikini": ("18+ Бикини / Бельё", "bikini"),
+    "бикини": ("18+ Бикини / Бельё", "bikini"),
+    "milf": ("18+ Милфы", "milf"),
+    "милфа": ("18+ Милфы", "milf"),
+    "trap": ("18+ Трапы / Фембои", "trap"),
+    "трап": ("18+ Трапы / Фембои", "trap"),
+    "femboy": ("18+ Фембои", "femboy"),
+    "фембой": ("18+ Фембои", "femboy"),
+    "succubus": ("18+ Суккубы", "succubus"),
+    "суккуб": ("18+ Суккубы", "succubus"),
     "gatari": ("Серия Monogatari", "gatari"),
     "monogatari": ("Серия Monogatari", "gatari"),
-    "nsfw": ("NSFW-картинка", "nsfw"),
+    "loli": ("Аниме-арт / Лоли", "loli"),
+    "lolicon": ("Аниме-арт / Лоли", "loli"),
+    "лоли": ("Аниме-арт / Лоли", "loli"),
+    "furry": ("Фурри-арт", "furry"),
+    "furri": ("Фурри-арт", "furry"),
+    "фурри": ("Фурри-арт", "furry"),
+    "waifu": ("Случайная аниме-вайфу", "waifu"),
+    "вайфу": ("Случайная аниме-вайфу", "waifu"),
+    "animepic": ("Случайный аниме-арт", "animepic"),
+    "анимепик": ("Случайный аниме-арт", "animepic"),
 }
 
 _INLINE_POPULAR_CMDS = [
@@ -35766,11 +36317,22 @@ _INLINE_POPULAR_CMDS = [
     ("search", "Поиск постов"),
     ("top", "Топ пользователей"),
     ("global_top", "Топ по всем доскам"),
-    ("fap", "Случайная аниме-картинка"),
-    ("hent", "Хентай-картинка"),
-    ("loli", "Лоли-картинка"),
+    ("fap", "18+ Хентай-пикча"),
+    ("hentai", "18+ Хентай-пикча"),
+    ("loli", "Аниме-арт / Лоли"),
+    ("neko", "18+ Нэко-девочка"),
+    ("yuri", "18+ Юри-арт"),
+    ("oppai", "18+ Оппай / Паидзури"),
+    ("ahegao", "18+ Ахегао"),
+    ("ass", "18+ Попки и чулки"),
+    ("maid", "18+ Горничные / Бикини"),
+    ("milf", "18+ Милфы"),
+    ("femboy", "18+ Фембои / Трапы"),
+    ("succubus", "18+ Суккубы"),
+    ("waifu", "Случайная аниме-вайфу"),
+    ("furry", "Фурри-арт"),
     ("gatari", "Серия Monogatari"),
-    ("nsfw", "NSFW-картинка"),
+    ("nsfw", "18+ NSFW-пикча"),
     ("random", "Случайное медиа с доски"),
     ("quote", "Случайная цитата"),
     ("dice", "Бросить кости"),

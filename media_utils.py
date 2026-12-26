@@ -23,11 +23,112 @@ _NO_VERIFY_SSL.check_hostname = False
 _NO_VERIFY_SSL.verify_mode = ssl.CERT_NONE
 
 
+import hashlib
+import weakref
+from urllib.parse import urlparse
+
+_ORIG_AIOHTTP_CLIENT_SESSION = aiohttp.ClientSession
+_DOWNLOAD_SESSIONS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+_BOT_DOWNLOAD_HEADERS = {
+    'User-Agent': 'DvachBot/2.0 (imageboard telegram bot; contact: admin@tgach.top)',
+    'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+    'Accept-Language': 'en-US,en;q=0.9',
+    'Accept-Encoding': 'gzip, deflate',
+}
+
+_BROWSER_DOWNLOAD_HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+    'Accept': 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
+    'Accept-Language': 'en-US,en;q=0.9',
+    'Accept-Encoding': 'gzip, deflate',
+    'Sec-Fetch-Dest': 'image',
+    'Sec-Fetch-Mode': 'no-cors',
+    'Sec-Fetch-Site': 'cross-site',
+}
+
+
+def _resolve_cdn_referer(domain: str, scheme: str) -> str:
+    domain_l = (domain or '').lower()
+    if 'gelbooru' in domain_l:
+        return 'https://gelbooru.com/'
+    if 'konachan.net' in domain_l:
+        return 'https://konachan.net/'
+    if 'konachan' in domain_l:
+        return 'https://konachan.com/'
+    if 'yande.re' in domain_l:
+        return 'https://yande.re/'
+    if 'danbooru' in domain_l or 'donmai.us' in domain_l:
+        return 'https://danbooru.donmai.us/'
+    if 'aibooru' in domain_l:
+        return 'https://aibooru.online/'
+    if 'safebooru' in domain_l:
+        return 'https://safebooru.org/'
+    if 'nekobot' in domain_l:
+        return 'https://nekobot.xyz/'
+    if 'nekos.best' in domain_l:
+        return 'https://nekos.best/'
+    if 'pic.re' in domain_l:
+        return 'https://pic.re/'
+    if 'e621' in domain_l or 'e926' in domain_l:
+        return 'https://e621.net/'
+    if '4cdn' in domain_l or '4chan' in domain_l:
+        return 'https://boards.4channel.org/'
+    return f'{scheme}://{domain}/'
+
+
+def _get_shared_download_session(timeout_config: aiohttp.ClientTimeout) -> tuple[aiohttp.ClientSession, bool]:
+    """Return a loop-aware keep-alive session unless ClientSession is monkeypatched (tests)."""
+    if aiohttp.ClientSession is not _ORIG_AIOHTTP_CLIENT_SESSION:
+        connector = aiohttp.TCPConnector(family=socket.AF_INET, ssl=_NO_VERIFY_SSL, force_close=True, enable_cleanup_closed=True)
+        return aiohttp.ClientSession(timeout=timeout_config, connector=connector, trust_env=False), True
+
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        connector = aiohttp.TCPConnector(family=socket.AF_INET, ssl=_NO_VERIFY_SSL, force_close=True, enable_cleanup_closed=True)
+        return aiohttp.ClientSession(timeout=timeout_config, connector=connector, trust_env=False), True
+
+    existing = _DOWNLOAD_SESSIONS.get(loop)
+    if existing is not None and not existing.closed:
+        return existing, False
+
+    connector = aiohttp.TCPConnector(
+        family=socket.AF_INET,
+        ssl=_NO_VERIFY_SSL,
+        limit=64,
+        limit_per_host=12,
+        ttl_dns_cache=300,
+        enable_cleanup_closed=True,
+    )
+    sess = aiohttp.ClientSession(connector=connector, connector_owner=True, trust_env=False)
+    _DOWNLOAD_SESSIONS[loop] = sess
+    try:
+        from common.task_manager import register_http_client
+        register_http_client(sess)
+    except Exception:
+        pass
+    if not getattr(loop, "_mu_dl_session_hooked", False):
+        setattr(loop, "_mu_dl_session_hooked", True)
+        orig_shutdown = loop.shutdown_asyncgens
+
+        async def _shutdown_with_dl_session():
+            cached = _DOWNLOAD_SESSIONS.pop(loop, None)
+            if cached is not None and not cached.closed:
+                try:
+                    await cached.close()
+                except Exception:
+                    pass
+                await asyncio.sleep(0.05)
+            await orig_shutdown()
+
+        loop.shutdown_asyncgens = _shutdown_with_dl_session
+    return sess, False
+
+
 async def _download_image_with_proxy(url: str, timeout: int=15, depth: int=0) -> tuple[bytes, int] | None:
     if depth > 3:
         return None
-    import hashlib
-    from urllib.parse import urlparse
     current_proxy = get_dynamic_proxy_url()
     timeout_config = aiohttp.ClientTimeout(total=timeout, connect=5, sock_connect=5, sock_read=timeout)
     parsed_url = urlparse(url)
@@ -35,79 +136,87 @@ async def _download_image_with_proxy(url: str, timeout: int=15, depth: int=0) ->
     scheme = parsed_url.scheme
     _, url_ext = os.path.splitext(parsed_url.path)
     url_log = f"host={domain or 'unknown'} ext={url_ext.lower()[:12] or 'none'} sha12={hashlib.sha256(url.encode('utf-8', 'ignore')).hexdigest()[:12]}"
-    headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36', 'Accept': 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8', 'Accept-Language': 'en-US,en;q=0.9', 'Accept-Encoding': 'gzip, deflate, br', 'Connection': 'keep-alive', 'Sec-Fetch-Dest': 'image', 'Sec-Fetch-Mode': 'no-cors', 'Sec-Fetch-Site': 'cross-site', 'Pragma': 'no-cache', 'Cache-Control': 'no-cache'}
-    if 'gelbooru' in domain:
-        headers['Referer'] = 'https://gelbooru.com/'
-    elif 'konachan' in domain:
-        headers['Referer'] = 'https://konachan.com/'
-    elif 'yande.re' in domain:
-        headers['Referer'] = 'https://yande.re/'
-    elif 'danbooru' in domain:
-        headers['Referer'] = 'https://danbooru.donmai.us/'
-    elif 'aibooru' in domain:
-        headers['Referer'] = 'https://aibooru.online/'
-    elif 'safebooru' in domain:
-        headers['Referer'] = 'https://safebooru.org/'
-    elif 'nekobot' in domain:
-        headers['Referer'] = 'https://nekobot.xyz/'
-    elif '4cdn' in domain or '4chan' in domain:
-        headers['Referer'] = 'https://boards.4channel.org/'
-    elif 'pic.re' in domain:
-        headers['Referer'] = 'https://pic.re/'
-    else:
-        headers['Referer'] = f'{scheme}://{domain}/'
+    referer = _resolve_cdn_referer(domain, scheme)
+    use_browser_profile = False
+
+    def _is_html_payload(content_type: str, data: bytes) -> bool:
+        if any(bad in content_type for bad in ('text/html', 'application/json', 'text/plain', 'application/xml', 'text/xml', 'image/svg+xml')):
+            return True
+        head = data.lstrip()[:250].lower()
+        if head.startswith(b'<') and any(tag in head for tag in (b'<html', b'<!doctype', b'<?xml', b'<svg', b'<head')):
+            return True
+        return False
+
     for attempt in range(2):
-        connector = aiohttp.TCPConnector(family=socket.AF_INET, ssl=_NO_VERIFY_SSL, force_close=True, enable_cleanup_closed=True)
+        req_headers = dict(_BROWSER_DOWNLOAD_HEADERS if use_browser_profile else _BOT_DOWNLOAD_HEADERS)
+        req_headers['Referer'] = referer
+        session, owns_session = _get_shared_download_session(timeout_config)
         try:
-            async with aiohttp.ClientSession(timeout=timeout_config, headers=headers, connector=connector, trust_env=False) as session:
+            async def _fetch_with(sess: aiohttp.ClientSession):
                 try:
-                    async with session.get(url, allow_redirects=True, proxy=current_proxy) as response:
+                    async with sess.get(url, headers=req_headers, timeout=timeout_config, allow_redirects=True, proxy=current_proxy) as response:
                         if response.status == 200:
                             content_type = response.headers.get('Content-Type', '').lower()
                             data = await response.read()
-                            if 'text/html' in content_type or (len(data) > 0 and data.strip().startswith(b'<') and (b'<html' in data[:500].lower())):
-                                try:
-                                    error_text = data[:300].decode('utf-8', errors='ignore').replace('\n', ' ')
-                                except Exception:
-                                    error_text = 'Binary/Unknown'
+                            if _is_html_payload(content_type, data):
+                                error_text = data[:300].decode('utf-8', errors='ignore').replace('\n', ' ')
                                 print(f'⚠️ [DEBUG_DL] Ссылка вернула HTML заглушку. Содержимое: {error_text}')
-                                return None
+                                return 'html_stub', None
                             if len(data) > 49.5 * 1024 * 1024:
                                 logger.debug(f'⚠️ [DEBUG_DL] Файл слишком велик ({len(data)} байт). Пропуск.')
-                                return None
+                                return 'too_big', None
                             if len(data) > 0:
                                 logger.debug(f'✅ [DEBUG_DL] Скачано {len(data)} байт.')
-                                return (data, len(data))
-                        elif response.status in (400, 403, 404, 410):
+                                return 'ok', (data, len(data))
+                        elif response.status in (403, 406):
+                            logger.debug(f'⚠️ [DEBUG_DL] Статус {response.status} для {url_log}.')
+                            return 'forbidden', None
+                        elif response.status in (400, 404, 410):
                             logger.debug(f'⚠️ [DEBUG_DL] Перманентный статус ответа: {response.status} для {url_log}. Пропуск.')
-                            return None
+                            return 'perm_error', None
                         else:
                             logger.debug(f'⚠️ [DEBUG_DL] Статус ответа: {response.status} для {url_log}')
-                except (aiohttp.ClientConnectorError, asyncio.TimeoutError, OSError) as e:
+                except (aiohttp.ClientConnectorError, aiohttp.ServerDisconnectedError, aiohttp.ClientPayloadError, asyncio.TimeoutError, OSError) as e:
                     if current_proxy:
                         logger.debug(f'⚠️ [DEBUG_DL] Сбой прокси ({e}). Пробую DIRECT...')
                         try:
-                            async with session.get(url, allow_redirects=True, proxy=None) as response:
+                            async with sess.get(url, headers=req_headers, timeout=timeout_config, allow_redirects=True, proxy=None) as response:
                                 if response.status == 200:
                                     content_type = response.headers.get('Content-Type', '').lower()
                                     data = await response.read()
-                                    if 'text/html' in content_type or (len(data) > 0 and data.strip().startswith(b'<') and (b'<html' in data[:500].lower())):
-                                        return None
-                                    if len(data) > 49.5 * 1024 * 1024:
-                                        return None
+                                    if _is_html_payload(content_type, data) or len(data) > 49.5 * 1024 * 1024:
+                                        return 'perm_error', None
                                     if len(data) > 0:
                                         logger.debug('✅ [DEBUG_DL] Успех через DIRECT.')
-                                        return (data, len(data))
+                                        return 'ok', (data, len(data))
                         except Exception as direct_err:
                             logger.debug(f'⚠️ [DEBUG_DL] DIRECT fallback failed: {direct_err}')
                     raise e
+                return 'retry', None
+
+            if owns_session:
+                async with session:
+                    outcome, payload = await _fetch_with(session)
+            else:
+                outcome, payload = await _fetch_with(session)
+
+            if outcome == 'ok':
+                return payload
+            if outcome in ('html_stub', 'too_big', 'perm_error'):
+                return None
+            if outcome == 'forbidden':
+                if not use_browser_profile and attempt == 0:
+                    use_browser_profile = True
+                    continue
+                return None
         except asyncio.TimeoutError:
             if attempt == 0:
-                await asyncio.sleep(1)
+                await asyncio.sleep(0.3)
                 continue
-            else:
-                logger.debug('⛔ [DEBUG_DL] Таймаут соединения.')
+            logger.debug('⛔ [DEBUG_DL] Таймаут соединения.')
         except Exception as e:
+            if attempt == 0 and isinstance(e, (aiohttp.ServerDisconnectedError, aiohttp.ClientPayloadError, aiohttp.ClientConnectionError)):
+                continue
             logger.debug(f'⛔ [DEBUG_DL] Исключение: {type(e).__name__}: {e}')
             break
     return None
@@ -129,6 +238,79 @@ def extract_msg_media_file_id(msg):
         thumb = getattr(msg.document, 'thumbnail', None) or getattr(msg.document, 'thumb', None)
         return thumb.file_id if thumb else msg.document.file_id
     return None
+
+async def prepare_gif_for_media_group(gif_bytes: bytes) -> tuple[bytes, str, str]:
+    """Convert animated GIF bytes to Telegram-album-compatible H.264 MP4 via ffmpeg,
+    or extract crisp JPEG first frame if ffmpeg is unavailable/fails.
+    Returns (bytes, media_type, ext).
+    """
+    import shutil
+    import tempfile
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin and gif_bytes:
+        src_path = ""
+        dst_path = ""
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".gif", delete=False) as tf_in:
+                tf_in.write(gif_bytes)
+                src_path = tf_in.name
+            dst_path = src_path[:-4] + ".mp4"
+            proc = await asyncio.create_subprocess_exec(
+                ffmpeg_bin,
+                "-y",
+                "-i",
+                src_path,
+                "-movflags",
+                "+faststart",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "24",
+                "-vf",
+                "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                "-an",
+                dst_path,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.wait_for(proc.communicate(), timeout=6.0)
+            if proc.returncode == 0 and os.path.exists(dst_path):
+                with open(dst_path, "rb") as f_out:
+                    mp4_bytes = f_out.read()
+                if len(mp4_bytes) > 512 and len(mp4_bytes) <= 49.5 * 1024 * 1024:
+                    return mp4_bytes, "video", "mp4"
+        except Exception:
+            pass
+        finally:
+            for tmp_p in (src_path, dst_path):
+                if tmp_p and os.path.exists(tmp_p):
+                    try:
+                        os.unlink(tmp_p)
+                    except OSError:
+                        pass
+
+    def _extract_frame_jpg(raw: bytes) -> bytes | None:
+        try:
+            with Image.open(io.BytesIO(raw)) as im:
+                im.seek(0)
+                rgb = im.convert("RGB")
+                buf = io.BytesIO()
+                rgb.save(buf, format="JPEG", quality=92)
+                return buf.getvalue()
+        except Exception:
+            return None
+
+    loop = asyncio.get_running_loop()
+    jpg_bytes = await loop.run_in_executor(None, _extract_frame_jpg, gif_bytes)
+    if jpg_bytes:
+        return jpg_bytes, "photo", "jpg"
+    return gif_bytes, "animation", "gif"
+
 
 def _resize_image_if_needed(image_bytes: bytes) -> bytes:
     """
@@ -160,7 +342,7 @@ def _resize_image_if_needed(image_bytes: bytes) -> bytes:
                 or height / width > MAX_ASPECT_RATIO
             )
             if not needs_resize_dims and input_size <= MAX_FILE_SIZE_BYTES:
-                if format_original == 'PNG' and input_size > 2.5 * 1024 * 1024:
+                if (format_original == 'PNG' and input_size > 2.5 * 1024 * 1024) or format_original == 'WEBP':
                     pass
                 else:
                     return image_bytes

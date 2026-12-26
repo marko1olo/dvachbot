@@ -212,8 +212,44 @@ async def market_event_generator():
                 if activity < 60:
                     continue
 
-                msg_text = f"📉 <b>ТОРГОВАЯ СВОДКА ЧЕРНОГО РЫНКА (/shop)</b> 📈\n\n{event_text}\n\n<i>Цены на снаряжение и услуги обновлены.</i>"
-                content = {'type': 'text', 'text': msg_text, 'is_system_message': True, 'archive_allowed': True}
+                msg_text = (
+                    f"📉 <b>ТОРГОВАЯ СВОДКА ЧЕРНОГО РЫНКА (/shop)</b> 📈\n\n"
+                    f"{event_text}\n\n"
+                    f"<i>Коэффициенты цен и дефицит обновлены на следующие 24 часа.</i>"
+                )
+                fname, fid, img_bytes = "", None, None
+                media_type = 'text'
+                market_kb = None
+                try:
+                    from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+                    market_kb = InlineKeyboardMarkup(inline_keyboard=[[
+                        InlineKeyboardButton(text="🛒 Магазин (/shop)", callback_data="prof_shop"),
+                        InlineKeyboardButton(text="🏴‍☠️ Даркнет & Гайд", callback_data="help:darknet"),
+                    ]])
+                except Exception:
+                    market_kb = None
+                try:
+                    from banner_manager import get_banner_delivery_payload_async, is_video_banner
+                    from shared_state import GLOBAL_BOTS
+                    b_bot = (GLOBAL_BOTS.get(board_id) if GLOBAL_BOTS else None) or (GLOBAL_BOTS.get('b') if GLOBAL_BOTS else None)
+                    raw_bid = getattr(b_bot, "id", None)
+                    b_bot_id = raw_bid if isinstance(raw_bid, int) and not isinstance(raw_bid, bool) else None
+                    fname, fid, img_bytes = await get_banner_delivery_payload_async(category="market", bot_id=b_bot_id)
+                    if fid or img_bytes:
+                        media_type = 'video' if is_video_banner(fname) else 'photo'
+                except Exception:
+                    fname, fid, img_bytes, media_type = "", None, None, 'text'
+                is_media = media_type in ('photo', 'video')
+                content = {
+                    'type': media_type,
+                    'file_id': fid if is_media else None,
+                    'image_bytes': img_bytes if is_media else None,
+                    'banner_filename': fname if is_media else None,
+                    'caption': msg_text if is_media else None,
+                    'text': msg_text,
+                    'is_system_message': True,
+                    'archive_allowed': True
+                }
                 try:
                     post_num = await create_post(
                         author_id=-1,
@@ -238,7 +274,7 @@ async def market_event_generator():
                             'content': content,
                             'timestamp': time.time()
                         }
-                    await enqueue_board_message(board_id, {
+                    enqueue_data = {
                         'recipients': recipients or set(),
                         'board_id': board_id,
                         'post_num': post_num,
@@ -247,7 +283,10 @@ async def market_event_generator():
                         'content': content,
                         'reply_to': None,
                         'is_op': False
-                    })
+                    }
+                    if market_kb is not None:
+                        enqueue_data['keyboard'] = market_kb
+                    await enqueue_board_message(board_id, enqueue_data)
 
             runtime_logger.info(f"Market event generated: {event_text}")
 
