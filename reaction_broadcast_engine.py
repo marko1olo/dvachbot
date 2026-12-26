@@ -34,8 +34,8 @@ logger = logging.getLogger("reaction_broadcast")
 PROJECT_ROOT = Path(__file__).resolve().parent
 STATE_FILE = PROJECT_ROOT / "data" / "reaction_broadcast_state.json"
 
-# Default scheduler interval: 12 hours (43200 seconds)
-DEFAULT_BROADCAST_INTERVAL_SECONDS = 43200
+# Default scheduler interval: 48 hours (172800 seconds)
+DEFAULT_BROADCAST_INTERVAL_SECONDS = 172800
 PACING_DELAY_BETWEEN_USERS = 0.05  # Safe rate limit pacing (20 msgs/sec max)
 
 # 32 unique, cynical, toxic, board-authentic motivational texts
@@ -446,7 +446,8 @@ async def send_single_reaction_motivation(
                 caption=text,
                 reply_markup=kb,
                 category=category,
-                parse_mode="HTML"
+                parse_mode="HTML",
+                disable_notification=True,
             )
             if msg:
                 return "delivered"
@@ -598,7 +599,7 @@ async def reaction_motivation_broadcast_loop(
 ):
     """
     Background daemon loop that periodically triggers the motivational broadcast
-    every 12 hours (43200 seconds). Survives restarts by reading last timestamp from state file.
+    every 48 hours (172800 seconds). Survives restarts by reading last timestamp from state file.
     
     bot_provider can be an aiogram.Bot instance or a callable returning an aiogram.Bot.
     """

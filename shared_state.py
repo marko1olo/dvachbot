@@ -22,7 +22,19 @@ RE_MULTI_REPLY_LOCAL = re.compile(r'(?:>>|&gt;&gt;)(\d+)')
 from common.board_config import BOARD_CONFIG
 import time
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+
+def adjust_delay_for_msk_night(delay_sec: float, now_ts: float | None = None) -> float:
+    """Pushes a background timer wakeup past MSK quiet hours (00:00-08:59 UTC+3)."""
+    ts = time.time() if now_ts is None else float(now_ts)
+    wake_msk = datetime.fromtimestamp(ts + delay_sec, tz=timezone.utc) + timedelta(hours=3)
+    if 0 <= wake_msk.hour < 9:
+        morning_msk = wake_msk.replace(hour=9, minute=0, second=0, microsecond=0)
+        extra = (morning_msk - wake_msk).total_seconds()
+        if extra > 0:
+            return delay_sec + extra
+    return delay_sec
+
 
 def normalize_storage_timestamp(val) -> float:
     if val is None:
@@ -64,7 +76,7 @@ MAT_WORDS = ["сука", "блядь", "пиздец", "ебать", "нах", "
 
 BEST_CHANNEL_ID = int(os.getenv("BEST_CHANNEL_ID", -1002827087363))
 LIKES_THRESHOLD = 4
-AUTHOR_NOTIFY_LIMIT_PER_MINUTE = 4
+AUTHOR_NOTIFY_LIMIT_PER_MINUTE = 2
 ENABLE_MULTILANG = False
 QUICK_QUOTE_POST_DISTANCE = 300
 PRIORITY_DELIVERY_ENABLED = BOT_PRIORITY_DELIVERY

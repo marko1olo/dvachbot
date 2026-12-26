@@ -137,6 +137,7 @@ def build_showcase_content(
             "caption": caption,
             "is_nsfw": True,
             "is_system_message": True,
+            "is_sage": True,
             "no_roast": True,
             "archive_allowed": True,
         }
@@ -156,6 +157,7 @@ def build_showcase_content(
         "caption": caption,
         "is_nsfw": True,
         "is_system_message": True,
+        "is_sage": True,
         "no_roast": True,
         "archive_allowed": True,
     }
@@ -246,6 +248,7 @@ async def _publish_announcement_post(bot: Any, board_id: str, recipients: set[in
         "caption": text if is_media else None,
         "text": text,
         "is_system_message": True,
+        "is_sage": True,
         "no_roast": True,
         "archive_allowed": True,
     }

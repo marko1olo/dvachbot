@@ -831,6 +831,7 @@ async def execute_daily_airdrop(db, bots: dict) -> dict:
             "caption": announcement_text if is_media else None,
             "text": announcement_text,
             "is_system_message": True,
+            "is_sage": True,
             "archive_allowed": True,
         }
         airdrop_kb = None

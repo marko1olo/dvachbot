@@ -934,11 +934,16 @@ def _pick_active_media_group_key(base_key: str) -> str:
     return key
 
 
+_REACTION_DM_PAIR_COOLDOWN: dict[tuple[int, int, int], float] = {}
+_REACTION_DM_PAIR_COOLDOWN_SEC: float = 300.0
+
+
 async def send_author_reaction_notification(
     author_id: int,
     notify_text: str,
     reply_to_message_id: Optional[int] = None,
-    bot_instance: Optional[Bot] = None
+    bot_instance: Optional[Bot] = None,
+    disable_notification: bool = True,
 ) -> bool:
     """
     Sends a reaction notification to the post author.
@@ -959,11 +964,11 @@ async def send_author_reaction_notification(
             is_upload_fn = getattr(global_bot_pool, "is_upload_only_bot", None)
             main_bot = global_bot_pool.get_main_bot()
             if main_bot and main_bot not in bots_to_try:
-                if not (callable(is_upload_fn) and is_upload_fn(main_bot)):
+                if not (callable(is_upload_fn) and is_upload_fn(main_bot) is True):
                     bots_to_try.append(main_bot)
             for b in getattr(global_bot_pool, "all_bots", []):
                 if b and b not in bots_to_try:
-                    if callable(is_upload_fn) and is_upload_fn(b):
+                    if callable(is_upload_fn) and is_upload_fn(b) is True:
                         continue
                     bots_to_try.append(b)
     except Exception as e:
@@ -975,7 +980,7 @@ async def send_author_reaction_notification(
         _is_upload_fn = getattr(_gbp, "is_upload_only_bot", None) if _gbp else None
         for b in getattr(main_mod, "GLOBAL_BOTS", {}).values():
             if b and b not in bots_to_try:
-                if callable(_is_upload_fn) and _is_upload_fn(b):
+                if callable(_is_upload_fn) and _is_upload_fn(b) is True:
                     continue
                 bots_to_try.append(b)
     except Exception as e:
@@ -989,7 +994,8 @@ async def send_author_reaction_notification(
                     author_id,
                     notify_text,
                     reply_to_message_id=reply_to_message_id,
-                    parse_mode="HTML"
+                    parse_mode="HTML",
+                    disable_notification=disable_notification,
                 )
                 logger.info(f"✅ [REACTION_NOTIFY] Sent reply DM to author {author_id} (reply_to={reply_to_message_id})")
                 return True
@@ -1001,7 +1007,8 @@ async def send_author_reaction_notification(
                             author_id,
                             notify_text,
                             reply_to_message_id=reply_to_message_id,
-                            parse_mode="HTML"
+                            parse_mode="HTML",
+                            disable_notification=disable_notification,
                         )
                         logger.info(f"✅ [REACTION_NOTIFY] Sent reply DM after RetryAfter to author {author_id}")
                         return True
@@ -1019,7 +1026,8 @@ async def send_author_reaction_notification(
             await current_bot.send_message(
                 author_id,
                 notify_text,
-                parse_mode="HTML"
+                parse_mode="HTML",
+                disable_notification=disable_notification,
             )
             logger.info(f"✅ [REACTION_NOTIFY] Sent plain DM to author {author_id}")
             return True
@@ -1030,7 +1038,8 @@ async def send_author_reaction_notification(
                     await current_bot.send_message(
                         author_id,
                         notify_text,
-                        parse_mode="HTML"
+                        parse_mode="HTML",
+                        disable_notification=disable_notification,
                     )
                     logger.info(f"✅ [REACTION_NOTIFY] Sent plain DM after RetryAfter to author {author_id}")
                     return True
@@ -1493,7 +1502,18 @@ async def handle_message_reaction(
                         a_timestamps.pop(0)
                     else:
                         a_timestamps.popleft()
-                if len(a_timestamps) < AUTHOR_NOTIFY_LIMIT_PER_MINUTE:
+                pair_key = (author_id, post_num, user_id)
+                last_pair_ts = _REACTION_DM_PAIR_COOLDOWN.get(pair_key, 0.0)
+                if (
+                    now_n - last_pair_ts >= _REACTION_DM_PAIR_COOLDOWN_SEC
+                    and len(a_timestamps) < AUTHOR_NOTIFY_LIMIT_PER_MINUTE
+                ):
+                    _REACTION_DM_PAIR_COOLDOWN[pair_key] = now_n
+                    if len(_REACTION_DM_PAIR_COOLDOWN) > 5000:
+                        cutoff_pair = now_n - _REACTION_DM_PAIR_COOLDOWN_SEC
+                        for pk, pts in list(_REACTION_DM_PAIR_COOLDOWN.items()):
+                            if pts < cutoff_pair:
+                                _REACTION_DM_PAIR_COOLDOWN.pop(pk, None)
                     a_timestamps.append(now_n)
                     author_id_for_notify = author_id
                     lang = 'en' if board_id == 'int' else 'ru'

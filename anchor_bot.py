@@ -1262,6 +1262,7 @@ async def fire_anchor_post(
             'persona_id': spec.persona_id,
             'persona_title': spec.title,
             'is_system_message': True,
+            'is_sage': True,
             'is_anchor': True,
             'is_ai_roast': True,
             'is_ai': True,

@@ -171,10 +171,11 @@ async def _send_media_group_resilient(
     Никогда не поднимает исключение наружу — один упавший получатель не должен
     ронять всю недельную публикацию.
     """
+    extra_kwargs = {"disable_notification": True} if context.startswith(("broadcast", "archive")) else {}
     for attempt in range(1, attempts + 1):
         try:
             return await asyncio.wait_for(
-                bot.send_media_group(chat_id=chat_id, media=media),
+                bot.send_media_group(chat_id=chat_id, media=media, **extra_kwargs),
                 timeout=BROADCAST_SEND_TIMEOUT,
             )
         except TelegramRetryAfter as e:

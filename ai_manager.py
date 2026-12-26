@@ -49,6 +49,7 @@ from common.cyberchad_coordinator import (
     record_spontaneous_fired,
     can_fire_voice_roast,
     record_voice_roast_fired,
+    try_reserve_voice_roast,
     check_specificity_gate,
     trim_sniper_voice_text,
     is_mimicry_uid,
@@ -884,7 +885,7 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
         if not has_cyberchad_amulet and is_user_on_roast_cooldown(author_id):
             logger.info(f"⏳ [Voice Roast] Пользователь {author_id} на кулдауне роастов (>={int(_USER_ROAST_COOLDOWN_SEC)}с) — пропуск до Gemini/TTS")
             return
-        if not can_fire_voice_roast(board_id):
+        if not try_reserve_voice_roast(board_id):
             logger.info(f"⏳ [Voice Roast] Доска /{board_id}/ достигла лимита голосовых роастов — пропуск до Gemini/TTS")
             return
 
@@ -1350,6 +1351,7 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
                         'type': 'text',
                         'text': formatted_response,
                         'is_system_message': True,
+                        'is_sage': True,
                         'archive_allowed': True,
                         'persona_id': 'cyberchad',
                         'is_ai_roast': True,
@@ -1379,6 +1381,7 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
                         'caption': caption_board,
                         'text': roast,
                         'roast_text': roast,
+                        'is_sage': True,
                         'persona_id': 'cyberchad',
                         'is_ai_roast': True,
                         'is_ai': True,
@@ -1393,9 +1396,6 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
                 _voice_roast_sent = True
             except Exception as voice_pub_err:
                 logger.warning(f"⚠️ Ошибка рассылки голосового роаста ГС на доску: {voice_pub_err}")
-
-        if _voice_roast_sent:
-            record_voice_roast_fired(board_id)
     except Exception as e:
         logger.error(f"❌ Ошибка в transcribe_and_roast_voice_note: {e}", exc_info=True)
     finally:
@@ -2994,6 +2994,7 @@ async def handle_music_roast_batch(
                         'text': formatted_response,
                         'persona_id': 'cyberchad',
                         'is_system_message': True,
+                        'is_sage': True,
                         'archive_allowed': True,
                         'is_ai_roast': True,
                         'is_ai': True,
@@ -3020,6 +3021,7 @@ async def handle_music_roast_batch(
                         'voice_bytes': voice_bytes,
                         'caption': f"{_music_cap_base} (>>{post_num})" if (_music_cap_base and post_num) else _music_cap_base,
                         'roast_text': voice_summary,
+                        'is_sage': True,
                         'persona_id': 'cyberchad',
                         'is_ai_roast': True,
                         'is_ai': True,
@@ -5442,6 +5444,7 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
                         'is_ai_roast': True,
                         'is_ai': True,
                         'is_cyberchad': True,
+                        'is_sage': bool(is_uninvited),
                         'reply_to': target_post_ref
                     },
                     reply_to_post=target_post_ref,
@@ -6084,6 +6087,7 @@ async def schedule_persona_reply(bot, board_id: str, target_post_num: int, conte
                 'is_ai_roast': True,
                 'is_ai': True,
                 'is_cyberchad': True,
+                'is_sage': bool(is_uninvited),
                 'reply_to': target_post_num if target_post_num else None
             }
 

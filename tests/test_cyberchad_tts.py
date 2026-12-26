@@ -27,11 +27,14 @@ import common.tts_engine as tts_engine
 
 @pytest.fixture(autouse=True)
 def reset_tts_state():
+    from common.cyberchad_coordinator import clear_coordinator_state
     tts_engine._edge_tts_cooldown_until = 0.0
     clear_tts_cache()
+    clear_coordinator_state()
     yield
     tts_engine._edge_tts_cooldown_until = 0.0
     clear_tts_cache()
+    clear_coordinator_state()
 
 
 class TestCyberchadPresets:

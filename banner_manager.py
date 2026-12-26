@@ -935,13 +935,15 @@ async def send_banner_message(
     banner_name: Optional[str] = None,
     parse_mode: str = "HTML",
     strict: bool = False,
-    reply_to_message_id: Optional[int] = None
+    reply_to_message_id: Optional[int] = None,
+    disable_notification: bool = False,
 ) -> Optional[types.Message]:
     """
     Sends a photo or video message with banner, caching the file_id automatically per bot.
     Falls back to text message if media sending fails, and plain text if HTML parsing fails.
     """
     bot_id = getattr(bot, "id", None)
+    notif_kw = {"disable_notification": True} if disable_notification else {}
     fname, media_payload = get_banner_file(
         category=category,
         banner_name=banner_name,
@@ -953,7 +955,7 @@ async def send_banner_message(
     # Telegram photo and video captions are limited to 1024 characters.
     # If no media available, send as text.
     if not media_payload:
-        return await _send_text_with_fallback(bot, chat_id, caption, reply_markup, parse_mode, reply_to_message_id=reply_to_message_id)
+        return await _send_text_with_fallback(bot, chat_id, caption, reply_markup, parse_mode, reply_to_message_id=reply_to_message_id, disable_notification=disable_notification)
 
     is_vid = is_video_banner(fname)
 
@@ -982,9 +984,9 @@ async def send_banner_message(
         media_msg = None
         try:
             if is_vid:
-                media_msg = await bot.send_video(chat_id=chat_id, video=media_payload, supports_streaming=True)
+                media_msg = await bot.send_video(chat_id=chat_id, video=media_payload, supports_streaming=True, **notif_kw)
             else:
-                media_msg = await bot.send_photo(chat_id=chat_id, photo=media_payload)
+                media_msg = await bot.send_photo(chat_id=chat_id, photo=media_payload, **notif_kw)
             fid = _extract_media_file_id(media_msg)
             if fid and fname:
                 _CACHE_BY_FILENAME[fname] = fid
@@ -1012,9 +1014,9 @@ async def send_banner_message(
             if local_path.exists() and not isinstance(media_payload, FSInputFile):
                 try:
                     if is_vid:
-                        media_msg = await bot.send_video(chat_id=chat_id, video=FSInputFile(str(local_path)), supports_streaming=True)
+                        media_msg = await bot.send_video(chat_id=chat_id, video=FSInputFile(str(local_path)), supports_streaming=True, **notif_kw)
                     else:
-                        media_msg = await bot.send_photo(chat_id=chat_id, photo=_get_safe_fs_input_file(local_path))
+                        media_msg = await bot.send_photo(chat_id=chat_id, photo=_get_safe_fs_input_file(local_path), **notif_kw)
                     fid = _extract_media_file_id(media_msg)
                     if fid and bot_id:
                         _BANNER_CACHE[f"{bot_id}:{fname}"] = fid
@@ -1031,7 +1033,8 @@ async def send_banner_message(
                     text=caption,
                     reply_markup=reply_markup,
                     parse_mode=parse_mode,
-                    reply_to_message_id=media_msg.message_id
+                    reply_to_message_id=media_msg.message_id,
+                    disable_notification=disable_notification,
                 )
             except Exception as e_reply:
                 logger.warning(f"[banner_manager] Reply to media failed: {e_reply}, retrying without reply_to")
@@ -1041,14 +1044,15 @@ async def send_banner_message(
                         chat_id=chat_id,
                         text=caption,
                         reply_markup=reply_markup,
-                        parse_mode=parse_mode
+                        parse_mode=parse_mode,
+                        disable_notification=disable_notification,
                     )
                 except Exception as e_plain:
                     logger.error(f"[banner_manager] Failed to send text after media: {e_plain}")
                     return media_msg
         else:
             # Media failed completely, deliver pure text message with keyboard intact
-            return await _send_text_with_fallback(bot, chat_id, caption, reply_markup, parse_mode, reply_to_message_id=reply_to_message_id)
+            return await _send_text_with_fallback(bot, chat_id, caption, reply_markup, parse_mode, reply_to_message_id=reply_to_message_id, disable_notification=disable_notification)
 
     try:
         if is_vid:
@@ -1059,7 +1063,8 @@ async def send_banner_message(
                 reply_markup=reply_markup,
                 parse_mode=parse_mode,
                 supports_streaming=True,
-                reply_to_message_id=reply_to_message_id
+                reply_to_message_id=reply_to_message_id,
+                **notif_kw,
             )
         else:
             msg = await bot.send_photo(
@@ -1068,7 +1073,8 @@ async def send_banner_message(
                 caption=caption,
                 reply_markup=reply_markup,
                 parse_mode=parse_mode,
-                reply_to_message_id=reply_to_message_id
+                reply_to_message_id=reply_to_message_id,
+                **notif_kw,
             )
 
         fid = _extract_media_file_id(msg)
@@ -1102,7 +1108,7 @@ async def send_banner_message(
                         _BANNER_CACHE.pop(k, None)
                 _CACHE_BY_FILENAME.pop(fname, None)
                 save_cache(force=True)
-            return await _send_text_with_fallback(bot, chat_id, caption, reply_markup, parse_mode, reply_to_message_id=reply_to_message_id)
+            return await _send_text_with_fallback(bot, chat_id, caption, reply_markup, parse_mode, reply_to_message_id=reply_to_message_id, disable_notification=disable_notification)
 
         # 1. If Telegram failed due to unclosed HTML tag in caption, retry with plain text caption
         if "can't parse entities" in err_text and parse_mode:
@@ -1117,7 +1123,8 @@ async def send_banner_message(
                         reply_markup=reply_markup,
                         parse_mode=None,
                         supports_streaming=True,
-                        reply_to_message_id=reply_to_message_id
+                        reply_to_message_id=reply_to_message_id,
+                        **notif_kw,
                     )
                 else:
                     msg = await bot.send_photo(
@@ -1126,7 +1133,8 @@ async def send_banner_message(
                         caption=plain_cap,
                         reply_markup=reply_markup,
                         parse_mode=None,
-                        reply_to_message_id=reply_to_message_id
+                        reply_to_message_id=reply_to_message_id,
+                        **notif_kw,
                     )
                 return msg
             except TelegramRetryAfter:
@@ -1163,7 +1171,8 @@ async def send_banner_message(
                             reply_markup=reply_markup,
                             parse_mode=parse_mode,
                             supports_streaming=True,
-                            reply_to_message_id=reply_to_message_id
+                            reply_to_message_id=reply_to_message_id,
+                            **notif_kw,
                         )
                     else:
                         msg = await bot.send_photo(
@@ -1172,7 +1181,8 @@ async def send_banner_message(
                             caption=caption,
                             reply_markup=reply_markup,
                             parse_mode=parse_mode,
-                            reply_to_message_id=reply_to_message_id
+                            reply_to_message_id=reply_to_message_id,
+                            **notif_kw,
                         )
                     fid = _extract_media_file_id(msg)
                     if fid and fname:
@@ -1187,7 +1197,7 @@ async def send_banner_message(
                     logger.warning(f"[banner_manager] Local media retry also failed for {fname}: {retry_e}")
 
         logger.warning(f"[banner_manager] send_media failed for {fname}, falling back to text: {e}")
-        return await _send_text_with_fallback(bot, chat_id, caption, reply_markup, parse_mode, reply_to_message_id=reply_to_message_id)
+        return await _send_text_with_fallback(bot, chat_id, caption, reply_markup, parse_mode, reply_to_message_id=reply_to_message_id, disable_notification=disable_notification)
 
 
 async def _send_text_with_fallback(
@@ -1196,11 +1206,13 @@ async def _send_text_with_fallback(
     text: str,
     reply_markup: Optional[types.InlineKeyboardMarkup] = None,
     parse_mode: Optional[str] = "HTML",
-    reply_to_message_id: Optional[int] = None
+    reply_to_message_id: Optional[int] = None,
+    disable_notification: bool = False,
 ) -> Optional[types.Message]:
     # Telegram hard limit is 4096 chars. Truncate safely so reply_markup is never lost.
     if len(text) > 4000:
         text = text[:3900] + "\n\n<i>[Сообщение сокращено из-за лимита длины]</i>"
+    notif_kw = {"disable_notification": True} if disable_notification else {}
 
     try:
         return await bot.send_message(
@@ -1209,7 +1221,8 @@ async def _send_text_with_fallback(
             reply_markup=reply_markup,
             parse_mode=parse_mode,
             reply_to_message_id=reply_to_message_id,
-            disable_web_page_preview=True
+            disable_web_page_preview=True,
+            **notif_kw,
         )
     except TelegramRetryAfter:
         raise
@@ -1230,7 +1243,8 @@ async def _send_text_with_fallback(
                     reply_markup=reply_markup,
                     parse_mode=parse_mode,
                     reply_to_message_id=None,
-                    disable_web_page_preview=True
+                    disable_web_page_preview=True,
+                    **notif_kw,
                 )
             except TelegramRetryAfter:
                 raise
@@ -1248,7 +1262,8 @@ async def _send_text_with_fallback(
                     reply_markup=reply_markup,
                     parse_mode=None,
                     reply_to_message_id=reply_to_message_id,
-                    disable_web_page_preview=True
+                    disable_web_page_preview=True,
+                    **notif_kw,
                 )
             except TelegramRetryAfter:
                 raise
@@ -1263,7 +1278,8 @@ async def _send_text_with_fallback(
                             reply_markup=reply_markup,
                             parse_mode=None,
                             reply_to_message_id=None,
-                            disable_web_page_preview=True
+                            disable_web_page_preview=True,
+                            **notif_kw,
                         )
                     except Exception:
                         pass

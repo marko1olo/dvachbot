@@ -129,7 +129,8 @@ async def test_motivation_worker_no_longer_requires_high_activity():
 
     with patch.object(main, "board_data", test_board_data), \
          patch("time.time", return_value=fixed_now), \
-         patch.object(main, "_get_last_motivation_time", return_value=fixed_now - (7 * 3600)), \
+         patch.object(main, "_get_last_motivation_time", return_value=fixed_now - (13 * 3600)), \
+         patch.object(main, "_get_last_global_motivation_time", return_value=0.0), \
          patch.object(main, "_set_last_motivation_time") as set_time_mock, \
          patch.object(main, "_send_motivation_message", send_mock), \
          patch("asyncio.sleep", side_effect=[None, asyncio.CancelledError]):

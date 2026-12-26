@@ -59,11 +59,24 @@ import html
 import sys
 if '__main__' in sys.modules and hasattr(sys.modules['__main__'], 'sanitize_html'):
     main = sys.modules['__main__']
+elif 'main' in sys.modules and hasattr(sys.modules['main'], 'get_board_activity_last_hours'):
+    main = sys.modules['main']
 else:
-    try:
-        import main
-    except ImportError:
-        import __main__ as main
+    class _LazyMainModule:
+        def _mod(self):
+            mod = sys.modules.get('main')
+            if mod is None:
+                import importlib
+                mod = importlib.import_module('main')
+            return mod
+
+        def __getattr__(self, name):
+            return getattr(self._mod(), name)
+
+        def __setattr__(self, name, value):
+            setattr(self._mod(), name, value)
+
+    main = _LazyMainModule()
 UTC = timezone.utc
 
 _POST_EDIT_SEMAPHORE = asyncio.Semaphore(10)
@@ -1724,7 +1737,7 @@ async def send_missed_messages(bot: Bot, board_id: str, user_id: int, target_loc
 async def board_help_worker(board_id: str, extended_interval: bool = False):
     """
     Индивидуальный воркер регулярной рассылки помощи и советов.
-    Интервал: 4–6ч для primary досок (/b/, /sex/), 8–12ч для secondary (/a/, /int/).
+    Интервал: 8–12ч для primary досок (/b/, /sex/), 16–24ч для secondary (/a/, /int/), без ночного спама 00:00–09:00 MSK.
     Использует детерминированную рассинхронизацию (staggering) и проверку нагрузки (backpressure).
     """
     # Размазываем начальный запуск по доскам (4 воркера вместо 26 — флуд не страшен)
@@ -1733,9 +1746,10 @@ async def board_help_worker(board_id: str, extended_interval: bool = False):
     while True:
         try:
             if extended_interval:
-                delay = random.randint(28800, 43200)  # 8–12 часов для /a/, /int/
+                delay = random.randint(57600, 86400)  # 16–24 часа для /a/, /int/
             else:
-                delay = random.randint(14400, 21600)  # 4–6 часов для /b/, /sex/
+                delay = random.randint(28800, 43200)  # 8–12 часов для /b/, /sex/
+            delay = shared_state.adjust_delay_for_msk_night(delay)
             await asyncio.sleep(delay)
 
             # Проверка бэкпрешера: если доска или система перегружены рассылкой, уступаем дорогу пользовательским постам
@@ -1894,6 +1908,7 @@ async def board_help_worker(board_id: str, extended_interval: bool = False):
                     'caption': message_text if is_photo else None,
                     'text': None if is_photo else message_text,
                     'is_system_message': True,
+                    'is_sage': True,
                     'archive_allowed': True
                 }
                 post_num = await create_post(

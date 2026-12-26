@@ -1,4 +1,5 @@
 from shared_state import *
+import shared_state
 import asyncio
 import json
 import math
@@ -233,13 +234,13 @@ def _sync_collect_board_statistics(hour_ago, posts_meta_list):
 
 async def board_statistics_broadcaster():
     """
-    Раз в 3 часа собирает общую статистику и рассылает на каждую доску
-    локализованные версии. Названия досок кликабельны.
+    Раз в 12 часов (без ночного окна 00:00–09:00 MSK) собирает общую статистику и рассылает
+    на каждую активную доску локализованные версии. Названия досок кликабельны.
     """
     await asyncio.sleep(300)
     while True:
         try:
-            await asyncio.sleep(14400) # 4 часа
+            await asyncio.sleep(shared_state.adjust_delay_for_msk_night(43200)) # 12 часов (без ночи MSK)
             now = datetime.now(UTC)
             hour_ago = now - timedelta(hours=1)
             posts_meta_for_analysis = []
@@ -313,6 +314,7 @@ async def board_statistics_broadcaster():
                         "caption": full_stats_text if is_media else None,
                         "text": full_stats_text,
                         "is_system_message": True,
+                        "is_sage": True,
                         "archive_allowed": True,
                     }
                     post_num = await create_post(

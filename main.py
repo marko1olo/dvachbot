@@ -2297,13 +2297,13 @@ def _sync_collect_board_statistics(hour_ago_ts, posts_meta_list):
 
 async def board_statistics_broadcaster():
     """
-    Раз в 3 часа собирает общую статистику и рассылает на каждую доску
-    локализованные версии. Названия досок кликабельны.
+    Раз в 12 часов (без ночного окна 00:00–09:00 MSK) собирает общую статистику и рассылает
+    на каждую активную доску локализованные версии. Названия досок кликабельны.
     """
     await asyncio.sleep(300)
     while True:
         try:
-            await asyncio.sleep(14400) # 4 часа
+            await asyncio.sleep(shared_state.adjust_delay_for_msk_night(43200)) # 12 часов (без ночи MSK)
             now = datetime.now(UTC)
             hour_ago_ts = (now - timedelta(hours=1)).timestamp()
             posts_meta_for_analysis = []
@@ -2359,6 +2359,7 @@ async def board_statistics_broadcaster():
                         "caption": full_stats_text,
                         "text": full_stats_text,
                         "is_system_message": True,
+                        "is_sage": True,
                         "archive_allowed": True
                     }
                     post_num = await create_post(
@@ -18879,10 +18880,18 @@ def _get_last_motivation_time(board_id: str) -> float:
     st = _load_motivation_state()
     return float(st.get(board_id, 0.0))
 
-def _set_last_motivation_time(board_id: str, ts: float):
+def _get_last_global_motivation_time() -> float:
+    st = _load_motivation_state()
+    return float(st.get("_last_global", 0.0))
+
+def _set_last_motivation_time(board_id: str, ts: float, *, update_global: bool = False):
     st = _load_motivation_state()
     st[board_id] = ts
+    if update_global:
+        st["_last_global"] = max(float(st.get("_last_global", 0.0)), float(ts))
     _save_motivation_state(st)
+
+_GLOBAL_MOTIVATION_MIN_GAP_SEC = 10800.0  # Минимум 3 часа между промо-инвайтами на разных бордах
 
 def _load_auto_summary_state() -> dict:
     try:
@@ -18984,11 +18993,12 @@ async def _send_motivation_message(board_id: str, stream: str, recipients: set):
                 'caption': companion_caption,
                 'text': companion_caption,
                 'is_system_message': True,
+                'is_sage': True,
                 'archive_allowed': True
             }
         except Exception as e:
             logger.error(f"Error generating auto invite image: {e}", exc_info=True)
-            content = {'type': 'text', 'text': companion_caption, 'is_system_message': True, 'archive_allowed': True}
+            content = {'type': 'text', 'text': companion_caption, 'is_system_message': True, 'is_sage': True, 'archive_allowed': True}
 
     elif rand_choice < 0.90:
         # 2. Реклама веб-версии (10%)
@@ -19027,6 +19037,7 @@ async def _send_motivation_message(board_id: str, stream: str, recipients: set):
             'caption': message_text,
             'text': message_text,
             'is_system_message': True,
+            'is_sage': True,
             'archive_allowed': True
         }
 
@@ -19077,6 +19088,7 @@ async def _send_motivation_message(board_id: str, stream: str, recipients: set):
             'caption': message_text,
             'text': message_text,
             'is_system_message': True,
+            'is_sage': True,
             'archive_allowed': True
         }
 
@@ -19154,7 +19166,7 @@ async def _is_board_eligible_for_motivation(board_id: str) -> bool:
 async def _board_motivation_worker(board_id: str):
     """
     Worker loop to periodically trigger graphic invite card and motivation messages
-    regularly every 6-10 hours (with quiet hours 00:00-09:00 MSK).
+    every 12-16 hours per board (with >=3h cross-board cooldown and quiet hours 00:00-09:00 MSK).
     """
     # Начальный разброс задержки при старте (10 - 45 минут), чтобы воркеры разных досок не стреляли в одну минуту
     await asyncio.sleep(random.randint(600, 2700))
@@ -19177,7 +19189,7 @@ async def _board_motivation_worker(board_id: str):
                 continue
 
             last_time = _get_last_motivation_time(board_id)
-            target_interval = 21600.0  # 6 часов минимум (интервал 6-10 часов)
+            target_interval = 43200.0  # 12 часов минимум (интервал 12-16 часов)
 
             if last_time == 0:
                 # Первый запуск для этой доски: НЕ спамить мгновенно!
@@ -19195,6 +19207,12 @@ async def _board_motivation_worker(board_id: str):
                 await asyncio.sleep(wait_time)
                 continue
 
+            global_elapsed = now - _get_last_global_motivation_time()
+            if global_elapsed < _GLOBAL_MOTIVATION_MIN_GAP_SEC:
+                wait_time = max(60.0, min(_GLOBAL_MOTIVATION_MIN_GAP_SEC - global_elapsed, 1800.0))
+                await asyncio.sleep(wait_time)
+                continue
+
             b_data = board_data.get(board_id)
             if not b_data:
                 await asyncio.sleep(300)
@@ -19205,6 +19223,9 @@ async def _board_motivation_worker(board_id: str):
             if not active_board_users:
                 await asyncio.sleep(3600)
                 continue
+
+            # Резервируем глобальное окно до async I/O, чтобы 2 доски не выстрелили одновременно
+            _set_last_motivation_time("_last_global", now)
 
             streams_to_process = ['ru'] # По дефолту
             if board_id == 'int':
@@ -19229,9 +19250,9 @@ async def _board_motivation_worker(board_id: str):
                 sent_any = True
 
             if sent_any:
-                _set_last_motivation_time(board_id, time.time())
-                # После успешной отправки следующая рассылка через 6-10 часов (21600 - 36000 сек)
-                next_sleep = random.randint(21600, 36000)
+                _set_last_motivation_time(board_id, time.time(), update_global=True)
+                # После успешной отправки следующая рассылка через 12-16 часов (43200 - 57600 сек)
+                next_sleep = random.randint(43200, 57600)
                 logger.info(f"✅ [{board_id}] Инвайт-рассылка успешно отправлена. Следующий сон: {next_sleep//3600}ч {(next_sleep%3600)//60}м")
                 await asyncio.sleep(next_sleep)
             else:
@@ -32983,6 +33004,7 @@ async def periodic_board_summary():
                     'caption': final_text if is_photo else None,
                     'text': final_text,
                     'is_system_message': True,
+                    'is_sage': True,
                     'archive_allowed': True
                 }
                 if telegraph_keyboard is None:
@@ -33164,7 +33186,7 @@ async def periodic_thread_digest():
                     InlineKeyboardButton(text="⚡ Быстрое меню", callback_data="menu_main"),
                 ]
             ])
-            target_boards = ['thread', 'b']
+            target_boards = ['thread', 'b'] if now.hour >= 18 else ['thread']
             canonical_pnum = None
             for board_id in target_boards:
                 if board_id not in board_data:
@@ -33186,6 +33208,7 @@ async def periodic_thread_digest():
                     'caption': digest_text,
                     'text': digest_text,
                     'is_system_message': True,
+                    'is_sage': True,
                     'archive_allowed': True
                 }
                 if canonical_pnum is None:
@@ -33287,6 +33310,7 @@ async def periodic_newspaper_broadcast():
                     'caption': newspaper_text,
                     'text': newspaper_text,
                     'is_system_message': True,
+                    'is_sage': True,
                     'archive_allowed': True
                 }
                 if canonical_pnum is None:
@@ -33396,6 +33420,7 @@ async def periodic_shop_broadcast():
                     'caption': shop_text,
                     'text': shop_text,
                     'is_system_message': True,
+                    'is_sage': True,
                     'archive_allowed': True
                 }
                 if canonical_pnum is None:
@@ -33424,7 +33449,7 @@ async def periodic_shop_broadcast():
 
 async def periodic_economy_broadcast():
     """
-    Рассылка «Биржа шекелей и работа» — каждые 12 абсолютных часов (00:00 и 12:00 UTC).
+    Рассылка «Биржа шекелей и работа» — раз в сутки в 12:00 UTC (15:00 MSK), без ночного спама.
     Прикрепляется баннер из категории wallet. Инлайн-кнопки для быстрого старта.
     """
     from datetime import datetime, timezone, timedelta
@@ -33475,12 +33500,9 @@ async def periodic_economy_broadcast():
 
     while True:
         now = datetime.now(timezone.utc)
-        current_hour = now.hour
-        next_slot_hour = ((current_hour // 12) + 1) * 12
-        if next_slot_hour >= 24:
-            next_slot_time = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
-        else:
-            next_slot_time = now.replace(hour=next_slot_hour, minute=0, second=0, microsecond=0)
+        next_slot_time = now.replace(hour=12, minute=0, second=0, microsecond=0)
+        if now >= next_slot_time:
+            next_slot_time += timedelta(days=1)
         sleep_seconds = max(5, (next_slot_time - now).total_seconds())
         print(f"💰 [ECONOMY BROADCAST] Следующий выпуск в {next_slot_time.strftime('%H:%M:%S UTC')} (сон {int(sleep_seconds)} сек)...")
         await asyncio.sleep(sleep_seconds)
@@ -33541,6 +33563,7 @@ async def periodic_economy_broadcast():
                     'caption': economy_text,
                     'text': economy_text,
                     'is_system_message': True,
+                    'is_sage': True,
                     'archive_allowed': True
                 }
                 if canonical_pnum is None:
