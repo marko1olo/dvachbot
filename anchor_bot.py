@@ -613,9 +613,9 @@ def _format_anchor_caption(
     _ = (spec, reply_text)  # full transcript stays in content['roast_text']
     base = pick_voice_caption(spec.persona_id).replace("<tg-spoiler>", "").replace("</tg-spoiler>", "").strip()
     if reply_to_post and isinstance(reply_to_post, int) and reply_to_post > 0:
-        suffix = f">>{reply_to_post}" if not base else f" (>>{reply_to_post})"
         if not base:
-            return suffix[: ANCHOR_CAPTION_MAX_LEN - 1]
+            return ""
+        suffix = f" (>>{reply_to_post})"
         max_base = max(1, ANCHOR_CAPTION_MAX_LEN - len(suffix) - 1)
         return f"{base[:max_base].rstrip()}{suffix}"
     return base[: ANCHOR_CAPTION_MAX_LEN - 1].rstrip()

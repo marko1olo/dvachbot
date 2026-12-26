@@ -4774,7 +4774,7 @@ def _sanitize_voice_caption_for_site(raw_caption: object) -> str:
     cleaned = re.sub(r"<[^>]+>", "", cleaned)
     cleaned = html.unescape(cleaned).strip()
     cleaned = re.sub(r"\s*\((?:>>\d+(?:\s*\(You\))?)\)\s*$", "", cleaned).strip()
-    if not cleaned:
+    if not cleaned or re.fullmatch(r">>\d+(?:\s*\(You\))?", cleaned):
         return ""
     if _SITE_THEATRICAL_CAPTION_RE.search(cleaned):
         return ""

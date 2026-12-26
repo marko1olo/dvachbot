@@ -280,6 +280,11 @@ def _format_main_text(content: dict) -> str | None:
                 '',
                 clean_cap,
             ).strip()
+            if re.fullmatch(
+                rf'(?:>>|&gt;&gt;){re.escape(str(reply_to_post))}(?:\s*\(You\))?',
+                clean_cap,
+            ):
+                clean_cap = ""
 
         raw_transcript = str(content.get('roast_text') or content.get('text') or '').strip()
         is_transcript_dump = bool(
@@ -293,9 +298,16 @@ def _format_main_text(content: dict) -> str | None:
             )
         )
         m_trailing_reply = re.search(r'\s*\(((?:>>|&gt;&gt;)\d+(?:\s*\(You\))?)\)\s*$', clean_cap)
+        m_bare_reply = re.fullmatch(r'((?:>>|&gt;&gt;)\d+(?:\s*\(You\))?)', clean_cap)
         cap_check = clean_cap[:m_trailing_reply.start()].strip() if m_trailing_reply else clean_cap
         if not clean_cap or is_transcript_dump:
             base_cap = ""
+        elif m_bare_reply:
+            if not reply_to_post:
+                ref_raw = html.unescape(m_bare_reply.group(1))
+                base_cap = f"<code>{escape_html(ref_raw)}</code>"
+            else:
+                base_cap = ""
         elif _is_theatrical_persona_caption(cap_check):
             if not reply_to_post and m_trailing_reply:
                 ref_raw = html.unescape(m_trailing_reply.group(1))

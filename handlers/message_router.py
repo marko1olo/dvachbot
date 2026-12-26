@@ -718,7 +718,7 @@ async def trigger_cyberchad_with_rate_limit(
             # Only amulet holders get adoration voice note, ordinary chatters get clean silent rate limiting
             if has_caller_amulet and allow_voice and (now - last_reject >= 15.0):
                 reject_text = random.choice(CYBERCHAD_AMULET_RATE_LIMIT_REJECTIONS)
-                caption = f'>>{post_num}' if post_num else ''
+                caption = ''
                 _CYBERCHAD_USER_LAST_REJECT[(board_id, user_id)] = now
                 voice_sent = False
                 logger.info(f"⏳ [Cyberchad Rate Limit] Amulet holder {user_id} triggered adoration voice note.")

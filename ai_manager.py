@@ -1367,7 +1367,7 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
         if post_num and board_id != 'trash' and voice_bytes:
             try:
                 from common.bot_helpers import process_new_post
-                caption_board = _voice_caption_with_ref
+                caption_board = f"{_voice_base_caption} (>>{post_num})" if (_voice_base_caption and post_num) else _voice_base_caption
                 await process_new_post(shared_state.NewPostParams(
                     bot_instance=bot,
                     board_id=board_id,
@@ -3017,7 +3017,7 @@ async def handle_music_roast_batch(
                     content={
                         'type': 'voice',
                         'voice_bytes': voice_bytes,
-                        'caption': _music_caption,
+                        'caption': f"{_music_cap_base} (>>{post_num})" if (_music_cap_base and post_num) else _music_cap_base,
                         'roast_text': voice_summary,
                         'persona_id': 'cyberchad',
                         'is_ai_roast': True,
@@ -5384,7 +5384,7 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
                     _base_caption = pick_voice_caption(_eff_persona_id)
                 _base_caption = (_base_caption or "").strip()
                 if target_post_ref:
-                    caption = f"{_base_caption} (>>{target_post_ref})" if _base_caption else f">>{target_post_ref}"
+                    caption = f"{_base_caption} (>>{target_post_ref})" if _base_caption else ""
                 else:
                     caption = _base_caption
 
@@ -5989,7 +5989,7 @@ async def schedule_persona_reply(bot, board_id: str, target_post_num: int, conte
                 logger.warning(f"⚠️ [Cyberchad Reply] TTS synthesis returned empty or invalid voice (<{min_voice_size} bytes). Aborting post to prevent text leak.")
                 return
 
-            final_caption_label = (f"{caption_label} (>>{target_post_num})" if caption_label else f">>{target_post_num}") if target_post_num else caption_label
+            final_caption_label = (f"{caption_label} (>>{target_post_num})" if caption_label else "") if target_post_num else caption_label
             content = {
                 'type': 'voice',
                 'voice_bytes': voice_bytes,
