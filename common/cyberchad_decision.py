@@ -7,17 +7,18 @@ Full logical multi-tier cascade with generous thinking timeouts and isolated coo
 and NEVER acquires summarize._PERSONA_SEMAPHORE):
 
 - Tier 1 (Decisions API, 0 output tokens): gemini-decision-2 -> gemini-decision-1
-          connect=5.0, read=12.0, Tier 1 budget=24.0s
+          connect=5.0, read=15.0, Tier 1 budget=30.0s
 - Tier 2 (High-volume Gemini / Gemma 4):  gemini-3.5-flash-lite -> gemini-3.1-flash-lite
-          -> gemma-4-31b-it -> gemma-4-26b-a4b-it (read=22.0s; NO thinkingConfig/responseMimeType on Gemma)
+          -> gemma-4-31b-it -> gemma-4-26b-a4b-it (read=30.0s; native output budget on Gemini;
+          dynamic 16K-TPM-guarded maxOutputTokens on Gemma 4, NO thinkingConfig/responseMimeType)
 - Tier 3 (Groq live pool):                qwen/qwen3.8-27b -> openai/gpt-oss-120b
           -> openai/gpt-oss-20b -> llama-3.3-70b-versatile -> llama-3.1-8b-instant
-          (read=22.0s, max_tokens=1536)
+          (read=30.0s, max_tokens=4096 with 400 retry)
 - Tier 4 (AgentRouter):                   AGENTROUTER_MODEL (default deepseek-v4.1-flash)
-          (read=40.0s, max_tokens=1536, /responses with /chat/completions fallback)
+          (read=50.0s, max_output_tokens/max_tokens=8192, /responses with /chat/completions fallback + 400 retry)
 - Tier 5 (Last-resort 20-RPD Gemini):     gemini-3-flash-preview -> gemini-4-hydrogen
           -> gemini-helium -> gemini-3.8-flash -> gemini-3.6-flash
-          (read=40.0s, maxOutputTokens=2048)
+          (read=50.0s, native output budget — NO maxOutputTokens cap)
 - Tier 6 (Narrow legacy fallback):        explicit cyberchad/persona call or reply to AI
           (spontaneous fights stay silent on total API outage).
 """
@@ -97,14 +98,18 @@ _DECISION_CACHE_MAX: int = 256
 _DECISION_MAX_INPUT_CHARS: int = 3000
 
 # Generous thinking timeouts (runs async after debounce flush; never blocks Telegram webhook)
-_TIER1_READ_TIMEOUT_SEC: float = 12.0
-_TIER1_BUDGET_SEC: float = 24.0
-_FAST_FALLBACK_READ_SEC: float = 22.0
-_REASONING_FALLBACK_READ_SEC: float = 40.0
-_FALLBACK_TOTAL_BUDGET_SEC: float = 75.0
-_FALLBACK_CHAT_MAX_TOKENS: int = 1536
-_FALLBACK_GEMINI_HIGH_MAX_TOKENS: int = 2048
-_FALLBACK_GEMINI_FAST_MAX_TOKENS: int = 1024
+_TIER1_READ_TIMEOUT_SEC: float = 15.0
+_TIER1_BUDGET_SEC: float = 30.0
+_FAST_FALLBACK_READ_SEC: float = 30.0
+_REASONING_FALLBACK_READ_SEC: float = 50.0
+_FALLBACK_TOTAL_BUDGET_SEC: float = 90.0
+_FALLBACK_CHAT_MAX_TOKENS: int = 4096
+_FALLBACK_AR_MAX_TOKENS: int = 8192
+_FALLBACK_RETRY_MAX_TOKENS: int = 2048
+_GEMMA4_TPM_SKIP_INPUT_TOKENS: int = 13000
+_GEMMA4_TPM_SAFE_TOTAL_TOKENS: int = 15500
+_GEMMA4_MIN_OUTPUT_TOKENS: int = 1024
+_GEMMA4_MAX_OUTPUT_TOKENS: int = 8192
 
 # Thresholds for calibrated Decisions API answers
 _DIRECT_RESPOND_THRESHOLD: float = 0.55
@@ -901,6 +906,56 @@ def _dict_to_decision(
     )
 
 
+def _extract_error_text(resp: Any) -> str:
+    txt = getattr(resp, "text", None)
+    if isinstance(txt, str) and txt.strip():
+        return txt
+    try:
+        data = resp.json()
+        if isinstance(data, (dict, list)):
+            return json.dumps(data, ensure_ascii=False)
+    except Exception:
+        pass
+    return ""
+
+
+def _build_token_param_retry_payload(payload: dict[str, Any], param_name: str, err_text: str) -> dict[str, Any] | None:
+    """
+    If HTTP 400 mentions max_tokens / max_completion_tokens / max_output_tokens,
+    builds a single retry payload: drops the parameter when unsupported/unknown,
+    otherwise clamps it to _FALLBACK_RETRY_MAX_TOKENS (2048).
+    """
+    low = (err_text or "").lower()
+    if not any(tok in low for tok in ("max_tokens", "max_completion_tokens", "max_output_tokens")):
+        return None
+    retry_payload = dict(payload)
+    if any(tok in low for tok in ("unsupported", "not supported", "unrecognized", "unknown parameter", "use max_completion_tokens")):
+        retry_payload.pop(param_name, None)
+    else:
+        cur_val = retry_payload.get(param_name)
+        if isinstance(cur_val, int) and cur_val > _FALLBACK_RETRY_MAX_TOKENS:
+            retry_payload[param_name] = _FALLBACK_RETRY_MAX_TOKENS
+        else:
+            retry_payload.pop(param_name, None)
+    return retry_payload
+
+
+def _compute_gemma4_max_output_tokens(input_text: str) -> int | None:
+    """
+    AI Studio Gemma 4 free tier enforces 16K TPM (input + output).
+    Returns None when estimated input tokens exceed 13K (skip model safely),
+    otherwise returns dynamic maxOutputTokens in [1024, 8192].
+    """
+    prompt_chars = len(_FALLBACK_CLASSIFY_PROMPT) + len(input_text or "")
+    est_in = int(prompt_chars / 1.7)
+    if est_in > _GEMMA4_TPM_SKIP_INPUT_TOKENS:
+        return None
+    return max(
+        _GEMMA4_MIN_OUTPUT_TOKENS,
+        min(_GEMMA4_MAX_OUTPUT_TOKENS, _GEMMA4_TPM_SAFE_TOTAL_TOKENS - est_in),
+    )
+
+
 async def _try_gemini_models(
     http_client: httpx.AsyncClient,
     models: tuple[str, ...],
@@ -909,7 +964,6 @@ async def _try_gemini_models(
     *,
     deadline: float,
     read_timeout: float,
-    max_output_tokens: int,
     allow_response_mime: bool = False,
 ) -> tuple[dict[str, Any] | None, str]:
     for model_name in models:
@@ -921,15 +975,24 @@ async def _try_gemini_models(
             continue
         api_key = avail[0]
         is_gemma = model_name.startswith("gemma-")
-        rem = max(2.0, min(read_timeout, deadline - time.time()))
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
         gen_cfg: dict[str, Any] = {
             "temperature": 0.0,
-            "maxOutputTokens": max_output_tokens,
         }
-        # Never send thinkingConfig or responseMimeType to gemma-4-*
-        if allow_response_mime and not is_gemma:
+        if is_gemma:
+            gemma_max_out = _compute_gemma4_max_output_tokens(input_text)
+            if gemma_max_out is None:
+                logger.debug(
+                    f"[CyberchadDecision] Skipping {model_name}: estimated input exceeds {_GEMMA4_TPM_SKIP_INPUT_TOKENS} tokens (16K TPM guard)."
+                )
+                continue
+            # Dynamic cap under 16K TPM; never send thinkingConfig or responseMimeType to gemma-4-*
+            gen_cfg["maxOutputTokens"] = gemma_max_out
+        elif allow_response_mime:
+            # Non-Gemma Gemini uses native output budget (NO maxOutputTokens cap)
             gen_cfg["responseMimeType"] = "application/json"
+
+        rem = max(2.0, min(read_timeout, deadline - time.time()))
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
         payload = {
             "systemInstruction": {"parts": [{"text": _FALLBACK_CLASSIFY_PROMPT}]},
             "contents": [{"role": "user", "parts": [{"text": input_text}]}],
@@ -944,7 +1007,9 @@ async def _try_gemini_models(
             if resp.status_code == 200:
                 data = resp.json()
                 cands = data.get("candidates") or []
-                parts = (cands[0].get("content") or {}).get("parts") or [] if cands else []
+                cand0 = cands[0] if cands and isinstance(cands[0], dict) else {}
+                finish_reason = str(cand0.get("finishReason") or "").upper()
+                parts = (cand0.get("content") or {}).get("parts") or []
                 raw = "".join(
                     str(p.get("text", ""))
                     for p in parts
@@ -953,6 +1018,10 @@ async def _try_gemini_models(
                 parsed = _extract_json_dict(raw)
                 if parsed is not None:
                     return parsed, f"fallback_llm:{model_name}"
+                if finish_reason in ("MAX_TOKENS", "LENGTH"):
+                    logger.debug(
+                        f"[CyberchadDecision] Fallback Gemini {model_name} truncated (finishReason={finish_reason}) with empty/invalid JSON; advancing."
+                    )
             else:
                 _cool_isolated(model_name, api_key, resp.status_code)
         except Exception as exc:
@@ -977,27 +1046,46 @@ async def _try_groq_models(
             continue
         q_key = random.choice(avail)
         rem = max(2.0, min(_FAST_FALLBACK_READ_SEC, deadline - time.time()))
+        headers = {"Authorization": f"Bearer {q_key}"}
+        payload: dict[str, Any] = {
+            "model": model_name,
+            "messages": [
+                {"role": "system", "content": _FALLBACK_CLASSIFY_PROMPT},
+                {"role": "user", "content": input_text},
+            ],
+            "temperature": 0.0,
+            "max_tokens": _FALLBACK_CHAT_MAX_TOKENS,
+        }
         try:
             resp = await http_client.post(
                 "https://api.groq.com/openai/v1/chat/completions",
-                headers={"Authorization": f"Bearer {q_key}"},
-                json={
-                    "model": model_name,
-                    "messages": [
-                        {"role": "system", "content": _FALLBACK_CLASSIFY_PROMPT},
-                        {"role": "user", "content": input_text},
-                    ],
-                    "temperature": 0.0,
-                    "max_tokens": _FALLBACK_CHAT_MAX_TOKENS,
-                },
+                headers=headers,
+                json=payload,
                 timeout=httpx.Timeout(connect=5.0, read=rem, write=5.0, pool=5.0),
             )
+            if resp.status_code == 400 and (deadline - time.time()) > 0.5:
+                retry_payload = _build_token_param_retry_payload(payload, "max_tokens", _extract_error_text(resp))
+                if retry_payload is not None:
+                    rem_retry = max(2.0, min(_FAST_FALLBACK_READ_SEC, deadline - time.time()))
+                    logger.debug(f"[CyberchadDecision] Groq {model_name} 400 on max_tokens; retrying once without penalizing key.")
+                    resp = await http_client.post(
+                        "https://api.groq.com/openai/v1/chat/completions",
+                        headers=headers,
+                        json=retry_payload,
+                        timeout=httpx.Timeout(connect=5.0, read=rem_retry, write=5.0, pool=5.0),
+                    )
             if resp.status_code == 200:
                 choices = resp.json().get("choices") or []
-                raw = ((choices[0].get("message") or {}).get("content") or "") if choices else ""
+                ch0 = choices[0] if choices and isinstance(choices[0], dict) else {}
+                finish_reason = str(ch0.get("finish_reason") or "").lower()
+                raw = (ch0.get("message") or {}).get("content") or ""
                 parsed = _extract_json_dict(raw)
                 if parsed is not None:
                     return parsed, f"fallback_llm:{model_name}"
+                if finish_reason in ("length", "max_tokens"):
+                    logger.debug(
+                        f"[CyberchadDecision] Fallback Groq {model_name} truncated (finish_reason={finish_reason}) with empty/invalid JSON; advancing."
+                    )
             else:
                 _cool_isolated(model_name, q_key, resp.status_code)
         except Exception as exc:
@@ -1048,22 +1136,37 @@ async def _try_agentrouter(
     timeout = httpx.Timeout(connect=5.0, read=rem, write=5.0, pool=5.0)
 
     # Try /responses first, fall back to /chat/completions if unsupported (400/404)
+    ar_resp_payload: dict[str, Any] = {
+        "model": model_name,
+        "input": f"{_FALLBACK_CLASSIFY_PROMPT}\n\n{input_text}",
+        "max_output_tokens": _FALLBACK_AR_MAX_TOKENS,
+    }
     try:
         resp = await http_client.post(
             f"{base_url}/responses",
             headers=headers,
-            json={
-                "model": model_name,
-                "input": f"{_FALLBACK_CLASSIFY_PROMPT}\n\n{input_text}",
-                "max_output_tokens": _FALLBACK_CHAT_MAX_TOKENS,
-            },
+            json=ar_resp_payload,
             timeout=timeout,
         )
+        if resp.status_code == 400 and (deadline - time.time()) > 0.5:
+            retry_ar = _build_token_param_retry_payload(ar_resp_payload, "max_output_tokens", _extract_error_text(resp))
+            if retry_ar is not None:
+                rem_ar_retry = max(2.0, min(_REASONING_FALLBACK_READ_SEC, deadline - time.time()))
+                logger.debug(f"[CyberchadDecision] AgentRouter /responses 400 on max_output_tokens; retrying once without penalizing key.")
+                resp = await http_client.post(
+                    f"{base_url}/responses",
+                    headers=headers,
+                    json=retry_ar,
+                    timeout=httpx.Timeout(connect=5.0, read=rem_ar_retry, write=5.0, pool=5.0),
+                )
         if resp.status_code == 200:
-            raw = _extract_agentrouter_responses_text(resp.json())
+            ar_data = resp.json()
+            raw = _extract_agentrouter_responses_text(ar_data)
             parsed = _extract_json_dict(raw)
             if parsed is not None:
                 return parsed, f"fallback_llm:{model_name}"
+            if str(ar_data.get("status") or "").lower() == "incomplete":
+                logger.debug(f"[CyberchadDecision] AgentRouter /responses incomplete with empty/invalid JSON; trying /chat/completions.")
         elif resp.status_code not in (400, 404):
             _cool_isolated(model_name, api_key, resp.status_code)
             return None, ""
@@ -1073,28 +1176,46 @@ async def _try_agentrouter(
 
     if time.time() >= deadline:
         return None, ""
+    ar_chat_payload: dict[str, Any] = {
+        "model": model_name,
+        "messages": [
+            {"role": "system", "content": _FALLBACK_CLASSIFY_PROMPT},
+            {"role": "user", "content": input_text},
+        ],
+        "temperature": 0.0,
+        "max_tokens": _FALLBACK_AR_MAX_TOKENS,
+    }
     try:
         rem2 = max(2.0, min(_REASONING_FALLBACK_READ_SEC, deadline - time.time()))
         resp2 = await http_client.post(
             f"{base_url}/chat/completions",
             headers=headers,
-            json={
-                "model": model_name,
-                "messages": [
-                    {"role": "system", "content": _FALLBACK_CLASSIFY_PROMPT},
-                    {"role": "user", "content": input_text},
-                ],
-                "temperature": 0.0,
-                "max_tokens": _FALLBACK_CHAT_MAX_TOKENS,
-            },
+            json=ar_chat_payload,
             timeout=httpx.Timeout(connect=5.0, read=rem2, write=5.0, pool=5.0),
         )
+        if resp2.status_code == 400 and (deadline - time.time()) > 0.5:
+            retry_chat = _build_token_param_retry_payload(ar_chat_payload, "max_tokens", _extract_error_text(resp2))
+            if retry_chat is not None:
+                rem2_retry = max(2.0, min(_REASONING_FALLBACK_READ_SEC, deadline - time.time()))
+                logger.debug(f"[CyberchadDecision] AgentRouter /chat 400 on max_tokens; retrying once without penalizing key.")
+                resp2 = await http_client.post(
+                    f"{base_url}/chat/completions",
+                    headers=headers,
+                    json=retry_chat,
+                    timeout=httpx.Timeout(connect=5.0, read=rem2_retry, write=5.0, pool=5.0),
+                )
         if resp2.status_code == 200:
             choices = resp2.json().get("choices") or []
-            raw2 = ((choices[0].get("message") or {}).get("content") or "") if choices else ""
+            ch0 = choices[0] if choices and isinstance(choices[0], dict) else {}
+            finish_reason = str(ch0.get("finish_reason") or "").lower()
+            raw2 = (ch0.get("message") or {}).get("content") or ""
             parsed2 = _extract_json_dict(raw2)
             if parsed2 is not None:
                 return parsed2, f"fallback_llm:{model_name}"
+            if finish_reason in ("length", "max_tokens"):
+                logger.debug(
+                    f"[CyberchadDecision] AgentRouter /chat truncated (finish_reason={finish_reason}) with empty/invalid JSON; advancing."
+                )
         else:
             _cool_isolated(model_name, api_key, resp2.status_code)
     except Exception as exc:
@@ -1114,7 +1235,7 @@ async def _call_fallback_llm_classifier(
     g_keys = _get_google_keys_readonly()
     if g_keys:
         random.shuffle(g_keys)
-        # Tier 2: high-volume Flash-Lite + Gemma 4
+        # Tier 2: high-volume Flash-Lite (native output budget) + Gemma 4 (dynamic 16K-TPM cap)
         parsed, src = await _try_gemini_models(
             http_client,
             FALLBACK_GEMINI_FAST_MODELS,
@@ -1122,7 +1243,6 @@ async def _call_fallback_llm_classifier(
             input_text,
             deadline=deadline,
             read_timeout=_FAST_FALLBACK_READ_SEC,
-            max_output_tokens=_FALLBACK_GEMINI_FAST_MAX_TOKENS,
             allow_response_mime=False,
         )
         if parsed is not None:
@@ -1142,7 +1262,7 @@ async def _call_fallback_llm_classifier(
         if parsed is not None:
             return parsed, src
 
-    # Tier 5: Last-resort 20-RPD Gemini models (so we NEVER drop a call when Tiers 1-4 fail)
+    # Tier 5: Last-resort 20-RPD Gemini models (native output budget — NO maxOutputTokens cap)
     if g_keys and time.time() < deadline:
         parsed, src = await _try_gemini_models(
             http_client,
@@ -1151,7 +1271,6 @@ async def _call_fallback_llm_classifier(
             input_text,
             deadline=deadline,
             read_timeout=_REASONING_FALLBACK_READ_SEC,
-            max_output_tokens=_FALLBACK_GEMINI_HIGH_MAX_TOKENS,
             allow_response_mime=False,
         )
         if parsed is not None:
@@ -1307,7 +1426,7 @@ async def evaluate_cyberchad_trigger(
                 recent_fight_active=recent_fight_active,
             )
         else:
-            logger.debug(f"[CyberchadDecision] Tier 1 Decisions API missed ({api_err}); running Tiers 2-5 cascade.")
+            logger.info(f"[CyberchadDecision] Tier 1 Decisions API missed ({api_err}); running Tiers 2-5 cascade.")
             fb_parsed, fb_src = await _call_fallback_llm_classifier(input_text, timeout_sec=_FALLBACK_TOTAL_BUDGET_SEC)
             if fb_parsed is not None:
                 decision = _dict_to_decision(
@@ -1334,4 +1453,9 @@ async def evaluate_cyberchad_trigger(
         _prune_cache(time.time())
         _DECISION_CACHE[cache_key] = (time.time() + _DECISION_CACHE_TTL_SEC, decision)
 
+    logger.info(
+        f"[CyberchadDecision] board=/{board_id}/ post=#{post_num} src={decision.source} "
+        f"respond={decision.should_respond} kind={decision.trigger_kind} target={decision.target_mode} "
+        f"tier={decision.duration_tier} inj={decision.is_prompt_injection} conf={decision.confidence:.2f}"
+    )
     return decision

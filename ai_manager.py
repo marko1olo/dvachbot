@@ -947,7 +947,7 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
                             {"text": voice_prompt}
                         ]
                     }],
-                    "generationConfig": {"temperature": 0.7, "maxOutputTokens": 1200},
+                    "generationConfig": {"temperature": 0.7},
                     "safetySettings": GEMINI_SAFETY_SETTINGS_BLOCK_NONE
                 }
                 _VOICE_THINKING_MODELS = {
@@ -978,7 +978,6 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
                             continue
                         _v_gen_cfg = {
                             "temperature": 0.7,
-                            "maxOutputTokens": 3072 if model_name in _VOICE_THINKING_MODELS else 1200,
                         }
                         if model_name in _VOICE_THINKING_MODELS:
                             _v_gen_cfg["thinkingConfig"] = {"thinkingLevel": "low"}
@@ -1805,7 +1804,7 @@ def compress_audio_for_gemini(audio_bytes: bytes, target_bitrate_kbps: int = 64)
                 "-b:a", f"{target_bitrate_kbps}k",
                 "-f", "mp3", out_path
             ]
-            res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+            res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45)
             if res.returncode == 0 and os.path.exists(out_path):
                 with open(out_path, "rb") as out_f:
                     compressed = out_f.read()
@@ -2713,7 +2712,7 @@ async def handle_music_roast_batch(
         gemini_payload = {
             "contents": [{"parts": parts}],
             "systemInstruction": {"parts": [{"text": MUSIC_ROAST_SYSTEM_PROMPT}]},
-            "generationConfig": {"temperature": 0.75, "maxOutputTokens": 1400},
+            "generationConfig": {"temperature": 0.75},
             "safetySettings": GEMINI_SAFETY_SETTINGS_BLOCK_NONE
         }
 
@@ -2745,7 +2744,6 @@ async def handle_music_roast_batch(
             for model_name in models_to_try:
                 _m_gen_cfg = {
                     "temperature": 0.75,
-                    "maxOutputTokens": 4096 if model_name in _MUSIC_THINKING_MODELS else 1600,
                 }
                 if model_name in _MUSIC_THINKING_MODELS:
                     _m_gen_cfg["thinkingConfig"] = {"thinkingLevel": "low"}

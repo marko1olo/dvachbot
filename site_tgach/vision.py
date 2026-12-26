@@ -386,9 +386,14 @@ async def _call_gemini_native(
     for threshold in thresholds_to_try:
         gen_cfg = {
             "responseMimeType": "application/json",
-            "maxOutputTokens": 3072,
             "temperature": 0.2,
         }
+        if model_name.startswith("gemma-"):
+            est_in = int(len(prompt_text) / 1.7) + (300 * len(images_data))
+            if est_in > 13000:
+                logger.info(f"ℹ️ [VISION] [{source}] Skipping {model_name}: est_in={est_in} > 13000 (16K TPM guard)")
+                return None, "skipped_tpm_guard"
+            gen_cfg["maxOutputTokens"] = max(1024, min(8192, 15500 - est_in))
         if use_thinking_low:
             gen_cfg["thinkingConfig"] = {"thinkingLevel": "low"}
         payload = {
@@ -793,10 +798,37 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                                 kwargs = {
                                     "model": model_name,
                                     "messages": [{"role": "user", "content": content_arr}],
-                                    "max_tokens": 2048,
+                                    "max_tokens": 4096,
                                     "temperature": 0.2,
                                 }
-                                resp = await client.chat.completions.create(**kwargs)
+                                try:
+                                    resp = await client.chat.completions.create(**kwargs)
+                                except Exception as groq_req_err:
+                                    ge_low = str(groq_req_err).lower()
+                                    is_max_tok_400 = (
+                                        ("400" in ge_low or "invalid" in ge_low or "bad request" in ge_low or "unsupported" in ge_low)
+                                        and any(k in ge_low for k in ("max_tokens", "max_completion_tokens", "max completion tokens"))
+                                    )
+                                    if not is_max_tok_400:
+                                        raise
+                                    retry_kwargs = dict(kwargs)
+                                    m_cap = re.search(
+                                        r"(?:less than or equal to|<=|at most|maximum[^0-9]{0,20}|exceeds[^0-9]{0,20})\s*(\d+)",
+                                        ge_low,
+                                    )
+                                    if (
+                                        m_cap
+                                        and 1 <= int(m_cap.group(1)) < kwargs["max_tokens"]
+                                        and not any(u in ge_low for u in ("unsupported", "unknown", "unrecognized", "not allowed"))
+                                    ):
+                                        retry_kwargs["max_tokens"] = int(m_cap.group(1))
+                                    else:
+                                        retry_kwargs.pop("max_tokens", None)
+                                    logger.warning(
+                                        f"⚠️ [VISION] [{source}] Groq 400 max_tokens on {model_name} ({str(groq_req_err)[:120]}); "
+                                        f"retrying with max_tokens={retry_kwargs.get('max_tokens', '<omitted>')}"
+                                    )
+                                    resp = await client.chat.completions.create(**retry_kwargs)
                                 if resp and getattr(resp, "choices", None) and len(resp.choices) > 0:
                                     choice = resp.choices[0]
                                     finish_reason = getattr(choice, "finish_reason", None)

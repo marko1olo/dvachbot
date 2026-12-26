@@ -208,7 +208,7 @@ def anchor_tick(board_id: str) -> bool:
         return False
 
     last_backoff = _last_silence_backoff_ts.get(board_id, 0.0)
-    if last_backoff > 0.0 and (now - last_backoff) < SMART_SILENCE_BACKOFF_SEC:
+    if last_backoff > 0.0 and 0.0 <= (now - last_backoff) < SMART_SILENCE_BACKOFF_SEC:
         return False
 
     allowed, _reason = can_fire_spontaneous(board_id, enforce_same_anon=False, now=now)

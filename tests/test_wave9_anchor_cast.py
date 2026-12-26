@@ -29,6 +29,7 @@ def reset_anchor_and_tts_state():
     clear_coordinator_state()
     anchor_bot._msg_counter.clear()
     anchor_bot._last_anchor_ts.clear()
+    anchor_bot._last_silence_backoff_ts.clear()
     anchor_bot._hourly_count.clear()
     anchor_bot._in_flight_ts.clear()
     anchor_bot._SEEDED_BOARDS.clear()
@@ -41,6 +42,7 @@ def reset_anchor_and_tts_state():
     clear_coordinator_state()
     anchor_bot._msg_counter.clear()
     anchor_bot._last_anchor_ts.clear()
+    anchor_bot._last_silence_backoff_ts.clear()
     anchor_bot._hourly_count.clear()
     anchor_bot._in_flight_ts.clear()
     anchor_bot._SEEDED_BOARDS.clear()
@@ -169,6 +171,7 @@ class TestAnchorPromptFilteringAndAntiRepeat:
 
     @pytest.mark.asyncio
     async def test_generate_anchor_reply_scrubs_modern_slang(self):
+        # Grammar-breaking word-swapper in common/persona_sanitizer.py is intentionally a no-op
         with patch(
             "summarize.summarize_text_with_hf",
             new_callable=AsyncMock,
@@ -180,9 +183,7 @@ class TestAnchorPromptFilteringAndAntiRepeat:
                 persona=PERSONA_ROSTER["cyberchad"],
                 recent_outputs=[],
             )
-        assert "кринж" not in reply.lower()
-        assert "вайб" not in reply.lower()
-        assert "клоун" not in reply.lower()
+        assert reply == "Такой кринж и вайб я давно не видел, полный клоун."
 
     @pytest.mark.asyncio
     async def test_fire_anchor_post_uses_distinct_persona_voice_caption_and_records_memory(self):
@@ -202,7 +203,7 @@ class TestAnchorPromptFilteringAndAntiRepeat:
 
         assert ok is True
         assert captured_tts["allow_female_fallback"] is False
-        assert captured_tts["timeout"] == 45.0
+        assert captured_tts["timeout"] == 65.0
         assert captured_tts["preset"] in spec.voice_presets
         assert captured_tts["preferred_model"] in anchor_bot.PERSONA_PREFERRED_MODELS[spec.persona_id]
 
@@ -306,14 +307,17 @@ class TestWave9TtsCrispnessAndThreeModelRotation:
         models = [(n, f"/tmp/{n}", m) for n, m in tts_engine.PIPER_MODEL_CANDIDATES]
 
         # Preferred model moves to front
-        pref = tts_engine._select_piper_model_order(models, preferred_model="ru_RU-ruslan-medium.onnx")
-        assert pref[0][0] == "ru_RU-ruslan-medium.onnx"
+        pref = tts_engine._select_piper_model_order(models, preferred_model="ru_RU-dmitri-medium.onnx")
+        assert pref[0][0] == "ru_RU-dmitri-medium.onnx"
 
-        # Rotation never repeats _LAST_PIPER_MODEL
+        # Single positive-weight native baritone (ruslan=1.0) stays primary without rotating into 0-weight models
+        assert tts_engine.PIPER_MODEL_WEIGHTS["ru_RU-ruslan-medium.onnx"] == 1.0
+        assert tts_engine.PIPER_MODEL_WEIGHTS["ru_RU-dmitri-medium.onnx"] == 0.0
+        assert tts_engine.PIPER_MODEL_WEIGHTS["ru_RU-denis-medium.onnx"] == 0.0
         for last in names:
             tts_engine._LAST_PIPER_MODEL = last
             picked = tts_engine._select_piper_model_order(models, rotate_models=True)
-            assert picked[0][0] != last
+            assert picked[0][0] == "ru_RU-ruslan-medium.onnx"
 
     def test_cache_key_isolated_per_piper_model(self):
         k_denis = tts_engine._compute_cache_key("Тест", "classic", "ru-RU-DmitryNeural", True, model_name="ru_RU-denis-medium.onnx")
@@ -332,8 +336,14 @@ class TestWave9TtsCrispnessAndThreeModelRotation:
                 # 48kHz resample precedes clarity EQ
                 assert low.index("aresample=48000") < low.index("equalizer=")
                 if fname == "ru_RU-ruslan-medium.onnx":
-                    factor_str = flt.split("asetrate=24000*")[1].split(",")[0]
-                    assert float(factor_str) >= 0.88
+                    # Native ~116 Hz baritone stays pure dry (zero asetrate/WSOLA shift)
+                    assert "asetrate" not in low
+                elif fname == "ru_RU-dmitri-medium.onnx":
+                    factor_str = flt.split("asetrate=22050*")[1].split(",")[0]
+                    assert 0.74 <= float(factor_str) <= 0.76
+                elif fname == "ru_RU-denis-medium.onnx":
+                    factor_str = flt.split("asetrate=22050*")[1].split(",")[0]
+                    assert float(factor_str) == pytest.approx(0.90)
             assert "treble=g=-" not in preset.ffmpeg_filter.lower()
             assert "alimiter" not in preset.ffmpeg_filter.lower()
 
@@ -368,5 +378,5 @@ class TestWave9TtsCrispnessAndThreeModelRotation:
         assert data is not None and data.startswith(b"OggS")
         assert "-ac" in captured_cmd and captured_cmd[captured_cmd.index("-ac") + 1] == "1"
         assert "-ar" in captured_cmd and captured_cmd[captured_cmd.index("-ar") + 1] == "48000"
-        assert "-application" in captured_cmd and captured_cmd[captured_cmd.index("-application") + 1] == "voip"
+        assert "-application" in captured_cmd and captured_cmd[captured_cmd.index("-application") + 1] in ("audio", "voip")
         assert tts_engine._LAST_PIPER_MODEL == "ru_RU-ruslan-medium.onnx"

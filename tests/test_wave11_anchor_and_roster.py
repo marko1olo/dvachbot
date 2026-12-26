@@ -33,6 +33,7 @@ from common.persona_roster import PERSONA_ROSTER, all_persona_fallback_lines
 def reset_wave11_state():
     anchor_bot._msg_counter.clear()
     anchor_bot._last_anchor_ts.clear()
+    anchor_bot._last_silence_backoff_ts.clear()
     anchor_bot._hourly_count.clear()
     anchor_bot._in_flight_ts.clear()
     anchor_bot._SEEDED_BOARDS.clear()
@@ -44,6 +45,7 @@ def reset_wave11_state():
     yield
     anchor_bot._msg_counter.clear()
     anchor_bot._last_anchor_ts.clear()
+    anchor_bot._last_silence_backoff_ts.clear()
     anchor_bot._hourly_count.clear()
     anchor_bot._in_flight_ts.clear()
     anchor_bot._SEEDED_BOARDS.clear()
@@ -77,9 +79,9 @@ class TestWave11CoordinatorAndTrashExclusion:
         assert "trash" not in anchor_bot._in_flight_ts
 
     def test_shared_budget_blocks_anchor_when_cyberchad_just_fired(self):
-        base = 1_700_000_000.0  # 01:13 MSK -> 2400s daytime cooldown
+        base = 1_700_000_000.0  # 01:13 MSK -> daytime 1200s cooldown
         coordinator.record_spontaneous_fired("b", target_user_id=555, now=base)
-        with patch("anchor_bot.time.time", return_value=base + 1900.0):
+        with patch("anchor_bot.time.time", return_value=base + 1100.0):
             for _ in range(95):
                 assert anchor_bot.anchor_tick("b") is False
             # Counter retained so Anchor can fire once coordinator cooldown clears
@@ -87,8 +89,8 @@ class TestWave11CoordinatorAndTrashExclusion:
             assert len(anchor_bot._hourly_count["b"]) == 0
             assert "b" not in anchor_bot._in_flight_ts
 
-        # At 2401s shared cooldown expires -> Anchor fires immediately
-        with patch("anchor_bot.time.time", return_value=base + 2401.0):
+        # At 1201s shared daytime cooldown expires -> Anchor fires immediately
+        with patch("anchor_bot.time.time", return_value=base + 1201.0):
             assert anchor_bot.anchor_tick("b") is True
 
     @pytest.mark.asyncio
@@ -223,17 +225,17 @@ class TestWave11SmartSilenceSniperAndMemory:
             )
 
         assert ok is True
-        # Sniper voice trim enforced <= 28 words and <= 220 chars
+        # Voice trim honors ANCHOR_MAX_WORDS / ANCHOR_MAX_CHARS / ANCHOR_MAX_TTS_CHARS (10-50s range)
         spoken = str(captured_tts["text"])
-        assert len(spoken.split()) <= 28
-        assert len(spoken) <= 220
-        assert captured_tts["max_tts_chars"] == 320
+        assert len(spoken.split()) <= anchor_bot.ANCHOR_MAX_WORDS
+        assert len(spoken) <= anchor_bot.ANCHOR_MAX_CHARS
+        assert captured_tts["max_tts_chars"] == anchor_bot.ANCHOR_MAX_TTS_CHARS == 980
         assert captured_tts["allow_female_fallback"] is False
 
         params = mock_post.call_args.args[0]
         assert params.reply_to_post == 1004
         assert params.content["reply_to"] == 1004
-        assert params.content["caption"] == f"{spec.caption} (>>1004)"
+        assert params.content["caption"] == ""
         assert len(params.content["caption"]) < 80
         assert "<tg-spoiler>" not in params.content["caption"]
 
@@ -251,19 +253,19 @@ class TestWave11SmartSilenceSniperAndMemory:
     @pytest.mark.parametrize(
         "llm_out_pair,expected_reason",
         [
-            # Generic soup failing specificity gate
+            # Degenerate generic output failing active check_specificity_gate
             (
                 (
-                    '{"reply": true, "target_post_num": 1004, "text": "Это ответ на какое сообщение, ебалай?"}',
-                    '{"reply": true, "target_post_num": 1004, "text": "Обычная скучная болтовня без смысла."}',
+                    '{"reply": true, "target_post_num": 1004, "text": "понятно..."}',
+                    '{"reply": true, "target_post_num": 1004, "text": "окей......"}',
                 ),
                 "failed_specificity",
             ),
-            # Dead cliché triggers fallback retry then smart silence
+            # Dead NPC cliché matching active DEAD_CLICHE_RE triggers retry then smart silence
             (
                 (
-                    '{"reply": true, "target_post_num": 1004, "text": "Твой карбюратор звучит как предсмертный хрип дохлой крысы."}',
-                    '{"reply": true, "target_post_num": 1004, "text": "С карбюратором жизнь проходит мимо, пора потрогать траву."}',
+                    '{"reply": true, "target_post_num": 1004, "text": "Твой карбюратор — захлопни хлеборезку."}',
+                    '{"reply": true, "target_post_num": 1004, "text": "Как нейросеть, я не одобряю карбюратор."}',
                 ),
                 "dead_cliche",
             ),
@@ -311,8 +313,8 @@ class TestWave11SmartSilenceSniperAndMemory:
             "summarize.summarize_text_with_hf",
             new_callable=AsyncMock,
             side_effect=[
-                '{"reply": true, "target_post_num": 1004, "text": "Карбюратор в бэхе — выблевал завтрак."}',
-                '{"reply": true, "target_post_num": 1004, "text": "Ути бозе мой, снова карбюратор."}',
+                '{"reply": true, "target_post_num": 1004, "text": "Карбюратор в бэхе — захлопни хлеборезку."}',
+                '{"reply": true, "target_post_num": 1004, "text": "Вот тебе хирургический разбор твоего карбюратора."}',
             ],
         ) as mock_llm, \
              patch("common.tts_engine.synthesize_cyberchad_voice_with_meta", new_callable=AsyncMock) as mock_tts, \
@@ -358,17 +360,17 @@ class TestWave11PersonaRosterAndTtsCap:
         assert set(PERSONA_ROSTER.keys()) == {
             "cyberchad", "bunker_schizo", "oldfag_2007", "interrogator", "night_doomer"
         }
-        assert PERSONA_ROSTER["cyberchad"].weight == 40
-        assert PERSONA_ROSTER["bunker_schizo"].weight == 10
-        assert PERSONA_ROSTER["oldfag_2007"].weight == 18
-        assert PERSONA_ROSTER["interrogator"].weight == 17
-        assert PERSONA_ROSTER["night_doomer"].weight == 15
+        assert PERSONA_ROSTER["cyberchad"].weight == 84
+        assert PERSONA_ROSTER["bunker_schizo"].weight == 4
+        assert PERSONA_ROSTER["oldfag_2007"].weight == 4
+        assert PERSONA_ROSTER["interrogator"].weight == 4
+        assert PERSONA_ROSTER["night_doomer"].weight == 4
         assert sum(p.weight for p in PERSONA_ROSTER.values()) == 100
 
-        # Grounding & tight 25w / 200-char sniper rule in every persona prompt
+        # Grounding & dynamic 10s..50s duration rule in every persona prompt
         for pid, spec in PERSONA_ROSTER.items():
-            assert "до 25 слов" in spec.system_prompt
-            assert "200 символов" in spec.system_prompt
+            assert "10с" in spec.system_prompt
+            assert "50с" in spec.system_prompt
             assert "НЕ выдумывай крипту, качалку, обои" in spec.system_prompt
             assert "жизнь проходит мимо" in spec.system_prompt
             if pid != "bunker_schizo":

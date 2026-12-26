@@ -288,8 +288,8 @@ class TestFix3SpontaneousBudgetSmartSilenceAndClock:
         "Нейронка сдохла 429",
         json.dumps({"reply": False, "text": "", "reason_if_skipped": "скучно"}),
         json.dumps({"reply": True, "text": "I cannot generate profanity."}),
-        json.dumps({"reply": True, "text": "Про видеокарту — ути бозе мой, малыш."}),
-        json.dumps({"reply": True, "text": "Вообще не по теме абстрактный бред про созвездия."}),
+        json.dumps({"reply": True, "text": "Про видеокарту — захлопни хлеборезку."}),
+        json.dumps({"reply": True, "text": "понятно..."}),
     ])
     @patch("common.tts_engine.synthesize_cyberchad_voice_with_meta", new_callable=AsyncMock)
     @patch("ai_manager.summarize_text_with_hf", new_callable=AsyncMock)
@@ -414,11 +414,12 @@ class TestFix3SpontaneousBudgetSmartSilenceAndClock:
         mock_proc_cls.assert_not_called()
 
     @pytest.mark.asyncio
+    @patch("common.tts_engine.synthesize_cyberchad_voice_with_meta", new_callable=AsyncMock)
     @patch("ai_manager.summarize_text_with_hf", new_callable=AsyncMock)
     @patch("ai_manager.NewPostProcessor")
     @patch("ai_manager.asyncio.sleep", new_callable=AsyncMock)
     async def test_schedule_persona_reply_dead_cliche_silently_aborted(
-        self, _mock_sleep, mock_proc_cls, mock_sum
+        self, _mock_sleep, mock_proc_cls, mock_sum, mock_synth
     ):
         shared_state.messages_storage[420] = {
             "post_num": 420,
@@ -428,11 +429,12 @@ class TestFix3SpontaneousBudgetSmartSilenceAndClock:
         }
         mock_sum.return_value = json.dumps({
             "reply": True,
-            "text": "Оперативная память не спасёт, жизнь проходит мимо, потрогай траву."
+            "text": "Оперативная память не спасёт, вот тебе хирургический разбор."
         })
         await ai_manager.schedule_persona_reply(
             AsyncMock(), "b", 420, "спорю про цены на оперативную память", "ru", is_dialogue=False
         )
+        mock_synth.assert_not_called()
         mock_proc_cls.assert_not_called()
 
 
@@ -444,6 +446,8 @@ class TestFix4SniperVoiceLengthCap:
     async def test_uninvited_and_direct_voice_text_trimmed(
         self, mock_process, mock_sum, mock_synth
     ):
+        from common.cyberchad_coordinator import VOICE_LENGTH_PROFILES
+
         long_spont = (
             "Твоя видеокарта греется как утюг на дешёвой пасте и сбрасывает частоты. "
             "Ещё и корпус закрытый без единого кулера на вдув, отличная инженерная схема для духовки. "
@@ -453,26 +457,28 @@ class TestFix4SniperVoiceLengthCap:
         mock_sum.return_value = json.dumps({"reply": True, "text": long_spont})
         mock_synth.return_value = (b"OGG_SHORT", CYBERCHAD_PRESETS["classic"])
 
-        await _seed_fight(AsyncMock(), board_id="b", ts=1_700_000_000.0)
+        with patch("ai_manager.pick_voice_length_profile", return_value=dict(VOICE_LENGTH_PROFILES["short_10s"])):
+            await _seed_fight(AsyncMock(), board_id="b", ts=1_700_000_000.0)
         uninvited_tts_text = mock_synth.call_args.args[0]
-        assert len(uninvited_tts_text.split()) <= 28
-        assert len(uninvited_tts_text) <= 220
+        assert len(uninvited_tts_text.split()) <= VOICE_LENGTH_PROFILES["short_10s"]["max_words"]
+        assert len(uninvited_tts_text) <= VOICE_LENGTH_PROFILES["short_10s"]["max_chars"]
 
-        # Direct call allows up to 38 words / 280 chars (multi-sentence realistic text)
+        # Direct call honors picked profile (e.g. medium_22s or epic_50s up to 155w / 950c)
         long_direct = (
             "Ты сначала определись с цифрами, потому что в первом посте называл одну цену. "
             "Потом через пять минут перепрыгнул на совершенно другую версию без единого расчёта. "
             "Такое переобувание на ходу только смешит всех, кто читает ветку с начала. "
-            "И ещё требуешь, чтобы с тобой спорили всерьёз после такого выступления."
-        )
+            "И ещё требуешь, чтобы с тобой спорили всерьёз после такого выступления. "
+        ) * 4
         mock_sum.return_value = json.dumps({"reply": True, "text": long_direct})
         mock_synth.reset_mock()
-        await ai_manager.register_post_and_maybe_trigger_cyberchad_intervention(
-            AsyncMock(), "b", 8100, "киберчед ответь подробно", post_num=500
-        )
+        with patch("ai_manager.pick_voice_length_profile", return_value=dict(VOICE_LENGTH_PROFILES["epic_50s"])):
+            await ai_manager.register_post_and_maybe_trigger_cyberchad_intervention(
+                AsyncMock(), "b", 8100, "киберчед ответь подробно", post_num=500
+            )
         direct_tts_text = mock_synth.call_args.args[0]
-        assert len(direct_tts_text.split()) <= 38
-        assert len(direct_tts_text) <= 280
+        assert len(direct_tts_text.split()) <= VOICE_LENGTH_PROFILES["epic_50s"]["max_words"]
+        assert len(direct_tts_text) <= VOICE_LENGTH_PROFILES["epic_50s"]["max_chars"]
         assert len(direct_tts_text) < len(long_direct)
 
 
@@ -656,10 +662,10 @@ class TestFix6VoicePrechecksBurstCapAndMemory:
             await ai_manager.transcribe_and_roast_voice_note(bot, _make_voice_msg(uid=7301, file_id="vf_mem"), board_id="b", post_num=50)
 
         mock_send_voice.assert_awaited_once()
-        # TTS trimmed to 4-9s sniper shot
+        # TTS trimmed within dynamic 10-50s voice profile ceiling (up to 155w / 950c)
         tts_arg = mock_synth.call_args.args[0]
-        assert len(tts_arg.split()) <= 28
-        assert len(tts_arg) <= 220
+        assert len(tts_arg.split()) <= 155
+        assert len(tts_arg) <= 950
 
         # Burst cap recorded
         for _ in range(2):
@@ -713,8 +719,8 @@ class TestFix6VoicePrechecksBurstCapAndMemory:
             await ai_manager.handle_music_roast_batch(bot, [msg], board_id="b", stream="ru", post_num=77)
 
         tts_arg = mock_synth.call_args.args[0]
-        assert len(tts_arg.split()) <= 28
-        assert len(tts_arg) <= 220
+        assert len(tts_arg.split()) <= 155
+        assert len(tts_arg) <= 950
 
         clear_memory_cache()
         mem = await load_user_persona_memory("b", 7401, db=isolated_test_db)
@@ -743,6 +749,153 @@ class TestOwnerFeedbackPromptsAndMoods:
         low = prompt.lower()
         assert "grounding lock" in low
         assert "пока" in low and "окончательно" in low
-        assert "bunker_schizo" in low
+        for schizo_word in ("галоперидол", "5g", "санитары", "биореактор", "пнд"):
+            assert schizo_word in low
         for banned_example in ("в синюю тетрадку", "поднимаешь ты пока"):
             assert banned_example not in low
+
+
+class TestCyberchadVoiceCaptionRepairs:
+    @pytest.mark.asyncio
+    async def test_broadcaster_voice_caption_deduplicates_reply_preserves_thread_and_strips_spoiler(self):
+        from broadcaster import MessageBroadcaster, _format_main_text, _format_message_body
+
+        # 1. Strips <tg-spoiler> and theatrical persona title cleanly (no persona theater in captions)
+        spoiled = {
+            "type": "voice",
+            "persona_id": "bunker_schizo",
+            "is_cyberchad": True,
+            "caption": "📻 Сводка Дежурного по 5G\n\n<tg-spoiler>📝 <i>Очень длинный текст транскрипции голосового ответа, который точно длиннее восьмидесяти символов</i></tg-spoiler>",
+        }
+        assert _format_main_text(spoiled) is None
+
+        # 2. Preserves thread link suffix while stripping theatrical title and duplicate (>>N)
+        threaded = {
+            "type": "voice",
+            "persona_id": "interrogator",
+            "is_cyberchad": True,
+            "reply_to_post": 632807,
+            "caption": "🪖 Допрос Бати-дознавателя (>>632807)\n\n🧵 <a href=\"https://tgach.top/b/res/100.html#632825\">[Тред: Разбор треда]</a>",
+        }
+        fmt_threaded = _format_main_text(threaded)
+        assert fmt_threaded == "🧵 <a href=\"https://tgach.top/b/res/100.html#632825\">[Тред: Разбор треда]</a>"
+
+        # 3. Full transcript stuffed into legacy caption is dropped cleanly
+        legacy_dump = (
+            "Гражданин анон, ваши показания расходятся уже во втором предложении подряд, "
+            "так что отправляем дело на доследование немедленно."
+        )
+        assert _format_main_text({
+            "type": "voice",
+            "persona_id": "night_doomer",
+            "is_cyberchad": True,
+            "caption": legacy_dump,
+            "roast_text": legacy_dump,
+        }) is None
+
+        # 4. When reply_to_post is absent, (>>777) ref is preserved as minimal <code>&gt;&gt;777</code>
+        assert _format_main_text({
+            "type": "voice",
+            "is_cyberchad": True,
+            "caption": "🔥 Разъёб от Киберчеда (>>777)",
+        }) == "<code>&gt;&gt;777</code>"
+
+        # 5. End-to-end MessageBroadcaster: normalizes persona header & prevents (>>632966 (You)) double-wrap
+        shared_state.messages_storage[632807] = {
+            "post_num": 632807,
+            "board_id": "b",
+            "author_id": 55501,
+            "content": {"type": "text", "text": "Исходный пост"},
+        }
+        shared_state.board_data.setdefault("b", {
+            "users": {"active": {55501}, "banned": set()},
+            "user_settings": {},
+        })
+        shared_state.board_data["b"]["users"]["active"].add(55501)
+        mock_bot = AsyncMock()
+        mock_bot.send_voice = AsyncMock(return_value=MagicMock(message_id=999, voice=MagicMock(file_id="v_ok")))
+
+        cfg = shared_state.BroadcastConfig(
+            bot_instance=mock_bot,
+            board_id="b",
+            recipients={55501},
+            content={
+                "type": "voice",
+                "voice_bytes": b"OggS" + b"\x00" * 100,
+                "caption": "🪖 Допрос Бати-дознавателя (>>632807)",
+                "roast_text": "Дело ясное, показания путаются.",
+                "persona_id": "interrogator",
+                "is_cyberchad": True,
+                "is_ai_roast": True,
+                "reply_to_post": 632807,
+                "post_num": 632825,
+                "header": "🔥 КИБЕРЧЕД 🔥\nПост №632825",
+            },
+        )
+        bc = MessageBroadcaster(cfg)
+        with patch("broadcaster.get_post_copies", new_callable=AsyncMock, return_value=[]), \
+             patch("broadcaster.add_post_copies", new_callable=AsyncMock), \
+             patch("broadcaster.register_file_owner", new_callable=AsyncMock):
+            await bc.broadcast()
+
+        mock_bot.send_voice.assert_awaited_once()
+        sent_caption = mock_bot.send_voice.call_args.kwargs["caption"]
+        assert "Пост №632825" in sent_caption
+        assert "БАТЯ-ДОЗНАВАТЕЛЬ" not in sent_caption
+        assert "КИБЕРЧЕД" not in sent_caption
+        assert "<code>&gt;&gt;632807 (You)</code>" in sent_caption
+        assert "(>>632807" not in sent_caption
+
+        body_other = await _format_message_body(
+            content={
+                "type": "voice",
+                "caption": "🔥 Разъёб от Киберчеда (>>632966)",
+                "is_cyberchad": True,
+                "reply_to_post": 632966,
+            },
+            user_id_for_context=123,
+            post_data={},
+            reply_to_post_author_id=456,
+        )
+        assert "<code>&gt;&gt;632966</code>" in body_other
+        assert "(>>632966)" not in body_other
+
+    def test_apply_shadow_autoreplace_skips_ai_and_system_posts(self):
+        import post_helpers
+
+        ai_content = {
+            "type": "voice",
+            "caption": "🔥 Разъёб от Киберчеда про пыню",
+            "is_cyberchad": True,
+            "is_ai_roast": True,
+        }
+        res = post_helpers.apply_shadow_autoreplace(ai_content)
+        assert res["caption"] == "🔥 Разъёб от Киберчеда про пыню"
+
+    @pytest.mark.asyncio
+    async def test_execute_auto_roast_uses_varied_caption_and_persona_metadata(self):
+        import post_helpers
+
+        shared_state.board_data["b"] = {
+            "users": {"active": {10}, "banned": set()},
+            "user_settings": {},
+            "last_auto_roast_time": 0.0,
+        }
+        mock_enq = AsyncMock()
+        with patch("ai_manager.build_cyberchad_context", new=AsyncMock(return_value="ctx")), \
+             patch("post_helpers.summarize_text_with_hf", new=AsyncMock(return_value=json.dumps({"reply": True, "text": "В тред ворвались по фактам без воды."}))), \
+             patch("common.tts_engine.synthesize_cyberchad_voice_with_meta", new=AsyncMock(return_value=(b"OGG_OK", None))), \
+             patch("post_helpers.create_post", new=AsyncMock(return_value=4243)), \
+             patch("post_helpers.format_header", new=AsyncMock(return_value="Пост №4243")), \
+             patch("post_helpers.update_post_content", new=AsyncMock()), \
+             patch("post_helpers.enqueue_board_message", mock_enq), \
+             patch("time.time", return_value=1_700_000_000.0):
+            await post_helpers.execute_auto_roast("b", stream="ru")
+
+        mock_enq.assert_awaited_once()
+        published_content = mock_enq.call_args.args[1]["content"]
+        assert published_content["caption"] in post_helpers._AUTO_ROAST_CAPTIONS_RU
+        assert published_content["persona_id"] == "cyberchad"
+        assert published_content["persona_title"] == "Киберчед"
+        assert len(published_content["caption"]) < 80
+        assert "<tg-spoiler>" not in published_content["caption"]

@@ -171,14 +171,32 @@ PERSONAS = {
     }
 }
 
-async def _execute_completion(client, model, messages, max_tokens, temperature):
-    return await client.chat.completions.create(
-        model=model,
-        messages=messages,
-        max_tokens=max_tokens,
-        temperature=temperature,
-        timeout=60.0
+def _parse_max_tokens_retry(err_text: str, current_max: int | None) -> tuple[bool, int | None]:
+    """Returns (should_retry, retry_max_tokens) when an API returns 400 complaining about max tokens."""
+    low = (err_text or "").lower()
+    if not any(k in low for k in ("max_tokens", "max_completion_tokens", "max_output_tokens", "max completion tokens")):
+        return False, current_max
+    if any(u in low for u in ("unsupported", "unknown", "unrecognized", "not allowed", "extra inputs")):
+        return True, None
+    m_cap = re.search(
+        r"(?:less than or equal to|<=|at most|maximum[^0-9]{0,20}|exceeds[^0-9]{0,20})\s*(\d+)",
+        low,
     )
+    if m_cap and current_max is not None and 1 <= int(m_cap.group(1)) < current_max:
+        return True, int(m_cap.group(1))
+    return True, None
+
+
+async def _execute_completion(client, model, messages, max_tokens, temperature):
+    kwargs = {
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+        "timeout": 60.0,
+    }
+    if max_tokens is not None:
+        kwargs["max_tokens"] = max_tokens
+    return await client.chat.completions.create(**kwargs)
 
 async def _execute_groq_post(client, url: str, headers: dict, json_data: dict):
     """httpx POST helper used by neuro_moderator for direct Groq API calls."""
@@ -217,7 +235,7 @@ class NeuroManager:
     def __init__(self, bot):
         self.bot = bot
 
-    async def _safe_api_call(self, messages, max_tokens, temperature, model=None):
+    async def _safe_api_call(self, messages, max_tokens=None, temperature=0.8, model=None):
         """
         Универсальная обертка для запросов к Groq с поддержкой TUN/VPN.
         Автоматически перенаправляет мультимодальные (image_url) запросы сразу на Gemini Vision,
@@ -232,6 +250,7 @@ class NeuroManager:
 
         # Если в запросе нет картинок — пробуем все живые текстовые модели Groq, затем AgentRouter
         if not has_images:
+            groq_eff_max = max(int(max_tokens or 0), 4096)
             groq_models_to_try = [target_model] + [m for m in GROQ_TEXT_MODELS if m != target_model]
             strategies = []
             if PROXY_URL:
@@ -269,7 +288,22 @@ class NeuroManager:
                                     http_client=http_client,
                                     max_retries=0
                                 ) as client:
-                                    completion = await _execute_completion(client, current_groq_model, messages, max_tokens, temperature)
+                                    try:
+                                        completion = await _execute_completion(client, current_groq_model, messages, groq_eff_max, temperature)
+                                    except Exception as req_err:
+                                        re_low = str(req_err).lower()
+                                        if "400" in re_low or "invalid" in re_low or "bad request" in re_low or "unsupported" in re_low:
+                                            should_retry, retry_max = _parse_max_tokens_retry(str(req_err), groq_eff_max)
+                                            if should_retry:
+                                                logger.warning(
+                                                    f"⚠️ Groq 400 max_tokens for {current_groq_model} ({str(req_err)[:120]}); "
+                                                    f"retrying with max_tokens={retry_max if retry_max is not None else '<omitted>'}"
+                                                )
+                                                completion = await _execute_completion(client, current_groq_model, messages, retry_max, temperature)
+                                            else:
+                                                raise
+                                        else:
+                                            raise
                                     if completion.choices and len(completion.choices) > 0 and completion.choices[0].message is not None:
                                         raw_content = completion.choices[0].message.content
                                         if raw_content:
@@ -319,7 +353,7 @@ class NeuroManager:
                 ar_input = "\n\n".join(
                     str(m.get("content", "")) for m in messages if isinstance(m, dict) and isinstance(m.get("content"), str) and m.get("content")
                 )
-                ar_eff_max = max(int(max_tokens or 512), 2048)
+                ar_eff_max = max(int(max_tokens or 0), 8192)
                 for ar_key in ar_keys[:3]:
                     skip_ar_model = False
                     for ar_strat in ar_strategies:
@@ -337,15 +371,33 @@ class NeuroManager:
                                     "User-Agent": "opencode/1.18.25",
                                     "Content-Type": "application/json",
                                 }
+                                ar_payload = {
+                                    "model": ar_model,
+                                    "input": ar_input,
+                                    "max_output_tokens": ar_eff_max,
+                                }
                                 ar_resp = await http_client.post(
                                     f"{ar_base}/responses",
                                     headers=ar_headers,
-                                    json={
-                                        "model": ar_model,
-                                        "input": ar_input,
-                                        "max_output_tokens": ar_eff_max,
-                                    },
+                                    json=ar_payload,
                                 )
+                                if ar_resp.status_code == 400:
+                                    should_retry, retry_max = _parse_max_tokens_retry(ar_resp.text, ar_eff_max)
+                                    if should_retry:
+                                        ar_retry_payload = dict(ar_payload)
+                                        if retry_max is None:
+                                            ar_retry_payload.pop("max_output_tokens", None)
+                                        else:
+                                            ar_retry_payload["max_output_tokens"] = retry_max
+                                        logger.warning(
+                                            f"⚠️ AgentRouter 400 max_output_tokens for {ar_model} ({ar_resp.text[:120]}); "
+                                            f"retrying with max_output_tokens={retry_max if retry_max is not None else '<omitted>'}"
+                                        )
+                                        ar_resp = await http_client.post(
+                                            f"{ar_base}/responses",
+                                            headers=ar_headers,
+                                            json=ar_retry_payload,
+                                        )
                                 if ar_resp.status_code == 200:
                                     ar_data = ar_resp.json()
                                     extracted_txt = None
@@ -399,9 +451,26 @@ class NeuroManager:
                                         max_retries=0,
                                         default_headers={"User-Agent": "opencode/1.18.25"},
                                     ) as ar_client:
-                                        completion = await _execute_completion(
-                                            ar_client, ar_model, messages, ar_eff_max, temperature
-                                        )
+                                        try:
+                                            completion = await _execute_completion(
+                                                ar_client, ar_model, messages, ar_eff_max, temperature
+                                            )
+                                        except Exception as ar_chat_err:
+                                            ace_low = str(ar_chat_err).lower()
+                                            if "400" in ace_low or "invalid" in ace_low or "bad request" in ace_low or "unsupported" in ace_low:
+                                                should_retry, retry_max = _parse_max_tokens_retry(str(ar_chat_err), ar_eff_max)
+                                                if should_retry:
+                                                    logger.warning(
+                                                        f"⚠️ AgentRouter chat 400 max_tokens for {ar_model} ({str(ar_chat_err)[:120]}); "
+                                                        f"retrying with max_tokens={retry_max if retry_max is not None else '<omitted>'}"
+                                                    )
+                                                    completion = await _execute_completion(
+                                                        ar_client, ar_model, messages, retry_max, temperature
+                                                    )
+                                                else:
+                                                    raise
+                                            else:
+                                                raise
                                         if completion.choices and completion.choices[0].message is not None:
                                             raw_content = completion.choices[0].message.content
                                             if raw_content:
@@ -431,7 +500,7 @@ class NeuroManager:
         # Fallback to Google Gemini native generateContent (model-outermost, key-innermost)
         gemini_keys = google_pool.get_all_active_tokens()
         if gemini_keys:
-            from site_tgach.neuro_moderator import _build_gemini_native_payload
+            from site_tgach.neuro_moderator import _build_gemini_native_payload, _estimate_messages_chars
             gemini_models = [
                 "gemini-3.1-flash-lite",
                 "gemini-3.5-flash-lite",
@@ -453,7 +522,14 @@ class NeuroManager:
             g_strategies = ([{"proxy": PROXY_URL, "name": "Proxy"}, {"proxy": None, "name": "Direct"}] if PROXY_URL else [{"proxy": None, "name": "Direct"}])
             banned_g_keys: set[str] = set()
             for g_model in gemini_models:
-                eff_max_tokens = max(max_tokens, 2048) if g_model in _thinking_models else max_tokens
+                if g_model.startswith("gemma-"):
+                    est_in = int(_estimate_messages_chars(messages) / 1.7)
+                    if est_in > 13000:
+                        logger.info(f"ℹ️ Neuro-poster skipping {g_model}: est_in={est_in} > 13000 (16K TPM guard)")
+                        continue
+                    eff_max_tokens: int | None = max(1024, min(8192, 15500 - est_in))
+                else:
+                    eff_max_tokens = None
                 model_keys = google_pool.get_all_active_tokens(model=g_model) or gemini_keys
                 skip_g_model = False
                 for g_key in model_keys[:5]:
@@ -466,7 +542,7 @@ class NeuroManager:
                     for g_strat in g_strategies:
                         try:
                             await _throttle_poster_provider("gemini", min_interval=2.5)
-                            async with httpx.AsyncClient(proxy=g_strat["proxy"], verify=True, timeout=55.0) as http_client:
+                            async with httpx.AsyncClient(proxy=g_strat["proxy"], verify=True, timeout=60.0) as http_client:
                                 include_thinking = g_model in _thinking_models
                                 resp = None
                                 for threshold in ("BLOCK_NONE", "BLOCK_ONLY_HIGH"):
@@ -586,7 +662,7 @@ class NeuroManager:
 
         result = await self._safe_api_call(
             messages=messages,
-            max_tokens=256,
+            max_tokens=None,
             temperature=0.3
         )
 
@@ -742,7 +818,7 @@ class NeuroManager:
 
             result = await self._safe_api_call(
                 messages=messages,
-                max_tokens=512,
+                max_tokens=None,
                 temperature=1.1
             )
 
@@ -817,7 +893,7 @@ class NeuroManager:
         logger.info(f"🎭 Neuro-Persona [{stream}]: {persona_key.upper()}")
         text = await self._safe_api_call(
             messages=messages,
-            max_tokens=512,
+            max_tokens=None,
             temperature=AI_CONFIG["temperature"]
         )
 
@@ -886,7 +962,7 @@ class NeuroManager:
 
         result = await self._safe_api_call(
             messages=messages,
-            max_tokens=2048,
+            max_tokens=None,
             temperature=0.8
         )
         if result:
@@ -923,7 +999,7 @@ class NeuroManager:
 
         result = await self._safe_api_call(
             messages=messages,
-            max_tokens=500,
+            max_tokens=None,
             temperature=0.1,
             model="qwen/qwen3.8-27b"
         )
@@ -952,7 +1028,7 @@ class NeuroManager:
 
         result = await self._safe_api_call(
             messages=messages,
-            max_tokens=300,
+            max_tokens=None,
             temperature=0.3,
             model="qwen/qwen3.8-27b"
         )

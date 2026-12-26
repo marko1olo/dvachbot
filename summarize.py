@@ -788,14 +788,27 @@ async def _call_gemini_native_rest(
     system_instruction: str,
     user_text: str,
     temperature: float = 0.8,
-    timeout: float | httpx.Timeout = 60.0,
+    timeout: float | httpx.Timeout = 90.0,
     presence_penalty: float | None = None,
     frequency_penalty: float | None = None,
 ) -> tuple[str | None, str | None]:
     """
     Вызывает нативный REST API Google Gemini (generateContent) с BLOCK_NONE для полного снятия цензуры.
+    Для не-Gemma Gemini НЕ задаёт maxOutputTokens (нативный лимит модели, чтобы thinking не съедал текст/JSON).
+    Для Gemma 4 динамически ограничивает maxOutputTokens под 16K TPM, пропуская слишком длинные входы (>13000 est_in).
     Возвращает (content_text, finish_reason).
     """
+    is_gemma = model_name.startswith("gemma-")
+    gemma_max_output_tokens: int | None = None
+    if is_gemma:
+        est_in = int((len(system_instruction or "") + len(user_text or "")) / 1.7)
+        if est_in > 13000:
+            logger.warning(
+                f"⏭️ Skipping Gemma model {model_name}: estimated input {est_in} tokens > 13000 (16K TPM guard)."
+            )
+            return None, "context_too_large"
+        gemma_max_output_tokens = max(1024, min(8192, 15500 - est_in))
+
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
     
     req_timeout = timeout if isinstance(timeout, httpx.Timeout) else httpx.Timeout(connect=15.0, read=float(timeout), write=15.0, pool=15.0)
@@ -815,10 +828,9 @@ async def _call_gemini_native_rest(
     for safety_settings in thresholds_to_try:
         gen_config: dict[str, object] = {
             "temperature": temperature,
-            # Was hardcoded 2048 despite cascade passing model_max_tokens=None
-            # for Gemini ("без урезания") — long summaries died mid-word here.
-            "maxOutputTokens": 8192,
         }
+        if is_gemma and gemma_max_output_tokens is not None:
+            gen_config["maxOutputTokens"] = gemma_max_output_tokens
         if use_thinking_config and thinking_level:
             # Thinking models stall latency and can return thought-only empty parts on short JSON roasts
             # when left at their default high thinking level.
@@ -1400,20 +1412,20 @@ async def _summarize_inner(
         # Cap keys tried per model to max 8 healthy keys to ensure full pool utilization
         active_keys = active_keys[:8]
 
-        # Безопасный лимит выходных токенов: для Gemini None (без урезания)
-        # Для AgentRouter (DeepSeek reasoning): 6000 токенов
-        # Для Groq: для persona 2048 токенов, для summary 6000 токенов
-        # (старые 1024/3500 регулярно резали саммари на полуслове)
+        # Лимиты выходных токенов:
+        # - не-Gemma Gemini: None (без maxOutputTokens, нативный потолок модели)
+        # - Gemma 4: динамический maxOutputTokens = max(1024, min(8192, 15500 - est_in)) внутри _call_gemini_native_rest
+        # - AgentRouter (DeepSeek reasoning): 16384 (с 400-ретраем на 8192)
+        # - Groq: 4096 для persona, 8192 для саммари (с 400-ретраем на 4096/2048)
         is_persona = model_preference in ("persona", "persona_gemini")
         if provider == "gemini":
-            model_max_tokens = None  # _call_gemini_native_rest sets maxOutputTokens=8192
+            model_max_tokens = None
         elif provider == "agentrouter":
-            model_max_tokens = 6000
+            model_max_tokens = 16384
         elif is_persona:
-            # Reasoning models (gpt-oss-120b, deepseek) need >= 1500 tokens so CoT never empties JSON
-            model_max_tokens = 2048
+            model_max_tokens = 4096
         else:
-            model_max_tokens = 6000
+            model_max_tokens = 8192
 
         # Защита от 413 Payload Too Large и избыточного сжигания токенов при сохранении начала (ОП-поста), середины и хвоста треда
         if len(text_dump) > 80000:
@@ -1446,6 +1458,15 @@ async def _summarize_inner(
             {"role": "user", "content": effective_dump}
         ]
 
+        if provider == "gemini" and model_name.startswith("gemma-"):
+            est_in = int((len(effective_sys or "") + len(effective_dump or "")) / 1.7)
+            if est_in > 13000:
+                logger.warning(
+                    f"⏭️ Skipping Gemma model {model_name}: estimated input {est_in} tokens > 13000 (16K TPM guard)."
+                )
+                provider_exhausted_models.setdefault(provider, set()).add(model_name)
+                continue
+
         skip_model = False
         consecutive_429 = 0
         consecutive_empty = 0
@@ -1470,7 +1491,7 @@ async def _summarize_inner(
                     )
                     gemini_timeout = httpx.Timeout(
                         connect=15.0,
-                        read=60.0 if (_deep_think_persona or not is_persona) else 45.0,
+                        read=90.0 if not is_persona else (60.0 if _deep_think_persona else 45.0),
                         write=15.0,
                         pool=15.0,
                     )
@@ -1485,6 +1506,11 @@ async def _summarize_inner(
                         presence_penalty=0.35 if is_persona else None,
                         frequency_penalty=0.45 if is_persona else None,
                     )
+                    if finish_reason == "context_too_large":
+                        logger.warning(f"⏭️ Skipping {model_name}: input too large for model context/TPM limit.")
+                        provider_exhausted_models.setdefault(provider, set()).add(model_name)
+                        skip_model = True
+                        break
                     if raw_text and finish_reason not in ("safety", "content_filter"):
                         result = _clean_model_output(raw_text)
                         if result and (any(m in result.lower() for m in _CANNED_REFUSAL_MARKERS) or is_gemini_service_refusal(result)):
@@ -1525,6 +1551,7 @@ async def _summarize_inner(
                     )
                     if provider == "agentrouter":
                         client_kwargs["default_headers"] = {"User-Agent": "opencode/1.18.25"}
+                    ar_chat_max_override: int | None = None
                     if provider == "agentrouter" and not is_mock_env:
                         ar_headers = {
                             "Authorization": f"Bearer {api_key}",
@@ -1535,20 +1562,37 @@ async def _summarize_inner(
                         ar_payload = {
                             "model": model_name,
                             "input": ar_input,
-                            "max_output_tokens": 8192,
+                            "max_output_tokens": 16384,
                         }
                         ar_base = base_url.rstrip("/")
+                        ar_timeout = httpx.Timeout(
+                            connect=15.0,
+                            read=75.0 if is_persona else 90.0,
+                            write=15.0,
+                            pool=15.0,
+                        )
                         ar_resp = await http_client.post(
                             f"{ar_base}/responses",
                             headers=ar_headers,
                             json=ar_payload,
-                            timeout=httpx.Timeout(
-                                connect=15.0,
-                                read=75.0 if is_persona else 90.0,
-                                write=15.0,
-                                pool=15.0,
-                            ),
+                            timeout=ar_timeout,
                         )
+                        if (
+                            ar_resp.status_code == 400
+                            and any(tok in (ar_resp.text or "").lower() for tok in ("max_output_tokens", "max_tokens"))
+                        ):
+                            logger.warning(
+                                f"⚠️ AgentRouter ({model_name}) 400 on max_output_tokens=16384. "
+                                f"Retrying with 8192 without key penalty..."
+                            )
+                            ar_payload["max_output_tokens"] = 8192
+                            ar_chat_max_override = 8192
+                            ar_resp = await http_client.post(
+                                f"{ar_base}/responses",
+                                headers=ar_headers,
+                                json=ar_payload,
+                                timeout=ar_timeout,
+                            )
                         if ar_resp.status_code == 200:
                             ar_data = ar_resp.json()
                             extracted_txt = None
@@ -1626,10 +1670,56 @@ async def _summarize_inner(
                             "openai/gpt-oss-20b",
                             "gemini-3-flash-preview",
                         )
-                        create_kwargs["max_tokens"] = (
-                            max(1500, model_max_tokens) if (is_persona or is_reasoning_model) else model_max_tokens
+                        if provider == "agentrouter" and ar_chat_max_override is not None:
+                            create_kwargs["max_tokens"] = ar_chat_max_override
+                        else:
+                            create_kwargs["max_tokens"] = (
+                                max(1500, model_max_tokens) if (is_persona or is_reasoning_model) else model_max_tokens
+                            )
+                    try:
+                        completion = await client.chat.completions.create(**create_kwargs)
+                    except Exception as max_tok_err:
+                        mt_str = str(max_tok_err).lower()
+                        mt_status = _extract_http_status_code(max_tok_err, str(max_tok_err))
+                        cur_mt = create_kwargs.get("max_tokens")
+                        is_max_tok_400 = (
+                            mt_status == 400
+                            and isinstance(cur_mt, int)
+                            and any(tok in mt_str for tok in ("max_tokens", "max_completion_tokens", "max_output_tokens"))
                         )
-                    completion = await client.chat.completions.create(**create_kwargs)
+                        if not is_max_tok_400:
+                            raise
+                        if provider == "agentrouter" and cur_mt > 8192:
+                            retry_mts = [8192]
+                        elif provider == "groq":
+                            retry_mts = [v for v in (4096, 2048) if v < cur_mt]
+                        else:
+                            retry_mts = []
+                        if not retry_mts:
+                            raise
+                        completion = None
+                        last_mt_err = max_tok_err
+                        for retry_mt in retry_mts:
+                            logger.warning(
+                                f"⚠️ {provider} ({model_name}) 400 on max_tokens={cur_mt}. "
+                                f"Retrying with max_tokens={retry_mt} without key penalty..."
+                            )
+                            create_kwargs["max_tokens"] = retry_mt
+                            try:
+                                completion = await client.chat.completions.create(**create_kwargs)
+                                break
+                            except Exception as retry_err:
+                                last_mt_err = retry_err
+                                r_status = _extract_http_status_code(retry_err, str(retry_err))
+                                r_str = str(retry_err).lower()
+                                if not (
+                                    r_status == 400
+                                    and any(tok in r_str for tok in ("max_tokens", "max_completion_tokens", "max_output_tokens"))
+                                ):
+                                    raise
+                                cur_mt = retry_mt
+                        if completion is None:
+                            raise last_mt_err
                     choice = completion.choices[0] if (completion.choices and len(completion.choices) > 0) else None
                     if choice and choice.message is not None:
                         result = choice.message.content
@@ -1720,8 +1810,6 @@ async def _summarize_inner(
                     trimmed_dump = compress_thread_dump(effective_dump, target_len)
                     provider_dump_overrides[provider] = trimmed_dump
                     effective_dump = trimmed_dump
-                    if provider == "groq":
-                        model_max_tokens = 512
                     messages[1]["content"] = effective_dump
                     in_test = bool(os.environ.get("PYTEST_CURRENT_TEST"))
                     await asyncio.sleep(0.01 if in_test else 2.5)

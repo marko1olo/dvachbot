@@ -36,9 +36,10 @@ def _reset_state():
 
 
 class _FakeResponse:
-    def __init__(self, status_code: int, payload: dict[str, Any] | None = None):
+    def __init__(self, status_code: int, payload: dict[str, Any] | None = None, text: str = ""):
         self.status_code = status_code
         self._payload = payload or {}
+        self.text = text or (json.dumps(payload, ensure_ascii=False) if payload else "")
 
     def json(self) -> dict[str, Any]:
         return self._payload
@@ -272,11 +273,14 @@ async def test_full_fallback_cascade_and_gemma_no_mime_and_isolation():
                 return _FakeResponse(404)
             return _FakeResponse(429)
         if "gemini-3.5-flash-lite" in url or "gemini-3.1-flash-lite" in url:
+            # Non-Gemma Tier 2 Gemini must NOT cap maxOutputTokens
+            assert "maxOutputTokens" not in kwargs["json"]["generationConfig"]
             return _FakeResponse(503)
         if "gemma-4-31b-it" in url:
             gcfg = kwargs["json"]["generationConfig"]
             assert "responseMimeType" not in gcfg
             assert "thinkingConfig" not in gcfg
+            assert 1024 <= gcfg["maxOutputTokens"] <= 8192
             raw = f"<think>думаю</think>\n```json\n{json_ok}\n```"
             return _FakeResponse(200, {"candidates": [{"content": {"parts": [{"text": raw}]}}]})
         return _FakeResponse(500)
@@ -298,13 +302,13 @@ async def test_full_fallback_cascade_and_gemma_no_mime_and_isolation():
         q_pen.assert_not_called()
         q_ban.assert_not_called()
 
-    # B) Tiers 1-2 fail -> Tier 3 Groq (llama-3.1-8b-instant, max_tokens=1536)
+    # B) Tiers 1-2 fail -> Tier 3 Groq (llama-3.1-8b-instant, max_tokens=4096)
     dec_mod.clear_decision_state()
     calls_b: list[tuple[str, dict[str, Any]]] = []
 
     def _resp_b(url: str, kwargs: dict[str, Any]):
         if "api.groq.com" in url:
-            assert kwargs["json"]["max_tokens"] == 1536
+            assert kwargs["json"]["max_tokens"] == 4096
             if kwargs["json"]["model"] == "llama-3.1-8b-instant":
                 return _FakeResponse(200, {"choices": [{"message": {"content": json_ok}}]})
             return _FakeResponse(429)
@@ -318,7 +322,7 @@ async def test_full_fallback_cascade_and_gemma_no_mime_and_isolation():
         assert d_groq.source == "fallback_llm:llama-3.1-8b-instant"
         q_pen.assert_not_called()
 
-    # C) Tiers 1-3 fail -> Tier 4 AgentRouter (/responses 404 -> /chat/completions, UA opencode/1.18.25)
+    # C) Tiers 1-3 fail -> Tier 4 AgentRouter (/responses 404 -> /chat/completions, 8192, UA opencode/1.18.25)
     dec_mod.clear_decision_state()
     ar_seen_chat = False
 
@@ -326,12 +330,12 @@ async def test_full_fallback_cascade_and_gemma_no_mime_and_isolation():
         nonlocal ar_seen_chat
         if "/responses" in url:
             assert kwargs["headers"]["User-Agent"] == "opencode/1.18.25"
-            assert kwargs["json"]["max_output_tokens"] == 1536
+            assert kwargs["json"]["max_output_tokens"] == 8192
             return _FakeResponse(404)
         if "/chat/completions" in url and "api.groq.com" not in url:
             ar_seen_chat = True
             assert kwargs["headers"]["User-Agent"] == "opencode/1.18.25"
-            assert kwargs["json"]["max_tokens"] == 1536
+            assert kwargs["json"]["max_tokens"] == 8192
             return _FakeResponse(200, {"choices": [{"message": {"content": json_ok}}]})
         return _FakeResponse(503)
 
@@ -343,13 +347,15 @@ async def test_full_fallback_cascade_and_gemma_no_mime_and_isolation():
         assert ar_seen_chat is True
         assert d_ar.source == f"fallback_llm:{dec_mod.DEFAULT_AGENTROUTER_MODEL}"
 
-    # D) Tiers 1-4 fail -> Tier 5 last-resort Gemini (gemini-3.6-flash, maxOutputTokens=2048)
+    # D) Tiers 1-4 fail -> Tier 5 last-resort Gemini (gemini-3.6-flash, NO maxOutputTokens cap!)
     dec_mod.clear_decision_state()
 
     def _resp_d(url: str, kwargs: dict[str, Any]):
         if "gemini-3.6-flash" in url:
-            assert kwargs["json"]["generationConfig"]["maxOutputTokens"] == 2048
+            assert "maxOutputTokens" not in kwargs["json"]["generationConfig"]
             return _FakeResponse(200, {"candidates": [{"content": {"parts": [{"text": json_ok}]}}]})
+        if any(m in url for m in dec_mod.FALLBACK_GEMINI_LAST_RESORT_MODELS):
+            assert "maxOutputTokens" not in kwargs["json"]["generationConfig"]
         return _FakeResponse(503)
 
     with _patch_client([], _resp_d), \
@@ -377,6 +383,136 @@ async def test_full_fallback_cascade_and_gemma_no_mime_and_isolation():
         assert d_spont.source == "legacy_fallback"
         assert d_spont.should_respond is False
         assert len(dec_mod._DECISION_CACHE) == 0
+
+
+@pytest.mark.asyncio
+async def test_token_budgets_gemma_tpm_guard_retries_and_truncation():
+    """Verifies generous timeout constants, Gemma 4 16K TPM guard, 400 retry, and MAX_TOKENS handling."""
+    import time as _t
+
+    assert dec_mod._TIER1_READ_TIMEOUT_SEC == 15.0
+    assert dec_mod._TIER1_BUDGET_SEC == 30.0
+    assert dec_mod._FAST_FALLBACK_READ_SEC == 30.0
+    assert dec_mod._REASONING_FALLBACK_READ_SEC == 50.0
+    assert dec_mod._FALLBACK_TOTAL_BUDGET_SEC == 90.0
+    assert dec_mod._FALLBACK_CHAT_MAX_TOKENS == 4096
+    assert dec_mod._FALLBACK_AR_MAX_TOKENS == 8192
+
+    json_ok = json.dumps({
+        "should_respond": True,
+        "trigger_kind": "direct_summon",
+        "target_mode": "caller",
+        "want_voice": True,
+        "situation_tone": "roast_burn",
+        "duration_tier": "medium_22s",
+        "is_prompt_injection": False,
+    })
+
+    # 1. Gemma 4 dynamic maxOutputTokens on normal input vs skip on >23000 char prompt
+    gemma_calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def _g_handler(url: str, kw: dict[str, Any]):
+        gemma_calls.append((url, kw))
+        return _FakeResponse(200, {"candidates": [{"content": {"parts": [{"text": json_ok}]}}]})
+
+    client_g = _FakeAsyncClient(_g_handler)
+    # Normal medium prompt (~15000 chars -> est_in ~ 9200 -> 15500 - est_in in [1024, 8192])
+    med_input = "a" * 15000
+    expected_est = int((len(dec_mod._FALLBACK_CLASSIFY_PROMPT) + len(med_input)) / 1.7)
+    expected_max_out = max(1024, min(8192, 15500 - expected_est))
+    parsed_g, src_g = await dec_mod._try_gemini_models(
+        client_g, ("gemma-4-31b-it",), ["gk1"], med_input, deadline=_t.time() + 30.0, read_timeout=30.0,
+    )
+    assert parsed_g is not None and src_g == "fallback_llm:gemma-4-31b-it"
+    gcfg_med = gemma_calls[0][1]["json"]["generationConfig"]
+    assert gcfg_med["maxOutputTokens"] == expected_max_out
+    assert 1024 <= gcfg_med["maxOutputTokens"] <= 8192
+    assert "thinkingConfig" not in gcfg_med and "responseMimeType" not in gcfg_med
+
+    # Oversized prompt (>23000 chars -> est_in > 13000) MUST skip Gemma 4 completely
+    gemma_calls.clear()
+    huge_input = "b" * 23500
+    parsed_skip, src_skip = await dec_mod._try_gemini_models(
+        client_g, ("gemma-4-31b-it", "gemma-4-26b-a4b-it"), ["gk1"], huge_input, deadline=_t.time() + 30.0, read_timeout=30.0,
+    )
+    assert parsed_skip is None and src_skip == ""
+    assert len(gemma_calls) == 0
+
+    # 2. Gemini MAX_TOKENS with broken JSON does NOT succeed and does NOT cool key, advancing to next model
+    dec_mod.clear_decision_state()
+    trunc_urls: list[str] = []
+
+    async def _trunc_gem_handler(url: str, kw: dict[str, Any]):
+        trunc_urls.append(url)
+        if "gemini-3.5-flash-lite" in url:
+            assert "maxOutputTokens" not in kw["json"]["generationConfig"]
+            return _FakeResponse(200, {"candidates": [{"finishReason": "MAX_TOKENS", "content": {"parts": [{"text": '{"should_respond":'}]}}]})
+        return _FakeResponse(200, {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": json_ok}]}}]})
+
+    parsed_tr, src_tr = await dec_mod._try_gemini_models(
+        _FakeAsyncClient(_trunc_gem_handler),
+        ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite"),
+        ["gk1"],
+        "киберчед поясни",
+        deadline=_t.time() + 30.0,
+        read_timeout=30.0,
+    )
+    assert parsed_tr is not None and src_tr == "fallback_llm:gemini-3.1-flash-lite"
+    assert len(trunc_urls) == 2
+    assert ("gemini-3.5-flash-lite", "gk1") not in dec_mod._DECISION_KEY_COOLDOWNS
+    assert ("gemini-3.5-flash-lite", "*") not in dec_mod._DECISION_KEY_COOLDOWNS
+
+    # 3. Groq 4096 -> 400 max_tokens too large -> retry once with 2048 (no key cooldown)
+    dec_mod.clear_decision_state()
+    groq_payloads: list[dict[str, Any]] = []
+
+    async def _groq_400_handler(url: str, kw: dict[str, Any]):
+        groq_payloads.append(dict(kw["json"]))
+        if len(groq_payloads) == 1:
+            assert kw["json"]["max_tokens"] == 4096
+            return _FakeResponse(400, {"error": {"message": "max_tokens too large for this model"}})
+        assert kw["json"]["max_tokens"] == 2048
+        return _FakeResponse(200, {"choices": [{"finish_reason": "stop", "message": {"content": json_ok}}]})
+
+    parsed_q, src_q = await dec_mod._try_groq_models(
+        _FakeAsyncClient(_groq_400_handler), ["qk1"], "киберчед", deadline=_t.time() + 30.0
+    )
+    assert parsed_q is not None and src_q == "fallback_llm:qwen/qwen3.8-27b"
+    assert len(groq_payloads) == 2
+    assert ("qwen/qwen3.8-27b", "qk1") not in dec_mod._DECISION_KEY_COOLDOWNS
+
+    # 4. Groq finish_reason == "length" with broken JSON does NOT cool key and advances
+    dec_mod.clear_decision_state()
+
+    async def _groq_len_handler(url: str, kw: dict[str, Any]):
+        if kw["json"]["model"] == "qwen/qwen3.8-27b":
+            return _FakeResponse(200, {"choices": [{"finish_reason": "length", "message": {"content": '{"bad'}}]})
+        return _FakeResponse(200, {"choices": [{"finish_reason": "stop", "message": {"content": json_ok}}]})
+
+    parsed_ql, src_ql = await dec_mod._try_groq_models(
+        _FakeAsyncClient(_groq_len_handler), ["qk1"], "киберчед", deadline=_t.time() + 30.0
+    )
+    assert parsed_ql is not None and src_ql == "fallback_llm:openai/gpt-oss-120b"
+    assert ("qwen/qwen3.8-27b", "qk1") not in dec_mod._DECISION_KEY_COOLDOWNS
+
+    # 5. AgentRouter 8192 + 400 unsupported max_output_tokens drops param and succeeds without cooling key
+    dec_mod.clear_decision_state()
+    ar_payloads: list[tuple[str, dict[str, Any]]] = []
+
+    async def _ar_400_handler(url: str, kw: dict[str, Any]):
+        ar_payloads.append((url, dict(kw["json"])))
+        if len(ar_payloads) == 1:
+            assert kw["json"]["max_output_tokens"] == 8192
+            return _FakeResponse(400, {"error": {"message": "unsupported parameter: max_output_tokens"}})
+        assert "max_output_tokens" not in kw["json"]
+        return _FakeResponse(200, {"output": [{"type": "message", "content": [{"text": json_ok}]}]})
+
+    parsed_ar, src_ar = await dec_mod._try_agentrouter(
+        _FakeAsyncClient(_ar_400_handler), ["ark1"], "киберчед", deadline=_t.time() + 50.0
+    )
+    assert parsed_ar is not None and src_ar == f"fallback_llm:{dec_mod.DEFAULT_AGENTROUTER_MODEL}"
+    assert len(ar_payloads) == 2
+    assert (dec_mod.DEFAULT_AGENTROUTER_MODEL, "ark1") not in dec_mod._DECISION_KEY_COOLDOWNS
 
 
 # ---------------------------------------------------------------------------
