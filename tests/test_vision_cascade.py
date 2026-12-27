@@ -225,7 +225,8 @@ class TestVisionCascade:
 
         mock_openai_cls.side_effect = [mock_client1, mock_client2]
 
-        res = await describe_image("/dummy/path.jpg", source="TEST")
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            res = await describe_image("/dummy/path.jpg", source="TEST")
         assert res is not None
         parsed = json.loads(res)
         assert "landscape" in parsed["tags"]
@@ -643,5 +644,66 @@ class TestVisionCascade:
         assert "_GLOBAL_API_EXHAUSTED_STREAK" not in code.co_varnames
         assert "_GLOBAL_API_EXHAUSTED_UNTIL" in code.co_names
         assert "_GLOBAL_API_EXHAUSTED_STREAK" in code.co_names
+
+    @pytest.mark.asyncio
+    @patch("site_tgach.vision.detect_high_skin_ratio", return_value=True)
+    @patch("site_tgach.vision.prepare_image_for_analysis", return_value=(b"fake_jpeg_bytes", None))
+    @patch("site_tgach.vision._call_gemini_native")
+    @patch("site_tgach.vision.AsyncOpenAI")
+    @patch("site_tgach.vision.google_pool.get_all_active_tokens", return_value=["test-gemini-key"])
+    @patch("site_tgach.vision.groq_pool")
+    async def test_high_skin_groq_429_fails_over_to_gemini_after_two_keys(
+        self, mock_groq_pool, mock_google_pool, mock_openai_cls, mock_gemini_call, mock_prep, _mock_skin
+    ):
+        """High-skin Groq-first routing must fail over to Gemini after 2x 429 instead of sleeping across all 7 keys."""
+        keys = [f"groq-key-{i}" for i in range(7)]
+        mock_groq_pool.get_all_active_tokens.return_value = keys
+        mock_groq_pool._cooldown_until = {}
+
+        mock_client = AsyncMock()
+        mock_client.chat.completions.create.side_effect = Exception("429 Too Many Requests")
+        mock_openai_cls.return_value = mock_client
+
+        mock_gemini_call.return_value = (
+            json.dumps({"tags": "1girl, solo, swimsuit", "description": "Фото."}),
+            "stop",
+        )
+
+        with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+            res = await describe_image("/dummy/path.jpg", source="TAGGER")
+
+        assert json.loads(res)["tags"] == "1girl, solo, swimsuit"
+        assert mock_client.chat.completions.create.call_count == 2
+        assert mock_gemini_call.call_count == 1
+        assert all(c.args[0] <= 10.0 for c in mock_sleep.call_args_list if c.args)
+
+    @pytest.mark.asyncio
+    @patch("site_tgach.vision.prepare_image_for_analysis", return_value=(b"fake_jpeg_bytes", None))
+    @patch("site_tgach.vision._call_gemini_native")
+    @patch("site_tgach.vision.google_pool.get_all_active_tokens", return_value=["g1", "g2", "g3", "g4"])
+    @patch("site_tgach.vision.groq_pool.get_all_active_tokens", return_value=[])
+    async def test_empty_httpx_read_timeout_retries_once_then_switches_model(
+        self, mock_groq_pool, mock_google_pool, mock_gemini_call, mock_prep
+    ):
+        """httpx.ReadTimeout('') (empty message) retries once on a second key then advances to the next model."""
+        import httpx
+
+        mock_gemini_call.side_effect = [
+            httpx.ReadTimeout(""),
+            httpx.ReadTimeout(""),
+            (json.dumps({"tags": "cat, meme", "description": "Кот."}), "stop"),
+        ]
+
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            res = await describe_image("/dummy/path.jpg", source="TAGGER")
+
+        assert json.loads(res)["tags"] == "cat, meme"
+        called_models = [c.kwargs["model_name"] for c in mock_gemini_call.call_args_list]
+        assert called_models == [
+            "gemini-3.1-flash-lite",
+            "gemini-3.1-flash-lite",
+            "gemini-3.5-flash-lite",
+        ]
+
 
 

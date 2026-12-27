@@ -168,12 +168,17 @@ async def run_daily_economy_housekeeping(db, bots: Optional[dict] = None) -> dic
                 target_bot = bots.get("b") or next(iter(bots.values()), None)
             if target_bot is not None:
                 try:
+                    from auction_engine import format_auction_start_announcement
                     from post_processor import process_new_post
                     from shared_state import NewPostParams
-                    announce = (
-                        f"🏛 <b>НОВЫЙ СУТОЧНЫЙ АУКЦИОН #{auc_id}!</b>\n"
-                        f"🎁 Лот: <b>{title}</b> — <i>{desc}</i>\n"
-                        f"💰 Старт: <code>{start_price:,.0f} ₪</code> (шаг {min_step:,.0f} ₪) • 24ч • /auction"
+                    announce = format_auction_start_announcement(
+                        auc_id=auc_id,
+                        lot_type=lot_type,
+                        title=title,
+                        description=desc,
+                        start_price=start_price,
+                        min_bid_step=min_step,
+                        duration_sec=AUTO_AUCTION_DURATION_SEC,
                     )
                     await process_new_post(NewPostParams(
                         bot_instance=target_bot,

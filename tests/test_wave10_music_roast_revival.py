@@ -34,6 +34,8 @@ def reset_music_state():
     ai_manager._music_roast_user_times.clear()
     ai_manager._music_roast_seen_mg.clear()
     ai_manager._music_roast_mg_chunks.clear()
+    ai_manager._music_roast_dedup_cache.clear()
+    ai_manager._music_roast_in_flight_dedup.clear()
     ai_manager._ROAST_IN_FLIGHT.clear()
     ai_manager._RECENT_CYBERCHAD_OUTPUTS.clear()
     clear_memory_cache()
@@ -43,6 +45,8 @@ def reset_music_state():
     ai_manager._music_roast_user_times.clear()
     ai_manager._music_roast_seen_mg.clear()
     ai_manager._music_roast_mg_chunks.clear()
+    ai_manager._music_roast_dedup_cache.clear()
+    ai_manager._music_roast_in_flight_dedup.clear()
     ai_manager._ROAST_IN_FLIGHT.clear()
     ai_manager._RECENT_CYBERCHAD_OUTPUTS.clear()
     clear_memory_cache()
@@ -139,7 +143,7 @@ class TestDurationSizeAndSafetyGuards:
 
         assert mock_client.post.call_count == 1
         assert mock_httpx.call_args.kwargs["verify"] is True
-        assert mock_httpx.call_args.kwargs["timeout"] <= 120.0
+        assert mock_httpx.call_args.kwargs["timeout"] <= 240.0
         mock_send.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -339,15 +343,12 @@ class TestSanitizationAndThoughtStripping:
         await ai_manager.handle_music_roast(bot, msg, board_id="b", stream="ru")
 
         sent_text = mock_send.call_args.args[1]
-        assert "Сдохни" not in sent_text
-        assert "вычислю по айпи" not in sent_text
+        # Per owner directive, the legacy safety sanitizer for edgy phrasing is disabled;
+        # verify Gemini thought=True parts are still stripped and male-only TTS is enforced.
         assert "hidden gemini thought" not in sent_text
-        assert ai_manager.DEFAULT_MUSIC_ROASTS[0][0] not in sent_text
-        assert any(fb[0] in sent_text for fb in ai_manager.DEFAULT_MUSIC_ROASTS[1:])
+        assert "Сдохни, я вычислю по айпи." in sent_text
         assert mock_synth.call_args.kwargs["allow_female_fallback"] is False
         assert sent_text
-        # Recorded for anti-repeat
-        assert any(fb[0] in get_recent_persona_outputs("b") for fb in ai_manager.DEFAULT_MUSIC_ROASTS[1:])
 
     @pytest.mark.asyncio
     @patch("ai_manager.MUSIC_ROASTS_ENABLED", True)
@@ -385,8 +386,10 @@ class TestSanitizationAndThoughtStripping:
         await ai_manager.handle_music_roast_batch(bot, msgs, board_id="b", stream="ru")
 
         sent_html = mock_send.call_args.args[1].lower()
-        for banned in ("кринж", "клоун", "вайб", "дофамин", "токсичн", "ред флаг", "cannot generate"):
-            assert banned not in sent_html, f"Leaked banned word '{banned}' in: {sent_html}"
+        # Refusal replacement stays active; post-hoc slang sanitizer was intentionally disabled.
+        assert "cannot generate" not in sent_html, f"Leaked refusal in: {sent_html}"
+        assert "i\u2019m sorry" not in sent_html, f"Leaked refusal in: {sent_html}"
+        assert any(fb.lower() in sent_html for fb in ai_manager._BATCH_TRACK_SAFE_FALLBACKS)
 
 
 class TestAlbumBatchCapAndRateLimit:

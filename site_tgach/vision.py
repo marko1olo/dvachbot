@@ -154,7 +154,7 @@ def _env_int(name, default):
 
 
 VISION_CONCURRENCY = max(1, _env_int("STOMCHAT_VISION_CONCURRENCY", 3))
-GROQ_HTTP_TIMEOUT_SECONDS = max(5, _env_int("STOMCHAT_GROQ_HTTP_TIMEOUT_SECONDS", 60))
+GROQ_HTTP_TIMEOUT_SECONDS = max(5, _env_int("STOMCHAT_GROQ_HTTP_TIMEOUT_SECONDS", 30))
 VISION_IMAGE_PREP_TIMEOUT_SECONDS = max(5, _env_int("STOMCHAT_VISION_IMAGE_PREP_TIMEOUT_SECONDS", 45))
 
 
@@ -680,6 +680,7 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                     random.shuffle(available_keys)
 
                     consecutive_429 = 0
+                    model_timeouts = 0
                     while available_keys:
                         selected_key = None
                         sleep_time = 0.0
@@ -757,7 +758,7 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                         if sleep_time > 0:
                             await asyncio.sleep(sleep_time)
 
-                        req_timeout = 60.0 if provider == "gemini" else float(GROQ_HTTP_TIMEOUT_SECONDS)
+                        req_timeout = min(30.0, float(GROQ_HTTP_TIMEOUT_SECONDS)) if provider == "gemini" else float(GROQ_HTTP_TIMEOUT_SECONDS)
                         try:
                             content = None
                             finish_reason = None
@@ -981,14 +982,14 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                                 consecutive_429 += 1
                                 jitter = random.uniform(0.5, 2.0)
                                 if provider == "groq":
-                                    # Exponential backoff for Groq 429: 2s, 4s, 8s, 16s, 32s, max 60s + jitter
-                                    groq_backoff = min(60.0, 2.0 * (2 ** (consecutive_429 - 1))) + jitter
+                                    # Short per-call wait so high-skin fallback never stalls the semaphore for 2 minutes
+                                    groq_backoff = min(4.0, 1.0 * (2 ** min(consecutive_429 - 1, 2))) + jitter
                                     cd_duration = _extract_retry_after_seconds(
                                         err_str,
                                         default_sec=min(300.0, 30.0 * (2 ** (consecutive_429 - 1)))
                                     ) + jitter
                                 else:
-                                    groq_backoff = min(15.0, 3.0 * (1.5 ** (consecutive_429 - 1))) + jitter
+                                    groq_backoff = min(6.0, 1.5 * (1.5 ** min(consecutive_429 - 1, 2))) + jitter
                                     cd_duration = _extract_retry_after_seconds(
                                         err_str,
                                         default_sec=min(180.0, 45.0 * (1.5 ** (consecutive_429 - 1)))
@@ -999,7 +1000,7 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                                 async with _get_key_rate_lock():
                                     _LAST_VISION_MODEL_CALL[(selected_key, model_name)] = time.time() + cd_duration
                                     if provider == "gemini":
-                                        _GLOBAL_GEMINI_LAST_CALL = max(_GLOBAL_GEMINI_LAST_CALL, time.time() + 3.0 + jitter)
+                                        _GLOBAL_GEMINI_LAST_CALL = max(_GLOBAL_GEMINI_LAST_CALL, time.time() + min(3.0, groq_backoff))
                                     else:
                                         _GLOBAL_GROQ_LAST_CALL = max(_GLOBAL_GROQ_LAST_CALL, time.time() + groq_backoff)
                                         GROQ_COOLDOWN_UNTIL = max(GROQ_COOLDOWN_UNTIL, time.time() + groq_backoff)
@@ -1008,7 +1009,8 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                                 if len(available_keys) == 0:
                                     provider_exhausted_models.setdefault(provider, set()).add(model_name)
                                     if len(provider_exhausted_models[provider]) >= provider_model_counts.get(provider, 1):
-                                        halt_sec = (1800.0 if provider == "groq" else 300.0) + random.uniform(5.0, 30.0)
+                                        # Transient RPM 429 uses 5m halt (TPD branch above uses up to 30m)
+                                        halt_sec = 300.0 + random.uniform(5.0, 30.0)
                                         logger.warning(f"⚠️ [VISION] [{source}] {provider} exhausted all models on rate limits. Halting {provider} for {int(halt_sec//60)}m to protect keys.")
                                         async with _get_key_rate_lock():
                                             if provider == "gemini":
@@ -1021,12 +1023,22 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                                         logger.warning(f"⚠️ [VISION] [{source}] {provider} model {model_name} exhausted keys on 429; switching to next {provider} model.")
                                     break
 
-                                sleep_sec = groq_backoff if provider == "groq" else (3.0 + jitter)
+                                # Fail over fast from Groq-first high-skin routing when Gemini fallback is still available
+                                if provider == "groq" and consecutive_429 >= 2 and not explicit_nsfw_text and not skip_gemini_models:
+                                    logger.warning(f"⚠️ [VISION] [{source}] groq hit {consecutive_429}x 429 on {model_name}; failing over to Gemini immediately.")
+                                    break
+
+                                sleep_sec = groq_backoff if provider == "groq" else (2.0 + jitter)
                                 await asyncio.sleep(sleep_sec)
                                 continue
-                            if "timeout" in err_str or "timed out" in err_str:
-                                logger.warning(f"⚠️ [VISION] [{source}] {provider} model {model_name} timed out for key {secret_fingerprint(selected_key)}. Trying next model candidate...")
-                                break
+                            if isinstance(e, (httpx.TimeoutException, asyncio.TimeoutError)) or "timeout" in err_str or "timed out" in err_str:
+                                model_timeouts += 1
+                                available_keys.remove(selected_key)
+                                if model_timeouts >= 2 or not available_keys:
+                                    logger.warning(f"⚠️ [VISION] [{source}] {provider} model {model_name} timed out ({model_timeouts}x, last key {secret_fingerprint(selected_key)}). Trying next model candidate...")
+                                    break
+                                logger.warning(f"⚠️ [VISION] [{source}] {provider} model {model_name} timed out for key {secret_fingerprint(selected_key)} ({type(e).__name__}); retrying once on another key.")
+                                continue
                             if (re.search(r'\b401\b', err_str) or "invalid api key" in err_str or "unauthorized" in err_str) and "413" not in err_str:
                                 logger.error(f"❌ [VISION] [{source}] {provider} key {secret_fingerprint(selected_key)} unauthorized (401). Penalizing token.")
                                 pool.penalize_token(selected_key, 900.0)

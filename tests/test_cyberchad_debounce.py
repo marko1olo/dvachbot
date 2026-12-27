@@ -51,7 +51,7 @@ class TestCyberchadDebounceLifecycle(unittest.IsolatedAsyncioTestCase):
 
     def test_constants_and_formatting(self):
         self.assertEqual(MAX_DEBOUNCE_SECONDS, 15.0)
-        self.assertEqual(DEFAULT_SILENCE_SECONDS, 4.0)
+        self.assertEqual(DEFAULT_SILENCE_SECONDS, 1.2)
         self.assertEqual(MAX_BATCH_MESSAGES, 3)
 
         # Single message formatting returns text as-is
@@ -201,13 +201,13 @@ class TestCyberchadDebounceLifecycle(unittest.IsolatedAsyncioTestCase):
             res_repeat = await trigger_cyberchad_with_rate_limit(
                 self.mock_bot, "b", 101, "киберчед я снова тут",
                 post_num=1002, reply_to_post=None, stream="ru",
-                debounce=True
+                debounce=True, debounce_seconds=0.2, silence_seconds=0.1
             )
-            # Must be rejected by rate limiter
-            self.assertFalse(res_repeat)
-            # No new debounce session opened
+            # Debounce session accepts the burst, then cooldown rejects it at flush time
+            self.assertTrue(res_repeat)
+            await asyncio.sleep(0.25)
+            # Debounce session closed and intervention still called only once
             self.assertFalse(is_user_debouncing("b", 101))
-            # Intervention must still be only 1 call
             self.assertEqual(mock_intervene.call_count, 1)
 
 

@@ -47,8 +47,8 @@ class TestCatboxAndMirrorWorker:
         mock_pixhost.return_value = "https://pixhost.to/show/123/test.jpg"
 
         # Mock download by creating a real temp dummy file in http fallback
-        with patch("site_tgach.mirror_worker.write_async_iter_bytes_to_file") as mock_writer:
-            async def fake_write(aiter, path):
+        with patch("site_tgach.mirror_worker._stream_to_file_capped") as mock_writer:
+            async def fake_write(aiter, path, max_bytes=None):
                 with open(path, "wb") as f:
                     f.write(b"\xFF\xD8\xFF" + b"\x00" * 1024) # Valid JPEG header, ~1KB
             mock_writer.side_effect = fake_write
@@ -58,6 +58,7 @@ class TestCatboxAndMirrorWorker:
                 mock_client.stream = MagicMock()
                 mock_resp = AsyncMock()
                 mock_resp.status_code = 200
+                mock_resp.headers = {}
                 mock_resp.aiter_bytes.return_value = [b"chunk"]
                 mock_client.stream.return_value.__aenter__.return_value = mock_resp
                 mock_client_cls.return_value.__aenter__.return_value = mock_client
@@ -103,8 +104,8 @@ class TestCatboxAndMirrorWorker:
 
         mock_0x0.return_value = "https://0x0.st/test.zip"
 
-        with patch("site_tgach.mirror_worker.write_async_iter_bytes_to_file") as mock_writer:
-            async def fake_write(aiter, path):
+        with patch("site_tgach.mirror_worker._stream_to_file_capped") as mock_writer:
+            async def fake_write(aiter, path, max_bytes=None):
                 with open(path, "wb") as f:
                     f.write(b"PK\x03\x04" + b"\x00" * 2048) # Zip file
             mock_writer.side_effect = fake_write
@@ -114,6 +115,7 @@ class TestCatboxAndMirrorWorker:
                 mock_client.stream = MagicMock()
                 mock_resp = AsyncMock()
                 mock_resp.status_code = 200
+                mock_resp.headers = {}
                 mock_resp.aiter_bytes.return_value = [b"chunk"]
                 mock_client.stream.return_value.__aenter__.return_value = mock_resp
                 mock_client_cls.return_value.__aenter__.return_value = mock_client

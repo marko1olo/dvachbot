@@ -118,8 +118,8 @@ async def test_get_tasks_gap_filtering_for_secondary_file_id(isolated_test_db):
     async with db_transaction(db):
         await db.execute(
             """
-            INSERT INTO FileRegistry (sha256, file_id, file_type, tags, created_at)
-            VALUES (?, ?, 'photo', 'banner, newspaper', ?)
+            INSERT INTO FileRegistry (sha256, file_id, file_type, tags, phash, created_at)
+            VALUES (?, ?, 'photo', 'banner, newspaper', 'phash_primary', ?)
             """,
             (sha_banner, fid_primary, time.time()),
         )
@@ -182,10 +182,10 @@ async def test_get_tasks_gap_filtering_for_secondary_file_id(isolated_test_db):
             sec_sha = f"{sha_banner}_{fid}"
             await db.execute(
                 """
-                INSERT OR REPLACE INTO FileRegistry (sha256, file_id, file_type, tags, created_at)
-                VALUES (?, ?, 'photo', 'banner, newspaper', ?)
+                INSERT OR REPLACE INTO FileRegistry (sha256, file_id, file_type, tags, phash, created_at)
+                VALUES (?, ?, 'photo', 'banner, newspaper', ?, ?)
                 """,
-                (sec_sha, fid, time.time()),
+                (sec_sha, fid, f"phash_{fid}", time.time()),
             )
 
     # 3. After recording, get_tasks gap query must NOT return any of the secondary IDs

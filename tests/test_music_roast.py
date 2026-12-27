@@ -551,7 +551,7 @@ class TestHandleMusicRoastAsyncExecution:
             assert voice_params.reply_to_post == 999
             assert voice_params.content["type"] == "voice"
             assert voice_params.content["voice_bytes"] == b"CYBERCHAD_ROAST_BYTES"
-            assert voice_params.content["caption"] == "🔥 Разъёб от Киберчеда"
+            assert voice_params.content["caption"] == ""
 
             # Direct text roast is ALWAYS sent immediately to author as a reply
             mock_msg.reply.assert_called_once()

@@ -77,8 +77,8 @@ class TestTaggerDownloadResilience(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(img_bytes, b'RECOVERED_BYTES')
             self.assertEqual(active_bot, bot2)
             self.assertEqual(status, 'ok')
-            # Bot 1 must now be in cooldown
-            self.assertTrue(self.pool.is_bot_on_cooldown(101))
+            # Single slow-file timeout rotates to next bot without globally cooling down a healthy bot (threshold=3)
+            self.assertFalse(self.pool.is_bot_on_cooldown(101))
 
     async def test_download_flood_wait_sets_cooldown(self):
         """Test that FloodWait (TelegramRetryAfter) puts bot on cooldown and tries next bot."""

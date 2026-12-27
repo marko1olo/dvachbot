@@ -3222,6 +3222,7 @@ async def handle_music_roast_batch(
                 gemini_payload["generationConfig"] = _m_gen_cfg
                 model_keys = (google_pool.get_all_active_tokens(model=model_name) if hasattr(google_pool, "get_all_active_tokens") else []) or active_keys
                 skip_m_model = False
+                empty_resp_for_model = 0
                 for gkey in model_keys:
                     if skip_m_model:
                         break
@@ -3256,7 +3257,12 @@ async def handle_music_roast_batch(
                                         raw_music_res = "\n".join(res_text_parts).strip()
                                         logger.info(f"✅ [Music Gemini] Успешная рецензия через {model_name} (симв: {len(raw_music_res)})")
                                         break
+                                    empty_resp_for_model += 1
                                     logger.warning(f"⚠️ [Music Gemini] Пустой ответ от {model_name}. finishReason={cand.get('finishReason')}")
+                                    if empty_resp_for_model >= 2:
+                                        logger.info(f"⏭️ [Music Gemini] {model_name} вернула {empty_resp_for_model} пустых ответа подряд; пропуск модели.")
+                                        skip_m_model = True
+                                    break
                                 elif resp.status_code == 429:
                                     logger.warning(f"⚠️ [Music Gemini] 429 Quota Exceeded for key ...{gkey[-6:]} ({model_name})")
                                     if hasattr(google_pool, "penalize_token"):
