@@ -647,6 +647,103 @@ async def _is_direct_cyberchad_trigger(text: str | None, reply_to_post: int | No
     return False
 
 
+_USER_BOARD_POST_COUNT_CACHE: dict[tuple[str, int], tuple[float, int]] = {}
+_USER_BOARD_POST_COUNT_CACHE_MAX = 5000
+_URL_OR_TG_LINK_RE = re.compile(
+    r"(?:https?://\S+|www\.\S+|(?:t|telegram)\.me/\S+|youtu\.be/\S+|youtube\.com/\S+|bit\.ly/\S+|tinyurl\.com/\S+|clck\.ru/\S+)",
+    re.IGNORECASE,
+)
+_PROMO_FILLER_RE = re.compile(
+    r"\b(?:подпис\w*|залет\w*|заход\w*|переход\w*|ссылк\w*|канал\w*|стрим\w*|эфир\w*|смотр\w*|лайк\w*|репост\w*|"
+    r"чат\w*|групп\w*|бесплатн\w*|промо\w*|бонус\w*|скидк\w*|жми\w*|клик\w*|тут|здесь|сюда|мой|наш|нов\w*|"
+    r"прям\w*|онлайн|subscribe\w*|join\w*|link\w*|live|stream\w*|channel\w*|promo\w*|bonus\w*|watch\w*|here|click\w*|free)\b",
+    re.IGNORECASE,
+)
+_DEBOUNCE_BULLET_PREFIX_RE = re.compile(r"^•\s*#\d+:\s*", re.MULTILINE)
+_INLINE_QUOTE_TOKEN_RE = re.compile(r"(?:>>|&gt;&gt;)\d+")
+_INLINE_MENTION_RE = re.compile(r"@[A-Za-z0-9_]{3,}")
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_ALPHA_WORD_RE = re.compile(r"[A-Za-zА-Яа-яЁё]+")
+
+
+def _is_pure_url_or_promo_spam(text: str | None) -> bool:
+    """Returns True when text consists solely of URLs / Telegram / YouTube live promo filler."""
+    if not text or not isinstance(text, str):
+        return False
+    cleaned = _HTML_TAG_RE.sub(" ", text)
+    cleaned = _DEBOUNCE_BULLET_PREFIX_RE.sub("", cleaned)
+    if not _URL_OR_TG_LINK_RE.search(cleaned):
+        return False
+    stripped = _URL_OR_TG_LINK_RE.sub(" ", cleaned)
+    stripped = _INLINE_QUOTE_TOKEN_RE.sub(" ", stripped)
+    stripped = _INLINE_MENTION_RE.sub(" ", stripped)
+    stripped = _PROMO_FILLER_RE.sub(" ", stripped)
+    meaningful = [w for w in _ALPHA_WORD_RE.findall(stripped) if len(w) >= 2]
+    if not meaningful:
+        return True
+    if len(meaningful) == 1 and len(meaningful[0]) <= 6:
+        return True
+    return False
+
+
+def _cache_user_board_post_count(board_id: str, user_id: int, count: int, now_ts: float) -> None:
+    if not board_id or not user_id or user_id <= 0:
+        return
+    if len(_USER_BOARD_POST_COUNT_CACHE) >= _USER_BOARD_POST_COUNT_CACHE_MAX:
+        cutoff = now_ts - 300.0
+        for ck, (cts, _) in list(_USER_BOARD_POST_COUNT_CACHE.items()):
+            if cts < cutoff:
+                _USER_BOARD_POST_COUNT_CACHE.pop(ck, None)
+        if len(_USER_BOARD_POST_COUNT_CACHE) >= _USER_BOARD_POST_COUNT_CACHE_MAX:
+            oldest = sorted(_USER_BOARD_POST_COUNT_CACHE.items(), key=lambda kv: kv[1][0])[:1000]
+            for ck, _ in oldest:
+                _USER_BOARD_POST_COUNT_CACHE.pop(ck, None)
+    _USER_BOARD_POST_COUNT_CACHE[(board_id, user_id)] = (now_ts, int(count))
+
+
+async def _get_user_board_post_count_fast(
+    user_id: int,
+    board_id: str,
+    now_ts: float | None = None,
+) -> int | None:
+    """Fast cached non-locking read of Users.posts_count on a board (returns None if unavailable)."""
+    if not user_id or user_id <= 0 or not board_id:
+        return None
+    t_now = now_ts if now_ts is not None else time.time()
+    cached = _USER_BOARD_POST_COUNT_CACHE.get((board_id, user_id))
+    if cached is not None:
+        c_ts, c_cnt = cached
+        ttl = 30.0 if c_cnt < 3 else 300.0
+        if (t_now - c_ts) < ttl:
+            return c_cnt
+    try:
+        from common.db_pool import get_pool
+        async with asyncio.timeout(0.5):
+            db_p = await get_pool()
+            cur = await db_p.execute(
+                "SELECT posts_count, is_verified_b FROM Users WHERE user_id = ? AND board_id = ?",
+                (user_id, board_id),
+            )
+            try:
+                row = await cur.fetchone()
+            finally:
+                if hasattr(cur, "close"):
+                    await cur.close()
+        if row is None:
+            _cache_user_board_post_count(board_id, user_id, 0, t_now)
+            return 0
+        if isinstance(row, (tuple, list)) and len(row) >= 1:
+            p_cnt = row[0]
+            is_v = row[1] if len(row) >= 2 else 0
+            if isinstance(p_cnt, int) and not isinstance(p_cnt, bool):
+                effective = max(p_cnt, 3) if is_v == 1 else p_cnt
+                _cache_user_board_post_count(board_id, user_id, effective, t_now)
+                return effective
+    except Exception as e:
+        logger.debug(f"[Cyberchad] Fast post count lookup error: {e}")
+    return None
+
+
 async def _load_user_chad_flags(db_am, user_id: int, board_id: str, now_ts: float) -> tuple[bool, bool]:
     """Returns (has_caller_amulet, is_active_user) safely."""
     is_active_user = False
@@ -667,6 +764,8 @@ async def _load_user_chad_flags(db_am, user_id: int, board_id: str, now_ts: floa
             row = await cur.fetchone()
             if row:
                 p_cnt, is_v = row
+                if isinstance(p_cnt, int) and not isinstance(p_cnt, bool):
+                    _cache_user_board_post_count(board_id, user_id, max(p_cnt, 3) if is_v == 1 else p_cnt, now_ts)
                 if (p_cnt and p_cnt >= 10) or (is_v and is_v == 1):
                     is_active_user = True
         finally:
@@ -739,7 +838,7 @@ async def trigger_cyberchad_with_rate_limit(
     stream: str = 'ru',
     debounce: bool | None = None,
     debounce_seconds: float = 15.0,
-    silence_seconds: float = 2.5,
+    silence_seconds: float = 1.2,
     has_media: bool = False,
     has_media_desc: bool = False,
 ) -> bool:
@@ -803,6 +902,18 @@ async def trigger_cyberchad_with_rate_limit(
     )
     if not is_candidate:
         return False
+
+    if gate_reason not in ("reply_to_ai", "soft_alias", "reply_call_or_question"):
+        if _is_pure_url_or_promo_spam(text_s):
+            logger.debug(f"[Cyberchad] Skipping passive candidate on pure URL/promo spam post #{post_num} from user {user_id}.")
+            return False
+        board_posts_cnt = await _get_user_board_post_count_fast(user_id, board_id, now)
+        if board_posts_cnt is not None and board_posts_cnt < 3:
+            logger.debug(
+                f"[Cyberchad] Newcomer soft landing: skipping passive candidate for user {user_id} "
+                f"on /{board_id}/ ({board_posts_cnt} < 3 posts)."
+            )
+            return False
 
     effective_parent = gate_parent or effective_parent
     if effective_parent and parent_post_data is None:
@@ -888,6 +999,19 @@ async def trigger_cyberchad_with_rate_limit(
             return False
 
         is_direct = decision.trigger_kind in ("direct_summon", "reply_to_ai")
+        if not is_direct:
+            if _is_pure_url_or_promo_spam(eval_text):
+                logger.debug(
+                    f"[Cyberchad] Skipping passive {decision.trigger_kind} on pure URL/promo spam post #{eval_post_num}."
+                )
+                return False
+            board_posts_cnt = await _get_user_board_post_count_fast(eval_uid, eval_board, eval_now)
+            if board_posts_cnt is not None and board_posts_cnt < 3:
+                logger.debug(
+                    f"[Cyberchad] Newcomer soft landing: skipping passive {decision.trigger_kind} for user {eval_uid} "
+                    f"on /{eval_board}/ ({board_posts_cnt} < 3 posts)."
+                )
+                return False
         if is_direct:
             if (
                 (eval_board, eval_uid) not in _CYBERCHAD_USER_LAST_DIRECT
@@ -903,10 +1027,23 @@ async def trigger_cyberchad_with_rate_limit(
             user_cooldown = 10.0 if is_active_user else 30.0
             if has_caller_amulet:
                 user_cooldown = 5.0
-
-            should_suppress, _, allow_voice = check_cyberchad_abuse_and_suppress(
-                user_id=eval_uid, board_id=eval_board, text=eval_text, now=eval_now, base_cooldown=user_cooldown
+            dec_conf = float(getattr(decision, "confidence", 0.0) or 0.0)
+            direct_max_cooldown = (
+                30.0 if (decision.trigger_kind == "direct_summon" and dec_conf >= 0.80) else None
             )
+
+            should_suppress, suppress_reason, allow_voice = check_cyberchad_abuse_and_suppress(
+                user_id=eval_uid,
+                board_id=eval_board,
+                text=eval_text,
+                now=eval_now,
+                base_cooldown=user_cooldown,
+                max_cooldown=direct_max_cooldown,
+            )
+            effective_cooldown = user_cooldown
+            m_cd = re.search(r"(\d+(?:\.\d+)?)s$", suppress_reason or "")
+            if m_cd:
+                effective_cooldown = float(m_cd.group(1))
             last_direct = _CYBERCHAD_USER_LAST_DIRECT.get((eval_board, eval_uid), 0.0)
             is_under_cooldown = (eval_now - last_direct < user_cooldown)
 
@@ -914,10 +1051,19 @@ async def trigger_cyberchad_with_rate_limit(
                 if has_caller_amulet and allow_voice:
                     await _maybe_send_amulet_cooldown_voice(eval_bot, eval_board, eval_uid, eval_post_num, eval_stream, eval_now)
                 else:
-                    logger.info(
-                        f"⏳ [Cyberchad Rate Limit] User {eval_uid} (active={is_active_user}) rate limited "
-                        f"({eval_now - last_direct:.1f}s < {user_cooldown}s). Silent drop."
-                    )
+                    if should_suppress and suppress_reason and not suppress_reason.startswith("cooldown_active"):
+                        logger.info(
+                            f"⏳ [Cyberchad Rate Limit] User {eval_uid} (active={is_active_user}, "
+                            f"kind={decision.trigger_kind}, conf={dec_conf:.2f}) suppressed "
+                            f"({suppress_reason}). Silent drop."
+                        )
+                    else:
+                        logger.info(
+                            f"⏳ [Cyberchad Rate Limit] User {eval_uid} (active={is_active_user}, "
+                            f"kind={decision.trigger_kind}, conf={dec_conf:.2f}) rate limited "
+                            f"({eval_now - last_direct:.1f}s < {effective_cooldown:.1f}s, "
+                            f"reason={suppress_reason or 'router_cooldown'}). Silent drop."
+                        )
                 return False
 
         # Commit direct cooldown ONLY after intervention returns non-False
@@ -1115,6 +1261,31 @@ def _pick_active_media_group_key(base_key: str) -> str:
 
 _REACTION_DM_PAIR_COOLDOWN: dict[tuple[int, int, int], float] = {}
 _REACTION_DM_PAIR_COOLDOWN_SEC: float = 300.0
+_REACTION_DM_EMOJI_COOLDOWN: dict[tuple[int, int, str], float] = {}
+_REACTION_DM_EMOJI_COOLDOWN_SEC: float = 120.0
+_REACTION_DM_AUTHOR_LAST_TS: dict[int, float] = {}
+_REACTION_DM_AUTHOR_MIN_GAP_SEC: float = 15.0
+_REACTION_DM_CACHE_MAX_ENTRIES: int = 5000
+
+
+def _prune_reaction_dm_caches(now_n: float) -> None:
+    """Prunes expired keys and enforces upper bounds on reaction DM dedup dicts."""
+    for cache, ttl in (
+        (_REACTION_DM_PAIR_COOLDOWN, _REACTION_DM_PAIR_COOLDOWN_SEC),
+        (_REACTION_DM_EMOJI_COOLDOWN, _REACTION_DM_EMOJI_COOLDOWN_SEC),
+        (_REACTION_DM_AUTHOR_LAST_TS, _REACTION_DM_AUTHOR_MIN_GAP_SEC),
+    ):
+        if len(cache) <= _REACTION_DM_CACHE_MAX_ENTRIES:
+            continue
+        cutoff = now_n - ttl
+        for k, ts in list(cache.items()):
+            if ts < cutoff:
+                cache.pop(k, None)
+        if len(cache) > _REACTION_DM_CACHE_MAX_ENTRIES:
+            excess = len(cache) - _REACTION_DM_CACHE_MAX_ENTRIES
+            oldest = sorted(cache.items(), key=lambda kv: kv[1])[:excess]
+            for k, _ in oldest:
+                cache.pop(k, None)
 
 
 async def send_author_reaction_notification(
@@ -1683,31 +1854,33 @@ async def handle_message_reaction(
                         a_timestamps.popleft()
                 pair_key = (author_id, post_num, user_id)
                 last_pair_ts = _REACTION_DM_PAIR_COOLDOWN.get(pair_key, 0.0)
+                last_author_dm_ts = _REACTION_DM_AUTHOR_LAST_TS.get(author_id, 0.0)
+                candidate_emoji = next(
+                    (
+                        em for em in new_emojis
+                        if em in newly_added
+                        and (now_n - _REACTION_DM_EMOJI_COOLDOWN.get((author_id, post_num, em), 0.0)) >= _REACTION_DM_EMOJI_COOLDOWN_SEC
+                    ),
+                    "",
+                )
                 if (
-                    now_n - last_pair_ts >= _REACTION_DM_PAIR_COOLDOWN_SEC
+                    candidate_emoji
+                    and now_n - last_pair_ts >= _REACTION_DM_PAIR_COOLDOWN_SEC
+                    and now_n - last_author_dm_ts >= _REACTION_DM_AUTHOR_MIN_GAP_SEC
                     and len(a_timestamps) < AUTHOR_NOTIFY_LIMIT_PER_MINUTE
                 ):
-                    _REACTION_DM_PAIR_COOLDOWN[pair_key] = now_n
-                    if len(_REACTION_DM_PAIR_COOLDOWN) > 5000:
-                        cutoff_pair = now_n - _REACTION_DM_PAIR_COOLDOWN_SEC
-                        for pk, pts in list(_REACTION_DM_PAIR_COOLDOWN.items()):
-                            if pts < cutoff_pair:
-                                _REACTION_DM_PAIR_COOLDOWN.pop(pk, None)
-                    a_timestamps.append(now_n)
-                    author_id_for_notify = author_id
                     lang = 'en' if board_id == 'int' else 'ru'
-                    notify_emoji = list(newly_added)[0]
                     category = 'neutral'
-                    if notify_emoji in POSITIVE_REACTIONS: category = 'positive'
-                    elif notify_emoji in LAUGHING_REACTIONS: category = 'laughing'
-                    elif notify_emoji in NEGATIVE_REACTIONS: category = 'negative'
-                    elif notify_emoji in CLOWN_REACTION: category = 'clown'
-                    elif notify_emoji in THINKING_REACTIONS: category = 'thinking'
-                    elif notify_emoji in SHOCK_REACTIONS: category = 'shock'
-                    elif notify_emoji in SAD_REACTIONS: category = 'sad'
-                    elif notify_emoji in POLITICAL_REACTIONS: category = 'political'
-                    elif notify_emoji in SYMBOLIC_REACTIONS: category = 'symbolic'
-                    elif notify_emoji in INSULT_REACTIONS: category = 'insult'
+                    if candidate_emoji in POSITIVE_REACTIONS: category = 'positive'
+                    elif candidate_emoji in LAUGHING_REACTIONS: category = 'laughing'
+                    elif candidate_emoji in NEGATIVE_REACTIONS: category = 'negative'
+                    elif candidate_emoji in CLOWN_REACTION: category = 'clown'
+                    elif candidate_emoji in THINKING_REACTIONS: category = 'thinking'
+                    elif candidate_emoji in SHOCK_REACTIONS: category = 'shock'
+                    elif candidate_emoji in SAD_REACTIONS: category = 'sad'
+                    elif candidate_emoji in POLITICAL_REACTIONS: category = 'political'
+                    elif candidate_emoji in SYMBOLIC_REACTIONS: category = 'symbolic'
+                    elif candidate_emoji in INSULT_REACTIONS: category = 'insult'
                     phrases = REACTION_NOTIFY_PHRASES.get(lang, {}).get(category) or REACTION_NOTIFY_PHRASES.get('ru', {}).get('positive', [])
                     if phrases:
                         phrase_template = random.choice(phrases)
@@ -1715,6 +1888,14 @@ async def handle_message_reaction(
                             text_for_notify = phrase_template.format(post_num=post_num)
                         except Exception:
                             text_for_notify = None
+                    if text_for_notify:
+                        notify_emoji = candidate_emoji
+                        author_id_for_notify = author_id
+                        _REACTION_DM_PAIR_COOLDOWN[pair_key] = now_n
+                        _REACTION_DM_EMOJI_COOLDOWN[(author_id, post_num, candidate_emoji)] = now_n
+                        _REACTION_DM_AUTHOR_LAST_TS[author_id] = now_n
+                        _prune_reaction_dm_caches(now_n)
+                        a_timestamps.append(now_n)
 
         final_bot_instance = bot_instance or bot or getattr(reaction, 'bot', None)
         if author_id_for_notify and text_for_notify:
@@ -2998,17 +3179,19 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
                     should_reply = False
                     if not multi_persona_triggered and not is_reply_to_bot and not chunk_direct_candidate:
                         chunk_worthy, _ = is_target_worthy_for_spontaneous(text_chunk, has_media_desc=False)
-                        if chunk_worthy and can_fire_spontaneous(board_id, user_id)[0]:
-                            if _is_persona_favorite(b_data, user_id):
-                                now_t_fav = time.time()
-                                # Фавориты Чеда (multi-reply): 4.0% (ограничено общим бюджетом 20m/40m, 3/час)
-                                if (now_t_fav - last_persona_board_ts.get(board_id, 0) >= 120.0) and random.random() < 0.04:
-                                    should_reply = True
-                            else:
-                                # Глобальный пассивный тригер: 2.5%
-                                now_t_glob = time.time()
-                                if (now_t_glob - last_persona_board_ts.get(board_id, 0) >= 180.0) and random.random() < 0.025:
-                                    should_reply = True
+                        if chunk_worthy and not _is_pure_url_or_promo_spam(text_chunk) and can_fire_spontaneous(board_id, user_id)[0]:
+                            _mc_p_cnt = await _get_user_board_post_count_fast(user_id, board_id)
+                            if _mc_p_cnt is None or _mc_p_cnt >= 3:
+                                if _is_persona_favorite(b_data, user_id):
+                                    now_t_fav = time.time()
+                                    # Фавориты Чеда (multi-reply): 4.0% (ограничено общим бюджетом 20m/40m, 3/час)
+                                    if (now_t_fav - last_persona_board_ts.get(board_id, 0) >= 120.0) and random.random() < 0.04:
+                                        should_reply = True
+                                else:
+                                    # Глобальный пассивный тригер: 2.5%
+                                    now_t_glob = time.time()
+                                    if (now_t_glob - last_persona_board_ts.get(board_id, 0) >= 180.0) and random.random() < 0.025:
+                                        should_reply = True
                     if should_reply:
                         multi_persona_triggered = True
                         last_persona_board_ts[board_id] = time.time()  # race guard
@@ -3332,17 +3515,19 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
             if not reply_target_is_ai and not direct_cyberchad_candidate:
                 raw_passive_text = message.text or message.caption or ""
                 target_worthy, _ = is_target_worthy_for_spontaneous(raw_passive_text, has_media_desc=has_media_desc)
-                if target_worthy and can_fire_spontaneous(board_id, user_id)[0]:
-                    if _is_persona_favorite(b_data, user_id):
-                        now_t_fav = time.time()
-                        # Фавориты Чеда: шанс 4.0%, кулдаун 180 секунд (режется общим бюджетом 20m/40m, 3/час)
-                        if (now_t_fav - last_persona_board_ts.get(board_id, 0) >= 180.0) and random.random() < 0.04:
-                            should_reply = True
-                    else:
-                        # Глобальный пассивный тригер: шанс 2.5%, кулдаун 240 секунд
-                        now_t_glob = time.time()
-                        if (now_t_glob - last_persona_board_ts.get(board_id, 0) >= 240.0) and random.random() < 0.025:
-                            should_reply = True
+                if target_worthy and not _is_pure_url_or_promo_spam(raw_passive_text) and can_fire_spontaneous(board_id, user_id)[0]:
+                    _p_cnt = await _get_user_board_post_count_fast(user_id, board_id)
+                    if _p_cnt is None or _p_cnt >= 3:
+                        if _is_persona_favorite(b_data, user_id):
+                            now_t_fav = time.time()
+                            # Фавориты Чеда: шанс 4.0%, кулдаун 180 секунд (режется общим бюджетом 20m/40m, 3/час)
+                            if (now_t_fav - last_persona_board_ts.get(board_id, 0) >= 180.0) and random.random() < 0.04:
+                                should_reply = True
+                        else:
+                            # Глобальный пассивный тригер: шанс 2.5%, кулдаун 240 секунд
+                            now_t_glob = time.time()
+                            if (now_t_glob - last_persona_board_ts.get(board_id, 0) >= 240.0) and random.random() < 0.025:
+                                should_reply = True
             if should_reply:
                 last_persona_board_ts[board_id] = time.time()  # race guard
                 text_chunk = message.text or message.caption or f"[{message.content_type}]"

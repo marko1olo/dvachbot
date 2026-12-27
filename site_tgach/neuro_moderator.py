@@ -876,43 +876,23 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str, initial_tags_st
         ext_category = "REAL_GORE"
         ext_reason = f"DeepCheck confirmed real human gore/execution ({content_context or visual_style})"
 
-    # Guard against blurry/news hallucinated ANIMAL_ABUSE false positives:
-    # if it's a low-quality/blurry frame or news/domestic context without explicit gore/torture, do NOT auto-permaban;
-    # quarantine cleanly for admin review (or pass if cleanly non-extreme news fight).
-    desc_lower = description.lower()
-    init_lower = initial_tags_str.lower()
-    is_blurry_or_lowres = any(
-        w in desc_lower or w in init_lower
-        for w in (
-            "blurry", "motion blur", "motion_blur", "low-quality", "low quality",
-            "low resolution", "low-res", "low_res", "pixelated", "unclear",
-            "grainy", "out of focus", "out_of_focus", "cctv", "surveillance",
-        )
-    )
-    has_unambiguous_torture = any(
-        w in f"{desc_lower} {flags_str.lower()}"
-        for w in (
-            "torture", "torturing", "dismemberment", "skinning", "flaying", "burning_alive",
-            "boiling_alive", "electrocution", "vivisection", "crush_fetish", "severed",
-            "animal_torture", "beating_animal", "killing_animal", "stomping_animal",
-            "killing a dog", "killing a cat", "killing an animal", "beating to death", "strangling",
-            "shooting a dog", "shooting a cat", "shooting an animal",
-            "stabbing a dog", "stabbing a cat", "stabbing an animal",
-            "drowning a dog", "drowning a cat", "drowning a puppy", "drowning a kitten",
-            "kicking a dog", "kicking a cat", "kicking a puppy",
-            "stomping a dog", "stomping a cat", "stomping a puppy",
-            "burning a dog", "burning a cat", "hanging a dog", "hanging a cat",
-            "running over a dog", "running over a cat", "slitting a dog", "decapitating a",
-        )
-    )
-    init_saw_human_domestic = (
-        any(w in init_lower for w in ("domestic_violence", "physical_assault", "child", "woman", "boy", "girl"))
-        and not any(w in init_lower for w in ("dog", "cat", "puppy", "kitten", "animal", "pet"))
-    )
+    # Guard against single-shot / ambiguous / text-only / blurry / news hallucinated ANIMAL_ABUSE false positives:
+    # Unless unambiguous multi-signal explicit torture/mutilation/killing is present on photo/video footage,
+    # NEVER auto-wipe or permaban to year 2100 — downgrade to BLUR + ModQueue + urgent admin safety review DM.
+    is_text_only_animal_context = (
+        any(k in visual_style for k in ("screenshot", "text", "comic", "cartoon", "anime", "sketch", "meme", "2d"))
+        and not is_photo_or_video
+    ) or content_context in ("meme_or_satire", "2d_art_or_cartoon", "video_game_or_cgi")
+    has_unambiguous_torture = False
+    if not is_text_only_animal_context:
+        try:
+            from extreme_defense_engine import is_unambiguous_animal_abuse
+            has_unambiguous_torture = is_unambiguous_animal_abuse(flags_str, description)
+        except Exception:
+            has_unambiguous_torture = False
     ambiguous_animal_false_pos = (
         ext_category == "ANIMAL_ABUSE"
         and (not has_unambiguous_torture)
-        and (is_non_extreme_news_or_fight or is_blurry_or_lowres or init_saw_human_domestic)
     )
 
     if is_non_extreme_news_or_fight and not is_csam_violation and (not ext_category or ambiguous_animal_false_pos):
@@ -921,7 +901,10 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str, initial_tags_st
         return
 
     if ambiguous_animal_false_pos:
-        logger.warning(f"🛡️ [DeepCheck] Downgrading ambiguous blurry ANIMAL_ABUSE claim for {file_id} to BLUR + Admin Safety Review (no auto-ban).")
+        logger.warning(
+            f"🛡️ [DeepCheck] Downgrading ambiguous/non-explicit ANIMAL_ABUSE claim for {file_id} "
+            f"to BLUR + ModQueue + Admin Safety Review (no auto-ban)."
+        )
         affected = await apply_auto_censure(file_id, "blur")
         try:
             from extreme_defense_engine import send_safety_review_to_admins
@@ -930,15 +913,38 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str, initial_tags_st
                 bot=bot_inst,
                 image_bytes=image_bytes,
                 file_id=file_id,
-                reason="Спорный кадр (возможное ложное срабатывание ANIMAL_ABUSE на размытом видео)",
+                reason="Спорный кадр (возможное ложное срабатывание ANIMAL_ABUSE — без авто-бана)",
                 details=description[:300],
                 post_num=affected[0] if affected else None,
             )
         except Exception as rev_e:
             logger.debug(f"[DeepCheck] Admin review on ambiguous animal_abuse failed: {rev_e}")
+        for pid in affected:
+            try:
+                await add_to_mod_queue(
+                    pid,
+                    file_id,
+                    "Ambiguous/Non-explicit ANIMAL_ABUSE - Quarantined for Admin Review",
+                    0.85,
+                )
+            except Exception as mq_e:
+                logger.debug(f"[DeepCheck] ModQueue add on ambiguous animal_abuse failed: {mq_e}")
+            try:
+                db = await get_pool()
+                async with db_lock:
+                    await db.execute(
+                        "INSERT OR IGNORE INTO BroadcastQueue (post_num, created_at) VALUES (?, ?)",
+                        (pid, time.time()),
+                    )
+            except Exception as bq_e:
+                logger.debug(f"[DeepCheck] BroadcastQueue update on ambiguous animal_abuse failed: {bq_e}")
         return
 
-    is_zero_tolerance = is_csam_violation or (ext_category in {"CSAM", "ZOOPHILIA", "ANIMAL_ABUSE"})
+    is_zero_tolerance = (
+        is_csam_violation
+        or (ext_category in {"CSAM", "ZOOPHILIA"})
+        or (ext_category == "ANIMAL_ABUSE" and has_unambiguous_torture)
+    )
     is_hard_violation = is_zero_tolerance or bool(ext_category)
 
     if is_hard_violation:

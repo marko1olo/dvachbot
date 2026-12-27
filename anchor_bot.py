@@ -40,12 +40,14 @@ from common.persona_memory import (
     load_user_persona_memory,
     record_anon_interaction,
     record_recent_persona_output,
+    record_used_persona_facts,
     seed_recent_persona_outputs,
 )
 from common.persona_roster import (
     PERSONA_ROSTER,
     PersonaSpec,
     all_persona_fallback_lines,
+    get_persona_voice_anchor,
     pick_anchor_persona,
     pick_voice_caption,
     pick_voice_preset_for_persona,
@@ -575,14 +577,41 @@ def _build_anchor_prompt(
     if combined_recent:
         recent_lines = [r.strip()[:180] for r in combined_recent[-6:] if r and r.strip()]
         if recent_lines:
+            _openings_seen: list[str] = []
+            _overused_words = ("Ебать", "Ты", "Слышь")
+            _first_words: list[str] = []
+            for _rl in combined_recent:
+                _mw = re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", _rl or "")
+                if _mw:
+                    _first_words.append(_mw[0])
+            _low_set = {w.lower().replace("ё", "е") for w in _first_words}
+            for _ow in _overused_words:
+                if _ow.lower() in _low_set and _ow not in _openings_seen:
+                    _openings_seen.append(_ow)
+            for _fw in reversed(_first_words[-6:]):
+                if _fw.lower() not in {o.lower() for o in _openings_seen}:
+                    _openings_seen.append(_fw)
+            _openings_hint = (
+                "ЗАПРЕЩЁННЫЕ ЗАЧИНЫ (НЕ начинай с этих слов!): "
+                + ", ".join(f"«{op}»" for op in _openings_seen[:12])
+                + "\n"
+                if _openings_seen
+                else ""
+            )
             formatted_recent = "\n".join(f"- {line}" for line in recent_lines)
             recent_block = (
                 "\n\n=== [БЛОК 5] НЕДАВНИЕ РЕПЛИКИ ПЕРСОН (НЕ ПОВТОРЯТЬ!) ===\n"
+                f"{_openings_hint}"
                 f"{formatted_recent}\n"
                 "Запрещено повторять их зачины, формулировки, образы или мораль — зайди с нового угла."
             )
 
-    _ = persona
+    voice_anchor = get_persona_voice_anchor(persona.persona_id if persona else None)
+    voice_anchor_section = (
+        f"\n\n=== [ЯКОРЬ ГОЛОСА: {persona.persona_id.upper()}] ===\n{voice_anchor}"
+        if (voice_anchor and persona is not None)
+        else ""
+    )
     lore_section = f"\n\n{lore_block.rstrip()}" if lore_block else ""
     memory_section = f"\n\n{effective_memory}" if effective_memory else ""
     if worthy_candidates:
@@ -612,6 +641,7 @@ def _build_anchor_prompt(
         f"=== ПОСЛЕДНИЕ СООБЩЕНИЯ В ТРЕДЕ ===\n{context}"
         f"{lore_section}"
         f"{memory_section}"
+        f"{voice_anchor_section}"
         f"{recent_block}\n\n"
         "=== ЗАДАЧА ===\n"
         f"{task_block}"
@@ -777,6 +807,23 @@ async def generate_anchor_decision(
         for pnum, txt in ctx_data["worthy_candidates"].items()
         if pnum in tail_nums
     }
+    in_test_env = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+    if worthy_candidates:
+        already_replied = await _find_replied_post_nums(
+            board_id, set(worthy_candidates.keys()), in_test_env=in_test_env
+        )
+        if already_replied:
+            worthy_candidates = {
+                pnum: txt for pnum, txt in worthy_candidates.items() if pnum not in already_replied
+            }
+            if not worthy_candidates:
+                return {
+                    "reply": False,
+                    "target_post_num": None,
+                    "target_text": "",
+                    "text": "",
+                    "reason": "already_replied",
+                }
     if ctx_data.get("saw_post_ids") and not worthy_candidates:
         return {"reply": False, "target_post_num": None, "target_text": "", "text": "", "reason": "no_worthy_targets"}
 
@@ -832,13 +879,14 @@ async def generate_anchor_decision(
 
         prompt = spec.system_prompt
         target_memory_block = ""
+        target_mem_author_id: int | None = None
         if not ctx_for_prompt.get("memory_lines") and len(worthy_candidates) == 1:
             only_pnum = next(iter(worthy_candidates))
             try:
                 t_aid, _t_text, t_is_ai = await _resolve_target_post_meta(
                     board_id,
                     only_pnum,
-                    in_test_env=bool(os.environ.get("PYTEST_CURRENT_TEST")),
+                    in_test_env=in_test_env,
                 )
                 if (
                     t_aid is not None
@@ -848,9 +896,11 @@ async def generate_anchor_decision(
                     and not is_mimicry_uid(t_aid)
                 ):
                     _mem = await load_user_persona_memory(board_id, t_aid)
-                    target_memory_block = format_persona_memory_block(_mem)
+                    target_memory_block = format_persona_memory_block(_mem, mark_injected=True)
+                    target_mem_author_id = t_aid
             except Exception as mem_err:
                 print(f"[Anchor:{spec.persona_id}] PersonaMemory load skipped: {mem_err}", flush=True)
+        _ = target_mem_author_id
         user_text = _build_anchor_prompt(
             context_messages,
             persona=spec,
@@ -976,6 +1026,126 @@ async def generate_anchor_reply(
 
 
 _ORIG_GENERATE_ANCHOR_REPLY = generate_anchor_reply
+
+
+def _parse_content_dict(raw_c: Any) -> dict[str, Any]:
+    if isinstance(raw_c, dict):
+        return raw_c
+    if isinstance(raw_c, str) and raw_c:
+        try:
+            parsed = json.loads(raw_c)
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
+    return {}
+
+
+def _is_ai_reply_record(pdata: dict[str, Any], c_dict: dict[str, Any]) -> bool:
+    raw_aid = pdata.get("author_id")
+    if raw_aid is None:
+        raw_aid = pdata.get("user_id")
+    if raw_aid == 0 and not isinstance(raw_aid, bool):
+        return True
+    if c_dict.get("persona_id"):
+        return True
+    return is_ai_authored_post(pdata, c_dict)
+
+
+async def _find_replied_post_nums(
+    board_id: str,
+    candidate_nums: set[int],
+    *,
+    in_test_env: bool = False,
+    db=None,
+) -> set[int]:
+    """
+    Returns subset of `candidate_nums` that ALREADY have an AI/persona reply in RAM
+    (`messages_storage` / `recent_posts` if present) or SQLite `Posts` (read-only).
+    """
+    targets = {int(n) for n in candidate_nums if isinstance(n, int) and not isinstance(n, bool) and n > 0}
+    if not targets:
+        return set()
+    replied: set[int] = set()
+
+    try:
+        import shared_state
+        ram_sources: list[dict[str, Any]] = []
+        ms = getattr(shared_state, "messages_storage", None)
+        if isinstance(ms, dict):
+            ram_sources.extend(v for v in list(ms.values()) if isinstance(v, dict))
+        rp = getattr(shared_state, "recent_posts", None)
+        if isinstance(rp, dict):
+            rp_val = rp.get(board_id)
+            if isinstance(rp_val, (list, tuple, deque)):
+                ram_sources.extend(v for v in list(rp_val) if isinstance(v, dict))
+        elif isinstance(rp, (list, tuple, deque)):
+            ram_sources.extend(v for v in list(rp) if isinstance(v, dict))
+
+        for pdata in ram_sources:
+            p_board = pdata.get("board_id")
+            if p_board and p_board != board_id:
+                continue
+            c_dict = _parse_content_dict(pdata.get("content"))
+            rep_to = (
+                pdata.get("reply_to_post_num")
+                or pdata.get("reply_to")
+                or c_dict.get("reply_to")
+                or c_dict.get("reply_to_post")
+            )
+            if isinstance(rep_to, int) and not isinstance(rep_to, bool) and rep_to in targets:
+                if _is_ai_reply_record(pdata, c_dict):
+                    replied.add(rep_to)
+    except Exception as exc:
+        print(f"[Anchor] RAM existing-reply check skipped: {exc}", flush=True)
+
+    remaining = sorted(targets - replied)
+    if remaining and (db is not None or not in_test_env):
+        try:
+            if db is None:
+                from common.db_pool import get_pool
+                db = await get_pool()
+            for i in range(0, len(remaining), 400):
+                chunk = remaining[i : i + 400]
+                ph = ",".join("?" for _ in chunk)
+                async with db.execute(
+                    f"""
+                    SELECT reply_to_post_num, author_id, content FROM Posts
+                    WHERE board_id = ? AND reply_to_post_num IN ({ph})
+                      AND (
+                        author_id = 0
+                        OR content LIKE '%"persona_id"%'
+                        OR content LIKE '%"is_anchor"%'
+                        OR content LIKE '%"is_cyberchad"%'
+                        OR content LIKE '%"is_ai"%'
+                        OR content LIKE '%"is_ai_roast"%'
+                      )
+                    """,
+                    (board_id, *chunk),
+                ) as cur:
+                    rows = await cur.fetchall()
+                for row in rows:
+                    rep_num, aid, raw_c = row[0], row[1], row[2]
+                    if not isinstance(rep_num, int) or isinstance(rep_num, bool):
+                        continue
+                    c_dict = _parse_content_dict(raw_c)
+                    if _is_ai_reply_record({"author_id": aid, "content": c_dict}, c_dict):
+                        replied.add(rep_num)
+        except Exception as exc:
+            print(f"[Anchor] DB existing-reply check skipped for '{board_id}': {exc}", flush=True)
+
+    return replied
+
+
+async def _has_existing_ai_reply(
+    board_id: str,
+    post_num: int | None,
+    *,
+    in_test_env: bool = False,
+    db=None,
+) -> bool:
+    if not post_num or post_num <= 0:
+        return False
+    return bool(await _find_replied_post_nums(board_id, {int(post_num)}, in_test_env=in_test_env, db=db))
 
 
 async def _resolve_target_post_meta(
@@ -1206,6 +1376,13 @@ async def fire_anchor_post(
         resolved_target_text = ""
         picked_is_ai = False
         if picked_post_num:
+            if await _has_existing_ai_reply(board_id, picked_post_num, in_test_env=in_test_env):
+                print(
+                    f"[Anchor:{spec.persona_id}] Smart silence: target >>{picked_post_num} already has an AI reply.",
+                    flush=True,
+                )
+                _record_smart_silence_backoff(board_id)
+                return False
             picked_author_id, resolved_target_text, picked_is_ai = await _resolve_target_post_meta(
                 board_id, picked_post_num, in_test_env=in_test_env
             )
@@ -1248,6 +1425,7 @@ async def fire_anchor_post(
                     allow_female_fallback=False,
                     preferred_model=preferred_model,
                     max_tts_chars=ANCHOR_MAX_TTS_CHARS,
+                    persona_id=spec.persona_id,
                 ),
                 timeout=ANCHOR_TTS_TIMEOUT_SEC,
             )
@@ -1324,6 +1502,16 @@ async def fire_anchor_post(
                 )
             except Exception as mem_err:
                 print(f"[Anchor:{spec.persona_id}] PersonaMemory record skipped: {mem_err}", flush=True)
+        if (
+            picked_author_id is not None
+            and picked_author_id > 0
+            and picked_author_id not in AI_AUTHOR_IDS
+            and not is_mimicry_uid(picked_author_id)
+        ):
+            try:
+                record_used_persona_facts(board_id, picked_author_id, output_text=reply_text)
+            except Exception as fc_err:
+                print(f"[Anchor:{spec.persona_id}] Fact cooldown record skipped: {fc_err}", flush=True)
 
         print(f"[Anchor:{spec.persona_id}] Voice post submitted on board '{board_id}' (reply_to={picked_post_num})", flush=True)
         return True

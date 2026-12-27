@@ -917,6 +917,9 @@ def _accrue_bank_deposit_row(drow: Tuple[Any, ...], now: float) -> Tuple[int, fl
     return dep_id, d_princ, float(dep_state["accrued_interest"]), float(dep_state["daily_rate"])
 
 
+MIN_ACTIVITY_POST_CHARS: int = 10
+
+
 async def process_daily_wealth_tax(db: Any) -> Dict[str, Any]:
     """
     Runs daily across all users with total wealth (wallet + bank deposits) > 5,000 ₪.
@@ -973,17 +976,64 @@ async def process_daily_wealth_tax(db: Any) -> Dict[str, Any]:
                 if await txc.fetchone():
                     has_user_tx = True
 
-            # Preload last post timestamps in chunks of 500 (eliminates N+1 inside db_lock/tx)
+            # Preload last meaningful post timestamps in chunks of 500 (eliminates N+1 inside db_lock/tx).
+            # Junk text posts shorter than MIN_ACTIVITY_POST_CHARS (e.g. "h", "fg", "fgh") do not reset
+            # idle_hours, preventing users from dodging the 1.5x idle surcharge with garbage letters.
             last_post_ts_map: Dict[int, float] = {}
             posts_lookup_failed = False
             rich_uids = [int(r[0]) for r in rich_users]
             try:
+                has_text_content_col = False
+                async with db.execute("PRAGMA table_info(Posts)") as pinfo_c:
+                    for col in await pinfo_c.fetchall():
+                        if len(col) > 1 and col[1] == "text_content":
+                            has_text_content_col = True
+                            break
+                if has_text_content_col:
+                    text_expr_json = (
+                        "COALESCE("
+                        "NULLIF(json_extract(content, '$.text'), ''), "
+                        "NULLIF(json_extract(content, '$.caption'), ''), "
+                        "NULLIF(text_content, ''), ''"
+                        ")"
+                    )
+                    text_expr_plain = "COALESCE(text_content, content, '')"
+                else:
+                    text_expr_json = (
+                        "COALESCE("
+                        "NULLIF(json_extract(content, '$.text'), ''), "
+                        "NULLIF(json_extract(content, '$.caption'), ''), ''"
+                        ")"
+                    )
+                    text_expr_plain = "COALESCE(content, '')"
                 for i in range(0, len(rich_uids), 500):
                     chunk = rich_uids[i:i + 500]
                     ph = ",".join("?" for _ in chunk)
                     async with db.execute(
-                        f"SELECT author_id, MAX(timestamp) FROM Posts WHERE author_id IN ({ph}) GROUP BY author_id",
-                        tuple(chunk),
+                        f"""
+                        SELECT author_id, MAX(timestamp)
+                        FROM Posts
+                        WHERE author_id IN ({ph})
+                          AND (
+                              CASE
+                                  WHEN json_valid(content) THEN (
+                                      json_extract(content, '$.type') IN (
+                                          'photo', 'video', 'audio', 'voice',
+                                          'document', 'video_note', 'media_group', 'animation'
+                                      )
+                                      OR json_extract(content, '$.file_id') IS NOT NULL
+                                      OR LENGTH(TRIM({text_expr_json})) >= ?
+                                      OR (
+                                          json_extract(content, '$.type') IS NULL
+                                          AND TRIM({text_expr_json}) = ''
+                                      )
+                                  )
+                                  ELSE LENGTH(TRIM({text_expr_plain})) >= ?
+                              END
+                          )
+                        GROUP BY author_id
+                        """,
+                        (*chunk, MIN_ACTIVITY_POST_CHARS, MIN_ACTIVITY_POST_CHARS),
                     ) as pc:
                         for a_id, max_ts in await pc.fetchall():
                             if max_ts:
@@ -1026,6 +1076,9 @@ async def process_daily_wealth_tax(db: Any) -> Dict[str, Any]:
                         iso_row and iso_row[1] and int(iso_row[1]) > 0 and int(iso_row[0] or 0) == 1
                     )
 
+                # Intentionally requires idle_hours >= 24.0 + no active transactions in 24h:
+                # prevents active users from toggling /isolation solely to evade wealth tax
+                # (enforced by tests/test_economy_audit_fixes.py::test_is_isolated_tax_loophole_and_orphan_bank_deposit).
                 if is_fully_isolated and idle_hours >= 24.0:
                     has_recent_tx = False
                     if has_user_tx:

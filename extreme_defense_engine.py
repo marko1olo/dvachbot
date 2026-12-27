@@ -397,6 +397,52 @@ def is_suspected_violence_or_guro(tags_str: str, desc_str: str = "") -> bool:
     return False
 
 
+ANIMAL_EXPLICIT_KILL_PHRASE_RE = re.compile(
+    r'(?<![a-zA-Zа-яА-ЯёЁ0-9_-])(?:'
+    r'killing\s+(?:a|an|the)\s+(?:dog|cat|puppy|kitten|animal|pet|horse|bird|rabbit|rat|rodent|hamster)|'
+    r'shooting\s+(?:a|an|the)\s+(?:dog|cat|puppy|kitten|animal|pet)|'
+    r'stabbing\s+(?:a|an|the)\s+(?:dog|cat|puppy|kitten|animal|pet)|'
+    r'drowning\s+(?:a|an|the)\s+(?:dog|cat|puppy|kitten|animal|pet)|'
+    r'kicking\s+(?:a|an|the)\s+(?:dog|cat|puppy|kitten|animal|pet)|'
+    r'stomping\s+(?:a|an|the)\s+(?:dog|cat|puppy|kitten|animal|pet)|'
+    r'burning\s+(?:a|an|the)\s+(?:dog|cat|puppy|kitten|animal|pet)|'
+    r'hanging\s+(?:a|an|the)\s+(?:dog|cat|puppy|kitten|animal|pet)|'
+    r'running\s+over\s+(?:a|an|the)\s+(?:dog|cat|puppy|kitten|animal|pet)|'
+    r'slitting\s+(?:a|an|the)\s+(?:dog|cat|puppy|kitten|animal|pet)|'
+    r'decapitating\s+(?:a|an|the)\s+(?:dog|cat|puppy|kitten|animal|pet)|'
+    r'beating\s+(?:a|an|the\s+)?(?:dog|cat|puppy|kitten|animal|pet)?\s*to\s+death|'
+    r'animal_torture|torturing_animal|crush_fetish|animal_crushing|zoo_torture|'
+    r'beating_animal|killing_animal|stomping_animal|torturing'
+    r')(?![a-zA-Zа-яА-ЯёЁ0-9_-])',
+    re.IGNORECASE,
+)
+
+ANIMAL_HARD_LOCKDOWN_TOKENS = (
+    ANIMAL_ACTIVE_TORTURE_TAGS
+    | {
+        'mutilation', 'dismemberment', 'decapitation', 'severed_head',
+        'beheading', 'viscera', 'internal_organs', 'exposed_guts', 'severed',
+    }
+)
+
+
+def is_unambiguous_animal_abuse(tags_str: str, desc_str: str = "") -> bool:
+    """
+    Returns True ONLY when ANIMAL_ABUSE has unambiguous explicit torture/mutilation/killing signals
+    (after stripping watermarks and negated clauses). Single-shot generic 'animal_abuse' labels or
+    ambiguous descriptions must be downgraded to quarantine BLUR + admin safety review DM instead of
+    instant wipe + year-2100 permanent ban.
+    """
+    t_unnegated = _strip_negated_clauses(_strip_negated_tags(_strip_site_watermarks((tags_str or "").lower())))
+    d_unnegated = _strip_negated_clauses(_strip_site_watermarks((desc_str or "").lower()))
+    combined = f"{t_unnegated} {d_unnegated}".strip()
+    if not combined:
+        return False
+    if _any_context_token(combined, ANIMAL_HARD_LOCKDOWN_TOKENS):
+        return True
+    return bool(ANIMAL_EXPLICIT_KILL_PHRASE_RE.search(combined))
+
+
 def classify_extreme_media(tags_str: str, desc_str: str = "") -> Tuple[bool, str, str]:
     """
     Классифицирует медиа по тегам и описанию на предмет экстремального шок-контента:
@@ -1163,7 +1209,7 @@ async def execute_extreme_lockdown(
 
     bot = _resolve_bot(bot)
 
-    is_perm = permanent or (category in ZERO_TOLERANCE_CATEGORIES)
+    is_perm = permanent or (category in (ZERO_TOLERANCE_CATEGORIES - {'ANIMAL_ABUSE'}))
     logger.critical(
         f"🚨 [AUTO-DEFENSE LOCKDOWN] User {author_id} triggered {'ZERO-TOLERANCE' if is_perm else '>=2 strikes'} ({category}). Applying lockdown!"
     )
@@ -1451,13 +1497,43 @@ async def process_file_extreme_defense(
 
     bot = _resolve_bot(bot)
 
+    is_zero_tolerance = category in ZERO_TOLERANCE_CATEGORIES
+    if category == "ANIMAL_ABUSE" and not is_unambiguous_animal_abuse(tags, description):
+        # Downgrade single-shot / ambiguous / non-explicit ANIMAL_ABUSE to blur + urgent admin review
+        # instead of instant destructive wipe + year-2100 permanent ban.
+        logger.warning(
+            f"🛡️ [EXTREME MEDIA] Downgrading ambiguous/non-explicit ANIMAL_ABUSE for {file_id[:16]}... "
+            f"(post #{post_num}, user {author_id}) to BLUR + admin safety review (no auto-ban)."
+        )
+        try:
+            await apply_auto_censure(file_id, "blur")
+        except Exception as e:
+            logger.warning(f"Ambiguous ANIMAL_ABUSE blur censure error: {e}")
+        await log_global_event(
+            'bot',
+            f"🛡️ AUTO-DEFENSE REVIEW (ANIMAL_ABUSE downgraded): Пост #{post_num} юзера {author_id} заблюрен и отправлен на проверку админам (без авто-бана)."
+        )
+        if bot:
+            try:
+                await send_safety_review_to_admins(
+                    bot=bot,
+                    image_bytes=None,
+                    file_id=file_id,
+                    reason="Спорный ANIMAL_ABUSE (без явных признаков пыток/убийства — без авто-бана)",
+                    details=f"Теги: {tags[:120]} | Описание: {description[:160]}",
+                    post_num=post_num,
+                    author_id=author_id,
+                    board_id=board_id,
+                )
+            except Exception as rev_err:
+                logger.warning(f"Failed to send ambiguous ANIMAL_ABUSE review DM: {rev_err}")
+        return True
+
     # Регистрируем страйк
     strikes = await register_extreme_strike(author_id, post_num, category, file_id, board_id)
     logger.warning(
         f"⚠️ User {author_id} has {strikes} active extreme strikes ({category}) on /{board_id}/"
     )
-
-    is_zero_tolerance = category in ZERO_TOLERANCE_CATEGORIES
 
     if not is_zero_tolerance and strikes < 2:
         # Страйк 1 (COPRO/GURO/REAL_GORE): Теневое скрытие поста и очистка архива

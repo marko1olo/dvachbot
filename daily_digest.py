@@ -926,10 +926,14 @@ def _is_forbidden_chat_cached(chat_key: str, now_ts: Optional[float] = None) -> 
     return True
 
 
-def _mark_forbidden_chat(chat_key: str, now_ts: Optional[float] = None) -> None:
+def _mark_forbidden_chat(chat_key: str, now_ts: Optional[float] = None) -> bool:
+    """Marks chat unavailable for FORBIDDEN_CHAT_TTL_SEC; returns True if newly cached (or expired)."""
     now = time.time() if now_ts is None else float(now_ts)
+    if _is_forbidden_chat_cached(chat_key, now_ts=now):
+        return False
     _FORBIDDEN_DIGEST_CHATS.add(chat_key)
     _FORBIDDEN_DIGEST_CHAT_TS[chat_key] = now
+    return True
 
 
 def _clear_forbidden_chat(chat_key: str) -> None:
@@ -1173,15 +1177,24 @@ async def publish_daily_digest(
                 if isinstance(e, TelegramForbiddenError) or any(
                     tok in err_l for tok in ("kicked", "chat not found", "not a member", "chat_write_forbidden", "have no rights")
                 ):
-                    _mark_forbidden_chat(chat_key, now_ts=now_ts)
-                    logger.warning(
-                        "⚠️ Канал дайджеста %s недоступен для %s (%s: %s) — пробую резервный / кэширую на %dч.",
-                        chat_to_send,
-                        stats.digest_date,
-                        type(e).__name__,
-                        e,
-                        int(FORBIDDEN_CHAT_TTL_SEC // 3600),
-                    )
+                    newly_marked = _mark_forbidden_chat(chat_key, now_ts=now_ts)
+                    if newly_marked:
+                        logger.warning(
+                            "⚠️ Канал дайджеста %s недоступен для %s (%s: %s) — пробую резервный / кэширую на %dч.",
+                            chat_to_send,
+                            stats.digest_date,
+                            type(e).__name__,
+                            e,
+                            int(FORBIDDEN_CHAT_TTL_SEC // 3600),
+                        )
+                    else:
+                        logger.debug(
+                            "Канал дайджеста %s повторно недоступен для %s (%s: %s) — в 6ч кэше.",
+                            chat_to_send,
+                            stats.digest_date,
+                            type(e).__name__,
+                            e,
+                        )
                 else:
                     logger.error(
                         "❌ Ошибка публикации дайджеста за %s в %s (%s: %s)",

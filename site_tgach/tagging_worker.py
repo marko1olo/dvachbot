@@ -61,12 +61,14 @@ from site_tgach.neuro_moderator import run_deep_check
 # === НАСТРОЙКИ ===
 logger = logging.getLogger("tagger")
 logger.setLevel(logging.INFO)
-if not logger.handlers:
+# Propagate to the root logger (site.log / pytest caplog) without attaching a duplicate
+# stderr StreamHandler at import time (prevents every tagger warning logging twice).
+logger.propagate = True
+if __name__ == "__main__" and not logger.handlers:
     _sh = logging.StreamHandler(stream=sys.stderr)
     _sh.setFormatter(logging.Formatter("%(message)s"))
     logger.addHandler(_sh)
-logger.propagate = True
-import sys
+    logger.propagate = False
 if sys.platform == "win32":
     sys.stderr.reconfigure(encoding='utf-8')
 
@@ -187,6 +189,48 @@ def is_audio_media(file_type: str = None, mime_type: str = None, filename: str =
             return True
 
     return False
+
+
+_INVALID_FILE_ID_LITERALS = frozenset({
+    "none", "null", "undefined", "n/a", "placeholder", "invalid", "broken",
+})
+
+
+def is_invalid_file_id(file_id: object) -> bool:
+    """Returns True if file_id is empty, a serialization placeholder (e.g. '<объект файла:...>'), or malformed."""
+    if not file_id or not isinstance(file_id, str):
+        return True
+    s = file_id.strip()
+    if not s:
+        return True
+    if any(ch.isspace() for ch in s):
+        return True
+    if s.startswith(("http://", "https://")):
+        return False
+    low = s.lower()
+    if (
+        s.startswith("<")
+        or s.endswith(">")
+        or "<" in s
+        or ">" in s
+        or "\x00" in s
+        or "<объект файла:" in low
+        or "объект файла" in low
+        or low in _INVALID_FILE_ID_LITERALS
+    ):
+        return True
+    return False
+
+
+def _parse_file_size(value: object) -> int | None:
+    """Safely extracts a positive integer byte size from task/JSON metadata."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = int(float(value))
+        return parsed if parsed > 0 else None
+    except (TypeError, ValueError):
+        return None
 
 
 def is_safe_url(url: str) -> bool:
@@ -631,7 +675,8 @@ async def get_tasks(db, exclude_fids: set | list | None = None, limit: int | Non
                     COALESCE(json_extract(j.value, '$.type'), 'photo') as ftype,
                     COALESCE(json_extract(j.value, '$.thumbnail_file_id'), json_extract(j.value, '$.thumb_id')) as thumb_id,
                     COALESCE(json_extract(j.value, '$.file_name'), json_extract(j.value, '$.filename')) as fname,
-                    json_extract(j.value, '$.mime_type') as fmime
+                    json_extract(j.value, '$.mime_type') as fmime,
+                    COALESCE(json_extract(j.value, '$.file_size'), json_extract(j.value, '$.size')) as fsize
                 FROM (
                     SELECT content, post_num FROM Posts 
                     WHERE post_num > (SELECT COALESCE(MAX(post_num), 0) - 250 FROM Posts)
@@ -639,7 +684,7 @@ async def get_tasks(db, exclude_fids: set | list | None = None, limit: int | Non
                       AND json_type(content, '$.files') IS NOT NULL
                 ) p, json_each(p.content, '$.files') j
             )
-            SELECT DISTINCT fid, ftype, thumb_id, fname, fmime
+            SELECT DISTINCT fid, ftype, thumb_id, fname, fmime, fsize
             FROM raw_files
             WHERE fid IS NOT NULL
               AND ftype IN ('image', 'photo', 'video', 'animation', 'gif', 'video_note', 'sticker', 'document')
@@ -654,7 +699,8 @@ async def get_tasks(db, exclude_fids: set | list | None = None, limit: int | Non
                     COALESCE(json_extract(j.value, '$.type'), 'photo') as ftype,
                     COALESCE(json_extract(j.value, '$.thumbnail_file_id'), json_extract(j.value, '$.thumb_id')) as thumb_id,
                     COALESCE(json_extract(j.value, '$.file_name'), json_extract(j.value, '$.filename')) as fname,
-                    json_extract(j.value, '$.mime_type') as fmime
+                    json_extract(j.value, '$.mime_type') as fmime,
+                    COALESCE(json_extract(j.value, '$.file_size'), json_extract(j.value, '$.size')) as fsize
                 FROM (
                     SELECT content, post_num FROM Posts 
                     WHERE post_num > (SELECT COALESCE(MAX(post_num), 0) - 250 FROM Posts)
@@ -662,7 +708,7 @@ async def get_tasks(db, exclude_fids: set | list | None = None, limit: int | Non
                       AND json_type(content, '$.media') IS NOT NULL
                 ) p, json_each(p.content, '$.media') j
             )
-            SELECT DISTINCT fid, ftype, thumb_id, fname, fmime
+            SELECT DISTINCT fid, ftype, thumb_id, fname, fmime, fsize
             FROM raw_media
             WHERE fid IS NOT NULL
               AND ftype IN ('image', 'photo', 'video', 'animation', 'gif', 'video_note', 'sticker', 'document')
@@ -681,14 +727,15 @@ async def get_tasks(db, exclude_fids: set | list | None = None, limit: int | Non
                     COALESCE(json_extract(p.content, '$.type'), 'photo') as ftype,
                     COALESCE(json_extract(p.content, '$.thumbnail_file_id'), json_extract(p.content, '$.thumb_id')) as thumb_id,
                     COALESCE(json_extract(p.content, '$.file_name'), json_extract(p.content, '$.filename')) as fname,
-                    json_extract(p.content, '$.mime_type') as fmime
+                    json_extract(p.content, '$.mime_type') as fmime,
+                    COALESCE(json_extract(p.content, '$.file_size'), json_extract(p.content, '$.size')) as fsize
                 FROM Posts p
                 WHERE p.post_num > (SELECT COALESCE(MAX(post_num), 0) - 250 FROM Posts)
                   AND json_valid(p.content)
                   AND json_type(p.content, '$.files') IS NULL
                   AND json_type(p.content, '$.media') IS NULL
             )
-            SELECT DISTINCT fid, ftype, thumb_id, fname, fmime
+            SELECT DISTINCT fid, ftype, thumb_id, fname, fmime, fsize
             FROM raw_single
             WHERE fid IS NOT NULL
               AND ftype IN ('image', 'photo', 'video', 'animation', 'gif', 'video_note', 'sticker', 'document')
@@ -712,6 +759,7 @@ async def get_tasks(db, exclude_fids: set | list | None = None, limit: int | Non
                                     "thumb_id": row[2],
                                     "fname": row[3],
                                     "fmime": row[4],
+                                    "file_size": _parse_file_size(row[5]),
                                     "bot_id": None,
                                 }
                             )
@@ -729,6 +777,7 @@ async def get_tasks(db, exclude_fids: set | list | None = None, limit: int | Non
                                     "thumb_id": row[2],
                                     "fname": row[3],
                                     "fmime": row[4],
+                                    "file_size": _parse_file_size(row[5]),
                                     "bot_id": None,
                                 }
                             )
@@ -746,6 +795,7 @@ async def get_tasks(db, exclude_fids: set | list | None = None, limit: int | Non
                                     "thumb_id": row[2],
                                     "fname": row[3],
                                     "fmime": row[4],
+                                    "file_size": _parse_file_size(row[5]),
                                     "bot_id": None,
                                 }
                             )
@@ -845,14 +895,24 @@ async def download_file_with_fallback(
     file_id: str,
     primary_bot=None,
     max_attempts: int = 12,
+    known_file_size: int | None = None,
 ) -> tuple[bytes | None, any, str]:
     """
     Пробует скачать файл доступными ботами с быстрой ротацией и защитой от зависания.
     Возвращает: (img_bytes, active_bot, status)
-    status: 'ok', 'not_found', 'file_too_big', 'timeout', 'failed'
+    status: 'ok', 'not_found', 'invalid_file_id', 'file_too_big', 'timeout', 'failed'
     """
-    if not file_id:
-        return None, None, "failed"
+    if is_invalid_file_id(file_id):
+        logger.debug("Skipping invalid/placeholder file_id before download: %r", str(file_id)[:60])
+        return None, None, "invalid_file_id"
+
+    parsed_size = _parse_file_size(known_file_size)
+    if parsed_size is not None and parsed_size > MAX_FILE_SIZE_BOT_API:
+        logger.debug(
+            "Skipping multi-bot download for %s: known file_size=%d (>%dMB Bot API limit).",
+            str(file_id)[:15], parsed_size, MAX_FILE_SIZE_BOT_API // (1024 * 1024),
+        )
+        return None, None, "file_too_big"
 
     # Если file_id это прямой HTTP URL
     if str(file_id).startswith(("http://", "https://")):
@@ -1275,19 +1335,70 @@ async def tagging_loop():
             # Для GIF/animation/video_note качаем САМ файл, чтобы ffmpeg снял 4-кадровый коллаж по всей длине
             # (защита от шок-гифок с безобидным 1-м кадром). Для тяжелых video — сначала пробуем file_id, при неудаче thumb_id.
             download_target_id = file_id
+            known_file_size = _parse_file_size(valid_task.get("file_size"))
             fallback_target_id = (
                 thumb_id
                 if (
                     thumb_id
+                    and not is_invalid_file_id(thumb_id)
                     and file_type in {"video", "animation", "gif", "video_note"}
                 )
                 else None
             )
 
+            async def _mark_terminal_tag(tag_value: str, dummy_prefix: str):
+                async def _save_terminal():
+                    async with db_transaction(db):
+                        async with db.execute(
+                            "SELECT sha256 FROM FileRegistry WHERE file_id=?",
+                            (file_id,),
+                        ) as cursor:
+                            row = await cursor.fetchone()
+                        if row:
+                            await db.execute(
+                                "UPDATE FileRegistry SET tags=? WHERE file_id=?",
+                                (tag_value, file_id),
+                            )
+                        else:
+                            dummy_sha = f"{dummy_prefix}_{file_id}"
+                            await db.execute(
+                                "INSERT OR REPLACE INTO FileRegistry (sha256, file_id, thumbnail_id, file_type, tags, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                                (dummy_sha, file_id, thumb_id, file_type, tag_value, time.time()),
+                            )
+
+                await execute_with_retry(_save_terminal, max_retries=5, base_delay=0.1)
+                if file_id in TEMP_FAILED_FILES:
+                    del TEMP_FAILED_FILES[file_id]
+
             try:
+                # 0.5 Pre-validate file_id before any bot download attempt (zero retry loops on placeholders)
+                if is_invalid_file_id(file_id):
+                    logger.warning(
+                        f"⛔ [TAGGER] Skipping invalid/placeholder file_id '{str(file_id)[:40]}'. Marking as 'download_failed'."
+                    )
+                    await _mark_terminal_tag("download_failed", "invalid")
+                    continue
+
+                # 0.6 Pre-check known file_size > 20MB before multi-bot downloads
+                primary_known_size = known_file_size
+                if known_file_size is not None and known_file_size > MAX_FILE_SIZE_BOT_API:
+                    if fallback_target_id and fallback_target_id != download_target_id:
+                        logger.info(
+                            f"⏩ [TAGGER] File {str(file_id)[:15]} known size {known_file_size}B > 20MB; skipping to thumbnail {str(fallback_target_id)[:15]}."
+                        )
+                        download_target_id = fallback_target_id
+                        fallback_target_id = None
+                        primary_known_size = None
+                    else:
+                        logger.warning(
+                            f"⛔ [TAGGER] DL skipped (status='file_too_big', known_size={known_file_size}B > 20MB) for {str(file_id)[:15]}. Marking as 'error_too_large'."
+                        )
+                        await _mark_terminal_tag("error_too_large", "toolarge")
+                        continue
+
                 # 1. СКАЧИВАНИЕ С РЕТРАЕМ ПО ВСЕМ БОТАМ
                 img_bytes, active_bot, dl_status = await download_file_with_fallback(
-                    download_target_id, primary_bot=bot
+                    download_target_id, primary_bot=bot, known_file_size=primary_known_size
                 )
 
                 # Если сам видеофайл не удалось скачать (слишком большой / таймаут), откатываемся на превью thumb_id
@@ -1302,37 +1413,18 @@ async def tagging_loop():
                     fail_cnt = (
                         (entry.get("cnt", 0) + 1) if isinstance(entry, dict) else 1
                     )
-                    # Если файл перманентно не найден ни одним ботом или слишком большой,
-                    # не мучаем очередь повторами — сразу помечаем download_failed
-                    is_permanent_fail = dl_status in ("not_found", "file_too_big") or fail_cnt >= 2
+                    # Если файл перманентно не найден ни одним ботом, невалидный или слишком большой,
+                    # не мучаем очередь повторами — сразу помечаем терминальным тегом
+                    is_permanent_fail = dl_status in ("not_found", "file_too_big", "invalid_file_id") or fail_cnt >= 2
 
                     if is_permanent_fail:
-                        reason_msg = f"status='{dl_status}'" if dl_status in ("not_found", "file_too_big") else f"failed {fail_cnt} times"
+                        terminal_tag = "error_too_large" if dl_status == "file_too_big" else "download_failed"
+                        dummy_prefix = "toolarge" if dl_status == "file_too_big" else "failed"
+                        reason_msg = f"status='{dl_status}'" if dl_status in ("not_found", "file_too_big", "invalid_file_id") else f"failed {fail_cnt} times"
                         logger.warning(
-                            f"⛔ [TAGGER] DL failed ({reason_msg}) for {file_id[:15]} across all bots. Marking as 'download_failed'."
+                            f"⛔ [TAGGER] DL failed ({reason_msg}) for {str(file_id)[:15]} across all bots. Marking as '{terminal_tag}'."
                         )
-                        async def _save_dl_failed():
-                            async with db_transaction(db):
-                                async with db.execute(
-                                    "SELECT sha256 FROM FileRegistry WHERE file_id=?",
-                                    (file_id,),
-                                ) as cursor:
-                                    row = await cursor.fetchone()
-                                if row:
-                                    await db.execute(
-                                        "UPDATE FileRegistry SET tags='download_failed' WHERE file_id=?",
-                                        (file_id,),
-                                    )
-                                else:
-                                    dummy_sha = f"failed_{file_id}"
-                                    await db.execute(
-                                        "INSERT OR REPLACE INTO FileRegistry (sha256, file_id, thumbnail_id, file_type, tags, created_at) VALUES (?, ?, ?, ?, 'download_failed', ?)",
-                                        (dummy_sha, file_id, thumb_id, file_type, time.time()),
-                                    )
-
-                        await execute_with_retry(_save_dl_failed, max_retries=5, base_delay=0.1)
-                        if file_id in TEMP_FAILED_FILES:
-                            del TEMP_FAILED_FILES[file_id]
+                        await _mark_terminal_tag(terminal_tag, dummy_prefix)
                     else:
                         logger.debug(
                             f"❌ DL skip for {file_id[:15]} across bots (attempt {fail_cnt}/3, status={dl_status}). Retrying later."

@@ -920,22 +920,63 @@ class WindowsSafeRotatingFileHandler(RotatingFileHandler):
             if self.stream is None:
                 self.stream = self._open()
 
+def _is_pytest_process() -> bool:
+    return bool(os.getenv("PYTEST_CURRENT_TEST")) or ("pytest" in sys.modules)
+
+
+_DEAD_ADMIN_ID_TTL_SEC: float = 24 * 3600.0
+_deactivated_admin_ids: dict[int, float] = {}
+
+
+def _is_admin_dm_deactivated(admin_id: int, now_ts: float | None = None) -> bool:
+    exp = _deactivated_admin_ids.get(admin_id)
+    if exp is None:
+        return False
+    now = time.time() if now_ts is None else float(now_ts)
+    if now >= exp:
+        _deactivated_admin_ids.pop(admin_id, None)
+        return False
+    return True
+
+
+def _mark_admin_dm_deactivated(admin_id: int, exc: BaseException, context: str = "admin_dm") -> bool:
+    err_l = str(exc).lower()
+    if (
+        not isinstance(exc, TelegramForbiddenError)
+        and "user is deactivated" not in err_l
+        and "bot was blocked by the user" not in err_l
+    ):
+        return False
+    now = time.time()
+    was_cached = _is_admin_dm_deactivated(admin_id, now_ts=now)
+    _deactivated_admin_ids[admin_id] = now + _DEAD_ADMIN_ID_TTL_SEC
+    if not was_cached:
+        runtime_logger.warning(
+            "Admin DM target %s unavailable (%s: %s) in %s — suppressing retries for 24h.",
+            admin_id, type(exc).__name__, exc, context,
+        )
+    return True
+
+
 def _setup_runtime_logger() -> logging.Logger:
     logger = logging.getLogger("runtime")
     logger.setLevel(logging.WARNING)
     logger.propagate = False
     if not logger.handlers:
-        handler = WindowsSafeRotatingFileHandler(
-            os.path.join(LOG_DIR, "bot_runtime.log"),
-            maxBytes=10 * 1024 * 1024,
-            backupCount=7,
-            encoding="utf-8"
-        )
-        handler.setFormatter(logging.Formatter(
-            "%(asctime)s %(levelname)s %(message)s",
-            datefmt="%Y-%m-%d %H:%M:%S"
-        ))
-        add_secret_redaction_filter(handler)
+        if _is_pytest_process():
+            handler: logging.Handler = logging.NullHandler()
+        else:
+            handler = WindowsSafeRotatingFileHandler(
+                os.path.join(LOG_DIR, "bot_runtime.log"),
+                maxBytes=10 * 1024 * 1024,
+                backupCount=7,
+                encoding="utf-8"
+            )
+            handler.setFormatter(logging.Formatter(
+                "%(asctime)s %(levelname)s %(message)s",
+                datefmt="%Y-%m-%d %H:%M:%S"
+            ))
+            add_secret_redaction_filter(handler)
         logger.addHandler(handler)
     tgach_logger = logging.getLogger("tgach.runtime")
     tgach_logger.setLevel(logging.INFO)
@@ -1638,9 +1679,16 @@ def _collect_runtime_snapshot() -> dict:
     priority_counts = {board: _safe_len(weekly_active_users.get(board, set())) for board in BOARDS}
     pending_done = _get_pending_edit_done_count()
 
+    try:
+        last_tick = float(event_loop_last_tick or 0.0)
+        loop_lag_sec = round(max(0.0, time.time() - last_tick), 3) if last_tick > 0 else None
+    except Exception:
+        loop_lag_sec = None
+
     return {
         "utc": datetime.now(UTC).isoformat(),
         "post_counter": state.get("post_counter", 0),
+        "loop_lag_sec": loop_lag_sec,
         "memory": _get_process_memory_snapshot(),
         "db_files": _get_db_file_snapshot(),
         "controlled_stop": _controlled_stop_snapshot(),
@@ -26377,6 +26425,11 @@ def _sweep_stale_runtime_maps() -> dict[str, int]:
     except Exception:
         pass
 
+    dead_admin_expired = [aid for aid, exp in list(_deactivated_admin_ids.items()) if exp <= now]
+    for aid in dead_admin_expired:
+        _deactivated_admin_ids.pop(aid, None)
+    _note("_deactivated_admin_ids", len(dead_admin_expired))
+
     return removed
 
 
@@ -26415,14 +26468,12 @@ async def auto_memory_cleaner():
 
 
 
-            # 4. Фоновый WAL checkpointing для сжатия базы
+            # 4. Фоновый WAL checkpointing для сжатия базы (сериализованный lock, без коллизий)
             try:
+                from common.db_pool import run_wal_checkpoint
                 db_clean = await get_pool()
                 if db_clean:
-                    async def _cleaner_ckpt():
-                        async with db_lock:
-                            await db_clean.execute("PRAGMA wal_checkpoint(PASSIVE);")
-                    await asyncio.wait_for(_cleaner_ckpt(), timeout=3.0)
+                    await run_wal_checkpoint(db_clean, mode="PASSIVE", timeout=3.0, skip_if_busy=True)
             except Exception:
                 pass
 
@@ -26552,9 +26603,12 @@ async def runtime_telemetry_task():
             if maps.get("current_media_groups", 0) > TELEMETRY_WARN_MEDIA_GROUPS:
                 warnings.append(f"media_groups={maps.get('current_media_groups')}")
             top_queue = ", ".join(f"{board}:{size}" for board, size in queues.get("top", [])) or "empty"
+            rss_mb = memory.get("rss_mb")
+            loop_lag_sec = snapshot.get("loop_lag_sec")
+            lag_ms = round(loop_lag_sec * 1000.0, 1) if isinstance(loop_lag_sec, (int, float)) else None
             line = (
-                f"[runtime] private={private_mb}MB "
-                f"delta={private_delta}MB queues={queues.get('total', 0)} top={top_queue} "
+                f"[runtime] private={private_mb}MB rss={rss_mb}MB "
+                f"delta={private_delta}MB lag={lag_ms}ms queues={queues.get('total', 0)} top={top_queue} "
                 f"maps=({maps.get('messages_storage')}/{maps.get('post_to_messages')}/{maps.get('message_to_post')}) "
                 f"wal={snapshot.get('db_files', {}).get('wal_mb')}MB"
             )
@@ -28302,9 +28356,12 @@ async def cmd_whisper(message: types.Message, board_id: str | None, stream: str 
             f"{ctx_line}\nТекст: <i>{escape_html(text) if text else f'[медиа: {media_kind}]'}</i>"
         )
         for admin_id in admins:
+            if _is_admin_dm_deactivated(admin_id):
+                continue
             try:
                 await _send_whisper_payload(message.bot, admin_id, admin_text, media_kind, media_file_id)
-            except (TelegramForbiddenError, TelegramBadRequest, TelegramRetryAfter, Exception): pass
+            except (TelegramForbiddenError, TelegramBadRequest, TelegramRetryAfter, Exception) as e:
+                _mark_admin_dm_deactivated(admin_id, e, "whisper_copy")
 
 @dp.message(Command("redact"))
 async def cmd_redact(message: types.Message, board_id: str | None, stream: str = 'ru'):
@@ -30987,8 +31044,9 @@ async def admin_save_all(callback: types.CallbackQuery):
     is_ru = 'ru' in user_lang or 'uk' in user_lang or 'be' in user_lang
     await safe_callback_answer(callback, "Запуск внепланового бэкапа БД..." if is_ru else "Starting manual DB backup...")
     try:
+        from common.db_pool import run_wal_checkpoint
         db = await get_pool()
-        await db.execute("PRAGMA wal_checkpoint(PASSIVE);")
+        await run_wal_checkpoint(db, mode="PASSIVE", timeout=5.0, skip_if_busy=True)
     except Exception as e:
         runtime_logger.warning("admin_save_all checkpoint error: %s", e)
     success = await git_commit_and_push_db()
@@ -35539,12 +35597,15 @@ async def setup_bot_commands(bots: dict):
 
         # 5. Админы бота в личных чатах
         for admin_id in ADMIN_IDS:
+            if _is_admin_dm_deactivated(admin_id):
+                continue
             try:
                 await bot.set_my_commands(admin_commands, scope=BotCommandScopeChat(chat_id=admin_id))
             except TelegramBadRequest:
                 pass
             except Exception as e:
-                runtime_logger.warning(f"Failed setting admin commands for {admin_id}: {e}")
+                if not _mark_admin_dm_deactivated(admin_id, e, "set_my_commands"):
+                    runtime_logger.warning(f"Failed setting admin commands for {admin_id}: {e}")
 
 async def fetch_user_report_dossier(author_id: int, limit: int = 15) -> tuple[str, int, int]:
     """
@@ -35947,6 +36008,8 @@ async def process_report_pipeline(
 
     all_admin_ids = set(ADMIN_IDS) | set(BOARD_CONFIG.get(board_id, {}).get('admins', set()))
     for adm_id in all_admin_ids:
+        if _is_admin_dm_deactivated(adm_id):
+            continue
         try:
             await bot.send_message(
                 adm_id,
@@ -35956,7 +36019,8 @@ async def process_report_pipeline(
                 disable_web_page_preview=True
             )
         except Exception as e:
-            runtime_logger.warning(f"Failed to send report to admin {adm_id}: {e}")
+            if not _mark_admin_dm_deactivated(adm_id, e, "report_alert"):
+                runtime_logger.warning(f"Failed to send report to admin {adm_id}: {e}")
 
     # 7. Record into Reports table
     if post_num:
@@ -36245,10 +36309,12 @@ async def cmd_feedback_or_suggest(message: types.Message, board_id: str | None =
                     header = "💡 <b>НОВОЕ ПРЕДЛОЖЕНИЕ</b>" if cat == "suggestion" else "🚨 <b>НОВАЯ ЖАЛОБА / БАГРЕПОРТ</b>"
                     alert_msg = f"{header}\n👤 <b>От:</b> {esc_contact} (ID: <code>{uid}</code>)\n\n📝 <b>Текст:</b>\n{esc_text}"
                     for aid in ADMIN_IDS:
+                        if _is_admin_dm_deactivated(aid):
+                            continue
                         try:
                             await b_instance.send_message(aid, alert_msg, parse_mode="HTML")
-                        except Exception:
-                            pass
+                        except Exception as dm_e:
+                            _mark_admin_dm_deactivated(aid, dm_e, "feedback_alert")
                 except Exception as ex:
                     runtime_logger.debug(f"Failed admin feedback dispatch: {ex}")
             spawn_task(_alert_admins_of_feedback(message.bot, category, contact, user_id, content))

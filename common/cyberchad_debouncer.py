@@ -21,8 +21,8 @@ logger = logging.getLogger(__name__)
 # User directive constants:
 # Wait up to 15 seconds after activation
 MAX_DEBOUNCE_SECONDS: float = 15.0
-# Silence delay: if user stopped typing for 2.5 seconds, flush early
-DEFAULT_SILENCE_SECONDS: float = 2.5
+# Silence delay: if user stopped typing for 1.2 seconds, flush early
+DEFAULT_SILENCE_SECONDS: float = 1.2
 # Maximum messages in batch: 1 initial summon + up to 2 follow-up messages = 3
 MAX_BATCH_MESSAGES: int = 3
 

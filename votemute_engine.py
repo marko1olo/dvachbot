@@ -131,6 +131,18 @@ async def ensure_votemute_tables(db=None) -> None:
     except Exception:
         pass
     try:
+        await db.execute("""
+        CREATE TABLE IF NOT EXISTS VotemuteVoterBans (
+            user_id INTEGER PRIMARY KEY,
+            expires_at REAL NOT NULL,
+            reason TEXT DEFAULT '',
+            created_at REAL NOT NULL
+        );
+        """)
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_votemute_voter_bans_exp ON VotemuteVoterBans(expires_at);")
+    except Exception:
+        pass
+    try:
         await db.execute("CREATE INDEX IF NOT EXISTS idx_votemutes_target_status ON Votemutes(board_id, target_id, status);")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_votemutes_post_status ON Votemutes(post_num, status);")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_votemute_votes_voter ON VotemuteVotes(voter_id);")
@@ -631,6 +643,54 @@ async def _has_referral_cluster_conflict(db, voter_id: int, peer_ids: List[int])
     return False
 
 
+async def _check_votemute_voter_ban(db, voter_id: int, now: float) -> Tuple[bool, str]:
+    """Checks persisted VotemuteVoterBans table so voter bans survive bot restarts."""
+    if not voter_id or voter_id <= 0 or _is_admin_safe(voter_id):
+        return True, ""
+    if db is None:
+        return True, ""
+    try:
+        async with db.execute(
+            "SELECT expires_at, reason FROM VotemuteVoterBans WHERE user_id = ? LIMIT 1",
+            (voter_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        if not row or row[0] is None:
+            return True, ""
+        expires_at = float(row[0])
+        if expires_at <= now:
+            return True, ""
+        reason = str(row[1] or "").strip()
+        rem_text = _format_remaining_ru(expires_at - now)
+        msg = f"🚫 Вотумы закрыты ещё {rem_text}: {reason}" if reason else f"🚫 Вотумы закрыты ещё {rem_text}."
+        return False, msg
+    except Exception as e:
+        logger.debug(f"Error checking VotemuteVoterBans for {voter_id}: {e}")
+        return True, ""
+
+
+async def set_votemute_voter_ban(user_id: int, duration_sec: float, reason: str = "", db=None) -> float:
+    """Persists a timed votemute participation ban (blocks starting and YES votes) in SQLite."""
+    if not user_id or user_id <= 0 or duration_sec <= 0:
+        return 0.0
+    if db is None:
+        db = await get_pool()
+    await ensure_votemute_tables(db)
+    now = time.time()
+    expires_at = now + float(duration_sec)
+    async with db_transaction(db):
+        await db.execute(
+            """INSERT INTO VotemuteVoterBans (user_id, expires_at, reason, created_at)
+               VALUES (?, ?, ?, ?)
+               ON CONFLICT(user_id) DO UPDATE SET
+                   expires_at = MAX(VotemuteVoterBans.expires_at, excluded.expires_at),
+                   reason = excluded.reason,
+                   created_at = excluded.created_at""",
+            (int(user_id), expires_at, str(reason or "").strip()[:240], now),
+        )
+    return expires_at
+
+
 async def _count_shared_yes_targets(db, user_a: int, user_b: int, since_ts: float, exclude_vote_id: str) -> int:
     """Counts distinct target_ids where user_a and user_b both voted YES since since_ts (excluding current session)."""
     if not user_a or not user_b or user_a == user_b:
@@ -643,9 +703,9 @@ async def _count_shared_yes_targets(db, user_a: int, user_b: int, since_ts: floa
                JOIN Votemutes v ON v.vote_id = v1.vote_id
                WHERE v1.voter_id = ? AND v1.vote_type = 'yes'
                  AND v2.voter_id = ? AND v2.vote_type = 'yes'
-                 AND v1.voted_at >= ?
+                 AND v1.voted_at >= ? AND v2.voted_at >= ?
                  AND v.vote_id != ?""",
-            (user_a, user_b, since_ts, exclude_vote_id),
+            (user_a, user_b, since_ts, since_ts, exclude_vote_id),
         ) as cur:
             row = await cur.fetchone()
             return int(row[0] or 0) if row else 0
@@ -659,9 +719,9 @@ async def _check_anti_retaliation(db, board_id: str, voter_id: int, target_id: i
     try:
         async with db.execute(
             """SELECT 1 FROM Votemutes
-               WHERE board_id = ? AND target_id = ? AND status = 'active' AND expires_at > ?
+               WHERE target_id = ? AND status = 'active' AND expires_at > ?
                LIMIT 1""",
-            (board_id, voter_id, now),
+            (voter_id, now),
         ) as cur:
             if await cur.fetchone():
                 return False, "⚔️ Пока против тебя открыт вотум, начинать свои и жать «ЗА» нельзя."
@@ -1174,6 +1234,11 @@ async def start_or_add_vote(
 
     voter_is_admin = _is_admin_safe(voter_id)
 
+    if not voter_is_admin and vote_type == "yes":
+        ban_ok, ban_msg = await _check_votemute_voter_ban(db, voter_id, now)
+        if not ban_ok:
+            return False, ban_msg, 0, False
+
     if check_eligibility:
         is_eligible, elig_reason = await check_voter_eligibility(voter_id, board_id, db=db)
         if not is_eligible:
@@ -1249,6 +1314,9 @@ async def start_or_add_vote(
             # Anti-brigade / anti-retaliation / cooldown checks (for non-admin voters)
             if not voter_is_admin:
                 if not row or vote_type == "yes":
+                    ban_ok, ban_msg = await _check_votemute_voter_ban(db, voter_id, now)
+                    if not ban_ok:
+                        return VoteResult(False, ban_msg, 0, False, is_new=False)
                     retal_ok, retal_msg = await _check_anti_retaliation(db, board_id, voter_id, target_id, now)
                     if not retal_ok:
                         return VoteResult(False, retal_msg, 0, False, is_new=False)
@@ -1446,16 +1514,22 @@ async def start_or_add_vote(
             vm_mem = active_votemutes.get(vote_id)
             if not vm_mem or is_new_session:
                 prior_clique: set[int] = set()
-                if not is_new_session and initiator_id:
+                if not is_new_session:
                     try:
+                        covote_since = now - COVOTE_LOOKBACK_SEC
                         async with db.execute(
-                            "SELECT voter_id FROM VotemuteVotes WHERE vote_id = ? AND vote_type = 'yes' AND voter_id != ? AND voter_id != ?",
-                            (vote_id, initiator_id, voter_id),
+                            "SELECT voter_id FROM VotemuteVotes WHERE vote_id = ? AND vote_type = 'yes' AND voter_id != ? ORDER BY voted_at ASC",
+                            (vote_id, voter_id),
                         ) as pcur:
-                            for prow in await pcur.fetchall():
-                                pv = int(prow[0])
-                                if await _count_shared_yes_targets(db, initiator_id, pv, now - COVOTE_LOOKBACK_SEC, vote_id) >= COVOTE_CLIQUE_THRESHOLD:
+                            prior_yes_voters = [int(prow[0]) for prow in await pcur.fetchall() if prow and prow[0]]
+                        seen_prior: List[int] = [initiator_id] if (initiator_id and initiator_id != voter_id) else []
+                        for pv in prior_yes_voters:
+                            for anchor in seen_prior:
+                                if anchor != pv and await _count_shared_yes_targets(db, anchor, pv, covote_since, vote_id) >= COVOTE_CLIQUE_THRESHOLD:
                                     prior_clique.add(pv)
+                                    break
+                            if pv not in seen_prior:
+                                seen_prior.append(pv)
                     except Exception:
                         pass
                 vm_mem = {
@@ -1487,21 +1561,41 @@ async def start_or_add_vote(
             if vote_type == "yes" and not is_new_session:
                 clique_bumped = vm_mem.setdefault("clique_bumped_voters", set())
                 if (
-                    initiator_id
-                    and voter_id != initiator_id
-                    and voter_id not in clique_bumped
+                    voter_id not in clique_bumped
                     and len(clique_bumped) < COVOTE_MAX_BUMP
                 ):
-                    shared_targets = await _count_shared_yes_targets(
-                        db, initiator_id, voter_id, now - COVOTE_LOOKBACK_SEC, vote_id
-                    )
-                    if shared_targets >= COVOTE_CLIQUE_THRESHOLD:
+                    covote_since = now - COVOTE_LOOKBACK_SEC
+                    clique_peers_check: List[int] = []
+                    if initiator_id and initiator_id != voter_id:
+                        clique_peers_check.append(initiator_id)
+                    try:
+                        async with db.execute(
+                            "SELECT voter_id FROM VotemuteVotes WHERE vote_id = ? AND vote_type = 'yes' AND voter_id != ?",
+                            (vote_id, voter_id),
+                        ) as cqcur:
+                            for cqrow in await cqcur.fetchall():
+                                cq_uid = int(cqrow[0]) if cqrow and cqrow[0] else 0
+                                if cq_uid and cq_uid != voter_id and cq_uid not in clique_peers_check:
+                                    clique_peers_check.append(cq_uid)
+                    except Exception:
+                        pass
+                    matched_peer = 0
+                    matched_shared = 0
+                    for peer_uid in clique_peers_check:
+                        shared_targets = await _count_shared_yes_targets(
+                            db, peer_uid, voter_id, covote_since, vote_id
+                        )
+                        if shared_targets >= COVOTE_CLIQUE_THRESHOLD:
+                            matched_peer = peer_uid
+                            matched_shared = shared_targets
+                            break
+                    if matched_peer:
                         clique_bumped.add(voter_id)
                         required_votes += 1
                         req_bumped = True
                         logger.info(
-                            "[votemute] Clique dampening on %s: initiator=%s voter=%s shared_targets=%d -> required_votes=%d",
-                            vote_id, initiator_id, voter_id, shared_targets, required_votes,
+                            "[votemute] Clique dampening on %s: peer=%s voter=%s shared_targets=%d -> required_votes=%d",
+                            vote_id, matched_peer, voter_id, matched_shared, required_votes,
                         )
 
                 if not vm_mem.get("burst_bumped"):
@@ -2010,6 +2104,12 @@ async def cmd_votemute(message: types.Message, board_id: Optional[str] = None):
                 parse_mode="HTML",
                 reply_to_message_id=target_reply_id
             )
+        return
+
+    # Persisted voter ban check (survives bot restarts; blocks starting a votemute)
+    ban_ok, ban_msg = await _check_votemute_voter_ban(db, voter_id, time.time())
+    if not ban_ok:
+        await message.answer(html.escape(ban_msg), parse_mode="HTML")
         return
 
     # Quorum activity check: >= 5 non-shadow posts in last 7 days on this board
@@ -2532,6 +2632,13 @@ async def callback_votemute_vote(callback: types.CallbackQuery, board_id: Option
     if is_shadow_muted:
         await safe_callback_answer(callback, "⚖️ Твой голос учтен!", show_alert=False)
         return
+
+    # Persisted voter ban check (survives bot restarts; blocks casting a YES vote)
+    if vote_type == "yes":
+        ban_ok, ban_msg = await _check_votemute_voter_ban(db, voter_id, time.time())
+        if not ban_ok:
+            await safe_callback_answer(callback, ban_msg, show_alert=True)
+            return
 
     # Quorum activity check: >= 5 non-shadow posts in last 7 days on target board (small-board global fallback)
     is_eligible, elig_reason = await check_voter_eligibility(voter_id, board_id, db=db)

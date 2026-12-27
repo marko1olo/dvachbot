@@ -171,13 +171,21 @@ def is_copypasta_looping(board_id: str, user_id: int, text: str, now: Optional[f
     return False
 
 
-def get_user_progressive_cooldown(board_id: str, user_id: int, now: float, base_cooldown: Optional[float] = None) -> float:
+def get_user_progressive_cooldown(
+    board_id: str,
+    user_id: int,
+    now: float,
+    base_cooldown: Optional[float] = None,
+    max_cooldown: Optional[float] = None,
+) -> float:
     """
     Calculates adaptive cooldown for a user based on trigger frequency in the last 15 minutes:
     - 1-2 triggers: base cooldown (default 30s, or 10s for active users / 5s amulet)
     - 3 triggers: 45s cooldown
     - 4 triggers: 90s cooldown
     - 5+ triggers: 180s cooldown
+    When max_cooldown is provided (e.g. 30s for high-confidence direct summons),
+    the escalated cooldown is capped at max(base, max_cooldown).
     """
     key = (board_id, user_id)
     base = base_cooldown if base_cooldown is not None else 30.0
@@ -190,13 +198,16 @@ def get_user_progressive_cooldown(board_id: str, user_id: int, now: float, base_
 
     count = len(history)
     if count <= 2:
-        return base
+        cooldown = base
     elif count == 3:
-        return max(base, 45.0)
+        cooldown = max(base, 45.0)
     elif count == 4:
-        return max(base, 90.0)
+        cooldown = max(base, 90.0)
     else:
-        return max(base, 180.0)
+        cooldown = max(base, 180.0)
+    if max_cooldown is not None:
+        return min(cooldown, max(base, max_cooldown))
+    return cooldown
 
 
 def check_cyberchad_abuse_and_suppress(
@@ -204,7 +215,8 @@ def check_cyberchad_abuse_and_suppress(
     board_id: str,
     text: str,
     now: Optional[float] = None,
-    base_cooldown: Optional[float] = None
+    base_cooldown: Optional[float] = None,
+    max_cooldown: Optional[float] = None,
 ) -> Tuple[bool, str, bool]:
     """
     Audits a Cyberchad direct trigger.
@@ -237,7 +249,9 @@ def check_cyberchad_abuse_and_suppress(
         return True, "copypasta_loop_blocked", False
 
     # 4. Check progressive rate limit
-    cooldown = get_user_progressive_cooldown(board_id, user_id, t_now, base_cooldown=base_cooldown)
+    cooldown = get_user_progressive_cooldown(
+        board_id, user_id, t_now, base_cooldown=base_cooldown, max_cooldown=max_cooldown
+    )
     history = _USER_TRIGGER_HISTORY.get(key)
     if history:
         last_t = history[-1]

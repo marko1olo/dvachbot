@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextvars
+import gc
 import hashlib
 import io
 import logging
@@ -72,8 +73,8 @@ CYBERCHAD_GTTS_FALLBACK_FILTER = (
 #   denis  ~148-152 Hz (darker raw, high centroid drop)
 #   dmitri ~185-186 Hz (high young tenor; lowering to <142 Hz requires asetrate=0.74-0.76x,
 #                       which dulls centroid 2996->2206 Hz and introduces WSOLA phase smear).
-# Voice variety now comes cleanly from ruslan's 10 dry DSP presets + 5 Gemini TTS male voices
-# (Charon, Algenib, Alnilam, Orus, Fenrir) with 50/50 rotation — zero high-pitched tenor drift!
+# Voice variety uses sticky persona-to-Gemini-voice mapping (Charon, Orus, Fenrir, Alnilam, Algenib)
+# with Gemini 3.8 TTS primary and local ruslan baritone strictly as fallback — zero random voice switching!
 PIPER_MODEL_CANDIDATES: Tuple[Tuple[str, float], ...] = (
     ("ru_RU-denis-medium.onnx", 1.0),
     ("ru_RU-dmitri-medium.onnx", 0.75),
@@ -96,6 +97,7 @@ PIPER_MODEL_MIN_FACTOR: Dict[str, float] = {
 PIPER_SYNTH_TIMEOUT = 30.0
 PIPER_LOCK_WAIT_TIMEOUT = 10.0
 PIPER_VOLUME = 1.0
+_MAX_LOADED_PIPER_MODELS = 1
 _PIPER_VOICES: Dict[str, Any] = {}
 _PIPER_LOAD_LOCK = threading.Lock()
 _PIPER_SYNTH_LOCK = threading.Lock()
@@ -137,6 +139,34 @@ GEMINI_TTS_MALE_VOICES: Tuple[str, ...] = (
     "Orus",
     "Fenrir",
 )
+DEFAULT_GEMINI_TTS_VOICE: str = "Charon"
+# Sticky per-persona Gemini TTS voices so users never experience random voice identity switching.
+PERSONA_GEMINI_VOICES: Dict[str, str] = {
+    "cyberchad": "Charon",
+    "interrogator": "Orus",
+    "bunker_schizo": "Fenrir",
+    "night_doomer": "Alnilam",
+    "oldfag_2007": "Algenib",
+}
+# Preset fallback inference when callers pass only preset=... (shared presets classic/heavy_bass/infernal
+# stay pinned to cyberchad so Cyberchad's own preset pool never flips to another persona's voice).
+_PRESET_TO_PERSONA: Dict[str, str] = {
+    "classic": "cyberchad",
+    "heavy_bass": "cyberchad",
+    "overdrive": "cyberchad",
+    "fast_aggressive": "cyberchad",
+    "infernal": "cyberchad",
+    "cyborg": "cyberchad",
+    "intercom": "bunker_schizo",
+    "bunker": "bunker_schizo",
+    "studio_radio": "oldfag_2007",
+    "drill_sergeant": "interrogator",
+}
+_FEMALE_VOICE_PATTERNS = frozenset({
+    "female", "woman", "girl", "женский", "баба", "девушка",
+    "ru-ru-svetlananeural", "ru-ru-dariayaneural", "svetlana", "dariya",
+})
+DEFAULT_GEMINI_TTS_PROBABILITY: float = 1.0
 GEMINI_TTS_TIMEOUT_SEC: float = 20.0
 GEMINI_TTS_LONG_TIMEOUT_SEC: float = 30.0
 GEMINI_TTS_TOTAL_BUDGET_SEC: float = 40.0
@@ -150,21 +180,58 @@ _gemini_tts_key_cooldowns: Dict[Tuple[str, str], float] = {}
 _gemini_tts_model_cooldowns: Dict[str, float] = {}
 
 
+def resolve_gemini_tts_voice(
+    persona_id: Optional[str] = None,
+    preset: Optional[str | CyberchadPreset] = None,
+    voice_name: Optional[str] = None,
+) -> str:
+    """
+    Resolves a single sticky Gemini TTS male voice for the given persona or preset.
+    Explicit caller-supplied voice_name wins unless it matches blocked female voice patterns.
+    """
+    if voice_name and str(voice_name).strip():
+        candidate = str(voice_name).strip()
+        if any(f_pat in candidate.lower() for f_pat in _FEMALE_VOICE_PATTERNS):
+            logger.warning(
+                f"🚫 [TTS] Female Gemini voice_name '{candidate}' is strictly forbidden. "
+                "Falling back to sticky male persona voice."
+            )
+        else:
+            return candidate
+    pid = str(persona_id).strip().lower() if persona_id else ""
+    if pid in PERSONA_GEMINI_VOICES:
+        return PERSONA_GEMINI_VOICES[pid]
+    preset_key = ""
+    if isinstance(preset, CyberchadPreset):
+        preset_key = preset.key.lower()
+    elif isinstance(preset, str) and preset.strip():
+        preset_key = preset.strip().lower()
+        if preset_key not in _PRESET_TO_PERSONA:
+            for p in CYBERCHAD_PRESETS.values():
+                if p.name.lower() == preset_key:
+                    preset_key = p.key.lower()
+                    break
+    inferred_pid = _PRESET_TO_PERSONA.get(preset_key, "cyberchad")
+    return PERSONA_GEMINI_VOICES.get(inferred_pid, DEFAULT_GEMINI_TTS_VOICE)
+
+
 def _get_gemini_tts_probability() -> float:
-    raw = os.getenv("GEMINI_TTS_PROBABILITY", "0.50").strip()
+    raw = os.getenv("GEMINI_TTS_PROBABILITY", f"{DEFAULT_GEMINI_TTS_PROBABILITY:.2f}").strip()
     try:
         return max(0.0, min(1.0, float(raw)))
     except ValueError:
-        return 0.50
+        return DEFAULT_GEMINI_TTS_PROBABILITY
 
 
 def _should_try_gemini_tts(*, in_test_env: bool, preferred_model: Optional[str]) -> bool:
     if in_test_env:
         return False
-    _ = preferred_model  # Anchor passes a Piper fallback model; Gemini 3.8 TTS flavor still rolls independently
+    _ = preferred_model  # Anchor passes a Piper fallback model; Gemini 3.8 TTS remains primary
     if time.time() < _gemini_tts_cooldown_until:
         return False
     prob = _get_gemini_tts_probability()
+    if prob >= 1.0:
+        return True
     return prob > 0.0 and random.random() < prob
 
 
@@ -174,9 +241,14 @@ async def _try_gemini_tts(
     ffmpeg_bin: Optional[str],
     min_voice_size: int,
     timeout: float,
+    *,
+    voice_name: Optional[str] = None,
+    persona_id: Optional[str] = None,
+    preset: Optional[str | CyberchadPreset] = None,
 ) -> Tuple[Optional[bytes], Optional[str]]:
     """
-    Attempts expressive studio-grade male speech via Gemini 3.8 TTS on rotated google_pool keys.
+    Attempts expressive studio-grade male speech via Gemini 3.8 TTS on rotated google_pool keys
+    using a sticky persona voice (or caller-supplied voice_name).
     Returns (audio_bytes, 'model:voice') or (None, None) on any quota/timeout/safety miss so
     callers fall through cleanly to local offline Piper.
     """
@@ -195,16 +267,22 @@ async def _try_gemini_tts(
     if not all_keys:
         return None, None
 
-    voice_name = random.choice(GEMINI_TTS_MALE_VOICES)
+    resolved_voice = resolve_gemini_tts_voice(
+        persona_id=persona_id,
+        preset=preset,
+        voice_name=voice_name,
+    )
     is_long_tts = len(gemini_text) > GEMINI_TTS_LONG_CHAR_THRESHOLD
     eff_req_cap = GEMINI_TTS_LONG_TIMEOUT_SEC if is_long_tts else GEMINI_TTS_TIMEOUT_SEC
     eff_budget_cap = GEMINI_TTS_LONG_TOTAL_BUDGET_SEC if is_long_tts else GEMINI_TTS_TOTAL_BUDGET_SEC
     req_timeout = min(max(10.0, timeout), eff_req_cap)
     now_ts = time.time()
-    # Prune expired per-(model, key) TTS cooldown entries
+    # Prune expired per-(model, key) and per-model TTS cooldown entries
     if len(_gemini_tts_key_cooldowns) > 64:
         for _ck in [k for k, v in _gemini_tts_key_cooldowns.items() if v <= now_ts]:
             _gemini_tts_key_cooldowns.pop(_ck, None)
+    for _mk in [k for k, v in _gemini_tts_model_cooldowns.items() if v <= now_ts]:
+        _gemini_tts_model_cooldowns.pop(_mk, None)
 
     try:
         import httpx
@@ -227,7 +305,7 @@ async def _try_gemini_tts(
                 "responseModalities": ["AUDIO"],
                 "speechConfig": {
                     "voiceConfig": {
-                        "prebuiltVoiceConfig": {"voiceName": voice_name}
+                        "prebuiltVoiceConfig": {"voiceName": resolved_voice}
                     }
                 },
             },
@@ -284,17 +362,18 @@ async def _try_gemini_tts(
                                 if len(raw_audio) % 2 == 1:
                                     raw_audio = raw_audio[:-1]
                                 if raw_audio:
-                                    buf = io.BytesIO()
-                                    with wave.open(buf, "wb") as wf:
-                                        wf.setnchannels(1)
-                                        wf.setsampwidth(2)
-                                        wf.setframerate(sample_rate)
-                                        wf.writeframes(raw_audio)
-                                    wav_bytes = buf.getvalue()
+                                    with io.BytesIO() as buf:
+                                        with wave.open(buf, "wb") as wf:
+                                            wf.setnchannels(1)
+                                            wf.setsampwidth(2)
+                                            wf.setframerate(sample_rate)
+                                            wf.writeframes(raw_audio)
+                                        wav_bytes = buf.getvalue()
                             else:
                                 logger.info(f"ℹ️ [TTS] Gemini TTS {model_name} unexpected mime={mime!r} (head={raw_audio[:4]!r}).")
+                            del raw_audio
                             if wav_bytes and len(wav_bytes) >= min_voice_size:
-                                used_tag = f"{model_name}:{voice_name}"
+                                used_tag = f"{model_name}:{resolved_voice}"
                                 _gemini_tts_cooldown_until = 0.0
                                 break
                             wav_bytes = None
@@ -340,8 +419,8 @@ async def _try_gemini_tts(
         return None, None
 
     if ffmpeg_bin:
+        encoded_input: Optional[bytes] = wav_bytes
         try:
-            encoded_input = wav_bytes
             if _is_valid_wav_bytes(wav_bytes):
                 eq_rc, eq_f32, _ = await _run_ffmpeg_eq_to_f32(
                     [ffmpeg_bin, "-y", "-i", "pipe:0", "-ac", "1", "-ar", "48000", "-f", "f32le", "pipe:1"],
@@ -350,8 +429,11 @@ async def _try_gemini_tts(
                 )
                 if eq_rc == 0 and eq_f32:
                     mastered = await asyncio.to_thread(_master_f32_pcm_to_wav, eq_f32, 48000)
+                    del eq_f32
                     if mastered:
                         encoded_input = mastered
+                else:
+                    del eq_f32
             cmd = [
                 ffmpeg_bin, "-y",
                 "-i", "pipe:0",
@@ -363,6 +445,8 @@ async def _try_gemini_tts(
                 final_ogg,
             ]
             rc, _ = await _run_ffmpeg_dsp(cmd, stdin_bytes=encoded_input, timeout=FFMPEG_DSP_TIMEOUT)
+            encoded_input = None
+            wav_bytes = None
             if rc == 0 and os.path.exists(final_ogg) and os.path.getsize(final_ogg) >= min_voice_size:
                 from common.async_file_io import read_file_bytes_async
                 ogg_bytes = await read_file_bytes_async(final_ogg)
@@ -371,6 +455,9 @@ async def _try_gemini_tts(
             logger.warning(f"⚠️ [TTS] Gemini TTS {used_tag} ffmpeg encode failed (rc={rc}); falling back to Piper.")
         except Exception as ff_err:
             logger.warning(f"⚠️ [TTS] Gemini TTS {used_tag} ffmpeg error ({type(ff_err).__name__}: {ff_err}); falling back to Piper.")
+        finally:
+            encoded_input = None
+            wav_bytes = None
         return None, None
 
     return wav_bytes, used_tag
@@ -619,9 +706,20 @@ _edge_tts_cooldown_until: float = 0.0
 # AUDIO CACHE (Memory LRU + Persistent Disk Cache)
 # ==============================================================================
 _MAX_MEMORY_CACHE = 128
+_MAX_MEMORY_CACHE_BYTES = 16 * 1024 * 1024  # 16 MB in-memory LRU cap
 _MAX_DISK_CACHE_FILES = 200
 _MAX_DISK_CACHE_BYTES = 50 * 1024 * 1024  # 50 MB
 _AUDIO_MEMORY_CACHE: collections.OrderedDict[str, bytes] = collections.OrderedDict()
+
+
+def _trim_memory_cache_unlocked() -> None:
+    """Enforces both entry-count and byte caps on _AUDIO_MEMORY_CACHE (caller holds cache lock)."""
+    total_bytes = sum(len(v) for v in _AUDIO_MEMORY_CACHE.values())
+    while _AUDIO_MEMORY_CACHE and (
+        len(_AUDIO_MEMORY_CACHE) > _MAX_MEMORY_CACHE or total_bytes > _MAX_MEMORY_CACHE_BYTES
+    ):
+        _, evicted_bytes = _AUDIO_MEMORY_CACHE.popitem(last=False)
+        total_bytes -= len(evicted_bytes)
 _CACHE_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
 _FALLBACK_CACHE_LOCK = asyncio.Lock()
 _CACHE_LOCK = _FALLBACK_CACHE_LOCK
@@ -708,7 +806,7 @@ def is_piper_available() -> bool:
 
 
 def _load_piper_voice(model_path: str) -> Any:
-    """Lazily loads and caches a PiperVoice singleton under a thread lock."""
+    """Lazily loads and caches at most _MAX_LOADED_PIPER_MODELS PiperVoice session(s) under a thread lock."""
     voice = _PIPER_VOICES.get(model_path)
     if voice is not None:
         return voice
@@ -716,6 +814,14 @@ def _load_piper_voice(model_path: str) -> Any:
         voice = _PIPER_VOICES.get(model_path)
         if voice is not None:
             return voice
+        evicted = False
+        while len(_PIPER_VOICES) >= _MAX_LOADED_PIPER_MODELS:
+            evict_path = next(iter(_PIPER_VOICES))
+            _PIPER_VOICES.pop(evict_path, None)
+            evicted = True
+            logger.info(f"🧹 [TTS] Evicted cached Piper model from RAM: {os.path.basename(evict_path)}")
+        if evicted:
+            gc.collect()
         from piper_tts import PiperVoice
         voice = PiperVoice.load(model_path)
         _PIPER_VOICES[model_path] = voice
@@ -840,12 +946,16 @@ def _master_f32_pcm_to_wav(
         n_frames = max(1, (len(pcm) + hop - 1) // hop)
         padded = np.pad(pcm, (0, n_frames * hop - len(pcm)))
         frm_rms = np.sqrt(np.mean(padded.reshape(n_frames, hop) ** 2, axis=1) + 1e-10)
+        del padded
         peak_frm = float(np.max(frm_rms))
         if peak_frm < 1e-5:
+            del pcm, frm_rms
             return None
         speech_thr = max(0.005, peak_frm * 0.12)
         speech_frms = frm_rms[frm_rms >= speech_thr]
+        del frm_rms
         active_rms = float(np.sqrt(np.mean(speech_frms ** 2))) if speech_frms.size else float(np.sqrt(np.mean(pcm ** 2)))
+        del speech_frms
         if active_rms > 1e-5:
             target_rms = 10.0 ** (target_rms_db / 20.0)
             makeup = min(8.0, max(0.25, target_rms / active_rms))
@@ -857,6 +967,7 @@ def _master_f32_pcm_to_wav(
         if np.any(over):
             head = max(0.05, ceiling - knee)
             pcm[over] = np.sign(pcm[over]) * (knee + head * np.tanh((abs_p[over] - knee) / head))
+        del abs_p, over
         pcm = np.clip(pcm, -ceiling, ceiling)
 
         # Gentle 15 ms tail fade-out + 60 ms trailing silence so last syllable never cuts abruptly
@@ -868,13 +979,17 @@ def _master_f32_pcm_to_wav(
             pcm = np.pad(pcm, (0, tail_pad))
 
         out_i16 = np.rint(pcm * 32766.0).astype(np.int16)
-        out_buf = io.BytesIO()
-        with wave.open(out_buf, "wb") as wf_out:
-            wf_out.setnchannels(1)
-            wf_out.setsampwidth(2)
-            wf_out.setframerate(sr)
-            wf_out.writeframes(out_i16.tobytes())
-        return out_buf.getvalue()
+        del pcm
+        raw_out = out_i16.tobytes()
+        del out_i16
+        with io.BytesIO() as out_buf:
+            with wave.open(out_buf, "wb") as wf_out:
+                wf_out.setnchannels(1)
+                wf_out.setsampwidth(2)
+                wf_out.setframerate(sr)
+                wf_out.writeframes(raw_out)
+            del raw_out
+            return out_buf.getvalue()
     except Exception:
         return None
 
@@ -890,15 +1005,18 @@ def _master_piper_wav_pcm(
         return wav_bytes
     try:
         import numpy as np
-        with wave.open(io.BytesIO(wav_bytes), "rb") as wf_in:
-            nch = wf_in.getnchannels()
-            sw = wf_in.getsampwidth()
-            sr = wf_in.getframerate()
-            frames = wf_in.readframes(wf_in.getnframes())
+        with io.BytesIO(wav_bytes) as in_buf:
+            with wave.open(in_buf, "rb") as wf_in:
+                nch = wf_in.getnchannels()
+                sw = wf_in.getsampwidth()
+                sr = wf_in.getframerate()
+                frames = wf_in.readframes(wf_in.getnframes())
         if sw != 2 or not frames or sr <= 0:
             return wav_bytes
         pcm = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+        del frames
         if pcm.size < 256:
+            del pcm
             return wav_bytes
         if nch > 1:
             pcm = pcm.reshape(-1, nch).mean(axis=1)
@@ -909,6 +1027,7 @@ def _master_piper_wav_pcm(
         n_frames = max(1, (len(pcm) + hop - 1) // hop)
         padded = np.pad(pcm, (0, n_frames * hop - len(pcm)))
         frm_rms = np.sqrt(np.mean(padded.reshape(n_frames, hop) ** 2, axis=1) + 1e-9)
+        del padded
         if len(frm_rms) >= 5:
             kernel = np.array([0.1, 0.2, 0.4, 0.2, 0.1], dtype=np.float32)
             frm_rms = np.convolve(frm_rms, kernel, mode="same")
@@ -920,23 +1039,30 @@ def _master_piper_wav_pcm(
         active_comp = frm_rms > thresh_lin
         if np.any(active_comp):
             gain_frm[active_comp] = (frm_rms[active_comp] / thresh_lin) ** ((1.0 / ratio) - 1.0)
+        del active_comp
         # Mild upward compression on quieter speech syllables (-42..-25 dBFS) without lifting noise floor
         mid_mask = (frm_rms > noise_floor) & (frm_rms <= thresh_lin)
         if np.any(mid_mask):
             lift = np.minimum(1.45, (thresh_lin / frm_rms[mid_mask]) ** 0.18)
             gain_frm[mid_mask] = lift
+        del mid_mask, frm_rms
 
         sample_idx = np.arange(len(pcm), dtype=np.float32)
         frm_centers = (np.arange(n_frames, dtype=np.float32) + 0.5) * hop
         sample_gain = np.interp(sample_idx, frm_centers, gain_frm).astype(np.float32)
+        del sample_idx, frm_centers, gain_frm
         comp = pcm * sample_gain
+        del pcm, sample_gain
 
         # Active speech RMS normalization targeting -12.5 dBFS (bounded <= +14 dB makeup gain)
         comp_pad = np.pad(comp, (0, n_frames * hop - len(comp)))
         comp_frm_rms = np.sqrt(np.mean(comp_pad.reshape(n_frames, hop) ** 2, axis=1) + 1e-9)
+        del comp_pad
         speech_thr = max(0.008, float(np.max(comp_frm_rms)) * 0.12)
         speech_frms = comp_frm_rms[comp_frm_rms >= speech_thr]
+        del comp_frm_rms
         active_rms = float(np.sqrt(np.mean(speech_frms ** 2))) if speech_frms.size else float(np.sqrt(np.mean(comp ** 2)))
+        del speech_frms
         if active_rms > 1e-4:
             target_rms = 10.0 ** (target_rms_db / 20.0)
             makeup = min(5.0, max(0.5, target_rms / active_rms))
@@ -949,16 +1075,21 @@ def _master_piper_wav_pcm(
         if np.any(over):
             head = max(0.05, ceiling - knee)
             comp[over] = np.sign(comp[over]) * (knee + head * np.tanh((abs_c[over] - knee) / head))
+        del abs_c, over
         comp = np.clip(comp, -ceiling, ceiling)
 
         out_i16 = (comp * 32767.0).astype(np.int16)
-        out_buf = io.BytesIO()
-        with wave.open(out_buf, "wb") as wf_out:
-            wf_out.setnchannels(1)
-            wf_out.setsampwidth(2)
-            wf_out.setframerate(sr)
-            wf_out.writeframes(out_i16.tobytes())
-        return out_buf.getvalue()
+        del comp
+        raw_out = out_i16.tobytes()
+        del out_i16
+        with io.BytesIO() as out_buf:
+            with wave.open(out_buf, "wb") as wf_out:
+                wf_out.setnchannels(1)
+                wf_out.setsampwidth(2)
+                wf_out.setframerate(sr)
+                wf_out.writeframes(raw_out)
+            del raw_out
+            return out_buf.getvalue()
     except Exception:
         return wav_bytes
 
@@ -994,13 +1125,18 @@ def _synthesize_piper_wav_sync(
         sentence_silence=eff_sent_silence,
     )
     if not _PIPER_SYNTH_LOCK.acquire(timeout=PIPER_LOCK_WAIT_TIMEOUT):
+        buf.close()
         raise _PiperBusyError(f"Piper synth lock busy for >{PIPER_LOCK_WAIT_TIMEOUT:.2f}s")
     try:
         with wave.open(buf, "wb") as wf:
             voice.synthesize_wav(text, wf, syn_config=syn_cfg)
+        raw_wav = buf.getvalue()
     finally:
         _PIPER_SYNTH_LOCK.release()
-    return _master_piper_wav_pcm(buf.getvalue())
+        buf.close()
+    mastered = _master_piper_wav_pcm(raw_wav)
+    del raw_wav, buf, syn_cfg
+    return mastered
 
 
 async def _run_ffmpeg_eq_to_f32(
@@ -1173,10 +1309,12 @@ async def _try_piper_synthesis(
                         mastered_wav = await asyncio.to_thread(
                             _master_f32_pcm_to_wav, eq_f32, 48000
                         )
+                        del eq_f32
                         if mastered_wav:
                             encoded_input = mastered_wav
                             apply_single_pass_filter = False
                     else:
+                        del eq_f32
                         eq_tail = (eq_err or b"").decode("utf-8", errors="ignore")[-200:]
                         logger.warning(f"⚠️ [TTS] FFmpeg f32 EQ stage failed on {fname} (rc={eq_rc}): {eq_tail}")
 
@@ -1200,9 +1338,11 @@ async def _try_piper_synthesis(
                     final_ogg,
                 ])
                 rc, stderr_bytes = await _run_ffmpeg_dsp(cmd, stdin_bytes=encoded_input, timeout=FFMPEG_DSP_TIMEOUT)
+                del encoded_input
                 if rc == 0 and os.path.exists(final_ogg) and os.path.getsize(final_ogg) >= min_voice_size:
                     from common.async_file_io import read_file_bytes_async
                     data = await read_file_bytes_async(final_ogg)
+                    del wav_bytes
                     _LAST_PIPER_MODEL = fname
                     if _used_model_out is not None:
                         _used_model_out.append(fname)
@@ -1317,8 +1457,8 @@ async def get_cached_audio(cache_key: str) -> Optional[bytes]:
                 data = await read_file_bytes_async(disk_path)
                 if data and len(data) >= min_cache_size:
                     _AUDIO_MEMORY_CACHE[cache_key] = data
-                    if len(_AUDIO_MEMORY_CACHE) > _MAX_MEMORY_CACHE:
-                        _AUDIO_MEMORY_CACHE.popitem(last=False)
+                    _AUDIO_MEMORY_CACHE.move_to_end(cache_key)
+                    _trim_memory_cache_unlocked()
                     return data
             except Exception as e:
                 logger.debug(f"[TTS Cache] Failed reading disk cache {cache_key}: {e}")
@@ -1336,8 +1476,8 @@ async def put_cached_audio(cache_key: str, audio_bytes: bytes) -> None:
     async with _get_cache_lock():
         # Update Memory LRU
         _AUDIO_MEMORY_CACHE[cache_key] = audio_bytes
-        if len(_AUDIO_MEMORY_CACHE) > _MAX_MEMORY_CACHE:
-            _AUDIO_MEMORY_CACHE.popitem(last=False)
+        _AUDIO_MEMORY_CACHE.move_to_end(cache_key)
+        _trim_memory_cache_unlocked()
 
         # Update Disk Cache
         cache_dir = _get_cache_dir()
@@ -1757,9 +1897,12 @@ async def synthesize_cyberchad_voice_with_meta(
     rotate_models: bool = True,
     max_tts_chars: int = 1000,
     allow_gemini: bool = True,
+    persona_id: Optional[str] = None,
+    voice_name: Optional[str] = None,
 ) -> Tuple[Optional[bytes], CyberchadPreset]:
     """
-    Synthesizes speech from text using Edge-TTS with DSP modulation and multi-tier cascading fallbacks,
+    Synthesizes speech from text using sticky-voice Gemini 3.8 TTS primary (falling back cleanly
+    to single-model local Piper ruslan, pure-male Edge-TTS, and optional pitch-down gTTS),
     returning both the audio bytes and the preset that was applied.
     Maintains strict male voice persona: female fallbacks are pitch-down modulated via FFmpeg into cyborg tones.
 
@@ -1770,6 +1913,8 @@ async def synthesize_cyberchad_voice_with_meta(
     :param timeout: Maximum time allowed for synthesis.
     :param allow_female_fallback: Allow gTTS fallback (modulated with CYBERCHAD_GTTS_FALLBACK_FILTER)
         only if local Piper and Edge-TTS male backends both fail or are unavailable.
+    :param persona_id: Optional cast persona id for sticky Gemini TTS voice selection.
+    :param voice_name: Optional explicit Gemini TTS prebuilt voice name (overrides persona map).
     :return: Tuple of (audio_bytes or None, used CyberchadPreset).
     """
     active_preset = get_preset(preset) if preset is not None else get_random_preset()
@@ -1778,10 +1923,7 @@ async def synthesize_cyberchad_voice_with_meta(
     # 1. Explicitly support voice="male" / "alpha" / "chad" -> DEFAULT_VOICE (ru-RU-DmitryNeural)
     # 2. Strictly reject any female voice selection (e.g. "female", Svetlana, Dariya) and force DEFAULT_VOICE
     MALE_VOICE_ALIASES = {"male", "alpha", "chad", "brutal", "мужской", "мужик"}
-    FEMALE_VOICE_PATTERNS = {
-        "female", "woman", "girl", "женский", "баба", "девушка",
-        "ru-ru-svetlananeural", "ru-ru-dariayaneural", "svetlana", "dariya"
-    }
+    FEMALE_VOICE_PATTERNS = _FEMALE_VOICE_PATTERNS
 
     if voice is not None:
         v_clean = str(voice).strip().lower()
@@ -1941,11 +2083,18 @@ async def synthesize_cyberchad_voice_with_meta(
         edge_success = False
         is_gtts_fallback = False
 
-        # Studio-grade Gemini 3.8 TTS (~50% by default, configurable via GEMINI_TTS_PROBABILITY).
-        # Falls straight through to local offline Piper on any timeout, 429, or safety miss.
+        # Sticky-voice Gemini 3.8 TTS primary (default GEMINI_TTS_PROBABILITY=1.0).
+        # Falls straight through to local offline Piper (ruslan) on any timeout, 429, or safety miss.
         if allow_gemini and _should_try_gemini_tts(in_test_env=in_test_env, preferred_model=preferred_model):
             gemini_audio, _gemini_tag = await _try_gemini_tts(
-                clean_text, final_ogg, ffmpeg_bin, min_voice_size, timeout
+                clean_text,
+                final_ogg,
+                ffmpeg_bin,
+                min_voice_size,
+                timeout,
+                voice_name=voice_name,
+                persona_id=persona_id,
+                preset=active_preset,
             )
             if gemini_audio:
                 return gemini_audio, active_preset
@@ -2105,9 +2254,11 @@ async def synthesize_cyberchad_voice(
     preferred_model: Optional[str] = None,
     rotate_models: bool = True,
     max_tts_chars: int = 1000,
+    persona_id: Optional[str] = None,
+    voice_name: Optional[str] = None,
 ) -> Optional[bytes]:
     """
-    Synthesizes speech from text using local Piper / Edge-TTS with crisp male DSP modulation.
+    Synthesizes speech from text using sticky-voice Gemini 3.8 TTS primary / local Piper / Edge-TTS with crisp male DSP.
     Backward compatibility wrapper returning only bytes.
 
     :param text: Text to speak.
@@ -2119,6 +2270,8 @@ async def synthesize_cyberchad_voice(
     :param preferred_model: Preferred Piper ONNX model filename (falls back gracefully if absent).
     :param rotate_models: Rotate across installed male Piper models when preferred_model is None.
     :param max_tts_chars: Maximum cleaned character length passed to TTS synthesis.
+    :param persona_id: Optional cast persona id for sticky Gemini TTS voice selection.
+    :param voice_name: Optional explicit Gemini TTS prebuilt voice name.
     :return: Audio bytes (OGG Opus / MP3) or None.
     """
     audio_bytes, _ = await synthesize_cyberchad_voice_with_meta(
@@ -2131,5 +2284,7 @@ async def synthesize_cyberchad_voice(
         preferred_model=preferred_model,
         rotate_models=rotate_models,
         max_tts_chars=max_tts_chars,
+        persona_id=persona_id,
+        voice_name=voice_name,
     )
     return audio_bytes

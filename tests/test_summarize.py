@@ -335,3 +335,206 @@ async def test_giant_dump_pre_truncation_prevents_413():
             assert len(captured_dumps[0]) <= 35000
 
 
+def test_persona_cascade_weights_favor_agentrouter():
+    """top_persona_pool weights must be [35, 65] favoring DEFAULT_AGENTROUTER_MODEL over gemini-3-flash-preview."""
+    import summarize
+
+    for pref in ("persona", "persona_gemini"):
+        with patch("summarize.random.choices", wraps=summarize.random.choices) as mock_choices:
+            cascade = summarize._build_models_cascade(pref)
+        assert mock_choices.call_count == 1
+        pool_arg = mock_choices.call_args[0][0]
+        weights_arg = mock_choices.call_args[1]["weights"]
+        assert pool_arg == [
+            ("gemini-3-flash-preview", "gemini"),
+            (summarize.DEFAULT_AGENTROUTER_MODEL, "agentrouter"),
+        ]
+        assert weights_arg == [35, 65]
+        assert cascade[0] in pool_arg
+        assert cascade[1] in pool_arg
+        assert cascade[0][1] != cascade[1][1]
+
+
+@pytest.mark.asyncio
+async def test_gemini_persona_flash_preview_timeout_tightened():
+    """Persona gemini-3-flash-preview uses connect=8s, read=24s; other modes stay generous."""
+    import summarize
+
+    summarize._key_cooldowns.clear()
+    summarize._model_cooldowns.clear()
+    summarize._provider_cooldowns.clear()
+    seen_timeouts: dict[tuple[str, str], tuple[float, float]] = {}
+
+    async def spy_rest(http_client, model_name, api_key, system_instruction, user_text, temperature, timeout, *args, **kwargs):
+        seen_timeouts[(current_pref, model_name)] = (timeout.connect, timeout.read)
+        return "ok", "stop"
+
+    with patch("summarize.google_pool.get_all_active_tokens", return_value=["gk-1"]), \
+         patch("summarize._call_gemini_native_rest", side_effect=spy_rest), \
+         patch("summarize._throttle_provider", new_callable=AsyncMock):
+        for current_pref, model in (
+            ("persona", "gemini-3-flash-preview"),
+            ("persona_gemini", "gemini-3-flash-preview"),
+            ("persona", "gemini-3.8-flash"),
+            ("persona", "gemini-3.5-flash-lite"),
+            ("gemini", "gemini-3-flash-preview"),
+        ):
+            with patch("summarize._build_models_cascade", return_value=[(model, "gemini")]):
+                await summarize._summarize_inner("sys", "dump", model_preference=current_pref)
+
+    assert seen_timeouts[("persona", "gemini-3-flash-preview")] == (8.0, 24.0)
+    assert seen_timeouts[("persona_gemini", "gemini-3-flash-preview")] == (8.0, 24.0)
+    assert seen_timeouts[("persona", "gemini-3.8-flash")] == (15.0, 60.0)
+    assert seen_timeouts[("persona", "gemini-3.5-flash-lite")] == (15.0, 45.0)
+    assert seen_timeouts[("gemini", "gemini-3-flash-preview")] == (15.0, 90.0)
+
+
+@pytest.mark.asyncio
+async def test_timeout_streak_cooldown_60_120_and_gradual_decay():
+    """1st ReadTimeout cools 60s, 2nd+ cools 120s, and success decays streak by -1 (not straight to 0)."""
+    import httpx
+    import summarize
+
+    model = "gemini-3-flash-preview"
+    summarize._key_cooldowns.clear()
+    summarize._model_cooldowns.clear()
+    summarize._provider_cooldowns.clear()
+    summarize._model_timeout_counts.clear()
+
+    outcomes: list[object] = [
+        httpx.ReadTimeout("timeout 1"),
+        httpx.ReadTimeout("timeout 2"),
+        ("ok", "stop"),
+        httpx.ReadTimeout("timeout 3"),
+        ("ok", "stop"),
+        ("ok", "stop"),
+        httpx.ReadTimeout("timeout 4"),
+    ]
+    idx = {"i": 0}
+    recorded_cds: list[float] = []
+    fixed_now = 1_000_000.0
+
+    async def fake_rest(*args, **kwargs):
+        out = outcomes[idx["i"]]
+        idx["i"] += 1
+        if isinstance(out, Exception):
+            raise out
+        return out
+
+    with patch("summarize.google_pool.get_all_active_tokens", return_value=["gk-1"]), \
+         patch("summarize._build_models_cascade", return_value=[(model, "gemini")]), \
+         patch("summarize._call_gemini_native_rest", side_effect=fake_rest), \
+         patch("summarize._throttle_provider", new_callable=AsyncMock), \
+         patch("time.time", return_value=fixed_now):
+        # 1st timeout -> 60s cooldown, streak=1
+        await summarize._summarize_inner("sys", "dump", model_preference="persona")
+        recorded_cds.append(summarize._model_cooldowns[model] - fixed_now)
+        assert summarize._model_timeout_counts[model] == 1
+
+        # 2nd timeout -> 120s cooldown, streak=2
+        summarize._model_cooldowns.clear()
+        await summarize._summarize_inner("sys", "dump", model_preference="persona")
+        recorded_cds.append(summarize._model_cooldowns[model] - fixed_now)
+        assert summarize._model_timeout_counts[model] == 2
+
+        # 1 success decays streak 2 -> 1 (does NOT wipe to 0)
+        summarize._model_cooldowns.clear()
+        res_ok = await summarize._summarize_inner("sys", "dump", model_preference="persona")
+        assert res_ok == "ok"
+        assert summarize._model_timeout_counts[model] == 1
+
+        # 3rd timeout after single success -> streak=2 -> 120s cooldown
+        await summarize._summarize_inner("sys", "dump", model_preference="persona")
+        recorded_cds.append(summarize._model_cooldowns[model] - fixed_now)
+        assert summarize._model_timeout_counts[model] == 2
+
+        # 2 consecutive successes decay streak 2 -> 1 -> 0 (removed)
+        summarize._model_cooldowns.clear()
+        assert await summarize._summarize_inner("sys", "dump", model_preference="persona") == "ok"
+        assert summarize._model_timeout_counts[model] == 1
+        assert await summarize._summarize_inner("sys", "dump", model_preference="persona") == "ok"
+        assert model not in summarize._model_timeout_counts
+
+        # 4th timeout after full decay -> streak=1 -> 60s cooldown again
+        await summarize._summarize_inner("sys", "dump", model_preference="persona")
+        recorded_cds.append(summarize._model_cooldowns[model] - fixed_now)
+        assert summarize._model_timeout_counts[model] == 1
+
+    assert recorded_cds == [60.0, 120.0, 120.0, 60.0]
+    summarize._model_timeout_counts.clear()
+    summarize._model_cooldowns.clear()
+
+
+def test_tts_sticky_gemini_voice_mapping_and_piper_ram_cap():
+    """Sticky persona->Gemini voice mapping, explicit voice_name override, female block, default prob=1.0, and single-model Piper cache."""
+    import common.tts_engine as tts_engine
+
+    # Sticky persona mapping
+    assert tts_engine.resolve_gemini_tts_voice(persona_id="cyberchad") == "Charon"
+    assert tts_engine.resolve_gemini_tts_voice(persona_id="interrogator") == "Orus"
+    assert tts_engine.resolve_gemini_tts_voice(persona_id="bunker_schizo") == "Fenrir"
+    assert tts_engine.resolve_gemini_tts_voice(persona_id="night_doomer") == "Alnilam"
+    assert tts_engine.resolve_gemini_tts_voice(persona_id="oldfag_2007") == "Algenib"
+
+    # Preset inference fallback when persona_id omitted
+    assert tts_engine.resolve_gemini_tts_voice(preset="drill_sergeant") == "Orus"
+    assert tts_engine.resolve_gemini_tts_voice(preset="intercom") == "Fenrir"
+    assert tts_engine.resolve_gemini_tts_voice(preset="bunker") == "Fenrir"
+    assert tts_engine.resolve_gemini_tts_voice(preset="studio_radio") == "Algenib"
+    assert tts_engine.resolve_gemini_tts_voice(preset="classic") == "Charon"
+    assert tts_engine.resolve_gemini_tts_voice(preset="heavy_bass") == "Charon"
+
+    # Explicit voice_name overrides persona map, except blocked female names
+    assert tts_engine.resolve_gemini_tts_voice(persona_id="cyberchad", voice_name="Orus") == "Orus"
+    assert tts_engine.resolve_gemini_tts_voice(persona_id="interrogator", voice_name="ru-RU-SvetlanaNeural") == "Orus"
+
+    # Default probability is 1.0 (sticky Gemini primary, Piper fallback on miss)
+    assert tts_engine.DEFAULT_GEMINI_TTS_PROBABILITY == 1.0
+    assert tts_engine._MAX_LOADED_PIPER_MODELS == 1
+    with patch.dict("os.environ", {}, clear=False):
+        import os
+        os.environ.pop("GEMINI_TTS_PROBABILITY", None)
+        assert tts_engine._get_gemini_tts_probability() == 1.0
+        tts_engine._gemini_tts_cooldown_until = 0.0
+        assert tts_engine._should_try_gemini_tts(in_test_env=False, preferred_model="ru_RU-ruslan-medium.onnx") is True
+
+    # _load_piper_voice evicts older model when cap=1 is reached
+    orig_cache = dict(tts_engine._PIPER_VOICES)
+    try:
+        tts_engine._PIPER_VOICES.clear()
+        fake_mod = MagicMock()
+        fake_mod.PiperVoice.load.side_effect = lambda p: f"MODEL:{p}"
+        with patch.dict("sys.modules", {"piper_tts": fake_mod}), \
+             patch.object(tts_engine.gc, "collect") as mock_gc:
+            v1 = tts_engine._load_piper_voice("m1.onnx")
+            assert v1 == "MODEL:m1.onnx"
+            assert list(tts_engine._PIPER_VOICES.keys()) == ["m1.onnx"]
+            mock_gc.assert_not_called()
+
+            v2 = tts_engine._load_piper_voice("m2.onnx")
+            assert v2 == "MODEL:m2.onnx"
+            assert list(tts_engine._PIPER_VOICES.keys()) == ["m2.onnx"]
+            mock_gc.assert_called_once()
+    finally:
+        tts_engine._PIPER_VOICES.clear()
+        tts_engine._PIPER_VOICES.update(orig_cache)
+
+
+def test_tts_memory_cache_byte_cap_evicts_lru():
+    """_trim_memory_cache_unlocked enforces _MAX_MEMORY_CACHE_BYTES without exceeding entry cap."""
+    import common.tts_engine as tts_engine
+
+    tts_engine.clear_tts_cache()
+    orig_cap = tts_engine._MAX_MEMORY_CACHE_BYTES
+    try:
+        tts_engine._MAX_MEMORY_CACHE_BYTES = 10
+        tts_engine._AUDIO_MEMORY_CACHE["k1"] = b"12345"
+        tts_engine._AUDIO_MEMORY_CACHE["k2"] = b"67890"
+        tts_engine._AUDIO_MEMORY_CACHE["k3"] = b"abc"
+        tts_engine._trim_memory_cache_unlocked()
+        assert list(tts_engine._AUDIO_MEMORY_CACHE.keys()) == ["k2", "k3"]
+    finally:
+        tts_engine._MAX_MEMORY_CACHE_BYTES = orig_cap
+        tts_engine.clear_tts_cache()
+
+

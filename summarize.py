@@ -128,6 +128,15 @@ _model_cooldowns: dict[str, float] = {}
 _model_timeout_counts: dict[str, int] = {}
 
 
+def _decay_model_timeout_streak(model_name: str) -> None:
+    """Decays consecutive timeout streak by 1 on success instead of resetting directly to 0."""
+    prev = _model_timeout_counts.get(model_name, 0)
+    if prev <= 1:
+        _model_timeout_counts.pop(model_name, None)
+    else:
+        _model_timeout_counts[model_name] = prev - 1
+
+
 def _filter_keys_for_model(provider: str, model_name: str, keys: list[str], now_ts: float) -> list[str]:
     """
     Filters active keys for a specific (provider, model_name) pair.
@@ -1169,7 +1178,7 @@ def _build_models_cascade(model_preference: str | None) -> list[tuple[str, str]]
             ("gemini-3-flash-preview", "gemini"),
             (DEFAULT_AGENTROUTER_MODEL, "agentrouter"),
         ]
-        chosen_first = random.choices(top_persona_pool, weights=[60, 40], k=1)[0]
+        chosen_first = random.choices(top_persona_pool, weights=[35, 65], k=1)[0]
         remaining_top = [m for m in top_persona_pool if m != chosen_first]
         # Keep the non-primary provider immediately at #2 so a single provider blip fails over fast.
         remaining_top.sort(key=lambda m: 0 if m[1] != chosen_first[1] else 1)
@@ -1491,9 +1500,18 @@ async def _summarize_inner(
                         "gemini-3.8-flash",
                         "gemini-3.6-flash",
                     )
+                    _is_persona_flash_preview = is_persona and model_name == "gemini-3-flash-preview"
                     gemini_timeout = httpx.Timeout(
-                        connect=15.0,
-                        read=90.0 if not is_persona else (60.0 if _deep_think_persona else 45.0),
+                        connect=8.0 if _is_persona_flash_preview else 15.0,
+                        read=(
+                            90.0
+                            if not is_persona
+                            else (
+                                24.0
+                                if _is_persona_flash_preview
+                                else (60.0 if _deep_think_persona else 45.0)
+                            )
+                        ),
                         write=15.0,
                         pool=15.0,
                     )
@@ -1532,7 +1550,7 @@ async def _summarize_inner(
                             skip_model = True
                             break
                         if result:
-                            _model_timeout_counts.pop(model_name, None)
+                            _decay_model_timeout_streak(model_name)
                             return result
                         else:
                             logger.warning(f"Model {model_name} returned empty text after <think> stripping")
@@ -1637,7 +1655,7 @@ async def _summarize_inner(
                                     skip_model = True
                                     break
                                 if result:
-                                    _model_timeout_counts.pop(model_name, None)
+                                    _decay_model_timeout_streak(model_name)
                                     return result
                                 else:
                                     logger.warning(f"Model {model_name} returned empty text after <think> stripping")
@@ -1745,7 +1763,7 @@ async def _summarize_inner(
                                 skip_model = True
                                 break
                             if result:
-                                _model_timeout_counts.pop(model_name, None)
+                                _decay_model_timeout_streak(model_name)
                                 return result
                             else:
                                 logger.warning(f"Model {model_name} returned empty text after <think> stripping")
@@ -1932,7 +1950,7 @@ async def _summarize_inner(
                 if isinstance(e, (httpx.TimeoutException, asyncio.TimeoutError, TimeoutError)) or "timeout" in err_lower or "timed out" in err_lower:
                     timeout_streak = _model_timeout_counts.get(model_name, 0) + 1
                     _model_timeout_counts[model_name] = timeout_streak
-                    timeout_cd = 25.0 if timeout_streak == 1 else 120.0
+                    timeout_cd = 60.0 if timeout_streak == 1 else 120.0
                     logger.warning(
                         f"⚠️ {provider} request timed out for {model_name} (streak={timeout_streak}). "
                         f"Setting {timeout_cd:.0f}s cooldown on {model_name} and switching to next candidate..."

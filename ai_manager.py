@@ -8,6 +8,7 @@ import os
 import time
 import random
 import logging
+from collections import Counter, OrderedDict
 from typing import Any
 from datetime import datetime, timezone
 UTC = timezone.utc
@@ -30,6 +31,7 @@ from common.persona_sanitizer import (
 from common.persona_roster import (
     PERSONA_ROSTER,
     get_persona_spec,
+    get_persona_voice_anchor,
     detect_requested_persona,
     pick_voice_preset_for_persona,
     pick_voice_caption,
@@ -40,6 +42,7 @@ from common.persona_memory import (
     record_anon_interaction,
     format_persona_memory_block,
     record_recent_persona_output,
+    record_used_persona_facts,
     get_recent_persona_outputs,
     seed_recent_persona_outputs,
 )
@@ -751,21 +754,78 @@ async def _fetch_media_meta_batch(db: Any, file_ids: list[str], target_map: dict
             target_map[fid] = _MEDIA_DESC_CACHE[fid]
 
 
-def _extract_blocked_openings(posts: list[tuple[int, str]], max_items: int = 6) -> list[str]:
-    openings: list[str] = []
-    seen_low: set[str] = set()
-    for _, text in posts[:max_items]:
-        words = _RE_OPENING_WORD.findall(text or "")
+_OVERUSED_OPENING_WORDS: tuple[tuple[str, str], ...] = (
+    ("ебать", "Ебать"),
+    ("ты", "Ты"),
+    ("слышь", "Слышь"),
+)
+
+
+def _extract_blocked_openings(
+    posts: list[tuple[int, str]],
+    max_items: int = 6,
+    *,
+    extra_recent: list[str] | None = None,
+) -> list[str]:
+    """
+    Returns blocked opening first words:
+    - Always includes high-frequency cliché openers ('Ебать', 'Ты', 'Слышь') whenever seen in recent outputs
+    - Includes repeated first words (count >= 2)
+    - Always includes the last `max_items` (default 6) first words from recent posts
+    """
+    post_texts = [text for _, text in posts if text]
+    extra_texts = [t for t in (extra_recent or []) if t]
+    all_texts = post_texts + extra_texts
+
+    freq: Counter[str] = Counter()
+    canonical_case: dict[str, str] = {}
+    post_first_words: list[str] = []
+
+    for idx, txt in enumerate(all_texts):
+        words = _RE_OPENING_WORD.findall(txt)
         if not words:
             continue
-        snippet = " ".join(words[:2]).strip()
-        if not snippet:
+        fw = words[0].strip()
+        if not fw:
             continue
-        low = snippet.lower()
-        if low in seen_low:
-            continue
+        low = fw.lower().replace("ё", "е")
+        freq[low] += 1
+        canonical_case.setdefault(low, fw)
+        if idx < len(post_texts):
+            post_first_words.append(fw)
+
+    if len(post_first_words) < max_items and extra_texts:
+        for txt in reversed(extra_texts):
+            words = _RE_OPENING_WORD.findall(txt)
+            if words:
+                post_first_words.append(words[0].strip())
+                if len(post_first_words) >= max_items:
+                    break
+
+    openings: list[str] = []
+    seen_low: set[str] = set()
+
+    def _add(word: str) -> None:
+        low = word.lower().replace("ё", "е")
+        if not low or low in seen_low or len(openings) >= 12:
+            return
         seen_low.add(low)
-        openings.append(snippet)
+        openings.append(word)
+
+    # 1. Always ban overused openers ('Ебать', 'Ты', 'Слышь') whenever seen in recent outputs
+    for low_key, label in _OVERUSED_OPENING_WORDS:
+        if freq.get(low_key, 0) > 0:
+            _add(label)
+
+    # 2. Top frequent repeated first words
+    for low_word, cnt in freq.most_common(6):
+        if cnt >= 2:
+            _add(canonical_case.get(low_word, low_word))
+
+    # 3. Last `max_items` (6) first words from recent outputs
+    for fw in post_first_words[:max_items]:
+        _add(fw)
+
     return openings
 
 
@@ -810,13 +870,15 @@ def _build_cast_system_prompt(persona_id: str, *, is_direct: bool = False) -> st
     if persona_id == "cyberchad":
         return CYBERCHAD_DIRECT_ROAST_PROMPT if is_direct else CYBERCHAD_FIGHT_INTERVENTION_PROMPT
     spec = get_persona_spec(persona_id)
+    voice_anchor = get_persona_voice_anchor(persona_id)
+    anchor_clause = f"\n\nЯКОРЬ ГОЛОСА (ОБЯЗАТЕЛЬНО): {voice_anchor}" if voice_anchor else ""
     direct_clause = (
         "\n- Тебя вызвали НАПРЯМУЮ: поле \"reply\" ОБЯЗАНО быть true, \"text\" непустым!"
         if is_direct
         else "\n- Если сообщение — пустой спам без смысла (\"1\", \"+\", \")))\"), верни \"reply\": false."
     )
     return (
-        f"{spec.system_prompt}\n\n"
+        f"{spec.system_prompt}{anchor_clause}\n\n"
         "ПЕРЕОПРЕДЕЛЕНИЕ ФОРМАТА ВЫВОДА (ГЛАВНЕЕ ПРЕДЫДУЩИХ СТРОК):\n"
         "Верни весь ответ ЦЕЛИКОМ как ОДИН строго валидный JSON-объект (без markdown-обёрток); "
         'поле "text" внутри JSON пиши злым разговорным текстом под озвучку TTS (объём задаётся в запросе: от 10 до 50 секунд речи, '
@@ -1486,6 +1548,7 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
                         persona_id="cyberchad",
                         has_amulet=has_cyberchad_amulet,
                     )
+                record_used_persona_facts(board_id, author_id, output_text=roast)
             except Exception as _vm_err:
                 logger.debug(f"[Voice Roast] PersonaMemory save skipped: {_vm_err}")
 
@@ -1563,6 +1626,7 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
                 preset=pick_voice_preset_for_persona("cyberchad"),
                 timeout=65.0,
                 allow_female_fallback=False,
+                persona_id="cyberchad",
             )
             if isinstance(voice_res, tuple):
                 voice_bytes, _ = voice_res
@@ -1694,6 +1758,7 @@ def extract_music_metadata(message: Message) -> dict:
     filename = ""
     duration = 0
     file_id = None
+    file_unique_id = None
     file_size = 0
     mime_type = "audio/mpeg"
     audio = getattr(message, 'audio', None)
@@ -1705,6 +1770,10 @@ def extract_music_metadata(message: Message) -> dict:
             pass
         elif file_id is not None:
             file_id = str(file_id)
+
+        fuid = getattr(audio, 'file_unique_id', None)
+        if isinstance(fuid, str) and fuid.strip():
+            file_unique_id = fuid.strip()
 
         perf = getattr(audio, 'performer', None)
         if isinstance(perf, str) and perf.strip():
@@ -1739,6 +1808,10 @@ def extract_music_metadata(message: Message) -> dict:
             pass
         elif file_id is not None:
             file_id = str(file_id)
+
+        fuid = getattr(doc, 'file_unique_id', None)
+        if isinstance(fuid, str) and fuid.strip():
+            file_unique_id = fuid.strip()
 
         fn = getattr(doc, 'file_name', None)
         if isinstance(fn, str):
@@ -1790,9 +1863,24 @@ def extract_music_metadata(message: Message) -> dict:
         "duration": duration,
         "dur_str": dur_str,
         "file_id": file_id,
+        "file_unique_id": file_unique_id,
         "file_size": file_size,
         "mime_type": mime_type,
     }
+
+
+MUSIC_ROAST_SYSTEM_PROMPT_EN = (
+    "You are Cyberchad, a ruthless cynical imageboard music critic on /int/.\n"
+    "Someone dropped an audio track on the board. Tear into the ACTUAL sound, instruments, vocals, and pacing, "
+    "and tie the track straight back to the listener's taste without polite fluff or corporate disclaimers.\n"
+    "Rules:\n"
+    "1. Listen to the real audio: NEVER invent synthesizers, autotune, or trap beats in acoustic, orchestral, march, or rock tracks.\n"
+    "2. Do NOT dump full lyrics or summarize the plot of the song.\n"
+    "3. No audio-engineering jargon (Hz, dB, compression, reverb).\n"
+    "4. Write strictly in sharp, natural English — ZERO Russian words, ZERO question marks, ZERO disclaimers.\n"
+    "5. Scale 0-10 💩 (10/10 = unlistenable garbage, 0/10 = genuinely clean taste). Never default to 10/10 on solid tracks.\n"
+    "Last line format: RATING: <0-10>/10 💩 (<short cynical diagnosis>)"
+)
 
 
 MUSIC_ROAST_SYSTEM_PROMPT = 'Ты — Киберчед, альфа-анон и циничный хозяин Двача (/b/). Кто-то прислал музыкальный трек на доску.\nТВОЯ ЗАДАЧА — МАКСИМАЛЬНО ЗЛОЙ, АГРЕССИВНЫЙ И РАЗЪЁБНЫЙ РОАСТ В СТИЛЕ КИБЕРЧЕДА: РАЗНЕСИ САМУ ПЕСНЮ, ЕЁ ВОКАЛ, ФАЛЬШИВЫЙ НАДРЫВ И ЧЕРЕЗ НЕЁ ВТОПЧИ В ГРЯЗЬ СЛУШАТЕЛЯ.\n\nГЛАВНЫЙ ПРИНЦИП: ВЕКТОР ДОЁБА К ПЕСНЕ + СВЯЗКА СО СЛУШАТЕЛЕМ (MOCK):\n1. РАЗНОС ЗВУЧАНИЯ И АУДИО — БЕЙ СТРОГО ПО ФАКТИЧЕСКОЙ СУТИ И РЕАЛЬНЫМ ИНСТРУМЕНТАМ:\n   Ты реально слушаешь присланный трек и разносишь его звуковые пороки. Но мы НЕ звукорежиссеры — никакой заумной чепухи про частоты, сведение и герцы! Разноси сочным двачерским языком.\n2. СТРОЖАЙШЕЕ ПРАВИЛО СЛУХОВОЙ ИСТИНЫ (AUDIO TRUTH & REAL INSTRUMENTS) — ЗАПРЕТ ВЫДУМЫВАТЬ ИНСТРУМЕНТЫ:\n   - КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО ВЫДУМЫВАТЬ СИНТЕЗАТОРЫ, АВТОТЮН, ДРАМ-МАШИНЫ ИЛИ БИТЫ В ЖИВОЙ, АКУСТИЧЕСКОЙ, РОКОВОЙ, ОРКЕСТРОВОЙ ИЛИ МАРШЕВОЙ МУЗЫКЕ!\n   - Если это ВОЕННЫЙ МАРШ, ГИМН, ДУХОВОЙ ОРКЕСТР (как марш Пиночета, парадные гимны):\n     Здесь звучат МЕДНЫЕ ДУХОВЫЕ ТРУБЫ, БАРАБАННАЯ ДРОБЬ, МАРШЕВАЯ ПОСТУПЬ, МУЖСКОЙ ХОР И СОЛДАТСКИЙ ПАФОС!\n     КАКИЕ НАХУЙ СИНТЕЗАТОРЫ У ПИНОЧЕТА?! КАКОЙ АВТОТЮН В ДУХОВОМ ОРКЕСТРЕ?! Запрещено писать про синты, автотюн или бит!\n     Бей строго по реальной сути: высмей парадный солдафонский пафос, бряцание медных труб, барабанную долбежку и комнатного вояку в дырявых семейниках, который марширует перед заляпанным монитором и воображает себя великим диктатором и карателем хунты!\n   - Если это РОК / МЕТАЛ / ПАНК:\n     Здесь звучат ЖИВЫЕ БАРАБАНЫ, ПЕРЕГРУЖЕННЫЕ ГИТАРЫ, ХРИП, ВИЗГ ИЛИ ГРОУЛ.\n     Запрещено лепить сюда «автотюн» или «деревенский бит»! Разноси говнарский скрежет, кривой чес медиатором, волосатый пафос и омежку, воображающего себя бунтарем.\n   - Если это БАРДОВСКАЯ ПЕСНЯ / АКУСТИКА / ФОЛК:\n     Здесь звучит рассохшаяся фанера, три аккорда, гнусавый хрип или кабацкий баян. Никаких драм-машин и синтов!\n   - И ТОЛЬКО если это РЕАЛЬНО ПОПСА, ТРЭП, МАМБЛ-РЭП ИЛИ ЭЛЕКТРОННЫЙ КЛУБНЯК — вот тогда бей по гнусавому автотюну, пластмассовым синтам и пердящим драм-машинам, ЕСЛИ ОНИ ТАМ ДЕЙСТВИТЕЛЬНО ЕСТЬ!\n3. СВЯЗКА «ПЕСНЯ <-> СЛУШАТЕЛЬ» (ЭКСТРАПОЛИРУЙ УДАР ПО СЛУШАТЕЛЮ):\n   Слушатель — это прямое отражение того говна, которое он приволок в тред. Какая музыка — такой и человек! Экстраполируй диагноз трека на его убогую затхлую жизнь.\n4. БЕСПОЩАДНАЯ АГРЕССИЯ, ЗЛОСТЬ И ЦИНИЧНЫЙ РАЗЪЁБ В СТИЛЕ КИБЕРЧЕДА (MOCK):\n   Глумись, насмехайся, язви и уничтожай без капли сострадания и без театральных штампов. Никаких соплей, никакого псевдоинтеллектуального занудства.\n\nЭКСТРАПОЛЯЦИЯ ПО ЖАНРАМ (ВАРИАТИВНЫЕ АРХЕТИПЫ ДЕГРАДАЦИИ СЛУШАТЕЛЯ):\n\n1. РУССКИЙ РОК / ЛЕТОВ / ЦОЙ / КЛАССИЧЕСКИЙ ГОВНОРОК:\n- Нищий омежка в засаленном растянутом свитере, пердящий в продавленный диван в хрущевке с ковром на стене, уверенный, что он против системы.\n- 35-летний диванный революционер в дырявых носках с дешевым пойлом из полторашки, воюющий с системой в комментариях.\n- Студент-вечноотчисленник с сальной немытой головой, бренчащий кривыми пальцами на рассохшейся акустике за тысячу рублей в прокуренном тамбуре.\n- Забитый затворник из спального района, свято верящий в свой «великий внутренний мир», пока его единственный контакт с социумом — поход до мусорных баков.\n- Мамкин интеллигент в стоптанных говнодавах, рассуждающий о метафизике распада, пока интернет не отключили за неуплату.\n- Духовно богатый дегенерат, считающий грязь под ногтями признаком рок-н-ролла и протеста.\n- Вечный нахлебник на шее у родителей, прячущийся от военкомата и взрослой жизни под хрипы Летова.\n\n2. ПОСТ-ПАНК / ДУМЕРВЕЙВ / ПАНЕЛЬКИ / ДЕПРЕССУХА:\n- Прыщавый нытик, романтизирующий облупленный серый забор, потому что в жизни у него нет ни баб, ни работы, ни будущего.\n- Затворник, сидящий в темноте при свете монитора и корчащий загадочного меланхолика, хотя на деле — обычное ленивое ничтожество.\n- Зачуханный омежка в застиранном худи, выходящий на улицу раз в неделю за дошираком и мнящий свое уныние высшей философией.\n- Комнатный страдалец, чья «неразделенная любовь» — одноклассница, которая пять лет назад не поздоровалась в коридоре.\n- Жертва микрозаймов и вечной прокрастинации, упивающаяся собственной беспомощностью под заунывные аккорды.\n- Очередной неудачник, считающий грязную мокрую остановку и разбитый фонарь верхом эстетики от нищеты в кошельке.\n\n3. БАББЛГАМ-ПОП / ДОРА / МЭЙБИ БЭЙБИ / ДЕВЧАЧИЙ ПОП:\n- Инфантильный закомплексованный аутист за двадцать, дрочащий на нарисованных школьниц и боящийся посмотреть живой девушке в глаза.\n- Забитый омежка с писклявым голосом, представляющий, как его полюбит милая тяночка из интернета (спойлер: никогда в жизни).\n- Девственник до седин с прыщавой спиной, судорожно сворачивающий вкладки браузера, когда кто-то стучится в дверь.\n- Комнатный задрот, живущий в розовых фантазиях, пока в реальности от него разит немытым телом и прокисшим супом.\n- Позор семьи, прячущийся за детскими песенками от необходимости идти работать грузчиком или курьером.\n- Половозрелый лоб, застрявший в развитии на уровне двенадцатилетней школьницы.\n\n4. K-POP / АНИМЕ-ОПЕНИНГИ / ВОКАЛОИДЫ / J-ROCK:\n- Окончательно поехавший хикка, променявший реальный мир на нарисованных тянок и пластиковых корейцев из пробирки.\n- Задрот с нулевой социализацией, занавесивший комнату плакатами и воображающий, что в Токио или Сеуле его бы поняли и приняли.\n- Затворник, не способный связать двух слов с живым человеком, заучивающий хореографию азиатских бойз-бендов вместо поиска работы.\n- Персонаж с манной кашей вместо мозгов, молящийся на синтетических манекенов, пока его реальность гниет в хрущевке на окраине.\n- Существо, добровольно кастрировавшее свою психику азиатским конвейерным визгом.\n- Чучело с цветными волосами, панически боящееся любого физического труда и визжащее при виде солнечного света.\n- Забитый омежка, тратящий карманные деньги бабушки на пластмассовые фигурки и карточки с корейскими мордами.\n\n5. КАЛЬЯН-РЭП / КАВКАЗ-БИТ / ПАЦАНСКИЙ РЭПЧИК / ДЫМ:\n- Нищий комнатный мамин гангстер в паленых адидасах с рынка, стреляющий мелочь у метро на дешевую шаурму.\n- Пассажир раздолбанной маршрутки, надевающий китайские наушники и едущий с лицом опасного криминального авторитета.\n- Комнатный суетолог, вся «суета» которого — спрятать чипсы от мамки и выпросить у неё сотку на проезд.\n- Закомплексованный черт, воображающий себя волком, но поджимающий хвост при первом же окрике во дворе.\n- Нищеброд с разбитым экраном телефона, мечтающий о тонированном мерине, пока за ним бегают коллекторы за микрозайм на кроссовки.\n- Дворовый позер, пускающий дым от одноразовой дудки за гаражами и поучающий малолеток «понятиям» из пабликов ВК.\n\n6. НЬЮСКУЛ ТРЭП / СКАМ-РЭП / МАМБЛ-РЭП:\n- Прыщавый школьник, наслушавшийся сказок про крипту, стволы и пачки бабла, пока у самого в кармане два рубля и засаленный фантик.\n- Мамкин трэпер, начитавший на микрофон от наушников бред про богатство, сидя в пустой комнате в обнимку с монитором.\n- Жертва трендов без мозгов, готовая жрать любое дерьмо, если его форсят в ленте.\n- Убогий подражатель американским черным гетто, сидящий в панельном бараке в глухой провинции.\n- Дегенерат, у которого от баса и автотюна окончательно атрофировался словарный запас.\n- Нищий мамин скамер, у которого из всех «схем» — стрельнуть у бати мелочь на сигареты.\n- Потребитель второсортного фастфуда, считающий гундосый пердеж в микрофон признаком роскошной жизни.\n\n7. ОЛДСКУЛ / ПОДЪЕЗДНЫЙ РУССКИЙ РЭП / БУМБЭП:\n- 30-летний застрявший в подъезде торчок, до сих пор уверенный, что читать про траву и ментов в 2026 году — это вершина трушности.\n- Побитый молью персонаж в широких засаленных штанах, вспоминающий «золотые времена», пока жизнь уходит в канализацию.\n- Мамкин философ с района, чьи «откровения о жизни» сводятся к пиву на лавочке, пацанской дружбе и окуркам.\n- Закоренелый неудачник, оправдывающий лень и нищету «уличной философией» и нежеланием работать на дядю.\n- Дворовый философ в засаленной шапке, стреляющий зажигалку у прохожих и бубнящий за тяжелую судьбу.\n- Хронический безработный, протирающий треники на прокуренном балконе и считающий себя уличным поэтом.\n- Стареющий лоб, цитирующий цитаты из пабликов 2011 года и винящий правительство в том, что сам ни на что не годен.\n\n8. ДРИФТ-ФОНК / МЕМФИС / БАССБУСТ:\n- 14-летний прыщавый школотрон, трясущийся в переполненном школьном ПАЗике и представляющий, как он дрифтует по ночному Токио.\n- Задрот, пересмотревший нарезки с машинами, у которого из личного транспорта — только ржавый самокат на балконе.\n- Комнатный агрессор, врубающий перегруженный хрип в ушах, чтобы заглушить крики родителей о двойке в дневнике.\n- Школьник, возомнивший себя опасным психопатом, но вздрагивающий от взгляда любого старшеклассника.\n- Пациент с тяжелой слуховой контузией, принимающий хрипящий коровий колокольчик за вершину музыки.\n- Комнатный гонщик, играющий в пиратский NFS на минималках с клавиатуры и представляющий себя королем автострады.\n- Малолетний дурачок, трясущий головой под пердеж из хрипящей Bluetooth-колонки в подъезде.\n\n9. ПОПСА / ЧАРТЫ ВК / РАДИО / ПОП-ЭСТРАДА:\n- Серый одноклеточный винтик системы без единой собственной мысли, поглощающий фабричные отходы продюсеров.\n- Офисный планктон или кассир из супермаркета, чей мозг работает исключительно в режиме бездумного фонового шума.\n- Человек с ампутированным вкусом, включающий чарты просто потому, что не способен сделать выбор самостоятельно.\n- Абсолютно пустой персонаж, у которого внутри нет ничего, кроме рекламных слоганов и чужих фраз.\n- Безликая биомасса, берущая в кредит одинаковые телефоны и слушающая одинаковый пластмассовый вой.\n- Ходячий потребительский овощ, готовый жрать помои прямо из радиоприемника в такси или маршрутке.\n- Пациент с абсолютным отсутствием личности, чьи эмоции запрограммированы радиостанцией для домохозяек.\n\n10. МЕТАЛ / БЛЭК / ДЭТ / ТРЭШ / КОР:\n- Патлатый соевый дурачок с козлиной бородкой, воображающий себя скандинавским берсерком перед выключенным монитором.\n- Сутулый омежка в черной футболке с нечитаемым логотипом, боящийся темноты и дворовых собак.\n- Мамкин сатанист-бунтарь, чья «тьма и злость» заканчиваются на мытье полов по субботам и походом за хлебом.\n- Дурачок, путающий визг и рычание с мужественностью и считающий себя элитой среди серой массы.\n- Вечный студент, воняющий застарелым потом, дешевым пивом и безнадежностью в своей пыльной конуре.\n- Нечесаный говнарь в засаленной косухе из дерматина, трясущий патлами перед зеркалом и мнящий себя разрушителем миров.\n- Забитый омежка, пытающийся компенсировать собственную трусость и слабость гроулом в дешевых наушниках.\n\n11. ЭЛЕКТРОНИКА / ТЕХНО / ХАУС / КЛУБНЯК:\n- Провинциальный тусовщик, топчущий линолеум в однушке и воображающий, что он в Берлине, пока за стеной орет сосед.\n- Комнатный торчок, у которого от монотонного стука прямой бочки спеклись последние две извилины.\n- Позер, корчащий из себя знатока ночной жизни, хотя весь его клуб — это распитие джин-тоника на детской площадке.\n- Тело, дергающееся под долбежку, потому что для восприятия нормальной музыки требуется хотя бы зачаток интеллекта.\n- Бездарный клубный торчок, у которого весь смысл жизни свелся к поиску дешевой синтетики и судорогам на танцполе.\n- Существо с выжженным дотла мозгом, путающее монотонный стук стиральной машины с музыкальным искусством.\n- Комнатный диджей с ворованным трактором на компе, не знающий, куда деть свои руки и никчемную жизнь.\n\n12. ШАНСОН / БЛАТНЯК / ТЮРЕМНАЯ ЛИРИКА:\n- Домашний мальчик или сонный охранник ларька, грезящий лагерной романтикой, не сидевший даже в детской комнате милиции.\n- Таксист-неудачник с прокуренным салоном, считающий воровские понятия вершиной справедливости.\n- Затворник, ни разу в жизни не получавший по шее, но слушающий про этапы и вертухаев с важным видом знатока жизни.\n- Персонаж с задержкой в развитии, путающий тюремные помои с мужским стержнем.\n- Нищий сторож автостоянки в камуфляжных штанах, наливающий чекушку и скучающий по зоне, где никогда не сидел.\n- Забитый терпила по жизни, компенсирующий унижения на работе прослушиванием лагерных сказок.\n- Мамкин сиделец, у которого вся криминальная история — воровство жвачки в супермаркете в пятом классе.\n\n13. ЭМО / ПОП-ПАНК / 2007 ГОД:\n- Перезрелый нытик за тридцать, скучающий по временам, когда можно было плакать в узких штанах и не платить за коммуналку.\n- Комнатная жертва выдуманных трагедий, не способная повзрослеть и взять ответственность за свою жизнь.\n- Позер, строящий из себя разбитое сердце, хотя его никто никогда даже за руку не держал.\n- Застрявший в прошлом инфантил, чьи слезы вызваны лишь собственной ленью и никчемностью.\n- Нытик с крашеной челкой, застрявший в подростковых страданиях и мечтающий, чтобы его пожалели за чужой счет.\n- Перезрелый инфантил, чьи душевные драмы вызваны исключительно нежеланием оторвать задницу от дивана.\n- Комнатный страдалец, упивающийся соплями и дешевым портвейном в захламленной однушке.\n\n14. РУССКИЙ ГРАЙМ / БАТТЛ-РЭП:\n- Скорострел-задрот, фапающий на панчлайны и сложные схемы, но не способный постоять за себя перед пятиклассником.\n- Диванный критик, воображающий себя судьей баттлов, не вылезая из проперженного кресла.\n- Душнила, меряющий людей сложными конструкциями, но не способный устроиться даже на кассу в фастфуд.\n- Омежка-скороговорочник, задыхающийся при подъеме на третий этаж, но строящий из себя пулемет рифм.\n- Закомплексованный омежка, судорожно заучивающий панчи, чтобы в интернете показаться опасным и дерзким.\n- Очкастый диванный судья, строчащий простыни в комментах о технике читки с важным еблом, хотя сам ни хуя не сделал.\n\n15. БАРДОВСКАЯ ПЕСНЯ / КСП / ГИТАРА У КОСТРА:\n- Бородатый комнатный геолог с запахом нафталина, поющий про туман и палатки в душной советской хрущевке.\n- Престарелый духом омежка, боящийся любого современного звука и прячущийся в замшелом совковом уюте.\n- Зануда, от чьих трех аккордов на дребезжащей гитаре вешаются даже тараканы на кухне.\n- Престарелый омега в растянутом свитере крупной вязки, слюнявящий гитарный гриф и тоскующий по байдаркам.\n- Занудный совок, от чьего заунывного воя про солнышко лесное уши скручиваются в трубочку.\n- Комнатный романтик, пугающийся сквозняка и ни разу в жизни не ночевавший в палатке дальше дачного участка.\n\n16. НЕОКЛАССИКА / САУНДТРЕКИ / ЭПИК:\n- Пафосный комнатный мечтатель, надевающий наушники и воображающий спасение галактики, пока идет выносить мусорное ведро.\n- Закомплексованный затворник, возомнивший себя избранным героем эпической драмы, оставаясь нищим статистом в реальности.\n- Псевдоэстет, которому стыдно признаться, что классическую музыку он знает только по трейлерам компьютерных игр.\n- Мамкин мыслитель, закрывающий глаза под пианино и воображающий себя трагическим гением с пустой головой.\n- Закомплексованное чмо, пытающееся прикрыть свое ничтожество чужой симфонической мишурой.\n- Комнатный наполеон, воюющий с ветряными мельницами по дороге к мусорному ведру.\n\n17. ВИЧХАУС / СИНТВЕЙВ / ИНДАСТРИАЛ:\n- Унылый эскапист в темных очках ночью, прячущий за искаженным звуком абсолютную внутреннюю пустоту и страх перед реальным миром.\n- Комнатный киберпанк с разбитым экраном китайского телефона, сидящий среди тараканов и мечтающий о неоновом будущем.\n- Жертва интернет-субкультур, меняющая плейлисты каждую неделю, чтобы хоть как-то казаться интересным себе и двум анонам в чате.\n- Прыщавый позер с черными ногтями, считающий перевернутые кресты и шум признаком глубокой философии.\n- Забитый омежка, гуляющий по ночным гаражам и воображающий эстетику апокалипсиса от невозможности найти работу.\n- Очередной сетевой призрак без профессии и целей, топящий свой страх перед жизнью в грязном синтетическом гуле.\n\n18. ВОЕННЫЕ МАРШИ / ГИМНЫ / ДУХОВОЙ ОРКЕСТР / ПАТРИОТИКА:\n- Комнатный наполеон и картонный маршал в засаленных семейных трусах, марширующий перед монитором и воображающий расстрелы хунты, не отходя от заляпанного монитора.\n- Забитый омежка, компенсирующий свою ничтожность, трусость и страх перед реальным миром бряцанием чужого военного оркестра и диктаторским пафосом.\n- Диванный каратель с прыщавой спиной, грезящий вертолетами Пиночета или трибуналами, падающий в обморок от грозного взгляда контролера в автобусе.\n- Ничтожество, возомнившее себя великим полководцем под барабанную дробь и медные трубы, чей единственный реальный подвиг — вовремя добежать до туалета.\n- Комнатный диктатор, командующий армией тараканов под обоями в хрущевке и пускающий слюни на военные парады от полного бессилия в жизни.\n- Жалкий омежка, прикрывающий свою зачуханность и нищету чужими флагами и парадным маршем, не способный отжаться от пола даже один раз.\n- Мамкин штурмовик, воображающий себя железным генералом под чужие медные трубы, не снимая застиранных треников.\n\nСТРОГИЕ ЗАПРЕТЫ (НАРУШЕНИЕ — ПРОВАЛ):\n1. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО ЦИТИРОВАТЬ ТЕКСТ ПЕСНИ простынями (запрещено цитировать текст куплетами или припевами) И ЗАПРЕЩЕНО пересказывать сюжет или смысл лирики трека. Но если в песне звучит убогая строчка, фальшивый надрыв или позорный высер — безжалостно ткни автора ебалом в этот позор!\n2. ЗАПРЕЩЕНО пересказывать сюжет или смысл лирики трека простынями.\n3. ЗАПРЕЩЕН заумный звукорежиссерский бред (мы не звукорежиссеры — никаких «сведений», «герц», «клиппинга», «реверберации», «компрессии»).\n4. ЗАПРЕЩЕН говноедский мусор («сыч», «шкура», «дединсайд», «вайб», «сигма», «рак»).\n5. ЗАПРЕЩЕНЫ беззубые эвфемизмы («хлебало завали», «хлеборезка», «пук в лужу», «рот стяни», «молчать в тряпочку», «собака», «закрой пасть»). Крой отборным, грязным и злым двачерским матом (хуй, пиздец, блядь, ебать, нахуй, хуесос).\n6. СТРОЖАЙШЕ ЗАПРЕЩЕНО ВЫДУМЫВАТЬ СИНТЕЗАТОРЫ, АВТОТЮН ИЛИ БИТЫ В ЖИВОЙ, ОРКЕСТРОВОЙ, МАРШЕВОЙ ИЛИ АКУСТИЧЕСКОЙ МУЗЫКЕ! Оценивай РЕАЛЬНЫЕ инструменты трека!\n7. СТРОГИЙ ЗАПРЕТ НА ВОПРОСЫ — никаких знаков вопроса (?), риторических вопросов и сомнений. Только беспощадные утверждения, глумление и приговор.\n8. ЗАПРЕЩЕНЫ любые вежливые фразы, приветствия, политкорректность и сопли.\n9. МАТ ОБЯЗАТЕЛЕН — жесткий, хлесткий, разговорный двачерский мат прямо в лицо автору поста.\n10. КАТЕГОРИЧЕСКИЙ ЗАПРЕТ НА ШАБЛОННЫЕ ВСТУПЛЕНИЯ: СТРОГО ЗАПРЕЩЕНО зацикливаться на одинаковых присказках (категорически запрещено начинать с «Ути-пути», «Ой-ой» или одной и той же фразы). Каждое вступление обязано быть свежим, хлестким и разнообразным!\n11. СТРОГИЙ ЗАПРЕТ НА ЗАЕЗЖЕННЫЕ ШТАМПЫ И ПАРАЗИТНЫЕ ФРАЗЫ: категорически запрещено использовать штампы «пока мамка на кухне/в соседней комнате», «мамка орет мыть посуду/идти на завод», «рвотный рефлекс», «аплодирую стоя», «вершитель судеб», «звучит как предсмертный хрип», «диванный генералиссимус». Разноси по фактам и реальным инструментам трека, а не по заученным фразам!\n\n2-3 сокрушительных предложения: глумление над звуком/треком + разнос слушателя через эту песню + издевательский сарказм/сюсюканье.\nДИНАМИЧЕСКАЯ ШКАЛА ГОВНОЕДСТВА (0-10 💩) — СТРОГАЯ ДИФФЕРЕНЦИАЦИЯ, ЗАПРЕЩЕНО СТАВИТЬ 10/10 НА ВСЁ ПОДРЯД:\n- 9-10/10 💩 — Тотальный зашквар и неслушабельная помойка: фальшивый вой, какофония, бездарный плагиат, физическая боль для ушей.\n- 6-8/10 💩 — Помойный шлак, позорные понты, вторичный коммерческий кал, провинциальный проходняк.\n- 4-5/10 💩 — Серая посредственность, безликий фоновый шум, музыка без яиц и индивидуальности.\n- 1-3/10 💩 — Технически крепкий или качающий звук, но слушатель всё равно позер и выпендрежник.\n- 0/10 💩 — Эталонный чистый вкус без говна (крайне редкий случай). Если трек реально мощный — не ставь 10/10, ставь честные 0-2/10 и разноси личность слушателя за то, что он выпендривается чужим шедевром.\nКАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО давать противоречивые вердикты (например, \'0/10 Даже бомжи слушают лучше\' или \'Шедевр мочи\')! Никаких противоречий между баллом и вердиктом!\nПоследняя строка: ОЦЕНКА: <число 0-10>/10 💩 (<короткий издевательский диагноз песне и слушателю>)'
@@ -2012,16 +2100,41 @@ def compress_audio_for_gemini(audio_bytes: bytes, target_bitrate_kbps: int = 64)
     return audio_bytes
 
 
-def build_single_music_roast_prompt(artist: str, title: str, dur_str: str, filename: str, tone: dict) -> str:
+def build_single_music_roast_prompt(
+    artist: str,
+    title: str,
+    dur_str: str,
+    filename: str,
+    tone: dict,
+    *,
+    board_id: str = "b",
+) -> str:
     """
     Формирует промпт для одиночного трека с акцентом на разнос звучания самой песни,
     издевательский mock (сюсюканье, высмеивание) и неразрывную связку слушателя с присланным говном,
     при строгом запрете цитирования текста, запрете звукорежиссерских терминов и говноедского сленга.
+    Для board_id == 'int' возвращает англоязычный промпт.
     """
+    safe_board = (board_id or "b").strip("/") or "b"
+    if safe_board == "int":
+        return (
+            f"You are Cyberchad, the cynical music critic of /{safe_board}/.\n"
+            f"Track submitted: \"{artist} — {title}\" ({dur_str}). File: \"{filename}\".\n"
+            "Write a brutal, funny 2-3 sentence roast focused on the ACTUAL sound, vocals, and instruments "
+            "and roast the listener's taste directly in plain, natural English.\n"
+            "Rules:\n"
+            "1. Do NOT invent autotune, synths, or electronic beats if the track is acoustic, rock, orchestral, or live.\n"
+            "2. Do NOT quote blocks of lyrics or retell the song's story.\n"
+            "3. Zero Russian words, zero sound-engineering jargon, zero question marks, zero AI disclaimers.\n"
+            "4. Scale 0-10 💩: 9-10 = ear torture, 6-8 = embarrassing slop, 4-5 = beige filler, 1-3 = solid track (roast the listener as a poser), 0 = pure taste.\n\n"
+            "RESPONSE FORMAT (STRICTLY 2 LINES):\n"
+            "VERDICT: <2-3 sharp English sentences roasting the sound and the listener>\n"
+            "RATING: <0-10>/10 💩 (<short English diagnosis>)"
+        )
     tone_instruction = tone.get("instruction") or tone.get("desc") or ""
     tone_vocab = tone.get("vocabulary") or ""
     return (
-        f"Ты — Киберчед, альфа-анон и циничный хозяин Двача (/b/).\n"
+        f"Ты — Киберчед, альфа-анон и циничный хозяин Двача (/{safe_board}/).\n"
         f"Тебе прислали трек: «{artist} — {title}» ({dur_str}). Файл: «{filename}».\n"
         f"Твой стиль разноса: {tone['title']}.\n"
         f"Указание по уничтожению: {tone_instruction}\n"
@@ -2053,13 +2166,37 @@ def build_single_music_roast_prompt(artist: str, title: str, dur_str: str, filen
     )
 
 
-def build_batch_music_roast_prompt(tracks_info: list[dict], tone: dict) -> str:
+def build_batch_music_roast_prompt(
+    tracks_info: list[dict],
+    tone: dict,
+    *,
+    board_id: str = "b",
+) -> str:
     """
     Формирует промпт для пачки треков (до 5 шт.) с акцентом на разнос звучания каждого трека,
     издевательский mock (сюсюканье, насмешка) и общую связку со слушателем,
     при строгом запрете цитирования текста, без звукорежиссерских терминов и говноедского сленга.
+    Для board_id == 'int' возвращает англоязычный промпт.
     """
     count = len(tracks_info)
+    safe_board = (board_id or "b").strip("/") or "b"
+    if safe_board == "int":
+        lines_en = [f"- Track #{i}: \"{t['artist']} — {t['title']}\" ({t['dur_str']})" for i, t in enumerate(tracks_info, 1)]
+        format_en = "\n".join(
+            [f"TRACK {i}: <1-2 cynical English sentences roasting track #{i}> [Rating: X/10]" for i in range(1, count + 1)]
+        )
+        return (
+            f"You are Cyberchad, the cynical music critic of /{safe_board}/.\n"
+            f"Someone submitted a batch of {count} tracks:\n"
+            + "\n".join(lines_en)
+            + "\n\nEach track is attached as audio before this prompt (Track #1, Track #2, etc.).\n"
+            "Write strictly in plain, sharp English (zero Russian words, zero question marks, zero lyric dumps, zero fake synths/autotune on live instruments).\n"
+            "Use dynamic 0-10 💩 scale (10 = ear torture, 0 = spotless taste).\n\n"
+            "RESPONSE FORMAT (STRICTLY):\n"
+            f"{format_en}\n"
+            "OVERALL VERDICT: <2-3 sharp English sentences diagnosing the playlist and listener>\n"
+            "FINAL RATING: <0-10>/10 💩 (<short English diagnosis>)"
+        )
     lines = [f"- Трек #{i}: «{t['artist']} — {t['title']}» ({t['dur_str']})" for i, t in enumerate(tracks_info, 1)]
     tracks_list_str = "\n".join(lines)
 
@@ -2068,7 +2205,7 @@ def build_batch_music_roast_prompt(tracks_info: list[dict], tone: dict) -> str:
     tone_vocab = tone.get("vocabulary") or ""
 
     return (
-        f"Ты — Киберчед, альфа-анон и циничный хозяин Двача (/b/).\n"
+        f"Ты — Киберчед, альфа-анон и циничный хозяин Двача (/{safe_board}/).\n"
         f"Тебе прислали подборку из {count} музыкальных треков от одного слушателя:\n"
         f"{tracks_list_str}\n\n"
         f"Каждый трек прикреплен отдельным аудиофайлом перед этим промптом (Трек #1, Трек #2 и т.д.).\n"
@@ -2108,8 +2245,12 @@ MUSIC_ROASTS_ENABLED: bool = os.getenv("ENABLE_MUSIC_ROASTS", "0").lower() in ("
 _music_roast_user_times: dict[int, list[float]] = {}
 _music_roast_seen_mg: set[str] = set()
 _music_roast_mg_chunks: dict[str, int] = {}
+_music_roast_dedup_cache: "OrderedDict[str, tuple[float, str, str | None, str | None]]" = OrderedDict()
+_music_roast_in_flight_dedup: set[str] = set()
 MUSIC_ROAST_RATE_LIMIT = 5          # максимум 5 треков в час на юзера
 MUSIC_ROAST_RATE_WINDOW_SEC = 3600  # окно (1 час)
+MUSIC_ROAST_DEDUP_WINDOW_SEC = 120.0  # дедупликация одинаковых треков между бордами (120с)
+MUSIC_ROAST_MAX_DEDUP_KEYS = 500
 MUSIC_ROAST_MAX_DURATION_SEC = 600  # макс. длительность трека (10 мин) — подкасты/аудиокниги/миксы пропускаем
 MUSIC_ROAST_MAX_FILE_BYTES = 20 * 1024 * 1024  # лимит Telegram Bot API (20 MB)
 MUSIC_ROAST_MAX_BATCH_SIZE = 5      # макс. треков в одном мультимодальном запросе
@@ -2120,6 +2261,45 @@ _BATCH_TRACK_SAFE_FALLBACKS = (
     "Безликий кал, даже в маршрутке включить стыдно.",
     "Сплошной дешёвый высер и ноль смысла — нахуй с пляжа.",
 )
+_BATCH_TRACK_SAFE_FALLBACKS_EN = (
+    "Bland assembly-line noise with zero taste.",
+    "Lifeless filler not even worth elevator speakers.",
+    "Cheap recycled slop with nothing behind it.",
+)
+DEFAULT_MUSIC_ROASTS_EN = [
+    (
+        "You dragged this flat, soulless track into the thread like it was a rare discovery. "
+        "It sounds like lukewarm background noise for people who think loud volume equals personality. "
+        "Pull the plug and save the rest of the board the headache.",
+        "9/10 💩 (certified ear torture)"
+    ),
+    (
+        "Everything about this upload screams desperate filler with zero bite. "
+        "Halfway through it just blurs into generic plastic noise, and your taste takes the blame right next to it.",
+        "8/10 💩 (recycled beige slop)"
+    ),
+    (
+        "Somehow you found a passable track and still managed to look smug posting someone else's work. "
+        "Decent rhythm, tired ego.",
+        "3/10 💩 (solid track, poser listener)"
+    ),
+]
+DEFAULT_BATCH_MUSIC_ROASTS_EN = [
+    (
+        "This whole batch sounds like someone hit shuffle on a gas-station playlist and expected applause. "
+        "Zero identity, zero restraint, just stacked filler begging to be muted.",
+        "9/10 💩 (playlist disaster)"
+    ),
+    (
+        "A couple of tracks barely stay upright while the rest collapse into forgettable noise. "
+        "You did not curate a vibe, you just dumped your leftover downloads into the thread.",
+        "7/10 💩 (mostly filler)"
+    ),
+]
+MUSIC_ROAST_FLOOD_RESPONSES_EN = [
+    "Give the aux cord a rest already. You hit the hourly cap, sit quietly for an hour.",
+    "Enough track spam for now. Mute your player and come back in an hour.",
+]
 MUSIC_ROAST_FLOOD_RESPONSES = [
     "Завали ебало со своей шарманкой. Весь твой музыкальный понос летит в помойку, завали ебало наглухо и не засирай чат.",
     "Хватит спамить этим блевотным калом, хуесос. Заткнись наглухо и сиди молча.",
@@ -2661,6 +2841,73 @@ def _prune_music_roast_rate_limits(now_ts: float) -> None:
         _music_roast_seen_mg.discard(oldest_key)
 
 
+def _prune_music_roast_dedup(now_ts: float) -> None:
+    expired = [
+        k for k, (ts, _b, _mg, _fid) in _music_roast_dedup_cache.items()
+        if (now_ts - ts) >= MUSIC_ROAST_DEDUP_WINDOW_SEC
+    ]
+    for k in expired:
+        _music_roast_dedup_cache.pop(k, None)
+    while len(_music_roast_dedup_cache) > MUSIC_ROAST_MAX_DEDUP_KEYS:
+        _music_roast_dedup_cache.popitem(last=False)
+
+
+def _build_music_dedup_key(meta: dict) -> str | None:
+    fuid = meta.get("file_unique_id")
+    if isinstance(fuid, str) and fuid.strip():
+        return f"uid:{fuid.strip()}"
+    norm_fn = re.sub(r"\s+", " ", str(meta.get("filename") or "").strip().lower())
+    norm_title = re.sub(r"\s+", " ", str(meta.get("title") or "").strip().lower())
+    norm_artist = re.sub(r"\s+", " ", str(meta.get("artist") or "").strip().lower())
+    dur = int(meta.get("duration") or 0)
+    if norm_title in ("", "без названия") and not norm_fn:
+        return None
+    if norm_title in ("", "без названия") and norm_artist in ("", "неизвестный исполнитель"):
+        return f"meta:{norm_fn}||{dur}"
+    return f"meta:{norm_fn}|{norm_artist}|{norm_title}|{dur}"
+
+
+def _is_music_dedup_hit(
+    dedup_key: str | None,
+    board_id: str,
+    media_group_id: str | None,
+    file_id: str | None,
+    now_ts: float,
+) -> bool:
+    if not dedup_key:
+        return False
+    if dedup_key in _music_roast_in_flight_dedup and dedup_key.startswith("uid:"):
+        return True
+    prev = _music_roast_dedup_cache.get(dedup_key)
+    if not prev:
+        return False
+    prev_ts, prev_board, prev_mg, prev_fid = prev
+    if (now_ts - prev_ts) >= MUSIC_ROAST_DEDUP_WINDOW_SEC:
+        return False
+    if dedup_key.startswith("uid:"):
+        return True
+    if prev_board != board_id:
+        return True
+    if prev_mg is None and media_group_id is None and file_id and prev_fid == file_id:
+        return True
+    return False
+
+
+def _record_music_dedup(
+    dedup_key: str | None,
+    board_id: str,
+    media_group_id: str | None,
+    file_id: str | None,
+    now_ts: float,
+) -> None:
+    if not dedup_key:
+        return
+    _music_roast_dedup_cache[dedup_key] = (now_ts, board_id, media_group_id, file_id)
+    _music_roast_dedup_cache.move_to_end(dedup_key)
+    while len(_music_roast_dedup_cache) > MUSIC_ROAST_MAX_DEDUP_KEYS:
+        _music_roast_dedup_cache.popitem(last=False)
+
+
 async def handle_music_roast_batch(
     bot,
     messages: list[Message],
@@ -2677,7 +2924,11 @@ async def handle_music_roast_batch(
     if not messages or not bot or not MUSIC_ROASTS_ENABLED:
         return
 
-    # Фильтрация валидных музыкальных сообщений (+ защита от >10 мин, селфхарма и параллельных дублей)
+    # Фильтрация валидных музыкальных сообщений (+ защита от >10 мин, селфхарма, кросс-борд дублей 120с)
+    safe_board_id = (board_id or "b").strip("/") or "b"
+    is_en_board = (safe_board_id == "int")
+    _dedup_now = time.monotonic()
+    _prune_music_roast_dedup(_dedup_now)
     candidates: list[tuple[Message, dict]] = []
     for msg in messages:
         if getattr(getattr(msg, 'from_user', None), 'is_bot', None) is True:
@@ -2687,7 +2938,19 @@ async def handle_music_roast_batch(
         raw_caption = getattr(msg, 'caption', '')
         caption_raw = raw_caption if isinstance(raw_caption, str) else ''
         caption_low = caption_raw.lower()
-        if any(marker in caption_low for marker in ('разъёб от киберчеда', 'разъеб от киберчеда', 'киберчед', 'вердикт /b/', 'шкала говноедства')):
+        if any(
+            marker in caption_low
+            for marker in (
+                'разъёб от киберчеда',
+                'разъеб от киберчеда',
+                'киберчед',
+                'вердикт /b/',
+                'вердикт /',
+                'verdict /',
+                'шкала говноедства',
+                'taste disaster scale',
+            )
+        ):
             continue
         is_audio = bool(getattr(msg, 'audio', None))
         is_music_doc = bool(getattr(msg, 'document', None) and is_music_document(msg.document))
@@ -2711,6 +2974,14 @@ async def handle_music_roast_batch(
         if isinstance(fid, str) and fid and fid in _ROAST_IN_FLIGHT:
             logger.info(f"⏭️ [Music Roast] Трек file_id={fid} уже обрабатывается параллельно — пропуск")
             continue
+        raw_msg_mg = getattr(msg, 'media_group_id', None)
+        msg_mg = raw_msg_mg if isinstance(raw_msg_mg, str) and raw_msg_mg else None
+        dkey = _build_music_dedup_key(meta)
+        if _is_music_dedup_hit(dkey, safe_board_id, msg_mg, fid if isinstance(fid, str) else None, _dedup_now):
+            logger.info(f"⏭️ [Music Roast] Дубль трека ({dkey}) в окне {int(MUSIC_ROAST_DEDUP_WINDOW_SEC)}с — пропуск")
+            continue
+        meta["_dedup_key"] = dkey
+        meta["_mg_id"] = msg_mg
         candidates.append((msg, meta))
 
     if not candidates:
@@ -2754,7 +3025,8 @@ async def handle_music_roast_batch(
             and len(_music_roast_user_times[sender_id]) < MUSIC_ROAST_RATE_LIMIT * MUSIC_ROAST_MAX_ALBUM_CHUNKS
         )
         if len(_music_roast_user_times[sender_id]) >= MUSIC_ROAST_RATE_LIMIT and not is_repeat_chunk:
-            stub_text = pick_non_repeating_fallback(MUSIC_ROAST_FLOOD_RESPONSES, get_recent_persona_outputs(board_id))
+            _flood_pool = MUSIC_ROAST_FLOOD_RESPONSES_EN if is_en_board else MUSIC_ROAST_FLOOD_RESPONSES
+            stub_text = pick_non_repeating_fallback(_flood_pool, get_recent_persona_outputs(board_id))
             record_recent_persona_output(board_id, stub_text)
             # Язвительный отлуп строго в ЛС юзеру (chat_id=sender_id)
             try:
@@ -2771,7 +3043,9 @@ async def handle_music_roast_batch(
 
             try:
                 from common.tts_engine import synthesize_cyberchad_voice_with_meta
-                stub_voice_res = await synthesize_cyberchad_voice_with_meta(stub_text, allow_female_fallback=False)
+                stub_voice_res = await synthesize_cyberchad_voice_with_meta(
+                    stub_text, allow_female_fallback=False, persona_id="cyberchad"
+                )
                 stub_voice_bytes = stub_voice_res[0] if isinstance(stub_voice_res, tuple) else stub_voice_res
                 if stub_voice_bytes:
                     _flood_caption = pick_voice_caption("cyberchad", mode="music")
@@ -2794,11 +3068,16 @@ async def handle_music_roast_batch(
             _music_roast_mg_chunks[media_group_id] = prev_mg_chunks + 1
 
     acquired_fids: list[str] = []
+    acquired_dedup_keys: list[str] = []
     for _, meta in candidates:
         fid = meta.get("file_id")
         if isinstance(fid, str) and fid and fid not in _ROAST_IN_FLIGHT:
             _ROAST_IN_FLIGHT.add(fid)
             acquired_fids.append(fid)
+        dkey = meta.get("_dedup_key")
+        if isinstance(dkey, str) and dkey.startswith("uid:") and dkey not in _music_roast_in_flight_dedup:
+            _music_roast_in_flight_dedup.add(dkey)
+            acquired_dedup_keys.append(dkey)
 
     try:
         # 1. Параллельное скачивание и валидация аудиофайлов пачки
@@ -2883,7 +3162,9 @@ async def handle_music_roast_batch(
                 parts.append({"inlineData": {"mimeType": m_type, "data": b64}})
             else:
                 parts.append({"text": f"[Аудиофайл трека недоступен: {note or 'ошибка скачивания'}; суди по названию/метаданным]"})
-            prompt_text = build_single_music_roast_prompt(meta["artist"], meta["title"], meta["dur_str"], meta["filename"], preset)
+            prompt_text = build_single_music_roast_prompt(
+                meta["artist"], meta["title"], meta["dur_str"], meta["filename"], preset, board_id=safe_board_id
+            )
             parts.append({"text": prompt_text})
         else:
             for i, (meta, abytes, note) in enumerate(downloaded_items, 1):
@@ -2896,12 +3177,13 @@ async def handle_music_roast_batch(
                     parts.append({"inlineData": {"mimeType": m_type, "data": b64}})
                 else:
                     parts.append({"text": f"[Аудиофайл трека #{i} недоступен: {note or 'ошибка скачивания'}; суди по названию/метаданным]"})
-            prompt_text = build_batch_music_roast_prompt(tracks_meta_list, preset)
+            prompt_text = build_batch_music_roast_prompt(tracks_meta_list, preset, board_id=safe_board_id)
             parts.append({"text": prompt_text})
 
+        active_music_sys_prompt = MUSIC_ROAST_SYSTEM_PROMPT_EN if is_en_board else MUSIC_ROAST_SYSTEM_PROMPT
         gemini_payload = {
             "contents": [{"parts": parts}],
-            "systemInstruction": {"parts": [{"text": MUSIC_ROAST_SYSTEM_PROMPT}]},
+            "systemInstruction": {"parts": [{"text": active_music_sys_prompt}]},
             "generationConfig": {"temperature": 0.75},
             "safetySettings": GEMINI_SAFETY_SETTINGS_BLOCK_NONE
         }
@@ -3006,24 +3288,37 @@ async def handle_music_roast_batch(
         batch_overall_rating = ""
         batch_score = 10
 
+        active_single_defaults = DEFAULT_MUSIC_ROASTS_EN if is_en_board else DEFAULT_MUSIC_ROASTS
+        active_batch_defaults = DEFAULT_BATCH_MUSIC_ROASTS_EN if is_en_board else DEFAULT_BATCH_MUSIC_ROASTS
+        active_track_fallbacks = _BATCH_TRACK_SAFE_FALLBACKS_EN if is_en_board else _BATCH_TRACK_SAFE_FALLBACKS
+        default_rating_str = "9/10 💩 (certified ear torture)" if is_en_board else "9/10 💩 (ушной понос и кал)"
+
         if count == 1:
             meta, _, note = downloaded_items[0]
             if raw_music_res:
                 single_roast_text, single_rating = parse_music_roast_response(raw_music_res)
             if not single_roast_text:
                 try:
-                    note_ctx = f"\nПримечание: «{note}»" if note else ""
-                    track_ctx = f"Исполнитель: «{meta['artist']}»\nНазвание трека: «{meta['title']}»\nДлительность: {meta['dur_str']}{note_ctx}"
-                    user_msg = (
-                        f"Отрецензируй и сокруши личность слушателя трека (подача: {preset['title']}):\n\n{track_ctx}\n\n"
-                        f"ВНИМАНИЕ: Сам аудиофайл не был загружен (только метаданные). Оценивай трек по известному стилю исполнителя, названию и общему культурному контексту, НЕ выдумывая вымышленные секундные эффекты."
-                    )
-                    raw_ai_fallback = await summarize_text_with_hf(MUSIC_ROAST_SYSTEM_PROMPT, user_msg, model_preference="persona")
+                    note_ctx = f"\nNote: \"{note}\"" if (is_en_board and note) else (f"\nПримечание: «{note}»" if note else "")
+                    if is_en_board:
+                        user_msg = (
+                            f"Roast this track and the listener's taste strictly in English:\n\n"
+                            f"Artist: \"{meta['artist']}\"\nTitle: \"{meta['title']}\"\nDuration: {meta['dur_str']}{note_ctx}\n\n"
+                            "Audio unavailable — judge from artist/title context without inventing fake audio details. "
+                            "Reply in 2 lines: VERDICT: ... and RATING: X/10 💩 (...)."
+                        )
+                    else:
+                        track_ctx = f"Исполнитель: «{meta['artist']}»\nНазвание трека: «{meta['title']}»\nДлительность: {meta['dur_str']}{note_ctx}"
+                        user_msg = (
+                            f"Отрецензируй и сокруши личность слушателя трека (подача: {preset['title']}):\n\n{track_ctx}\n\n"
+                            f"ВНИМАНИЕ: Сам аудиофайл не был загружен (только метаданные). Оценивай трек по известному стилю исполнителя, названию и общему культурному контексту, НЕ выдумывая вымышленные секундные эффекты."
+                        )
+                    raw_ai_fallback = await summarize_text_with_hf(active_music_sys_prompt, user_msg, model_preference="persona")
                     if raw_ai_fallback and len(raw_ai_fallback.strip()) > 5:
                         single_roast_text, single_rating = parse_music_roast_response(raw_ai_fallback)
                 except Exception as fb_err:
                     logger.warning(f"⚠️ [Music Roast Fallback] Ошибка HF fallback: {fb_err}")
-            single_fb_pool = [t for t, _ in DEFAULT_MUSIC_ROASTS]
+            single_fb_pool = [t for t, _ in active_single_defaults]
             cleaned_roast, r_status = sanitize_persona_output(
                 single_roast_text,
                 fallback_pool=single_fb_pool,
@@ -3033,7 +3328,7 @@ async def handle_music_roast_batch(
             )
             if r_status != "ok" or not cleaned_roast:
                 logger.warning(f"⚠️ [Music Roast] Вывод заменён на дефолтный вердикт (status={r_status}).")
-                fb_text, fb_r = _pick_music_fallback(DEFAULT_MUSIC_ROASTS, board_id)
+                fb_text, fb_r = _pick_music_fallback(active_single_defaults, board_id)
                 single_roast_text = fb_text
                 single_rating = fb_r
             else:
@@ -3045,9 +3340,9 @@ async def handle_music_roast_batch(
                     strip_slang=True,
                     check_safety=True,
                 )
-                single_rating = cleaned_rating if rating_status == "ok" and cleaned_rating else "9/10 💩 (ушной понос и кал)"
+                single_rating = cleaned_rating if rating_status == "ok" and cleaned_rating else default_rating_str
             else:
-                single_rating = "9/10 💩 (ушной понос и кал)"
+                single_rating = default_rating_str
             record_recent_persona_output(board_id, single_roast_text)
         else:
             if raw_music_res:
@@ -3056,16 +3351,22 @@ async def handle_music_roast_batch(
                 try:
                     lines = [f"{i}. «{t['artist']} — {t['title']}» ({t['dur_str']})" for i, t in enumerate(tracks_meta_list, 1)]
                     batch_ctx = "\n".join(lines)
-                    user_msg = (
-                        f"Отрецензируй и сокруши личность слушателя за следующую подборку из {count} треков (подача: {preset['title']}):\n\n{batch_ctx}\n\n"
-                        f"ВНИМАНИЕ: Оценивай треки по известным стилям исполнителей и названиям, НЕ выдумывая вымышленные звуковые эффекты."
-                    )
-                    raw_ai_fallback = await summarize_text_with_hf(MUSIC_ROAST_SYSTEM_PROMPT, user_msg, model_preference="persona")
+                    if is_en_board:
+                        user_msg = (
+                            f"Roast this batch of {count} tracks strictly in English:\n\n{batch_ctx}\n\n"
+                            "Audio unavailable — judge from artist/title context only."
+                        )
+                    else:
+                        user_msg = (
+                            f"Отрецензируй и сокруши личность слушателя за следующую подборку из {count} треков (подача: {preset['title']}):\n\n{batch_ctx}\n\n"
+                            f"ВНИМАНИЕ: Оценивай треки по известным стилям исполнителей и названиям, НЕ выдумывая вымышленные звуковые эффекты."
+                        )
+                    raw_ai_fallback = await summarize_text_with_hf(active_music_sys_prompt, user_msg, model_preference="persona")
                     if raw_ai_fallback and len(raw_ai_fallback.strip()) > 5:
                         batch_reviews, batch_overall_verdict, batch_overall_rating, batch_score = parse_batch_music_roast_response(raw_ai_fallback, count)
                 except Exception as fb_err:
                     logger.warning(f"⚠️ [Music Batch Fallback] Ошибка HF fallback: {fb_err}")
-            batch_fb_pool = [t for t, _ in DEFAULT_BATCH_MUSIC_ROASTS]
+            batch_fb_pool = [t for t, _ in active_batch_defaults]
             cleaned_verdict, v_status = sanitize_persona_output(
                 batch_overall_verdict,
                 fallback_pool=batch_fb_pool,
@@ -3075,24 +3376,24 @@ async def handle_music_roast_batch(
             )
             if v_status != "ok" or not cleaned_verdict:
                 logger.warning(f"⚠️ [Music Batch] Общий вердикт заменён на дефолтный (status={v_status}).")
-                fb_text, fb_r = _pick_music_fallback(DEFAULT_BATCH_MUSIC_ROASTS, board_id)
+                fb_text, fb_r = _pick_music_fallback(active_batch_defaults, board_id)
                 batch_overall_verdict = fb_text
                 batch_overall_rating = fb_r
                 score_m = re.search(r'(\d{1,2})\s*/\s*10', fb_r)
                 batch_score = int(score_m.group(1)) if score_m else 9
                 if not batch_reviews:
-                    batch_reviews = [{"index": i, "text": random.choice(_BATCH_TRACK_SAFE_FALLBACKS), "score": batch_score} for i in range(1, count + 1)]
+                    batch_reviews = [{"index": i, "text": random.choice(active_track_fallbacks), "score": batch_score} for i in range(1, count + 1)]
             else:
                 batch_overall_verdict = cleaned_verdict
             for tr in batch_reviews:
                 tr_text, tr_status = sanitize_persona_output(
                     tr.get("text", ""),
-                    fallback_pool=_BATCH_TRACK_SAFE_FALLBACKS,
+                    fallback_pool=active_track_fallbacks,
                     recent_outputs=get_recent_persona_outputs(board_id),
                     strip_slang=True,
                     check_safety=True,
                 )
-                tr["text"] = tr_text if tr_text else random.choice(_BATCH_TRACK_SAFE_FALLBACKS)
+                tr["text"] = tr_text if tr_text else random.choice(active_track_fallbacks)
             if batch_overall_rating:
                 cleaned_br, br_status = sanitize_persona_output(
                     batch_overall_rating,
@@ -3100,38 +3401,71 @@ async def handle_music_roast_batch(
                     strip_slang=True,
                     check_safety=True,
                 )
-                batch_overall_rating = cleaned_br if br_status == "ok" and cleaned_br else f"{batch_score}/10 💩 (ушной понос и кал)"
+                _br_fallback = f"{batch_score}/10 💩 (certified ear torture)" if is_en_board else f"{batch_score}/10 💩 (ушной понос и кал)"
+                batch_overall_rating = cleaned_br if br_status == "ok" and cleaned_br else _br_fallback
             record_recent_persona_output(board_id, batch_overall_verdict)
 
-        # 6. Форматирование итогового сообщения в HTML
+        # 6. Форматирование итогового сообщения в HTML (динамическая борда + EN для /int/)
         if count == 1:
             meta = tracks_meta_list[0]
             rating_display = format_music_rating_display(single_rating)
-            formatted_response = (
-                f"🎵 <b>Трек:</b> {escape_html(meta['artist'])} — {escape_html(meta['title'])} (<i>{meta['dur_str']}</i>)\n\n"
-                f"🔥 <b>Вердикт /b/:</b>\n"
-                f"{escape_html(single_roast_text)}\n\n"
-                f"💩 <b>Шкала говноедства:</b> {escape_html(rating_display)}"
-            )
-            voice_summary = f"{single_roast_text} Оценка: {rating_display}"
+            if is_en_board:
+                formatted_response = (
+                    f"🎵 <b>Track:</b> {escape_html(meta['artist'])} — {escape_html(meta['title'])} (<i>{meta['dur_str']}</i>)\n\n"
+                    f"🔥 <b>Verdict /{safe_board_id}/:</b>\n"
+                    f"{escape_html(single_roast_text)}\n\n"
+                    f"💩 <b>Taste Disaster Scale:</b> {escape_html(rating_display)}"
+                )
+                voice_summary = f"{single_roast_text} Rating: {rating_display}"
+            else:
+                formatted_response = (
+                    f"🎵 <b>Трек:</b> {escape_html(meta['artist'])} — {escape_html(meta['title'])} (<i>{meta['dur_str']}</i>)\n\n"
+                    f"🔥 <b>Вердикт /{safe_board_id}/:</b>\n"
+                    f"{escape_html(single_roast_text)}\n\n"
+                    f"💩 <b>Шкала говноедства:</b> {escape_html(rating_display)}"
+                )
+                voice_summary = f"{single_roast_text} Оценка: {rating_display}"
         else:
             tracks_lines = []
             for tr in batch_reviews:
                 idx = tr.get("index", 1)
-                t_meta = tracks_meta_list[idx - 1] if 0 <= idx - 1 < len(tracks_meta_list) else {"artist": "Неизвестный", "title": f"Трек #{idx}"}
+                _default_t = {"artist": "Unknown", "title": f"Track #{idx}"} if is_en_board else {"artist": "Неизвестный", "title": f"Трек #{idx}"}
+                t_meta = tracks_meta_list[idx - 1] if 0 <= idx - 1 < len(tracks_meta_list) else _default_t
                 t_text = (tr.get("text") or "").strip()
                 t_score = tr.get("score", 0)
-                tracks_lines.append(f"{idx}. <b>{escape_html(t_meta['artist'])} — {escape_html(t_meta['title'])}</b>: {escape_html(t_text)} [Оценка: {t_score}/10]")
+                _score_lbl = "Rating" if is_en_board else "Оценка"
+                tracks_lines.append(f"{idx}. <b>{escape_html(t_meta['artist'])} — {escape_html(t_meta['title'])}</b>: {escape_html(t_text)} [{_score_lbl}: {t_score}/10]")
             tracks_formatted_block = "\n".join(tracks_lines)
             rating_display = format_music_rating_display(batch_overall_rating)
-            formatted_response = (
-                f"🎵 <b>Разбор пачки треков ({count} шт.):</b>\n\n"
-                f"{tracks_formatted_block}\n\n"
-                f"🔥 <b>Общий вердикт /b/:</b>\n"
-                f"{escape_html(batch_overall_verdict)}\n\n"
-                f"💩 <b>Шкала говноедства:</b> {escape_html(rating_display)}"
+            if is_en_board:
+                formatted_response = (
+                    f"🎵 <b>Track Batch Roast ({count}):</b>\n\n"
+                    f"{tracks_formatted_block}\n\n"
+                    f"🔥 <b>Overall Verdict /{safe_board_id}/:</b>\n"
+                    f"{escape_html(batch_overall_verdict)}\n\n"
+                    f"💩 <b>Taste Disaster Scale:</b> {escape_html(rating_display)}"
+                )
+                voice_summary = f"{batch_overall_verdict} Final score: {batch_score} out of ten."
+            else:
+                formatted_response = (
+                    f"🎵 <b>Разбор пачки треков ({count} шт.):</b>\n\n"
+                    f"{tracks_formatted_block}\n\n"
+                    f"🔥 <b>Общий вердикт /{safe_board_id}/:</b>\n"
+                    f"{escape_html(batch_overall_verdict)}\n\n"
+                    f"💩 <b>Шкала говноедства:</b> {escape_html(rating_display)}"
+                )
+                voice_summary = f"{batch_overall_verdict} Итоговая шкала говноедства: {batch_score} из десяти."
+
+        # Фиксируем треки в 120с кросс-борд дедуп-кэше
+        _commit_dedup_ts = time.monotonic()
+        for _dm in tracks_meta_list:
+            _record_music_dedup(
+                _dm.get("_dedup_key"),
+                safe_board_id,
+                _dm.get("_mg_id"),
+                _dm.get("file_id") if isinstance(_dm.get("file_id"), str) else None,
+                _commit_dedup_ts,
             )
-            voice_summary = f"{batch_overall_verdict} Итоговая шкала говноедства: {batch_score} из десяти."
 
         # 7. Сохранение в базу данных (для аналитики и ТОПа говноедов)
         author_id = sender_id
@@ -3172,6 +3506,12 @@ async def handle_music_roast_batch(
                         author_id,
                         _music_mem_snippet[:160],
                         persona_id="cyberchad",
+                    )
+                if author_id > 0:
+                    record_used_persona_facts(
+                        board_id,
+                        author_id,
+                        output_text=single_roast_text if count == 1 else batch_overall_verdict,
                     )
             except Exception as _mm_err:
                 logger.debug(f"[Music Roast Batch] PersonaMemory save skipped: {_mm_err}")
@@ -3245,6 +3585,7 @@ async def handle_music_roast_batch(
                 preset=pick_voice_preset_for_persona("cyberchad"),
                 timeout=65.0,
                 allow_female_fallback=False,
+                persona_id="cyberchad",
             )
             if isinstance(voice_res, tuple):
                 voice_bytes, _ = voice_res
@@ -3326,6 +3667,8 @@ async def handle_music_roast_batch(
     finally:
         for fid in acquired_fids:
             _ROAST_IN_FLIGHT.discard(fid)
+        for dkey in acquired_dedup_keys:
+            _music_roast_in_flight_dedup.discard(dkey)
 
 
 async def handle_music_roast(bot, message: Message, board_id: str = 'b', stream: str = 'ru', post_num: int | None = None):
@@ -4302,6 +4645,7 @@ async def build_cyberchad_context(
     mood_flavor: str | dict | None = None,
     include_mood: bool = True,
     target_mode: str | None = None,
+    persona_id: str | None = None,
 ) -> str:
     """
     Строит богатый многомерный контекст для Киберчеда в бесконечном чате доски по блокам 1-6:
@@ -4855,9 +5199,11 @@ async def build_cyberchad_context(
         "доширок",
     )
 
-    def _is_valid_chad_post(c_val: dict) -> bool:
+    def _is_valid_chad_post(c_val: dict, *, filter_pid: str | None = None) -> bool:
         if not isinstance(c_val, dict):
             return False
+        if filter_pid and filter_pid != "cyberchad":
+            return c_val.get("persona_id") == filter_pid
         _cap = str(c_val.get('caption') or '')
         return bool(
             c_val.get('persona_id')
@@ -4914,6 +5260,7 @@ async def build_cyberchad_context(
         return clean_t
 
     block5 = ""
+    _filter_persona_id = persona_id if (persona_id and persona_id != "cyberchad") else None
     if limit_chad > 0:
         chad_past_posts = []
         seen_texts = set()
@@ -4923,7 +5270,7 @@ async def build_cyberchad_context(
                 if pdata.get('board_id') and pdata.get('board_id') != board_id:
                     continue
                 c = _coerce_content_dict(pdata.get('content'))
-                if not _is_valid_chad_post(c):
+                if not _is_valid_chad_post(c, filter_pid=_filter_persona_id):
                     continue
 
                 txt = pdata.get('text_content') or ''
@@ -4943,12 +5290,25 @@ async def build_cyberchad_context(
         if not in_test_env and len(chad_past_posts) < limit_chad:
             try:
                 db = await get_pool()
-                async with db.execute(
-                    "SELECT post_num, text_content, content FROM Posts "
-                    "WHERE board_id = ? AND (author_id = 0 OR content LIKE '%is_cyberchad%' OR content LIKE '%is_ai_roast%' OR content LIKE '%persona_id%' OR content LIKE '%is_anchor%') "
-                    "ORDER BY post_num DESC LIMIT 120",
-                    (board_id,),
-                ) as cursor:
+                if _filter_persona_id:
+                    _sql = (
+                        "SELECT post_num, text_content, content FROM Posts "
+                        "WHERE board_id = ? AND (content LIKE ? OR content LIKE ?) "
+                        "ORDER BY post_num DESC LIMIT 120"
+                    )
+                    _sql_params: tuple[Any, ...] = (
+                        board_id,
+                        f'%"persona_id": "{_filter_persona_id}"%',
+                        f'%"persona_id":"{_filter_persona_id}"%',
+                    )
+                else:
+                    _sql = (
+                        "SELECT post_num, text_content, content FROM Posts "
+                        "WHERE board_id = ? AND (author_id = 0 OR content LIKE '%is_cyberchad%' OR content LIKE '%is_ai_roast%' OR content LIKE '%persona_id%' OR content LIKE '%is_anchor%') "
+                        "ORDER BY post_num DESC LIMIT 120"
+                    )
+                    _sql_params = (board_id,)
+                async with db.execute(_sql, _sql_params) as cursor:
                     rows = await cursor.fetchall()
                     db_posts_map = {}
                     for row in rows:
@@ -4959,7 +5319,7 @@ async def build_cyberchad_context(
                     for pnum_db, (txt_db, c_dict) in db_posts_map.items():
                         if any(p[0] == pnum_db for p in chad_past_posts):
                             continue
-                        if not _is_valid_chad_post(c_dict):
+                        if not _is_valid_chad_post(c_dict, filter_pid=_filter_persona_id):
                             continue
 
                         clean_t = _extract_pure_roast_text(pnum_db, c_dict, txt_db, db_posts_map)
@@ -4977,13 +5337,19 @@ async def build_cyberchad_context(
             except Exception as e:
                 logger.debug(f"[CyberchadContext] Error fetching past chad posts: {e}")
 
+        recent_board_outputs = get_recent_persona_outputs(board_id)
         if chad_past_posts:
-            if not get_recent_persona_outputs(board_id):
+            if not _filter_persona_id and not recent_board_outputs:
                 seed_recent_persona_outputs(board_id, [t for _, t in reversed(chad_past_posts)])
+                recent_board_outputs = get_recent_persona_outputs(board_id)
             cp_lines = [f"• #{cp[0]}: {cp[1][:800]}" for cp in chad_past_posts[:limit_chad]]
-            blocked_openings = _extract_blocked_openings(chad_past_posts, max_items=min(limit_chad, 6))
+            blocked_openings = _extract_blocked_openings(
+                chad_past_posts,
+                max_items=min(limit_chad, 6),
+                extra_recent=recent_board_outputs,
+            )
             openings_line = (
-                "ЗАПРЕЩЁННЫЕ ЗАЧИНЫ ИЗ ТВОИХ ПОСЛЕДНИХ ПОСТОВ (начни иначе, НЕ повторяй первые слова!): "
+                "ЗАПРЕЩЁННЫЕ ЗАЧИНЫ ИЗ ТВОИХ ПОСЛЕДНИХ ПОСТОВ (начни иначе, НЕ повторяй первые слова — стартуй сразу с сути или детали поста!): "
                 + ", ".join(f"«{op}»" for op in blocked_openings)
                 + "\n"
                 if blocked_openings
@@ -4997,6 +5363,15 @@ async def build_cyberchad_context(
                 f"{openings_line}"
                 + "\n".join(cp_lines) + "\n\n"
             )
+        elif recent_board_outputs:
+            blocked_openings = _extract_blocked_openings([], max_items=6, extra_recent=recent_board_outputs)
+            if blocked_openings:
+                block5 = (
+                    "=== [БЛОК 5: ЗАПРЕЩЁННЫЕ ЗАЧИНЫ (ДЛЯ РАЗНООБРАЗИЯ)] ===\n"
+                    "ЗАПРЕЩЁННЫЕ ЗАЧИНЫ ИЗ НЕДАВНИХ ПОСТОВ ДОСКИ (НЕ начинай с этих первых слов — держи свой уникальный голос и стартуй с сути!): "
+                    + ", ".join(f"«{op}»" for op in blocked_openings)
+                    + "\n\n"
+                )
 
     lore_block = ""
     try:
@@ -5024,7 +5399,7 @@ async def build_cyberchad_context(
     if author_id and author_id > 0:
         try:
             _mem = await load_user_persona_memory(board_id, author_id)
-            memory_block = format_persona_memory_block(_mem)
+            memory_block = format_persona_memory_block(_mem, mark_injected=True)
         except Exception as _mem_err:
             logger.debug(f"[CyberchadContext] PersonaMemory load skipped: {_mem_err}")
 
@@ -5039,7 +5414,7 @@ async def build_cyberchad_context(
     ):
         try:
             target_mem = await load_user_persona_memory(board_id, p_aid)
-            _raw_target_mem_block = format_persona_memory_block(target_mem)
+            _raw_target_mem_block = format_persona_memory_block(target_mem, mark_injected=True)
             if _raw_target_mem_block:
                 target_memory_block = _raw_target_mem_block.replace(
                     "=== [ПАМЯТЬ О СОБЕСЕДНИКЕ] ===",
@@ -5049,7 +5424,13 @@ async def build_cyberchad_context(
         except Exception as _tmem_err:
             logger.debug(f"[CyberchadContext] Target PersonaMemory load skipped: {_tmem_err}")
 
-    return f"{block_mood}{lore_block}{block1}{block2}{block3}{block4}{memory_block}{target_memory_block}{block5}".strip()
+    voice_anchor_block = ""
+    if _filter_persona_id:
+        _va = get_persona_voice_anchor(_filter_persona_id)
+        if _va:
+            voice_anchor_block = f"=== [ЯКОРЬ ГОЛОСА: {_filter_persona_id.upper()}] ===\n{_va}\n\n"
+
+    return f"{block_mood}{voice_anchor_block}{lore_block}{block1}{block2}{block3}{block4}{memory_block}{target_memory_block}{block5}".strip()
 
 
 _LAST_REJECT_USER_TS: dict[tuple[str, int], float] = {}
@@ -5459,6 +5840,7 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
                             reject_text,
                             preset=pick_voice_preset_for_persona(_rl_persona),
                             allow_female_fallback=False,
+                            persona_id=_rl_persona,
                         )
                         voice_bytes = voice_res[0] if isinstance(voice_res, tuple) else voice_res
                         if voice_bytes:
@@ -5560,6 +5942,7 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
             limit_chad=6,
             target_text_override=text,
             target_mode=effective_target_mode,
+            persona_id=persona_id,
         )
 
         if has_target_amulet and not has_caller_amulet:
@@ -5677,7 +6060,8 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
                         limit_board=55,
                         limit_author=5,
                         limit_chad=6,
-                        target_text_override=recent_entries[-1][2] if recent_entries else None
+                        target_text_override=recent_entries[-1][2] if recent_entries else None,
+                        persona_id=persona_id,
                     )
 
                     if amulet_owner_in_fight:
@@ -5840,6 +6224,7 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
                 preset=pick_voice_preset_for_persona(_eff_persona_id),
                 timeout=65.0,
                 allow_female_fallback=False,
+                persona_id=_eff_persona_id,
             )
             voice_bytes = voice_res[0] if isinstance(voice_res, tuple) else voice_res
 
@@ -6017,6 +6402,10 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
                             )
                         except Exception as _mem_save_err:
                             logger.debug(f"[Cyberchad Intervention] PersonaMemory save skipped: {_mem_save_err}")
+                        try:
+                            record_used_persona_facts(board_id, _mr_uid, output_text=roast_text)
+                        except Exception as _fc_err:
+                            logger.debug(f"[Cyberchad Intervention] Fact cooldown save skipped: {_fc_err}")
                 if post_num:
                     _persona_processed_posts.add(post_num)
                 if target_post_ref:
@@ -6251,17 +6640,6 @@ async def schedule_persona_reply(bot, board_id: str, target_post_num: int, conte
         try:
             print(f"🤖 [Cyberchad Reply] Requesting Cyberchad reply for post {target_post_num} on {board_id} (is_dialogue={is_dialogue})...")
 
-            # 1. Строим богатый многомерный контекст (55 постов чата + 5 постов юзера)
-            rich_context = await build_cyberchad_context(
-                board_id=board_id,
-                target_post_num=target_post_num,
-                author_id=target_author_id,
-                limit_board=55,
-                limit_author=5,
-                limit_chad=6,
-                target_text_override=context_text
-            )
-
             # Проверяем обереги для target_author_id и родительского поста
             target_has_amulet = await check_user_has_cyberchad_amulet(target_author_id, board_id) if target_author_id else False
 
@@ -6295,6 +6673,18 @@ async def schedule_persona_reply(bot, board_id: str, target_post_num: int, conte
 
             persona_id = _resolve_target_persona_id(context_text, ref_data)
             persona_spec = get_persona_spec(persona_id)
+
+            # 1. Строим богатый многомерный контекст (55 постов чата + 5 постов юзера)
+            rich_context = await build_cyberchad_context(
+                board_id=board_id,
+                target_post_num=target_post_num,
+                author_id=target_author_id,
+                limit_board=55,
+                limit_author=5,
+                limit_chad=6,
+                target_text_override=context_text,
+                persona_id=persona_id,
+            )
 
             is_defense = False
             is_adoration = False
@@ -6443,6 +6833,7 @@ async def schedule_persona_reply(bot, board_id: str, target_post_num: int, conte
                     preset=pick_voice_preset_for_persona(_eff_persona_id),
                     timeout=65.0,
                     allow_female_fallback=False,
+                    persona_id=_eff_persona_id,
                 )
                 if isinstance(voice_res, tuple):
                     voice_bytes = voice_res[0]
@@ -6508,6 +6899,10 @@ async def schedule_persona_reply(bot, board_id: str, target_post_num: int, conte
                         )
                     except Exception as _mem_save_err:
                         logger.debug(f"[Cyberchad Reply] PersonaMemory save skipped: {_mem_save_err}")
+                    try:
+                        record_used_persona_facts(board_id, target_author_id, output_text=reply_text, now=post_ts)
+                    except Exception as _fc_err:
+                        logger.debug(f"[Cyberchad Reply] Fact cooldown save skipped: {_fc_err}")
                 if not is_adoration and not is_defense:
                     record_user_roast(target_author_id, now=post_ts)
                 print(f"✅ [Cyberchad Reply] Пост #{pnum} успешно создан в ответ на #{target_post_num} (voice={valid_voice}).")

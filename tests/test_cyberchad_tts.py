@@ -28,13 +28,22 @@ import common.tts_engine as tts_engine
 @pytest.fixture(autouse=True)
 def reset_tts_state():
     from common.cyberchad_coordinator import clear_coordinator_state
+    import ai_manager
     tts_engine._edge_tts_cooldown_until = 0.0
     clear_tts_cache()
     clear_coordinator_state()
+    if hasattr(ai_manager, "_music_roast_dedup_cache"):
+        ai_manager._music_roast_dedup_cache.clear()
+    if hasattr(ai_manager, "_music_roast_in_flight_dedup"):
+        ai_manager._music_roast_in_flight_dedup.clear()
     yield
     tts_engine._edge_tts_cooldown_until = 0.0
     clear_tts_cache()
     clear_coordinator_state()
+    if hasattr(ai_manager, "_music_roast_dedup_cache"):
+        ai_manager._music_roast_dedup_cache.clear()
+    if hasattr(ai_manager, "_music_roast_in_flight_dedup"):
+        ai_manager._music_roast_in_flight_dedup.clear()
 
 
 class TestCyberchadPresets:
