@@ -20,14 +20,24 @@ def reset_vision_module_state():
     v._LAST_VISION_CALL_TIME.clear()
     v._LAST_VISION_MODEL_CALL.clear()
     v._MODEL_503_COOLDOWN.clear()
+    v._MODEL_TRANSIENT_STREAK.clear()
     v._MODEL_404_COOLDOWN.clear()
+    v.google_pool._cooldown_until.clear()
+    v.google_pool._model_cooldown_until.clear()
+    v.groq_pool._cooldown_until.clear()
+    v.groq_pool._model_cooldown_until.clear()
     yield
     v._GLOBAL_GEMINI_LAST_CALL = 0.0
     v._GLOBAL_GROQ_LAST_CALL = 0.0
     v._LAST_VISION_CALL_TIME.clear()
     v._LAST_VISION_MODEL_CALL.clear()
     v._MODEL_503_COOLDOWN.clear()
+    v._MODEL_TRANSIENT_STREAK.clear()
     v._MODEL_404_COOLDOWN.clear()
+    v.google_pool._cooldown_until.clear()
+    v.google_pool._model_cooldown_until.clear()
+    v.groq_pool._cooldown_until.clear()
+    v.groq_pool._model_cooldown_until.clear()
 
 
 class TestVisionCascade:
@@ -635,6 +645,10 @@ class TestVisionCascade:
         # Second attempt before cooldown expires should be protected by _GLOBAL_API_EXHAUSTED_UNTIL
         now_ts = time.time()
         assert now_ts < tw._GLOBAL_API_EXHAUSTED_UNTIL
+        # Clean up module-level state so later tests in the same pytest process are isolated
+        tw.TEMP_FAILED_FILES.clear()
+        tw._GLOBAL_API_EXHAUSTED_UNTIL = 0.0
+        tw._GLOBAL_API_EXHAUSTED_STREAK = 0
 
     def test_tagging_loop_scope_has_no_unbound_locals(self):
         """Ensure _GLOBAL_API_EXHAUSTED_UNTIL and _GLOBAL_API_EXHAUSTED_STREAK are global in tagging_loop."""
@@ -704,6 +718,153 @@ class TestVisionCascade:
             "gemini-3.1-flash-lite",
             "gemini-3.5-flash-lite",
         ]
+
+    @pytest.mark.asyncio
+    @patch("site_tgach.vision.prepare_image_for_analysis", return_value=(b"fake_jpeg_bytes", None))
+    @patch("site_tgach.vision._call_gemini_native")
+    @patch("site_tgach.vision.google_pool.get_all_active_tokens", return_value=["g1", "g2"])
+    @patch("site_tgach.vision.groq_pool.get_all_active_tokens", return_value=[])
+    async def test_read_timeout_sets_progressive_cooldown_and_skips_hung_model(
+        self, mock_groq_pool, mock_google_pool, mock_gemini_call, mock_prep
+    ):
+        """After 2x ReadTimeout, the hung model enters progressive cooldown so the next call skips it immediately."""
+        import time
+        import httpx
+        import site_tgach.vision as v
+
+        mock_gemini_call.side_effect = [
+            httpx.ReadTimeout(""),
+            httpx.ReadTimeout(""),
+            (json.dumps({"tags": "dog, photo", "description": "Собака."}), "stop"),
+            (json.dumps({"tags": "bird, photo", "description": "Птица."}), "stop"),
+        ]
+
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            res1 = await describe_image("/dummy/1.jpg", source="TAGGER")
+            cd_after_timeout = v._MODEL_503_COOLDOWN.get("gemini-3.1-flash-lite", 0.0)
+            res2 = await describe_image("/dummy/2.jpg", source="TAGGER")
+
+        assert json.loads(res1)["tags"] == "dog, photo"
+        assert json.loads(res2)["tags"] == "bird, photo"
+        assert cd_after_timeout > time.time() + 50.0
+        called_models = [c.kwargs["model_name"] for c in mock_gemini_call.call_args_list]
+        assert called_models == [
+            "gemini-3.1-flash-lite",
+            "gemini-3.1-flash-lite",
+            "gemini-3.5-flash-lite",
+            "gemini-3.5-flash-lite",
+        ]
+
+    @pytest.mark.asyncio
+    @patch("site_tgach.vision.prepare_image_for_analysis", return_value=(b"fake_jpeg_bytes", None))
+    @patch("site_tgach.vision._call_gemini_native")
+    @patch("site_tgach.vision.google_pool.get_all_active_tokens", return_value=["g1"])
+    @patch("site_tgach.vision.groq_pool.get_all_active_tokens", return_value=[])
+    async def test_503_cooldown_escalates_and_resets_on_success(
+        self, mock_groq_pool, mock_google_pool, mock_gemini_call, mock_prep
+    ):
+        """Repeated 503 errors escalate cooldown (60 -> 120 -> 240 -> 300) and reset on success."""
+        import time
+        import site_tgach.vision as v
+
+        cd1 = v._set_model_transient_cooldown("gemini-3.1-flash-lite", base_sec=60.0, max_sec=300.0)
+        cd2 = v._set_model_transient_cooldown("gemini-3.1-flash-lite", base_sec=60.0, max_sec=300.0)
+        cd3 = v._set_model_transient_cooldown("gemini-3.1-flash-lite", base_sec=60.0, max_sec=300.0)
+        cd4 = v._set_model_transient_cooldown("gemini-3.1-flash-lite", base_sec=60.0, max_sec=300.0)
+        assert (cd1, cd2, cd3, cd4) == (60.0, 120.0, 240.0, 300.0)
+
+        # Simulate cooldown expiry within 600s and subsequent success -> clears streak & cooldown
+        v._MODEL_503_COOLDOWN["gemini-3.1-flash-lite"] = time.time() - 1.0
+        mock_gemini_call.return_value = (
+            json.dumps({"tags": "cat, recovered", "description": "Кот."}),
+            "stop",
+        )
+        res = await describe_image("/dummy/ok.jpg", source="TAGGER")
+        assert json.loads(res)["tags"] == "cat, recovered"
+        assert "gemini-3.1-flash-lite" not in v._MODEL_503_COOLDOWN
+        assert "gemini-3.1-flash-lite" not in v._MODEL_TRANSIENT_STREAK
+
+    @pytest.mark.asyncio
+    @patch("site_tgach.vision.detect_high_skin_ratio", return_value=True)
+    @patch("site_tgach.vision.prepare_image_for_analysis", return_value=(b"fake_jpeg_bytes", None))
+    @patch("site_tgach.vision._call_gemini_native")
+    @patch("site_tgach.vision.AsyncOpenAI")
+    @patch("site_tgach.vision.google_pool.get_all_active_tokens", return_value=["test-gemini-key"])
+    @patch("site_tgach.vision.groq_pool")
+    async def test_high_skin_groq_2x429_cools_model_so_next_image_skips_groq(
+        self, mock_groq_pool, mock_google_pool, mock_openai_cls, mock_gemini_call, mock_prep, _mock_skin
+    ):
+        """After 2x429 fast failover on Groq, the next high-skin image immediately routes to Gemini without hitting Groq."""
+        import time
+        import site_tgach.vision as v
+
+        mock_groq_pool.get_all_active_tokens.return_value = [f"groq-key-{i}" for i in range(5)]
+        mock_groq_pool._cooldown_until = {}
+
+        mock_client = AsyncMock()
+        mock_client.chat.completions.create.side_effect = Exception("429 Too Many Requests")
+        mock_openai_cls.return_value = mock_client
+
+        mock_gemini_call.return_value = (
+            json.dumps({"tags": "1girl, swimsuit", "description": "Фото."}),
+            "stop",
+        )
+
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            await describe_image("/dummy/hs1.jpg", source="TAGGER")
+            assert v._MODEL_503_COOLDOWN.get("qwen/qwen3.8-27b", 0.0) > time.time() + 50.0
+            await describe_image("/dummy/hs2.jpg", source="TAGGER")
+
+        # Only 2 Groq attempts across BOTH images (0 wasted 429s on the 2nd image!)
+        assert mock_client.chat.completions.create.call_count == 2
+        assert mock_gemini_call.call_count == 2
+
+    @pytest.mark.asyncio
+    @patch("site_tgach.vision.prepare_image_for_analysis", return_value=(b"fake_jpeg_bytes", None))
+    @patch("site_tgach.vision._call_gemini_native")
+    @patch("site_tgach.vision.AsyncOpenAI")
+    @patch("site_tgach.vision.google_pool.get_all_active_tokens", return_value=["g1"])
+    @patch("site_tgach.vision.groq_pool.get_all_active_tokens", return_value=["q1"])
+    async def test_provider_halt_skips_instead_of_sleeping_20s_tail(
+        self, mock_groq_pool, mock_google_pool, mock_openai_cls, mock_gemini_call, mock_prep
+    ):
+        """A Gemini cooldown with 20s left must skip straight to Groq instead of sleeping 20s."""
+        import time
+        import site_tgach.vision as v
+
+        v._GLOBAL_GEMINI_LAST_CALL = time.time() + 20.0
+        mock_client = AsyncMock()
+        choice = MagicMock(finish_reason="stop")
+        choice.message.content = json.dumps({"tags": "fast, ok", "description": "Ок."})
+        mock_client.chat.completions.create.return_value = MagicMock(choices=[choice])
+        mock_openai_cls.return_value = mock_client
+
+        with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+            res = await describe_image("/dummy/tail.jpg", source="SITE")
+
+        assert json.loads(res)["tags"] == "fast, ok"
+        assert mock_gemini_call.call_count == 0
+        mock_sleep.assert_not_called()
+
+    @pytest.mark.asyncio
+    @patch("site_tgach.vision.prepare_image_for_analysis", return_value=(b"fake_jpeg_bytes", None))
+    @patch("site_tgach.vision.AsyncOpenAI")
+    @patch("site_tgach.vision.google_pool.get_all_active_tokens", return_value=[])
+    @patch("site_tgach.vision.groq_pool")
+    async def test_transient_5xx_regex_ignores_arbitrary_5000_substring(
+        self, mock_groq_pool, mock_google_pool, mock_openai_cls, mock_prep
+    ):
+        """Errors containing '5000' or '5032' must NOT trigger 503/500 model cooldown."""
+        import site_tgach.vision as v
+
+        mock_groq_pool.get_all_active_tokens.return_value = ["q1"]
+        mock_groq_pool._cooldown_until = {}
+        mock_client = AsyncMock()
+        mock_client.chat.completions.create.side_effect = Exception("payload exceeded 5000 bytes limit")
+        mock_openai_cls.return_value = mock_client
+
+        await describe_image("/dummy/sub.jpg", source="TAGGER")
+        assert "qwen/qwen3.8-27b" not in v._MODEL_503_COOLDOWN
 
 
 

@@ -2845,6 +2845,46 @@ DEFAULT_BATCH_MUSIC_WAIFU_REVIEWS_EN = [
 ]
 
 
+def _balance_rating_parens(text: str) -> str:
+    """Closes unmatched opening parentheses in a music rating without leaving dangling punctuation."""
+    s = (text or "").strip()
+    if not s:
+        return ""
+    open_cnt = s.count("(")
+    close_cnt = s.count(")")
+    if open_cnt <= close_cnt:
+        return s
+    # Strip trailing incomplete separator chars before closing
+    s = re.sub(r"[,;:\-–—\s]+$", "", s).rstrip()
+    # If the unmatched '(' ended up empty after trimming, drop it cleanly
+    while s.count("(") > s.count(")") and s.endswith("("):
+        s = re.sub(r"[,;:\-–—\s]+$", "", s[:-1]).rstrip()
+    missing = s.count("(") - s.count(")")
+    if missing > 0:
+        s = f"{s}{')' * missing}"
+    return s.strip()
+
+
+def _truncate_rating_text(text: str | None, max_len: int = 200) -> str:
+    """Trims music rating text on a word boundary within max_len while keeping parentheses balanced."""
+    s = _balance_rating_parens(str(text or "").strip())
+    if len(s) <= max_len:
+        return s
+    # Reserve room for closing parens if cutting inside a parenthetical clause
+    budget = max(1, max_len - 1)
+    cut = s[:budget]
+    last_space = cut.rfind(" ")
+    if last_space >= max(1, int(budget * 0.5)):
+        cut = cut[:last_space]
+    cut = re.sub(r"[,;:\-–—\s]+$", "", cut).rstrip()
+    balanced = _balance_rating_parens(cut)
+    if len(balanced) <= max_len:
+        return balanced
+    extra = len(balanced) - max_len
+    trimmed = re.sub(r"[,;:\-–—\s]+$", "", cut[: max(0, len(cut) - extra)]).rstrip()
+    return _balance_rating_parens(trimmed)[:max_len]
+
+
 def format_music_style_rating(rating: str | None, *, style: str = "roast") -> str:
     """Formats rating string matching the review style ('roast' poop-scale vs positive 'critic'/'waifu' 0-10)."""
     if style == "roast":
@@ -2859,6 +2899,7 @@ def format_music_style_rating(rating: str | None, *, style: str = "roast") -> st
     r = re.sub(rf'{emoji}(?:\s*{emoji})+', emoji, r).strip()
     r = re.sub(r'(\))\s*(?:/?\s*\d*\s*/?\s*10\s*' + emoji + r'?|' + emoji + r')+\s*$', r'\1', r).strip()
     r = re.sub(r'\s*(?:/?\s*\d*\s*/?\s*10\s*' + emoji + r'?|' + emoji + r')+\s*\)$', ')', r).strip()
+    r = _balance_rating_parens(r)
     if not r:
         return default_txt
     if emoji not in r:
@@ -2866,7 +2907,7 @@ def format_music_style_rating(rating: str | None, *, style: str = "roast") -> st
             r = re.sub(r'(\b\d{1,2}\s*/\s*10\b)(?!\s*' + emoji + r')', rf'\1 {emoji}', r, count=1)
         else:
             r = f"{r} {emoji}"
-    return r.strip()
+    return _balance_rating_parens(r)
 
 
 _MUSIC_NEGATIVE_MARKERS = (
@@ -2950,7 +2991,7 @@ def format_music_rating_display(rating: str | None) -> str:
         # Если 💩 есть, но X/10 💩 продублирован после закрывающей скобки: ') 💩' -> ')'
         r = re.sub(r'(\))\s*💩+$', r'\1', r).strip()
 
-    return r.strip()
+    return _balance_rating_parens(r)
 
 
 def _unescape_music_roast_json_str(s: str) -> str:
@@ -3051,10 +3092,22 @@ def _extract_music_roast_from_json(raw_text: str) -> tuple[str, str | None]:
                 extracted_text = _unescape_music_roast_json_str(tm_rev.group(1)).strip()
 
     rm = re.search(
-        r'(?:"?(?:rating|score|scale|grade|шкала|оценка)"?\s*:\s*)"?([^"\},]+)',
+        r'(?:"?(?:rating|score|scale|grade|шкала|оценка)"?\s*:\s*)"((?:[^"\\]|\\.)*)"',
         clean,
-        re.IGNORECASE
+        re.DOTALL | re.IGNORECASE
     )
+    if not rm:
+        rm = re.search(
+            r'(?:"?(?:rating|score|scale|grade|шкала|оценка)"?\s*:\s*)"((?:[^"\\]|\\.)+)',
+            clean,
+            re.DOTALL | re.IGNORECASE
+        )
+    if not rm:
+        rm = re.search(
+            r'(?:"?(?:rating|score|scale|grade|шкала|оценка)"?\s*:\s*)([^"\},\n]+)',
+            clean,
+            re.IGNORECASE
+        )
     if rm:
         extracted_rating = _unescape_music_roast_json_str(rm.group(1)).strip()
 
@@ -3208,6 +3261,8 @@ def parse_music_review_response(raw_text: str, *, style: str = "roast") -> tuple
                 v_part = line.split(":", 1)[1].strip()
             elif u.startswith(("ОЦЕНКА:", "RATING:", "ИТОГОВАЯ ОЦЕНКА:", "ШКАЛА:")):
                 s_part = line.split(":", 1)[1].strip()
+            elif s_part and s_part.count("(") > s_part.count(")"):
+                s_part += " " + line
             elif v_part and not s_part:
                 v_part += " " + line
     elif not s_part:
@@ -3725,14 +3780,26 @@ async def handle_music_roast_batch(
                 compressed_items.append((meta, b, note))
         downloaded_items = compressed_items
 
-        # 3. Выбор режима отзыва (roast / critic / waifu) и пресета музкритика
+        # 3. Выбор режима отзыва (roast / critic / waifu) и пресета (только для roast)
         review_style, review_persona_id = pick_music_review_style()
         review_persona_spec = get_persona_spec(review_persona_id)
-        preset = get_music_roast_preset()
-        logger.info(
-            f"🎭 [Music Review] Режим={review_style} (persona={review_persona_id}), "
-            f"пресет=«{preset['title']}» (треков: {count})"
-        )
+        if review_style == "roast":
+            preset = get_music_roast_preset()
+            logger.info(
+                f"🎭 [Music Review] Режим={review_style} (persona={review_persona_id}), "
+                f"пресет=«{preset['title']}» (треков: {count})"
+            )
+        else:
+            _style_title = (
+                "Кибервайфу (тёплый, игривый)"
+                if review_style == "waifu"
+                else "Честный музкритик"
+            )
+            preset = {"key": review_style, "title": _style_title}
+            logger.info(
+                f"🎭 [Music Review] Режим={review_style} (persona={review_persona_id}), "
+                f"стиль=«{_style_title}» (треков: {count})"
+            )
 
         # 4. Формирование мультимодального запроса к Gemini
         import base64
@@ -3858,6 +3925,12 @@ async def handle_music_roast_batch(
                                     ]
                                     if res_text_parts:
                                         raw_music_res = "\n".join(res_text_parts).strip()
+                                        finish_reason = cand.get("finishReason")
+                                        if finish_reason and finish_reason != "STOP":
+                                            logger.warning(
+                                                f"⚠️ [Music Gemini] Незавершённый ответ от {model_name}: "
+                                                f"finishReason={finish_reason} (симв: {len(raw_music_res)})"
+                                            )
                                         logger.info(f"✅ [Music Gemini] Успешная рецензия через {model_name} (симв: {len(raw_music_res)})")
                                         break
                                     empty_resp_for_model += 1
@@ -3990,8 +4063,17 @@ async def handle_music_roast_batch(
                             "Audio unavailable — judge from known metadata/context only. Do NOT write '<unknown>' or ``."
                         )
                     else:
+                        _batch_lead = (
+                            f"Оцени следующую подборку из {count} треков как Кибервайфу (тепло, игриво, без злобы и мата):"
+                            if review_style == "waifu"
+                            else (
+                                f"Дай честную живую рецензию на подборку из {count} треков с плюсами и минусами:"
+                                if review_style == "critic"
+                                else f"Оцени следующую подборку из {count} треков (режим: {review_style}, подача: {preset['title']}):"
+                            )
+                        )
                         user_msg = (
-                            f"Оцени следующую подборку из {count} треков (режим: {review_style}, подача: {preset['title']}):\n\n{batch_ctx}\n\n"
+                            f"{_batch_lead}\n\n{batch_ctx}\n\n"
                             f"ВНИМАНИЕ: Оценивай треки по известным стилям исполнителей и названиям, НЕ выдумывая вымышленные звуковые эффекты. Не пиши <unknown> и пустые кавычки ``."
                         )
                     raw_ai_fallback = await summarize_text_with_hf(active_music_sys_prompt, user_msg, model_preference="persona")
@@ -4136,7 +4218,8 @@ async def handle_music_roast_batch(
                     await add_music_roast(
                         db, user_id=author_id, board_id=board_id, post_num=post_num,
                         artist=tracks_meta_list[0]["artist"], title=tracks_meta_list[0]["title"],
-                        score=score_val, rating_text=str(single_rating)[:100], roast_text=single_roast_text
+                        score=score_val, rating_text=_truncate_rating_text(single_rating, max_len=200),
+                        roast_text=single_roast_text
                     )
                 else:
                     for tr in batch_reviews:

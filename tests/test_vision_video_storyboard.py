@@ -18,6 +18,7 @@ def reset_vision_state():
     v._LAST_VISION_CALL_TIME.clear()
     v._LAST_VISION_MODEL_CALL.clear()
     v._MODEL_503_COOLDOWN.clear()
+    v._MODEL_TRANSIENT_STREAK.clear()
     v._MODEL_404_COOLDOWN.clear()
     yield
     v._GLOBAL_GEMINI_LAST_CALL = 0.0
@@ -25,6 +26,7 @@ def reset_vision_state():
     v._LAST_VISION_CALL_TIME.clear()
     v._LAST_VISION_MODEL_CALL.clear()
     v._MODEL_503_COOLDOWN.clear()
+    v._MODEL_TRANSIENT_STREAK.clear()
     v._MODEL_404_COOLDOWN.clear()
 
 

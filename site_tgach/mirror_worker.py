@@ -528,11 +528,13 @@ async def _process_single_task(task):
                                 success_link = None
 
                         if not success_link:
+                            # Re-check live availability so tasks racing during a freshly tripped pause log at debug.
+                            still_avail = is_catbox_available()
                             _mw_msg = (
                                 f"⚠️ [MirrorWorker] Catbox unavailable or failed for {file_id[:10]} (size={fsize / 1024 / 1024:.2f} MB). "
                                 f"Attempting cascade fallback (pixhost -> imgbb -> 0x0 -> freeimage)..."
                             )
-                            if was_avail:
+                            if was_avail and still_avail:
                                 logger.warning(_mw_msg)
                             else:
                                 logger.debug(_mw_msg)
@@ -705,7 +707,15 @@ async def process_mirror_queue():
                 if not tasks:
                     await asyncio.sleep(10)
                     continue
-                await asyncio.gather(*[runner(t) for t in tasks])
+                # Probe Catbox with a single task first so an outage pauses once instead of firing 12 concurrent uploads.
+                if is_catbox_available() and any(t.get('mirror_type') == 'catbox' for t in tasks):
+                    first_catbox = next(t for t in tasks if t.get('mirror_type') == 'catbox')
+                    others = [t for t in tasks if t is not first_catbox]
+                    await runner(first_catbox)
+                    if others:
+                        await asyncio.gather(*[runner(t) for t in others])
+                else:
+                    await asyncio.gather(*[runner(t) for t in tasks])
                 # Пауза между батчами чтобы не долбить хостинги залпом
                 await asyncio.sleep(2)
             except asyncio.CancelledError:

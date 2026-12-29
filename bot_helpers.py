@@ -120,7 +120,7 @@ async def disable_mode_after_delay(delay: int, board_id: str, mode_to_disable: s
     if not mode_was_active:
         await delete_post_by_num(pnum)
         return
-    header = await format_header(board_id, pnum)
+    header = await format_header(board_id, pnum, is_system=True)
     prefix = "### ADMIN ###" if board_id == 'int' else "### Админ ###"
     content['header'] = f"{prefix}\n{header}"
     async with storage_lock:
@@ -258,7 +258,7 @@ async def send_moderation_notice(user_id: int, action: str, board_id: str, durat
     if not post_num:
         print(f"⛔ [{board_id}] Не удалось создать пост в БД для send_moderation_notice.")
         return
-    header = await format_header(board_id, post_num)
+    header = await format_header(board_id, post_num, is_system=True)
     header = f"### Админ ###\n{header}"
     content['header'] = header
     await update_post_content(post_num, content)

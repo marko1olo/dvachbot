@@ -1185,7 +1185,7 @@ async def cmd_anime(message: types.Message, board_id: str | None, stream: str = 
             await message.delete()
         except TelegramBadRequest: pass
         return
-    header = await format_header(board_id, pnum)
+    header = await format_header(board_id, pnum, is_system=True)
     header = f"### 管理者 ###\n{header}"
     content['header'] = header
     await update_post_content(pnum, content)
@@ -1670,7 +1670,7 @@ async def cmd_deanon(message: Message, board_id: str | None, stream: str = 'ru')
         if not pnum:
             print(f"⛔ [{board_id}] КРИТИЧЕСКАЯ ОШИБКА: не удалось создать пост в БД для /deanon.")
             return
-        header_text = await format_header(board_id, pnum)
+        header_text = await format_header(board_id, pnum, is_system=True)
         content['header'] = f"{header_text_prefix}\n{header_text}"
         content['post_num'] = pnum
         await update_post_content(pnum, content)
@@ -1761,7 +1761,7 @@ async def cmd_zaputin(message: types.Message, board_id: str | None, stream: str 
             await message.delete()
         except TelegramBadRequest: pass
         return
-    header = await format_header(board_id, pnum)
+    header = await format_header(board_id, pnum, is_system=True)
     header = f"### Админ ###\n{header}"
     content['header'] = header
     await update_post_content(pnum, content)
@@ -1868,7 +1868,7 @@ async def cmd_suka_blyat(message: types.Message, board_id: str | None, stream: s
             await message.delete()
         except TelegramBadRequest: pass
         return
-    header = await format_header(board_id, pnum)
+    header = await format_header(board_id, pnum, is_system=True)
     header = f"### Админ ###\n{header}"
     content['header'] = header
     await update_post_content(pnum, content)

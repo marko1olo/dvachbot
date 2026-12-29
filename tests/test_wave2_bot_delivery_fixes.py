@@ -609,7 +609,7 @@ async def test_broadcaster_send_one_retries_connection_reset_and_handles_exhaust
 
 
 # =============================================================================
-# 8. daily_digest.py ArchiveChannels + unconditional @tgach_news fallback
+# 8. daily_digest.py ArchiveChannels fallback (no stale @tgach_news fallback)
 # =============================================================================
 
 
@@ -656,8 +656,11 @@ async def test_daily_digest_falls_back_to_archive_channels_and_tgach_news(isolat
     assert ok_a is True
     assert attempted == [dead_channel, archive_channel]
 
-    # B. Both STORAGE_CHANNELS['ru'] and ArchiveChannels fail -> @tgach_news fallback still attempted
+    # B. Both STORAGE_CHANNELS['ru'] and ArchiveChannels fail -> no stale @tgach_news fallback attempted
     monkeypatch.setattr(daily_digest, "_FORBIDDEN_DIGEST_CHATS", set())
+    monkeypatch.delenv("NEWS_CHANNEL_ID", raising=False)
+    monkeypatch.delenv("BEST_CHANNEL_ID", raising=False)
+    monkeypatch.delenv("NEWS_CHANNEL", raising=False)
     attempted_b = []
 
     async def _send_news_ok(chat_id, text, parse_mode=None):
@@ -669,8 +672,12 @@ async def test_daily_digest_falls_back_to_archive_channels_and_tgach_news(isolat
     bot_b = MagicMock()
     bot_b.send_message = AsyncMock(side_effect=_send_news_ok)
 
-    with patch("common.config.STORAGE_CHANNELS", {"ru": dead_channel}):
+    import shared_state
+    with patch("common.config.STORAGE_CHANNELS", {"ru": dead_channel}), \
+         patch.object(shared_state, "NEWS_CHANNEL_ID", 0, create=True), \
+         patch.object(shared_state, "BEST_CHANNEL_ID", 0):
         ok_b = await daily_digest.publish_daily_digest(bot_b, stats, stream="ru", db=db)
 
-    assert ok_b is True
-    assert attempted_b == [dead_channel, archive_channel, "@tgach_news"]
+    assert ok_b is False
+    assert "@tgach_news" not in attempted_b
+    assert attempted_b == [dead_channel, archive_channel]

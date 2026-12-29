@@ -222,6 +222,170 @@ def is_invalid_file_id(file_id: object) -> bool:
     return False
 
 
+_VIDEO_EXTENSIONS = (
+    ".mp4", ".mov", ".webm", ".mkv", ".avi", ".flv", ".wmv", ".m4v", ".mpeg", ".mpg", ".3gp",
+)
+_VIDEO_FILE_TYPES = frozenset({"video", "animation", "gif", "video_note"})
+
+
+def _is_video_like_media(file_type: str | None, mime_type: str | None = None, filename: str | None = None) -> bool:
+    """Returns True for video/animation/gif/video_note or document uploads carrying video MIME/extension."""
+    ft = str(file_type or "").lower()
+    if ft in _VIDEO_FILE_TYPES:
+        return True
+    if ft == "document":
+        if mime_type and str(mime_type).lower().startswith("video/"):
+            return True
+        if filename and str(filename).lower().endswith(_VIDEO_EXTENSIONS):
+            return True
+    return False
+
+
+def _is_review_worthy_uninspected_media(
+    file_type: str | None, mime_type: str | None = None, filename: str | None = None
+) -> bool:
+    """Returns True for media types that should enter ModQueue when uninspected (>20MB / unsupported format)."""
+    ft = str(file_type or "").lower()
+    return _is_video_like_media(ft, mime_type, filename) or ft in ("photo", "image")
+
+
+async def _lookup_postfiles_thumbnail_id(db, file_id: str) -> str | None:
+    """Looks up a valid thumbnail_file_id from PostFiles when FileRegistry lacks thumbnail_id."""
+    if not db or not file_id:
+        return None
+
+    async def _fetch():
+        async with db.execute(
+            """
+            SELECT thumbnail_file_id FROM PostFiles
+            WHERE original_file_id = ? AND thumbnail_file_id IS NOT NULL AND thumbnail_file_id != ?
+            LIMIT 1
+            """,
+            (file_id, file_id),
+        ) as cursor:
+            row = await cursor.fetchone()
+            return row[0] if row else None
+
+    try:
+        cand = await execute_with_retry(_fetch, max_retries=3, base_delay=0.1)
+        if cand and not is_invalid_file_id(cand):
+            return str(cand)
+    except Exception as e:
+        logger.debug(f"[TAGGER] PostFiles thumbnail lookup failed for {str(file_id)[:15]}: {e}")
+    return None
+
+
+async def _resolve_fallback_thumb_id(
+    db,
+    file_id: str,
+    thumb_id: str | None,
+    file_type: str | None,
+    mime_type: str | None = None,
+    filename: str | None = None,
+) -> str | None:
+    """Returns a validated fallback thumbnail file_id for video-like media (checking PostFiles if missing)."""
+    if not _is_video_like_media(file_type, mime_type, filename):
+        return None
+    if thumb_id and thumb_id != file_id and not is_invalid_file_id(thumb_id):
+        return str(thumb_id)
+    return await _lookup_postfiles_thumbnail_id(db, file_id)
+
+
+async def _flag_uninspected_media_for_review(
+    db,
+    file_id: str,
+    reason: str,
+    score: float = 0.6,
+) -> int:
+    """Enqueues posts linked to an uninspected oversized/unsupported media file in ModQueue (deduped per post_num)."""
+    if not db or not file_id:
+        return 0
+
+    async def _fetch_posts():
+        async with db.execute(
+            """
+            SELECT DISTINCT post_num FROM PostFiles
+            WHERE original_file_id = ? OR thumbnail_file_id = ?
+            ORDER BY post_num DESC
+            LIMIT 10
+            """,
+            (file_id, file_id),
+        ) as cursor:
+            return [int(r[0]) for r in await cursor.fetchall() if r and r[0]]
+
+    try:
+        post_nums = await execute_with_retry(_fetch_posts, max_retries=3, base_delay=0.1)
+    except Exception as e:
+        logger.warning(f"[TAGGER] Failed to look up PostFiles for ModQueue flagging ({str(file_id)[:15]}): {e}")
+        return 0
+
+    if not post_nums:
+        return 0
+
+    from common.database import add_to_mod_queue
+
+    queued = 0
+    for p_num in post_nums:
+        try:
+            await add_to_mod_queue(p_num, file_id, reason, score)
+            queued += 1
+        except Exception as mq_err:
+            logger.warning(f"[TAGGER] ModQueue enqueue failed for post #{p_num} ({str(file_id)[:15]}): {mq_err}")
+    if queued:
+        logger.warning(
+            f"🚩 [TAGGER] Flagged {queued} post(s) {post_nums} in ModQueue for human review ({reason})."
+        )
+    return queued
+
+
+async def _mark_terminal_tag_in_db(
+    db,
+    file_id: str,
+    thumb_id: str | None,
+    file_type: str | None,
+    tag_value: str,
+    dummy_prefix: str,
+) -> None:
+    """Persists a terminal status tag in FileRegistry without duplicating loop SQL."""
+    async def _save_terminal():
+        async with db_transaction(db):
+            async with db.execute(
+                "SELECT sha256 FROM FileRegistry WHERE file_id=?",
+                (file_id,),
+            ) as cursor:
+                row = await cursor.fetchone()
+            if row:
+                await db.execute(
+                    "UPDATE FileRegistry SET tags=? WHERE file_id=?",
+                    (tag_value, file_id),
+                )
+            else:
+                dummy_sha = f"{dummy_prefix}_{file_id}"
+                await db.execute(
+                    "INSERT OR REPLACE INTO FileRegistry (sha256, file_id, thumbnail_id, file_type, tags, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (dummy_sha, file_id, thumb_id, file_type, tag_value, time.time()),
+                )
+
+    await execute_with_retry(_save_terminal, max_retries=5, base_delay=0.1)
+
+
+async def _try_download_thumbnail_fallback(
+    db,
+    file_id: str,
+    thumb_id: str | None,
+    file_type: str | None,
+    fmime: str | None,
+    fname: str | None,
+    primary_bot,
+) -> tuple[bytes | None, any, str, str | None]:
+    """Resolves a video thumbnail (including PostFiles lookup) and attempts download."""
+    fb_id = await _resolve_fallback_thumb_id(db, file_id, thumb_id, file_type, fmime, fname)
+    if not fb_id:
+        return None, None, "no_thumbnail", None
+    img_bytes, active_bot, dl_status = await download_file_with_fallback(fb_id, primary_bot=primary_bot)
+    return img_bytes, active_bot, dl_status, fb_id
+
+
 def _parse_file_size(value: object) -> int | None:
     """Safely extracts a positive integer byte size from task/JSON metadata."""
     if value is None or isinstance(value, bool):
@@ -1367,39 +1531,21 @@ async def tagging_loop():
             # Определяем, что качать:
             # Для GIF/animation/video_note качаем САМ файл, чтобы ffmpeg снял 4-кадровый коллаж по всей длине
             # (защита от шок-гифок с безобидным 1-м кадром). Для тяжелых video — сначала пробуем file_id, при неудаче thumb_id.
+            fname = valid_task.get("fname")
+            fmime = valid_task.get("fmime")
             download_target_id = file_id
             known_file_size = _parse_file_size(valid_task.get("file_size"))
+            is_video_like = _is_video_like_media(file_type, fmime, fname)
+            is_review_worthy = _is_review_worthy_uninspected_media(file_type, fmime, fname)
             fallback_target_id = (
                 thumb_id
-                if (
-                    thumb_id
-                    and not is_invalid_file_id(thumb_id)
-                    and file_type in {"video", "animation", "gif", "video_note"}
-                )
+                if (thumb_id and thumb_id != file_id and not is_invalid_file_id(thumb_id) and is_video_like)
                 else None
             )
+            inspected_via_thumbnail = False
 
             async def _mark_terminal_tag(tag_value: str, dummy_prefix: str):
-                async def _save_terminal():
-                    async with db_transaction(db):
-                        async with db.execute(
-                            "SELECT sha256 FROM FileRegistry WHERE file_id=?",
-                            (file_id,),
-                        ) as cursor:
-                            row = await cursor.fetchone()
-                        if row:
-                            await db.execute(
-                                "UPDATE FileRegistry SET tags=? WHERE file_id=?",
-                                (tag_value, file_id),
-                            )
-                        else:
-                            dummy_sha = f"{dummy_prefix}_{file_id}"
-                            await db.execute(
-                                "INSERT OR REPLACE INTO FileRegistry (sha256, file_id, thumbnail_id, file_type, tags, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                                (dummy_sha, file_id, thumb_id, file_type, tag_value, time.time()),
-                            )
-
-                await execute_with_retry(_save_terminal, max_retries=5, base_delay=0.1)
+                await _mark_terminal_tag_in_db(db, file_id, thumb_id, file_type, tag_value, dummy_prefix)
                 if file_id in TEMP_FAILED_FILES:
                     del TEMP_FAILED_FILES[file_id]
 
@@ -1414,7 +1560,13 @@ async def tagging_loop():
 
                 # 0.6 Pre-check known file_size > 20MB before multi-bot downloads
                 primary_known_size = known_file_size
+                skipped_oversized_primary = False
                 if known_file_size is not None and known_file_size > MAX_FILE_SIZE_BOT_API:
+                    skipped_oversized_primary = True
+                    if not fallback_target_id and is_video_like:
+                        fallback_target_id = await _lookup_postfiles_thumbnail_id(db, file_id)
+                        if fallback_target_id:
+                            thumb_id = fallback_target_id
                     if fallback_target_id and fallback_target_id != download_target_id:
                         logger.info(
                             f"⏩ [TAGGER] File {str(file_id)[:15]} known size {known_file_size}B > 20MB; skipping to thumbnail {str(fallback_target_id)[:15]}."
@@ -1422,10 +1574,18 @@ async def tagging_loop():
                         download_target_id = fallback_target_id
                         fallback_target_id = None
                         primary_known_size = None
+                        inspected_via_thumbnail = True
                     else:
                         logger.warning(
-                            f"⛔ [TAGGER] DL skipped (status='file_too_big', known_size={known_file_size}B > 20MB) for {str(file_id)[:15]}. Marking as 'error_too_large'."
+                            f"⛔ [TAGGER] DL skipped (status='file_too_big', known_size={known_file_size}B > 20MB, no thumbnail) for {str(file_id)[:15]}. Marking as 'error_too_large'."
                         )
+                        if is_review_worthy:
+                            await _flag_uninspected_media_for_review(
+                                db,
+                                file_id,
+                                "Uninspected >20MB video/media (error_too_large, no thumbnail)",
+                                score=0.6,
+                            )
                         await _mark_terminal_tag("error_too_large", "toolarge")
                         continue
 
@@ -1433,34 +1593,54 @@ async def tagging_loop():
                 img_bytes, active_bot, dl_status = await download_file_with_fallback(
                     download_target_id, primary_bot=bot, known_file_size=primary_known_size
                 )
+                original_dl_status = "file_too_big" if skipped_oversized_primary else dl_status
 
-                # Если сам видеофайл не удалось скачать (слишком большой / таймаут), откатываемся на превью thumb_id
-                if not img_bytes and fallback_target_id and fallback_target_id != download_target_id:
-                    download_target_id = fallback_target_id
-                    img_bytes, active_bot, dl_status = await download_file_with_fallback(
-                        download_target_id, primary_bot=bot
-                    )
+                # Если сам видеофайл не удалось скачать (слишком большой / таймаут), откатываемся на превью thumb_id (в т.ч. из PostFiles)
+                if not img_bytes and not inspected_via_thumbnail and is_video_like:
+                    if not fallback_target_id:
+                        fallback_target_id = await _lookup_postfiles_thumbnail_id(db, file_id)
+                        if fallback_target_id:
+                            thumb_id = fallback_target_id
+                    if fallback_target_id and fallback_target_id != download_target_id:
+                        logger.info(
+                            f"⏩ [TAGGER] Primary DL failed (status='{dl_status}') for {str(file_id)[:15]}; falling back to thumbnail {str(fallback_target_id)[:15]}."
+                        )
+                        download_target_id = fallback_target_id
+                        fallback_target_id = None
+                        img_bytes, active_bot, dl_status = await download_file_with_fallback(
+                            download_target_id, primary_bot=bot
+                        )
+                        if img_bytes:
+                            inspected_via_thumbnail = True
 
                 if not img_bytes:
+                    effective_status = "file_too_big" if original_dl_status == "file_too_big" else dl_status
                     entry = TEMP_FAILED_FILES.get(file_id)
                     fail_cnt = (
                         (entry.get("cnt", 0) + 1) if isinstance(entry, dict) else 1
                     )
                     # Если файл перманентно не найден ни одним ботом, невалидный или слишком большой,
                     # не мучаем очередь повторами — сразу помечаем терминальным тегом
-                    is_permanent_fail = dl_status in ("not_found", "file_too_big", "invalid_file_id") or fail_cnt >= 2
+                    is_permanent_fail = effective_status in ("not_found", "file_too_big", "invalid_file_id") or fail_cnt >= 2
 
                     if is_permanent_fail:
-                        terminal_tag = "error_too_large" if dl_status == "file_too_big" else "download_failed"
-                        dummy_prefix = "toolarge" if dl_status == "file_too_big" else "failed"
-                        reason_msg = f"status='{dl_status}'" if dl_status in ("not_found", "file_too_big", "invalid_file_id") else f"failed {fail_cnt} times"
+                        terminal_tag = "error_too_large" if effective_status == "file_too_big" else "download_failed"
+                        dummy_prefix = "toolarge" if effective_status == "file_too_big" else "failed"
+                        reason_msg = f"status='{effective_status}'" if effective_status in ("not_found", "file_too_big", "invalid_file_id") else f"failed {fail_cnt} times"
                         logger.warning(
                             f"⛔ [TAGGER] DL failed ({reason_msg}) for {str(file_id)[:15]} across all bots. Marking as '{terminal_tag}'."
                         )
+                        if terminal_tag == "error_too_large" and is_review_worthy:
+                            await _flag_uninspected_media_for_review(
+                                db,
+                                file_id,
+                                f"Uninspected >15/20MB video/media (error_too_large, thumb_status={dl_status})",
+                                score=0.6,
+                            )
                         await _mark_terminal_tag(terminal_tag, dummy_prefix)
                     else:
                         logger.debug(
-                            f"❌ DL skip for {file_id[:15]} across bots (attempt {fail_cnt}/3, status={dl_status}). Retrying later."
+                            f"❌ DL skip for {file_id[:15]} across bots (attempt {fail_cnt}/3, status={effective_status}). Retrying later."
                         )
                         TEMP_FAILED_FILES[file_id] = {
                             "until": time.time() + 180,
@@ -1472,6 +1652,25 @@ async def tagging_loop():
                 res, error_msg, is_video_storyboard = await loop.run_in_executor(
                     None, _process_image_cpu_with_meta, img_bytes
                 )
+
+                # Если видео скачалось, но ffmpeg/PIL не смог его декодировать — пробуем превью до отказа с format_unsupported
+                if error_msg and "unsupported_format" in error_msg and not inspected_via_thumbnail and is_video_like:
+                    fb_bytes, _fb_bot, _fb_status, fb_id = await _try_download_thumbnail_fallback(
+                        db, file_id, fallback_target_id or thumb_id, file_type, fmime, fname, bot
+                    )
+                    if fb_bytes:
+                        fb_res, fb_err, fb_is_sb = await loop.run_in_executor(
+                            None, _process_image_cpu_with_meta, fb_bytes
+                        )
+                        if fb_res and not fb_err:
+                            logger.info(
+                                f"🖼️ [TAGGER] Video {str(file_id)[:15]} failed decode ({error_msg[:60]}); recovered via thumbnail {str(fb_id)[:15]}."
+                            )
+                            res, error_msg, is_video_storyboard = fb_res, None, fb_is_sb
+                            img_bytes = fb_bytes
+                            thumb_id = fb_id
+                            fallback_target_id = None
+                            inspected_via_thumbnail = True
 
                 if error_msg == "audio_media" or is_audio_media(file_type=file_type, mime_type=valid_task.get("fmime"), filename=valid_task.get("fname"), data=img_bytes):
                     logger.info(
@@ -1540,6 +1739,13 @@ async def tagging_loop():
                     logger.info(
                         f"📁 [BG_TAGGER] Media {file_id[:12]} -> marked as 'format_unsupported'"
                     )
+                    if is_review_worthy:
+                        await _flag_uninspected_media_for_review(
+                            db,
+                            file_id,
+                            "Uninspected media (format_unsupported, decode failed)",
+                            score=0.55,
+                        )
                     async def _save_unsupported():
                         async with db_transaction(db):
                             async with db.execute(
@@ -1640,6 +1846,13 @@ async def tagging_loop():
                         )
                     if ai_response in ("error_413", "error_too_large"):
                         tags = "error_too_large"
+                        if is_review_worthy:
+                            await _flag_uninspected_media_for_review(
+                                db,
+                                file_id,
+                                f"Uninspected oversized media (Vision {ai_response})",
+                                score=0.6,
+                            )
                     elif ai_response in ("safety_rejected", "safety_blocked"):
                         # КРИТИЧЕСКИ: НИКОГДА не маскировать safety_rejected под аниме/этти!
                         # Не спамим админам в ЛС ДО DeepCheck: если DeepCheck запустится ниже, он сам

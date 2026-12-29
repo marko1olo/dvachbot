@@ -3347,7 +3347,7 @@ async def get_thread_by_op_post(op_post_num: int, current_user_id: int = None):
                 )
                   AND post_num != ?
                   AND (IFNULL(is_shadow, 0) = 0 OR author_id = ?)
-                ORDER BY timestamp ASC
+                ORDER BY timestamp ASC, post_num ASC
             """
             raw_replies_data = []
             async with db.execute(replies_query, (
@@ -3506,7 +3506,7 @@ async def get_chat_posts_for_board(board_id: str, offset: int = 0, stream: str =
                 AND thread_id IS NULL 
                 AND (IFNULL(is_shadow, 0) = 0 OR author_id = ?)
                 {stream_clause}
-                ORDER BY timestamp DESC 
+                ORDER BY timestamp DESC, post_num DESC
                 LIMIT 50 OFFSET ?
             """
             posts = []
@@ -4157,112 +4157,112 @@ async def upsert_delivery_queue_item(
     created_at = float(enqueued_at or now)
     phase = str(delivery_phase or "passive")
     try:
-        async with asyncio.timeout(3.0):
-            async with db_lock:
-                for attempt in range(10):
-                    try:
-                        db = await get_pool()
-                        async with db_transaction(db):
-                            query = """
-                                SELECT id
-                                FROM DeliveryQueue
-                                WHERE status = 'pending'
-                                  AND board_id = ?
-                                  AND post_num = ?
-                                  AND delivery_phase = ?
-                                ORDER BY id
-                                LIMIT 1
-                            """
-                            async with db.execute(query, (board_id, post_num, phase)) as cursor:
-                                row = await cursor.fetchone()
-                            if row:
-                                item_id = int(row[0])
-                                await db.execute(
-                                    """
-                                    UPDATE DeliveryQueue
-                                    SET recipients = ?,
-                                        content = ?,
-                                        original_recipients = ?,
-                                        thread_id = ?,
-                                        enqueued_at = ?,
-                                        updated_at = ?,
-                                        attempts = attempts + 1,
-                                        status = 'pending'
-                                    WHERE id = ?
-                                    """,
-                                    (
-                                        recipients_json,
-                                        content_json,
-                                        int(original_recipients or len(clean_recipients)),
-                                        str(thread_id) if thread_id is not None else None,
-                                        created_at,
-                                        now,
-                                        item_id,
-                                    ),
+        async with asyncio.timeout(10.0):
+            for attempt in range(10):
+                try:
+                    db = await get_pool()
+                    async with db_transaction(db):
+                        query = """
+                            SELECT id
+                            FROM DeliveryQueue
+                            WHERE status = 'pending'
+                              AND board_id = ?
+                              AND post_num = ?
+                              AND delivery_phase = ?
+                            ORDER BY id
+                            LIMIT 1
+                        """
+                        async with db.execute(query, (board_id, post_num, phase)) as cursor:
+                            row = await cursor.fetchone()
+                        if row:
+                            item_id = int(row[0])
+                            await db.execute(
+                                """
+                                UPDATE DeliveryQueue
+                                SET recipients = ?,
+                                    content = ?,
+                                    original_recipients = ?,
+                                    thread_id = ?,
+                                    enqueued_at = ?,
+                                    updated_at = ?,
+                                    attempts = attempts + 1,
+                                    status = 'pending'
+                                WHERE id = ?
+                                """,
+                                (
+                                    recipients_json,
+                                    content_json,
+                                    int(original_recipients or len(clean_recipients)),
+                                    str(thread_id) if thread_id is not None else None,
+                                    created_at,
+                                    now,
+                                    item_id,
+                                ),
+                            )
+                        else:
+                            async with db.execute(
+                                """
+                                INSERT INTO DeliveryQueue (
+                                    board_id, post_num, recipients, content, delivery_phase,
+                                    original_recipients, thread_id, enqueued_at, updated_at,
+                                    attempts, status
                                 )
-                            else:
-                                async with db.execute(
-                                    """
-                                    INSERT INTO DeliveryQueue (
-                                        board_id, post_num, recipients, content, delivery_phase,
-                                        original_recipients, thread_id, enqueued_at, updated_at,
-                                        attempts, status
-                                    )
-                                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'pending')
-                                    """,
-                                    (
-                                        board_id,
-                                        int(post_num),
-                                        recipients_json,
-                                        content_json,
-                                        phase,
-                                        int(original_recipients or len(clean_recipients)),
-                                        str(thread_id) if thread_id is not None else None,
-                                        created_at,
-                                        now,
-                                    ),
-                                ) as cursor:
-                                    item_id = int(cursor.lastrowid)
-                            return item_id
-                    except sqlite3.IntegrityError:
-                        return None
-                    except sqlite3.OperationalError as e:
-                        if "locked" in str(e).lower() or "busy" in str(e).lower():
-                            await db_sleep(0.1 * (attempt + 1))
-                            continue
-                        print(f"⚠️ DeliveryQueue upsert failed for #{post_num}: {e}")
-                        break
-                    except Exception as e:
-                        print(f"⚠️ DeliveryQueue upsert failed for #{post_num}: {type(e).__name__}: {e}")
-                        break
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'pending')
+                                """,
+                                (
+                                    board_id,
+                                    int(post_num),
+                                    recipients_json,
+                                    content_json,
+                                    phase,
+                                    int(original_recipients or len(clean_recipients)),
+                                    str(thread_id) if thread_id is not None else None,
+                                    created_at,
+                                    now,
+                                ),
+                            ) as cursor:
+                                item_id = int(cursor.lastrowid)
+                        return item_id
+                except sqlite3.IntegrityError:
+                    return None
+                except sqlite3.OperationalError as e:
+                    if "locked" in str(e).lower() or "busy" in str(e).lower():
+                        await db_sleep(0.1 * (attempt + 1))
+                        continue
+                    print(f"⚠️ DeliveryQueue upsert failed for #{post_num}: {type(e).__name__}: {e}")
+                    break
+                except Exception as e:
+                    print(f"⚠️ DeliveryQueue upsert failed for #{post_num}: {type(e).__name__}: {e}")
+                    break
     except Exception as e:
-        print(f"⚠️ DeliveryQueue upsert timeout / error for #{post_num}: {e}")
+        err_detail = f"{type(e).__name__}: {e}" if str(e) else repr(e)
+        print(f"⚠️ DeliveryQueue upsert timeout / error for #{post_num}: {err_detail}")
     return None
 async def delete_delivery_queue_item(item_id: int) -> bool:
-    from common.db_pool import get_pool, db_lock, db_transaction
+    from common.db_pool import get_pool, db_transaction
 
     if not item_id:
         return False
     try:
-        async with asyncio.timeout(3.0):
-            async with db_lock:
-                for attempt in range(10):
-                    try:
-                        db = await get_pool()
-                        async with db_transaction(db):
-                            await db.execute("DELETE FROM DeliveryQueue WHERE id = ?", (int(item_id),))
-                        return True
-                    except sqlite3.OperationalError as e:
-                        if "locked" in str(e).lower() or "busy" in str(e).lower():
-                            await db_sleep(0.1 * (attempt + 1))
-                            continue
-                        print(f"⚠️ DeliveryQueue delete failed id={item_id}: {e}")
-                        break
-                    except Exception as e:
-                        print(f"⚠️ DeliveryQueue delete failed id={item_id}: {type(e).__name__}: {e}")
-                        break
+        async with asyncio.timeout(10.0):
+            for attempt in range(10):
+                try:
+                    db = await get_pool()
+                    async with db_transaction(db):
+                        await db.execute("DELETE FROM DeliveryQueue WHERE id = ?", (int(item_id),))
+                    return True
+                except sqlite3.OperationalError as e:
+                    if "locked" in str(e).lower() or "busy" in str(e).lower():
+                        await db_sleep(0.1 * (attempt + 1))
+                        continue
+                    print(f"⚠️ DeliveryQueue delete failed id={item_id}: {type(e).__name__}: {e}")
+                    break
+                except Exception as e:
+                    print(f"⚠️ DeliveryQueue delete failed id={item_id}: {type(e).__name__}: {e}")
+                    break
     except Exception as e:
-        print(f"⚠️ DeliveryQueue delete timeout / error for id={item_id}: {e}")
+        err_detail = f"{type(e).__name__}: {e}" if str(e) else repr(e)
+        print(f"⚠️ DeliveryQueue delete timeout / error for id={item_id}: {err_detail}")
     return False
 async def get_pending_delivery_queue_items(limit: int = 500, after_id: int = 0) -> list[dict]:
     """
@@ -5983,7 +5983,7 @@ async def get_board_media_posts(board_id: str, page: int = 1, page_size: int = 2
               AND stream = ?
               AND (IFNULL(is_shadow, 0) = 0 OR author_id = ?)
               AND EXISTS (SELECT 1 FROM PostFiles pf WHERE pf.post_num = Posts.post_num)
-            ORDER BY timestamp DESC
+            ORDER BY timestamp DESC, post_num DESC
             LIMIT ? OFFSET ?
         """
         posts = []
@@ -6510,7 +6510,7 @@ async def get_global_chat_posts(page: int = 1, page_size: int = 50) -> list:
                 FROM Posts 
                 WHERE (thread_id IS NULL OR thread_id != CAST(post_num AS TEXT))
                   AND IFNULL(is_shadow, 0) = 0
-                ORDER BY timestamp DESC 
+                ORDER BY timestamp DESC, post_num DESC
                 LIMIT ? OFFSET ?
             """
             posts = []
@@ -7502,7 +7502,7 @@ async def get_recent_posts_global(limit: int = 20) -> list[dict]:
             query = """
                 SELECT post_num, board_id, thread_id, content, timestamp, author_id
                 FROM Posts 
-                ORDER BY timestamp DESC 
+                ORDER BY timestamp DESC, post_num DESC
                 LIMIT ?
             """
             posts = []
@@ -9108,6 +9108,7 @@ async def reschedule_mirror_task(task_id: int, attempt: int):
 
     async with db_lock:
         for try_idx in range(10):
+            db = None
             try:
                 db = await get_pool()
                 await db.execute("BEGIN IMMEDIATE")
@@ -9120,18 +9121,22 @@ async def reschedule_mirror_task(task_id: int, attempt: int):
                 await db.execute("COMMIT")
                 return
             except sqlite3.OperationalError as e:
-                try: await db.execute("ROLLBACK")
-                except (sqlite3.OperationalError, sqlite3.DatabaseError): pass
+                if db is not None and db_lock.is_owned_by_current_task():
+                    try: await db.execute("ROLLBACK")
+                    except (sqlite3.OperationalError, sqlite3.DatabaseError): pass
 
                 if "locked" in str(e).lower() or "busy" in str(e).lower():
                     await db_sleep(0.1 * (try_idx + 1))
                     continue
-                print(f"⚠️ DB Error rescheduling mirror task: {e}")
+                err_detail = f"{type(e).__name__}: {e}" if str(e) else repr(e)
+                print(f"⚠️ DB Error rescheduling mirror task: {err_detail}")
                 break
             except Exception as e:
-                try: await db.execute("ROLLBACK")
-                except (sqlite3.OperationalError, sqlite3.DatabaseError): pass
-                print(f"⚠️ DB Error rescheduling mirror task: {e}")
+                if db is not None and db_lock.is_owned_by_current_task():
+                    try: await db.execute("ROLLBACK")
+                    except (sqlite3.OperationalError, sqlite3.DatabaseError): pass
+                err_detail = f"{type(e).__name__}: {e}" if str(e) else repr(e)
+                print(f"⚠️ DB Error rescheduling mirror task: {err_detail}")
                 break
 async def get_system_queue_counts() -> dict:
     """Возвращает размеры всех системных очередей для мониторинга."""

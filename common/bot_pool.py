@@ -196,9 +196,14 @@ class MultiStreamBotPool:
             self.iterators[stream_code] = itertools.cycle(bots_list)
             logger.info(f"✅ Loaded {len(bots_list)} unique bots for stream '{stream_code}'")
         else:
-            logger.warning(f"⚠️ No valid bots found for stream '{stream_code}'")
             if stream_code != 'ru':
                 self._fallback_stream_to_ru(stream_code)
+            if stream_code != 'ru' and self.bots_map.get(stream_code):
+                logger.info(
+                    f"ℹ️ Stream '{stream_code}' has no dedicated valid tokens; falling back to 'ru'."
+                )
+            else:
+                logger.warning(f"⚠️ No valid bots found for stream '{stream_code}'")
 
     def mark_bot_cooldown(self, bot_id: int, duration_sec: float = 15.0):
         """Отправляет бота в кулдаун при TelegramRetryAfter/FloodWait (по умолчанию 15 секунд)."""

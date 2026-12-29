@@ -834,3 +834,119 @@ async def test_lockdown_guro_24h_mute_and_never_sets_nsfw_spoiler(isolated_test_
     async with db.execute("SELECT reason FROM BannedHashes WHERE hash_value = ?", (fake_sha,)) as cur:
         row = await cur.fetchone()
         assert row is not None and "auto_real_gore" in row[0]
+
+
+@pytest.mark.asyncio
+async def test_copro_strike_1_shadows_post_even_when_postfiles_missing(isolated_test_db):
+    """
+    Regression (#637255): COPRO Strike 1 must set Posts.is_shadow = 1 for post_num
+    even when PostFiles has no matching row for file_id (apply_auto_censure returns []).
+    """
+    db = isolated_test_db
+    author_id = 77112233
+    board_id = "b"
+    post_num = 637255
+    file_id = "file_copro_no_postfiles_637255"
+
+    await db.execute(
+        "INSERT INTO Users (user_id, board_id, role, shadow_ban_media) VALUES (?, ?, 'user', 0)",
+        (author_id, board_id),
+    )
+    await db.execute(
+        "INSERT INTO Posts (post_num, board_id, author_id, timestamp, content, is_shadow) VALUES (?, 'b', ?, ?, '{}', 0)",
+        (post_num, author_id, time.time() - 10),
+    )
+    await db.commit()
+
+    _EXTREME_STRIKES_CACHE.pop(author_id, None)
+    bot_mock = mock.AsyncMock()
+    bot_mock.send_message = mock.AsyncMock()
+
+    with mock.patch("extreme_defense_engine.log_global_event", new_callable=mock.AsyncMock) as mock_log, \
+         mock.patch("extreme_defense_engine.send_auto_snitch_alert", new_callable=mock.AsyncMock) as mock_snitch:
+        res = await process_file_extreme_defense(
+            bot=bot_mock,
+            file_id=file_id,
+            tags="photo, real_life, coprophilia, feces, scat, human",
+            description="copro test without PostFiles row",
+            post_num=post_num,
+            author_id=author_id,
+            board_id=board_id,
+        )
+
+    assert res is True
+    async with db.execute("SELECT is_shadow FROM Posts WHERE post_num = ?", (post_num,)) as cur:
+        assert (await cur.fetchone())[0] == 1
+    async with db.execute("SELECT COUNT(*) FROM BroadcastQueue WHERE post_num = ?", (post_num,)) as cur:
+        assert (await cur.fetchone())[0] == 1
+    assert mock_log.call_args.args[1].find("скрыт") != -1
+    assert "НЕ УДАЛОСЬ" not in mock_log.call_args.args[1]
+    assert "Пост скрыт в тень" in mock_snitch.call_args.kwargs["extra_info"]
+
+
+@pytest.mark.asyncio
+async def test_copro_strike_1_logs_honestly_when_shadow_db_update_fails(isolated_test_db):
+    """
+    When apply_auto_censure and direct Posts fallback both fail (e.g. post missing or DB error),
+    Strike 1 must NOT claim 'Пост #N скрыт' or 'Пост скрыт в тень'.
+    """
+    db = isolated_test_db
+    author_id = 77112244
+    board_id = "b"
+    missing_post_num = 637299
+
+    await db.execute(
+        "INSERT INTO Users (user_id, board_id, role, shadow_ban_media) VALUES (?, ?, 'user', 0)",
+        (author_id, board_id),
+    )
+    await db.commit()
+
+    _EXTREME_STRIKES_CACHE.pop(author_id, None)
+    bot_mock = mock.AsyncMock()
+
+    with mock.patch("extreme_defense_engine.apply_auto_censure", new_callable=mock.AsyncMock, side_effect=RuntimeError("db locked")), \
+         mock.patch("extreme_defense_engine.log_global_event", new_callable=mock.AsyncMock) as mock_log, \
+         mock.patch("extreme_defense_engine.send_auto_snitch_alert", new_callable=mock.AsyncMock) as mock_snitch:
+        res = await process_file_extreme_defense(
+            bot=bot_mock,
+            file_id="file_copro_db_fail",
+            tags="photo, real_life, coprophilia, feces, scat, human",
+            description="copro db failure",
+            post_num=missing_post_num,
+            author_id=author_id,
+            board_id=board_id,
+        )
+
+    assert res is True
+    log_msg = mock_log.call_args.args[1]
+    assert "НЕ УДАЛОСЬ скрыть" in log_msg
+    assert "Не удалось подтвердить скрытие" in mock_snitch.call_args.kwargs["extra_info"]
+    assert "Пост скрыт в тень" not in mock_snitch.call_args.kwargs["extra_info"]
+
+
+@pytest.mark.asyncio
+async def test_anon_extreme_defense_shadows_post_without_postfiles(isolated_test_db):
+    """Anon/site posts (author_id=0) must also fall back to direct Posts.is_shadow=1 when PostFiles is missing."""
+    db = isolated_test_db
+    post_num = 637257
+    await db.execute(
+        "INSERT INTO Posts (post_num, board_id, author_id, timestamp, content, is_shadow) VALUES (?, 'b', 0, ?, '{}', 0)",
+        (post_num, time.time() - 5),
+    )
+    await db.commit()
+
+    with mock.patch("extreme_defense_engine.log_global_event", new_callable=mock.AsyncMock) as mock_log:
+        res = await process_file_extreme_defense(
+            bot=None,
+            file_id="file_anon_missing_pf",
+            tags="photo, real_life, coprophilia, feces, scat, human",
+            description="anon copro",
+            post_num=post_num,
+            author_id=0,
+            board_id="b",
+        )
+
+    assert res is True
+    async with db.execute("SELECT is_shadow FROM Posts WHERE post_num = ?", (post_num,)) as cur:
+        assert (await cur.fetchone())[0] == 1
+    assert "скрыт и хэш забанен" in mock_log.call_args.args[1]

@@ -343,8 +343,8 @@ class TestTier1FeatureCoverage:
         }
         stats = get_wardrobe_stats(items)
         assert stats["total_defense"] == 100
-        # P_deflect = min(0.35, 100 * 0.0025) = 0.25 (25%)
-        assert stats["rob_deflect_chance"] == 0.25
+        # P_deflect = min(0.75, 100 * 0.005) = 0.50 (50%)
+        assert stats["rob_deflect_chance"] == 0.50
         # stolen_reduction = min(0.60, 100 / 200.0) = 0.50 (50%)
         assert stats["rob_stolen_reduction_pct"] == 0.50
         assert stats["rob_fear_chance"] == 0.0
@@ -866,14 +866,16 @@ class TestTier3CrossFeature:
             UPDATE Users SET custom_prefix = ?, prefix_expires_at = ? WHERE user_id = ?
         """, (title, exp, user_id))
 
-        # Header formatting with social visibility
+        # Public anonymous header must strip vanity title while preserving post number
         header_text = await post_helpers.format_header(
             board_id="b",
             post_num=12345,
             author_id=user_id,
             stream="ru"
         )
-        assert "[👑 Золотой Кит]" in header_text
+        assert "[👑 Золотой Кит]" not in header_text
+        assert "Золотой Кит" not in header_text
+        assert "👑" not in header_text
         assert "12345" in header_text
 
     @pytest.mark.asyncio

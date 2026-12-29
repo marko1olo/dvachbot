@@ -1,5 +1,6 @@
 import gzip
 import hashlib
+import logging
 import re
 import shutil
 import subprocess
@@ -54,14 +55,17 @@ class TestCatboxStreamingAndSuppression:
         orig_hash_until = catbox._CATBOX_HASH_DISABLED_UNTIL
         orig_hash_disabled = catbox._CATBOX_HASH_DISABLED
         orig_global_until = catbox._CATBOX_GLOBAL_DISABLED_UNTIL
+        orig_last_log_until = catbox._CATBOX_LAST_PAUSE_LOG_UNTIL
         catbox._CATBOX_HASH_DISABLED_UNTIL = 0.0
         catbox._CATBOX_HASH_DISABLED = False
         catbox._CATBOX_GLOBAL_DISABLED_UNTIL = 0.0
+        catbox._CATBOX_LAST_PAUSE_LOG_UNTIL = 0.0
         yield
         catbox.CATBOX_HASH = orig_hash
         catbox._CATBOX_HASH_DISABLED_UNTIL = orig_hash_until
         catbox._CATBOX_HASH_DISABLED = orig_hash_disabled
         catbox._CATBOX_GLOBAL_DISABLED_UNTIL = orig_global_until
+        catbox._CATBOX_LAST_PAUSE_LOG_UNTIL = orig_last_log_until
 
     @pytest.mark.asyncio
     async def test_upload_file_streams_handle_without_read_bytes_and_closes(self, tmp_path):
@@ -138,6 +142,32 @@ class TestCatboxStreamingAndSuppression:
         assert mock_send.await_count == 1
         assert catbox.is_catbox_available() is False
 
+    @pytest.mark.asyncio
+    async def test_all_strategies_network_error_pauses_globally_once(self, caplog):
+        catbox.CATBOX_HASH = None
+        orig_proxy = catbox.PROXY_URL
+        catbox.PROXY_URL = "http://127.0.0.1:9999"
+        try:
+            with (
+                caplog.at_level("WARNING", logger="catbox"),
+                patch.object(
+                    catbox,
+                    "_send_request",
+                    new_callable=AsyncMock,
+                    side_effect=httpx.ConnectTimeout("timed out"),
+                ) as mock_send,
+                patch("asyncio.sleep", new_callable=AsyncMock),
+            ):
+                r1 = await catbox.upload_bytes_to_catbox(b"abc", "a.jpg")
+                r2 = await catbox.upload_bytes_to_catbox(b"def", "b.jpg")
+            assert r1 is None
+            assert r2 is None
+            assert mock_send.await_count == 2
+            assert catbox.is_catbox_available() is False
+            assert sum("Pausing Catbox uploads" in rec.message for rec in caplog.records) == 1
+        finally:
+            catbox.PROXY_URL = orig_proxy
+
 
 class TestProxyExternalUrlCatboxCircuitBreaker:
     @pytest.fixture(autouse=True)
@@ -149,11 +179,12 @@ class TestProxyExternalUrlCatboxCircuitBreaker:
         site_main._CATBOX_CB_STATE["open_until"] = 0.0
 
     @pytest.mark.asyncio
-    async def test_catbox_circuit_breaker_trips_and_uses_finite_timeouts(self):
+    async def test_catbox_circuit_breaker_trips_and_uses_finite_timeouts(self, caplog):
         mock_session = AsyncMock()
         mock_session.get.side_effect = aiohttp.ClientConnectionError("refused")
 
         with (
+            caplog.at_level(logging.WARNING, logger=site_main.logger.name),
             patch("site_tgach.main.is_safe_url", return_value=True),
             patch("site_tgach.main._get_shared_aiohttp_session", return_value=mock_session),
         ):
@@ -168,6 +199,11 @@ class TestProxyExternalUrlCatboxCircuitBreaker:
             assert timeout.sock_connect == 6.0
             assert timeout.sock_read == 15.0
             assert timeout.total == 25.0
+
+            # Exponential backoff keeps breaker open and logs only on closed -> open transition
+            site_main._record_catbox_proxy_failure()
+            assert site_main._is_catbox_circuit_open() is True
+            assert sum("circuit-breaker OPEN" in r.message for r in caplog.records) == 1
 
             # 4th call fast-fails with 503 without touching session.get
             with pytest.raises(HTTPException) as exc:

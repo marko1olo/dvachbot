@@ -5,6 +5,7 @@
 # Core Bot Framework & Async I/O
 aiogram>=3.10.0,<3.23.0
 aiohttp>=3.9.1,<4.0.0
+propcache>=0.4.1
 aiohttp-socks>=0.8.0
 aiosqlite>=0.20.0
 

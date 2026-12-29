@@ -784,7 +784,9 @@ def apply_lootbox_reward(
                     else:
                         active_items[k] = True
             else:
-                if k not in ("bundle_type", "grant_title", "title_days"):
+                if k == "pin_vouchers":
+                    active_items[k] = _safe_int(active_items.get(k), 0) + _safe_int(v, 0)
+                elif k not in ("bundle_type", "grant_title", "title_days"):
                     active_items[k] = v
 
     # Ensure any preexisting bloated protection duration is capped to 7 days

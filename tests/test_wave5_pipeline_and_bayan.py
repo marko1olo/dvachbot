@@ -238,6 +238,47 @@ async def test_archive_manager_warns_and_falls_back_to_news_channel(isolated_tes
 
 
 @pytest.mark.asyncio
+async def test_archive_manager_throttles_missing_public_open_warning_6h_and_on_state_change(isolated_test_db, caplog, monkeypatch):
+    db = isolated_test_db
+    archive_manager._INACCESSIBLE_CHANNELS.clear()
+    archive_manager._BOT_INACCESSIBLE_CHANNELS.clear()
+    archive_manager._LAST_MISSING_ARCHIVE_WARN_TS = 0.0
+    archive_manager._LAST_MISSING_ARCHIVE_WARN_STATE = None
+
+    now = time.time()
+    await db.execute(
+        "INSERT OR REPLACE INTO ArchiveChannels (channel_id, role, status, created_at, updated_at) VALUES (?, 'standby_private', 'banned', ?, ?)",
+        (-100900010, now, now),
+    )
+
+    mono_val = {"t": 1000.0}
+    monkeypatch.setattr(archive_manager.time, "monotonic", lambda: mono_val["t"])
+    with patch.object(archive_manager, "ARCHIVE_CHANNEL_ID", archive_manager._DEFAULT_ARCHIVE_CHANNEL_ID_SNAPSHOT), \
+         patch.object(archive_manager, "_LAST_SYNCED_ARCHIVE_CHANNEL_ID", None), \
+         caplog.at_level(logging.WARNING, logger="archive_manager"):
+        # First call warns
+        assert await archive_manager._resolve_public_archive_channel_id() == 0
+        # 2 minutes later (previously re-warned at 60s) -> throttled
+        mono_val["t"] = 1120.0
+        assert await archive_manager._resolve_public_archive_channel_id() == 0
+        # 6 hours later -> warns again
+        mono_val["t"] = 1000.0 + archive_manager._MISSING_ARCHIVE_WARN_COOLDOWN_SEC + 1.0
+        assert await archive_manager._resolve_public_archive_channel_id() == 0
+        # State change (another banned channel added) -> warns immediately
+        await db.execute(
+            "INSERT OR REPLACE INTO ArchiveChannels (channel_id, role, status, created_at, updated_at) VALUES (?, 'private_storage', 'banned', ?, ?)",
+            (-100900011, now, now),
+        )
+        mono_val["t"] += 5.0
+        assert await archive_manager._resolve_public_archive_channel_id() == 0
+
+    warns = [r.message for r in caplog.records if "No active public_open archive channel" in r.message]
+    assert len(warns) == 3
+    assert "total=1" in warns[0]
+    assert "total=2" in warns[2]
+
+
+@pytest.mark.asyncio
 async def test_archive_manager_caches_dead_fallback_news_channel(isolated_test_db, monkeypatch):
     db = isolated_test_db
     archive_manager._INACCESSIBLE_CHANNELS.clear()

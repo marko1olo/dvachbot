@@ -153,7 +153,7 @@ async def test_start_thread_deeplink_missing_or_deleted(isolated_test_db):
 
 @pytest.mark.asyncio
 async def test_format_header_escapes_special_characters(isolated_test_db):
-    """format_header properly escapes custom prefixes with <, >, &, and quotes."""
+    """format_header strips vanity custom_prefix (even with HTML/XSS) while keeping punitive debuffs."""
     author_id = 7771
     board_id = "b"
     evil_prefix = '<script>alert("xss")</script> & \'VIP\''
@@ -162,16 +162,18 @@ async def test_format_header_escapes_special_characters(isolated_test_db):
     db = await get_pool()
     now_ts = int(time.time())
     await db.execute(
-        "INSERT INTO Users (user_id, board_id, custom_prefix, prefix_expires_at) VALUES (?, ?, ?, ?)",
-        (author_id, board_id, evil_prefix, now_ts + 3600)
+        "INSERT INTO Users (user_id, board_id, active_items, custom_prefix, prefix_expires_at) VALUES (?, ?, ?, ?, ?)",
+        (author_id, board_id, json.dumps({"shit_until": now_ts + 3600}), evil_prefix, now_ts + 3600)
     )
 
     hdr = await format_header(board_id=board_id, post_num=5001, author_id=author_id, stream="ru")
 
     assert "<script>" not in hdr
-    assert "&lt;script&gt;" in hdr
-    assert "&amp;" in hdr
-    assert "&quot;" in hdr
+    assert "&lt;script&gt;" not in hdr
+    assert "alert(" not in hdr
+    assert "VIP" not in hdr
+    assert "💩" in hdr
+    assert "Пост №5001" in hdr
 
 
 @pytest.mark.asyncio

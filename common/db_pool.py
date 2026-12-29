@@ -436,6 +436,8 @@ async def get_pool():
 
                 await conn.execute("PRAGMA foreign_keys = ON;")
                 await conn.execute("PRAGMA wal_autocheckpoint=500;")
+                journal_size_limit = max(-1, int(os.getenv("BOT_SQLITE_JOURNAL_SIZE_LIMIT_BYTES", "16777216")))
+                await conn.execute(f"PRAGMA journal_size_limit = {journal_size_limit};")
                 # Нет await conn.commit(), так как мы в режиме autocommit (isolation_level=None)
 
                 _db_connection = conn
@@ -1148,6 +1150,9 @@ async def sqlite_wal_checkpoint_task(
     wal_logger = logging.getLogger("wal_checkpoint")
     elapsed_since_regular = 0.0
     poll_step = float(interval_seconds) if interval_seconds < 60 else min(60.0, float(interval_seconds))
+    large_wal_cooldown_sec = min(300.0, float(interval_seconds))
+    last_large_ckpt_at = 0.0
+    last_large_wal_mb = 0.0
 
     while True:
         try:
@@ -1158,9 +1163,26 @@ async def sqlite_wal_checkpoint_task(
                 continue
 
             wal_mb = _get_wal_size_mb()
-            large_wal_due = wal_mb >= large_wal_mb and not db_lock.locked() and _task_tx_depth.get(0) == 0
+            if wal_mb < large_wal_mb:
+                last_large_ckpt_at = 0.0
+                last_large_wal_mb = 0.0
+            now_mono = time.monotonic()
+            large_wal_due = (
+                wal_mb >= large_wal_mb
+                and not db_lock.locked()
+                and not has_pending_high_priority()
+                and _task_tx_depth.get(0) == 0
+                and (
+                    last_large_ckpt_at == 0.0
+                    or (now_mono - last_large_ckpt_at) >= large_wal_cooldown_sec
+                    or wal_mb >= (last_large_wal_mb + 5.0)
+                )
+            )
             regular_due = elapsed_since_regular >= float(interval_seconds)
             if not regular_due and not large_wal_due:
+                continue
+
+            if _get_wal_checkpoint_lock().locked():
                 continue
 
             if regular_due:
@@ -1168,26 +1190,30 @@ async def sqlite_wal_checkpoint_task(
                 current_hour = datetime.now().hour
                 is_night_time = 3 <= current_hour < 6
                 mode = "TRUNCATE" if is_night_time else "PASSIVE"
+                effective_timeout = checkpoint_timeout
             else:
                 mode = "PASSIVE"
-
-            if _get_wal_checkpoint_lock().locked():
-                continue
+                effective_timeout = min(checkpoint_timeout, 2.5)
+                last_large_ckpt_at = now_mono
+                last_large_wal_mb = wal_mb
 
             ok, row = await run_wal_checkpoint(
                 db,
                 mode=mode,
-                timeout=checkpoint_timeout,
+                timeout=effective_timeout,
                 skip_if_busy=True,
             )
             if ok:
                 if row:
                     busy, log_frames, ckpt_frames = row
+                    if busy == 0 and log_frames == ckpt_frames and wal_mb >= large_wal_mb:
+                        last_large_ckpt_at = time.monotonic()
+                        last_large_wal_mb = wal_mb
                     wal_logger.info(
                         f"💾 [WAL Checkpoint] Mode={mode}, Busy={busy}, Log={log_frames}, Checkpointed={ckpt_frames}, WalMB={wal_mb:.2f}"
                     )
             elif mode == "TRUNCATE":
-                wal_logger.debug(f"[WAL Checkpoint] Mode={mode} deferred after {checkpoint_timeout}s, trying PASSIVE.")
+                wal_logger.debug(f"[WAL Checkpoint] Mode={mode} deferred after {effective_timeout}s, trying PASSIVE.")
                 fb_ok, _ = await run_wal_checkpoint(db, mode="PASSIVE", timeout=2.0, skip_if_busy=True)
                 if fb_ok:
                     wal_logger.info("💾 [WAL Checkpoint] Fallback PASSIVE completed successfully.")

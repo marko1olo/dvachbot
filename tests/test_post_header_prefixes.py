@@ -51,19 +51,31 @@ def test_get_random_header_prefix_distribution_monte_carlo():
     assert counts["Ариец - "] > 0
 
 
-def test_main_prefixes_shop_list():
-    """Verify that main.py prefix shop list contains '[Ариец]' and slice indices are 13."""
-    with open("main.py", "r", encoding="utf-8") as f:
-        main_content = f.read()
+@pytest.mark.asyncio
+async def test_main_prefixes_shop_list(isolated_test_db):
+    """Verify vanity prefix shop purchase is refused without charging or writing custom_prefix."""
+    import common.database
+    import main
 
-    match = re.search(r'prefixes = \[\s*([\s\S]*?)\]\s*chosen = random\.choice\(prefixes\[:(\d+)\]\) if random\.random\(\) < 0\.85 else random\.choice\(prefixes\[(\d+):\]\)', main_content)
-    assert match is not None, "prefixes assignment and slice selection not found in main.py"
+    db = isolated_test_db
+    user_id = 77801
+    board_id = "b"
+    start_bal = 5000.0
+    await common.database.add_user_global_balance(db, user_id, board_id, start_bal)
 
-    prefixes_block, common_slice, rare_slice = match.groups()
-    assert int(common_slice) == 13, f"Common slice index should be 13, got {common_slice}"
-    assert int(rare_slice) == 13, f"Rare slice index should be 13, got {rare_slice}"
+    ok, msg, new_bal = await main.execute_shop_purchase(db, user_id, board_id, "prefix")
+    assert ok is False
+    assert new_bal == pytest.approx(start_bal)
+    assert "анонимн" in msg.lower()
 
-    assert "[Ариец]" in prefixes_block, "'[Ариец]' not found in main.py prefixes list"
+    async with db.execute(
+        "SELECT balance, custom_prefix, prefix_expires_at FROM Users WHERE user_id = ? AND board_id = ?",
+        (user_id, board_id),
+    ) as c:
+        row = await c.fetchone()
+    assert row[0] == pytest.approx(start_bal)
+    assert row[1] is None
+    assert not row[2]
 
 
 @pytest.mark.asyncio

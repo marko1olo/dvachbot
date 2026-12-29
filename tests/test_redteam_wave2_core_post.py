@@ -196,8 +196,8 @@ async def test_post_processor_author_retry_after_resilience(isolated_test_db):
 @pytest.mark.asyncio
 async def test_post_helpers_header_html_sanitization(isolated_test_db):
     """
-    Verifies that format_header properly escapes custom_prefix from Users table,
-    preventing HTML entity injection or unclosed tags.
+    Verifies that format_header completely strips vanity custom_prefix from Users table
+    (preventing HTML injection and identity leaks) while preserving punitive debuffs.
     """
     db = isolated_test_db
     author_id = 999001
@@ -207,18 +207,17 @@ async def test_post_helpers_header_html_sanitization(isolated_test_db):
     malformed_prefix = "<b>[HACKER] <script>alert(1)</script> <a href='tg://user?id=123'>Click"
     await db.execute(
         """
-        INSERT INTO Users (user_id, board_id, custom_prefix, prefix_expires_at)
-        VALUES (?, 'b', ?, ?)
+        INSERT INTO Users (user_id, board_id, active_items, custom_prefix, prefix_expires_at)
+        VALUES (?, 'b', ?, ?, ?)
         """,
-        (author_id, malformed_prefix, now_ts + 3600)
+        (author_id, json.dumps({"flag_ua_until": now_ts + 3600}), malformed_prefix, now_ts + 3600)
     )
 
     header = await format_header(board_id="b", post_num=456789, author_id=author_id, stream="ru")
 
-    # Header must NOT contain raw unescaped <script> or unclosed <b>
-    assert "<script>" not in header, "Raw <script> tag leaked into header!"
-    assert "&lt;script&gt;" in header, "Expected <script> to be escaped as &lt;script&gt;"
-    assert "&lt;b&gt;" in header or "<b>" not in header, "Unclosed raw <b> must be escaped"
+    for banned in ("<script>", "&lt;script&gt;", "[HACKER]", "<b>", "&lt;b&gt;", "<a href", "Click"):
+        assert banned not in header, f"Vanity/HTML payload {banned!r} leaked into header!"
+    assert "🇺🇦" in header
     assert "456789" in header
 
 

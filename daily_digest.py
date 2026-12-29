@@ -1072,7 +1072,6 @@ async def publish_daily_digest(
             os.getenv("NEWS_CHANNEL_ID")
             or os.getenv("BEST_CHANNEL_ID")
             or os.getenv("NEWS_CHANNEL")
-            or "@tgach_news"
         )
         # Matches news_channel_publisher.get_target_channels() live fallback when env vars are unset
         try:

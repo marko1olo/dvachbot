@@ -110,14 +110,22 @@ class TestBooruProxyRedirectsAndSSRF:
         assert resp.headers["location"] == expected
 
     @pytest.mark.asyncio
-    async def test_allowed_booru_domain_blocked_when_is_safe_url_returns_false(self, _mock_file_env):
+    async def test_allowed_booru_domain_blocked_when_is_safe_url_returns_false(self, _mock_file_env, caplog):
         url = "https://cdn.donmai.us/original/rebind.png"
         req = _make_request(f"/files/{url}")
-        with patch("site_tgach.main.is_safe_url", return_value=False) as mock_safe:
-            with pytest.raises(HTTPException) as exc:
+        site_main._SSRF_REDIRECT_LOG_TS.clear()
+        with (
+            caplog.at_level(logging.WARNING, logger=site_main.logger.name),
+            patch("site_tgach.main.is_safe_url", return_value=False) as mock_safe,
+        ):
+            with pytest.raises(HTTPException) as exc1:
                 await get_telegram_file(url, req)
-        mock_safe.assert_called_once_with(url)
-        assert exc.value.status_code == 403
+            with pytest.raises(HTTPException) as exc2:
+                await get_telegram_file(url, req)
+        assert mock_safe.call_count == 2
+        assert exc1.value.status_code == 403
+        assert exc2.value.status_code == 403
+        assert sum("SSRF blocked /files redirect" in r.message for r in caplog.records) == 1
 
     @pytest.mark.parametrize(
         "bad_url",

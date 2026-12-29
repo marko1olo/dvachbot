@@ -2416,7 +2416,7 @@ async def board_statistics_broadcaster():
                         timestamp=now.timestamp(), is_from_site=False, stream=stream
                     )
                     if not post_num: continue
-                    header = await format_header(board_id, post_num, stream=stream)
+                    header = await format_header(board_id, post_num, stream=stream, is_system=True)
                     if board_id != 'int':
                          content['header'] = f"{header_title}\n{header}"
                     else:
@@ -3572,7 +3572,7 @@ async def send_moderation_notice(user_id: int, action: str, board_id: str, durat
     if not post_num:
         print(f"⛔ [{board_id}] Не удалось создать пост в БД для send_moderation_notice.")
         return
-    header = await format_header(board_id, post_num)
+    header = await format_header(board_id, post_num, is_system=True)
     header = f"### Админ ###\n{header}"
     content['header'] = header
     await update_post_content(post_num, content)
@@ -19110,7 +19110,7 @@ async def cmd_admin_answer(message: types.Message, board_id: str | None, stream:
         reply_to=target_post_num
     )
     if pnum:
-        header = await format_header(board_id, pnum, 0)
+        header = await format_header(board_id, pnum, 0, is_system=True)
         if lang == 'en': prefix = "### ADMIN ###"
         elif lang == 'jp': prefix = "### 管理人 ###"
         else: prefix = "### АДМИН ###"
@@ -19896,7 +19896,7 @@ async def _send_motivation_message(board_id: str, stream: str, recipients: set):
 
     if not post_num: return
 
-    header = await format_header(board_id, post_num)
+    header = await format_header(board_id, post_num, is_system=True)
     if board_id != 'int': header = f"### АДМИН ###\n{header}"
     content['header'] = header
 
@@ -20241,7 +20241,7 @@ async def dvach_thread_poster():
             if post_num:
                 if destination_board_id in THREAD_BOARDS:
                     get_thread_info(destination_board_id, thread_id)['posts'].append(post_num)
-                header = await format_header(destination_board_id, post_num)
+                header = await format_header(destination_board_id, post_num, is_system=True)
                 header_with_source = f"{header} (2ch.hk Import)"
                 content['header'] = header_with_source
                 await update_post_content(post_num, content)
@@ -22926,7 +22926,7 @@ async def cmd_slavaukraine(message: types.Message, board_id: str | None, stream:
             await message.delete()
         except TelegramBadRequest: pass
         return
-    header = await format_header(board_id, pnum)
+    header = await format_header(board_id, pnum, is_system=True)
     header = f"### Админ ###\n{header}"
     content['header'] = header
     await update_post_content(pnum, content)
@@ -22976,7 +22976,7 @@ async def cmd_gopnik(message: types.Message, board_id: str | None, stream: str =
         try: await message.delete()
         except TelegramBadRequest: pass
         return
-    header = await format_header(board_id, pnum)
+    header = await format_header(board_id, pnum, is_system=True)
     if stream == 'en': prefix = "### ADMIN ###"
     elif stream == 'jp': prefix = "### 管理人 ###"
     else: prefix = "### АДМИН ###"
@@ -23021,7 +23021,7 @@ async def cmd_schizo(message: types.Message, board_id: str | None, stream: str =
         try: await message.delete()
         except TelegramBadRequest: pass
         return
-    header = await format_header(board_id, pnum)
+    header = await format_header(board_id, pnum, is_system=True)
     if stream == 'en': prefix = "### ORDERLY ###"
     elif stream == 'jp': prefix = "### 看護師 ###"
     else: prefix = "### САНИТАР ###"
@@ -23082,7 +23082,7 @@ async def activate_lightweight_mode(
         except TelegramBadRequest:
             pass
         return
-    header = await format_header(board_id, pnum)
+    header = await format_header(board_id, pnum, is_system=True)
     prefix = prefix_by_stream.get(stream, prefix_by_stream.get('ru', "### АДМИН ###"))
     content['header'] = f"{prefix}\n{header}"
     await update_post_content(pnum, content)
@@ -23219,7 +23219,7 @@ async def disable_mode_after_delay(delay: int, board_id: str, mode_to_disable: s
     if not mode_was_active:
         await delete_post_by_num(pnum)
         return
-    header = await format_header(board_id, pnum)
+    header = await format_header(board_id, pnum, is_system=True)
     prefix = "### ADMIN ###" if board_id == 'int' else "### Админ ###"
     content['header'] = f"{prefix}\n{header}"
     async with storage_lock:
@@ -23260,7 +23260,7 @@ async def cmd_kurwa(message: types.Message, board_id: str | None, stream: str = 
             await message.delete()
         except TelegramBadRequest: pass
         return
-    header = await format_header(board_id, pnum)
+    header = await format_header(board_id, pnum, is_system=True)
     header = f"### ADMIN ###\n{header}"
     content['header'] = header
     await update_post_content(pnum, content)
@@ -23301,7 +23301,7 @@ async def cmd_wh40k(message: types.Message, board_id: str | None, stream: str = 
         try: await message.delete()
         except TelegramBadRequest: pass
         return
-    header = await format_header(board_id, pnum)
+    header = await format_header(board_id, pnum, is_system=True)
     if stream == 'en': prefix = "### INQUISITOR ###"
     elif stream == 'jp': prefix = "### 異端審問官 ###"
     else: prefix = "### ИНКВИЗИТОР ###"
@@ -23342,7 +23342,7 @@ async def cmd_yer(message: types.Message, board_id: str | None, stream: str = 'r
         try: await message.delete()
         except TelegramBadRequest: pass
         return
-    header = await format_header(board_id, pnum)
+    header = await format_header(board_id, pnum, is_system=True)
     if stream == 'en': prefix = "### HIS MAJESTY ###"
     elif stream == 'jp': prefix = "### 皇帝陛下 ###"
     else: prefix = "### ГОСУДАРЬ ИМПЕРАТОРЪ ###"
@@ -23387,7 +23387,7 @@ async def _trigger_generic_mode(message: types.Message, board_id: str | None, st
         try: await message.delete()
         except TelegramBadRequest: pass
         return
-    header = await format_header(board_id, pnum)
+    header = await format_header(board_id, pnum, is_system=True)
     content['header'] = f"### {prefix_title} ###\n{header}"
     await update_post_content(pnum, content)
     async with storage_lock:
@@ -24907,7 +24907,7 @@ async def _notify_new_thread_public(ctx: NewThreadPublicContext) -> None:
         timestamp=now_dt.timestamp(), is_from_site=False, stream=stream
     )
     if pnum_notify:
-        header = await format_header(board_id, pnum_notify)
+        header = await format_header(board_id, pnum_notify, is_system=True)
         content_notify['header'] = header
         await update_post_content(pnum_notify, content_notify)
         async with storage_lock:
@@ -25936,10 +25936,10 @@ async def thread_lifecycle_manager(bots: dict[str, Bot]):
                     if thread_id: # Уведомление для подписчиков треда
                         thread_info = get_thread_info(board_id, thread_id)
                         if thread_info:
-                            header = await format_header(board_id, pnum)
+                            header = await format_header(board_id, pnum, is_system=True)
                             content['header'] = header
                     else: # Уведомление на главную доску
-                        header = await format_header(board_id, pnum)
+                        header = await format_header(board_id, pnum, is_system=True)
                         content['header'] = header
                     await update_post_content(pnum, content)
                     async with storage_lock:
@@ -28703,7 +28703,7 @@ async def cmd_anime(message: types.Message, board_id: str | None, stream: str = 
             await message.delete()
         except TelegramBadRequest: pass
         return
-    header = await format_header(board_id, pnum)
+    header = await format_header(board_id, pnum, is_system=True)
     header = f"### 管理者 ###\n{header}"
     content['header'] = header
     await update_post_content(pnum, content)
@@ -30559,7 +30559,7 @@ async def cmd_deanon(message: Message, board_id: str | None, stream: str = 'ru')
         if not pnum:
             print(f"⛔ [{board_id}] КРИТИЧЕСКАЯ ОШИБКА: не удалось создать пост в БД для /deanon.")
             return
-        header_text = await format_header(board_id, pnum)
+        header_text = await format_header(board_id, pnum, is_system=True)
         content['header'] = f"{header_text_prefix}\n{header_text}"
         content['post_num'] = pnum
         await update_post_content(pnum, content)
@@ -30649,7 +30649,7 @@ async def cmd_zaputin(message: types.Message, board_id: str | None, stream: str 
             await message.delete()
         except TelegramBadRequest: pass
         return
-    header = await format_header(board_id, pnum)
+    header = await format_header(board_id, pnum, is_system=True)
     header = f"### Админ ###\n{header}"
     content['header'] = header
     await update_post_content(pnum, content)
@@ -30754,7 +30754,7 @@ async def cmd_suka_blyat(message: types.Message, board_id: str | None, stream: s
             await message.delete()
         except TelegramBadRequest: pass
         return
-    header = await format_header(board_id, pnum)
+    header = await format_header(board_id, pnum, is_system=True)
     header = f"### Админ ###\n{header}"
     content['header'] = header
     await update_post_content(pnum, content)
@@ -30822,7 +30822,7 @@ async def cmd_admin_say(message: types.Message, board_id: str | None, stream: st
         is_from_site=False, stream=stream
     )
     if pnum:
-        header = await format_header(board_id, pnum, 0)
+        header = await format_header(board_id, pnum, 0, is_system=True)
         if lang == 'en':
             admin_title = "ADMINISTRATION"
         elif lang == 'jp':
@@ -34046,7 +34046,7 @@ async def periodic_thread_digest():
                     canonical_pnum = await create_post(board_id=board_id, author_id=0, content=content, timestamp=time.time())
                 pnum = canonical_pnum
                 if pnum:
-                    header_base = await format_header(board_id, pnum)
+                    header_base = await format_header(board_id, pnum, is_system=True)
                     content['header'] = f"### DIGEST ###\n{header_base}"
                     await update_post_content(pnum, content)
                     async with storage_lock:
@@ -34148,7 +34148,7 @@ async def periodic_newspaper_broadcast():
                     canonical_pnum = await create_post(board_id=board_id, author_id=0, content=content, timestamp=time.time())
                 pnum = canonical_pnum
                 if pnum:
-                    header_base = await format_header(board_id, pnum)
+                    header_base = await format_header(board_id, pnum, is_system=True)
                     content['header'] = f"### NEWSPAPER ###\n{header_base}"
                     await update_post_content(pnum, content)
                     async with storage_lock:
@@ -34258,7 +34258,7 @@ async def periodic_shop_broadcast():
                     canonical_pnum = await create_post(board_id=board_id, author_id=0, content=content, timestamp=time.time())
                 pnum = canonical_pnum
                 if pnum:
-                    header_base = await format_header(board_id, pnum)
+                    header_base = await format_header(board_id, pnum, is_system=True)
                     content['header'] = f"### BLACK MARKET ###\n{header_base}"
                     await update_post_content(pnum, content)
                     async with storage_lock:
@@ -34401,7 +34401,7 @@ async def periodic_economy_broadcast():
                     canonical_pnum = await create_post(board_id=board_id, author_id=0, content=content, timestamp=time.time())
                 pnum = canonical_pnum
                 if pnum:
-                    header_base = await format_header(board_id, pnum)
+                    header_base = await format_header(board_id, pnum, is_system=True)
                     content['header'] = f"### ECONOMY ###\n{header_base}"
                     await update_post_content(pnum, content)
                     async with storage_lock:
@@ -35011,7 +35011,7 @@ async def wealth_tax_daily_loop(bots: dict[str, Bot]):
                                     )
                                 pnum = canonical_pnum
                                 if pnum:
-                                    header_base = await format_header(target_board, pnum)
+                                    header_base = await format_header(target_board, pnum, is_system=True)
                                     content_obj['header'] = f"### ABU YACHT MILESTONE ###\n{header_base}"
                                     await update_post_content(pnum, content_obj)
                                     await enqueue_board_message(target_board, {

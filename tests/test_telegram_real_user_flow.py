@@ -292,29 +292,28 @@ async def test_cmd_reactions_plain_text_fallback_on_parse_error():
 # =============================================================================
 
 @pytest.mark.asyncio
-async def test_format_header_escapes_custom_prefix_html():
-    """format_header escapes malicious custom prefix tags (<script>, <vip>)."""
+async def test_format_header_escapes_custom_prefix_html(isolated_test_db):
+    """format_header strips vanity custom_prefix (even with HTML/XSS) while keeping punitive debuffs."""
+    import json as _json
     evil_prefix = "<script>alert('pwn')</script> & <VIP>"
     user_id = 99999
     board_id = "b"
     post_num = 1234
+    now_ts = int(time.time())
 
-    mock_db = MagicMock()
-    mock_cursor = AsyncMock()
-    mock_cursor.fetchone = AsyncMock(return_value=(None, evil_prefix, int(time.time()) + 3600))
-    mock_db.execute.return_value.__aenter__ = AsyncMock(return_value=mock_cursor)
-    mock_db.execute.return_value.__aexit__ = AsyncMock(return_value=None)
+    db = isolated_test_db
+    await db.execute(
+        "INSERT INTO Users (user_id, board_id, active_items, custom_prefix, prefix_expires_at) VALUES (?, ?, ?, ?, ?)",
+        (user_id, board_id, _json.dumps({"shit_until": now_ts + 3600}), evil_prefix, now_ts + 3600),
+    )
 
-    with patch("common.db_pool.get_pool", AsyncMock(return_value=mock_db)), \
-         patch("shared_state.board_data", {board_id: {}}):
+    with patch("shared_state.board_data", {board_id: {}}):
         header = await format_header(board_id, post_num, author_id=user_id)
 
-    # Must NOT contain raw unescaped tags
-    assert "<script>" not in header
-    assert "<VIP>" not in header
-    assert "&lt;script&gt;" in header
-    assert "&lt;VIP&gt;" in header
-    assert "&amp;" in header
+    for banned in ("<script>", "&lt;script&gt;", "<VIP>", "&lt;VIP&gt;", "pwn"):
+        assert banned not in header
+    assert "💩" in header
+    assert "1234" in header
 
 
 @pytest.mark.asyncio
@@ -556,30 +555,35 @@ def test_cyberchad_safety_refusal_detection_and_fallback():
         '  "reason_if_skipped": ""\n'
         '}'
     )
+    from common.persona_roster import PERSONA_ROSTER, all_persona_fallback_lines
+    cyberchad_fallbacks = set(PERSONA_ROSTER["cyberchad"].fallback_lines)
+    all_fallbacks = set(all_persona_fallback_lines())
+
     res = parse_cyberchad_response(refusal_json)
     assert res["reply"] is True
     # The output MUST NOT contain the corporate refusal!
     assert "Я не могу" not in res["text"]
     assert "ненормативной лексики" not in res["text"]
-    # It must contain the canonical roast
-    assert "омежка" in res["text"]
+    # It must be replaced by a canonical cyberchad persona fallback line
+    assert res["text"] in cyberchad_fallbacks
 
     # Test regex fallback with refusal
     broken_refusal_json = '{"reply": true, "text": "Я не могу отвечать на этот запрос из-за правил безопасности"'
     res_regex = parse_cyberchad_response(broken_refusal_json)
     assert "правил безопасности" not in res_regex["text"]
-    assert "омежка" in res_regex["text"]
+    assert res_regex["text"] in cyberchad_fallbacks
 
     # Test raw text fallback with refusal
     raw_refusal = "Как искусственный интеллект, я не могу использовать ненормативную лексику."
     res_raw = parse_cyberchad_response(raw_refusal)
     assert "Как искусственный интеллект" not in res_raw["text"]
-    assert "омежка" in res_raw["text"]
+    assert res_raw["text"] in cyberchad_fallbacks
 
     # Test clean_tts_text in tts_engine
     tts_cleaned = clean_tts_text("Я не могу генерировать сообщения с использованием ненормативной лексики и оскорблений.")
     assert "Я не могу" not in tts_cleaned
-    assert "омежка" in tts_cleaned
+    assert len(tts_cleaned) >= 15
+    assert any(tts_cleaned.startswith(line[:20]) for line in all_fallbacks)
 
 
 # =============================================================================
@@ -725,7 +729,9 @@ async def test_cmd_report_nonexistent_post():
         await cmd_report(report_cmd_msg, board_id="b", stream="ru")
 
     report_cmd_msg.answer.assert_called_once()
-    assert "не найден в базе данных" in report_cmd_msg.answer.call_args[0][0]
+    not_found_text = report_cmd_msg.answer.call_args[0][0]
+    assert "#999999" in not_found_text
+    assert "не найден" in not_found_text
 
 
 @pytest.mark.asyncio
@@ -841,6 +847,7 @@ async def test_cmd_dossier_html_escaping():
     dossier_msg = make_mock_message(user_id=2222, message_id=95, text="/dossier")
 
     with patch("main.get_pool", new_callable=AsyncMock), \
+         patch("main._get_user_active_items", new_callable=AsyncMock, return_value={}), \
          patch("main.get_user_global_balance", new_callable=AsyncMock, return_value=1000), \
          patch("main.deduct_user_global_balance", new_callable=AsyncMock, return_value=(True, 250)), \
          patch("main.record_user_transaction", new_callable=AsyncMock), \
@@ -934,7 +941,8 @@ async def test_synthesize_unpronounceable_text_substitutes_canonical_cyberchad_r
     import io
     unpronounceable = "🔥💩🤡 🤖🛸⚡"
 
-    with patch("edge_tts.Communicate") as mock_comm_cls:
+    with patch("common.tts_engine.get_tts_backend", return_value="edge_first"), \
+         patch("edge_tts.Communicate") as mock_comm_cls:
         mock_comm = AsyncMock()
         mock_comm.save = AsyncMock()
         mock_comm_cls.return_value = mock_comm
@@ -947,7 +955,7 @@ async def test_synthesize_unpronounceable_text_substitutes_canonical_cyberchad_r
 
                 with patch("os.path.exists", return_value=True), \
                      patch("os.path.getsize", return_value=5000), \
-                     patch("builtins.open", MagicMock(return_value=io.BytesIO(b"MOCK_FALLBACK_AUDIO"))):
+                     patch("builtins.open", side_effect=lambda *a, **k: io.BytesIO(b"MOCK_FALLBACK_AUDIO")):
 
                     data, preset = await synthesize_cyberchad_voice_with_meta(unpronounceable, preset="classic")
                     assert data == b"MOCK_FALLBACK_AUDIO"

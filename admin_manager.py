@@ -76,7 +76,7 @@ async def cmd_admin_say(message: types.Message, board_id: str | None, stream: st
         is_from_site=False, stream=stream
     )
     if pnum:
-        header = await format_header(board_id, pnum, 0)
+        header = await format_header(board_id, pnum, 0, is_system=True)
         if lang == 'en':
             admin_title = "ADMINISTRATION"
         elif lang == 'jp':

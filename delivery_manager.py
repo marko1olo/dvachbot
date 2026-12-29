@@ -151,6 +151,15 @@ PRIORITY_PRESSURE_PASSIVE_SLICE_SIZE = max(10, int(BOT_PRIORITY_PRESSURE_PASSIVE
 
 PRIORITY_PRESSURE_SLICE_AGE_SEC = max(0.0, float(BOT_PRIORITY_PRESSURE_SLICE_AGE_SEC))
 
+def _durable_content_signature(content: dict | None) -> str | None:
+    if not isinstance(content, dict):
+        return None
+    try:
+        return json.dumps(content, sort_keys=True, ensure_ascii=False, default=str, separators=(",", ":"))
+    except Exception:
+        return None
+
+
 def _durable_recipients_from_item(item: dict) -> list[int]:
 
     recipients = item.get("recipients", [])
@@ -1513,6 +1522,7 @@ class MessageDeliveryTask:
 
         planned_passive_durable_id = None
         planned_passive_item = None
+        planned_content_sig = None
         if passive_recipients_for_later and not self.msg_data.get("durable_delivery_id"):
             planned_passive_item = _build_passive_queue_item(
                 PassiveQueueItemParams(
@@ -1529,6 +1539,8 @@ class MessageDeliveryTask:
                 planned_passive_item,
                 "planned_before_send",
             )
+            if planned_passive_durable_id:
+                planned_content_sig = _durable_content_signature(self.content)
 
         budget_deferred_count = 0
         delivered_now_count = 0
@@ -1669,9 +1681,17 @@ class MessageDeliveryTask:
             )
             if planned_passive_durable_id:
                 passive_item["durable_delivery_id"] = planned_passive_durable_id
-            new_id = await _persist_durable_delivery_item(self.board_id, passive_item, "deferred_after_send")
-            if old_durable_id and old_durable_id != new_id and old_durable_id != planned_passive_durable_id:
-                await _delete_durable_delivery_item(old_durable_id, "replaced_by_passive")
+            reuse_planned_durable = (
+                bool(planned_passive_durable_id)
+                and not old_durable_id
+                and budget_deferred_count == 0
+                and planned_content_sig is not None
+                and _durable_content_signature(self.content) == planned_content_sig
+            )
+            if not reuse_planned_durable:
+                new_id = await _persist_durable_delivery_item(self.board_id, passive_item, "deferred_after_send")
+                if old_durable_id and old_durable_id != new_id and old_durable_id != planned_passive_durable_id:
+                    await _delete_durable_delivery_item(old_durable_id, "replaced_by_passive")
             await self.queue.put(passive_item)
             runtime_logger.debug(
                 "delivery_passive_deferred %s",
@@ -2136,7 +2156,7 @@ async def board_help_worker(board_id: str, extended_interval: bool = False):
                     timestamp=now_dt.timestamp(), is_from_site=False, stream=stream
                 )
                 if not post_num: continue
-                header = await format_header(board_id, post_num, stream=stream)
+                header = await format_header(board_id, post_num, stream=stream, is_system=True)
                 content['header'] = header
                 await update_post_content(post_num, content)
                 async with storage_lock:
@@ -2714,7 +2734,7 @@ async def thread_notifier():
                         if not pnum:
                             runtime_logger.warning(f"⛔ [{board_id}] Не удалось создать пост в БД для уведомления об активности треда {thread_id}.")
                             continue
-                        header = await format_header(board_id, pnum)
+                        header = await format_header(board_id, pnum, is_system=True)
                         content['header'] = header
                         await update_post_content(pnum, content)
                         async with storage_lock:
@@ -2756,7 +2776,7 @@ async def thread_notifier():
                     if not pnum:
                         runtime_logger.warning(f"⛔ [{board_id}] Не удалось создать пост в БД для уведомления о бамп-лимите треда {thread_id}.")
                         continue
-                    header = await format_header(board_id, pnum)
+                    header = await format_header(board_id, pnum, is_system=True)
                     content['header'] = header
                     await update_post_content(pnum, content)
                     async with storage_lock:

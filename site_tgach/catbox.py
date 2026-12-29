@@ -48,6 +48,21 @@ def _save_catbox_state(disabled_until: float) -> None:
 
 
 _CATBOX_GLOBAL_DISABLED_UNTIL = _load_catbox_state()
+_CATBOX_LAST_PAUSE_LOG_UNTIL = 0.0
+
+
+def _pause_catbox_globally(reason: str) -> None:
+    """Sets global Catbox cooldown, persists it, and logs once per cooldown window."""
+    global _CATBOX_GLOBAL_DISABLED_UNTIL, _CATBOX_LAST_PAUSE_LOG_UNTIL
+    now_ts = time.time()
+    if now_ts >= _CATBOX_GLOBAL_DISABLED_UNTIL:
+        _CATBOX_GLOBAL_DISABLED_UNTIL = now_ts + CATBOX_PAUSE_COOLDOWN
+        _save_catbox_state(_CATBOX_GLOBAL_DISABLED_UNTIL)
+    if _CATBOX_LAST_PAUSE_LOG_UNTIL != _CATBOX_GLOBAL_DISABLED_UNTIL:
+        _CATBOX_LAST_PAUSE_LOG_UNTIL = _CATBOX_GLOBAL_DISABLED_UNTIL
+        logger.warning(
+            f"❌ {reason}. Pausing Catbox uploads for {int(CATBOX_PAUSE_COOLDOWN // 60)}m."
+        )
 
 
 def is_catbox_available() -> bool:
@@ -127,13 +142,18 @@ async def _upload_logic(req_type, file_source, is_file=False):
 
     request_timeout = 120.0 if is_file else 60.0
 
+    # Stop hammering Catbox across all strategies if network fails repeatedly
+    consecutive_net_errors = 0
+
     for strategy in strategies:
+        if not is_catbox_available():
+            return None
         try:
             proxy_cfg = strategy["proxy"]
             mode_name = strategy["name"]
 
             bind_addr = "0.0.0.0" if not proxy_cfg else None
-            transport = httpx.AsyncHTTPTransport(local_address=bind_addr, retries=3)
+            transport = httpx.AsyncHTTPTransport(local_address=bind_addr, retries=1)
 
             async with httpx.AsyncClient(
                 timeout=httpx.Timeout(request_timeout, connect=10.0),
@@ -180,11 +200,8 @@ async def _upload_logic(req_type, file_source, is_file=False):
                                 await asyncio.to_thread(upload_handle.seek, 0)
                             resp = await _send_request(client, url, anonymous_data, files)
                         if _is_invalid_uploader(resp):
-                            _CATBOX_GLOBAL_DISABLED_UNTIL = time.time() + CATBOX_PAUSE_COOLDOWN
-                            _save_catbox_state(_CATBOX_GLOBAL_DISABLED_UNTIL)
-                            logger.warning(
-                                f"❌ Catbox anonymous upload rejected (invalid uploader/banned): {resp.text[:120]}. "
-                                f"Pausing Catbox uploads for {int(CATBOX_PAUSE_COOLDOWN // 60)}m."
+                            _pause_catbox_globally(
+                                f"Catbox anonymous upload rejected (invalid uploader/banned): {resp.text[:120]}"
                             )
                             return None
                 finally:
@@ -200,9 +217,7 @@ async def _upload_logic(req_type, file_source, is_file=False):
                         logger.warning(f"⚠️ Catbox returned weird response: {link[:100]}")
 
                 elif resp.status_code == 412 or "uploads paused" in resp.text.lower() or "storage issues" in resp.text.lower():
-                    _CATBOX_GLOBAL_DISABLED_UNTIL = time.time() + CATBOX_PAUSE_COOLDOWN
-                    _save_catbox_state(_CATBOX_GLOBAL_DISABLED_UNTIL)
-                    logger.warning(f"❌ Catbox Service Paused/Blocked: {resp.text[:120]}. Pausing Catbox uploads for {int(CATBOX_PAUSE_COOLDOWN // 60)}m.")
+                    _pause_catbox_globally(f"Catbox Service Paused/Blocked: {resp.text[:120]}")
                     return None
                 elif resp.status_code in [429, 500, 502, 503]:
                     logger.warning(f"⚠️ Catbox {mode_name} Overload ({resp.status_code}). Sleeping 5s...")
@@ -211,7 +226,13 @@ async def _upload_logic(req_type, file_source, is_file=False):
                     logger.warning(f"❌ Catbox ({mode_name}) Failed: {resp.status_code} | Resp: {resp.text[:200]}")
 
         except (httpx.ConnectError, httpx.ProxyError, httpx.ReadTimeout, httpx.ConnectTimeout) as e:
+            consecutive_net_errors += 1
             logger.warning(f"⚠️ Catbox {strategy['name']} Network Error: {repr(e)}")
+            if consecutive_net_errors >= len(strategies):
+                _pause_catbox_globally(
+                    f"Catbox unreachable on all strategies ({type(e).__name__})"
+                )
+                return None
             await asyncio.sleep(1)
             continue
         except Exception as e:

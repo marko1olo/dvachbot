@@ -511,7 +511,7 @@ async def dispatch_auction_completion_notifications(
             )
 
             if pnum:
-                header_base = await format_header(target_board, pnum)
+                header_base = await format_header(target_board, pnum, author_id=0, is_system=True)
                 content_obj['header'] = f"### ABU YACHT AUCTION ###\n{header_base}"
                 await update_post_content(pnum, content_obj)
 

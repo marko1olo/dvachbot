@@ -99,7 +99,7 @@ async def test_publish_falls_back_to_shared_state_best_channel_and_skips_dead_id
 
     async def _send(chat_id, text, parse_mode=None):
         attempted.append(chat_id)
-        if chat_id in (dead_storage, "@tgach_news"):
+        if chat_id == dead_storage:
             raise TelegramBadRequest(
                 method=SendMessage(chat_id=chat_id, text=text),
                 message="Bad Request: chat not found",
@@ -117,7 +117,8 @@ async def test_publish_falls_back_to_shared_state_best_channel_and_skips_dead_id
     assert ok is True
     assert 0 not in attempted
     assert known_dead not in attempted
-    assert attempted == [dead_storage, "@tgach_news", live_best]
+    assert "@tgach_news" not in attempted
+    assert attempted == [dead_storage, live_best]
 
 
 @pytest.mark.asyncio

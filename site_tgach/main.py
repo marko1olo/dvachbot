@@ -12530,12 +12530,13 @@ async def _proxy_protected_telegram_file(
 _CATBOX_PROXY_HOSTS = frozenset({"files.catbox.moe", "i.catbox.moe", "catbox.moe"})
 _CATBOX_CB_FAIL_THRESHOLD = int(os.getenv("SITE_CATBOX_CB_FAIL_THRESHOLD", "3"))
 _CATBOX_CB_OPEN_SEC = float(os.getenv("SITE_CATBOX_CB_OPEN_SEC", "90.0"))
+_CATBOX_CB_MAX_OPEN_SEC = float(os.getenv("SITE_CATBOX_CB_MAX_OPEN_SEC", "1800.0"))
 _CATBOX_CB_STATE: dict[str, float | int] = {"failures": 0, "open_until": 0.0}
 
 
 def _is_catbox_proxy_url(url: str) -> bool:
     try:
-        host = (urlparse(url).hostname or "").lower()
+        host = (urlparse(url).hostname or "").lower().rstrip(".")
     except Exception:
         return False
     return host in _CATBOX_PROXY_HOSTS or host.endswith(".catbox.moe")
@@ -12551,15 +12552,19 @@ def _record_catbox_proxy_success() -> None:
 
 
 def _record_catbox_proxy_failure() -> None:
+    was_open = _is_catbox_circuit_open()
     failures = int(_CATBOX_CB_STATE["failures"]) + 1
     _CATBOX_CB_STATE["failures"] = failures
     if failures >= _CATBOX_CB_FAIL_THRESHOLD:
-        _CATBOX_CB_STATE["open_until"] = time.monotonic() + _CATBOX_CB_OPEN_SEC
-        logger.warning(
-            "Catbox proxy circuit-breaker OPEN after %d consecutive failures; fast-failing for %.0fs.",
-            failures,
-            _CATBOX_CB_OPEN_SEC,
-        )
+        exponent = min(max(0, failures - _CATBOX_CB_FAIL_THRESHOLD), 5)
+        open_sec = min(_CATBOX_CB_OPEN_SEC * (2 ** exponent), _CATBOX_CB_MAX_OPEN_SEC)
+        _CATBOX_CB_STATE["open_until"] = time.monotonic() + open_sec
+        if not was_open:
+            logger.warning(
+                "Catbox proxy circuit-breaker OPEN after %d consecutive failures; fast-failing for %.0fs.",
+                failures,
+                open_sec,
+            )
 
 
 async def _proxy_external_url(
@@ -12792,6 +12797,8 @@ _VIDEO_THUMB_FAIL_PERMANENT_TTL_SEC = 3600.0
 _VIDEO_THUMB_FAIL_CACHE_MAX = 2000
 _VIDEO_THUMB_MAX_DOWNLOAD_BYTES = 4 * 1024 * 1024
 _VIDEO_THUMB_MIN_BYTES = 64
+_SSRF_REDIRECT_LOG_TS: dict[str, float] = {}
+_SSRF_REDIRECT_LOG_COOLDOWN_SEC = 3600.0
 
 
 def _is_allowed_proxy_domain(domain: str) -> bool:
@@ -12908,7 +12915,16 @@ async def _serve_telegram_file(
         ):
             raise HTTPException(status_code=403, detail="Redirect to untrusted external domain prohibited")
         if not await asyncio.to_thread(is_safe_url, full_url):
-            logger.warning("SSRF blocked /files redirect to %s", full_url[:120])
+            _ssrf_warn_key = domain or full_url[:80]
+            _ssrf_now = time.monotonic()
+            _last_ssrf_ts = _SSRF_REDIRECT_LOG_TS.get(_ssrf_warn_key, 0.0)
+            if _ssrf_now - _last_ssrf_ts >= _SSRF_REDIRECT_LOG_COOLDOWN_SEC:
+                if len(_SSRF_REDIRECT_LOG_TS) > 512:
+                    _SSRF_REDIRECT_LOG_TS.clear()
+                _SSRF_REDIRECT_LOG_TS[_ssrf_warn_key] = _ssrf_now
+                logger.warning("SSRF blocked /files redirect to %s (host=%s; throttled %.0fs)", full_url[:120], _ssrf_warn_key, _SSRF_REDIRECT_LOG_COOLDOWN_SEC)
+            else:
+                logger.debug("SSRF blocked /files redirect to %s", full_url[:120])
             raise HTTPException(status_code=403, detail="Redirect to untrusted external domain prohibited")
         return RedirectResponse(
             url=full_url,
@@ -13254,7 +13270,7 @@ async def _serve_telegram_file(
             headers={"Cache-Control": "public, max-age=86400", "Access-Control-Allow-Origin": "*"},
         )
 
-    # 6. Catbox
+    # 6. Catbox (respect circuit-breaker before burning RU proxy timeout)
     if catbox_link and "catbox" not in skipped_types:
         if not is_ru:
             return RedirectResponse(
@@ -13262,10 +13278,11 @@ async def _serve_telegram_file(
                 status_code=307,
                 headers={"Cache-Control": "public, max-age=86400", "Access-Control-Allow-Origin": "*"},
             )
-        try:
-            return await _proxy_external_url(catbox_link, filename, request)
-        except HTTPException:
-            logger.debug(f"Catbox proxy failed for {file_id[:10]}, continuing fallback")
+        if not _is_catbox_circuit_open():
+            try:
+                return await _proxy_external_url(catbox_link, filename, request)
+            except HTTPException:
+                logger.debug(f"Catbox proxy failed for {file_id[:10]}, continuing fallback")
 
     # 7. 0x0.st
     if zeroxzero_link and "0x0" not in skipped_types:

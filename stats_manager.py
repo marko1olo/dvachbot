@@ -322,7 +322,7 @@ async def board_statistics_broadcaster():
                         timestamp=now.timestamp(), is_from_site=False, stream=stream
                     )
                     if not post_num: continue
-                    header = await format_header(board_id, post_num, stream=stream)
+                    header = await format_header(board_id, post_num, stream=stream, is_system=True)
                     if board_id != 'int':
                          content['header'] = f"{header_title}\n{header}"
                     else:

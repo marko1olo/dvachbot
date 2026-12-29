@@ -73,7 +73,26 @@ def _get_key_rate_lock():
     return _KEY_RATE_LOCK
 VISION_MODEL_FALLBACKS: dict[str, str] = {}
 _MODEL_503_COOLDOWN: dict[str, float] = {}  # model_name -> cooldown timestamp
+_MODEL_TRANSIENT_STREAK: dict[str, int] = {}  # model_name -> consecutive transient outage/timeout count
 _MODEL_404_COOLDOWN: dict[str, float] = {}  # model_name -> cooldown timestamp
+_TRANSIENT_5XX_RE = re.compile(r"\b(?:500|503|504)\b")
+
+
+def _set_model_transient_cooldown(
+    model_name: str,
+    base_sec: float = 60.0,
+    max_sec: float = 300.0,
+) -> float:
+    """Applies progressive per-model cooldown for 5xx/overload/repeated timeouts/fast 429 failovers."""
+    now = time.time()
+    prev_until = _MODEL_503_COOLDOWN.get(model_name)
+    if prev_until is None or (now - prev_until) > 600.0:
+        _MODEL_TRANSIENT_STREAK[model_name] = 0
+    streak = _MODEL_TRANSIENT_STREAK.get(model_name, 0) + 1
+    _MODEL_TRANSIENT_STREAK[model_name] = streak
+    cd_sec = min(float(max_sec), float(base_sec) * (2 ** min(streak - 1, 3)))
+    _MODEL_503_COOLDOWN[model_name] = max(prev_until or 0.0, now + cd_sec)
+    return cd_sec
 _SHARED_VISION_HTTP_CLIENT: httpx.AsyncClient | None = None
 _SHARED_VISION_HTTP_CLIENT_LOOP: asyncio.AbstractEventLoop | None = None
 
@@ -950,7 +969,7 @@ async def describe_image(
                     # Check global provider cooldown before acquiring keys
                     now = time.time()
                     provider_last = _GLOBAL_GEMINI_LAST_CALL if provider == "gemini" else _GLOBAL_GROQ_LAST_CALL
-                    if provider_last > now + 35.0:
+                    if provider_last > now + 10.0:
                         logger.debug(f"ℹ️ [VISION] [{source}] {provider} globally cooling down ({(provider_last - now):.1f}s left). Skipping.")
                         if provider == "gemini":
                             skip_gemini_models = True
@@ -1012,7 +1031,7 @@ async def describe_image(
                             now = time.time()
                             provider_last = _GLOBAL_GEMINI_LAST_CALL if provider == "gemini" else _GLOBAL_GROQ_LAST_CALL
                             global_wait = max(0.0, provider_last - now)
-                            if global_wait > 35.0:
+                            if global_wait > 10.0:
                                 logger.warning(f"⚠️ [VISION] [{source}] {provider} is in cooldown ({global_wait:.1f}s remaining). Skipping {provider} models.")
                                 if provider == "gemini":
                                     skip_gemini_models = True
@@ -1212,6 +1231,8 @@ async def describe_image(
                                         if is_video_storyboard:
                                             tags_str, desc_str = _scrub_video_storyboard_artifacts(tags_str, desc_str)
 
+                                        _MODEL_503_COOLDOWN.pop(model_name, None)
+                                        _MODEL_TRANSIENT_STREAK.pop(model_name, None)
                                         logger.info(f"👁️ [VISION] [{source}] ✅ Success via {provider} ({model_name}).")
                                         return json.dumps({"tags": tags_str, "description": desc_str}, ensure_ascii=False)
                                     else:
@@ -1232,6 +1253,8 @@ async def describe_image(
                                         cleaned_tags = extracted_tags.replace('"', '').replace('[', '').replace(']', '').strip()
                                         if is_video_storyboard:
                                             cleaned_tags, extracted_desc = _scrub_video_storyboard_artifacts(cleaned_tags, extracted_desc)
+                                        _MODEL_503_COOLDOWN.pop(model_name, None)
+                                        _MODEL_TRANSIENT_STREAK.pop(model_name, None)
                                         logger.info(f"👁️ [VISION] [{source}] ✅ Recovered JSON via regex from {provider} ({model_name}).")
                                         return json.dumps({"tags": cleaned_tags, "description": extracted_desc}, ensure_ascii=False)
 
@@ -1240,6 +1263,8 @@ async def describe_image(
                                     synthesized_tags = ", ".join(list(dict.fromkeys(clean_words))[:10]) if clean_words else "media, image"
                                     if is_video_storyboard:
                                         synthesized_tags, extracted_desc = _scrub_video_storyboard_artifacts(synthesized_tags, extracted_desc)
+                                    _MODEL_503_COOLDOWN.pop(model_name, None)
+                                    _MODEL_TRANSIENT_STREAK.pop(model_name, None)
                                     logger.warning(f"⚠️ [VISION] [{source}] {provider} returned unstructured text. Synthesized tags: {synthesized_tags[:60]}")
                                     return json.dumps({"tags": synthesized_tags, "description": extracted_desc}, ensure_ascii=False)
 
@@ -1280,9 +1305,12 @@ async def describe_image(
                                 if not ("image_url" in err_str or "not support" in err_str):
                                     permanent_model_failures += 1
                                 break
-                            if "503" in err_str or "504" in err_str or "unavailable" in err_str or "500" in err_str:
-                                logger.warning(f"⚠️ [VISION] [{source}] {provider} server overloaded ({err_str}). Skipping model {model_name} for 60s.")
-                                _MODEL_503_COOLDOWN[model_name] = time.time() + 60.0
+                            if _TRANSIENT_5XX_RE.search(err_str) or "unavailable" in err_str:
+                                cd_sec = _set_model_transient_cooldown(model_name, base_sec=60.0, max_sec=300.0)
+                                logger.warning(
+                                    f"⚠️ [VISION] [{source}] {provider} server overloaded ({err_str[:160]}). "
+                                    f"Skipping model {model_name} for {cd_sec:.0f}s."
+                                )
                                 break
                             if "tokens per day" in err_str or re.search(r"\btpd\b", err_str):
                                 cd_duration = _extract_retry_after_seconds(err_str, default_sec=600.0)
@@ -1354,7 +1382,11 @@ async def describe_image(
 
                                 # Fail over fast from Groq-first high-skin routing when Gemini fallback is still available
                                 if provider == "groq" and consecutive_429 >= 2 and not explicit_nsfw_text and not skip_gemini_models:
-                                    logger.warning(f"⚠️ [VISION] [{source}] groq hit {consecutive_429}x 429 on {model_name}; failing over to Gemini immediately.")
+                                    cd_sec = _set_model_transient_cooldown(model_name, base_sec=60.0, max_sec=180.0)
+                                    logger.warning(
+                                        f"⚠️ [VISION] [{source}] groq hit {consecutive_429}x 429 on {model_name}; "
+                                        f"cooling model for {cd_sec:.0f}s and failing over to Gemini immediately."
+                                    )
                                     break
 
                                 sleep_sec = groq_backoff if provider == "groq" else (2.0 + jitter)
@@ -1364,7 +1396,12 @@ async def describe_image(
                                 model_timeouts += 1
                                 available_keys.remove(selected_key)
                                 if model_timeouts >= 2 or not available_keys:
-                                    logger.warning(f"⚠️ [VISION] [{source}] {provider} model {model_name} timed out ({model_timeouts}x, last key {secret_fingerprint(selected_key)}). Trying next model candidate...")
+                                    cd_sec = _set_model_transient_cooldown(model_name, base_sec=60.0, max_sec=300.0)
+                                    logger.warning(
+                                        f"⚠️ [VISION] [{source}] {provider} model {model_name} timed out "
+                                        f"({model_timeouts}x, last key {secret_fingerprint(selected_key)}). "
+                                        f"Cooling model for {cd_sec:.0f}s and trying next model candidate..."
+                                    )
                                     break
                                 logger.warning(f"⚠️ [VISION] [{source}] {provider} model {model_name} timed out for key {secret_fingerprint(selected_key)} ({type(e).__name__}); retrying once on another key.")
                                 continue

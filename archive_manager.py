@@ -55,6 +55,8 @@ _LAST_SYNCED_MIRROR_CHANNELS: list[int] | None = None
 _DEFAULT_ARCHIVE_CHANNEL_ID_SNAPSHOT: int = int(ARCHIVE_CHANNEL_ID or 0)
 _LAST_SYNCED_ARCHIVE_CHANNEL_ID: int | None = None
 _LAST_MISSING_ARCHIVE_WARN_TS: float = 0.0
+_LAST_MISSING_ARCHIVE_WARN_STATE: tuple[int, tuple[tuple[int, str], ...]] | None = None
+_MISSING_ARCHIVE_WARN_COOLDOWN_SEC: float = 6 * 3600.0
 
 
 def _resolve_fallback_news_channel_id(banned_ids: set[int] | None = None) -> int:
@@ -237,10 +239,19 @@ async def _resolve_public_archive_channel_id() -> int:
 
     all_db_rows = await list_archive_channels()
     if all_db_rows:
-        global _LAST_MISSING_ARCHIVE_WARN_TS
+        global _LAST_MISSING_ARCHIVE_WARN_TS, _LAST_MISSING_ARCHIVE_WARN_STATE
         now_t = time.monotonic()
-        if now_t - _LAST_MISSING_ARCHIVE_WARN_TS >= 60.0:
+        state_key = (
+            len(all_db_rows),
+            tuple(sorted((int(r["channel_id"]), str(r["status"])) for r in all_db_rows)),
+        )
+        if (
+            _LAST_MISSING_ARCHIVE_WARN_TS == 0.0
+            or state_key != _LAST_MISSING_ARCHIVE_WARN_STATE
+            or (now_t - _LAST_MISSING_ARCHIVE_WARN_TS >= _MISSING_ARCHIVE_WARN_COOLDOWN_SEC)
+        ):
             _LAST_MISSING_ARCHIVE_WARN_TS = now_t
+            _LAST_MISSING_ARCHIVE_WARN_STATE = state_key
             logger.warning(
                 "No active public_open archive channel in ArchiveChannels (total=%d; all banned/disabled/inaccessible).",
                 len(all_db_rows),

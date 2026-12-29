@@ -1154,6 +1154,79 @@ def _resolve_interactive_bot(bot: Any) -> Any:
     return resolved
 
 
+async def _ensure_post_shadowed(file_id: str, post_num: int = 0) -> Tuple[bool, List[int]]:
+    """
+    Гарантирует теневое скрытие (Posts.is_shadow = 1) для file_id и явного post_num.
+    Возвращает (shadow_confirmed, affected_post_nums).
+    Не врёт об успехе, если PostFiles не сматчился или обновление БД упало.
+    """
+    affected: List[int] = []
+    try:
+        raw_affected = await apply_auto_censure(file_id, "shadow")
+        if raw_affected:
+            affected.extend(int(p) for p in raw_affected if p)
+    except Exception as e:
+        logger.warning(f"apply_auto_censure(shadow) failed for {file_id[:16]}: {e}")
+
+    target_post_num = int(post_num or 0)
+    shadow_ok = bool(affected)
+
+    if target_post_num > 0:
+        if target_post_num in affected:
+            shadow_ok = True
+        else:
+            try:
+                db = await get_pool()
+                async with db_transaction(db):
+                    async with db.execute(
+                        "SELECT is_shadow FROM Posts WHERE post_num = ? LIMIT 1",
+                        (target_post_num,),
+                    ) as cur:
+                        row = await cur.fetchone()
+                    if row is None:
+                        logger.error(
+                            f"Shadow fallback failed: post #{target_post_num} not found in Posts for {file_id[:16]}"
+                        )
+                        shadow_ok = False
+                    elif row[0]:
+                        shadow_ok = True
+                    else:
+                        async with db.execute(
+                            "UPDATE Posts SET is_shadow = 1 WHERE post_num = ?",
+                            (target_post_num,),
+                        ) as upd:
+                            if upd.rowcount and upd.rowcount > 0:
+                                affected.append(target_post_num)
+                                shadow_ok = True
+                                logger.warning(
+                                    f"🕶️ [AUTO-DEFENSE] Direct shadow fallback set Posts.is_shadow=1 for #{target_post_num} (file={file_id[:16]})."
+                                )
+                            else:
+                                shadow_ok = False
+                                logger.error(
+                                    f"Shadow fallback UPDATE affected 0 rows for post #{target_post_num} (file={file_id[:16]})"
+                                )
+            except Exception as db_err:
+                logger.error(
+                    f"Shadow fallback DB error for post #{target_post_num} (file={file_id[:16]}): {db_err}"
+                )
+                shadow_ok = False
+
+    if affected:
+        try:
+            db = await get_pool()
+            now_ts = time.time()
+            async with db_transaction(db):
+                await db.executemany(
+                    "INSERT OR IGNORE INTO BroadcastQueue (post_num, created_at) VALUES (?, ?)",
+                    [(int(pid), now_ts) for pid in sorted(set(affected)) if int(pid) > 0],
+                )
+        except Exception as bq_err:
+            logger.debug(f"[AUTO-DEFENSE] BroadcastQueue shadow sync note: {bq_err}")
+
+    return shadow_ok, affected
+
+
 async def _ban_file_hash_in_db(file_id: Optional[str], category: str, reason: str) -> None:
     """Добавляет SHA-256 файла в BannedHashes, чтобы твинки не смогли перезалить файл."""
     if not file_id:
@@ -1467,9 +1540,12 @@ async def process_file_extreme_defense(
 
     # Если автор так и не найден (или это анонимный пост сайта author_id=0), скрываем файл, сносим копии и баним SHA-256
     if not author_id:
+        shadow_ok, _ = await _ensure_post_shadowed(file_id, post_num or 0)
         try:
-            await apply_auto_censure(file_id, "shadow")
             await _ban_file_hash_in_db(file_id, category, reason)
+        except Exception as ban_err:
+            logger.warning(f"Anon/site hash ban error for {file_id[:16]}: {ban_err}")
+        try:
             if bot and post_num and post_num > 0:
                 from common.database import get_all_channel_copies
                 from post_helpers import _delete_posts_from_channels
@@ -1479,12 +1555,13 @@ async def process_file_extreme_defense(
                         [(c_id, m_id, board_id or 'b') for c_id, m_id in channel_copies],
                         bot
                     )
-            await log_global_event(
-                'bot',
-                f"⚠️ AUTO-DEFENSE (anon/site): Пост #{post_num or 0} скрыт и хэш забанен (теги: {category})."
-            )
-        except Exception:
-            pass
+        except Exception as ch_err:
+            logger.warning(f"Anon/site channel delete error for post #{post_num or 0}: {ch_err}")
+        status_note = "скрыт и хэш забанен" if shadow_ok else "НЕ УДАЛОСЬ скрыть в БД (требуется ручная проверка), хэш забанен"
+        await log_global_event(
+            'bot',
+            f"⚠️ AUTO-DEFENSE (anon/site): Пост #{post_num or 0} {status_note} (теги: {category})."
+        )
         return True
 
     board_id = board_id or 'b'
@@ -1537,10 +1614,10 @@ async def process_file_extreme_defense(
 
     if not is_zero_tolerance and strikes < 2:
         # Страйк 1 (COPRO/GURO/REAL_GORE): Теневое скрытие поста и очистка архива
-        try:
-            await apply_auto_censure(file_id, "shadow")
-            # Если бот передан и есть post_num, сносим пост из каналов
-            if bot and post_num > 0:
+        shadow_ok, _ = await _ensure_post_shadowed(file_id, post_num)
+        # Если бот передан и есть post_num, сносим пост из каналов
+        if bot and post_num > 0:
+            try:
                 from common.database import get_all_channel_copies
                 from post_helpers import _delete_posts_from_channels
                 channel_copies = await get_all_channel_copies(post_num)
@@ -1549,13 +1626,17 @@ async def process_file_extreme_defense(
                         [(c_id, m_id, board_id) for c_id, m_id in channel_copies],
                         bot
                     )
-        except Exception as e:
-            logger.warning(f"Strike 1 censure error: {e}")
+            except Exception as ch_err:
+                logger.warning(f"Strike 1 channel delete error for post #{post_num}: {ch_err}")
 
-        await log_global_event(
-            'bot',
-            f"⚠️ AUTO-DEFENSE STRIKE 1: Пост #{post_num} юзера {author_id} скрыт (теги: {category}). При повторе будет локдаун."
-        )
+        if shadow_ok:
+            log_msg = f"⚠️ AUTO-DEFENSE STRIKE 1: Пост #{post_num} юзера {author_id} скрыт (теги: {category}). При повторе будет локдаун."
+            extra_info = "Пост скрыт в тень. При повторе будет полный локдаун."
+        else:
+            log_msg = f"⚠️ AUTO-DEFENSE STRIKE 1: НЕ УДАЛОСЬ скрыть пост #{post_num} юзера {author_id} в БД (теги: {category}). Требуется ручная проверка! При повторе будет локдаун."
+            extra_info = "ВНИМАНИЕ: Не удалось подтвердить скрытие поста в БД (is_shadow). Требуется ручная проверка!"
+
+        await log_global_event('bot', log_msg)
         if bot:
             try:
                 await send_auto_snitch_alert(
@@ -1565,7 +1646,7 @@ async def process_file_extreme_defense(
                     post_num=post_num,
                     reason=f"Страйк 1 [{category}]: {reason}",
                     details=f"Шок-контент (теги: {tags[:120]}, описание: {description[:120]})",
-                    extra_info="Пост скрыт в тень. При повторе будет полный локдаун."
+                    extra_info=extra_info,
                 )
             except Exception as snitch_err:
                 logger.warning(f"Failed to send snitch alert on strike 1: {snitch_err}")

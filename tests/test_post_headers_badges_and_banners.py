@@ -2,8 +2,8 @@
 """
 tests/test_post_headers_badges_and_banners.py — Inquisitor Red Team Test Suite
 Covers:
-1. post_helpers: format_header and format_thread_post_header equipped perks & badges
-   (Monocle -> [⚜️ Олигарх], Crown -> 👑 / 👑👑, Luxury watch -> ⌚, properly escaped).
+1. post_helpers: format_header and format_thread_post_header strip vanity gear/color/title
+   badges (Monocle, Crown, Luxury watch, custom_prefix, badge_color) while keeping punitive debuffs.
 2. stats_generator: /passport profile card gear stats integration
    (defense, toxicity modifier, charisma/luck bonuses from wardrobe_engine).
 3. banner_manager: Dimension and aspect ratio validation guard, quarantine,
@@ -52,72 +52,78 @@ def _make_mock_db_with_row(row):
 
 @pytest.mark.asyncio
 async def test_author_prefix_equipped_monocle():
-    """Verify that equipped monocle renders promised [⚜️ Олигарх] badge."""
+    """Verify that equipped monocle does NOT leak vanity [⚜️ Олигарх] badge into public headers."""
     user_items = {
         "equipped_face": "face_monocle",
         "face_monocle_is_permanent": True
     }
-    mock_db = _make_mock_db_with_row((json.dumps(user_items), None, 0))
+    mock_db = _make_mock_db_with_row((json.dumps(user_items),))
 
     with patch("common.db_pool.get_pool", AsyncMock(return_value=mock_db)):
         prefix = await _get_author_prefix(author_id=12345, board_id="b")
-        assert "[⚜️ Олигарх]" in prefix
+        assert prefix == ""
+        assert "[⚜️ Олигарх]" not in prefix
 
         hdr = await format_header(board_id="b", post_num=1001, author_id=12345)
-        assert "[⚜️ Олигарх]" in hdr
+        assert "⚜️" not in hdr
+        assert "Олигарх" not in hdr
         assert "Пост №1001" in hdr or "Post No.1001" in hdr or "№1001" in hdr
 
         thread_info = {"op_id": 99999}
         th_hdr = await format_thread_post_header(board_id="b", local_post_num=5, author_id=12345, thread_info=thread_info)
-        assert "[⚜️ Олигарх]" in th_hdr
+        assert "⚜️" not in th_hdr
+        assert "Олигарх" not in th_hdr
         assert "5/500" in th_hdr
 
 
 @pytest.mark.asyncio
 async def test_author_prefix_equipped_crown_and_golden_crown():
-    """Verify that hat_crown gives 👑 and hat_golden_crown gives 👑👑."""
+    """Verify that hat_crown and hat_golden_crown do NOT leak 👑 into public headers."""
     # Regular VIP Crown
     items_crown = {
         "equipped_head": "hat_crown",
         "hat_crown_is_permanent": True
     }
-    mock_db_crown = _make_mock_db_with_row((json.dumps(items_crown), None, 0))
+    mock_db_crown = _make_mock_db_with_row((json.dumps(items_crown),))
 
     with patch("common.db_pool.get_pool", AsyncMock(return_value=mock_db_crown)):
         prefix = await _get_author_prefix(author_id=101, board_id="b")
-        assert "👑" in prefix
+        assert prefix == ""
         hdr = await format_header(board_id="b", post_num=2002, author_id=101)
-        assert "👑" in hdr
+        assert "👑" not in hdr
 
     # Golden Crown
     items_gcrown = {
         "equipped_head": "hat_golden_crown",
         "hat_golden_crown_is_permanent": True
     }
-    mock_db_gcrown = _make_mock_db_with_row((json.dumps(items_gcrown), None, 0))
+    mock_db_gcrown = _make_mock_db_with_row((json.dumps(items_gcrown),))
 
     with patch("common.db_pool.get_pool", AsyncMock(return_value=mock_db_gcrown)):
         prefix_g = await _get_author_prefix(author_id=102, board_id="b")
-        assert "👑👑" in prefix_g
+        assert prefix_g == ""
+        assert "👑" not in prefix_g
 
 
 @pytest.mark.asyncio
 async def test_author_prefix_equipped_luxury_watch():
-    """Verify that luxury watch accessory gives ⌚ badge."""
+    """Verify that luxury watch accessory does NOT leak ⌚ into public headers."""
     items_watch = {
         "equipped_wrist": "luxury_watch",
         "luxury_watch": True
     }
-    mock_db = _make_mock_db_with_row((json.dumps(items_watch), None, 0))
+    mock_db = _make_mock_db_with_row((json.dumps(items_watch),))
 
     with patch("common.db_pool.get_pool", AsyncMock(return_value=mock_db)):
         prefix = await _get_author_prefix(author_id=303, board_id="b")
-        assert "⌚" in prefix
+        assert prefix == ""
+        assert "⌚" not in prefix
 
 
 @pytest.mark.asyncio
 async def test_author_prefix_combined_gear_and_html_escaping():
-    """Verify that multiple gear pieces combine cleanly and custom_prefix is HTML-escaped."""
+    """Verify vanity gear/color/custom_prefix are stripped while punitive debuffs remain."""
+    now_ts = int(time.time())
     items_combo = {
         "equipped_head": "hat_crown",
         "hat_crown_is_permanent": True,
@@ -125,22 +131,18 @@ async def test_author_prefix_combined_gear_and_html_escaping():
         "face_monocle_is_permanent": True,
         "equipped_wrist": "luxury_watch",
         "badge_color": "gold",
-        "badge_color_active": True
+        "badge_color_active": True,
+        "shit_until": now_ts + 3600,
+        "vomit_until": now_ts + 3600,
     }
-    dangerous_prefix = "<script>alert('xss')</script> VIP"
-    prefix_exp = int(time.time()) + 3600
-    mock_db = _make_mock_db_with_row((json.dumps(items_combo), dangerous_prefix, prefix_exp))
+    mock_db = _make_mock_db_with_row((json.dumps(items_combo),))
 
     with patch("common.db_pool.get_pool", AsyncMock(return_value=mock_db)):
         prefix = await _get_author_prefix(author_id=555, board_id="b")
-        # Check badges
-        assert "👑" in prefix
-        assert "[⚜️ Олигарх]" in prefix
-        assert "⌚" in prefix
-        assert "🟡" in prefix
-        # Check HTML escaping
-        assert "<script>" not in prefix
-        assert "&lt;script&gt;" in prefix
+        assert "💩" in prefix
+        assert "🤮" in prefix
+        for banned in ("👑", "⚜️", "Олигарх", "⌚", "🟡", "<script>", "&lt;script&gt;", "VIP"):
+            assert banned not in prefix
 
 
 @pytest.mark.asyncio

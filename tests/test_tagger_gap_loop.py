@@ -431,3 +431,204 @@ async def test_gap_queries_robustness_on_malformed_and_empty_posts(isolated_test
     assert tasks[0]["fid"] == "FID_DOC_VALID"
     assert tasks[0]["fname"] == "test.pdf"
     assert tasks[0]["fmime"] == "application/pdf"
+
+
+def test_video_like_and_review_worthy_classification():
+    from site_tgach.tagging_worker import (
+        _is_video_like_media,
+        _is_review_worthy_uninspected_media,
+    )
+
+    assert _is_video_like_media("video") is True
+    assert _is_video_like_media("animation") is True
+    assert _is_video_like_media("document", mime_type="video/mp4", filename="clip.bin") is True
+    assert _is_video_like_media("document", mime_type="application/octet-stream", filename="slopmaster666.MP4") is True
+    assert _is_video_like_media("document", mime_type="application/pdf", filename="doc.pdf") is False
+    assert _is_review_worthy_uninspected_media("photo") is True
+    assert _is_review_worthy_uninspected_media("document", mime_type="video/webm", filename="x") is True
+    assert _is_review_worthy_uninspected_media("document", mime_type="application/zip", filename="a.zip") is False
+
+
+@pytest.mark.asyncio
+async def test_oversized_video_without_thumbnail_marks_too_large_and_queues_modqueue(isolated_test_db):
+    """Regression (#637256): >20MB video without thumbnail must enter ModQueue for human review."""
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from site_tgach import tagging_worker as tw
+
+    db = isolated_test_db
+    post_num = 637256
+    file_id = "VID_TOO_LARGE_NO_THUMB"
+    async with db_transaction(db):
+        await db.execute(
+            "INSERT INTO Posts (post_num, board_id, thread_id, author_id, content, timestamp) VALUES (?, 'b', ?, 177844294, '{}', ?)",
+            (post_num, str(post_num), time.time()),
+        )
+        await db.execute(
+            "INSERT INTO PostFiles (post_num, file_type, original_file_id, thumbnail_file_id) VALUES (?, 'video', ?, NULL)",
+            (post_num, file_id),
+        )
+
+    tw.TEMP_FAILED_FILES.clear()
+    calls = {"sleep": 0}
+
+    async def fake_sleep(_sec):
+        calls["sleep"] += 1
+        if calls["sleep"] >= 2:
+            raise asyncio.CancelledError()
+
+    pool_mock = MagicMock()
+    pool_mock.get_main_bot.return_value = MagicMock()
+
+    with patch.object(tw, "get_pool", AsyncMock(return_value=db)), \
+         patch.object(tw, "global_bot_pool", pool_mock), \
+         patch.object(tw, "get_tasks", AsyncMock(side_effect=[[{"fid": file_id, "type": "video", "thumb_id": None, "bot_id": None, "file_size": 25 * 1024 * 1024}], []])), \
+         patch.object(tw, "download_file_with_fallback", AsyncMock()) as mock_dl, \
+         patch("site_tgach.tagging_worker.asyncio.sleep", side_effect=fake_sleep):
+        await tw.tagging_loop()
+
+    mock_dl.assert_not_called()
+    async with db.execute("SELECT tags FROM FileRegistry WHERE file_id = ?", (file_id,)) as cur:
+        assert (await cur.fetchone())[0] == "error_too_large"
+    async with db.execute("SELECT file_id, reason, status, score FROM ModQueue WHERE post_num = ?", (post_num,)) as cur:
+        mq_row = await cur.fetchone()
+    assert mq_row is not None
+    assert mq_row[0] == file_id
+    assert "error_too_large" in mq_row[1]
+    assert mq_row[2] == "pending"
+    assert mq_row[3] >= 0.5
+
+
+@pytest.mark.asyncio
+async def test_oversized_video_preserves_too_large_and_queues_modqueue_when_postfiles_thumb_missing(isolated_test_db):
+    """If video hits file_too_big and its PostFiles thumbnail returns not_found, keep error_too_large and enqueue ModQueue."""
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from site_tgach import tagging_worker as tw
+
+    db = isolated_test_db
+    post_num = 637260
+    file_id = "VID_TOO_LARGE_BAD_THUMB"
+    thumb_id = "THUMB_MISSING_637260"
+    async with db_transaction(db):
+        await db.execute(
+            "INSERT INTO Posts (post_num, board_id, thread_id, author_id, content, timestamp) VALUES (?, 'b', ?, 177844294, '{}', ?)",
+            (post_num, str(post_num), time.time()),
+        )
+        await db.execute(
+            "INSERT INTO PostFiles (post_num, file_type, original_file_id, thumbnail_file_id) VALUES (?, 'video', ?, ?)",
+            (post_num, file_id, thumb_id),
+        )
+
+    tw.TEMP_FAILED_FILES.clear()
+    calls = {"sleep": 0}
+
+    async def fake_sleep(_sec):
+        calls["sleep"] += 1
+        if calls["sleep"] >= 2:
+            raise asyncio.CancelledError()
+
+    pool_mock = MagicMock()
+    pool_mock.get_main_bot.return_value = MagicMock()
+    dl_mock = AsyncMock(side_effect=[
+        (None, None, "file_too_big"),
+        (None, None, "not_found"),
+    ])
+
+    with patch.object(tw, "get_pool", AsyncMock(return_value=db)), \
+         patch.object(tw, "global_bot_pool", pool_mock), \
+         patch.object(tw, "get_tasks", AsyncMock(side_effect=[[{"fid": file_id, "type": "video", "thumb_id": None, "bot_id": None, "file_size": None}], []])), \
+         patch.object(tw, "download_file_with_fallback", dl_mock), \
+         patch("site_tgach.tagging_worker.asyncio.sleep", side_effect=fake_sleep):
+        await tw.tagging_loop()
+
+    assert [c.args[0] for c in dl_mock.call_args_list] == [file_id, thumb_id]
+    async with db.execute("SELECT tags FROM FileRegistry WHERE file_id = ?", (file_id,)) as cur:
+        assert (await cur.fetchone())[0] == "error_too_large"
+    async with db.execute("SELECT status, reason FROM ModQueue WHERE post_num = ?", (post_num,)) as cur:
+        mq_row = await cur.fetchone()
+    assert mq_row is not None and mq_row[0] == "pending" and "thumb_status=not_found" in mq_row[1]
+
+
+@pytest.mark.asyncio
+async def test_format_unsupported_video_recovers_via_thumbnail_and_queues_when_no_thumb(isolated_test_db):
+    """Regression (#637289): unsupported_format video tries PostFiles thumbnail before marking terminal + ModQueue."""
+    import asyncio
+    import io
+    from PIL import Image
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from site_tgach import tagging_worker as tw
+
+    db = isolated_test_db
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), color=(100, 150, 200)).save(buf, format="JPEG")
+    thumb_jpeg = buf.getvalue()
+
+    post_ok = 637289
+    fid_ok = "VID_UNSUPP_WITH_THUMB"
+    thumb_ok = "THUMB_OK_637289"
+    post_bad = 637290
+    fid_bad = "VID_UNSUPP_NO_THUMB"
+
+    async with db_transaction(db):
+        for p_num, fid, tid in [(post_ok, fid_ok, thumb_ok), (post_bad, fid_bad, None)]:
+            await db.execute(
+                "INSERT INTO Posts (post_num, board_id, thread_id, author_id, content, timestamp) VALUES (?, 'b', ?, 42, '{}', ?)",
+                (p_num, str(p_num), time.time()),
+            )
+            await db.execute(
+                "INSERT INTO PostFiles (post_num, file_type, original_file_id, thumbnail_file_id) VALUES (?, 'document', ?, ?)",
+                (p_num, fid, tid),
+            )
+
+    # Case 1: video-as-document with PostFiles thumbnail recovers via thumbnail
+    tw.TEMP_FAILED_FILES.clear()
+    tw._GLOBAL_API_EXHAUSTED_UNTIL = 0.0
+    tw._GLOBAL_API_EXHAUSTED_STREAK = 0
+    calls1 = {"sleep": 0}
+
+    async def fake_sleep1(_sec):
+        calls1["sleep"] += 1
+        if calls1["sleep"] >= 2:
+            raise asyncio.CancelledError()
+
+    pool_mock = MagicMock()
+    pool_mock.get_main_bot.return_value = MagicMock()
+
+    with patch.object(tw, "get_pool", AsyncMock(return_value=db)), \
+         patch.object(tw, "global_bot_pool", pool_mock), \
+         patch.object(tw, "get_tasks", AsyncMock(side_effect=[[{"fid": fid_ok, "type": "document", "fname": "slopmaster666.mp4", "fmime": "video/mp4", "thumb_id": None, "bot_id": None}], []])), \
+         patch.object(tw, "download_file_with_fallback", AsyncMock(side_effect=[(b"BAD_VIDEO_CONTAINER", None, "ok"), (thumb_jpeg, None, "ok")])), \
+         patch.object(tw, "get_neuro_tags", AsyncMock(return_value=json.dumps({"tags": "video, meme", "description": "Мем."}))) as mock_neuro, \
+         patch.object(tw, "dispatch_post_tag_moderation", AsyncMock(return_value=(False, False, False))) as mock_mod, \
+         patch("site_tgach.tagging_worker.asyncio.sleep", side_effect=fake_sleep1):
+        await tw.tagging_loop()
+
+    mock_neuro.assert_awaited_once()
+    mock_mod.assert_awaited_once()
+    async with db.execute("SELECT tags FROM FileRegistry WHERE file_id = ?", (fid_ok,)) as cur:
+        assert (await cur.fetchone())[0] == "video, meme"
+    async with db.execute("SELECT COUNT(*) FROM ModQueue WHERE post_num = ?", (post_ok,)) as cur:
+        assert (await cur.fetchone())[0] == 0
+
+    # Case 2: video without thumbnail marks format_unsupported AND queues ModQueue (deduped)
+    tw.TEMP_FAILED_FILES.clear()
+    calls2 = {"sleep": 0}
+
+    async def fake_sleep2(_sec):
+        calls2["sleep"] += 1
+        if calls2["sleep"] >= 2:
+            raise asyncio.CancelledError()
+
+    with patch.object(tw, "get_pool", AsyncMock(return_value=db)), \
+         patch.object(tw, "global_bot_pool", pool_mock), \
+         patch.object(tw, "get_tasks", AsyncMock(side_effect=[[{"fid": fid_bad, "type": "document", "fname": "broken.mp4", "fmime": "video/mp4", "thumb_id": None, "bot_id": None}], []])), \
+         patch.object(tw, "download_file_with_fallback", AsyncMock(return_value=(b"BAD_VIDEO_CONTAINER", None, "ok"))), \
+         patch("site_tgach.tagging_worker.asyncio.sleep", side_effect=fake_sleep2):
+        await tw.tagging_loop()
+
+    async with db.execute("SELECT tags FROM FileRegistry WHERE file_id = ?", (fid_bad,)) as cur:
+        assert (await cur.fetchone())[0] == "format_unsupported"
+    async with db.execute("SELECT status, reason FROM ModQueue WHERE post_num = ?", (post_bad,)) as cur:
+        mq_row = await cur.fetchone()
+    assert mq_row is not None and mq_row[0] == "pending" and "format_unsupported" in mq_row[1]
