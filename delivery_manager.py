@@ -656,11 +656,151 @@ def _passive_slice_size_for_content(content: dict, board_id: str | None = None) 
     return base_size
 
 
+DELIVERY_MAX_CONSECUTIVE_PRIORITY = 5
+_PASSIVE_DELIVERY_PHASES = frozenset({"passive", "passive_slice"})
+_MAX_SCHEDULER_BOARDS = 256
+# Bounded per-board counter of consecutive priority/full dispatches while passive items waited.
+_scheduler_consecutive_priority = shared_state.BoundedDict(max_size=_MAX_SCHEDULER_BOARDS)
+
+
+def _is_passive_delivery_item(item) -> bool:
+    if not isinstance(item, dict):
+        return False
+    phase = item.get("delivery_phase") or "full"
+    return phase in _PASSIVE_DELIVERY_PHASES
+
+
+def _delivery_sort_key(item, fifo_index: int) -> tuple[int, int, float, int]:
+    """
+    Orders items inside a single lane (priority/full or passive):
+    strictly ascending by valid positive post_num, then enqueued_at, then FIFO index.
+    Items without a valid positive post_num sort after numbered posts in FIFO order.
+    """
+    if not isinstance(item, dict):
+        return (1, 0, float("inf"), fifo_index)
+    raw_post_num = item.get("post_num")
+    try:
+        post_num = int(raw_post_num)
+    except (TypeError, ValueError):
+        post_num = 0
+    raw_enqueued_at = item.get("enqueued_at")
+    try:
+        enqueued_at = float(raw_enqueued_at) if raw_enqueued_at is not None else float("inf")
+    except (TypeError, ValueError):
+        enqueued_at = float("inf")
+    if enqueued_at != enqueued_at:  # NaN guard
+        enqueued_at = float("inf")
+    if post_num > 0:
+        return (0, post_num, enqueued_at, fifo_index)
+    return (1, 0, enqueued_at, fifo_index)
+
+
+def _record_scheduler_dispatch(
+    board_id: str,
+    item,
+    *,
+    had_passive_waiting: bool,
+    anti_starvation: bool = False,
+) -> None:
+    if not isinstance(item, dict) or item.get("post_num") in posts_pending_deletion:
+        return
+    if anti_starvation or _is_passive_delivery_item(item):
+        _scheduler_consecutive_priority[board_id] = 0
+    elif had_passive_waiting:
+        prev = int(_scheduler_consecutive_priority.get(board_id, 0) or 0)
+        _scheduler_consecutive_priority[board_id] = prev + 1
+    else:
+        _scheduler_consecutive_priority[board_id] = 0
+
+
+def _select_next_scheduled_item(board_id: str, queue: asyncio.Queue):
+    """
+    Pops and returns (item, bypass_preemption) from a non-empty asyncio.Queue.
+    All pending items stay inside queue._queue so qsize(), drain shutdown checks,
+    pressure metrics, and purge_deleted_post_from_delivery_queues() stay exact.
+    """
+    raw_deque = getattr(queue, "_queue", None)
+    if not raw_deque:
+        item = queue.get_nowait()
+        _record_scheduler_dispatch(board_id, item, had_passive_waiting=False)
+        return item, False
+
+    best_priority_idx = None
+    best_priority_key = None
+    best_passive_idx = None
+    best_passive_key = None
+
+    for idx, candidate in enumerate(raw_deque):
+        key = _delivery_sort_key(candidate, idx)
+        if _is_passive_delivery_item(candidate):
+            if best_passive_key is None or key < best_passive_key:
+                best_passive_key = key
+                best_passive_idx = idx
+        else:
+            if best_priority_key is None or key < best_priority_key:
+                best_priority_key = key
+                best_priority_idx = idx
+
+    had_passive_waiting = best_passive_idx is not None
+    consecutive_priority = int(_scheduler_consecutive_priority.get(board_id, 0) or 0)
+    anti_starvation = False
+
+    if best_priority_idx is not None and best_passive_idx is not None:
+        if consecutive_priority >= DELIVERY_MAX_CONSECUTIVE_PRIORITY:
+            chosen_idx = best_passive_idx
+            anti_starvation = True
+        else:
+            chosen_idx = best_priority_idx
+    elif best_priority_idx is not None:
+        chosen_idx = best_priority_idx
+    elif best_passive_idx is not None:
+        chosen_idx = best_passive_idx
+    else:
+        chosen_idx = 0
+
+    if chosen_idx == 0:
+        item = raw_deque.popleft()
+    elif chosen_idx == len(raw_deque) - 1:
+        item = raw_deque.pop()
+    else:
+        raw_deque.rotate(-chosen_idx)
+        item = raw_deque.popleft()
+        raw_deque.rotate(chosen_idx)
+
+    if getattr(queue, "_maxsize", 0) > 0 and hasattr(queue, "_wakeup_next") and hasattr(queue, "_putters"):
+        queue._wakeup_next(queue._putters)
+
+    _record_scheduler_dispatch(
+        board_id,
+        item,
+        had_passive_waiting=had_passive_waiting,
+        anti_starvation=anti_starvation,
+    )
+    return item, anti_starvation
+
+
+async def _get_next_scheduled_item(board_id: str, queue: asyncio.Queue):
+    """
+    Waits until `queue` has at least one item, then picks the next item using
+    priority-first + ascending post_num ordering with bounded anti-starvation.
+    Preserves asyncio.Queue._unfinished_tasks for exact task_done()/join().
+    """
+    if queue.empty():
+        first_item = await queue.get()
+        raw_deque = getattr(queue, "_queue", None)
+        if not raw_deque:
+            _record_scheduler_dispatch(board_id, first_item, had_passive_waiting=False)
+            return first_item, False
+        raw_deque.appendleft(first_item)
+        return _select_next_scheduled_item(board_id, queue)
+    return _select_next_scheduled_item(board_id, queue)
+
+
 def _queue_has_full_message(queue: asyncio.Queue) -> bool:
 
     try:
         for item in getattr(queue, "_queue", []):
-            if isinstance(item, dict) and item.get("delivery_phase", "full") == "full":
+            if isinstance(item, dict) and not _is_passive_delivery_item(item):
                 return True
     except Exception:
         return False
@@ -1299,6 +1439,7 @@ class MessageDeliveryTask:
         self.delivery_phase = self.msg_data.get("delivery_phase", "full") if isinstance(self.msg_data, dict) else "full"
         self.initial_recipients = self.msg_data.get('recipients', set()) if isinstance(self.msg_data, dict) else set()
         self.enqueued_at = self.msg_data.get("enqueued_at") if isinstance(self.msg_data, dict) else None
+        self._bypass_preemption = False
 
     async def process(self):
         """Основной метод оркестрации обработки сообщения."""
@@ -1571,6 +1712,9 @@ class MessageDeliveryTask:
 
     async def _handle_preemption(self):
         """Обрабатывает логику прерывания для пассивной фазы."""
+        if self._bypass_preemption:
+            self._bypass_preemption = False
+            return False
         if (
             PRIORITY_SPLIT_FANOUT_ENABLED
             and self.delivery_phase in ("passive", "passive_slice")
@@ -1666,13 +1810,14 @@ async def message_worker(worker_name: str, board_id: str, bot_instance: Bot):
     """
     queue = message_queues[board_id]
     while True:
-        msg_data = await queue.get()
+        msg_data, bypass_preemption = await _get_next_scheduled_item(board_id, queue)
         try:
             if not msg_data:
                 await asyncio.sleep(0.05)
                 continue
 
             task = MessageDeliveryTask(worker_name, board_id, bot_instance, queue, msg_data)
+            task._bypass_preemption = bypass_preemption
             await task.process()
 
         except asyncio.CancelledError:

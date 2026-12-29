@@ -148,6 +148,26 @@ PERSONA_GEMINI_VOICES: Dict[str, str] = {
     "night_doomer": "Alnilam",
     "oldfag_2007": "Algenib",
 }
+# Explicitly registered female personas (unlocked strictly by persona_id; male personas stay 100% male-only).
+FEMALE_PERSONA_GEMINI_VOICES: Dict[str, str] = {
+    "waifu": "Aoede",
+}
+GEMINI_TTS_FEMALE_VOICES: Tuple[str, ...] = (
+    "Aoede",
+    "Leda",
+    "Kore",
+)
+EDGE_FEMALE_FALLBACK_VOICES_RU: Tuple[str, ...] = (
+    "ru-RU-SvetlanaNeural",
+)
+EDGE_FEMALE_FALLBACK_VOICES_EN: Tuple[str, ...] = (
+    "en-US-AvaNeural",
+)
+# Clean gentle EQ filter for female persona output (NO pitch-down, NO heavy cyborg bass!).
+WAIFU_CLEAN_FFMPEG_FILTER = (
+    "aresample=48000,highpass=f=120,equalizer=f=3500:width_type=q:w=1.2:g=1.2,"
+    "treble=g=1.0:f=7500,volume=0.88"
+)
 # Preset fallback inference when callers pass only preset=... (shared presets classic/heavy_bass/infernal
 # stay pinned to cyberchad so Cyberchad's own preset pool never flips to another persona's voice).
 _PRESET_TO_PERSONA: Dict[str, str] = {
@@ -165,6 +185,7 @@ _PRESET_TO_PERSONA: Dict[str, str] = {
 _FEMALE_VOICE_PATTERNS = frozenset({
     "female", "woman", "girl", "женский", "баба", "девушка",
     "ru-ru-svetlananeural", "ru-ru-dariayaneural", "svetlana", "dariya",
+    "en-us-avaneural", "aoede", "leda", "kore",
 })
 DEFAULT_GEMINI_TTS_PROBABILITY: float = 1.0
 GEMINI_TTS_TIMEOUT_SEC: float = 20.0
@@ -176,8 +197,23 @@ GEMINI_TTS_COOLDOWN_SEC: float = 60.0
 GEMINI_TTS_KEY_COOLDOWN_SEC: float = 120.0
 GEMINI_TTS_MODEL_COOLDOWN_SEC: float = 120.0
 _gemini_tts_cooldown_until: float = 0.0
+_edge_female_tts_cooldown_until: float = 0.0
 _gemini_tts_key_cooldowns: Dict[Tuple[str, str], float] = {}
 _gemini_tts_model_cooldowns: Dict[str, float] = {}
+
+
+def is_female_persona(persona_id: Optional[str]) -> bool:
+    """Returns True strictly for registered female personas (currently 'waifu')."""
+    if not persona_id:
+        return False
+    return str(persona_id).strip().lower() in FEMALE_PERSONA_GEMINI_VOICES
+
+
+def _select_edge_female_voice(text: str) -> str:
+    """Selects clean female Edge-TTS fallback voice matching text script (Cyrillic vs Latin)."""
+    if text and re.search(r"[а-яА-ЯёЁ]", text):
+        return EDGE_FEMALE_FALLBACK_VOICES_RU[0]
+    return EDGE_FEMALE_FALLBACK_VOICES_EN[0]
 
 
 def resolve_gemini_tts_voice(
@@ -186,11 +222,16 @@ def resolve_gemini_tts_voice(
     voice_name: Optional[str] = None,
 ) -> str:
     """
-    Resolves a single sticky Gemini TTS male voice for the given persona or preset.
-    Explicit caller-supplied voice_name wins unless it matches blocked female voice patterns.
+    Resolves a single sticky Gemini TTS voice for the given persona or preset.
+    Registered female personas (is_female_persona(persona_id)) resolve to their female Gemini voice
+    (primary 'Aoede', alternates 'Leda'/'Kore'). All other personas remain strictly male-only.
     """
+    female_mode = is_female_persona(persona_id)
+    pid = str(persona_id).strip().lower() if persona_id else ""
     if voice_name and str(voice_name).strip():
         candidate = str(voice_name).strip()
+        if female_mode:
+            return candidate
         if any(f_pat in candidate.lower() for f_pat in _FEMALE_VOICE_PATTERNS):
             logger.warning(
                 f"🚫 [TTS] Female Gemini voice_name '{candidate}' is strictly forbidden. "
@@ -198,7 +239,8 @@ def resolve_gemini_tts_voice(
             )
         else:
             return candidate
-    pid = str(persona_id).strip().lower() if persona_id else ""
+    if female_mode:
+        return FEMALE_PERSONA_GEMINI_VOICES[pid]
     if pid in PERSONA_GEMINI_VOICES:
         return PERSONA_GEMINI_VOICES[pid]
     preset_key = ""
@@ -1918,14 +1960,39 @@ async def synthesize_cyberchad_voice_with_meta(
     :return: Tuple of (audio_bytes or None, used CyberchadPreset).
     """
     active_preset = get_preset(preset) if preset is not None else get_random_preset()
+    female_mode = is_female_persona(persona_id)
 
-    # Strict Male Alpha Persona Policy:
-    # 1. Explicitly support voice="male" / "alpha" / "chad" -> DEFAULT_VOICE (ru-RU-DmitryNeural)
-    # 2. Strictly reject any female voice selection (e.g. "female", Svetlana, Dariya) and force DEFAULT_VOICE
+    # Validation: If input is completely empty or whitespace, return gracefully without attempting synthesis
+    if not text or not str(text).strip():
+        return None, active_preset
+
+    clean_text = clean_tts_text(text, max_chars=max_tts_chars)
+    if not is_speakable_tts_text(clean_text):
+        if female_mode:
+            from common.persona_roster import get_persona_spec
+            waifu_lines = get_persona_spec(persona_id).fallback_lines
+            fallback_roast = random.choice(waifu_lines) if waifu_lines else "Ой, ну ты и кадр, конечно."
+        else:
+            # Substitute canonical Cyberchad roast instead of crashing Edge-TTS with NoAudioReceived or hanging
+            fallback_roast = random.choice(CYBERCHAD_DEFAULT_FALLBACK_ROASTS)
+        logger.info(
+            f"🛡️ [TTS] Text after sanitization was unpronounceable (<2 speakable chars). "
+            f"Substituted persona fallback (female={female_mode}): '{fallback_roast[:60]}...'"
+        )
+        clean_text = fallback_roast
+
+    # Voice Selection Policy:
+    # - Registered female personas (e.g. 'waifu') get clean female voices (Aoede / Svetlana / Ava) with NO pitch-down.
+    # - All other personas remain strictly male-only (female voice choices forced to DEFAULT_VOICE).
     MALE_VOICE_ALIASES = {"male", "alpha", "chad", "brutal", "мужской", "мужик"}
     FEMALE_VOICE_PATTERNS = _FEMALE_VOICE_PATTERNS
 
-    if voice is not None:
+    if female_mode:
+        if voice is not None and str(voice).strip() and str(voice).strip().lower() not in MALE_VOICE_ALIASES:
+            active_voice = str(voice).strip()
+        else:
+            active_voice = _select_edge_female_voice(clean_text)
+    elif voice is not None:
         v_clean = str(voice).strip().lower()
         if v_clean in MALE_VOICE_ALIASES:
             active_voice = DEFAULT_VOICE
@@ -1940,27 +2007,13 @@ async def synthesize_cyberchad_voice_with_meta(
     else:
         active_voice = active_preset.voice
 
-    # Validation: If input is completely empty or whitespace, return gracefully without attempting synthesis
-    if not text or not str(text).strip():
-        return None, active_preset
-
-    clean_text = clean_tts_text(text, max_chars=max_tts_chars)
-    if not is_speakable_tts_text(clean_text):
-        # Input was non-empty (e.g. emoji spam or unpronounceable symbols from LLM or user)
-        # Substitute canonical Cyberchad roast instead of crashing Edge-TTS with NoAudioReceived or hanging
-        fallback_roast = random.choice(CYBERCHAD_DEFAULT_FALLBACK_ROASTS)
-        logger.info(
-            f"🛡️ [TTS] Text after sanitization was unpronounceable (<2 speakable chars). "
-            f"Substituted canonical Cyberchad roast: '{fallback_roast[:60]}...'"
-        )
-        clean_text = fallback_roast
-
     backend = get_tts_backend()
 
-    # Select Piper model order upfront so cache key is scoped per rotated/preferred voice model
+    # Select Piper model order upfront so cache key is scoped per rotated/preferred male voice model.
+    # Female personas skip male Piper models entirely.
     ordered_models: List[Tuple[str, str, float]] = []
     primary_model_name: Optional[str] = None
-    if backend == "piper_first":
+    if backend == "piper_first" and not female_mode:
         ordered_models = _select_piper_model_order(
             _available_piper_models(),
             preferred_model=preferred_model,
@@ -1969,10 +2022,11 @@ async def synthesize_cyberchad_voice_with_meta(
         if ordered_models:
             primary_model_name = ordered_models[0][0]
 
-    base_cache_key = _compute_cache_key(clean_text, active_preset.key, active_voice, apply_dsp, backend=backend)
+    cache_preset_key = f"female_{active_preset.key}" if female_mode else active_preset.key
+    base_cache_key = _compute_cache_key(clean_text, cache_preset_key, active_voice, apply_dsp, backend=backend)
     cache_key = (
         _compute_cache_key(
-            clean_text, active_preset.key, active_voice, apply_dsp,
+            clean_text, cache_preset_key, active_voice, apply_dsp,
             backend=backend, model_name=primary_model_name,
         )
         if primary_model_name
@@ -2003,7 +2057,65 @@ async def synthesize_cyberchad_voice_with_meta(
     min_voice_size = 1 if in_test_env else 2000
     ffmpeg_bin = shutil.which("ffmpeg")
 
-    global _edge_tts_cooldown_until
+    global _edge_tts_cooldown_until, _edge_female_tts_cooldown_until
+
+    async def _try_edge_female_cascade() -> bool:
+        """Runs a clean female Edge-TTS cascade for registered female personas (NO pitch-down)."""
+        global _edge_female_tts_cooldown_until
+        alt_voice = (
+            EDGE_FEMALE_FALLBACK_VOICES_EN[0]
+            if active_voice == EDGE_FEMALE_FALLBACK_VOICES_RU[0]
+            else EDGE_FEMALE_FALLBACK_VOICES_RU[0]
+        )
+        attempts_cfg = [
+            (active_voice, "+4%", "+0Hz", min(timeout, EDGE_TTS_PRIMARY_ATTEMPT_TIMEOUT)),
+            (alt_voice, "+0%", "+0Hz", min(timeout, EDGE_TTS_FALLBACK_ATTEMPT_TIMEOUT)),
+        ]
+        now_ts = time.time()
+        if not in_test_env and now_ts < _edge_female_tts_cooldown_until:
+            remaining = _edge_female_tts_cooldown_until - now_ts
+            logger.info(
+                f"ℹ️ [TTS] Female Edge-TTS in circuit-breaker cooldown ({remaining:.0f}s left). Skipping Edge-TTS."
+            )
+            return False
+
+        import edge_tts
+        edge_ok = False
+        last_err: Optional[Exception] = None
+        async with _get_tts_semaphore():
+            for attempt_idx, (cand_voice, rate_cfg, pitch_cfg, attempt_timeout) in enumerate(attempts_cfg, start=1):
+                try:
+                    if os.path.exists(raw_mp3):
+                        try:
+                            os.remove(raw_mp3)
+                        except OSError:
+                            pass
+                    communicate = edge_tts.Communicate(
+                        edge_text,
+                        cand_voice,
+                        rate=rate_cfg,
+                        pitch=pitch_cfg,
+                        connect_timeout=EDGE_TTS_CONNECT_TIMEOUT,
+                        receive_timeout=EDGE_TTS_RECEIVE_TIMEOUT,
+                    )
+                    await asyncio.wait_for(communicate.save(raw_mp3), timeout=attempt_timeout)
+                    if os.path.exists(raw_mp3) and os.path.getsize(raw_mp3) >= min_voice_size:
+                        edge_ok = True
+                        _edge_female_tts_cooldown_until = 0.0
+                        break
+                except (asyncio.TimeoutError, TimeoutError, Exception) as attempt_err:
+                    last_err = attempt_err
+                    if attempt_idx < len(attempts_cfg):
+                        await asyncio.sleep(0.12 * attempt_idx + random.uniform(0.04, 0.10))
+
+        if not edge_ok:
+            _edge_female_tts_cooldown_until = time.time() + EDGE_TTS_COOLDOWN_SEC
+            err_tail = f"{type(last_err).__name__}: {last_err}" if last_err else "undersized/empty audio"
+            logger.warning(
+                f"⚠️ [TTS] All female Edge-TTS tiers failed ({err_tail}). "
+                f"Tripped {int(EDGE_TTS_COOLDOWN_SEC)}s circuit breaker."
+            )
+        return edge_ok
 
     async def _try_edge_male_cascade() -> bool:
         """Runs the pure-male Edge-TTS cascade (NO female SvetlanaNeural). Returns True on success."""
@@ -2100,9 +2212,18 @@ async def synthesize_cyberchad_voice_with_meta(
                 return gemini_audio, active_preset
 
         # Primary/Secondary backend orchestration:
-        # - piper_first (default): Piper local male -> Edge-TTS male -> gTTS (only if allowed & Piper failed/missing)
-        # - edge_first: Edge-TTS male -> Piper local male -> gTTS (only if allowed & Piper failed/missing)
-        if backend == "piper_first":
+        # - female personas (e.g. 'waifu'): skip male Piper -> clean female Edge-TTS -> clean female gTTS (NO pitch-down)
+        # - piper_first (default, male): Piper local male -> Edge-TTS male -> gTTS (only if allowed & Piper failed/missing)
+        # - edge_first (male): Edge-TTS male -> Piper local male -> gTTS (only if allowed & Piper failed/missing)
+        if female_mode:
+            logger.info(f"ℹ️ [TTS] Female persona '{persona_id}' skipping male Piper; trying clean female Edge-TTS ({active_voice})...")
+            try:
+                edge_success = await _try_edge_female_cascade()
+            except Exception as edge_err:
+                err_desc = f"{type(edge_err).__name__}: {edge_err}" if str(edge_err).strip() else type(edge_err).__name__
+                logger.info(f"ℹ️ [TTS] Female Edge-TTS cascade error ({err_desc}).")
+                edge_success = False
+        elif backend == "piper_first":
             used_model_out: List[str] = []
             piper_audio = await _try_piper_synthesis(
                 clean_text, active_preset, apply_dsp, final_ogg, ffmpeg_bin, min_voice_size, timeout,
@@ -2160,24 +2281,26 @@ async def synthesize_cyberchad_voice_with_meta(
                     return piper_audio, active_preset
 
         if not edge_success:
-            # Tertiary fallback: gTTS (female source, requires FFmpeg pitch-down) ONLY if Piper failed/missing
-            # AND allow_female_fallback=True.
-            if not allow_female_fallback:
+            # Tertiary fallback: gTTS (female source).
+            # For male personas, strictly blocked unless allow_female_fallback=True and pitched down via FFmpeg.
+            # For registered female personas (e.g. 'waifu'), clean female gTTS is permitted with NO pitch-down.
+            if not female_mode and not allow_female_fallback:
                 logger.warning("🚫 [TTS] Fallback to female gTTS blocked (allow_female_fallback=False). Returning None.")
                 return None, active_preset
 
             try:
                 from gtts import gTTS
                 loop = asyncio.get_running_loop()
+                gtts_lang = "ru" if (not female_mode or re.search(r"[а-яА-ЯёЁ]", clean_text)) else "en"
 
                 def run_gtts():
-                    tts = gTTS(text=clean_text, lang='ru', slow=False)
+                    tts = gTTS(text=clean_text, lang=gtts_lang, slow=False)
                     tts.save(raw_mp3)
 
                 await asyncio.wait_for(loop.run_in_executor(None, run_gtts), timeout=GTTS_FALLBACK_TIMEOUT)
                 is_gtts_fallback = True
                 gtts_sz = os.path.getsize(raw_mp3) if os.path.exists(raw_mp3) else 0
-                logger.info(f"ℹ️ [TTS] gTTS fallback synthesized {gtts_sz} bytes.")
+                logger.info(f"ℹ️ [TTS] gTTS fallback synthesized {gtts_sz} bytes (lang={gtts_lang}, female={female_mode}).")
             except Exception as gtts_err:
                 gtts_desc = f"{type(gtts_err).__name__}: {gtts_err}" if str(gtts_err).strip() else type(gtts_err).__name__
                 logger.error(f"❌ [TTS] gTTS fallback failed: {gtts_desc}")
@@ -2187,8 +2310,9 @@ async def synthesize_cyberchad_voice_with_meta(
             logger.warning("⚠️ [TTS] Raw TTS file was empty or missing.")
             return None, active_preset
 
-        # Step 2: Apply Cyberchad DSP & convert to OGG Opus via ffmpeg if available
-        needs_cyborg_pitch_down = is_gtts_fallback
+        # Step 2: Apply DSP & convert to OGG Opus via ffmpeg if available.
+        # NEVER apply masculine pitch-down cyborg filter to registered female personas!
+        needs_cyborg_pitch_down = is_gtts_fallback and not female_mode
         effective_apply_dsp = apply_dsp or needs_cyborg_pitch_down
 
         if needs_cyborg_pitch_down and not ffmpeg_bin:
@@ -2196,9 +2320,12 @@ async def synthesize_cyberchad_voice_with_meta(
             return None, active_preset
 
         if effective_apply_dsp and ffmpeg_bin:
-            # If fallback was gTTS, the raw audio is female.
-            # Apply CYBERCHAD_GTTS_FALLBACK_FILTER so Cyberchad sounds like a deep masculine cyborg.
-            filter_chain = CYBERCHAD_GTTS_FALLBACK_FILTER if needs_cyborg_pitch_down else active_preset.ffmpeg_filter
+            if female_mode:
+                filter_chain = WAIFU_CLEAN_FFMPEG_FILTER
+            elif needs_cyborg_pitch_down:
+                filter_chain = CYBERCHAD_GTTS_FALLBACK_FILTER
+            else:
+                filter_chain = active_preset.ffmpeg_filter
 
             cmd = [
                 ffmpeg_bin, "-y",
@@ -2220,15 +2347,15 @@ async def synthesize_cyberchad_voice_with_meta(
                     await put_cached_audio(base_cache_key, data)
                     return data, active_preset
             except Exception as dsp_err:
-                logger.warning(f"⚠️ [TTS] FFmpeg Cyberchad DSP error ({dsp_err}), falling back...")
+                logger.warning(f"⚠️ [TTS] FFmpeg DSP error ({dsp_err}), falling back...")
 
-        # If raw audio was female (gTTS) and FFmpeg failed or is absent,
+        # If raw audio was female (gTTS) for a male persona and FFmpeg failed or is absent,
         # never leak unshifted female voice into production chat.
         if needs_cyborg_pitch_down:
             logger.warning("🚫 [TTS] FFmpeg pitch-shift failed or unavailable for gTTS fallback. Suppressing output.")
             return None, active_preset
 
-        # Fallback to raw MP3 bytes if ffmpeg is unavailable or failed (male Edge-TTS voice only)
+        # Fallback to raw MP3 bytes if ffmpeg is unavailable or failed (male Edge-TTS or clean female persona)
         if os.path.exists(raw_mp3) and os.path.getsize(raw_mp3) >= min_voice_size:
             from common.async_file_io import read_file_bytes_async
             data = await read_file_bytes_async(raw_mp3)

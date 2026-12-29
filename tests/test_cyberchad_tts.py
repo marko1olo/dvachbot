@@ -698,6 +698,7 @@ class TestCyberchadBoardBroadcast:
 
     @pytest.mark.asyncio
     @patch("ai_manager.MUSIC_ROASTS_ENABLED", True)
+    @patch("ai_manager.MUSIC_ROAST_MODE", "roast")
     @patch("common.tts_engine.synthesize_cyberchad_voice_with_meta", new_callable=AsyncMock)
     @patch("ai_manager.summarize_text_with_hf", new_callable=AsyncMock)
     @patch("ai_manager.httpx.AsyncClient")
@@ -749,16 +750,14 @@ class TestCyberchadBoardBroadcast:
              patch("common.token_pool.google_pool.get_all_active_tokens", return_value=["mock-gkey"]):
             await handle_music_roast(mock_bot, mock_msg, board_id="b", stream="ru", post_num=888)
 
-            assert mock_process_post.call_count == 2
+            assert mock_process_post.call_count == 1
 
-            call_text_params = mock_process_post.call_args_list[0][0][0]
-            assert call_text_params.content["type"] == "text"
-            assert call_text_params.reply_to_post == 888
-
-            call_voice_params = mock_process_post.call_args_list[1][0][0]
+            call_voice_params = mock_process_post.call_args_list[0][0][0]
             assert call_voice_params.content["type"] == "voice"
+            assert call_voice_params.reply_to_post == 888
             assert call_voice_params.content["voice_bytes"] == b"CYBERCHAD_MUSIC_OGG"
-            assert call_voice_params.content["caption"] == ""
+            assert "OG Buda — Бандит" in call_voice_params.content["caption"]
+            assert call_voice_params.content["roast_text"]
             assert call_voice_params.content["is_ai_roast"] is True
             assert call_voice_params.content["is_ai"] is True
             assert call_voice_params.content["reply_to"] == 888

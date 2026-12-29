@@ -30,7 +30,8 @@ from common.tts_engine import CYBERCHAD_PRESETS
 
 
 @pytest.fixture(autouse=True)
-def reset_music_state():
+def reset_music_state(monkeypatch):
+    monkeypatch.setattr(ai_manager, "MUSIC_ROAST_MODE", "roast")
     ai_manager._music_roast_user_times.clear()
     ai_manager._music_roast_seen_mg.clear()
     ai_manager._music_roast_mg_chunks.clear()

@@ -7567,22 +7567,58 @@ async def api_makaba_posting(
     return {"Status": "OK", "Num": new_post_num}
 
 
+_VALID_FEED_ORDERS = ("tg", "new")
+
+
+def _resolve_feed_order(request: Request, order: str | None = None) -> tuple[str, bool]:
+    """Resolve chat feed order ('tg' chronological default vs 'new' newest-on-top)."""
+    raw_order = (
+        order if order is not None else request.query_params.get("order", "")
+    ).strip().lower()
+    if raw_order in _VALID_FEED_ORDERS:
+        return raw_order, True
+    cookie_order = (request.cookies.get("tg_feed_order") or "").strip().lower()
+    if cookie_order in _VALID_FEED_ORDERS:
+        return cookie_order, False
+    return "tg", False
+
+
+def _apply_feed_order_cookie(
+    response: Response, feed_order: str, should_set: bool
+) -> Response:
+    if should_set:
+        response.set_cookie(
+            key="tg_feed_order",
+            value=feed_order,
+            max_age=365 * 24 * 3600,
+            httponly=False,
+            samesite="lax",
+        )
+    return response
+
+
 @app.get("/archive/chat/")
 async def archive_chat_view(
-    request: Request, page: int = 1, user: dict | None = Depends(get_optional_user)
+    request: Request,
+    page: int = 1,
+    order: str | None = None,
+    user: dict | None = Depends(get_optional_user),
 ):
 
     if page < 1:
         page = 1
+    feed_order, should_set_order = _resolve_feed_order(request, order)
     limit = 50
     raw_posts = await get_global_chat_posts(page=page, page_size=limit + 1)
     has_next = len(raw_posts) > limit
     posts = raw_posts[:limit]
     posts = _convert_and_enrich_posts(posts)
+    if feed_order == "tg":
+        posts = list(reversed(posts))
 
     is_ru = await is_request_from_ru(request)
     await enrich_extra_data(posts, is_ru=is_ru)
-    return templates.TemplateResponse(
+    response = templates.TemplateResponse(
         request=request,
         name="archive_chat.jinja2",
         context={
@@ -7590,9 +7626,11 @@ async def archive_chat_view(
             "posts": posts,
             "page": page,
             "has_next": has_next,
+            "feed_order": feed_order,
             "site_mode": SITE_ACCESS_MODE,
         },
     )
+    return _apply_feed_order_cookie(response, feed_order, should_set_order)
 
 
 @app.post("/api/my-posts-content")
@@ -7744,19 +7782,23 @@ async def get_rss_feed(board_id: str, request: Request):
 async def read_board_chat(
     board_id: str,
     request: Request,
+    order: str | None = None,
     user: dict | None = Depends(get_current_user_or_guest),
 ):
     if board_id not in BOARD_CONFIG:
         raise HTTPException(status_code=404, detail="Board not found")
+    feed_order, should_set_order = _resolve_feed_order(request, order)
     observer_id = user["id"]
     chat_posts = await get_chat_posts_for_board(
         board_id, offset=0, stream=request.state.stream, observer_id=observer_id
     )
 
     chat_view_posts = _convert_and_enrich_posts(chat_posts)
+    if feed_order == "tg":
+        chat_view_posts = list(reversed(chat_view_posts))
     await apply_incognito_masking(chat_view_posts, viewer_id=observer_id)
 
-    return templates.TemplateResponse(
+    response = templates.TemplateResponse(
         request=request,
         name="chat.jinja2",
         context={
@@ -7765,11 +7807,13 @@ async def read_board_chat(
             "boards": BOARD_CONFIG,
             "board_info": BOARD_CONFIG[board_id],
             "posts": chat_view_posts,
+            "feed_order": feed_order,
             "BOT_USERNAME": BOT_USERNAME,
             "site_mode": SITE_ACCESS_MODE,
             "session": {"user": user},
         },
     )
+    return _apply_feed_order_cookie(response, feed_order, should_set_order)
 
 
 @app.api_route("/{board_id}/res", methods=["GET", "HEAD"])

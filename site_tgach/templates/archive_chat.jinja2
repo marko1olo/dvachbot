@@ -83,7 +83,13 @@
             </form>
         </div>
 
-        <div class="chat-list">
+        {% set _feed_order = feed_order | default('tg') %}
+        <div class="feed-order-bar" role="group" aria-label="Порядок сообщений">
+            <a href="?page={{ page }}&amp;order=tg" class="feed-order-pill{% if _feed_order == 'tg' %} active{% endif %}"{% if _feed_order == 'tg' %} aria-current="true"{% endif %}>↓ Как в ТГ</a>
+            <a href="?page={{ page }}&amp;order=new" class="feed-order-pill{% if _feed_order == 'new' %} active{% endif %}"{% if _feed_order == 'new' %} aria-current="true"{% endif %}>↑ Новые сверху</a>
+        </div>
+
+        <div class="chat-list" data-feed-order="{{ _feed_order }}">
             {% if posts %}
                 {% for post in posts %}
                 <div class="post" id="post-{{ post.id }}">
@@ -174,19 +180,35 @@
             {% endif %}
         </div>
 
-        <div class="pagination" style="display: flex; justify-content: center; align-items: center; gap: 15px; margin: 30px 0;">
-            {% if page > 1 %}
-                <a href="?page={{ page - 1 }}" class="btn btn-secondary" style="min-width: 100px;">← Назад</a>
+        <div class="pagination" style="display: flex; justify-content: center; align-items: center; flex-wrap: wrap; gap: 12px; margin: 30px 0;">
+            {% if _feed_order == 'tg' %}
+                {% if has_next %}
+                    <a href="?page={{ page + 1 }}&amp;order={{ _feed_order }}" class="btn btn-secondary" style="min-width: 120px;">← Более старые посты</a>
+                {% else %}
+                    <span class="btn btn-secondary" style="min-width: 120px; opacity: 0.5; cursor: default;">← Более старые посты</span>
+                {% endif %}
+
+                <span style="font-weight: bold; color: var(--text-secondary);">Стр. {{ page }}</span>
+
+                {% if page > 1 %}
+                    <a href="?page={{ page - 1 }}&amp;order={{ _feed_order }}" class="btn btn-secondary" style="min-width: 120px;">Более новые →</a>
+                {% else %}
+                    <span class="btn btn-secondary" style="min-width: 120px; opacity: 0.5; cursor: default;">Более новые →</span>
+                {% endif %}
             {% else %}
-                <span class="btn btn-secondary" style="min-width: 100px; opacity: 0.5; cursor: default;">← Назад</span>
-            {% endif %}
-            
-            <span style="font-weight: bold; color: var(--text-secondary);">Стр. {{ page }}</span>
-            
-            {% if has_next %}
-                <a href="?page={{ page + 1 }}" class="btn btn-secondary" style="min-width: 100px;">Вперед →</a>
-            {% else %}
-                <span class="btn btn-secondary" style="min-width: 100px; opacity: 0.5; cursor: default;">Вперед →</span>
+                {% if page > 1 %}
+                    <a href="?page={{ page - 1 }}&amp;order={{ _feed_order }}" class="btn btn-secondary" style="min-width: 100px;">← Назад</a>
+                {% else %}
+                    <span class="btn btn-secondary" style="min-width: 100px; opacity: 0.5; cursor: default;">← Назад</span>
+                {% endif %}
+
+                <span style="font-weight: bold; color: var(--text-secondary);">Стр. {{ page }}</span>
+
+                {% if has_next %}
+                    <a href="?page={{ page + 1 }}&amp;order={{ _feed_order }}" class="btn btn-secondary" style="min-width: 100px;">Вперед →</a>
+                {% else %}
+                    <span class="btn btn-secondary" style="min-width: 100px; opacity: 0.5; cursor: default;">Вперед →</span>
+                {% endif %}
             {% endif %}
         </div>
     
@@ -208,5 +230,28 @@
 
     <!-- Подключаем главный скрипт для работы галереи и темы -->
     <script src="/static/js/main.min.js?v={{ static_version }}" defer></script>
+    {% if _feed_order == 'tg' %}
+    <script>
+        (function() {
+            function scrollChatToLatest() {
+                if (window.location.hash && window.location.hash.indexOf('#post-') === 0) return;
+                var list = document.querySelector('.chat-list[data-feed-order="tg"]');
+                if (!list) return;
+                var posts = list.querySelectorAll('.post');
+                var last = posts.length ? posts[posts.length - 1] : null;
+                if (last && typeof last.scrollIntoView === 'function') {
+                    last.scrollIntoView({ behavior: 'auto', block: 'end' });
+                } else {
+                    window.scrollTo({ top: list.offsetTop + list.scrollHeight, behavior: 'auto' });
+                }
+            }
+            if (document.readyState === 'loading') {
+                document.addEventListener('DOMContentLoaded', scrollChatToLatest, { once: true });
+            } else {
+                scrollChatToLatest();
+            }
+        })();
+    </script>
+    {% endif %}
 </body>
 </html>

@@ -10902,3 +10902,51 @@ html, body {
         padding: 8px 10px !important;
     }
 }
+
+.feed-order-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin: 10px 0 12px 0;
+    max-width: 100%;
+    box-sizing: border-box;
+}
+.feed-order-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 6px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--border-input);
+    background-color: var(--bg-button-secondary);
+    color: var(--text-primary);
+    text-decoration: none;
+    font-size: 0.9em;
+    font-weight: 600;
+    line-height: 1.2;
+    white-space: nowrap;
+    box-sizing: border-box;
+    transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.feed-order-pill:hover {
+    background-color: var(--bg-hover);
+    border-color: var(--accent-primary);
+    text-decoration: none;
+}
+.feed-order-pill.active {
+    background-color: var(--accent-primary);
+    color: var(--text-button);
+    border-color: var(--accent-primary);
+}
+@media (max-width: 768px) {
+    .feed-order-bar {
+        padding: 0 4px;
+    }
+    .feed-order-pill {
+        min-height: 44px;
+        min-width: 44px;
+        padding: 8px 14px;
+        flex: 1 1 auto;
+    }
+}

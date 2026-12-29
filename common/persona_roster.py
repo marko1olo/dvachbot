@@ -283,13 +283,77 @@ PERSONA_ROSTER: dict[str, PersonaSpec] = {
     ),
 }
 
+WAIFU_CALL_REGEX = re.compile(
+    r"(?i)(?<![а-яa-z0-9/])(?:"
+    r"кибер[\s_-]*(?:вайфу|тян\w*)|"
+    r"вайфу(?![а-яa-z0-9])|"
+    r"cyber[\s_-]*waifu|"
+    r"waifu(?![a-z0-9])"
+    r")(?![а-яa-z0-9])"
+)
+
+WAIFU_PERSONA_SPEC = PersonaSpec(
+    persona_id="waifu",
+    title="Кибервайфу",
+    caption="",
+    voice_presets=("studio_radio",),
+    weight=0,
+    system_prompt=(
+        "Ты — Кибервайфу, милая, живая и слегка ехидная аниме-девушка борды.\n"
+        "Говори тепло, игриво и по-человечески, с лёгкой дружелюбной подколкой — как сообразительная тян из ночного чата, "
+        "а не как токсичная помойка и не как вежливый робот-ассистент.\n"
+        "Пиши строго по-русски, коротко и естественно под озвучку TTS (чистым текстом без эмодзи, кавычек, списков и >>123).\n"
+        "Опирайся ТОЛЬКО на реальные слова и детали поста/трека — не выдумывай лишнего.\n"
+        "Запрещены клише техподдержки («как ИИ», «чем могу помочь», «я бот»), канцеляризм, душные замечания к орфографии, "
+        "и тикток-сленг (кринж, клоун, вайб, дофамин, токсик, ред флаг, дединсайд, сигма, краш, пикми).\n"
+        "Без грязной злобы и площадного мата — оставь уютный, чуть озорной и честный тон."
+    ),
+    fallback_lines=(
+        "Ой, ну ты и кадр, конечно, но за смелость принести это сюда ставлю плюсик.",
+        "Слушай, звучит забавно — не идеально, зато точно не скучно, мне нравится твой настрой.",
+        "Ладно, тут ты меня поймал, даже подкалывать особо не хочется, просто улыбнулась.",
+        "Хи-хи, вот это поворот для ночной борды, я бы ещё послушала, что ты дальше придумаешь.",
+        "Неплохо зашёл, правда местами чуть неловко, но именно этим и цепляет.",
+        "По-моему, вполне уютная штука для позднего вечера, без лишнего пафоса.",
+        "Ты старался, и это видно — мелкие шероховатости только добавляют живого шарма.",
+        "Ну, на шедевр века может и не тянет, зато настроение поднимает на ура.",
+        "Хм, интересный вкус у тебя, не самый банальный для этого треда, одобряю.",
+        "Я бы такую штуку точно оставила фоном на ночь, пока лента тихо листается.",
+        "Немного наивно, зато искренне — сейчас такое редко встретишь, так что зачёт.",
+        "Окей, сегодня я добрая и просто скажу, что получилось весьма мило.",
+    ),
+    call_regex=WAIFU_CALL_REGEX,
+    banter_hooks=("Киберчед опять раскричался на ровном месте, ладно, я помягче скажу.",),
+    voice_anchor=(
+        "Держи голос Кибервайфу (Aoede): тёплая, живая, игривая и слегка ехидная женская подача, "
+        "естественный разговорный темп без ора, без злобы и без роботизированной вежливости."
+    ),
+)
+
+# Optional non-rotation personas kept outside PERSONA_ROSTER so aggressive anonymous rotation stays 100% male (weight sum = 100).
+OPTIONAL_PERSONA_ROSTER: dict[str, PersonaSpec] = {
+    "waifu": WAIFU_PERSONA_SPEC,
+}
+ALL_PERSONAS: dict[str, PersonaSpec] = {
+    **PERSONA_ROSTER,
+    **OPTIONAL_PERSONA_ROSTER,
+}
+
 _RECENT_ANCHOR_PERSONAS: dict[str, deque[str]] = {}
 _RECENT_NON_CHAD_PERSONAS: dict[str, deque[str]] = {}
 
 
+def is_waifu_trigger(text: str | None) -> bool:
+    """Returns True when the user explicitly summons the cyber-waifu persona (ignores /waifu image commands and URLs)."""
+    if not text or not isinstance(text, str):
+        return False
+    cleaned = re.sub(r"https?://\S+", " ", text)
+    return bool(WAIFU_CALL_REGEX.search(cleaned))
+
+
 def get_persona_spec(persona_id: str | None) -> PersonaSpec:
-    if persona_id and persona_id in PERSONA_ROSTER:
-        return PERSONA_ROSTER[persona_id]
+    if persona_id and persona_id in ALL_PERSONAS:
+        return ALL_PERSONAS[persona_id]
     return PERSONA_ROSTER["cyberchad"]
 
 
@@ -297,14 +361,16 @@ def get_persona_voice_anchor(persona_id: str | None) -> str:
     """Returns a concise voice-differentiation anchor for non-cyberchad cast members."""
     if not persona_id or persona_id == "cyberchad":
         return ""
-    spec = PERSONA_ROSTER.get(persona_id)
+    spec = ALL_PERSONAS.get(persona_id)
     return spec.voice_anchor if spec else ""
 
 
 def detect_requested_persona(text: str | None) -> Optional[str]:
-    """Returns persona_id if the text explicitly summons one of the 5 cast members."""
+    """Returns persona_id if the text explicitly summons a cast member (including explicit waifu summons)."""
     if not text:
         return None
+    if is_waifu_trigger(text):
+        return "waifu"
     # Check non-default characters first so "шизик поясни" wins over generic triggers
     for pid in ("bunker_schizo", "oldfag_2007", "interrogator", "night_doomer", "cyberchad"):
         if PERSONA_ROSTER[pid].call_regex.search(text):

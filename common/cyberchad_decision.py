@@ -42,7 +42,7 @@ from common.cyberchad_coordinator import (
     EXCLUDED_BOARDS,
     is_mimicry_uid,
 )
-from common.persona_roster import PERSONA_ROSTER, detect_requested_persona
+from common.persona_roster import PERSONA_ROSTER, detect_requested_persona, is_waifu_trigger
 
 logger = logging.getLogger("cyberchad_decision")
 
@@ -293,6 +293,8 @@ _LEGACY_EXPLICIT_RE = re.compile(
 def _matches_soft_alias(text: str) -> bool:
     if not text:
         return False
+    if is_waifu_trigger(text):
+        return True
     if _SOFT_ALIAS_RE.search(text):
         return True
     normalized = text.translate(_HOMOGLYPH_TO_CYR)

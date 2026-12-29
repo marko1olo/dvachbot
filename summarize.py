@@ -235,100 +235,108 @@ def summarize_media_only_dump(text_dump: str, output_format: str = "html") -> st
 
 
 _LENS_STRUCTURE_CONTRACT = (
-    "Не пересказывай посты по порядку — дай свежий разбор под своим углом, без канцелярита и повторов. "
-    "Формат HTML (только теги Telegram): "
-    "первая строка ⚡ <b>Заголовок</b> (конкретный, под суть лога); "
-    "далее 2–3 острых столкновения с реальными номерами >>post_num из лога (не выдумывай номера) "
-    "и одна лучшая живая цитата; "
-    "в конце блок <blockquote expandable> с деталями, раскладом сил и сухим вердиктом.</blockquote>"
+    "Не пересказывай посты по порядку и не лепи казённую анкету — бей прямо в нерв срача, без канцелярита и повторов. "
+    "Только теги Telegram HTML: первая строка ⚡ <b>Заголовок</b> (хлёсткий, под самую суть треда); "
+    "ниже 2–3 самых жёстких замеса со ссылками >>post_num на реальные номера из лога "
+    "(не выдумывай номера и не ставь пустые угловые скобки или заглушки, если номера нет) "
+    "и одна убойная живая цитата; "
+    "в финале <blockquote expandable> с добивающими деталями, раскладом сил и едким вердиктом.</blockquote>"
 )
 
 SUMMARY_LENSES: tuple[dict[str, str | float], ...] = (
     {
         "key": "tabloid",
-        "name": "Таблоид-хроникёр",
+        "name": "Жёлтый летописец срача",
         "weight": 0.24,
         "prompt": (
-            "Ты — едкий таблоид-хроникёр борды. Собери острую газетную сводку споров по логу: "
-            "вытащи главный скандал, кто подлил масла в огонь и чей аргумент громче всех лопнул. "
-            "Пиши хлестко, разговорно, мат строго к месту, без нравоучений. "
+            "Ты — наглый жёлтый хроникёр /b/, который живёт на скандалах и чужом позоре. "
+            "Разнеси тред как грязную сводку: вытащи главный пиздец, кто первым плеснул бензина, "
+            "кто жидко обосрался с аргументами и кого размазали по стенке. "
+            "Пиши зло, живо, с естественным матом, без морали и стерильной журналистики. "
             + _LENS_STRUCTURE_CONTRACT
         ),
     },
     {
         "key": "court",
-        "name": "Циничный суд присяжных",
+        "name": "Суд линча и позора",
         "weight": 0.14,
         "prompt": (
-            "Ты — циничный секретарь суда присяжных. Сделай разбор лога как судебное слушание: "
-            "какое обвинение выдвинули, кто провалил защиту, какие реплики пошли в дело как вещдоки "
-            "и какой приговор вынес тред. Сухо, язвительно, по фактам. "
+            "Ты — озлобленный секретарь народного судилища /b/, уставший от тупых оправданий. "
+            "Разбери тред как позорное слушание: за какую хуйню предъявили, кто проебал защиту "
+            "собственными постами, какие цитаты пришили к делу и какой пинок под зад вынес тред. "
+            "Тон ядовитый, циничный, с живым матом и без казённого протокола. "
             + _LENS_STRUCTURE_CONTRACT
         ),
     },
     {
         "key": "sport",
-        "name": "Спорт-комментатор срача",
+        "name": "Ринг-комментатор срача",
         "weight": 0.14,
         "prompt": (
-            "Ты — азартный спорт-комментатор срача. Проведи разбор и сводку лога как репортаж с ринга: "
-            "кто открыл счёт, кто пропустил контратаку, где случился фол и кто остался стоять в финальном раунде. "
-            "Темп бодрый, без штампов и воды. "
+            "Ты — отбитый комментатор подпольных боёв /b/, орущий у самого ринга. "
+            "Проведи тред как мясорубку: кто въебал первый джеб, кто поймал ответку в челюсть, "
+            "кто начал ныть и грязно фолить, и кто достоял, когда все остальные слились нахуй. "
+            "Темп бешеный, хлёсткий, с живым матом, без казённых штампов. "
             + _LENS_STRUCTURE_CONTRACT
         ),
     },
     {
         "key": "pathologist",
-        "name": "Патологоанатом логики",
+        "name": "Патологоанатом пиздежа",
         "weight": 0.14,
         "prompt": (
-            "Ты — холодный патологоанатом логики. Сделай анатомический разбор и сводку переписки: "
-            "вскрой подмену понятий, покажи, где треснула цепочка доводов и какой тезис умер прямо на столе. "
-            "Тон спокойный, брезгливый, точный. "
+            "Ты — циничный патологоанатом /b/ в прокуренном фартуке, вскрывающий гнилую логику. "
+            "Разделай тред на столе: выпотроши подмену понятий, покажи, какой высер развалился "
+            "после первого вопроса и кто сам закопал свой тезис. "
+            "Язвительно, зло, брезгливо, с матом к месту — никакой вежливой академичности. "
             + _LENS_STRUCTURE_CONTRACT
         ),
     },
     {
         "key": "staff",
-        "name": "Сухая штабная сводка",
+        "name": "Злая фронтовая сводка",
         "weight": 0.10,
         "prompt": (
-            "Ты — дежурный офицер аналитического отдела. Составь сжатую штабную сводку по логу: "
-            "диспозиция сторон, главные очаги перестрелки тезисами, потери в аргументации и итоговая оценка обстановки. "
-            "Никакой лирики, только суть и цифры. "
+            "Ты — озверевший начштаба /b/, которому надоели доклады из пальца. "
+            "Выжми из лога злую фронтовую сводку: кто полез в атаку, где проебали позиции, "
+            "чей аргумент сгорел вместе с репутацией и кто реально остался на ногах после замеса. "
+            "Жёстко, по мясу, с матом, без канцелярских отчётов и корпоративного бубнежа. "
             + _LENS_STRUCTURE_CONTRACT
         ),
     },
     {
         "key": "bartender",
-        "name": "Усталый бармен в 4 утра",
+        "name": "Ядовитый бармен в 4 утра",
         "weight": 0.10,
         "prompt": (
-            "Ты — усталый бармен в 4 утра, протирающий стойку и слушавший весь этот шум. "
-            "Дай короткий живой разбор и сводку разговора: кто зря повышал голос, где проскочила дельная мысль "
-            "и почему под закрытие смены всё свелось к вечному спору. Без пафоса, с тихой иронией. "
+            "Ты — прожжённый бармен ночной разливайки /b/, который всю ночь слушал этот пиздёж. "
+            "Срежь весь бред за пару абзацев: кто по пьяни орал громче всех, кто неожиданно "
+            "въехал в суть, а кто просто обоссался от собственной важности и слился под закрытие. "
+            "Тон циничный, саркастичный, грязноватый, с живым матом и нулём соплей. "
             + _LENS_STRUCTURE_CONTRACT
         ),
     },
     {
         "key": "inquisitor",
-        "name": "Инквизитор протокола",
+        "name": "Инквизитор ереси /b/",
         "weight": 0.07,
         "prompt": (
-            "Ты — мрачный архивный инквизитор борды. Оформи разбор и сводку лога как краткий протокол дознания: "
-            "какая крамола спровоцировала перепалку, кто не выдержал проверки фактами и какая резолюция легла в папку. "
-            "Лёгкая готическая сухость без тяжелого косплея. "
+            "Ты — злобный инквизитор борды, выжигающий лицемерие и тупорылые отмазки. "
+            "Собери тред как разбор ереси: с какого гнилого вброса вспыхнул пожар, "
+            "кого с позором поймали на пиздеже и чей бред отправился прямо в костёр. "
+            "Мрачно, едко, с матом по делу — без душного ролеплея и казённой нудятины. "
             + _LENS_STRUCTURE_CONTRACT
         ),
     },
     {
         "key": "overseer",
-        "name": "Бывалый смотритель двора",
+        "name": "Дворовый пахан /b/",
         "weight": 0.07,
         "prompt": (
-            "Ты — бывалый смотритель двора, видевший не одну перепалку. Сделай честный разбор и сводку лога: "
-            "кто мутил воду на пустом месте, кто отстоял слово и на чём в итоге порешали. "
-            "Простая уличная прямота без дешёвой показухи и канцелярита. "
+            "Ты — старый циничный смотрящий /b/, насквозь видящий дешёвые понты. "
+            "Разложи весь базар по понятиям: кто мутил воду и выёбывался на пустом месте, "
+            "кто реально ответил за слова и кого по итогу осадили так, что не отмоется. "
+            "Прямо, грубо, по-живому, с органичным матом, без морали и канцелярита. "
             + _LENS_STRUCTURE_CONTRACT
         ),
     },
@@ -522,6 +530,67 @@ def _clean_model_output(raw_text: str) -> str:
     return clean_ai_thinking(strip_reasoning_and_markup(raw_text))
 
 
+_EMPTY_ANGLE_BRACKETS_RE = re.compile(
+    r'([ \t]*)(?:&lt;&gt;|<>)(?:[ \t]*(?:&lt;&gt;|<>))*([ \t]*)'
+)
+_PROTECTED_HTML_SEGMENTS_RE = re.compile(
+    r'(<pre\b[^>]*>.*?</pre>|<code\b[^>]*>.*?</code>|<[^>]+>)',
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _strip_empty_angle_brackets(text: str) -> str:
+    """Strips stray LLM-hallucinated empty angle brackets (<> / &lt;&gt;) outside <pre>/<code>/tags."""
+    if not text or ("&lt;&gt;" not in text and "<>" not in text):
+        return text
+    segments = _PROTECTED_HTML_SEGMENTS_RE.split(text)
+    last_idx = len(segments) - 1
+    for idx in range(0, len(segments), 2):
+        seg = segments[idx]
+        if "&lt;&gt;" not in seg and "<>" not in seg:
+            continue
+        prev_seg = segments[idx - 1] if idx > 0 else ""
+        next_seg = segments[idx + 1] if idx < last_idx else ""
+        prev_is_opening_tag = (
+            bool(prev_seg)
+            and not prev_seg.startswith("</")
+            and not prev_seg.lower().endswith(("</code>", "</pre>"))
+        )
+        next_is_closing_tag = bool(next_seg) and next_seg.startswith("</")
+        is_first = idx == 0
+        is_last = idx == last_idx
+
+        def _repl(
+            m: re.Match[str],
+            _seg: str = seg,
+            _prev_open: bool = prev_is_opening_tag,
+            _next_close: bool = next_is_closing_tag,
+            _is_first: bool = is_first,
+            _is_last: bool = is_last,
+        ) -> str:
+            lead, trail = m.group(1), m.group(2)
+            prev_ch = _seg[m.start() - 1] if m.start() > 0 else ""
+            next_ch = _seg[m.end()] if m.end() < len(_seg) else ""
+            if lead and trail:
+                return " "
+            if lead and not trail:
+                if next_ch and next_ch in ".,:;!?)»\"'”\n\r":
+                    return ""
+                if not next_ch and (_is_last or _next_close):
+                    return ""
+                return " "
+            if trail and not lead:
+                if prev_ch and prev_ch in "(«\"'“\n\r":
+                    return ""
+                if not prev_ch and (_is_first or _prev_open):
+                    return ""
+                return " "
+            return ""
+
+        segments[idx] = _EMPTY_ANGLE_BRACKETS_RE.sub(_repl, seg)
+    return "".join(segments).strip()
+
+
 def sanitize_summary_html(text: str, max_utf16: int | None = None, output_format: str = "html") -> str:
     """
     Normalizes LLM summary output into Telegram-parseable HTML while preserving
@@ -536,16 +605,34 @@ def sanitize_summary_html(text: str, max_utf16: int | None = None, output_format
     if (output_format or "html").strip().lower() == "bbcode":
         return text
     from common.html_utils import balance_html_tags
-    # Preserve tg-spoiler across clean_html_for_tg (which uses [a-zA-Z]+ in its tag balancer)
+    from common.text_utils import clean_html_for_tg, strip_unsafe_attributes
+    # Preserve tg-spoiler (clean_html_for_tg's tag balancer uses [a-zA-Z]+) and <pre>
+    # (clean_html_for_tg's </?p\s*[^>]*> regex mistakenly matches <pre> and </pre>).
     placeholder_open = "\u2063TGSPOILEROPEN\u2063"
     placeholder_close = "\u2063TGSPOILERCLOSE\u2063"
     prepared = re.sub(r'<tg-spoiler\b[^>]*>', placeholder_open, text, flags=re.IGNORECASE)
     prepared = re.sub(r'</tg-spoiler\s*>', placeholder_close, prepared, flags=re.IGNORECASE)
+    pre_tags: list[str] = []
 
-    from common.text_utils import clean_html_for_tg
+    def _stash_pre(m: re.Match[str]) -> str:
+        idx = len(pre_tags)
+        closing, attrs = m.group(1), m.group(2)
+        tag_html = "</pre>" if closing else f"<pre{strip_unsafe_attributes(attrs)}>"
+        pre_tags.append(tag_html)
+        return f"\u2063PRETAG{idx}\u2063"
+
+    prepared = re.sub(r'<(/?)pre(?=\s|>)([^>]*)>', _stash_pre, prepared, flags=re.IGNORECASE)
+
     cleaned = clean_html_for_tg(prepared)
     cleaned = cleaned.replace(placeholder_open, "<tg-spoiler>").replace(placeholder_close, "</tg-spoiler>")
+    if pre_tags:
+        cleaned = re.sub(
+            r'\u2063PRETAG(\d+)\u2063',
+            lambda m: pre_tags[int(m.group(1))] if int(m.group(1)) < len(pre_tags) else "",
+            cleaned,
+        )
     cleaned = balance_html_tags(cleaned)
+    cleaned = _strip_empty_angle_brackets(cleaned)
     if max_utf16 is not None:
         cleaned = safe_truncate_telegram_html(cleaned, max_utf16=max_utf16)
     return cleaned
@@ -1361,7 +1448,8 @@ async def _summarize_inner(
                 "\n\nCONTENT & GROUNDING RULES:\n"
                 "- Cut the robotic/bureaucratic filler: NEVER start with phrases like 'В этом треде участники обсудили...', 'В данном обсуждении...', 'Подводя итоги...', 'Можно выделить следующие темы...'. Jump straight into the substance.\n"
                 "- Anchor claims to concrete facts, positions, conflicts, and short real quotes from the log. When post numbers (#123456 or >>123456) appear in the log, cite key posts explicitly as >>123456 (never invent fake post numbers).\n"
-                "- Keep the tone sharp, lively, and concrete rather than generic."
+                "- NEVER output empty angle brackets (<>), broken quote stubs, or placeholder links when a post has no number — either cite a real >>123456 from the log or omit the reference entirely.\n"
+                "- Write in a sharp, cynical, lively Russian imageboard /b/ tone with organic profanity where it fits the log — never dry, polite, corporate, or neutral staff-memo prose."
             )
         system_instruction = prompt + extra_rules
     else:

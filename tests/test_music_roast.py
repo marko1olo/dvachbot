@@ -24,6 +24,7 @@ from aiogram.exceptions import TelegramBadRequest
 @pytest.fixture(autouse=True)
 def enable_music_roasts():
     with patch("ai_manager.MUSIC_ROASTS_ENABLED", True), \
+         patch("ai_manager.MUSIC_ROAST_MODE", "roast"), \
          patch("common.tts_engine.synthesize_cyberchad_voice_with_meta", new_callable=AsyncMock) as mock_tts, \
          patch("common.database.add_music_roast", new_callable=AsyncMock), \
          patch("common.database.get_db", new_callable=AsyncMock):
@@ -538,20 +539,15 @@ class TestHandleMusicRoastAsyncExecution:
         with patch("common.bot_helpers.process_new_post", new_callable=AsyncMock) as mock_process_post:
             await handle_music_roast(mock_bot, mock_msg, board_id="b", stream="ru", post_num=999)
 
-            # Assert posts published to board with reply_to_post=999 (text + voice)
-            assert mock_process_post.call_count == 2
-            text_params = mock_process_post.call_args_list[0][0][0]
-            assert text_params.board_id == "b"
-            assert text_params.reply_to_post == 999
-            assert text_params.content["is_system_message"] is True
-            assert "Instasamka — За деньги да" in text_params.content["text"]
-
-            voice_params = mock_process_post.call_args_list[1][0][0]
+            # Assert single combined voice+caption post published to board when <= 950 chars
+            assert mock_process_post.call_count == 1
+            voice_params = mock_process_post.call_args_list[0][0][0]
             assert voice_params.board_id == "b"
             assert voice_params.reply_to_post == 999
             assert voice_params.content["type"] == "voice"
             assert voice_params.content["voice_bytes"] == b"CYBERCHAD_ROAST_BYTES"
-            assert voice_params.content["caption"] == ""
+            assert "Instasamka — За деньги да" in voice_params.content["caption"]
+            assert voice_params.content["roast_text"]
 
             # Direct text roast is ALWAYS sent immediately to author as a reply
             mock_msg.reply.assert_called_once()

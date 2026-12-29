@@ -2498,13 +2498,21 @@ const ScrollManager = {
             if (this.loader) this.loader.style.display = 'none';
             return;
         }
+        const isTgChat = this.isChat && container.dataset.feedOrder === 'tg';
+        this.isTgChat = isTgChat;
+        this._tgScrollReady = !isTgChat;
         const sentinel = document.createElement('div');
         sentinel.id = 'scroll-sentinel';
         sentinel.style.cssText = 'height: 1px; width: 100%; pointer-events: none; clear: both;';
-        container.after(sentinel);
+        if (isTgChat) {
+            container.before(sentinel);
+            setTimeout(() => { this._tgScrollReady = true; }, 400);
+        } else {
+            container.after(sentinel);
+        }
         
         const scrollObserver = new IntersectionObserver((entries) => {
-            if (entries[0].isIntersecting && !this.loading && !this.finished) {
+            if (entries[0].isIntersecting && !this.loading && !this.finished && (!this.isTgChat || this._tgScrollReady)) {
                 this.loadMore();
             }
         }, { 
@@ -2640,8 +2648,9 @@ const ScrollManager = {
                 const frag = document.createDocumentFragment();
                 const container = document.querySelector(this.isChat ? '.chat-list' : '.thread-list');
                 const newElements = [];
+                const itemsToRender = this.isTgChat ? [...data].reverse() : data;
 
-                data.forEach(item => {
+                itemsToRender.forEach(item => {
                     const viewMode = new URLSearchParams(window.location.search).get('view') || 'threads';
                     const isFlatView = boardId === 'overboard' && (viewMode === 'posts' || viewMode === 'all');
 
@@ -2655,7 +2664,15 @@ const ScrollManager = {
                     newElements.push(el);
                 });
                 
-                container.appendChild(frag);
+                if (this.isTgChat) {
+                    const prevHeight = container.scrollHeight;
+                    const prevScroll = window.scrollY;
+                    container.prepend(frag);
+                    const newHeight = container.scrollHeight;
+                    window.scrollTo(0, prevScroll + (newHeight - prevHeight));
+                } else {
+                    container.appendChild(frag);
+                }
                 this.page++;
 
                 requestAnimationFrame(() => {
@@ -9148,7 +9165,8 @@ const FormManager = {
                             window.initializePostFeatures(newPost);
                             window.parseTextEffects(newPost);
                             if (!document.getElementById(`post-${resp.id}`)) {
-                                if (container.classList.contains('chat-list')) container.prepend(newPost);
+                                const isTgChat = container.classList.contains('chat-list') && container.dataset.feedOrder === 'tg';
+                                if (container.classList.contains('chat-list') && !isTgChat) container.prepend(newPost);
                                 else container.appendChild(newPost);
                                 newPost.scrollIntoView({ behavior: "auto", block: 'center' });
                                 if (Math.random() < 0.025) {
@@ -10799,21 +10817,22 @@ const WSManager = {
             notifBtn.onclick = (e) => {
                 e.preventDefault();
                 e.stopPropagation();
+                const isTgChat = !!(chatList && chatList.dataset.feedOrder === 'tg');
                 if (this.buffer.length > 0) {
                     const frag = document.createDocumentFragment();
-                    const postsToRender = chatList ? [...this.buffer].reverse() : this.buffer;
+                    const postsToRender = (chatList && !isTgChat) ? [...this.buffer].reverse() : this.buffer;
                     postsToRender.forEach(el => {
                         frag.appendChild(el);
                         window.initializePostFeatures(el);
                         if (typeof GalleryManager !== 'undefined') GalleryManager.addFromPost(el);
                     });
-                    if (chatList) targetList.prepend(frag);
+                    if (chatList && !isTgChat) targetList.prepend(frag);
                     else targetList.appendChild(frag);
                     this.buffer = [];
                 }
                 notifBtn.classList.remove('show');
                 
-                if (chatList) {
+                if (chatList && !isTgChat) {
                     window.scrollTo({ top: 0, behavior: "auto" });
                 } else {
                     window.scrollTo({ top: document.body.scrollHeight, behavior: "auto" });
@@ -10916,10 +10935,15 @@ const WSManager = {
                         const target = document.querySelector('.chat-list') || document.querySelector('.thread-list') || document.querySelector('.replies-list');
                         if (target) {
                             const addedNodes = Array.from(fragment.children);
-                            if (target.classList.contains('chat-list')) {
+                            const isTgChat = target.classList.contains('chat-list') && target.dataset.feedOrder === 'tg';
+                            const nearBottom = isTgChat && ((window.innerHeight + window.scrollY) >= (document.body.scrollHeight - 240));
+                            if (target.classList.contains('chat-list') && !isTgChat) {
                                 target.prepend(fragment);
                             } else {
                                 target.appendChild(fragment);
+                            }
+                            if (nearBottom) {
+                                window.scrollTo({ top: document.body.scrollHeight, behavior: 'auto' });
                             }
 
                             requestAnimationFrame(() => {
@@ -11039,8 +11063,13 @@ const WSManager = {
                                 const list = document.querySelector('.chat-list') || document.querySelector('.thread-list') || document.querySelector('.replies-list');
                                 if (list) {
                                     const addedNodes = Array.from(fragment.children);
-                                    if (list.classList.contains('chat-list')) list.prepend(fragment);
-                                    else list.appendChild(fragment);
+                                    const isTgChat = list.classList.contains('chat-list') && list.dataset.feedOrder === 'tg';
+                                    const nearBottom = isTgChat && ((window.innerHeight + window.scrollY) >= (document.body.scrollHeight - 240));
+                                    if (list.classList.contains('chat-list') && !isTgChat) list.prepend(fragment);
+                                    else list.append(fragment);
+                                    if (nearBottom) {
+                                        window.scrollTo({ top: document.body.scrollHeight, behavior: 'auto' });
+                                    }
 
                                     requestAnimationFrame(() => {
                                         addedNodes.forEach(el => {
@@ -11377,30 +11406,58 @@ const WSManager = {
             }
 
             if (isChat) {
-                if (window.scrollY < 400 || isMine) {
-                    const prevHeight = targetList.scrollHeight;
-                    const prevScroll = window.scrollY;
-                    targetList.prepend(el);
-                    if (prevScroll > 0) {
-                        const newHeight = targetList.scrollHeight;
-                        window.scrollTo({
-                            top: prevScroll + (newHeight - prevHeight),
-                            behavior: 'auto'
-                        });
-                    }
-                    el.classList.add('new-post-animation');
-                    setTimeout(() => el.classList.remove('new-post-animation'), 10000);
-                    window.initializePostFeatures(el);
-                    if (typeof GalleryManager !== 'undefined') GalleryManager.addFromPost(el);
-                    if (window.scrollY === 0) window.scrollTo(0, 0);
-                    if (targetList.children.length > 100) {
-                        const toRemove = targetList.lastElementChild;
-                        if (toRemove) {
-                            toRemove.querySelectorAll('img, video').forEach(media => {
-                                if (window.videoObserver) window.videoObserver.unobserve(media);
-                                if (typeof SmartLoader !== 'undefined' && SmartLoader.observer) SmartLoader.observer.unobserve(media);
+                const isTgChat = targetList.dataset.feedOrder === 'tg';
+                const nearBottom = (window.innerHeight + window.scrollY) >= (document.body.scrollHeight - 240);
+                const shouldInsertNow = isTgChat ? (nearBottom || isMine) : (window.scrollY < 400 || isMine);
+                if (shouldInsertNow) {
+                    if (isTgChat) {
+                        targetList.appendChild(el);
+                        el.classList.add('new-post-animation');
+                        setTimeout(() => el.classList.remove('new-post-animation'), 10000);
+                        window.initializePostFeatures(el);
+                        if (typeof GalleryManager !== 'undefined') GalleryManager.addFromPost(el);
+                        if (nearBottom || isMine) {
+                            window.scrollTo({ top: document.body.scrollHeight, behavior: 'auto' });
+                        }
+                        if (targetList.children.length > 100) {
+                            const toRemove = targetList.firstElementChild;
+                            if (toRemove) {
+                                const removedHeight = toRemove.offsetHeight || 0;
+                                toRemove.querySelectorAll('img, video').forEach(media => {
+                                    if (window.videoObserver) window.videoObserver.unobserve(media);
+                                    if (typeof SmartLoader !== 'undefined' && SmartLoader.observer) SmartLoader.observer.unobserve(media);
+                                });
+                                toRemove.remove();
+                                if (removedHeight > 0 && !nearBottom) {
+                                    window.scrollTo(0, Math.max(0, window.scrollY - removedHeight));
+                                }
+                            }
+                        }
+                    } else {
+                        const prevHeight = targetList.scrollHeight;
+                        const prevScroll = window.scrollY;
+                        targetList.prepend(el);
+                        if (prevScroll > 0) {
+                            const newHeight = targetList.scrollHeight;
+                            window.scrollTo({
+                                top: prevScroll + (newHeight - prevHeight),
+                                behavior: 'auto'
                             });
-                            toRemove.remove();
+                        }
+                        el.classList.add('new-post-animation');
+                        setTimeout(() => el.classList.remove('new-post-animation'), 10000);
+                        window.initializePostFeatures(el);
+                        if (typeof GalleryManager !== 'undefined') GalleryManager.addFromPost(el);
+                        if (window.scrollY === 0) window.scrollTo(0, 0);
+                        if (targetList.children.length > 100) {
+                            const toRemove = targetList.lastElementChild;
+                            if (toRemove) {
+                                toRemove.querySelectorAll('img, video').forEach(media => {
+                                    if (window.videoObserver) window.videoObserver.unobserve(media);
+                                    if (typeof SmartLoader !== 'undefined' && SmartLoader.observer) SmartLoader.observer.unobserve(media);
+                                });
+                                toRemove.remove();
+                            }
                         }
                     }
                 } else {

@@ -28,7 +28,8 @@
             align-items: center; 
             min-height: 100vh; 
             text-align: left; 
-            padding: 20px 0;
+            padding: 20px 12px;
+            box-sizing: border-box;
             background-color: var(--bg-page);
             color: var(--text-primary); 
         }
@@ -37,6 +38,7 @@
             border-radius: 8px; 
             width: 100%; 
             max-width: 600px; 
+            box-sizing: border-box;
             background-color: var(--bg-main); 
             border: 1px solid var(--border-primary);
             box-shadow: var(--shadow-main);
@@ -60,7 +62,8 @@
             margin: 25px 0; 
         }
         #token-input { 
-            width: 95%; 
+            width: 100%; 
+            box-sizing: border-box;
             text-align: center; 
             margin-bottom: 15px !important; 
             /* Стили инпута уже есть в style.css, но можно уточнить */
@@ -97,6 +100,27 @@
         }
         .back-link:hover {
             color: var(--accent-link);
+        }
+        .login-cta-btn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            max-width: 100%;
+            box-sizing: border-box;
+            text-align: center;
+        }
+        @media (max-width: 768px) {
+            body {
+                padding: 16px 12px;
+            }
+            .login-container {
+                padding: 22px 18px;
+            }
+            .login-container .btn,
+            #token-input {
+                min-height: 44px;
+                box-sizing: border-box;
+            }
         }
     </style>
 </head>
@@ -135,7 +159,7 @@
         <h1>{{ request.state.t('login_title') }}</h1>
         <p style="text-align: center;"><i>{{ request.state.t('login_instruction') }}</i></p>
         <div style="text-align: center; margin: 15px 0;">
-            <a href="https://t.me/{{ BOT_USERNAME }}?start=token_request" target="_blank" class="btn btn-primary" style="font-size: 1.1em;"><b>{{ request.state.t('get_token_btn').format(bot=BOT_USERNAME) }}</b></a>
+            <a href="https://t.me/{{ BOT_USERNAME }}?start=token" target="_blank" class="btn btn-primary login-cta-btn" style="font-size: 1.1em;"><b>{{ request.state.t('get_token_btn').format(bot=BOT_USERNAME) }}</b></a>
         </div>
         <hr>
         <form id="login-form" style="text-align: center;">

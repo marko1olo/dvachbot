@@ -347,14 +347,15 @@ def encode_blurhash_internal(image: Image.Image, components_x: int, components_y
 # ==========================================
 # CPU TASKS (HASHER & RESIZER)
 # ==========================================
-def extract_video_frame_cpu(video_bytes: bytes) -> bytes | None:
+def _extract_video_frame_with_meta(video_bytes: bytes) -> tuple[bytes | None, bool]:
     """
     Быстро извлекает 4 кадра (10%, 35%, 65%, 85% длительности) через fast input seek (-ss до -i)
     и склеивает их в легкий 2x2 JPEG-коллаж (768x768) для отправки в Vision API вместо самого видеофайла.
     На коротких видео (<1.2с) или при сбое — откатывается на одиночный кадр (0.5с -> 0.0с).
+    Возвращает (jpeg_bytes | None, is_storyboard_grid).
     """
     if not video_bytes:
-        return None
+        return None, False
     import subprocess
 
     tmp_v_path = ""
@@ -440,7 +441,7 @@ def extract_video_frame_cpu(video_bytes: bytes) -> bytes | None:
             grid.save(out_buf, format="JPEG", quality=82, optimize=True)
             collage_bytes = out_buf.getvalue()
             if len(collage_bytes) > 500:
-                return collage_bytes
+                return collage_bytes, True
 
         # 3. Fallback: одиночный кадр на 0.5с, затем на 0.0с
         cmd = [
@@ -462,12 +463,12 @@ def extract_video_frame_cpu(video_bytes: bytes) -> bytes | None:
             cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=12
         )
         if res.returncode == 0 and res.stdout and len(res.stdout) > 100:
-            return res.stdout
+            return res.stdout, False
 
         cmd[3] = "00:00:00.000"
         res2 = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=12)
         if res2.returncode == 0 and res2.stdout and len(res2.stdout) > 100:
-            return res2.stdout
+            return res2.stdout, False
     except FileNotFoundError:
         logger.warning(
             "⚠️ [TAGGER] ffmpeg не найден в PATH, кадры из видео не извлекаются."
@@ -478,41 +479,52 @@ def extract_video_frame_cpu(video_bytes: bytes) -> bytes | None:
         logger.warning(f"⚠️ [TAGGER] ffmpeg frame extraction failed: {e}")
     finally:
         _remove_temp_file(tmp_v_path)
-    return None
+    return None, False
 
 
-def process_image_cpu(image_bytes):
+def extract_video_frame_cpu(video_bytes: bytes) -> bytes | None:
+    """
+    Быстро извлекает 4 кадра (10%, 35%, 65%, 85% длительности) в 2x2 JPEG-коллаж (768x768)
+    либо одиночный fallback-кадр для отправки в Vision API.
+    """
+    frame_bytes, _is_storyboard = _extract_video_frame_with_meta(video_bytes)
+    return frame_bytes
+
+
+def _process_image_cpu_with_meta(image_bytes):
     """
     1. Считает хеши (SHA, pHash, Blur).
-    2. Извлекает кадр из видео, если это видеофайл.
+    2. Извлекает кадр (или 2x2 раскадровку) из видео, если это видеофайл.
     3. Ресайзит картинку для нейронки.
+    Возвращает ((sha, phash, b_hash, resized_bytes) | None, error_msg | None, is_video_storyboard).
     """
     try:
         Image.MAX_IMAGE_PIXELS = 16_000_000
 
         if not image_bytes:
-            return None, "Empty bytes"
+            return None, "Empty bytes", False
 
         # 1. SHA256 (всегда)
         sha = hashlib.sha256(image_bytes).hexdigest()
 
         # 1.1 Проверка сигнатуры Lottie Telegram стикера (.tgs gzipped json)
         if image_bytes.startswith(b"\x1f\x8b"):
-            return (sha, None, None, None), "lottie_sticker"
+            return (sha, None, None, None), "lottie_sticker", False
 
         # 1.2 Проверка сигнатуры аудио (MP3, FLAC, OGG, WAV, etc.)
         if is_audio_media(data=image_bytes):
-            return (sha, None, None, None), "audio_media"
+            return (sha, None, None, None), "audio_media", False
 
         # 2. Открываем PIL
         img = None
+        is_video_storyboard = False
         try:
             img = Image.open(io.BytesIO(image_bytes))
             img.load()
             if img.mode != "RGB":
                 img = img.convert("RGB")
         except Image.DecompressionBombError:
-            return None, "Decompression Bomb Detected"
+            return None, "Decompression Bomb Detected", False
         except Exception as e:
             # Если это видео — проверяем сигнатуру перед вызовом ffmpeg
             is_video_magic = (
@@ -525,19 +537,20 @@ def process_image_cpu(image_bytes):
                 or image_bytes.startswith(b"\x30\x26\xb2\x75")
             )
             if is_video_magic:
-                frame_bytes = extract_video_frame_cpu(image_bytes)
+                frame_bytes, is_storyboard = _extract_video_frame_with_meta(image_bytes)
                 if frame_bytes:
                     try:
                         img = Image.open(io.BytesIO(frame_bytes))
                         img.load()
                         if img.mode != "RGB":
                             img = img.convert("RGB")
+                        is_video_storyboard = is_storyboard
                     except Exception:
-                        return (sha, None, None, None), f"unsupported_format: {e}"
+                        return (sha, None, None, None), f"unsupported_format: {e}", False
                 else:
-                    return (sha, None, None, None), f"unsupported_format: {e}"
+                    return (sha, None, None, None), f"unsupported_format: {e}", False
             else:
-                return (sha, None, None, None), f"unsupported_format: {e}"
+                return (sha, None, None, None), f"unsupported_format: {e}", False
 
         try:
             # 3. pHash
@@ -565,17 +578,27 @@ def process_image_cpu(image_bytes):
                 img.save(buffer, format="JPEG", quality=85)
                 resized_bytes = buffer.getvalue()
 
-            return (sha, phash, b_hash, resized_bytes), None
+            return (sha, phash, b_hash, resized_bytes), None, is_video_storyboard
         finally:
             # Воркер крутится 24/7: незакрытый Image держит буфер декодера
             # на каждый обработанный файл.
             img.close()
 
     except Exception as e:
-        return None, f"CPU Error: {type(e).__name__}: {e}"
+        return None, f"CPU Error: {type(e).__name__}: {e}", False
 
 
-async def get_neuro_tags(resized_image_bytes: bytes) -> str | None:
+def process_image_cpu(image_bytes):
+    """
+    1. Считает хеши (SHA, pHash, Blur).
+    2. Извлекает кадр из видео, если это видеофайл.
+    3. Ресайзит картинку для нейронки.
+    """
+    res, err, _is_storyboard = _process_image_cpu_with_meta(image_bytes)
+    return res, err
+
+
+async def get_neuro_tags(resized_image_bytes: bytes, is_video_storyboard: bool = False) -> str | None:
     """
     Получает теги для изображения, используя основной каскад Vision (Gemini / Groq).
     """
@@ -595,9 +618,10 @@ async def get_neuro_tags(resized_image_bytes: bytes) -> str | None:
 
         return await describe_image(
             tmp_path,
-            caption="Generate tags for this image",
+            caption="Generate tags for this video" if is_video_storyboard else "Generate tags for this image",
             is_passive=False,
             source="TAGGER",
+            is_video_storyboard=is_video_storyboard,
         )
     except asyncio.CancelledError:
         raise
@@ -1436,8 +1460,8 @@ async def tagging_loop():
                     continue
 
                 # 2. CPU (Хеши + РЕСАЙЗ)
-                res, error_msg = await loop.run_in_executor(
-                    None, process_image_cpu, img_bytes
+                res, error_msg, is_video_storyboard = await loop.run_in_executor(
+                    None, _process_image_cpu_with_meta, img_bytes
                 )
 
                 if error_msg == "audio_media" or is_audio_media(file_type=file_type, mime_type=valid_task.get("fmime"), filename=valid_task.get("fname"), data=img_bytes):
@@ -1601,7 +1625,10 @@ async def tagging_loop():
                         )
                         ai_response = "error_api_exhausted"
                     else:
-                        ai_response = await get_neuro_tags(resized_bytes)
+                        ai_response = await get_neuro_tags(
+                            resized_bytes,
+                            is_video_storyboard=is_video_storyboard,
+                        )
                     if ai_response in ("error_413", "error_too_large"):
                         tags = "error_too_large"
                     elif ai_response in ("safety_rejected", "safety_blocked"):

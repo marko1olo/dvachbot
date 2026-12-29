@@ -2670,24 +2670,39 @@ def _strip_hallucinated_post_refs(text: str, valid_post_nums: set[int]) -> str:
     """Strip/unlink >>post_num citations that are NOT present in valid_post_nums."""
     if not text:
         return ""
-    if not valid_post_nums:
+
+    cleaned = text
+    if valid_post_nums:
+        def _replace_anchor(match: re.Match) -> str:
+            num = int(match.group(1))
+            return match.group(0) if num in valid_post_nums else ""
+
+        def _replace_ref(match: re.Match) -> str:
+            num = int(match.group(1))
+            return match.group(0) if num in valid_post_nums else ""
+
+        cleaned = re.sub(
+            r'<a\b[^>]*>\s*(?:&gt;&gt;|>>)(\d+)\s*</a>',
+            _replace_anchor,
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        cleaned = re.sub(r'(?:&gt;&gt;|>>)(\d+)', _replace_ref, cleaned)
+
+    # Strip empty angle brackets (<>, < >, &lt;&gt;, <<>>) outside code/pre blocks
+    # (e.g. leftover wrappers from <>>999999> / &lt;&gt;&gt;999999&gt; or raw model placeholders)
+    parts = re.split(r'(<(?:code|pre)\b[^>]*>.*?</(?:code|pre)>)', cleaned, flags=re.IGNORECASE | re.DOTALL)
+    for idx in range(0, len(parts), 2):
+        parts[idx] = re.sub(
+            r'(?:&lt;|<)+[ \t]*[,;:\-–—]*[ \t]*(?:&gt;|>)+(?!\d)',
+            '',
+            parts[idx],
+        )
+    cleaned = "".join(parts)
+
+    if not valid_post_nums and cleaned == text:
         return text
 
-    def _replace_anchor(match: re.Match) -> str:
-        num = int(match.group(1))
-        return match.group(0) if num in valid_post_nums else ""
-
-    def _replace_ref(match: re.Match) -> str:
-        num = int(match.group(1))
-        return match.group(0) if num in valid_post_nums else ""
-
-    cleaned = re.sub(
-        r'<a\b[^>]*>\s*(?:&gt;&gt;|>>)(\d+)\s*</a>',
-        _replace_anchor,
-        text,
-        flags=re.IGNORECASE,
-    )
-    cleaned = re.sub(r'(?:&gt;&gt;|>>)(\d+)', _replace_ref, cleaned)
     # Clean leftover empty parens / spacing around removed citations
     cleaned = re.sub(r'\(\s*[,;:\-–—]*\s*\)', '', cleaned)
     cleaned = re.sub(r'[ \t]{2,}', ' ', cleaned)
@@ -2700,7 +2715,7 @@ def _format_in_chat_chronicle(
     body_html: str,
     *,
     footer_html: str = "",
-    max_body_utf16: int = 2400,
+    max_body_utf16: int = 3650,
 ) -> str:
     """
     Build a crisp 1-screen Telegram chronicle with <blockquote expandable> for longer bodies
@@ -20685,7 +20700,7 @@ async def cmd_start(message: types.Message, state: FSMContext, board_id: str | N
     raw_start_text = (message.text or message.caption or "").strip()
     start_parts = raw_start_text.split()
     command_payload = start_parts[1] if len(start_parts) > 1 else None
-    if command_payload and command_payload.lower() == "token":
+    if command_payload and command_payload.lower() in ("token", "token_request"):
         await cmd_token(message, board_id, stream=stream)
         return
     if (
@@ -21766,9 +21781,6 @@ async def _get_summarize_prompt_and_chunk(board_id: str, thread_id: str | None, 
                 # Medium style
                 f"Ты — Анон с имиджборды (Двач). Напиши плотный, циничный и едкий разбор треда «{escape_html(thread_info.get('title', ''))}». Выдели главные темы, позиции и самый громкий провал с точными #post_num. Используй HTML (<b>, <i>, <u>, <s>, <code>, <pre>). Пиши грязно, с иронией и матом к месту. Output ONLY plain text or basic HTML. DO NOT use Markdown. DO NOT use unclosed HTML tags."
             ])
-            from summarize import pick_summary_lens
-            _thread_lens = pick_summary_lens(board_id)
-            prompt += f"\n\n=== [ЛИНЗА РАЗБОРА: {_thread_lens['name']}] ===\n{_thread_lens['prompt']}\n"
             info_text = "За последние 6 часов в треде"
         chunk = await get_board_chunk(board_id, thread_id=thread_id, lang=lang)
     else:
@@ -21780,15 +21792,13 @@ async def _get_summarize_prompt_and_chunk(board_id: str, thread_id: str | None, 
             prompt = random.choice(SUMMARIZE_PROMPTS_BOARD_JP)
             info_text = "板での過去6時間の間に"
         else:
-            from summarize import pick_summary_lens
-            _board_lens = pick_summary_lens(board_id)
             if paragraph_count is not None and paragraph_count <= 2:
                 base_ru_prompt = random.choice(SUMMARIZE_PROMPTS_BOARD_SHORT)
             elif paragraph_count is not None and paragraph_count >= 7:
                 base_ru_prompt = random.choice(SUMMARIZE_PROMPTS_BOARD_LONG)
             else:
                 base_ru_prompt = random.choice(SUMMARIZE_PROMPTS_BOARD)
-            prompt = f"{_board_lens['prompt']}\n\n=== [ДОП. ОРИЕНТИР ФОРМАТА] ===\n{base_ru_prompt}"
+            prompt = base_ru_prompt
             info_text = f"За последние 6 часов на доске /{board_id}/"
         chunk = await get_board_chunk(board_id, hours=6, lang=lang)
 
@@ -22112,7 +22122,7 @@ async def cmd_summarize(message: types.Message, board_id: str | None, stream: st
         header_html,
         summary,
         footer_html=footer_html,
-        max_body_utf16=2400,
+        max_body_utf16=3650,
     )
     if not post_text:
         await message.answer("Не удалось сделать саммари. Попробуй позже." if lang == 'ru' else "Could not generate summary.")
@@ -22141,7 +22151,7 @@ async def cmd_summarize(message: types.Message, board_id: str | None, stream: st
     if not pnum:
         print(f"⛔ [{board_id}] КРИТИЧЕСКАЯ ОШИБКА: не удалось создать пост в БД для /summarize.")
         return
-    header_text = await format_header(board_id, pnum)
+    header_text = await format_header(board_id, pnum, is_system=True)
     content['header'] = header_text
     await update_post_content(pnum, content)
     recipients = set()
@@ -33775,7 +33785,7 @@ async def periodic_board_summary():
                     header_html,
                     summary,
                     footer_html=footer_html,
-                    max_body_utf16=2400,
+                    max_body_utf16=3650,
                 )
                 if not final_text:
                     needs_short_recheck = True
@@ -33817,7 +33827,7 @@ async def periodic_board_summary():
                     ]])
                 pnum = await create_post(board_id=board_id, author_id=0, content=content_obj, timestamp=time.time())
                 if pnum:
-                    header_base = await format_header(board_id, pnum)
+                    header_base = await format_header(board_id, pnum, is_system=True)
                     content_obj['header'] = f"### SUMMARY ###\n{header_base}"
                     await update_post_content(pnum, content_obj)
 
@@ -36114,6 +36124,7 @@ async def cmd_report(message: types.Message, board_id: str | None = None, stream
         return
 
     # 4. If post_num was resolved, verify post existence and fetch author_id
+    p_data = None
     if post_num:
         p_data = await get_post_by_num(post_num)
         if not p_data:
@@ -36125,7 +36136,7 @@ async def cmd_report(message: types.Message, board_id: str | None = None, stream
                 msg = f"⚠️ Пост <code>#{post_num}</code> не найден в базе данных."
             await message.answer(msg, parse_mode="HTML")
             return
-        author_id = p_data.get("author_id", 0)
+        author_id = p_data.get("author_id") or 0
         board_id = p_data.get("board_id") or board_id
     elif reported_msg:
         author_id = await get_author_id_by_reply(message) or 0
@@ -36139,13 +36150,28 @@ async def cmd_report(message: types.Message, board_id: str | None = None, stream
     bot_id = message.bot.id if getattr(message, "bot", None) else 0
     reported_from_user = getattr(reported_msg, "from_user", None) if reported_msg else None
     is_bot_target = False
-    if author_id and bot_id and author_id == bot_id:
-        is_bot_target = True
-    elif reported_from_user and (reported_from_user.is_bot or (bot_id and reported_from_user.id == bot_id)):
-        is_bot_target = True
-    elif author_id == 0 and not reported_msg:
-        if post_num and p_data and p_data.get("is_bot"):
+    if post_num and p_data:
+        p_content = p_data.get("content") if isinstance(p_data.get("content"), dict) else {}
+        bot_flags = (
+            "is_bot",
+            "is_system_message",
+            "is_ai",
+            "is_ai_roast",
+            "is_cyberchad",
+            "is_anchor",
+        )
+        if (
+            author_id == 0
+            or (bot_id and author_id == bot_id)
+            or any(p_data.get(flag) or p_content.get(flag) for flag in bot_flags)
+        ):
             is_bot_target = True
+    elif author_id and bot_id and author_id == bot_id:
+        is_bot_target = True
+    elif not post_num and author_id == 0 and reported_from_user and (
+        reported_from_user.is_bot or (bot_id and reported_from_user.id == bot_id)
+    ):
+        is_bot_target = True
 
     if is_bot_target:
         kb = InlineKeyboardMarkup(inline_keyboard=[

@@ -538,3 +538,116 @@ def test_tts_memory_cache_byte_cap_evicts_lru():
         tts_engine.clear_tts_cache()
 
 
+def test_summary_lenses_sharp_tone_no_dry_phrases_and_grounding():
+    """SUMMARY_LENSES and _LENS_STRUCTURE_CONTRACT avoid dry phrasing and preserve >>post_num grounding."""
+    import summarize
+
+    banned_dry_phrases = (
+        "сухой вердикт",
+        "сухим вердиктом",
+        "штабная сводка",
+        "тихая ирония",
+        "тихой иронией",
+        "без пафоса",
+        "спокойный, брезгливый, точный",
+    )
+    contract_lower = summarize._LENS_STRUCTURE_CONTRACT.lower()
+    for phrase in banned_dry_phrases:
+        assert phrase not in contract_lower, f"Dry phrase leaked in contract: {phrase}"
+    assert ">>post_num" in summarize._LENS_STRUCTURE_CONTRACT
+    assert "⚡ <b>Заголовок</b>" in summarize._LENS_STRUCTURE_CONTRACT
+    assert "<blockquote expandable>" in summarize._LENS_STRUCTURE_CONTRACT
+    assert "пустые угловые скобки" in contract_lower
+
+    assert len(summarize.SUMMARY_LENSES) == 8
+    assert abs(sum(float(lens["weight"]) for lens in summarize.SUMMARY_LENSES) - 1.0) < 1e-9
+    for lens in summarize.SUMMARY_LENSES:
+        name_lower = str(lens["name"]).lower()
+        prompt = str(lens["prompt"])
+        prompt_lower = prompt.lower()
+        assert len(prompt) <= 900, f"Lens {lens['key']} too long: {len(prompt)}"
+        for phrase in banned_dry_phrases:
+            assert phrase not in name_lower, f"Dry phrase in lens name {lens['key']}: {phrase}"
+            assert phrase not in prompt_lower, f"Dry phrase in lens prompt {lens['key']}: {phrase}"
+        assert ">>post_num" in prompt
+        assert "мат" in prompt_lower
+
+
+def test_sanitize_summary_html_strips_empty_angle_brackets_safely():
+    """sanitize_summary_html strips stray <> and &lt;&gt; without breaking Telegram tags or code blocks."""
+    from summarize import sanitize_summary_html
+
+    assert (
+        sanitize_summary_html("Финальный раунд: <> с объявлением изоляции")
+        == "Финальный раунд: с объявлением изоляции"
+    )
+    assert (
+        sanitize_summary_html("Финальный раунд: &lt;&gt; с объявлением изоляции")
+        == "Финальный раунд: с объявлением изоляции"
+    )
+    assert sanitize_summary_html("Спор &lt;&gt;, кто прав &lt;&gt;.") == "Спор, кто прав."
+    assert sanitize_summary_html("&lt;&gt;") == ""
+    assert (
+        sanitize_summary_html("<b>&lt;&gt; Начало</b> и <i>конец &lt;&gt;</i>")
+        == "<b>Начало</b> и <i>конец</i>"
+    )
+    assert (
+        sanitize_summary_html("<b>Слово</b> &lt;&gt; <i>дальше</i>")
+        == "<b>Слово</b> <i>дальше</i>"
+    )
+    assert (
+        sanitize_summary_html("<b>Слово</b> &lt;&gt;<b>еще</b>")
+        == "<b>Слово</b> <b>еще</b>"
+    )
+
+    rich = (
+        "<b>Заголовок</b> <> <i>разбор</i>\n"
+        "<blockquote expandable>Цитата &lt;&gt;, >>123456</blockquote>\n"
+        "<tg-spoiler>спойлер &lt;&gt;</tg-spoiler>\n"
+        "<code>a &lt; b</code> <code>x &lt;&gt; y</code> <pre>List&lt;&gt;</pre>"
+    )
+    out = sanitize_summary_html(rich)
+    assert out == (
+        "<b>Заголовок</b> <i>разбор</i>\n"
+        "<blockquote expandable>Цитата, &gt;&gt;123456</blockquote>\n"
+        "<tg-spoiler>спойлер</tg-spoiler>\n"
+        "<code>a &lt; b</code> <code>x &lt;&gt; y</code> <pre>List&lt;&gt;</pre>"
+    )
+
+
+@pytest.mark.asyncio
+async def test_summary_extra_rules_forbids_empty_brackets_and_demands_sharp_tone():
+    """Summary prompt extra_rules keeps anti-filler & >>post_num grounding, bans <>, and asks for sharp /b/ tone."""
+    import summarize
+
+    captured_sys: list[str] = []
+    mock_client = AsyncMock()
+
+    async def mock_create(**kwargs):
+        captured_sys.append(kwargs["messages"][0]["content"])
+        choice = MagicMock(finish_reason="stop")
+        choice.message.content = "⚡ <b>Разнос</b> >>123456"
+        return MagicMock(choices=[choice])
+
+    mock_client.chat.completions.create.side_effect = mock_create
+    with patch("summarize.AsyncOpenAI", return_value=mock_client), \
+         patch("summarize.groq_pool.get_all_active_tokens", return_value=["groq-key"]), \
+         patch("summarize.google_pool.get_all_active_tokens", return_value=[]), \
+         patch("summarize.agentrouter_pool.get_all_active_tokens", return_value=[]):
+        res = await summarize._summarize_inner(
+            "Сделай саммари треда",
+            "Анон #123456: Спор в треде.",
+            model_preference="groq",
+        )
+
+    assert ">>123456" in res
+    assert len(captured_sys) == 1
+    sys_msg = captured_sys[0]
+    assert "В этом треде участники обсудили" in sys_msg
+    assert ">>123456" in sys_msg
+    assert "empty angle brackets (<>)" in sys_msg
+    assert "profanity" in sys_msg.lower()
+    assert "/b/" in sys_msg
+
+
+

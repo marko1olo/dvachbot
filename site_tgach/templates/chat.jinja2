@@ -228,7 +228,17 @@
             </div>
         </form>
         <hr>
-        <div class="chat-list">
+        {% set _feed_order = feed_order | default('tg') %}
+        <div class="feed-order-bar" role="group" aria-label="Порядок сообщений">
+            <a href="?order=tg" class="feed-order-pill{% if _feed_order == 'tg' %} active{% endif %}"{% if _feed_order == 'tg' %} aria-current="true"{% endif %}>↓ Как в ТГ</a>
+            <a href="?order=new" class="feed-order-pill{% if _feed_order == 'new' %} active{% endif %}"{% if _feed_order == 'new' %} aria-current="true"{% endif %}>↑ Новые сверху</a>
+        </div>
+        {% if _feed_order == 'tg' %}
+        <div id="chat-loading-indicator" class="chat-loader">
+            <p>Загрузка старых сообщений...</p>
+        </div>
+        {% endif %}
+        <div class="chat-list" data-feed-order="{{ _feed_order }}">
             {% if posts %}
                 {% for post in posts %}
                 <div class="post {% if post.content.sage %}is-sage{% endif %} {% if post.is_yours %}is-yours{% endif %}" id="post-{{ post.id }}">
@@ -398,9 +408,11 @@
                 <p>На этой доске пока нет сообщений. Напишите первым!</p>
             {% endif %}
         </div>
+        {% if _feed_order != 'tg' %}
         <div id="chat-loading-indicator" class="chat-loader">
             <p>Загрузка старых сообщений...</p>
         </div>
+        {% endif %}
     </main>
     <div id="image-viewer" class="image-viewer-overlay" style="display: none;">
         <span id="iv-close" class="iv-button iv-close-button">&times;</span>
@@ -674,5 +686,28 @@
             <span>{{ request.state.t('mobile_up') }}</span>
         </button>
     </nav>
+    {% if _feed_order == 'tg' %}
+    <script>
+        (function() {
+            function scrollChatToLatest() {
+                if (window.location.hash && window.location.hash.indexOf('#post-') === 0) return;
+                var list = document.querySelector('.chat-list[data-feed-order="tg"]');
+                if (!list) return;
+                var posts = list.querySelectorAll('.post');
+                var last = posts.length ? posts[posts.length - 1] : null;
+                if (last && typeof last.scrollIntoView === 'function') {
+                    last.scrollIntoView({ behavior: 'auto', block: 'end' });
+                } else {
+                    window.scrollTo({ top: list.offsetTop + list.scrollHeight, behavior: 'auto' });
+                }
+            }
+            if (document.readyState === 'loading') {
+                document.addEventListener('DOMContentLoaded', scrollChatToLatest, { once: true });
+            } else {
+                scrollChatToLatest();
+            }
+        })();
+    </script>
+    {% endif %}
 </body>
 </html>

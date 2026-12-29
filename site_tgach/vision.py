@@ -487,7 +487,158 @@ def _extract_retry_after_seconds(err_str: str, default_sec: float = 30.0) -> flo
     return default_sec
 
 
-async def describe_image(file_paths, caption: str = None, is_passive: bool = False, source: str = "SITE") -> str:
+_STORYBOARD_JUNK_TAGS = frozenset({
+    "collage",
+    "4panel",
+    "four_panel",
+    "4_panel",
+    "four_panels",
+    "multiple_views",
+    "split_screen",
+    "2x2",
+    "storyboard",
+    "montage",
+    "grid",
+    "photo_collage",
+    "4_panels",
+    "multi_panel",
+})
+
+_SB_COLLAGE_NOUN = r"(?:коллаж[а-яё]*|сетк[а-яё]+|раскадровк[а-яё]+|мультипанел[а-яё]+)"
+_SB_GRID_SPEC = r"(?:\s+(?:2\s*[xх×]\s*2|2\s*на\s*2))?"
+_SB_FRAME_TAIL = (
+    r"(?:\s+из\s+(?:4|четыр[её]х|четыре|нескольких)\s+"
+    r"(?:кадров|фотографий|фото|снимков|панелей|изображений|скриншотов)"
+    r"(?:\s+(?:видео(?:записи|ролика)?|одного\s+видео))?"
+    r"(?:(?:,\s*выполненн[а-яё]+)?\s+(?:в\s+формате|в\s+виде\s+сетки)\s+2\s*[xх×]\s*2|\s*\(2\s*[xх×]\s*2\))?"
+    r")?"
+)
+_SB_INTRO = (
+    r"(?:(?:на\s+(?:(?:данном|этом|представленном)\s+)?)?изображени[ие]\s+"
+    r"(?:представлен[аоы]?|представляет\s+собой|содержит|показан[аоы]?|изображ[её]н[аоы]?|мы\s+видим)\s+"
+    r"|(?:это|данное\s+изображение)\s*(?:—|–|-|:)?\s*(?:представляет\s+собой\s+)?"
+    r"|перед\s+нами\s+)?"
+)
+_SB_CORE = _SB_INTRO + _SB_COLLAGE_NOUN + _SB_GRID_SPEC + _SB_FRAME_TAIL
+_SB_ON_COLLAGE = rf"на\s+(?:данном|этом|представленном)\s+{_SB_COLLAGE_NOUN}{_SB_GRID_SPEC}{_SB_FRAME_TAIL}"
+_SB_THIS_COLLAGE = rf"(?:данн|эт)[а-яё]+\s+{_SB_COLLAGE_NOUN}{_SB_GRID_SPEC}{_SB_FRAME_TAIL}"
+
+_STORYBOARD_PARTICIPLE_REPLACEMENTS = (
+    ("демонстрирующ", "Видео демонстрирует "),
+    ("показывающ", "Видео показывает "),
+    ("отображающ", "Видео отображает "),
+    ("иллюстрирующ", "Видео иллюстрирует "),
+    ("содержащ", "Видео содержит "),
+    ("запечатлевш", "Видео запечатлевает "),
+)
+
+_STORYBOARD_DESC_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            rf"^\s*{_SB_CORE}\s*,\s*(?:на\s+котор(?:ых|ом)|где)\s+(?:(?:показано|видно|запечатлено)\s*,\s*как\s+)?",
+            re.IGNORECASE,
+        ),
+        "",
+    ),
+    (
+        re.compile(
+            rf"^\s*{_SB_CORE}\s*,\s*(?:демонстрирующ|показывающ|отображающ|иллюстрирующ|содержащ|запечатлевш)[а-яё]*\s*,\s*как\s+",
+            re.IGNORECASE,
+        ),
+        "",
+    ),
+    *(
+        (
+            re.compile(rf"^\s*{_SB_CORE}\s*,\s*{stem}[а-яё]*\s+", re.IGNORECASE),
+            replacement,
+        )
+        for stem, replacement in _STORYBOARD_PARTICIPLE_REPLACEMENTS
+    ),
+    (
+        re.compile(
+            rf"^\s*{_SB_CORE}\s*,\s*представляющ[а-яё]*\s+собой\s+",
+            re.IGNORECASE,
+        ),
+        "Видео представляет собой ",
+    ),
+    (
+        re.compile(
+            rf"^\s*{_SB_CORE}\s+(?!из\s+(?:4|четыр[её]х|четыре|нескольких)\s+(?:кадров|фотографий|фото|снимков|панелей|изображений|скриншотов))((?:с|со|в|во|на|по|из|от|об?)\s+)",
+            re.IGNORECASE,
+        ),
+        r"Видеозапись \1",
+    ),
+    (
+        re.compile(
+            rf"^\s*{_SB_ON_COLLAGE}\s*,\s*(?:на\s+котор(?:ых|ом)|где)\s+(?:(?:показано|видно|запечатлено)\s*,\s*как\s+)?",
+            re.IGNORECASE,
+        ),
+        "",
+    ),
+    (
+        re.compile(
+            rf"^\s*{_SB_ON_COLLAGE}\s*[,.:;—–-]?\s+",
+            re.IGNORECASE,
+        ),
+        "На видео ",
+    ),
+    (
+        re.compile(
+            rf"^\s*{_SB_THIS_COLLAGE}\s+(показывает|демонстрирует|содержит|отображает|представляет\s+собой|иллюстрирует|запечатлевает)\s+",
+            re.IGNORECASE,
+        ),
+        r"Видео \1 ",
+    ),
+    (
+        re.compile(rf"^\s*{_SB_CORE}\s*(?:[,.:;—–-]+\s*|\s+)", re.IGNORECASE),
+        "",
+    ),
+    (
+        re.compile(rf"^\s*{_SB_CORE}\s*\.?\s*$", re.IGNORECASE),
+        "",
+    ),
+)
+
+
+def _scrub_video_storyboard_artifacts(tags_str: str, desc_str: str) -> tuple[str, str]:
+    """Removes 2x2 storyboard/collage tags and leading Russian collage boilerplate for video inputs."""
+    kept_tags: list[str] = []
+    for raw_tag in (tags_str or "").split(","):
+        tag = raw_tag.strip()
+        if not tag:
+            continue
+        norm = re.sub(r"[\s\-]+", "_", tag.lower()).replace("×", "x")
+        if norm in _STORYBOARD_JUNK_TAGS:
+            continue
+        kept_tags.append(tag)
+    clean_tags = ", ".join(kept_tags) if kept_tags else "video"
+
+    clean_desc = (desc_str or "").strip()
+    if clean_desc:
+        matched_rule = False
+        for pattern, replacement in _STORYBOARD_DESC_RULES:
+            new_desc, count = pattern.subn(replacement, clean_desc, count=1)
+            if count:
+                matched_rule = True
+                clean_desc = new_desc
+                break
+        if matched_rule:
+            clean_desc = re.sub(r"^[\s,:;—–\-]+", "", clean_desc).strip()
+            if not clean_desc:
+                clean_desc = "Видеозапись."
+            else:
+                clean_desc = clean_desc[0].upper() + clean_desc[1:]
+
+    return clean_tags, clean_desc
+
+
+async def describe_image(
+    file_paths,
+    caption: str = None,
+    is_passive: bool = False,
+    source: str = "SITE",
+    is_video_storyboard: bool = False,
+) -> str:
     """Анализирует изображение(я) через каскад Vision (Gemini 3.1 -> Gemini 2.5 -> Gemini 3.5 -> Qwen 3.8 -> Qwen 3.6)."""
     global _GLOBAL_GEMINI_LAST_CALL, _GLOBAL_GROQ_LAST_CALL, GROQ_COOLDOWN_UNTIL
 
@@ -514,6 +665,17 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                 return "error_file_invalid"
 
             context = f" Context from the author: '{caption}'." if caption else ""
+            storyboard_note = ""
+            if is_video_storyboard:
+                storyboard_note = (
+                    "IMPORTANT — VIDEO STORYBOARD INPUT:\n"
+                    "This image is a 2x2 keyframe storyboard sampled sequentially across ONE single video "
+                    "(top-left ~10%, top-right ~35%, bottom-left ~65%, bottom-right ~85% of duration). "
+                    "It is NOT a photo collage, split-screen, or 4-panel meme. "
+                    "Describe the video itself — subjects, setting, visual style, and action progression over time — in natural Russian. "
+                    "NEVER mention \"коллаж\", \"4 кадра\", \"четыре кадра\", \"четыре панели\", \"split_screen\", \"2x2\", or separate photographs/panels. "
+                    "Include the tag 'video' and do NOT output layout tags such as collage, 4panel, four_panel, multiple_views, split_screen, 2x2, storyboard, montage, grid, photo_collage, 4_panels, multi_panel.\n\n"
+                )
             system_prompt = (
                 f"You are an objective visual cataloging and archiving engine analyzing imageboard media.{context}\n"
                 f"Your task is to provide an accurate, clinical, and neutral description in Russian (3-6 sentences) and standard booru tags for archival categorization.\n\n"
@@ -523,6 +685,7 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                 f"3. VIOLENCE & DAMAGE: Clinically record any visible injuries, blood, weapons, execution, throat-cutting, or conflict neutrally as archival documentation. If real human violence/execution occurs in real footage, tag 'real_life' and specific clinical tags (e.g. 'execution', 'beheading', 'throat_slit', 'blood', 'corpse').\n"
                 f"4. TEXT & INSCRIPTIONS: Transcribe visible text, captions, chat logs, or watermarks in quotation marks: \"...\". Note meme formats or cultural context if recognized (e.g. 'meme', 'wojak', 'soyjak').\n"
                 f"5. STYLE & MEDIUM: Identify the medium precisely (e.g., photograph, video_frame, 2D digital art, anime illustration, 3D render, video_game screenshot, sculpture/statue, historical photograph, manga scan) and ALWAYS include tags distinguishing statues/monuments ('statue', 'sculpture', 'bronze', 'monument'), historical archival photos ('historical', 'black_and_white'), memes ('meme', 'cartoon'), or video games ('video_game', 'screenshot', '3d', 'cgi') when applicable.\n\n"
+                f"{storyboard_note}"
                 f"OUTPUT FORMAT (STRICT JSON ONLY):\n"
                 f"{{\n"
                 f"  \"tags\": \"1girl, solo, anime, blonde_hair, swimsuit, outdoors, day, text\",\n"
@@ -886,6 +1049,8 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
                                         else:
                                             tags_str = str(raw_t).strip()
                                         desc_str = str(raw_d).strip()
+                                        if is_video_storyboard:
+                                            tags_str, desc_str = _scrub_video_storyboard_artifacts(tags_str, desc_str)
 
                                         logger.info(f"👁️ [VISION] [{source}] ✅ Success via {provider} ({model_name}).")
                                         return json.dumps({"tags": tags_str, "description": desc_str}, ensure_ascii=False)
@@ -905,12 +1070,16 @@ async def describe_image(file_paths, caption: str = None, is_passive: bool = Fal
 
                                     if extracted_tags and len(extracted_tags.strip()) > 3:
                                         cleaned_tags = extracted_tags.replace('"', '').replace('[', '').replace(']', '').strip()
+                                        if is_video_storyboard:
+                                            cleaned_tags, extracted_desc = _scrub_video_storyboard_artifacts(cleaned_tags, extracted_desc)
                                         logger.info(f"👁️ [VISION] [{source}] ✅ Recovered JSON via regex from {provider} ({model_name}).")
                                         return json.dumps({"tags": cleaned_tags, "description": extracted_desc}, ensure_ascii=False)
 
                                     words = [w.lower().strip(".,!?:;()[]\"'") for w in extracted_desc.split() if len(w) > 3]
                                     clean_words = [w for w in words if not w.startswith("http") and not w.startswith("data:")]
                                     synthesized_tags = ", ".join(list(dict.fromkeys(clean_words))[:10]) if clean_words else "media, image"
+                                    if is_video_storyboard:
+                                        synthesized_tags, extracted_desc = _scrub_video_storyboard_artifacts(synthesized_tags, extracted_desc)
                                     logger.warning(f"⚠️ [VISION] [{source}] {provider} returned unstructured text. Synthesized tags: {synthesized_tags[:60]}")
                                     return json.dumps({"tags": synthesized_tags, "description": extracted_desc}, ensure_ascii=False)
 
