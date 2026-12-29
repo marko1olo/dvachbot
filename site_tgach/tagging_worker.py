@@ -427,21 +427,30 @@ def _extract_video_frame_with_meta(video_bytes: bytes) -> tuple[bytes | None, bo
 
         if len(frames) >= 2:
             # Добиваем до 4 кадров, если какой-то seek не вернул кадр
+            unique_frames = list(frames)
             while len(frames) < 4:
                 frames.append(frames[-1])
             cell = 384
             grid = Image.new("RGB", (cell * 2, cell * 2), (0, 0, 0))
-            positions = [(0, 0), (cell, 0), (0, cell), (cell, cell)]
-            for im, (px, py) in zip(frames[:4], positions):
-                im.thumbnail((cell, cell), Image.Resampling.LANCZOS)
-                ox = px + (cell - im.width) // 2
-                oy = py + (cell - im.height) // 2
-                grid.paste(im, (ox, oy))
-            out_buf = io.BytesIO()
-            grid.save(out_buf, format="JPEG", quality=82, optimize=True)
-            collage_bytes = out_buf.getvalue()
+            try:
+                positions = [(0, 0), (cell, 0), (0, cell), (cell, cell)]
+                for im, (px, py) in zip(frames[:4], positions):
+                    im.thumbnail((cell, cell), Image.Resampling.LANCZOS)
+                    ox = px + (cell - im.width) // 2
+                    oy = py + (cell - im.height) // 2
+                    grid.paste(im, (ox, oy))
+                out_buf = io.BytesIO()
+                grid.save(out_buf, format="JPEG", quality=82, optimize=True)
+                collage_bytes = out_buf.getvalue()
+            finally:
+                grid.close()
+                for im in unique_frames:
+                    im.close()
             if len(collage_bytes) > 500:
                 return collage_bytes, True
+        else:
+            for im in frames:
+                im.close()
 
         # 3. Fallback: одиночный кадр на 0.5с, затем на 0.0с
         cmd = [
@@ -1671,7 +1680,7 @@ async def tagging_loop():
                                         if len(tags) > 180 and re.match(r"^(?:на\s+изображении|это\s+)", tags, re.IGNORECASE):
                                             if not description:
                                                 description = tags
-                                            tags = "media, photo"
+                                            tags = "video" if is_video_storyboard else "media, photo"
                                     _GLOBAL_API_EXHAUSTED_STREAK = 0
                                     _GLOBAL_API_EXHAUSTED_UNTIL = 0.0
                             except Exception:
@@ -1684,7 +1693,7 @@ async def tagging_loop():
                             if len(tags) > 180 and re.match(r"^(?:на\s+изображении|это\s+)", tags, re.IGNORECASE):
                                 if not description:
                                     description = tags
-                                tags = "media, photo"
+                                tags = "video" if is_video_storyboard else "media, photo"
 
                 if tags is not None and tags != "[разное]" and file_id in TEMP_FAILED_FILES:
                     del TEMP_FAILED_FILES[file_id]

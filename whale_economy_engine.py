@@ -12,6 +12,7 @@ import json
 import logging
 import math
 import random
+import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -76,9 +77,9 @@ def roll_whale_safe(active_items: Optional[Dict[str, Any]] = None) -> Tuple[str,
     if r < 0.05:
         # 5% Mythic Status Title
         return (
-            "👑 МИФИЧЕСКИЙ СТАТУС",
+            "👑👑 МИФИЧЕСКИЙ СТАТУС",
             "👑👑 Префикс (на 24 часа)",
-            "Двойная корона и легендарный статус во всех тредах на 24 часа!",
+            "Двойная корона на 24 часа — редкая суточная цацка, пока не протухнет.",
             {
                 "grant_title": "👑👑",
                 "title_days": 1
@@ -108,7 +109,7 @@ def roll_whale_safe(active_items: Optional[Dict[str, Any]] = None) -> Tuple[str,
         return (
             tier_str,
             f"⚜️ Платиновый Монокль{title_suffix}",
-            "+50 к Рассудку, бейдж [⚜️ Олигарх] в заголовке постов.",
+            "+50 к Рассудку и +10 к Защите (в заголовках постов не светится — анонимность святое, блядь).",
             {
                 "item_id": "face_monocle",
                 "is_permanent": is_perm,
@@ -180,7 +181,7 @@ def roll_whale_safe(active_items: Optional[Dict[str, Any]] = None) -> Tuple[str,
         return (
             "📜 ДВАЧЕВСКИЙ ТРОЛЛИНГ",
             "📜 Сертификат Почётного Лоха (+1 ₪)",
-            "Ты слил 50,000 ₪ Абу и получил эту бумажку. Сдано в макулатуру за 1 ₪.",
+            "Ты въебал 50,000 ₪ в яхту Абу и вытащил туалетную бумагу. Макулатура принята за 1 ₪, не плачь.",
             {
                 "certificate_sucker": True
             },
@@ -592,8 +593,9 @@ async def finish_active_auctions(
 
                             # 2. Award Reward
                             if norm_lot_type == "custom_role":
-                                # Award custom title prefix for 30 days
-                                exp = int(now + 30 * 86400)
+                                # Honor legacy 7-day description if present; default remains 30 days
+                                role_days = 7 if re.search(r"\b7\s*дн", desc or "", flags=re.IGNORECASE) else 30
+                                exp = int(now + role_days * 86400)
                                 prefix_title = desc.strip() if desc.startswith("[") else f"[{desc.strip()}]"
                                 async with db.execute(
                                     "SELECT active_items FROM Users WHERE user_id = ? AND board_id = ?",

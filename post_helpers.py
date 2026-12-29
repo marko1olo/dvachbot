@@ -884,16 +884,10 @@ def extract_post_num_from_message(message: Any) -> int | None:
 
 async def _get_author_prefix(author_id: int, board_id: str = "") -> str:
     """
-    Returns the formatted, HTML-escaped prefix for an author including:
-    - Active debuffs: 💩, 🤮, 🇺🇦, 🇷🇺
-    - Wardrobe item perks & badges:
-        * Monocle (face_monocle): [⚜️ Олигарх]
-        * Crown (hat_crown / hat_golden_crown): 👑 / 👑👑
-        * Luxury watch (equipped_wrist / luxury_watch / rolex / watch): ⌚
-        * Cyber visor (face_cyber_visor): 🥽
-        * Compact set/accessory icons
-    - Color badge aura
-    - VIP title / custom prefix from Users table
+    Returns the formatted, HTML-escaped prefix for an author containing ONLY
+    active punitive debuffs (💩, 🤮, 🇺🇦, 🇷🇺).
+    Per anonymity policy, vanity custom_prefix/custom_title, badge_color aura,
+    and wardrobe emojis must NEVER leak into public anonymous post headers.
     Respects user self-isolation mode.
     """
     if not author_id or author_id <= 0:
@@ -912,10 +906,9 @@ async def _get_author_prefix(author_id: int, board_id: str = "") -> str:
     db = await get_pool()
     now_ts = int(time.time())
     badge_parts = []
-    prefix_str = ""
 
     async with db.execute(
-        "SELECT active_items, custom_prefix, prefix_expires_at FROM Users WHERE user_id = ?",
+        "SELECT active_items FROM Users WHERE user_id = ?",
         (author_id,)
     ) as c:
         row = await c.fetchone() if hasattr(c, "fetchone") else None
@@ -926,51 +919,24 @@ async def _get_author_prefix(author_id: int, board_id: str = "") -> str:
                     break
             except TypeError:
                 pass
-        if row:
-            if row[0]:
-                try:
-                    items = json.loads(row[0]) if isinstance(row[0], str) else row[0]
-                    if not isinstance(items, dict):
-                        items = {}
+        if row and row[0]:
+            try:
+                items = json.loads(row[0]) if isinstance(row[0], str) else row[0]
+                if not isinstance(items, dict):
+                    items = {}
 
-                    # 1. Color badge aura
-                    bce = items.get("badge_color_expires", 0)
-                    is_color_valid = (bce > now_ts) or (items.get("badge_color_active") and bce == 0)
-                    if is_color_valid:
-                        b_col = items.get("badge_color")
-                        if b_col and b_col not in ("none", "off", "0", ""):
-                            emo = COLOR_EMOJIS.get(b_col)
-                            if emo:
-                                badge_parts.append(emo)
-
-                    # 2. Debuff icons
-                    if items.get("shit_until", 0) > now_ts:
-                        badge_parts.append("💩")
-                    if items.get("vomit_until", 0) > now_ts:
-                        badge_parts.append("🤮")
-                    if items.get("flag_ua_until", 0) > now_ts:
-                        badge_parts.append("🇺🇦")
-                    if items.get("flag_ru_until", 0) > now_ts:
-                        badge_parts.append("🇷🇺")
-
-                    # 3. Wardrobe equipment perks & badges
-                    # Removed per user requirement & anonymity policy: wardrobe emojis
-                    # (helmets, crowns, monocles, alien, etc.) must NEVER leak into post headers.
-                    pass
-
-
-
-                except Exception:
-                    pass
-
-            if row[1] and row[2] and now_ts < row[2]:
-                p_val = row[1]
-                if "[👑 Золотой Анон]" in p_val or "Золотой Анон" in p_val:
-                    p_val = "👑👑"
-                prefix_str = escape_html(p_val)
-
-    if prefix_str:
-        badge_parts.append(prefix_str)
+                # Punitive debuff icons only (vanity badge_color, custom_prefix,
+                # and wardrobe emojis are banned from public anonymous headers).
+                if items.get("shit_until", 0) > now_ts:
+                    badge_parts.append("💩")
+                if items.get("vomit_until", 0) > now_ts:
+                    badge_parts.append("🤮")
+                if items.get("flag_ua_until", 0) > now_ts:
+                    badge_parts.append("🇺🇦")
+                if items.get("flag_ru_until", 0) > now_ts:
+                    badge_parts.append("🇷🇺")
+            except Exception:
+                pass
 
     if badge_parts:
         return " ".join(badge_parts) + " "
@@ -1035,7 +1001,7 @@ async def format_thread_post_header(board_id: str, local_post_num: int, author_i
 
 async def format_header(board_id: str, post_num: int, author_id: int = 0, stream: str = 'ru', is_system: bool = False) -> str:
     """
-    Форматирование заголовка с поддержкой VIP префиксов из Теневого Магазина и экипированных бейджей.
+    Форматирование анонимного заголовка поста (без покупных ников, титулов и цветных аур — только дебаффы).
     При is_system=True возвращает чистый нейтральный заголовок без случайных кружков и префиксов.
     """
     if is_system:

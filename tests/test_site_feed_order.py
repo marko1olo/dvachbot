@@ -125,6 +125,10 @@ def test_board_chat_default_is_tg_chronological_order(feed_client: TestClient):
     p100, p200, p300 = _post_positions(html)
     assert p100 < p200 < p300
     assert "scrollChatToLatest" in html
+    assert "window.addEventListener('load', scrollChatToLatest" in html
+    assert "userScrolledUp" in html
+    assert "cookie" in resp.headers.get("vary", "").lower()
+    assert "private" in resp.headers.get("cache-control", "").lower()
     assert "tg_feed_order=" not in resp.headers.get("set-cookie", "")
 
 
@@ -218,6 +222,62 @@ def test_archive_chat_default_tg_order_and_pagination_links(feed_client: TestCli
     assert resp_invalid.status_code == 200
     assert 'data-feed-order="tg"' in resp_invalid.text
     assert "tg_feed_order=" not in resp_invalid.headers.get("set-cookie", "")
+    assert "cookie" in resp_invalid.headers.get("vary", "").lower()
+    assert "private" in resp_invalid.headers.get("cache-control", "").lower()
+
+
+def test_board_chat_invalid_order_preserves_existing_cookie(feed_client: TestClient):
+    board_id = _pick_board_id()
+    feed_client.cookies.set("tg_feed_order", "new")
+    resp = feed_client.get(f"/{board_id}/chat/?order=hacker")
+    assert resp.status_code == 200
+    assert 'data-feed-order="new"' in resp.text
+    assert "tg_feed_order=" not in resp.headers.get("set-cookie", "")
+    p100, p200, p300 = _post_positions(resp.text)
+    assert p300 < p200 < p100
+
+
+def test_archive_chat_exact_page_size_avoids_dropped_row(feed_client: TestClient):
+    calls: list[tuple[int, int]] = []
+
+    async def fake_global_chat(page: int = 1, page_size: int = 50):
+        calls.append((page, page_size))
+        all_rows = [
+            {
+                "id": 1000 - idx,
+                "board_id": "b",
+                "thread_id": None,
+                "timestamp": 1700001000 - idx,
+                "author_id": "u",
+                "content": {"text": f"Row {idx}", "files": []},
+                "reply_to_post_num": None,
+                "backlinks": [],
+            }
+            for idx in range(51)
+        ]
+        start = (page - 1) * page_size
+        return all_rows[start : start + page_size]
+
+    with patch.object(site_main, "get_global_chat_posts", side_effect=fake_global_chat):
+        resp_p1 = feed_client.get("/archive/chat/?page=1&order=tg")
+        assert resp_p1.status_code == 200
+        assert calls == [(1, 50), (2, 50)]
+        assert 'id="post-1000"' in resp_p1.text
+        assert 'id="post-951"' in resp_p1.text
+        assert 'id="post-950"' not in resp_p1.text
+        assert 'href="?page=2&amp;order=tg"' in resp_p1.text
+        # Chronological inside page 1 slice (oldest row 951 before newest row 1000)
+        assert resp_p1.text.index('id="post-951"') < resp_p1.text.index('id="post-1000"')
+
+        calls.clear()
+        resp_p2 = feed_client.get("/archive/chat/?page=2&order=tg")
+        assert resp_p2.status_code == 200
+        assert calls == [(2, 50)]
+        # Row index 50 (id=950) must NOT be skipped!
+        assert 'id="post-950"' in resp_p2.text
+        assert 'href="?page=1&amp;order=tg"' in resp_p2.text
+        assert "← Более старые посты" in resp_p2.text
+        assert "window.addEventListener('load', scrollChatToLatest" in resp_p2.text
 
 
 def test_login_page_uses_start_token_and_responsive_input(feed_client: TestClient):
@@ -229,6 +289,56 @@ def test_login_page_uses_start_token_and_responsive_input(feed_client: TestClien
     assert "width: 100%;" in html
     assert "box-sizing: border-box;" in html
     assert "@media (max-width: 768px)" in html
+    assert "response.status === 403" in html
+    assert "localStorage.removeItem('api_token')" in html
+    assert "HTTP ${response.status}" in html
+
+
+def test_proxy_aware_session_middleware_respects_forwarded_proto():
+    from starlette.applications import Starlette
+    from starlette.responses import JSONResponse
+    from starlette.routing import Route
+
+    async def set_sess(request):
+        request.session["user"] = {"id": 42}
+        return JSONResponse({"ok": True})
+
+    def _build_app(https_only: bool) -> Starlette:
+        sub = Starlette(routes=[Route("/set", set_sess)])
+        sub.add_middleware(
+            site_main.ProxyAwareSessionMiddleware,
+            secret_key="test-secret-key",
+            same_site="lax",
+            https_only=https_only,
+        )
+        return sub
+
+    # SITE_URL unset (https_only=False) behind HTTPS proxy still marks session cookie Secure
+    c_dev = TestClient(_build_app(False))
+    r_https = c_dev.get("/set", headers={"X-Forwarded-Proto": "https"})
+    sc_https = r_https.headers.get("set-cookie", "").lower()
+    assert "session=" in sc_https and "; secure" in sc_https
+
+    # SITE_URL unset on plain HTTP omits Secure
+    r_http = c_dev.get("/set")
+    sc_http = r_http.headers.get("set-cookie", "").lower()
+    assert "session=" in sc_http and "; secure" not in sc_http
+
+    # SITE_URL=https (https_only=True) behind HTTPS proxy keeps Secure
+    c_prod = TestClient(_build_app(True))
+    r_prod_https = c_prod.get("/set", headers={"X-Forwarded-Proto": "https"})
+    sc_prod_https = r_prod_https.headers.get("set-cookie", "").lower()
+    assert "session=" in sc_prod_https and "; secure" in sc_prod_https
+
+    # SITE_URL=https on direct local HTTP (testclient, no X-Forwarded-Proto) omits Secure
+    r_prod_local = c_prod.get("/set")
+    sc_prod_local = r_prod_local.headers.get("set-cookie", "").lower()
+    assert "session=" in sc_prod_local and "; secure" not in sc_prod_local
+
+    # SITE_URL=https with spoofed X-Forwarded-Proto: http keeps Secure (anti-downgrade)
+    r_prod_spoof = c_prod.get("/set", headers={"X-Forwarded-Proto": "http"})
+    sc_prod_spoof = r_prod_spoof.headers.get("set-cookie", "").lower()
+    assert "session=" in sc_prod_spoof and "; secure" in sc_prod_spoof
 
 
 def test_static_assets_synced_and_contain_feed_order_logic():
@@ -244,6 +354,9 @@ def test_static_assets_synced_and_contain_feed_order_logic():
     assert "feedOrder" in src_text
     assert "feedOrder" in min_text
     assert "isTgChat" in src_text
+    assert "scroll-sentinel" in src_text and "chat-loading-indicator" in src_text
+    assert "scroll-sentinel" in min_text and "chat-loading-indicator" in min_text
+    assert "document.getElementById(`post-${item.id}`)" in src_text
 
     src_css = (CSS_DIR / "style.src.css").read_bytes()
     css_bytes = (CSS_DIR / "style.css").read_bytes()

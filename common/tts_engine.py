@@ -163,6 +163,11 @@ EDGE_FEMALE_FALLBACK_VOICES_RU: Tuple[str, ...] = (
 EDGE_FEMALE_FALLBACK_VOICES_EN: Tuple[str, ...] = (
     "en-US-AvaNeural",
 )
+# Optional local female Piper ONNX models checked ONLY if physically present in data/tts_models/.
+# NEVER fall back to male Piper models (ruslan/dmitri/denis) for female personas.
+PIPER_FEMALE_MODEL_CANDIDATES: Tuple[Tuple[str, float], ...] = (
+    ("ru_RU-irina-medium.onnx", 1.0),
+)
 # Clean gentle EQ filter for female persona output (NO pitch-down, NO heavy cyborg bass!).
 WAIFU_CLEAN_FFMPEG_FILTER = (
     "aresample=48000,highpass=f=120,equalizer=f=3500:width_type=q:w=1.2:g=1.2,"
@@ -185,8 +190,14 @@ _PRESET_TO_PERSONA: Dict[str, str] = {
 _FEMALE_VOICE_PATTERNS = frozenset({
     "female", "woman", "girl", "женский", "баба", "девушка",
     "ru-ru-svetlananeural", "ru-ru-dariayaneural", "svetlana", "dariya",
-    "en-us-avaneural", "aoede", "leda", "kore",
+    "en-us-ava", "en-us-avaneural", "aoede", "leda", "kore", "irina",
 })
+_FEMALE_VOICE_EXACT = frozenset({"ava"})
+
+
+def _is_female_voice_name(voice_candidate: str) -> bool:
+    v_low = voice_candidate.strip().lower()
+    return v_low in _FEMALE_VOICE_EXACT or any(f_pat in v_low for f_pat in _FEMALE_VOICE_PATTERNS)
 DEFAULT_GEMINI_TTS_PROBABILITY: float = 1.0
 GEMINI_TTS_TIMEOUT_SEC: float = 20.0
 GEMINI_TTS_LONG_TIMEOUT_SEC: float = 30.0
@@ -232,7 +243,7 @@ def resolve_gemini_tts_voice(
         candidate = str(voice_name).strip()
         if female_mode:
             return candidate
-        if any(f_pat in candidate.lower() for f_pat in _FEMALE_VOICE_PATTERNS):
+        if _is_female_voice_name(candidate):
             logger.warning(
                 f"🚫 [TTS] Female Gemini voice_name '{candidate}' is strictly forbidden. "
                 "Falling back to sticky male persona voice."
@@ -265,12 +276,21 @@ def _get_gemini_tts_probability() -> float:
         return DEFAULT_GEMINI_TTS_PROBABILITY
 
 
-def _should_try_gemini_tts(*, in_test_env: bool, preferred_model: Optional[str]) -> bool:
+def _should_try_gemini_tts(
+    *,
+    in_test_env: bool,
+    preferred_model: Optional[str],
+    female_mode: bool = False,
+) -> bool:
     if in_test_env:
         return False
     _ = preferred_model  # Anchor passes a Piper fallback model; Gemini 3.8 TTS remains primary
     if time.time() < _gemini_tts_cooldown_until:
         return False
+    if female_mode:
+        # Registered female personas (e.g. waifu) always try Gemini TTS 100% first
+        # (Edge-TTS is strictly a last-resort fallback when Gemini fails & no local female Piper exists).
+        return True
     prob = _get_gemini_tts_probability()
     if prob >= 1.0:
         return True
@@ -314,6 +334,12 @@ async def _try_gemini_tts(
         preset=preset,
         voice_name=voice_name,
     )
+    female_mode = is_female_persona(persona_id)
+    voice_candidates: Tuple[str, ...] = (
+        (resolved_voice,)
+        if not female_mode or (voice_name and str(voice_name).strip())
+        else (resolved_voice,) + tuple(v for v in GEMINI_TTS_FEMALE_VOICES if v != resolved_voice)
+    )
     is_long_tts = len(gemini_text) > GEMINI_TTS_LONG_CHAR_THRESHOLD
     eff_req_cap = GEMINI_TTS_LONG_TIMEOUT_SEC if is_long_tts else GEMINI_TTS_TIMEOUT_SEC
     eff_budget_cap = GEMINI_TTS_LONG_TOTAL_BUDGET_SEC if is_long_tts else GEMINI_TTS_TOTAL_BUDGET_SEC
@@ -341,17 +367,6 @@ async def _try_gemini_tts(
     had_uncooled_keys = False
     deadline = time.time() + eff_budget_cap
     try:
-        payload = {
-            "contents": [{"parts": [{"text": gemini_text}]}],
-            "generationConfig": {
-                "responseModalities": ["AUDIO"],
-                "speechConfig": {
-                    "voiceConfig": {
-                        "prebuiltVoiceConfig": {"voiceName": resolved_voice}
-                    }
-                },
-            },
-        }
         for model_name in GEMINI_TTS_MODELS:
             now_loop = time.time()
             remaining = deadline - now_loop
@@ -368,12 +383,24 @@ async def _try_gemini_tts(
             had_uncooled_keys = True
             sample_k = 1 if remaining < 12.0 else min(2, len(avail_keys))
             sample_keys = random.sample(avail_keys, k=sample_k)
-            for gkey in sample_keys:
+            for key_idx, gkey in enumerate(sample_keys):
+                active_g_voice = voice_candidates[key_idx % len(voice_candidates)]
                 rem_call = deadline - time.time()
                 if rem_call < 4.0:
                     break
                 call_timeout = min(req_timeout, max(4.0, rem_call))
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={gkey}"
+                payload = {
+                    "contents": [{"parts": [{"text": gemini_text}]}],
+                    "generationConfig": {
+                        "responseModalities": ["AUDIO"],
+                        "speechConfig": {
+                            "voiceConfig": {
+                                "prebuiltVoiceConfig": {"voiceName": active_g_voice}
+                            }
+                        },
+                    },
+                }
                 try:
                     resp = await asyncio.wait_for(
                         http_client.post(url, json=payload, timeout=call_timeout),
@@ -415,7 +442,7 @@ async def _try_gemini_tts(
                                 logger.info(f"ℹ️ [TTS] Gemini TTS {model_name} unexpected mime={mime!r} (head={raw_audio[:4]!r}).")
                             del raw_audio
                             if wav_bytes and len(wav_bytes) >= min_voice_size:
-                                used_tag = f"{model_name}:{resolved_voice}"
+                                used_tag = f"{model_name}:{active_g_voice}"
                                 _gemini_tts_cooldown_until = 0.0
                                 break
                             wav_bytes = None
@@ -812,6 +839,89 @@ def get_piper_models_dir() -> str:
     return os.path.join(base_dir, "data", "tts_models")
 
 
+def _available_female_piper_models() -> List[Tuple[str, str, float]]:
+    """Returns local female Piper ONNX models physically present on disk (empty if none installed)."""
+    models_dir = get_piper_models_dir()
+    found: List[Tuple[str, str, float]] = []
+    for fname, pitch_mult in PIPER_FEMALE_MODEL_CANDIDATES:
+        mpath = os.path.join(models_dir, fname)
+        if os.path.isfile(mpath) and os.path.isfile(f"{mpath}.json"):
+            found.append((fname, mpath, pitch_mult))
+    return found
+
+
+async def _try_piper_female_synthesis(
+    clean_text: str,
+    final_ogg: str,
+    ffmpeg_bin: Optional[str],
+    min_voice_size: int,
+    timeout: float,
+    *,
+    _used_model_out: Optional[List[str]] = None,
+) -> Optional[bytes]:
+    """
+    Synthesizes female speech with a local female Piper ONNX model ONLY if one is present on disk.
+    Uses clean WAIFU_CLEAN_FFMPEG_FILTER (zero pitch-down) and never falls back to male Piper models.
+    """
+    models = _available_female_piper_models()
+    if not models:
+        return None
+    if not _check_piper_import():
+        return None
+    if _PIPER_SYNTH_LOCK.locked():
+        logger.warning("⚠️ [TTS] Piper synth lock busy; skipping local female Piper.")
+        return None
+
+    per_model_timeout = min(timeout, PIPER_SYNTH_TIMEOUT)
+    for fname, mpath, _ in models:
+        try:
+            synth_token = _PIPER_SYNTH_PARAMS.set((0.96, 0.66, 0.80, 0.22))
+            try:
+                wav_bytes = await asyncio.wait_for(
+                    asyncio.to_thread(_synthesize_piper_wav_sync, clean_text, mpath),
+                    timeout=per_model_timeout,
+                )
+            finally:
+                _PIPER_SYNTH_PARAMS.reset(synth_token)
+            if not wav_bytes or len(wav_bytes) < min_voice_size:
+                continue
+            if ffmpeg_bin:
+                cmd = [
+                    ffmpeg_bin, "-y",
+                    "-i", "pipe:0",
+                    "-af", WAIFU_CLEAN_FFMPEG_FILTER,
+                    "-ac", "1",
+                    "-ar", "48000",
+                    "-c:a", "libopus",
+                    "-b:a", "64k",
+                    "-application", "voip",
+                    final_ogg,
+                ]
+                rc, _ = await _run_ffmpeg_dsp(cmd, stdin_bytes=wav_bytes, timeout=FFMPEG_DSP_TIMEOUT)
+                if rc == 0 and os.path.exists(final_ogg) and os.path.getsize(final_ogg) >= min_voice_size:
+                    from common.async_file_io import read_file_bytes_async
+                    data = await read_file_bytes_async(final_ogg)
+                    if _used_model_out is not None:
+                        _used_model_out.append(fname)
+                    logger.info(f"🎙️ [TTS] Female Piper ({fname}) synthesized {len(data)}B OGG Opus.")
+                    return data
+            # Safe clean WAV fallback if ffmpeg is missing or fails (never apply male pitch-down!)
+            if _used_model_out is not None:
+                _used_model_out.append(fname)
+            return wav_bytes
+        except _PiperBusyError as busy_err:
+            logger.warning(f"⚠️ [TTS] {busy_err}; skipping remaining female Piper models.")
+            break
+        except (asyncio.TimeoutError, TimeoutError):
+            logger.warning(f"⚠️ [TTS] Female Piper model {fname} timed out; skipping remaining models.")
+            break
+        except Exception as piper_err:
+            logger.warning(f"⚠️ [TTS] Female Piper model {fname} failed ({type(piper_err).__name__}: {piper_err}).")
+            if _PIPER_SYNTH_LOCK.locked():
+                break
+    return None
+
+
 def _available_piper_models() -> List[Tuple[str, str, float]]:
     """Returns list of (model_filename, model_path, model_pitch_multiplier) present on disk."""
     models_dir = get_piper_models_dir()
@@ -887,11 +997,16 @@ def _select_piper_model_order(
         return list(models)
     if preferred_model:
         pref_low = preferred_model.strip().lower()
-        pref_matches = [m for m in models if m[0].lower() == pref_low]
-        if pref_matches:
-            rest = [m for m in models if m[0].lower() != pref_low]
-            random.shuffle(rest)
-            return pref_matches + rest
+        if _is_female_voice_name(pref_low):
+            logger.warning(
+                f"🚫 [TTS] Female Piper model '{preferred_model}' is strictly forbidden for male personas. Ignoring."
+            )
+        else:
+            pref_matches = [m for m in models if m[0].lower() == pref_low]
+            if pref_matches:
+                rest = [m for m in models if m[0].lower() != pref_low]
+                random.shuffle(rest)
+                return pref_matches + rest
     if not rotate_models:
         return list(models)
     raw_weights = [PIPER_MODEL_WEIGHTS.get(m[0], 0.25) for m in models]
@@ -1996,7 +2111,7 @@ async def synthesize_cyberchad_voice_with_meta(
         v_clean = str(voice).strip().lower()
         if v_clean in MALE_VOICE_ALIASES:
             active_voice = DEFAULT_VOICE
-        elif any(f_pat in v_clean for f_pat in FEMALE_VOICE_PATTERNS):
+        elif _is_female_voice_name(v_clean):
             logger.warning(
                 f"🚫 [TTS] Female voice selection '{voice}' is strictly forbidden for Cyberchad. "
                 f"Forcing canonical male alpha voice: {DEFAULT_VOICE}."
@@ -2013,7 +2128,11 @@ async def synthesize_cyberchad_voice_with_meta(
     # Female personas skip male Piper models entirely.
     ordered_models: List[Tuple[str, str, float]] = []
     primary_model_name: Optional[str] = None
-    if backend == "piper_first" and not female_mode:
+    if female_mode:
+        female_piper_models = _available_female_piper_models()
+        if female_piper_models:
+            primary_model_name = female_piper_models[0][0]
+    elif backend == "piper_first":
         ordered_models = _select_piper_model_order(
             _available_piper_models(),
             preferred_model=preferred_model,
@@ -2034,7 +2153,7 @@ async def synthesize_cyberchad_voice_with_meta(
     )
     cached_audio = await get_cached_audio(cache_key)
     if cached_audio:
-        if primary_model_name:
+        if primary_model_name and not female_mode:
             global _LAST_PIPER_MODEL
             _LAST_PIPER_MODEL = primary_model_name
         logger.info(f"⚡ [TTS Cache HIT] Returning cached voice ({len(cached_audio)} bytes, model={primary_model_name or 'edge'}) for key {cache_key[:8]}")
@@ -2195,9 +2314,13 @@ async def synthesize_cyberchad_voice_with_meta(
         edge_success = False
         is_gtts_fallback = False
 
-        # Sticky-voice Gemini 3.8 TTS primary (default GEMINI_TTS_PROBABILITY=1.0).
-        # Falls straight through to local offline Piper (ruslan) on any timeout, 429, or safety miss.
-        if allow_gemini and _should_try_gemini_tts(in_test_env=in_test_env, preferred_model=preferred_model):
+        # Sticky-voice Gemini 3.8 TTS primary (default GEMINI_TTS_PROBABILITY=1.0; always 100% first for female personas).
+        # Falls straight through to local offline Piper (female-only for waifu, ruslan for male) on any miss.
+        if allow_gemini and _should_try_gemini_tts(
+            in_test_env=in_test_env,
+            preferred_model=preferred_model,
+            female_mode=female_mode,
+        ):
             gemini_audio, _gemini_tag = await _try_gemini_tts(
                 clean_text,
                 final_ogg,
@@ -2212,11 +2335,32 @@ async def synthesize_cyberchad_voice_with_meta(
                 return gemini_audio, active_preset
 
         # Primary/Secondary backend orchestration:
-        # - female personas (e.g. 'waifu'): skip male Piper -> clean female Edge-TTS -> clean female gTTS (NO pitch-down)
+        # - female personas (e.g. 'waifu'): Gemini TTS (Aoede/Leda/Kore) -> local female Piper (ONLY if installed)
+        #   -> Edge-TTS fallback -> clean female gTTS last resort (ZERO pitch-down, NEVER male Piper!)
         # - piper_first (default, male): Piper local male -> Edge-TTS male -> gTTS (only if allowed & Piper failed/missing)
         # - edge_first (male): Edge-TTS male -> Piper local male -> gTTS (only if allowed & Piper failed/missing)
         if female_mode:
-            logger.info(f"ℹ️ [TTS] Female persona '{persona_id}' skipping male Piper; trying clean female Edge-TTS ({active_voice})...")
+            used_female_model_out: List[str] = []
+            female_piper_audio = await _try_piper_female_synthesis(
+                clean_text, final_ogg, ffmpeg_bin, min_voice_size, timeout,
+                _used_model_out=used_female_model_out,
+            )
+            if female_piper_audio:
+                f_store_model = used_female_model_out[0] if used_female_model_out else primary_model_name
+                f_store_key = (
+                    _compute_cache_key(
+                        clean_text, cache_preset_key, active_voice, apply_dsp,
+                        backend=backend, model_name=f_store_model,
+                    )
+                    if f_store_model
+                    else base_cache_key
+                )
+                await put_cached_audio(f_store_key, female_piper_audio)
+                return female_piper_audio, active_preset
+            logger.info(
+                f"ℹ️ [TTS] Female persona '{persona_id}' Gemini/local-female-Piper unavailable; "
+                f"falling back to clean female Edge-TTS ({active_voice})..."
+            )
             try:
                 edge_success = await _try_edge_female_cascade()
             except Exception as edge_err:

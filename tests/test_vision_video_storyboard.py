@@ -40,7 +40,9 @@ class TestScrubVideoStoryboardArtifacts:
         tags = (
             "collage, 4panel, four_panel, multiple_views, split_screen, 2x2, "
             "storyboard, montage, grid, photo_collage, 4_panels, multi_panel, "
-            "4 panel, split-screen, 2×2, video, cat, indoors, jumping"
+            "4 panel, split-screen, 2×2, grid_view, four_views, split_view, "
+            "4-panel, multi_view, contact_sheet, tiles, quad, grid view, contact-sheet, "
+            "video, cat, indoors, jumping"
         )
         desc = "Кот прыгает по комнате."
         cleaned_tags, cleaned_desc = _scrub_video_storyboard_artifacts(tags, desc)
@@ -97,6 +99,78 @@ class TestScrubVideoStoryboardArtifacts:
             (
                 "Коллаж из четырёх кадров.",
                 "Видеозапись.",
+            ),
+            (
+                "Четыре кадра, на которых мужчина идёт по улице.",
+                "Мужчина идёт по улице.",
+            ),
+            (
+                "Четыре кадра из видео, на которых показано, как кот прыгает.",
+                "Кот прыгает.",
+            ),
+            (
+                "На четырёх кадрах изображён кот на диване.",
+                "На видео изображён кот на диване.",
+            ),
+            (
+                "На четырех кадрах изображена девушка у окна.",
+                "На видео изображена девушка у окна.",
+            ),
+            (
+                "На четырёх кадрах показано, как собака бежит.",
+                "Собака бежит.",
+            ),
+            (
+                "Скриншоты из видео, объединённые в сетку 2x2: кот прыгает.",
+                "Кот прыгает.",
+            ),
+            (
+                "Скриншоты из видео, объединённые в коллаж, показывают машину.",
+                "Видео показывает машину.",
+            ),
+            (
+                "Скриншоты из видео, объединенные в четыре панели, на которых идёт дождь.",
+                "Идёт дождь.",
+            ),
+            (
+                "Изображение разделено на четыре части, на каждой из которых показан танцор.",
+                "Показан танцор.",
+            ),
+            (
+                "Изображение разделено на четыре секции: девушка смеётся.",
+                "Девушка смеётся.",
+            ),
+            (
+                "Изображение разделено на 4 части с мужчиной у доски.",
+                "Видеозапись с мужчиной у доски.",
+            ),
+            (
+                "Коллаж из 4 снимков, на которых показана улица.",
+                "Показана улица.",
+            ),
+            (
+                "Коллаж из 4 снимков показывает улицу.",
+                "Видео показывает улицу.",
+            ),
+            (
+                "На коллаже изображён кот в коробке.",
+                "На видео изображён кот в коробке.",
+            ),
+            (
+                "На коллаже показана машина.",
+                "На видео показана машина.",
+            ),
+            (
+                "Видеоколлаж показывает танец.",
+                "Видео показывает танец.",
+            ),
+            (
+                "Видеоколлаж из четырёх кадров, на которых человек прыгает.",
+                "Человек прыгает.",
+            ),
+            (
+                "На видеоколлаже изображён самолёт.",
+                "На видео изображён самолёт.",
             ),
             (
                 "Кот спит на диване под пледом.",
@@ -181,8 +255,8 @@ class TestDescribeImageStoryboard:
     async def test_default_false_preserves_genuine_collage_tags_and_description(
         self, _mock_groq, _mock_google, mock_gemini_call, _mock_prep
     ):
-        raw_tags = "collage, 4panel, meme, wojak"
-        raw_desc = "Коллаж из четырёх кадров с мемом."
+        raw_tags = "collage, 4panel, grid_view, four_views, split_view, 4-panel, multi_view, contact_sheet, tiles, quad, meme, wojak"
+        raw_desc = "На коллаже изображён кот в коробке."
         mock_gemini_call.return_value = (
             json.dumps({"tags": raw_tags, "description": raw_desc}, ensure_ascii=False),
             "stop",

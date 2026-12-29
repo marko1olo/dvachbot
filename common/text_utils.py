@@ -180,16 +180,16 @@ def clean_html_for_tg(text: str) -> str:
 
     # Convert layout/semantic tags to whitespace BEFORE stripping
     # <p>, <br>, <h1-6>, <li>, <div> etc -> newlines
-    text = re.sub(r'<br\s*/?>', '\n', text, flags=re.IGNORECASE)
-    text = re.sub(r'</?p\s*[^>]*>', '\n\n', text, flags=re.IGNORECASE)
-    text = re.sub(r'<hr\s*/?>', '\n', text, flags=re.IGNORECASE)
-    text = re.sub(r'</?h[1-6]\s*[^>]*>', '\n', text, flags=re.IGNORECASE)
-    text = re.sub(r'[ \t]*</(?:td|th)\s*>\s*<(?:td|th)\s*[^>]*>[ \t]*', ' | ', text, flags=re.IGNORECASE)
-    text = re.sub(r'[ \t]*</?(?:td|th)\s*[^>]*>[ \t]*', '', text, flags=re.IGNORECASE)
-    text = re.sub(r'\s*</tr\s*>\s*<tr\s*[^>]*>\s*', '\n', text, flags=re.IGNORECASE)
-    text = re.sub(r'[ \t]*\r?\n?[ \t]*</?tr\s*[^>]*>[ \t]*\r?\n?[ \t]*', '\n', text, flags=re.IGNORECASE)
-    text = re.sub(r'</?(?:li|dt|dd)\s*[^>]*>', '\n', text, flags=re.IGNORECASE)
-    text = re.sub(r'</?(?:div|section|article|header|footer|main|nav|aside|span|em|strong|ul|ol|table|thead|tbody|tfoot|figure|figcaption)\s*[^>]*>', '', text, flags=re.IGNORECASE)
+    text = re.sub(r'<br(?:\s+[^>]*)?/?>', '\n', text, flags=re.IGNORECASE)
+    text = re.sub(r'</?p(?:\s+[^>]*)?/?>', '\n\n', text, flags=re.IGNORECASE)
+    text = re.sub(r'<hr(?:\s+[^>]*)?/?>', '\n', text, flags=re.IGNORECASE)
+    text = re.sub(r'</?h[1-6](?:\s+[^>]*)?/?>', '\n', text, flags=re.IGNORECASE)
+    text = re.sub(r'[ \t]*</(?:td|th)\s*>\s*<(?:td|th)(?:\s+[^>]*)?>[ \t]*', ' | ', text, flags=re.IGNORECASE)
+    text = re.sub(r'[ \t]*</?(?:td|th)(?:\s+[^>]*)?>[ \t]*', '', text, flags=re.IGNORECASE)
+    text = re.sub(r'\s*</tr\s*>\s*<tr(?:\s+[^>]*)?>\s*', '\n', text, flags=re.IGNORECASE)
+    text = re.sub(r'[ \t]*\r?\n?[ \t]*</?tr(?:\s+[^>]*)?>[ \t]*\r?\n?[ \t]*', '\n', text, flags=re.IGNORECASE)
+    text = re.sub(r'</?(?:li|dt|dd)(?:\s+[^>]*)?/?>', '\n', text, flags=re.IGNORECASE)
+    text = re.sub(r'</?(?:div|section|article|header|footer|main|nav|aside|span|em|strong|ul|ol|table|thead|tbody|tfoot|figure|figcaption)(?:\s+[^>]*)?/?>', '', text, flags=re.IGNORECASE)
 
     # Strip ALL remaining non-allowed tags completely
     allowed = {'b', 'i', 'u', 's', 'code', 'pre', 'a', 'tg-spoiler', 'tg-emoji', 'blockquote'}

@@ -209,8 +209,15 @@
                         localStorage.setItem('api_token', token);
                         window.location.href = '/';
                     } else {
-                        const errorData = await response.json();
-                        errorP.textContent = `Ошибка: ${errorData.detail}`;
+                        if (response.status === 403 && localStorage.getItem('api_token') === token) {
+                            localStorage.removeItem('api_token');
+                        }
+                        let detail = `HTTP ${response.status}`;
+                        try {
+                            const errorData = await response.json();
+                            if (errorData && errorData.detail) detail = errorData.detail;
+                        } catch (_) {}
+                        errorP.textContent = `Ошибка: ${detail}`;
                         errorP.style.display = 'block';
                     }
                 } catch (err) {

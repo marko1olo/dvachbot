@@ -2672,14 +2672,23 @@ def _strip_hallucinated_post_refs(text: str, valid_post_nums: set[int]) -> str:
         return ""
 
     cleaned = text
+    removed_any = False
     if valid_post_nums:
         def _replace_anchor(match: re.Match) -> str:
+            nonlocal removed_any
             num = int(match.group(1))
-            return match.group(0) if num in valid_post_nums else ""
+            if num in valid_post_nums:
+                return match.group(0)
+            removed_any = True
+            return ""
 
         def _replace_ref(match: re.Match) -> str:
+            nonlocal removed_any
             num = int(match.group(1))
-            return match.group(0) if num in valid_post_nums else ""
+            if num in valid_post_nums:
+                return match.group(0)
+            removed_any = True
+            return ""
 
         cleaned = re.sub(
             r'<a\b[^>]*>\s*(?:&gt;&gt;|>>)(\d+)\s*</a>',
@@ -2689,24 +2698,28 @@ def _strip_hallucinated_post_refs(text: str, valid_post_nums: set[int]) -> str:
         )
         cleaned = re.sub(r'(?:&gt;&gt;|>>)(\d+)', _replace_ref, cleaned)
 
-    # Strip empty angle brackets (<>, < >, &lt;&gt;, <<>>) outside code/pre blocks
-    # (e.g. leftover wrappers from <>>999999> / &lt;&gt;&gt;999999&gt; or raw model placeholders)
+    # Strip empty angle brackets (<>, < >, &lt;&gt;, <<>>), empty parens/guillemets,
+    # and orphan comma punctuation left behind outside code/pre blocks.
     parts = re.split(r'(<(?:code|pre)\b[^>]*>.*?</(?:code|pre)>)', cleaned, flags=re.IGNORECASE | re.DOTALL)
     for idx in range(0, len(parts), 2):
-        parts[idx] = re.sub(
+        seg = re.sub(
             r'(?:&lt;|<)+[ \t]*[,;:\-–—]*[ \t]*(?:&gt;|>)+(?!\d)',
             '',
             parts[idx],
         )
+        seg = re.sub(r'\(\s*[,;:\-–—]*\s*\)', '', seg)
+        seg = re.sub(r'«\s*[,;:\-–—]*\s*»', '', seg)
+        if removed_any:
+            seg = re.sub(r',[ \t]*(?=[.,;:!?)]|»|$)', '', seg)
+            seg = re.sub(r'(^|[\s:(«]),[ \t]*', r'\1', seg)
+        seg = re.sub(r'[ \t]{2,}', ' ', seg)
+        seg = re.sub(r' +([,.:;!?])', r'\1', seg)
+        parts[idx] = seg
     cleaned = "".join(parts)
 
     if not valid_post_nums and cleaned == text:
         return text
 
-    # Clean leftover empty parens / spacing around removed citations
-    cleaned = re.sub(r'\(\s*[,;:\-–—]*\s*\)', '', cleaned)
-    cleaned = re.sub(r'[ \t]{2,}', ' ', cleaned)
-    cleaned = re.sub(r' +([,.:;!?])', r'\1', cleaned)
     return cleaned.strip()
 
 
@@ -4981,7 +4994,7 @@ def _build_main_shop_hub(user_id: int, balance: float):
         f"👗 <b>Бутик «Аватария»</b> — Одежда, шапочки, плащи и ушки\n"
         f"💊 <b>Аптека и Защита</b> — Аминазин, зеркальные щиты и взятки\n"
         f"📦 <b>Кейсы и Лутбоксы</b> — Мусорный пакет (150 ₪) и Золотой сейф (500 ₪)\n"
-        f"🎨 <b>Цвет ника и Аура</b> — Кастомный неоновый бейдж (/color)\n"
+        f"🎨 <b>Аура карточки</b> — Цвет профиля в /avatar (не в анон-постах) (/color)\n"
         f"🎒 <b>Гардероб и Аватар</b> — Карточка персонажа RPG (/avatar)"
     )
     kb = InlineKeyboardMarkup(inline_keyboard=[
@@ -4998,7 +5011,7 @@ def _build_main_shop_hub(user_id: int, balance: float):
             InlineKeyboardButton(text="📦 Кейсы и лутбоксы", callback_data="shop_cat_lootbox")
         ],
         [
-            InlineKeyboardButton(text="🎨 Цвет ника и кружок (/color)", callback_data="shop_cat_color"),
+            InlineKeyboardButton(text="🎨 Аура карточки (/color)", callback_data="shop_cat_color"),
             InlineKeyboardButton(text="🎒 Мой Аватар (/avatar)", callback_data="avatar_view")
         ],
         [
@@ -5384,9 +5397,10 @@ def _build_color_picker_content(user_id: int, balance: float, active_items: dict
         cur_text = "⚪ Без цвета (выключен)"
 
     text = (
-        f"🎨 <b>ПАЛИТРА ЦВЕТА НИКА И КРУЖКА</b>\n"
+        f"🎨 <b>ПАЛИТРА АУРЫ КАРТОЧКИ (/avatar)</b>\n"
         f"Твой баланс: <code>{int(balance):,} ₪</code>\n"
-        f"Текущий статус в постах: <b>{cur_text}</b>\n\n"
+        f"Текущая аура в /avatar: <b>{cur_text}</b>\n"
+        f"<i>В анонимных постах цвет не светит — тут ников нет.</i>\n\n"
     )
     if has_color_pass:
         text += "✅ <b>Цветной пропуск активен</b> (⏳ неизвестно, когда слетит). Выбирай любой цвет бесплатно или сними кружок кнопкой ниже:"
@@ -5853,7 +5867,7 @@ async def cmd_color(message: types.Message, board_id: str | None, stream: str = 
             active_items["badge_color"] = None
             async with db_transaction(db):
                 await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ?", (json.dumps(active_items), user_id))
-        await message.reply("⚪ <b>Цветной кружок снят!</b>\nТвои посты снова отображаются без цветного бейджа.", parse_mode="HTML")
+        await message.reply("⚪ <b>Цветная аура снята!</b>\nКарточка /avatar снова без цветного бейджа.", parse_mode="HTML")
         return
 
     if sub and sub in avatar_generator.COLOR_PALETTE:
@@ -6548,7 +6562,7 @@ async def cmd_avatar(message: types.Message, board_id: str | None, stream: str =
         ],
         [
             InlineKeyboardButton(text="🏆 Достижения (/ach)", callback_data="achievements_view"),
-            InlineKeyboardButton(text="🎨 Цвет ника (/color)", callback_data="shop_cat_color")
+            InlineKeyboardButton(text="🎨 Аура карточки (/color)", callback_data="shop_cat_color")
         ],
         [
             InlineKeyboardButton(text="🎒 Мой рюкзак", callback_data="prof_inventory"),
@@ -6615,7 +6629,7 @@ async def cb_avatar_view(callback: types.CallbackQuery, board_id: str | None):
         ],
         [
             InlineKeyboardButton(text="🏆 Достижения (/ach)", callback_data="achievements_view"),
-            InlineKeyboardButton(text="🎨 Цвет ника (/color)", callback_data="shop_cat_color")
+            InlineKeyboardButton(text="🎨 Аура карточки (/color)", callback_data="shop_cat_color")
         ],
         [
             InlineKeyboardButton(text="🎒 Мой рюкзак", callback_data="prof_inventory"),
@@ -6747,7 +6761,7 @@ async def cb_color_set(callback: types.CallbackQuery, board_id: str | None):
             active_items["badge_color"] = None
             async with db_transaction(db):
                 await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ?", (json.dumps(active_items), user_id))
-        await safe_callback_answer(callback, "⚪ Цветной кружок снят! Посты снова без цветного бейджа.", show_alert=True)
+        await safe_callback_answer(callback, "⚪ Цветная аура снята! Карточка /avatar снова без цветного бейджа.", show_alert=True)
         new_bal = await get_user_global_balance(db, user_id)
         text, kb = _build_color_picker_content(user_id, new_bal, active_items)
         await _render_shop_subview(callback, text, kb, category="shop")
@@ -6783,7 +6797,7 @@ async def cb_color_set(callback: types.CallbackQuery, board_id: str | None):
             await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ?", (json.dumps(active_items), user_id))
 
     col_info = avatar_generator.COLOR_PALETTE[color_key]
-    await safe_callback_answer(callback, f"Цвет изменен на {col_info['emoji']} {col_info['name']}! Виден перед номерами твоих постов.", show_alert=True)
+    await safe_callback_answer(callback, f"Аура изменена на {col_info['emoji']} {col_info['name']}! Видна в твоём /avatar (не в анон-постах).", show_alert=True)
 
     # Re-render color picker view
     new_bal = await get_user_global_balance(db, user_id)
@@ -7513,7 +7527,7 @@ async def _build_inventory_content(user_id: int, board_id: str):
         c_info = avatar_generator.COLOR_PALETTE.get(b_col, {})
         c_name = c_info.get("name", "Аура")
         c_emo = c_info.get("emoji", "🟣")
-        buffs.append(f"{c_emo} <b>Цвет ника:</b> {c_name} <i>(неизвестно когда слетит)</i>")
+        buffs.append(f"{c_emo} <b>Аура карточки (/avatar):</b> {c_name} <i>(неизвестно когда слетит)</i>")
 
     janitor_until = items.get("janitor_until", 0)
     deletes_left = items.get("janitor_deletes_left", 0)
@@ -7813,6 +7827,17 @@ async def execute_shop_purchase(db, user_id: int, board_id: str, item: str) -> t
     Единое ядро покупки товаров в магазине (используется как /buy, так и инлайн-кнопками).
     Возвращает (ok: bool, message: str, new_balance: float).
     """
+    # 0. Anonymity policy: never sell vanity nicknames or authority prefixes
+    if item == "prefix":
+        bal = await get_user_global_balance(db, user_id)
+        refusal = (
+            "🖕 <b>Какие нахуй ники и титулы? Это анонимная имиджборда, долбоёб.</b>\n"
+            "Титулы вроде «[VIP Анон]» и «[Владелец]» больше не продаются — здесь все одинаково бесправное мясо.\n"
+            "Хочешь выделиться — кинь говном (<code>/buy shit</code>), блевотой (<code>/buy vomit</code>) "
+            "или возьми Билет Дворника (<code>/buy janitor</code>). Шекели не списаны."
+        )
+        return False, refusal, bal
+
     # 1. Early check for non-buyable clothing relics
     c_item = CLOTHING_CATALOG.get(item)
     if c_item and c_item.get("non_buyable"):
@@ -8143,23 +8168,6 @@ async def execute_shop_purchase(db, user_id: int, board_id: str, item: str) -> t
                     msg = f"👗 Ты приобрел и надел <b>{c_item['name']}</b> ({dur_txt})!{ach_note} Твой Персонаж: /avatar"
             else:
                 err_msg = "Товар не найден."
-
-        # Vanity prefix
-        elif item == "prefix" or item == "hat_crown":
-            prefixes = [
-                "[Сыч]", "[Опущенный]", "[Калоед]", "[Гой]",
-                "[Инцел]", "[Анимешник]", "[Чмо]",
-                "[Вайпер Параши]", "[Дырявый]", "[Каловая Масса]",
-                "[Порваха]", "[Обоссанный Сыч]", "[Ариец]",
-                "[Вумен ☕️]", "[Гигачад]", "[Бог Борды]", "[VIP Анон]", "[Владелец]"
-            ]
-            chosen = random.choice(prefixes[:13]) if random.random() < 0.85 else random.choice(prefixes[13:])
-            expires = now + 86400
-            active_items["equipped_head"] = "hat_crown"
-            active_items["owned_hat_crown"] = True
-            active_items["hat_crown_expires"] = max(int(_coerce_finite_ts(active_items.get("hat_crown_expires"))), expires)
-            await db.execute("UPDATE Users SET custom_prefix = ?, prefix_expires_at = ? WHERE user_id = ?", (chosen, expires, user_id))
-            msg = f"👑 Тебе выпал VIP Префикс: {chosen} на 24 часа!"
 
         if err_msg:
             return False, err_msg, balance
@@ -21935,8 +21943,8 @@ async def cmd_summarize(message: types.Message, board_id: str | None, stream: st
         user_location = b_data.get('user_state', {}).get(user_id, {}).get('location', 'main')
         if user_location != 'main':
             thread_id = user_location
-            thread_info = get_thread_info(board_id, thread_id)
-            thread_title = thread_info.get('title', '...')
+            thread_info = get_thread_info(board_id, thread_id) or {}
+            thread_title = escape_html(str(thread_info.get('title', '...')))
             if lang == 'en':
                 context_name = f"thread \"{thread_title}\""
             elif lang == 'jp':
@@ -21976,7 +21984,7 @@ async def cmd_summarize(message: types.Message, board_id: str | None, stream: st
         elif lang == 'jp':
             cooldown_text = f"⏳ コマンドはクールダウン中です。あと {int(remaining)} 秒お待ちください。"
         else:
-            cooldown_text = f"⏳ Команда на кулдауне. Подождите еще {int(remaining)} сек."
+            cooldown_text = f"⏳ Кулдаун, не долби команду. Подожди ещё {int(remaining)} сек."
         try:
             await message.answer(cooldown_text)
             await message.delete()
@@ -22074,7 +22082,7 @@ async def cmd_summarize(message: types.Message, board_id: str | None, stream: st
         elif lang == 'jp':
             err_msg = "サマリーを作成できませんでした。後ほどもう一度お試しください。"
         else:
-            err_msg = "Не удалось сделать саммари. Попробуй позже."
+            err_msg = "Не высралось саммари — попробуй чуть позже."
         await message.answer(err_msg)
         return
 
@@ -22125,7 +22133,13 @@ async def cmd_summarize(message: types.Message, board_id: str | None, stream: st
         max_body_utf16=3650,
     )
     if not post_text:
-        await message.answer("Не удалось сделать саммари. Попробуй позже." if lang == 'ru' else "Could not generate summary.")
+        if lang == 'en':
+            err_msg = "Could not generate summary. Try again later."
+        elif lang == 'jp':
+            err_msg = "サマリーを作成できませんでした。後ほどもう一度お試しください。"
+        else:
+            err_msg = "Не высралось саммари — попробуй чуть позже."
+        await message.answer(err_msg)
         return
 
     if cache_key and not summary.startswith('Нейронка сдохла'):
@@ -22181,7 +22195,7 @@ async def cmd_summarize(message: types.Message, board_id: str | None, stream: st
         elif lang == 'jp':
             err_msg = "サマリーを送信できませんでした。スレッドがアクティブではありません。"
         else:
-            err_msg = "Не удалось отправить саммари, тред больше не активен."
+            err_msg = "Некуда слать саммари — тред уже сдох."
         await message.answer(err_msg)
         return
     _set_last_auto_summary_time(board_id, now_dt.timestamp())
@@ -24598,8 +24612,8 @@ async def handle_quick_menu_click(callback: types.CallbackQuery, state: FSMConte
                 )
             else:
                 warn_text = (
-                    "⚠️ <b>Безопасность:</b> Токен авторизации запрещено выводить в публичную группу!\n\n"
-                    "Нажмите на кнопку ниже, чтобы получить ваш персональный токен в личных сообщениях с ботом."
+                    "🚫 <b>Безопасность для особо одарённых:</b> ты ебнулся токен в общий чат просить? Тут тебе щас его любой мамкин хакер угонит.\n\n"
+                    "Жми кнопку ниже — забирай свой ключ в личке с ботом."
                 )
             await callback.message.answer(warn_text, reply_markup=kb, parse_mode="HTML")
             await callback.answer("⚠️ Токен выдается только в ЛС!", show_alert=True)
@@ -32401,8 +32415,8 @@ async def cmd_token(message: types.Message, board_id: str | None, stream: str = 
             )
         else:
             warn_text = (
-                "⚠️ <b>Безопасность:</b> Токен авторизации запрещено выводить в публичную группу!\n\n"
-                "Нажмите на кнопку ниже, чтобы получить ваш персональный токен в личных сообщениях с ботом."
+                "🚫 <b>Безопасность для особо одарённых:</b> ты ебнулся токен в общий чат просить? Тут тебе щас его любой мамкин хакер угонит.\n\n"
+                "Жми кнопку ниже — забирай свой ключ в личке с ботом."
             )
         await message.answer(warn_text, reply_markup=kb, parse_mode="HTML")
         try:
@@ -32429,9 +32443,9 @@ async def cmd_token(message: types.Message, board_id: str | None, stream: str = 
             )
         else:
             response_text = (
-                "🔑 **Ваш токен для входа на сайт ТГАЧа:**\n\n"
-                f"Используйте его для входа на {WEBAPP_URL_DISPLAY}.\n**Никому его не показывайте.**\n\n"
-                "Нажмите на токен ниже, чтобы скопировать его:"
+                "🔑 <b>Ваш токен для входа на сайт ТГАЧа:</b>\n\n"
+                f"Логинься на {WEBAPP_URL_DISPLAY}.\n<b>Кому сольёшь — сам себе злобный буратино.</b>\n\n"
+                "Тапай по ключу ниже, чтобы скопировать:"
             )
         token_display = f"<code>{token}</code>"
         await message.answer(response_text, parse_mode="HTML")
@@ -32440,7 +32454,7 @@ async def cmd_token(message: types.Message, board_id: str | None, stream: str = 
         print(f"⛔ Критическая ошибка при генерации токена для user {user_id}: {e}")
         if lang == 'en': error = "An error occurred while creating the token."
         elif lang == 'jp': error = "トークンの作成中にエラーが発生しました。"
-        else: error = "Произошла ошибка при создании токена."
+        else: error = "Хуйня вышла — не удалось сгенерировать токен."
         await message.answer(error)
     try:
         await message.delete()
@@ -33724,14 +33738,18 @@ async def periodic_board_summary():
                 from common.persona_sanitizer import is_llm_refusal, is_unsafe_persona_output, scrub_modern_slang, strip_reasoning_and_markup
 
                 logger.info(f"📝 [PERIODIC SUMMARY] /{board_id}/ paragraphs={auto_paragraph_count} blat={is_blat} warhammer={is_warhammer} chunk_len={len(chunk)} chars")
-                raw_summary = await summarize_text_with_hf(prompt, chunk)
-                raw_summary = strip_reasoning_and_markup(clean_ai_thinking(raw_summary))
-                if is_llm_refusal(raw_summary, strict_short=True) or is_unsafe_persona_output(raw_summary):
+                try:
+                    raw_summary = await summarize_text_with_hf(prompt, chunk)
+                    raw_summary = strip_reasoning_and_markup(clean_ai_thinking(raw_summary))
+                    if is_llm_refusal(raw_summary, strict_short=True) or is_unsafe_persona_output(raw_summary):
+                        summary = ""
+                    else:
+                        raw_summary = scrub_modern_slang(raw_summary)
+                        raw_summary = _strip_hallucinated_post_refs(raw_summary, valid_post_nums)
+                        summary = sanitize_summary_html(raw_summary)
+                except Exception as llm_err:
+                    logger.warning(f"⚠️ [PERIODIC SUMMARY] /{board_id}/ LLM exception, falling back to extractive: {llm_err}")
                     summary = ""
-                else:
-                    raw_summary = scrub_modern_slang(raw_summary)
-                    raw_summary = _strip_hallucinated_post_refs(raw_summary, valid_post_nums)
-                    summary = sanitize_summary_html(raw_summary)
 
                 used_extractive = False
                 if not summary or summary.startswith('Нейронка сдохла') or len(summary.strip()) < 220:
@@ -36116,9 +36134,9 @@ async def cmd_report(message: types.Message, board_id: str | None = None, stream
         else:
             msg = (
                 "⚠️ <b>Как отправить жалобу модераторам:</b>\n\n"
-                "• Ответьте на подозрительное сообщение командой <code>/report [причина]</code>\n"
-                "• Либо укажите номер поста: <code>/report 12345 [причина]</code>\n\n"
-                "Модераторы и нейросеть мгновенно получат сигнал и проверят нарушителя."
+                "• Ответь реплаем на высер: <code>/report [причина]</code>\n"
+                "• Либо ткни по номеру поста: <code>/report 12345 [причина]</code>\n\n"
+                "Модеры и нейросеть разберутся, кто тут берега попутал."
             )
         await message.answer(msg, parse_mode="HTML")
         return
@@ -36133,7 +36151,7 @@ async def cmd_report(message: types.Message, board_id: str | None = None, stream
             elif lang == 'jp':
                 msg = f"⚠️ 投稿 <code>#{post_num}</code> がデータベースに見つかりませんでした。"
             else:
-                msg = f"⚠️ Пост <code>#{post_num}</code> не найден в базе данных."
+                msg = f"⚠️ Пост <code>#{post_num}</code> не найден — похоже, его уже снесли или ты криво ввёл номер."
             await message.answer(msg, parse_mode="HTML")
             return
         author_id = p_data.get("author_id") or 0
@@ -36192,8 +36210,8 @@ async def cmd_report(message: types.Message, board_id: str | None = None, stream
         else:
             msg = (
                 "🤖 <b>Жалоба на бота?</b>\n\n"
-                "Бот исполняет законы Абу и не может быть забанен или замучен.\n"
-                "Если ты нашёл баг или хочешь предложить фичу — используй <code>/feedback</code>."
+                "Серьёзно стучишь на железку, которая крутит эту помойку? Бот неприкасаем.\n"
+                "Нарыл баг или есть идея — иди в <code>/feedback</code>."
             )
         await message.answer(msg, reply_markup=kb, parse_mode="HTML")
         return
@@ -36208,7 +36226,7 @@ async def cmd_report(message: types.Message, board_id: str | None = None, stream
         elif lang == 'jp':
             msg = f"⏳ クールダウン中: 次の通報まであと {rem_cd} 秒お待ちください。"
         else:
-            msg = f"⏳ Слишком частые репорты: подожди ещё {rem_cd} сек. перед следующей жалобой."
+            msg = f"⏳ Слишком частые репорты — остынь ещё {rem_cd} сек., стукачок."
         await message.answer(msg, parse_mode="HTML")
         return
 
@@ -36226,7 +36244,7 @@ async def cmd_report(message: types.Message, board_id: str | None = None, stream
                     elif lang == 'jp':
                         msg = f"⚠️ 投稿 <code>#{post_num}</code> は既にモデレーターが確認中です。ありがとうございます！"
                     else:
-                        msg = f"⚠️ Пост <code>#{post_num}</code> уже передан на проверку модераторам. Спасибо за бдительность!"
+                        msg = f"⚠️ Пост <code>#{post_num}</code> уже передан на проверку модераторам — не спамь доносами."
                     await message.answer(msg, parse_mode="HTML")
                     return
         except Exception as e:

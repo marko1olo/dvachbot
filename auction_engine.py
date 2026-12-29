@@ -60,19 +60,19 @@ __all__ = [
 ]
 
 LOT_TYPE_LABELS: Dict[str, str] = {
-    "custom_role": "Уникальный префикс",
-    "board_pin": "VIP-закрепление треда",
-    "custom_badge": "Коллекционный бейдж",
+    "custom_role": "архивный лот — снят с автоторгов",
+    "board_pin": "закреп треда на 24ч",
+    "custom_badge": "архивный лот — снят с автоторгов",
 }
 LOT_TYPE_SHORT_LABELS: Dict[str, str] = {
-    "custom_role": "Титул",
-    "board_pin": "Закреп",
-    "custom_badge": "Бейдж",
+    "custom_role": "Архив",
+    "board_pin": "Закреп 24ч",
+    "custom_badge": "Архив",
 }
 LOT_TYPE_DEFAULT_DESCRIPTIONS: Dict[str, str] = {
-    "custom_role": "Уникальный титул в профиле и постах на 30 дней",
-    "board_pin": "VIP-ваучер на закреп твоего треда на 24 часа",
-    "custom_badge": "Эксклюзивный коллекционный бейдж у ника",
+    "custom_role": "Архивный костыль (снят с автоторгов — на анонимной борде мы не торгуем прозвищами); при ручном создании действует 30 дней",
+    "board_pin": "Ваучер на закреп твоего треда в шапке /b/ на 24 часа — чистая анонимность без подписей и клоунады",
+    "custom_badge": "Архивный костыль (снят с автоторгов — никаких понтов в профиле и на борде)",
 }
 
 
@@ -165,7 +165,7 @@ def check_bid_debounce(user_id: int, min_interval: float = 1.0) -> Tuple[bool, s
     last = user_bid_last_action.get(user_id, 0.0)
     if now - last < min_interval:
         rem = round(min_interval - (now - last), 1)
-        return False, f"⏳ Не части! Подожди {rem} сек. перед следующей ставкой."
+        return False, f"⏳ Не части! Подожди {rem} сек. — не дрочи кнопку, блядь."
     user_bid_last_action[user_id] = now
     return True, ""
 
@@ -203,9 +203,9 @@ def format_outbid_notification(
         f"🏛️ <b>Аукцион:</b> #{auction_id} ({html.escape(str(lot_title))})\n"
         f"👤 <b>Новый лидер:</b> {clean_leader}\n"
         f"⚡ <b>Новая ставка:</b> {format_shekels(new_bid)}\n\n"
-        f"💰 <b>Возврат депозита:</b> Твоя заблокированная ставка {format_shekels(refunded_amount)} "
-        f"автоматически и в полном объёме возвращена на твой баланс (100% эскроу-возврат)!\n\n"
-        f"👉 Вернуть лидерство (тап для копирования): <code>/bid {auction_id} {next_bid_int}</code>\n"
+        f"💰 <b>Возврат депозита:</b> Твои {format_shekels(refunded_amount)} без наёбки прилетели обратно на баланс "
+        f"(100% эскроу-возврат, Абу не скоммуниздил ни гроша).\n\n"
+        f"👉 Показать этому мажору, кто тут батя (тап для копирования): <code>/bid {auction_id} {next_bid_int}</code>\n"
         f"📋 Все активные лоты: <code>/auction</code>"
     )
 
@@ -222,9 +222,9 @@ def format_auction_start_announcement(
 ) -> str:
     """Формирует понятный анонс старта аукциона с копируемой командой ставки."""
     norm_type = str(lot_type or "").strip().lower()
-    type_label = LOT_TYPE_LABELS.get(norm_type, "Особый лот")
+    type_label = LOT_TYPE_LABELS.get(norm_type, "лот борды")
     safe_title = html.escape(str(title or f"Лот #{auc_id}"))
-    raw_desc = str(description or "").strip() or LOT_TYPE_DEFAULT_DESCRIPTIONS.get(norm_type, "Эксклюзивный лот Двачеводства")
+    raw_desc = str(description or "").strip() or LOT_TYPE_DEFAULT_DESCRIPTIONS.get(norm_type, "Распил шекелей на борде без лишних понтов")
     safe_desc = html.escape(raw_desc)
     hours_val = max(0.02, float(duration_sec) / 3600.0)
     dur_str = f"{int(hours_val)} ч." if abs(hours_val - round(hours_val)) < 1e-3 else f"{hours_val:.1f} ч."
@@ -239,7 +239,7 @@ def format_auction_start_announcement(
         f"⏳ <b>Длительность:</b> {dur_str}\n\n"
         f"👉 <b>Сделать ставку (тап для копирования):</b> <code>/bid {auc_id} {start_cmd_amt}</code>\n"
         f"📋 Все лоты и таймер: <code>/auction</code>\n"
-        f"<i>🔥 100% победной ставки — в Фонд Яхты Абу • перебили — 100% возврат • анти-снайп +5 мин.</i>"
+        f"<i>🔥 100% победной ставки сгорит в Фонд Яхты Абу • перебили — возврат 100% • анти-снайп +5 мин., хитрожопым облом.</i>"
     )
 
 
@@ -268,14 +268,14 @@ def format_auction_ending_soon_reminder(auc: Dict[str, Any]) -> str:
             leader_display = generate_anon_name(auc["current_winner_id"])
         status_line = f"💰 Текущая ставка: <code>{format_shekels(cur_bid)}</code> (лидер: <b>{html.escape(leader_display)}</b>)"
     else:
-        status_line = f"💰 Ставок пока нет — забери по старту <code>{format_shekels(start_price)}</code>!"
+        status_line = f"💰 Ставок хуй да нихуя — забирай по старту <code>{format_shekels(start_price)}</code>, пока жирные спят!"
 
     return (
-        f"⏰ <b>АУКЦИОН #{auc_id} СКОРО ЗАКРОЕТСЯ!</b> (осталось <b>{rem_str}</b>)\n\n"
+        f"⏰ <b>АУКЦИОН #{auc_id} СКОРО СДОХНЕТ!</b> (осталось <b>{rem_str}</b>)\n\n"
         f"📦 <b>Лот:</b> {safe_title} ({type_short})\n"
         f"{status_line}\n\n"
-        f"👉 <b>Перебить / забрать:</b> <code>/bid {auc_id} {next_min}</code>\n"
-        f"📋 Подробности: <code>/auction</code>"
+        f"👉 <b>Перебить / урвать:</b> <code>/bid {auc_id} {next_min}</code>\n"
+        f"📋 Что там ещё есть: <code>/auction</code>"
     )
 
 
@@ -315,7 +315,7 @@ def _format_auction_listing_text(
             f"⏳ <b>{rem_str}</b> • 👉 <code>/bid {auc['id']} {int(math.ceil(float(next_min)))}</code>\n"
         )
 
-    lines.append("<i>🔥 100% в Фонд Абу • перебили — возврат 100% • анти-снайп +5 мин.</i>")
+    lines.append("<i>🔥 100% победной ставки сгорает в Фонд Абу • перебили — 100% назад • анти-снайп +5 мин.</i>")
     out_text = "\n".join(lines)
     if len(out_text) > 3900:
         out_text = out_text[:3850] + "\n\n⚠️ <i>[Список сокращен]</i>"
@@ -324,13 +324,13 @@ def _format_auction_listing_text(
 
 def format_anti_sniping_notice(extension_sec: int = 300) -> str:
     """
-    Формирует понятное уведомление о срабатывании анти-снайпинг таймера (продление торгов при ставке на последних секундах).
+    Формирует уведомление о срабатывании анти-снайпинг таймера (продление торгов при ставке на последних секундах).
     """
     mins = extension_sec // 60
     return (
-        f"🚨 <b>АНТИ-СНАЙПИНГ:</b> До завершения торгов оставалось менее {mins} минут!\n"
-        f"Время аукциона автоматически продлено на +{mins} мин. (+{extension_sec} сек.), "
-        f"чтобы исключить снайпинг в последнюю секунду и дать честный шанс всем участникам."
+        f"🚨 <b>АНТИ-СНАЙПИНГ:</b> Куда полез на последних {mins} мин., хитрожопый?\n"
+        f"Таймер автоматом накинут на +{mins} мин. (+{extension_sec} сек.), "
+        f"чтобы исключить снайпинг в последнюю секунду — разминай кошелёк, хуй тебе, а не халява на флажке."
     )
 
 
@@ -350,21 +350,22 @@ def format_auction_winner_dm(auc: Dict[str, Any]) -> str:
     if lot_type == "custom_role":
         prefix = raw_desc if raw_desc.startswith("[") else f"[{raw_desc}]"
         safe_prefix = html.escape(prefix)
-        reward_details = f"🏷️ <b>Награда:</b> Уникальный префикс <b>{safe_prefix}</b> активирован в твоем профиле на 30 дней!\n"
+        role_days = 7 if re.search(r"\b7\s*дн", raw_desc, flags=re.IGNORECASE) else 30
+        reward_details = f"🏷️ <b>Награда (архивный лот):</b> Префикс <b>{safe_prefix}</b> активирован в твоем профиле на {role_days} дней!\n"
     elif lot_type == "board_pin":
-        reward_details = "📌 <b>Награда:</b> VIP-ваучер на закрепление треда добавлен в твой профиль (активные предметы)!\n"
+        reward_details = "📌 <b>Награда:</b> VIP-ваучер на закрепление треда закинут в твои активные предметы (24ч, без подписей и клоунады)!\n"
     elif lot_type == "custom_badge":
-        reward_details = f"🎖️ <b>Награда:</b> Уникальный бейдж <b>{title}</b> добавлен в твой профиль!\n"
+        reward_details = f"🎖️ <b>Награда (архивный лот):</b> Уникальный бейдж <b>{title}</b> прибит в твой профиль (в автоторгах эта поебота больше не продаётся).\n"
     else:
-        reward_details = f"🎁 <b>Награда:</b> Лот «{title}» успешно начислен на твой аккаунт!\n"
+        reward_details = f"🎁 <b>Награда:</b> Лот «{title}» упал в твой профиль!\n"
 
     return (
         f"🎉 <b>ТЫ ВЫИГРАЛ АУКЦИОН #{auc_id}!</b>\n\n"
         f"📦 <b>Выигранный лот:</b> {title}\n"
         f"💰 <b>Финальная ставка:</b> <code>{format_shekels(winning_bid)}</code>\n"
         f"{reward_details}\n"
-        f"🔥 100% шекелей твоей ставки сожжены в <b>Фонд Яхты Абу</b> на благо Двачеводства!\n\n"
-        f"Посмотреть активные лоты и участвовать снова: <code>/auction</code>"
+        f"🔥 100% шекелей твоей ставки сожжены в <b>Фонд Яхты Абу</b> — спасибо, что оплатил мужику солярку!\n\n"
+        f"Ещё посливать бабки: <code>/auction</code>"
     )
 
 
@@ -389,15 +390,15 @@ def format_auction_public_announcement(auc: Dict[str, Any]) -> str:
 
     safe_anon_name = html.escape(anon_name)
 
-    type_label = LOT_TYPE_LABELS.get(lot_type, "Особый лот")
+    type_label = LOT_TYPE_LABELS.get(lot_type, "лот борды")
 
     if not winner_id or float(winning_bid or 0.0) <= 0:
         return (
             f"🏛️ <b>АУКЦИОН #{auc_id} ЗАВЕРШЕН!</b>\n\n"
             f"📦 <b>Лот:</b> {title} (<i>{type_label}</i>)\n"
-            f"💨 <b>Итог:</b> Торги закрыты без ставок (победителя нет).\n\n"
-            f"Новый суточный лот откроется автоматически — следи: <code>/auction</code>\n"
-            f"Ставки делаются командой: <code>/bid &lt;ID&gt; &lt;сумма&gt;</code>"
+            f"💨 <b>Итог:</b> Торги сдохли без единой ставки — все зажали шекели.\n\n"
+            f"Следующий суточный лот откроется сам — чекай: <code>/auction</code>\n"
+            f"Ставить сюда: <code>/bid &lt;ID&gt; &lt;сумма&gt;</code>"
         )
 
     return (
@@ -405,8 +406,8 @@ def format_auction_public_announcement(auc: Dict[str, Any]) -> str:
         f"📦 <b>Лот:</b> {title} (<i>{type_label}</i>)\n"
         f"🏆 <b>Победитель:</b> <b>{safe_anon_name}</b>\n"
         f"💰 <b>Финальная ставка:</b> <code>{format_shekels(winning_bid)}</code>\n\n"
-        f"🔥 100% суммы ({format_shekels(winning_bid)}) безвозвратно сожжены в Фонд Яхты Абу!\n"
-        f"Новые торги и текущие лоты: <code>/auction</code>"
+        f"🔥 100% суммы ({format_shekels(winning_bid)}) безвозвратно сгорели в Фонд Яхты Абу!\n"
+        f"Следующий распил шекелей: <code>/auction</code>"
     )
 
 
@@ -739,8 +740,9 @@ async def cmd_auction(message: types.Message, board_id: str | None = None, **kwa
         lot_type = parts[2].lower().strip()
         if lot_type not in ("custom_role", "board_pin", "custom_badge"):
             await message.reply(
-                "❌ Недопустимый тип лота.\n"
-                "Доступные типы: <code>custom_role</code>, <code>board_pin</code>, <code>custom_badge</code>."
+                "❌ Нет такого типа лота.\n"
+                "Основной: <code>board_pin</code> (архивные legacy: <code>custom_role</code>, <code>custom_badge</code> — в автоторгах отключены).",
+                parse_mode="HTML",
             )
             return
         try:
@@ -759,7 +761,7 @@ async def cmd_auction(message: types.Message, board_id: str | None = None, **kwa
             )
             return
 
-        lot_desc = LOT_TYPE_DEFAULT_DESCRIPTIONS.get(lot_type, f"Эксклюзивный лот: {title}")
+        lot_desc = LOT_TYPE_DEFAULT_DESCRIPTIONS.get(lot_type, f"Лот борды: {title}")
         try:
             auc_id = await create_auction(
                 db, lot_type, title, lot_desc, start_price, min_step, duration_sec, board_id
@@ -797,16 +799,16 @@ async def cmd_auction(message: types.Message, board_id: str | None = None, **kwa
         from common.config import ADMIN_IDS
         if user_id in ADMIN_IDS:
             empty_hint = (
-                "Следите за объявлениями Абу или создайте лот (админ):\n"
+                "Жди суточный автозапуск или создай лот вручную (админ):\n"
                 "<code>/auction create &lt;lot_type&gt; &lt;start_price&gt; &lt;step&gt; &lt;hours&gt; &lt;title&gt;</code>\n\n"
-                "Доступные типы: <code>custom_role</code>, <code>board_pin</code>, <code>custom_badge</code>."
+                "Рабочий тип: <code>board_pin</code> (архивные legacy: <code>custom_role</code>, <code>custom_badge</code> — в автоторгах сняты)."
             )
         else:
             empty_hint = (
-                "Здесь разыгрывают редкие <b>титулы в профиль</b>, <b>VIP-закрепы тредов</b> и <b>уникальные бейджи</b>.\n"
-                "Новые лоты открываются автоматически раз в сутки — заглядывай позже!\n"
-                "Как только торги стартуют, жми или копируй: <code>/bid &lt;ID&gt; &lt;сумма&gt;</code>\n"
-                "<i>Перебили ставку — 100% депозита возвращается мгновенно.</i>"
+                "Тут разыгрывают только <b>закрепы тредов на 24ч</b> — на анонимной борде, блядь, не торгуют прозвищами и цацками.\n"
+                "Новые торги запускаются сами раз в сутки — заглядывай позже.\n"
+                "Как стартует, тапай и копируй: <code>/bid &lt;ID&gt; &lt;сумма&gt;</code>\n"
+                "<i>Перебили ставку — 100% депозита прилетает обратно сразу, без наёбки.</i>"
             )
         await message.reply(
             f"🏛️ <b>АУКЦИОННЫЙ ДОМ ДВАЧА</b>\n\n"
@@ -979,8 +981,8 @@ async def cmd_bid(message: types.Message):
         if res.get("extended") else ""
     )
     prev_txt = (
-        f"\n\n🔄 <b>Авто-возврат депозита:</b> Предыдущему лидеру <b>{generate_anon_name(res.get('previous_winner'))}</b> "
-        f"100% заблокированного депозита немедленно и автоматически возвращено на баланс!"
+        f"\n\n🔄 <b>Авто-возврат депозита:</b> Бывшему лидеру <b>{generate_anon_name(res.get('previous_winner'))}</b> "
+        f"все 100% депозита улетели обратно на баланс — Абу не зажал ни гроша."
         if res.get("previous_winner") else ""
     )
 
@@ -1505,7 +1507,7 @@ async def cb_raid_join(callback: types.CallbackQuery):
                 old_balance=int(res.get("old_balance", 0)),
                 new_balance=int(res.get("new_balance", 0)),
                 category="raid_oligarch",
-                reason=f"Коллективный рейд 5 пролетариев ОБЭП в /{raid['board_id']}/"
+                reason=f"Коллективный рейд {crew_cnt} пролетариев ОБЭП в /{raid['board_id']}/"
             ))
         except Exception as e_news:
             logger.debug(f"Raid success news publish failed: {e_news}")

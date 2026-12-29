@@ -689,22 +689,58 @@
     {% if _feed_order == 'tg' %}
     <script>
         (function() {
+            if (window.location.hash && window.location.hash.indexOf('#post-') === 0) return;
+            var userScrolledUp = false;
+            var lastAutoScrollY = 0;
+            var isAutoScrolling = false;
+            function markScrolledUp() {
+                userScrolledUp = true;
+            }
             function scrollChatToLatest() {
+                if (userScrolledUp) return;
                 if (window.location.hash && window.location.hash.indexOf('#post-') === 0) return;
                 var list = document.querySelector('.chat-list[data-feed-order="tg"]');
                 if (!list) return;
                 var posts = list.querySelectorAll('.post');
                 var last = posts.length ? posts[posts.length - 1] : null;
+                isAutoScrolling = true;
                 if (last && typeof last.scrollIntoView === 'function') {
                     last.scrollIntoView({ behavior: 'auto', block: 'end' });
                 } else {
                     window.scrollTo({ top: list.offsetTop + list.scrollHeight, behavior: 'auto' });
                 }
+                lastAutoScrollY = window.scrollY || window.pageYOffset || 0;
+                if (window.requestAnimationFrame) {
+                    window.requestAnimationFrame(function() {
+                        lastAutoScrollY = window.scrollY || window.pageYOffset || 0;
+                        isAutoScrolling = false;
+                    });
+                } else {
+                    isAutoScrolling = false;
+                }
             }
+            window.addEventListener('wheel', function(e) {
+                if (!userScrolledUp && e.deltaY < 0) markScrolledUp();
+            }, { passive: true });
+            window.addEventListener('touchmove', markScrolledUp, { passive: true, once: true });
+            window.addEventListener('keydown', function(e) {
+                var k = e.key;
+                if (k === 'ArrowUp' || k === 'PageUp' || k === 'Home') markScrolledUp();
+            }, { passive: true });
+            window.addEventListener('scroll', function() {
+                if (isAutoScrolling) return;
+                var curY = window.scrollY || window.pageYOffset || 0;
+                if (lastAutoScrollY > 0 && curY < lastAutoScrollY - 120) {
+                    userScrolledUp = true;
+                }
+            }, { passive: true });
             if (document.readyState === 'loading') {
                 document.addEventListener('DOMContentLoaded', scrollChatToLatest, { once: true });
             } else {
                 scrollChatToLatest();
+            }
+            if (document.readyState !== 'complete') {
+                window.addEventListener('load', scrollChatToLatest, { once: true });
             }
         })();
     </script>

@@ -2651,6 +2651,9 @@ const ScrollManager = {
                 const itemsToRender = this.isTgChat ? [...data].reverse() : data;
 
                 itemsToRender.forEach(item => {
+                    if (this.isChat && item && item.id != null && document.getElementById(`post-${item.id}`)) {
+                        return;
+                    }
                     const viewMode = new URLSearchParams(window.location.search).get('view') || 'threads';
                     const isFlatView = boardId === 'overboard' && (viewMode === 'posts' || viewMode === 'all');
 
@@ -2665,11 +2668,13 @@ const ScrollManager = {
                 });
                 
                 if (this.isTgChat) {
-                    const prevHeight = container.scrollHeight;
-                    const prevScroll = window.scrollY;
-                    container.prepend(frag);
-                    const newHeight = container.scrollHeight;
-                    window.scrollTo(0, prevScroll + (newHeight - prevHeight));
+                    if (newElements.length > 0) {
+                        const prevHeight = container.scrollHeight;
+                        const prevScroll = window.scrollY;
+                        container.prepend(frag);
+                        const newHeight = container.scrollHeight;
+                        window.scrollTo(0, prevScroll + (newHeight - prevHeight));
+                    }
                 } else {
                     container.appendChild(frag);
                 }
@@ -11419,8 +11424,12 @@ const WSManager = {
                         if (nearBottom || isMine) {
                             window.scrollTo({ top: document.body.scrollHeight, behavior: 'auto' });
                         }
-                        if (targetList.children.length > 100) {
-                            const toRemove = targetList.firstElementChild;
+                        const getPrunablePosts = () => Array.from(targetList.children).filter(
+                            c => c.id !== 'scroll-sentinel' && c.id !== 'chat-loading-indicator' && c.classList.contains('post')
+                        );
+                        const prunable = getPrunablePosts();
+                        if (prunable.length > 100) {
+                            const toRemove = prunable[0];
                             if (toRemove) {
                                 const removedHeight = toRemove.offsetHeight || 0;
                                 toRemove.querySelectorAll('img, video').forEach(media => {
@@ -11449,8 +11458,11 @@ const WSManager = {
                         window.initializePostFeatures(el);
                         if (typeof GalleryManager !== 'undefined') GalleryManager.addFromPost(el);
                         if (window.scrollY === 0) window.scrollTo(0, 0);
-                        if (targetList.children.length > 100) {
-                            const toRemove = targetList.lastElementChild;
+                        const prunable = Array.from(targetList.children).filter(
+                            c => c.id !== 'scroll-sentinel' && c.id !== 'chat-loading-indicator' && c.classList.contains('post')
+                        );
+                        if (prunable.length > 100) {
+                            const toRemove = prunable[prunable.length - 1];
                             if (toRemove) {
                                 toRemove.querySelectorAll('img, video').forEach(media => {
                                     if (window.videoObserver) window.videoObserver.unobserve(media);

@@ -494,7 +494,14 @@ _STORYBOARD_JUNK_TAGS = frozenset({
     "4_panel",
     "four_panels",
     "multiple_views",
+    "multi_view",
+    "four_views",
+    "grid_view",
+    "split_view",
     "split_screen",
+    "contact_sheet",
+    "tiles",
+    "quad",
     "2x2",
     "storyboard",
     "montage",
@@ -504,7 +511,7 @@ _STORYBOARD_JUNK_TAGS = frozenset({
     "multi_panel",
 })
 
-_SB_COLLAGE_NOUN = r"(?:коллаж[а-яё]*|сетк[а-яё]+|раскадровк[а-яё]+|мультипанел[а-яё]+)"
+_SB_COLLAGE_NOUN = r"(?:видеоколлаж[а-яё]*|фотоколлаж[а-яё]*|коллаж[а-яё]*|сетк[а-яё]+|раскадровк[а-яё]+|мультипанел[а-яё]+)"
 _SB_GRID_SPEC = r"(?:\s+(?:2\s*[xх×]\s*2|2\s*на\s*2))?"
 _SB_FRAME_TAIL = (
     r"(?:\s+из\s+(?:4|четыр[её]х|четыре|нескольких)\s+"
@@ -520,8 +527,26 @@ _SB_INTRO = (
     r"|перед\s+нами\s+)?"
 )
 _SB_CORE = _SB_INTRO + _SB_COLLAGE_NOUN + _SB_GRID_SPEC + _SB_FRAME_TAIL
-_SB_ON_COLLAGE = rf"на\s+(?:данном|этом|представленном)\s+{_SB_COLLAGE_NOUN}{_SB_GRID_SPEC}{_SB_FRAME_TAIL}"
-_SB_THIS_COLLAGE = rf"(?:данн|эт)[а-яё]+\s+{_SB_COLLAGE_NOUN}{_SB_GRID_SPEC}{_SB_FRAME_TAIL}"
+_SB_ON_COLLAGE = rf"на\s+(?:(?:данном|этом|представленном)\s+)?{_SB_COLLAGE_NOUN}{_SB_GRID_SPEC}{_SB_FRAME_TAIL}"
+_SB_THIS_COLLAGE = rf"(?:(?:данн|эт)[а-яё]+\s+)?{_SB_COLLAGE_NOUN}{_SB_GRID_SPEC}{_SB_FRAME_TAIL}"
+_SB_FOUR_FRAMES = (
+    r"(?:4|четыр[её]х|четыре)\s+"
+    r"(?:кадр[а-яё]*|панел[а-яё]*|снимк[а-яё]*|скриншот[а-яё]*|част[а-яё]*|секци[а-яё]*|фрагмент[а-яё]*)"
+    r"(?:\s+(?:из\s+видео(?:записи|ролика)?|видео(?:записи|ролика)?|одного\s+видео))?"
+)
+_SB_MERGED_SHOTS = (
+    r"(?:(?:на\s+(?:(?:данном|этом|представленном)\s+)?)?изображени[ие]\s+"
+    r"(?:представлен[аоы]?|представляет\s+собой|содержит|показан[аоы]?|мы\s+видим)\s+)?"
+    r"(?:скриншот[а-яё]*|кадр[а-яё]*|снимк[а-яё]*)\s+"
+    r"(?:из\s+видео(?:записи|ролика)?|одного\s+видео)"
+    r"(?:\s*,\s*объедин[её]нн[а-яё]*(?:\s+в\s+(?:единый\s+|один\s+|одну\s+)?(?:коллаж|видеоколлаж|сетку|раскадровку|изображение|картинку|панель|4\s+панели|четыре\s+панели)(?:\s+2\s*[xх×]\s*2)?)?)?"
+)
+_SB_SPLIT_IMAGE = (
+    r"(?:данн[а-яё]+\s+|эт[а-яё]+\s+)?(?:изображени[ея]|картинка|фотография|фото)\s+"
+    r"разделен[аоы]?\s+на\s+(?:4|четыре|четыр[её]х|несколько)\s+"
+    r"(?:част[а-яё]*|секци[а-яё]*|панел[а-яё]*|кадр[а-яё]*|квадрат[а-яё]*|сегмент[а-яё]*|блоков|окна|окон)"
+    r"(?:\s+(?:в\s+формате|в\s+виде\s+сетки)\s+2\s*[xх×]\s*2|\s*\(2\s*[xх×]\s*2\))?"
+)
 
 _STORYBOARD_PARTICIPLE_REPLACEMENTS = (
     ("демонстрирующ", "Видео демонстрирует "),
@@ -533,6 +558,134 @@ _STORYBOARD_PARTICIPLE_REPLACEMENTS = (
 )
 
 _STORYBOARD_DESC_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            rf"^\s*{_SB_SPLIT_IMAGE}\s*,\s*(?:(?:на|в)\s+кажд(?:ой|ом)(?:\s+из\s+которых)?|(?:на|в)\s+котор(?:ых|ом)|где)\s+(?:(?:показано|видно|запечатлено)\s*,\s*как\s+)?",
+            re.IGNORECASE,
+        ),
+        "",
+    ),
+    (
+        re.compile(
+            rf"^\s*{_SB_SPLIT_IMAGE}\s*,\s*(?:показывающ|демонстрирующ|отображающ|иллюстрирующ|содержащ)[а-яё]*\s*,\s*как\s+",
+            re.IGNORECASE,
+        ),
+        "",
+    ),
+    *(
+        (
+            re.compile(rf"^\s*{_SB_SPLIT_IMAGE}\s*,\s*{stem}[а-яё]*\s+", re.IGNORECASE),
+            replacement,
+        )
+        for stem, replacement in _STORYBOARD_PARTICIPLE_REPLACEMENTS
+    ),
+    (
+        re.compile(
+            rf"^\s*{_SB_SPLIT_IMAGE}\s+((?:с|со)\s+)",
+            re.IGNORECASE,
+        ),
+        r"Видеозапись \1",
+    ),
+    (
+        re.compile(rf"^\s*{_SB_SPLIT_IMAGE}\s*[,.:;—–-]+\s*", re.IGNORECASE),
+        "",
+    ),
+    (
+        re.compile(rf"^\s*{_SB_SPLIT_IMAGE}\s*\.?\s*$", re.IGNORECASE),
+        "",
+    ),
+    (
+        re.compile(
+            rf"^\s*{_SB_MERGED_SHOTS}\s*,\s*(?:на\s+котор(?:ых|ом)|где)\s+(?:(?:показано|видно|запечатлено)\s*,\s*как\s+)?",
+            re.IGNORECASE,
+        ),
+        "",
+    ),
+    (
+        re.compile(
+            rf"^\s*{_SB_MERGED_SHOTS}\s*[,]?\s*(показыва)ют\s+",
+            re.IGNORECASE,
+        ),
+        r"Видео \1ет ",
+    ),
+    (
+        re.compile(
+            rf"^\s*{_SB_MERGED_SHOTS}\s*[,]?\s*(демонстриру)ют\s+",
+            re.IGNORECASE,
+        ),
+        r"Видео \1ет ",
+    ),
+    (
+        re.compile(
+            rf"^\s*{_SB_MERGED_SHOTS}\s*[,]?\s*(отобража)ют\s+",
+            re.IGNORECASE,
+        ),
+        r"Видео \1ет ",
+    ),
+    (
+        re.compile(
+            rf"^\s*{_SB_MERGED_SHOTS}\s*[,]?\s*(иллюстриру)ют\s+",
+            re.IGNORECASE,
+        ),
+        r"Видео \1ет ",
+    ),
+    (
+        re.compile(
+            rf"^\s*{_SB_MERGED_SHOTS}\s*[,]?\s*(содерж)ат\s+",
+            re.IGNORECASE,
+        ),
+        r"Видео \1ит ",
+    ),
+    (
+        re.compile(
+            rf"^\s*{_SB_MERGED_SHOTS}\s*[,]?\s*изображают\s+",
+            re.IGNORECASE,
+        ),
+        "Видео показывает ",
+    ),
+    (
+        re.compile(rf"^\s*{_SB_MERGED_SHOTS}\s*[,.:;—–-]+\s*", re.IGNORECASE),
+        "",
+    ),
+    (
+        re.compile(rf"^\s*{_SB_MERGED_SHOTS}\s*\.?\s*$", re.IGNORECASE),
+        "",
+    ),
+    (
+        re.compile(
+            rf"^\s*(?:это\s+|перед\s+нами\s+)?{_SB_FOUR_FRAMES}\s*,\s*(?:(?:на|в)\s+котор(?:ых|ом)|где)\s+(?:(?:показано|видно|запечатлено)\s*,\s*как\s+)?",
+            re.IGNORECASE,
+        ),
+        "",
+    ),
+    (
+        re.compile(
+            rf"^\s*(?:это\s+|перед\s+нами\s+)?{_SB_FOUR_FRAMES}\s*[,.:;—–-]+\s+",
+            re.IGNORECASE,
+        ),
+        "",
+    ),
+    (
+        re.compile(
+            rf"^\s*на\s+(?:(?:этих|данных|представленных)\s+)?{_SB_FOUR_FRAMES}\s*,\s*(?:(?:на|в)\s+котор(?:ых|ом)|где)\s+(?:(?:показано|видно|запечатлено)\s*,\s*как\s+)?",
+            re.IGNORECASE,
+        ),
+        "",
+    ),
+    (
+        re.compile(
+            rf"^\s*на\s+(?:(?:этих|данных|представленных)\s+)?{_SB_FOUR_FRAMES}\s+(?:показано|видно|запечатлено)\s*,\s*как\s+",
+            re.IGNORECASE,
+        ),
+        "",
+    ),
+    (
+        re.compile(
+            rf"^\s*на\s+(?:(?:этих|данных|представленных)\s+)?{_SB_FOUR_FRAMES}\s*[,.:;—–-]?\s+",
+            re.IGNORECASE,
+        ),
+        "На видео ",
+    ),
     (
         re.compile(
             rf"^\s*{_SB_CORE}\s*,\s*(?:на\s+котор(?:ых|ом)|где)\s+(?:(?:показано|видно|запечатлено)\s*,\s*как\s+)?",
@@ -571,6 +724,13 @@ _STORYBOARD_DESC_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
             rf"^\s*{_SB_ON_COLLAGE}\s*,\s*(?:на\s+котор(?:ых|ом)|где)\s+(?:(?:показано|видно|запечатлено)\s*,\s*как\s+)?",
+            re.IGNORECASE,
+        ),
+        "",
+    ),
+    (
+        re.compile(
+            rf"^\s*{_SB_ON_COLLAGE}\s+(?:показано|видно|запечатлено)\s*,\s*как\s+",
             re.IGNORECASE,
         ),
         "",
@@ -674,7 +834,7 @@ async def describe_image(
                     "It is NOT a photo collage, split-screen, or 4-panel meme. "
                     "Describe the video itself — subjects, setting, visual style, and action progression over time — in natural Russian. "
                     "NEVER mention \"коллаж\", \"4 кадра\", \"четыре кадра\", \"четыре панели\", \"split_screen\", \"2x2\", or separate photographs/panels. "
-                    "Include the tag 'video' and do NOT output layout tags such as collage, 4panel, four_panel, multiple_views, split_screen, 2x2, storyboard, montage, grid, photo_collage, 4_panels, multi_panel.\n\n"
+                    "Include the tag 'video' and do NOT output layout tags such as collage, 4panel, four_panel, multiple_views, multi_view, four_views, grid_view, split_view, split_screen, contact_sheet, tiles, quad, 2x2, storyboard, montage, grid, photo_collage, 4_panels, multi_panel.\n\n"
                 )
             system_prompt = (
                 f"You are an objective visual cataloging and archiving engine analyzing imageboard media.{context}\n"

@@ -3706,9 +3706,63 @@ async def custom_rate_limit_handler(request: Request, exc: RateLimitExceeded):
 
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, custom_rate_limit_handler)
+def _is_https_request(scope: Scope) -> tuple[bool, bool]:
+    """Return (is_https, has_x_forwarded_proto) for HTTP/WebSocket scopes."""
+    headers = scope.get("headers") or ()
+    has_xfp = False
+    xfp_https = False
+    for key, value in headers:
+        if key.lower() == b"x-forwarded-proto":
+            has_xfp = True
+            proto = value.decode("latin-1").split(",", 1)[0].strip().lower()
+            if proto == "https":
+                xfp_https = True
+            break
+    is_https = scope.get("scheme") == "https" or xfp_https
+    return is_https, has_xfp
+
+
+class ProxyAwareSessionMiddleware(SessionMiddleware):
+    """Align session cookie Secure flag with actual HTTPS / X-Forwarded-Proto."""
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] not in ("http", "websocket"):
+            await super().__call__(scope, receive, send)
+            return
+
+        is_https, has_xfp = _is_https_request(scope)
+        client = scope.get("client")
+        client_host = client[0] if client else ""
+        is_local_direct = (not has_xfp) and client_host in ("127.0.0.1", "::1", "testclient")
+        cookie_prefix = f"{self.session_cookie}=".encode("latin-1")
+
+        async def _send_with_proto_secure(message) -> None:
+            if message["type"] == "http.response.start":
+                raw_headers = list(message.get("headers", ()))
+                updated = False
+                for idx, (k, v) in enumerate(raw_headers):
+                    if k.lower() == b"set-cookie" and v.lstrip().startswith(cookie_prefix):
+                        has_secure = bool(re.search(rb";\s*secure\b", v, re.IGNORECASE))
+                        if is_https and not has_secure:
+                            raw_headers[idx] = (k, v + b"; secure")
+                            updated = True
+                        elif not is_https and is_local_direct and has_secure:
+                            cleaned = re.sub(rb";\s*secure\b", b"", v, flags=re.IGNORECASE)
+                            raw_headers[idx] = (k, cleaned)
+                            updated = True
+                if updated:
+                    message = {**message, "headers": raw_headers}
+            await send(message)
+
+        await super().__call__(scope, receive, _send_with_proto_secure)
+
+
 IS_PRODUCTION = os.getenv("SITE_URL", "").startswith("https")
 app.add_middleware(
-    SessionMiddleware, secret_key=SECRET_KEY, same_site="lax", https_only=IS_PRODUCTION
+    ProxyAwareSessionMiddleware,
+    secret_key=SECRET_KEY,
+    same_site="lax",
+    https_only=IS_PRODUCTION,
 )
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["*"])
 
@@ -7586,6 +7640,12 @@ def _resolve_feed_order(request: Request, order: str | None = None) -> tuple[str
 def _apply_feed_order_cookie(
     response: Response, feed_order: str, should_set: bool
 ) -> Response:
+    vary_existing = response.headers.get("Vary", "")
+    vary_tokens = [t.strip() for t in vary_existing.split(",") if t.strip()]
+    if not any(t.lower() == "cookie" for t in vary_tokens):
+        vary_tokens.append("Cookie")
+        response.headers["Vary"] = ", ".join(vary_tokens)
+    response.headers.setdefault("Cache-Control", "private, no-cache")
     if should_set:
         response.set_cookie(
             key="tg_feed_order",
@@ -7609,9 +7669,17 @@ async def archive_chat_view(
         page = 1
     feed_order, should_set_order = _resolve_feed_order(request, order)
     limit = 50
-    raw_posts = await get_global_chat_posts(page=page, page_size=limit + 1)
-    has_next = len(raw_posts) > limit
-    posts = raw_posts[:limit]
+    raw_posts = await get_global_chat_posts(page=page, page_size=limit)
+    if len(raw_posts) > limit:
+        has_next = True
+        posts = raw_posts[:limit]
+    elif len(raw_posts) == limit:
+        next_page_posts = await get_global_chat_posts(page=page + 1, page_size=limit)
+        has_next = bool(next_page_posts)
+        posts = raw_posts
+    else:
+        has_next = False
+        posts = raw_posts
     posts = _convert_and_enrich_posts(posts)
     if feed_order == "tg":
         posts = list(reversed(posts))

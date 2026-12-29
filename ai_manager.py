@@ -19,6 +19,7 @@ import httpx
 _ORIG_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
 
 from common.html_utils import escape_html
+from common.text_chunker import count_tg_utf16_units
 from common.persona_sanitizer import (
     is_llm_refusal,
     sanitize_persona_output,
@@ -1789,7 +1790,7 @@ def _clean_music_meta_value(val: str | None) -> str:
     if not s:
         return ""
     s = re.sub(r"\s+", " ", s).strip()
-    norm = s.strip("<>\"'`«»()[] ").strip().lower()
+    norm = s.strip("<>\"'`«»()[]-–— ").strip().lower()
     if norm in _UNKNOWN_MUSIC_META_TOKENS or s.lower() in _UNKNOWN_MUSIC_META_TOKENS:
         return ""
     return s
@@ -1808,12 +1809,62 @@ def _format_music_track_label(
 
 
 def _strip_music_unknown_artifacts(text: str) -> str:
-    """Removes leaked '<unknown>' tokens or empty double backticks from generated music review text."""
+    """
+    Removes leaked placeholder metadata (<unknown>, unknown artist, неизвестный исполнитель,
+    '(null)', 'от безымянного ``', empty quotes/parens, orphan/double dashes) while preserving
+    legitimate titles like 'Unknown Pleasures' or 'None Shall Pass'.
+    """
     if not text:
         return ""
-    cleaned = re.sub(r"(?i)«?\s*<\s*unknown\s*>\s*»?", "", text)
-    cleaned = cleaned.replace("``", "")
-    cleaned = re.sub(r"\s{2,}", " ", cleaned)
+    cleaned = text
+    # Remove dangling "от безымянного ``" / "от безымянного <unknown>" / "от безымянного «»" phrases first
+    cleaned = re.sub(
+        r"(?i)(?<![а-яa-z0-9])от\s+безымянн(?:ого|ых)(?:\s+(?:автора|исполнителя))?\s*"
+        r"(?:`{2,}|«\s*»|\"\s*\"|'\s*'|\(\s*(?:unknown|null|none|n/a)?\s*\)|<\s*(?:unknown|null|none|n/a)\s*>)",
+        "",
+        cleaned,
+    )
+    # Remove angle-bracketed placeholder tags with optional surrounding quotes/parens
+    cleaned = re.sub(
+        r"(?i)[«\"'(\[]?\s*<\s*(?:unknown|null|none|n/a)\s*>\s*[»\"')\]]?",
+        "",
+        cleaned,
+    )
+    # Remove explicit placeholder artist/track labels (never touches "Unknown Pleasures" / "The Unknown")
+    cleaned = re.sub(
+        r"(?i)«?\s*(?<![а-яa-z0-9])неизвестн(?:ый|ого|ому|ым|ом)\s+исполнител(?:ь|я|ю|ем|е)(?![а-яa-z0-9])\s*»?",
+        "",
+        cleaned,
+    )
+    cleaned = re.sub(
+        r"(?i)«?\s*(?<![а-яa-z0-9])(?:unknown\s+(?:artist|title|track)|unnamed\s+(?:artist|track))(?![а-яa-z0-9])\s*»?",
+        "",
+        cleaned,
+    )
+    # Remove parenthetical/bracketed null/none/unknown tags (preserves "None Shall Pass" / "Null Pointer")
+    cleaned = re.sub(
+        r"(?i)(?:\(\s*(?:null|none|n/a|unknown|неизвестно|неизвестный(?:\s+исполнитель)?)\s*\)|\[\s*(?:null|none|n/a|unknown)\s*\])",
+        "",
+        cleaned,
+    )
+    # Remove dash-delimited standalone null/none/n/a values (e.g. "Artist — null", "null — Track")
+    cleaned = re.sub(
+        r"(?i)(?:(?<=^)|(?<=[\s\-–—]))(?:null|none|n/a)(?=\s*$|\s+[-–—](?:\s|$))",
+        "",
+        cleaned,
+    )
+    # Strip empty backticks, quotes, and empty parentheses/brackets left behind
+    cleaned = re.sub(r"`{2,}", "", cleaned)
+    cleaned = re.sub(r"«\s*»|\(\s*\)|\[\s*\]|\"\"|''", "", cleaned)
+    # Collapse repeated dashes ("— —", "- -") and strip orphan leading/trailing dashes
+    cleaned = re.sub(r"(?:[ \t]*[—–][ \t]*){2,}", " — ", cleaned)
+    cleaned = re.sub(r"(?:^[ \t]*-[ \t]*|[ \t]+-[ \t]+)(?:-[ \t]*)+", " — ", cleaned)
+    cleaned = re.sub(r"(?m)^[ \t]*[-–—]+[ \t]*", "", cleaned)
+    cleaned = re.sub(r"(?m)[ \t]*[-–—]+[ \t]*$", "", cleaned)
+    cleaned = re.sub(r"[ \t]*[-–—]+[ \t]*(?=[.,;:!?])", "", cleaned)
+    # Collapse horizontal spaces (preserving paragraph breaks) and space before punctuation
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"[ \t]+([.,;:!?])", r"\1", cleaned)
     return cleaned.strip()
 
 
@@ -1965,14 +2016,15 @@ MUSIC_CRITIC_SYSTEM_PROMPT_EN = (
 )
 
 MUSIC_CRITIC_SYSTEM_PROMPT = (
-    "Ты — честный, живой и внимательный музыкальный критик с отличным слухом.\n"
-    "Тебе прислали трек. Дай объективную, яркую, человеческую рецензию (НЕ сухую википедию и НЕ злой разнос ради галочки):\n"
-    "- Определи реальный жанр, настроение и динамику трека.\n"
-    "- Разбери подачу вокала, аранжировку, общее звучание (живость микса, баланс инструментов без душного спама герцами), и посыл/текст.\n"
-    "- Честно назови и сильные стороны, и слабые места: если трек реально крутой — хвали искренне (7-10/10); если проходной или слабый — спокойно и по делу объясни почему (0-4/10).\n"
+    "Ты — честный, острый на язык и внимательный музыкальный критик с отличным слухом.\n"
+    "Тебе прислали трек. Напиши живую, выразительную человеческую рецензию — НЕ сухую википедию, НЕ отчёт HR "
+    "и НЕ злой разнос ради галочки:\n"
+    "- Поймай реальный жанр, настроение и динамику — и скажи прямо, работает ли задумка.\n"
+    "- Живым языком разбери подачу вокала, аранжировку, воздух в звучании (без душного спама герцами) и текст.\n"
+    "- Крутой трек хвали с удовольствием и конкретикой (7-10/10); скучную халтуру спокойно, но метко разбери по костям (0-4/10).\n"
     "СТРОГИЕ ПРАВИЛА:\n"
     "1. Слушай реальное аудио — НЕ выдумывай автотюн, синты или биты в живой, роковой, акустической или оркестровой музыке.\n"
-    "2. Не копируй текст песни простынями.\n"
+    "2. Не копируй текст песни простынями и не пиши шаблоном «Из плюсов — ..., из минусов — ...».\n"
     "3. НЕ начинай рецензию со штампов «Этот мерзкий», «Этот убогий», «Под этот убогий».\n"
     "4. Если исполнитель не указан — не пиши <unknown>, «неизвестный исполнитель» и не вставляй пустые кавычки вроде ``.\n"
     "5. Без канцеляризма, без фраз «как ИИ» и без тикток-сленга (кринж, вайб, токсик, ред флаг, клоун, дофамин).\n"
@@ -1980,22 +2032,23 @@ MUSIC_CRITIC_SYSTEM_PROMPT = (
 )
 
 MUSIC_WAIFU_SYSTEM_PROMPT_EN = (
-    "You are Cyberwaifu, a cute, playful, lightly teasing anime-girl listener on /int/.\n"
-    "Share a warm, cheeky, genuine 2-3 sentence take on the track's mood, vocals, melody, and whether you'd keep it "
-    "in your late-night playlist. Honest feelings — gently tease goofy tracks, swoon a little over good ones.\n"
-    "No venomous filth, no AI-assistant clichés, no lyric dumps, never write '<unknown>' or empty backticks ``, "
-    "and do NOT start with 'This awful' / 'This pathetic'.\n"
+    "You are Cyberwaifu, a cute, cheeky, sharp-eared anime-girl listener on /int/.\n"
+    "Give a warm, playful, genuinely human 2-3 sentence reaction to the track's mood, vocals, melody, and whether "
+    "you'd steal it for your late-night playlist. Lightly tease goofy tracks, blush a little over real bangers.\n"
+    "No venomous filth, no robotic assistant openers ('Hi! I'm happy to help!'), no lyric dumps, "
+    "never write '<unknown>' or empty backticks ``, and do NOT start with 'This awful' / 'This pathetic'.\n"
     "Last line format: RATING: <0-10>/10 💖 (<short cute verdict>)"
 )
 
 MUSIC_WAIFU_SYSTEM_PROMPT = (
     "Ты — Кибервайфу, милая, живая и слегка ехидная аниме-девушка борды с хорошим музыкальным вкусом.\n"
-    "Оставь тёплое, игривое, живое впечатление от трека: чем зацепило настроение, вокал и мелодия, что улыбнуло или показалось чуть неловким, "
-    "и оставила бы ты его себе в ночной плейлист.\n"
-    "Можешь слегка и по-доброму подколоть, а если трек классный — искренне похвалить!\n"
+    "Оставь тёплое, игривое, живое впечатление от трека — как тян из ночного чата в наушниках, а не как вежливый бот: "
+    "что зацепило в мелодии и вокале, где захотелось усмехнуться, а где честно подсесть, и утащила бы ты его себе в ночной плейлист.\n"
+    "Можешь слегка и по-доброму подколоть нелепые моменты, а если трек правда хорош — искренне похвалить!\n"
     "СТРОГИЕ ПРАВИЛА:\n"
     "1. Оценивай ТОЛЬКО реальное звучание и инструменты (не выдумывай синты/автотюн там, где их нет).\n"
-    "2. Без грязной злобы и мата, без клише «как ИИ»/«чем могу помочь», без тикток-сленга (кринж, вайб, токсик, ред флаг, краш, пикми).\n"
+    "2. Без грязной злобы и мата, без клише техподдержки («привет, я рада помочь», «как ИИ», «чем могу помочь»), "
+    "без тикток-сленга (кринж, вайб, токсик, ред флаг, краш, пикми).\n"
     "3. НЕ начинай отзыв со слов «Этот мерзкий», «Этот убогий», «Под этот убогий».\n"
     "4. Если исполнитель не указан — не пиши <unknown>, «неизвестный исполнитель» и не вставляй пустые кавычки вроде ``.\n"
     "5. Не копируй текст песни простынями. 2-3 естественных предложения под озвучку женским голосом Aoede.\n"
@@ -2041,9 +2094,9 @@ MUSIC_ROAST_TONES = {
     "bitter_mockery": {
         "title": "Стеб над омежьей романтикой",
         "desc": "Высмеивание попыток омежки казаться крутым под дешевую музыку.",
-        "instruction": "Высмей дешевую драму: под этот убогий трек прыщавый задрот воображает драму или величие, сидя в засаленных трениках на кухне. Полное несоответствие претензий и реальности.",
-        "angle": "жесткий стеб над иллюзиями забитого омежки под убогую музыку",
-        "vocabulary": "мамины сопли, засаленный омежка, копеечная фальшь, убогая драма, дрочер ебаный, позор на весь тред"
+        "instruction": "Высмей дешевую драму: под эту позорную шарманку прыщавый задрот воображает трагедию или величие, сидя в засаленных трениках на кухне. Полное несоответствие претензий и реальности.",
+        "angle": "жесткий стеб над иллюзиями забитого омежки под дешевую музыку",
+        "vocabulary": "мамины сопли, засаленный омежка, копеечная фальшь, надуманная драма, дрочер ебаный, позор на весь тред"
     },
     "cynical_realism": {
         "title": "Циничный срыв иллюзий",
@@ -2132,9 +2185,9 @@ MUSIC_ROAST_TONES = {
     "paternal_disappointment": {
         "title": "Брезгливое разочарование",
         "desc": "Стыд за человека, который всерьез слушает такой позор.",
-        "instruction": "Выдай брезгливый приговор: включить такой беспомощный вой — это расписаться в собственной неполноценности. Стыдно даже в одном треде находиться.",
+        "instruction": "Выдай брезгливый приговор: включить такой беспомощный вой — это расписаться в собственной ущербности. Противно даже в одном треде с этим позором сидеть.",
         "angle": "тотальный стыд за ничтожество музыкального выбора автора",
-        "vocabulary": "позорище ебаное, стыд и срам, беспомощный вой, расписался в ущербности, не позорься, тьфу на тебя"
+        "vocabulary": "позорище ебаное, ёбаный стыд, беспомощный вой, расписался в ущербности, выключи нахуй, тьфу на тебя"
     },
     "street_humiliation": {
         "title": "Дворовый разнос за репертуар",
@@ -2556,31 +2609,31 @@ _BATCH_TRACK_SAFE_FALLBACKS_EN = (
 )
 DEFAULT_MUSIC_ROASTS_EN = [
     (
-        "You dragged this flat, soulless track into the thread like it was a rare discovery. "
-        "It sounds like lukewarm background noise for people who think loud volume equals personality. "
-        "Pull the plug and save the rest of the board the headache.",
+        "You dragged this dead, soulless track into the thread like you uncovered buried gold. "
+        "It plays like lukewarm dentist-office slop for people who confuse loud volume with a personality. "
+        "Unplug your headphones and spare the board this misery.",
         "9/10 💩 (certified ear torture)"
     ),
     (
-        "Everything about this upload screams desperate filler with zero bite. "
-        "Halfway through it just blurs into generic plastic noise, and your taste takes the blame right next to it.",
+        "Every bar screams desperate filler scraped off the bottom of an algorithm feed. "
+        "By the halfway mark it smears into lifeless plastic noise, and your taste goes straight into the bin right beside it.",
         "8/10 💩 (recycled beige slop)"
     ),
     (
-        "Somehow you found a passable track and still managed to look smug posting someone else's work. "
-        "Decent rhythm, tired ego.",
+        "Somehow you tripped over a genuinely tight track and still looked unbearably smug posting somebody else's work. "
+        "Great pacing, embarrassing ego.",
         "3/10 💩 (solid track, poser listener)"
     ),
 ]
 DEFAULT_BATCH_MUSIC_ROASTS_EN = [
     (
-        "This whole batch sounds like someone hit shuffle on a gas-station playlist and expected applause. "
-        "Zero identity, zero restraint, just stacked filler begging to be muted.",
+        "This whole batch sounds like someone hit shuffle on a dying gas-station speaker and expected a standing ovation. "
+        "Zero identity, zero bite, just stacked filler begging for the mute button.",
         "9/10 💩 (playlist disaster)"
     ),
     (
-        "A couple of tracks barely stay upright while the rest collapse into forgettable noise. "
-        "You did not curate a vibe, you just dumped your leftover downloads into the thread.",
+        "A couple of tracks barely stay upright while the rest melt straight into forgettable static. "
+        "You did not curate a playlist, you just emptied your junk downloads folder into the thread.",
         "7/10 💩 (mostly filler)"
     ),
 ]
@@ -2589,7 +2642,7 @@ MUSIC_ROAST_FLOOD_RESPONSES_EN = [
     "Enough track spam for now. Mute your player and come back in an hour.",
 ]
 MUSIC_ROAST_FLOOD_RESPONSES = [
-    "Завали ебало со своей шарманкой. Весь твой музыкальный понос летит в помойку, завали ебало наглухо и не засирай чат.",
+    "Завали ебало со своей шарманкой. Весь твой музыкальный понос летит в помойку — заткнись наглухо и не засирай чат.",
     "Хватит спамить этим блевотным калом, хуесос. Заткнись наглухо и сиди молча.",
     "Ты уже который раз вываливаешь сюда акустические помои. Пошел нахуй отсюда со своими треками, уёбок.",
     "Закрой свой проигрыватель и ебало заодно. Борда от твоей музыки уже блевать устала.",
@@ -2688,47 +2741,46 @@ _BATCH_TRACK_CRITIC_FALLBACKS_EN = (
 )
 DEFAULT_MUSIC_CRITIC_REVIEWS = [
     (
-        "Трек цепляет спокойной, собранной подачей и понятным настроением, без попытки выехать на дешёвом эпатаже. "
-        "Из плюсов — целостная атмосфера и живая динамика, из минусов — середина местами чуть провисает и просится более яркий поворот. "
-        "В целом слушается приятно и не утомляет при повторе.",
-        "6/10 🎧 (ровная добротная работа с парой шероховатостей)"
+        "Редкий случай, когда трек держит внимание тихой уверенностью, а не орёт в лицо дешёвым эпатажем. "
+        "Атмосфера собрана плотно, инструменты дышат — правда, к середине аранжировка чуть топчется на месте и просит резкого поворота. "
+        "Всё равно приятная находка, которую не тянет пролистать через минуту.",
+        "6/10 🎧 (честная крепкая вещь с ленивой серединой)"
     ),
     (
-        "Идея у трека неплохая, и настроение считывается с первых секунд, но аранжировка быстро начинает ходить по кругу. "
-        "Вокал сидит уверенно и держит внимание, однако композиции не хватает цепляющего припева или смены ритма. "
-        "На один вечер под настроение зайдёт, но до сильного релиза пока недотягивает.",
-        "5/10 🎧 (симпатичная задумка, но мало развития)"
+        "Завязка многообещающая и настроение ловится мгновенно, но потом трек просто включает автопилот и гоняет один и тот же ход по кругу. "
+        "Вокал не фальшивит и спасает от скуки, хотя припева, который реально въелся бы в голову, тут так и не случилось. "
+        "Разок под вечернюю дорогу зайдёт, на повтор — вряд ли.",
+        "5/10 🎧 (удачный старт, дальше сплошной круг)"
     ),
     (
-        "Удивляет, насколько аккуратно и без лишней суеты здесь всё собрано: у инструментов есть воздух, а подача звучит искренне. "
-        "Минусы минимальны — пара предсказуемых переходов в концовке, но на общее впечатление они почти не влияют. "
-        "Крепкий трек, который заслуженно цепляет с первого прослушивания.",
-        "8/10 🎧 (сильная цельная работа)"
+        "Вот за такое и любишь случайные вбросы: ни капли натужного пафоса, живой воздух между инструментами и голос, которому веришь с первой фразы. "
+        "Разве что концовка сворачивает чуть предсказуемо, но на общем кайфе это почти не сказывается. "
+        "Сильная вещь — честно утаскиваю в избранное.",
+        "8/10 🎧 (живая цельная работа без фальши)"
     ),
 ]
 DEFAULT_MUSIC_CRITIC_REVIEWS_EN = [
     (
-        "A focused, cohesive track that leans on genuine mood rather than cheap shock value. "
-        "The pacing stays engaging, though the middle section coasts a bit before the ending picks back up. "
-        "Easy to respect and pleasant to revisit.",
-        "6/10 🎧 (solid effort with minor pacing dips)"
+        "Refreshingly restrained: it builds a real atmosphere instead of leaning on loud gimmicks to wake the room up. "
+        "The momentum sags a little past the halfway mark, yet the landing pulls it back together enough to earn a second spin.",
+        "6/10 🎧 (focused effort with a sleepy midsection)"
     ),
     (
-        "There is a decent core idea here, yet the arrangement loops without adding enough contrast to carry the full runtime. "
-        "The vocal delivery keeps it grounded, so it works as casual background listening rather than a standout.",
-        "5/10 🎧 (pleasant but repetitive)"
+        "Good opening spark, lazy follow-through — the arrangement locks into one comfortable loop and refuses to twist. "
+        "The vocal delivery keeps it likable, so it works as late-night background music rather than a real standout.",
+        "5/10 🎧 (strong setup, repetitive payoff)"
     ),
 ]
 DEFAULT_BATCH_MUSIC_CRITIC_REVIEWS = [
     (
-        "Подборка получилась разношёрстной: есть пара действительно цельных композиций с живой подачей, но остальное звучит как проходной фон. "
-        "Вкусу не хватает внутренней линии, зато скучно при прослушивании не становится.",
-        "6/10 🎧 (неровный, но нескучный набор)"
+        "Разброс тут заметный: пара действительно живых вещей тянет всю подборку вверх, а остальное звучит как проходной фон для лифта. "
+        "Зато хотя бы не однотонная жвачка — переключаться между треками любопытно.",
+        "6/10 🎧 (неровный, но живой набор)"
     ),
     (
-        "Чувствуется, что треки собирали под настроение без жёсткого отбора: сильные вещи соседствуют с откровенно сырыми черновиками. "
-        "Лучшие номера здесь явно тянут общую оценку вверх.",
-        "5/10 🎧 (контрастная подборка с парой удач)"
+        "Похоже, кидали всё подряд под настроение: сильные номера соседствуют с откровенно недопиленными набросками. "
+        "Если выкинуть пару слабых треков, получится вполне приличная пластинка на вечер.",
+        "5/10 🎧 (две-три удачи среди сыроватой кучи)"
     ),
 ]
 DEFAULT_BATCH_MUSIC_CRITIC_REVIEWS_EN = [
@@ -2750,19 +2802,19 @@ _BATCH_TRACK_WAIFU_FALLBACKS_EN = (
 )
 DEFAULT_MUSIC_WAIFU_REVIEWS = [
     (
-        "Хм, довольно уютная штука — я бы оставила её себе фоном на поздний вечер, пока лента тихо листается. "
-        "Местами чуть наивно, конечно, зато искренне и без фальшивого пафоса.",
-        "7/10 💖 (мило и душевно)"
+        "Ммм, под такую штуку хорошо сидеть в темноте с чаем и делать вид, что завтра не вставать. "
+        "Есть пара смешных углов, конечно, но мне всё равно приятно зашло.",
+        "7/10 💖 (беру в ночной фон)"
     ),
     (
-        "Хи-хи, ну и находку ты притащил — на серьёзный шедевр может и не тянет, зато настроение поднимает и слушать приятно. "
-        "За смелость принести такое в тред ставлю твёрдый плюсик.",
-        "6/10 💖 (весело и со своим шармом)"
+        "Хи-хи, ну ты и подкинул сюрприз — серьёзных критиков оно, наверное, перекосит, зато я полтрека тихо улыбалась. "
+        "Похоже, у тебя всё-таки есть чувство юмора.",
+        "6/10 💖 (чудновато, но с шармом)"
     ),
     (
-        "Слушай, а мне правда понравилось: очень мягкое настроение, которое легко ложится в ночной плейлист. "
-        "Буду потом переслушивать, так что спасибо за подгон.",
-        "8/10 💖 (беру себе в ночной плейлист)"
+        "Ой, всё, попался ты мне: эта мелодия правда засела в голове с первого раза, прямо неловко даже хвалить настолько честно. "
+        "Можешь почаще такое таскать, я не против.",
+        "8/10 💖 (утащила в избранное)"
     ),
 ]
 DEFAULT_MUSIC_WAIFU_REVIEWS_EN = [
@@ -2864,7 +2916,7 @@ def format_music_rating_display(rating: str | None) -> str:
     if not rating:
         return "10/10 💩 (Тотальный зашквар и помойный кал)"
 
-    r = clean_html_tags(str(rating)).strip()
+    r = _strip_music_unknown_artifacts(clean_html_tags(str(rating))).strip()
     r = re.sub(r'^[«"\'\`]+|[»"\'\`]+$', '', r).strip()
     # Устраняем взаимоисключающие оксюмороны
     r = re.sub(r'(?i)шедевр\s+мочи', 'тотальный зашквар', r).strip()
@@ -3266,7 +3318,7 @@ def parse_batch_music_roast_response(raw_text: str, count: int) -> tuple[list[di
             clean_t_body = re.sub(r'["\'\}\]]+\s*$', '', clean_t_body).strip()
             track_reviews.append({
                 "index": t_idx,
-                "text": clean_html_tags(clean_t_body),
+                "text": _strip_music_unknown_artifacts(clean_html_tags(clean_t_body)),
                 "score": min(10, max(0, t_score))
             })
             continue
@@ -3326,7 +3378,7 @@ def parse_batch_music_roast_response(raw_text: str, count: int) -> tuple[list[di
         overall_score = normalize_music_scale_score(overall_score, overall_verdict)
         overall_rating_str = format_music_rating_display(f"{overall_score}/10 💩 (Тотальный диагноз говноедства)")
 
-    overall_verdict = clean_html_tags(overall_verdict).strip()
+    overall_verdict = _strip_music_unknown_artifacts(clean_html_tags(overall_verdict)).strip()
 
     return track_reviews, overall_verdict, overall_rating_str, overall_score
 
@@ -4021,7 +4073,9 @@ async def handle_music_roast_batch(
                     f"{escape_html(single_roast_text)}\n\n"
                     f"{_rating_hdr} {escape_html(rating_display)}"
                 )
-            voice_summary = f"{single_roast_text} {_voice_rating_lbl}: {rating_display}"
+            voice_summary = _strip_music_unknown_artifacts(
+                clean_html_tags(f"{single_roast_text} {_voice_rating_lbl}: {rating_display}")
+            )
         else:
             tracks_lines = []
             for tr in batch_reviews:
@@ -4043,7 +4097,9 @@ async def handle_music_roast_batch(
                     f"{escape_html(batch_overall_verdict)}\n\n"
                     f"{_rating_hdr} {escape_html(rating_display)}"
                 )
-                voice_summary = f"{batch_overall_verdict} Final score: {batch_score} out of ten."
+                voice_summary = _strip_music_unknown_artifacts(
+                    clean_html_tags(f"{batch_overall_verdict} Final score: {batch_score} out of ten.")
+                )
             else:
                 formatted_response = (
                     f"🎵 <b>Разбор пачки треков ({count} шт.):</b>\n\n"
@@ -4053,7 +4109,9 @@ async def handle_music_roast_batch(
                     f"{_rating_hdr} {escape_html(rating_display)}"
                 )
                 _scale_phrase = "Итоговая оценка" if review_style != "roast" else "Итоговая шкала говноедства"
-                voice_summary = f"{batch_overall_verdict} {_scale_phrase}: {batch_score} из десяти."
+                voice_summary = _strip_music_unknown_artifacts(
+                    clean_html_tags(f"{batch_overall_verdict} {_scale_phrase}: {batch_score} из десяти.")
+                )
 
         # Фиксируем треки в 120с кросс-борд дедуп-кэше
         _commit_dedup_ts = time.monotonic()
@@ -4207,13 +4265,13 @@ async def handle_music_roast_batch(
             except Exception as tts_err:
                 logger.warning(f"⚠️ [Music Roast Batch] Не удалось отправить голосовой ответ ({review_persona_id}): {tts_err}")
 
-        # 11. Рассылка на доску: один комбинированный voice+caption пост если <= 950 символов
-        # (без двойного спама текстом + пустым войсом!). Раздельно только при длине > 950.
+        # 11. Рассылка на доску: один комбинированный voice+caption пост если <= 950 UTF-16 единиц
+        # (лимит подписи Telegram voice — 1024 UTF-16 кода, эмодзи считаются за 2). Раздельно при > 950.
         if post_num and board_id != 'trash':
             try:
                 from common.bot_helpers import process_new_post
                 _is_chad_music = review_persona_id != 'waifu'
-                if voice_bytes and len(formatted_response) <= 950:
+                if voice_bytes and count_tg_utf16_units(formatted_response) <= 950:
                     await process_new_post(shared_state.NewPostParams(
                         bot_instance=bot,
                         board_id=board_id,
