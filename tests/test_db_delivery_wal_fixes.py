@@ -314,3 +314,109 @@ async def test_message_delivery_task_updates_deferred_upsert_when_content_change
         board_data.pop(board_id, None)
         weekly_active_users.pop(board_id, None)
         current_deliveries.pop(board_id, None)
+
+
+@pytest.mark.asyncio
+async def test_run_wal_checkpoint_never_interrupts_shared_conn_on_timeout():
+    """Shared _db_connection must never receive sqlite3.interrupt() from a checkpoint timeout."""
+    orig_conn = db_pool_mod._db_connection
+    orig_db_name = db_pool_mod.DB_NAME
+    mock_conn = MagicMock()
+    raw_conn = MagicMock()
+    raw_conn.interrupt = MagicMock()
+    mock_conn._conn = raw_conn
+
+    class _HangCtx:
+        async def __aenter__(self):
+            await asyncio.sleep(5.0)
+            return MagicMock()
+
+        async def __aexit__(self, *args):
+            pass
+
+    mock_conn.execute = MagicMock(return_value=_HangCtx())
+    try:
+        db_pool_mod._db_connection = mock_conn
+        db_pool_mod.DB_NAME = ":memory:"
+        ok, row = await db_pool_mod.run_wal_checkpoint(mock_conn, mode="PASSIVE", timeout=0.05, skip_if_busy=True)
+        assert ok is False
+        assert row is None
+        raw_conn.interrupt.assert_not_called()
+        assert not db_pool_mod._get_wal_checkpoint_lock().locked()
+    finally:
+        db_pool_mod._db_connection = orig_conn
+        db_pool_mod.DB_NAME = orig_db_name
+
+
+@pytest.mark.asyncio
+async def test_private_wal_checkpoint_leaves_open_cursor_healthy(tmp_path):
+    """File-backed shared connection runs WAL checkpoint on an isolated conn without poisoning open cursors."""
+    db_file = str(tmp_path / "priv_ckpt.db")
+    orig_conn = db_pool_mod._db_connection
+    orig_db_name = db_pool_mod.DB_NAME
+    try:
+        db_pool_mod.DB_NAME = db_file
+        db_pool_mod._db_connection = None
+        conn = await db_pool_mod.get_pool()
+        await conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT);")
+        await conn.executemany("INSERT INTO items (val) VALUES (?)", [(f"v{i}",) for i in range(10)])
+
+        # Keep an open unfinalized cursor on the shared connection
+        cur = await conn.execute("SELECT id, val FROM items")
+        first = await cur.fetchone()
+        assert first is not None
+        try:
+            ok, row = await db_pool_mod.run_wal_checkpoint(conn, mode="PASSIVE", timeout=2.0, skip_if_busy=True)
+            assert ok is True
+            assert row is not None
+            # Shared connection remains completely healthy
+            cur2 = await conn.execute("SELECT COUNT(*) FROM items")
+            assert (await cur2.fetchone())[0] == 10
+            await cur2.close()
+        finally:
+            await cur.close()
+    finally:
+        if db_pool_mod._db_connection is not None:
+            await db_pool_mod.close_pool()
+        db_pool_mod._db_connection = orig_conn
+        db_pool_mod.DB_NAME = orig_db_name
+
+
+@pytest.mark.asyncio
+async def test_sticky_interrupted_shared_conn_auto_recycles_on_db_transaction(tmp_path):
+    """Reproduces open cursor + raw_conn.interrupt() sticky wedge and verifies db_transaction self-heals."""
+    db_file = str(tmp_path / "recycle_intr.db")
+    orig_conn = db_pool_mod._db_connection
+    orig_db_name = db_pool_mod.DB_NAME
+    try:
+        db_pool_mod.DB_NAME = db_file
+        db_pool_mod._db_connection = None
+        old_conn = await db_pool_mod.get_pool()
+        await old_conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);")
+        await old_conn.executemany("INSERT INTO t (v) VALUES (?)", [(f"r{i}",) for i in range(5)])
+
+        # Reproduce sticky SQLite OperationalError: interrupted via unclosed cursor
+        abandoned_cur = await old_conn.execute("SELECT v FROM t")
+        await abandoned_cur.fetchone()
+        old_conn._conn.interrupt()
+
+        with pytest.raises(Exception, match="interrupted"):
+            await old_conn.execute("ROLLBACK")
+
+        # db_transaction detects interrupted during reset_orphaned_transaction and recycles the connection
+        async with db_pool_mod.db_transaction() as healed_conn:
+            assert healed_conn is not old_conn
+            await healed_conn.execute("INSERT INTO t (v) VALUES ('recovered')")
+
+        verify_conn = await db_pool_mod.get_pool()
+        assert verify_conn is not old_conn
+        async with verify_conn.execute("SELECT COUNT(*) FROM t") as c:
+            assert (await c.fetchone())[0] == 6
+        with pytest.raises(ValueError, match="Connection closed"):
+            await abandoned_cur.close()
+        del abandoned_cur
+    finally:
+        if db_pool_mod._db_connection is not None:
+            await db_pool_mod.close_pool()
+        db_pool_mod._db_connection = orig_conn
+        db_pool_mod.DB_NAME = orig_db_name

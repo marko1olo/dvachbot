@@ -2668,7 +2668,7 @@ async def create_post(
 
                 except sqlite3.OperationalError as e:
                     err_str = str(e).lower()
-                    if ("locked" in err_str or "busy" in err_str or "cannot start a transaction" in err_str) and attempt < 9:
+                    if ("locked" in err_str or "busy" in err_str or "cannot start a transaction" in err_str or "interrupted" in err_str) and attempt < 9:
                         wait_time = min(0.15 * (2 ** attempt), 2.5)
                         logging.getLogger("database").warning(
                             f"⚠️ [CREATE_POST_DB_BUSY] Attempt {attempt + 1}/10 for board={board_id} author={author_id}: {e}. Retrying in {wait_time:.2f}s..."

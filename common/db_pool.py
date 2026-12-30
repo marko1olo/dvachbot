@@ -470,6 +470,39 @@ def _is_sqlite_lock_error(exc: BaseException) -> bool:
     return ("locked" in err_l) or ("busy" in err_l)
 
 
+def _is_sqlite_interrupted_error(exc: BaseException) -> bool:
+    return "interrupted" in str(exc).lower()
+
+
+async def recycle_interrupted_connection(broken_conn=None) -> bool:
+    """Closes and clears the shared singleton connection when stuck in SQLite interrupted state."""
+    global _db_connection
+    async with _reconnect_lock:
+        current = _db_connection
+        if current is None:
+            return False
+        if broken_conn is not None and current is not broken_conn:
+            return False
+        logger.critical(
+            "🚨 [DB_POOL] Detected sticky SQLite 'interrupted' state on shared connection; "
+            "closing and recycling DB connection."
+        )
+        _db_connection = None
+        try:
+            await asyncio.wait_for(current.close(), timeout=3.0)
+        except Exception as close_err:
+            logger.warning("[DB_POOL] Error closing interrupted connection: %s", close_err)
+        try:
+            is_alive_fn = getattr(current, "is_alive", None)
+            if callable(is_alive_fn) and not asyncio.iscoroutinefunction(is_alive_fn):
+                alive = is_alive_fn()
+                if alive and not asyncio.iscoroutine(alive):
+                    await asyncio.wait_for(asyncio.to_thread(current.join, 1.5), timeout=2.0)
+        except Exception:
+            pass
+        return True
+
+
 def _get_wal_size_mb(db_path: str | None = None) -> float:
     path = str(db_path or DB_NAME or "")
     if not path:
@@ -506,6 +539,26 @@ def _interrupt_sqlite_connection(conn) -> None:
             pass
 
 
+def _run_private_wal_checkpoint(db_path: str, mode: str, busy_ms: int, holder: dict) -> tuple[bool, object]:
+    """Executes PRAGMA wal_checkpoint on an isolated connection so shared cursors are never interrupted."""
+    priv_conn = sqlite3.connect(db_path, timeout=max(0.1, busy_ms / 1000.0), isolation_level=None)
+    holder["conn"] = priv_conn
+    try:
+        priv_conn.execute(f"PRAGMA busy_timeout = {int(max(100, busy_ms))};")
+        cur = priv_conn.execute(f"PRAGMA wal_checkpoint({mode});")
+        try:
+            row = cur.fetchone()
+        finally:
+            cur.close()
+        return True, row
+    finally:
+        holder["conn"] = None
+        try:
+            priv_conn.close()
+        except Exception:
+            pass
+
+
 async def run_wal_checkpoint(
     db=None,
     mode: str = "PASSIVE",
@@ -516,7 +569,10 @@ async def run_wal_checkpoint(
 ) -> tuple[bool, object]:
     """
     Сериализованный запуск PRAGMA wal_checkpoint(<mode>) с финализацией курсора,
-    защитой от наложения чекпоинтов, backoff при locked/busy и interrupt() при таймауте.
+    защитой от наложения чекпоинтов и backoff при locked/busy.
+    Для общего singleton-соединения _db_connection на файловой БД использует изолированное
+    короткоживущее соединение, чтобы таймаут никогда не вызывал sqlite3.interrupt() на
+    рабочем соединении бота (открытые курсоры иначе навсегда залипают в OperationalError: interrupted).
     Возвращает (completed_without_error, row_or_none).
     """
     safe_mode = str(mode or "PASSIVE").upper()
@@ -536,9 +592,23 @@ async def run_wal_checkpoint(
     if conn is None:
         return True, None
 
+    is_shared_conn = conn is _db_connection
+    is_real_sqlite = isinstance(getattr(conn, "_conn", None), sqlite3.Connection)
+    db_path = str(DB_NAME or "")
+    use_private_conn = (
+        is_shared_conn
+        and is_real_sqlite
+        and bool(db_path)
+        and db_path != ":memory:"
+        and not db_path.startswith("file::memory:")
+        and os.path.exists(db_path)
+    )
+
     deadline = time.monotonic() + max(0.05, float(timeout))
     attempts = max(1, int(max_retries))
     acquired_ckpt = False
+    acquired_db_lock = False
+    priv_holder: dict = {"conn": None}
     try:
         if skip_if_busy:
             if ckpt_lock.locked():
@@ -556,17 +626,32 @@ async def run_wal_checkpoint(
             if remaining <= 0.01:
                 raise asyncio.TimeoutError()
 
-            async def _do_exec():
-                async with db_lock:
-                    async with conn.execute(f"PRAGMA wal_checkpoint({safe_mode});") as cursor:
-                        return await cursor.fetchone()
-
             try:
+                if use_private_conn:
+                    busy_ms = int(min(1000, max(100, remaining * 500)))
+                    ok, row = await asyncio.wait_for(
+                        asyncio.to_thread(_run_private_wal_checkpoint, db_path, safe_mode, busy_ms, priv_holder),
+                        timeout=remaining,
+                    )
+                    return ok, row
+
+                acquired_db_lock = False
+
+                async def _do_exec():
+                    nonlocal acquired_db_lock
+                    async with db_lock:
+                        acquired_db_lock = True
+                        async with conn.execute(f"PRAGMA wal_checkpoint({safe_mode});") as cursor:
+                            return await cursor.fetchone()
+
                 row = await asyncio.wait_for(_do_exec(), timeout=remaining)
                 return True, row
             except (asyncio.TimeoutError, TimeoutError):
                 raise
             except Exception as e:
+                if _is_sqlite_interrupted_error(e) and is_shared_conn and not use_private_conn:
+                    await recycle_interrupted_connection(conn)
+                    return False, None
                 if _is_sqlite_lock_error(e):
                     last_lock_err = e
                     logger.debug(
@@ -590,12 +675,15 @@ async def run_wal_checkpoint(
             logger.debug("[DB] WAL Checkpoint (%s) exhausted retries on lock: %s", safe_mode, last_lock_err)
         return False, None
     except (asyncio.TimeoutError, TimeoutError):
-        if acquired_ckpt:
+        priv_conn = priv_holder.get("conn")
+        if priv_conn is not None:
+            try:
+                priv_conn.interrupt()
+            except Exception:
+                pass
+        elif acquired_ckpt and acquired_db_lock and not is_shared_conn:
             _interrupt_sqlite_connection(conn)
-        if safe_mode == "PASSIVE" or skip_if_busy:
-            logger.debug("[DB] WAL Checkpoint (%s) timed out after %.1fs", safe_mode, timeout)
-        else:
-            logger.warning(f"[DB] WAL Checkpoint ({safe_mode}) timed out after {timeout:.1f}s")
+        logger.warning("[DB] WAL Checkpoint (%s) timed out after %.1fs (private=%s)", safe_mode, timeout, use_private_conn)
         return False, None
     except Exception as e:
         if _is_sqlite_lock_error(e):
@@ -635,10 +723,29 @@ async def close_pool():
             conn = _db_connection
             try:
                 try:
-                    await asyncio.wait_for(conn.execute("PRAGMA wal_checkpoint(TRUNCATE);"), timeout=5.0)
-                    print("[DB] WAL checkpoint (TRUNCATE) completed successfully before close.")
+                    db_path = str(DB_NAME or "")
+                    is_real_sqlite = isinstance(getattr(conn, "_conn", None), sqlite3.Connection)
+                    if is_real_sqlite and db_path and db_path != ":memory:" and not db_path.startswith("file::memory:") and os.path.exists(db_path):
+                        priv_holder: dict = {"conn": None}
+                        try:
+                            await asyncio.wait_for(
+                                asyncio.to_thread(_run_private_wal_checkpoint, db_path, "TRUNCATE", 1000, priv_holder),
+                                timeout=3.0,
+                            )
+                            print("[DB] WAL checkpoint (TRUNCATE) completed successfully before close.")
+                        except (asyncio.TimeoutError, TimeoutError):
+                            p = priv_holder.get("conn")
+                            if p is not None:
+                                try:
+                                    p.interrupt()
+                                except Exception:
+                                    pass
+                            print("[DB] WAL checkpoint on close timed out after 3.0s, proceeding to close.")
+                    else:
+                        await asyncio.wait_for(conn.execute("PRAGMA wal_checkpoint(TRUNCATE);"), timeout=3.0)
+                        print("[DB] WAL checkpoint (TRUNCATE) completed successfully before close.")
                 except (asyncio.TimeoutError, TimeoutError):
-                    print("[DB] WAL checkpoint on close timed out after 5.0s, proceeding to close.")
+                    print("[DB] WAL checkpoint on close timed out after 3.0s, proceeding to close.")
                 except Exception as ckpt_e:
                     print(f"[DB] WAL checkpoint on close error: {ckpt_e}")
                 await conn.close()
@@ -718,7 +825,11 @@ async def reset_orphaned_transaction(db=None) -> bool:
         return True
     except Exception as e:
         err_msg = str(e).lower()
-        if "no transaction is active" not in err_msg and "cannot rollback" not in err_msg:
+        if "interrupted" in err_msg:
+            logger.error(f"❌ [DB_POOL] Ошибка сброса зависшей транзакции: {e}")
+            if conn is _db_connection:
+                await recycle_interrupted_connection(conn)
+        elif "no transaction is active" not in err_msg and "cannot rollback" not in err_msg:
             logger.error(f"❌ [DB_POOL] Ошибка сброса зависшей транзакции: {e}")
     return False
 
@@ -769,8 +880,11 @@ class db_transaction:
             depth = _task_tx_depth.get()
             if depth == 0:
                 self._is_nested = False
+                was_shared = (self.db is _db_connection)
                 # Проверяем наличие осиротевшей транзакции от предыдущего отмененного таска
                 await reset_orphaned_transaction(self.db)
+                if was_shared and self.db is not _db_connection:
+                    self.db = await get_pool()
             else:
                 self._is_nested = True
 
@@ -809,6 +923,11 @@ class db_transaction:
                         self._tx_started = True
                         break
 
+                    if _is_sqlite_interrupted_error(e) and attempt < self.max_retries - 1 and not self._is_nested:
+                        if self.db is _db_connection:
+                            await recycle_interrupted_connection(self.db)
+                            self.db = await get_pool()
+                            continue
                     if ("locked" in err_str or "busy" in err_str) and attempt < self.max_retries - 1:
                         if self._lock_acquired:
                             db_lock.release()
@@ -973,6 +1092,10 @@ async def execute_with_retry(func_or_coro, *args, max_retries: int = 5, base_del
             return await func_or_coro
         except Exception as e:
             err_str = str(e).lower()
+            if "interrupted" in err_str and attempt < max_retries - 1:
+                await recycle_interrupted_connection()
+                await db_sleep(base_delay * (2 ** attempt))
+                continue
             if ("locked" in err_str or "busy" in err_str) and attempt < max_retries - 1:
                 delay = base_delay * (2 ** attempt)
                 await db_sleep(delay)
@@ -1193,7 +1316,7 @@ async def sqlite_wal_checkpoint_task(
                 effective_timeout = checkpoint_timeout
             else:
                 mode = "PASSIVE"
-                effective_timeout = min(checkpoint_timeout, 2.5)
+                effective_timeout = max(checkpoint_timeout, 5.0)
                 last_large_ckpt_at = now_mono
                 last_large_wal_mb = wal_mb
 
