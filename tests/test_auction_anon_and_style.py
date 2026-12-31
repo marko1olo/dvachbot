@@ -386,3 +386,71 @@ def test_daily_airdrop_templates_have_no_rub_or_vanity_sales():
     for txt in all_texts:
         assert not FORBIDDEN_CURRENCY_RE.search(txt), f"Currency leak: {txt!r}"
         assert not FORBIDDEN_VANITY_RE.search(txt), f"Vanity leak: {txt!r}"
+
+
+@pytest.mark.asyncio
+async def test_cmd_chad_hit_no_voucher_hides_internal_key(isolated_test_db):
+    db = isolated_test_db
+    caller_id = 778001
+    target_id = 778002
+    await db.execute(
+        "INSERT INTO Users (user_id, board_id, balance, active_items) VALUES (?, 'b', 0, '{}')",
+        (caller_id,),
+    )
+    await db.execute(
+        "INSERT INTO Users (user_id, board_id, balance, active_items) VALUES (?, 'b', 0, '{}')",
+        (target_id,),
+    )
+    await db.execute(
+        "INSERT INTO Posts (post_num, board_id, author_id, content, timestamp) VALUES (7781, 'b', ?, '{\"text\":\"x\"}', ?)",
+        (target_id, time.time()),
+    )
+    await db.execute(
+        "INSERT INTO PostCopies (post_num, recipient_id, message_id) VALUES (7781, ?, 801)",
+        (caller_id,),
+    )
+    await db.commit()
+
+    msg = MagicMock()
+    msg.board_id = "b"
+    msg.from_user.id = caller_id
+    msg.text = "/chad_hit"
+    msg.reply_to_message = MagicMock()
+    msg.reply_to_message.message_id = 801
+    msg.reply_to_message.text = "x"
+    msg.reply_to_message.from_user = None
+    msg.reply = AsyncMock()
+
+    with (
+        patch("auction_engine.get_pool", AsyncMock(return_value=db)),
+        patch("common.database.is_shadow_muted", AsyncMock(return_value=False)),
+        patch("common.bot_helpers.check_user_is_muted", AsyncMock(return_value=False)),
+        patch("ai_manager.check_user_has_cyberchad_amulet", AsyncMock(return_value=False)),
+    ):
+        await auction_engine.cmd_chad_hit(msg, board_id="b")
+
+    reply_text = msg.reply.call_args[0][0]
+    assert "cyberchad_hit_vouchers" not in reply_text
+    assert "«Разъёб от Киберчеда»" in reply_text
+
+
+def test_auction_user_strings_do_not_leak_internal_db_keys():
+    assert "extinguisher_obep" not in auction_engine.LOT_TYPE_DEFAULT_DESCRIPTIONS["extinguisher_pack"]
+    dm_bundle = auction_engine.format_auction_winner_dm({
+        "auction_id": 15,
+        "lot_type": "lootbox_bundle",
+        "title": "Мешок",
+        "winning_bid": 20000,
+    })
+    assert "lootbox_gold" not in dm_bundle
+    assert "lootbox_trash" not in dm_bundle
+
+    dm_conv = auction_engine.format_auction_winner_dm({
+        "auction_id": 16,
+        "lot_type": "custom_role",
+        "effective_lot_type": "cyberchad_hit",
+        "reward_converted_from": "custom_role",
+        "title": "Legacy",
+        "winning_bid": 25000,
+    })
+    assert "custom_role" not in dm_conv

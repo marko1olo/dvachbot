@@ -12892,11 +12892,11 @@ async def _resolve_target_user_id(db, target_str: str) -> int | None:
 
 
 
-@dp.message(F.text.regexp(r"^/(?:pay|give|tip|перевод|скинуть|донат|задонатить|перевести|поделиться|пей)(\d+(?:[.,]\d+)?(?:k|к|kk|кк|m|м|b|б)?|all|всё|все)(?:@\w+)?(?:\s+.*)?$", flags=re.IGNORECASE))
+@dp.message(F.text.regexp(r"^/(?:pay|give|tip|перевод|скинуть|донат|задонатить|перевести|поделиться|пей)(половина|половину|пол|half|50%|\d+(?:[.,]\d+)?(?:k|к|kk|кк|m|м|b|б)?|all|всё|все)(?:@\w+)?(?:\s+.*)?$", flags=re.IGNORECASE))
 async def cmd_pay_shorthand(message: types.Message, board_id: str | None = None, stream: str = 'ru'):
     if not message.text:
         return
-    m = re.match(r"^/(?:pay|give|tip|перевод|скинуть|донат|задонатить|перевести|поделиться|пей)(\d+(?:[.,]\d+)?(?:k|к|kk|кк|m|м|b|б)?|all|всё|все)(?:@\w+)?(?:\s+(.*))?$", message.text.strip(), re.IGNORECASE)
+    m = re.match(r"^/(?:pay|give|tip|перевод|скинуть|донат|задонатить|перевести|поделиться|пей)(половина|половину|пол|half|50%|\d+(?:[.,]\d+)?(?:k|к|kk|кк|m|м|b|б)?|all|всё|все)(?:@\w+)?(?:\s+(.*))?$", message.text.strip(), re.IGNORECASE)
     if not m:
         return
     amt = m.group(1)
@@ -13125,7 +13125,7 @@ async def cmd_pay(message: types.Message, board_id: str | None, stream: str = 'r
         elif err_reason == "fractional_less_than_one":
             await message.reply(
                 "🪙 <b>Дробные копейки не принимаются!</b>\n"
-                "Минимальная сумма перевода — <b>1 ₪</b> (дробные шекели меньше единицы переводить нельзя).",
+                "Минимальная сумма перевода — <b>10 ₪</b> (дробные шекели меньше единицы переводить нельзя).",
                 parse_mode="HTML"
             )
         elif err_reason == "negative_or_zero":
@@ -14311,14 +14311,14 @@ async def cb_start_withdrawal(callback: types.CallbackQuery, state: FSMContext, 
         balance = row[0] if row and row[0] is not None else 0
 
     if balance < 80:
-        await callback.answer(f"❌ Минимальная сумма вывода: 80 RUB (У вас: {int(balance)})", show_alert=True)
+        await callback.answer(f"❌ Минимальная сумма вывода: 80 ₪ (У вас: {int(balance)} ₪)", show_alert=True)
         return
 
     # Клавиатура методов (остается без изменений)
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🟢 Sberbank", callback_data="wd_method_sber"), InlineKeyboardButton(text="🟡 Tinkoff", callback_data="wd_method_tinkoff")],[InlineKeyboardButton(text="💠 СБП (По номеру)", callback_data="wd_method_sbp"), InlineKeyboardButton(text="🔵 ВТБ", callback_data="wd_method_vtb")],[InlineKeyboardButton(text="💵 USDT (TRC20)", callback_data="wd_method_usdt"), InlineKeyboardButton(text="🟠 Bitcoin (BTC)", callback_data="wd_method_btc")],[InlineKeyboardButton(text="🔷 Ethereum (ETH)", callback_data="wd_method_eth"), InlineKeyboardButton(text="🟣 Solana (SOL)", callback_data="wd_method_sol")],[InlineKeyboardButton(text="🔍 Monero (XMR)", callback_data="wd_method_xmr")],[InlineKeyboardButton(text="🔙 Назад", callback_data="menu_main")]
     ])
 
-    wd_text = f"💸 <b>Вывод средств</b>\nДоступно: {int(balance)} RUB\n\n👇 Выберите метод вывода:"
+    wd_text = f"💸 <b>Вывод средств</b>\nДоступно: {int(balance)} ₪\n\n👇 Выберите метод вывода:"
     await _render_shop_subview(callback, wd_text, kb, category="wallet")
     await state.set_state(WithdrawalStates.choosing_method)
 
@@ -14331,6 +14331,7 @@ async def cb_select_method(callback: types.CallbackQuery, state: FSMContext):
         return
     method = parts[2] # sber, usdt, etc.
     await state.update_data(wd_method=method)
+    await state.set_state(WithdrawalStates.entering_data)
 
     method_names = {
         'sber': 'номер карты Сбербанк и Имя получателя',
@@ -14346,8 +14347,23 @@ async def cb_select_method(callback: types.CallbackQuery, state: FSMContext):
 
     req_name = method_names.get(method, 'реквизиты')
 
-    req_text = f"✍️ Введите <b>{req_name}</b> для вывода:"
-    await _render_shop_subview(callback, req_text, None, category="wallet")
+    kb_cancel = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="❌ Отмена", callback_data="wd_cancel")]
+    ])
+    req_text = f"✍️ Введите <b>{req_name}</b> для вывода:\n\n<i>Для отмены нажми кнопку ниже или отправь /cancel.</i>"
+    await _render_shop_subview(callback, req_text, kb_cancel, category="wallet")
+    await safe_callback_answer(callback)
+
+
+@dp.callback_query(F.data == "wd_cancel")
+async def cb_withdrawal_cancel(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💳 Кошелёк", callback_data="prof_wallet")],
+        [InlineKeyboardButton(text="🔙 Главное меню", callback_data="menu_main")],
+    ])
+    await _render_shop_subview(callback, "❌ Вывод средств отменён. Введённые данные не сохранены.", kb, category="wallet")
+    await safe_callback_answer(callback, "Отменено")
 
 
 @dp.callback_query(F.data.startswith("wd_method_"))
@@ -14358,13 +14374,13 @@ async def cb_select_method_expired(callback: types.CallbackQuery):
 
 def _get_tgach_rates_content():
     res = ["📈 <b>ПРАЙС-ЛИСТ И КУРСЫ TGACH PAY / EXCHANGE</b>\n"]
-    res.append("💰 <b>Доходы:</b> Реферал <code>+1488₪</code> | Тред <code>+150₪</code> | Смена <code>+15–160₪</code> | Daily <code>+75–145₪</code> | Реакция <code>+8.5₪</code>\n")
+    res.append("💰 <b>Доходы:</b> Реферал <code>+1488₪</code> | Тред <code>+150₪</code> | Смена <code>+15–160₪</code> | Daily <code>+100–2,000 ₪</code> (x2 в НГ-ивент) | Реакции <code>+150..850 ₪</code> / <code>-75..-320 ₪</code>\n")
     res.append("🛒 <b>Магазин:</b> Говно/Аминазин <code>100₪</code> | Заточка/VIP <code>400₪</code> | Мут-Ган/Щит <code>600–800₪</code> | Фольга/Понос <code>800₪</code> | Дворник/Шиза <code>1000₪</code> | Пасскод <code>1488₪</code> | Пативэн <code>2000₪</code>\n")
     res.append("💎 <b>Курс крипты (за 100 ₪):</b>")
     for code, rate in list(FAKE_CRYPTO_RATES.items())[:4]:
         crypto_val = 100 / rate
         res.append(f"• <b>{code.upper()}</b>: <code>{crypto_val:.6f}</code>")
-    res.append("\n<i>* 1 Шекель (₪) = 1 RUB. Синхронизировано с Привозом и Binance.</i>")
+    res.append("\n<i>* Валюта борды — шекель (₪). Синхронизировано с Привозом и Binance.</i>")
 
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [
@@ -14508,7 +14524,7 @@ async def process_withdrawal_data(message: types.Message, state: FSMContext, boa
         amount = row[0] if row and row[0] is not None else 0
 
     if amount < 80:
-        await message.answer(f"❌ Минимальный вывод: <b>80 RUB</b>\nТвой баланс: {int(amount)} RUB", parse_mode="HTML")
+        await message.answer(f"❌ Минимальный вывод: <b>80 ₪</b>\nТвой баланс: {int(amount)} ₪", parse_mode="HTML")
         await state.clear()
         return
 
@@ -15633,8 +15649,24 @@ async def cmd_drop(message: types.Message, board_id: str | None, stream: str = '
 
     # Check if amount was passed directly in command arguments
     parts = (message.text or message.caption or "").split()
-    if len(parts) > 1 and parts[1].isascii() and parts[1].isdecimal():
-        amount = int(parts[1])
+    if len(parts) > 1:
+        raw_amt = parts[1].strip()
+        amount, err_reason = _parse_pay_amount(raw_amt, balance)
+        if amount is None:
+            if err_reason == "too_large":
+                await message.reply(drop_engine.get_max_drop_rejection_message(10_000_001), parse_mode="HTML")
+            elif err_reason in ("empty_balance", "cant_afford_fee"):
+                await message.reply(
+                    f"💸 <b>Недостаточно шекелей для дропа!</b>\nТвой баланс: <code>{int(balance):,} ₪</code>",
+                    parse_mode="HTML",
+                )
+            else:
+                await message.reply(
+                    "❌ <b>Укажи корректную сумму дропа!</b>\n"
+                    "Примеры: <code>/drop 500</code>, <code>/drop 5k</code>, <code>/drop 2к</code>, <code>/drop 500₪</code>",
+                    parse_mode="HTML",
+                )
+            return
         if amount < drop_engine.MIN_DROP_AMOUNT:
             await message.reply(drop_engine.get_min_drop_rejection_message(amount), parse_mode="HTML")
             return
@@ -17028,7 +17060,7 @@ async def _run_russian_roulette_shot(bot, chat_id: int, user_id: int, board_id: 
 
 
 
-@dp.callback_query(F.data.startswith("cas:"))
+@dp.callback_query(F.data.startswith("cas:") & (F.data != "cas:menu:ttt"))
 async def cb_casino_handler(callback: types.CallbackQuery, board_id: str | None = None):
     from common.bot_helpers import safe_callback_answer
     try:
@@ -24683,7 +24715,7 @@ async def _handle_quick_menu_anime(
 
 
 
-@dp.callback_query(F.data.startswith("menu_"))
+@dp.callback_query(F.data.startswith("menu_") & (F.data != "menu_votemute"))
 async def handle_quick_menu_click(callback: types.CallbackQuery, state: FSMContext, board_id: str | None, stream: str = 'ru'):
     await state.clear()
     board_id = board_id or 'b'
@@ -29748,13 +29780,26 @@ async def cb_loli_explain(callback: types.CallbackQuery, board_id: str | None):
 # --- ДОПРОС В ОТДЕЛЕ К ---
 USER_DOPROS_COOLDOWN: dict[int, float] = {}
 DOPROS_COOLDOWN_SEC: float = 1800.0
+DOPROS_TTL_SEC: float = 1800.0
 ACTIVE_DOPROS: dict[str, dict] = {}
+
+
+def _prune_active_dopros(now: float | None = None) -> None:
+    ts = time.time() if now is None else now
+    expired_ids = [
+        did for did, entry in list(ACTIVE_DOPROS.items())
+        if ts - float(entry.get("created_at", 0.0) or 0.0) > DOPROS_TTL_SEC
+    ]
+    for did in expired_ids:
+        ACTIVE_DOPROS.pop(did, None)
+
 
 @dp.message(Command("dopros", "допрос", ignore_case=True, ignore_mention=True))
 async def cmd_dopros(message: types.Message, board_id: str | None):
     if not board_id: return
     user_id = message.from_user.id
     now = time.time()
+    _prune_active_dopros(now)
 
     if not message.reply_to_message:
         await message.answer("⚠️ Сделай <b>Reply (ответ)</b> на пост подозреваемого анона с командой <code>/dopros</code>!", parse_mode="HTML")
@@ -29802,6 +29847,7 @@ async def cmd_dopros(message: types.Message, board_id: str | None):
         "initiator_id": user_id,
         "board_id": board_id,
         "created_at": now,
+        "messages": [],
     }
 
     kb = InlineKeyboardMarkup(inline_keyboard=[
@@ -29817,8 +29863,9 @@ async def cmd_dopros(message: types.Message, board_id: str | None):
         f"<i>Следователь положил на стол чистый протокол и тяжёлый взгляд. Твоя линия защиты:</i>"
     )
 
+    sent_init = None
     try:
-        await message.bot.send_message(
+        sent_init = await message.bot.send_message(
             chat_id=message.chat.id,
             text=text,
             reply_to_message_id=message.reply_to_message.message_id,
@@ -29826,10 +29873,14 @@ async def cmd_dopros(message: types.Message, board_id: str | None):
             parse_mode="HTML"
         )
     except Exception:
-        await message.answer(text, parse_mode="HTML", reply_markup=kb)
+        sent_init = await message.answer(text, parse_mode="HTML", reply_markup=kb)
+    if sent_init and isinstance(getattr(sent_init, "message_id", None), int):
+        init_chat = getattr(sent_init, "chat", None)
+        init_cid = init_chat.id if (init_chat and isinstance(getattr(init_chat, "id", None), int)) else message.chat.id
+        ACTIVE_DOPROS[dopros_id]["messages"].append((init_cid, sent_init.message_id))
 
     try:
-        await message.bot.send_message(
+        sent_target = await message.bot.send_message(
             chat_id=target_id,
             text=(
                 f"🚨 <b>ВАС ВЫЗВАЛИ НА ДОПРОС В ОТДЕЛ «К»!</b>\n\n"
@@ -29839,11 +29890,16 @@ async def cmd_dopros(message: types.Message, board_id: str | None):
             reply_markup=kb,
             parse_mode="HTML"
         )
+        if sent_target and isinstance(getattr(sent_target, "message_id", None), int):
+            tgt_chat = getattr(sent_target, "chat", None)
+            tgt_cid = tgt_chat.id if (tgt_chat and isinstance(getattr(tgt_chat, "id", None), int)) else target_id
+            ACTIVE_DOPROS[dopros_id]["messages"].append((tgt_cid, sent_target.message_id))
     except Exception:
         pass
 
 @dp.callback_query(F.data.startswith("dopros_"))
 async def cb_dopros_action(callback: types.CallbackQuery, board_id: str | None):
+    _prune_active_dopros()
     parts = callback.data.split(":")
     if len(parts) != 2:
         await safe_callback_answer(callback, "⚠️ Неверный формат протокола", show_alert=True)
@@ -29861,12 +29917,22 @@ async def cb_dopros_action(callback: types.CallbackQuery, board_id: str | None):
     target_id = dopros["target_id"]
     target_board = dopros["board_id"] or board_id or "b"
     db = await get_pool()
+    answered = False
 
     if action == "dopros_bribe":
         b_amount = 50.0
-        cur_bal = await get_user_global_balance(db, target_id)
-        if cur_bal < b_amount:
+        bribe_paid = False
+        async with db_transaction(db):
+            cur_bal = await get_user_global_balance(db, target_id)
+            if cur_bal >= b_amount:
+                ok, _ = await deduct_user_global_balance(db, target_id, target_board, b_amount)
+                if ok:
+                    await add_to_abu_fund(db, b_amount, donor_id=target_id, reason="Взятка на допросе в Отделе К")
+                    await record_user_transaction(db, target_id, -b_amount, "police", "Взятка следователю /dopros")
+                    bribe_paid = True
+        if not bribe_paid:
             await callback.answer("❌ Взятка отклонена! У тебя даже 50 ₪ нет на кармане!", show_alert=True)
+            answered = True
             text = (
                 "🔒 <b>ВЗЯТКА НЕ ПРОШЛА!</b>\n\n"
                 "Следователь брезгливо посмотрел на пустые карманы анона:\n"
@@ -29875,9 +29941,6 @@ async def cb_dopros_action(callback: types.CallbackQuery, board_id: str | None):
             )
             await update_shadow_mute(user_id=target_id, board_id=target_board, duration_seconds=300, reason="dopros_failed_bribe")
         else:
-            await deduct_user_global_balance(db, target_id, target_board, b_amount)
-            await add_to_abu_fund(db, b_amount, donor_id=target_id, reason="Взятка на допросе в Отделе К")
-            await record_user_transaction(db, target_id, -b_amount, "police", "Взятка следователю /dopros")
             text = (
                 "💸 <b>ДЕЛО ЗАКРЫТО!</b>\n\n"
                 "Конверт с <b>50 ₪</b> незаметно перекочевал в ящик стола следователя.\n"
@@ -29913,7 +29976,26 @@ async def cb_dopros_action(callback: types.CallbackQuery, board_id: str | None):
         await callback.message.edit_text(text, parse_mode="HTML")
     except Exception:
         await callback.message.answer(text, parse_mode="HTML")
-    await callback.answer()
+
+    cur_msg = callback.message
+    cur_chat_id = cur_msg.chat.id if (cur_msg and getattr(cur_msg, "chat", None) and isinstance(getattr(cur_msg.chat, "id", None), int)) else None
+    cur_msg_id = cur_msg.message_id if (cur_msg and isinstance(getattr(cur_msg, "message_id", None), int)) else None
+    bot_obj = callback.bot or (cur_msg.bot if cur_msg else None)
+    if bot_obj is not None:
+        for other_chat_id, other_msg_id in dopros.get("messages", []):
+            if other_chat_id == cur_chat_id and other_msg_id == cur_msg_id:
+                continue
+            try:
+                await bot_obj.edit_message_reply_markup(
+                    chat_id=other_chat_id,
+                    message_id=other_msg_id,
+                    reply_markup=None,
+                )
+            except (TelegramBadRequest, TelegramForbiddenError):
+                pass
+
+    if not answered:
+        await callback.answer()
 
 # --- ДРУЖИННИК И ШТРАФЫ ---
 USER_DRUZHINA_COOLDOWN: dict[int, float] = {}
@@ -29994,29 +30076,43 @@ async def cmd_fine(message: types.Message, board_id: str | None):
         )
         return
 
-    USER_DRUZHINA_COOLDOWN[user_id] = now
     fine_val = 15.0
-    target_bal = await get_user_global_balance(db, target_id)
-    act_target_fine = min(fine_val, max(0.0, target_bal))
+    abu_cut = 0.0
+    druzh_reward = 0.0
+    act_target_fine = 0.0
+
+    async with db_transaction(db):
+        target_bal = await get_user_global_balance(db, target_id)
+        act_target_fine = min(fine_val, max(0.0, target_bal))
+        if act_target_fine > 0:
+            ok, _ = await deduct_user_global_balance(db, target_id, board_id, act_target_fine)
+            if ok:
+                abu_cut = min(5.0, act_target_fine)
+                druzh_reward = max(0.0, act_target_fine - abu_cut)
+                if abu_cut > 0:
+                    await add_to_abu_fund(db, abu_cut, donor_id=target_id, reason="Доля Абу от штрафа дружинника")
+                await record_user_transaction(db, target_id, -act_target_fine, "police", "Штраф от дружинника")
+                if druzh_reward > 0:
+                    await add_user_global_balance(db, user_id, board_id, druzh_reward)
+                    await record_user_transaction(db, user_id, druzh_reward, "police", "Премия дружинника")
+            else:
+                act_target_fine = 0.0
 
     if act_target_fine > 0:
-        await deduct_user_global_balance(db, target_id, board_id, act_target_fine)
-        await add_to_abu_fund(db, 5.0, donor_id=target_id, reason="Доля Абу от штрафа дружинника")
-        await record_user_transaction(db, target_id, -act_target_fine, "police", "Штраф от дружинника")
-        druzh_reward = max(0.0, act_target_fine - 5.0)
-        if druzh_reward > 0:
-            await add_user_global_balance(db, user_id, board_id, druzh_reward)
-            await record_user_transaction(db, user_id, druzh_reward, "police", "Премия дружинника")
-    else:
-        druzh_reward = 0.0
+        USER_DRUZHINA_COOLDOWN[user_id] = now
 
     target_anon = "Анон"
+    cd_line = (
+        "<i>(Следующий рейд со штрафом доступен через 24 часа.)</i>"
+        if act_target_fine > 0
+        else "<i>(У нарушителя пусто — твой суточный лимит сохранён.)</i>"
+    )
     fine_text = (
         f"🪪 <b>ШТРАФ ОТ НАРОДНОЙ ДРУЖИНЫ!</b>\n\n"
         f"Дружинник выявил нарушение общественного порядка у гражданина <b>{target_anon}</b>!\n"
         f"💸 С нарушителя взыскано: <code>-{act_target_fine:,.0f} ₪</code>\n"
-        f"💰 Премия дружинника: <code>+{druzh_reward:,.0f} ₪</code> <i>(5 ₪ ушло в Фонд Абу)</i>\n"
-        f"<i>(Следующий рейд со штрафом доступен через 24 часа.)</i>"
+        f"💰 Премия дружинника: <code>+{druzh_reward:,.0f} ₪</code> <i>({abu_cut:,.0f} ₪ ушло в Фонд Абу)</i>\n"
+        f"{cd_line}"
     )
 
     try:
@@ -30029,17 +30125,18 @@ async def cmd_fine(message: types.Message, board_id: str | None):
     except Exception:
         await message.answer(fine_text, parse_mode="HTML")
 
-    try:
-        await message.bot.send_message(
-            chat_id=target_id,
-            text=(
-                f"🪪 <b>ПОСТАНОВЛЕНИЕ О ШТРАФЕ ОТ ДРУЖИНЫ!</b>\n\n"
-                f"На борде <b>/{board_id}/</b> дружинник оштрафовал вас на <code>{act_target_fine:,.0f} ₪</code> за нарушение порядка."
-            ),
-            parse_mode="HTML"
-        )
-    except Exception:
-        pass
+    if act_target_fine > 0:
+        try:
+            await message.bot.send_message(
+                chat_id=target_id,
+                text=(
+                    f"🪪 <b>ПОСТАНОВЛЕНИЕ О ШТРАФЕ ОТ ДРУЖИНЫ!</b>\n\n"
+                    f"На борде <b>/{board_id}/</b> дружинник оштрафовал вас на <code>{act_target_fine:,.0f} ₪</code> за нарушение порядка."
+                ),
+                parse_mode="HTML"
+            )
+        except Exception:
+            pass
 
 async def _maybe_send_waifu_bonus_drop(
     bot: Any,
@@ -35314,6 +35411,9 @@ async def auction_finalizer_loop(bots: Any = None):
             runtime_logger.warning(f"Ошибка в auction_finalizer_loop: {e}")
             await asyncio.sleep(60)
 
+_WITCHING_HOUR_TASKS: dict[str, Any] = {}
+
+
 async def start_background_tasks(bots: dict[str, Bot], healthcheck_site: web.TCPSite | None):
 
     from conan import conan_roaster
@@ -35395,12 +35495,22 @@ async def start_background_tasks(bots: dict[str, Bot], healthcheck_site: web.TCP
         "ny_event_scheduler": lambda: __import__('ny_event_engine', fromlist=['ny_event_scheduler_loop']).ny_event_scheduler_loop(bots),
         "ny_helicopter_money": lambda: __import__('ny_event_engine', fromlist=['ny_helicopter_money_loop']).ny_helicopter_money_loop(bots),
     }
+    _wh_bot = bots.get('ru') or bots.get('b') or (active_bots_list[0] if active_bots_list else None)
+    _wh_sched_task = _WITCHING_HOUR_TASKS.get("witching_hour_scheduler")
+    if _wh_sched_task is None or (callable(getattr(_wh_sched_task, "done", None)) and _wh_sched_task.done()):
+        tasks_to_run["witching_hour_scheduler"] = lambda: __import__('witching_hour').witching_hour_scheduler()
+    if _wh_bot is not None:
+        _wh_ghost_task = _WITCHING_HOUR_TASKS.get("witching_hour_ghost_worker")
+        if _wh_ghost_task is None or (callable(getattr(_wh_ghost_task, "done", None)) and _wh_ghost_task.done()):
+            tasks_to_run["witching_hour_ghost_worker"] = lambda _b=_wh_bot: __import__('witching_hour').witching_hour_ghost_worker(_b)
     if ENABLE_REPLY_NOTIFICATIONS:
         tasks_to_run["reply_notifier_task"] = lambda: reply_notifier_task()
-    tasks = [
-        spawn_task(_run_background_task(factory, name))
-        for name, factory in tasks_to_run.items()
-    ]
+    tasks = []
+    for name, factory in tasks_to_run.items():
+        task_obj = spawn_task(_run_background_task(factory, name))
+        tasks.append(task_obj)
+        if name in ("witching_hour_scheduler", "witching_hour_ghost_worker"):
+            _WITCHING_HOUR_TASKS[name] = task_obj
     print(f"✓ Background tasks started: {len(tasks)}")
     return tasks
 from aiogram.client.session.aiohttp import AiohttpSession

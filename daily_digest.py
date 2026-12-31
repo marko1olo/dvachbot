@@ -67,7 +67,7 @@ try:
     from shared_state import (
         POSITIVE_REACTIONS, LAUGHING_REACTIONS,
         NEGATIVE_REACTIONS, CLOWN_REACTION, INSULT_REACTIONS,
-        THINKING_REACTIONS, SHOCK_REACTIONS
+        THINKING_REACTIONS, SHOCK_REACTIONS, SAD_REACTIONS
     )
 except ImportError:
     POSITIVE_REACTIONS = {'👍', '❤', '🔥', '❤‍🔥', '😍', '👌', '💯', '🙏', '🎉', '❤️', '♥️', '🥰', '🤩'}
@@ -77,8 +77,12 @@ except ImportError:
     INSULT_REACTIONS = {'🐓', '🐖'}
     THINKING_REACTIONS = {'🤔', '🧐', '🤨'}
     SHOCK_REACTIONS = {'🤯', '😱', '😮', '😯', '😲'}
+    SAD_REACTIONS = {'😢', '😭', '💔'}
 
-POSITIVE_SET: Set[str] = set(POSITIVE_REACTIONS) | set(LAUGHING_REACTIONS)
+# Непересекающиеся корзины реакций для небинарного дайджеста (#639631)
+DRAMA_SET: Set[str] = set(SAD_REACTIONS) | {'🙏', '🌚'}
+LAUGH_SET: Set[str] = set(LAUGHING_REACTIONS)
+POSITIVE_SET: Set[str] = set(POSITIVE_REACTIONS) - DRAMA_SET - LAUGH_SET
 NEGATIVE_SET: Set[str] = set(NEGATIVE_REACTIONS) | set(CLOWN_REACTION) | set(INSULT_REACTIONS)
 THINKING_SET: Set[str] = set(THINKING_REACTIONS) | set(SHOCK_REACTIONS)
 
@@ -99,6 +103,8 @@ class DailyReactionStats:
     positive_reactions_total: int = 0
     negative_reactions_total: int = 0
     thinking_reactions_total: int = 0
+    laugh_reactions_total: int = 0
+    drama_reactions_total: int = 0
     based_op_id: Optional[int] = None
     based_op_reactions: int = 0
     clown_id: Optional[int] = None
@@ -197,9 +203,11 @@ async def collect_daily_reaction_stats(
 
     author_pos_counts: Dict[int, int] = defaultdict(int)
     author_neg_counts: Dict[int, int] = defaultdict(int)
+    author_pos_reactors: Dict[int, Set[int]] = defaultdict(set)
+    author_neg_reactors: Dict[int, Set[int]] = defaultdict(set)
     author_earliest_ts: Dict[int, float] = {}
-    # post_num -> (author_id, thinking_count, text_snippet, timestamp)
-    post_thinking_map: Dict[int, Tuple[int, int, str, float]] = {}
+    # post_num -> (author_id, thinking_or_drama_votes, unique_reactor_count, text_snippet, timestamp)
+    post_thinking_map: Dict[int, Tuple[int, int, int, str, float]] = {}
 
     for row in rows:
         post_num = row[0]
@@ -231,7 +239,10 @@ async def collect_daily_reaction_stats(
         if not isinstance(reactions_users, dict):
             continue
 
-        post_thinking_count = 0
+        post_thinking_votes = 0
+        post_thinking_reactors: Set[int] = set()
+        seen_post_buckets: Set[Tuple[int, str]] = set()
+        seen_post_nominations: Set[Tuple[int, str]] = set()
         text_snippet = extract_post_text(content_dict, raw_text_content)
 
         for reactor_raw, emoji_list in reactions_users.items():
@@ -251,48 +262,96 @@ async def collect_daily_reaction_stats(
             if not isinstance(emoji_list, (list, tuple, set)):
                 continue
 
+            # Дедупликация: не более 1 голоса на (user_id, bucket, post_num) и (user_id, category, post_num)
             for em in emoji_list:
                 if not isinstance(em, str):
                     continue
-                stats.total_reactions += 1
 
                 if em in POSITIVE_SET:
-                    stats.positive_reactions_total += 1
-                    if is_eligible_human_author(author_id):
-                        author_pos_counts[author_id] += 1
-
+                    bucket = "positive"
+                    nomination = "based_op"
+                elif em in LAUGH_SET:
+                    bucket = "laugh"
+                    nomination = "based_op"
                 elif em in NEGATIVE_SET:
-                    stats.negative_reactions_total += 1
-                    if is_eligible_human_author(author_id):
-                        author_neg_counts[author_id] += 1
-
+                    bucket = "negative"
+                    nomination = "clown"
                 elif em in THINKING_SET:
-                    stats.thinking_reactions_total += 1
-                    post_thinking_count += 1
+                    bucket = "thinking"
+                    nomination = "sacred_pasta"
+                elif em in DRAMA_SET:
+                    bucket = "drama"
+                    nomination = "sacred_pasta"
+                else:
+                    continue
 
-        if post_thinking_count > 0 and is_eligible_human_author(author_id):
-            post_thinking_map[post_num] = (author_id, post_thinking_count, text_snippet, row_ts)
+                bucket_key = (reactor_id, bucket)
+                if bucket_key not in seen_post_buckets:
+                    seen_post_buckets.add(bucket_key)
+                    stats.total_reactions += 1
+                    if bucket == "positive":
+                        stats.positive_reactions_total += 1
+                    elif bucket == "laugh":
+                        stats.laugh_reactions_total += 1
+                    elif bucket == "negative":
+                        stats.negative_reactions_total += 1
+                    elif bucket == "thinking":
+                        stats.thinking_reactions_total += 1
+                    elif bucket == "drama":
+                        stats.drama_reactions_total += 1
 
-    # 1. Базированный ОП: автор с наибольшим количеством положительных реакций.
+                if not is_eligible_human_author(author_id):
+                    continue
+
+                nom_key = (reactor_id, nomination)
+                if nom_key in seen_post_nominations:
+                    continue
+                seen_post_nominations.add(nom_key)
+
+                if nomination == "based_op":
+                    author_pos_counts[author_id] += 1
+                    if reactor_id > 0:
+                        author_pos_reactors[author_id].add(reactor_id)
+                elif nomination == "clown":
+                    author_neg_counts[author_id] += 1
+                    if reactor_id > 0:
+                        author_neg_reactors[author_id].add(reactor_id)
+                elif nomination == "sacred_pasta":
+                    post_thinking_votes += 1
+                    if reactor_id > 0:
+                        post_thinking_reactors.add(reactor_id)
+
+        if post_thinking_votes > 0 and is_eligible_human_author(author_id):
+            post_thinking_map[post_num] = (
+                author_id,
+                post_thinking_votes,
+                len(post_thinking_reactors),
+                text_snippet,
+                row_ts,
+            )
+
+    # 1. Базированный ОП: автор с наибольшим количеством уникальных положительных голосов.
     # Детерминированный tie-breaker:
-    # 1) максимальное число лайков (x[1])
-    # 2) при равенстве — более ранний пост автора (-author_earliest_ts)
-    # 3) при равенстве времени — наименьший author_id (-x[0])
+    # 1) максимальное число голосов (x[1])
+    # 2) максимальное число уникальных реакторов (len(author_pos_reactors[x[0]]))
+    # 3) при равенстве — более ранний пост автора (-author_earliest_ts)
+    # 4) при равенстве времени — наименьший author_id (-x[0])
     if author_pos_counts:
         top_pos_author = max(
             author_pos_counts.items(),
-            key=lambda x: (x[1], -author_earliest_ts.get(x[0], float('inf')), -x[0])
+            key=lambda x: (
+                x[1],
+                len(author_pos_reactors.get(x[0], ())),
+                -author_earliest_ts.get(x[0], float('inf')),
+                -x[0],
+            )
         )
         if top_pos_author[1] > 0:
             stats.based_op_id = top_pos_author[0]
             stats.based_op_reactions = top_pos_author[1]
 
-    # 2. Сорт говна: автор с наибольшим количеством негативных реакций.
+    # 2. Сорт говна: автор с наибольшим количеством уникальных негативных голосов.
     # Не выдаём одновременно based_op и clown одному и тому же анону, если есть второй кандидат.
-    # Детерминированный tie-breaker:
-    # 1) максимальное число дизлайков (x[1])
-    # 2) при равенстве — более ранний пост автора (-author_earliest_ts)
-    # 3) при равенстве времени — наименьший author_id (-x[0])
     if author_neg_counts:
         neg_candidates = [
             item for item in author_neg_counts.items()
@@ -303,26 +362,27 @@ async def collect_daily_reaction_stats(
         if neg_candidates:
             top_neg_author = max(
                 neg_candidates,
-                key=lambda x: (x[1], -author_earliest_ts.get(x[0], float('inf')), -x[0])
+                key=lambda x: (
+                    x[1],
+                    len(author_neg_reactors.get(x[0], ())),
+                    -author_earliest_ts.get(x[0], float('inf')),
+                    -x[0],
+                )
             )
             stats.clown_id = top_neg_author[0]
             stats.clown_reactions = top_neg_author[1]
 
-    # 3. Священная Паста: пост с наибольшим количеством реакций размышлений / шока.
-    # Детерминированный tie-breaker:
-    # 1) максимальное число реакций (x[1][1])
-    # 2) при равенстве — более ранний timestamp поста (-x[1][3])
-    # 3) при равенстве — наименьший post_num (-x[0])
+    # 3. Священная Паста: пост с наибольшим количеством уникальных реакций мыслей/шока/драмы.
     if post_thinking_map:
         top_post = max(
             post_thinking_map.items(),
-            key=lambda x: (x[1][1], -x[1][3], -x[0])
+            key=lambda x: (x[1][1], x[1][2], -x[1][4], -x[0])
         )
         if top_post[1][1] > 0:
             stats.sacred_pasta_post_num = top_post[0]
             stats.sacred_pasta_author_id = top_post[1][0]
             stats.sacred_pasta_reactions = top_post[1][1]
-            stats.sacred_pasta_snippet = top_post[1][2]
+            stats.sacred_pasta_snippet = top_post[1][3]
 
     return stats
 
@@ -747,7 +807,8 @@ async def generate_digest_commentary(
     summary_lines = [
         f"Дата: {stats.digest_date}",
         f"Постов: {stats.total_posts}, реакций: {stats.total_reactions} "
-        f"(+{stats.positive_reactions_total} / -{stats.negative_reactions_total} / 🤔{stats.thinking_reactions_total})",
+        f"(+{stats.positive_reactions_total} / 😂{stats.laugh_reactions_total} / "
+        f"-{stats.negative_reactions_total} / 🤔{stats.thinking_reactions_total} / 😢{stats.drama_reactions_total})",
     ]
     if "based_op" in fallbacks:
         summary_lines.append(f"based_op: {stats.based_op_reactions} положительных реакций")
@@ -862,16 +923,15 @@ def format_daily_digest_card(
         clown_anon = _mask_anon(stats.clown_id)
         clown_verdict = html.escape(verdicts["clown"])
         clown_block = (
-            f"💩 <b>Сорт говна суток (Главный Опущенный):</b>\n"
+            f"💩 <b>Обосрамс суток:</b>\n"
             f"👉 <b>{clown_anon}</b>\n"
-            f"Словил <b>{stats.clown_reactions}</b> кусков говна, сажи и блевоты!\n"
-            f"💩 <i>Публично опущен перед всей бордой.</i>\n"
+            f"Собрал <b>{stats.clown_reactions}</b> минусов и сажи от борды.\n"
             f"🗞 <i>«{clown_verdict}»</i>\n"
             f"🪙 <i>Утешительный приз: 1 ржавый шекель на проезд.</i>"
         )
     else:
         clown_block = (
-            "💩 <b>Сорт говна суток (Главный Опущенный):</b>\n"
+            "💩 <b>Обосрамс суток:</b>\n"
             "<i>Удивительно, но сегодня обошлось без эпических сливов.</i>"
         )
 
@@ -887,7 +947,7 @@ def format_daily_digest_card(
         pasta_block = (
             f"📜 <b>Священная Паста суток:</b>\n"
             f"Пост <b>#{stats.sacred_pasta_post_num}</b> от <b>{pasta_anon}</b>\n"
-            f"Собрал <b>{stats.sacred_pasta_reactions}</b> реакций глубокого шока и размышлений!\n"
+            f"Собрал <b>{stats.sacred_pasta_reactions}</b> реакций мыслей, шока и драмы!\n"
             f"💬 <i>«{safe_snippet}»</i>\n"
             f"🗞 <i>«{pasta_verdict}»</i>\n"
             f"💰 <i>Премия автору: +{int(SACRED_PASTA_REWARD):,} ₪ и почетный статус.</i>"
@@ -900,19 +960,21 @@ def format_daily_digest_card(
 
     card = (
         f"📰 <b>СУТОЧНЫЙ ДАЙДЖЕСТ РЕАКЦИЙ ТГАЧ | {stats.digest_date}</b>\n"
-        f"<i>Итоги реакции-войн за прошедшие 24 часа. Кто стал богом борды, а кто смыт в унитаз.</i>\n\n"
+        f"<i>Итоги реакции-войн за прошедшие 24 часа. Кто сорвал банк треда, а кто поймал все помидоры.</i>\n\n"
         f"📊 <b>Суточная сводка:</b>\n"
         f"• Опубликовано постов: <code>{stats.total_posts}</code>\n"
         f"• Всего реакций: <code>{stats.total_reactions}</code>\n"
         f"  (🔥 Одобрение: <b>{stats.positive_reactions_total}</b> | "
-        f"💩 Говно/Сажа: <b>{stats.negative_reactions_total}</b> | "
-        f"🤔 Мысли: <b>{stats.thinking_reactions_total}</b>)\n\n"
+        f"😂 Угар/Ор: <b>{stats.laugh_reactions_total}</b> | "
+        f"💩 Сажа/Минус: <b>{stats.negative_reactions_total}</b> | "
+        f"🤔 Мысли/Шок: <b>{stats.thinking_reactions_total}</b> | "
+        f"😢 Драма: <b>{stats.drama_reactions_total}</b>)\n\n"
         f"────────────────────\n"
         f"{op_block}\n\n"
         f"{clown_block}\n\n"
         f"{pasta_block}\n"
         f"────────────────────\n"
-        f"🎲 <i>Ставь реакции на посты — определяй, кто король треда, а кто у параши!</i>"
+        f"🎲 <i>Ставь реакции на посты — решай, кто тянет тред, а кто летит в архив с позором.</i>"
     )
 
     return card
@@ -1039,6 +1101,23 @@ async def publish_daily_digest(
     except Exception as dead_err:
         logger.debug("publish_daily_digest failed to read DEAD_ARCHIVE_CHANNEL_IDS: %s", dead_err)
 
+    banned_ids: set[int] = set(dead_ids)
+    archive_rows = ()
+    if not target_chat_id and db is not None:
+        try:
+            from common.database import list_archive_channels
+            banned_rows = await list_archive_channels(status="banned", db=db)
+            for b_row in banned_rows or ():
+                if isinstance(b_row, dict) and b_row.get("channel_id"):
+                    banned_ids.add(int(b_row["channel_id"]))
+        except Exception as ban_err:
+            logger.warning("publish_daily_digest failed to query banned ArchiveChannels: %s", ban_err)
+        try:
+            from common.database import get_active_archive_channels
+            archive_rows = await get_active_archive_channels(db=db) or ()
+        except Exception as arch_err:
+            logger.warning("publish_daily_digest failed to query ArchiveChannels fallback: %s", arch_err)
+
     candidates: list[Union[int, str]] = []
     seen_candidates: set[str] = set()
 
@@ -1051,7 +1130,7 @@ async def publish_daily_digest(
         s_num = s.removeprefix("-")
         if s_num and s_num.isascii() and s_num.isdecimal():
             cid = int(s)
-            if not target_chat_id and cid in dead_ids:
+            if not target_chat_id and cid in banned_ids:
                 return
             seen_candidates.add(s)
             candidates.append(cid)
@@ -1062,37 +1141,27 @@ async def publish_daily_digest(
     if target_chat_id:
         _add_candidate(target_chat_id)
     else:
-        try:
-            from common.config import STORAGE_CHANNELS
-            _add_candidate(os.getenv("NEWS_CHANNEL_ID"))
-            _add_candidate(os.getenv("BEST_CHANNEL_ID"))
-            _add_candidate(os.getenv("NEWS_CHANNEL"))
-            if isinstance(STORAGE_CHANNELS, dict):
-                for key in ('ru', 'b', 'public', 'main'):
-                    _add_candidate(STORAGE_CHANNELS.get(key))
-        except Exception as cfg_err:
-            logger.debug("publish_daily_digest failed to read STORAGE_CHANNELS: %s", cfg_err)
-        if db is not None:
-            try:
-                from common.database import get_active_archive_channels
-                archive_rows = await get_active_archive_channels(db=db)
-                for row in archive_rows or ():
-                    if isinstance(row, dict):
-                        _add_candidate(row.get("channel_id"))
-            except Exception as arch_err:
-                logger.warning("publish_daily_digest failed to query ArchiveChannels fallback: %s", arch_err)
-        _add_candidate(
-            os.getenv("NEWS_CHANNEL_ID")
-            or os.getenv("BEST_CHANNEL_ID")
-            or os.getenv("NEWS_CHANNEL")
-        )
-        # Matches news_channel_publisher.get_target_channels() live fallback when env vars are unset
+        _add_candidate(os.getenv("NEWS_CHANNEL_ID"))
+        _add_candidate(os.getenv("BEST_CHANNEL_ID"))
+        _add_candidate(os.getenv("NEWS_CHANNEL"))
+        # Matches news_channel_publisher.get_target_channels() live fallback (-1002827087363)
+        # before STORAGE_CHANNELS['ru'] so dead/banned storage channels are never tried first.
         try:
             import shared_state
             _add_candidate(getattr(shared_state, "NEWS_CHANNEL_ID", None))
             _add_candidate(getattr(shared_state, "BEST_CHANNEL_ID", None))
         except Exception as ss_err:
             logger.debug("publish_daily_digest failed to read shared_state channel fallback: %s", ss_err)
+        try:
+            from common.config import STORAGE_CHANNELS
+            if isinstance(STORAGE_CHANNELS, dict):
+                for key in ('ru', 'b', 'public', 'main'):
+                    _add_candidate(STORAGE_CHANNELS.get(key))
+        except Exception as cfg_err:
+            logger.debug("publish_daily_digest failed to read STORAGE_CHANNELS: %s", cfg_err)
+        for row in archive_rows:
+            if isinstance(row, dict):
+                _add_candidate(row.get("channel_id"))
 
     isolated_uids: set[int] = set()
     try:

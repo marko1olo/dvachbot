@@ -31,6 +31,7 @@ import json
 import logging
 import os
 import random
+import re
 import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
@@ -67,6 +68,7 @@ from reaction_mimicry_engine import (
     evaluate_batch_llm,
     infer_persona_from_reactions,
     evaluate_post_heuristics,
+    filter_allowed_mimicry_emojis,
     MAX_PROCESSED_POSTS_HISTORY,
     PERSONAS,
 )
@@ -147,17 +149,10 @@ async def _local_apply_mimic_reaction_to_post(
     if post_num <= 0:
         return False
 
-    if isinstance(emojis, str):
-        clean_emojis = [emojis.strip()]
-    elif isinstance(emojis, (list, tuple, set)):
-        clean_emojis = [str(e).strip() for e in emojis if str(e).strip()]
-    else:
-        return False
-
+    clean_emojis = filter_allowed_mimicry_emojis(emojis, max_count=1)
     if not clean_emojis:
         return False
 
-    clean_emojis = clean_emojis[:2]
     content_to_save = None
     effective_board_id = board_id or 'b'
     current_positive_count = 0
@@ -488,16 +483,17 @@ class MimicryJitterQueue:
 
         async with self._lock:
             for p_num, emojis in items:
-                if not emojis:
+                clean_emojis = filter_allowed_mimicry_emojis(emojis, max_count=1)
+                if not clean_emojis:
                     continue
-                persona = infer_persona_from_reactions(emojis)
+                persona = infer_persona_from_reactions(clean_emojis)
                 virtual_user_id = get_or_assign_virtual_reactor(p_num, persona)
                 b_id = board_map.get(p_num, "b")
 
                 task = MimicryJitterTask(
                     post_num=p_num,
                     board_id=b_id,
-                    emojis=emojis,
+                    emojis=clean_emojis,
                     persona=persona,
                     virtual_user_id=virtual_user_id,
                     scheduled_at=current_schedule_cursor
@@ -669,6 +665,42 @@ _EXCLUDED_POST_FLAGS: tuple[str, ...] = (
     "is_bot",
     "is_rate_limit_rejection",
     "rate_limit_rejection",
+    "is_forward",
+    "is_forwarded",
+    "is_digest",
+    "is_daily_digest",
+    "is_pinned_digest",
+)
+_EXCLUDED_FORWARD_META_KEYS: tuple[str, ...] = (
+    "forward_from",
+    "forward_from_chat",
+    "forward_origin",
+    "forward_date",
+)
+_EXCLUDED_DIGEST_PREFIXES: tuple[str, ...] = (
+    "суточный дайджест реакций",
+    "суточный дайджест",
+    "дайджест реакций тгач",
+    "дайджест реакций",
+    "итоги реакции-войн",
+)
+_HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
+_LEADING_NON_WORD_RE = re.compile(r"^[\W_]+", re.UNICODE)
+
+try:
+    from common.cyberchad_decision import _SELF_HARM_RE as _SHARED_SELF_HARM_RE
+except Exception:
+    _SHARED_SELF_HARM_RE = None
+
+_SELF_HARM_BAIT_RE = re.compile(
+    r"(?i)(?:"
+    r"законч\w*\s+(?:свою\s+)?жизн\w*|"
+    r"поконч\w*\s+(?:с\s+жизнью|с\s+собой)|"
+    r"убей\s+себя|убить\s+себя|"
+    r"самоуби[йт]\w*|"
+    r"вскройся|повесься|"
+    r"выйди\s+в\s+окно|шагн\w*\s+в\s+окно|прыгни\s+с\s+(?:крыш|мост|этаж)"
+    r")"
 )
 _EXCLUDED_PERSONA_KEYS: tuple[str, ...] = (
     "persona_id",
@@ -725,7 +757,12 @@ def _is_excluded_ai_or_system_post(post: Optional[Dict[str, Any]]) -> bool:
         if post.get(flag) or content_obj.get(flag):
             return True
 
-    if post.get("type") == "system" or content_obj.get("type") == "system":
+    for fwd_key in _EXCLUDED_FORWARD_META_KEYS:
+        if post.get(fwd_key) or content_obj.get(fwd_key):
+            return True
+
+    post_type = str(post.get("type") or content_obj.get("type") or "").strip().lower()
+    if post_type in ("system", "digest", "daily_digest"):
         return True
 
     for key in _EXCLUDED_PERSONA_KEYS:
@@ -742,6 +779,26 @@ def _is_excluded_ai_or_system_post(post: Optional[Dict[str, Any]]) -> bool:
     if isinstance(caption_val, str) and caption_val.strip():
         low_cap = caption_val.strip().lower()
         if any(low_cap.startswith(prefix) for prefix in _EXCLUDED_CAPTION_PREFIXES):
+            return True
+
+    # Exclude system digest headers and self-harm / suicide-bait posts (#639628, #639859)
+    for raw_txt in (
+        caption_val,
+        content_obj.get("text"),
+        content_obj.get("text_content"),
+        post.get("text"),
+        post.get("text_content"),
+    ):
+        if not isinstance(raw_txt, str) or not raw_txt.strip():
+            continue
+        plain_txt = _HTML_TAG_STRIP_RE.sub(" ", raw_txt).replace("ё", "е").replace("Ё", "Е")
+        plain_low = re.sub(r"\s+", " ", plain_txt).strip().lower()
+        head_low = _LEADING_NON_WORD_RE.sub("", plain_low)
+        if any(head_low.startswith(prefix) for prefix in _EXCLUDED_DIGEST_PREFIXES):
+            return True
+        if _SHARED_SELF_HARM_RE is not None and _SHARED_SELF_HARM_RE.search(plain_low):
+            return True
+        if _SELF_HARM_BAIT_RE.search(plain_low):
             return True
 
     return False
@@ -1002,8 +1059,9 @@ class MimicryBatchProcessor:
                 p_num = p.get("post_num") or p.get("num")
                 if p_num:
                     _, reactions = evaluate_post_heuristics(p)
-                    if reactions:
-                        batch_results[p_num] = reactions[:2]
+                    cleaned = filter_allowed_mimicry_emojis(reactions, max_count=1)
+                    if cleaned:
+                        batch_results[p_num] = cleaned
 
         # Enforce strict 5-10 reactions ceiling on batches >= 20 posts
         if batch_results and len(posts) >= 20:

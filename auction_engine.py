@@ -81,7 +81,7 @@ LOT_TYPE_SHORT_LABELS: Dict[str, str] = {
 LOT_TYPE_DEFAULT_DESCRIPTIONS: Dict[str, str] = {
     "cyberchad_hit": "Ваучер на /chad_hit (или /разъеби) реплаем на любой пост: Киберчед врывается с голосовым разъёбом, а заказчика хуй кто спалит",
     "diplomatic_passport": "72 часа полного иммунитета от /shoot, /partyvan и /raid_oligarch — чистая анонимность и броня от ОБЭП",
-    "extinguisher_pack": "Три заряда extinguisher_obep против раскулачивания — туши жопу и налоговый рейд, когда пролетарии полезут в карман",
+    "extinguisher_pack": "Три заряда «Огнетушителя ОБЭП» против раскулачивания — туши жопу и налоговый рейд, когда пролетарии полезут в карман",
     "lootbox_bundle": "Три Золотых Сейфа и пять Мусорных Пакетов прямо в инвентарь — чистый рандом без клоунских цацек",
     "custom_role": "Архивный лот (снят с автоторгов и конвертируется в ваучер /chad_hit)",
     "board_pin": "Архивный лот (снят с автоторгов и конвертируется в 2× огнетушитель ОБЭП)",
@@ -385,7 +385,7 @@ def format_auction_winner_dm(auc: Dict[str, Any]) -> str:
     winning_bid = auc.get("winning_bid", 0.0)
 
     if eff_type == "cyberchad_hit":
-        conv_note = f" (архивный <code>{html.escape(str(converted_from))}</code> заменён на рабочий хаос-лот)" if converted_from else ""
+        conv_note = " (архивный лот заменён на рабочий хаос-лот)" if converted_from else ""
         reward_details = (
             f"🎙️ <b>Награда:</b> Ваучер «Разъёб от Киберчеда» (+1 шт.){conv_note}!\n"
             f"Используй реплаем на любой пост: <code>/chad_hit</code> или <code>/разъеби</code> — кто заказал, никто хуй узнает!\n"
@@ -402,7 +402,7 @@ def format_auction_winner_dm(auc: Dict[str, Any]) -> str:
         )
     elif eff_type == "lootbox_bundle":
         reward_details = (
-            "🎁 <b>Награда:</b> 3× Золотой Сейф (<code>lootbox_gold</code>) + 5× Мусорный Пакет (<code>lootbox_trash</code>) закинуты в твой инвентарь!\n"
+            "🎁 <b>Награда:</b> 3× Золотой Сейф + 5× Мусорный Пакет закинуты в твой инвентарь!\n"
         )
     elif lot_type == "board_pin":
         reward_details = (
@@ -1731,7 +1731,7 @@ async def cmd_chad_hit(message: types.Message, board_id: str | None = None, **kw
     ok_dec, left_after = await _atomic_adjust_chad_hit_voucher(db, user_id, board_id, -1)
     if not ok_dec:
         await message.reply(
-            "❌ Нет ваучера <code>cyberchad_hit_vouchers</code>! Лови его в /whale_safe или на /auction.",
+            "❌ Нет ваучера «Разъёб от Киберчеда»! Лови его в /whale_safe или на /auction.",
             parse_mode="HTML",
         )
         return

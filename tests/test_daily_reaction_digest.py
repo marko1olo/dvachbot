@@ -158,17 +158,17 @@ async def test_collect_daily_reaction_stats_nominations_and_filters(isolated_tes
     stats = await collect_daily_reaction_stats(db, start_ts=start_ts, end_ts=end_ts, digest_date="2026-11-27")
 
     assert stats.total_posts == 4
-    # Базированный ОП: Автор 101 (4 положительных реакции от других пользователей)
+    # Базированный ОП: Автор 101 (дедуплицировано по (user_id, bucket, post_num))
     assert stats.based_op_id == 101
-    assert stats.based_op_reactions == 4
+    assert stats.based_op_reactions == 3
 
-    # Главный Клоун: Автор 102 (5 негативных реакций)
+    # Главный Клоун: Автор 102 (дедуплицировано по (user_id, bucket, post_num))
     assert stats.clown_id == 102
-    assert stats.clown_reactions == 5
+    assert stats.clown_reactions == 3
 
-    # Священная Паста: Автор 103 (4 реакции размышлений)
+    # Священная Паста: Автор 103 (дедуплицировано по (user_id, bucket, post_num))
     assert stats.sacred_pasta_author_id == 103
-    assert stats.sacred_pasta_reactions == 4
+    assert stats.sacred_pasta_reactions == 3
     assert "Если вселенная бесконечна" in stats.sacred_pasta_snippet
 
 
@@ -556,19 +556,19 @@ async def test_edge_case_tie_breaking_deterministic(isolated_test_db):
         digest_date=target_date
     )
 
-    # Детерминированный tie-break:
+    # Детерминированный tie-break (с дедупликацией 1 голос на юзера/категорию/пост):
     # 401 опубликован раньше 402 -> побеждает 401
     assert stats.based_op_id == 401
-    assert stats.based_op_reactions == 3
+    assert stats.based_op_reactions == 1
 
     # 501 опубликован раньше 502 -> клоуном становится 501
     assert stats.clown_id == 501
-    assert stats.clown_reactions == 2
+    assert stats.clown_reactions == 1
 
     # Пост 7001 опубликован раньше 7002 -> пастой становится 7001
     assert stats.sacred_pasta_post_num == 7001
     assert stats.sacred_pasta_author_id == 601
-    assert stats.sacred_pasta_reactions == 2
+    assert stats.sacred_pasta_reactions == 1
 
 
 def test_edge_case_dangerous_html_and_special_chars():

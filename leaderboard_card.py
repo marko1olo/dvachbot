@@ -167,7 +167,7 @@ def fetch_leaderboard_data(board_id: str, mode: str = "balance", caller_id: int 
         else: # balance (default)
             mode = "balance"
             mode_title = "ТОП БОГАЧЕЙ"
-            unit = "RUB"
+            unit = "₪"
 
             cursor.execute(
                 """SELECT user_id, SUM(balance) as bal, MAX(COALESCE(is_isolated, 0)) as is_iso

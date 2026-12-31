@@ -50,6 +50,8 @@ MSK = timezone(timedelta(hours=3))
 NY_GIFT_CLAIM_KEY = "ny_2027_gift_claimed"
 NY_AUTO_GIFT_DONE_KEY = "ny_2027_auto_gift_done"
 NY_HELI_LAST_TS_KEY = "last_ny_heli_drop_ts"
+NY_AUTO_GIFT_CHUNK_SIZE = 15
+NY_AUTO_GIFT_RETRY_COOLDOWN_SEC = 120
 
 NY_GIFT_BASE_CASH = 2_027
 NY_GIFT_SOFT_FALLBACK_CASH = 1_000
@@ -592,31 +594,49 @@ async def run_auto_ny_gift_wave(db: Any, bots: Any = None, now_ts: Optional[floa
         if await _get_global_stat(db, NY_AUTO_GIFT_DONE_KEY) == "1":
             return {"status": "skipped", "reason": "already_done"}
 
-    users_cols = await _get_users_columns(db)
-    status_clause = "AND COALESCE(status, 'active') != 'banned'" if "status" in users_cols else ""
-    async with db.execute(
-        f"SELECT DISTINCT user_id FROM Users WHERE user_id > 0 {status_clause}"
-    ) as cur:
-        candidate_ids = [int(r[0]) for r in await cur.fetchall() if r[0]]
+        users_cols = await _get_users_columns(db)
+        status_clause = "AND COALESCE(status, 'active') != 'banned'" if "status" in users_cols else ""
+        async with db.execute(
+            f"SELECT DISTINCT user_id FROM Users WHERE user_id > 0 {status_clause}"
+        ) as cur:
+            candidate_ids = [int(r[0]) for r in await cur.fetchall() if r[0]]
 
     granted_results: List[Dict[str, Any]] = []
+    skipped_count = 0
+    failed_count = 0
     total_cash = 0
+    already_done_mid_wave = False
 
-    async with db_lock:
-        async with db_transaction(db):
-            if await _get_global_stat(db, NY_AUTO_GIFT_DONE_KEY) == "1":
-                return {"status": "skipped", "reason": "already_done"}
+    for start_idx in range(0, len(candidate_ids), NY_AUTO_GIFT_CHUNK_SIZE):
+        chunk = candidate_ids[start_idx:start_idx + NY_AUTO_GIFT_CHUNK_SIZE]
+        async with db_lock:
+            async with db_transaction(db):
+                if await _get_global_stat(db, NY_AUTO_GIFT_DONE_KEY) == "1":
+                    if not granted_results:
+                        return {"status": "skipped", "reason": "already_done"}
+                    already_done_mid_wave = True
+                    break
 
-            for uid in candidate_ids:
-                try:
-                    res = await _grant_ny_gift_in_tx(db, uid, "b", ts, users_cols, source_tag="ny_auto_gift")
-                    if res.get("ok"):
-                        granted_results.append(res)
-                        total_cash += int(res["total_cash"])
-                except Exception as grant_err:
-                    logger.warning(f"[ny_auto_gift] Failed for user {uid}: {grant_err}")
+                for uid in chunk:
+                    try:
+                        async with db_transaction(db):
+                            res = await _grant_ny_gift_in_tx(db, uid, "b", ts, users_cols, source_tag="ny_auto_gift")
+                        if res.get("ok"):
+                            granted_results.append(res)
+                            total_cash += int(res["total_cash"])
+                        else:
+                            skipped_count += 1
+                    except Exception as grant_err:
+                        failed_count += 1
+                        logger.warning(f"[ny_auto_gift] Failed for user {uid}: {grant_err}")
+        await asyncio.sleep(0)
 
-            await _set_global_stat(db, NY_AUTO_GIFT_DONE_KEY, "1")
+    if not already_done_mid_wave:
+        async with db_lock:
+            async with db_transaction(db):
+                if await _get_global_stat(db, NY_AUTO_GIFT_DONE_KEY) == "1" and not granted_results:
+                    return {"status": "skipped", "reason": "already_done"}
+                await _set_global_stat(db, NY_AUTO_GIFT_DONE_KEY, "1")
 
     dm_sent = 0
     for res in granted_results:
@@ -639,6 +659,8 @@ async def run_auto_ny_gift_wave(db: Any, bots: Any = None, now_ts: Optional[floa
     return {
         "status": "success",
         "granted_count": len(granted_results),
+        "skipped_count": skipped_count,
+        "failed_count": failed_count,
         "total_cash": total_cash,
         "dm_sent": dm_sent,
     }
@@ -721,6 +743,7 @@ async def execute_helicopter_money_drop(
     payouts: Dict[int, int] = {}
     bonus_trash_uids: List[int] = []
     total_paid = 0
+    total_bonus_cash = 0
     min_amt = 0
     max_amt = 0
 
@@ -736,14 +759,18 @@ async def execute_helicopter_money_drop(
             if max_per_winner_budget < 100:
                 return {"status": "skipped", "reason": "fund_below_floor", "fund_total": fund_total}
 
+            planned_payouts: List[Tuple[int, int]] = []
             for uid in winners:
                 if fixed_amount is not None:
                     amt = min(int(fixed_amount), max_per_winner_budget)
                 else:
                     raw = random.randint(NY_HELI_MIN_AMOUNT // 100, NY_HELI_MAX_AMOUNT // 100) * 100
                     amt = min(raw, max_per_winner_budget)
-                if amt <= 0:
-                    continue
+                if amt > 0:
+                    planned_payouts.append((uid, amt))
+            remaining_spendable = max(0.0, spendable - float(sum(a for _, a in planned_payouts)))
+
+            for uid, amt in planned_payouts:
                 await add_user_global_balance(db, uid, "b", float(amt))
                 await record_user_transaction(
                     db=db,
@@ -757,23 +784,36 @@ async def execute_helicopter_money_drop(
 
                 if random.random() < NY_HELI_BONUS_TRASH_CHANCE:
                     try:
-                        ai = await _get_user_active_items(db, uid, "b")
-                        _, t_title, _, t_payload, t_cash = lootbox_engine.roll_trash_lootbox(ai)
-                        ai, t_final_cash, _ = lootbox_engine.apply_lootbox_reward(ai, t_payload, t_cash, case_type="trash")
-                        if t_final_cash > 0:
-                            await add_user_global_balance(db, uid, "b", float(t_final_cash))
-                        await db.execute(
-                            "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, 'b', ?) "
-                            "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
-                            (uid, json.dumps(ai, ensure_ascii=False)),
-                        )
+                        async with db_transaction(db):
+                            ai = await _get_user_active_items(db, uid, "b")
+                            _, t_title, _, t_payload, t_cash = lootbox_engine.roll_trash_lootbox(ai)
+                            ai, t_final_cash, _ = lootbox_engine.apply_lootbox_reward(ai, t_payload, t_cash, case_type="trash")
+                            bonus_cash = min(int(t_final_cash), int(remaining_spendable)) if t_final_cash > 0 else 0
+                            if bonus_cash > 0:
+                                await add_user_global_balance(db, uid, "b", float(bonus_cash))
+                                await record_user_transaction(
+                                    db=db,
+                                    user_id=uid,
+                                    amount=float(bonus_cash),
+                                    category="ny_helicopter",
+                                    description=f"Бонусный Мусорный Пакет (вертолёт): {t_title} (+{bonus_cash:,} ₪)",
+                                )
+                            await db.execute(
+                                "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, 'b', ?) "
+                                "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
+                                (uid, json.dumps(ai, ensure_ascii=False)),
+                            )
+                        if bonus_cash > 0:
+                            total_bonus_cash += bonus_cash
+                            remaining_spendable = max(0.0, remaining_spendable - float(bonus_cash))
                         bonus_trash_uids.append(uid)
                         logger.debug(f"[ny_heli] Bonus trash drop for {uid}: {t_title}")
                     except Exception as bt_err:
                         logger.debug(f"[ny_heli] Bonus trash failed for {uid}: {bt_err}")
 
-            if total_paid > 0:
-                await deduct_from_abu_fund(db, float(total_paid), reason="ny_helicopter")
+            total_fund_deduct = total_paid + total_bonus_cash
+            if total_fund_deduct > 0:
+                await deduct_from_abu_fund(db, float(total_fund_deduct), reason="ny_helicopter")
                 await _set_global_stat(db, NY_HELI_LAST_TS_KEY, str(ts))
 
     if not payouts:
@@ -800,7 +840,7 @@ async def execute_helicopter_money_drop(
     # Strict isolation safety: count-only summary (never exposes get_anon_id of isolated users!)
     announce = random.choice(NY_HELI_ANNOUNCEMENTS).format(
         count=len(payouts),
-        total=total_paid,
+        total=total_paid + total_bonus_cash,
         min_amt=min_amt,
         max_amt=max_amt,
         bonus_line=bonus_line,
@@ -811,6 +851,7 @@ async def execute_helicopter_money_drop(
         "status": "success",
         "winner_count": len(payouts),
         "total_paid": total_paid,
+        "bonus_trash_cash": total_bonus_cash,
         "bonus_trash_count": len(bonus_trash_uids),
         "isolated_in_winners": len(set(payouts) & isolated_ids),
     }
@@ -897,7 +938,7 @@ async def run_ny_milestone(db: Any, bots: Any, milestone_key: str, now_ts: Optio
             "⚰️ <b>НОВОГОДНИЙ ЗАПОЙ 2027 ОФИЦИАЛЬНО ЗАКРЫТ!</b> 🧾\n\n"
             "Ёлки на помойку, оливье в биореактор, налоговая снова на смене — каникулы 0% закончились.\n"
             "Спасибо, что проебали эти праздники в /b/ вместе с нами. Дальше — суровые будни, "
-            "<code>/wealth_tax</code>, <code>/raid_oligarch</code> и вечный распил казны Абу!"
+            "ежедневный налог, <code>/raid_oligarch</code> и вечный распил казны Абу (<code>/abu_fund</code>)!"
         )
         await _publish_ny_board_post(bots, text, banner_category="newyear")
         return {"status": "success", "milestone": milestone_key}
@@ -965,16 +1006,31 @@ async def ny_event_scheduler_loop(bots: dict) -> None:
 
     await asyncio.sleep(25)
     auto_checked = False
+    next_auto_retry_ts = 0.0
     while True:
         try:
             db = await get_pool()
             now_ts = time.time()
             now_msk = datetime.fromtimestamp(now_ts, tz=MSK)
 
-            if not auto_checked and _is_ny_event_active(now_ts):
-                auto_checked = True
-                wave_res = await run_auto_ny_gift_wave(db, bots, now_ts=now_ts)
-                logger.info(f"[ny_scheduler] Auto gift wave: {wave_res}")
+            if not auto_checked and now_ts >= next_auto_retry_ts and _is_ny_event_active(now_ts):
+                try:
+                    wave_res = await run_auto_ny_gift_wave(db, bots, now_ts=now_ts)
+                    logger.info(f"[ny_scheduler] Auto gift wave: {wave_res}")
+                    if isinstance(wave_res, dict) and wave_res.get("status") in ("success", "skipped"):
+                        if wave_res.get("reason") != "event_inactive":
+                            auto_checked = True
+                    else:
+                        next_auto_retry_ts = time.time() + NY_AUTO_GIFT_RETRY_COOLDOWN_SEC
+                except asyncio.CancelledError:
+                    raise
+                except Exception as wave_err:
+                    next_auto_retry_ts = time.time() + NY_AUTO_GIFT_RETRY_COOLDOWN_SEC
+                    logger.error(
+                        f"[ny_scheduler] Auto gift wave failed, will retry after "
+                        f"{NY_AUTO_GIFT_RETRY_COOLDOWN_SEC}s: {wave_err}",
+                        exc_info=True,
+                    )
 
             for ms_key, ms_dt in MILESTONE_SCHEDULE:
                 # Fire if milestone time reached and within 24h catch-up window (never fire ancient milestones)

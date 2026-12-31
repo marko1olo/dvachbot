@@ -48,7 +48,8 @@ PERSONAS: Dict[str, Dict[str, Any]] = {
         "name": "Horny Weeb",
         "desc": "Любитель аниме, вайфу, красивых тянок и хентая. Ставит сердечки и огоньки.",
         "reaction_options": [
-            ["❤️", "🔥"],
+            ["❤️"],
+            ["🔥"],
             ["😍"],
             ["❤‍🔥"],
             ["🥰"],
@@ -154,6 +155,52 @@ PERSONAS: Dict[str, Dict[str, Any]] = {
 }
 
 VALID_MOODS = ["chill", "toxic", "horny", "troll", "based"]
+
+# Strict allowlist matching canonical bot persona palette & Telegram valid reaction emojis
+ALLOWED_MIMICRY_EMOJIS: frozenset[str] = frozenset({
+    # horny_weeb
+    "❤️", "❤", "🔥", "😍", "🥰", "❤‍🔥",
+    # toxic_oldfag
+    "💩", "🤮", "🖕", "🤢",
+    # clown_troll
+    "🤡", "😂", "🤣",
+    # based_chad
+    "👍", "👌", "💯", "👏",
+    # deep_sych
+    "🤔", "🧐", "🤯", "😢",
+})
+_EMOJI_NORMALIZE_MAP: Dict[str, str] = {
+    "❤️‍🔥": "❤‍🔥",
+}
+
+
+def normalize_mimicry_emoji(raw: Any) -> Optional[str]:
+    """Returns canonical emoji if strictly in ALLOWED_MIMICRY_EMOJIS, else None."""
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    s = _EMOJI_NORMALIZE_MAP.get(s, s)
+    return s if s in ALLOWED_MIMICRY_EMOJIS else None
+
+
+def filter_allowed_mimicry_emojis(raw_emojis: Any, max_count: int = 1) -> List[str]:
+    """Filters arbitrary emoji inputs against ALLOWED_MIMICRY_EMOJIS and caps count."""
+    if isinstance(raw_emojis, str):
+        items: List[Any] = [raw_emojis]
+    elif isinstance(raw_emojis, (list, tuple, set)):
+        items = list(raw_emojis)
+    else:
+        return []
+    out: List[str] = []
+    for item in items:
+        norm = normalize_mimicry_emoji(item)
+        if norm and norm not in out:
+            out.append(norm)
+            if len(out) >= max_count:
+                break
+    return out
 
 # Mood to Persona Bias Mapping
 MOOD_PERSONA_AFFINITY: Dict[str, str] = {
@@ -660,7 +707,7 @@ def _parse_llm_json_response(raw_resp: str) -> Optional[Tuple[str, List[str]]]:
         reactions = payload.get("reactions")
 
         if persona in PERSONAS and isinstance(reactions, list) and len(reactions) > 0:
-            cleaned_reactions = [str(r).strip() for r in reactions if str(r).strip()]
+            cleaned_reactions = filter_allowed_mimicry_emojis(reactions, max_count=1)
             if cleaned_reactions:
                 return persona, cleaned_reactions
     except Exception:
@@ -728,11 +775,11 @@ COLLECTIVE_ANON_SYSTEM_PROMPT = (
     "4. Нормис/нейтрал (удачные мемы, нелепые провалы, абсурд) -> 👍, 👌, 😂, 👏\n\n"
     "Оцени список постов ниже (текст + описание/теги изображений).\n"
     "ЖЁСТКОЕ ОГРАНИЧЕНИЕ: из всей пачки (до 50 постов) выбери ТОЛЬКО 5–10 (МАКСИМУМ 10!) самых выразительных, "
-    "смешных, позорных, базированных или цепляющих постов и поставь им 1–2 эмодзи-реакции.\n"
+    "смешных, позорных, базированных или цепляющих постов и поставь им ровно 1 эмодзи-реакцию из списка выше.\n"
     "Обычные и проходные посты (~40+) ОБЯЗАТЕЛЬНО пропусти (не включай в JSON или оставь []).\n"
     "Оценивай смысл, иронию, желчь и эстетику по контексту как живой анон борды.\n\n"
     "Верни СТРОГО JSON-объект без пояснений и без markdown:\n"
-    '{\n  "<post_num>": ["<emoji1>", ...]\n}'
+    '{\n  "<post_num>": ["<emoji>"]\n}'
 )
 
 
@@ -824,15 +871,9 @@ def parse_collective_anon_batch_response(raw_resp: str) -> Dict[int, List[str]]:
             rx = val["reactions"]
             raw_emojis = rx if isinstance(rx, list) else [str(rx)]
 
-        cleaned_emojis = []
-        for em in raw_emojis:
-            if isinstance(em, str):
-                s = em.strip()
-                if s and len(s) <= 4:
-                    cleaned_emojis.append(s)
-
+        cleaned_emojis = filter_allowed_mimicry_emojis(raw_emojis, max_count=1)
         if cleaned_emojis:
-            results[post_num] = cleaned_emojis[:2]
+            results[post_num] = cleaned_emojis
 
     return results
 
@@ -929,8 +970,9 @@ async def evaluate_batch_llm(
         if not p_num:
             continue
         _, reactions = evaluate_post_heuristics(p)
-        if reactions:
-            fallback_results[p_num] = reactions[:2]
+        cleaned = filter_allowed_mimicry_emojis(reactions, max_count=1)
+        if cleaned:
+            fallback_results[p_num] = cleaned
 
     return fallback_results
 
@@ -973,6 +1015,10 @@ async def apply_mimicry_reaction(
 
     # Classify
     persona, reactions = await decide_post_reactions(effective_data, use_llm=use_llm)
+    reactions = filter_allowed_mimicry_emojis(reactions, max_count=1)
+    if not reactions:
+        logger.debug(f"No valid allowlisted mimicry reaction for post {post_num}. Skipping.")
+        return None
     user_id = get_or_assign_virtual_reactor(post_num, persona)
 
     # Dispatch to ReactionQueue in DB

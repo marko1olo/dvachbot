@@ -502,6 +502,83 @@ def _filter_context_lines(
     return _extract_context_data(messages, recent_outputs=recent_outputs)["display_lines"]
 
 
+def _resolve_anchor_trim_limits(len_profile: dict[str, Any] | None = None) -> tuple[int, int]:
+    """Returns (max_words, max_chars) honoring anchor_len_profile, bounded by ANCHOR_MAX_*."""
+    if isinstance(len_profile, dict):
+        mw = len_profile.get("max_words")
+        mc = len_profile.get("max_chars")
+        raw_words = (
+            int(mw)
+            if isinstance(mw, (int, float)) and not isinstance(mw, bool) and mw > 0
+            else ANCHOR_MAX_WORDS
+        )
+        raw_chars = (
+            int(mc)
+            if isinstance(mc, (int, float)) and not isinstance(mc, bool) and mc > 0
+            else ANCHOR_MAX_CHARS
+        )
+        return min(raw_words, ANCHOR_MAX_WORDS), min(raw_chars, ANCHOR_MAX_CHARS)
+    return ANCHOR_MAX_WORDS, ANCHOR_MAX_CHARS
+
+
+async def _filter_eligible_worthy_candidates(
+    board_id: str,
+    worthy_candidates: dict[int, str],
+    *,
+    in_test_env: bool = False,
+    now: float | None = None,
+) -> tuple[dict[int, str], str]:
+    """
+    Filters candidate post IDs BEFORE sleeping / calling LLM:
+    drops already-replied posts, AI-authored posts, and authors on same_anon_cooldown.
+    Returns (eligible_dict, empty_reason).
+    """
+    if not worthy_candidates:
+        return {}, "no_worthy_targets"
+
+    ts = time.time() if now is None else float(now)
+    remaining = dict(worthy_candidates)
+    removed_replied = False
+    removed_ai = False
+    removed_cooldown = False
+
+    already_replied = await _find_replied_post_nums(
+        board_id, set(remaining.keys()), in_test_env=in_test_env
+    )
+    if already_replied:
+        removed_replied = True
+        remaining = {pnum: txt for pnum, txt in remaining.items() if pnum not in already_replied}
+        if not remaining:
+            return {}, "already_replied"
+
+    eligible: dict[int, str] = {}
+    for pnum, txt in remaining.items():
+        t_aid, _t_txt, t_is_ai = await _resolve_target_post_meta(
+            board_id, pnum, in_test_env=in_test_env
+        )
+        if t_is_ai:
+            removed_ai = True
+            continue
+        if t_aid is not None and t_aid > 0:
+            _u_ok, u_reason = can_fire_spontaneous(
+                board_id, target_user_id=t_aid, now=ts
+            )
+            if u_reason == "same_anon_cooldown":
+                removed_cooldown = True
+                continue
+        eligible[pnum] = txt
+
+    if eligible:
+        return eligible, "ok"
+    if removed_cooldown:
+        return {}, "same_anon_cooldown"
+    if removed_ai:
+        return {}, "ai_authored_only"
+    if removed_replied:
+        return {}, "already_replied"
+    return {}, "no_worthy_targets"
+
+
 def _build_anchor_prompt(
     messages: Union[list[str], str],
     *,
@@ -510,6 +587,7 @@ def _build_anchor_prompt(
     board_id: str | None = None,
     context_data: dict[str, Any] | None = None,
     memory_block: str = "",
+    length_profile: dict[str, Any] | None = None,
 ) -> str:
     ctx = context_data if context_data is not None else _extract_context_data(messages, recent_outputs=recent_outputs)
     tail: list[str] = ctx["display_lines"][-CONTEXT_WINDOW:]
@@ -567,11 +645,16 @@ def _build_anchor_prompt(
         if passed_mem_lines:
             effective_memory = "=== [ПАМЯТЬ О СОБЕСЕДНИКЕ] ===\n" + "\n".join(passed_mem_lines)
 
-    anchor_len_profile = pick_voice_length_profile(
-        target_mode="thread",
-        source_text=target_sample,
-        is_spontaneous=True,
+    anchor_len_profile = (
+        length_profile
+        if isinstance(length_profile, dict)
+        else pick_voice_length_profile(
+            target_mode="thread",
+            source_text=target_sample,
+            is_spontaneous=True,
+        )
     )
+    prompt_max_words, prompt_max_chars = _resolve_anchor_trim_limits(anchor_len_profile)
     length_hint = build_length_mirror_hint(target_sample, length_profile=anchor_len_profile)
     recent_block = ""
     if combined_recent:
@@ -620,8 +703,9 @@ def _build_anchor_prompt(
             f"{length_hint} "
             "Выбери ОДИН самый живой, тупой или наглый пост из списка выше (по его точному номеру >>N) "
             "и разнеси его по реальным словам и деталям сочным русским матом, злым двачерским угаром и чёрным юмором — "
-            f"держи указанный объём ({anchor_len_profile['label']}, до {anchor_len_profile['max_words']} слов). "
-            "Крой хуями по делу, без вежливых обходов, без причёсанной морали, без пересказа и без училкиной душноты про орфографию/запятые.\n\n"
+            f"держи указанный объём ({anchor_len_profile['label']}, до {prompt_max_words} слов, ~{prompt_max_chars} симв.). "
+            "Крой хуями по делу, без вежливых обходов, без причёсанной морали, без пересказа и без училкиной душноты про орфографию/запятые. "
+            "Не называй анонимный тег/ID поста ником в телеграме.\n\n"
             f"Допустимые target_post_num: [{id_list}]\n"
             "Ответь СТРОГО одним JSON-объектом без markdown-обёрток:\n"
             '{"reply": true, "target_post_num": <число из списка выше>, "text": "<текст под озвучку>"}\n'
@@ -632,8 +716,9 @@ def _build_anchor_prompt(
         task_block = (
             f"{length_hint} "
             "Отреагируй сочным отборным матом и злой двачерской иронией точно на конкретные слова или ситуацию из треда, в стиле /b/ "
-            f"({anchor_len_profile['label']}, до {anchor_len_profile['max_words']} слов). "
-            "Без вежливой воды, без пересказа, без морали и без училкиной душноты про орфографию.\n\n"
+            f"({anchor_len_profile['label']}, до {prompt_max_words} слов, ~{prompt_max_chars} симв.). "
+            "Без вежливой воды, без пересказа, без морали и без училкиной душноты про орфографию. "
+            "Не называй анонимный тег/ID поста ником в телеграме.\n\n"
             "ТВОЙ ОТВЕТ (только чистый текст реплики под озвучку):"
         )
 
@@ -808,24 +893,21 @@ async def generate_anchor_decision(
         if pnum in tail_nums
     }
     in_test_env = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+    empty_reason = "no_worthy_targets"
     if worthy_candidates:
-        already_replied = await _find_replied_post_nums(
-            board_id, set(worthy_candidates.keys()), in_test_env=in_test_env
+        worthy_candidates, empty_reason = await _filter_eligible_worthy_candidates(
+            board_id, worthy_candidates, in_test_env=in_test_env
         )
-        if already_replied:
-            worthy_candidates = {
-                pnum: txt for pnum, txt in worthy_candidates.items() if pnum not in already_replied
+        if not worthy_candidates:
+            return {
+                "reply": False,
+                "target_post_num": None,
+                "target_text": "",
+                "text": "",
+                "reason": empty_reason,
             }
-            if not worthy_candidates:
-                return {
-                    "reply": False,
-                    "target_post_num": None,
-                    "target_text": "",
-                    "text": "",
-                    "reason": "already_replied",
-                }
     if ctx_data.get("saw_post_ids") and not worthy_candidates:
-        return {"reply": False, "target_post_num": None, "target_text": "", "text": "", "reason": "no_worthy_targets"}
+        return {"reply": False, "target_post_num": None, "target_text": "", "text": "", "reason": empty_reason}
 
     ctx_for_prompt = {
         **ctx_data,
@@ -838,6 +920,13 @@ async def generate_anchor_decision(
     valid_ids = set(worthy_candidates.keys())
     must_match_id = bool(valid_ids) if require_target_id is None else bool(require_target_id)
     context_text = " ".join(tail_lines)
+    target_sample = tail_lines[-1] if tail_lines else ""
+    anchor_len_profile = pick_voice_length_profile(
+        target_mode="thread",
+        source_text=target_sample,
+        is_spontaneous=True,
+    )
+    trim_max_words, trim_max_chars = _resolve_anchor_trim_limits(anchor_len_profile)
 
     def _eval_raw(raw_out: str | None) -> tuple[dict[str, Any], str]:
         parsed = parse_anchor_response(
@@ -857,8 +946,8 @@ async def generate_anchor_decision(
             return parsed, "failed_specificity"
         trimmed = trim_sniper_voice_text(
             cleaned,
-            max_words=ANCHOR_MAX_WORDS,
-            max_chars=ANCHOR_MAX_CHARS,
+            max_words=trim_max_words,
+            max_chars=trim_max_chars,
         )
         if len(trimmed) < 10:
             return parsed, "too_short"
@@ -871,6 +960,7 @@ async def generate_anchor_decision(
             "target_post_num": picked,
             "target_text": target_text,
             "text": trimmed,
+            "length_profile": anchor_len_profile,
             "reason": "ok",
         }, "ok"
 
@@ -908,6 +998,7 @@ async def generate_anchor_decision(
             board_id=board_id,
             context_data=ctx_for_prompt,
             memory_block=target_memory_block,
+            length_profile=anchor_len_profile,
         )
 
         raw_primary = await summarize_text_with_hf(
@@ -961,11 +1052,20 @@ async def generate_anchor_reply(
         from summarize import summarize_text_with_hf
 
         prompt = spec.system_prompt
+        tail_lines = _filter_context_lines(context_messages, recent_outputs=recent)[-CONTEXT_WINDOW:]
+        target_sample = tail_lines[-1] if tail_lines else ""
+        anchor_len_profile = pick_voice_length_profile(
+            target_mode="thread",
+            source_text=target_sample,
+            is_spontaneous=True,
+        )
+        trim_max_words, trim_max_chars = _resolve_anchor_trim_limits(anchor_len_profile)
         user_text = _build_anchor_prompt(
             context_messages,
             persona=spec,
             recent_outputs=recent,
             board_id=board_id,
+            length_profile=anchor_len_profile,
         )
 
         # 1. Try Primary LLM (Gemini Persona)
@@ -1011,8 +1111,8 @@ async def generate_anchor_reply(
 
         reply = trim_sniper_voice_text(
             reply,
-            max_words=ANCHOR_MAX_WORDS,
-            max_chars=ANCHOR_MAX_CHARS,
+            max_words=trim_max_words,
+            max_chars=trim_max_chars,
         )
         if reply:
             return reply
@@ -1281,6 +1381,37 @@ async def fire_anchor_post(
         if not recent and not in_test_env and board_id not in _SEEDED_BOARDS:
             await _seed_recent_outputs_from_db(board_id)
             recent = get_recent_persona_outputs(board_id)
+        pre_ctx = _extract_context_data(recent_messages, recent_outputs=recent)
+        pre_tail_lines = pre_ctx["display_lines"][-CONTEXT_WINDOW:]
+        pre_tail_nums = {
+            int(m.group(1))
+            for line in pre_tail_lines
+            if (m := re.match(r"^>>(\d+)\b", line))
+        }
+        pre_worthy = {
+            pnum: txt
+            for pnum, txt in pre_ctx["worthy_candidates"].items()
+            if pnum in pre_tail_nums
+        }
+        if pre_worthy:
+            eligible_pre, pre_reason = await _filter_eligible_worthy_candidates(
+                board_id, pre_worthy, in_test_env=in_test_env, now=time.time()
+            )
+            if not eligible_pre:
+                print(
+                    f"[Anchor:{spec.persona_id}] Smart silence before sleep/LLM on '{board_id}' ({pre_reason})",
+                    flush=True,
+                )
+                _record_smart_silence_backoff(board_id)
+                return False
+        elif pre_ctx.get("saw_post_ids"):
+            print(
+                f"[Anchor:{spec.persona_id}] Smart silence before sleep/LLM on '{board_id}' (no_worthy_targets)",
+                flush=True,
+            )
+            _record_smart_silence_backoff(board_id)
+            return False
+
         msg_count_info = len(recent_messages) if isinstance(recent_messages, list) else len(recent_messages.splitlines())
         print(
             f"[Anchor:{spec.persona_id}] Firing on board '{board_id}' ({msg_count_info} msg lines context)",
@@ -1289,11 +1420,20 @@ async def fire_anchor_post(
 
         if not in_test_env:
             await asyncio.sleep(random.uniform(5.0, 20.0))
+            allowed_after_sleep, reason_after_sleep = can_fire_spontaneous(
+                board_id, enforce_same_anon=False, now=time.time()
+            )
+            if not allowed_after_sleep:
+                print(
+                    f"[Anchor:{spec.persona_id}] Smart silence after sleep: '{board_id}' blocked ({reason_after_sleep})",
+                    flush=True,
+                )
+                return False
 
         picked_post_num: int | None = None
         picked_target_text = ""
-        ctx_data = _extract_context_data(recent_messages, recent_outputs=recent)
-        tail_lines = ctx_data["display_lines"][-CONTEXT_WINDOW:]
+        ctx_data = pre_ctx
+        tail_lines = pre_tail_lines
         context_text = " ".join(tail_lines)
         combined_recent = list(recent) + [
             r for r in ctx_data.get("extra_recent_outputs", []) if r not in recent
@@ -1319,10 +1459,11 @@ async def fire_anchor_post(
                 print(f"[Anchor:{spec.persona_id}] Smart silence: generic output failed specificity gate.", flush=True)
                 _record_smart_silence_backoff(board_id)
                 return False
+            trim_words, trim_chars = _resolve_anchor_trim_limits(None)
             reply_text = trim_sniper_voice_text(
                 sanitized,
-                max_words=ANCHOR_MAX_WORDS,
-                max_chars=ANCHOR_MAX_CHARS,
+                max_words=trim_words,
+                max_chars=trim_chars,
             )
             if len(reply_text) < 10 or is_similar_recent_output(reply_text, combined_recent):
                 print(f"[Anchor:{spec.persona_id}] Smart silence: trimmed output too short/duplicate.", flush=True)
@@ -1358,10 +1499,11 @@ async def fire_anchor_post(
                 print(f"[Anchor:{spec.persona_id}] Smart silence: generic output failed specificity gate.", flush=True)
                 _record_smart_silence_backoff(board_id)
                 return False
+            trim_words, trim_chars = _resolve_anchor_trim_limits(decision.get("length_profile"))
             reply_text = trim_sniper_voice_text(
                 sanitized,
-                max_words=ANCHOR_MAX_WORDS,
-                max_chars=ANCHOR_MAX_CHARS,
+                max_words=trim_words,
+                max_chars=trim_chars,
             )
             if len(reply_text) < 10 or is_similar_recent_output(reply_text, combined_recent):
                 print(f"[Anchor:{spec.persona_id}] Smart silence: trimmed output too short/duplicate.", flush=True)
@@ -1407,15 +1549,22 @@ async def fire_anchor_post(
         preset_key = pick_voice_preset_for_persona(spec.persona_id)
         model_choices = PERSONA_PREFERRED_MODELS.get(spec.persona_id, (None,))
         preferred_model = random.choice(model_choices)
+        from common.tts_engine import synthesize_cyberchad_voice_with_meta
+        expected_gemini_voice = "default"
+        try:
+            from common.tts_engine import resolve_gemini_tts_voice
+            expected_gemini_voice = resolve_gemini_tts_voice(persona_id=spec.persona_id, preset=preset_key)
+        except Exception:
+            expected_gemini_voice = "default"
+
         print(
-            f"[Anchor:{spec.persona_id}] Posting (preset={preset_key}, model={preferred_model or 'rotate'}, "
-            f"reply_to={picked_post_num}): '{reply_text[:80]}...' on {board_id}",
+            f"[Anchor:{spec.persona_id}] Synthesizing (preset={preset_key}, gemini_voice={expected_gemini_voice}, "
+            f"piper_fallback={preferred_model or 'rotate'}, reply_to={picked_post_num}): "
+            f"'{reply_text[:80]}...' on {board_id}",
             flush=True,
         )
 
-        from common.tts_engine import synthesize_cyberchad_voice_with_meta
-
-        # Synthesize audio with strict male-only policy (Piper local male primary, Edge male fallback, gTTS blocked)
+        # Synthesize audio with strict male-only policy (Gemini TTS primary, Piper local male fallback, Edge male fallback, gTTS blocked)
         try:
             voice_res = await asyncio.wait_for(
                 synthesize_cyberchad_voice_with_meta(
@@ -1430,6 +1579,8 @@ async def fire_anchor_post(
                 timeout=ANCHOR_TTS_TIMEOUT_SEC,
             )
             voice_bytes = voice_res[0] if isinstance(voice_res, tuple) else voice_res
+            used_preset = voice_res[1] if isinstance(voice_res, tuple) and len(voice_res) >= 2 else None
+            used_tts_meta = voice_res[2] if isinstance(voice_res, tuple) and len(voice_res) >= 3 else None
         except (asyncio.TimeoutError, Exception) as tts_err:
             err_detail = f"{type(tts_err).__name__}: {tts_err}" if str(tts_err).strip() else type(tts_err).__name__
             print(
@@ -1462,7 +1613,7 @@ async def fire_anchor_post(
             'is_anchor': True,
             'is_ai_roast': True,
             'is_ai': True,
-            'is_cyberchad': True,  # kept True so reaction_mimicry_worker / message_router allow reactions; persona_id carries identity
+            'is_cyberchad': True,  # marks AI persona post (excluded by reaction_mimicry_worker & skipped by autoreplace/AI loops); persona_id carries identity
             'archive_allowed': True,
         }
         if picked_post_num:
@@ -1513,7 +1664,20 @@ async def fire_anchor_post(
             except Exception as fc_err:
                 print(f"[Anchor:{spec.persona_id}] Fact cooldown record skipped: {fc_err}", flush=True)
 
-        print(f"[Anchor:{spec.persona_id}] Voice post submitted on board '{board_id}' (reply_to={picked_post_num})", flush=True)
+        tts_meta_desc = (
+            f"tts={used_tts_meta}"
+            if used_tts_meta
+            else (
+                f"preset={getattr(used_preset, 'key', preset_key)}, "
+                f"gemini_voice={expected_gemini_voice}, "
+                f"piper_fallback={preferred_model or 'rotate'}"
+            )
+        )
+        print(
+            f"[Anchor:{spec.persona_id}] Voice post submitted on board '{board_id}' "
+            f"(reply_to={picked_post_num}, {tts_meta_desc}, bytes={len(voice_bytes)})",
+            flush=True,
+        )
         return True
 
     except Exception as e:

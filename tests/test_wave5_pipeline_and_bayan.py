@@ -213,9 +213,12 @@ async def test_archive_manager_warns_and_falls_back_to_news_channel(isolated_tes
     )
 
     monkeypatch.delenv("NEWS_CHANNEL_ID", raising=False)
+    monkeypatch.delenv("BEST_CHANNEL_ID", raising=False)
     monkeypatch.setattr(shared_state, "NEWS_CHANNEL_ID", 0, raising=False)
+    monkeypatch.setattr(shared_state, "BEST_CHANNEL_ID", 0, raising=False)
     with patch.object(archive_manager, "ARCHIVE_CHANNEL_ID", archive_manager._DEFAULT_ARCHIVE_CHANNEL_ID_SNAPSHOT), \
          patch.object(archive_manager, "_LAST_SYNCED_ARCHIVE_CHANNEL_ID", None), \
+         patch("news_channel_publisher.get_target_channels", return_value=[]), \
          caplog.at_level(logging.WARNING):
         await archive_manager.post_special_num_to_channel({"b": bot}, "b", 7777, 4, {"type": "text", "text": "quad"}, 1)
 

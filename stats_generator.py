@@ -3733,7 +3733,7 @@ def draw_user_stats_card(data, theme: str = 'auto') -> io.BytesIO:
         ("ПОСТЫ И РАНГ", f"{safe_posts:,}", f"Ранг #{safe_rank} из {safe_total_users}", t['accent_default']),
         ("РЕАКЦИИ", f"+{safe_rx_recv:,}", f"Одобрение: {safe_approval}%", t['accent_primary']),
         ("ПОСТАВЛЕНО", f"{safe_rx_given:,}", "Активность в тредах", t['accent_default']),
-        ("АКТИВЫ", f"{safe_bal_int:,} RUB", "Шекели на балансе", t['accent_primary']),
+        ("АКТИВЫ", f"{safe_bal_int:,} ₪", "Шекели на балансе", t['accent_primary']),
         ("ХРОНОТИП", f"{_clean_singleline(data.chronotype) or 'Ночной сыч'}", "Пик активности анона", t['accent_default']),
         ("СТИЛЬ ПОСТИНГА", f"{_clean_singleline(data.post_style) or 'Базовые мысли'}", f"Ср. длина: {safe_avg_len} симв.", t['accent_primary']),
     ]

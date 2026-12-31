@@ -286,13 +286,14 @@ async def test_daily_digest_excludes_synthetic_mimicry_and_splits_based_clown(is
 
     stats = await daily_digest.collect_daily_reaction_stats(db, start_ts, end_ts, digest_date=target_date)
 
-    # Only real reactions counted: 2 positive + 4 negative + 0 thinking = 6 total
-    assert stats.total_reactions == 6
-    assert stats.positive_reactions_total == 2
-    assert stats.negative_reactions_total == 4
+    # Deduplicated 1 vote per (user_id, bucket, post_num):
+    # Author 1001: 2001 positive=1, 2002 negative=1; Author 1002: 2003 negative=1 -> total=3
+    assert stats.total_reactions == 3
+    assert stats.positive_reactions_total == 1
+    assert stats.negative_reactions_total == 2
     assert stats.thinking_reactions_total == 0
     assert stats.based_op_id == 1001
-    assert stats.based_op_reactions == 2
+    assert stats.based_op_reactions == 1
     assert stats.clown_id == 1002
     assert stats.clown_reactions == 1
     assert stats.sacred_pasta_post_num is None

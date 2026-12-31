@@ -148,10 +148,10 @@ def test_collective_anon_batch_prompt_generation_50_posts():
 
 def test_parse_collective_anon_batch_response_formats():
     """Tests various LLM output formats: clean JSON, markdown-wrapped, mixed types, nested reactions."""
-    # 1. Clean JSON with string keys
+    # 1. Clean JSON with string keys (strictly capped to 1 emoji per virtual user)
     raw1 = '{"1001": ["❤️", "🔥"], "1002": ["💩"], "1003": []}'
     parsed1 = parse_collective_anon_batch_response(raw1)
-    assert parsed1 == {1001: ["❤️", "🔥"], 1002: ["💩"]}
+    assert parsed1 == {1001: ["❤️"], 1002: ["💩"]}
     assert 1003 not in parsed1  # Empty reaction list must be omitted
 
     # 2. Markdown fenced code block ```json ... ```
@@ -166,20 +166,20 @@ def test_parse_collective_anon_batch_response_formats():
     Надеюсь, помог.
     """
     parsed2 = parse_collective_anon_batch_response(raw2)
-    assert parsed2 == {2001: ["🤡"], 2002: ["🤔", "🤯"]}
+    assert parsed2 == {2001: ["🤡"], 2002: ["🤔"]}
 
     # 3. Numeric keys and single emoji string normalization
     raw3 = '{"3001": "👍", "3002": ["😍", "🥰", "🔥"]}'
     parsed3 = parse_collective_anon_batch_response(raw3)
     assert parsed3[3001] == ["👍"]
-    # Maximum 2 emojis per post enforced
-    assert len(parsed3[3002]) == 2
-    assert parsed3[3002] == ["😍", "🥰"]
+    # Maximum 1 emoji per virtual user per post enforced
+    assert len(parsed3[3002]) == 1
+    assert parsed3[3002] == ["😍"]
 
     # 4. Dict with "reactions" wrapper
     raw4 = '{"4001": {"reactions": ["🤮"]}, "4002": {"reactions": ["💯", "👌"]}}'
     parsed4 = parse_collective_anon_batch_response(raw4)
-    assert parsed4 == {4001: ["🤮"], 4002: ["💯", "👌"]}
+    assert parsed4 == {4001: ["🤮"], 4002: ["💯"]}
 
     # 5. Invalid / malformed inputs
     assert parse_collective_anon_batch_response("") == {}
@@ -238,7 +238,7 @@ async def test_evaluate_batch_llm_success():
         mock_dispatch.return_value = mock_llm_output
         result = await evaluate_batch_llm(posts, timeout_sec=5.0)
 
-    assert result == {5001: ["❤️", "🔥"], 5002: ["💩"]}
+    assert result == {5001: ["❤️"], 5002: ["💩"]}
     mock_dispatch.assert_awaited_once()
 
 
@@ -743,7 +743,7 @@ def test_parse_collective_anon_batch_response_thinking_tags_and_truncated_json()
         '```json\n{"1001": ["❤️", "🔥"], "1002": ["🤡"]}\n```'
     )
     assert parse_collective_anon_batch_response(raw_with_think) == {
-        1001: ["❤️", "🔥"],
+        1001: ["❤️"],
         1002: ["🤡"],
     }
 

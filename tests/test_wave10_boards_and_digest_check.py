@@ -334,6 +334,7 @@ async def test_daily_digest_candidate_ordering_and_dead_filtering(isolated_test_
     assert ok is True
     assert dead_id not in attempted
     assert 0 not in attempted
-    assert attempted == [env_news, env_best, storage_ru, archive_live, shared_best]
+    # Prefer env_news/env_best/shared_best before storage_ru/archive_live
+    assert attempted == [env_news, env_best, shared_best]
     # Duplicate env_news inside STORAGE_CHANNELS['b'] was sent only once
     assert attempted.count(env_news) == 1

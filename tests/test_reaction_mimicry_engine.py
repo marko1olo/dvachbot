@@ -227,13 +227,13 @@ def test_feature_extraction_nested_content():
 # =============================================================================
 
 def test_parse_llm_json_response_valid():
-    """_parse_llm_json_response correctly parses valid markdown JSON."""
+    """_parse_llm_json_response correctly parses valid markdown JSON (capped at 1 emoji)."""
     raw = '```json\n{"persona": "horny_weeb", "reactions": ["❤️", "🔥"]}\n```'
     parsed = _parse_llm_json_response(raw)
     assert parsed is not None
     persona, reactions = parsed
     assert persona == "horny_weeb"
-    assert reactions == ["❤️", "🔥"]
+    assert reactions == ["❤️"]
 
 
 def test_parse_llm_json_response_malformed():

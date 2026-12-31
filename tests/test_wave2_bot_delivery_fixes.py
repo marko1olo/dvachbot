@@ -650,7 +650,9 @@ async def test_daily_digest_falls_back_to_archive_channels_and_tgach_news(isolat
     bot_a = MagicMock()
     bot_a.send_message = AsyncMock(side_effect=_send_archive_ok)
 
-    with patch("common.config.STORAGE_CHANNELS", {"ru": dead_channel}):
+    import shared_state
+    with patch("common.config.STORAGE_CHANNELS", {"ru": dead_channel}), \
+         patch.object(shared_state, "BEST_CHANNEL_ID", 0):
         ok_a = await daily_digest.publish_daily_digest(bot_a, stats, stream="ru", db=db)
 
     assert ok_a is True

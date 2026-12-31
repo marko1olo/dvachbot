@@ -340,3 +340,205 @@ async def test_chad_hit_consumes_voucher_anonymously_and_respects_amulet(isolate
         async with db.execute("SELECT active_items FROM Users WHERE user_id = ?", (caller_id,)) as cur:
             ai = json.loads((await cur.fetchone())[0])
             assert not ai.get("cyberchad_hit_vouchers")
+
+
+@pytest.mark.asyncio
+async def test_auto_ny_gift_wave_chunks_lock_release_and_idempotency(isolated_test_db, monkeypatch):
+    import asyncio as _asyncio
+    import common.db_pool as db_pool_mod
+
+    db = isolated_test_db
+    monkeypatch.setenv("NY_EVENT_ENABLED", "1")
+    monkeypatch.setenv("NY_EVENT_START", "2026-12-30T21:00:00Z")
+    monkeypatch.setenv("NY_EVENT_UNTIL", "2027-01-07T01:00:00Z")
+    now_ts = datetime(2026, 12, 31, 18, 0, 0, tzinfo=MSK).timestamp()
+
+    await db.execute(
+        "INSERT INTO GlobalStats (key, value) VALUES ('abu_yacht_fund', '500000') "
+        "ON CONFLICT(key) DO UPDATE SET value = '500000'"
+    )
+    # 32 eligible users (> 2 chunks of 15)
+    for uid in range(95001, 95033):
+        await db.execute(
+            "INSERT INTO Users (user_id, board_id, balance, created_at, status, active_items) "
+            "VALUES (?, 'b', 0, ?, 'active', '{}')",
+            (uid, now_ts - 72 * 3600),
+        )
+    # 1 ineligible sybil user
+    await db.execute(
+        "INSERT INTO Users (user_id, board_id, balance, created_at, status, active_items) "
+        "VALUES (95090, 'b', 0, ?, 'active', '{}')",
+        (now_ts - 600,),
+    )
+    # 1 already-claimed eligible user
+    await db.execute(
+        "INSERT INTO Users (user_id, board_id, balance, created_at, status, active_items) "
+        "VALUES (95091, 'b', 0, ?, 'active', ?)",
+        (now_ts - 72 * 3600, json.dumps({"ny_2027_gift_claimed": True})),
+    )
+    await db.commit()
+
+    yield_lock_states = []
+    real_sleep = _asyncio.sleep
+
+    async def spy_sleep(delay):
+        if delay == 0:
+            yield_lock_states.append(db_pool_mod.db_lock.is_owned_by_current_task())
+        await real_sleep(0)
+
+    with patch("ny_event_engine._publish_ny_board_post", AsyncMock(return_value=1)), \
+         patch("ny_event_engine.asyncio.sleep", side_effect=spy_sleep):
+        w1 = await ny_event_engine.run_auto_ny_gift_wave(db, bots=None, now_ts=now_ts)
+
+    assert w1["status"] == "success"
+    assert w1["granted_count"] == 32
+    assert w1["skipped_count"] == 2
+    assert w1["failed_count"] == 0
+    # 34 candidates / chunk size 15 -> 3 chunks, lock released on every yield
+    assert len(yield_lock_states) == 3
+    assert all(owned is False for owned in yield_lock_states)
+
+    bal_before_retry = await common.database.get_user_global_balance(db, 95001)
+    assert bal_before_retry >= ny_event_engine.NY_GIFT_BASE_CASH
+
+    # Simulate partial crash retry: flag removed + 1 new eligible user added
+    await db.execute("DELETE FROM GlobalStats WHERE key = ?", (ny_event_engine.NY_AUTO_GIFT_DONE_KEY,))
+    await db.execute(
+        "INSERT INTO Users (user_id, board_id, balance, created_at, status, active_items) "
+        "VALUES (95100, 'b', 0, ?, 'active', '{}')",
+        (now_ts - 72 * 3600,),
+    )
+    await db.commit()
+
+    with patch("ny_event_engine._publish_ny_board_post", AsyncMock(return_value=2)), \
+         patch("ny_event_engine.asyncio.sleep", side_effect=spy_sleep):
+        w2 = await ny_event_engine.run_auto_ny_gift_wave(db, bots=None, now_ts=now_ts)
+
+    assert w2["status"] == "success"
+    assert w2["granted_count"] == 1
+    assert w2["skipped_count"] == 34
+    assert await common.database.get_user_global_balance(db, 95001) == bal_before_retry
+    assert await common.database.get_user_global_balance(db, 95100) >= ny_event_engine.NY_GIFT_BASE_CASH
+
+
+@pytest.mark.asyncio
+async def test_ny_event_scheduler_retries_auto_wave_after_failure(isolated_test_db):
+    import asyncio as _asyncio
+
+    db = isolated_test_db
+    base_ts = datetime(2026, 12, 31, 18, 0, 0, tzinfo=MSK).timestamp()
+    fake_now = {"ts": base_ts}
+    wave_calls = []
+    sleep_idx = {"n": 0}
+
+    async def fake_wave(_db, _bots, now_ts=None):
+        wave_calls.append(now_ts)
+        if len(wave_calls) == 1:
+            raise RuntimeError("transient db lock failure")
+        return {"status": "success", "granted_count": 1}
+
+    async def fake_sleep(_sec):
+        sleep_idx["n"] += 1
+        if sleep_idx["n"] == 1:
+            return  # initial 25s startup delay
+        if sleep_idx["n"] == 2:
+            # Advance past retry cooldown so tick 2 retries the wave
+            fake_now["ts"] += ny_event_engine.NY_AUTO_GIFT_RETRY_COOLDOWN_SEC + 5
+            return
+        raise _asyncio.CancelledError()
+
+    with patch("common.db_pool.get_pool", AsyncMock(return_value=db)), \
+         patch("ny_event_engine._is_ny_event_active", return_value=True), \
+         patch("ny_event_engine.run_auto_ny_gift_wave", side_effect=fake_wave), \
+         patch("ny_event_engine.time.time", side_effect=lambda: fake_now["ts"]), \
+         patch("ny_event_engine.asyncio.sleep", side_effect=fake_sleep):
+        with pytest.raises(_asyncio.CancelledError):
+            await ny_event_engine.ny_event_scheduler_loop({})
+
+    assert len(wave_calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_milestone_closing_advertises_real_commands_not_wealth_tax(isolated_test_db):
+    db = isolated_test_db
+    published = []
+
+    async def fake_publish(_bots, text, **_kw):
+        published.append(text)
+        return 1
+
+    with patch("ny_event_engine._publish_ny_board_post", side_effect=fake_publish):
+        res = await ny_event_engine.run_ny_milestone(db, {}, ny_event_engine.MILESTONE_CLOSING_KEY)
+
+    assert res["status"] == "success"
+    assert len(published) == 1
+    assert "/wealth_tax" not in published[0]
+    assert "/raid_oligarch" in published[0]
+    assert "/abu_fund" in published[0]
+
+
+@pytest.mark.asyncio
+async def test_helicopter_bonus_trash_logged_and_deducted_from_abu_fund(isolated_test_db):
+    db = isolated_test_db
+    now_ts = datetime(2026, 12, 31, 20, 0, 0, tzinfo=MSK).timestamp()
+    uids = list(range(96001, 96006))
+
+    await db.execute(
+        "INSERT INTO GlobalStats (key, value) VALUES ('abu_yacht_fund', '100000') "
+        "ON CONFLICT(key) DO UPDATE SET value = '100000'"
+    )
+    for uid in uids:
+        await db.execute(
+            "INSERT INTO Users (user_id, board_id, balance, created_at, status, active_items) "
+            "VALUES (?, 'b', 0, ?, 'active', '{}')",
+            (uid, now_ts - 72 * 3600),
+        )
+        await db.execute(
+            "INSERT INTO Posts (board_id, author_id, content, timestamp, is_shadow) "
+            "VALUES ('b', ?, '{\"text\":\"x\"}', ?, 0)",
+            (uid, now_ts - 600),
+        )
+    await db.commit()
+
+    def fake_apply(ai, _payload, cash, case_type="trash"):
+        return dict(ai), int(cash), None
+
+    with patch("ny_event_engine._publish_ny_board_post", AsyncMock(return_value=1)), \
+         patch("ny_event_engine.random.random", return_value=0.0), \
+         patch("lootbox_engine.roll_trash_lootbox", return_value=("t", "Тестовый Кэш", "", {}, 300)), \
+         patch("lootbox_engine.apply_lootbox_reward", side_effect=fake_apply):
+        res = await ny_event_engine.execute_helicopter_money_drop(
+            db, bots=None, now_ts=now_ts, fixed_amount=1000
+        )
+
+    assert res["status"] == "success"
+    assert res["winner_count"] == 5
+    assert res["total_paid"] == 5000
+    assert res["bonus_trash_cash"] == 1500
+    assert res["bonus_trash_count"] == 5
+
+    # Fund deducted by base + bonus cash (5000 + 1500 = 6500)
+    fund_after = await common.database.get_abu_fund_total(db)
+    assert fund_after == pytest.approx(93500.0, abs=0.01)
+
+    for uid in uids:
+        assert await common.database.get_user_global_balance(db, uid) == pytest.approx(1300.0, abs=0.01)
+        txs = await common.database.get_user_recent_transactions(db, uid, limit=10)
+        heli_txs = [t for t in txs if t["category"] == "ny_helicopter"]
+        assert sorted(t["amount"] for t in heli_txs) == [300.0, 1000.0]
+
+    # Floor guard: fund=10000 (spendable=5000), base=5*1000 exhausts spendable -> bonus cash capped at 0
+    await db.execute("UPDATE GlobalStats SET value = '10000' WHERE key = 'abu_yacht_fund'")
+    await db.commit()
+    with patch("ny_event_engine._publish_ny_board_post", AsyncMock(return_value=2)), \
+         patch("ny_event_engine.random.random", return_value=0.0), \
+         patch("lootbox_engine.roll_trash_lootbox", return_value=("t", "Кэш у пола", "", {}, 300)), \
+         patch("lootbox_engine.apply_lootbox_reward", side_effect=fake_apply):
+        res_floor = await ny_event_engine.execute_helicopter_money_drop(
+            db, bots=None, now_ts=now_ts + 10, fixed_amount=1000
+        )
+
+    assert res_floor["status"] == "success"
+    assert res_floor["total_paid"] == 5000
+    assert res_floor["bonus_trash_cash"] == 0
+    assert await common.database.get_abu_fund_total(db) == pytest.approx(ny_event_engine.NY_HELI_MIN_FUND_FLOOR, abs=0.01)

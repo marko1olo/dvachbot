@@ -1193,6 +1193,7 @@ _daily_mimic_author_rewards: dict[int, list[float]] = {}
 _daily_mimic_reward_lock = asyncio.Lock()
 MAX_MIMIC_PAID_REACTIONS_PER_DAY = 3
 MAX_MIMIC_SHEKELS_PER_DAY = 750
+MAX_REACTION_PAIR_PAID_PER_DAY = 3
 
 
 def _extract_caption_html(msg: Any) -> str:
@@ -1646,8 +1647,36 @@ async def handle_message_reaction(
                                 dup_row = await c_dup.fetchone()
                                 if dup_row and isinstance(dup_row[0], str) and dedup_marker in dup_row[0]:
                                     already_paid_in_db = True
-                        except Exception:
-                            already_paid_in_db = False
+                        except Exception as dup_err:
+                            already_paid_in_db = True
+                            logger.warning(
+                                "Reaction dedup DB check failed (fail-closed) for author=%s post=%s reactor=%s: %s",
+                                author_id, post_num, user_id, dup_err,
+                            )
+
+                        if not already_paid_in_db and action in ('like', 'neutral'):
+                            pair_since_ts = int(time.time()) - 86400
+                            pair_tag_pattern = f"% [{reactor_tag}]"
+                            try:
+                                async with db.execute(
+                                    """
+                                    SELECT COUNT(*) FROM UserTransactions
+                                    WHERE user_id = ?
+                                      AND category = 'reaction_bonus'
+                                      AND timestamp >= ?
+                                      AND description LIKE ?
+                                    """,
+                                    (author_id, pair_since_ts, pair_tag_pattern),
+                                ) as c_pair:
+                                    pair_row = await c_pair.fetchone()
+                                    if pair_row and isinstance(pair_row[0], (int, float)) and pair_row[0] >= MAX_REACTION_PAIR_PAID_PER_DAY:
+                                        already_paid_in_db = True
+                            except Exception as pair_err:
+                                already_paid_in_db = True
+                                logger.warning(
+                                    "Reaction pair cap DB check failed (fail-closed) for author=%s reactor=%s: %s",
+                                    author_id, user_id, pair_err,
+                                )
 
                         if not already_paid_in_db:
                             if action == 'like':
@@ -1946,17 +1975,10 @@ async def apply_mimic_reaction_to_post(
     if post_num <= 0:
         return False
 
-    if isinstance(emojis, str):
-        clean_emojis = [emojis.strip()]
-    elif isinstance(emojis, (list, tuple, set)):
-        clean_emojis = [str(e).strip() for e in emojis if str(e).strip()]
-    else:
-        return False
-
+    from reaction_mimicry_engine import filter_allowed_mimicry_emojis
+    clean_emojis = filter_allowed_mimicry_emojis(emojis, max_count=1)
     if not clean_emojis:
         return False
-
-    clean_emojis = clean_emojis[:2]
     content_to_save = None
     effective_board_id = board_id or 'b'
     current_positive_count = 0
@@ -3472,6 +3494,13 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
                 f"❌ [MSG DROPPED: PROCESS_NEW_POST_RETURNED_NONE] user={user_id} board={board_id} "
                 f"reply_to={reply_to_post} text={repr(text_for_corpus or content.get('text') or '')[:80]}"
             )
+            try:
+                await message.reply(
+                    "⚠️ Не удалось опубликовать пост (временный сбой). Попробуй ещё раз.",
+                    parse_mode="HTML",
+                )
+            except (TelegramBadRequest, TelegramForbiddenError):
+                pass
         if post_num and user_id > 0 and not getattr(message.from_user, 'is_bot', False):
             is_music = (message.content_type == 'audio') or (message.content_type == 'document' and is_music_document(message.document))
             voice_roast_fired = False

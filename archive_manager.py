@@ -60,20 +60,56 @@ _MISSING_ARCHIVE_WARN_COOLDOWN_SEC: float = 6 * 3600.0
 
 
 def _resolve_fallback_news_channel_id(banned_ids: set[int] | None = None) -> int:
-    """Returns explicitly configured NEWS_CHANNEL_ID if active and distinct from banned/dead channels."""
-    raw = os.getenv("NEWS_CHANNEL_ID", "").strip()
-    if raw:
-        stripped = raw.removeprefix("-")
+    """Returns active NEWS_CHANNEL_ID or BEST_CHANNEL_ID fallback distinct from banned/dead channels."""
+    def _parse_cid(raw: Any) -> int:
+        if raw is None:
+            return 0
+        s = str(raw).strip()
+        if not s:
+            return 0
+        stripped = s.removeprefix("-")
         if not (stripped.isascii() and stripped.isdigit()):
             return 0
-        cid = int(raw)
-    else:
-        cid = int(getattr(shared_state, "NEWS_CHANNEL_ID", 0) or 0)
-    if not cid or cid in _INACCESSIBLE_CHANNELS or cid in DEAD_ARCHIVE_CHANNEL_IDS:
-        return 0
-    if banned_ids and cid in banned_ids:
-        return 0
-    return cid
+        return int(s)
+
+    def _is_valid(cid: int) -> bool:
+        if not cid or cid in _INACCESSIBLE_CHANNELS or cid in DEAD_ARCHIVE_CHANNEL_IDS:
+            return False
+        if banned_ids and cid in banned_ids:
+            return False
+        return True
+
+    candidates: list[int] = []
+    # 1. Explicit NEWS_CHANNEL_ID env or shared_state attribute
+    env_news = _parse_cid(os.getenv("NEWS_CHANNEL_ID", ""))
+    if env_news:
+        candidates.append(env_news)
+    ss_news = _parse_cid(getattr(shared_state, "NEWS_CHANNEL_ID", 0))
+    if ss_news:
+        candidates.append(ss_news)
+
+    # 2. BEST_CHANNEL_ID env or shared_state attribute (live default: -1002827087363)
+    env_best = _parse_cid(os.getenv("BEST_CHANNEL_ID", ""))
+    if env_best:
+        candidates.append(env_best)
+    ss_best = _parse_cid(getattr(shared_state, "BEST_CHANNEL_ID", 0))
+    if ss_best:
+        candidates.append(ss_best)
+
+    # 3. Centralized news_channel_publisher fallback (guarded against circular imports)
+    try:
+        from news_channel_publisher import get_target_channels
+        pub_primary, _ = get_target_channels()
+        pub_cid = _parse_cid(pub_primary)
+        if pub_cid:
+            candidates.append(pub_cid)
+    except Exception:
+        pass
+
+    for cid in candidates:
+        if _is_valid(cid):
+            return cid
+    return 0
 
 
 def _mark_bot_channel_inaccessible(bot: Any, channel_id: int, err: Exception | str) -> None:
@@ -1588,7 +1624,7 @@ async def post_special_num_to_channel(bots: dict[str, Bot], board_id: str, post_
     )
     target_channel_id = await _resolve_public_archive_channel_id()
     using_news_fallback = False
-    if not target_channel_id or target_channel_id in _INACCESSIBLE_CHANNELS:
+    if not target_channel_id or target_channel_id in _INACCESSIBLE_CHANNELS or target_channel_id in DEAD_ARCHIVE_CHANNEL_IDS:
         banned_ids: set[int] = set()
         try:
             banned_rows = await list_archive_channels(status="banned")
@@ -1605,7 +1641,7 @@ async def post_special_num_to_channel(bots: dict[str, Bot], board_id: str, post_
             using_news_fallback = True
         else:
             logger.warning(
-                "Skipping special post #%s (level=%s, board=%s): no active ARCHIVE_CHANNEL_ID or fallback NEWS_CHANNEL_ID available.",
+                "Skipping special post #%s (level=%s, board=%s): no active ARCHIVE_CHANNEL_ID or fallback NEWS_CHANNEL_ID/BEST_CHANNEL_ID available.",
                 post_num, level, board_id,
             )
             return

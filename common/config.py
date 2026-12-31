@@ -92,11 +92,13 @@ ARCHIVE_CHANNEL_STATUS_ACTIVE = "active"
 ARCHIVE_CHANNEL_STATUS_BANNED = "banned"
 ARCHIVE_CHANNEL_STATUS_DISABLED = "disabled"
 
-# Известные мёртвые каналы из инцидента #609138/#609141 — подавляются при старте
+# Известные мёртвые каналы из инцидента #609138/#609141 и #638888/#639999/#640000
+# (-1002940230858: ArchiveChannels.status='banned', Bad Request: chat not found)
 DEAD_ARCHIVE_CHANNEL_IDS = frozenset({
     -1003549106152,
     -1003651702446,
     -1003614166511,
+    -1002940230858,
 })
 
 

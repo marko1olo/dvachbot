@@ -118,7 +118,7 @@ async def test_publish_falls_back_to_shared_state_best_channel_and_skips_dead_id
     assert 0 not in attempted
     assert known_dead not in attempted
     assert "@tgach_news" not in attempted
-    assert attempted == [dead_storage, live_best]
+    assert attempted == [live_best]
 
 
 @pytest.mark.asyncio

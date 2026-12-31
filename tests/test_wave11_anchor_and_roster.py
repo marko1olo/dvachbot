@@ -360,11 +360,11 @@ class TestWave11PersonaRosterAndTtsCap:
         assert set(PERSONA_ROSTER.keys()) == {
             "cyberchad", "bunker_schizo", "oldfag_2007", "interrogator", "night_doomer"
         }
-        assert PERSONA_ROSTER["cyberchad"].weight == 84
-        assert PERSONA_ROSTER["bunker_schizo"].weight == 4
-        assert PERSONA_ROSTER["oldfag_2007"].weight == 4
-        assert PERSONA_ROSTER["interrogator"].weight == 4
-        assert PERSONA_ROSTER["night_doomer"].weight == 4
+        assert PERSONA_ROSTER["cyberchad"].weight == 56
+        assert PERSONA_ROSTER["bunker_schizo"].weight == 11
+        assert PERSONA_ROSTER["oldfag_2007"].weight == 11
+        assert PERSONA_ROSTER["interrogator"].weight == 11
+        assert PERSONA_ROSTER["night_doomer"].weight == 11
         assert sum(p.weight for p in PERSONA_ROSTER.values()) == 100
 
         # Grounding & dynamic 10s..50s duration rule in every persona prompt
@@ -518,7 +518,14 @@ class TestWave12PersonaMemoryRosterAndAnchorUpgrades:
         epic = " ".join([sentence] * 9)  # > 600 chars, <= 920 chars and <= 150 words
         assert 600 < len(epic) <= anchor_bot.ANCHOR_MAX_CHARS
         assert len(epic.split()) <= anchor_bot.ANCHOR_MAX_WORDS
-        with patch("summarize.summarize_text_with_hf", new_callable=AsyncMock, return_value=epic):
+        from common.cyberchad_coordinator import VOICE_LENGTH_PROFILES
+
+        with patch("summarize.summarize_text_with_hf", new_callable=AsyncMock, return_value=epic), \
+             patch.object(
+                 anchor_bot,
+                 "pick_voice_length_profile",
+                 return_value=VOICE_LENGTH_PROFILES["epic_50s"],
+             ):
             reply = await anchor_bot.generate_anchor_reply(
                 ["Пост про бэху и карбюратор"],
                 board_id="b",
