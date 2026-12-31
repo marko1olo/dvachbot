@@ -5375,7 +5375,8 @@ def _build_pharma_shop_content(user_id: int, balance: float):
         f"4. 👽 <b>Шапочка из фольги (6ч)</b> — <i>{p_foil} ₪</i> (Пассивная защита от грабежа и говна)\n"
         f"5. 🎖️ <b>Ксива полковника</b> — <i>{p_ksiva} ₪</i> (100% спасение от облавы пативана)\n"
         f"6. 🪪 <b>Удостоверение дружинника (7д)</b> — <i>{p_druzh} ₪</i> (Штрафы анонов /fine)\n"
-        f"7. 🧿 <b>Оберег от Киберчеда (7д)</b> — <i>{p_amulet} ₪</i> (Киберчед падает ниц и восхваляет тебя вместо роаста! Управление: /amulet — снять/надеть)\n"
+        f"7. 🧿 <b>Оберег от Киберчеда (7д)</b> — <i>{p_amulet} ₪</i>\n"
+        f"   Защита от /chad_hit и спонтанных наездов, разворот огня на атакующего + 5 стилей ответа (авто-микс от гротескного падения ниц до братской базы и серьёзного разбора). Меню: /amulet\n"
     )
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [
@@ -6450,9 +6451,61 @@ async def cmd_craft(message: types.Message, board_id: str | None, stream: str = 
 
 
 
+def _render_amulet_card(active_items: dict, now: float) -> tuple[str, InlineKeyboardMarkup]:
+    """Единый SSOT-рендерер карточки Оберега от Киберчеда (текст + клавиатура)."""
+    from ai_manager import AMULET_MODES, AMULET_MODE_LABELS, AMULET_MODE_DESCRIPTIONS
+
+    am_exp = active_items.get("cyberchad_amulet_expires", 0)
+    is_enabled = bool(active_items.get("cyberchad_amulet_enabled", True))
+    raw_mode = str(active_items.get("cyberchad_amulet_mode", "mix") or "mix").strip().lower()
+    current_mode = raw_mode if raw_mode in AMULET_MODES else "mix"
+    days_left = max(0.0, round((am_exp - now) / 86400, 1)) if am_exp > now else 0.0
+
+    status_text = (
+        "🟢 <b>НАДЕТ</b> (работают защита и стиль ответа)"
+        if is_enabled
+        else "⚪ <b>В КАРМАНЕ</b> (оберег на паузе, Киберчед снова роастит)"
+    )
+    mode_label = AMULET_MODE_LABELS[current_mode]
+    mode_desc = AMULET_MODE_DESCRIPTIONS[current_mode]
+    toggle_btn_text = "❌ Снять в карман" if is_enabled else "🧿 Надеть оберег"
+
+    def _mode_btn(m_key: str) -> InlineKeyboardButton:
+        prefix = "✅ " if current_mode == m_key else ""
+        return InlineKeyboardButton(
+            text=f"{prefix}{AMULET_MODE_LABELS[m_key]}",
+            callback_data=f"amulet_mode:{m_key}",
+        )
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=toggle_btn_text, callback_data="amulet_toggle")],
+        [_mode_btn("mix"), _mode_btn("kneel"), _mode_btn("based")],
+        [_mode_btn("serious"), _mode_btn("grudge")],
+        [InlineKeyboardButton(text="🗑️ Выбросить насовсем", callback_data="amulet_discard")],
+    ])
+
+    reply_msg = (
+        f"🧿 <b>ОБЕРЕГ ОТ КИБЕРЧЕДА</b>\n\n"
+        f"Статус: {status_text}\n"
+        f"Осталось действия: <b>{days_left} дн.</b>\n"
+        f"Стиль ответа: <b>{mode_label}</b>\n"
+        f"<i>{mode_desc}</i>\n\n"
+        f"<b>Что даёт Оберег:</b>\n"
+        f"1. <b>Защита от /chad_hit</b> — чужой ваучер не сработает и не сгорит.\n"
+        f"2. <b>Иммунитет от спонтанных наездов</b> Киберчеда и Anchor.\n"
+        f"3. <b>Разворот стрелок</b> — если кто-то быканул на тебя, получает разъёб.\n"
+        f"4. <b>5 стилей ответа</b> — по умолчанию <b>Микс</b> с анти-повтором, чтобы каждый раз было по-разному.\n\n"
+        f"<b>Команды:</b>\n"
+        f"• <code>/amulet on</code> / <code>/amulet off</code> — надеть или убрать в карман.\n"
+        f"• <code>/amulet mix|kneel|based|serious|grudge</code> (или <code>микс|ниц|база|серьёзно|неохота</code>) — сменить стиль."
+    )
+    return reply_msg, kb
+
+
 @dp.message(Command("amulet", "оберег", "unamulet", "unamule", "снятьоберег", "снять_оберег", "noamulet", ignore_case=True, ignore_mention=True))
 async def cmd_amulet(message: types.Message, board_id: str | None, stream: str = 'ru'):
     if not board_id: return
+    from ai_manager import AMULET_MODE_ALIASES, AMULET_MODE_LABELS, AMULET_MODE_DESCRIPTIONS
     user_id = message.from_user.id
     db = await get_pool()
 
@@ -6474,15 +6527,20 @@ async def cmd_amulet(message: types.Message, board_id: str | None, stream: str =
             p_amulet = get_current_item_price('cyberchad_amulet')
             reply_mode = "reply"
             reply_msg = (
-                f"🧿 <b>У тебя нет Оберега от Киберчеда!</b>\n"
-                f"Оберег защищает от едких роастов и заставляет Киберчеда падать ниц и восхвалять тебя.\n"
-                f"Купить оберег на 7 дней ({p_amulet} ₪) можно в /shop."
+                f"🧿 <b>У тебя нет Оберега от Киберчеда!</b>\n\n"
+                f"<b>Что даёт Оберег (7 дн.):</b>\n"
+                f"1. Защита от <code>/chad_hit</code> (чужой ваучер не сработает и не сгорит).\n"
+                f"2. Иммунитет от спонтанных наездов Киберчеда и Anchor.\n"
+                f"3. Разворот стрелок на атакующего.\n"
+                f"4. 5 стилей ответа (Микс с анти-повтором, Падает ниц, База, Серьёзно, С неохотой).\n\n"
+                f"Купить за <b>{p_amulet} ₪</b> можно в /shop."
             )
         else:
             is_off_request = cmd_name in ("unamulet", "unamule", "снятьоберег", "снять_оберег", "noamulet") or sub in (
                 "off", "none", "0", "remove", "del", "clear", "снять", "убрать", "выкл", "reset"
             )
             is_on_request = sub in ("on", "1", "надеть", "вкл", "wear", "put")
+            target_mode = AMULET_MODE_ALIASES.get(sub)
 
             if is_off_request:
                 active_items["cyberchad_amulet_enabled"] = False
@@ -6491,8 +6549,8 @@ async def cmd_amulet(message: types.Message, board_id: str | None, stream: str =
                 reply_mode = "reply"
                 reply_msg = (
                     "🧿 <b>Оберег от Киберчеда снят и убран в карман!</b>\n"
-                    "Киберчед снова будет безжалостно роастить и унижать тебя в тредах.\n"
-                    "Чтобы снова надеть его в любой момент, напиши <code>/amulet on</code>."
+                    "Киберчед снова будет безжалостно роастить тебя в тредах.\n"
+                    "Чтобы снова надеть его, напиши <code>/amulet on</code>."
                 )
             elif is_on_request:
                 active_items["cyberchad_amulet_enabled"] = True
@@ -6501,31 +6559,21 @@ async def cmd_amulet(message: types.Message, board_id: str | None, stream: str =
                 reply_mode = "reply"
                 reply_msg = (
                     "🧿 <b>Оберег от Киберчеда надет!</b>\n"
-                    "Киберчед снова трепещет и падает ниц перед твоим божественным величием.\n"
-                    "Чтобы снять его в карман, напиши <code>/amulet off</code>."
+                    "Защита и выбранный стиль снова активны. Открыть настройки и выбрать стиль: <code>/amulet</code>.\n"
+                    "Чтобы убрать в карман, напиши <code>/amulet off</code>."
+                )
+            elif target_mode:
+                active_items["cyberchad_amulet_mode"] = target_mode
+                async with db_transaction(db):
+                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ?", (json.dumps(active_items), user_id))
+                reply_mode = "reply"
+                reply_msg = (
+                    f"🧿 <b>Стиль Оберега изменён: {AMULET_MODE_LABELS[target_mode]}</b>\n"
+                    f"<i>{AMULET_MODE_DESCRIPTIONS[target_mode]}</i>\n"
+                    f"Открыть карточку: <code>/amulet</code>."
                 )
             else:
-                is_enabled = active_items.get("cyberchad_amulet_enabled", True)
-                days_left = max(0.0, round((am_exp - now) / 86400, 1)) if am_exp > now else 0
-                status_text = "🟢 <b>НАДЕТ (Киберчед преклоняется)</b>" if is_enabled else "⚪ <b>В КАРМАНЕ (Киберчед роастит тебя)</b>"
-
-                toggle_btn_text = "❌ Снять в карман (/amulet off)" if is_enabled else "🧿 Надеть оберег (/amulet on)"
-                kb = InlineKeyboardMarkup(inline_keyboard=[
-                    [
-                        InlineKeyboardButton(text=toggle_btn_text, callback_data="amulet_toggle")
-                    ],
-                    [
-                        InlineKeyboardButton(text="🗑️ Выбросить насовсем", callback_data="amulet_discard")
-                    ]
-                ])
-
-                reply_msg = (
-                    f"🧿 <b>ОБЕРЕГ ОТ КИБЕРЧЕДА</b>\n\n"
-                    f"Статус: {status_text}\n"
-                    f"Осталось действия: <b>{days_left} дн.</b>\n\n"
-                    f"• <code>/amulet off</code> (или <code>/снятьоберег</code>) — убрать оберег в карман и вернуть жёсткие разъёбы Киберчеда.\n"
-                    f"• <code>/amulet on</code> — снова надеть оберег."
-                )
+                reply_msg, kb = _render_amulet_card(active_items, now)
 
     if reply_mode == "reply":
         await message.reply(reply_msg, parse_mode="HTML")
@@ -6546,6 +6594,31 @@ async def cmd_amulet(message: types.Message, board_id: str | None, stream: str =
     except Exception: pass
 
 
+async def _edit_amulet_menu_message(callback: types.CallbackQuery, reply_msg: str, kb: InlineKeyboardMarkup) -> None:
+    if not callback.message or isinstance(callback.message, types.InaccessibleMessage):
+        try:
+            await callback.bot.send_message(chat_id=callback.from_user.id, text=reply_msg, reply_markup=kb, parse_mode="HTML")
+        except Exception as e:
+            logger.error("Failed to send amulet menu message: %s", e, exc_info=True)
+        return
+
+    try:
+        if getattr(callback.message, 'photo', None) or getattr(callback.message, 'caption', None) is not None:
+            await callback.message.edit_caption(caption=reply_msg, reply_markup=kb, parse_mode="HTML")
+        else:
+            await callback.message.edit_text(text=reply_msg, reply_markup=kb, parse_mode="HTML")
+    except TelegramBadRequest as br_err:
+        if "message is not modified" not in str(br_err).lower():
+            try:
+                await callback.message.answer(reply_msg, reply_markup=kb, parse_mode="HTML")
+            except Exception as e:
+                logger.error("Failed to re-send amulet menu message: %s", e, exc_info=True)
+    except Exception:
+        try:
+            await callback.message.answer(reply_msg, reply_markup=kb, parse_mode="HTML")
+        except Exception as e:
+            logger.error("Failed to re-send amulet menu message: %s", e, exc_info=True)
+
 
 @dp.callback_query(F.data == "amulet_toggle")
 async def cb_amulet_toggle(callback: types.CallbackQuery, board_id: str | None):
@@ -6564,51 +6637,51 @@ async def cb_amulet_toggle(callback: types.CallbackQuery, board_id: str | None):
             await safe_callback_answer(callback, "У тебя нет активного оберега!", show_alert=True)
             return
 
-        current_enabled = active_items.get("cyberchad_amulet_enabled", True)
+        current_enabled = bool(active_items.get("cyberchad_amulet_enabled", True))
         new_enabled = not current_enabled
         active_items["cyberchad_amulet_enabled"] = new_enabled
         async with db_transaction(db):
             await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ?", (json.dumps(active_items), user_id))
 
     if new_enabled:
-        await safe_callback_answer(callback, "🧿 Оберег надет! Киберчед восхваляет тебя.", show_alert=True)
+        await safe_callback_answer(callback, "🧿 Оберег надет! Защита и стиль активны.", show_alert=True)
     else:
         await safe_callback_answer(callback, "⚪ Оберег снят в карман! Киберчед снова роастит тебя.", show_alert=True)
 
-    days_left = max(0.0, round((am_exp - now) / 86400, 1)) if am_exp > now else 0
-    status_text = "🟢 <b>НАДЕТ (Киберчед преклоняется)</b>" if new_enabled else "⚪ <b>В КАРМАНЕ (Киберчед роастит тебя)</b>"
-    toggle_btn_text = "❌ Снять в карман (/amulet off)" if new_enabled else "🧿 Надеть оберег (/amulet on)"
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=toggle_btn_text, callback_data="amulet_toggle")],
-        [InlineKeyboardButton(text="🗑️ Выбросить насовсем", callback_data="amulet_discard")]
-    ])
-    reply_msg = (
-        f"🧿 <b>ОБЕРЕГ ОТ КИБЕРЧЕДА</b>\n\n"
-        f"Статус: {status_text}\n"
-        f"Осталось действия: <b>{days_left} дн.</b>\n\n"
-        f"• <code>/amulet off</code> (или <code>/снятьоберег</code>) — убрать оберег в карман и вернуть жёсткие разъёбы Киберчеда.\n"
-        f"• <code>/amulet on</code> — снова надеть оберег."
-    )
-    if not callback.message or isinstance(callback.message, types.InaccessibleMessage):
-        try:
-            await callback.bot.send_message(chat_id=callback.from_user.id, text=reply_msg, reply_markup=kb, parse_mode="HTML")
-        except Exception as e:
-            logger.error("Failed to delete message: %s", e, exc_info=True)
-            pass
+    reply_msg, kb = _render_amulet_card(active_items, now)
+    await _edit_amulet_menu_message(callback, reply_msg, kb)
+
+
+@dp.callback_query(F.data.startswith("amulet_mode:"))
+async def cb_amulet_mode(callback: types.CallbackQuery, board_id: str | None):
+    board_id = board_id or "b"
+    if not _check_menu_owner(callback):
+        await safe_callback_answer(callback, "⛔ Это чужое меню оберега!", show_alert=True)
         return
+    from ai_manager import AMULET_MODES, AMULET_MODE_LABELS
+    raw_data = callback.data or ""
+    mode = raw_data.split(":", 1)[1].strip().lower() if ":" in raw_data else ""
+    if mode not in AMULET_MODES:
+        await safe_callback_answer(callback, "Неизвестный стиль оберега!", show_alert=True)
+        return
+    user_id = callback.from_user.id
+    db = await get_pool()
+    now = time.time()
+    async with db_lock:
+        active_items = await _get_user_active_items(db, user_id, board_id)
+        am_exp = active_items.get("cyberchad_amulet_expires", 0)
+        has_amulet = (am_exp > now) or bool(active_items.get("cyberchad_amulet") and am_exp == 0)
+        if not has_amulet:
+            await safe_callback_answer(callback, "У тебя нет активного оберега!", show_alert=True)
+            return
 
-    try:
-        if getattr(callback.message, 'photo', None) or getattr(callback.message, 'caption', None) is not None:
-            await callback.message.edit_caption(caption=reply_msg, reply_markup=kb, parse_mode="HTML")
-        else:
-            await callback.message.edit_text(text=reply_msg, reply_markup=kb, parse_mode="HTML")
-    except Exception:
-        try:
-            await callback.message.answer(reply_msg, reply_markup=kb, parse_mode="HTML")
-        except Exception as e:
-            logger.error("Failed to delete message: %s", e, exc_info=True)
-            pass
+        active_items["cyberchad_amulet_mode"] = mode
+        async with db_transaction(db):
+            await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ?", (json.dumps(active_items), user_id))
 
+    await safe_callback_answer(callback, f"Стиль: {AMULET_MODE_LABELS[mode]}", show_alert=False)
+    reply_msg, kb = _render_amulet_card(active_items, now)
+    await _edit_amulet_menu_message(callback, reply_msg, kb)
 
 
 @dp.callback_query(F.data == "amulet_discard")
@@ -6624,6 +6697,7 @@ async def cb_amulet_discard(callback: types.CallbackQuery, board_id: str | None)
         active_items.pop("cyberchad_amulet", None)
         active_items.pop("cyberchad_amulet_expires", None)
         active_items.pop("cyberchad_amulet_enabled", None)
+        active_items.pop("cyberchad_amulet_mode", None)
         async with db_transaction(db):
             await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ?", (json.dumps(active_items), user_id))
 
@@ -8257,7 +8331,7 @@ async def execute_shop_purchase(db, user_id: int, board_id: str, item: str) -> t
             active_items["cyberchad_amulet"] = True
             active_items["cyberchad_amulet_enabled"] = True
             days = round((new_until - now) / 86400, 1)
-            msg = f"🧿 Ты надел Оберег от Киберчеда на {days} дн.!"
+            msg = f"🧿 Ты надел Оберег от Киберчеда на {days} дн.! Защита и выбор из 5 стилей ответа: /amulet"
 
         # Clothing & Apparel
         elif item.startswith("hat_") or item.startswith("body_") or item.startswith("face_") or item.startswith("feet_"):

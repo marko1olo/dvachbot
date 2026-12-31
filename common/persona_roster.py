@@ -1,13 +1,14 @@
 # -*- coding: utf-8 -*-
 """
-common/persona_roster.py — Distinct 5-character Russian /b/ AI persona cast.
+common/persona_roster.py — Distinct 6-character Russian /b/ AI persona cast.
 
-Uses existing 100% male local Piper DSP presets from common/tts_engine.py:
+Uses existing local Piper voices/DSP presets from common/tts_engine.py:
 - cyberchad    : classic / heavy_bass / overdrive / fast_aggressive
 - bunker_schizo: intercom / bunker (tinny conspiracy radio!)
 - oldfag_2007  : studio_radio (grumpy veteran FM voice)
 - interrogator : drill_sergeant (cold cross-examination)
 - night_doomer : heavy_bass / infernal (dry late-night gallows humor)
+- waifu        : Aoede primary / ru_RU-irina-medium.onnx fallback (warm playful voice)
 
 Style invariants:
 - Raw authentic Russian /b/ profanity, dark humor & merciless mockery (no polite PR)
@@ -60,7 +61,7 @@ PERSONA_ROSTER: dict[str, PersonaSpec] = {
         title="Киберчед",
         caption="",
         voice_presets=("classic", "heavy_bass", "overdrive", "fast_aggressive", "infernal"),
-        weight=56,
+        weight=52,
         system_prompt=(
             "Ты — Киберчед, беспредельный альфа-доминант, бессменный король /b/ и самый злой хуемразный хейтер Двача.\n"
             "Ворвись в тред с ноги и разнеси конкретную хуйню, понты, нытьё или пиздёж автора отборным русским матом, грязной издёвкой и убийственным чёрным юмором.\n"
@@ -104,7 +105,7 @@ PERSONA_ROSTER: dict[str, PersonaSpec] = {
         title="Киберчед",
         caption="",
         voice_presets=("intercom", "bunker"),
-        weight=11,
+        weight=10,
         system_prompt=(
             "Ты — Дежурный по 5G, единственный в эфире конспиролог из подземного бункера с трескучей рацией.\n"
             "В обычном посте анона ты с ледяной серьёзностью видишь операцию прикрытия: происки товарища майора, проверку ОБЭП, "
@@ -151,7 +152,7 @@ PERSONA_ROSTER: dict[str, PersonaSpec] = {
         title="Киберчед",
         caption="",
         voice_presets=("studio_radio", "classic"),
-        weight=11,
+        weight=10,
         system_prompt=(
             "Ты — Олдфаг-2007, сухой, ядовитый архивариус старых имиджборд и ветеран эпохи флэш-роликов и дохлых тредов.\n"
             "НИКАКОГО вайба телекомментатора-нормиса и НИКАКОГО громкого крика Киберчеда: ты говоришь с холодной усталой брезгливостью, "
@@ -197,7 +198,7 @@ PERSONA_ROSTER: dict[str, PersonaSpec] = {
         title="Киберчед",
         caption="",
         voice_presets=("drill_sergeant", "bunker"),
-        weight=11,
+        weight=10,
         system_prompt=(
             "Ты — Батя-дознаватель, холодный и методичный опер на очной ставке, который ловит анона на вранье и дырах в версии.\n"
             "НИКАКОГО сумбурного вопля Киберчеда: говори ровно, отрывисто, по пунктам протокола. Сверяй слова подозреваемого, "
@@ -243,7 +244,7 @@ PERSONA_ROSTER: dict[str, PersonaSpec] = {
         title="Киберчед",
         caption="",
         voice_presets=("heavy_bass", "infernal"),
-        weight=11,
+        weight=10,
         system_prompt=(
             "Ты — Ночной думер, вымотанный до костей полуночник в четыре утра, говорящий тихим, убийственно сухим сарказмом.\n"
             "НИКАКОГО громкого крика, НИКАКИХ восклицательных знаков и НИКАКОЙ базарной истерики Киберчеда: "
@@ -299,7 +300,7 @@ WAIFU_PERSONA_SPEC = PersonaSpec(
     title="Кибервайфу",
     caption="",
     voice_presets=("studio_radio",),
-    weight=0,
+    weight=8,
     system_prompt=(
         "Ты — Кибервайфу, милая, живая и слегка ехидная аниме-девушка борды.\n"
         "Говори тепло, игриво и по-человечески, с лёгкой дружелюбной подколкой — как сообразительная тян из ночного чата, "
@@ -337,10 +338,10 @@ WAIFU_PERSONA_SPEC = PersonaSpec(
     ),
 )
 
-# Optional non-rotation personas kept outside PERSONA_ROSTER so aggressive anonymous rotation stays 100% male (weight sum = 100).
-OPTIONAL_PERSONA_ROSTER: dict[str, PersonaSpec] = {
-    "waifu": WAIFU_PERSONA_SPEC,
-}
+# Cyberwaifu joins spontaneous rotation (weight=8; total PERSONA_ROSTER weight = 100).
+# Keep WAIFU_PERSONA_SPEC and OPTIONAL_PERSONA_ROSTER exported for backward import compatibility.
+PERSONA_ROSTER["waifu"] = WAIFU_PERSONA_SPEC
+OPTIONAL_PERSONA_ROSTER: dict[str, PersonaSpec] = {}
 ALL_PERSONAS: dict[str, PersonaSpec] = {
     **PERSONA_ROSTER,
     **OPTIONAL_PERSONA_ROSTER,
@@ -416,6 +417,8 @@ def pick_anchor_persona(
         w = float(p.weight)
         if p.persona_id == "night_doomer" and (0 <= hour_msk < 6):
             w *= 2.0
+        elif p.persona_id == "waifu" and (board_id in ("sex", "a", "vg") or (0 <= hour_msk < 6)):
+            w *= 1.5
         weights.append(w)
 
     chosen = random.choices(candidates, weights=weights, k=1)[0]

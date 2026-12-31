@@ -105,13 +105,14 @@ _MEDIA_DESC_HINT_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Distinct male Piper voice model hints per character (auto-falls back if a model is absent)
+# Distinct Piper voice model hints per character (auto-falls back if a model is absent)
 PERSONA_PREFERRED_MODELS: dict[str, tuple[str | None, ...]] = {
     "cyberchad": ("ru_RU-ruslan-medium.onnx",),
     "bunker_schizo": ("ru_RU-ruslan-medium.onnx",),
     "oldfag_2007": ("ru_RU-ruslan-medium.onnx",),
     "interrogator": ("ru_RU-ruslan-medium.onnx",),
     "night_doomer": ("ru_RU-ruslan-medium.onnx",),
+    "waifu": ("ru_RU-irina-medium.onnx",),
 }
 
 _SYSTEM_NOISE_MARKERS: tuple[str, ...] = (
@@ -521,6 +522,37 @@ def _resolve_anchor_trim_limits(len_profile: dict[str, Any] | None = None) -> tu
     return ANCHOR_MAX_WORDS, ANCHOR_MAX_CHARS
 
 
+async def _author_has_cyberchad_amulet(
+    author_id: int | None,
+    board_id: str,
+    *,
+    in_test_env: bool = False,
+) -> bool:
+    """Checks whether target author currently holds an active Cyberchad amulet."""
+    if (
+        not author_id
+        or isinstance(author_id, bool)
+        or author_id <= 0
+        or author_id in AI_AUTHOR_IDS
+        or is_mimicry_uid(author_id)
+    ):
+        return False
+    try:
+        import ai_manager
+        checker = getattr(ai_manager, "check_user_has_cyberchad_amulet", None)
+        if not callable(checker):
+            return False
+        if in_test_env:
+            import common.db_pool as _db_pool
+            is_real_checker = getattr(checker, "__module__", "") == "ai_manager"
+            is_real_pool = getattr(_db_pool.get_pool, "__module__", "") == "common.db_pool"
+            if is_real_checker and is_real_pool:
+                return False
+        return bool(await checker(author_id, board_id))
+    except Exception:
+        return False
+
+
 async def _filter_eligible_worthy_candidates(
     board_id: str,
     worthy_candidates: dict[int, str],
@@ -530,7 +562,8 @@ async def _filter_eligible_worthy_candidates(
 ) -> tuple[dict[int, str], str]:
     """
     Filters candidate post IDs BEFORE sleeping / calling LLM:
-    drops already-replied posts, AI-authored posts, and authors on same_anon_cooldown.
+    drops already-replied posts, AI-authored posts, authors on same_anon_cooldown,
+    and authors protected by an active cyberchad_amulet.
     Returns (eligible_dict, empty_reason).
     """
     if not worthy_candidates:
@@ -541,6 +574,8 @@ async def _filter_eligible_worthy_candidates(
     removed_replied = False
     removed_ai = False
     removed_cooldown = False
+    removed_amulet = False
+    amulet_cache: dict[int, bool] = {}
 
     already_replied = await _find_replied_post_nums(
         board_id, set(remaining.keys()), in_test_env=in_test_env
@@ -566,10 +601,21 @@ async def _filter_eligible_worthy_candidates(
             if u_reason == "same_anon_cooldown":
                 removed_cooldown = True
                 continue
+            has_am = amulet_cache.get(t_aid)
+            if has_am is None:
+                has_am = await _author_has_cyberchad_amulet(
+                    t_aid, board_id, in_test_env=in_test_env
+                )
+                amulet_cache[t_aid] = has_am
+            if has_am:
+                removed_amulet = True
+                continue
         eligible[pnum] = txt
 
     if eligible:
         return eligible, "ok"
+    if removed_amulet:
+        return {}, "has_amulet"
     if removed_cooldown:
         return {}, "same_anon_cooldown"
     if removed_ai:
@@ -697,30 +743,56 @@ def _build_anchor_prompt(
     )
     lore_section = f"\n\n{lore_block.rstrip()}" if lore_block else ""
     memory_section = f"\n\n{effective_memory}" if effective_memory else ""
+    is_waifu_prompt = bool(persona and persona.persona_id == "waifu")
     if worthy_candidates:
         id_list = ", ".join(str(n) for n in sorted(worthy_candidates))
-        task_block = (
-            f"{length_hint} "
-            "Выбери ОДИН самый живой, тупой или наглый пост из списка выше (по его точному номеру >>N) "
-            "и разнеси его по реальным словам и деталям сочным русским матом, злым двачерским угаром и чёрным юмором — "
-            f"держи указанный объём ({anchor_len_profile['label']}, до {prompt_max_words} слов, ~{prompt_max_chars} симв.). "
-            "Крой хуями по делу, без вежливых обходов, без причёсанной морали, без пересказа и без училкиной душноты про орфографию/запятые. "
-            "Не называй анонимный тег/ID поста ником в телеграме.\n\n"
-            f"Допустимые target_post_num: [{id_list}]\n"
-            "Ответь СТРОГО одним JSON-объектом без markdown-обёрток:\n"
-            '{"reply": true, "target_post_num": <число из списка выше>, "text": "<текст под озвучку>"}\n'
-            "Если ни один пост не тянет на меткий укол, верни:\n"
-            '{"reply": false, "target_post_num": null, "text": ""}'
-        )
+        if is_waifu_prompt:
+            task_block = (
+                f"{length_hint} "
+                "Выбери ОДИН самый живой и интересный пост из списка выше (по его точному номеру >>N) "
+                "и отреагируй в образе Кибервайфу — тепло, игриво, с лёгкой дружелюбной подколкой по реальным словам и деталям поста, "
+                f"держа указанный объём ({anchor_len_profile['label']}, до {prompt_max_words} слов, ~{prompt_max_chars} симв.). "
+                "Без площадного мата, без грязной злобы, без клише техподдержки, без пересказа и без училкиной душноты про орфографию. "
+                "Не называй анонимный тег/ID поста ником в телеграме.\n\n"
+                f"Допустимые target_post_num: [{id_list}]\n"
+                "Ответь СТРОГО одним JSON-объектом без markdown-обёрток:\n"
+                '{"reply": true, "target_post_num": <число из списка выше>, "text": "<текст под озвучку>"}\n'
+                "Если ни один пост не цепляет, верни:\n"
+                '{"reply": false, "target_post_num": null, "text": ""}'
+            )
+        else:
+            task_block = (
+                f"{length_hint} "
+                "Выбери ОДИН самый живой, тупой или наглый пост из списка выше (по его точному номеру >>N) "
+                "и разнеси его по реальным словам и деталям сочным русским матом, злым двачерским угаром и чёрным юмором — "
+                f"держи указанный объём ({anchor_len_profile['label']}, до {prompt_max_words} слов, ~{prompt_max_chars} симв.). "
+                "Крой хуями по делу, без вежливых обходов, без причёсанной морали, без пересказа и без училкиной душноты про орфографию/запятые. "
+                "Не называй анонимный тег/ID поста ником в телеграме.\n\n"
+                f"Допустимые target_post_num: [{id_list}]\n"
+                "Ответь СТРОГО одним JSON-объектом без markdown-обёрток:\n"
+                '{"reply": true, "target_post_num": <число из списка выше>, "text": "<текст под озвучку>"}\n'
+                "Если ни один пост не тянет на меткий укол, верни:\n"
+                '{"reply": false, "target_post_num": null, "text": ""}'
+            )
     else:
-        task_block = (
-            f"{length_hint} "
-            "Отреагируй сочным отборным матом и злой двачерской иронией точно на конкретные слова или ситуацию из треда, в стиле /b/ "
-            f"({anchor_len_profile['label']}, до {prompt_max_words} слов, ~{prompt_max_chars} симв.). "
-            "Без вежливой воды, без пересказа, без морали и без училкиной душноты про орфографию. "
-            "Не называй анонимный тег/ID поста ником в телеграме.\n\n"
-            "ТВОЙ ОТВЕТ (только чистый текст реплики под озвучку):"
-        )
+        if is_waifu_prompt:
+            task_block = (
+                f"{length_hint} "
+                "Отреагируй в образе Кибервайфу — тепло, игриво и с лёгкой ехидной улыбкой точно на конкретные слова или ситуацию из треда "
+                f"({anchor_len_profile['label']}, до {prompt_max_words} слов, ~{prompt_max_chars} симв.). "
+                "Без площадного мата, без грязной злобы, без клише техподдержки, без пересказа и без училкиной душноты про орфографию. "
+                "Не называй анонимный тег/ID поста ником в телеграме.\n\n"
+                "ТВОЙ ОТВЕТ (только чистый текст реплики под озвучку):"
+            )
+        else:
+            task_block = (
+                f"{length_hint} "
+                "Отреагируй сочным отборным матом и злой двачерской иронией точно на конкретные слова или ситуацию из треда, в стиле /b/ "
+                f"({anchor_len_profile['label']}, до {prompt_max_words} слов, ~{prompt_max_chars} симв.). "
+                "Без вежливой воды, без пересказа, без морали и без училкиной душноты про орфографию. "
+                "Не называй анонимный тег/ID поста ником в телеграме.\n\n"
+                "ТВОЙ ОТВЕТ (только чистый текст реплики под озвучку):"
+            )
 
     return (
         f"=== ПОСЛЕДНИЕ СООБЩЕНИЯ В ТРЕДЕ ===\n{context}"
@@ -1545,11 +1617,21 @@ async def fire_anchor_post(
                     )
                     _record_smart_silence_backoff(board_id)
                     return False
+                if await _author_has_cyberchad_amulet(
+                    picked_author_id, board_id, in_test_env=in_test_env
+                ):
+                    print(
+                        f"[Anchor:{spec.persona_id}] Smart silence: target >>{picked_post_num} protected (has_amulet).",
+                        flush=True,
+                    )
+                    _record_smart_silence_backoff(board_id)
+                    return False
 
         preset_key = pick_voice_preset_for_persona(spec.persona_id)
         model_choices = PERSONA_PREFERRED_MODELS.get(spec.persona_id, (None,))
         preferred_model = random.choice(model_choices)
-        from common.tts_engine import synthesize_cyberchad_voice_with_meta
+        from common.tts_engine import is_female_persona, synthesize_cyberchad_voice_with_meta
+        allow_female_fb = is_female_persona(spec.persona_id)
         expected_gemini_voice = "default"
         try:
             from common.tts_engine import resolve_gemini_tts_voice
@@ -1564,14 +1646,15 @@ async def fire_anchor_post(
             flush=True,
         )
 
-        # Synthesize audio with strict male-only policy (Gemini TTS primary, Piper local male fallback, Edge male fallback, gTTS blocked)
+        # Female voice (Aoede + ru_RU-irina-medium.onnx fallback) strictly scoped to female personas (waifu);
+        # all 5 male personas stay strictly male-only (allow_female_fallback=False).
         try:
             voice_res = await asyncio.wait_for(
                 synthesize_cyberchad_voice_with_meta(
                     reply_text,
                     preset=preset_key,
                     timeout=65.0,
-                    allow_female_fallback=False,
+                    allow_female_fallback=allow_female_fb,
                     preferred_model=preferred_model,
                     max_tts_chars=ANCHOR_MAX_TTS_CHARS,
                     persona_id=spec.persona_id,

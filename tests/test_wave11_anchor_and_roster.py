@@ -79,9 +79,9 @@ class TestWave11CoordinatorAndTrashExclusion:
         assert "trash" not in anchor_bot._in_flight_ts
 
     def test_shared_budget_blocks_anchor_when_cyberchad_just_fired(self):
-        base = 1_700_000_000.0  # 01:13 MSK -> daytime 1200s cooldown
+        base = 1_700_000_000.0  # 01:13 MSK -> daytime 900s cooldown
         coordinator.record_spontaneous_fired("b", target_user_id=555, now=base)
-        with patch("anchor_bot.time.time", return_value=base + 1100.0):
+        with patch("anchor_bot.time.time", return_value=base + 800.0):
             for _ in range(95):
                 assert anchor_bot.anchor_tick("b") is False
             # Counter retained so Anchor can fire once coordinator cooldown clears
@@ -89,8 +89,8 @@ class TestWave11CoordinatorAndTrashExclusion:
             assert len(anchor_bot._hourly_count["b"]) == 0
             assert "b" not in anchor_bot._in_flight_ts
 
-        # At 1201s shared daytime cooldown expires -> Anchor fires immediately
-        with patch("anchor_bot.time.time", return_value=base + 1201.0):
+        # At 901s shared daytime cooldown expires -> Anchor fires immediately
+        with patch("anchor_bot.time.time", return_value=base + 901.0):
             assert anchor_bot.anchor_tick("b") is True
 
     @pytest.mark.asyncio
@@ -358,21 +358,26 @@ class TestWave11SmartSilenceSniperAndMemory:
 class TestWave11PersonaRosterAndTtsCap:
     def test_refreshed_weights_identity_isolation_and_anti_slop_rules(self):
         assert set(PERSONA_ROSTER.keys()) == {
-            "cyberchad", "bunker_schizo", "oldfag_2007", "interrogator", "night_doomer"
+            "cyberchad", "bunker_schizo", "oldfag_2007", "interrogator", "night_doomer", "waifu"
         }
-        assert PERSONA_ROSTER["cyberchad"].weight == 56
-        assert PERSONA_ROSTER["bunker_schizo"].weight == 11
-        assert PERSONA_ROSTER["oldfag_2007"].weight == 11
-        assert PERSONA_ROSTER["interrogator"].weight == 11
-        assert PERSONA_ROSTER["night_doomer"].weight == 11
+        assert PERSONA_ROSTER["cyberchad"].weight == 52
+        assert PERSONA_ROSTER["bunker_schizo"].weight == 10
+        assert PERSONA_ROSTER["oldfag_2007"].weight == 10
+        assert PERSONA_ROSTER["interrogator"].weight == 10
+        assert PERSONA_ROSTER["night_doomer"].weight == 10
+        assert PERSONA_ROSTER["waifu"].weight == 8
         assert sum(p.weight for p in PERSONA_ROSTER.values()) == 100
 
-        # Grounding & dynamic 10s..50s duration rule in every persona prompt
+        # Grounding & dynamic 10s..50s duration rule on the 5 male personas; waifu keeps warm playful prompt
         for pid, spec in PERSONA_ROSTER.items():
-            assert "10с" in spec.system_prompt
-            assert "50с" in spec.system_prompt
-            assert "НЕ выдумывай крипту, качалку, обои" in spec.system_prompt
-            assert "жизнь проходит мимо" in spec.system_prompt
+            if pid == "waifu":
+                assert "Без грязной злобы и площадного мата" in spec.system_prompt
+                assert "Опирайся ТОЛЬКО на реальные слова" in spec.system_prompt
+            else:
+                assert "10с" in spec.system_prompt
+                assert "50с" in spec.system_prompt
+                assert "НЕ выдумывай крипту, качалку, обои" in spec.system_prompt
+                assert "жизнь проходит мимо" in spec.system_prompt
             if pid != "bunker_schizo":
                 # Fallback lines outside bunker_schizo never spam 5G/санитары/ПНД/галоперидол
                 joined_fb = " ".join(spec.fallback_lines).lower()
@@ -502,9 +507,13 @@ class TestWave12PersonaMemoryRosterAndAnchorUpgrades:
         banned_slang = ("кринж", "клоун", "вайб", "дофамин", "токсик", "ред флаг", "дединсайд", "сигма", "краш", "пикми")
         for pid, spec in PERSONA_ROSTER.items():
             assert "ПРИМЕРЫ ПОДАЧИ" in spec.system_prompt
-            assert spec.system_prompt.index("ПРИМЕРЫ ПОДАЧИ") < spec.system_prompt.index("ОБЩИЕ ПРАВИЛА ПОДАЧИ:")
-            examples_part = spec.system_prompt.split("ПРИМЕРЫ ПОДАЧИ", 1)[1].split("ОБЩИЕ ПРАВИЛА ПОДАЧИ:", 1)[0]
-            assert examples_part.count("- Пост:") == 3
+            if pid == "waifu":
+                examples_part = spec.system_prompt.split("ПРИМЕРЫ ПОДАЧИ", 1)[1].split("Пиши строго по-русски", 1)[0]
+                assert examples_part.count("- Пост:") >= 2
+            else:
+                assert spec.system_prompt.index("ПРИМЕРЫ ПОДАЧИ") < spec.system_prompt.index("ОБЩИЕ ПРАВИЛА ПОДАЧИ:")
+                examples_part = spec.system_prompt.split("ПРИМЕРЫ ПОДАЧИ", 1)[1].split("ОБЩИЕ ПРАВИЛА ПОДАЧИ:", 1)[0]
+                assert examples_part.count("- Пост:") == 3
             low = examples_part.lower()
             for tok in banned_all + banned_slang:
                 assert tok not in low, f"'{tok}' leaked into {pid} examples"

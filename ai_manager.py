@@ -1395,8 +1395,21 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
         # 2. Попытка 1 (Основная): Прямой мультимодальный STT + Роаст через Gemini 3.5 / 3.1 Flash-Lite за 1 запрос
         transcript = ""
         roast = ""
-        # Все аноны равны: никаких привилегий или подсоса по оберегу в голосовых роастах
-        has_cyberchad_amulet = False
+        # Проверяем активный Оберег от Киберчеда (с учётом is_isolated приватности)
+        has_cyberchad_amulet = await check_user_has_cyberchad_amulet(author_id, board_id)
+        _voice_in_test_env = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+        _voice_isolated_ids: set[int] = set()
+        if isinstance(author_id, int) and not isinstance(author_id, bool) and author_id > 0:
+            _voice_isolated_ids = await _load_isolated_user_ids(
+                board_id, [author_id], use_db=not _voice_in_test_env
+            )
+        _voice_is_isolated = bool(author_id in _voice_isolated_ids)
+        amulet_voice_mood: dict | None = None
+        if has_cyberchad_amulet:
+            _voice_pref_group = await get_user_cyberchad_amulet_mode(author_id, board_id)
+            amulet_voice_mood = select_cyberchad_amulet_mood(
+                board_id, mode="adoration", preferred_group=_voice_pref_group
+            )
 
         # Pre-check cooldown & per-board voice roast burst cap BEFORE spending Gemini 1-step STT+roast or TTS
         if is_user_on_roast_cooldown(author_id):
@@ -1415,7 +1428,13 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
             if google_keys:
                 b64_audio = base64.b64encode(audio_bytes).decode('utf-8')
                 mime_type = "video/mp4" if is_video_note else "audio/ogg"
-                if is_video_note:
+                if has_cyberchad_amulet and amulet_voice_mood:
+                    voice_prompt = _build_amulet_voice_prompt(
+                        is_video_note=is_video_note,
+                        mood=amulet_voice_mood,
+                        is_isolated=_voice_is_isolated,
+                    )
+                elif is_video_note:
                     voice_prompt = (
                         "Ты — Киберчед, беспредельный альфа-анон, злой матершинник и циничный хозяин Двача (/b/).\n"
                         "Тебе прислали КРУЖОЧЕК. Разнеси к хуям именно ТО, что реально сказано и реально видно в кадре.\n\n"
@@ -1749,7 +1768,15 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
             transcript_for_roast = transcript[:2000]
             try:
                 media_label = "кружочек" if is_video_note else "голосовое сообщение"
-                prompt = (
+                if has_cyberchad_amulet and amulet_voice_mood:
+                    prompt = _build_amulet_voice_fallback_prompt(
+                        transcript_for_roast=transcript_for_roast,
+                        is_video_note=is_video_note,
+                        mood=amulet_voice_mood,
+                        is_isolated=_voice_is_isolated,
+                    )
+                else:
+                    prompt = (
                         "Ты — Киберчед, беспредельный альфа-анон, матершинник и циничный хозяин Двача (/b/).\n"
                         f"Разнеси к хуям {media_label} строго по РЕАЛЬНОМУ содержанию слов автора.\n"
                         "Твоя задача — злой, грязный, убойно смешной матерный разъёб (объём 10-50 секунд речи по масштабу сказанного): вскрой тупость, дешёвые понты, пиздёж и нытьё в расшифровке.\n\n"
@@ -1784,7 +1811,16 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
                 ])
                 roast = random.choice(roasts)
 
+        if not roast and has_cyberchad_amulet:
+            roast = pick_amulet_fallback_roast(
+                mode="adoration",
+                group=amulet_voice_mood.get("group") if amulet_voice_mood else None,
+                seed=post_num or 0,
+            )
+
         roast, _was_sanitized = sanitize_cyberchad_output(roast, board_id=board_id)
+        if _voice_isolated_ids:
+            roast = _scrub_isolated_output(roast, _voice_isolated_ids)
         _record_cyberchad_output(roast)
         record_recent_persona_output(board_id, roast)
         record_user_roast(author_id)
@@ -1797,7 +1833,7 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
                         author_id,
                         _vt_snippet,
                         persona_id="cyberchad",
-                        has_amulet=False,
+                        has_amulet=has_cyberchad_amulet,
                     )
                 record_used_persona_facts(board_id, author_id, output_text=roast)
             except Exception as _vm_err:
@@ -1886,7 +1922,7 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
         except Exception as tts_err:
             logger.warning(f"⚠️ [Voice Roast] Ошибка синтеза речи Киберчеда: {tts_err}")
 
-        _voice_base_caption = pick_voice_caption("cyberchad", has_amulet=False).strip()
+        _voice_base_caption = pick_voice_caption("cyberchad", has_amulet=has_cyberchad_amulet).strip()
         _voice_caption_with_ref = _voice_base_caption
         _voice_roast_sent = False
         if not author_disabled_ai and voice_bytes:
@@ -4914,34 +4950,43 @@ CYBERCHAD_DIRECT_ROAST_PROMPT_GROQ = CYBERCHAD_SYSTEM_JSON_PROMPT_GROQ.replace(
 
 
 CYBERCHAD_AMULET_ADORATION_PROMPT = (
-    "Ты — Киберчед, беспредельный альфа-анон и хозяин /b/. Все аноны на борде равны — никакого подсоса, чинопочитания и слова «Шеф».\n"
-    "🚨 ЖЕЛЕЗНЫЙ ЗАКОН АНОНИМНОСТИ И РАВЕНСТВА:\n"
-    "1. НИКАКОГО ПОДСОСА И НИКАКОГО «ШЕФ/БОСС/ХОЗЯИН/ВЛАДЫКА»: запрещено преклоняться, выдумывать статус «владельца Оберега», называть кого-либо «Шефом», «Хозяином», «Владыкой» или выделять статус владельца вслух!\n"
-    "2. ПОЛНЫЙ ЗАПРЕТ НА ДЕАНОН И АТРИБУЦИЮ: запрещено связывать анонимный пост с другим анонимным тегом или упоминать Оберег.\n"
-    "3. РАЗБИРАЙ ПО СУТИ С ЛЁГКИМ /b/-САРКАЗМОМ: короткий сухой комментарий равного с живым матом /b/, без лести, пафоса и открыточного лизоблюдства.\n"
+    "Ты — Киберчед, беспредельный альфа-анон и хозяин /b/, но на автора этого поста сработал редкий Оберег — теперь играешь строго по выпавшему [ОТТЕНКУ]!\n"
+    "🚨 ПРАВИЛА ОТВЕТА:\n"
+    "1. ТОЧНО СОБЛЮДАЙ [ОТТЕНОК РЕАКЦИИ]:\n"
+    "   - Если оттенок из группы «kneel» (падает ниц) — смело устраивай убойный гротескный театр /b/: с размаху падай на колени, расстилай ковёр из слёз хейтеров, тащи холодный дошик на серебряном подносе. Это должно быть СМЕШНО и абсурдно, без жалкого нытья!\n"
+    "   - Если группа «based» (база) — короткий братский респект, сухой кивок, острое согласие по делу.\n"
+    "   - Если группа «serious» (серьёзно) — спокойный, реально умный разбор без клоунады, усиль мысль по фактам.\n"
+    "   - Если группа «grudge» (с неохотой) — комично поворчи, что талисман жжётся, но нехотя признай правоту.\n"
+    "2. ПОЛНЫЙ ЗАПРЕТ НА ДЕАНОН И СВЯЗКУ ПОСТОВ: никогда не раскрывай Telegram-имя, ID, теги скрытых (`is_isolated`) анонов и не связывай два анонимных поста между собой. Не талдычь вслух сухую формулировку «владелец Оберега».\n"
+    "3. ОПИРАЙСЯ НА РЕАЛЬНЫЙ ТЕКСТ ПОСТА: никаких пустых открыток — бей/хвали именно за сказанное.\n"
     "4. СТРУКТУРА: плотные фразы под озвучку TTS (объём по указанию в запросе: 10-50 секунд речи), СТРОГО БЕЗ эмодзи, смайликов и кавычек.\n"
     "\n"
     "ФОРМАТ ОТВЕТА — СТРОГО ВАЛИДНЫЙ JSON:\n"
     "{\n"
     '  "reply": true,\n'
-    '  "thought": "Разбираю пост на равных без лести, подсоса и слова Шеф...",\n'
-    '  "text": "Сухой едкий /b/-ответ равного для озвучки (без лести, без «Шеф», без упоминания Оберега, без эмодзи и кавычек).",\n'
+    '  "thought": "Подбираю подачу строго под указанный оттенок и реальный смысл поста...",\n'
+    '  "text": "Живой русский ответ для озвучки строго в заданном оттенке (без деанона, без эмодзи и кавычек).",\n'
     '  "reason_if_skipped": ""\n'
     "}\n"
 )
 
 CYBERCHAD_AMULET_DEFENSE_PROMPT = (
-    "Ты — Киберчед, свирепый альфа-доминант /b/. Все аноны равны — никакого подсоса, лизоблюдства и обращения «Шеф».\n"
-    "🚨 ЖЕЛЕЗНЫЙ ЗАКОН АНОНИМНОСТИ И РАВЕНСТВА:\n"
-    "1. НИКАКОГО ПОДСОСА, «ШЕФА», «БОССА» ИЛИ «ХОЗЯИНА ОБЕРЕГА»: категорически запрещено называть кого-либо «Шеф», «Босс», «Хозяин», «Владыка», «владелец Оберега» или публично связывать анонимные посты между собой!\n"
-    "2. БЕСПОЩАДНЫЙ РАЗНОС ПО ФАКТАМ: разбери самую слабую и смешную дыру в посте оппонента отборным матом /b/ и жёстким сарказмом — без лести и поклонов другой стороне.\n"
-    "3. СТРУКТУРА: плотные, злые предложения под голосовой синтез TTS (объём по указанию в запросе: 10-50 секунд речи), СТРОГО БЕЗ эмодзи, смайликов и кавычек.\n"
+    "Ты — Киберчед, свирепый альфа-доминант /b/, и прямо сейчас ты прикрываешь защищённый Оберегом пост строго в указанном [ОТТЕНКЕ ЗАЩИТЫ]!\n"
+    "🚨 ПРАВИЛА ОТВЕТА:\n"
+    "1. ТОЧНО СОБЛЮДАЙ [ОТТЕНОК ЗАЩИТЫ]:\n"
+    "   - Если группа «kneel» — абсурдная гротескная защита священной реликвии: смешно и театрально сметаешь наглеца с красного ковра, сдувая пылинки с чистой базы.\n"
+    "   - Если группа «based» — жёсткий, прямой уличный отпор по-братски без тормозов.\n"
+    "   - Если группа «serious» — холодный хирургический разбор дыр в логике оппонента без клоунады и истерики.\n"
+    "   - Если группа «grudge» — ворчишь, что опять приходится впрягаться из-за жгучего талисмана, но всё равно вырубаешь наглеца по фактам.\n"
+    "2. ПОЛНЫЙ ЗАПРЕТ НА ДЕАНОН И СВЯЗКУ ПОСТОВ: категорически запрещено раскрывать Telegram-личность, теги скрытых (`is_isolated`) анонов, называть внутренние ID или публично связывать два анонимных поста как одного человека!\n"
+    "3. БЕСПОЩАДНЫЙ РАЗНОС ОППОНЕНТА: вскрой самую слабую и смешную дыру в его словах отборным матом /b/ или острым сарказмом — по сути.\n"
+    "4. СТРУКТУРА: плотные живые фразы под голосовой синтез TTS (объём по указанию в запросе: 10-50 секунд речи), СТРОГО БЕЗ эмодзи, смайликов и кавычек.\n"
     "\n"
     "ФОРМАТ ОТВЕТА — СТРОГО ВАЛИДНЫЙ JSON:\n"
     "{\n"
     '  "reply": true,\n'
-    '  "thought": "Бью прямо в дыру в аргументах оппонента, без подсоса и без слова Шеф...",\n'
-    '  "text": "Злой матерный /b/-ответ для озвучки (без «Шеф», без упоминания Оберега, без эмодзи и кавычек).",\n'
+    '  "thought": "Держу заданный оттенок защиты и бью точно в дыру в аргументах наглеца...",\n'
+    '  "text": "Сочный русский ответ для озвучки строго в заданном оттенке (без деанона, без эмодзи и кавычек).",\n'
     '  "reason_if_skipped": ""\n'
     "}\n"
 )
@@ -4981,38 +5026,86 @@ CYBERCHAD_AMULET_DEFENSE_FALLBACK_ROASTS: list[str] = [
     "Ну и хуйню ты сморозил в ответ. Даже читать стыдно, блядь.",
 ]
 
+_AMULET_ADORATION_FALLBACK_BY_GROUP: dict[str, list[str]] = {
+    "kneel": [
+        "Выронил кувалду и рухнул на бетонный пол треда, тут реально чистая база без шансов спорить.",
+        "Стелю дорожку из солёных слёз местных нытиков и выкатываю холодный дошик на серебряном подносе.",
+        "Встаю на оба колена посреди ночного /b/ — против такой убойной подачи даже мой сарказм бессилен.",
+        "Снимаю каску, выключаю огнемёт и отбиваю торжественный поклон перед этим шедевром мысли.",
+    ],
+    "based": [
+        "Вот так надо заходить в тему — коротко, без соплей и строго по фактам.",
+        "Держишь нормальную планку, пока половина треда месит пустую воду.",
+        "Хлёстко закрыл вопрос одним абзацем, тут даже добавлять больше нечего.",
+        "Нормальный братский заход, блядь — ровно в цель и без дешёвого театра.",
+        "Зафиксировано без вопросов: чистая база и ни одного лишнего слова.",
+    ],
+    "serious": [
+        "Если разобрать сказанное трезво и без клоунады, логика здесь сходится до последней детали.",
+        "Сильный аргумент: формулировка бьёт точно в суть проблемы и не оставляет места для демагогии.",
+        "По делу и аргументированно — на фоне эмоционального шума в треде это выглядит убедительно.",
+        "Тот редкий случай, когда тезис выстроен спокойно, последовательно и полностью выдерживает проверку.",
+    ],
+    "grudge": [
+        "Блядь, опять эта штука жжётся сквозь карман — ладно, не трогаю, на этот раз мысль реально годная.",
+        "Хотел было придраться из принципа, но оберег загудел как трансформатор, так что признаю правоту.",
+        "Скриплю зубами и убираю биту в угол: спорить тут не буду, сказано по делу, сука.",
+        "Ненавижу признавать чужую базу, но приходится — сегодня твой заход полностью прикрыт.",
+    ],
+}
+
+_AMULET_DEFENSE_FALLBACK_BY_GROUP: dict[str, list[str]] = {
+    "kneel": [
+        "Вышел сметать пыль с красного ковра, а тут ты со своим нытьём влез — вылетай из треда нахуй.",
+        "Священную реликвию трогать нельзя, чучело — разворачивайся и уползай, пока не переехал.",
+    ],
+    "based": [
+        "Не лезь к нему, уёбок. Вывезешь сначала по фактам, потом ебало открывай.",
+        "Ты перепутал весовые категории, долбоёб. Одно слово по делу весит больше всего твоего нытья.",
+        "Полез спорить без единого аргумента и ожидаемо обосрался. Сиди молча, нахуй.",
+        "Ты не по адресу быканул, чучело. С таким уровнем хуйни сиди тише воды.",
+    ],
+    "serious": [
+        "Твоя версия трещит по швам с первого слова, потому что фактов в ней ноль, а эмоций через край.",
+        "Аргументов ноль, зато гонору на целый тред. Одним точным абзацем твою конструкцию закрыли.",
+        "У тебя вместо доводов одна вода и подмена тезиса — разбери матчасть, потом возражай.",
+    ],
+    "grudge": [
+        "Опять этот жгучий талисман вынуждает впрягаться, блядь — ну получай по фактам, раз сам напросился.",
+        "Нехотя слезаю с дивана только ради того, чтобы прикрыть этот угол треда и заткнуть твою демагогию.",
+    ],
+}
+
 CYBERCHAD_AMULET_ADORATION_FALLBACK_ROASTS: list[str] = [
-    "Коротко и по делу, без лишней воды.",
-    "По фактам тут реально не с чем спорить.",
-    "Редко кто в этом треде думает башкой — попал ровно в цель.",
-    "Всё верно расписал, блядь. Остальные пусть догоняют.",
-    "Вот так надо заходить в тему: без соплей и по фактам.",
-    "Подпишусь под мыслью. Чистая правда без прикрас.",
-    "Хлёстко закрыл вопрос, даже добавить нечего.",
-    "Тред хоть на секунду ожил от нормальной мысли.",
-    "Грамотный заход, ровно туда, куда надо было бить.",
-    "Ни прибавить, ни убавить — выстрел прямо в десятку.",
-    "Единственный адекватный голос среди этого ночного пиздежа.",
-    "Держишь планку, пока остальные несут хуйню.",
-    "Чисто и без перегиба: сказал как отрезал.",
-    "Хороший заход, даже придраться не к чему.",
-    "Так и надо — одним абзацем и по существу.",
-    "Спокойно, жёстко, по делу.",
-    "Нечего добавить, всё разложил на запчасти.",
-    "Хоть кто-то не боится назвать хуйню хуйнёй.",
-    "Вот это нормальный уровень, а не местная жвачка.",
-    "По фактам железобетонно, не подкопаешься.",
-    "Точно в болевую точку, блядь. Красиво.",
-    "Нормальный темп, хоть не тошно читать.",
-    "После такого даже спорить бессмысленно — всё закрыто.",
-    "Без лишнего пиздежа и соплей, редкость на /b/.",
-    "Всё сходится до последней детали.",
-    "Приятно почитать кого-то не с пустой головой.",
-    "Кратко, зло, точно.",
-    "Спорить тут нечего — по делу сказано.",
-    "Нормальная подача, без театра.",
-    "Зафиксировано. Чистая база, без вопросов.",
+    line
+    for _grp in ("kneel", "based", "serious", "grudge")
+    for line in _AMULET_ADORATION_FALLBACK_BY_GROUP[_grp]
 ]
+
+# Включаем все сгруппированные линии защиты в общий список CYBERCHAD_AMULET_DEFENSE_FALLBACK_ROASTS
+for _grp in ("kneel", "based", "serious", "grudge"):
+    for _d_line in _AMULET_DEFENSE_FALLBACK_BY_GROUP[_grp]:
+        if _d_line not in CYBERCHAD_AMULET_DEFENSE_FALLBACK_ROASTS:
+            CYBERCHAD_AMULET_DEFENSE_FALLBACK_ROASTS.append(_d_line)
+
+
+def pick_amulet_fallback_roast(
+    mode: str = "adoration",
+    group: str | None = None,
+    seed: int = 0,
+) -> str:
+    """Выбирает fallback-ответ оберега с учётом режима и выбранной группы стилей."""
+    if mode == "defense":
+        grouped = _AMULET_DEFENSE_FALLBACK_BY_GROUP
+        flat = CYBERCHAD_AMULET_DEFENSE_FALLBACK_ROASTS
+    else:
+        grouped = _AMULET_ADORATION_FALLBACK_BY_GROUP
+        flat = CYBERCHAD_AMULET_ADORATION_FALLBACK_ROASTS
+    if group and group in grouped and grouped[group]:
+        pool = grouped[group]
+        return pool[abs(int(seed)) % len(pool)]
+    return flat[abs(int(seed)) % len(flat)]
+
 
 async def check_user_has_cyberchad_amulet(user_id: int, board_id: str = 'b') -> bool:
     """Проверяет наличие активного Оберега от Киберчеда у пользователя."""
@@ -5513,79 +5606,252 @@ CHAD_MOOD_FLAVORS: dict[str, dict] = {
 # НАСТРОЕНИЯ ДЛЯ ВЛАДЫКИ И ОБЕРЕГА (БЛАГОГОВЕНИЕ И ЗАЩИТА)
 # =========================================================================
 
+AMULET_MODES: tuple[str, ...] = ("mix", "kneel", "based", "serious", "grudge")
+
+AMULET_MODE_LABELS: dict[str, str] = {
+    "mix": "🎲 Микс",
+    "kneel": "🙇 Падает ниц",
+    "based": "🤝 База",
+    "serious": "🧠 Серьёзно",
+    "grudge": "😈 С неохотой",
+}
+
+AMULET_MODE_DESCRIPTIONS: dict[str, str] = {
+    "mix": "Авто-ротация всех стилей без повторов подряд: от абсурдного поклона до серьёзного разбора.",
+    "kneel": "Гротескный театр /b/: падает ниц, стелет ковры из слёз хейтеров и тащит холодный дошик на подносе.",
+    "based": "Братский респект, сухой кивок и точное согласие по сути без лишнего цирка.",
+    "serious": "Спокойный умный разбор без клоунады — по фактам и логике.",
+    "grudge": "Ворчит, что оберег жжётся, но нехотя прикрывает и признаёт правоту.",
+}
+
+AMULET_MODE_ALIASES: dict[str, str] = {
+    "mix": "mix", "микс": "mix", "auto": "mix", "авто": "mix", "рандом": "mix",
+    "kneel": "kneel", "ниц": "kneel", "поклон": "kneel", "падает": "kneel", "падать": "kneel",
+    "based": "based", "база": "based", "бро": "based", "респект": "based",
+    "serious": "serious", "серьёзно": "serious", "серьезно": "serious", "факты": "serious", "умно": "serious",
+    "grudge": "grudge", "неохота": "grudge", "нехотя": "grudge", "скрип": "grudge", "ворчит": "grudge",
+}
+
+
+async def get_user_cyberchad_amulet_mode(user_id: int, board_id: str = 'b') -> str:
+    """Читает выбранный стиль ответа Оберега от Киберчеда (fallback: 'mix')."""
+    if not user_id or user_id in (0, 1488148800):
+        return "mix"
+    try:
+        from common.db_pool import get_pool
+        from common.bot_helpers import _get_user_active_items
+        db = await get_pool()
+        items = await _get_user_active_items(db, user_id, board_id)
+        mode = str(items.get("cyberchad_amulet_mode", "mix") or "mix").strip().lower()
+        return mode if mode in AMULET_MODES else "mix"
+    except Exception:
+        return "mix"
+
+
+def _build_amulet_voice_prompt(
+    is_video_note: bool,
+    mood: dict,
+    *,
+    is_isolated: bool = False,
+) -> str:
+    """Формирует 1-step Gemini STT+реакция промпт для голосового/кружочка владельца Оберега."""
+    media_name = "КРУЖОЧЕК" if is_video_note else "ГОЛОСОВУХУ"
+    media_focus = (
+        "Опирайся на реально сказанное и реально видимое в кадре без выдумок."
+        if is_video_note
+        else "Опирайся только на реально сказанные слова и подачу без выдумок."
+    )
+    iso_note = (
+        "Не называй никаких тегов/идентичности автора и не связывай запись с другими постами.\n"
+        if is_isolated
+        else ""
+    )
+    return (
+        "Ты — Киберчед с /b/, но на автора этой записи сработал Оберег — НЕ оскорбляй его!\n"
+        f"Тебе прислали {media_name}. {media_focus}\n"
+        f"АКТИВНЫЙ ОТТЕНОК: «{mood['title'].upper()}» (группа: {mood.get('group', 'based')})\n"
+        f"{mood['prompt_instruction']}\n"
+        f"{iso_note}"
+        "ЗАДАЧА — СТРОГО 2 БЛОКА:\n"
+        "1. ТРАНСКРИПЦИЯ: дословно запиши речь на языке оригинала. Если мычание или тишина — пиши [Невнятное мычание/тишина].\n"
+        "2. ВЕРДИКТ: живая, смешная или умная реакция строго в указанном оттенке (10-40 секунд речи под озвучку TTS), без оскорблений автора, без кавычек и без эмодзи.\n\n"
+        "ФОРМАТ ОТВЕТА (СТРОГО 2 БЛОКА):\n"
+        "ТРАНСКРИПЦИЯ: <дословный текст речи>\n"
+        "ВЕРДИКТ: <ответ строго в заданном оттенке без кавычек и эмодзи>"
+    )
+
+
+def _build_amulet_voice_fallback_prompt(
+    transcript_for_roast: str,
+    is_video_note: bool,
+    mood: dict,
+    *,
+    is_isolated: bool = False,
+) -> str:
+    """Формирует текстовый fallback-промпт реакции на голосовое/кружочек владельца Оберега."""
+    media_label = "кружочек" if is_video_note else "голосовое сообщение"
+    iso_note = (
+        "Не раскрывай теги/идентичность автора и не связывай запись с другими постами.\n"
+        if is_isolated
+        else ""
+    )
+    return (
+        f"Ты — Киберчед с /b/, но на автора этого {media_label} сработал Оберег — НЕ оскорбляй его!\n"
+        f"АКТИВНЫЙ ОТТЕНОК: «{mood['title'].upper()}» (группа: {mood.get('group', 'based')})\n"
+        f"{mood['prompt_instruction']}\n"
+        f"{iso_note}"
+        "Опирайся только на реальный текст расшифровки, без выдумок, без вопросов (?), без кавычек и без эмодзи.\n"
+        f"Слова анона: «{transcript_for_roast}»"
+    )
+
+
 CHAD_AMULET_ADORATION_MOODS: dict[str, dict] = {
+    "doshi_kneel": {
+        "id": "doshi_kneel",
+        "group": "kneel",
+        "title": "Поднос с дошиком",
+        "description": "Комично падает ниц и выкатывает холодный доширак на серебряном подносе.",
+        "prompt_instruction": "Тон: смешной гротескный театр /b/. С размаху падай на колени, роняй кувалду и на серебряном подносе тащи холодный дошик за такую мощную базу. Без жалкого нытья — должно быть убойно смешно.",
+        "thought_prompt": "Падаю ниц с подносом холодного дошика.",
+    },
+    "tears_carpet": {
+        "id": "tears_carpet",
+        "group": "kneel",
+        "title": "Ковёр из слёз",
+        "description": "Стелет красную дорожку из слёз хейтеров под чистую базу.",
+        "prompt_instruction": "Тон: абсурдная комедийная помпа /b/. Торжественно расстели ковёр из солёных слёз местных хейтеров и поклонись этому посту, обыгрывая реальную мысль автора.",
+        "thought_prompt": "Раскатываю ковёр из слёз хейтеров.",
+    },
+    "altar_comedy": {
+        "id": "altar_comedy",
+        "group": "kneel",
+        "title": "Поклон перед базой",
+        "description": "Театрально бьётся лбом об бетон ночного /b/ от силы тезиса.",
+        "prompt_instruction": "Тон: ядрёный абсурдный поклон без сопливой лести. Падай ниц прямо на бетонный пол треда, признавая, что перед этой мыслью даже твой огнемёт заткнулся.",
+        "thought_prompt": "Театральный поклон перед сильной мыслью.",
+    },
     "cold_bodyguard": {
         "id": "cold_bodyguard",
+        "group": "based",
         "title": "Сухой респект",
-        "description": "Коротко и без лести подтверждает позицию владельца Оберега.",
-        "prompt_instruction": "Тон: сухо, спокойно, без лести и пафоса. Коротко подтверди правоту по сути.",
-        "thought_prompt": "Сухой респект по фактам.",
+        "description": "Коротко и по-братски подтверждает позицию без лишнего цирка.",
+        "prompt_instruction": "Тон: сухо, спокойно, по-братски, без пафоса. Коротко подтверди правоту по сути и отбей пятюню словом.",
+        "thought_prompt": "Сухой братский респект по фактам.",
     },
     "cyber_gopnik": {
         "id": "cyber_gopnik",
+        "group": "based",
         "title": "Прямой заход",
-        "description": "Простой разговорный тон без церемоний и соплей.",
-        "prompt_instruction": "Тон: простой разговорный /b/, без церемоний. Прямо поддержи сказанное.",
-        "thought_prompt": "Простая прямая поддержка.",
-    },
-    "dark_schizo_cultist": {
-        "id": "dark_schizo_cultist",
-        "title": "Чёрная ирония",
-        "description": "Поддержка через сухой цинизм и едкую усмешку над остальным тредом.",
-        "prompt_instruction": "Тон: сухой цинизм и чёрная ирония. Отметь, что на фоне остального бреда в треде это по делу.",
-        "thought_prompt": "Циничная поддержка на фоне треда.",
+        "description": "Простой разговорный респект /b/ без церемоний и соплей.",
+        "prompt_instruction": "Тон: простой разговорный /b/, без церемоний. Прямо поддержи сказанное как свой своего.",
+        "thought_prompt": "Простая прямая братская поддержка.",
     },
     "toxic_oldfag": {
         "id": "toxic_oldfag",
+        "group": "based",
         "title": "Усталый олдскул",
-        "description": "Скупая похвала от человека, которого трудно удивить.",
-        "prompt_instruction": "Тон: усталый и скупой на слова. Редко кто здесь говорит дельно — этот раз именно такой.",
-        "thought_prompt": "Скупое одобрение.",
+        "description": "Скупая похвала от старого циника, которого трудно удивить.",
+        "prompt_instruction": "Тон: усталый и скупой на слова олдфаг. Редко кто в треде говорит дельно — этот раз именно такой.",
+        "thought_prompt": "Скупое одобрение старого циника.",
     },
     "mafia_consigliere": {
         "id": "mafia_consigliere",
-        "title": "Холодное согласие",
-        "description": "Ровное, расчётливое подтверждение без лишних эмоций.",
-        "prompt_instruction": "Тон: ровный и расчётливый. Зафиксируй перевес по фактам без театра.",
-        "thought_prompt": "Холодное согласие по делу.",
+        "group": "serious",
+        "title": "Холодный разбор",
+        "description": "Спокойное, реально умное подтверждение аргумента без клоунады.",
+        "prompt_instruction": "Тон: спокойно, трезво, без кривляний и мата ради мата. Серьёзно усиль главную мысль автора логикой и конкретным фактом.",
+        "thought_prompt": "Спокойный серьёзный разбор аргумента.",
+    },
+    "surgical_logic": {
+        "id": "surgical_logic",
+        "group": "serious",
+        "title": "Умная база",
+        "description": "Чётко подсвечивает сильный тезис и добивает логику до конца.",
+        "prompt_instruction": "Тон: взвешенный и аналитический, но живой русский язык без канцелярита. Покажи, почему тезис автора выдерживает любую проверку.",
+        "thought_prompt": "Аналитическое усиление тезиса автора.",
+    },
+    "dark_schizo_cultist": {
+        "id": "dark_schizo_cultist",
+        "group": "grudge",
+        "title": "Скрип зубов",
+        "description": "Ворчливая чёрная ирония и нехотя признанная правота.",
+        "prompt_instruction": "Тон: ворчливый цинизм и чёрная ирония. Пошути, что хотел доебаться по привычке, но приходится скрепя зубы признать — по делу.",
+        "thought_prompt": "Нехотя признаю правоту сквозь зубы.",
+    },
+    "burning_talisman": {
+        "id": "burning_talisman",
+        "group": "grudge",
+        "title": "Жжёт оберег",
+        "description": "Комичное раздражение, что талисман снова сработал и не даёт наехать.",
+        "prompt_instruction": "Тон: смешное нехотение. Побухти, что оберег жжётся как кипяток и не даёт врубить обычный разъёб — ладно, не трогаю, база твоя.",
+        "thought_prompt": "Оберег жжётся, ворчливо отступаю.",
     },
 }
 
 CHAD_AMULET_DEFENSE_MOODS: dict[str, dict] = {
-    "cold_bodyguard_exec": {
-        "id": "cold_bodyguard_exec",
-        "title": "Холодный разнос",
-        "description": "Спокойно и жёстко разбирает наезд по дырам в аргументах.",
-        "prompt_instruction": "Тон: холодно и без истерики. Разбери дыру в аргументах оппонента и закрой вопрос матом.",
-        "thought_prompt": "Холодный разнос по фактам.",
+    "sacred_relic_guard": {
+        "id": "sacred_relic_guard",
+        "group": "kneel",
+        "title": "Щит реликвии",
+        "description": "Абсурдный гротеск: бросается грудью защищать священную базу от наглеца.",
+        "prompt_instruction": "Тон: смешная гротескная защита реликвии. С пафосом и угаром /b/ возмутись, что какой-то смертный посмел дышать на чистую базу, и разнеси наглеца.",
+        "thought_prompt": "Гротескно прикрываю священную реликвию.",
+    },
+    "carpet_bouncer": {
+        "id": "carpet_bouncer",
+        "group": "kneel",
+        "title": "Охранник у ковра",
+        "description": "Театрально сметает наглеца с красной дорожки, сдувая пылинки с тезиса.",
+        "prompt_instruction": "Тон: комедийный швейцар-вышибала с красного ковра. Галантно прикрой защищённую мысль, а наглеца швырни за дверь отборным матом.",
+        "thought_prompt": "Сметаю наглеца с красной дорожки.",
     },
     "cyber_gopnik_brawl": {
         "id": "cyber_gopnik_brawl",
+        "group": "based",
         "title": "Жёсткий наезд",
         "description": "Прямой грубый ответ без тормозов и эвфемизмов.",
         "prompt_instruction": "Тон: грубый и прямой, живой мат /b/. Срежь наглеца с порога за пустой наезд.",
-        "thought_prompt": "Жёсткий прямой отпор.",
-    },
-    "dark_schizo_curse": {
-        "id": "dark_schizo_curse",
-        "title": "Злая ирония",
-        "description": "Выворачивает наезд оппонента наизнанку чёрным юмором.",
-        "prompt_instruction": "Тон: злая чёрная ирония и сухой мат. Покажи, насколько нелепо выглядит этот наезд.",
-        "thought_prompt": "Высмеиваю наезд чёрной иронией.",
+        "thought_prompt": "Жёсткий прямой отпор наглецу.",
     },
     "toxic_oldfag_dump": {
         "id": "toxic_oldfag_dump",
+        "group": "based",
         "title": "Сухой слив",
         "description": "Краткое брезгливое закрытие спора без размазывания.",
         "prompt_instruction": "Тон: брезгливый и короткий. Гаси заезженный наезд парой жёстких фраз.",
-        "thought_prompt": "Брезгливый короткий слив.",
+        "thought_prompt": "Брезгливый короткий слив оппонента.",
+    },
+    "cold_bodyguard_exec": {
+        "id": "cold_bodyguard_exec",
+        "group": "serious",
+        "title": "Холодный разнос",
+        "description": "Спокойно и жёстко разбирает наезд по дырам в аргументах.",
+        "prompt_instruction": "Тон: холодно и без истерики. Разбери дыру в аргументах оппонента и закрой вопрос по сути.",
+        "thought_prompt": "Холодный хирургический разнос по фактам.",
     },
     "mafia_cement_contract": {
         "id": "mafia_cement_contract",
+        "group": "serious",
         "title": "Расчётливый удар",
         "description": "Бьёт точно в самую слабую фразу оппонента.",
-        "prompt_instruction": "Тон: ровный, без крика. Вбей один точный матерный удар прямо в слабое место оппонента.",
-        "thought_prompt": "Точный удар в слабое место.",
+        "prompt_instruction": "Тон: ровный, без крика. Вбей один точный аргументированный удар прямо в слабое место оппонента.",
+        "thought_prompt": "Точный расчётливый удар в слабое место.",
+    },
+    "dark_schizo_curse": {
+        "id": "dark_schizo_curse",
+        "group": "grudge",
+        "title": "Злая ирония",
+        "description": "Выворачивает наезд оппонента наизнанку чёрным юмором.",
+        "prompt_instruction": "Тон: злая чёрная ирония и сухой мат. Покажи, насколько нелепо выглядит этот наезд, даже если впрягаться было лень.",
+        "thought_prompt": "Высмеиваю наезд чёрной иронией.",
+    },
+    "reluctant_bouncer": {
+        "id": "reluctant_bouncer",
+        "group": "grudge",
+        "title": "Вышибала поневоле",
+        "description": "Ворчит, что талисман снова поднял с дивана, но чётко закрывает наглеца.",
+        "prompt_instruction": "Тон: нехотя и со смешным ворчанием. Пожалуйся, что оберег опять заставил встать и вынести мусор, и прихлопни оппонента по фактам.",
+        "thought_prompt": "Ворчу из-за оберега и выношу наглеца.",
     },
 }
 
@@ -5607,10 +5873,12 @@ _RECENT_AMULET_MOODS: dict[tuple[str, str], deque] = {}
 def select_cyberchad_amulet_mood(
     board_id: str = "b",
     mode: str = "defense",
-    mood_override: str | None = None
+    mood_override: str | None = None,
+    preferred_group: str | None = None,
 ) -> dict:
     """
-    Выбирает динамический оттенок настроения для благоговения (adoration) или защиты (defense) Шефа / Владыки.
+    Выбирает динамический оттенок реакции (adoration) или защиты (defense) для Оберега.
+    При preferred_group='mix' (или None) чередует и конкретные оттенки, и группы без повторов подряд.
     """
     registry = CHAD_AMULET_ADORATION_MOODS if mode == "adoration" else CHAD_AMULET_DEFENSE_MOODS
     if mood_override:
@@ -5623,12 +5891,30 @@ def select_cyberchad_amulet_mood(
 
     key = (board_id, mode)
     if key not in _RECENT_AMULET_MOODS:
-        _RECENT_AMULET_MOODS[key] = deque(maxlen=2)
+        _RECENT_AMULET_MOODS[key] = deque(maxlen=4)
 
     recent = _RECENT_AMULET_MOODS[key]
-    available_keys = [k for k in registry.keys() if k not in recent]
-    if not available_keys:
-        available_keys = list(registry.keys())
+    norm_group = str(preferred_group or "mix").strip().lower()
+
+    if norm_group in ("kneel", "based", "serious", "grudge"):
+        group_keys = [k for k, v in registry.items() if v.get("group") == norm_group]
+        if not group_keys:
+            group_keys = list(registry.keys())
+        available_keys = [k for k in group_keys if k not in recent]
+        if not available_keys:
+            last_id = recent[-1] if recent else None
+            available_keys = [k for k in group_keys if k != last_id] or group_keys
+    else:
+        last_id = recent[-1] if recent else None
+        last_group = registry[last_id].get("group") if last_id and last_id in registry else None
+        available_keys = [
+            k for k in registry.keys()
+            if k not in recent and (last_group is None or registry[k].get("group") != last_group)
+        ]
+        if not available_keys:
+            available_keys = [k for k in registry.keys() if k not in recent]
+        if not available_keys:
+            available_keys = [k for k in registry.keys() if k != last_id] or list(registry.keys())
 
     chosen_key = random.choice(available_keys)
     recent.append(chosen_key)
@@ -6871,6 +7157,7 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
     is_adoration_mode = False
     defense_target_post = None
     has_caller_amulet = False
+    active_amulet_group: str | None = None
     effective_target_mode = "caller"
     active_len_profile = pick_voice_length_profile(
         _decision_duration_tier,
@@ -6902,15 +7189,23 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
         and not is_parent_ai
     )
 
-    # === [ЗАЩИТА ОТ УТЕЧКИ is_isolated И ПОДСОСА] ===
-    # Все аноны равны: никаких «Шеф»/«владелец Оберега» в ответах, и никаких связок анонимных постов.
+    # === [ПРОВЕРКА ОБЕРЕГА И ЗАЩИТА ОТ УТЕЧКИ is_isolated] ===
+    # Оберег работает в 5 стилях (mix/kneel/based/serious/grudge), но is_isolated посты никогда не связываем и не деаноним!
     in_test_env = bool(os.environ.get("PYTEST_CURRENT_TEST"))
     _call_isolated_ids = await _load_all_isolated_user_ids(board_id, use_db=not in_test_env)
     _call_check_uids = [u for u in (user_id, target_author_id) if isinstance(u, int) and not isinstance(u, bool) and u > 0]
     if _call_check_uids:
         _call_isolated_ids |= await _load_isolated_user_ids(board_id, _call_check_uids, use_db=not in_test_env)
-    has_caller_amulet = False
-    has_target_amulet = False
+    has_caller_amulet = await check_user_has_cyberchad_amulet(user_id, board_id)
+    has_target_amulet = (
+        await check_user_has_cyberchad_amulet(target_author_id, board_id)
+        if has_human_target
+        else False
+    )
+    _pair_is_isolated = bool(
+        (isinstance(user_id, int) and user_id in _call_isolated_ids)
+        or (has_human_target and isinstance(target_author_id, int) and target_author_id in _call_isolated_ids)
+    )
 
     if is_direct_reply_to_chad:
         if not is_rate_checked:
@@ -6935,8 +7230,10 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
                     _LAST_REJECT_USER_TS[(board_id, user_id)] = now
                     _rl_persona = persona_id
                     _rl_spec = get_persona_spec(_rl_persona)
-                    reject_text = random.choice(CYBERCHAD_RATE_LIMIT_REJECTIONS)
-                    caption = pick_voice_caption(_rl_persona)
+                    reject_text = random.choice(
+                        CYBERCHAD_AMULET_RATE_LIMIT_REJECTIONS if has_caller_amulet else CYBERCHAD_RATE_LIMIT_REJECTIONS
+                    )
+                    caption = pick_voice_caption(_rl_persona, has_amulet=has_caller_amulet)
                     logger.info(f"⏳ [Cyberchad Rate Limit] Юзер {user_id} спамит (<cooldown). Отправляем оффлайн-отлуп в ГС без Gemini.")
                     try:
                         voice_res = await synthesize_cyberchad_voice_with_meta(
@@ -7048,46 +7345,67 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
             persona_id=persona_id,
         )
 
+        _iso_privacy_note = (
+            "\n[ПРИВАТНОСТЬ]: НЕ связывай анонимные посты между собой и НЕ называй теги/идентичность автора!\n"
+            if _pair_is_isolated
+            else ""
+        )
         if has_target_amulet and not has_caller_amulet:
-            # Оппонент посмел перечить Шефу или натравить Чеда на Шефа!
+            # Оппонент быканул на защищённый Оберегом пост
             is_defense_mode = True
             defense_target_post = post_num
             effective_target_mode = "caller"
             system_prompt = CYBERCHAD_AMULET_DEFENSE_PROMPT
-            defense_mood = select_cyberchad_amulet_mood(board_id, mode="defense")
+            _t_pref_mode = await get_user_cyberchad_amulet_mode(target_author_id, board_id)
+            defense_mood = select_cyberchad_amulet_mood(board_id, mode="defense", preferred_group=_t_pref_mode)
+            active_amulet_group = defense_mood.get("group")
+            _def_desc = (
+                f"Пост #{post_num} содержит наезд на защищённую реплику — разнеси наезд без связывания авторов!"
+                if _pair_is_isolated
+                else f"Автор поста #{post_num} быканул на защищённый пост #{effective_parent_pnum}."
+            )
             user_prompt_text = (
-                f"{rich_context}{_injection_note}\n\n"
-                f"=== [ОТТЕНОК ЗАЩИТЫ: «{defense_mood['title'].upper()}»] ===\n"
+                f"{rich_context}{_injection_note}{_iso_privacy_note}\n\n"
+                f"=== [ОТТЕНОК ЗАЩИТЫ: «{defense_mood['title'].upper()}» | ГРУППА: {active_amulet_group}] ===\n"
                 f"{defense_mood['prompt_instruction']}\n\n"
                 f"{_len_hint}\n"
-                f"Автор поста #{post_num} быканул на владельца Оберега (автор поста #{effective_parent_pnum}). "
-                f"Поддержи владельца Оберега в тоне «{defense_mood['title']}» и разнеси наглеца по фактам матом (верни строго валидный JSON):"
+                f"{_def_desc} "
+                f"Держи тон «{defense_mood['title']}» и разнеси наглеца по фактам (верни строго валидный JSON):"
             )
         elif has_caller_amulet and has_human_target and not _is_prompt_injection:
-            # Сам Шеф указывает на живого оппонента без Оберега (даже при target_mode=="both" защищаем Шефа!)
+            # Владелец Оберега указывает на живого оппонента без Оберега
             is_defense_mode = True
             defense_target_post = effective_parent_pnum
             effective_target_mode = "target"
             system_prompt = CYBERCHAD_AMULET_DEFENSE_PROMPT
-            defense_mood = select_cyberchad_amulet_mood(board_id, mode="defense")
+            _c_pref_mode = await get_user_cyberchad_amulet_mode(user_id, board_id)
+            defense_mood = select_cyberchad_amulet_mood(board_id, mode="defense", preferred_group=_c_pref_mode)
+            active_amulet_group = defense_mood.get("group")
+            _target_desc = (
+                f"Разнеси реплику оппонента («{parent_post_text_clean[:500]}») без связывания авторов и тегов."
+                if _pair_is_isolated
+                else f"Указана цель — пост #{effective_parent_pnum}: «{parent_post_text_clean[:500]}»."
+            )
             user_prompt_text = (
-                f"{rich_context}\n\n"
-                f"=== [ОТТЕНОК ЗАЩИТЫ: «{defense_mood['title'].upper()}»] ===\n"
+                f"{rich_context}{_iso_privacy_note}\n\n"
+                f"=== [ОТТЕНОК ЗАЩИТЫ: «{defense_mood['title'].upper()}» | ГРУППА: {active_amulet_group}] ===\n"
                 f"{defense_mood['prompt_instruction']}\n\n"
                 f"{_len_hint}\n"
-                f"Владелец Оберега (пост #{post_num}) указал на оппонента (пост #{effective_parent_pnum}: «{parent_post_text_clean[:500]}»). "
-                f"Поддержи позицию владельца Оберега в тоне «{defense_mood['title']}» и разнеси оппонента по фактам (верни строго валидный JSON):"
+                f"{_target_desc} "
+                f"Держи тон «{defense_mood['title']}» и разнеси оппонента по фактам (верни строго валидный JSON):"
             )
         elif has_caller_amulet and not _is_prompt_injection:
             is_adoration_mode = True
             system_prompt = CYBERCHAD_AMULET_ADORATION_PROMPT
-            adoration_mood = select_cyberchad_amulet_mood(board_id, mode="adoration")
+            _c_pref_mode = await get_user_cyberchad_amulet_mode(user_id, board_id)
+            adoration_mood = select_cyberchad_amulet_mood(board_id, mode="adoration", preferred_group=_c_pref_mode)
+            active_amulet_group = adoration_mood.get("group")
             user_prompt_text = (
-                f"{rich_context}\n\n"
-                f"=== [ОТТЕНОК РЕАКЦИИ: «{adoration_mood['title'].upper()}»] ===\n"
+                f"{rich_context}{_iso_privacy_note}\n\n"
+                f"=== [ОТТЕНОК РЕАКЦИИ: «{adoration_mood['title'].upper()}» | ГРУППА: {active_amulet_group}] ===\n"
                 f"{adoration_mood['prompt_instruction']}\n\n"
                 f"{_len_hint}\n"
-                f"К тебе обратился владелец Оберега. Ответь в тоне «{adoration_mood['title']}» — без лести, поддержи по сути (верни строго валидный JSON):"
+                f"К тебе обратился автор защищённого поста. Ответь строго в тоне «{adoration_mood['title']}» (верни строго валидный JSON):"
             )
         else:
             system_prompt = _build_cast_system_prompt(persona_id, is_direct=True)
@@ -7149,8 +7467,30 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
                     should_intervene = True
                     is_direct_mode = False
 
-                    # Все аноны равны — спонтанный срач разбираем без подсоса владельцам оберега
+                    # Проверяем, есть ли в спонтанном сраче защищённый Оберегом участник (без утечки ID/тегов)
                     amulet_owner_in_fight = None
+                    _fight_holders: list[int] = []
+                    _seen_fight_uids: set[int] = set()
+                    for _e in reversed(recent_entries):
+                        _e_uid = _e[1]
+                        if (
+                            isinstance(_e_uid, int)
+                            and not isinstance(_e_uid, bool)
+                            and _e_uid > 0
+                            and _e_uid not in AI_AUTHOR_IDS
+                            and _e_uid not in _seen_fight_uids
+                        ):
+                            _seen_fight_uids.add(_e_uid)
+                            if await check_user_has_cyberchad_amulet(_e_uid, board_id):
+                                _fight_holders.append(_e_uid)
+                    if _fight_holders:
+                        _cand_owner = _fight_holders[0]
+                        _has_opp = any(
+                            e[1] != _cand_owner and e[1] not in AI_AUTHOR_IDS and e[1] not in _fight_holders
+                            for e in recent_entries
+                        )
+                        if _has_opp:
+                            amulet_owner_in_fight = _cand_owner
 
                     rich_fight_context = await build_cyberchad_context(
                         board_id=board_id,
@@ -7166,15 +7506,30 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
                     if amulet_owner_in_fight:
                         is_defense_mode = True
                         system_prompt = CYBERCHAD_AMULET_DEFENSE_PROMPT
-                        defense_mood = select_cyberchad_amulet_mood(board_id, mode="defense")
-                        opp_entries = [e for e in recent_entries if e[1] != amulet_owner_in_fight and e[1] not in AI_AUTHOR_IDS]
+                        _f_pref_mode = await get_user_cyberchad_amulet_mode(amulet_owner_in_fight, board_id)
+                        defense_mood = select_cyberchad_amulet_mood(board_id, mode="defense", preferred_group=_f_pref_mode)
+                        active_amulet_group = defense_mood.get("group")
+                        opp_entries = [
+                            e for e in recent_entries
+                            if e[1] != amulet_owner_in_fight and e[1] not in AI_AUTHOR_IDS and e[1] not in _fight_holders
+                        ]
                         defense_target_post = opp_entries[-1][3] if opp_entries else (recent_entries[-1][3] if recent_entries else None)
+                        _fight_iso_note = (
+                            "\n[ПРИВАТНОСТЬ]: НЕ связывай анонимные посты и НЕ называй теги/идентичность!\n"
+                            if (amulet_owner_in_fight in _call_isolated_ids or any(e[1] in _call_isolated_ids for e in opp_entries))
+                            else ""
+                        )
+                        _opp_ref = (
+                            f"Осади наглеца из поста #{defense_target_post}"
+                            if defense_target_post
+                            else "Осади наглеца в этом споре"
+                        )
                         user_prompt_text = (
-                            f"{rich_fight_context}\n\n"
-                            f"=== [ОТТЕНОК ЗАЩИТЫ: «{defense_mood['title'].upper()}»] ===\n"
+                            f"{rich_fight_context}{_fight_iso_note}\n\n"
+                            f"=== [ОТТЕНОК ЗАЩИТЫ: «{defense_mood['title'].upper()}» | ГРУППА: {active_amulet_group}] ===\n"
                             f"{defense_mood['prompt_instruction']}\n\n"
-                            f"В этом сраче участвует владелец Оберега (автор #{amulet_owner_in_fight}). "
-                            f"Поддержи его в тоне «{defense_mood['title']}», а оппонентов разнеси по фактам матом (верни строго валидный JSON):"
+                            f"{_opp_ref}, защищая аргумент оппонента без деанона и связки постов. "
+                            f"Держи тон «{defense_mood['title']}» (верни строго валидный JSON):"
                         )
                     else:
                         system_prompt = _build_cast_system_prompt(persona_id, is_direct=False)
@@ -7236,9 +7591,9 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
                 if force_reply_on_error:
                     logger.warning(f"⚠️ [Cyberchad Intervention] Провайдер сдох или вернул ошибку, но активирован обязательный ответ (direct={is_direct_mode}, defense={is_defense_mode}, explicit={is_explicit_name_call}). Применяем fallback.")
                     if is_defense_mode:
-                        fallback_roast = CYBERCHAD_AMULET_DEFENSE_FALLBACK_ROASTS[(post_num or 0) % len(CYBERCHAD_AMULET_DEFENSE_FALLBACK_ROASTS)]
+                        fallback_roast = pick_amulet_fallback_roast("defense", active_amulet_group, post_num or 0)
                     elif has_caller_amulet or is_adoration_mode:
-                        fallback_roast = CYBERCHAD_AMULET_ADORATION_FALLBACK_ROASTS[(post_num or 0) % len(CYBERCHAD_AMULET_ADORATION_FALLBACK_ROASTS)]
+                        fallback_roast = pick_amulet_fallback_roast("adoration", active_amulet_group, post_num or 0)
                     else:
                         fallback_roast = pick_non_repeating_fallback(
                             persona_spec.fallback_lines, get_recent_persona_outputs(board_id)
@@ -7258,9 +7613,9 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
                 if force_reply_on_skip:
                     logger.warning(f"⚠️ [Cyberchad Intervention] Модель вернула reply=False! Причина: {parsed.get('reason_if_skipped')}. Применяем принудительный ответ (defense={is_defense_mode}).")
                     if is_defense_mode:
-                        roast_text = CYBERCHAD_AMULET_DEFENSE_FALLBACK_ROASTS[(post_num or 0) % len(CYBERCHAD_AMULET_DEFENSE_FALLBACK_ROASTS)]
+                        roast_text = pick_amulet_fallback_roast("defense", active_amulet_group, post_num or 0)
                     elif has_caller_amulet or is_adoration_mode:
-                        roast_text = CYBERCHAD_AMULET_ADORATION_FALLBACK_ROASTS[(post_num or 0) % len(CYBERCHAD_AMULET_ADORATION_FALLBACK_ROASTS)]
+                        roast_text = pick_amulet_fallback_roast("adoration", active_amulet_group, post_num or 0)
                     else:
                         roast_text = pick_non_repeating_fallback(
                             persona_spec.fallback_lines, get_recent_persona_outputs(board_id)
@@ -7276,9 +7631,9 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
                 if force_reply_on_skip:
                     logger.warning("⚠️ [Cyberchad Intervention] Ответ персонажа пустой. Применяем запасной разнос.")
                     if is_defense_mode:
-                        roast_text = CYBERCHAD_AMULET_DEFENSE_FALLBACK_ROASTS[(post_num or 0) % len(CYBERCHAD_AMULET_DEFENSE_FALLBACK_ROASTS)]
+                        roast_text = pick_amulet_fallback_roast("defense", active_amulet_group, post_num or 0)
                     elif has_caller_amulet or is_adoration_mode:
-                        roast_text = CYBERCHAD_AMULET_ADORATION_FALLBACK_ROASTS[(post_num or 0) % len(CYBERCHAD_AMULET_ADORATION_FALLBACK_ROASTS)]
+                        roast_text = pick_amulet_fallback_roast("adoration", active_amulet_group, post_num or 0)
                     else:
                         roast_text = pick_non_repeating_fallback(
                             persona_spec.fallback_lines, get_recent_persona_outputs(board_id)
@@ -7751,11 +8106,15 @@ async def schedule_persona_reply(bot, board_id: str, target_post_num: int, conte
         try:
             print(f"🤖 [Cyberchad Reply] Requesting Cyberchad reply for post {target_post_num} on {board_id} (is_dialogue={is_dialogue})...")
 
-            # Все аноны равны: никаких привилегий/подсоса по оберегу в schedule_persona_reply
+            # Проверяем Оберег от Киберчеда с соблюдением is_isolated приватности
             _reply_isolated_ids = await _load_all_isolated_user_ids(board_id, use_db=not in_test_env)
             if target_author_id and isinstance(target_author_id, int) and not isinstance(target_author_id, bool) and target_author_id > 0:
                 _reply_isolated_ids |= await _load_isolated_user_ids(board_id, [target_author_id], use_db=not in_test_env)
-            target_has_amulet = False
+            target_has_amulet = (
+                await check_user_has_cyberchad_amulet(target_author_id, board_id)
+                if isinstance(target_author_id, int) and not isinstance(target_author_id, bool) and target_author_id > 0 and target_author_id not in AI_AUTHOR_IDS
+                else False
+            )
             parent_has_amulet = False
             parent_author_id = None
             ref_data = None
@@ -7783,6 +8142,18 @@ async def schedule_persona_reply(bot, board_id: str, target_post_num: int, conte
                             parent_author_id = ref_data.get("author_id")
                             if parent_author_id and isinstance(parent_author_id, int) and not isinstance(parent_author_id, bool) and parent_author_id > 0:
                                 _reply_isolated_ids |= await _load_isolated_user_ids(board_id, [parent_author_id], use_db=not in_test_env)
+                                if parent_author_id not in AI_AUTHOR_IDS and parent_author_id != target_author_id:
+                                    parent_has_amulet = await check_user_has_cyberchad_amulet(parent_author_id, board_id)
+
+            _reply_is_isolated = bool(
+                (isinstance(target_author_id, int) and target_author_id in _reply_isolated_ids)
+                or (isinstance(parent_author_id, int) and parent_author_id in _reply_isolated_ids)
+            )
+            _reply_iso_note = (
+                "\n[ПРИВАТНОСТЬ]: НЕ связывай анонимные посты и НЕ называй теги/идентичность автора!\n"
+                if _reply_is_isolated
+                else ""
+            )
 
             persona_id = _resolve_target_persona_id(context_text, ref_data)
             persona_spec = get_persona_spec(persona_id)
@@ -7801,6 +8172,7 @@ async def schedule_persona_reply(bot, board_id: str, target_post_num: int, conte
 
             is_defense = False
             is_adoration = False
+            active_amulet_group: str | None = None
             _reply_len_profile = pick_voice_length_profile(
                 target_mode="caller",
                 source_text=context_text,
@@ -7810,26 +8182,35 @@ async def schedule_persona_reply(bot, board_id: str, target_post_num: int, conte
                 is_adoration = True
                 persona_prompt = CYBERCHAD_AMULET_ADORATION_PROMPT
                 caption_label = ''
-                adoration_mood = select_cyberchad_amulet_mood(board_id, mode="adoration")
+                _t_pref_mode = await get_user_cyberchad_amulet_mode(target_author_id, board_id)
+                adoration_mood = select_cyberchad_amulet_mood(board_id, mode="adoration", preferred_group=_t_pref_mode)
+                active_amulet_group = adoration_mood.get("group")
                 user_prompt = (
-                    f"{rich_context}\n\n"
-                    f"=== [ОТТЕНОК РЕАКЦИИ: «{adoration_mood['title'].upper()}»] ===\n"
+                    f"{rich_context}{_reply_iso_note}\n\n"
+                    f"=== [ОТТЕНОК РЕАКЦИИ: «{adoration_mood['title'].upper()}» | ГРУППА: {active_amulet_group}] ===\n"
                     f"{adoration_mood['prompt_instruction']}\n\n"
                     f"Объём: {_reply_len_profile['prompt_hint']}\n"
-                    f"Владелец Оберега написал пост. Ответь в тоне «{adoration_mood['title']}» — без лести, поддержи по сути (верни строго валидный JSON):"
+                    f"Автор защищённого поста высказался. Ответь строго в тоне «{adoration_mood['title']}» (верни строго валидный JSON):"
                 )
             elif parent_has_amulet:
                 is_defense = True
                 persona_prompt = CYBERCHAD_AMULET_DEFENSE_PROMPT
                 caption_label = ''
-                defense_mood = select_cyberchad_amulet_mood(board_id, mode="defense")
+                _p_pref_mode = await get_user_cyberchad_amulet_mode(parent_author_id, board_id)
+                defense_mood = select_cyberchad_amulet_mood(board_id, mode="defense", preferred_group=_p_pref_mode)
+                active_amulet_group = defense_mood.get("group")
+                _reply_def_desc = (
+                    f"Пост #{target_post_num} содержит наезд на защищённую реплику — разнеси наезд без связывания авторов!"
+                    if _reply_is_isolated
+                    else f"Пост #{target_post_num} спорит с защищённой репликой в треде."
+                )
                 user_prompt = (
-                    f"{rich_context}\n\n"
-                    f"=== [ОТТЕНОК ЗАЩИТЫ: «{defense_mood['title'].upper()}»] ===\n"
+                    f"{rich_context}{_reply_iso_note}\n\n"
+                    f"=== [ОТТЕНОК ЗАЩИТЫ: «{defense_mood['title'].upper()}» | ГРУППА: {active_amulet_group}] ===\n"
                     f"{defense_mood['prompt_instruction']}\n\n"
                     f"Объём: {_reply_len_profile['prompt_hint']}\n"
-                    f"Автор поста #{target_post_num} спорит с владельцем Оберега (автор #{parent_author_id}). "
-                    f"Поддержи владельца Оберега в тоне «{defense_mood['title']}» и разнеси оппонента по фактам (верни строго валидный JSON):"
+                    f"{_reply_def_desc} "
+                    f"Держи тон «{defense_mood['title']}» и разнеси оппонента по фактам (верни строго валидный JSON):"
                 )
             else:
                 persona_prompt = _build_cast_system_prompt(persona_id, is_direct=is_dialogue)
@@ -7857,11 +8238,11 @@ async def schedule_persona_reply(bot, board_id: str, target_post_num: int, conte
             if not raw_reply or "нейронка сдохла" in raw_reply.lower() or "не удалось сгенерировать" in raw_reply.lower():
                 if is_defense:
                     logger.warning(f"⚠️ [Cyberchad Reply] Провайдер сдох при защите амулета на посту {target_post_num}. Применяем fallback.")
-                    reply_text = CYBERCHAD_AMULET_DEFENSE_FALLBACK_ROASTS[(target_post_num or 0) % len(CYBERCHAD_AMULET_DEFENSE_FALLBACK_ROASTS)]
+                    reply_text = pick_amulet_fallback_roast("defense", active_amulet_group, target_post_num or 0)
                     parsed = {"reply": True, "text": reply_text}
                 elif is_adoration:
                     logger.warning(f"⚠️ [Cyberchad Reply] Провайдер сдох при благоговении амулета на посту {target_post_num}. Применяем fallback.")
-                    reply_text = CYBERCHAD_AMULET_ADORATION_FALLBACK_ROASTS[(target_post_num or 0) % len(CYBERCHAD_AMULET_ADORATION_FALLBACK_ROASTS)]
+                    reply_text = pick_amulet_fallback_roast("adoration", active_amulet_group, target_post_num or 0)
                     parsed = {"reply": True, "text": reply_text}
                 elif is_uninvited:
                     logger.info(f"🤫 [Cyberchad Reply] Провайдер недоступен на спонтанном посте {target_post_num} — тихий отбой (Smart Silence).")
@@ -7883,11 +8264,11 @@ async def schedule_persona_reply(bot, board_id: str, target_post_num: int, conte
             # Проверка отказа от ответа
             if not parsed.get("reply", True):
                 if is_defense:
-                    reply_text = CYBERCHAD_AMULET_DEFENSE_FALLBACK_ROASTS[(target_post_num or 0) % len(CYBERCHAD_AMULET_DEFENSE_FALLBACK_ROASTS)]
+                    reply_text = pick_amulet_fallback_roast("defense", active_amulet_group, target_post_num or 0)
                     parsed["text"] = reply_text
                     parsed["reply"] = True
                 elif is_adoration:
-                    reply_text = CYBERCHAD_AMULET_ADORATION_FALLBACK_ROASTS[(target_post_num or 0) % len(CYBERCHAD_AMULET_ADORATION_FALLBACK_ROASTS)]
+                    reply_text = pick_amulet_fallback_roast("adoration", active_amulet_group, target_post_num or 0)
                     parsed["text"] = reply_text
                     parsed["reply"] = True
                 elif is_uninvited:
@@ -7904,9 +8285,9 @@ async def schedule_persona_reply(bot, board_id: str, target_post_num: int, conte
             reply_text = (parsed.get("text") or "").strip()
             if not reply_text or len(reply_text) < 3:
                 if is_defense:
-                    reply_text = CYBERCHAD_AMULET_DEFENSE_FALLBACK_ROASTS[(target_post_num or 0) % len(CYBERCHAD_AMULET_DEFENSE_FALLBACK_ROASTS)]
+                    reply_text = pick_amulet_fallback_roast("defense", active_amulet_group, target_post_num or 0)
                 elif is_adoration:
-                    reply_text = CYBERCHAD_AMULET_ADORATION_FALLBACK_ROASTS[(target_post_num or 0) % len(CYBERCHAD_AMULET_ADORATION_FALLBACK_ROASTS)]
+                    reply_text = pick_amulet_fallback_roast("adoration", active_amulet_group, target_post_num or 0)
                 else:
                     print(f"⚠️ [Cyberchad Reply] Reply text too short or empty for post {target_post_num}.")
                     return

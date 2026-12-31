@@ -16,6 +16,7 @@ import ai_manager
 import common.tts_engine as tts_engine
 from common.persona_roster import (
     ALL_PERSONAS,
+    OPTIONAL_PERSONA_ROSTER,
     PERSONA_ROSTER,
     WAIFU_PERSONA_SPEC,
     detect_requested_persona,
@@ -197,18 +198,30 @@ class TestFemaleVoiceUnlock:
 
 class TestWaifuPersonaRoster:
     def test_waifu_outside_aggressive_rotation_and_specs_intact(self):
-        assert "waifu" not in PERSONA_ROSTER
-        assert len(PERSONA_ROSTER) == 5
+        assert "waifu" in PERSONA_ROSTER
+        assert len(PERSONA_ROSTER) == 6
         assert sum(p.weight for p in PERSONA_ROSTER.values()) == 100
+        assert OPTIONAL_PERSONA_ROSTER == {}
         assert "waifu" in ALL_PERSONAS
         assert WAIFU_PERSONA_SPEC.title == "Кибервайфу"
-        assert WAIFU_PERSONA_SPEC.weight == 0
+        assert WAIFU_PERSONA_SPEC.weight == 8
         assert get_persona_spec("waifu") is WAIFU_PERSONA_SPEC
         assert "Aoede" in get_persona_voice_anchor("waifu")
         assert len(WAIFU_PERSONA_SPEC.fallback_lines) >= 10
 
-        for _ in range(500):
-            assert pick_anchor_persona("b").persona_id != "waifu"
+        rng_state = random.getstate()
+        random.seed(42)
+        try:
+            b_day = [pick_anchor_persona("b_mc_day", hour_msk=15).persona_id for _ in range(1000)]
+            sex_night = [pick_anchor_persona("sex_mc_night", hour_msk=2).persona_id for _ in range(1000)]
+        finally:
+            random.setstate(rng_state)
+        b_share = b_day.count("waifu") / 1000.0
+        sn_share = sex_night.count("waifu") / 1000.0
+        assert 0.05 <= b_share <= 0.14, f"Unexpected /b/ daytime waifu share: {b_share:.3f}"
+        assert 0.08 <= sn_share <= 0.20, f"Unexpected /sex/ night waifu share: {sn_share:.3f}"
+        assert all(not (a == "waifu" and b == "waifu") for a, b in zip(b_day, b_day[1:]))
+        assert all(not (a == "waifu" and b == "waifu") for a, b in zip(sex_night, sex_night[1:]))
 
     @pytest.mark.parametrize("text", [
         "вайфу привет",

@@ -221,34 +221,56 @@ class TestAnchorLengthProfileAndLogs:
 
 
 class TestPersonaRosterRebalanceAndAntiTics:
-    def test_weights_sum_to_100_and_waifu_stays_excluded(self):
+    def test_weights_sum_to_100_and_waifu_in_rotation(self):
         roster = persona_roster.PERSONA_ROSTER
-        assert roster["cyberchad"].weight == 56
+        assert roster["cyberchad"].weight == 52
         for pid in ("bunker_schizo", "oldfag_2007", "interrogator", "night_doomer"):
-            assert roster[pid].weight == 11
+            assert roster[pid].weight == 10
+        assert roster["waifu"].weight == 8
         assert sum(p.weight for p in roster.values()) == 100
-        assert "waifu" not in roster
-        assert persona_roster.WAIFU_PERSONA_SPEC.weight == 0
+        assert "waifu" in roster
+        assert persona_roster.OPTIONAL_PERSONA_ROSTER == {}
+        assert persona_roster.WAIFU_PERSONA_SPEC.weight == 8
 
-    def test_distribution_reduces_cyberchad_dominance_to_around_60_percent(self):
+    def test_coordinator_banter_cooldowns(self):
+        assert coordinator.SPONTANEOUS_SAME_ANON_COOLDOWN_SEC == 480.0
+        assert coordinator.SPONTANEOUS_BOARD_COOLDOWN_SEC == 900.0
+        assert coordinator.SPONTANEOUS_MAX_PER_HOUR_PER_BOARD == 5
+        assert coordinator.SPONTANEOUS_QUIET_HOURS_COOLDOWN_SEC == 1800.0
+
+    def test_distribution_reduces_cyberchad_dominance_and_boosts_waifu(self):
         rng_state = random.getstate()
         random.seed(42)
         try:
-            counts = Counter(
+            b_picks = [
                 persona_roster.pick_anchor_persona("b_dist", hour_msk=15).persona_id
                 for _ in range(5000)
-            )
+            ]
+            sex_picks = [
+                persona_roster.pick_anchor_persona("sex", hour_msk=15).persona_id
+                for _ in range(3000)
+            ]
+            night_picks = [
+                persona_roster.pick_anchor_persona("b_night", hour_msk=2).persona_id
+                for _ in range(3000)
+            ]
         finally:
             random.setstate(rng_state)
 
+        counts = Counter(b_picks)
         chad_share = counts["cyberchad"] / 5000.0
-        assert 0.55 <= chad_share <= 0.67, f"Unexpected cyberchad share: {chad_share:.3f} ({counts})"
-        for pid in ("bunker_schizo", "oldfag_2007", "interrogator", "night_doomer"):
+        assert 0.50 <= chad_share <= 0.63, f"Unexpected cyberchad share: {chad_share:.3f} ({counts})"
+        for pid in ("bunker_schizo", "oldfag_2007", "interrogator", "night_doomer", "waifu"):
             share = counts[pid] / 5000.0
-            assert share >= 0.06, f"Secondary persona {pid} starved: {share:.3f}"
+            assert share >= 0.05, f"Secondary persona {pid} starved: {share:.3f}"
+        assert sex_picks.count("waifu") / 3000.0 > counts["waifu"] / 5000.0
+        assert night_picks.count("waifu") / 3000.0 > counts["waifu"] / 5000.0
+        assert all(not (a == "waifu" and b == "waifu") for a, b in zip(b_picks, b_picks[1:]))
 
     def test_anti_tic_and_anon_tag_rules_present_and_example_cleaned(self):
         for pid, spec in persona_roster.PERSONA_ROSTER.items():
+            if pid == "waifu":
+                continue
             prompt = spec.system_prompt
             assert "первые 5 слов" in prompt, f"Missing first-5-words rule in {pid}"
             assert "АНОНИМНЫЙ тег/ID" in prompt, f"Missing anon-tag rule in {pid}"
@@ -260,6 +282,130 @@ class TestPersonaRosterRebalanceAndAntiTics:
         assert "— это, блядь," not in persona_roster.PERSONA_ROSTER["cyberchad"].system_prompt.split(
             "ЗАПРЕЩЁН заученный зачин", 1
         )[0]
+
+
+class TestWaifuVoiceAndAmuletPreFilter:
+    @pytest.mark.asyncio
+    async def test_fire_anchor_post_waifu_enables_female_voice_and_irina_fallback(self):
+        captured: dict[str, object] = {}
+
+        async def fake_synth(*args, **kwargs):
+            captured.update(kwargs)
+            return b"OggS" + b"\x00" * 120, tts_engine.CYBERCHAD_PRESETS["studio_radio"], "gemini:Aoede"
+
+        llm_json = json.dumps(
+            {"reply": True, "target_post_num": 1004, "text": "Интересный генератор на дачу, удачи с карбюратором."},
+            ensure_ascii=False,
+        )
+        with patch("summarize.summarize_text_with_hf", new_callable=AsyncMock, return_value=llm_json), \
+             patch("common.tts_engine.synthesize_cyberchad_voice_with_meta", side_effect=fake_synth), \
+             patch("common.bot_helpers.process_new_post", new_callable=AsyncMock) as mock_post:
+            ok = await anchor_bot.fire_anchor_post(
+                AsyncMock(), "b", "ru", SAMPLE_CONTEXT, persona=persona_roster.PERSONA_ROSTER["waifu"]
+            )
+
+        assert ok is True
+        assert captured["allow_female_fallback"] is True
+        assert captured["preferred_model"] == "ru_RU-irina-medium.onnx"
+        assert captured["persona_id"] == "waifu"
+        assert mock_post.call_args.args[0].content["persona_title"] == "Кибервайфу"
+
+        captured.clear()
+        coordinator.clear_coordinator_state()
+        persona_memory.clear_memory_cache()
+        with patch("summarize.summarize_text_with_hf", new_callable=AsyncMock, return_value=llm_json), \
+             patch("common.tts_engine.synthesize_cyberchad_voice_with_meta", side_effect=fake_synth), \
+             patch("common.bot_helpers.process_new_post", new_callable=AsyncMock):
+            ok_m = await anchor_bot.fire_anchor_post(
+                AsyncMock(), "b", "ru", SAMPLE_CONTEXT, persona=persona_roster.PERSONA_ROSTER["cyberchad"]
+            )
+
+        assert ok_m is True
+        assert captured["allow_female_fallback"] is False
+        assert captured["preferred_model"] == "ru_RU-ruslan-medium.onnx"
+
+    @pytest.mark.asyncio
+    async def test_amulet_skips_target_before_sleep_llm_and_excludes_from_prompt(self):
+        now = 1_700_000_000.0
+        shared_state.messages_storage[1004] = {
+            "board_id": "b",
+            "author_id": 777001,
+            "content": {"type": "text", "text": "Купил старый генератор на дачу."},
+        }
+        shared_state.messages_storage[1005] = {
+            "board_id": "b",
+            "author_id": 777001,
+            "content": {"type": "text", "text": "Заказал зимнюю резину на жигуль."},
+        }
+        amulet_check = AsyncMock(return_value=True)
+        with patch("anchor_bot.time.time", return_value=now), \
+             patch("ai_manager.check_user_has_cyberchad_amulet", amulet_check), \
+             patch("anchor_bot.asyncio.sleep", new_callable=AsyncMock) as mock_sleep, \
+             patch("summarize.summarize_text_with_hf", new_callable=AsyncMock) as mock_llm, \
+             patch("common.bot_helpers.process_new_post", new_callable=AsyncMock) as mock_post:
+            ok = await anchor_bot.fire_anchor_post(
+                AsyncMock(), "b", "ru", SAMPLE_CONTEXT, persona=persona_roster.PERSONA_ROSTER["cyberchad"]
+            )
+
+        assert ok is False
+        mock_sleep.assert_not_awaited()
+        mock_llm.assert_not_awaited()
+        mock_post.assert_not_awaited()
+        assert anchor_bot._last_silence_backoff_ts.get("b") == now
+        assert amulet_check.await_count == 1  # cached per author_id
+
+        # Mixed authors: only unprotected 1005 reaches prompt
+        shared_state.messages_storage[1005]["author_id"] = 777002
+        captured_prompts: list[str] = []
+
+        async def fake_llm(prompt, text_dump, **kwargs):
+            captured_prompts.append(text_dump)
+            return json.dumps(
+                {"reply": True, "target_post_num": 1005, "text": "Зимнюю резину на жигуль быстрее самому связать из валенка."},
+                ensure_ascii=False,
+            )
+
+        with patch("anchor_bot.time.time", return_value=now), \
+             patch("ai_manager.check_user_has_cyberchad_amulet", AsyncMock(side_effect=lambda uid, _b: uid == 777001)), \
+             patch("summarize.summarize_text_with_hf", side_effect=fake_llm):
+            decision = await anchor_bot.generate_anchor_decision(
+                SAMPLE_CONTEXT,
+                board_id="b",
+                persona=persona_roster.PERSONA_ROSTER["cyberchad"],
+                recent_outputs=[],
+            )
+        assert decision["reply"] is True
+        assert decision["target_post_num"] == 1005
+        assert "Допустимые target_post_num: [1005]" in captured_prompts[0]
+
+    @pytest.mark.asyncio
+    async def test_amulet_race_after_llm_aborts_before_tts(self):
+        shared_state.messages_storage[1004] = {
+            "board_id": "b",
+            "author_id": 777009,
+            "content": {"type": "text", "text": "Купил старый генератор на дачу."},
+        }
+        calls = 0
+
+        async def toggle_amulet(uid, _b):
+            nonlocal calls
+            calls += 1
+            return calls >= 3  # pre-filter & decision see False, late guard sees True
+
+        llm_json = json.dumps(
+            {"reply": True, "target_post_num": 1004, "text": "Генератор с карбюратором сам себя не починит."},
+            ensure_ascii=False,
+        )
+        with patch("ai_manager.check_user_has_cyberchad_amulet", side_effect=toggle_amulet), \
+             patch("summarize.summarize_text_with_hf", new_callable=AsyncMock, return_value=llm_json), \
+             patch("common.tts_engine.synthesize_cyberchad_voice_with_meta", new_callable=AsyncMock) as mock_tts, \
+             patch("common.bot_helpers.process_new_post", new_callable=AsyncMock) as mock_post:
+            ok = await anchor_bot.fire_anchor_post(
+                AsyncMock(), "b", "ru", SAMPLE_CONTEXT, persona=persona_roster.PERSONA_ROSTER["cyberchad"]
+            )
+        assert ok is False
+        mock_tts.assert_not_awaited()
+        mock_post.assert_not_awaited()
 
 
 class TestWitchingHourPolishAndSafety:

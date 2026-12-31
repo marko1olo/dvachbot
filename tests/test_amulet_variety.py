@@ -26,6 +26,7 @@ import pytest
 import shared_state
 from common.tts_engine import CYBERCHAD_PRESETS
 from ai_manager import (
+    AMULET_MODES,
     CHAD_AMULET_ADORATION_MOODS,
     CHAD_AMULET_DEFENSE_MOODS,
     CYBERCHAD_AMULET_ADORATION_PROMPT,
@@ -35,9 +36,14 @@ from ai_manager import (
     CYBERCHAD_AMULET_RATE_LIMIT_REJECTIONS,
     CYBERCHAD_SYSTEM_JSON_PROMPT,
     CYBERCHAD_SYSTEM_JSON_PROMPT_GROQ,
+    _AMULET_ADORATION_FALLBACK_BY_GROUP,
+    _AMULET_DEFENSE_FALLBACK_BY_GROUP,
+    get_user_cyberchad_amulet_mode,
+    pick_amulet_fallback_roast,
     select_cyberchad_amulet_mood,
     schedule_persona_reply,
     _RECENT_AMULET_MOODS,
+    _persona_processed_posts,
 )
 from post_helpers import execute_auto_roast, ROAST_COOLDOWN
 
@@ -45,10 +51,12 @@ from post_helpers import execute_auto_roast, ROAST_COOLDOWN
 @pytest.fixture(autouse=True)
 def clean_amulet_test_state():
     _RECENT_AMULET_MOODS.clear()
+    _persona_processed_posts.clear()
     shared_state.messages_storage.clear()
     shared_state.board_data.clear()
     yield
     _RECENT_AMULET_MOODS.clear()
+    _persona_processed_posts.clear()
     shared_state.messages_storage.clear()
     shared_state.board_data.clear()
 
@@ -60,14 +68,17 @@ def clean_amulet_test_state():
 class TestAmuletMoodRegistries:
     """Verifies schema validity, richness, and diversity of adoration and defense mood registries."""
 
-    REQUIRED_KEYS = {"id", "title", "description", "prompt_instruction", "thought_prompt"}
+    REQUIRED_KEYS = {"id", "group", "title", "description", "prompt_instruction", "thought_prompt"}
+    VALID_GROUPS = {"kneel", "based", "serious", "grudge"}
 
     def test_adoration_moods_completeness_and_schema(self):
-        """Verify all adoration moods conform to strict schema and non-emptiness constraints."""
+        """Verify all adoration moods conform to strict schema, >=8 count, and cover all 4 groups."""
         assert isinstance(CHAD_AMULET_ADORATION_MOODS, dict)
-        assert len(CHAD_AMULET_ADORATION_MOODS) >= 4, (
-            f"CHAD_AMULET_ADORATION_MOODS must contain at least 4 moods, found {len(CHAD_AMULET_ADORATION_MOODS)}"
+        assert len(CHAD_AMULET_ADORATION_MOODS) >= 8, (
+            f"CHAD_AMULET_ADORATION_MOODS must contain at least 8 moods, found {len(CHAD_AMULET_ADORATION_MOODS)}"
         )
+        seen_groups = {m.get("group") for m in CHAD_AMULET_ADORATION_MOODS.values()}
+        assert seen_groups == self.VALID_GROUPS, f"Adoration groups mismatch: {seen_groups}"
 
         seen_ids = set()
         seen_titles = set()
@@ -115,11 +126,13 @@ class TestAmuletMoodRegistries:
             seen_thought_prompts.add(mood["thought_prompt"])
 
     def test_defense_moods_completeness_and_schema(self):
-        """Verify all defense moods conform to strict schema and non-emptiness constraints."""
+        """Verify all defense moods conform to strict schema, >=8 count, and cover all 4 groups."""
         assert isinstance(CHAD_AMULET_DEFENSE_MOODS, dict)
-        assert len(CHAD_AMULET_DEFENSE_MOODS) >= 4, (
-            f"CHAD_AMULET_DEFENSE_MOODS must contain at least 4 moods, found {len(CHAD_AMULET_DEFENSE_MOODS)}"
+        assert len(CHAD_AMULET_DEFENSE_MOODS) >= 8, (
+            f"CHAD_AMULET_DEFENSE_MOODS must contain at least 8 moods, found {len(CHAD_AMULET_DEFENSE_MOODS)}"
         )
+        seen_groups = {m.get("group") for m in CHAD_AMULET_DEFENSE_MOODS.values()}
+        assert seen_groups == self.VALID_GROUPS, f"Defense groups mismatch: {seen_groups}"
 
         seen_ids = set()
         seen_titles = set()
@@ -267,6 +280,42 @@ class TestAmuletMoodRotation:
         # Invalid override gracefully falls back to normal selection without raising KeyError
         fallback_res = select_cyberchad_amulet_mood(board_id="b", mode="adoration", mood_override="non_existent_mood_123")
         assert fallback_res["id"] in CHAD_AMULET_ADORATION_MOODS
+
+    def test_select_cyberchad_amulet_mood_mix_no_consecutive_group_repeat(self):
+        """In mix mode, consecutive selections must never repeat the same mood group back-to-back."""
+        for mode in ("adoration", "defense"):
+            chosen = [select_cyberchad_amulet_mood(board_id="b", mode=mode, preferred_group="mix") for _ in range(80)]
+            groups = [m["group"] for m in chosen]
+            for i in range(1, len(groups)):
+                assert groups[i] != groups[i - 1], f"Consecutive group repeat in {mode} at {i}: {groups[i]}"
+            assert set(groups) == {"kneel", "based", "serious", "grudge"}
+
+    def test_select_cyberchad_amulet_mood_preferred_group_filters(self):
+        """Explicit preferred_group restricts selections strictly to that group with anti-repeat."""
+        for mode in ("adoration", "defense"):
+            for grp in ("kneel", "based", "serious", "grudge"):
+                chosen = [
+                    select_cyberchad_amulet_mood(board_id=f"grp_{grp}", mode=mode, preferred_group=grp)
+                    for _ in range(12)
+                ]
+                assert all(m["group"] == grp for m in chosen)
+                for i in range(1, len(chosen)):
+                    assert chosen[i]["id"] != chosen[i - 1]["id"]
+
+    @pytest.mark.asyncio
+    async def test_get_user_cyberchad_amulet_mode_and_grouped_fallbacks(self):
+        """get_user_cyberchad_amulet_mode validates stored mode; pick_amulet_fallback_roast honors group."""
+        with patch("common.bot_helpers._get_user_active_items", AsyncMock(return_value={"cyberchad_amulet_mode": "kneel"})), \
+             patch("common.db_pool.get_pool", new_callable=AsyncMock):
+            assert await get_user_cyberchad_amulet_mode(12345, "b") == "kneel"
+        with patch("common.bot_helpers._get_user_active_items", AsyncMock(return_value={"cyberchad_amulet_mode": "unknown"})), \
+             patch("common.db_pool.get_pool", new_callable=AsyncMock):
+            assert await get_user_cyberchad_amulet_mode(12345, "b") == "mix"
+        assert await get_user_cyberchad_amulet_mode(0, "b") == "mix"
+        assert AMULET_MODES == ("mix", "kneel", "based", "serious", "grudge")
+        for grp in ("kneel", "based", "serious", "grudge"):
+            assert pick_amulet_fallback_roast("adoration", grp, 1) in _AMULET_ADORATION_FALLBACK_BY_GROUP[grp]
+            assert pick_amulet_fallback_roast("defense", grp, 1) in _AMULET_DEFENSE_FALLBACK_BY_GROUP[grp]
 
 
 # =========================================================================
@@ -460,12 +509,12 @@ class TestAmuletEndToEndIntegration:
 
         # Verify prompt user text contained an adoration mood instruction
         user_prompt_used = kwargs.get("text_dump") or (args[1] if len(args) > 1 else None)
-        assert "ОТТЕНОК БЛАГОГОВЕНИЯ" in user_prompt_used
+        assert "ОТТЕНОК РЕАКЦИИ" in user_prompt_used
 
-        # Verify NewPostProcessor received adoration caption and cyberchad payload
+        # Verify NewPostProcessor received empty caption (SSOT) and cyberchad payload
         mock_npp_cls.assert_called_once()
         ctx = mock_npp_cls.call_args[0][0]
-        assert ctx.content["caption"] == "🧿 Благоговение Киберчеда перед Владыкой (>>500)"
+        assert ctx.content["caption"] == ""
         assert ctx.content["is_cyberchad"] is True
         assert ctx.content["is_ai_roast"] is True
         assert ctx.content["voice_bytes"] == b"CYBERCHAD_ADORATION_VOICE"
@@ -541,12 +590,12 @@ class TestAmuletEndToEndIntegration:
 
         # Verify prompt contained defense mood instruction
         user_prompt_used = kwargs.get("text_dump") or (args[1] if len(args) > 1 else None)
-        assert "ОТТЕНОК ЗАЩИТЫ ВЛАДЫКИ" in user_prompt_used
+        assert "ОТТЕНОК ЗАЩИТЫ" in user_prompt_used
 
-        # Verify NewPostProcessor received defense caption and targeted opponent post 605
+        # Verify NewPostProcessor received empty caption (SSOT) and targeted opponent post 605
         mock_npp_cls.assert_called_once()
         ctx = mock_npp_cls.call_args[0][0]
-        assert ctx.content["caption"] == "🧿 Защита Владыки от Киберчеда (>>605)"
+        assert ctx.content["caption"] == ""
         assert ctx.content["is_cyberchad"] is True
         assert ctx.content["is_ai_roast"] is True
         assert ctx.content["voice_bytes"] == b"CYBERCHAD_DEFENSE_VOICE"
@@ -608,7 +657,7 @@ class TestAmuletEndToEndIntegration:
         mock_npp_cls.assert_called_once()
         ctx = mock_npp_cls.call_args[0][0]
         assert ctx.content["roast_text"] in CYBERCHAD_AMULET_DEFENSE_FALLBACK_ROASTS
-        assert ctx.content["caption"].startswith("🧿 Защита Владыки от Киберчеда")
+        assert ctx.content["caption"] == ""
 
     @pytest.mark.asyncio
     @patch("post_helpers.enqueue_board_message", new_callable=AsyncMock)

@@ -20,10 +20,10 @@ MIMICRY_UID_MIN: int = 770100001
 MIMICRY_UID_MAX: int = 770199999
 
 # Shared per-board spontaneous pacing budget (direct summons are exempt)
-SPONTANEOUS_BOARD_COOLDOWN_SEC: float = 1200.0      # >= 20 min active daytime
-SPONTANEOUS_QUIET_HOURS_COOLDOWN_SEC: float = 2400.0  # >= 40 min 03:00-09:00 MSK
-SPONTANEOUS_MAX_PER_HOUR_PER_BOARD: int = 3
-SPONTANEOUS_SAME_ANON_COOLDOWN_SEC: float = 2700.0  # >= 45m before poking same anon uninvited
+SPONTANEOUS_BOARD_COOLDOWN_SEC: float = 900.0       # >= 15 min active daytime
+SPONTANEOUS_QUIET_HOURS_COOLDOWN_SEC: float = 1800.0  # >= 30 min 03:00-09:00 MSK
+SPONTANEOUS_MAX_PER_HOUR_PER_BOARD: int = 5
+SPONTANEOUS_SAME_ANON_COOLDOWN_SEC: float = 480.0   # >= 8m before poking same anon uninvited
 VOICE_ROAST_BURST_MAX_PER_10M: int = 3
 VOICE_ROAST_BURST_WINDOW_SEC: float = 600.0
 
