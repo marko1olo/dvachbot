@@ -21118,7 +21118,7 @@ async def cmd_start(message: types.Message, state: FSMContext, board_id: str | N
                 "🌐 <b>Pure Imageboard Culture</b>\n"
                 "Reincarnation of classic imageboards in Telegram — no VPNs, captchas, or censorship. No profiles, avatars, or saved dossiers: every post dissolves into the collective stream. Identity resets with each post. You are simply Anon, equal among equals.\n\n"
                 "⚙️ <b>Autonomous Living Entity</b>\n"
-                "The board thrives as a self-regulating hivemind. Direct replies weave into branching threads, while reactions drive the shadow economy: quality posts earn shekels, while dullness sinks in sage. Forge demotivators, spin roulette, and trigger events.\n\n"
+                "The board thrives as a self-regulating hivemind. Replies weave threads, reactions drive shekels (+150..850 ₪ / -75..-320 ₪), and chaos runs live: <code>/court</code> (voice trial), <code>/bet</code> (thread pool), <code>/battle</code> (1v1 voice duel), <code>/amulet</code> (5 styles), and AI cast (Cyberchad, Cyberwaifu).\n\n"
                 "☕ <b>Sanctuary from Social Media</b>\n"
                 "No janitor power-trips, fragile egos, or fake positivity. Shed the normie mask: throw questions into the void, share midnight thoughts, or spectate digital chaos with a cup of tea.\n\n"
                 "<i>Brew some tea and dive into the eternal stream — you are home, Anon.</i>"
@@ -21129,7 +21129,7 @@ async def cmd_start(message: types.Message, state: FSMContext, board_id: str | N
                 "🌐 <b>完全匿名の掲示板文化</b>\n"
                 "Telegram内で蘇るクラシックな画像掲示板。VPNやキャプチャなしで即座にアクセス。プロフィールもアイコンも履歴も存在しません。言葉そのものが評価される世界です。\n\n"
                 "⚙️ <b>自律的に呼吸するシステム</b>\n"
-                "返信でリアルタイムにスレッドが形成され、リアクションが経済を動かします。良質な投稿にはシェケルが集まり、sageで沈められます。デモティベーター生成、ルーレット、決闘、シゾモードを搭載。\n\n"
+                "返信でスレッドが形成され、リアクションがシェケル(+150..850 / -75..-320 ₪)を動かします。<code>/court</code>(人民裁判)・<code>/bet</code>(賭け)・<code>/battle</code>(音声バトル)・<code>/amulet</code>(5スタイル)・AI人格(キберчед/キбервайфу)が稼働中。\n\n"
                 "☕ <b>深夜の居場所</b>\n"
                 "SNSの虚飾から離れ、日常では言えない本音や深夜の思索、アニメや不条理なユーモアを自由に語り合えます。\n\n"
                 "<i>お茶を用意して、混沌のストリームへようこそ。ここは君の居場所だ、名無しさん。</i>"
@@ -21140,7 +21140,7 @@ async def cmd_start(message: types.Message, state: FSMContext, board_id: str | N
                 "🌐 <b>Анонимная имиджборда</b>\n"
                 "Настоящая борда прямо в телеге: без VPN, капчи и регистрации. Профилей, юзернеймов и аватарок нет: кидаешь пост в общий поток, и он улетает. Никому не важно, кто ты в жизни, оценивают только сам текст.\n\n"
                 "⚙️ <b>Как это крутится</b>\n"
-                "Всё держится на реплаях и реакциях. За годные посты накидывают шекелей, за хуйню топят сажей. Прямо в треде можно штамповать демотиваторы, стреляться на дуэлях, крутить рулетку и ловить ивенты, которые меняют доску.\n\n"
+                "Всё держится на реплаях и реакциях (+150..850 ₪ за базу / -75..-320 ₪ за сажу). Прямо в ленте работают: <code>/court</code> (народный суд с приговором), <code>/bet</code> (тотализатор треда), <code>/battle</code> (войс-баттл 1v1), <code>/amulet</code> (оберег с 5 стилями), <code>/ny_gift</code>, а ещё живые ИИ-персоны — пиши <b>киберчед</b>, <b>кибервайфу</b>, <b>шизик</b>, <b>олдфаг</b>, <b>думер</b>.\n\n"
                 "☕ <b>Ночная сычевальня</b>\n"
                 "Никаких обидчивых админов и правил про уважение. Пиши то, о чём молчишь в реале, или просто читай чужую шизу в три часа ночи. Если кто-то окончательно берега попутал - чат сам глушит его через вотум.\n\n"
                 "<i>Заходи в /b/ред, если скучно.</i>"
@@ -34480,13 +34480,18 @@ async def periodic_newspaper_broadcast():
                 f"• Литературный вестник дня (самые жирные пасты)\n"
                 f"• Топ горячих тредов и народных срачей\n"
                 f"• Сводка происшествий, экономика и индекс сычства\n\n"
+                f"🔥 <b>Живой движ прямо сейчас:</b> <code>/court</code> • <code>/bet</code> • <code>/battle</code> • <code>/amulet</code> • <code>/ny_gift</code>\n\n"
                 f"👉 <b>Читать выпуск:</b> <a href='{url}'>{url}</a>"
             )
             newspaper_keyboard = InlineKeyboardMarkup(inline_keyboard=[
                 [
                     InlineKeyboardButton(text="📰 Читать выпуск", url=url),
                     InlineKeyboardButton(text="📊 ИИ & Статистика", callback_data="help:ai"),
-                ]
+                ],
+                [
+                    InlineKeyboardButton(text="⚖️ Суд (/court)", callback_data="court:info"),
+                    InlineKeyboardButton(text="📈 Тотализатор (/bet)", callback_data="bet:hub"),
+                ],
             ])
 
             target_boards = ['thread', 'b']
@@ -34574,7 +34579,9 @@ async def periodic_shop_broadcast():
             "Подготовь рюкзак (<code>/inv</code>) перед вечерними войнами в треде:\n"
             "• 💊 <b>Аминазин &amp; 🧯 Огнетушитель</b> — сбей дебаффы и остуди пукан врагу\n"
             "• 🔪 <b>Заточка &amp; баллончик</b> — атакуй по реплаю через <code>/rob</code> и <code>/pepperspray</code>\n"
-            "• 🔨 <code>/craft</code> &amp; <code>/repair</code> — чини шмот и вари апгрейды\n\n"
+            "• 🔨 <code>/craft</code> &amp; <code>/repair</code> — чини шмот и вари апгрейды\n"
+            "• 🧿 <code>/amulet</code> — Оберег от Киберчеда (5 стилей, защита от <code>/chad_hit</code> и спонтанных наездов)\n"
+            "• 🎁 <code>/ny_gift</code> — проверь новогодний подарок 2027!\n\n"
             "👉 Экипируйся кнопкой <b>Магазин</b> или проверь цены через <code>/rates</code>!"
         ),
     ]
@@ -34596,6 +34603,10 @@ async def periodic_shop_broadcast():
                 [
                     InlineKeyboardButton(text="🎒 Рюкзак (/inv)", callback_data="prof_inventory"),
                     InlineKeyboardButton(text="🏴‍☠️ Даркнет & Гайд", callback_data="help:darknet"),
+                ],
+                [
+                    InlineKeyboardButton(text="📈 Тотализатор (/bet)", callback_data="bet:hub"),
+                    InlineKeyboardButton(text="🎤 Баттл (/battle)", callback_data="battle:hub"),
                 ],
             ])
 
