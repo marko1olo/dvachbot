@@ -270,7 +270,7 @@ async def test_votemute_triggers_at_three_votes(isolated_test_db):
     )
     voters = [910010, 910011, 910012]
     for vid in voters:
-        await db.execute("INSERT INTO Users (user_id, board_id, status) VALUES (?, ?, 'active')", (vid, board_id))
+        await db.execute("INSERT INTO Users (user_id, board_id, status, created_at) VALUES (?, ?, 'active', ?)", (vid, board_id, now - 30 * 86400))
         for i in range(5):
             await db.execute(
                 "INSERT INTO Posts (board_id, author_id, content, timestamp, is_shadow) VALUES (?, ?, '{}', ?, 0)",

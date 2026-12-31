@@ -1016,6 +1016,14 @@ async def edit_post_for_all_recipients(post_num: int, bot_instance: Bot):
         reply_to_post_num = content_copy.get('reply_to_post')
         if reply_to_post_num:
             reply_author_id = messages_storage.get(reply_to_post_num, {}).get('author_id')
+    if reply_to_post_num and reply_author_id is None:
+        try:
+            from common.database import get_post_by_num
+            db_reply_post = await get_post_by_num(int(reply_to_post_num))
+            if db_reply_post:
+                reply_author_id = db_reply_post.get('author_id')
+        except Exception:
+            pass
     if not board_id: return
 
     final_keyboard = None
@@ -2435,9 +2443,24 @@ async def process_complete_media_group(media_group_key: str, group: dict, bot_in
                          b_data['shadow_mutes'][user_id] > datetime.now(UTC)) or
                         await check_db_shadow_muted(user_id, board_id)))
     user_settings = b_data.get('user_settings', {}).get(user_id, {})
-    if not is_admin(user_id, board_id) and user_settings.get('shadow_media'):
-        is_shadow_muted = True
     all_media = group.get('media',[])
+    if not is_admin(user_id, board_id):
+        if user_settings.get('shadow_media'):
+            is_shadow_muted = True
+        elif user_settings.get('shadow_gif') and any(
+            isinstance(item, dict) and (
+                item.get('type') == 'animation'
+                or (
+                    item.get('type') == 'document'
+                    and (
+                        str(item.get('mime_type') or '').lower().strip() == 'image/gif'
+                        or str(item.get('filename') or '').lower().strip().endswith('.gif')
+                    )
+                )
+            )
+            for item in all_media
+        ):
+            is_shadow_muted = True
     CHUNK_SIZE = 10
     CAPTION_LENGTH_LIMIT = 900
     media_chunks = [all_media[i:i + CHUNK_SIZE] for i in range(0, len(all_media), CHUNK_SIZE)]

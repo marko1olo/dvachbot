@@ -36,6 +36,7 @@ from common.database import (
 from common.anon_identity import get_anon_id
 from common.bot_helpers import safe_callback_answer
 from common.task_manager import spawn_task
+from common.season_config import is_tax_holiday_active
 
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _CANCELLED_DICE_MAX = 1000
@@ -1171,10 +1172,20 @@ async def _finish_dice_game(
             w_rolls = (game.get("p2_rolls") or {}).get(last_round)
         is_six_jackpot = bool(reason == "win" and w_rolls and len(w_rolls) >= 2 and len(set(w_rolls)) == 1 and w_rolls[0] == 6)
 
+        holiday_active = is_tax_holiday_active()
+        is_burn_rake = total_pot > 50_000
         if is_six_jackpot:
             rake = 0
             win_payout = total_pot
             rake_label = "👑 <b>ДЖЕКПОТ ДУБЛЬ-6: Сбор борды 0%!</b>"
+        elif holiday_active and not is_burn_rake:
+            rake = 0
+            win_payout = total_pot
+            rake_label = "🎄 <b>Налоговые каникулы: Сбор борды 0%!</b>"
+        elif holiday_active and is_burn_rake:
+            rake = max(5, int(total_pot * 0.10))
+            win_payout = total_pot - rake
+            rake_label = f"🔥 <b>Сжигаемый рейк (10%):</b> {rake:,} ₪ навсегда выведены из экономики!"
         else:
             win_payout = int(total_pot * (1.0 - DICE_RAKE_PERCENT))
             rake = total_pot - win_payout
@@ -1184,13 +1195,16 @@ async def _finish_dice_game(
             async with db_transaction(db):
                 if winner_id:
                     await add_user_global_balance(db, winner_id, board_id, win_payout)
-                    tx_desc = (
-                        f'Выигрыш в Дайс-Дуэль #{game_id} (Джекпот 6+6: 0% сбора)'
-                        if is_six_jackpot
-                        else f'Выигрыш в Дайс-Дуэль #{game_id} (сбор борды 5%: -{rake:,} ₪)'
-                    )
+                    if is_six_jackpot:
+                        tx_desc = f'Выигрыш в Дайс-Дуэль #{game_id} (Джекпот 6+6: 0% сбора)'
+                    elif holiday_active and not is_burn_rake:
+                        tx_desc = f'Выигрыш в Дайс-Дуэль #{game_id} (Налоговые каникулы: 0% сбора)'
+                    elif holiday_active and is_burn_rake:
+                        tx_desc = f'Выигрыш в Дайс-Дуэль #{game_id} (сжигаемый рейк 10%: -{rake:,} ₪)'
+                    else:
+                        tx_desc = f'Выигрыш в Дайс-Дуэль #{game_id} (сбор борды 5%: -{rake:,} ₪)'
                     await record_user_transaction(db, winner_id, win_payout, 'dice_duel', tx_desc)
-                if rake > 0:
+                if rake > 0 and not (holiday_active and is_burn_rake):
                     await add_to_abu_fund(db, rake, donor_id=winner_id or 0, reason=f'Сбор борды с Дайс-Дуэли #{game_id}')
 
         game["outcome"] = "win"
@@ -1939,6 +1953,11 @@ def register_dice_duel_handlers(dp: Any):
             default_bet = 100 if user_bal >= 100 else (50 if user_bal >= 50 else MIN_DICE_BET)
             lobby_kb = get_dice_lobby_keyboard(balance=int(user_bal), current_bet=default_bet, target_id=target_user_id or 0)
             target_str = f"🎯 <b>Цель:</b> Анон <code>[{get_anon_id(target_user_id)}]</code>\n" if target_user_id else ""
+            rake_rule_line = (
+                "• 🎄 <b>Налоговые каникулы:</b> 0% сбора на банки до 50 000 ₪ (свыше — 10% сжигаемый рейк).\n"
+                if is_tax_holiday_active()
+                else "• Победитель забирает 95% банка (5% сбор борды в Фонд Абу).\n"
+            )
             sent_lobby = await message.answer(
                 f"🎲 <b>PvP КОСТИ / ДАЙС-ДУЭЛЬ НА ШЕКЕЛИ</b>\n\n"
                 f"💰 <b>Твой баланс:</b> <code>{int(user_bal):,} ₪</code>\n"
@@ -1948,7 +1967,7 @@ def register_dice_duel_handlers(dp: Any):
                 f"• Бросаем 2d6 (или 3d6) на честном генераторе с визуалом костей (⚀ ⚁ ⚂ ⚃ ⚄ ⚅).\n"
                 f"• Побеждает тот, у кого сумма очков выше. При ничьей — переброс (до 3 раз), затем возврат 100% ставок.\n"
                 f"• 💡 <b>Дубли побеждают при ничьей, 6+6 = 0% комиссии!</b>\n"
-                f"• Победитель забирает 95% банка (5% сбор борды в Фонд Абу).\n"
+                f"{rake_rule_line}"
                 f"• Ставка: от {MIN_DICE_BET:,} ₪ до {MAX_DICE_BET:,} ₪ (не более 50% баланса).\n\n"
                 f"<b>Команды:</b>\n"
                 f"• <code>/dice &lt;ставка&gt;</code> — Бросить вызов всем в треде\n"

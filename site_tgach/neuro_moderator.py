@@ -45,9 +45,7 @@ GROQ_MODELS = ["qwen/qwen3.8-27b"]
 GROQ_TEXT_MODELS = [
     "qwen/qwen3.8-27b",
     "openai/gpt-oss-120b",
-    "llama-3.3-70b-versatile",
     "openai/gpt-oss-20b",
-    "llama-3.1-8b-instant",
 ]
 GROQ_MODEL = GROQ_MODELS[0]
 GROQ_TIMEOUT = 75.0

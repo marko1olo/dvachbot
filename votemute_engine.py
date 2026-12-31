@@ -38,15 +38,15 @@ from common.task_manager import spawn_task
 
 logger = logging.getLogger("runtime")
 
-VOTES_REQUIRED = 5
+VOTES_REQUIRED = 3
 VOTE_WINDOW_SEC = 600.0  # 10 minutes voting window
 MUTE_DURATION_SEC = 1800  # 30 minutes iron mute
 UNBRIBABLE_FLAG_KEY = "unbribable_votemute_until"
 
 # Dynamic quorum & anti-brigade/anti-alt thresholds
-DYNAMIC_QUORUM_MIN = 5
-DYNAMIC_QUORUM_MAX = 9
-DYNAMIC_QUORUM_ACTIVE_RATIO = 0.45
+DYNAMIC_QUORUM_MIN = 3
+DYNAMIC_QUORUM_MAX = 6
+DYNAMIC_QUORUM_ACTIVE_RATIO = 0.35
 NET_MARGIN_RATIO = 0.60
 ACTIVE_BOARD_WINDOW_SEC = 3600.0  # 60 min
 
@@ -63,13 +63,14 @@ VOTER_TARGET_COOLDOWN_SEC = 24 * 3600.0  # 24h repeat YES block per (voter, targ
 RETALIATION_WINDOW_SEC = 3600.0  # 60 min anti-retaliation window
 
 COVOTE_LOOKBACK_SEC = 7 * 86400.0
-COVOTE_CLIQUE_THRESHOLD = 3
-COVOTE_MAX_BUMP = 3
+COVOTE_CLIQUE_THRESHOLD = 5
+COVOTE_MAX_BUMP = 1
 
+# Only genuinely young accounts (<72h) or repeat co-vote cliques trigger burst bump.
 BURST_WINDOW_SEC = 20.0
 BURST_YES_COUNT = 3
-BURST_NEW_ACCOUNT_AGE_SEC = 14 * 86400.0
-BURST_QUORUM_BUMP = 2
+BURST_NEW_ACCOUNT_AGE_SEC = 3 * 86400.0
+BURST_QUORUM_BUMP = 1
 
 TARGET_IMMUNITY_EXECUTED_SEC = 6 * 3600.0  # 6h after execution
 TARGET_IMMUNITY_PARDONED_SEC = 12 * 3600.0  # 12h after admin pardon
@@ -102,7 +103,7 @@ async def ensure_votemute_tables(db=None) -> None:
         status TEXT NOT NULL DEFAULT 'active',
         yes_votes INTEGER NOT NULL DEFAULT 1,
         no_votes INTEGER NOT NULL DEFAULT 0,
-        required_votes INTEGER NOT NULL DEFAULT 5,
+        required_votes INTEGER NOT NULL DEFAULT 3,
         card_chat_id INTEGER,
         card_message_id INTEGER,
         broadcast_msgs TEXT DEFAULT '[]'

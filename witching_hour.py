@@ -108,10 +108,52 @@ WITCHING_HOUR_CREEPY_PASTAS = [
     "скоро рассвет, но солнце не взойдет. на небе просто загорятся битые субпиксели мертвого ЭЛТ-монитора."
 ]
 
+NY_DRUNK_MOROZ_PASTAS = [
+    "слышь, сыч... *ик!* дед мороз снёс твою дверь с петель, обоссал ёлку и застрял в дымоходе сервера. где рассол, блядь?",
+    "новогоднее чудо хуёвое: вместо подарка в носке лежит дохлый кулер, пробка от советского шампанского и твой слитый IP за 2007 год.",
+    "куранты пробили тринадцать раз. снегурочка сбежала с админкой, а дед мороз бухой в щи шепчет в твой микрофон: наливай, сука...",
+    "запах мандаринов, сгоревшего блока питания и вчерашнего перегара. дед мороз забыл мешок в твоей кладовке — не открывай, он там дышит.",
+    "в 03:33 утра на балконе стоит пьяный дед с красным носом и елозит бенгальским огнём по проводу твоего роутера. с новым, блядь, годом.",
+]
+
+
+def _is_ny_drunk_moroz_time(now_ts: float | None = None) -> bool:
+    """Returns True on Dec 31 / Jan 1 MSK when NY event is active (or phase == 'nye')."""
+    ts = time.time() if now_ts is None else float(now_ts)
+    try:
+        from common.season_config import get_ny_event_phase, is_ny_event_active
+        if get_ny_event_phase(ts) == "nye":
+            return True
+        if not is_ny_event_active(ts):
+            return False
+    except ImportError:
+        return False
+    dt_msk = datetime.fromtimestamp(ts, tz=MSK_OFFSET)
+    return (dt_msk.month == 12 and dt_msk.day == 31) or (dt_msk.month == 1 and dt_msk.day == 1)
+
+
+def _build_ghost_prompt_and_fallback(now_ts: float | None = None) -> tuple[str, list[str], bool]:
+    """Selects prompt and fallback pastas for regular Witching Hour vs drunk Moroz NYE variant."""
+    if _is_ny_drunk_moroz_time(now_ts):
+        prompt = (
+            "Ты — нажравшийся в сопли призрачный Дед Мороз из серверной 2007 года, ввалившийся в /b/ в новогоднюю ночь. "
+            "Опираясь на реальные посты из лога, выдай один едкий, пьяный, слегка криповый и смешной комментарий с душком /b/, "
+            "про оливье, салюты, перегар, проёбанный год и пустые бутылки. Ноль сои и ноль добрых пожеланий. Максимум 3 предложения."
+        )
+        return prompt, NY_DRUNK_MOROZ_PASTAS, True
+    prompt = (
+        "Ты — древний проклятый цифровой дух, обитающий на серверах имиджборды с 2007 года. Сейчас Час Ведьм и время аналогового хоррора. "
+        "Опираясь на недавние реальные посты пользователей из лога, выдай один абсолютно криповый, проклятый, пугающий "
+        "и шизофренический комментарий. Используй мрачные метафоры про темноту, помехи ЭЛТ-мониторов, радиостанции-глушилки, гниение и пустоту. "
+        "Привязывайся к конкретным реальным фразам и именам анонов из лога. Максимум 3 предложения."
+    )
+    return prompt, WITCHING_HOUR_CREEPY_PASTAS, False
+
+
 async def witching_hour_ghost_worker(bot_instance):
     """
     Wakes up during the witching hour and occasionally posts terrifying AI-generated messages 
-    in active boards.
+    in active boards (switching to a drunk Moroz ghost variant on Dec 31 / Jan 1).
     """
     import __main__ as _main
 
@@ -129,26 +171,24 @@ async def witching_hour_ghost_worker(bot_instance):
 
                     target_board = random.choice(active_boards)
 
+                    prompt, fallback_pool, is_drunk_moroz = _build_ghost_prompt_and_fallback()
+
                     # Get recent context from the board to make the ghost sound relevant
                     ghost_text = None
                     try:
                         from summarize import summarize_text_with_hf
                         chunk = await _main.get_board_chunk(target_board, hours=1, lang='ru')
-                        prompt = (
-                            "Ты — древний проклятый цифровой дух, обитающий на серверах имиджборды с 2007 года. Сейчас Час Ведьм и время аналогового хоррора. "
-                            "Опираясь на недавние реальные посты пользователей из лога, выдай один абсолютно криповый, проклятый, пугающий "
-                            "и шизофренический комментарий. Используй мрачные метафоры про темноту, помехи ЭЛТ-мониторов, радиостанции-глушилки, гниение и пустоту. "
-                            "Привязывайся к конкретным реальным фразам и именам анонов из лога. Максимум 3 предложения."
-                        )
                         ghost_text = await summarize_text_with_hf(prompt, chunk)
                     except Exception:
                         ghost_text = None
 
                     if not ghost_text or "Нейронка сдохла" in ghost_text:
-                        ghost_text = random.choice(WITCHING_HOUR_CREEPY_PASTAS)
+                        ghost_text = random.choice(fallback_pool)
 
                     # Apply light zalgo to the ghost
                     ghost_text = apply_zalgo(ghost_text)
+                    if is_drunk_moroz:
+                        ghost_text = f"🎅 <b>[ПЬЯНЫЙ ДЕД МОРОЗ ИЗ СЕРВЕРНОЙ]:</b>\n{ghost_text}"
 
                     # Prepare fake post
                     ghost_id = random.randint(666000, 666999) # Spooky ID

@@ -483,6 +483,30 @@ async def get_user_financial_lock(user_id: int) -> asyncio.Lock:
         return _USER_FINANCIAL_LOCKS[user_id]
 
 
+def _sanitize_dirty_balance(raw: Any) -> float:
+    """Converts dirty_balance safely to a non-negative finite float."""
+    if raw is None or isinstance(raw, bool):
+        return 0.0
+    try:
+        val = float(raw)
+    except (ValueError, TypeError, OverflowError):
+        return 0.0
+    if not math.isfinite(val) or val <= 0.0:
+        return 0.0
+    return val
+
+
+def _calc_launder_split(amount: int) -> Tuple[int, int]:
+    """Calculates (clean, fee) for laundering so clean + fee == amount and fee >= 1 for amount >= 1."""
+    if amount <= 0:
+        return 0, 0
+    fee = max(1, int(round(amount * 0.30)))
+    if fee > amount:
+        fee = amount
+    clean = int(amount - fee)
+    return clean, fee
+
+
 async def _execute_laundering_core(
     db,
     user_id: int,
@@ -491,8 +515,8 @@ async def _execute_laundering_core(
     active_items: Dict[str, Any],
     allow_persist: bool = True,
 ) -> Tuple[bool, str, Dict[str, Any]]:
-    dirty_balance = float(active_items.get("dirty_balance", 0.0) or 0.0)
-    if dirty_balance <= 0:
+    dirty_balance = _sanitize_dirty_balance(active_items.get("dirty_balance", 0.0))
+    if dirty_balance <= 0.0:
         return (
             False,
             "🧺 <b>ТЕНЕВАЯ ПРАЧЕЧНАЯ АБУ:</b>\n"
@@ -501,9 +525,24 @@ async def _execute_laundering_core(
             {"dirty_balance": 0.0, "clean": 0, "fee": 0}
         )
 
+    if dirty_balance < 1.0:
+        active_items["dirty_balance"] = 0.0
+        if db is not None and allow_persist:
+            saved = await save_user_active_items(db, user_id, active_items, board_id)
+            if not saved:
+                raise RuntimeError("Failed clearing sub-1 dirty_balance dust during laundering")
+        return (
+            False,
+            "🧺 <b>ТЕНЕВАЯ ПРАЧЕЧНАЯ АБУ:</b>\n"
+            f"На счёте оставалась только меченая пыль (<code>{dirty_balance:.2f} ₪</code> — меньше 1 ₪). "
+            "Стирать копейки бессмысленно — пыль утилизирована, грязный баланс обнулён до <b>0 ₪</b>.",
+            {"dirty_balance": 0.0, "clean": 0, "fee": 0, "dust_cleared": dirty_balance}
+        )
+
     # Parse requested amount
     str_spec = str(amount_spec).strip().lower()
-    if str_spec in ("all", "все", "всё", ""):
+    is_all = str_spec in ("all", "все", "всё", "")
+    if is_all:
         amount_to_launder = int(dirty_balance)
     elif str_spec == "half":
         half_amt = int(dirty_balance // 2)
@@ -534,18 +573,15 @@ async def _execute_laundering_core(
     if db is not None and not allow_persist:
         return (
             False,
-            "🧺 <b>ТЕНЕВАЯ ПРАЧЕЧНАЯ АБУ:</b>\n"
-            "У тебя нет меченых шекелей, нищеброд! Сначала иди грабь инкассаторов через <code>/heist</code>, "
-            "потом приходи стирать бабло!",
-            {"dirty_balance": 0.0, "clean": 0, "fee": 0}
+            "⚠️ Не удалось подтвердить твой меченый баланс в базе данных. Попробуй позже.",
+            {"dirty_balance": dirty_balance, "clean": 0, "fee": 0}
         )
 
-    # 30% flat fee, 70% clean
-    fee = int(round(amount_to_launder * 0.30))
-    clean = int(amount_to_launder - fee)
+    # 30% flat fee (min 1 ₪ to block 0%-tax /launder 1 exploit), remainder clean
+    clean, fee = _calc_launder_split(amount_to_launder)
 
-    # Update dirty balance
-    remaining_dirty = max(0.0, dirty_balance - amount_to_launder)
+    # Update dirty balance (zero out completely on "all" to eliminate IEEE-754 dust)
+    remaining_dirty = 0.0 if is_all else max(0.0, round(dirty_balance - amount_to_launder, 2))
     active_items["dirty_balance"] = remaining_dirty
 
     # Persist atomically inside caller's db_transaction
@@ -554,13 +590,15 @@ async def _execute_laundering_core(
         if not saved:
             raise RuntimeError("Failed saving active_items during laundering")
         from common.database import add_user_global_balance, add_to_abu_fund, record_user_transaction
-        await add_user_global_balance(db, user_id, board_id, float(clean))
-        await add_to_abu_fund(
-            db,
-            float(fee),
-            donor_id=user_id,
-            reason="Комиссия теневой прачечной Абу за отмыв бабла"
-        )
+        if clean > 0:
+            await add_user_global_balance(db, user_id, board_id, float(clean))
+        if fee > 0:
+            await add_to_abu_fund(
+                db,
+                float(fee),
+                donor_id=user_id,
+                reason="Комиссия теневой прачечной Абу за отмыв бабла"
+            )
         await record_user_transaction(
             db,
             user_id,
@@ -664,12 +702,10 @@ def format_launder_menu_text(dirty_balance: float) -> str:
     """
     Renders card with dirty balance, 30% tax explanation, and estimated clean yield.
     """
-    int_dirty = int(dirty_balance)
-    clean_all = int(round(int_dirty * 0.70))
-    tax_all = int(round(int_dirty * 0.30))
+    int_dirty = int(_sanitize_dirty_balance(dirty_balance))
+    clean_all, tax_all = _calc_launder_split(int_dirty)
     half_dirty = int_dirty // 2
-    clean_half = int(round(half_dirty * 0.70))
-    tax_half = int(round(half_dirty * 0.30))
+    clean_half, tax_half = _calc_launder_split(half_dirty)
 
     return (
         "🧺 <b>ТЕНЕВАЯ ПРАЧЕЧНАЯ АБУ</b>\n\n"
@@ -708,8 +744,12 @@ async def cmd_money_laundering(message: Message, board_id: Optional[str] = None)
     # If no arguments provided -> Interactive laundering menu
     if len(text_parts) < 2:
         active_items = await get_user_active_items(db, user_id, b_id)
-        dirty_balance = float(active_items.get("dirty_balance", 0.0))
-        if dirty_balance <= 0:
+        dirty_balance = _sanitize_dirty_balance(active_items.get("dirty_balance", 0.0))
+        if dirty_balance < 1.0:
+            if dirty_balance > 0.0:
+                _, dust_text, _ = await process_money_laundering(db, user_id, "all", board_id=b_id)
+                await message.reply(dust_text, parse_mode="HTML")
+                return
             await message.reply(
                 "🧺 <b>ТЕНЕВАЯ ПРАЧЕЧНАЯ АБУ:</b>\n"
                 "У тебя нет меченых шекелей, нищеброд! Сначала иди грабь инкассаторов через <code>/heist</code>, "
@@ -754,17 +794,21 @@ async def cb_launder_hub(callback: CallbackQuery, board_id: Optional[str] = None
 
         b_id = board_id or "b"
         active_items = await get_user_active_items(db, user_id, b_id)
-        dirty_balance = float(active_items.get("dirty_balance", 0.0))
+        dirty_balance = _sanitize_dirty_balance(active_items.get("dirty_balance", 0.0))
         from common.bot_helpers import render_menu_transition
 
-        if dirty_balance <= 0:
-            empty_text = (
-                "🧺 <b>ТЕНЕВАЯ ПРАЧЕЧНАЯ АБУ</b>\n\n"
-                "💰 Твой меченый баланс: <b>0 ₪</b>\n\n"
-                "<i>У тебя сейчас нет меченых купюр со спецкраской. Чтобы получить куш:\n"
-                "• Устраивай налёты на инкассаторов через <code>/heist</code>.\n"
-                "• После успешного дела возвращайся сюда стирать бабло (30% налог Абу, 70% на чистый счёт).</i>"
-            )
+        if dirty_balance < 1.0:
+            if dirty_balance > 0.0:
+                _, dust_text, _ = await process_money_laundering(db, user_id, "all", board_id=b_id)
+                empty_text = dust_text
+            else:
+                empty_text = (
+                    "🧺 <b>ТЕНЕВАЯ ПРАЧЕЧНАЯ АБУ</b>\n\n"
+                    "💰 Твой меченый баланс: <b>0 ₪</b>\n\n"
+                    "<i>У тебя сейчас нет меченых купюр со спецкраской. Чтобы получить куш:\n"
+                    "• Устраивай налёты на инкассаторов через <code>/heist</code>.\n"
+                    "• После успешного дела возвращайся сюда стирать бабло (30% налог Абу, 70% на чистый счёт).</i>"
+                )
             empty_kb = InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(text="🚨 Налёт на инкассаторов (/heist)", callback_data="heist_hub")],
                 [InlineKeyboardButton(text="💼 На биржу труда (/work)", callback_data="work_hub")],
@@ -1170,7 +1214,7 @@ async def resolve_heist(
                             logger.error("Skipping heist win save for corrupt active_items user=%s", uid)
                             continue
                         u_items = u_items_db if (exists and u_items_db is not None) else crew_items[uid]
-                        u_items["dirty_balance"] = float(u_items.get("dirty_balance", 0.0) or 0.0) + per_member
+                        u_items["dirty_balance"] = _sanitize_dirty_balance(u_items.get("dirty_balance", 0.0)) + per_member
                         u_items["wanted_stars"] = min(5, int(u_items.get("wanted_stars", 0) or 0) + 2)
                         u_items["wanted_updated_at"] = time.time()
                         curr_bounty = float(u_items.get("bounty_pool") or u_items.get("bounty") or 0.0)
@@ -1194,7 +1238,7 @@ async def resolve_heist(
                     logger.warning(f"Heist win persistence failed for {uid}: {e}")
             else:
                 u_items = crew_items[uid]
-                u_items["dirty_balance"] = u_items.get("dirty_balance", 0.0) + per_member
+                u_items["dirty_balance"] = _sanitize_dirty_balance(u_items.get("dirty_balance", 0.0)) + per_member
                 u_items["wanted_stars"] = min(5, int(u_items.get("wanted_stars", 0) or 0) + 2)
                 u_items["wanted_updated_at"] = time.time()
                 curr_bounty = float(u_items.get("bounty_pool") or u_items.get("bounty") or 0.0)
@@ -1379,7 +1423,7 @@ async def cmd_start_heist(message: Message, board_id: Optional[str] = None):
 
         _user_last_heist_ts[user_id] = now_ts
         lobby_id = f"heist_{chat_id}_{int(time.time())}_{random.randint(100, 999)}"
-        name = message.from_user.full_name or message.from_user.first_name or _format_heist_anon_label(user_id)
+        name = _format_heist_anon_label(user_id)
         lobby = HeistLobby(
             lobby_id=lobby_id,
             chat_id=chat_id,
@@ -1451,7 +1495,7 @@ async def cb_heist_join(callback: CallbackQuery):
             await safe_callback_answer(callback, "Ты в самоизоляции! Сиди дома.", show_alert=True)
             return
 
-        name = callback.from_user.full_name or callback.from_user.first_name or _format_heist_anon_label(user_id)
+        name = _format_heist_anon_label(user_id)
         auto_trigger = False
         reject_text: Optional[str] = None
 
@@ -1647,7 +1691,7 @@ async def process_borrow_loan(
                 {"error": "invalid_amount"}
             )
 
-        async def _borrow_inner(items: Dict[str, Any], bal_val: float) -> Tuple[bool, str, Dict[str, Any]]:
+        async def _borrow_inner(items: Dict[str, Any], bal_val: float, bank_bal: float = 0.0) -> Tuple[bool, str, Dict[str, Any]]:
             if float(items.get("loan_owed", 0.0) or 0.0) > 0:
                 owed_existing = int(items["loan_owed"])
                 return (
@@ -1657,12 +1701,23 @@ async def process_borrow_loan(
                     {"error": "active_loan_exists", "owed": owed_existing}
                 )
 
-            if bal_val > 500.0:
+            safe_bal_val = bal_val if math.isfinite(bal_val) and bal_val > 0 else 0.0
+            safe_bank_bal = bank_bal if math.isfinite(bank_bal) and bank_bal > 0 else 0.0
+            total_wealth = safe_bal_val + safe_bank_bal
+            if total_wealth > 500.0:
+                if safe_bank_bal > 0.0:
+                    return (
+                        False,
+                        f"❌ Пахом заглянул в выписку Банка Абу: <i>«У тебя <b>{int(safe_bal_val):,} ₪</b> на руках "
+                        f"и <b>{int(safe_bank_bal):,} ₪</b> во вкладах (всего <b>{int(total_wealth):,} ₪</b>), олигарх мамкин! "
+                        "Быстрошекель выдаётся только нищим сычам с балансом до 500 ₪! Пшёл вон!»</i>",
+                        {"error": "balance_too_high", "balance": safe_bal_val, "bank_balance": safe_bank_bal}
+                    )
                 return (
                     False,
-                    f"❌ Пахом ощупывает твои карманы: <i>«У тебя на руках аж <b>{int(bal_val):,} ₪</b>, олигарх мамкин! "
+                    f"❌ Пахом ощупывает твои карманы: <i>«У тебя на руках аж <b>{int(safe_bal_val):,} ₪</b>, олигарх мамкин! "
                     "Быстрошекель выдаётся только нищим сычам с балансом до 500 ₪! Пшёл вон!»</i>",
-                    {"error": "balance_too_high", "balance": bal_val}
+                    {"error": "balance_too_high", "balance": safe_bal_val}
                 )
 
             now = time.time()
@@ -1718,7 +1773,20 @@ async def process_borrow_loan(
                 items = db_items if (exists and db_items is not None) else (active_items if isinstance(active_items, dict) else {})
                 from common.database import get_user_global_balance
                 bal_val = await get_user_global_balance(db, user_id)
-                return await _borrow_inner(items, float(bal_val))
+                bank_bal = 0.0
+                try:
+                    async with db.execute(
+                        "SELECT COALESCE(SUM(principal + COALESCE(accrued_interest, 0.0)), 0.0) "
+                        "FROM BankDeposits WHERE user_id = ? AND status = 'active'",
+                        (user_id,),
+                    ) as cur:
+                        b_row = await cur.fetchone()
+                        if b_row and b_row[0] is not None:
+                            bank_bal = float(b_row[0])
+                except Exception as bank_err:
+                    if "no such table" not in str(bank_err).lower():
+                        raise
+                return await _borrow_inner(items, float(bal_val), bank_bal)
         except Exception as e:
             logger.error("Atomic borrow loan failed for user=%s: %s", user_id, e)
             return (

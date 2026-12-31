@@ -231,6 +231,7 @@ CATEGORY_PATTERNS = {
         "alluring", "onsen", "bath", "bedroom", "blush", "lewd", "wet", "garter",
         "arched_back", "friction", "crawling", "pressing_against"
     ],
+    "newyear": ["snowy", "winter", "snow"],
 }
 
 _BANNER_PATHS: Dict[str, Path] = {}
@@ -623,6 +624,7 @@ SUBSECTION_CATEGORIES: Dict[str, List[str]] = {
     "heist": ["cyberpunk", "matrix", "night", "duel", "games"],
     "syndicate": ["cyberpunk", "matrix", "gothic", "duel", "cards"],
     "event": ["duel", "schizo", "games", "roulette", "cyberpunk"],
+    "newyear": ["newyear"],
     "reaction": ["spicy", "maid", "cyberpunk", "retro", "duel", "night"],
     "reactions": ["spicy", "maid", "cyberpunk", "retro", "duel", "night"],
 

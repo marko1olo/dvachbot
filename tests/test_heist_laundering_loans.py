@@ -1409,3 +1409,153 @@ async def test_heist_cross_board_isolation_credit_rating_and_group_menu_owner(is
         finally:
             _MENU_MESSAGE_OWNERS.pop((group_chat_id, launder_msg_id), None)
             _MENU_MESSAGE_OWNERS.pop((group_chat_id, loan_msg_id), None)
+
+
+# =============================================================================
+# SYSTEM 5: REGRESSION TESTS (DUST, IEEE-754, /LAUNDER 1, PREVIEW, NAN, ANON, BANK DEPOSITS)
+# =============================================================================
+
+@pytest.mark.asyncio
+async def test_launder_dust_ieee754_one_shekel_preview_nan_and_allow_persist(isolated_test_db):
+    from heist_and_loan_engine import _execute_laundering_core
+
+    db = isolated_test_db
+    board_id = "b"
+
+    # 1. Sub-1 dust (0.28) auto-clears with honest message and creates NO 0.0 UserTransactions row
+    u_dust = 97101
+    await save_user_active_items(db, u_dust, {"dirty_balance": 0.28}, board_id)
+    ok_d, msg_d, data_d = await process_money_laundering(db, u_dust, "all", board_id=board_id)
+    assert ok_d is False
+    assert data_d["dirty_balance"] == 0.0
+    assert data_d["clean"] == 0
+    assert data_d["fee"] == 0
+    assert "0.28" in msg_d
+    assert (await get_user_active_items(db, u_dust, board_id)).get("dirty_balance") == 0.0
+    async with db.execute("SELECT COUNT(*) FROM UserTransactions WHERE user_id = ?", (u_dust,)) as c:
+        assert (await c.fetchone())[0] == 0
+
+    # 2. 100.28 with /launder all zeros remaining_dirty to exact 0.0 (no 0.2799999999999727)
+    u_all = 97102
+    await save_user_active_items(db, u_all, {"dirty_balance": 100.28}, board_id)
+    ok_a, _, data_a = await process_money_laundering(db, u_all, "all", board_id=board_id)
+    assert ok_a is True
+    assert data_a["amount_laundered"] == 100
+    assert data_a["fee"] == 30
+    assert data_a["clean"] == 70
+    assert data_a["remaining_dirty"] == 0.0
+    assert (await get_user_active_items(db, u_all, board_id)).get("dirty_balance") == 0.0
+
+    # 3. /launder 1 exploit closed: fee=1, clean=0, Abu Fund receives 1.0, user clean balance stays 0.0
+    u_one = 97103
+    await save_user_active_items(db, u_one, {"dirty_balance": 5.0}, board_id)
+    abu_before = await common.database.get_abu_fund_total(db)
+    ok_1, _, data_1 = await process_money_laundering(db, u_one, "1", board_id=board_id)
+    assert ok_1 is True
+    assert data_1["fee"] == 1
+    assert data_1["clean"] == 0
+    assert data_1["remaining_dirty"] == 4.0
+    assert await common.database.get_abu_fund_total(db) == abu_before + 1.0
+    assert await common.database.get_user_global_balance(db, u_one) == 0.0
+
+    # 4. Preview rounding for 5 ₪: clean + tax == 5 (3 + 2 == 5, never 4 + 2 == 6)
+    preview_5 = format_launder_menu_text(5.0)
+    assert "чистыми <b>+3 ₪</b> (налог: 2 ₪)" in preview_5
+
+    # 5. NaN / Inf dirty_balance safely treated as 0.0 without crashing
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        preview_bad = format_launder_menu_text(bad_val)
+        assert "0 ₪" in preview_bad
+        ok_bad, msg_bad, data_bad = await _execute_laundering_core(
+            None, 97104, "all", board_id, {"dirty_balance": bad_val}, allow_persist=False
+        )
+        assert ok_bad is False
+        assert data_bad["dirty_balance"] == 0.0
+        assert "нет меченых шекелей" in msg_bad
+
+    # 6. allow_persist=False with valid dirty_balance returns honest DB-confirmation error (not "no dirty shekels")
+    ok_ap, msg_ap, data_ap = await _execute_laundering_core(
+        db, 97105, "10", board_id, {"dirty_balance": 100.0}, allow_persist=False
+    )
+    assert ok_ap is False
+    assert "нет меченых шекелей" not in msg_ap
+    assert "базе данных" in msg_ap
+    assert data_ap["dirty_balance"] == 100.0
+
+
+@pytest.mark.asyncio
+async def test_heist_uses_anon_label_not_real_telegram_name(isolated_test_db):
+    from common.anon_identity import get_anon_id
+    from heist_and_loan_engine import _user_last_heist_ts
+
+    init_id, join_id = 97201, 97202
+    _user_last_heist_ts.pop(init_id, None)
+    chat_id = -10097201
+
+    msg = MagicMock()
+    msg.from_user = MagicMock(id=init_id, full_name="Real Secret Name", first_name="RealFirst")
+    msg.chat = MagicMock(id=chat_id)
+    msg.bot = MagicMock()
+    sent_msg = MagicMock(message_id=701)
+    msg.reply = AsyncMock(return_value=sent_msg)
+
+    await cmd_start_heist(msg, board_id="b")
+    lobby_id = chat_active_heist[chat_id]
+    lobby = active_heist_lobbies[lobby_id]
+    if lobby.timer_task:
+        lobby.timer_task.cancel()
+
+    assert "Real Secret Name" not in lobby.initiator_name
+    assert "RealFirst" not in lobby.initiator_name
+    assert get_anon_id(init_id) in lobby.initiator_name
+    sent_text = msg.reply.call_args[0][0]
+    assert "Real Secret Name" not in sent_text
+    assert get_anon_id(init_id) in sent_text
+
+    cb = MagicMock()
+    cb.data = f"heist_join:{lobby_id}"
+    cb.from_user = MagicMock(id=join_id, full_name="Joiner Real Name", first_name="JoinerFirst")
+    cb.answer = AsyncMock()
+    cb.message = MagicMock()
+    cb.message.photo = None
+    cb.message.video = None
+    cb.message.caption = None
+    cb.message.edit_text = AsyncMock()
+
+    await cb_heist_join(cb)
+    assert "Joiner Real Name" not in lobby.participant_names[join_id]
+    assert "JoinerFirst" not in lobby.participant_names[join_id]
+    assert get_anon_id(join_id) in lobby.participant_names[join_id]
+    edited_text = cb.message.edit_text.call_args.kwargs.get("text") or (
+        cb.message.edit_text.call_args.args[0] if cb.message.edit_text.call_args.args else ""
+    )
+    assert "Joiner Real Name" not in edited_text
+    assert get_anon_id(join_id) in edited_text
+
+
+@pytest.mark.asyncio
+async def test_loan_rejects_user_with_active_bank_deposit(isolated_test_db):
+    db = isolated_test_db
+    uid = 97301
+    now = time.time()
+    # Wallet is 0 ₪, but user hides 1,000 ₪ in BankDeposits
+    await db.execute(
+        "INSERT INTO Users (user_id, board_id, balance, active_items) VALUES (?, 'b', 0.0, '{}')",
+        (uid,),
+    )
+    await db.execute(
+        """
+        INSERT INTO BankDeposits (
+            user_id, board_id, tier_id, principal, daily_rate,
+            created_at, locked_until, last_accrual_at, accrued_interest, status
+        ) VALUES (?, 'b', 'sych', 1000.0, 0.005, ?, ?, ?, 25.0, 'active')
+        """,
+        (uid, now, now, now),
+    )
+    await db.commit()
+
+    ok, msg, meta = await process_borrow_loan(db, uid, 1000, board_id="b")
+    assert ok is False
+    assert meta["error"] == "balance_too_high"
+    assert meta["bank_balance"] == 1025.0
+    assert "вкладах" in msg

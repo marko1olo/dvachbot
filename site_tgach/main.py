@@ -372,6 +372,7 @@ from common.database import (
     get_posts_from_broadcast_queue,
     get_user_status,
     get_shadow_mute_status,
+    get_user_media_bans,
     get_thread_op_by_post_num,
     apply_regular_mute,
     get_user_by_token,
@@ -7464,6 +7465,24 @@ async def api_makaba_posting(
         )
         return JSONResponse({"Error": msg, "Status": "Error"})
 
+    # Check Mutes / IP restriction / shadow mute / media bans BEFORE uploading files
+    async with get_db_connection() as conn:
+        async with conn.execute(
+            "SELECT expires_at FROM Mutes WHERE user_id = ? AND (board_id = ? OR board_id = 'ALL') AND mute_type = 'mute' AND expires_at > ?",
+            (author_id, board, time.time()),
+        ) as cursor:
+            mute_row = await cursor.fetchone()
+        if mute_row:
+            remaining = int(mute_row[0] - time.time())
+            return JSONResponse(
+                {"Error": t("err_mute_remaining").format(remaining), "Status": "Error"},
+                status_code=403,
+            )
+
+    client_ip = get_real_ip(request)
+    is_shadow_muted = is_ip_restricted(client_ip) or await get_shadow_mute_status(author_id, board)
+    media_bans = await get_user_media_bans(author_id)
+
     form_data = await request.form()
     files_to_process = []
     for key in form_data:
@@ -7471,6 +7490,16 @@ async def api_makaba_posting(
             file_obj = form_data[key]
             if getattr(file_obj, "filename", None):
                 files_to_process.append(file_obj)
+
+    if files_to_process and not is_shadow_muted:
+        if media_bans.get("shadow_ban_media"):
+            is_shadow_muted = True
+        elif media_bans.get("shadow_ban_gif") and any(
+            (str(getattr(f, "content_type", "") or "").lower().strip() == "image/gif")
+            or str(getattr(f, "filename", "") or "").lower().strip().endswith(".gif")
+            for f in files_to_process
+        ):
+            is_shadow_muted = True
 
     file_sig = [(f.filename, f.size) for f in files_to_process]
     content_hash = hashlib.sha256(
@@ -7496,7 +7525,13 @@ async def api_makaba_posting(
     file_owners_to_save = []
     has_banned_content = False
 
-    if files_to_process:
+    if is_shadow_muted and files_to_process:
+        local_logger.info(
+            f"Shadow-banned/media-banned user {author_id} attempting Makaba upload ({len(files_to_process)} files). Skipping upload."
+        )
+        has_banned_content = True
+        files_data = []
+    elif files_to_process:
         if len(files_to_process) > 5:
             lang = getattr(request.state, "lang", "ru")
             msg = TRANSLATIONS.get(lang, TRANSLATIONS["ru"]).get(
@@ -7561,7 +7596,6 @@ async def api_makaba_posting(
     if email == "sage":
         content["sage"] = True
 
-    is_shadow_muted = await get_shadow_mute_status(author_id, board)
     is_shadow_final = is_shadow_muted or has_banned_content
 
     new_post_num = await create_post(
@@ -9517,11 +9551,21 @@ async def api_create_post(
                 status_code=403, detail=t("err_mute_remaining").format(remaining)
             )
     is_shadow_muted = await get_shadow_mute_status(author_id, board_id)
+    media_bans = await get_user_media_bans(author_id)
     files_to_process = []
     if images:
         for img in images:
             if getattr(img, "filename", None):
                 files_to_process.append(img)
+    if files_to_process and not is_shadow_muted:
+        if media_bans.get("shadow_ban_media"):
+            is_shadow_muted = True
+        elif media_bans.get("shadow_ban_gif") and any(
+            (str(getattr(f, "content_type", "") or "").lower().strip() == "image/gif")
+            or str(getattr(f, "filename", "") or "").lower().strip().endswith(".gif")
+            for f in files_to_process
+        ):
+            is_shadow_muted = True
     if not is_shadow_muted:
         await check_and_punish_site_spam(
             board_id, author_id, text or "", files_to_process, t
@@ -9673,7 +9717,16 @@ async def api_create_post(
     files_data = []
     file_owners_to_save = []
     has_banned_content = False
-    is_shadow_muted = await get_shadow_mute_status(author_id, board_id)
+    is_shadow_muted = is_shadow_muted or await get_shadow_mute_status(author_id, board_id)
+    if not is_shadow_muted and all_files_to_upload:
+        if media_bans.get("shadow_ban_media"):
+            is_shadow_muted = True
+        elif media_bans.get("shadow_ban_gif") and any(
+            (str(getattr(f, "content_type", "") or "").lower().strip() == "image/gif")
+            or str(getattr(f, "filename", "") or "").lower().strip().endswith(".gif")
+            for f in all_files_to_upload
+        ):
+            is_shadow_muted = True
 
     if is_shadow_muted and all_files_to_upload:
         local_logger.info(

@@ -64,7 +64,7 @@ def fetch_leaderboard_data(board_id: str, mode: str = "balance", caller_id: int 
             unit = "постов"
 
             cursor.execute(
-                """SELECT p.author_id, COUNT(*) as cnt, MAX(u.custom_prefix) as prefix
+                """SELECT p.author_id, COUNT(*) as cnt, MAX(COALESCE(u.is_isolated, 0)) as is_iso
                    FROM Posts p
                    LEFT JOIN Users u ON p.author_id = u.user_id AND p.board_id = u.board_id
                    WHERE p.board_id = ? AND p.author_id > 0
@@ -100,7 +100,7 @@ def fetch_leaderboard_data(board_id: str, mode: str = "balance", caller_id: int 
             unit = "реакций"
 
             cursor.execute(
-                """SELECT user_id, COALESCE(reaction_reward_counter, 0) as rx, custom_prefix
+                """SELECT user_id, COALESCE(reaction_reward_counter, 0) as rx, COALESCE(is_isolated, 0) as is_iso
                    FROM Users
                    WHERE board_id = ? AND COALESCE(reaction_reward_counter, 0) > 0
                    ORDER BY rx DESC LIMIT 10""",
@@ -133,7 +133,7 @@ def fetch_leaderboard_data(board_id: str, mode: str = "balance", caller_id: int 
             unit = "зашкваров"
 
             cursor.execute(
-                """SELECT m.user_id, COUNT(*) as cnt, MAX(u.custom_prefix) as prefix
+                """SELECT m.user_id, COUNT(*) as cnt, MAX(COALESCE(u.is_isolated, 0)) as is_iso
                    FROM MusicRoasts m
                    LEFT JOIN Users u ON m.user_id = u.user_id AND m.board_id = u.board_id
                    WHERE m.board_id = ? AND m.user_id > 0
@@ -170,7 +170,7 @@ def fetch_leaderboard_data(board_id: str, mode: str = "balance", caller_id: int 
             unit = "RUB"
 
             cursor.execute(
-                """SELECT user_id, SUM(balance) as bal, MAX(custom_prefix) as prefix
+                """SELECT user_id, SUM(balance) as bal, MAX(COALESCE(is_isolated, 0)) as is_iso
                    FROM Users WHERE board_id = ?
                    GROUP BY user_id HAVING bal > 0
                    ORDER BY bal DESC LIMIT 10""",
@@ -199,17 +199,33 @@ def fetch_leaderboard_data(board_id: str, mode: str = "balance", caller_id: int 
                 cv_row = cursor.fetchone()
                 caller_value = int(cv_row[0]) if cv_row and cv_row[0] else 0
 
+        isolated_uids: set[int] = set()
+        row_uids = [int(r[0]) for r in rows if r and r[0]]
+        if row_uids:
+            placeholders = ",".join("?" for _ in row_uids)
+            try:
+                cursor.execute(
+                    f"SELECT user_id FROM Users WHERE user_id IN ({placeholders}) AND COALESCE(is_isolated, 0) = 1 GROUP BY user_id",
+                    row_uids,
+                )
+                isolated_uids = {int(r[0]) for r in cursor.fetchall() if r and r[0] is not None}
+            except Exception:
+                isolated_uids = set()
+
         for i, row in enumerate(rows):
             uid = row[0]
             val = int(row[1])
-            pfx = row[2] if len(row) > 2 and row[2] else None
+            is_iso = bool(uid in isolated_uids or (len(row) > 2 and row[2]))
             is_call = (uid == caller_id)
-            anon_tag = f"Anon [{get_anon_id(uid, 'en')}]" if board_id == "int" else f"Анон [{get_anon_id(uid)}]"
+            if is_iso:
+                anon_tag = "Anon" if board_id == "int" else "Анон"
+            else:
+                anon_tag = f"Anon [{get_anon_id(uid, 'en')}]" if board_id == "int" else f"Анон [{get_anon_id(uid)}]"
             entries.append(LeaderboardEntry(
                 user_id=uid,
                 rank=i + 1,
                 anon_tag=anon_tag,
-                custom_prefix=pfx,
+                custom_prefix=None,
                 value=val,
                 is_caller=is_call
             ))
@@ -362,14 +378,8 @@ def draw_leaderboard_card(data: LeaderboardData) -> io.BytesIO:
             draw.rounded_rectangle([cx + 14, cy + 12, cx + card_w - 14, cy + 34], radius=6, fill=p_tag_bg, outline=p_tag_border, width=1)
             draw.text((cx + 24, cy + 15), p_tag_text, font=f_pod_rank, fill=p_border)
 
-            # Anon Tag
+            # Anon Tag (no vanity custom_prefix)
             draw.text((cx + 18, cy + 46), e.anon_tag, font=f_pod_name, fill=(255, 255, 255, 255))
-            if e.custom_prefix:
-                pfx_clean = e.custom_prefix[:14]
-                pfx_w = int(draw.textlength(pfx_clean, font=f_badge)) + 14
-                pfx_x = cx + 18 + int(draw.textlength(e.anon_tag, font=f_pod_name)) + 8
-                draw.rounded_rectangle([pfx_x, cy + 47, pfx_x + pfx_w, cy + 63], radius=4, fill=(255, 255, 255, 20), outline=(255, 255, 255, 40), width=1)
-                draw.text((pfx_x + 7, cy + 49), pfx_clean, font=f_badge, fill=accent_color)
 
             # Value & Unit
             val_str = f"{e.value:,} {data.unit}"
@@ -409,19 +419,11 @@ def draw_leaderboard_card(data: LeaderboardData) -> io.BytesIO:
         draw.rounded_rectangle([rx + 8, ry + 7, rx + 36, ry + 29], radius=5, fill=(35, 44, 64, 255))
         draw.text((rx + 14, ry + 10), f"#{e.rank}", font=f_row_rank, fill=(210, 225, 245, 255))
 
-        # Anon Name + Prefix
+        # Anon Name (no vanity custom_prefix)
         name_str = e.anon_tag
         if is_me:
             name_str += " (ТЫ)"
         draw.text((rx + 46, ry + 10), name_str, font=f_row_name, fill=accent_color if is_me else (255, 255, 255, 255))
-
-        if e.custom_prefix:
-            pfx_clean = e.custom_prefix[:10]
-            pfx_w = int(draw.textlength(pfx_clean, font=f_badge)) + 12
-            pfx_x = rx + 46 + int(draw.textlength(name_str, font=f_row_name)) + 6
-            if pfx_x + pfx_w < rx + col_w - 120:
-                draw.rounded_rectangle([pfx_x, ry + 9, pfx_x + pfx_w, ry + 25], radius=4, fill=(255, 255, 255, 18))
-                draw.text((pfx_x + 6, ry + 11), pfx_clean, font=f_badge, fill=accent_color)
 
         # Metric Value
         v_str = f"{e.value:,} {data.unit}"
@@ -456,9 +458,8 @@ def format_leaderboard_text(data: LeaderboardData) -> str:
 
     for e in data.entries[:10]:
         medal = medals[e.rank - 1] if e.rank <= 3 else f"<b>{e.rank}.</b>"
-        pfx = f" [{e.custom_prefix}]" if e.custom_prefix else ""
         you = " <b>← ТЫ</b>" if e.is_caller else ""
-        lines.append(f"{medal} <code>{e.anon_tag}</code>{pfx} — <b>{e.value:,} {data.unit}</b>{you}")
+        lines.append(f"{medal} <code>{e.anon_tag}</code> — <b>{e.value:,} {data.unit}</b>{you}")
 
     lines.append(f"<code>{'—'*28}</code>")
     if data.caller_rank > 0:

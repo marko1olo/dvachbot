@@ -28,6 +28,53 @@ from common.database import (
 from common.db_pool import db_lock, db_transaction
 
 
+def _is_tax_holiday_active(now_ts: Optional[float] = None) -> bool:
+    """Lazy check for common.season_config.is_tax_holiday_active() without circular imports."""
+    try:
+        from common.season_config import is_tax_holiday_active
+        return bool(is_tax_holiday_active(now_ts))
+    except ImportError:
+        return False
+
+
+def _tax_holiday_remaining_str(now_ts: Optional[float] = None) -> str:
+    """Lazy helper for common.season_config.tax_holiday_remaining_str()."""
+    try:
+        from common.season_config import tax_holiday_remaining_str
+        return str(tax_holiday_remaining_str(now_ts))
+    except ImportError:
+        return ""
+
+
+async def _fetch_isolated_user_ids(db: Any, user_ids: List[int]) -> set[int]:
+    """Returns subset of user_ids with MAX(COALESCE(is_isolated, 0)) = 1 across Users."""
+    clean_ids = list({int(uid) for uid in user_ids if uid and int(uid) > 0})
+    if not clean_ids:
+        return set()
+    try:
+        async with db.execute("PRAGMA table_info(Users)") as cur:
+            cols = {row[1] for row in await cur.fetchall()}
+        if "is_isolated" not in cols:
+            return set()
+    except Exception:
+        return set()
+    isolated: set[int] = set()
+    for i in range(0, len(clean_ids), 500):
+        chunk = clean_ids[i:i + 500]
+        ph = ",".join("?" for _ in chunk)
+        try:
+            async with db.execute(
+                f"SELECT user_id FROM Users WHERE user_id IN ({ph}) GROUP BY user_id HAVING MAX(COALESCE(is_isolated, 0)) = 1",
+                tuple(chunk),
+            ) as cur:
+                for row in await cur.fetchall():
+                    if row[0]:
+                        isolated.add(int(row[0]))
+        except Exception:
+            continue
+    return isolated
+
+
 # =============================================================================
 # PART 1: WHALE SAFES (F3.1)
 # =============================================================================
@@ -73,28 +120,27 @@ def roll_whale_safe(active_items: Optional[Dict[str, Any]] = None) -> Tuple[str,
     now = int(time.time())
     r = random.random()
 
-    # Tier 4: Mythic Rewards (10% total)
+    # Tier 4: Mythic Chaos Rewards (10% total — zero dead pins or vanity titles)
     if r < 0.05:
-        # 5% Mythic Status Title
+        # 5% Anonymous Cyberchad Voice Hit Voucher
         return (
-            "👑👑 МИФИЧЕСКИЙ СТАТУС",
-            "👑👑 Префикс (на 24 часа)",
-            "Двойная корона на 24 часа — редкая суточная цацка, пока не протухнет.",
+            "🧿 АНОНИМНЫЙ ЗАКАЗ КИБЕРЧЕДА",
+            "🎙️ Ваучер «Разъёб от Киберчеда» (/chad_hit)",
+            "Один анонимный голосовой разнос любого поста командой /chad_hit (или /разъеби) реплаем — заказчика хуй кто спалит!",
             {
-                "grant_title": "👑👑",
-                "title_days": 1
+                "cyberchad_hit_vouchers": 1
             },
             0
         )
     elif r < 0.10:
-        # 5% VIP Pin Voucher
+        # 5% Double ОБЭП Extinguisher Pack
         return (
-            "📜 ИМЕННОЙ УКАЗ АБУ",
-            "📌 VIP Pin Voucher (Закреп треда)",
-            "Ваучер на бесплатный 24-часовой топ-пин любого треда на борде /b/!",
+            "🧯 СКЛАД ОБЭП",
+            "🧯 Два Огнетушителя ОБЭП (×2)",
+            "Два заряда против раскулачивания (/raid_oligarch) — вместо мёртвых закрепов реальная защита заначки!",
             {
-                "vip_pin_voucher": True,
-                "pin_vouchers": 1
+                "extinguisher_obep": True,
+                "extinguisher_obep_charges": 2
             },
             0
         )
@@ -285,11 +331,10 @@ async def buy_whale_safe(db: Any, user_id: int, board_id: str = "b") -> Dict[str
                 (user_id, board_id, json.dumps(ai, ensure_ascii=False))
             )
             await sync_cross_board_combat_state(db, user_id, board_id, ai)
-
-            if ai.get("custom_title") and ai.get("title_expires_at"):
-                await db.execute(
-                    "UPDATE Users SET custom_prefix = ?, prefix_expires_at = ? WHERE user_id = ?",
-                    (ai["custom_title"], ai["title_expires_at"], user_id)
+            if "cyberchad_hit_vouchers" in ai:
+                await sync_cross_board_combat_state(
+                    db, user_id, board_id, ai,
+                    keys=("cyberchad_hit_vouchers",),
                 )
 
     new_balance = await get_user_global_balance(db, user_id)
@@ -311,7 +356,17 @@ async def buy_whale_safe(db: Any, user_id: int, board_id: str = "b") -> Dict[str
 # PART 2: ATOMIC AUCTION SYSTEM (F3.2)
 # =============================================================================
 
-ALLOWED_AUCTION_LOT_TYPES = {"custom_role", "board_pin", "custom_badge"}
+ALLOWED_AUCTION_LOT_TYPES = {
+    "cyberchad_hit",
+    "diplomatic_passport",
+    "extinguisher_pack",
+    "lootbox_bundle",
+}
+LEGACY_AUCTION_LOT_CONVERSIONS = {
+    "board_pin": "extinguisher_pack",
+    "custom_role": "cyberchad_hit",
+    "custom_badge": "cyberchad_hit",
+}
 
 
 async def ensure_auction_schema(db: Any):
@@ -591,114 +646,66 @@ async def finish_active_auctions(
                                 if wb_row and wb_row[0]:
                                     reward_board = wb_row[0]
 
-                            # 2. Award Reward
-                            if norm_lot_type == "custom_role":
-                                # Honor legacy 7-day description if present; default remains 30 days
-                                role_days = 7 if re.search(r"\b7\s*дн", desc or "", flags=re.IGNORECASE) else 30
-                                exp = int(now + role_days * 86400)
-                                prefix_title = desc.strip() if desc.startswith("[") else f"[{desc.strip()}]"
-                                async with db.execute(
-                                    "SELECT active_items FROM Users WHERE user_id = ? AND board_id = ?",
-                                    (winner_id, reward_board)
-                                ) as sc:
-                                    srow = await sc.fetchone()
-                                ai = {}
-                                ai_valid = True
-                                if srow and srow[0]:
-                                    try:
-                                        parsed = json.loads(srow[0])
-                                        ai = parsed if isinstance(parsed, dict) else {}
-                                    except (json.JSONDecodeError, TypeError, ValueError) as je:
-                                        logger.error(
-                                            f"[finish_active_auctions] Corrupt active_items JSON for winner {winner_id} auction #{auc_id}: {je}"
-                                        )
-                                        ai_valid = False
-                                if ai_valid:
-                                    ai["custom_title"] = prefix_title
-                                    ai["title_expires_at"] = exp
-                                    await db.execute(
-                                        """
-                                        INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?)
-                                        ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items
-                                        """,
-                                        (winner_id, reward_board, json.dumps(ai, ensure_ascii=False))
+                            # 2. Award Reward (anonymous chaos lots; legacy DB rows converted without vanity writes)
+                            effective_lot_type = LEGACY_AUCTION_LOT_CONVERSIONS.get(norm_lot_type, norm_lot_type)
+                            reward_converted_from = norm_lot_type if effective_lot_type != norm_lot_type else None
+                            async with db.execute(
+                                "SELECT active_items FROM Users WHERE user_id = ? AND board_id = ?",
+                                (winner_id, reward_board)
+                            ) as sc:
+                                srow = await sc.fetchone()
+                            ai: Dict[str, Any] = {}
+                            ai_valid = True
+                            if srow and srow[0]:
+                                try:
+                                    parsed = json.loads(srow[0])
+                                    ai = parsed if isinstance(parsed, dict) else {}
+                                except (json.JSONDecodeError, TypeError, ValueError) as je:
+                                    logger.error(
+                                        f"[finish_active_auctions] Corrupt active_items JSON for winner {winner_id} auction #{auc_id}: {je}"
                                     )
-                                    await sync_cross_board_combat_state(
-                                        db, winner_id, reward_board, ai,
-                                        keys=("custom_title", "title_expires_at"),
-                                    )
-                                await db.execute("""
-                                    UPDATE Users SET custom_prefix = ?, prefix_expires_at = ? WHERE user_id = ?
-                                """, (prefix_title, exp, winner_id))
+                                    ai_valid = False
 
-                            elif norm_lot_type == "board_pin":
-                                # Award VIP pin voucher in active_items
-                                async with db.execute(
-                                    "SELECT active_items FROM Users WHERE user_id = ? AND board_id = ?",
-                                    (winner_id, reward_board)
-                                ) as sc:
-                                    srow = await sc.fetchone()
-                                ai = {}
-                                ai_valid = True
-                                if srow and srow[0]:
-                                    try:
-                                        parsed = json.loads(srow[0])
-                                        ai = parsed if isinstance(parsed, dict) else {}
-                                    except (json.JSONDecodeError, TypeError, ValueError) as je:
-                                        logger.error(
-                                            f"[finish_active_auctions] Corrupt active_items JSON for winner {winner_id} auction #{auc_id}: {je}"
-                                        )
-                                        ai_valid = False
-                                if ai_valid:
-                                    ai["vip_pin_voucher"] = True
-                                    ai["pin_vouchers"] = ai.get("pin_vouchers", 0) + 1
-                                    await db.execute(
-                                        """
-                                        INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?)
-                                        ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items
-                                        """,
-                                        (winner_id, reward_board, json.dumps(ai, ensure_ascii=False))
-                                    )
-                                    await sync_cross_board_combat_state(
-                                        db, winner_id, reward_board, ai,
-                                        keys=("vip_pin_voucher", "pin_vouchers"),
-                                    )
+                            if ai_valid and effective_lot_type in ALLOWED_AUCTION_LOT_TYPES:
+                                sync_keys: Tuple[str, ...] = ()
+                                if effective_lot_type == "cyberchad_hit":
+                                    ai["cyberchad_hit_vouchers"] = int(ai.get("cyberchad_hit_vouchers", 0) or 0) + 1
+                                    sync_keys = ("cyberchad_hit_vouchers",)
+                                elif effective_lot_type == "diplomatic_passport":
+                                    cur_dp = float(ai.get("diplomatic_passport_until") or 0.0)
+                                    base_dp = cur_dp if cur_dp > now else now
+                                    ai["diplomatic_passport"] = True
+                                    ai["diplomatic_passport_until"] = int(min(base_dp + 72 * 3600, now + 7 * 86400))
+                                    sync_keys = ("diplomatic_passport", "diplomatic_passport_until")
+                                elif effective_lot_type == "extinguisher_pack":
+                                    prev_c = int(ai.get("extinguisher_obep_charges", 1 if ai.get("extinguisher_obep") else 0) or 0)
+                                    add_c = 2 if reward_converted_from == "board_pin" else 3
+                                    ai["extinguisher_obep"] = True
+                                    ai["extinguisher_obep_charges"] = max(0, prev_c) + add_c
+                                    sync_keys = ("extinguisher_obep", "extinguisher_obep_charges")
+                                elif effective_lot_type == "lootbox_bundle":
+                                    ai["lootbox_gold"] = int(ai.get("lootbox_gold", 0) or 0) + 3
+                                    ai["lootbox_trash"] = int(ai.get("lootbox_trash", 0) or 0) + 5
+                                    sync_keys = ("lootbox_gold", "lootbox_trash")
 
-                            elif norm_lot_type == "custom_badge":
-                                # Award custom badge in active_items
-                                async with db.execute(
-                                    "SELECT active_items FROM Users WHERE user_id = ? AND board_id = ?",
-                                    (winner_id, reward_board)
-                                ) as sc:
-                                    srow = await sc.fetchone()
-                                ai = {}
-                                ai_valid = True
-                                if srow and srow[0]:
-                                    try:
-                                        parsed = json.loads(srow[0])
-                                        ai = parsed if isinstance(parsed, dict) else {}
-                                    except (json.JSONDecodeError, TypeError, ValueError) as je:
-                                        logger.error(
-                                            f"[finish_active_auctions] Corrupt active_items JSON for winner {winner_id} auction #{auc_id}: {je}"
-                                        )
-                                        ai_valid = False
-                                if ai_valid:
-                                    ai["custom_badge"] = title
-                                    await db.execute(
-                                        """
-                                        INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?)
-                                        ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items
-                                        """,
-                                        (winner_id, reward_board, json.dumps(ai, ensure_ascii=False))
-                                    )
+                                await db.execute(
+                                    """
+                                    INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?)
+                                    ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items
+                                    """,
+                                    (winner_id, reward_board, json.dumps(ai, ensure_ascii=False))
+                                )
+                                if sync_keys:
                                     await sync_cross_board_combat_state(
                                         db, winner_id, reward_board, ai,
-                                        keys=("custom_badge",),
+                                        keys=sync_keys,
                                     )
 
                         finished_list.append({
                             "auction_id": auc_id,
                             "lot_type": lot_type,
+                            "effective_lot_type": LEGACY_AUCTION_LOT_CONVERSIONS.get(norm_lot_type, norm_lot_type),
+                            "reward_converted_from": (norm_lot_type if norm_lot_type in LEGACY_AUCTION_LOT_CONVERSIONS else None),
                             "title": title,
                             "description": desc or "",
                             "winning_bid": winning_bid,
@@ -709,6 +716,13 @@ async def finish_active_auctions(
                 except Exception as e_auc:
                     logger.error(f"[finish_active_auctions] Failed finishing auction #{auc_id}: {e_auc}", exc_info=True)
                     continue
+
+    winner_ids_fin = [int(a["winner_id"]) for a in finished_list if a.get("winner_id")]
+    if winner_ids_fin:
+        iso_fin = await _fetch_isolated_user_ids(db, winner_ids_fin)
+        for a in finished_list:
+            wid = a.get("winner_id")
+            a["winner_is_isolated"] = bool(wid and int(wid) in iso_fin)
 
     if finished_list and bots is not None:
         try:
@@ -794,9 +808,12 @@ async def get_active_auctions(db: Any, board_id: Optional[str] = None) -> List[D
     async with db_lock:
         async with db.execute(query, tuple(params)) as c:
             rows = await c.fetchall()
+        winner_ids = [int(r[7]) for r in rows if r[7]]
+        isolated_set = await _fetch_isolated_user_ids(db, winner_ids) if winner_ids else set()
 
     auctions = []
     for r in rows:
+        wid = r[7]
         auctions.append({
             "id": r[0],
             "lot_type": r[1],
@@ -805,8 +822,9 @@ async def get_active_auctions(db: Any, board_id: Optional[str] = None) -> List[D
             "start_price": r[4],
             "min_bid_step": r[5],
             "current_bid": r[6],
-            "current_winner_id": r[7],
+            "current_winner_id": wid,
             "current_winner_name": r[8],
+            "current_winner_is_isolated": bool(wid and int(wid) in isolated_set),
             "board_id": r[9],
             "starts_at": r[10],
             "ends_at": r[11],
@@ -820,9 +838,15 @@ async def get_active_auctions(db: Any, board_id: Optional[str] = None) -> List[D
 # PART 3: SUPER-WEALTH TAX & CLASS WARS (F3.3)
 # =============================================================================
 
-def calculate_wealth_tax(balance: float, idle_hours: float = 0.0, deposit_balance: float = 0.0) -> float:
+def calculate_wealth_tax(
+    balance: float,
+    idle_hours: float = 0.0,
+    deposit_balance: float = 0.0,
+    now_ts: Optional[float] = None,
+) -> float:
     """
     Progressive super-wealth tax with idle surcharge:
+    - Tax holiday (NY 2027): 0% when is_tax_holiday_active(now_ts) is True.
     - <= 5,000 ₪: 0%
     - 5,001 - 50,000 ₪: 0.3% / day
     - 50,001 - 500,000 ₪: 1.0% / day
@@ -831,6 +855,8 @@ def calculate_wealth_tax(balance: float, idle_hours: float = 0.0, deposit_balanc
     - Idle surcharge: 1.5x multiplier if balance > 500,000 and idle_hours >= 72.0.
     - Deposit discount: bank deposits are taxed at a 50% reduced rate.
     """
+    if _is_tax_holiday_active(now_ts):
+        return 0.0
     if not isinstance(balance, (int, float)) or math.isnan(balance) or math.isinf(balance) or balance <= 5000:
         return 0.0
 
@@ -922,13 +948,24 @@ def _accrue_bank_deposit_row(drow: Tuple[Any, ...], now: float) -> Tuple[int, fl
 MIN_ACTIVITY_POST_CHARS: int = 10
 
 
-async def process_daily_wealth_tax(db: Any) -> Dict[str, Any]:
+async def process_daily_wealth_tax(db: Any, now_ts: Optional[float] = None) -> Dict[str, Any]:
     """
     Runs daily across all users with total wealth (wallet + bank deposits) > 5,000 ₪.
+    Skipped completely during active NY tax holidays (is_tax_holiday_active).
     Calculates tax with idle hours assessment and 50% deposit tax discount,
     deducts from user balance and bank deposits, and transfers 100% of collected tax to abu_yacht_fund.
     """
-    now = time.time()
+    now = time.time() if now_ts is None else float(now_ts)
+    if _is_tax_holiday_active(now):
+        rem = _tax_holiday_remaining_str(now)
+        logger.info(f"[WealthTax] Skipped — NY tax holiday active ({rem or '0%'})")
+        return {
+            "affected_users": 0,
+            "total_tax_collected": 0.0,
+            "details": [],
+            "tax_holiday": True,
+            "tax_holiday_remaining": rem,
+        }
     affected_count = 0
     total_tax_collected = 0.0
     details = []
@@ -1103,7 +1140,7 @@ async def process_daily_wealth_tax(db: Any) -> Dict[str, Any]:
                     if not has_recent_tx:
                         continue
 
-                tax = calculate_wealth_tax(total_bal, idle_hours=idle_hours, deposit_balance=bank_bal)
+                tax = calculate_wealth_tax(total_bal, idle_hours=idle_hours, deposit_balance=bank_bal, now_ts=now)
                 if tax <= 0:
                     continue
 

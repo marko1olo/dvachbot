@@ -148,18 +148,16 @@ class TestWhaleSafes:
             total_cash_returned += base_cash
 
             nominal = base_cash
-            if payload.get("grant_title") in ("[👑 Золотой Анон]", "👑👑"):
-                nominal += 15000
-            elif payload.get("vip_pin_voucher"):
-                nominal += 12000
+            if payload.get("cyberchad_hit_vouchers"):
+                nominal += 15000 * int(payload["cyberchad_hit_vouchers"])
+            elif payload.get("extinguisher_obep"):
+                nominal += 5000 * int(payload.get("extinguisher_obep_charges", 1) or 1)
             elif "face_monocle" in payload.get("grant_items", []):
                 nominal += 20000 if payload.get("is_permanent") else 8000
             elif "body_padishah_mantle" in payload.get("grant_items", []):
                 nominal += 25000 if payload.get("is_permanent") else 8000
             elif payload.get("diplomatic_passport_until"):
                 nominal += 6000
-            elif payload.get("extinguisher_obep"):
-                nominal += 5000
 
             total_nominal_value += nominal
 
@@ -170,23 +168,26 @@ class TestWhaleSafes:
         assert total_nominal_rtp <= 65.0, f"Total Nominal RTP {total_nominal_rtp:.2f}% exceeds 65%"
 
     def test_whale_safe_prestige_drop_tables_coverage(self):
-        """Verifies all prestige and utility items appear in drop outcomes."""
+        """Verifies all chaos/prestige and utility items appear in drop outcomes."""
         random.seed(12345)
         seen_items = set()
 
         for _ in range(2000):
             tier, title, desc, payload, base_cash = roll_whale_safe()
-            if payload.get("grant_title"):
-                seen_items.add("title_golden_anon")
-            if payload.get("vip_pin_voucher"):
-                seen_items.add("vip_pin_voucher")
+            assert "grant_title" not in payload
+            assert "vip_pin_voucher" not in payload
+            assert "pin_vouchers" not in payload
+            if payload.get("cyberchad_hit_vouchers"):
+                seen_items.add("cyberchad_hit_vouchers")
+            if payload.get("extinguisher_obep") and payload.get("extinguisher_obep_charges") == 2:
+                seen_items.add("extinguisher_pack_2x")
             if payload.get("item_id"):
                 seen_items.add(payload["item_id"])
             for itm in payload.get("grant_items", []):
                 seen_items.add(itm)
             if payload.get("diplomatic_passport_until"):
                 seen_items.add("diplomatic_passport")
-            if payload.get("extinguisher_obep"):
+            if payload.get("extinguisher_obep") and payload.get("extinguisher_obep_charges", 1) == 1:
                 seen_items.add("extinguisher_obep")
             if base_cash == 15000:
                 seen_items.add("gold_ingot")
@@ -194,8 +195,8 @@ class TestWhaleSafes:
                 seen_items.add("certificate_sucker")
 
         required = {
-            "title_golden_anon",
-            "vip_pin_voucher",
+            "cyberchad_hit_vouchers",
+            "extinguisher_pack_2x",
             "face_monocle",
             "body_padishah_mantle",
             "diplomatic_passport",
@@ -251,9 +252,9 @@ class TestAtomicAuctions:
         db = isolated_test_db
         auc_id = await create_auction(
             db,
-            lot_type="custom_role",
-            title="[Владелец /b/]",
-            description="Уникальный префикс",
+            lot_type="cyberchad_hit",
+            title="Анонимный разъёб",
+            description="Ваучер /chad_hit",
             start_price=50000.0,
             min_bid_step=5000.0,
             duration_sec=3600.0,
@@ -273,13 +274,13 @@ class TestAtomicAuctions:
         """Retrieves active auctions."""
         db = isolated_test_db
         auc_id = await create_auction(
-            db, "board_pin", "Закреп треда", "Закрепление на 24ч", 25000.0, 2500.0, 1800.0, "b"
+            db, "extinguisher_pack", "Огнетушители ОБЭП x3", "Три заряда", 25000.0, 2500.0, 1800.0, "b"
         )
         active_list = await get_active_auctions(db, "b")
         assert len(active_list) >= 1
         found = [a for a in active_list if a["id"] == auc_id]
         assert len(found) == 1
-        assert found[0]["lot_type"] == "board_pin"
+        assert found[0]["lot_type"] == "extinguisher_pack"
         assert found[0]["time_left"] > 0
 
     @pytest.mark.asyncio
@@ -289,7 +290,7 @@ class TestAtomicAuctions:
         user_id = 72001
         await common.database.add_user_global_balance(db, user_id, "b", 100000.0)
 
-        auc_id = await create_auction(db, "custom_role", "Role", "Desc", 50000.0, 5000.0, 3600.0)
+        auc_id = await create_auction(db, "cyberchad_hit", "Hit", "Desc", 50000.0, 5000.0, 3600.0)
         res = await place_auction_bid(db, auc_id, user_id, "Anon 1", 50000.0, "b")
 
         assert res["ok"] is True
@@ -314,7 +315,7 @@ class TestAtomicAuctions:
         await common.database.add_user_global_balance(db, u1, "b", 100000.0)
         await common.database.add_user_global_balance(db, u2, "b", 100000.0)
 
-        auc_id = await create_auction(db, "custom_role", "Role", "Desc", 50000.0, 5000.0, 3600.0)
+        auc_id = await create_auction(db, "cyberchad_hit", "Hit", "Desc", 50000.0, 5000.0, 3600.0)
 
         # U1 bids 50,000 ₪
         await place_auction_bid(db, auc_id, u1, "U1", 50000.0, "b")
@@ -348,7 +349,7 @@ class TestAtomicAuctions:
             await common.database.add_user_global_balance(db, u, "b", 200000.0)
 
         initial_total = 5 * 200000.0
-        auc_id = await create_auction(db, "custom_role", "Role", "Desc", 50000.0, 5000.0, 3600.0)
+        auc_id = await create_auction(db, "cyberchad_hit", "Hit", "Desc", 50000.0, 5000.0, 3600.0)
 
         for i, u in enumerate(users):
             bid = 50000.0 + i * 10000.0
@@ -372,7 +373,7 @@ class TestAtomicAuctions:
         await common.database.add_user_global_balance(db, u, "b", 100000.0)
 
         # Create auction with only 60 seconds left
-        auc_id = await create_auction(db, "custom_role", "Role", "Desc", 10000.0, 1000.0, 60.0)
+        auc_id = await create_auction(db, "diplomatic_passport", "Passport", "Desc", 10000.0, 1000.0, 60.0)
 
         res = await place_auction_bid(db, auc_id, u, "Sniper", 10000.0, "b")
         assert res["ok"] is True
@@ -386,7 +387,7 @@ class TestAtomicAuctions:
         u = 72030
         await common.database.add_user_global_balance(db, u, "b", 100000.0)
 
-        auc_id = await create_auction(db, "custom_role", "Role", "Desc", 50000.0, 5000.0, 3600.0)
+        auc_id = await create_auction(db, "cyberchad_hit", "Hit", "Desc", 50000.0, 5000.0, 3600.0)
 
         # Negative & NaN / Inf
         assert (await place_auction_bid(db, auc_id, u, "U", -100.0))["ok"] is False
@@ -419,16 +420,16 @@ class TestAtomicAuctions:
         await common.database.add_user_global_balance(db, u_pin, "b", 100000.0)
         await common.database.add_user_global_balance(db, u_badge, "b", 100000.0)
 
-        # 1. Custom Role lot
-        a1 = await create_auction(db, "custom_role", "Царь Борды", "[👑 Царь Борды]", 50000.0, 5000.0, 1.0)
+        # 1. Cyberchad Hit lot
+        a1 = await create_auction(db, "cyberchad_hit", "Разъёб Киберчеда", "Ваучер", 50000.0, 5000.0, 1.0)
         await place_auction_bid(db, a1, u_role, "U1", 50000.0)
 
-        # 2. Board Pin lot
-        a2 = await create_auction(db, "board_pin", "Пин Указ", "Указ", 30000.0, 3000.0, 1.0)
+        # 2. Extinguisher pack lot
+        a2 = await create_auction(db, "extinguisher_pack", "Огнетушители x3", "Защита", 30000.0, 3000.0, 1.0)
         await place_auction_bid(db, a2, u_pin, "U2", 30000.0)
 
-        # 3. Custom Badge lot
-        a3 = await create_auction(db, "custom_badge", "Шейх", "Бейдж Шейха", 20000.0, 2000.0, 1.0)
+        # 3. Lootbox bundle lot
+        a3 = await create_auction(db, "lootbox_bundle", "Лутбокс-пак", "3x Gold + 5x Trash", 20000.0, 2000.0, 1.0)
         await place_auction_bid(db, a3, u_badge, "U3", 20000.0)
 
         # Force expiration (bidding extended ends_at via anti-sniping)
@@ -444,23 +445,22 @@ class TestAtomicAuctions:
         assert round(fund_after - fund_before, 2) == 100000.0
 
         # Verify reward fulfillment:
-        # u_role got custom_prefix
-        async with db.execute("SELECT custom_prefix FROM Users WHERE user_id = ?", (u_role,)) as c:
-            row = await c.fetchone()
-            assert row[0] == "[👑 Царь Борды]"
+        async with db.execute("SELECT active_items, custom_prefix FROM Users WHERE user_id = ?", (u_role,)) as c:
+            raw_ai, prefix = await c.fetchone()
+            assert not prefix
+            assert json.loads(raw_ai).get("cyberchad_hit_vouchers") == 1
 
-        # u_pin got vip_pin_voucher
         async with db.execute("SELECT active_items FROM Users WHERE user_id = ?", (u_pin,)) as c:
             row = await c.fetchone()
             ai = json.loads(row[0])
-            assert ai.get("vip_pin_voucher") is True
-            assert ai.get("pin_vouchers", 0) >= 1
+            assert ai.get("extinguisher_obep") is True
+            assert ai.get("extinguisher_obep_charges") == 3
 
-        # u_badge got custom_badge
         async with db.execute("SELECT active_items FROM Users WHERE user_id = ?", (u_badge,)) as c:
             row = await c.fetchone()
             ai = json.loads(row[0])
-            assert ai.get("custom_badge") == "Шейх"
+            assert ai.get("lootbox_gold") == 3
+            assert ai.get("lootbox_trash") == 5
 
 
 # =============================================================================
@@ -651,7 +651,7 @@ class TestWALTransactionSafetyAndConcurrency:
         """10 concurrent bidders compete via asyncio.gather. Total currency is preserved."""
         db = isolated_test_db
         await ensure_auction_schema(db)
-        auc_id = await create_auction(db, "custom_role", "Title", "Desc", 10000.0, 1000.0, 3600.0)
+        auc_id = await create_auction(db, "diplomatic_passport", "Title", "Desc", 10000.0, 1000.0, 3600.0)
 
         user_ids = [74000 + i for i in range(10)]
         for uid in user_ids:
@@ -876,10 +876,10 @@ class TestM2MicroFixAndShopWiring:
         msg.reply.assert_called_once()
         assert "АУКЦИОННЫЙ ДОМ ДВАЧА" in msg.reply.call_args[0][0]
 
-        # 2. /auction create custom_role 50000 5000 24 Тестовый Барон (admin only)
+        # 2. /auction create cyberchad_hit 50000 5000 24 Разъёб (admin only)
         msg.reset_mock()
         msg.board_id = "b"
-        msg.text = "/auction create custom_role 50000 5000 24 Тестовый Барон"
+        msg.text = "/auction create cyberchad_hit 50000 5000 24 Разъёб"
         with patch("common.config.ADMIN_IDS", {user_id}):
             await cmd_auction(msg)
         assert "успешно создан" in msg.reply.call_args[0][0]
@@ -941,5 +941,6 @@ class TestM2MicroFixAndShopWiring:
         msg.reset_mock()
         msg.board_id = "b"
         msg.text = f"/raid_oligarch {','.join(map(str, voters))} {target_id}"
-        await cmd_raid_oligarch(msg)
+        with patch("common.config.ADMIN_IDS", {prole_id}):
+            await cmd_raid_oligarch(msg)
         assert "РАСКУЛАЧИВАНИЕ ОЛИГАРХА" in msg.reply.call_args[0][0]

@@ -553,6 +553,80 @@ RE_PROMO_HOOK = re.compile(
     re.IGNORECASE | re.UNICODE
 )
 
+# Telegram lookup/OSINT bot promos and standalone random @...bot drops
+_WHITELISTED_TG_BOTS = frozenset({
+    "tgchan_archive",
+    "tgach_archive",
+    "dvach_chatbot",
+    "tgchan_chatbot",
+    "dvach_sex_chatbot",
+    "tgach_bot",
+    "dvach_bot",
+    "botfather",
+    "spambot",
+    "stickers",
+    "gif",
+    "vid",
+    "youtube",
+    "music",
+    "vote",
+    "like",
+    "saveasbot",
+})
+RE_BOT_MENTION = re.compile(r'(?<![a-zA-Z0-9_/])@([a-zA-Z][a-zA-Z0-9_]{4,31}bot)\b', re.IGNORECASE)
+RE_TG_BOT_LINK = re.compile(r'(?<![a-zA-Z0-9])(?:t\.me|telegram\.me)/([a-zA-Z][a-zA-Z0-9_]{4,31}bot)\b', re.IGNORECASE)
+RE_LOOKUP_BOT_SCAM_PHRASES = re.compile(
+    r'(?:'
+    r'бесплатн\w*\s+шерлок|шерлок\s*бот|глаз\s*бога|осинт\s*бот|osint\s*bot|'
+    r'free\s+sherlock|sherlock\s*bot|деанон\s*бот|'
+    r'пробив\w*\s+(?:по\s+(?:номеру|фото|тг|лицу|базам)|через\s+бот)|'
+    r'поиск\s+по\s+(?:номеру|фото|лицу)\s+бесплатн|'
+    r'узнай\s+вс[её]\s+о\s+человеке'
+    r')',
+    re.IGNORECASE | re.UNICODE
+)
+RE_RANDOM_BOT_HANDLE_DIGITS = re.compile(r'(?:\d{3,}|[a-z]{3,}\d{2,}[a-z0-9]*)', re.IGNORECASE)
+RE_RANDOM_BOT_CONSONANTS = re.compile(r'[bcdfghjklmnpqrstvwxz]{4,}', re.IGNORECASE)
+
+# Crypto / Telegram mini-app gift spin scams (e.g. "выбил Astral Shard за 350$ в Mell Gifts")
+RE_GIFT_SCAM_BRAND = re.compile(r'(?<![a-zA-Z0-9])mell\s*gifts?(?![a-zA-Z0-9])', re.IGNORECASE | re.UNICODE)
+RE_GIFT_SCAM_HOOK = re.compile(
+    r'(?:выбил|выиграл|урвал|попробуй\s+и\s+ты|бесплатн\w*\s+(?:прокрут|спин|кейс|подарок)|'
+    r'astral\s*shard|plush\s*pepe|durov\'?s\s*cap|\$\s*\d{2,5}|\d{2,5}\s*\$|'
+    r'\d{2,5}\s*(?:ton|тон|usdt|stars|зв[её]зд)|https?://|t\.me/|@\w{4,})',
+    re.IGNORECASE | re.UNICODE
+)
+RE_GIFT_SCAM_TEMPLATE = re.compile(
+    r'(?:'
+    r'(?:я\s+только\s+что\s+)?(?:выбил|выиграл|урвал|залутал)\s+.{1,60}?'
+    r'(?:\$\s*\d{2,5}|\d{2,5}\s*\$|\d{2,5}\s*(?:ton|тон|usdt|usd|stars|зв[её]зд))\s+'
+    r'(?:в|на)\s+.{1,40}?(?:попробуй\s+и\s+ты|бесплатн\w*\s+(?:прокрут|спин|кейс|крут)|крути\s+бесплатн|забирай\s+свой)|'
+    r'там\s+есть\s+бесплатн\w*\s+(?:прокрут|спин|кейс|подарок).{0,60}'
+    r'(?:выбил|выиграл|попробуй|gift|shard|\$|ton|usdt|stars|зв[её]зд)|'
+    r'(?:выбил|выиграл|попробуй\s+и\s+ты).{0,80}там\s+есть\s+бесплатн\w*\s+(?:прокрут|спин|кейс|подарок)'
+    r')',
+    re.IGNORECASE | re.UNICODE | re.DOTALL
+)
+
+
+def _is_whitelisted_tg_bot(username: str) -> bool:
+    low = (username or "").strip().lower().lstrip("@")
+    return low in _WHITELISTED_TG_BOTS or low.startswith(("tgach", "dvach", "tgchan"))
+
+
+def _is_random_bot_handle(username: str) -> bool:
+    stem = (username or "").strip().lower().lstrip("@")
+    if stem.endswith("_bot"):
+        stem = stem[:-4]
+    elif stem.endswith("bot"):
+        stem = stem[:-3]
+    if not stem:
+        return False
+    if RE_RANDOM_BOT_HANDLE_DIGITS.search(stem) or RE_RANDOM_BOT_CONSONANTS.search(stem):
+        return True
+    # Keyboard-mash handles such as `sodfhuisdh` often pack multiple 3-consonant clusters.
+    return len(re.findall(r'[bcdfghjklmnpqrstvwxz]{3}', stem)) >= 2
+
 # Reply and quote header prefix cleaner (to prevent cascade mute infection on replies)
 RE_REPLY_QUOTE_PREFIX = re.compile(
     r'(?:[\u200b-\u200f\u2028-\u202f\u2060-\u206f\ufeff]*Пост\s*№?\d+[\s\S]*?\n\n|'
@@ -1464,6 +1538,42 @@ def check_link_or_ad_spam(
         user_age = account_age_days if account_age_days is not None else get_cached_user_account_age_days(user_id)
         if p_count < 10 and user_age < 3.0 and len((non_quote_text or clean_text).strip()) < 80:
             return True, "Рекламный или скам-текст"
+
+    # 2c. Telegram crypto/gift spin scams (e.g. "выбил Astral Shard за 350$ в Mell Gifts — бесплатный прокрут")
+    if any(
+        RE_GIFT_SCAM_TEMPLATE.search(t)
+        or (RE_GIFT_SCAM_BRAND.search(t) and RE_GIFT_SCAM_HOOK.search(t))
+        for t in target_texts_scam
+    ):
+        return True, "Крипто/гифт скам-промо (Telegram mini-app)"
+
+    # 2d. Telegram lookup / OSINT / phishing bot promos and bare random @...bot drops
+    if target_texts_scam:
+        raw_unquoted = non_quote_text or clean_text
+        has_lookup_phrase = any(RE_LOOKUP_BOT_SCAM_PHRASES.search(t) for t in target_texts_scam)
+        bot_handles = [
+            h for h in (RE_BOT_MENTION.findall(raw_unquoted) + RE_TG_BOT_LINK.findall(raw_unquoted))
+            if not _is_whitelisted_tg_bot(h)
+        ]
+        if has_lookup_phrase and (bot_handles or re.search(r'(?:t\.me/|@\w{4,})', raw_unquoted, re.IGNORECASE)):
+            return True, "Реклама пробив/фишинг Telegram-бота"
+        if bot_handles:
+            stripped_wo_bots = RE_BOT_MENTION.sub('', raw_unquoted)
+            stripped_wo_bots = re.sub(r'[\s.,!?;:()\[\]{}<>"\'`—–\-]+', '', stripped_wo_bots)
+            is_bare_bot_drop = len(bot_handles) == 1 and len(stripped_wo_bots) == 0
+            if is_bare_bot_drop:
+                if _is_random_bot_handle(bot_handles[0]):
+                    return True, "Спам случайного Telegram-бота"
+                is_veteran_bot = (p_count >= 50)
+                if not is_veteran_bot:
+                    if account_age_days is not None:
+                        is_veteran_bot = (account_age_days >= 30.0)
+                    else:
+                        db_age = get_cached_user_account_age_days(user_id)
+                        if db_age > 0.0:
+                            is_veteran_bot = (db_age >= 30.0)
+                if not is_veteran_bot:
+                    return True, "Спам/промо Telegram-бота (требуется ветеранский статус)"
 
     # 3. Telegram public/promo links (excluding whitelisted archives and quoted/forwarded footers)
     # Requires confirmed veteran status (posts_count >= 50 or account older than 30 days)
@@ -2930,7 +3040,13 @@ async def evaluate_message_for_autoshadowmute(
     # 2. Link / Ad / Scam spam check
     if text_content:
         acc_age_days = None
-        if RE_TG_PROMO.search(text_content) or RE_CONTEXTUAL_AD_PHRASES.search(text_content):
+        if (
+            RE_TG_PROMO.search(text_content)
+            or RE_CONTEXTUAL_AD_PHRASES.search(text_content)
+            or RE_BOT_MENTION.search(text_content)
+            or RE_LOOKUP_BOT_SCAM_PHRASES.search(text_content)
+            or RE_GIFT_SCAM_BRAND.search(text_content)
+        ):
             acc_age_days = await get_user_account_age_days_async(user_id)
         is_link_spam, link_reason = check_link_or_ad_spam(
             user_id,

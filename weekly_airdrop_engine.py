@@ -86,20 +86,29 @@ async def fetch_weekly_contributors(db, days: int = 7, min_posts: int = MIN_POST
     """
     since_ts = time.time() - (days * 86400)
     has_status_col = False
+    has_iso_col = False
     try:
         async with db.execute("PRAGMA table_info(Users)") as cur:
-            cols = [row[1] for row in await cur.fetchall()]
+            cols = {row[1] for row in await cur.fetchall()}
             has_status_col = "status" in cols
+            has_iso_col = "is_isolated" in cols
     except Exception:
         has_status_col = False
+        has_iso_col = False
 
     status_filter = "AND p.author_id NOT IN (SELECT user_id FROM Users WHERE status = 'banned')" if has_status_col else ""
+    iso_expr = (
+        "COALESCE((SELECT MAX(COALESCE(u_iso.is_isolated, 0)) FROM Users u_iso WHERE u_iso.user_id = p.author_id), 0) AS is_isolated"
+        if has_iso_col
+        else "0 AS is_isolated"
+    )
 
     query = f"""
         SELECT
             p.author_id,
             COUNT(*) as total_posts,
-            SUM(CASE WHEN p.content LIKE '%file_id%' OR p.content LIKE '%photo%' OR p.content LIKE '%video%' THEN 1 ELSE 0 END) as media_posts
+            SUM(CASE WHEN p.content LIKE '%file_id%' OR p.content LIKE '%photo%' OR p.content LIKE '%video%' THEN 1 ELSE 0 END) as media_posts,
+            {iso_expr}
         FROM Posts p
         WHERE p.timestamp >= ?
           AND p.author_id > 0
@@ -116,7 +125,8 @@ async def fetch_weekly_contributors(db, days: int = 7, min_posts: int = MIN_POST
             results.append({
                 "user_id": int(row[0]),
                 "posts_count": int(row[1]),
-                "media_count": int(row[2] or 0)
+                "media_count": int(row[2] or 0),
+                "is_isolated": bool(row[3] if len(row) > 3 else 0),
             })
     return results
 
@@ -209,6 +219,7 @@ def compute_airdrop_allocations(
             "user_id": c["user_id"],
             "posts_count": c["posts_count"],
             "media_count": c.get("media_count", 0),
+            "is_isolated": bool(c.get("is_isolated", False)),
             "payout": int(p),
             "share_pct": round((p / total_pool) * 100, 2),
         })
@@ -486,9 +497,11 @@ def format_airdrop_board_announcement(
     top_allocations: list[dict],
     remaining_fund: float = 0.0,
     surplus_bonus: float = 0.0,
+    isolated_ids: set[int] | None = None,
 ) -> str:
     """Формирует черный ебанутый пост для тредов /b/ и /thread/ с анонимными хешами."""
     from common.anon_identity import get_anon_id
+    iso_set = {int(u) for u in (isolated_ids or set())}
     tmpl = random.choice(AIRDROP_BOARD_TEMPLATES)
     lines = [
         tmpl["title"] + "\n",
@@ -506,7 +519,8 @@ def format_airdrop_board_announcement(
     lines.append("🏆 <b>ТОП-10 ГЛАВНЫХ ЗАДРОТОВ БОРДЫ:</b>")
     for rank, item in enumerate(top_allocations[:10], 1):
         title = RANK_TITLES.get(rank, f"🎖 <i>Анон #{rank}</i>")
-        anon_hash = get_anon_id(item["user_id"], stream="ru")
+        is_iso = bool(item.get("is_isolated")) or int(item["user_id"]) in iso_set
+        anon_hash = "Анон" if is_iso else get_anon_id(item["user_id"], stream="ru")
         lines.append(
             f"{rank}. {title} [<code>{anon_hash}</code>]: "
             f"+<b>{item['payout']:,} ₪</b> <i>({item['posts_count']} шт.)</i>"
@@ -653,6 +667,7 @@ async def execute_weekly_airdrop(db, bots: dict[str, Bot]) -> dict:
         }
 
     # 4. Публикация общего анонса в треды /b/ и /thread/ (ЧТО ДОЙДЕТ ВСЕМ АНОНАМ)
+    isolated_ids = {int(item["user_id"]) for item in allocations if item.get("is_isolated")}
     announcement_text = format_airdrop_board_announcement(
         total_pool=total_credited,
         total_recipients=credited_count,
@@ -660,6 +675,7 @@ async def execute_weekly_airdrop(db, bots: dict[str, Bot]) -> dict:
         top_allocations=allocations,
         remaining_fund=remaining_fund,
         surplus_bonus=surplus_bonus,
+        isolated_ids=isolated_ids,
     )
     fname, fid, img_bytes = "", None, None
     media_type = "text"

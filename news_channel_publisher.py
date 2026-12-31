@@ -330,7 +330,9 @@ async def publish_post_numeral_milestone(
 
     bot_info = await bot.get_me()
     bot_uname = bot_info.username or "tgach_bot"
-    anon_tag = f"<code>[{get_anon_id(author_id)}]</code>" if author_id > 0 else "Аноним"
+    from common.database import get_isolated_user_ids
+    is_iso = bool(author_id > 0 and author_id in await get_isolated_user_ids([author_id]))
+    anon_tag = "Аноним" if (author_id <= 0 or is_iso) else f"<code>[{get_anon_id(author_id)}]</code>"
 
     header_text = (
         f"🎰 {emoji} <b>{label} ПОЙМАН! Пост #{post_num} на /{html.escape(str(board_id))}/</b> {emoji}\n"
@@ -377,7 +379,9 @@ async def publish_casino_jackpot_news(
 
     bot_info = await bot.get_me()
     bot_uname = bot_info.username or "tgach_bot"
-    anon_tag = f"<code>[{get_anon_id(user_id)}]</code>"
+    from common.database import get_isolated_user_ids
+    is_iso = bool(user_id > 0 and user_id in await get_isolated_user_ids([user_id]))
+    anon_tag = "Анон" if is_iso else f"<code>[{get_anon_id(user_id)}]</code>"
 
     header_text = "🎰🔥 <b>МЕГА-ЗАНОС В КАЗИНО ТГАЧА!</b> 🔥🎰"
 
@@ -498,7 +502,9 @@ async def publish_oligarch_raid_news(
 
     bot_info = await bot.get_me()
     bot_uname = bot_info.username or "tgach_bot"
-    anon_tag = f"<code>[{get_anon_id(user_id)}]</code>"
+    from common.database import get_isolated_user_ids
+    is_iso = bool(user_id > 0 and user_id in await get_isolated_user_ids([user_id]))
+    anon_tag = "Анон" if is_iso else f"<code>[{get_anon_id(user_id)}]</code>"
 
     header_text = "🚨⚖️ <b>СПЕЦОПЕРАЦИЯ ОБЭП: РАСКУЛАЧИВАНИЕ ОЛИГАРХА!</b> ⚖️🚨"
 
@@ -540,7 +546,9 @@ async def publish_whale_safe_rare_drop(
 
     bot_info = await bot.get_me()
     bot_uname = bot_info.username or "tgach_bot"
-    anon_tag = f"<code>[{get_anon_id(user_id)}]</code>"
+    from common.database import get_isolated_user_ids
+    is_iso = bool(user_id > 0 and user_id in await get_isolated_user_ids([user_id]))
+    anon_tag = "Анон" if is_iso else f"<code>[{get_anon_id(user_id)}]</code>"
 
     header_text = "🐋💎 <b>ЛЕГЕНДАРНЫЙ ДРОП ИЗ СЕЙФА ОЛИГАРХА!</b> 💎🐋"
 

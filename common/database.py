@@ -2030,48 +2030,66 @@ async def load_state_from_db(thread_boards: set) -> dict:
 async def update_user_settings_db(user_id: int, board_id: str, nsfw: int = None, hidden_words: list = None,
                                   shadow_gif: int = None, shadow_sticker: int = None, shadow_media: int = None,
                                   lie_media: int = None, disable_ai_roasts: int = None, hide_ai_slop: int = None,
-                                  is_isolated: int = None, isolation_last_toggle: float = None):
+                                  is_isolated: int = None, isolation_last_toggle: float = None,
+                                  global_scope: bool = False) -> bool:
     """
     Обновляет настройки пользователя.
     Использует явные транзакции и глобальный лок.
+    При global_scope=True применяет обновления ко всем строкам пользователя (WHERE user_id = ?).
+    Возвращает True, если хотя бы одна строка была изменена.
     """
     from common.db_pool import get_pool, db_lock
 
     if disable_ai_roasts is None and hide_ai_slop is not None:
         disable_ai_roasts = hide_ai_slop
 
+    where_clause = "WHERE user_id = ?" if global_scope else "WHERE user_id = ? AND board_id = ?"
+    where_params = (user_id,) if global_scope else (user_id, board_id)
+
+    updates: list[tuple[str, Any]] = []
+    if nsfw is not None:
+        updates.append(("nsfw_spoiler", nsfw))
+    if hidden_words is not None:
+        if isinstance(hidden_words, (list, set, tuple)):
+            norm_words = sorted(list({str(w).strip().lower() for w in hidden_words if str(w).strip()}))
+        else:
+            norm_words = []
+        updates.append(("hidden_words", json.dumps(norm_words, ensure_ascii=False)))
+    if shadow_gif is not None:
+        updates.append(("shadow_ban_gif", shadow_gif))
+    if shadow_sticker is not None:
+        updates.append(("shadow_ban_sticker", shadow_sticker))
+    if shadow_media is not None:
+        updates.append(("shadow_ban_media", shadow_media))
+    if lie_media is not None:
+        updates.append(("lie_media", lie_media))
+    if disable_ai_roasts is not None:
+        updates.append(("disable_ai_roasts", disable_ai_roasts))
+    if is_isolated is not None:
+        updates.append(("is_isolated", is_isolated))
+    if isolation_last_toggle is not None:
+        updates.append(("isolation_last_toggle", isolation_last_toggle))
+
+    if not updates:
+        return False
+
+    set_sql = ", ".join(f"{col} = ?" for col, _ in updates)
+    params = tuple(val for _, val in updates) + where_params
+
     async with db_lock:
         for attempt in range(10):
             try:
                 db = await get_pool()
                 await db.execute("BEGIN IMMEDIATE")
-
-                if nsfw is not None:
-                    await db.execute("UPDATE Users SET nsfw_spoiler = ? WHERE user_id = ? AND board_id = ?", (nsfw, user_id, board_id))
-                if hidden_words is not None:
-                    if isinstance(hidden_words, (list, set, tuple)):
-                        norm_words = sorted(list({str(w).strip().lower() for w in hidden_words if str(w).strip()}))
-                    else:
-                        norm_words = []
-                    words_json = json.dumps(norm_words, ensure_ascii=False)
-                    await db.execute("UPDATE Users SET hidden_words = ? WHERE user_id = ? AND board_id = ?", (words_json, user_id, board_id))
-                if shadow_gif is not None:
-                    await db.execute("UPDATE Users SET shadow_ban_gif = ? WHERE user_id = ? AND board_id = ?", (shadow_gif, user_id, board_id))
-                if shadow_sticker is not None:
-                    await db.execute("UPDATE Users SET shadow_ban_sticker = ? WHERE user_id = ? AND board_id = ?", (shadow_sticker, user_id, board_id))
-                if shadow_media is not None:
-                    await db.execute("UPDATE Users SET shadow_ban_media = ? WHERE user_id = ? AND board_id = ?", (shadow_media, user_id, board_id))
-                if lie_media is not None:
-                    await db.execute("UPDATE Users SET lie_media = ? WHERE user_id = ? AND board_id = ?", (lie_media, user_id, board_id))
-                if disable_ai_roasts is not None:
-                    await db.execute("UPDATE Users SET disable_ai_roasts = ? WHERE user_id = ? AND board_id = ?", (disable_ai_roasts, user_id, board_id))
-                if is_isolated is not None:
-                    await db.execute("UPDATE Users SET is_isolated = ? WHERE user_id = ? AND board_id = ?", (is_isolated, user_id, board_id))
-                if isolation_last_toggle is not None:
-                    await db.execute("UPDATE Users SET isolation_last_toggle = ? WHERE user_id = ? AND board_id = ?", (isolation_last_toggle, user_id, board_id))
-
+                if board_id:
+                    await db.execute(
+                        "INSERT OR IGNORE INTO Users (user_id, board_id) VALUES (?, ?)",
+                        (user_id, board_id),
+                    )
+                cur = await db.execute(f"UPDATE Users SET {set_sql} {where_clause}", params)
+                updated = bool(cur.rowcount and cur.rowcount > 0)
                 await db.execute("COMMIT")
-                return
+                return updated
             except sqlite3.OperationalError as e:
                 try: await db.execute("ROLLBACK")
                 except (sqlite3.OperationalError, sqlite3.DatabaseError): pass
@@ -2086,6 +2104,105 @@ async def update_user_settings_db(user_id: int, board_id: str, nsfw: int = None,
                 except (sqlite3.OperationalError, sqlite3.DatabaseError): pass
                 print(f"⛔ Ошибка обновления настроек пользователя {user_id}: {e}")
                 break
+    return False
+
+
+async def get_user_media_bans(user_id: int, board_id: str | None = None, db=None) -> dict[str, bool]:
+    """
+    Возвращает агрегированные (MAX) флаги теневых банов медиа пользователя.
+    По умолчанию смотрит по всем доскам (user_id = ?), чтобы веб-сайт и бот оставались согласованными.
+    """
+    defaults = {
+        "shadow_ban_media": False,
+        "shadow_ban_gif": False,
+        "shadow_ban_sticker": False,
+        "lie_media": False,
+    }
+    if not isinstance(user_id, int) or user_id <= 0:
+        return defaults
+    from common.db_pool import get_pool, db_lock
+
+    async def _query(conn) -> dict[str, bool]:
+        sql = (
+            "SELECT MAX(COALESCE(shadow_ban_media, 0)), MAX(COALESCE(shadow_ban_gif, 0)), "
+            "MAX(COALESCE(shadow_ban_sticker, 0)), MAX(COALESCE(lie_media, 0)) "
+            "FROM Users WHERE user_id = ?"
+        )
+        params: tuple[Any, ...] = (user_id,)
+        if board_id is not None:
+            sql += " AND board_id = ?"
+            params = (user_id, board_id)
+        async with conn.execute(sql, params) as cursor:
+            row = await cursor.fetchone()
+        if not row:
+            return defaults
+        return {
+            "shadow_ban_media": bool(row[0]),
+            "shadow_ban_gif": bool(row[1]),
+            "shadow_ban_sticker": bool(row[2]),
+            "lie_media": bool(row[3]),
+        }
+
+    for attempt in range(5):
+        try:
+            conn = db if db is not None else await get_pool()
+            if db is not None or getattr(db_lock, "is_owned_by_current_task", lambda: False)():
+                return await _query(conn)
+            async with db_lock:
+                return await _query(conn)
+        except sqlite3.OperationalError as e:
+            if ("locked" in str(e).lower() or "busy" in str(e).lower()) and attempt < 4:
+                await db_sleep(0.1 * (attempt + 1))
+                continue
+            logger.debug("get_user_media_bans failed for %s: %s", user_id, e)
+            break
+        except Exception as e:
+            logger.debug("get_user_media_bans failed for %s: %s", user_id, e)
+            break
+    return defaults
+
+
+async def get_isolated_user_ids(user_ids: list[int] | set[int] | tuple[int, ...], db=None) -> set[int]:
+    """
+    Возвращает множество user_id, у которых включена самоизоляция (is_isolated = 1) хотя бы на одной доске.
+    """
+    clean_ids = sorted({int(uid) for uid in (user_ids or ()) if isinstance(uid, int) and not isinstance(uid, bool) and uid > 0})
+    if not clean_ids:
+        return set()
+    from common.db_pool import get_pool, db_lock
+
+    async def _query(conn) -> set[int]:
+        isolated: set[int] = set()
+        for chunk in iter_sql_chunks(clean_ids):
+            placeholders = ",".join("?" for _ in chunk)
+            sql = (
+                f"SELECT user_id FROM Users WHERE user_id IN ({placeholders}) "
+                "AND COALESCE(is_isolated, 0) = 1 GROUP BY user_id"
+            )
+            async with conn.execute(sql, chunk) as cursor:
+                rows = await cursor.fetchall()
+            for row in rows:
+                if row and row[0] is not None:
+                    isolated.add(int(row[0]))
+        return isolated
+
+    for attempt in range(5):
+        try:
+            conn = db if db is not None else await get_pool()
+            if db is not None or getattr(db_lock, "is_owned_by_current_task", lambda: False)():
+                return await _query(conn)
+            async with db_lock:
+                return await _query(conn)
+        except sqlite3.OperationalError as e:
+            if ("locked" in str(e).lower() or "busy" in str(e).lower()) and attempt < 4:
+                await db_sleep(0.1 * (attempt + 1))
+                continue
+            logger.debug("get_isolated_user_ids failed: %s", e)
+            break
+        except Exception as e:
+            logger.debug("get_isolated_user_ids failed: %s", e)
+            break
+    return set()
 async def update_board_settings(board_id: str, updates: dict):
     """
     Умное обновление настроек доски.
@@ -10583,7 +10700,7 @@ async def get_user_id_by_referral_code(db, code: str) -> Optional[int]:
 # 🏛️ CAPITAL SINKS & WEALTH CONTAINMENT (АНТИИНФЛЯЦИОННЫЕ МЕХАНИЗМЫ)
 # =============================================================================
 
-def calculate_daily_wealth_tax(total_balance: float, bank_balance: float = 0.0) -> float:
+def calculate_daily_wealth_tax(total_balance: float, bank_balance: float = 0.0, respect_holiday: bool = True) -> float:
     """
     Ступенчатый прогрессивный налог на сверхнакопления (Demurrage / Дань на Яхту Абу):
     - Tier 0: 0 - 5,000 ₪ -> 0% (иммунитет нищих сычей)
@@ -10592,7 +10709,16 @@ def calculate_daily_wealth_tax(total_balance: float, bank_balance: float = 0.0) 
     - Tier 3: 500,001 - 5,000,000 ₪ -> 2.5% в сутки (~53.2% в месяц)
     - Tier 4: > 5,000,000 ₪ -> 5.0% в сутки (~78.5% в месяц)
     Для вкладов в Банке Абу (bank_balance) действует пониженная ставка (скидка 50% на ставку налога).
+    Во время налоговых каникул (is_tax_holiday_active()) при respect_holiday=True возвращает 0.0.
     """
+    if respect_holiday:
+        try:
+            from common.season_config import is_tax_holiday_active
+            if is_tax_holiday_active():
+                return 0.0
+        except Exception:
+            pass
+
     if not isinstance(total_balance, (int, float)) or total_balance <= 5000:
         return 0.0
 
@@ -10619,14 +10745,28 @@ def calculate_daily_wealth_tax(total_balance: float, bank_balance: float = 0.0) 
     return round(tax, 2)
 
 
-async def apply_daily_wealth_tax(db, current_ts: Optional[float] = None) -> tuple[int, float, list[dict]]:
+async def apply_daily_wealth_tax(
+    db,
+    current_ts: Optional[float] = None,
+    respect_holiday: Optional[bool] = None,
+) -> tuple[int, float, list[dict]]:
     """
     Применяет суточный налог на богатство ко всем пользователям с общим капиталом > 5000 ₪.
     Учитывает как баланс в кошельке (Users.balance), так и активные вклады в Банке Абу (BankDeposits)
     с непрерывным начислением динамических процентов в реальном времени.
     Пополняет Фонд Яхты Абу и фиксирует проводки в UserTransactions.
+    При current_ts is None (если respect_holiday не задан явно) соблюдает налоговые каникулы.
     Возвращает (affected_users_count, total_burned_shekels, list_of_affected_details).
     """
+    effective_respect_holiday = (current_ts is None) if respect_holiday is None else bool(respect_holiday)
+    if effective_respect_holiday:
+        try:
+            from common.season_config import is_tax_holiday_active
+            if is_tax_holiday_active(current_ts):
+                return 0, 0.0, []
+        except Exception:
+            pass
+
     async def _do_tax() -> tuple[int, float, list[dict]]:
         if current_ts is not None:
             now_ts = float(current_ts)
@@ -10703,7 +10843,7 @@ async def apply_daily_wealth_tax(db, current_ts: Optional[float] = None) -> tupl
             market_bal = float(row[3] or 0.0)
             total_wealth = wallet_bal + bank_bal + market_bal
 
-            tax = calculate_daily_wealth_tax(total_wealth, bank_balance=bank_bal)
+            tax = calculate_daily_wealth_tax(total_wealth, bank_balance=bank_bal, respect_holiday=effective_respect_holiday)
             if tax <= 0:
                 continue
 
@@ -10812,15 +10952,24 @@ async def apply_daily_wealth_tax(db, current_ts: Optional[float] = None) -> tupl
         return await _do_tax()
 
 
-def calculate_win_tax(net_profit: float) -> tuple[float, float]:
+def calculate_win_tax(net_profit: float, respect_holiday: bool = True) -> tuple[float, float]:
     """
     Прогрессивный налог на крупные заносы в казино (Tax on Big Wins / Откат Майору Доигралесу):
     - <= 50,000 ₪: 0%
     - 50,001 - 500,000 ₪: 10%
     - 500,001 - 5,000,000 ₪: 45,000 + 20%
     - > 5,000,000 ₪: 945,000 + 35%
+    Во время налоговых каникул (is_tax_holiday_active()) при respect_holiday=True возвращает (0.0, net_profit).
     Возвращает (tax_amount, payout_after_tax).
     """
+    if respect_holiday:
+        try:
+            from common.season_config import is_tax_holiday_active
+            if is_tax_holiday_active():
+                return 0.0, float(net_profit)
+        except Exception:
+            pass
+
     if not isinstance(net_profit, (int, float)) or net_profit <= 50000:
         return 0.0, float(net_profit)
 

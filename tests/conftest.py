@@ -266,7 +266,7 @@ def _session_logging_isolation():
 
 
 @pytest.fixture(autouse=True)
-def _restore_pristine_modules():
+def _restore_pristine_modules(monkeypatch):
     """
     Перед каждым тестом:
     - Возвращает подменённые модули (мокирование, monkey-patching) на оригиналы.
@@ -301,6 +301,9 @@ def _restore_pristine_modules():
     bh_mod = sys.modules.get("bot_helpers")
     if bh_mod is not None and hasattr(bh_mod, "_GLOBAL_ADMIN_IDS"):
         bh_mod._GLOBAL_ADMIN_IDS = None
+
+    for _env_key in ("TAX_HOLIDAY_UNTIL", "TAX_HOLIDAY_FORCE", "NY_EVENT_START", "NY_EVENT_UNTIL", "NY_EVENT_ENABLED"):
+        monkeypatch.delenv(_env_key, raising=False)
 
     yield
 

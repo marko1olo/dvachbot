@@ -19,6 +19,7 @@ from aiogram.filters import Command
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from common.db_pool import db_transaction, get_pool
+from common.season_config import is_tax_holiday_active
 from common.database import (
     add_to_abu_fund,
     add_user_global_balance,
@@ -79,6 +80,17 @@ class _MarketTxAbort(Exception):
     def __init__(self, result: Any):
         super().__init__("market tx aborted")
         self.result = result
+
+
+def _calc_market_fee(price: float) -> Tuple[float, float, bool]:
+    """Returns (fee, payout, is_holiday) for a P2P market sale price."""
+    if is_tax_holiday_active():
+        return 0.0, round(price, 2), True
+    raw_fee = price * 0.05
+    fee = max(1.0, round(raw_fee, 2)) if price >= 1.0 else round(raw_fee, 2)
+    if fee > price:
+        fee = price
+    return fee, round(price - fee, 2), False
 
 
 def _is_ascii_digits(val: str) -> bool:
@@ -1086,11 +1098,7 @@ async def buy_market_listing(
                     f"Недостаточно шекелей в кошельке (баланс: {cur_bal:,.2f} ₪, требуется: {price:,.2f} ₪). Пополни баланс или заработай на /work!"
                 ))
 
-            raw_fee = price * 0.05
-            fee = max(1.0, round(raw_fee, 2)) if price >= 1.0 else round(raw_fee, 2)
-            if fee > price:
-                fee = price
-            payout = round(price - fee, 2)
+            fee, payout, is_holiday = _calc_market_fee(price)
 
             await add_user_global_balance(db, seller_id, seller_board_id or "b", payout)
             if fee > 0:
@@ -1101,7 +1109,8 @@ async def buy_market_listing(
             await _save_user_active_items(db, buyer_id, b_id, buyer_items)
 
             await record_user_transaction(db, buyer_id, -price, "shop", f"Покупка на Базаре: {item_name} (лот #{lot_id})")
-            await record_user_transaction(db, seller_id, payout, "market", f"Продажа на Базаре: {item_name} (лот #{lot_id}, -5% налог Абу)")
+            seller_tx_note = "0% налоговые каникулы" if is_holiday else "-5% налог Абу"
+            await record_user_transaction(db, seller_id, payout, "market", f"Продажа на Базаре: {item_name} (лот #{lot_id}, {seller_tx_note})")
 
             item_dict = {
                 "lot_id": lot_id,
@@ -1452,11 +1461,16 @@ async def notify_seller_lot_sold(
         return False
 
     safe_item_name = html.escape(str(item_name))
+    fee_line = (
+        f"🎄 <b>Налог Абу (0%):</b> <code>0.00 ₪</code> (налоговые каникулы!)\n"
+        if fee <= 0 and is_tax_holiday_active()
+        else f"💸 <b>Налог Абу (5%):</b> <code>-{fee:,.2f} ₪</code>\n"
+    )
     msg_text = (
         f"🛒 <b>ТВОЙ ЛОТ ПРОДАН НА БАЗАРЕ!</b>\n\n"
         f"📦 <b>Товар:</b> <b>{safe_item_name}</b>\n"
         f"💰 <b>Цена продажи:</b> <code>{price:,.2f} ₪</code>\n"
-        f"💸 <b>Налог Абу (5%):</b> <code>-{fee:,.2f} ₪</code>\n"
+        f"{fee_line}"
         f"💵 <b>Зачислено на баланс:</b> <code>+{payout:,.2f} ₪</code>\n\n"
         f"<i>Шекели уже упали в твой кошелек! Можешь потратить их в /shop или положить в /bank.</i>"
     )
@@ -1742,12 +1756,17 @@ async def cmd_market(message: types.Message, board_id: str | None = None, stream
         await _render_market_view(message, text, kb, category="market")
         return
 
+    tax_line = (
+        "🎄 <b>Налог Абу:</b> 0% (налоговые каникулы!)\n\n"
+        if is_tax_holiday_active()
+        else "💸 <b>Налог Абу:</b> 5% с продавца при успешной сделке\n\n"
+    )
     text = (
         "🛒 <b>P2P БАРАХОЛКА / ЧЁРНЫЙ РЫНОК ДВАЧА</b>\n\n"
         "Здесь аноны продают и покупают редкое оружие, шмот, кейсы и аптеку без посредников.\n\n"
         f"💰 <b>Твой кошелек:</b> <code>{wallet_balance:,.2f} ₪</code>\n"
         "🛡️ <b>Безопасность:</b> Эскроу-депонирование (предмет блокируется до покупки)\n"
-        "💸 <b>Налог Абу:</b> 5% с продавца при успешной сделке\n\n"
+        f"{tax_line}"
         "<i>Выбери категорию товаров ниже или выстави свой лот командой /sell:</i>"
     )
     kb = build_market_main_menu_kb()
@@ -1828,15 +1847,19 @@ async def cmd_sell(message: types.Message, board_id: str | None = None, stream: 
             await message.answer(f"❌ Ошибка выставления: {err_msg}", parse_mode="HTML")
             return
 
-        fee_est = max(1.0, round(price * 0.05, 2)) if price >= 1.0 else round(price * 0.05, 2)
-        payout_est = round(price - fee_est, 2)
+        fee_est, payout_est, is_holiday = _calc_market_fee(price)
+        fee_line = (
+            f"🎄 <b>Комиссия Базара (0%):</b> <code>0.00 ₪</code> (налоговые каникулы!)\n"
+            if is_holiday
+            else f"💸 <b>Комиссия Базара (5%):</b> <code>-{fee_est:,.2f} ₪</code>\n"
+        )
 
         safe_name = html.escape(item_name)
         resp = (
             f"🏷 <b>ЛОТ #{listing['id']} УСПЕШНО ВЫСТАВЛЕН НА БАЗАР!</b>\n\n"
             f"📦 <b>Предмет:</b> {safe_name}\n"
             f"💰 <b>Цена продажи:</b> <code>{price:,.2f} ₪</code>\n"
-            f"💸 <b>Комиссия Базара (5%):</b> <code>-{fee_est:,.2f} ₪</code>\n"
+            f"{fee_line}"
             f"💵 <b>Ты получишь при покупке:</b> <code>+{payout_est:,.2f} ₪</code>\n\n"
             f"<i>Предмет перемещен на эскроу-склад Базара. Ты можешь снять его в /market в разделе «Мои лоты».</i>"
         )
@@ -1909,12 +1932,17 @@ async def cb_market_main_hub(callback: types.CallbackQuery, board_id: str | None
         db = await get_pool()
         wallet_balance = await get_user_global_balance(db, user_id)
 
+        tax_line = (
+            "🎄 <b>Налог Абу:</b> 0% (налоговые каникулы!)\n\n"
+            if is_tax_holiday_active()
+            else "💸 <b>Налог Абу:</b> 5% с продавца при успешной сделке\n\n"
+        )
         text = (
             "🛒 <b>P2P БАРАХОЛКА / ЧЁРНЫЙ РЫНОК ДВАЧА</b>\n\n"
             "Здесь аноны продают и покупают редкое оружие, шмот, кейсы и аптеку без посредников.\n\n"
             f"💰 <b>Твой кошелек:</b> <code>{wallet_balance:,.2f} ₪</code>\n"
             "🛡️ <b>Безопасность:</b> Эскроу-депонирование (предмет блокируется до покупки)\n"
-            "💸 <b>Налог Абу:</b> 5% с продавца при успешной сделке\n\n"
+            f"{tax_line}"
             "<i>Выбери категорию товаров ниже или выстави свой лот командой /sell:</i>"
         )
         kb = build_market_main_menu_kb()
@@ -2017,15 +2045,19 @@ async def cb_market_lot(callback: types.CallbackQuery, board_id: str | None = No
         if desc_text:
             desc_text = f"\n{desc_text}\n"
 
-        fee_est = max(1.0, round(price * 0.05, 2)) if price >= 1.0 else round(price * 0.05, 2)
-        payout_est = round(price - fee_est, 2)
+        fee_est, payout_est, is_holiday = _calc_market_fee(price)
+        fee_line = (
+            f"🎄 <b>Комиссия рынка (0%):</b> <code>0.00 ₪</code> <i>(налоговые каникулы, продавец получит {payout_est:,.2f} ₪)</i>\n"
+            if is_holiday
+            else f"🏛 <b>Комиссия рынка (5%):</b> <code>{fee_est:,.2f} ₪</code> <i>(продавец получит {payout_est:,.2f} ₪)</i>\n"
+        )
 
         safe_lot_name = html.escape(lot['item_name'])
         text = (
             f"🏷 <b>ЛОТ #{lot['id']}: {safe_lot_name}</b>\n\n"
             f"📁 <b>Категория:</b> {MARKET_CATEGORIES.get(lot['item_type'], lot['item_type'])}\n"
             f"💰 <b>Цена лота:</b> <code>{price_str}</code>\n"
-            f"🏛 <b>Комиссия рынка (5%):</b> <code>{fee_est:,.2f} ₪</code> <i>(продавец получит {payout_est:,.2f} ₪)</i>\n"
+            f"{fee_line}"
             f"{desc_text}\n"
             f"🛡 <i>Товар депонирован на эскроу-складе и передается покупателю моментально.</i>"
         )
@@ -2096,11 +2128,16 @@ async def cb_market_buy(callback: types.CallbackQuery, board_id: str | None = No
 
         price_str = f"{int(price):,} ₪" if price.is_integer() else f"{price:,.2f} ₪"
         safe_item_name = html.escape(item_name)
+        fee_line = (
+            f"🎄 <b>Комиссия Абу (0%):</b> <code>0.00 ₪</code> (налоговые каникулы!)\n\n"
+            if fee <= 0 and is_tax_holiday_active()
+            else f"🏛 <b>Комиссия Абу (5%):</b> <code>{fee:,.2f} ₪</code>\n\n"
+        )
         text = (
             f"🎉 <b>ПОКУПКА УСПЕШНО СОВЕРШЕНА!</b>\n\n"
             f"📦 <b>Куплен предмет:</b> <b>{safe_item_name}</b>\n"
             f"💸 <b>Списано с кошелька:</b> <code>{price_str}</code>\n"
-            f"🏛 <b>Комиссия Абу (5%):</b> <code>{fee:,.2f} ₪</code>\n\n"
+            f"{fee_line}"
             f"<i>Предмет зачислен в твой инвентарь и готов к использованию!</i>"
         )
         kb = InlineKeyboardMarkup(inline_keyboard=[
@@ -2166,11 +2203,16 @@ async def cmd_buy_market(message: types.Message, board_id: str | None = None, st
 
     price_str = f"{int(price):,} ₪" if price.is_integer() else f"{price:,.2f} ₪"
     safe_name = html.escape(item_name)
+    fee_line = (
+        f"🎄 <b>Комиссия Абу (0%):</b> <code>0.00 ₪</code> (налоговые каникулы!)\n\n"
+        if fee <= 0 and is_tax_holiday_active()
+        else f"🏛 <b>Комиссия Абу (5%):</b> <code>{fee:,.2f} ₪</code>\n\n"
+    )
     text = (
         f"🎉 <b>ПОКУПКА УСПЕШНО СОВЕРШЕНА!</b>\n\n"
         f"📦 <b>Куплен предмет:</b> <b>{safe_name}</b> (лот #{lot_id})\n"
         f"💸 <b>Списано с кошелька:</b> <code>{price_str}</code>\n"
-        f"🏛 <b>Комиссия Абу (5%):</b> <code>{fee:,.2f} ₪</code>\n\n"
+        f"{fee_line}"
         f"<i>Предмет зачислен в твой инвентарь и готов к использованию!</i>"
     )
     kb = InlineKeyboardMarkup(inline_keyboard=[
@@ -2413,11 +2455,16 @@ async def cb_market_sell_item(callback: types.CallbackQuery, board_id: str | Non
         detected_type, item_name, _ = classify_item(item_id)
         safe_name = html.escape(item_name)
 
+        tax_note = (
+            "<i>🎄 Налоговые каникулы: комиссия 0% — вся сумма уйдёт продавцу!</i>"
+            if is_tax_holiday_active()
+            else "<i>Налог Абу 5% будет удержан с продавца при покупке.</i>"
+        )
         text = (
             f"🏷 <b>ВЫСТАВЛЕНИЕ НА ПРОДАЖУ: {safe_name}</b>\n\n"
             f"Выбери готовую цену из кнопок ниже или отправь в чат точную сумму:\n"
             f"<code>/sell {item_id} [цена]</code>\n\n"
-            f"<i>Налог Абу 5% будет удержан с продавца при покупке.</i>"
+            f"{tax_note}"
         )
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [
@@ -2487,15 +2534,15 @@ async def cb_market_do_sell(callback: types.CallbackQuery, board_id: str | None 
             return
 
         item_name = listing["item_name"]
-        fee_est = max(1.0, round(price * 0.05, 2)) if price >= 1.0 else round(price * 0.05, 2)
-        payout_est = round(price - fee_est, 2)
+        fee_est, payout_est, is_holiday = _calc_market_fee(price)
         safe_name = html.escape(item_name)
+        fee_note = "0% — налоговые каникулы!" if is_holiday else "за вычетом 5% Абу"
 
         text = (
             f"🏷 <b>ЛОТ #{listing['id']} ВЫСТАВЛЕН НА БАЗАР!</b>\n\n"
             f"📦 <b>Товар:</b> {safe_name}\n"
             f"💰 <b>Цена:</b> <code>{price:,.2f} ₪</code>\n"
-            f"💵 <b>Выплата продавцу:</b> <code>+{payout_est:,.2f} ₪</code> (за вычетом 5% Абу)\n\n"
+            f"💵 <b>Выплата продавцу:</b> <code>+{payout_est:,.2f} ₪</code> ({fee_note})\n\n"
             f"<i>Предмет перемещен на эскроу-склад Базара.</i>"
         )
         kb = InlineKeyboardMarkup(inline_keyboard=[

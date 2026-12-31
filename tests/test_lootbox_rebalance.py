@@ -460,16 +460,15 @@ class TestNonBuyableStatusRewards:
         assert stats["stealth_profile"] is True
 
     def test_grant_title_via_apply_lootbox_reward(self):
-        """apply_lootbox_reward records custom_title and expiration in active_items."""
-        now = int(time.time())
+        """apply_lootbox_reward ignores retired vanity grant_title/custom_title keys."""
         inv = {}
         payload = {"grant_title": "[Золотой Кит]", "title_days": 30}
         res_inv, cash, note = apply_lootbox_reward(inv, payload, base_cash=3000)
 
         assert cash == 3000
-        assert res_inv["custom_title"] == "[Золотой Кит]"
-        assert res_inv["title_expires_at"] >= now + 29 * 86400
-        assert "[Золотой Кит]" in note
+        assert "custom_title" not in res_inv
+        assert "title_expires_at" not in res_inv
+        assert not note or "[Золотой Кит]" not in note
 
 
 # =============================================================================

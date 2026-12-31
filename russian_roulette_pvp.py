@@ -41,6 +41,7 @@ from common.database import (
 from common.anon_identity import get_anon_id
 from common.bot_helpers import safe_callback_answer, check_menu_owner, track_menu_owner
 from common.task_manager import spawn_task
+from common.season_config import is_tax_holiday_active
 
 logger = logging.getLogger("runtime")
 runtime_logger = logger
@@ -618,6 +619,11 @@ def get_adaptive_rr_bet_presets(balance: int, current_bet: int = 100) -> List[in
 
 def format_rr_lobby_message(balance: int, bet: int, target_id: Optional[int] = None) -> str:
     target_str = f"🎯 <b>Цель дуэли:</b> Анон <code>[{get_anon_id(target_id)}]</code>\n" if target_id else "🌐 <b>Тип вызова:</b> Открытый (любой анон в треде)\n"
+    win_rule_line = (
+        f"• 👑 <b>Победитель:</b> забирает весь банк (🎄 0% налог на банки до 50 000 ₪; свыше — 10% сжигаемый рейк).\n\n"
+        if is_tax_holiday_active()
+        else f"• 👑 <b>Победитель:</b> забирает весь банк (минус 5% налог Абу).\n\n"
+    )
     return (
         f"💀 <b>PvP РУССКАЯ РУЛЕТКА (6 КАМОР, 1 ПАТРОН)</b>\n\n"
         f"💳 <b>Твой баланс:</b> <code>{int(balance):,} ₪</code>\n"
@@ -627,7 +633,7 @@ def format_rr_lobby_message(balance: int, bet: int, target_id: Optional[int] = N
         f"• Револьвер: <b>6 камор, ровно 1 боевой патрон</b>.\n"
         f"• Поочередный спуск курка с таймером <b>120 секунд на ход</b>.\n"
         f"• 💥 <b>Проигравший:</b> теряет ставку и получает <b>МУТ НА 30 МИНУТ</b>!\n"
-        f"• 👑 <b>Победитель:</b> забирает весь банк (минус 5% налог Абу).\n\n"
+        f"{win_rule_line}"
         f"Выбери ставку кнопками ниже или напиши: <code>/rr 500</code>"
     )
 
@@ -1501,6 +1507,10 @@ async def _finish_rr_game(
             rake = max(5, int(pot * 0.10))
             rake_label = f"🔥 <b>Сжигаемый рейк (10%):</b> <code>{rake:,} ₪</code> навсегда выведены из экономики!"
             rake_short = f"сожжено {rake:,} ₪ (10% антиинфляционный рейк)"
+        elif is_tax_holiday_active():
+            rake = 0
+            rake_label = "🎄 <b>Налоговые каникулы (0%):</b> <code>0 ₪</code> — весь банк победителю!"
+            rake_short = "0% (налоговые каникулы)"
         else:
             rake = max(5, int(pot * RR_RAKE_PERCENT))
             rake_label = f"🐒 <b>Налог Абу (5%):</b> <code>{rake:,} ₪</code>"
@@ -1529,7 +1539,7 @@ async def _finish_rr_game(
         async with db_transaction(db):
             # Payout to winner
             await add_user_global_balance(db, winner_id, board_id, win_payout)
-            if not is_burn_rake:
+            if rake > 0 and not is_burn_rake:
                 await add_to_abu_fund(db, rake, donor_id=winner_id, reason=f"Рейк Русской Рулетки #{game_id}")
             tx_desc = f'Победа в Русской Рулетке #{game_id} против [{lose_anon}]' + (f' (сожжён рейк 10%: -{rake:,} ₪)' if is_burn_rake else '')
             await record_user_transaction(db, winner_id, win_payout, 'rr_pvp', tx_desc)

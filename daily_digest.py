@@ -568,21 +568,26 @@ async def award_daily_digest_winners(
             try:
                 from common.board_lore import record_lore_event
                 from common.anon_identity import get_anon_id
+                from common.database import get_isolated_user_ids
+                digest_uids = [u for u in (stats.based_op_id, stats.sacred_pasta_author_id) if u and u > 0]
+                isolated_uids = await get_isolated_user_ids(digest_uids, db=db) if digest_uids else set()
                 if stats.based_op_id:
+                    is_op_iso = stats.based_op_id in isolated_uids
                     record_lore_event(
                         "b",
                         "digest_crown",
                         f"взял корону лучшего поста в дайджесте {stats.digest_date} ({stats.based_op_reactions} реакций)",
-                        anon_label=f"Анон [{get_anon_id(stats.based_op_id)}]",
-                        user_id=stats.based_op_id if stats.based_op_id > 0 else None,
+                        anon_label="Анон" if is_op_iso else f"Анон [{get_anon_id(stats.based_op_id)}]",
+                        user_id=None if is_op_iso else (stats.based_op_id if stats.based_op_id > 0 else None),
                     )
                 if stats.sacred_pasta_post_num and stats.sacred_pasta_author_id:
+                    is_pasta_iso = stats.sacred_pasta_author_id in isolated_uids
                     record_lore_event(
                         "b",
                         "digest_crown",
                         f"автор Священной Пасты #{stats.sacred_pasta_post_num} в дайджесте {stats.digest_date}",
-                        anon_label=f"Анон [{get_anon_id(stats.sacred_pasta_author_id)}]",
-                        user_id=stats.sacred_pasta_author_id if stats.sacred_pasta_author_id > 0 else None,
+                        anon_label="Анон" if is_pasta_iso else f"Анон [{get_anon_id(stats.sacred_pasta_author_id)}]",
+                        user_id=None if is_pasta_iso else (stats.sacred_pasta_author_id if stats.sacred_pasta_author_id > 0 else None),
                     )
             except Exception:
                 pass
@@ -804,16 +809,24 @@ def format_daily_digest_card(
     stats: DailyReactionStats,
     stream: str = 'ru',
     commentary: Optional[Dict[str, str]] = None,
+    isolated_user_ids: Optional[set[int]] = None,
 ) -> str:
     """
     Генерирует стильную HTML-карточку дайджеста в аутентичном 2ch-стиле.
-    Строго соблюдает анонимность пользователей (get_anon_id).
+    Строго соблюдает анонимность пользователей (get_anon_id) и маскирует is_isolated=1.
     """
     try:
         from common.anon_identity import get_anon_id
     except ImportError:
         def get_anon_id(uid: int, stream: str = 'ru') -> str:
             return f"Анон [{str(uid)[-4:]}]"
+
+    iso_set = set(isolated_user_ids or ())
+
+    def _mask_anon(uid: int) -> str:
+        if uid in iso_set:
+            return "Anon" if stream == 'en' else ("名無し" if stream == 'jp' else "Анон")
+        return get_anon_id(uid, stream=stream)
 
     fallbacks = pick_digest_commentary_fallbacks(stats, recent_outputs=list(_RECENT_DIGEST_VERDICTS))
     verdicts: Dict[str, str] = {}
@@ -829,7 +842,7 @@ def format_daily_digest_card(
 
     # Форматирование номинанта Базированного ОП
     if stats.based_op_id and stats.based_op_reactions > 0:
-        op_anon = get_anon_id(stats.based_op_id, stream=stream)
+        op_anon = _mask_anon(stats.based_op_id)
         op_verdict = html.escape(verdicts["based_op"])
         op_block = (
             f"👑 <b>Базированный ОП суток:</b>\n"
@@ -846,7 +859,7 @@ def format_daily_digest_card(
 
     # Форматирование номинанта Сорта говна суток
     if stats.clown_id and stats.clown_reactions > 0:
-        clown_anon = get_anon_id(stats.clown_id, stream=stream)
+        clown_anon = _mask_anon(stats.clown_id)
         clown_verdict = html.escape(verdicts["clown"])
         clown_block = (
             f"💩 <b>Сорт говна суток (Главный Опущенный):</b>\n"
@@ -864,7 +877,7 @@ def format_daily_digest_card(
 
     # Форматирование номинанта Священной Пасты
     if stats.sacred_pasta_post_num and stats.sacred_pasta_reactions > 0:
-        pasta_anon = get_anon_id(stats.sacred_pasta_author_id or 0, stream=stream)
+        pasta_anon = _mask_anon(stats.sacred_pasta_author_id or 0)
         pasta_verdict = html.escape(verdicts["sacred_pasta"])
         raw_text = stats.sacred_pasta_snippet.strip()
         if len(raw_text) > 180:
@@ -1081,8 +1094,16 @@ async def publish_daily_digest(
         except Exception as ss_err:
             logger.debug("publish_daily_digest failed to read shared_state channel fallback: %s", ss_err)
 
+    isolated_uids: set[int] = set()
+    try:
+        from common.database import get_isolated_user_ids
+        digest_uids = [u for u in (stats.based_op_id, stats.clown_id, stats.sacred_pasta_author_id) if u and u > 0]
+        if digest_uids:
+            isolated_uids = await get_isolated_user_ids(digest_uids)
+    except Exception:
+        isolated_uids = set()
     commentary = await generate_digest_commentary(stats, stream=stream)
-    card_text = format_daily_digest_card(stats, stream=stream, commentary=commentary)
+    card_text = format_daily_digest_card(stats, stream=stream, commentary=commentary, isolated_user_ids=isolated_uids)
     if len(card_text) > 4096:
         plain_card = html.unescape(_HTML_TAG_STRIP_RE.sub("", card_text))
         card_text = plain_card[:4090].rstrip() + "..."

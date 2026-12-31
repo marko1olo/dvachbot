@@ -660,7 +660,7 @@ def format_persona_memory_block(
     active_quotes = [q for q in quotes if not _is_fact_cooling(cooldown_entry, q, ts)]
 
     aff_labels = {
-        "respect": "владелец оберега (уважение)",
+        "respect": "обычный анон (никакого лизоблюдства!)",
         "rival": "вечно быкует на тебя",
         "regular": "старый знакомый по перебранкам",
         "newcomer": "заходил пару раз",

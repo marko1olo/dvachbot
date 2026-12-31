@@ -9,7 +9,7 @@ from aiogram.exceptions import TelegramRetryAfter, TelegramForbiddenError, Teleg
 import aiohttp
 import inspect
 import re
-from datetime import datetime
+from datetime import datetime, UTC
 from common.text_utils import clean_html_tags, RE_YOU_PATTERN
 from common.database import (
     get_post_by_num,
@@ -646,7 +646,11 @@ class MessageBroadcaster:
                 if post_data:
                     self.post_data_copy = post_data.copy()
             reply_to_post_num = self.content.get('reply_to_post')
-            if reply_to_post_num:
+            if reply_to_post_num is not None and reply_to_post_num != "":
+                try:
+                    reply_to_post_num = int(reply_to_post_num)
+                except (TypeError, ValueError):
+                    pass
                 reply_p_data = messages_storage.get(reply_to_post_num, {})
                 self.reply_to_post_author_id = reply_p_data.get('author_id')
                 self.post_num_for_replies = reply_to_post_num
@@ -662,10 +666,22 @@ class MessageBroadcaster:
                             if isinstance(c_data, str):
                                 try: c_data = json.loads(c_data)
                                 except Exception: c_data = {}
+                            if not isinstance(c_data, dict):
+                                c_data = {}
+                            ts_val = db_post.get("timestamp")
+                            if isinstance(ts_val, (int, float)):
+                                try:
+                                    dt_val = datetime.fromtimestamp(max(0.0, min(float(ts_val), 4102444800.0)), tz=UTC)
+                                except Exception:
+                                    dt_val = datetime.now(UTC)
+                            else:
+                                dt_val = ts_val or datetime.now(UTC)
+                            reactions_dict = c_data.get("reactions") if isinstance(c_data.get("reactions"), dict) else {"users": {}}
                             messages_storage[self.post_num_for_replies] = {
                                 "author_id": db_post.get("author_id"),
-                                "timestamp": db_post.get("timestamp"),
-                                "content": c_data or {},
+                                "timestamp": dt_val,
+                                "content": c_data,
+                                "reactions": reactions_dict,
                                 "board_id": db_post.get("board_id"),
                                 "thread_id": db_post.get("thread_id"),
                                 "reply_to_post_num": db_post.get("reply_to_post_num"),
@@ -678,21 +694,42 @@ class MessageBroadcaster:
                 ram_copies = post_to_messages.get(self.post_num_for_replies)
                 if not ram_copies:
                     needs_db_copies = True
-                elif any(uid not in ram_copies for uid in self.recipients):
+                elif any(
+                    uid not in ram_copies
+                    and not (self.reply_info and self.reply_info.get(uid))
+                    for uid in self.recipients
+                ):
                     needs_db_copies = True
 
             if needs_db_copies:
                 db_copies = await get_post_copies(self.post_num_for_replies)
                 if db_copies:
+                    # Group & sort message_ids per recipient so media_group / split-caption
+                    # replies always anchor to the lowest (first) message_id even if SQLite
+                    # returns rows unordered.
+                    grouped_copies: dict[int, list[int]] = {}
                     for rec_id, msg_id in db_copies:
-                        if rec_id not in self.db_replies_map:
-                            self.db_replies_map[rec_id] = msg_id
+                        if rec_id is None or msg_id is None:
+                            continue
+                        try:
+                            mid_int = int(msg_id)
+                        except (TypeError, ValueError):
+                            continue
+                        if mid_int <= 0:
+                            continue
+                        grouped_copies.setdefault(rec_id, []).append(mid_int)
+
+                    for rec_id, mids in grouped_copies.items():
+                        mids_sorted = sorted(set(mids))
+                        self.db_replies_map[rec_id] = mids_sorted[0]
                     async with storage_lock:
                         p_map = post_to_messages.setdefault(self.post_num_for_replies, {})
-                        for rec_id, msg_id in db_copies:
-                            if rec_id not in p_map:
-                                p_map[rec_id] = msg_id
-                            message_to_post[(rec_id, msg_id)] = self.post_num_for_replies
+                        for rec_id, mids in grouped_copies.items():
+                            mids_sorted = sorted(set(mids))
+                            if rec_id not in p_map or not p_map.get(rec_id):
+                                p_map[rec_id] = mids_sorted[0] if len(mids_sorted) == 1 else mids_sorted
+                            for mid_int in mids_sorted:
+                                message_to_post[(rec_id, mid_int)] = self.post_num_for_replies
 
         self.common_formatted_body = await _format_message_body(
             content=self.content_for_common,
@@ -1765,25 +1802,31 @@ class MessageBroadcaster:
             )
 
         full_text = f"{head}\n\n{body}" if (head and body) else (head or body)
+        def _pick_anchor_mid(raw_val):
+            if isinstance(raw_val, (list, tuple)):
+                valid = [int(x) for x in raw_val if x is not None and not isinstance(x, bool) and str(x).isdecimal() and int(x) > 0]
+                return min(valid) if valid else None
+            if isinstance(raw_val, int) and not isinstance(raw_val, bool) and raw_val > 0:
+                return raw_val
+            if isinstance(raw_val, str) and raw_val.isdecimal() and int(raw_val) > 0:
+                return int(raw_val)
+            return None
+
         reply_to_mid = None
         if self.reply_info:
-            raw = self.reply_info.get(uid)
-            if raw: reply_to_mid = raw[0] if isinstance(raw, list) else raw
+            reply_to_mid = _pick_anchor_mid(self.reply_info.get(uid))
 
         if reply_to_mid is None and self.post_num_for_replies:
             async with storage_lock:
                 replies_map = post_to_messages.get(self.post_num_for_replies)
                 if replies_map:
-                    raw = replies_map.get(uid)
-                    if raw: reply_to_mid = raw[0] if isinstance(raw, list) else raw
+                    reply_to_mid = _pick_anchor_mid(replies_map.get(uid))
 
         if reply_to_mid is None and self.post_num_for_replies:
-            raw_db = self.db_replies_map.get(uid)
-            if raw_db:
-                reply_to_mid = raw_db[0] if isinstance(raw_db, list) else raw_db
+            reply_to_mid = _pick_anchor_mid(self.db_replies_map.get(uid))
 
         is_sage = send_content.get('is_sage', False)
-        has_spoiler = u_set['nsfw']
+        has_spoiler = bool(u_set.get('nsfw'))
         max_attempts = 5
 
         def _telegram_parse_error(err_low: str) -> bool:
@@ -2355,6 +2398,7 @@ class MessageBroadcaster:
                 elif len(media_group_build) < 1:
                     return await _send_plain_text_parts(reason, plain_text)
                 res = None
+                plain_mg_reply_mid = reply_to_mid
                 for _ in range(4):
                     if len(media_group_build) < 1:
                         break
@@ -2362,7 +2406,7 @@ class MessageBroadcaster:
                         res = await self.bot_instance.send_media_group(
                             chat_id=uid,
                             media=media_group_build,
-                            reply_to_message_id=reply_to_mid,
+                            reply_to_message_id=plain_mg_reply_mid,
                             disable_notification=is_sage,
                             request_timeout=request_timeout,
                         )
@@ -2381,6 +2425,9 @@ class MessageBroadcaster:
                                 if had_caption and media_group_build and can_fit_caption:
                                     media_group_build[0].caption = plain_text
                                 continue
+                        if "message to be replied not found" in err_mg and plain_mg_reply_mid:
+                            plain_mg_reply_mid = None
+                            continue
                         if any(k in err_mg for k in ("photo_invalid_dimensions", "webpage_media_empty", "webpage_curl_failed", "image_process_failed")):
                             self.media_group_fallback_to_text = True
                             self.media_group_invalid_dimensions = True
@@ -2803,6 +2850,9 @@ class MessageBroadcaster:
                                     break
                                 except TelegramBadRequest as single_mg_err:
                                     err_smg = single_mg_err.message.lower()
+                                    if "message to be replied not found" in err_smg and reply_to_mid:
+                                        reply_to_mid = None
+                                        continue
                                     if any(k in err_smg for k in ("photo_invalid_dimensions", "webpage_media_empty", "webpage_curl_failed", "image_process_failed")):
                                         self.media_group_fallback_to_text = True
                                         self.media_group_invalid_dimensions = True
@@ -2852,6 +2902,9 @@ class MessageBroadcaster:
                                 if "user_is_blocked" in err_single:
                                     self.blocked_users.add(uid)
                                     raise TelegramForbiddenError(method=single_err.method, message=single_err.message)
+                                if "message to be replied not found" in err_single and reply_to_mid:
+                                    reply_to_mid = None
+                                    continue
                                 if single_type == 'photo' and ("too big" in err_single or "file of size" in err_single or "photo_invalid_dimensions" in err_single):
                                     runtime_logger.info(f"ℹ️ [MEDIA_FALLBACK] Single media photo too big ({single_err.message}). Retrying as send_document...")
                                     try:
@@ -2909,6 +2962,9 @@ class MessageBroadcaster:
                             if "user_is_blocked" in err_low:
                                 self.blocked_users.add(uid)
                                 raise TelegramForbiddenError(method=mg_err.method, message=mg_err.message)
+                            if "message to be replied not found" in err_low and reply_to_mid:
+                                reply_to_mid = None
+                                continue
                             if _telegram_parse_error(err_low):
                                 for item in media_group_build:
                                     if getattr(item, 'caption', None):
@@ -3056,6 +3112,20 @@ class MessageBroadcaster:
                                         caption_delivered = True
                             except TelegramBadRequest as ind_err:
                                 ind_low = ind_err.message.lower()
+                                if "message to be replied not found" in ind_low and item_kwargs.get('reply_to_message_id'):
+                                    if not sent_individual_msgs:
+                                        reply_to_mid = None
+                                    item_kwargs['reply_to_message_id'] = None
+                                    try:
+                                        sent_m = await send_fn(**item_kwargs)
+                                        if sent_m:
+                                            sent_individual_msgs.append(sent_m)
+                                            sent_orig_indices.append(orig_slot)
+                                            if cap:
+                                                caption_delivered = True
+                                        continue
+                                    except Exception as ind_retry_err:
+                                        runtime_logger.debug(f"Retry without reply_to failed in sequential fallback: {ind_retry_err}")
                                 if m_type == 'photo' and ("too big" in ind_low or "file of size" in ind_low or "photo_invalid_dimensions" in ind_low):
                                     try:
                                         doc_kwargs = dict(item_kwargs)

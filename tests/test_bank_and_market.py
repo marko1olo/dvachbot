@@ -408,3 +408,84 @@ class TestMarketEngine:
         assert restored["hat_tinfoil_durability"] == 35.0
         assert restored["tinfoil_until"] == restored["hat_tinfoil_expires"]
         assert restored["tinfoil_hat"] == restored["hat_tinfoil_expires"]
+
+    @pytest.mark.asyncio
+    async def test_bank_ignores_sub1_dirty_dust_and_hides_launder_button(self):
+        """dirty_balance < 1.0 does not block 100% deposits or render the launder button."""
+        from bank_engine import build_bank_hub_kb
+
+        db = await create_fresh_test_db()
+        uid = 777555
+        await db.execute(
+            "INSERT INTO Users (user_id, board_id, balance, active_items) VALUES (?, 'b', 500.0, ?)",
+            (uid, json.dumps({"dirty_balance": 0.28})),
+        )
+        await db.commit()
+
+        kb_dust = build_bank_hub_kb(dirty_balance=0.28)
+        callbacks_dust = [b.callback_data for row in kb_dust.inline_keyboard for b in row]
+        assert "launder_hub" not in callbacks_dust
+
+        kb_real = build_bank_hub_kb(dirty_balance=1.0)
+        callbacks_real = [b.callback_data for row in kb_real.inline_keyboard for b in row]
+        assert "launder_hub" in callbacks_real
+
+        ok, dep, err = await create_bank_deposit(db, uid, "b", "sych", 500.0)
+        assert ok is True, f"Sub-1 dirty dust blocked full deposit: {err}"
+        assert dep["principal"] == 500.0
+        await db.close()
+
+    @pytest.mark.asyncio
+    async def test_tax_holiday_bank_and_market(self, monkeypatch):
+        """Tax holiday removes sych fee & market 5% fee while keeping skuf early penalty."""
+        db = await create_fresh_test_db()
+        uid, buyer = 888551, 888552
+        await db.execute(
+            "INSERT INTO Users (user_id, board_id, balance, active_items) VALUES (?, 'b', 2000.0, ?)",
+            (uid, json.dumps({"owned_body_wasserman": True})),
+        )
+        await db.execute(
+            "INSERT INTO Users (user_id, board_id, balance, active_items) VALUES (?, 'b', 2000.0, '{}')",
+            (buyer,),
+        )
+        await db.commit()
+
+        monkeypatch.setenv("TAX_HOLIDAY_FORCE", "1")
+        monkeypatch.delenv("TAX_HOLIDAY_UNTIL", raising=False)
+
+        # Sych withdrawal fee = 0% during tax holiday
+        ok_s, dep_s, _ = await create_bank_deposit(db, uid, "b", "sych", 500.0)
+        assert ok_s is True
+        ok_ws, payout_s, _, _, fee_s, _, _ = await withdraw_bank_deposit(db, dep_s["id"], uid, "b")
+        assert ok_ws is True
+        assert fee_s == 0.0
+        assert payout_s >= 500.0
+
+        # Skuf early penalty is STILL enforced during tax holiday
+        ok_k, dep_k, _ = await create_bank_deposit(db, uid, "b", "skuf", 1000.0)
+        assert ok_k is True
+        ok_wk, payout_k, _, _, fee_k, _, _ = await withdraw_bank_deposit(
+            db, dep_k["id"], uid, "b", force_early=True
+        )
+        assert ok_wk is True
+        assert fee_k == 30.0
+        assert payout_k == 970.0
+
+        # Market P2P fee = 0% during tax holiday
+        ok_l, lot, _ = await create_market_listing(db, uid, "b", "body_wasserman", 1000.0)
+        assert ok_l is True
+        ok_b, _, price, payout_m, fee_m, _, _ = await buy_market_listing(db, lot["id"], buyer, "b")
+        assert ok_b is True
+        assert price == 1000.0
+        assert fee_m == 0.0
+        assert payout_m == 1000.0
+
+        # Turn tax holiday OFF -> normal 5% market fee / 1% sych fee
+        monkeypatch.setenv("TAX_HOLIDAY_FORCE", "0")
+        ok_s2, dep_s2, _ = await create_bank_deposit(db, buyer, "b", "sych", 500.0)
+        assert ok_s2 is True
+        ok_ws2, _, _, _, fee_s2, _, _ = await withdraw_bank_deposit(db, dep_s2["id"], buyer, "b")
+        assert ok_ws2 is True
+        assert fee_s2 >= 5.0
+
+        await db.close()

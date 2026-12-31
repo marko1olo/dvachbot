@@ -182,6 +182,13 @@ async def test_votemute_iron_mute_spawned_strictly_after_commit(isolated_test_db
     target_id = 88001
     post_num = 55001
     tx_events: list[str] = []
+    old_created = time.time() - 30 * 86400
+    for idx in range(votemute_engine.VOTES_REQUIRED):
+        await db.execute(
+            "INSERT OR REPLACE INTO Users (user_id, board_id, status, created_at) VALUES (?, 'b', 'active', ?)",
+            (61000 + idx, old_created),
+        )
+    await db.commit()
 
     orig_tx = votemute_engine.db_transaction
 

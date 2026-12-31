@@ -350,9 +350,9 @@ def roll_trash_lootbox(active_items: Optional[Dict[str, Any]] = None) -> Tuple[s
         if jp_sub < 0.50:
             return (
                 "🟡 ЛЕГЕНДАРНЫЙ [Джекпот Абу]",
-                "💰 Пачка шекелей (+350 ₪) + Титул [Король Помойки]!",
-                "Из мусорного пакета выпала пачка шекелей и корона повелителя помоек!",
-                {"grant_title": "[Король Помойки]", "title_days": 1},
+                "💰 Пачка шекелей (+350 ₪)!",
+                "Из мусорного пакета выпала жирная заначка — без тупых коронок и титулов, чисто бабки!",
+                {},
                 350
             )
         elif jp_sub < 0.85:
@@ -414,10 +414,10 @@ def roll_trash_lootbox(active_items: Optional[Dict[str, Any]] = None) -> Tuple[s
             )
         else:
             return (
-                "🟣 ЭПИЧЕСКИЙ [Редкий статус]",
-                "🏷️ Титул «Сборщик Стеклотары» (на 24 часа)",
-                "Почетное звание санитара тредов и собирателя бутылок!",
-                {"grant_title": "[Сборщик Стеклотары]", "title_days": 1},
+                "🟣 ЭПИЧЕСКИЙ [Боевой подгон]",
+                "💊 Пачка Аминазина (анти-шиза)",
+                "Отбивает говно, понос и последствия ночных тредов — полезнее любых клоунских титулов!",
+                {"pills_gun": True},
                 0
             )
 
@@ -496,8 +496,6 @@ def roll_gold_safe(active_items: Optional[Dict[str, Any]] = None) -> Tuple[str, 
                 "is_permanent": True,
                 "dur_hours": 0,
                 "slot": slot,
-                "grant_title": "[Шекелевый Барон]",
-                "title_days": 1,
                 "pity_triggered": True,
             }
         else:
@@ -553,12 +551,9 @@ def roll_gold_safe(active_items: Optional[Dict[str, Any]] = None) -> Tuple[str, 
         else:
             return (
                 "🟡 ЛЕГЕНДАРНЫЙ [Супер-джекпот кита]",
-                "💰 КЕШ (+3 000 ₪) + Титул «Золотой Кит»!",
-                "Легендарный куш! Казна Абу опустошена на 3 000 ₪!",
-                {
-                    "grant_title": "[Золотой Кит]",
-                    "title_days": 1
-                },
+                "💰 СУПЕР-КУШ АБУ (+3 000 ₪)!",
+                "Легендарный куш без клоунских регалий — 3 000 ₪ наличкой прямо в карман!",
+                {},
                 3000
             )
 
@@ -576,8 +571,6 @@ def roll_gold_safe(active_items: Optional[Dict[str, Any]] = None) -> Tuple[str, 
                 "is_permanent": True,
                 "dur_hours": 0,
                 "slot": slot,
-                "grant_title": "[Шекелевый Барон]",
-                "title_days": 1
             }
         else:
             title = "🟣 ЭПИЧЕСКИЙ [Элитный шмот 30 дней]"
@@ -640,15 +633,7 @@ def apply_lootbox_reward(
     now = int(time.time())
     max_protection_cap = now + 7 * 86400  # Cap at 7 days maximum
 
-    # 1. Custom Status Titles
-    if "grant_title" in payload:
-        raw_title = payload["grant_title"]
-        title = raw_title if raw_title.startswith("[") else f"[{raw_title}]"
-        days = payload.get("title_days", 30)
-        active_items["custom_title"] = title
-        active_items["title_expires_at"] = now + days * 86400
-        title_msg = f"👑 <b>ПОЛУЧЕН ТИТУЛ:</b> {title} на {days} дней!"
-        recycle_msg = (recycle_msg + "\n" + title_msg) if recycle_msg else title_msg
+    # 1. Legacy custom status titles are removed on anonymous board — do not emit/write custom_title
 
     # 2. Check if payload is an apparel drop
     if "item_id" in payload:
@@ -754,8 +739,36 @@ def apply_lootbox_reward(
             note = f"🛡️ <b>Зеркальный Щит:</b> +{hours_added} часов к длительности защиты!"
             recycle_msg = (recycle_msg + "\n" + note) if recycle_msg else note
 
+        has_extinguisher = ("extinguisher_obep" in payload) or ("extinguisher_obep_charges" in payload)
+        if has_extinguisher:
+            added_charges = max(0, _safe_int(payload.get("extinguisher_obep_charges"), 1 if payload.get("extinguisher_obep") else 0))
+            if added_charges > 0:
+                prev_charges = _safe_int(active_items.get("extinguisher_obep_charges"), 1 if active_items.get("extinguisher_obep") else 0)
+                total_charges = max(0, prev_charges) + added_charges
+                active_items["extinguisher_obep"] = True
+                active_items["extinguisher_obep_charges"] = total_charges
+                note = f"🧯 <b>Огнетушитель ОБЭП:</b> +{added_charges} зар. (всего: {total_charges})"
+                recycle_msg = (recycle_msg + "\n" + note) if recycle_msg else note
+
+        has_passport = ("diplomatic_passport_until" in payload) or ("diplomatic_passport" in payload)
+        if has_passport:
+            raw_dp_until = _safe_ts(payload.get("diplomatic_passport_until"))
+            added_dp = max(72 * 3600, raw_dp_until - now) if raw_dp_until > now else 72 * 3600
+            cur_dp = _safe_ts(active_items.get("diplomatic_passport_until"))
+            base_dp = cur_dp if cur_dp > now else now
+            new_dp = min(base_dp + added_dp, max_protection_cap)
+            active_items["diplomatic_passport"] = True
+            active_items["diplomatic_passport_until"] = new_dp
+            hours_dp = max(1, (new_dp - now) // 3600)
+            note = f"🛡️ <b>Дипломатический Паспорт:</b> активен (~{hours_dp} ч.)"
+            recycle_msg = (recycle_msg + "\n" + note) if recycle_msg else note
+
         for k, v in payload.items():
-            if k in ("tinfoil_hat", "tinfoil_until", "reflect_shield_until", "shield_until", "owned_hat_tinfoil"):
+            if k in (
+                "tinfoil_hat", "tinfoil_until", "reflect_shield_until", "shield_until", "owned_hat_tinfoil",
+                "extinguisher_obep", "extinguisher_obep_charges",
+                "diplomatic_passport", "diplomatic_passport_until",
+            ):
                 continue
             if k == "equipped_head" and v == "hat_tinfoil":
                 continue
@@ -784,9 +797,13 @@ def apply_lootbox_reward(
                     else:
                         active_items[k] = True
             else:
-                if k == "pin_vouchers":
-                    active_items[k] = _safe_int(active_items.get(k), 0) + _safe_int(v, 0)
-                elif k not in ("bundle_type", "grant_title", "title_days"):
+                if k == "cyberchad_hit_vouchers":
+                    added_v = max(0, _safe_int(v, 0))
+                    active_items[k] = _safe_int(active_items.get(k), 0) + added_v
+                    if added_v > 0:
+                        note = f"🎙️ <b>Ваучер «Разъёб от Киберчеда»:</b> +{added_v} шт. (используй /chad_hit реплаем)"
+                        recycle_msg = (recycle_msg + "\n" + note) if recycle_msg else note
+                elif k not in ("bundle_type", "grant_title", "title_days", "pin_vouchers", "vip_pin_voucher"):
                     active_items[k] = v
 
     # Ensure any preexisting bloated protection duration is capped to 7 days

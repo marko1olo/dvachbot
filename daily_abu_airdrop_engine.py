@@ -35,8 +35,11 @@ MSK = timezone(timedelta(hours=3))
 DAILY_MIN_POSTS_QUALIFY = 2          # > 2 постов за 24ч для участия в аирдропе
 DAILY_WINNER_COUNT_MIN = 8           # Минимум победителей (рандомим от 8 до 20)
 DAILY_WINNER_COUNT_MAX = 20          # Максимум победителей
+DAILY_NY_WINNER_COUNT_MAX = 25       # Максимум победителей в НГ (если пул >= 30)
+DAILY_NY_POOL_THRESHOLD = 30         # Мин. размер пула для буста до 25 победителей
 DAILY_PRIZE_MIN = 4_000              # Минимум шекелей на победителя
 DAILY_PRIZE_MAX = 15_000             # Максимум шекелей на победителя
+DAILY_NY_PRIZE_MAX = 20_270          # Максимум шекелей на победителя в НГ-2027
 DAILY_PRIZE_PER_WINNER = 5_000       # Дефолтный приз (если казна ограничена)
 DAILY_INTERVAL_SECONDS = 86400       # Раз в 24ч
 DAILY_FIRST_RUN_DELAY = 900          # 15 минут до первого запуска
@@ -50,10 +53,20 @@ NEWBIE_GRANT_MAX_POSTS = 3           # Грант выдается при posts_
 
 AUTO_AUCTION_DURATION_SEC = 86400.0  # 24 часа
 AUTO_AUCTION_LOTS = [
-    ("board_pin", "Закреп треда в /b/", "Ваучер на 24ч в шапке /b/: твой высер висит наверху без подписей, регалий и прочей клоунады", 15_000.0, 1_500.0),
-    ("board_pin", "Прайм-закреп под срачи в /b/", "24-часовой ваучер на топ /b/ — чтобы наброс мозолил глаза каждому сычу, а не утонул в параше", 25_000.0, 2_500.0),
-    ("board_pin", "Костыль для дохлого треда в /b/", "Ваучер на 24ч закреп в /b/: раз сам не апается — купи внимание у Абу за шекели, чисто анонимно", 35_000.0, 3_500.0),
+    ("cyberchad_hit", "Анонимный разъёб от Киберчеда", "Ваучер на /chad_hit (или /разъеби) реплаем на любой пост: Киберчед врывается с голосовым разносом, а заказчика хуй кто спалит", 20_000.0, 2_000.0),
+    ("diplomatic_passport", "Дипломатический паспорт на 72ч", "Трое суток полного иммунитета от /shoot, /partyvan и /raid_oligarch — сиди и ржи, пока ОБЭП сосёт лапу", 25_000.0, 2_500.0),
+    ("extinguisher_pack", "Ящик огнетушителей ОБЭП (3×)", "Три заряда extinguisher_obep против раскулачивания — туши жопу и налоговый рейд, когда пролетарии придут за заначкой", 18_000.0, 1_800.0),
+    ("lootbox_bundle", "Контрабандный мешок Абу (3× Сейф + 5× Пакет)", "Три Золотых Сейфа и пять Мусорных Пакетов прямо в инвентарь — крути гачу, пока пальцы не сотрёшь, без лишней клоунады", 30_000.0, 3_000.0),
 ]
+
+
+def _is_ny_event_active(now_ts: Optional[float] = None) -> bool:
+    """Lazy check for common.season_config.is_ny_event_active() without circular imports."""
+    try:
+        from common.season_config import is_ny_event_active
+        return bool(is_ny_event_active(now_ts))
+    except ImportError:
+        return False
 
 
 async def fetch_daily_activity_summary(db) -> dict:
@@ -280,6 +293,34 @@ DAILY_BOARD_TEMPLATES = [
             "Из <b>{pool_size}</b> ежедневных сычей копейка упала <b>{winner_count}</b> анонам:\n"
         ),
         "footer": "💡 <i>Ритуальные шекели на счёте. Завтра ещё один круг этого ада и новый розыгрыш.</i>"
+    },
+]
+
+DAILY_NY_BOARD_TEMPLATES = [
+    {
+        "title": "🎄 <b>ПЬЯНЫЙ НОВОГОДНИЙ РАСПИЛ КАЗНЫ АБУ-2027</b> 🍾",
+        "intro": (
+            "С наступающим или уже с ебейшим похмельем, дегенераты!\n"
+            "Дед Мороз Абу заблевал оливье, но не забыл насыпать праздничных шекелей <b>{winner_count}</b> ублюдкам\n"
+            "из <b>{pool_size}</b> живых шитпостеров:"
+        ),
+        "footer": "🎁 <i>Праздничный буст активен! Заодно проверь подарок: /ny_gift — пока Абу не протрезвел.</i>"
+    },
+    {
+        "title": "🎅 <b>ВЕРТОЛЁТНЫЕ ШЕКЕЛИ ПРЯМО В ТАЗИК С ОЛИВЬЕ</b> 🎆",
+        "intro": (
+            "Налоги в отпуске, салюты рвут барабанные перепонки, а яхта Абу идёт в разнос.\n"
+            "Из <b>{pool_size}</b> отбитых новогодних сычей рандом озолотил <b>{winner_count}</b> счастливчиков:\n"
+        ),
+        "footer": "🥂 <i>Не проеби всё за один вечер — хотя кого мы, блядь, обманываем. Забери /ny_gift!</i>"
+    },
+    {
+        "title": "🍾 <b>БУХОЙ ДЕД АБУ ТРЯСЁТ МЕШОК НАД /b/</b> 🎄",
+        "intro": (
+            "Снегурочка свалила с кассой, олени в запое, а печатный станок шекелей херачит на полную!\n"
+            "Сегодня из <b>{pool_size}</b> выживших анонов под ёлку навалило <b>{winner_count}</b> экземплярам:\n"
+        ),
+        "footer": "❄️ <i>В НГ-неделю лимит приза разогнан до 20 270 ₪! Шитпости больше 2 постов и лови халяву.</i>"
     },
 ]
 
@@ -546,10 +587,40 @@ async def fetch_daily_qualified_users(db) -> list[int]:
     return [int(row[0]) for row in rows if row[0]]
 
 
+async def fetch_isolated_user_ids(db, user_ids: list[int]) -> set[int]:
+    """Returns subset of user_ids with is_isolated=1 on any board row (chunked <=500)."""
+    clean_ids = list({int(uid) for uid in user_ids if uid and int(uid) > 0})
+    if not clean_ids:
+        return set()
+    try:
+        async with db.execute("PRAGMA table_info(Users)") as cur:
+            cols = {row[1] for row in await cur.fetchall()}
+        if "is_isolated" not in cols:
+            return set()
+    except Exception:
+        return set()
+    isolated: set[int] = set()
+    for i in range(0, len(clean_ids), 500):
+        chunk = clean_ids[i:i + 500]
+        ph = ",".join("?" for _ in chunk)
+        try:
+            async with db.execute(
+                f"SELECT user_id FROM Users WHERE user_id IN ({ph}) GROUP BY user_id HAVING MAX(COALESCE(is_isolated, 0)) = 1",
+                tuple(chunk),
+            ) as cur:
+                for row in await cur.fetchall():
+                    if row[0]:
+                        isolated.add(int(row[0]))
+        except Exception:
+            continue
+    return isolated
+
+
 def pick_daily_winners(qualified: list[int], max_count: Optional[int] = None) -> list[int]:
     """
     Выбирает победителей с равными шансами (1 билет на юзера, без учёта числа постов).
-    Количество победителей: рандомно от DAILY_WINNER_COUNT_MIN (8) до DAILY_WINNER_COUNT_MAX (20).
+    Количество победителей: рандомно от DAILY_WINNER_COUNT_MIN (8) до DAILY_WINNER_COUNT_MAX (20),
+    а во время новогоднего ивента (при пуле >= 30) — до DAILY_NY_WINNER_COUNT_MAX (25).
     Если квалифицированных меньше минимума — берём всех доступных.
     """
     if not qualified:
@@ -560,7 +631,12 @@ def pick_daily_winners(qualified: list[int], max_count: Optional[int] = None) ->
     if max_count is not None:
         target_n = max_count
     else:
-        target_n = random.randint(DAILY_WINNER_COUNT_MIN, DAILY_WINNER_COUNT_MAX)
+        win_max = (
+            DAILY_NY_WINNER_COUNT_MAX
+            if (_is_ny_event_active() and len(unique_qualified) >= DAILY_NY_POOL_THRESHOLD)
+            else DAILY_WINNER_COUNT_MAX
+        )
+        target_n = random.randint(DAILY_WINNER_COUNT_MIN, win_max)
     n = min(len(unique_qualified), target_n)
     n = max(n, min(DAILY_WINNER_COUNT_MIN, len(unique_qualified)))
     return random.sample(unique_qualified, n)
@@ -572,6 +648,7 @@ def format_daily_board_announcement(
     payout: int,
     surplus_bonus: int = 0,
     activity_summary: Optional[dict] = None,
+    isolated_ids: Optional[set[int]] = None,
 ) -> str:
     """Формирует публичный анонс аирдропа для тредов /b/ и /thread/."""
     try:
@@ -582,7 +659,9 @@ def format_daily_board_announcement(
         def _hash(uid: int) -> str:
             return f"#{uid % 9999:04d}"
 
-    tmpl = random.choice(DAILY_BOARD_TEMPLATES)
+    iso_set = {int(u) for u in (isolated_ids or set())}
+    templates = DAILY_NY_BOARD_TEMPLATES if _is_ny_event_active() else DAILY_BOARD_TEMPLATES
+    tmpl = random.choice(templates)
     winner_count = len(winners)
     all_qualified_won = pool_size <= winner_count
 
@@ -612,7 +691,8 @@ def format_daily_board_announcement(
     medal = {1: "🥇", 2: "🥈", 3: "🥉"}
     for i, uid in enumerate(winners, 1):
         icon = medal.get(i, "🎖")
-        lines.append(f"{icon} [{_hash(uid)}]: <code>+{payout:,} ₪</code>")
+        label = "Анон" if int(uid) in iso_set else _hash(uid)
+        lines.append(f"{icon} [{label}]: <code>+{payout:,} ₪</code>")
 
     lines.append("\n" + tmpl["footer"])
     lines.append("\n" + _format_activity_footer(activity_summary))
@@ -697,11 +777,15 @@ async def execute_daily_airdrop(db, bots: dict) -> dict:
         return {"status": "skipped", "reason": "no_qualified_users"}
 
     # ── 3. Выбор победителей ─────────────────────────────────────────────────
+    ny_active = _is_ny_event_active(now_ts)
     winners = pick_daily_winners(qualified)
     winner_count = len(winners)
     pool_size = len(qualified)
-    # Рандомим базовый приз каждому победителю: от 4 000 до 15 000 ₪ (с шагом 100 ₪)
-    base_payout_per_winner = random.randint(DAILY_PRIZE_MIN // 100, DAILY_PRIZE_MAX // 100) * 100
+    # Рандомим базовый приз каждому победителю: 4 000..15 000 ₪ (в НГ до 20 270 ₪)
+    prize_max_now = DAILY_NY_PRIZE_MAX if ny_active else DAILY_PRIZE_MAX
+    base_payout_per_winner = random.randint(DAILY_PRIZE_MIN // 100, prize_max_now // 100) * 100
+    if ny_active and base_payout_per_winner > DAILY_PRIZE_MAX:
+        base_payout_per_winner = min(base_payout_per_winner, DAILY_NY_PRIZE_MAX)
     payout_per_winner = base_payout_per_winner
     bonus_per_winner = 0
     total_payout = winner_count * payout_per_winner
@@ -807,12 +891,14 @@ async def execute_daily_airdrop(db, bots: dict) -> dict:
             activity_summary = await fetch_daily_activity_summary(db)
         except Exception as sum_err:
             logger.debug(f"[DailyAirdrop] Activity summary failed: {sum_err}")
+        isolated_ids = await fetch_isolated_user_ids(db, winners)
         announcement_text = format_daily_board_announcement(
             winners=winners,
             pool_size=pool_size,
             payout=payout_per_winner,
             surplus_bonus=actual_surplus_bonus,
             activity_summary=activity_summary,
+            isolated_ids=isolated_ids,
         )
         fname, fid, img_bytes = "", None, None
         media_type = "text"
@@ -821,7 +907,8 @@ async def execute_daily_airdrop(db, bots: dict) -> dict:
             b_bot = (bots.get("b") if bots else None) or (next(iter(bots.values()), None) if isinstance(bots, dict) else None)
             raw_bid = getattr(b_bot, "id", None)
             b_bot_id = raw_bid if isinstance(raw_bid, int) and not isinstance(raw_bid, bool) else None
-            fname, fid, img_bytes = await get_banner_delivery_payload_async(category="airdrop", bot_id=b_bot_id)
+            banner_cat = "newyear" if ny_active else "airdrop"
+            fname, fid, img_bytes = await get_banner_delivery_payload_async(category=banner_cat, bot_id=b_bot_id)
             if fid or img_bytes:
                 media_type = "video" if is_video_banner(fname) else "photo"
         except Exception:

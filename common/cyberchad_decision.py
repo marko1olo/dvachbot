@@ -60,8 +60,6 @@ FALLBACK_GROQ_MODELS: tuple[str, ...] = (
     "qwen/qwen3.8-27b",
     "openai/gpt-oss-120b",
     "openai/gpt-oss-20b",
-    "llama-3.3-70b-versatile",
-    "llama-3.1-8b-instant",
 )
 DEFAULT_AGENTROUTER_MODEL: str = os.getenv("AGENTROUTER_MODEL", "deepseek-v4.1-flash")
 FALLBACK_GEMINI_LAST_RESORT_MODELS: tuple[str, ...] = (

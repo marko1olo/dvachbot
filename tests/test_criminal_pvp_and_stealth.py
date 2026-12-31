@@ -1599,7 +1599,7 @@ class TestCriminalSyndicateSuite(unittest.IsolatedAsyncioTestCase):
             "INSERT INTO Users (user_id, board_id, balance, active_items) VALUES (?, 'b', 5000.0, ?)",
             (officer, json.dumps({"badge_druzhinnik_expires": time.time() + 3600})),
         )
-        # Tiny dirty balance (0.04) -> seized_dirty=0.02, dirty_bonus=0.0, abu_dirty_share=0.02
+        # Tiny dirty balance (0.04) -> sub-1 remainder seized in full (no Zeno's paradox), dirty_bonus=round(0.04*0.15,2)=0.01, abu_dirty_share=0.03
         await self.db.execute(
             "INSERT INTO Users (user_id, board_id, balance, active_items) VALUES (?, 'b', 1000.0, ?)",
             (criminal, json.dumps({
@@ -1612,14 +1612,14 @@ class TestCriminalSyndicateSuite(unittest.IsolatedAsyncioTestCase):
 
         ok_arr, _, meta = await execute_arrest(self.db, officer, criminal, "b")
         self.assertTrue(ok_arr)
-        self.assertEqual(meta["seized_dirty"], 0.02)
-        self.assertEqual(meta["dirty_bonus"], 0.0)
+        self.assertEqual(meta["seized_dirty"], 0.04)
+        self.assertEqual(meta["dirty_bonus"], 0.01)
 
         async with self.db.execute("SELECT value FROM GlobalStats WHERE key='abu_yacht_fund'") as cur:
             row = await cur.fetchone()
         self.assertIsNotNone(row)
-        # 40% of 10000 bounty (4000.0) + 0.02 seized tiny dirty cash
-        self.assertAlmostEqual(float(row[0]), 4000.02, places=2)
+        # 40% of 10000 bounty (4000.0) + 0.03 abu share of seized dirty cash (0.04 - 0.01 bonus)
+        self.assertAlmostEqual(float(row[0]), 4000.03, places=2)
 
         # Now test /lawyer for user muted via apply_regular_mute('mute', reason='Арест дружинниками...')
         await apply_regular_mute(criminal, "b", 1800, reason="Арест дружинниками (2★ розыска)")
@@ -1902,5 +1902,29 @@ async def test_failed_darknet_and_bribe_rollback_term_deposits_and_sync_errors(i
     async with db.execute("SELECT active_items FROM Users WHERE user_id = ? AND board_id = 'a'", (uid,)) as c:
         raw_a_after = json.loads((await c.fetchone())[0])
     assert raw_a_after.get("lockpick") == 1
+
+
+@pytest.mark.asyncio
+async def test_pickpocket_rounds_dirty_cash_to_whole_shekels(isolated_test_db):
+    """pickpocket steals integer shekels so fractional kopeks never enter dirty_balance."""
+    from criminal_syndicate_engine import execute_pickpocket
+
+    db = isolated_test_db
+    thief, victim = 994401, 994402
+    await db.execute(
+        "INSERT INTO Users (user_id, board_id, balance, posts_count, active_items) VALUES (?, 'b', 5000.0, 50, ?)",
+        (thief, json.dumps({"lockpick": 2, "dirty_balance": 0.0})),
+    )
+    await db.execute(
+        "INSERT INTO Users (user_id, board_id, balance, posts_count, active_items) VALUES (?, 'b', 1003.75, 50, '{}')",
+        (victim,),
+    )
+    await db.commit()
+
+    ok, _, meta = await execute_pickpocket(db, thief, victim, "b", roll=0.01, pct=0.073)
+    assert ok is True
+    assert float(meta["stolen"]).is_integer()
+    assert float(meta["dirty_balance"]).is_integer()
+    assert meta["dirty_balance"] == meta["stolen"]
 
 

@@ -925,6 +925,7 @@ def _is_pytest_process() -> bool:
 
 
 _DEAD_ADMIN_ID_TTL_SEC: float = 24 * 3600.0
+_PERMANENT_DEAD_ADMIN_ID_TTL_SEC: float = 7 * 24 * 3600.0
 _deactivated_admin_ids: dict[int, float] = {}
 
 
@@ -941,20 +942,29 @@ def _is_admin_dm_deactivated(admin_id: int, now_ts: float | None = None) -> bool
 
 def _mark_admin_dm_deactivated(admin_id: int, exc: BaseException, context: str = "admin_dm") -> bool:
     err_l = str(exc).lower()
+    is_perm_deactivated = "user is deactivated" in err_l
     if (
         not isinstance(exc, TelegramForbiddenError)
-        and "user is deactivated" not in err_l
+        and not is_perm_deactivated
         and "bot was blocked by the user" not in err_l
     ):
         return False
     now = time.time()
     was_cached = _is_admin_dm_deactivated(admin_id, now_ts=now)
-    _deactivated_admin_ids[admin_id] = now + _DEAD_ADMIN_ID_TTL_SEC
+    ttl_sec = _PERMANENT_DEAD_ADMIN_ID_TTL_SEC if is_perm_deactivated else _DEAD_ADMIN_ID_TTL_SEC
+    _deactivated_admin_ids[admin_id] = now + ttl_sec
     if not was_cached:
-        runtime_logger.warning(
-            "Admin DM target %s unavailable (%s: %s) in %s — suppressing retries for 24h.",
-            admin_id, type(exc).__name__, exc, context,
-        )
+        if is_perm_deactivated:
+            runtime_logger.warning(
+                "Admin DM target %s is permanently deactivated (%s: %s) in %s — suppressing retries for %dd. "
+                "Remove this ID from ADMINS in .env to silence permanently.",
+                admin_id, type(exc).__name__, exc, context, int(ttl_sec // 86400),
+            )
+        else:
+            runtime_logger.warning(
+                "Admin DM target %s unavailable (%s: %s) in %s — suppressing retries for 24h.",
+                admin_id, type(exc).__name__, exc, context,
+            )
     return True
 
 
@@ -1793,6 +1803,117 @@ USER_BOARD_RAM_STORES = (
 
 
 
+_MODERATION_USER_SETTING_KEYS = ('shadow_gif', 'shadow_sticker', 'shadow_media', 'lie_media', 'is_isolated')
+
+
+def _has_moderation_user_settings(entry: Any) -> bool:
+    return isinstance(entry, dict) and any(bool(entry.get(k)) for k in _MODERATION_USER_SETTING_KEYS)
+
+
+def _ensure_user_settings_entry(b_data: dict, user_id: int) -> dict:
+    """Safely initializes a user_settings entry in RAM without clobbering existing flags."""
+    settings_map = b_data.setdefault('user_settings', {})
+    entry = settings_map.get(user_id)
+    if not isinstance(entry, dict):
+        entry = {}
+        settings_map[user_id] = entry
+    entry.setdefault('nsfw', False)
+    if not isinstance(entry.get('hide'), set):
+        entry['hide'] = set(entry.get('hide') or ())
+    entry.setdefault('disable_ai_roasts', False)
+    entry.setdefault('hide_ai_slop', False)
+    entry.setdefault('shadow_gif', False)
+    entry.setdefault('shadow_sticker', False)
+    entry.setdefault('shadow_media', False)
+    entry.setdefault('lie_media', False)
+    entry.setdefault('is_isolated', False)
+    entry.setdefault('isolation_last_toggle', 0.0)
+    return entry
+
+
+async def _lazy_load_user_settings(b_data: dict, user_id: int, board_id: str) -> dict:
+    """Ensures full user_settings entry in RAM, lazy-loading moderation/privacy flags from SQLite."""
+    settings_map = b_data.setdefault('user_settings', {})
+    existing = settings_map.get(user_id)
+    required_keys = ('nsfw', 'shadow_gif', 'shadow_sticker', 'shadow_media', 'lie_media', 'is_isolated')
+    if isinstance(existing, dict) and all(k in existing for k in required_keys):
+        return existing
+    existing_keys = set(existing.keys()) if isinstance(existing, dict) else set()
+    entry = _ensure_user_settings_entry(b_data, user_id)
+    if not user_id or user_id <= 0:
+        return entry
+    try:
+        db = await get_pool()
+        async with db.execute(
+            "SELECT nsfw_spoiler, hidden_words, shadow_ban_gif, shadow_ban_sticker, "
+            "shadow_ban_media, lie_media, disable_ai_roasts, COALESCE(is_isolated, 0), "
+            "COALESCE(isolation_last_toggle, 0.0) "
+            "FROM Users WHERE user_id = ? AND board_id = ? LIMIT 1",
+            (user_id, board_id),
+        ) as cur:
+            row = await cur.fetchone()
+        if row:
+            nsfw, words_json, s_gif, s_sticker, s_media, s_lie, d_ai, is_iso, iso_toggle = row
+            if 'nsfw' not in existing_keys:
+                entry['nsfw'] = bool(nsfw)
+            if 'hide' not in existing_keys:
+                try:
+                    raw_words = json.loads(words_json) if words_json else []
+                    entry['hide'] = {
+                        str(w).strip().lower() for w in raw_words if str(w).strip()
+                    } if isinstance(raw_words, (list, set, tuple)) else set()
+                except Exception:
+                    entry['hide'] = set()
+            if 'shadow_gif' not in existing_keys:
+                entry['shadow_gif'] = bool(s_gif)
+            if 'shadow_sticker' not in existing_keys:
+                entry['shadow_sticker'] = bool(s_sticker)
+            if 'shadow_media' not in existing_keys:
+                entry['shadow_media'] = bool(s_media)
+            if 'lie_media' not in existing_keys:
+                entry['lie_media'] = bool(s_lie)
+            if 'disable_ai_roasts' not in existing_keys:
+                entry['disable_ai_roasts'] = bool(d_ai)
+            if 'hide_ai_slop' not in existing_keys:
+                entry['hide_ai_slop'] = bool(d_ai)
+            if 'is_isolated' not in existing_keys:
+                entry['is_isolated'] = bool(is_iso)
+            if 'isolation_last_toggle' not in existing_keys:
+                entry['isolation_last_toggle'] = float(iso_toggle or 0.0)
+        else:
+            async with db.execute(
+                "SELECT MAX(COALESCE(nsfw_spoiler, 0)), MAX(COALESCE(shadow_ban_gif, 0)), "
+                "MAX(COALESCE(shadow_ban_sticker, 0)), MAX(COALESCE(shadow_ban_media, 0)), "
+                "MAX(COALESCE(lie_media, 0)), MAX(COALESCE(disable_ai_roasts, 0)), "
+                "MAX(COALESCE(is_isolated, 0)), MAX(COALESCE(isolation_last_toggle, 0.0)) "
+                "FROM Users WHERE user_id = ?",
+                (user_id,),
+            ) as cur2:
+                agg = await cur2.fetchone()
+            if agg and any(agg):
+                if 'nsfw' not in existing_keys:
+                    entry['nsfw'] = bool(agg[0])
+                if 'shadow_gif' not in existing_keys:
+                    entry['shadow_gif'] = bool(agg[1])
+                if 'shadow_sticker' not in existing_keys:
+                    entry['shadow_sticker'] = bool(agg[2])
+                if 'shadow_media' not in existing_keys:
+                    entry['shadow_media'] = bool(agg[3])
+                if 'lie_media' not in existing_keys:
+                    entry['lie_media'] = bool(agg[4])
+                if 'disable_ai_roasts' not in existing_keys:
+                    entry['disable_ai_roasts'] = bool(agg[5])
+                if 'hide_ai_slop' not in existing_keys:
+                    entry['hide_ai_slop'] = bool(agg[5])
+                if 'is_isolated' not in existing_keys:
+                    entry['is_isolated'] = bool(agg[6])
+                if 'isolation_last_toggle' not in existing_keys:
+                    entry['isolation_last_toggle'] = float(agg[7] or 0.0)
+    except Exception:
+        pass
+    return entry
+
+
 def _purge_users_from_board_ram_unlocked(b_data: dict, user_ids) -> int:
     """Вычищает per-user записи ушедших юзеров. Вызывать под storage_lock."""
     removed = 0
@@ -1801,6 +1922,8 @@ def _purge_users_from_board_ram_unlocked(b_data: dict, user_ids) -> int:
         if not isinstance(store, dict):
             continue
         for user_id in user_ids:
+            if key == 'user_settings' and _has_moderation_user_settings(store.get(user_id)):
+                continue
             if store.pop(user_id, None) is not None:
                 removed += 1
     return removed
@@ -7919,8 +8042,6 @@ async def execute_shop_purchase(db, user_id: int, board_id: str, item: str) -> t
             async with db_transaction(db):
                 await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
                 await sync_cross_board_combat_state(db, user_id, board_id, active_items)
-                if active_items.get("custom_title") and active_items.get("title_expires_at"):
-                    await db.execute("UPDATE Users SET custom_prefix = ?, prefix_expires_at = ? WHERE user_id = ?", (active_items["custom_title"], active_items["title_expires_at"], user_id))
             await lootbox_engine.record_lootbox_purchase_persistent(db, user_id, item)
             rec_str = f"\n\n{recycle_note}" if recycle_note else ""
             reveal_text = (
@@ -7945,8 +8066,6 @@ async def execute_shop_purchase(db, user_id: int, board_id: str, item: str) -> t
             async with db_transaction(db):
                 await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
                 await sync_cross_board_combat_state(db, user_id, board_id, active_items)
-                if active_items.get("custom_title") and active_items.get("title_expires_at"):
-                    await db.execute("UPDATE Users SET custom_prefix = ?, prefix_expires_at = ? WHERE user_id = ?", (active_items["custom_title"], active_items["title_expires_at"], user_id))
             await lootbox_engine.record_lootbox_purchase_persistent(db, user_id, item)
             rec_str = f"\n\n{recycle_note}" if recycle_note else ""
             reveal_text = (
@@ -8456,13 +8575,35 @@ def is_user_isolated(user_id: int, board_id: str = 'b') -> bool:
     b_data = board_data.get(board_id, {})
     return bool(b_data.get('user_settings', {}).get(user_id, {}).get('is_isolated', False))
 
+async def _is_user_isolated_any(db, user_id: int, board_id: str = 'b') -> bool:
+    """Checks self-isolation in RAM with SQLite fallback across all boards."""
+    if not user_id or user_id <= 0:
+        return False
+    if is_user_isolated(user_id, board_id):
+        return True
+    try:
+        async with db.execute(
+            "SELECT 1 FROM Users WHERE user_id = ? AND is_isolated = 1 LIMIT 1",
+            (user_id,),
+        ) as cur:
+            return bool(await cur.fetchone())
+    except Exception:
+        return False
+
 async def check_isolation_combat_guard(message: types.Message, attacker_id: int, target_id: int | None, board_id: str) -> bool:
     """
     Проверяет режим самоизоляции для инициатора и цели.
     Если инициатор или цель изолированы — отправляет уведомление и возвращает True (блокируя атаку).
     """
+    db_chk = None
+    if not is_user_isolated(attacker_id, board_id) or (target_id and not is_user_isolated(target_id, board_id)):
+        try:
+            db_chk = await get_pool()
+        except Exception:
+            db_chk = None
+
     # 1. Проверяем инициатора (атакующего)
-    if is_user_isolated(attacker_id, board_id):
+    if is_user_isolated(attacker_id, board_id) or (db_chk is not None and await _is_user_isolated_any(db_chk, attacker_id, board_id)):
         await message.answer(
             "🧘 <b>Вы находитесь в режиме самоизоляции!</b>\n\n"
             "Любые агрессивные действия, экономика и взаимодействие с другими анонами заблокированы.\n"
@@ -8472,7 +8613,7 @@ async def check_isolation_combat_guard(message: types.Message, attacker_id: int,
         return True
 
     # 2. Проверяем цель
-    if target_id and is_user_isolated(target_id, board_id):
+    if target_id and (is_user_isolated(target_id, board_id) or (db_chk is not None and await _is_user_isolated_any(db_chk, target_id, board_id))):
         await message.answer(
             "🧘 <b>ДЕЙСТВИЕ НЕВОЗМОЖНО!</b>\n\n"
             "Цель находится в режиме самоизоляции: анон недосягаем для атак, порчи, грабежа и пробива.",
@@ -12074,7 +12215,7 @@ async def cmd_mega(message: types.Message, board_id: str | None = None, stream: 
         db = await get_pool()
         user_id = message.from_user.id if message.from_user else message.chat.id
         active_items = await _get_user_active_items(db, user_id, board_id)
-        if not active_items.get("megaphone_gun"):
+        if not (active_items.get("megaphone_gun") or active_items.get("megaphone")):
             await message.answer("📣 У тебя нет Мегафона! Купи его в /shop.")
             return
 
@@ -12095,15 +12236,16 @@ async def cmd_mega(message: types.Message, board_id: str | None = None, stream: 
         async with db_lock:
             async with db_transaction(db):
                 active_items = await _get_user_active_items(db, user_id, board_id)
-                if not active_items.get("megaphone_gun"):
+                if not (active_items.get("megaphone_gun") or active_items.get("megaphone")):
                     no_gun = True
                 else:
                     active_items["megaphone_gun"] = False
+                    active_items.pop("megaphone", None)
                     await db.execute(
                         "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
                         (json.dumps(active_items), user_id, board_id)
                     )
-                    await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("megaphone_gun",))
+                    await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("megaphone_gun", "megaphone"))
         if no_gun:
             await message.answer("📣 У тебя нет Мегафона! Купи его в /shop.")
             return
@@ -12556,10 +12698,23 @@ async def cmd_daily(message: types.Message, board_id: str | None, stream: str = 
             cash_bonus = reward_info["cash"]
             item_drop = reward_info["item"]
             item_note = ""
+            ny_sync_pills = False
+
+            from common.season_config import is_ny_event_active
+            if is_ny_event_active(now):
+                cash_bonus *= 2
+                item_note += "\n🎄 <b>Новогодний ивент:</b> дневная награда удвоена (<b>x2</b>)!"
+            _msk_daily_dt = datetime.fromtimestamp(now, tz=timezone(timedelta(hours=3)))
+            if _msk_daily_dt.strftime("%Y-%m-%d") == "2027-01-01":
+                cash_bonus += 1000
+                ai["pills_count"] = int(ai.get("pills_count", 0) or 0) + 1
+                ai["pills_gun"] = True
+                ny_sync_pills = True
+                item_note += "\n🥂 <b>1 января (на рассол):</b> <code>+1 000 ₪</code> и <code>+1 💊 Аминазин</code>!"
 
             if item_drop == "mute":
                 ai["mute_gun"] = True
-                item_note = "\n🔇 <b>Бонус стрика:</b> Получен заряженный Мут-Ган (/shoot)!"
+                item_note += "\n🔇 <b>Бонус стрика:</b> Получен заряженный Мут-Ган (/shoot)!"
             elif item_drop == "lootbox":
                 try:
                     import lootbox_engine
@@ -12567,7 +12722,7 @@ async def cmd_daily(message: types.Message, board_id: str | None, stream: str = 
                     ai, loot_cash, recycle_note = lootbox_engine.apply_lootbox_reward(ai, payload, base_cash, case_type="trash")
                     cash_bonus += loot_cash
                     rec_str = f" ({recycle_note})" if recycle_note else ""
-                    item_note = f"\n📦 <b>ДЖЕКПОТ 7 ДНЯ:</b> Распакован лутбокс: <b>{title}</b>{rec_str}!"
+                    item_note += f"\n📦 <b>ДЖЕКПОТ 7 ДНЯ:</b> Распакован лутбокс: <b>{title}</b>{rec_str}!"
                 except Exception:
                     pass
 
@@ -12580,11 +12735,8 @@ async def cmd_daily(message: types.Message, board_id: str | None, stream: str = 
                     "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
                     (json.dumps(ai), user_id, board_id)
                 )
-                if ai.get("custom_title") and ai.get("title_expires_at"):
-                    await db.execute(
-                        "UPDATE Users SET custom_prefix = ?, prefix_expires_at = ? WHERE user_id = ?",
-                        (ai["custom_title"], ai["title_expires_at"], user_id)
-                    )
+                if ny_sync_pills:
+                    await sync_cross_board_combat_state(db, user_id, board_id, ai, keys=("pills_count", "pills_gun"))
 
             new_balance = await get_user_global_balance(db, user_id)
 
@@ -12758,10 +12910,10 @@ async def cmd_pay_shorthand(message: types.Message, board_id: str | None = None,
 async def cmd_pay(message: types.Message, board_id: str | None, stream: str = 'ru', raw_command_text: str | None = None):
     board_id = board_id or "b"
     sender_id = message.from_user.id
-    if is_user_isolated(sender_id, board_id):
+    db = await get_pool()
+    if await _is_user_isolated_any(db, sender_id, board_id):
         await message.answer("🧘 <b>Вы находитесь в режиме самоизоляции.</b> Перевод шекелей недоступен (капитал заморожен).", parse_mode="HTML")
         return
-    db = await get_pool()
     sender_bal = await get_user_global_balance(db, sender_id)
     sender_anon = get_anon_id(sender_id)
 
@@ -12876,7 +13028,7 @@ async def cmd_pay(message: types.Message, board_id: str | None, stream: str = 'r
         )
         return
 
-    if is_user_isolated(target_user_id, board_id):
+    if await _is_user_isolated_any(db, target_user_id, board_id):
         await message.reply(
             "🧘 <b>Перевод невозможен!</b>\n"
             "Получатель находится в режиме самоизоляции и не принимает переводы.",
@@ -14079,7 +14231,7 @@ async def cmd_wallet(message: types.Message, board_id: str | None, stream: str =
     stars = int(active_items.get("wanted_stars", 0) or 0)
     bounty = float(active_items.get("bounty_pool", 0.0) or (stars * 5000.0))
 
-    if dirty_bal > 0:
+    if dirty_bal >= 1.0:
         text += f"\n⚠️ <b>Меченые шекели:</b> <code>{int(dirty_bal):,} ₪</code> (СБ Банка блокирует вклады! Отмой через /launder)"
     if stars > 0:
         text += f"\n🚨 <b>Статус розыска:</b> {'⭐️' * stars} (Награда за голову: <code>{int(bounty):,} ₪</code>! Сбрось через /bribe_cop или жди ареста)"
@@ -14922,7 +15074,7 @@ async def cb_work_do(callback: types.CallbackQuery, board_id: str | None = None)
                     drop_note = "\n🧹 Метла дворника сдана в утиль: +250 ₪ (Билет Дворника продаётся только в /shop)"
                 else:
                     # Specific gun keys, weapons or consumables without double suffixes
-                    key = dropped_item if (dropped_item.endswith("_gun") or dropped_item in ["pepperspray", "partyvan", "schizopill", "megaphone", "shield"]) else f"{dropped_item}_gun"
+                    key = "megaphone_gun" if dropped_item == "megaphone" else (dropped_item if (dropped_item.endswith("_gun") or dropped_item in ["pepperspray", "partyvan", "schizopill", "shield"]) else f"{dropped_item}_gun")
                     items[key] = True
 
                 if not drop_note:
@@ -15183,11 +15335,9 @@ async def cb_work_overtime(callback: types.CallbackQuery, board_id: str | None =
     board_id = board_id or "b"
     user_id = callback.from_user.id
     db = await get_pool()
-    from common.reputation_engine import is_soft_locked, rescue_soft_locked_user, execute_free_rest
+    from common.reputation_engine import is_soft_locked, rescue_soft_locked_user
 
     rescued = False
-    rest_ok = False
-    rest_msg = ""
     async with db_lock:
         items = await _get_user_active_items(db, user_id, board_id)
         balance = await get_user_global_balance(db, user_id)
@@ -15196,22 +15346,15 @@ async def cb_work_overtime(callback: types.CallbackQuery, board_id: str | None =
             if rescued:
                 async with db_transaction(db):
                     await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ?", (json.dumps(updated_items), user_id))
-        if not rescued:
-            rest_ok, rest_msg, _remaining = execute_free_rest(user_id, items, stream="ru")
-            if rest_ok:
-                async with db_transaction(db):
-                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ?", (json.dumps(items), user_id))
 
     if rescued:
         await safe_callback_answer(callback, "Гуманитарная помощь Абу выдана! +40⚡ +40❤️", show_alert=True)
         text, kb = await _build_work_card(user_id, board_id)
         await safe_edit_message(callback.message, text, reply_markup=kb, parse_mode="HTML")
-    elif rest_ok:
-        await safe_callback_answer(callback, f"😴 Ты вздремнул на сверхурочных! {rest_msg}", show_alert=True)
-        text, kb = await _build_work_card(user_id, board_id)
-        await safe_edit_message(callback.message, text, reply_markup=kb, parse_mode="HTML")
-    else:
-        await safe_callback_answer(callback, f"⏳ {rest_msg}", show_alert=True)
+        return
+
+    import economy_extension
+    await economy_extension.cb_work_action(callback, board_id=board_id)
 
 
 @dp.message(Command("rest", "отдых", "спать", "поспать", "сычевать", "сычевание", ignore_case=True, ignore_mention=True))
@@ -15499,7 +15642,7 @@ async def cmd_drop(message: types.Message, board_id: str | None, stream: str = '
             await message.reply(drop_engine.get_max_drop_rejection_message(amount), parse_mode="HTML")
             return
 
-        donor_name = f"Анон [{get_anon_id(user_id)}]"
+        donor_name = "Анон"
         ok, msg, drop_rec = await drop_engine.create_money_drop(
             donor_id=user_id,
             donor_name=donor_name,
@@ -15517,7 +15660,7 @@ async def cmd_drop(message: types.Message, board_id: str | None, stream: str = '
         kb = drop_engine.get_drop_claim_keyboard(drop_rec.drop_id, amount)
         caption = (
             f"💸 <b>ДРОП ШЕКЕЛЕЙ В ТРЕД!</b>\n\n"
-            f"👤 <b>{donor_name}</b> выбросил <b>{amount} ₪</b> прямо в тред!\n"
+            f"👤 <b>{escape_html(donor_name)}</b> выбросил <b>{amount} ₪</b> прямо в тред!\n"
             f"⚡ Кто первый нажмет на кнопку ниже — забирает весь куш себе!\n\n"
             f"⏳ <i>Дроп сгорит и вернется анону через 10 минут, если никто не заберет.</i>"
         )
@@ -15736,7 +15879,7 @@ async def cb_drop_handler(callback: types.CallbackQuery, board_id: str | None):
             await callback.answer("⏳ Этот дроп уже забрал другой анон!", show_alert=True)
             return
         drop_id = data[2] if len(data) > 2 else ""
-        claimer_name = f"Анон [{get_anon_id(user_id)}]"
+        claimer_name = "Анон"
         ok, msg, drop_rec = await drop_engine.claim_money_drop(
             drop_id=drop_id,
             claimer_id=user_id,
@@ -15753,8 +15896,8 @@ async def cb_drop_handler(callback: types.CallbackQuery, board_id: str | None):
         if not ok:
             await callback.answer(msg, show_alert=True)
             # If the drop was claimed, expired, or cancelled, immediately update the clicked message to remove the stale button!
-            safe_donor = escape_html(drop_rec.donor_name or 'Анон') if drop_rec else 'Анон'
-            safe_winner = escape_html(drop_rec.claimed_name or 'Анон') if drop_rec else 'Анон'
+            safe_donor = "Анон"
+            safe_winner = "Анон"
             if drop_rec and drop_rec.status == "claimed":
                 final_text = (
                     f"💸 <b>ДРОП ШЕКЕЛЕЙ ПЕРЕХВАЧЕН!</b>\n\n"
@@ -15845,7 +15988,7 @@ async def cb_drop_handler(callback: types.CallbackQuery, board_id: str | None):
             return
 
         await callback.answer(f"🎉 Ты успел забрать {int(drop_rec.amount)} ₪!", show_alert=True)
-        safe_donor = escape_html(drop_rec.donor_name or 'Анон')
+        safe_donor = "Анон"
         safe_claimer = escape_html(claimer_name or 'Анон')
         new_text = (
             f"💸 <b>ДРОП ШЕКЕЛЕЙ ПЕРЕХВАЧЕН!</b>\n\n"
@@ -15871,7 +16014,7 @@ async def cb_drop_handler(callback: types.CallbackQuery, board_id: str | None):
             try:
                 await callback.bot.send_message(
                     chat_id=drop_rec.donor_id,
-                    text=f"💸 <b>ТВОЙ ДРОП ЗАБРАЛИ!</b>\n\nАнон <b>{claimer_name}</b> только что перехватил твой дроп на <b>{int(drop_rec.amount)} ₪</b>!",
+                    text=f"💸 <b>ТВОЙ ДРОП ЗАБРАЛИ!</b>\n\n<b>{safe_claimer}</b> только что перехватил твой дроп на <b>{int(drop_rec.amount)} ₪</b>!",
                     parse_mode="HTML"
                 )
             except Exception:
@@ -15892,7 +16035,7 @@ async def cb_drop_handler(callback: types.CallbackQuery, board_id: str | None):
             await callback.answer(drop_engine.get_max_drop_rejection_message(amount), show_alert=True)
             return
 
-        donor_name = f"Анон [{get_anon_id(user_id)}]"
+        donor_name = "Анон"
         ok, msg, drop_rec = await drop_engine.create_money_drop(
             donor_id=user_id,
             donor_name=donor_name,
@@ -15911,7 +16054,7 @@ async def cb_drop_handler(callback: types.CallbackQuery, board_id: str | None):
         kb = drop_engine.get_drop_claim_keyboard(drop_rec.drop_id, amount)
         caption = (
             f"💸 <b>ДРОП ШЕКЕЛЕЙ В ТРЕД!</b>\n\n"
-            f"👤 <b>{donor_name}</b> выбросил <b>{amount} ₪</b> прямо в тред!\n"
+            f"👤 <b>{escape_html(donor_name)}</b> выбросил <b>{amount} ₪</b> прямо в тред!\n"
             f"⚡ Кто первый нажмет на кнопку ниже — забирает весь куш себе!\n\n"
             f"⏳ <i>Дроп сгорит и вернется анону через 10 минут, если никто не заберет.</i>"
         )
@@ -16183,8 +16326,6 @@ async def _run_slots_spin(bot, chat_id: int, user_id: int, board_id: str, bet: i
                 await add_user_global_balance(db, user_id, board_id, ach_info["reward_cash"])
                 lootbox_bonus_note += f"\n🏆 <b>ДОСТИЖЕНИЕ:</b> {ach_info['name']} (+{ach_info['reward_cash']} ₪)!"
             await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(user_items), user_id, board_id))
-            if user_items.get("custom_title") and user_items.get("title_expires_at"):
-                await db.execute("UPDATE Users SET custom_prefix = ?, prefix_expires_at = ? WHERE user_id = ?", (user_items["custom_title"], user_items["title_expires_at"], user_id))
             lootbox_bonus_note += f"\n👑 <b>БОНУС СЛОТОВ:</b> Открыт Золотой Сейф: <b>{lb_title}</b>!"
         elif mult >= 15.0:
             tier, lb_title, _, lb_payload, lb_cash = lootbox_engine.roll_trash_lootbox()
@@ -16192,8 +16333,6 @@ async def _run_slots_spin(bot, chat_id: int, user_id: int, board_id: str, bet: i
             user_items, final_cash, recycle_note = lootbox_engine.apply_lootbox_reward(user_items, lb_payload, lb_cash, case_type="trash")
             if final_cash > 0: await add_user_global_balance(db, user_id, board_id, final_cash)
             await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(user_items), user_id, board_id))
-            if user_items.get("custom_title") and user_items.get("title_expires_at"):
-                await db.execute("UPDATE Users SET custom_prefix = ?, prefix_expires_at = ? WHERE user_id = ?", (user_items["custom_title"], user_items["title_expires_at"], user_id))
             lootbox_bonus_note = f"\n📦 <b>БОНУС СЛОТОВ:</b> Открыт Мусорный Лутбокс: <b>{lb_title}</b> (+{final_cash} ₪)!"
 
         if win_amt > 0:
@@ -17500,7 +17639,7 @@ def _generate_passport_text(ctx: PassportContext) -> str:
         equipped.append("🔪 Заточка")
     if ctx.active_items.get("partyvan_gun"):
         equipped.append("🚔 Пативэн")
-    if ctx.active_items.get("megaphone_gun"):
+    if ctx.active_items.get("megaphone_gun") or ctx.active_items.get("megaphone"):
         equipped.append("📣 Мегафон")
     if ctx.active_items.get("laxative_gun"):
         equipped.append("🚽 Слабительное")
@@ -17679,7 +17818,7 @@ async def cmd_passport(message: types.Message, board_id: str | None = None, stre
         stars = int(active_items.get("wanted_stars", 0) or 0)
         bounty = float(active_items.get("bounty_pool", 0.0) or (stars * 5000.0))
 
-        if dirty_bal > 0:
+        if dirty_bal >= 1.0:
             text_report += f"\n⚠️ <b>Меченые шекели:</b> <code>{int(dirty_bal):,} ₪</code> (СБ Банка блокирует вклады! Отмой через /launder)"
         if stars > 0:
             text_report += f"\n🚨 <b>Статус розыска:</b> {'⭐️' * stars} (Награда за голову: <code>{int(bounty):,} ₪</code>! Сбрось через /bribe_cop или жди ареста)"
@@ -17825,7 +17964,7 @@ async def cb_prof_card(callback: types.CallbackQuery, board_id: str | None, stre
         stars = int(active_items.get("wanted_stars", 0) or 0)
         bounty = float(active_items.get("bounty_pool", 0.0) or (stars * 5000.0))
 
-        if dirty_bal > 0:
+        if dirty_bal >= 1.0:
             text_report += f"\n⚠️ <b>Меченые шекели:</b> <code>{int(dirty_bal):,} ₪</code> (СБ Банка блокирует вклады! Отмой через /launder)"
         if stars > 0:
             text_report += f"\n🚨 <b>Статус розыска:</b> {'⭐️' * stars} (Награда за голову: <code>{int(bounty):,} ₪</code>! Сбрось через /bribe_cop или жди ареста)"
@@ -19393,7 +19532,7 @@ async def cmd_toggle_ai_slop(message: types.Message, board_id: str | None, strea
     lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
     b_data = board_data[board_id]
     if user_id not in b_data.get('user_settings', {}):
-        b_data.setdefault('user_settings', {})[user_id] = {'nsfw': False, 'hide': set(), 'disable_ai_roasts': False, 'hide_ai_slop': False}
+        _ensure_user_settings_entry(b_data, user_id)
     current_status = bool(b_data['user_settings'][user_id].get('disable_ai_roasts') or b_data['user_settings'][user_id].get('hide_ai_slop'))
     if len(args) < 2:
         status_str = ("Скрыт 🚫" if current_status else "Включен 👁") if lang == 'ru' else ("Hidden 🚫" if current_status else "Enabled 👁")
@@ -20831,7 +20970,7 @@ async def cmd_start(message: types.Message, state: FSMContext, board_id: str | N
     # 3. Активируем пользователя (создает запись в БД для нового юзера)
     if user_id not in b_data['users']['active']:
         await add_or_activate_user(user_id, board_id)
-        b_data.setdefault('user_settings', {})[user_id] = {'nsfw': False, 'hide': set(), 'disable_ai_roasts': False, 'hide_ai_slop': False}
+        await _lazy_load_user_settings(b_data, user_id, board_id)
         print(f"✅ [{board_id}] Новый пользователь: {user_id}")
         welcome_sent = await send_welcome_sequence(message.bot, user_id, board_id, stream=stream)
         if not welcome_sent:
@@ -20918,7 +21057,7 @@ async def cb_set_stream(callback: types.CallbackQuery, board_id: str | None, str
     is_new = user_id not in b_data['users']['active']
     if is_new:
         b_data['users']['active'].add(user_id)
-        b_data.setdefault('user_settings', {})[user_id] = {'nsfw': False, 'hide': set(), 'disable_ai_roasts': False, 'hide_ai_slop': False}
+        await _lazy_load_user_settings(b_data, user_id, board_id)
         await add_or_activate_user(user_id, board_id) # Ставит status='active'
     lang_names = {'ru': 'Русский 🇷🇺', 'en': 'English 🇺🇸', 'jp': '日本語 🇯🇵'}
     chosen_name = lang_names.get(new_stream, new_stream)
@@ -21306,7 +21445,7 @@ async def cmd_nsfw(message: types.Message, board_id: str | None, stream: str = '
     lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
     b_data = board_data[board_id]
     if user_id not in b_data.get('user_settings', {}):
-        b_data.setdefault('user_settings', {})[user_id] = {'nsfw': False, 'hide': set(), 'disable_ai_roasts': False, 'hide_ai_slop': False}
+        _ensure_user_settings_entry(b_data, user_id)
     current_status = b_data['user_settings'][user_id]['nsfw']
     action = args[1].lower() if len(args) >= 2 else "status"
     if action == "status":
@@ -22246,7 +22385,8 @@ async def cmd_gban(message: types.Message, board_id: str | None, stream: str = '
                 if target_id in b_data_local['users']['active']:
                     b_data_local['users']['active'].discard(target_id)
                 b_data_local['users']['banned'].add(target_id)
-                if 'user_settings' in b_data_local: b_data_local['user_settings'].pop(target_id, None)
+                if 'user_settings' in b_data_local and not _has_moderation_user_settings(b_data_local['user_settings'].get(target_id)):
+                    b_data_local['user_settings'].pop(target_id, None)
                 b_data_local['last_activity'].pop(target_id, None)
                 b_data_local['spam_violations'].pop(target_id, None)
             banned_count += 1
@@ -23363,7 +23503,7 @@ async def cmd_yer(message: types.Message, board_id: str | None, stream: str = 'r
     try: await message.delete()
     except TelegramBadRequest: pass
 
-UNFINISHED_NEW_MODES = {'matrix_mode', 'america_mode', 'holiday_mode', 'oldweb_mode', 'jewish_mode'}
+UNFINISHED_NEW_MODES = {'matrix_mode', 'america_mode', 'oldweb_mode', 'jewish_mode'}
 
 async def _trigger_generic_mode(message: types.Message, board_id: str | None, stream: str, mode_key: str, start_phrases: list, duration_sec: int, prefix_title: str):
     if mode_key in UNFINISHED_NEW_MODES:
@@ -24725,7 +24865,7 @@ async def handle_personal_menu(callback: types.CallbackQuery, board_id: str | No
     b_data = board_data[board_id]
     lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
     if user_id not in b_data.get('user_settings', {}):
-         b_data.setdefault('user_settings', {})[user_id] = {'nsfw': False, 'hide': set(), 'disable_ai_roasts': False, 'hide_ai_slop': False}
+        _ensure_user_settings_entry(b_data, user_id)
     settings = b_data['user_settings'][user_id]
     if action == "nsfw_toggle":
         new_status = not settings['nsfw']
@@ -25070,32 +25210,57 @@ async def cb_create_thread_confirm(callback: types.CallbackQuery, state: FSMCont
 
     await _process_op_post_and_enter(callback, user_id, board_id, op_post_text, title, thread_id, lang, stream, thread_info)
 
+async def _resolve_admin_toggle_target(message: types.Message) -> int | None:
+    """Resolves moderation toggle target by reply, numeric Telegram ID, or Anon-ID tag."""
+    if message.reply_to_message:
+        return await get_author_id_by_reply(message)
+    parts = (message.text or message.caption or "").split()
+    if len(parts) <= 1:
+        return None
+    raw = parts[1].strip()
+    if raw.lstrip("-").isascii() and raw.lstrip("-").isdigit():
+        try:
+            return int(raw)
+        except ValueError:
+            return None
+    try:
+        db = await get_pool()
+        return await _resolve_target_user_id(db, raw)
+    except Exception:
+        return None
+
+
+def _sync_user_setting_all_boards(target_id: int, field: str, value: Any) -> None:
+    """Propagates a moderation/privacy setting across all boards currently loaded in RAM."""
+    for b_key, b_local in board_data.items():
+        if not isinstance(b_local, dict):
+            continue
+        entry = _ensure_user_settings_entry(b_local, target_id)
+        entry[field] = value
+
+
 @dp.message(Command("togglegif"))
 async def cmd_toggle_gif(message: types.Message, board_id: str | None, stream: str = 'ru'):
 
     if not board_id or not is_admin(message.from_user.id, board_id): return
-    target_id = None
-    if message.reply_to_message:
-        target_id = await get_author_id_by_reply(message)
-    elif len((message.text or message.caption or "").split()) > 1:
-        try: target_id = int((message.text or message.caption or "").split()[1])
-        except Exception: pass
+    target_id = await _resolve_admin_toggle_target(message)
     lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
     if target_id == 0:
         await message.answer("⚠️ Невозможно применить к анонимному пользователю сайта (author_id=0).")
         return
-    if not target_id:
-        await message.answer("Need ID or reply." if lang == 'en' else ("IDまたは返信が必要です。" if lang == 'jp' else "Нужен ID или реплай."))
+    if target_id is None:
+        await message.answer("Need ID, anon tag, or reply." if lang == 'en' else ("IDまたは返信が必要です。" if lang == 'jp' else "Нужен ID, анон-тег или реплай."))
         return
     b_data = board_data[board_id]
-    if target_id not in b_data['user_settings']:
-        b_data['user_settings'][target_id] = {'nsfw': False, 'hide': set(), 'shadow_gif': False, 'shadow_sticker': False}
-    settings = b_data['user_settings'][target_id]
+    settings = await _lazy_load_user_settings(b_data, target_id, board_id)
     new_val = not settings.get('shadow_gif', False)
-    settings['shadow_gif'] = new_val
-    spawn_task(update_user_settings_db(target_id, board_id, shadow_gif=1 if new_val else 0))
+    db_ok = await update_user_settings_db(target_id, board_id, shadow_gif=1 if new_val else 0, global_scope=True)
+    if not db_ok:
+        await message.answer("⚠️ Пользователь не найден в БД или ошибка записи настроек.")
+        return
+    _sync_user_setting_all_boards(target_id, 'shadow_gif', new_val)
     act = "ЗАПРЕТИЛ GIF" if new_val else "РАЗРЕШИЛ GIF"
-    await log_global_event('bot', f"🖼️ GIF_TOGGLE: Админ {message.from_user.id} {act} пользователю {target_id} на /{board_id}/")
+    await log_global_event('bot', f"🖼️ GIF_TOGGLE: Админ {message.from_user.id} {act} пользователю {target_id} (global)")
     if lang == 'en':
         status = "BANNED 🚫 (Shadow)" if new_val else "ALLOWED ✅"
         msg = f"GIFs for {target_id}: {status}"
@@ -25108,32 +25273,28 @@ async def cmd_toggle_gif(message: types.Message, board_id: str | None, stream: s
     await message.answer(msg)
     try: await message.delete()
     except Exception: pass
-@dp.message(Command("togglestickers"))
+@dp.message(Command("togglestickers", "togglesticker"))
 async def cmd_toggle_stickers(message: types.Message, board_id: str | None, stream: str = 'ru'):
 
     if not board_id or not is_admin(message.from_user.id, board_id): return
-    target_id = None
-    if message.reply_to_message:
-        target_id = await get_author_id_by_reply(message)
-    elif len((message.text or message.caption or "").split()) > 1:
-        try: target_id = int((message.text or message.caption or "").split()[1])
-        except Exception: pass
+    target_id = await _resolve_admin_toggle_target(message)
     lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
     if target_id == 0:
         await message.answer("⚠️ Невозможно применить к анонимному пользователю сайта (author_id=0).")
         return
-    if not target_id:
-        await message.answer("Need ID or reply." if lang == 'en' else ("IDまたは返信が必要です。" if lang == 'jp' else "Нужен ID или реплай."))
+    if target_id is None:
+        await message.answer("Need ID, anon tag, or reply." if lang == 'en' else ("IDまたは返信が必要です。" if lang == 'jp' else "Нужен ID, анон-тег или реплай."))
         return
     b_data = board_data[board_id]
-    if target_id not in b_data['user_settings']:
-        b_data['user_settings'][target_id] = {'nsfw': False, 'hide': set(), 'shadow_gif': False, 'shadow_sticker': False}
-    settings = b_data['user_settings'][target_id]
+    settings = await _lazy_load_user_settings(b_data, target_id, board_id)
     new_val = not settings.get('shadow_sticker', False)
-    settings['shadow_sticker'] = new_val
-    spawn_task(update_user_settings_db(target_id, board_id, shadow_sticker=1 if new_val else 0))
+    db_ok = await update_user_settings_db(target_id, board_id, shadow_sticker=1 if new_val else 0, global_scope=True)
+    if not db_ok:
+        await message.answer("⚠️ Пользователь не найден в БД или ошибка записи настроек.")
+        return
+    _sync_user_setting_all_boards(target_id, 'shadow_sticker', new_val)
     act = "ЗАПРЕТИЛ стикеры" if new_val else "РАЗРЕШИЛ стикеры"
-    await log_global_event('bot', f"🃏 STICK_TOGGLE: Админ {message.from_user.id} {act} пользователю {target_id} на /{board_id}/")
+    await log_global_event('bot', f"🃏 STICK_TOGGLE: Админ {message.from_user.id} {act} пользователю {target_id} (global)")
     target_anon = f"[{get_anon_id(target_id)}]"
     if lang == 'en':
         status = "BANNED 🚫 (Shadow)" if new_val else "ALLOWED ✅"
@@ -25151,32 +25312,25 @@ async def cmd_toggle_stickers(message: types.Message, board_id: str | None, stre
 async def cmd_toggle_media(message: types.Message, board_id: str | None, stream: str = 'ru'):
 
     if not board_id or not is_admin(message.from_user.id, board_id): return
-    target_id = None
-    if message.reply_to_message:
-        target_id = await get_author_id_by_reply(message)
-    elif len((message.text or message.caption or "").split()) > 1:
-        try: target_id = int((message.text or message.caption or "").split()[1])
-        except Exception: pass
+    target_id = await _resolve_admin_toggle_target(message)
     lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
     if target_id == 0:
         await message.answer("⚠️ Невозможно применить к анонимному пользователю сайта (author_id=0).")
         return
-    if not target_id:
-        await message.answer("Need ID or reply." if lang == 'en' else ("IDまたは返信が必要です。" if lang == 'jp' else "Нужен ID или реплай."))
+    if target_id is None:
+        await message.answer("Need ID, anon tag, or reply." if lang == 'en' else ("IDまたは返信が必要です。" if lang == 'jp' else "Нужен ID, анон-тег или реплай."))
         return
     b_data = board_data[board_id]
-    if target_id not in b_data.get('user_settings', {}):
-        b_data.setdefault('user_settings', {})[target_id] = {
-            'nsfw': False, 'hide': set(),
-            'shadow_gif': False, 'shadow_sticker': False, 'shadow_media': False
-        }
-    settings = b_data['user_settings'][target_id]
+    settings = await _lazy_load_user_settings(b_data, target_id, board_id)
     new_val = not settings.get('shadow_media', False)
-    settings['shadow_media'] = new_val
-    spawn_task(update_user_settings_db(target_id, board_id, shadow_media=1 if new_val else 0))
+    db_ok = await update_user_settings_db(target_id, board_id, shadow_media=1 if new_val else 0, global_scope=True)
+    if not db_ok:
+        await message.answer("⚠️ Пользователь не найден в БД или ошибка записи настроек.")
+        return
+    _sync_user_setting_all_boards(target_id, 'shadow_media', new_val)
     act = "ЗАПРЕТИЛ все медиа" if new_val else "РАЗРЕШИЛ медиа"
     mode_note = " (Text-only mode)" if new_val else ""
-    await log_global_event('bot', f"🔇 MEDIA_TOGGLE: Админ {message.from_user.id} {act} пользователю {target_id} на /{board_id}/{mode_note}")
+    await log_global_event('bot', f"🔇 MEDIA_TOGGLE: Админ {message.from_user.id} {act} пользователю {target_id} (global){mode_note}")
     target_anon = f"[{get_anon_id(target_id)}]"
     if lang == 'en':
         status = "BANNED 🚫 (Shadow) (Text only mode)" if new_val else "ALLOWED ✅"
@@ -25194,34 +25348,24 @@ async def cmd_toggle_media(message: types.Message, board_id: str | None, stream:
 async def cmd_lie_media(message: types.Message, board_id: str | None, stream: str = 'ru'):
 
     if not board_id or not is_admin(message.from_user.id, board_id): return
-    target_id = None
-    if message.reply_to_message:
-        target_id = await get_author_id_by_reply(message)
-    elif len((message.text or message.caption or "").split()) > 1:
-        try: target_id = int((message.text or message.caption or "").split()[1])
-        except Exception: pass
+    target_id = await _resolve_admin_toggle_target(message)
     lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
     if target_id == 0:
         await message.answer("⚠️ Невозможно применить к анонимному пользователю сайта (author_id=0).")
         return
-    if not target_id:
-        await message.answer("Need ID or reply: /lie &lt;id&gt;" if lang == 'en' else "Need ID or reply: /lie &lt;id&gt;")
+    if target_id is None:
+        await message.answer("Need ID, anon tag, or reply: /lie &lt;id&gt;" if lang == 'en' else "Нужен ID, анон-тег или реплай: /lie &lt;id&gt;")
         return
     b_data = board_data[board_id]
-    if target_id not in b_data.get('user_settings', {}):
-        b_data.setdefault('user_settings', {})[target_id] = {
-            'nsfw': False, 'hide': set(),
-            'shadow_gif': False, 'shadow_sticker': False, 'shadow_media': False,
-            'lie_media': False,
-        }
-    settings = b_data['user_settings'][target_id]
-    settings.setdefault('nsfw', False)
-    settings.setdefault('hide', set())
+    settings = await _lazy_load_user_settings(b_data, target_id, board_id)
     new_val = not settings.get('lie_media', False)
-    settings['lie_media'] = new_val
-    spawn_task(update_user_settings_db(target_id, board_id, lie_media=1 if new_val else 0))
+    db_ok = await update_user_settings_db(target_id, board_id, lie_media=1 if new_val else 0, global_scope=True)
+    if not db_ok:
+        await message.answer("⚠️ Пользователь не найден в БД или ошибка записи настроек.")
+        return
+    _sync_user_setting_all_boards(target_id, 'lie_media', new_val)
     status = "ENABLED" if new_val else "DISABLED"
-    await log_global_event('bot', f"LIE_MEDIA_TOGGLE: admin {message.from_user.id} {status} archive media substitution for {target_id} on /{board_id}/")
+    await log_global_event('bot', f"LIE_MEDIA_TOGGLE: admin {message.from_user.id} {status} archive media substitution for {target_id} (global)")
     target_anon = f"[{get_anon_id(target_id)}]"
     await message.answer(f"Lie media for Anon <code>{target_anon}</code>: {status}", parse_mode="HTML")
     try: await message.delete()
@@ -25444,7 +25588,7 @@ def get_personal_menu_keyboard(board_id: str, user_id: int, stream: str = 'ru') 
     lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
     b_data = board_data[board_id]
     if user_id not in b_data.get('user_settings', {}):
-         b_data.setdefault('user_settings', {})[user_id] = {'nsfw': False, 'hide': set(), 'disable_ai_roasts': False, 'hide_ai_slop': False}
+        _ensure_user_settings_entry(b_data, user_id)
     settings = b_data['user_settings'][user_id]
     nsfw_status = "✅ ON" if settings.get('nsfw') else "❌ OFF"
     ai_hidden = bool(settings.get('disable_ai_roasts') or settings.get('hide_ai_slop'))
@@ -27574,7 +27718,7 @@ async def cmd_hide(message: types.Message, board_id: str | None, stream: str = '
     lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
     b_data = board_data[board_id]
     if user_id not in b_data.get('user_settings', {}):
-        b_data.setdefault('user_settings', {})[user_id] = {'nsfw': False, 'hide': set(), 'disable_ai_roasts': False, 'hide_ai_slop': False}
+        _ensure_user_settings_entry(b_data, user_id)
 
     settings = b_data['user_settings'][user_id]
     raw_hide = settings.get('hide', set())
@@ -29623,7 +29767,7 @@ async def cmd_dopros(message: types.Message, board_id: str | None):
         return
 
     target_id = await get_author_id_by_reply(message)
-    if not target_id and message.reply_to_message.from_user and not message.reply_to_message.from_user.is_bot:
+    if target_id is None and message.reply_to_message.from_user and not message.reply_to_message.from_user.is_bot:
         target_id = message.reply_to_message.from_user.id
 
     if target_id == 0:
@@ -29631,12 +29775,15 @@ async def cmd_dopros(message: types.Message, board_id: str | None):
         from common.bot_helpers import handle_cyberchad_counter_action
         if await handle_cyberchad_counter_action(message, "dossier", user_id, board_id, db):
             return
-    if not target_id:
+    if target_id is None:
         await message.answer("⚠️ Не удалось определить подозреваемого по ответу на сообщение (возможно, это системный пост бота).")
         return
 
     if target_id == user_id:
         await message.answer("🤦‍♂️ Ты не можешь вызвать на допрос самого себя! Сделай Reply на пост подозреваемого.")
+        return
+
+    if await check_isolation_combat_guard(message, user_id, target_id, board_id):
         return
 
     if is_admin(target_id, board_id):
@@ -29663,7 +29810,7 @@ async def cmd_dopros(message: types.Message, board_id: str | None):
         [InlineKeyboardButton(text="👉 Сдать соседа по борде", callback_data=f"dopros_snitch:{dopros_id}")]
     ])
 
-    target_anon = f"Анон [{get_anon_id(target_id)}]"
+    target_anon = "Анон"
     text = (
         f"📋 <b>ПОВЕСТКА НА ДОПРОС В ОТДЕЛ «К» №{protocol_num}</b>\n\n"
         f"Гражданин <b>{target_anon}</b> вызван в кабинет №404 по подозрению в антисоветском шизопостинге, хранении запрещённых мемов и неуважении к товарищу майору!\n\n"
@@ -29795,6 +29942,9 @@ async def cmd_fine(message: types.Message, board_id: str | None):
         await message.answer("❌ Нельзя выписать штраф самому себе, шизоид!")
         return
 
+    if await check_isolation_combat_guard(message, user_id, target_id, board_id):
+        return
+
     active_items = await _get_user_active_items(db, user_id, board_id)
     if active_items.get("badge_druzhinnik_expires", 0) <= now:
         p_druzh = get_current_item_price("badge_druzhinnik")
@@ -29860,7 +30010,7 @@ async def cmd_fine(message: types.Message, board_id: str | None):
     else:
         druzh_reward = 0.0
 
-    target_anon = f"Анон [{get_anon_id(target_id)}]"
+    target_anon = "Анон"
     fine_text = (
         f"🪪 <b>ШТРАФ ОТ НАРОДНОЙ ДРУЖИНЫ!</b>\n\n"
         f"Дружинник выявил нарушение общественного порядка у гражданина <b>{target_anon}</b>!\n"
@@ -31165,6 +31315,17 @@ async def admin_restrictions_board(callback: types.CallbackQuery, board_id: str 
             minutes, _ = divmod(remainder, 60)
             sh_lines.append(f"  • Анон <code>[{get_anon_id(uid)}]</code> (<code>{uid}</code>, {int(hours)}ч {int(minutes)}м)")
         text_parts.append("\n<u>👻 Теневой мут:</u>\n" + "\n".join(sh_lines))
+    u_settings = b_data.get('user_settings', {})
+    for flag_key, section_title in (
+        ('shadow_gif', '🎞 Теневой бан GIF'),
+        ('shadow_sticker', '🃏 Теневой бан стикеров'),
+        ('shadow_media', '🔇 Теневой бан ВСЕХ медиа'),
+        ('lie_media', '🎭 Подмена медиа архивом (/lie)'),
+    ):
+        flagged_uids = sorted(uid for uid, cfg in u_settings.items() if isinstance(cfg, dict) and cfg.get(flag_key))
+        if flagged_uids:
+            fl_lines = [f"  • Анон <code>[{get_anon_id(uid)}]</code> (<code>{uid}</code>)" for uid in flagged_uids]
+            text_parts.append(f"\n<u>{section_title}:</u>\n" + "\n".join(fl_lines))
     final_text = f"На доске {BOARD_CONFIG[board_id]['name']} нет активных ограничений." if len(text_parts) == 1 else "\n".join(text_parts)
     if len(final_text) > 4000:
         final_text = _tg_safe_truncate(final_text, max_utf16=4000)
@@ -31241,6 +31402,7 @@ async def admin_back_to_main(callback: types.CallbackQuery):
     user_settings = b_data.get('user_settings', {})
     gif_ban_count = sum(1 for s in user_settings.values() if s.get('shadow_gif'))
     sticker_ban_count = sum(1 for s in user_settings.values() if s.get('shadow_sticker'))
+    media_ban_count = sum(1 for s in user_settings.values() if s.get('shadow_media'))
     lie_media_count = sum(1 for s in user_settings.values() if s.get('lie_media'))
     header_text = f"Админка доски {BOARD_CONFIG[board_id]['name']}:"
     memo_text = (
@@ -31755,8 +31917,8 @@ async def execute_ban(bot, message, target_id: int, board_id: str, admin_id: int
             b_data.get('spam_tracker', {}), b_data.get('last_user_msgs', {}), b_data.get('message_counter', {}),
             b_data.get('user_state', {}), b_data.get('mutes', {}), b_data.get('shadow_mutes', {})
         ]
-        if 'user_settings' in b_data:
-             b_data['user_settings'].pop(target_id, None)
+        if 'user_settings' in b_data and not _has_moderation_user_settings(b_data['user_settings'].get(target_id)):
+            b_data['user_settings'].pop(target_id, None)
         for cache in caches_to_clean:
             cache.pop(target_id, None)
     await update_user_status(target_id, board_id, 'banned')
@@ -34805,7 +34967,7 @@ async def drop_expiry_loop():
                 for rec in expired:
                     expiry_text = (
                         f"⏳ <b>ДРОП ШЕКЕЛЕЙ ИСТЕК</b>\n\n"
-                        f"👤 Создатель: <b>{rec.donor_name}</b> (Сумма: <b>{int(rec.amount)} ₪</b>)\n"
+                        f"👤 Создатель: <b>{escape_html(rec.donor_name or 'Анон')}</b> (Сумма: <b>{int(rec.amount)} ₪</b>)\n"
                         f"Никто не успел забрать чек за 10 минут. Шекели возвращены на баланс донора."
                     )
                     bot_to_use = (
@@ -34880,9 +35042,106 @@ async def wealth_tax_daily_loop(bots: dict[str, Bot]):
             await asyncio.sleep(sleep_seconds)
 
             # Проснулись ровно в 04:00 MSK!
-            # Проверяем защиту от дубликатов (не списывался ли налог за последние 12 часов)
+            # Проверяем налоговые каникулы (NY 2027) до любых списаний и без сдвига last_wealth_tax_run!
             db = await get_pool()
             now_ts = datetime.now(timezone.utc).timestamp()
+            from common.season_config import is_tax_holiday_active, tax_holiday_remaining_str
+            if is_tax_holiday_active(now_ts):
+                rem_str = tax_holiday_remaining_str(now_ts) or "до окончания праздников"
+                day_key = f"ny_2027_tax_holiday_notice_{now_msk.strftime('%Y-%m-%d')}"
+                already_posted = False
+                async with db_lock:
+                    async with db.execute("SELECT 1 FROM GlobalStats WHERE key = ? LIMIT 1", (day_key,)) as cur:
+                        already_posted = bool(await cur.fetchone())
+                if not already_posted and 'b' in board_data:
+                    recipients = (
+                        board_data['b']['users']['active']
+                        - board_data['b']['users']['banned']
+                    )
+                    if recipients:
+                        holiday_text = (
+                            "🍾 <b>НАЛОГОВЫЕ КАНИКУЛЫ — 0% В ЧЕСТЬ НОВОГО 2027 ГОДА!</b>\n\n"
+                            "Приставы ОБЭП нажрались оливье и спят лицом в тарелке, поэтому Абу "
+                            "сегодня хуй сосёт, а не ваши кровные шекели.\n"
+                            f"⏳ Халява продлится: <b>{rem_str}</b>. "
+                            "Жрите салаты, копите баланс и не забывайте забирать <code>/ny_gift</code>!"
+                        )
+                        content_obj = {
+                            'type': 'text',
+                            'text': holiday_text,
+                            'is_system_message': True,
+                            'archive_allowed': True,
+                        }
+                        pnum = await create_post(board_id='b', author_id=0, content=content_obj, timestamp=now_ts)
+                        if pnum:
+                            header_base = await format_header('b', pnum, is_system=True)
+                            content_obj['header'] = f"### НАЛОГОВЫЕ КАНИКУЛЫ ###\n{header_base}"
+                            await update_post_content(pnum, content_obj)
+                            await enqueue_board_message('b', {
+                                "recipients": recipients,
+                                "content": content_obj,
+                                "post_num": pnum,
+                                "board_id": 'b',
+                            })
+                    async with db_lock:
+                        await db.execute(
+                            "INSERT INTO GlobalStats (key, value) VALUES (?, '1') "
+                            "ON CONFLICT(key) DO UPDATE SET value = '1'",
+                            (day_key,),
+                        )
+                        await db.commit()
+                await asyncio.sleep(3600)
+                continue
+
+            # Если налоговые каникулы закончились (например 7 января 04:00 MSK), даём один финальный разнос и списываем только 1 день.
+            if os.getenv("TAX_HOLIDAY_UNTIL"):
+                closed_posted = False
+                had_holiday_notice = False
+                async with db_lock:
+                    async with db.execute(
+                        "SELECT key FROM GlobalStats WHERE key = 'ny_2027_tax_closed_notice' "
+                        "OR key LIKE 'ny_2027_tax_holiday_notice_%' LIMIT 5"
+                    ) as cur:
+                        gkeys = [r[0] for r in await cur.fetchall()]
+                        closed_posted = 'ny_2027_tax_closed_notice' in gkeys
+                        had_holiday_notice = any(k.startswith('ny_2027_tax_holiday_notice_') for k in gkeys)
+                if had_holiday_notice and not closed_posted and 'b' in board_data:
+                    recipients = (
+                        board_data['b']['users']['active']
+                        - board_data['b']['users']['banned']
+                    )
+                    if recipients:
+                        close_text = (
+                            "🚨 <b>ПРАЗДНИКИ ВСЁ, СУКИ! НАЛОГОВАЯ ПРОТРЕЗВЕЛА!</b>\n\n"
+                            "Оливье доедено, шампанское выссано, каникулы закончились. "
+                            "Абу возвращается с паяльником и включает стандартное суточное раскулачивание "
+                            "(списываем строго за <b>1 день</b>, без долгов за праздники). Прячьте шекели!"
+                        )
+                        content_obj = {
+                            'type': 'text',
+                            'text': close_text,
+                            'is_system_message': True,
+                            'archive_allowed': True,
+                        }
+                        pnum = await create_post(board_id='b', author_id=0, content=content_obj, timestamp=now_ts)
+                        if pnum:
+                            header_base = await format_header('b', pnum, is_system=True)
+                            content_obj['header'] = f"### КОНЕЦ КАНИКУЛ ###\n{header_base}"
+                            await update_post_content(pnum, content_obj)
+                            await enqueue_board_message('b', {
+                                "recipients": recipients,
+                                "content": content_obj,
+                                "post_num": pnum,
+                                "board_id": 'b',
+                            })
+                    async with db_lock:
+                        await db.execute(
+                            "INSERT INTO GlobalStats (key, value) VALUES ('ny_2027_tax_closed_notice', '1') "
+                            "ON CONFLICT(key) DO UPDATE SET value = '1'"
+                        )
+                        await db.commit()
+
+            # Проверяем защиту от дубликатов (не списывался ли налог за последние 12 часов)
             last_run_ts = 0.0
             async with db_lock:
                 async with db.execute(
@@ -35133,6 +35392,8 @@ async def start_background_tasks(bots: dict[str, Bot], healthcheck_site: web.TCP
         "hentai_launch_announcer": lambda: __import__('hentai_announce_helper').run_one_shot_b_sex_launch_announcement(
             bots, process_new_post, _collect_stacked_anime_downloads
         ),
+        "ny_event_scheduler": lambda: __import__('ny_event_engine', fromlist=['ny_event_scheduler_loop']).ny_event_scheduler_loop(bots),
+        "ny_helicopter_money": lambda: __import__('ny_event_engine', fromlist=['ny_helicopter_money_loop']).ny_helicopter_money_loop(bots),
     }
     if ENABLE_REPLY_NOTIFICATIONS:
         tasks_to_run["reply_notifier_task"] = lambda: reply_notifier_task()
@@ -36546,28 +36807,28 @@ async def on_report_apply_actions(callback: types.CallbackQuery, board_id: str |
     # 4. Toggle Media
     if mask & 8:
         if author_id != 0:
-            u_settings = b_data.setdefault('user_settings', {}).setdefault(author_id, {
-                'nsfw': False, 'hide': set(), 'shadow_gif': False, 'shadow_sticker': False, 'shadow_media': False
-            })
+            u_settings = await _lazy_load_user_settings(b_data, author_id, b_id)
             new_val = not u_settings.get('shadow_media', False)
-            u_settings['shadow_media'] = new_val
-            spawn_task(update_user_settings_db(author_id, b_id, shadow_media=1 if new_val else 0))
+            db_ok = await update_user_settings_db(author_id, b_id, shadow_media=1 if new_val else 0, global_scope=True)
+            if db_ok:
+                _sync_user_setting_all_boards(author_id, 'shadow_media', new_val)
             st_text = "ЗАПРЕЩЕНЫ" if new_val else "РАЗРЕШЕНЫ"
-            actions_done.append(f"🔇 Медиа: {st_text}")
-            await log_global_event('bot', f"🔇 MEDIA_TOGGLE: Мод {safe_user_hash(admin_id)} установил media={new_val} для Anon[{get_anon_id(author_id)}] на /{b_id}/")
+            actions_done.append(f"🔇 Медиа: {st_text}" if db_ok else "⚠️ Медиа: ошибка БД")
+            if db_ok:
+                await log_global_event('bot', f"🔇 MEDIA_TOGGLE: Мод {safe_user_hash(admin_id)} установил media={new_val} для Anon[{get_anon_id(author_id)}] (global)")
 
     # 5. Toggle GIF
     if mask & 16:
         if author_id != 0:
-            u_settings = b_data.setdefault('user_settings', {}).setdefault(author_id, {
-                'nsfw': False, 'hide': set(), 'shadow_gif': False, 'shadow_sticker': False, 'shadow_media': False
-            })
+            u_settings = await _lazy_load_user_settings(b_data, author_id, b_id)
             new_val = not u_settings.get('shadow_gif', False)
-            u_settings['shadow_gif'] = new_val
-            spawn_task(update_user_settings_db(author_id, b_id, shadow_gif=1 if new_val else 0))
+            db_ok = await update_user_settings_db(author_id, b_id, shadow_gif=1 if new_val else 0, global_scope=True)
+            if db_ok:
+                _sync_user_setting_all_boards(author_id, 'shadow_gif', new_val)
             st_text = "ЗАПРЕЩЕНЫ" if new_val else "РАЗРЕШЕНЫ"
-            actions_done.append(f"🖼 GIF: {st_text}")
-            await log_global_event('bot', f"🖼 GIF_TOGGLE: Мод {safe_user_hash(admin_id)} установил gif={new_val} для Anon[{get_anon_id(author_id)}] на /{b_id}/")
+            actions_done.append(f"🖼 GIF: {st_text}" if db_ok else "⚠️ GIF: ошибка БД")
+            if db_ok:
+                await log_global_event('bot', f"🖼 GIF_TOGGLE: Мод {safe_user_hash(admin_id)} установил gif={new_val} для Anon[{get_anon_id(author_id)}] (global)")
 
     # 6. Удалить пожалованный пост
     if mask & 32:
@@ -37792,6 +38053,7 @@ from auction_engine import auction_router
 from criminal_syndicate_engine import criminal_router
 from heist_and_loan_engine import heist_loan_router
 from admin_manager import archive_admin_router
+from ny_event_engine import ny_event_router
 from handlers.message_router import message_router
 
 dp.include_router(market_router)
@@ -37800,6 +38062,7 @@ dp.include_router(auction_router)
 dp.include_router(criminal_router)
 dp.include_router(heist_loan_router)
 dp.include_router(archive_admin_router)
+dp.include_router(ny_event_router)
 
 # --- Fallback router: catches unhandled /commands AFTER all functional routers, but BEFORE message_router ---
 from aiogram import Router as _Router

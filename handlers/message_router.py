@@ -282,13 +282,18 @@ async def resolve_reply_from_message(reply_msg: Message, chat_id: int | None = N
                     except Exception:
                         c_data = {}
                 ts_val = parent_post.get('timestamp')
-                dt_val = datetime.fromtimestamp(ts_val, tz=UTC) if isinstance(ts_val, (int, float)) else ts_val
+                try:
+                    ts_clamped = max(0.0, min(4102444800.0, float(ts_val))) if isinstance(ts_val, (int, float)) else None
+                except (TypeError, ValueError):
+                    ts_clamped = None
+                dt_val = datetime.fromtimestamp(ts_clamped, tz=UTC) if ts_clamped is not None else ts_val
                 async with storage_lock:
                     if reply_to_post not in messages_storage:
                         messages_storage[reply_to_post] = {
                             "author_id": parent_post.get("author_id"),
                             "timestamp": dt_val or datetime.now(UTC),
                             "content": c_data or {},
+                            "reactions": (c_data or {}).get("reactions", {"users": {}}) if isinstance(c_data, dict) else {"users": {}},
                             "board_id": parent_post.get("board_id"),
                             "thread_id": parent_post.get("thread_id"),
                             "reply_to_post_num": parent_post.get("reply_to_post_num"),
@@ -1461,16 +1466,23 @@ async def handle_message_reaction(
                 if db_post:
                     content_dict = db_post['content'] if isinstance(db_post['content'], dict) else {}
                     reactions_dict = content_dict.get('reactions', {'users': {}})
+                    raw_ts = db_post.get('timestamp')
+                    try:
+                        ts_clamped = max(0.0, min(4102444800.0, float(raw_ts))) if isinstance(raw_ts, (int, float)) else None
+                    except (TypeError, ValueError):
+                        ts_clamped = None
                     async with storage_lock:
                         messages_storage[post_num] = {
                             'author_id': db_post['author_id'],
-                            'timestamp': datetime.fromtimestamp(db_post['timestamp'], UTC) if isinstance(db_post['timestamp'], (int, float)) else db_post['timestamp'],
+                            'timestamp': datetime.fromtimestamp(ts_clamped, UTC) if ts_clamped is not None else raw_ts,
                             'content': content_dict,
                             'reactions': reactions_dict,
+                            'forwarded_to_best': bool(content_dict.get('forwarded_to_best')),
                             'board_id': db_post['board_id'],
                             'thread_id': db_post.get('thread_id')
                         }
                         message_to_post[(chat_id, message_id)] = post_num
+                        _trim_messages_storage_unlocked(MAX_MESSAGES_IN_MEMORY)
 
         if not post_num:
             return
@@ -1492,7 +1504,7 @@ async def handle_message_reaction(
         if not author_message_id_for_reply and author_id:
             try:
                 db_conn = await get_pool()
-                async with db_conn.execute("SELECT message_id FROM PostCopies WHERE post_num = ? AND recipient_id = ? LIMIT 1", (post_num, author_id)) as c:
+                async with db_conn.execute("SELECT message_id FROM PostCopies WHERE post_num = ? AND recipient_id = ? ORDER BY message_id ASC LIMIT 1", (post_num, author_id)) as c:
                     r = await c.fetchone()
                     if r:
                         author_message_id_for_reply = r[0]
@@ -2577,6 +2589,7 @@ async def _is_user_shadow_muted_early(user_id: int, board_id: str, message: Mess
 
     # 0.5. Check banned users in RAM
     if user_id in b_data.get('users', {}).get('banned', set()):
+        _remember_early_drop_meta(board_id, user_id, "early_drop:banned", "users.banned")
         return True
 
     # 1. RAM check (board_data)
@@ -2587,22 +2600,30 @@ async def _is_user_shadow_muted_early(user_id: int, board_id: str, message: Mess
             if isinstance(exp, datetime):
                 if exp > now_dt:
                     set_in_memory_shadow_mute(user_id, b_key, exp.timestamp())
+                    _remember_early_drop_meta(board_id, user_id, "early_drop:shadow_mute", "board_data.shadow_mutes")
                     return True
                 else:
                     sm_dict.pop(user_id, None)
             elif isinstance(exp, (int, float)):
                 if exp > now_ts:
                     set_in_memory_shadow_mute(user_id, b_key, float(exp))
+                    _remember_early_drop_meta(board_id, user_id, "early_drop:shadow_mute", "board_data.shadow_mutes")
                     return True
                 else:
                     sm_dict.pop(user_id, None)
 
     # 2. Content-specific shadow settings
-    u_settings = b_data.get('user_settings', {}).get(user_id, {})
+    u_settings = await _load_user_settings_from_db_if_missing(b_data, user_id, board_id)
     c_type = str(getattr(message.content_type, 'value', message.content_type)).lower()
-    if (c_type == 'animation' and u_settings.get('shadow_gif')) or \
-       (c_type == 'sticker' and u_settings.get('shadow_sticker')) or \
-       (c_type != 'text' and u_settings.get('shadow_media')):
+    is_gif_msg = (c_type == 'animation') or (c_type == 'document' and _is_gif_document_message(message))
+    if is_gif_msg and u_settings.get('shadow_gif'):
+        _remember_early_drop_meta(board_id, user_id, "early_drop:shadow_gif", "Users.shadow_ban_gif=1")
+        return True
+    if c_type == 'sticker' and u_settings.get('shadow_sticker'):
+        _remember_early_drop_meta(board_id, user_id, "early_drop:shadow_sticker", "Users.shadow_ban_sticker=1")
+        return True
+    if c_type != 'text' and u_settings.get('shadow_media'):
+        _remember_early_drop_meta(board_id, user_id, "early_drop:shadow_media", "Users.shadow_ban_media=1")
         return True
 
     # 3. Fast DB check (cached in aiosqlite pool, and cache into memory on hit)
@@ -2788,7 +2809,7 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
                         db_st = await get_pool()
                         async with db_transaction(db_st):
                             await db_st.execute("UPDATE Users SET shadow_ban_sticker = 1 WHERE user_id = ?", (user_id,))
-                        b_data.setdefault('user_settings', {}).setdefault(user_id, {})['shadow_sticker'] = True
+                        _ensure_user_settings_entry(b_data, user_id)['shadow_sticker'] = True
                         from common.database import apply_shadow_mute, log_global_event
                         st_exp = await apply_shadow_mute(user_id, board_id, duration_seconds=1200.0, reason=f"Эксплойт-стикер Lottie: {guard_reason}", is_exponential=False)
                         spawn_task(log_global_event('bot', f"🚨 EXPLOIT STICKER: Пользователю {user_id} выдан шедоумут 20м + запрет стикеров ({guard_reason})"))
@@ -2975,7 +2996,7 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
         users_map = b_data.setdefault('users', {'active': set(), 'banned': set()})
         if user_id not in users_map.setdefault('active', set()):
             users_map['active'].add(user_id)
-            b_data.setdefault('user_settings', {})[user_id] = {'nsfw': False, 'hide': set(), 'disable_ai_roasts': False, 'hide_ai_slop': False}
+            await _load_user_settings_from_db_if_missing(b_data, user_id, board_id)
             try:
                 await asyncio.wait_for(add_or_activate_user(user_id, board_id), timeout=3.0)
                 logger.info(f"✅ [{board_id}] Добавлен новый пользователь: ID {user_id}")
@@ -3021,17 +3042,23 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
     input_text = cursed_text_override if cursed_text_override else (html_text_content if html_text_content else (message.text or message.caption or ""))
     multi_reply_blocks, limit_hit = _parse_and_split_multi_replies(input_text)
 
+    shadow_reason = ""
     from common.database import is_shadow_muted as check_db_shadow_muted, get_shadow_mute_info
     if is_user_in_memory_shadow_muted(user_id, board_id):
         is_shadow_muted = not is_admin(user_id, board_id)
+        if is_shadow_muted:
+            shadow_reason = "shadow_mute (RAM)"
     else:
         db_sm_info = await get_shadow_mute_info(user_id, board_id)
         db_sm = bool(db_sm_info.get('is_muted'))
         if db_sm:
             exp_ts = db_sm_info.get('expires_at') or (time.time() + float(db_sm_info.get('remaining_seconds') or 1200.0))
             set_in_memory_shadow_mute(user_id, board_id, exp_ts)
+            shadow_reason = str(db_sm_info.get('reason') or "Mutes.shadow")
         ram_sm = bool(user_id in b_data.get('shadow_mutes', {}) and b_data['shadow_mutes'][user_id] > datetime.now(UTC))
         is_shadow_muted = (not is_admin(user_id, board_id) and (ram_sm or db_sm))
+        if is_shadow_muted and not shadow_reason:
+            shadow_reason = "board_data.shadow_mutes"
 
     if multi_reply_blocks:
         try: await message.delete()
@@ -3379,8 +3406,11 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
         if board_id != 'trash':
             spawn_task(check_and_send_contextual_reply(message.bot, user_id, text_for_corpus, board_id, stream=stream))
     if not is_admin(user_id, board_id):
-        user_settings = b_data.get('user_settings', {}).get(user_id, {})
-        if (message.content_type == 'animation' and user_settings.get('shadow_gif')) or \
+        user_settings = await _load_user_settings_from_db_if_missing(b_data, user_id, board_id)
+        is_gif_msg = (message.content_type == 'animation') or (
+            message.content_type == 'document' and _is_gif_document_message(message)
+        )
+        if (is_gif_msg and user_settings.get('shadow_gif')) or \
            (message.content_type == 'sticker' and user_settings.get('shadow_sticker')):
             is_shadow_muted = True
         if user_settings.get('shadow_media') and message.content_type != 'text':
@@ -3580,8 +3610,8 @@ async def check_spam(user_id: int, msg: Message, board_id: str) -> bool:
                 db_st = await get_pool()
                 async with db_transaction(db_st):
                     await db_st.execute("UPDATE Users SET shadow_ban_sticker = 1 WHERE user_id = ?", (user_id,))
-                b_data = board_data.get(board_id, {})
-                b_data.setdefault('user_settings', {}).setdefault(user_id, {})['shadow_sticker'] = True
+                b_data = board_data.setdefault(board_id, {})
+                _ensure_user_settings_entry(b_data, user_id)['shadow_sticker'] = True
             except Exception:
                 pass
             try:
@@ -4096,6 +4126,7 @@ async def handle_media_group_init(message: Message, board_id: str | None, stream
     if not is_admin(user_id, board_id):
         # Shadow mute — silent drop (resilient to DB lock/timeouts)
         if is_user_in_memory_shadow_muted(user_id, board_id):
+            _spawn_media_group_shadow_log(user_id, board_id, message, "media_group:shadow_mute", "shadow_mute (RAM)")
             return
         try:
             from common.database import get_shadow_mute_info as _sm_info_mg
@@ -4103,14 +4134,20 @@ async def handle_media_group_init(message: Message, board_id: str | None, stream
             if _mg_info.get('is_muted'):
                 _mg_exp = _mg_info.get('expires_at') or (time.time() + float(_mg_info.get('remaining_seconds') or 1200.0))
                 set_in_memory_shadow_mute(user_id, board_id, _mg_exp)
+                _spawn_media_group_shadow_log(
+                    user_id, board_id, message, "media_group:shadow_mute", str(_mg_info.get("reason") or "Mutes.shadow")
+                )
                 return
         except Exception:
             b_sm = b_data.get('shadow_mutes', {})
             if user_id in b_sm and b_sm[user_id] > datetime.now(UTC):
+                _spawn_media_group_shadow_log(user_id, board_id, message, "media_group:shadow_mute", "board_data.shadow_mutes")
                 return
         mutes = b_data.get('mutes', {})
-        if user_id in b_data.get('users', {}).get('banned', set()) or \
-           (mutes.get(user_id) and mutes[user_id] > datetime.now(UTC)):
+        if user_id in b_data.get('users', {}).get('banned', set()):
+            _spawn_media_group_shadow_log(user_id, board_id, message, "media_group:banned", "users.banned")
+            return
+        if mutes.get(user_id) and mutes[user_id] > datetime.now(UTC):
             return
     b_data.setdefault('last_activity', {})[user_id] = datetime.now(UTC)
     active_users_set = b_data.setdefault('users', {}).setdefault('active', set())
@@ -4157,6 +4194,9 @@ async def handle_media_group_init(message: Message, board_id: str | None, stream
                     )
                     if is_repost_blocked:
                         logger.warning(f"👻 [MEDIA_GROUP_REPOST_SPAM_SHADOW_BLOCKED] user={user_id} board={board_id}: {toxic_reply}")
+                        _spawn_media_group_shadow_log(
+                            user_id, board_id, message, "media_group:repost_spam", str(toxic_reply or "repost_spam")
+                        )
                         try:
                             await message.delete()
                         except Exception:
@@ -4184,6 +4224,9 @@ async def handle_media_group_init(message: Message, board_id: str | None, stream
                     media_group_id=media_group_id
                 )
                 if is_flood:
+                    _spawn_media_group_shadow_log(
+                        user_id, board_id, message, "media_group:flood", f"Флуд медиагруппами: {flood_reason}"
+                    )
                     from common.database import apply_shadow_mute, log_global_event
                     tier = get_user_tier(mg_posts_count)
                     base_sec = tier.get('flood_base_mute_sec', 300.0)

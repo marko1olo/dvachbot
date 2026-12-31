@@ -756,7 +756,7 @@ def get_criminal_profile(active_items: Optional[Dict[str, Any]]) -> Dict[str, An
         raw_dirty = float(active_items.get("dirty_balance", 0.0) or 0.0)
     except (ValueError, TypeError):
         raw_dirty = 0.0
-    dirty_balance = max(0.0, round(raw_dirty, 2))
+    dirty_balance = max(0.0, round(raw_dirty, 2)) if math.isfinite(raw_dirty) else 0.0
 
     try:
         raw_lockpicks = int(active_items.get("lockpick", 0) or 0)
@@ -855,8 +855,16 @@ def add_dirty_shekels(active_items: Dict[str, Any], amount: float) -> float:
     """
     if not isinstance(active_items, dict):
         return 0.0
-    curr = float(active_items.get("dirty_balance", 0.0) or 0.0)
-    new_bal = max(0.0, round(curr + float(amount), 2))
+    try:
+        curr = float(active_items.get("dirty_balance", 0.0) or 0.0)
+        delta = float(amount)
+    except (ValueError, TypeError, OverflowError):
+        curr, delta = 0.0, 0.0
+    if not math.isfinite(curr) or curr < 0.0:
+        curr = 0.0
+    if not math.isfinite(delta):
+        delta = 0.0
+    new_bal = max(0.0, round(curr + delta, 2))
     active_items["dirty_balance"] = new_bal
     return new_bal
 
@@ -1697,7 +1705,7 @@ async def execute_pickpocket(
             return False, msg, {"isolated": True}
 
         victim_balance = await get_user_global_balance(db, victim_id)
-        if victim_balance <= 0:
+        if victim_balance < 1.0:
             msg = (
                 f"🪹 <b>У ЖЕРТВЫ ПУСТО!</b>\n"
                 f"В карманах анона [<code>{victim_tag}</code>] только дырки и дохлая моль.\n"
@@ -1781,9 +1789,9 @@ async def execute_pickpocket(
         if roll < effective_success_rate:  # SUCCESS (SILENT)
             if pct is None:
                 pct = random.uniform(PICKPOCKET_MIN_PCT, PICKPOCKET_MAX_PCT)
-            raw_stolen = round(victim_balance * pct, 2)
-            stolen = min(raw_stolen, PICKPOCKET_MAX_CAP)
-            stolen = max(1.0, min(stolen, victim_balance))
+            raw_stolen = int(round(victim_balance * pct))
+            stolen = min(raw_stolen, int(PICKPOCKET_MAX_CAP))
+            stolen = float(max(1, min(stolen, int(victim_balance))))
 
             # Atomic balance & criminal ledger updates
             ok_victim, _ = await deduct_user_global_balance(db, victim_id, board_id, stolen)
@@ -2050,13 +2058,21 @@ async def execute_arrest(
         criminal_items["zatochka"] = 0
         criminal_items["shank"] = 0
 
-        dirty_bal = float(criminal_items.get("dirty_balance", 0.0) or 0.0)
+        try:
+            dirty_bal = float(criminal_items.get("dirty_balance", 0.0) or 0.0)
+        except (ValueError, TypeError, OverflowError):
+            dirty_bal = 0.0
+        if not math.isfinite(dirty_bal) or dirty_bal < 0.0:
+            dirty_bal = 0.0
         seized_dirty = 0.0
         dirty_bonus = 0.0
         rem_dirty = dirty_bal
         if dirty_bal > 0:
             seized_dirty = round(dirty_bal * 0.50, 2)
             rem_dirty = max(0.0, round(dirty_bal - seized_dirty, 2))
+            if rem_dirty < 1.0:
+                seized_dirty = dirty_bal
+                rem_dirty = 0.0
             criminal_items["dirty_balance"] = rem_dirty
             dirty_bonus = min(15000.0, round(seized_dirty * 0.15, 2))
             if dirty_bonus > 0:

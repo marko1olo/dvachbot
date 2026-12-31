@@ -217,7 +217,8 @@ class TestDropScreenSync(unittest.IsolatedAsyncioTestCase):
         edit_kwargs = msg_user_b.edit_caption.call_args[1]
         self.assertIsNone(edit_kwargs.get("reply_markup"))
         self.assertIn("ДРОП ШЕКЕЛЕЙ ПЕРЕХВАЧЕН!", edit_kwargs.get("caption"))
-        self.assertIn(f"Анон [{get_anon_id(user_a)}]", edit_kwargs.get("caption"))
+        self.assertNotIn(f"Анон [{get_anon_id(user_a)}]", edit_kwargs.get("caption"))
+        self.assertIn("Анон", edit_kwargs.get("caption"))
 
     async def test_expired_drop_clicker_immediately_removes_button(self):
         """Verifies that clicking an expired drop immediately edits the message and removes the button."""

@@ -991,13 +991,17 @@ async def format_thread_post_header(board_id: str, local_post_num: int, author_i
     if b_data.get('holiday_mode'): return zw_prefix + f"{author_prefix}🎅 Подарок №{post_num_formatted}"
     if b_data.get('oldweb_mode'): return zw_prefix + f"{author_prefix}🖥️ Сообщение #{post_num_formatted}"
     if b_data.get('jewish_mode'): return zw_prefix + f"{author_prefix}📜 Казус №{post_num_formatted}"
+    ny_decor = _get_ny_seasonal_decor(lang=stream)
     prefix = _get_random_header_prefix(lang=stream)
+    if ny_decor and not prefix and random.random() < 0.15:
+        prefix = _get_ny_header_prefix(lang=stream)
+    lead = ny_decor if ny_decor else circle
     if stream == 'en':
-        return zw_prefix + f"{author_prefix}{circle}{prefix}Post No.{post_num_formatted}"
+        return zw_prefix + f"{author_prefix}{lead}{prefix}Post No.{post_num_formatted}"
     elif stream == 'jp':
-        return zw_prefix + f"{author_prefix}{circle}{prefix}レス番 {post_num_formatted}"
+        return zw_prefix + f"{author_prefix}{lead}{prefix}レス番 {post_num_formatted}"
     else:
-        return zw_prefix + f"{author_prefix}{circle}{prefix}Пост №{post_num_formatted}"
+        return zw_prefix + f"{author_prefix}{lead}{prefix}Пост №{post_num_formatted}"
 
 async def format_header(board_id: str, post_num: int, author_id: int = 0, stream: str = 'ru', is_system: bool = False) -> str:
     """
@@ -1250,7 +1254,7 @@ async def execute_auto_roast(board_id: str, stream: str = 'ru', bot_instance=Non
     except Exception as e:
         print(f"[auto-roast] Error: {e}")
         return
-_MEDIA_DESC_CACHE: dict[str, dict] = {}
+_MEDIA_DESC_CACHE: dict[str, dict] = BoundedDict(max_size=10000)
 
 RE_HTML_TAGS = re.compile(r'<[^>]+>')
 RE_MULTI_NEWLINES = re.compile(r'\n{2,}')
@@ -1991,6 +1995,35 @@ def _get_random_header_prefix(lang: str = 'ru') -> str:
     if rand_prefix < 0.188: return "Херобрин - "
     return ""
 
+_NY_SYMBOLS = ("❄️ ", "🎄 ", "🥂 ", "🍾 ", "🎆 ", "🧨 ")
+_NY_PREFIXES_RU = (
+    "Пьяный Анон - ",
+    "Дед Мороз (в говно) - ",
+    "Снегурочка с бодуна - ",
+    "Тазик оливье - ",
+)
+
+
+def _get_ny_seasonal_decor(lang: str = "ru") -> str:
+    """Returns a seasonal NY symbol (12% chance) when NY event is active; empty string otherwise."""
+    try:
+        from common.season_config import is_ny_event_active
+        if not is_ny_event_active():
+            return ""
+    except Exception:
+        return ""
+    if random.random() < 0.12:
+        return random.choice(_NY_SYMBOLS)
+    return ""
+
+
+def _get_ny_header_prefix(lang: str = "ru") -> str:
+    """Returns an occasional anonymized NY header prefix for RU stream."""
+    if lang != "ru":
+        return ""
+    return random.choice(_NY_PREFIXES_RU)
+
+
 async def _format_header_inner(board_id: str, post_num: int, stream: str = 'ru', is_system: bool = False) -> str:
     b_data = board_data.setdefault(board_id, {})
     b_data.setdefault('board_post_count', 0)
@@ -2059,13 +2092,17 @@ async def _format_header_inner(board_id: str, post_num: int, stream: str = 'ru',
         return f"🖥️ Сообщение #{post_num_formatted}"
     if b_data.get('jewish_mode'):
         return f"📜 Казус №{post_num_formatted}"
+    ny_decor = _get_ny_seasonal_decor(lang=stream)
     prefix = _get_random_header_prefix(lang=stream)
+    if ny_decor and not prefix and random.random() < 0.15:
+        prefix = _get_ny_header_prefix(lang=stream)
+    lead = ny_decor if ny_decor else circle
     if stream == 'en':
-        return f"{circle}{prefix}Post No.{post_num_formatted}"
+        return f"{lead}{prefix}Post No.{post_num_formatted}"
     elif stream == 'jp':
-        return f"{circle}{prefix}レス番 {post_num_formatted}"
+        return f"{lead}{prefix}レス番 {post_num_formatted}"
     else:
-        return f"{circle}{prefix}Пост №{post_num_formatted}"
+        return f"{lead}{prefix}Пост №{post_num_formatted}"
 
 
 async def get_reply_target(message):

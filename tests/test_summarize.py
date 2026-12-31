@@ -650,4 +650,57 @@ async def test_summary_extra_rules_forbids_empty_brackets_and_demands_sharp_tone
     assert "/b/" in sys_msg
 
 
+def test_dead_groq_llama_models_removed_from_cascades():
+    """llama-3.3-70b-versatile and llama-3.1-8b-instant (HTTP 404 across all keys) must be absent."""
+    import summarize
+    import site_tgach.neuro_moderator as neuro_mod
+    import site_tgach.neuro_poster as neuro_poster
+
+    dead = {"llama-3.3-70b-versatile", "llama-3.1-8b-instant"}
+    for pref in (None, "persona", "persona_gemini", "fast", "gemini", "groq", "llama", "deepseek", "agentrouter"):
+        names = {m for m, _ in summarize._build_models_cascade(pref)}
+        assert dead.isdisjoint(names), f"Dead Groq model leaked in pref={pref}: {dead & names}"
+    assert dead.isdisjoint(set(neuro_mod.GROQ_TEXT_MODELS))
+    assert dead.isdisjoint(set(neuro_poster.GROQ_TEXT_MODELS))
+
+
+@pytest.mark.asyncio
+async def test_summarize_groq_413_precap_and_proportional_shrink_stops_retry_waste():
+    """Groq summaries pre-cap large payloads and skip remaining Groq models cleanly once repeated 413 shrinks <= 1500 chars."""
+    import summarize
+
+    seen_calls: list[tuple[str, int]] = []
+    mock_client = AsyncMock()
+
+    async def fake_create(**kwargs):
+        dump_len = len(kwargs["messages"][1]["content"])
+        model = kwargs["model"]
+        seen_calls.append((model, dump_len))
+        if model == "qwen/qwen3.8-27b":
+            raise RuntimeError("Error code: 413 - {'error': {'message': 'Limit 6000, Requested 40000 tokens.'}}")
+        if model == "openai/gpt-oss-120b":
+            raise RuntimeError("Error code: 413 - {'error': {'message': 'Request too large'}}")
+        choice = MagicMock(finish_reason="stop")
+        choice.message.content = "OK from gemini"
+        return MagicMock(choices=[choice])
+
+    mock_client.chat.completions.create.side_effect = fake_create
+    big_dump = ("Анон #123456: Длинный текст обсуждения треда с кучей деталей и аргументов.\n") * 400
+
+    with patch("summarize.AsyncOpenAI", return_value=mock_client), \
+         patch("summarize.groq_pool.get_all_active_tokens", return_value=["gsk-1"]), \
+         patch("summarize.google_pool.get_all_active_tokens", return_value=["gk-1"]), \
+         patch("summarize.agentrouter_pool.get_all_active_tokens", return_value=[]):
+        res = await summarize._summarize_inner("Сделай саммари", big_dump, model_preference="groq")
+
+    assert res == "OK from gemini"
+    assert seen_calls[0][0] == "qwen/qwen3.8-27b"
+    assert seen_calls[0][1] <= 9500
+    assert seen_calls[1][0] == "openai/gpt-oss-120b"
+    assert seen_calls[1][1] < seen_calls[0][1]
+    # openai/gpt-oss-20b must be skipped after 2x 413 shrank dump <= 1500 chars
+    assert not any(m == "openai/gpt-oss-20b" for m, _ in seen_calls)
+
+
+
 

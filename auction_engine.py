@@ -25,6 +25,7 @@ from common.database import get_user_global_balance
 from common.anon_identity import get_anon_id, generate_anon_name
 from common.task_manager import spawn_task
 from whale_economy_engine import (
+    ALLOWED_AUCTION_LOT_TYPES,
     ensure_auction_schema,
     create_auction,
     cancel_auction,
@@ -60,20 +61,50 @@ __all__ = [
 ]
 
 LOT_TYPE_LABELS: Dict[str, str] = {
-    "custom_role": "архивный лот — снят с автоторгов",
-    "board_pin": "закреп треда на 24ч",
-    "custom_badge": "архивный лот — снят с автоторгов",
+    "cyberchad_hit": "анонимный голосовой разъёб от Киберчеда",
+    "diplomatic_passport": "дипломатический паспорт на 72ч",
+    "extinguisher_pack": "ящик огнетушителей ОБЭП (3×)",
+    "lootbox_bundle": "мешок кейсов (3× Сейф + 5× Пакет)",
+    "custom_role": "архивный лот (конвертируется в /chad_hit)",
+    "board_pin": "архивный лот (конвертируется в 2× огнетушителя ОБЭП)",
+    "custom_badge": "архивный лот (конвертируется в /chad_hit)",
 }
 LOT_TYPE_SHORT_LABELS: Dict[str, str] = {
+    "cyberchad_hit": "Киберчед Хит",
+    "diplomatic_passport": "Диппаспорт 72ч",
+    "extinguisher_pack": "ОБЭП ×3",
+    "lootbox_bundle": "Лутбокс-пак",
     "custom_role": "Архив",
-    "board_pin": "Закреп 24ч",
+    "board_pin": "Архив",
     "custom_badge": "Архив",
 }
 LOT_TYPE_DEFAULT_DESCRIPTIONS: Dict[str, str] = {
-    "custom_role": "Архивный костыль (снят с автоторгов — на анонимной борде мы не торгуем прозвищами); при ручном создании действует 30 дней",
-    "board_pin": "Ваучер на закреп твоего треда в шапке /b/ на 24 часа — чистая анонимность без подписей и клоунады",
-    "custom_badge": "Архивный костыль (снят с автоторгов — никаких понтов в профиле и на борде)",
+    "cyberchad_hit": "Ваучер на /chad_hit (или /разъеби) реплаем на любой пост: Киберчед врывается с голосовым разъёбом, а заказчика хуй кто спалит",
+    "diplomatic_passport": "72 часа полного иммунитета от /shoot, /partyvan и /raid_oligarch — чистая анонимность и броня от ОБЭП",
+    "extinguisher_pack": "Три заряда extinguisher_obep против раскулачивания — туши жопу и налоговый рейд, когда пролетарии полезут в карман",
+    "lootbox_bundle": "Три Золотых Сейфа и пять Мусорных Пакетов прямо в инвентарь — чистый рандом без клоунских цацек",
+    "custom_role": "Архивный лот (снят с автоторгов и конвертируется в ваучер /chad_hit)",
+    "board_pin": "Архивный лот (снят с автоторгов и конвертируется в 2× огнетушитель ОБЭП)",
+    "custom_badge": "Архивный лот (снят с автоторгов и конвертируется в ваучер /chad_hit)",
 }
+
+
+def _is_auc_winner_isolated(auc: Dict[str, Any]) -> bool:
+    return bool(auc.get("current_winner_is_isolated") or auc.get("winner_is_isolated"))
+
+
+async def _is_user_isolated_db(db: Any, user_id: int) -> bool:
+    if not db or not user_id or user_id <= 0:
+        return False
+    try:
+        async with db.execute(
+            "SELECT MAX(COALESCE(is_isolated, 0)) FROM Users WHERE user_id = ?",
+            (int(user_id),),
+        ) as iso_c:
+            row = await iso_c.fetchone()
+            return bool(row and row[0])
+    except Exception:
+        return False
 
 
 def format_shekels(amount: int | float, show_sign: bool = False) -> str:
@@ -261,11 +292,14 @@ def format_auction_ending_soon_reminder(auc: Dict[str, Any]) -> str:
     next_min = int(math.ceil((cur_bid + min_step) if has_winner else start_price))
 
     if has_winner:
-        raw_leader = auc.get("current_winner_name")
-        if raw_leader and not (isinstance(raw_leader, str) and (s_ldr := raw_leader.strip()).isascii() and s_ldr.isdecimal()):
-            leader_display = str(raw_leader).strip()
+        if _is_auc_winner_isolated(auc):
+            leader_display = "Анон"
         else:
-            leader_display = generate_anon_name(auc["current_winner_id"])
+            raw_leader = auc.get("current_winner_name")
+            if raw_leader and not (isinstance(raw_leader, str) and (s_ldr := raw_leader.strip()).isascii() and s_ldr.isdecimal()):
+                leader_display = str(raw_leader).strip()
+            else:
+                leader_display = generate_anon_name(auc["current_winner_id"])
         status_line = f"💰 Текущая ставка: <code>{format_shekels(cur_bid)}</code> (лидер: <b>{html.escape(leader_display)}</b>)"
     else:
         status_line = f"💰 Ставок хуй да нихуя — забирай по старту <code>{format_shekels(start_price)}</code>, пока жирные спят!"
@@ -299,11 +333,14 @@ def _format_auction_listing_text(
         type_short = LOT_TYPE_SHORT_LABELS.get(str(auc.get("lot_type") or "").strip().lower(), "Лот")
 
         if has_winner:
-            raw_leader = auc.get("current_winner_name")
-            if raw_leader and not (isinstance(raw_leader, str) and (s_ldr := raw_leader.strip()).isascii() and s_ldr.isdecimal()):
-                leader_display = str(raw_leader).strip()
+            if _is_auc_winner_isolated(auc):
+                leader_display = "Анон"
             else:
-                leader_display = generate_anon_name(auc["current_winner_id"])
+                raw_leader = auc.get("current_winner_name")
+                if raw_leader and not (isinstance(raw_leader, str) and (s_ldr := raw_leader.strip()).isascii() and s_ldr.isdecimal()):
+                    leader_display = str(raw_leader).strip()
+                else:
+                    leader_display = generate_anon_name(auc["current_winner_id"])
             bid_line = f"💰 Ставка: <code>{format_shekels(auc['current_bid'])}</code> (<b>{html.escape(leader_display)}</b>)"
         else:
             bid_line = f"💰 Старт: <code>{format_shekels(start_price)}</code> (нет ставок)"
@@ -343,21 +380,40 @@ def format_auction_winner_dm(auc: Dict[str, Any]) -> str:
     auc_id = auc.get("auction_id", 0)
     title = html.escape(str(auc.get("title", f"Лот #{auc_id}")))
     lot_type = str(auc.get("lot_type", "")).strip().lower()
+    eff_type = str(auc.get("effective_lot_type") or lot_type).strip().lower()
+    converted_from = auc.get("reward_converted_from")
     winning_bid = auc.get("winning_bid", 0.0)
-    raw_desc = str(auc.get("description", "")).strip()
 
-    reward_details = ""
-    if lot_type == "custom_role":
-        prefix = raw_desc if raw_desc.startswith("[") else f"[{raw_desc}]"
-        safe_prefix = html.escape(prefix)
-        role_days = 7 if re.search(r"\b7\s*дн", raw_desc, flags=re.IGNORECASE) else 30
-        reward_details = f"🏷️ <b>Награда (архивный лот):</b> Префикс <b>{safe_prefix}</b> активирован в твоем профиле на {role_days} дней!\n"
+    if eff_type == "cyberchad_hit":
+        conv_note = f" (архивный <code>{html.escape(str(converted_from))}</code> заменён на рабочий хаос-лот)" if converted_from else ""
+        reward_details = (
+            f"🎙️ <b>Награда:</b> Ваучер «Разъёб от Киберчеда» (+1 шт.){conv_note}!\n"
+            f"Используй реплаем на любой пост: <code>/chad_hit</code> или <code>/разъеби</code> — кто заказал, никто хуй узнает!\n"
+        )
+    elif eff_type == "diplomatic_passport":
+        reward_details = (
+            "🛡️ <b>Награда:</b> Дипломатический паспорт (+72 ч.) — иммунитет от /shoot, /partyvan и /raid_oligarch!\n"
+        )
+    elif eff_type == "extinguisher_pack":
+        cnt = 2 if converted_from == "board_pin" else 3
+        conv_note = " (архивный закреп заменён на рабочую защиту)" if converted_from == "board_pin" else ""
+        reward_details = (
+            f"🧯 <b>Награда:</b> Огнетушитель ОБЭП (+{cnt} зар.){conv_note} — отбивай раскулачивание!\n"
+        )
+    elif eff_type == "lootbox_bundle":
+        reward_details = (
+            "🎁 <b>Награда:</b> 3× Золотой Сейф (<code>lootbox_gold</code>) + 5× Мусорный Пакет (<code>lootbox_trash</code>) закинуты в твой инвентарь!\n"
+        )
     elif lot_type == "board_pin":
-        reward_details = "📌 <b>Награда:</b> VIP-ваучер на закрепление треда закинут в твои активные предметы (24ч, без подписей и клоунады)!\n"
-    elif lot_type == "custom_badge":
-        reward_details = f"🎖️ <b>Награда (архивный лот):</b> Уникальный бейдж <b>{title}</b> прибит в твой профиль (в автоторгах эта поебота больше не продаётся).\n"
+        reward_details = (
+            "🧯 <b>Награда:</b> Архивный закреп треда снят и заменён на 2× Огнетушитель ОБЭП!\n"
+        )
+    elif lot_type in ("custom_role", "custom_badge"):
+        reward_details = (
+            "🎙️ <b>Награда:</b> Архивный ванити-лот снят и заменён на ваучер /chad_hit (анонимный разъёб от Киберчеда)!\n"
+        )
     else:
-        reward_details = f"🎁 <b>Награда:</b> Лот «{title}» упал в твой профиль!\n"
+        reward_details = f"🎁 <b>Награда:</b> Лот «{title}» упал в твой инвентарь!\n"
 
     return (
         f"🎉 <b>ТЫ ВЫИГРАЛ АУКЦИОН #{auc_id}!</b>\n\n"
@@ -382,8 +438,10 @@ def format_auction_public_announcement(auc: Dict[str, Any]) -> str:
     raw_winner_name = auc.get("winner_name")
     winner_id = auc.get("winner_id")
 
-    # Строгая защита анонимности: если winner_name это сырой ID (цифры) или отсутствует
-    if not raw_winner_name or (isinstance(raw_winner_name, str) and (s_win := raw_winner_name.strip()).isascii() and s_win.isdecimal()):
+    # Строгая защита анонимности: изолированные всегда "Анон", сырой user_id никогда не выводится
+    if _is_auc_winner_isolated(auc):
+        anon_name = "Анон"
+    elif not raw_winner_name or (isinstance(raw_winner_name, str) and (s_win := raw_winner_name.strip()).isascii() and s_win.isdecimal()):
         anon_name = generate_anon_name(winner_id or 0)
     else:
         anon_name = str(raw_winner_name).strip()
@@ -475,16 +533,19 @@ async def dispatch_auction_completion_notifications(
 
         # 2. Публичный анонс на доске Двачеводства
         target_board = str(auc.get("board_id") or "b")
+        if winner_id and winning_bid > 0 and "winner_is_isolated" not in auc and db is not None:
+            auc["winner_is_isolated"] = await _is_user_isolated_db(db, int(winner_id))
         if winner_id and winning_bid > 0:
             try:
                 from common.board_lore import record_lore_event
                 from common.anon_identity import get_anon_id
                 _auc_title = str(auc.get("title") or "лот")[:60]
+                _anon_lbl = "Анон" if _is_auc_winner_isolated(auc) else f"Анон [{get_anon_id(winner_id)}]"
                 record_lore_event(
                     target_board,
                     "auction_win",
                     f"забрал на аукционе «{_auc_title}» за {int(winning_bid):,} ₪ (100% сожжено)",
-                    anon_label=f"Анон [{get_anon_id(winner_id)}]",
+                    anon_label=_anon_lbl,
                     user_id=winner_id if winner_id > 0 else None,
                 )
             except Exception:
@@ -738,10 +799,11 @@ async def cmd_auction(message: types.Message, board_id: str | None = None, **kwa
             await message.reply("❌ Создавать аукционы могут только администраторы.")
             return
         lot_type = parts[2].lower().strip()
-        if lot_type not in ("custom_role", "board_pin", "custom_badge"):
+        if lot_type not in ALLOWED_AUCTION_LOT_TYPES:
+            allowed_str = ", ".join(f"<code>{lt}</code>" for lt in sorted(ALLOWED_AUCTION_LOT_TYPES))
             await message.reply(
-                "❌ Нет такого типа лота.\n"
-                "Основной: <code>board_pin</code> (архивные legacy: <code>custom_role</code>, <code>custom_badge</code> — в автоторгах отключены).",
+                "❌ Нет такого рабочего типа лота (пины и прозвища выпилены нахуй).\n"
+                f"Доступные хаос-лоты: {allowed_str}",
                 parse_mode="HTML",
             )
             return
@@ -798,14 +860,19 @@ async def cmd_auction(message: types.Message, board_id: str | None = None, **kwa
         kb = build_auction_list_kb(1, 1)
         from common.config import ADMIN_IDS
         if user_id in ADMIN_IDS:
+            allowed_str = ", ".join(f"<code>{lt}</code>" for lt in sorted(ALLOWED_AUCTION_LOT_TYPES))
             empty_hint = (
                 "Жди суточный автозапуск или создай лот вручную (админ):\n"
                 "<code>/auction create &lt;lot_type&gt; &lt;start_price&gt; &lt;step&gt; &lt;hours&gt; &lt;title&gt;</code>\n\n"
-                "Рабочий тип: <code>board_pin</code> (архивные legacy: <code>custom_role</code>, <code>custom_badge</code> — в автоторгах сняты)."
+                f"Рабочие хаос-лоты: {allowed_str}"
             )
         else:
             empty_hint = (
-                "Тут разыгрывают только <b>закрепы тредов на 24ч</b> — на анонимной борде, блядь, не торгуют прозвищами и цацками.\n"
+                "На анонимной борде мы, блядь, не торгуем пинами, прозвищами и цацками — только рабочий хаос:\n"
+                "• <b>Анонимный разъёб от Киберчеда</b> (<code>/chad_hit</code>)\n"
+                "• <b>Дипломатический паспорт</b> (72ч иммунитета)\n"
+                "• <b>Ящик огнетушителей ОБЭП</b> (×3)\n"
+                "• <b>Контрабандный мешок кейсов</b> (3× Сейф + 5× Пакет)\n\n"
                 "Новые торги запускаются сами раз в сутки — заглядывай позже.\n"
                 "Как стартует, тапай и копируй: <code>/bid &lt;ID&gt; &lt;сумма&gt;</code>\n"
                 "<i>Перебили ставку — 100% депозита прилетает обратно сразу, без наёбки.</i>"
@@ -1068,6 +1135,9 @@ async def cmd_whale_safe(message: types.Message, board_id: str | None = None, **
     # Рассылка редких дропов на доску и в новостной канал «Тгач Новости»
     tier_upper = str(res.get('tier', '')).upper()
     if "ЛОХ" not in tier_upper and "ТРОЛЛИНГ" not in tier_upper:
+        winner_is_iso = await _is_user_isolated_db(db, user_id)
+        winner_anon_lbl = "Анон" if winner_is_iso else f"Анон [{get_anon_id(user_id)}]"
+        winner_anon_short = "Анон" if winner_is_iso else get_anon_id(user_id)
         try:
             from common.board_lore import record_lore_event
             _ws_title = str(res.get("title") or "редкий дроп")[:60]
@@ -1075,7 +1145,7 @@ async def cmd_whale_safe(message: types.Message, board_id: str | None = None, **
                 board_id,
                 "whale_safe",
                 f"вскрыл сейф олигарха ({res.get('tier', '')}): {_ws_title}",
-                anon_label=f"Анон [{get_anon_id(user_id)}]",
+                anon_label=winner_anon_lbl,
                 user_id=user_id if user_id > 0 else None,
             )
         except Exception:
@@ -1085,7 +1155,7 @@ async def cmd_whale_safe(message: types.Message, board_id: str | None = None, **
             spawn_task(push_whale_drop(
                 bot=message.bot,
                 board_id=board_id,
-                winner_anon_id=get_anon_id(user_id),
+                winner_anon_id=winner_anon_short,
                 tier_name=res['tier'],
                 item_title=res.get('title', 'Сейф Китов'),
                 burned_to_abu=res.get('burned_to_abu', 0),
@@ -1516,3 +1586,227 @@ async def cb_raid_join(callback: types.CallbackQuery):
     finally:
         if not answered:
             await safe_callback_answer(callback)
+
+
+# =============================================================================
+# 5. /chad_hit (/разъеби) — ANONYMOUS CYBERCHAD VOICE ROAST HIT
+# =============================================================================
+
+_CHAD_HIT_FALLBACK_ROASTS = (
+    "Слышь, комнатный мыслитель, я прочитал твой высер и чуть не помер от испанского стыда. Иди проветри сычевальню и завязывай нести эту хуйню.",
+    "Охуеть, вот это интеллект проснулся! С таким потоком сознания тебя даже с завода по сборке пробок выгонят за профнепригодность.",
+    "Ебать ты выдал базу, конечно — базу полного дегенерата. Закрой вкладку, умойся холодной водой и подумай над своей жизнью.",
+    "Честно? Твой пост звучит так, будто клавиатурой по столу билась пьяная табуретка. Перепиши нормально или молчи в тряпочку.",
+)
+
+
+async def _atomic_adjust_chad_hit_voucher(db: Any, user_id: int, board_id: str, delta: int) -> Tuple[bool, int]:
+    """Atomically adjusts cyberchad_hit_vouchers under db_lock + db_transaction."""
+    import json as _json
+    from common.db_pool import db_lock as _db_lock, db_transaction as _db_tx
+    from common.bot_helpers import _get_user_active_items, sync_cross_board_combat_state
+
+    async with _db_lock:
+        async with _db_tx(db):
+            ai = await _get_user_active_items(db, user_id, board_id)
+            cur = int(ai.get("cyberchad_hit_vouchers", 0) or 0)
+            nxt = cur + int(delta)
+            if delta < 0 and cur < abs(delta):
+                return False, cur
+            nxt = max(0, nxt)
+            if nxt > 0:
+                ai["cyberchad_hit_vouchers"] = nxt
+            else:
+                ai.pop("cyberchad_hit_vouchers", None)
+            await db.execute(
+                """
+                INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?)
+                ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items
+                """,
+                (user_id, board_id, _json.dumps(ai, ensure_ascii=False)),
+            )
+            await sync_cross_board_combat_state(
+                db, user_id, board_id, ai,
+                keys=("cyberchad_hit_vouchers",),
+            )
+            return True, nxt
+
+
+@auction_router.message(F.text.regexp(r"^/(chad_hit|разъеби)(?:@\w+)?(?:\s|$)", flags=re.IGNORECASE))
+async def cmd_chad_hit(message: types.Message, board_id: str | None = None, **kwargs):
+    """
+    Anonymous Cyberchad voice roast hit (/chad_hit, /разъеби):
+    - Reply to any post on the board.
+    - Checks caller mute/isolation, resolves post author via PostCopies->Posts.
+    - Checks target cyberchad_amulet (no friendly fire on amulet owners; voucher preserved).
+    - Atomically decrements cyberchad_hit_vouchers in db_transaction BEFORE LLM/TTS.
+    - Fires anonymous Cyberchad voice roast WITHOUT exposing caller ID anywhere publicly.
+    """
+    import json as _json
+    import random as _random
+
+    board_id = board_id or (message.board_id if isinstance(getattr(message, "board_id", None), str) else "b")
+    user_id = message.from_user.id if message.from_user else 0
+    if not user_id:
+        return
+
+    db = await get_pool()
+
+    from common.database import is_shadow_muted as check_db_shadow_muted
+    from common.bot_helpers import check_user_is_muted, _get_user_active_items
+    if await check_db_shadow_muted(user_id, board_id, db=db) or await check_user_is_muted(db, user_id, board_id):
+        await message.reply("🔇 Замученным заказывать Киберчеда нельзя.")
+        return
+
+    if await _is_user_isolated_db(db, user_id):
+        await message.reply("🧘 В режиме самоизоляции заказы /chad_hit недоступны.")
+        return
+
+    if not message.reply_to_message:
+        ai_check = await _get_user_active_items(db, user_id, board_id)
+        v_left = int(ai_check.get("cyberchad_hit_vouchers", 0) or 0)
+        await message.reply(
+            "🎙️ <b>Анонимный разъёб от Киберчеда</b>\n\n"
+            "Сделай реплай на любой пост и напиши <code>/chad_hit</code> (или <code>/разъеби</code>) — "
+            "Киберчед ворвётся с голосовым разносом, а кто заказал, никто хуй узнает.\n"
+            f"Ваучеров в наличии: <b>{v_left}</b> (выпадают в Сейфе Китов и на /auction).",
+            parse_mode="HTML",
+        )
+        return
+
+    # Resolve target post anonymously via PostCopies -> Posts
+    target_post_num: Optional[int] = None
+    target_author_id: Optional[int] = None
+    target_text = ""
+    try:
+        async with db.execute(
+            "SELECT Posts.post_num, Posts.author_id, Posts.content "
+            "FROM PostCopies JOIN Posts ON PostCopies.post_num = Posts.post_num "
+            "WHERE PostCopies.recipient_id = ? AND PostCopies.message_id = ? LIMIT 1",
+            (user_id, message.reply_to_message.message_id),
+        ) as cur:
+            row = await cur.fetchone()
+            if row:
+                target_post_num = int(row[0]) if row[0] else None
+                target_author_id = int(row[1]) if row[1] is not None else None
+                raw_content = row[2]
+                if isinstance(raw_content, str) and raw_content.strip():
+                    try:
+                        parsed_c = _json.loads(raw_content)
+                        if isinstance(parsed_c, dict):
+                            target_text = str(parsed_c.get("text") or parsed_c.get("caption") or "")
+                    except Exception:
+                        target_text = raw_content
+    except Exception:
+        pass
+
+    if not target_text:
+        target_text = str(getattr(message.reply_to_message, "text", None) or getattr(message.reply_to_message, "caption", None) or "")
+
+    if target_author_id is None and message.reply_to_message.from_user and not message.reply_to_message.from_user.is_bot:
+        target_author_id = int(message.reply_to_message.from_user.id)
+
+    if target_author_id is not None and target_author_id <= 0:
+        await message.reply("❌ Системные и ИИ-посты не заказывают — выбери живого анона.")
+        return
+
+    if target_author_id is not None and target_author_id == user_id:
+        await message.reply("❌ Самозаказ? Не еби мозг, Киберчед не бьёт заказчика по его же просьбе.")
+        return
+
+    # Respect cyberchad_amulet on target before burning voucher
+    if target_author_id:
+        try:
+            from ai_manager import check_user_has_cyberchad_amulet
+            if await check_user_has_cyberchad_amulet(target_author_id, board_id):
+                await message.reply(
+                    "🧿 У цели активный <b>Оберег от Киберчеда</b> — братан своих не разъёбывает! Ваучер не списан.",
+                    parse_mode="HTML",
+                )
+                return
+        except Exception:
+            pass
+
+    # Atomically decrement voucher BEFORE any LLM/TTS call
+    ok_dec, left_after = await _atomic_adjust_chad_hit_voucher(db, user_id, board_id, -1)
+    if not ok_dec:
+        await message.reply(
+            "❌ Нет ваучера <code>cyberchad_hit_vouchers</code>! Лови его в /whale_safe или на /auction.",
+            parse_mode="HTML",
+        )
+        return
+
+    # Generate roast & synthesize voice outside db_lock
+    roast_text = ""
+    try:
+        from summarize import summarize_text_with_hf
+        prompt = (
+            "Ты — жёсткий, матерный, ехидный Киберчед с /b/. "
+            "Заказ пришёл анонимно — НЕ упоминай никакого заказчика, автора заказа или команду. "
+            "Разъеби этот пост максимально смешно и грязно, 2-3 коротких предложения, без сои, без moralizing."
+        )
+        generated = await summarize_text_with_hf(prompt, target_text or "(пустой пост)")
+        if isinstance(generated, str) and generated.strip() and "Нейронка сдохла" not in generated:
+            roast_text = generated.strip()[:500]
+    except Exception as gen_err:
+        logger.warning(f"[chad_hit] LLM roast generation failed: {gen_err}")
+
+    if not roast_text:
+        roast_text = _random.choice(_CHAD_HIT_FALLBACK_ROASTS)
+
+    voice_bytes = None
+    try:
+        from common.tts_engine import synthesize_cyberchad_voice_with_meta
+        voice_res = await synthesize_cyberchad_voice_with_meta(
+            roast_text,
+            allow_female_fallback=False,
+            persona_id="cyberchad",
+        )
+        voice_bytes = voice_res[0] if isinstance(voice_res, tuple) else voice_res
+    except Exception as tts_err:
+        logger.warning(f"[chad_hit] TTS synthesis failed: {tts_err}")
+
+    if not voice_bytes:
+        await _atomic_adjust_chad_hit_voucher(db, user_id, board_id, +1)
+        await message.reply("⚠️ Голосовой движок Киберчеда слёг — ваучер вернул обратно, попробуй позже.")
+        return
+
+    post_ref = f" (>>{target_post_num})" if target_post_num else ""
+    content_obj: Dict[str, Any] = {
+        "type": "voice",
+        "voice_bytes": voice_bytes,
+        "caption": f"🎙️ <b>Анонимный разъёб от Киберчеда</b>{post_ref}",
+        "roast_text": roast_text,
+        "text": roast_text,
+        "transcription": roast_text,
+        "persona_id": "cyberchad",
+        "is_ai_roast": True,
+        "is_ai": True,
+        "is_cyberchad": True,
+        "is_chad_hit": True,
+        "reply_to": target_post_num,
+    }
+
+    try:
+        from post_processor import process_new_post
+        from shared_state import NewPostParams
+        await process_new_post(NewPostParams(
+            bot_instance=message.bot,
+            board_id=board_id,
+            user_id=0,  # Strictly anonymous — NEVER expose caller ID!
+            content=content_obj,
+            reply_to_post=target_post_num,
+            is_shadow_muted=False,
+            stream="ru",
+        ))
+    except Exception as post_err:
+        logger.error(f"[chad_hit] Delivery failed: {post_err}", exc_info=True)
+        await _atomic_adjust_chad_hit_voucher(db, user_id, board_id, +1)
+        await message.reply("⚠️ Не удалось доставить голосовой разъёб — ваучер вернул обратно.")
+        return
+
+    await message.reply(
+        f"🎙️ <b>Заказ исполнен анонимно!</b> Киберчед залетел{post_ref}.\n"
+        f"Осталось ваучеров: <b>{left_after}</b>. Кто заказал — никто хуй узнает.",
+        parse_mode="HTML",
+    )

@@ -76,12 +76,12 @@ class TestWhaleSafes:
         total_nominal_value = 0.0
 
         # Nominal valuations:
-        # Mythic Title: 15,000 ₪
-        # VIP Pin: 12,000 ₪
+        # Cyberchad Hit Voucher: 15,000 ₪
+        # Double ОБЭП Extinguisher (2x): 10,000 ₪
         # Monocle: 8,000 ₪ (perm 20,000 ₪)
         # Padishah: 8,000 ₪ (perm 25,000 ₪)
         # Diplomatic passport: 6,000 ₪
-        # ОБЭП Extinguisher: 5,000 ₪
+        # ОБЭП Extinguisher (1x): 5,000 ₪
         # Gold Ingot: 15,000 ₪
         # Certificate: 1 ₪
 
@@ -90,34 +90,33 @@ class TestWhaleSafes:
             total_cash_returned += base_cash
 
             nominal = base_cash
-            if payload.get("grant_title") in ("[👑 Золотой Анон]", "👑👑"):
-                nominal += 15000
-            elif payload.get("vip_pin_voucher"):
-                nominal += 12000
+            if payload.get("cyberchad_hit_vouchers"):
+                nominal += 15000 * int(payload["cyberchad_hit_vouchers"])
+            elif payload.get("extinguisher_obep"):
+                nominal += 5000 * int(payload.get("extinguisher_obep_charges", 1) or 1)
             elif payload.get("item_id") == "face_monocle":
                 nominal += 20000 if payload.get("is_permanent") else 8000
             elif payload.get("item_id") == "body_padishah_mantle":
                 nominal += 25000 if payload.get("is_permanent") else 8000
             elif payload.get("diplomatic_passport"):
                 nominal += 6000
-            elif payload.get("extinguisher_obep"):
-                nominal += 5000
 
             total_nominal_value += nominal
 
         cash_rtp = (total_cash_returned / total_spent) * 100.0
         nominal_rtp = (total_nominal_value / total_spent) * 100.0
+        print(f"[WhaleSafe MonteCarlo N={N}] cash_rtp={cash_rtp:.2f}% nominal_rtp={nominal_rtp:.2f}%")
 
         # Strict RTP assertions:
         assert cash_rtp <= 20.0, f"Liquid Cash RTP too high: {cash_rtp:.2f}% (max 20%)"
         assert nominal_rtp <= 65.0, f"Nominal RTP too high: {nominal_rtp:.2f}% (max 65%)"
 
     def test_whale_safe_prestige_drop_tables_coverage(self):
-        """Verifies that stochastic rolls generate all required prestige items."""
+        """Verifies that stochastic rolls generate all required chaos/prestige items (no dead pins/titles)."""
         random.seed(123)
         found = {
-            "title_golden_anon": False,
-            "vip_pin_voucher": False,
+            "cyberchad_hit_voucher": False,
+            "extinguisher_pack_2x": False,
             "face_monocle": False,
             "body_padishah_mantle": False,
             "diplomatic_passport": False,
@@ -128,17 +127,20 @@ class TestWhaleSafes:
 
         for _ in range(2000):
             tier, title, desc, payload, base_cash = roll_whale_safe()
-            if payload.get("grant_title") in ("[👑 Золотой Анон]", "👑👑"):
-                found["title_golden_anon"] = True
-            if payload.get("vip_pin_voucher"):
-                found["vip_pin_voucher"] = True
+            assert "grant_title" not in payload
+            assert "vip_pin_voucher" not in payload
+            assert "pin_vouchers" not in payload
+            if payload.get("cyberchad_hit_vouchers"):
+                found["cyberchad_hit_voucher"] = True
+            if payload.get("extinguisher_obep") and payload.get("extinguisher_obep_charges") == 2:
+                found["extinguisher_pack_2x"] = True
             if payload.get("item_id") == "face_monocle":
                 found["face_monocle"] = True
             if payload.get("item_id") == "body_padishah_mantle":
                 found["body_padishah_mantle"] = True
             if payload.get("diplomatic_passport"):
                 found["diplomatic_passport"] = True
-            if payload.get("extinguisher_obep"):
+            if payload.get("extinguisher_obep") and payload.get("extinguisher_obep_charges", 1) == 1:
                 found["extinguisher_obep"] = True
             if payload.get("gold_ingot"):
                 found["gold_ingot"] = True
@@ -224,8 +226,8 @@ class TestAtomicAuctions:
 
         # Create auction
         auc_id = await create_auction(
-            db, lot_type="custom_role", title="[Главный Сыч]",
-            description="Кастомный титул на 30 дней",
+            db, lot_type="cyberchad_hit", title="Анонимный разъёб",
+            description="Ваучер на /chad_hit",
             start_price=50000.0, min_bid_step=5000.0, duration_sec=3600.0
         )
         assert auc_id > 0
@@ -250,8 +252,8 @@ class TestAtomicAuctions:
         await ensure_auction_schema(db)
 
         auc_id = await create_auction(
-            db, lot_type="board_pin", title="Pin /b/",
-            description="Закреп треда на 24 часа",
+            db, lot_type="extinguisher_pack", title="ОБЭП x3",
+            description="Три огнетушителя ОБЭП",
             start_price=20000.0, min_bid_step=2000.0, duration_sec=3600.0
         )
 
@@ -282,8 +284,8 @@ class TestAtomicAuctions:
 
         # Create auction with only 120s remaining
         auc_id = await create_auction(
-            db, lot_type="custom_badge", title="Gold Badge",
-            description="Уникальный бейдж",
+            db, lot_type="diplomatic_passport", title="Диппаспорт 72ч",
+            description="Иммунитет 72ч",
             start_price=10000.0, min_bid_step=1000.0, duration_sec=120.0
         )
 
@@ -303,8 +305,8 @@ class TestAtomicAuctions:
         await ensure_auction_schema(db)
 
         auc_id = await create_auction(
-            db, lot_type="custom_role", title="VIP",
-            description="Desc", start_price=50000.0, min_bid_step=5000.0, duration_sec=3600.0
+            db, lot_type="lootbox_bundle", title="Лутбокс-пак",
+            description="3x Gold + 5x Trash", start_price=50000.0, min_bid_step=5000.0, duration_sec=3600.0
         )
 
         user_id = 24001
@@ -333,38 +335,35 @@ class TestAtomicAuctions:
 
     @pytest.mark.asyncio
     async def test_finish_active_auctions_burns_100_pct_and_awards(self, isolated_test_db):
-        """finish_active_auctions() burns winning bid to Abu Fund and sets status."""
+        """finish_active_auctions() burns winning bid to Abu Fund and grants chaos lot without prefix."""
         db = isolated_test_db
         await ensure_auction_schema(db)
 
-        # Create auction already ended
         now = time.time()
         cur = await db.execute("""
             INSERT INTO Auctions (
                 lot_type, title, description, start_price, min_bid_step, current_bid,
                 current_winner_id, current_winner_name, board_id, status, starts_at, ends_at, created_at
-            ) VALUES ('custom_role', 'Title', '[Владелец /b/]', 50000.0, 5000.0, 80000.0, 25001, 'Winner', 'b', 'active', ?, ?, ?)
+            ) VALUES ('cyberchad_hit', 'Хит Киберчеда', 'Ваучер /chad_hit', 50000.0, 5000.0, 80000.0, 25001, 'Winner', 'b', 'active', ?, ?, ?)
         """, (now - 3600, now - 10, now - 3600))
         auc_id = cur.lastrowid
 
-        # Seed winner in Users
         await common.database.add_user_global_balance(db, 25001, "b", 1000.0)
         fund_before = await common.database.get_abu_fund_total(db)
 
-        # Finish auctions
         finished = await finish_active_auctions(db)
         assert len(finished) == 1
         assert finished[0]["auction_id"] == auc_id
         assert finished[0]["winning_bid"] == 80000.0
 
-        # Fund increased by 100% of winning bid
         fund_after = await common.database.get_abu_fund_total(db)
         assert fund_after == fund_before + 80000.0
 
-        # Custom prefix updated in Users
-        async with db.execute("SELECT custom_prefix FROM Users WHERE user_id = ?", (25001,)) as c:
+        async with db.execute("SELECT custom_prefix, active_items FROM Users WHERE user_id = ?", (25001,)) as c:
             row = await c.fetchone()
-            assert row[0] == "[Владелец /b/]"
+            assert not row[0]
+            ai = json.loads(row[1])
+            assert ai.get("cyberchad_hit_vouchers") == 1
 
 
 # =============================================================================

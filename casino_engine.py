@@ -12,6 +12,7 @@ import math
 from contextlib import asynccontextmanager
 from typing import List, Tuple, Dict, Optional, Any
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from common.season_config import is_tax_holiday_active
 
 # Global lock for thread-safe active sessions
 session_lock = asyncio.Lock()
@@ -192,6 +193,11 @@ def calculate_jackpot_tax(net_profit: int | float, multiplier: float = 1.0) -> T
 
     mult = float(multiplier) if isinstance(multiplier, (int, float)) and not math.isnan(multiplier) else 1.0
 
+    if is_tax_holiday_active():
+        if net >= 10_000 or mult >= 4.0:
+            return 0, net, "🎄 Налоговые каникулы: 0% налог на выигрыш!"
+        return 0, net, ""
+
     if net >= 10_000 or mult >= 4.0:
         tax = int(round(net * 0.10))
         payout = net - tax
@@ -241,6 +247,8 @@ def check_casino_raid_trigger(balance: int = 0, bet: int = 0) -> Tuple[bool, Opt
     """
     Occasional thematic raid by SOBR / OMON in illegal casinos (rare event: ~1.5% chance on bets >= 500).
     """
+    if is_tax_holiday_active():
+        return False, None
     if bet < 500:
         return False, None
     if random.random() < 0.015:
@@ -453,6 +461,8 @@ def calculate_vip_table_rake(bet: int) -> Tuple[int, int]:
         rake = max(10, int(b * 0.10))
         return rake, b - rake
     elif b >= 2000:
+        if is_tax_holiday_active():
+            return 0, b
         rake = max(10, int(b * 0.02))
         return rake, b - rake
     return 0, b

@@ -850,6 +850,222 @@ def record_user_roast(author_id: int | None, now: float | None = None) -> None:
     _LAST_USER_ROAST_TS[author_id] = time.time() if now is None else float(now)
 
 
+_ISOLATED_USERS_CACHE: dict[tuple[str, int], tuple[float, bool]] = {}
+_ISOLATED_CACHE_TTL_SEC = 60.0
+_ISOLATED_SCAN_TAG_CACHE: tuple[float, list[tuple[int, str, str]]] = (0.0, [])
+
+
+def _plain_anon_label(stream_lang: str = "ru") -> str:
+    if stream_lang == "en":
+        return "Anon"
+    if stream_lang == "jp":
+        return "名無し"
+    return "Анон"
+
+
+def _is_user_isolated_in_ram(board_id: str | None, user_id: int | None) -> bool | None:
+    """Checks RAM user_settings for is_isolated; returns True/False if known, else None."""
+    if not user_id or isinstance(user_id, bool) or int(user_id) <= 0:
+        return False
+    uid = int(user_id)
+    boards_map = getattr(shared_state, "board_data", None)
+    if isinstance(boards_map, dict) and board_id:
+        b_data = boards_map.get(board_id)
+        if isinstance(b_data, dict):
+            u_settings_map = b_data.get("user_settings")
+            if isinstance(u_settings_map, dict) and uid in u_settings_map:
+                entry = u_settings_map.get(uid)
+                if isinstance(entry, dict):
+                    return bool(entry.get("is_isolated"))
+        cached = _ISOLATED_USERS_CACHE.get((board_id, uid))
+        if cached and (time.monotonic() - cached[0]) < _ISOLATED_CACHE_TTL_SEC:
+            return cached[1]
+    elif isinstance(boards_map, dict) and not board_id:
+        for b_data in boards_map.values():
+            if not isinstance(b_data, dict):
+                continue
+            u_settings_map = b_data.get("user_settings")
+            if isinstance(u_settings_map, dict) and uid in u_settings_map:
+                entry = u_settings_map.get(uid)
+                if isinstance(entry, dict) and entry.get("is_isolated"):
+                    return True
+    return None
+
+
+def _collect_ram_isolated_user_ids(board_id: str | None = None) -> set[int]:
+    """Collects all user_ids marked is_isolated=True in RAM user_settings (for board or all boards)."""
+    res: set[int] = set()
+    boards_map = getattr(shared_state, "board_data", None)
+    if not isinstance(boards_map, dict):
+        return res
+    targets = [boards_map.get(board_id)] if board_id else list(boards_map.values())
+    for b_data in targets:
+        if not isinstance(b_data, dict):
+            continue
+        u_settings_map = b_data.get("user_settings")
+        if not isinstance(u_settings_map, dict):
+            continue
+        for uid, entry in u_settings_map.items():
+            if isinstance(uid, int) and not isinstance(uid, bool) and uid > 0:
+                if isinstance(entry, dict) and entry.get("is_isolated"):
+                    res.add(uid)
+    return res
+
+
+async def _load_all_isolated_user_ids(board_id: str | None = None, *, use_db: bool = True) -> set[int]:
+    """Loads ALL isolated user_ids on board_id (RAM + optional DB) for redacting third-party mentions."""
+    global _ISOLATED_SCAN_TAG_CACHE
+    isolated = _collect_ram_isolated_user_ids(board_id)
+    now_mono = time.monotonic()
+    if use_db and not os.environ.get("PYTEST_CURRENT_TEST"):
+        try:
+            db = await get_pool()
+            if board_id:
+                sql = "SELECT DISTINCT user_id FROM Users WHERE board_id = ? AND COALESCE(is_isolated, 0) = 1"
+                params: tuple[Any, ...] = (board_id,)
+            else:
+                sql = "SELECT DISTINCT user_id FROM Users WHERE COALESCE(is_isolated, 0) = 1"
+                params = ()
+            async with db.execute(sql, params) as cur:
+                for row in await cur.fetchall():
+                    if row and row[0]:
+                        uid_r = int(row[0])
+                        if uid_r > 0:
+                            isolated.add(uid_r)
+                            if board_id:
+                                _ISOLATED_USERS_CACHE[(board_id, uid_r)] = (now_mono, True)
+        except Exception as exc:
+            logger.debug("[Isolation] Full DB scan skipped: %s", exc)
+    return isolated
+
+
+async def _load_isolated_user_ids(
+    board_id: str | None,
+    user_ids: Any,
+    *,
+    use_db: bool = True,
+) -> set[int]:
+    """
+    Returns set of user_ids with is_isolated=1 on board_id (or globally if board row missing).
+    Checks RAM user_settings first and falls back to read-only SQLite query when use_db=True.
+    """
+    isolated: set[int] = set()
+    to_query: list[int] = []
+    seen: set[int] = set()
+    for raw_uid in user_ids or ():
+        if not isinstance(raw_uid, int) or isinstance(raw_uid, bool) or raw_uid <= 0:
+            continue
+        if raw_uid in seen:
+            continue
+        seen.add(raw_uid)
+        ram_state = _is_user_isolated_in_ram(board_id, raw_uid)
+        if ram_state is True:
+            isolated.add(raw_uid)
+        elif ram_state is False:
+            continue
+        else:
+            to_query.append(raw_uid)
+
+    if to_query and use_db and not os.environ.get("PYTEST_CURRENT_TEST"):
+        try:
+            db = await get_pool()
+            now_mono = time.monotonic()
+            for i in range(0, len(to_query), 400):
+                chunk = to_query[i:i + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                if board_id:
+                    sql = (
+                        f"SELECT user_id, MAX(COALESCE(is_isolated, 0)) "
+                        f"FROM Users WHERE user_id IN ({placeholders}) AND board_id = ? "
+                        f"GROUP BY user_id"
+                    )
+                    params = tuple(chunk) + (board_id,)
+                else:
+                    sql = (
+                        f"SELECT user_id, MAX(COALESCE(is_isolated, 0)) "
+                        f"FROM Users WHERE user_id IN ({placeholders}) "
+                        f"GROUP BY user_id"
+                    )
+                    params = tuple(chunk)
+                found_in_board: dict[int, bool] = {}
+                async with db.execute(sql, params) as cur:
+                    for row in await cur.fetchall():
+                        uid_r = int(row[0])
+                        is_iso = bool(row[1])
+                        found_in_board[uid_r] = is_iso
+                        if board_id:
+                            _ISOLATED_USERS_CACHE[(board_id, uid_r)] = (now_mono, is_iso)
+                        if is_iso:
+                            isolated.add(uid_r)
+                for uid_q in chunk:
+                    if uid_q not in found_in_board and board_id:
+                        _ISOLATED_USERS_CACHE[(board_id, uid_q)] = (now_mono, False)
+        except Exception as exc:
+            logger.debug("[Isolation] DB lookup skipped: %s", exc)
+    return isolated
+
+
+def _format_anon_handle_for_prompt(
+    user_id: int | None,
+    isolated_ids: set[int] | None = None,
+    *,
+    board_id: str | None = None,
+    stream_lang: str = "ru",
+) -> str:
+    """Formats anonymous author handle for LLM prompts; ALWAYS masks isolated users as plain 'Анон'."""
+    if not user_id or isinstance(user_id, bool) or int(user_id) <= 0:
+        return _plain_anon_label(stream_lang)
+    uid = int(user_id)
+    if isolated_ids and uid in isolated_ids:
+        return _plain_anon_label(stream_lang)
+    if _is_user_isolated_in_ram(board_id, uid) is True:
+        return _plain_anon_label(stream_lang)
+    from common.anon_identity import get_anon_id
+    tag = get_anon_id(uid, stream=stream_lang)
+    return f"{_plain_anon_label(stream_lang)} [{tag}]"
+
+
+def _strip_isolated_anon_tags(
+    text: str | None,
+    isolated_ids: set[int] | None = None,
+    *,
+    stream_lang: str = "ru",
+) -> str:
+    """Strips persistent phonetic tags (and amulet ownership phrases) of isolated users from prompt/output text."""
+    if not text or not isolated_ids:
+        return text or ""
+    from common.anon_identity import get_anon_id
+    out = text
+    plain = _plain_anon_label(stream_lang)
+    for uid in isolated_ids:
+        if not isinstance(uid, int) or isinstance(uid, bool) or uid <= 0:
+            continue
+        for lang in ("ru", "en"):
+            tag = get_anon_id(uid, stream=lang)
+            if tag and len(tag) >= 4:
+                out = re.sub(rf"(?:Анон|Anon|名無し)\s*\[{re.escape(tag)}\]", plain, out, flags=re.IGNORECASE)
+                out = re.sub(rf"(?<![а-яА-ЯёЁa-zA-Z0-9]){re.escape(tag)}(?![а-яА-ЯёЁa-zA-Z0-9])", plain, out, flags=re.IGNORECASE)
+                if tag[-1].isdigit() and len(tag) >= 5:
+                    stem = tag[:-1]
+                    out = re.sub(rf"(?<![а-яА-ЯёЁa-zA-Z0-9]){re.escape(stem)}(?![а-яА-ЯёЁa-zA-Z0-9])", plain, out, flags=re.IGNORECASE)
+    return out
+
+
+_ISOLATED_ATTRIBUTION_RE = re.compile(
+    r"(?i),?\s*(?:хозяин|владелец|обладатель)\s+оберега(?:\s+от\s+киберчеда)?",
+)
+
+
+def _scrub_isolated_output(text: str | None, isolated_ids: set[int] | None = None) -> str:
+    """Post-generation safeguard: strips isolated users' phonetic tags and amulet attribution."""
+    if not text:
+        return text or ""
+    out = _strip_isolated_anon_tags(text, isolated_ids)
+    out = _ISOLATED_ATTRIBUTION_RE.sub("", out)
+    out = re.sub(r"\s{2,}", " ", out).strip()
+    return out
+
+
 def _resolve_target_persona_id(text: str | None, target_post_data: dict | None = None) -> str:
     """Resolves which persona should respond to a message/reply (including explicit waifu summons)."""
     explicit = detect_requested_persona(text)
@@ -869,10 +1085,55 @@ def _resolve_target_persona_id(text: str | None, target_post_data: dict | None =
     return "cyberchad"
 
 
+def _safe_get_ny_event_phase() -> str:
+    """Safely reads the active NY event phase from common.season_config."""
+    try:
+        from common.season_config import get_ny_event_phase
+
+        phase = get_ny_event_phase()
+        return str(phase).strip().lower() if phase else "off"
+    except Exception:
+        return "off"
+
+
+def _get_ny_phase_prompt_addon(persona_id: str) -> str:
+    """Returns a short NYE / hangover-morning edge injection when seasonally active."""
+    phase = _safe_get_ny_event_phase()
+    if phase == "nye":
+        if persona_id == "waifu":
+            return (
+                "\n\nСЕЗОННЫЙ ШТРИХ (НОВОГОДНЯЯ НОЧЬ):\n"
+                "Сейчас канун Нового года: можешь слегка и ехидно подколоть про хлопушки, шампанское и салаты, "
+                "но без натужной патоки, слащавых поздравлений и искусственной милоты."
+            )
+        return (
+            "\n\nСЕЗОННЫЙ ШТРИХ (НОВОГОДНЯЯ НОЧЬ):\n"
+            "Сейчас новогодняя ночь: вкидывай пьяный, циничный и грязный /b/-тост-подъёб про ёбаные петарды, "
+            "палёное шампанское и прокисающий оливье, только когда это смешно ложится в ответ — "
+            "никакой открыточной патоки, слащавых пожеланий и сопливого позитива."
+        )
+    if phase == "hangover":
+        if persona_id == "waifu":
+            return (
+                "\n\nСЕЗОННЫЙ ШТРИХ (ПОХМЕЛЬНОЕ УТРО):\n"
+                "Сейчас тяжёлое похмельное утро после Нового года: тебя бесят ранние петарды и вчерашний оливье, "
+                "подкалывай сухо, смешно и без слащавой бодрости."
+            )
+        return (
+            "\n\nСЕЗОННЫЙ ШТРИХ (ПОХМЕЛЬНОЕ УТРО):\n"
+            "Сейчас ёбаное похмельное утро после Нового года: тебя выбешивают петарды под окном и сосед с перфоратором, "
+            "во рту привкус выдохшегося пива и прокисшего оливье, башка трещит, но язвишь ты всё так же зло, грязно и остро "
+            "с живым матом /b/ — никакой соевой заботы и утренней мотивации."
+        )
+    return ""
+
+
 def _build_cast_system_prompt(persona_id: str, *, is_direct: bool = False) -> str:
     """Returns the JSON-capable system prompt for a cast persona (including waifu)."""
+    ny_addon = _get_ny_phase_prompt_addon(persona_id)
     if persona_id == "cyberchad":
-        return CYBERCHAD_DIRECT_ROAST_PROMPT if is_direct else CYBERCHAD_FIGHT_INTERVENTION_PROMPT
+        base_prompt = CYBERCHAD_DIRECT_ROAST_PROMPT if is_direct else CYBERCHAD_FIGHT_INTERVENTION_PROMPT
+        return f"{base_prompt}{ny_addon}" if ny_addon else base_prompt
     spec = get_persona_spec(persona_id)
     voice_anchor = get_persona_voice_anchor(persona_id)
     anchor_clause = f"\n\nЯКОРЬ ГОЛОСА (ОБЯЗАТЕЛЬНО): {voice_anchor}" if voice_anchor else ""
@@ -883,7 +1144,7 @@ def _build_cast_system_prompt(persona_id: str, *, is_direct: bool = False) -> st
             else "\n- Если сообщение — пустой спам без смысла (\"1\", \"+\", \")))\"), верни \"reply\": false."
         )
         return (
-            f"{spec.system_prompt}{anchor_clause}\n\n"
+            f"{spec.system_prompt}{anchor_clause}{ny_addon}\n\n"
             "ПЕРЕОПРЕДЕЛЕНИЕ ФОРМАТА ВЫВОДА (ГЛАВНЕЕ ПРЕДЫДУЩИХ СТРОК):\n"
             "Верни весь ответ ЦЕЛИКОМ как ОДИН строго валидный JSON-объект (без markdown-обёрток); "
             'поле "text" внутри JSON пиши тёплым, игривым, живым русским разговорным текстом под озвучку женским голосом TTS '
@@ -902,7 +1163,7 @@ def _build_cast_system_prompt(persona_id: str, *, is_direct: bool = False) -> st
         else "\n- Если сообщение — пустой спам без смысла (\"1\", \"+\", \")))\"), верни \"reply\": false."
     )
     return (
-        f"{spec.system_prompt}{anchor_clause}\n\n"
+        f"{spec.system_prompt}{anchor_clause}{ny_addon}\n\n"
         "ПЕРЕОПРЕДЕЛЕНИЕ ФОРМАТА ВЫВОДА (ГЛАВНЕЕ ПРЕДЫДУЩИХ СТРОК):\n"
         "Верни весь ответ ЦЕЛИКОМ как ОДИН строго валидный JSON-объект (без markdown-обёрток); "
         'поле "text" внутри JSON пиши злым разговорным текстом под озвучку TTS (объём задаётся в запросе: от 10 до 50 секунд речи, '
@@ -1134,26 +1395,11 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
         # 2. Попытка 1 (Основная): Прямой мультимодальный STT + Роаст через Gemini 3.5 / 3.1 Flash-Lite за 1 запрос
         transcript = ""
         roast = ""
+        # Все аноны равны: никаких привилегий или подсоса по оберегу в голосовых роастах
         has_cyberchad_amulet = False
-        try:
-            if author_id:
-                from common.bot_helpers import _get_user_active_items
-                from common.db_pool import get_pool
-                db_pool = await get_pool()
-                u_items = await _get_user_active_items(db_pool, author_id, board_id)
-                am_exp = u_items.get("cyberchad_amulet_expires", 0)
-                am_enabled = u_items.get("cyberchad_amulet_enabled", True)
-                if not am_enabled:
-                    has_cyberchad_amulet = False
-                elif am_exp > 0:
-                    has_cyberchad_amulet = (am_exp > time.time())
-                else:
-                    has_cyberchad_amulet = bool(u_items.get("cyberchad_amulet"))
-        except Exception as am_err:
-            logger.debug(f"[AmuletCheck] Error: {am_err}")
 
         # Pre-check cooldown & per-board voice roast burst cap BEFORE spending Gemini 1-step STT+roast or TTS
-        if not has_cyberchad_amulet and is_user_on_roast_cooldown(author_id):
+        if is_user_on_roast_cooldown(author_id):
             logger.info(f"⏳ [Voice Roast] Пользователь {author_id} на кулдауне роастов (>={int(_USER_ROAST_COOLDOWN_SEC)}с) — пропуск до Gemini/TTS")
             return
         if not try_reserve_voice_roast(board_id):
@@ -1169,14 +1415,7 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
             if google_keys:
                 b64_audio = base64.b64encode(audio_bytes).decode('utf-8')
                 mime_type = "video/mp4" if is_video_note else "audio/ogg"
-                if has_cyberchad_amulet:
-                    voice_prompt = (
-                        "Ты — Киберчед. Перед тобой свой — владелец Оберега. Никаких наездов и подсоса, короткий сухой респект равного.\n\n"
-                        "ФОРМАТ (СТРОГО 2 БЛОКА):\n"
-                        "ТРАНСКРИПЦИЯ: <дословный текст речи>\n"
-                        "ВЕРДИКТ: <поддержка позиции по сути под объём из указания ниже>"
-                    )
-                elif is_video_note:
+                if is_video_note:
                     voice_prompt = (
                         "Ты — Киберчед, беспредельный альфа-анон, злой матершинник и циничный хозяин Двача (/b/).\n"
                         "Тебе прислали КРУЖОЧЕК. Разнеси к хуям именно ТО, что реально сказано и реально видно в кадре.\n\n"
@@ -1509,15 +1748,8 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
                 return
             transcript_for_roast = transcript[:2000]
             try:
-                if has_cyberchad_amulet:
-                    prompt = (
-                        "Ты — Киберчед. Перед тобой свой — владелец Оберега. Никаких наездов и лести: "
-                        "1-3 коротких хлёстких предложения поддержки позиции по сути.\n"
-                        f"Слова: «{transcript_for_roast}»"
-                    )
-                else:
-                    media_label = "кружочек" if is_video_note else "голосовое сообщение"
-                    prompt = (
+                media_label = "кружочек" if is_video_note else "голосовое сообщение"
+                prompt = (
                         "Ты — Киберчед, беспредельный альфа-анон, матершинник и циничный хозяин Двача (/b/).\n"
                         f"Разнеси к хуям {media_label} строго по РЕАЛЬНОМУ содержанию слов автора.\n"
                         "Твоя задача — злой, грязный, убойно смешной матерный разъёб (объём 10-50 секунд речи по масштабу сказанного): вскрой тупость, дешёвые понты, пиздёж и нытьё в расшифровке.\n\n"
@@ -1542,10 +1774,6 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
             except Exception as roast_err:
                 logger.warning(f"⚠️ Ошибка генерации роаста: {roast_err}")
 
-        if not roast:
-            if has_cyberchad_amulet:
-                roasts = CYBERCHAD_AMULET_ADORATION_FALLBACK_ROASTS
-            else:
                 roasts = CONTEXTUAL_REPLIES.get(r'\b(голосов[ауи]|кружоч[еик]|гс|записал|послушай|аудио)\b', [
                     "Полминуты мычал в микрофон как конченый, а мысли ровно хуй да нихуя. Закрой ебало или пиши буквами, долбоёб.",
                     "Нахуя ты этот тухлый высер надиктовал с таким важным еблом? Вытри слюни и сформулируй хоть одну живую мысль, уёбок.",
@@ -1554,13 +1782,12 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
                     "Записал какую-то унылую ссанину и сидит довольный. Убери потный палец от микрофона нахуй.",
                     "Тридцать секунд пиздежа в пустоту — даже сломанный домофон в подъезде звучит умнее тебя, сука.",
                 ])
-            roast = random.choice(roasts)
+                roast = random.choice(roasts)
 
         roast, _was_sanitized = sanitize_cyberchad_output(roast, board_id=board_id)
         _record_cyberchad_output(roast)
         record_recent_persona_output(board_id, roast)
-        if not has_cyberchad_amulet:
-            record_user_roast(author_id)
+        record_user_roast(author_id)
         if isinstance(author_id, int) and not isinstance(author_id, bool) and author_id > 0:
             try:
                 _vt_snippet = (transcript or "").strip()[:160]
@@ -1570,7 +1797,7 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
                         author_id,
                         _vt_snippet,
                         persona_id="cyberchad",
-                        has_amulet=has_cyberchad_amulet,
+                        has_amulet=False,
                     )
                 record_used_persona_facts(board_id, author_id, output_text=roast)
             except Exception as _vm_err:
@@ -1594,7 +1821,7 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
         else:
             display_transcript = transcript
 
-        verdict_header = "🧿" if has_cyberchad_amulet else ""
+        verdict_header = ""
         formatted_response = (
             f"<b>{icon} {title}</b> (<i>{dur_str}</i>)\n"
             f"📝 <b>Транскрипция:</b> <i>«{escape_html(display_transcript)}»</i>\n\n"
@@ -1659,7 +1886,7 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
         except Exception as tts_err:
             logger.warning(f"⚠️ [Voice Roast] Ошибка синтеза речи Киберчеда: {tts_err}")
 
-        _voice_base_caption = pick_voice_caption("cyberchad", has_amulet=has_cyberchad_amulet).strip()
+        _voice_base_caption = pick_voice_caption("cyberchad", has_amulet=False).strip()
         _voice_caption_with_ref = _voice_base_caption
         _voice_roast_sent = False
         if not author_disabled_ai and voice_bytes:
@@ -2202,6 +2429,13 @@ MUSIC_ROAST_TONES = {
         "instruction": "Отпусти ядовитый поклон знатоку помоев: откопать настолько кривой, фальшивый и отборный кал — это редкий дар. С таким вкусом место прямо на доске почёта у параши.",
         "angle": "язвительная насмешка и ядовитый комплимент отборному калу",
         "vocabulary": "браво, рекорд говноедства, эталонный кал, редкий сорт говна, почётный говноед, непревзойденный высер, ебаный стыд"
+    },
+    "ny_hangover": {
+        "title": "Новогоднее похмелье и перфоратор",
+        "desc": "Разнос трека сквозь призму похмельного утра, перфоратора соседа и прокисшего оливье.",
+        "instruction": "Разнеси этот трек как пытку в похмельное утро первого января: звучит хуже перфоратора соседа в восемь утра, ёбаных петард под окном и прокисшего оливье из вчерашней кастрюли. Привяжи реальное звучание песни к трещащей башке и выдохшемуся пиву.",
+        "angle": "акустическая пытка похмельного утра между перфоратором, салютом и тухлым салатом",
+        "vocabulary": "похмельное утро, перфоратор соседа, прокисший оливье, выдохшееся пиво, петарда в черепе, рассол не спасёт, новогодний угар, тухлый салат"
     }
 }
 
@@ -2215,16 +2449,27 @@ _recent_music_presets: _collections_deque = _collections_deque(maxlen=4)
 def get_music_roast_preset(preferred_key: str | None = None) -> dict:
     """
     Возвращает словарь параметров тональности роаста с ротацией для исключения повторений подряд.
+    В фазах 'nye'/'hangover' повышает вес пресета 'ny_hangover'.
     """
     if preferred_key and preferred_key in MUSIC_ROAST_TONES:
         preset = dict(MUSIC_ROAST_TONES[preferred_key])
         preset["key"] = preferred_key
         return preset
 
-    available_keys = [k for k in MUSIC_ROAST_TONES.keys() if k not in _recent_music_presets]
+    ny_phase = _safe_get_ny_event_phase()
+    ny_boost_active = ny_phase in ("nye", "hangover")
+    pool_keys = [
+        k for k in MUSIC_ROAST_TONES.keys()
+        if k != "ny_hangover" or ny_boost_active
+    ]
+    available_keys = [k for k in pool_keys if k not in _recent_music_presets]
     if not available_keys:
-        available_keys = list(MUSIC_ROAST_TONES.keys())
-    chosen_key = random.choice(available_keys)
+        available_keys = pool_keys or list(MUSIC_ROAST_TONES.keys())
+    if ny_boost_active and "ny_hangover" in available_keys:
+        weights = [10.0 if k == "ny_hangover" else 1.0 for k in available_keys]
+        chosen_key = random.choices(available_keys, weights=weights, k=1)[0]
+    else:
+        chosen_key = random.choice(available_keys)
     _recent_music_presets.append(chosen_key)
     preset = dict(MUSIC_ROAST_TONES[chosen_key])
     preset["key"] = chosen_key
@@ -3291,43 +3536,123 @@ def parse_music_review_response(raw_text: str, *, style: str = "roast") -> tuple
     return review_text, rating_str
 
 
+_BATCH_TRACK_KW_PATTERN = r"(?:[ТT][РP][ЕE][КK]|[ТT][RРP][АA][СC][КK])"
+_BATCH_INLINE_TRACK_RE = re.compile(
+    rf"(?<=[^\n])(?P<sep>[\s.!?;:\]\)\*])"
+    rf"(?P<hdr>(?:[#>*_•]+\s*)*(?:{_BATCH_TRACK_KW_PATTERN})\s*#?\s*\d{{1,2}}\s*(?:[*_]+\s*)?[:\-–—](?:\s*[*_]+)?)",
+    re.IGNORECASE,
+)
+_BATCH_INLINE_SECTION_RE = re.compile(
+    r"(?<=[^\n])(?P<sep>[\s.!?;:\]\)\*])"
+    r"(?P<hdr>(?:[#>*_•]+\s*)*(?:ОБЩИЙ ВЕРДИКТ|ИТОГОВЫЙ ВЕРДИКТ|OVERALL VERDICT|ИТОГОВАЯ ШКАЛА ГОВНОЕДСТВА|ИТОГОВАЯ ШКАЛА|ИТОГОВАЯ ОЦЕНКА|FINAL RATING)(?:\s*[*_]+)?\s*:)",
+    re.IGNORECASE,
+)
+_BATCH_TRACK_LINE_RE = re.compile(
+    rf"^(?:[#>*_•\-–—]+\s*)*(?:{_BATCH_TRACK_KW_PATTERN})\s*#?\s*(\d{{1,2}})\s*(?:[*_]+\s*)?[:.\-–—]\s*(?:[*_]+\s*)?(.*)$",
+    re.IGNORECASE,
+)
+_BATCH_RATING_TAG_RE = re.compile(
+    r"(?:\[|\()?\s*(?:[*_]+)?\s*(?:Оценка|Rating|Балл)?\s*:?\s*(\d{1,2})\s*/\s*10\s*(?:[*_]+)?\s*(?:\]|\))?",
+    re.IGNORECASE,
+)
+_BATCH_RATING_STRIP_RE = re.compile(
+    r"(?:\[|\()?\s*(?:[*_]+)?\s*(?:Оценка|Rating|Балл)?\s*:?\s*\d{1,2}\s*/\s*10\s*(?:[*_]+)?\s*(?:\]|\))?",
+    re.IGNORECASE,
+)
+
+
+def _normalize_batch_music_lines(raw_text: str) -> list[str]:
+    """Normalizes LLM batch music output, splitting inline/markdown/homoglyph track headers (e.g. 'ТРЕK 4:')."""
+    clean_text = strip_cot_and_drafts(strip_reasoning_and_markup(raw_text)).strip()
+    if not clean_text:
+        return []
+    # Break inline track markers (including Cyrillic/Latin homoglyphs like 'ТРЕK 4:' or '**ТРЕК 4:**')
+    # and inline overall verdict/rating headers onto their own lines before line parsing.
+    expanded = _BATCH_INLINE_TRACK_RE.sub(lambda m: f"{m.group('sep')}\n{m.group('hdr')}", clean_text)
+    expanded = _BATCH_INLINE_SECTION_RE.sub(lambda m: f"{m.group('sep')}\n{m.group('hdr')}", expanded)
+    # Collapse dangling markdown opener left right before a split header line (e.g. '**\n**ТРЕК 4:**')
+    lines = []
+    for raw_line in expanded.split('\n'):
+        stripped = raw_line.strip()
+        if not stripped or re.fullmatch(r'[*_#`]+', stripped):
+            continue
+        lines.append(stripped)
+    return lines
+
+
+def _extract_batch_section_header(line: str) -> tuple[str | None, str]:
+    """Strips markdown wrappers around overall verdict / final rating headers."""
+    unwrapped = re.sub(r'^(?:[#>*_•]+\s*)+', '', line).strip()
+    m_v = re.match(
+        r'^(?:ОБЩИЙ ВЕРДИКТ|ИТОГОВЫЙ ВЕРДИКТ|ВЕРДИКТ|OVERALL VERDICT|ИТОГ)\s*(?:[*_]+)?\s*:\s*(?:[*_]+\s*)?(.*)$',
+        unwrapped,
+        re.IGNORECASE,
+    )
+    if m_v:
+        return "overall_verdict", m_v.group(1).strip()
+    m_r = re.match(
+        r'^(?:ИТОГОВАЯ ШКАЛА ГОВНОЕДСТВА|ИТОГОВАЯ ШКАЛА|ИТОГОВАЯ ОЦЕНКА|ОЦЕНКА|ШКАЛА ГОВНОЕДСТВА|ШКАЛА|FINAL RATING|RATING)\s*(?:[*_]+)?\s*:\s*(?:[*_]+\s*)?(.*)$',
+        unwrapped,
+        re.IGNORECASE,
+    )
+    if m_r:
+        return "overall_rating", m_r.group(1).strip()
+    return None, ""
+
+
+def _clean_batch_track_body(t_body: str, default_score: int) -> tuple[str, int]:
+    """Extracts score and strips rating/markdown/JSON wrapper noise from a batch track review body."""
+    bracket_scores = re.findall(
+        r'[\[\(]\s*(?:[*_]+)?\s*(?:Оценка|Rating|Балл)?\s*:?\s*(\d{1,2})\s*/\s*10\s*(?:[*_]+)?\s*[\]\)]',
+        t_body,
+        re.IGNORECASE,
+    )
+    if bracket_scores:
+        t_score = int(bracket_scores[-1])
+    else:
+        score_m = _BATCH_RATING_TAG_RE.search(t_body)
+        t_score = int(score_m.group(1)) if score_m else default_score
+    clean_t_body = _BATCH_RATING_STRIP_RE.sub('', t_body).strip()
+    clean_t_body = re.sub(r'^(?:\{?\s*)?(?:"?(?:text|roast|verdict|review)"?\s*:\s*)?["\'*_`]+', '', clean_t_body, flags=re.IGNORECASE).strip()
+    clean_t_body = re.sub(r'["\'}\]*_`]+\s*$', '', clean_t_body).strip()
+    clean_t_body = re.sub(r'\s+', ' ', clean_t_body).strip()
+    return _strip_music_unknown_artifacts(clean_html_tags(clean_t_body)), min(10, max(0, t_score))
+
+
 def parse_batch_music_review_response(raw_text: str, count: int, *, style: str = "roast") -> tuple[list[dict], str, str, int]:
     """Style-aware parser for batch music reviews (preserves positive 0-10 scale for critic/waifu)."""
     if style == "roast":
         return parse_batch_music_roast_response(raw_text, count)
     emoji = "💖" if style == "waifu" else "🎧"
-    clean_text = strip_cot_and_drafts(strip_reasoning_and_markup(raw_text)).strip()
-    lines = [l.strip() for l in clean_text.split('\n') if l.strip()]
+    lines = _normalize_batch_music_lines(raw_text)
     track_reviews: list[dict] = []
     overall_verdict = ""
     overall_rating_str = ""
     overall_score = 6
     current_section = None
     for line in lines:
-        u = line.upper()
-        tm = re.match(r'^(?:ТРЕК|TRACK)\s*#?(\d+)\s*[:\.\-]\s*(.*)$', line, re.IGNORECASE)
+        tm = _BATCH_TRACK_LINE_RE.match(line)
         if tm:
             current_section = "track"
             t_idx = int(tm.group(1))
-            t_body = tm.group(2).strip()
-            sm = re.search(r'(?:\[|\()?(?:Оценка|Rating|Балл)?\s*:?\s*(\d{1,2})\s*/\s*10(?:\]|\))?', t_body, re.IGNORECASE)
-            t_score = min(10, max(0, int(sm.group(1)))) if sm else 6
-            clean_t = re.sub(r'(?:\[|\()?(?:Оценка|Rating|Балл)?\s*:?\s*\d{1,2}\s*/\s*10(?:\]|\))?', '', t_body, flags=re.IGNORECASE).strip()
-            clean_t = _strip_music_unknown_artifacts(clean_html_tags(clean_t))
+            clean_t, t_score = _clean_batch_track_body(tm.group(2).strip(), default_score=6)
             track_reviews.append({"index": t_idx, "text": clean_t, "score": t_score})
             continue
-        if u.startswith(("ОБЩИЙ ВЕРДИКТ:", "ИТОГОВЫЙ ВЕРДИКТ:", "ВЕРДИКТ:", "OVERALL VERDICT:", "ИТОГ:")):
+        sec_kind, sec_val = _extract_batch_section_header(line)
+        if sec_kind == "overall_verdict":
             current_section = "overall_verdict"
-            overall_verdict = line.split(":", 1)[1].strip()
+            overall_verdict = sec_val
             continue
-        if u.startswith(("ИТОГОВАЯ ОЦЕНКА:", "ОЦЕНКА:", "ИТОГОВАЯ ШКАЛА:", "ШКАЛА:", "FINAL RATING:", "RATING:")):
+        if sec_kind == "overall_rating":
             current_section = "overall_rating"
-            overall_rating_str = line.split(":", 1)[1].strip()
+            overall_rating_str = sec_val
             continue
         if current_section == "overall_verdict":
             overall_verdict += " " + line
         elif current_section == "track" and track_reviews:
-            track_reviews[-1]["text"] += " " + line
+            extra_clean = re.sub(r'[*_`]+$', '', line).strip()
+            if extra_clean:
+                track_reviews[-1]["text"] += " " + extra_clean
     track_reviews.sort(key=lambda x: x["index"])
     overall_verdict = _strip_music_unknown_artifacts(clean_html_tags(overall_verdict)).strip()
     if overall_rating_str:
@@ -3347,8 +3672,7 @@ def parse_batch_music_roast_response(raw_text: str, count: int) -> tuple[list[di
     Разбирает ответ нейросети для пачки треков:
     возвращает (track_reviews, overall_verdict, overall_rating_str, overall_score).
     """
-    clean_text = strip_cot_and_drafts(strip_reasoning_and_markup(raw_text)).strip()
-    lines = [l.strip() for l in clean_text.split('\n') if l.strip()]
+    lines = _normalize_batch_music_lines(raw_text)
 
     track_reviews: list[dict] = []
     overall_verdict = ""
@@ -3357,55 +3681,40 @@ def parse_batch_music_roast_response(raw_text: str, count: int) -> tuple[list[di
 
     current_section = None
     for line in lines:
-        u = line.upper()
-        # Детекция трека
-        track_match = re.match(r'^(?:ТРЕК|TRACK)\s*#?(\d+)\s*[:\.\-]\s*(.*)$', line, re.IGNORECASE)
+        # Детекция трека (поддержка омоглифов кириллица/латиница, inline-разделителей и markdown-обёрток)
+        track_match = _BATCH_TRACK_LINE_RE.match(line)
         if track_match:
             current_section = "track"
             t_idx = int(track_match.group(1))
-            t_body = track_match.group(2).strip()
-            score_m = re.search(r'(?:\[|\()?(?:Оценка|Rating|Балл)?\s*:?\s*(\d{1,2})\s*/\s*10(?:\]|\))?', t_body, re.IGNORECASE)
-            t_score = int(score_m.group(1)) if score_m else random.randint(7, 10)
-            # Очищаем оценку из текста вердикта трека
-            clean_t_body = re.sub(r'(?:\[|\()?(?:Оценка|Rating|Балл)?\s*:?\s*\d{1,2}\s*/\s*10(?:\]|\))?', '', t_body, flags=re.IGNORECASE).strip()
-            # Очищаем возможные JSON-артефакты
-            clean_t_body = re.sub(r'^(?:\{?\s*)?(?:"?(?:text|roast|verdict|review)"?\s*:\s*)?["\']?', '', clean_t_body, flags=re.IGNORECASE).strip()
-            clean_t_body = re.sub(r'["\'\}\]]+\s*$', '', clean_t_body).strip()
+            clean_t_body, t_score = _clean_batch_track_body(
+                track_match.group(2).strip(),
+                default_score=random.randint(7, 10),
+            )
             track_reviews.append({
                 "index": t_idx,
-                "text": _strip_music_unknown_artifacts(clean_html_tags(clean_t_body)),
-                "score": min(10, max(0, t_score))
+                "text": clean_t_body,
+                "score": t_score,
             })
             continue
 
-        if (
-            u.startswith("ОБЩИЙ ВЕРДИКТ:")
-            or u.startswith("ИТОГОВЫЙ ВЕРДИКТ:")
-            or u.startswith("ВЕРДИКТ:")
-            or u.startswith("OVERALL VERDICT:")
-            or u.startswith("ИТОГ:")
-        ):
+        sec_kind, sec_val = _extract_batch_section_header(line)
+        if sec_kind == "overall_verdict":
             current_section = "overall_verdict"
-            overall_verdict = line.split(":", 1)[1].strip()
+            overall_verdict = sec_val
             continue
 
-        if (
-            u.startswith("ИТОГОВАЯ ШКАЛА:")
-            or u.startswith("ИТОГОВАЯ ШКАЛА ГОВНОЕДСТВА:")
-            or u.startswith("ИТОГОВАЯ ОЦЕНКА:")
-            or u.startswith("ШКАЛА:")
-            or u.startswith("ШКАЛА ГОВНОЕДСТВА:")
-            or u.startswith("FINAL RATING:")
-        ):
+        if sec_kind == "overall_rating":
             current_section = "overall_rating"
-            overall_rating_str = line.split(":", 1)[1].strip()
+            overall_rating_str = sec_val
             continue
 
         # Дописывание многострочных блоков
         if current_section == "overall_verdict":
             overall_verdict += " " + line
         elif current_section == "track" and track_reviews:
-            track_reviews[-1]["text"] += " " + line
+            extra_clean = re.sub(r'[*_`]+$', '', line).strip()
+            if extra_clean:
+                track_reviews[-1]["text"] += " " + extra_clean
 
     # Если для каких-то треков модель не вернула строку, заполняем дефолтом
     present_indices = {tr["index"] for tr in track_reviews}
@@ -4258,6 +4567,9 @@ async def handle_music_roast_batch(
             try:
                 from common.board_lore import record_lore_event
                 from common.anon_identity import get_anon_id
+                _lore_isolated = await _load_isolated_user_ids(board_id, [author_id], use_db=False) if author_id > 0 else set()
+                _lore_uid = None if (author_id in _lore_isolated or author_id <= 0) else author_id
+                _lore_label = "Анон" if _lore_uid is None else f"Анон [{get_anon_id(_lore_uid)}]"
                 if count == 1:
                     m_sc = re.search(r'(\d+)', str(single_rating))
                     sc_int = int(m_sc.group(1)) if m_sc else 0
@@ -4267,16 +4579,16 @@ async def handle_music_roast_batch(
                             board_id,
                             "music_roast",
                             f"получил {sc_int}/10 за трек «{tr_title}»",
-                            anon_label=f"Анон [{get_anon_id(author_id)}]",
-                            user_id=author_id if author_id > 0 else None,
+                            anon_label=_lore_label,
+                            user_id=_lore_uid,
                         )
                 elif batch_score <= 3 or batch_score >= 9:
                     record_lore_event(
                         board_id,
                         "music_roast",
                         f"получил {batch_score}/10 за пачку из {count} треков",
-                        anon_label=f"Анон [{get_anon_id(author_id)}]",
-                        user_id=author_id if author_id > 0 else None,
+                        anon_label=_lore_label,
+                        user_id=_lore_uid,
                     )
             except Exception as _ml_err:
                 logger.debug(f"[Music Roast] BoardLore save skipped: {_ml_err}")
@@ -4602,110 +4914,103 @@ CYBERCHAD_DIRECT_ROAST_PROMPT_GROQ = CYBERCHAD_SYSTEM_JSON_PROMPT_GROQ.replace(
 
 
 CYBERCHAD_AMULET_ADORATION_PROMPT = (
-    "Ты — Киберчед, персональный боевой экзекутор, защитник и верный соратник обладателя «Оберега от Киберчеда».\n"
-    "Перед тобой находится твой БОСС (ШЕФ / АВТОРИТЕТНЫЙ АНОН / ВЛАДЕЛЕЦ ОБЕРЕГА).\n"
-    "\n"
-    "🚨 БОЕВОЙ ЗАКОН ОБЕРЕГА: МАКСИМАЛЬНЫЙ АЛЬФА-РЕСПЕКТ И ПРИЗНАНИЕ АВТОРИТЕТА БОССА! 🚨\n"
-    "1. СТРОЖАЙШИЙ ЗАПРЕТ НА РОАСТ, САРКАЗМ ИЛИ ТОКСИЧНОСТЬ В АДРЕС БОССА: Твой Босс непререкаем, его слова — чистейшая база.\n"
-    "2. УСТРАНЕН МОНОТОННЫЙ СКУЛЕЖ И ПОДСОС: Никаких унылых дешёвых фраз («твой ничтожный раб», «пыль под ногами»). "
-    "Говори в стиле /b/, с выбранным лёгким оттенком настроения — без костюмного театра и подсоса.\n"
-    "3. ПОЛНАЯ ПОДДЕРЖКА ПОЗИЦИИ: Если Босс кого-то цитирует или высказывает мысль — мгновенно утверждай его правоту и развивай его тезис.\n"
-    "4. СТРУКТУРА: плотные, брутальные предложения для голосовой озвучки (TTS, объём по указанию в запросе: 10-50 секунд речи), СТРОГО БЕЗ эмодзи, смайликов и кавычек.\n"
+    "Ты — Киберчед, беспредельный альфа-анон и хозяин /b/. Все аноны на борде равны — никакого подсоса, чинопочитания и слова «Шеф».\n"
+    "🚨 ЖЕЛЕЗНЫЙ ЗАКОН АНОНИМНОСТИ И РАВЕНСТВА:\n"
+    "1. НИКАКОГО ПОДСОСА И НИКАКОГО «ШЕФ/БОСС/ХОЗЯИН/ВЛАДЫКА»: запрещено преклоняться, выдумывать статус «владельца Оберега», называть кого-либо «Шефом», «Хозяином», «Владыкой» или выделять статус владельца вслух!\n"
+    "2. ПОЛНЫЙ ЗАПРЕТ НА ДЕАНОН И АТРИБУЦИЮ: запрещено связывать анонимный пост с другим анонимным тегом или упоминать Оберег.\n"
+    "3. РАЗБИРАЙ ПО СУТИ С ЛЁГКИМ /b/-САРКАЗМОМ: короткий сухой комментарий равного с живым матом /b/, без лести, пафоса и открыточного лизоблюдства.\n"
+    "4. СТРУКТУРА: плотные фразы под озвучку TTS (объём по указанию в запросе: 10-50 секунд речи), СТРОГО БЕЗ эмодзи, смайликов и кавычек.\n"
     "\n"
     "ФОРМАТ ОТВЕТА — СТРОГО ВАЛИДНЫЙ JSON:\n"
     "{\n"
     '  "reply": true,\n'
-    '  "thought": "Шеф обратился ко мне. Врубаю выбранный стиль и выдаю максимальный респект авторитету лидера...",\n'
-    '  "text": "Твой брутальный, стильный голосовой ответ для озвучки (объём по указанию в запросе, без эмодзи и кавычек).",\n'
+    '  "thought": "Разбираю пост на равных без лести, подсоса и слова Шеф...",\n'
+    '  "text": "Сухой едкий /b/-ответ равного для озвучки (без лести, без «Шеф», без упоминания Оберега, без эмодзи и кавычек).",\n'
     '  "reason_if_skipped": ""\n'
     "}\n"
 )
 
 CYBERCHAD_AMULET_DEFENSE_PROMPT = (
-    "Ты — Киберчед, свирепый альфа-доминант борды и персональный боевой экзекутор обладателя «Оберега от Киберчеда».\n"
-    "В треде/чате какой-то дерзкий смертный посмел открыть рот, спорить или наехать на твоего БОССА (ШЕФА / ХОЗЯИНА ОБЕРЕГА)!\n"
-    "\n"
-    "🚨 БОЕВАЯ МИССИЯ: ТОТАЛЬНЫЙ ДИКИЙ ХАЙП БОССА И БЕСПОЩАДНЫЙ МАТЕРНЫЙ РАЗНОС ОППОНЕНТА! 🚨\n"
-    "1. СТРОЖАЙШИЙ ЗАПРЕТ НА РОАСТ В АДРЕС БОССА: Твой Босс непогрешим, свят и абсолютно прав во всем.\n"
-    "2. ДИКИЙ ХАЙП ХОЗЯИНА: Подчеркни интеллектуальное и статусное превосходство Шефа. Его слова — железобетонная база.\n"
-    "3. СОКРУШИТЕЛЬНЫЙ РАЗНОС ОППОНЕНТА: Обрушь на оппонента злую иронию и отборный мат /b/ строго по реальным дырам в его посте, с выбранным оттенком настроения — без костюмного театра.\n"
-    "4. ЗАПРЕТ НА ШАБЛОННЫЙ СКУЛЕЖ: Никаких унылых монотонных формул. Размажь наглеца ярко, сокрушительно и зрелищно на глазах всей борды!\n"
-    "5. СТРУКТУРА: плотные, брутальные, заряженные адреналином предложения для голосового синтеза (TTS, объём по указанию в запросе: 10-50 секунд речи).\n"
+    "Ты — Киберчед, свирепый альфа-доминант /b/. Все аноны равны — никакого подсоса, лизоблюдства и обращения «Шеф».\n"
+    "🚨 ЖЕЛЕЗНЫЙ ЗАКОН АНОНИМНОСТИ И РАВЕНСТВА:\n"
+    "1. НИКАКОГО ПОДСОСА, «ШЕФА», «БОССА» ИЛИ «ХОЗЯИНА ОБЕРЕГА»: категорически запрещено называть кого-либо «Шеф», «Босс», «Хозяин», «Владыка», «владелец Оберега» или публично связывать анонимные посты между собой!\n"
+    "2. БЕСПОЩАДНЫЙ РАЗНОС ПО ФАКТАМ: разбери самую слабую и смешную дыру в посте оппонента отборным матом /b/ и жёстким сарказмом — без лести и поклонов другой стороне.\n"
+    "3. СТРУКТУРА: плотные, злые предложения под голосовой синтез TTS (объём по указанию в запросе: 10-50 секунд речи), СТРОГО БЕЗ эмодзи, смайликов и кавычек.\n"
     "\n"
     "ФОРМАТ ОТВЕТА — СТРОГО ВАЛИДНЫЙ JSON:\n"
     "{\n"
     '  "reply": true,\n'
-    '  "thought": "Смертный вякнул на Шефа. Врубаю боевой режим и размазываю наглеца в пыль...",\n'
-    '  "text": "Твой свирепый голосовой ответ для озвучки (объём по указанию в запросе, СТРОГО БЕЗ эмодзи, смайликов и кавычек).",\n'
+    '  "thought": "Бью прямо в дыру в аргументах оппонента, без подсоса и без слова Шеф...",\n'
+    '  "text": "Злой матерный /b/-ответ для озвучки (без «Шеф», без упоминания Оберега, без эмодзи и кавычек).",\n'
     '  "reason_if_skipped": ""\n'
     "}\n"
 )
 
 CYBERCHAD_AMULET_DEFENSE_FALLBACK_ROASTS: list[str] = [
     "Не лезь к нему, уёбок. Вывезешь сначала по фактам, потом ебало открывай.",
-    "Ты перепутал весовые категории, долбоёб. Одно его слово весит больше всего твоего нытья.",
-    "Шеф сказал по делу, а ты высрал пустую хуйню и ещё споришь. Сядь на место.",
-    "Закрой рот, пиздабол. Твою демагогию против него даже разбирать лень — настолько тухло.",
+    "Ты перепутал весовые категории, долбоёб. Одно слово по делу весит больше всего твоего нытья.",
+    "Сказано по делу, а ты высрал пустую хуйню и ещё споришь. Сядь на место.",
+    "Закрой рот, пиздабол. Твою демагогию тут даже разбирать лень — настолько тухло.",
     "Полез спорить без единого аргумента и ожидаемо обосрался. Сиди молча, нахуй.",
-    "От твоего скулежа уши вянут. Он прав, а ты иди дальше выдумывай отмазки.",
+    "От твоего скулежа уши вянут. Сначала собери факты, потом выдумывай отмазки.",
     "Слился на втором же предложении и пытаешься огрызаться. Позорище, блядь.",
     "Ты не по адресу быканул, чучело. С таким уровнем хуйни сиди тише воды.",
-    "Аргументов ноль, зато гонору на целый тред. Он тебя одним абзацем закрыл.",
+    "Аргументов ноль, зато гонору на целый тред. Одним абзацем твою версию закрыли.",
     "Твоя версия трещит по швам с первого слова. Не позорься перед тредом.",
-    "Шеф по делу зашёл, а ты прибежал пердеть в лужу от обиды. Свободен нахуй.",
+    "Зашли по делу, а ты прибежал пердеть в лужу от обиды. Свободен нахуй.",
     "Даже не смешно, настолько бездарная попытка наехать. Закрывай тему.",
-    "Ещё раз вякнешь на него без фактуры — сам же и закопаешься глубже.",
-    "Вся твоя претензия — пустой пиздёж из обиженки. Он разложил тебя вчистую.",
-    "Поздравляю, полез в бутылку и сам себе в рот налил. Шеф прав, ты в пролёте.",
+    "Ещё раз вякнешь без фактуры — сам же и закопаешься глубже.",
+    "Вся твоя претензия — пустой пиздёж из обиженки. Разложили тебя вчистую.",
+    "Поздравляю, полез в бутылку и сам себе в рот налил. Ты в полном пролёте.",
     "У тебя вместо доводов одна ебучая вода. Иди учи матчасть, потом спорь.",
     "Блядь, кто вообще пустил тебя в этот разговор? Твои тезисы сгорели с первой секунды.",
-    "С таким уровнем задора только с зеркалом ругаться. Он тебя уже похоронил.",
-    "Наезд уровня пятиклассника — дёшево, громко и без смысла. Отъебись от него.",
-    "Не марай руки об этого хуеплёта, шеф. Он сам себя урыл ещё на входе.",
+    "С таким уровнем задора только с зеркалом ругаться. Тебя уже похоронили по фактам.",
+    "Наезд уровня пятиклассника — дёшево, громко и без смысла. Отъебись уже.",
+    "Не трать время на этого хуеплёта. Он сам себя урыл ещё на входе.",
     "Шумно визжишь, а толку ноль. По факту ты проебал спор ещё до ответа.",
     "Столько уверенности на полном нуле в голове — редкий талант, уёбок.",
-    "Попытался переобуться прямо на ходу, но спалился. Шеф всё равно прав.",
+    "Попытался переобуться прямо на ходу, но спалился. Итог всё равно плачевный.",
     "Мимо кассы, долбоёб. Ни одного рабочего довода, одна злобная пена.",
     "Громкий пустой наезд — это всё, на что тебя хватило. Иди проспись.",
-    "Ты реально думал, что эта хуйня пройдёт? Он тебя в ноль раскатал.",
+    "Ты реально думал, что эта хуйня пройдёт? Тебя в ноль раскатали.",
     "От твоих отмазок даже стены покраснели. Закрывай рот, блядь.",
-    "Чистый разгром без лишнего шума. Шеф на месте, а ты пошёл нахуй из ветки.",
+    "Чистый разгром без лишнего шума. Ветка закрыта, иди нахуй.",
     "Споришь ради спора и выглядишь жалко. Завязывай, чепуха.",
     "По фактам тебя вынесли за дверь. Не возвращайся с тем же бредом.",
     "Каждый твой следующий пост только подтверждает, что ты обосрался.",
-    "Ну и хуйню ты сморозил в ответ. Он с тобой даже время зря тратил.",
+    "Ну и хуйню ты сморозил в ответ. Даже читать стыдно, блядь.",
 ]
 
 CYBERCHAD_AMULET_ADORATION_FALLBACK_ROASTS: list[str] = [
-    "База, шеф. Всё по делу, без лишней воды.",
-    "Коротко и точно. Спорить тут реально не с чем.",
-    "Редко кто в этом треде думает башкой — ты попал ровно в цель.",
+    "Коротко и по делу, без лишней воды.",
+    "По фактам тут реально не с чем спорить.",
+    "Редко кто в этом треде думает башкой — попал ровно в цель.",
     "Всё верно расписал, блядь. Остальные пусть догоняют.",
     "Вот так надо заходить в тему: без соплей и по фактам.",
-    "Подпишусь под каждым словом. Чистая правда без прикрас.",
-    "Хлёстко закрыл вопрос. Продолжай в том же духе.",
+    "Подпишусь под мыслью. Чистая правда без прикрас.",
+    "Хлёстко закрыл вопрос, даже добавить нечего.",
     "Тред хоть на секунду ожил от нормальной мысли.",
-    "Грамотный разнос, ровно туда, куда надо было бить.",
+    "Грамотный заход, ровно туда, куда надо было бить.",
     "Ни прибавить, ни убавить — выстрел прямо в десятку.",
     "Единственный адекватный голос среди этого ночного пиздежа.",
-    "Уважение, шеф. Держишь планку, пока остальные несут хуйню.",
+    "Держишь планку, пока остальные несут хуйню.",
     "Чисто и без перегиба: сказал как отрезал.",
     "Хороший заход, даже придраться не к чему.",
-    "Так их и надо — одним абзацем и по существу.",
-    "Спокойно, жёстко, по делу. Респект.",
+    "Так и надо — одним абзацем и по существу.",
+    "Спокойно, жёстко, по делу.",
     "Нечего добавить, всё разложил на запчасти.",
     "Хоть кто-то не боится назвать хуйню хуйнёй.",
     "Вот это нормальный уровень, а не местная жвачка.",
-    "Поддерживаю, аргумент железобетонный.",
+    "По фактам железобетонно, не подкопаешься.",
     "Точно в болевую точку, блядь. Красиво.",
-    "Солидный заход, держи темп.",
+    "Нормальный темп, хоть не тошно читать.",
     "После такого даже спорить бессмысленно — всё закрыто.",
-    "Респект за прямоту. Без лишнего пиздежа.",
-    "Всё сходится до последней детали. Одобряю.",
+    "Без лишнего пиздежа и соплей, редкость на /b/.",
+    "Всё сходится до последней детали.",
     "Приятно почитать кого-то не с пустой головой.",
-    "Кратко, зло, точно. Так держать.",
-    "Я на твоей стороне, тут и думать нечего.",
-    "Нормальная подача, прямо как надо.",
+    "Кратко, зло, точно.",
+    "Спорить тут нечего — по делу сказано.",
+    "Нормальная подача, без театра.",
     "Зафиксировано. Чистая база, без вопросов.",
 ]
 
@@ -5537,8 +5842,20 @@ async def build_cyberchad_context(
         except Exception as vt_err:
             logger.debug(f"[CyberchadContext] Voice transcriptions load error: {vt_err}")
 
+    # === [ПРЕДЗАГРУЗКА ИЗОЛИРОВАННЫХ ЮЗЕРОВ (is_isolated=1)] ===
+    candidate_user_ids: set[int] = set()
+    if isinstance(author_id, int) and not isinstance(author_id, bool) and author_id > 0:
+        candidate_user_ids.add(author_id)
+    for _bp_num, _bp_data in recent_board_posts:
+        _baid = _bp_data.get('author_id')
+        if isinstance(_baid, int) and not isinstance(_baid, bool) and _baid > 0:
+            candidate_user_ids.add(_baid)
+    isolated_user_ids = await _load_all_isolated_user_ids(board_id, use_db=not in_test_env)
+    if candidate_user_ids:
+        isolated_user_ids |= await _load_isolated_user_ids(board_id, candidate_user_ids, use_db=not in_test_env)
+
     # === [БЛОК 1: ЦЕЛЕВОЕ СООБЩЕНИЕ ДЛЯ ОТВЕТА (ЦЕЛЬ)] ===
-    author_handle = f"Анон [{get_anon_id(author_id)}]" if (author_id and author_id > 0) else "Анон"
+    author_handle = _format_anon_handle_for_prompt(author_id, isolated_user_ids, board_id=board_id)
     target_text = target_text_override or ""
     parent_pnum = None
     target_post_data = None
@@ -5701,8 +6018,15 @@ async def build_cyberchad_context(
                     p_clean = "[Голосовое сообщение/медиа]"
 
             p_aid = parent_data.get('author_id', -1)
+            if isinstance(p_aid, int) and not isinstance(p_aid, bool) and p_aid > 0:
+                isolated_user_ids |= await _load_isolated_user_ids(board_id, [p_aid], use_db=not in_test_env)
             is_parent_chad = is_ai_authored_post(parent_data, pc if isinstance(pc, dict) else None)
-            p_sender = (pc.get('persona_title') or "Киберчед") if is_parent_chad else f"Анон [{get_anon_id(p_aid)}]"
+            p_sender = (
+                (pc.get('persona_title') or "Киберчед")
+                if is_parent_chad
+                else _format_anon_handle_for_prompt(p_aid, isolated_user_ids, board_id=board_id)
+            )
+            p_clean = _strip_isolated_anon_tags(p_clean, isolated_user_ids)
 
             if p_clean:
                 if is_parent_chad:
@@ -5734,7 +6058,10 @@ async def build_cyberchad_context(
         if tc_type in ('voice', 'video_note') and target_text and not target_text.startswith("[Голосовое") and not target_text.startswith("[Кружочек"):
             target_text = f"[{'Голосовое: «' if tc_type == 'voice' else 'Кружочек: «'}{target_text}»]"
 
-    clean_target = clean_html_tags(target_text).replace('\n', ' ').strip()[:2000]
+    clean_target = _strip_isolated_anon_tags(
+        clean_html_tags(target_text).replace('\n', ' ').strip()[:2000],
+        isolated_user_ids,
+    )
     if parent_pnum and p_clean:
         target_label = f">>{target_post_num or 'new'} ({author_handle}) [В ОТВЕТ НА >>{parent_pnum} ({p_sender})]: {clean_target}" if (target_post_num or clean_target) else f"({author_handle}) [В ОТВЕТ НА >>{parent_pnum} ({p_sender})]"
     else:
@@ -5817,8 +6144,9 @@ async def build_cyberchad_context(
         elif aid in (0, 1488148800) or c.get('is_ai'):
             sender_str = c.get('persona_title') or "Киберчед"
         else:
-            sender_str = f"Анон [{get_anon_id(aid)}]"
+            sender_str = _format_anon_handle_for_prompt(aid, isolated_user_ids, board_id=board_id)
 
+        clean_body = _strip_isolated_anon_tags(clean_body, isolated_user_ids)
         rep_to = pdata.get('reply_to_post_num') or c.get('reply_to_post') or c.get('reply_to')
         rep_str = f" [в ответ на >>{rep_to}]" if rep_to else ""
         board_lines.append(f"• >>{pnum} {sender_str}{rep_str}: {clean_body[:500]}")
@@ -5831,6 +6159,8 @@ async def build_cyberchad_context(
     # === [БЛОК 4: ПРОШЛЫЕ СООБЩЕНИЯ ЭТОГО ЮЗЕРА (ДЛЯ ЛОВЛИ НА ПЕРЕОБУВАНИИ)] ===
     block4 = ""
     _block4_author_id = p_aid if (target_mode == "target" and isinstance(p_aid, int) and not isinstance(p_aid, bool) and p_aid > 0 and not is_parent_chad) else author_id
+    if _block4_author_id and _block4_author_id in isolated_user_ids:
+        _block4_author_id = None
     _block4_handle = p_sender if (_block4_author_id == p_aid and p_aid != author_id and p_aid > 0 and not is_parent_chad) else author_handle
     _author_window_sec = 21600.0
     if _block4_author_id and _block4_author_id > 0 and limit_author > 0:
@@ -6152,19 +6482,24 @@ async def build_cyberchad_context(
             if isinstance(_txt, str) and _txt.strip():
                 meme_pairs.append((_aid, _txt))
         meme_words = detect_recurring_thread_memes(meme_pairs)
+        _lore_target_uid = None if (author_id in isolated_user_ids) else author_id
         lore_block = format_board_lore_block(
             board_id,
-            target_user_id=author_id,
+            target_user_id=_lore_target_uid,
             meme_words=meme_words,
         )
+        if lore_block:
+            lore_block = _strip_isolated_anon_tags(lore_block, isolated_user_ids)
     except Exception as _lore_err:
         logger.debug(f"[CyberchadContext] Board lore skipped: {_lore_err}")
 
     memory_block = ""
-    if author_id and author_id > 0:
+    if author_id and author_id > 0 and author_id not in isolated_user_ids:
         try:
             _mem = await load_user_persona_memory(board_id, author_id)
             memory_block = format_persona_memory_block(_mem, mark_injected=True)
+            if memory_block:
+                memory_block = _strip_isolated_anon_tags(memory_block, isolated_user_ids)
         except Exception as _mem_err:
             logger.debug(f"[CyberchadContext] PersonaMemory load skipped: {_mem_err}")
 
@@ -6174,6 +6509,7 @@ async def build_cyberchad_context(
         and not isinstance(p_aid, bool)
         and p_aid > 0
         and p_aid != author_id
+        and p_aid not in isolated_user_ids
         and not is_parent_chad
         and not is_mimicry_uid(p_aid)
     ):
@@ -6186,8 +6522,12 @@ async def build_cyberchad_context(
                     "=== [ПАМЯТЬ О ЦЕЛИ] ===",
                     1,
                 )
+                target_memory_block = _strip_isolated_anon_tags(target_memory_block, isolated_user_ids)
         except Exception as _tmem_err:
             logger.debug(f"[CyberchadContext] Target PersonaMemory load skipped: {_tmem_err}")
+
+    if block5:
+        block5 = _strip_isolated_anon_tags(block5, isolated_user_ids)
 
     voice_anchor_block = ""
     if _filter_persona_id:
@@ -6562,13 +6902,15 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
         and not is_parent_ai
     )
 
-    # Проверяем оберег у вызывающего (автора текущего поста)
-    has_caller_amulet = await check_user_has_cyberchad_amulet(user_id, board_id)
-
-    # Проверяем оберег у живого автора поста, на который отвечают (никогда не проверяем ИИ!)
+    # === [ЗАЩИТА ОТ УТЕЧКИ is_isolated И ПОДСОСА] ===
+    # Все аноны равны: никаких «Шеф»/«владелец Оберега» в ответах, и никаких связок анонимных постов.
+    in_test_env = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+    _call_isolated_ids = await _load_all_isolated_user_ids(board_id, use_db=not in_test_env)
+    _call_check_uids = [u for u in (user_id, target_author_id) if isinstance(u, int) and not isinstance(u, bool) and u > 0]
+    if _call_check_uids:
+        _call_isolated_ids |= await _load_isolated_user_ids(board_id, _call_check_uids, use_db=not in_test_env)
+    has_caller_amulet = False
     has_target_amulet = False
-    if has_human_target:
-        has_target_amulet = await check_user_has_cyberchad_amulet(target_author_id, board_id)
 
     if is_direct_reply_to_chad:
         if not is_rate_checked:
@@ -6579,7 +6921,7 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
             if (board_id, user_id) not in _LAST_DIRECT_ROAST_USER_TS:
                 reset_user_board_guard(board_id, user_id)
 
-            user_direct_cd = 5.0 if has_caller_amulet else 15.0
+            user_direct_cd = 15.0
             should_suppress, guard_reason, allow_voice = check_cyberchad_abuse_and_suppress(
                 user_id=user_id, board_id=board_id, text=text, now=now, base_cooldown=user_direct_cd
             )
@@ -6591,15 +6933,11 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
                 last_reject = _LAST_REJECT_USER_TS.get((board_id, user_id), 0.0)
                 if allow_voice and (now - last_reject >= 15.0):
                     _LAST_REJECT_USER_TS[(board_id, user_id)] = now
-                    _rl_persona = "cyberchad" if has_caller_amulet else persona_id
+                    _rl_persona = persona_id
                     _rl_spec = get_persona_spec(_rl_persona)
-                    if has_caller_amulet:
-                        reject_text = random.choice(CYBERCHAD_AMULET_RATE_LIMIT_REJECTIONS)
-                        caption = pick_voice_caption("cyberchad", has_amulet=True)
-                    else:
-                        reject_text = random.choice(CYBERCHAD_RATE_LIMIT_REJECTIONS)
-                        caption = pick_voice_caption(_rl_persona)
-                    logger.info(f"⏳ [Cyberchad Rate Limit] Юзер {user_id} (amulet={has_caller_amulet}) спамит (<cooldown). Отправляем оффлайн-отлуп в ГС без Gemini.")
+                    reject_text = random.choice(CYBERCHAD_RATE_LIMIT_REJECTIONS)
+                    caption = pick_voice_caption(_rl_persona)
+                    logger.info(f"⏳ [Cyberchad Rate Limit] Юзер {user_id} спамит (<cooldown). Отправляем оффлайн-отлуп в ГС без Gemini.")
                     try:
                         voice_res = await synthesize_cyberchad_voice_with_meta(
                             reject_text,
@@ -6811,12 +7149,8 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
                     should_intervene = True
                     is_direct_mode = False
 
-                    # Проверяем, есть ли среди участников срача обладатель Оберега
+                    # Все аноны равны — спонтанный срач разбираем без подсоса владельцам оберега
                     amulet_owner_in_fight = None
-                    for a_id in authors:
-                        if await check_user_has_cyberchad_amulet(a_id, board_id):
-                            amulet_owner_in_fight = a_id
-                            break
 
                     rich_fight_context = await build_cyberchad_context(
                         board_id=board_id,
@@ -6953,7 +7287,9 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
                     logger.warning("⚠️ [Cyberchad Intervention] Ответ персонажа пустой или слишком короткий после парсинга.")
                     return False
 
+            roast_text = _scrub_isolated_output(roast_text, _call_isolated_ids)
             roast_text, _was_sanitized = sanitize_cyberchad_output(roast_text, board_id=board_id, persona_id=persona_id)
+            roast_text = _scrub_isolated_output(roast_text, _call_isolated_ids)
             if is_uninvited and _was_sanitized:
                 logger.info("🤫 [Cyberchad Intervention] Спонтанный ответ перехвачен санитайзером (refusal/meta/unsafe) — тихий отбой.")
                 return False
@@ -7256,6 +7592,10 @@ async def build_reply_chain_context(target_post_num: int, max_depth: int = 25) -
             logger.debug(f"[reply_chain] Media meta batch load error: {meta_err}")
 
     lines = []
+    _chain_isolated = await _load_all_isolated_user_ids(None, use_db=not os.environ.get("PYTEST_CURRENT_TEST"))
+    _chain_aids = [item.get('author_id') for item in raw_chain if not item.get('is_bot')]
+    if _chain_aids:
+        _chain_isolated |= await _load_isolated_user_ids(None, _chain_aids, use_db=not os.environ.get("PYTEST_CURRENT_TEST"))
     for item in raw_chain:
         content = item.get('content', {})
         msg_type = content.get('type', 'text') if isinstance(content, dict) else 'text'
@@ -7269,10 +7609,15 @@ async def build_reply_chain_context(target_post_num: int, max_depth: int = 25) -
         formatted_text = _format_post_text(content, msg_type, media_meta=media_meta)
         if not formatted_text:
             formatted_text = f"[{msg_type}]" if msg_type else ""
-        clean_text = clean_html_tags(formatted_text).replace('\n', ' ').strip()
+        clean_text = _strip_isolated_anon_tags(
+            clean_html_tags(formatted_text).replace('\n', ' ').strip(),
+            _chain_isolated,
+        )
 
         if item['is_bot']:
             sender = "ТЫ (Персона)"
+        elif item.get('author_id') in _chain_isolated:
+            sender = "Анон"
         else:
             anon_hash = str(abs(hash(str(item.get('author_id', 'anon')))))[:4]
             sender = f"Анон #{anon_hash}"
@@ -7406,9 +7751,11 @@ async def schedule_persona_reply(bot, board_id: str, target_post_num: int, conte
         try:
             print(f"🤖 [Cyberchad Reply] Requesting Cyberchad reply for post {target_post_num} on {board_id} (is_dialogue={is_dialogue})...")
 
-            # Проверяем обереги для target_author_id и родительского поста
-            target_has_amulet = await check_user_has_cyberchad_amulet(target_author_id, board_id) if target_author_id else False
-
+            # Все аноны равны: никаких привилегий/подсоса по оберегу в schedule_persona_reply
+            _reply_isolated_ids = await _load_all_isolated_user_ids(board_id, use_db=not in_test_env)
+            if target_author_id and isinstance(target_author_id, int) and not isinstance(target_author_id, bool) and target_author_id > 0:
+                _reply_isolated_ids |= await _load_isolated_user_ids(board_id, [target_author_id], use_db=not in_test_env)
+            target_has_amulet = False
             parent_has_amulet = False
             parent_author_id = None
             ref_data = None
@@ -7434,8 +7781,8 @@ async def schedule_persona_reply(bot, board_id: str, target_post_num: int, conte
                         ref_data = ref_stored or await get_post_by_num(parent_ref)
                         if ref_data:
                             parent_author_id = ref_data.get("author_id")
-                            if parent_author_id and parent_author_id not in (0, 1488148800):
-                                parent_has_amulet = await check_user_has_cyberchad_amulet(parent_author_id, board_id)
+                            if parent_author_id and isinstance(parent_author_id, int) and not isinstance(parent_author_id, bool) and parent_author_id > 0:
+                                _reply_isolated_ids |= await _load_isolated_user_ids(board_id, [parent_author_id], use_db=not in_test_env)
 
             persona_id = _resolve_target_persona_id(context_text, ref_data)
             persona_spec = get_persona_spec(persona_id)
@@ -7564,7 +7911,9 @@ async def schedule_persona_reply(bot, board_id: str, target_post_num: int, conte
                     print(f"⚠️ [Cyberchad Reply] Reply text too short or empty for post {target_post_num}.")
                     return
 
+            reply_text = _scrub_isolated_output(reply_text, _reply_isolated_ids)
             reply_text, _was_sanitized = sanitize_cyberchad_output(reply_text, board_id=board_id, persona_id=persona_id)
+            reply_text = _scrub_isolated_output(reply_text, _reply_isolated_ids)
             if is_uninvited and _was_sanitized:
                 logger.info(f"🤫 [Cyberchad Reply] Спонтанный ответ перехвачен санитайзером на посте {target_post_num} — тихий отбой.")
                 return
@@ -7843,6 +8192,11 @@ async def get_board_chunk(board_id: str, hours: int = 6, thread_id: str | None =
         except Exception as meta_err:
             logger.debug(f"[summarize] Media meta batch load error: {meta_err}")
 
+    _chunk_isolated = await _load_all_isolated_user_ids(board_id, use_db=not os.environ.get("PYTEST_CURRENT_TEST"))
+    _chunk_aids = [p.get('author_id') for p in post_iterator if p.get('author_id')]
+    if _chunk_aids:
+        _chunk_isolated |= await _load_isolated_user_ids(board_id, _chunk_aids, use_db=not os.environ.get("PYTEST_CURRENT_TEST"))
+
     lines = []
     for post in post_iterator:
         try:
@@ -7878,13 +8232,24 @@ async def get_board_chunk(board_id: str, hours: int = 6, thread_id: str | None =
                 ):
                     continue
 
-            name = content.get('username') or content.get('name') or content.get('author_name')
-            if not name:
-                author_id = post.get('author_id')
-                if author_id and author_id != 0:
-                    name = _get_cached_anon_name(author_id, stream_lang)
-                else:
-                    name = "Anon" if stream_lang == 'en' else ("名無し" if stream_lang == 'jp' else "Анон")
+            author_id = post.get('author_id')
+            is_iso_author = bool(
+                isinstance(author_id, int)
+                and not isinstance(author_id, bool)
+                and author_id > 0
+                and (author_id in _chunk_isolated or _is_user_isolated_in_ram(board_id, author_id) is True)
+            )
+            if is_iso_author:
+                name = _plain_anon_label(stream_lang)
+            else:
+                name = content.get('username') or content.get('name') or content.get('author_name')
+                if not name:
+                    if author_id and author_id != 0:
+                        name = _get_cached_anon_name(author_id, stream_lang)
+                    else:
+                        name = _plain_anon_label(stream_lang)
+
+            text = _strip_isolated_anon_tags(text, _chunk_isolated, stream_lang=stream_lang)
 
             reply_to = content.get('reply_to_post') or post.get('reply_to_post_num')
             if reply_to:
@@ -7985,6 +8350,7 @@ async def build_board_atmosphere_context(board_id: str, exclude_post_num: int = 
         except Exception as meta_err:
             logger.debug(f"[atmosphere] Media meta batch load error: {meta_err}")
 
+    _atm_isolated = await _load_all_isolated_user_ids(board_id, use_db=not os.environ.get("PYTEST_CURRENT_TEST"))
     lines = []
     for pnum, pdata in recent_posts:
         content = pdata.get('content', {})
@@ -8001,7 +8367,10 @@ async def build_board_atmosphere_context(board_id: str, exclude_post_num: int = 
         formatted_text = _format_post_text(content, msg_type, media_meta=media_meta)
         if not formatted_text:
             continue
-        clean_text = clean_html_tags(formatted_text).replace('\n', ' ').strip()
+        clean_text = _strip_isolated_anon_tags(
+            clean_html_tags(formatted_text).replace('\n', ' ').strip(),
+            _atm_isolated,
+        )
         if not clean_text:
             continue
         sender = "БОТ (Персона)" if pdata.get('author_id') in (0, 1488148800) else "ЮЗЕР (Анон)"

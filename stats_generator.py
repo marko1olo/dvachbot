@@ -2592,8 +2592,6 @@ def _generate_chart_40(images):
             'qwen/qwen3.8-27b',
             'openai/gpt-oss-120b',
             'openai/gpt-oss-20b',
-            'llama-3.3-70b-versatile',
-            'llama-3.1-8b-instant',
         )
         gemini_models = (
             'gemini-3.1-flash-lite',

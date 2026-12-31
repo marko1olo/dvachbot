@@ -28,9 +28,7 @@ PROXY_URL = os.getenv("PROXY_URL") or os.getenv("HTTPS_PROXY") or None
 GROQ_TEXT_MODELS = [
     "qwen/qwen3.8-27b",
     "openai/gpt-oss-120b",
-    "llama-3.3-70b-versatile",
     "openai/gpt-oss-20b",
-    "llama-3.1-8b-instant",
 ]
 DEFAULT_AGENTROUTER_MODEL = os.getenv("AGENTROUTER_MODEL", "deepseek-v4.1-flash")
 

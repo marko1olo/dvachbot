@@ -1269,6 +1269,8 @@ def _build_models_cascade(model_preference: str | None) -> list[tuple[str, str]]
         remaining_top = [m for m in top_persona_pool if m != chosen_first]
         # Keep the non-primary provider immediately at #2 so a single provider blip fails over fast.
         remaining_top.sort(key=lambda m: 0 if m[1] != chosen_first[1] else 1)
+        # Dead Groq models removed 2026-12-31 (logs/bot_stdout_utf8.log 2026-12-13..2026-12-31):
+        # llama-3.3-70b-versatile: 55x HTTP 404 across all 7 keys, 0 OK; llama-3.1-8b-instant: 16x HTTP 404 across 6 keys, 0 OK.
         models_cascade = [chosen_first] + remaining_top + [
             ("gemini-3.8-flash", "gemini"),
             ("gemini-3.6-flash", "gemini"),
@@ -1276,9 +1278,7 @@ def _build_models_cascade(model_preference: str | None) -> list[tuple[str, str]]
             ("gemini-3.5-flash-lite", "gemini"),
             ("gemini-3.1-flash-lite", "gemini"),
             ("qwen/qwen3.8-27b", "groq"),
-            ("llama-3.3-70b-versatile", "groq"),
             ("openai/gpt-oss-20b", "groq"),
-            ("llama-3.1-8b-instant", "groq"),
             ("gemma-4-31b-it", "gemini"),
             ("gemma-4-26b-a4b-it", "gemini"),
             ("gemini-4-hydrogen", "gemini"),
@@ -1298,8 +1298,6 @@ def _build_models_cascade(model_preference: str | None) -> list[tuple[str, str]]
         models_cascade = [chosen_fast] + remaining_fast + [
             ("qwen/qwen3.8-27b", "groq"),
             ("openai/gpt-oss-20b", "groq"),
-            ("llama-3.1-8b-instant", "groq"),
-            ("llama-3.3-70b-versatile", "groq"),
             ("openai/gpt-oss-120b", "groq"),
             ("gemini-3-flash-preview", "gemini"),
             ("gemini-4-hydrogen", "gemini"),
@@ -1322,9 +1320,7 @@ def _build_models_cascade(model_preference: str | None) -> list[tuple[str, str]]
             (DEFAULT_AGENTROUTER_MODEL, "agentrouter"),
             ("qwen/qwen3.8-27b", "groq"),
             ("openai/gpt-oss-120b", "groq"),
-            ("llama-3.3-70b-versatile", "groq"),
             ("openai/gpt-oss-20b", "groq"),
-            ("llama-3.1-8b-instant", "groq"),
             ("gemma-4-31b-it", "gemini"),
             ("gemma-4-26b-a4b-it", "gemini"),
         ]
@@ -1332,9 +1328,7 @@ def _build_models_cascade(model_preference: str | None) -> list[tuple[str, str]]
         models_cascade = [
             ("qwen/qwen3.8-27b", "groq"),
             ("openai/gpt-oss-120b", "groq"),
-            ("llama-3.3-70b-versatile", "groq"),
             ("openai/gpt-oss-20b", "groq"),
-            ("llama-3.1-8b-instant", "groq"),
             (DEFAULT_AGENTROUTER_MODEL, "agentrouter"),
             ("gemini-3.5-flash-lite", "gemini"),
             ("gemini-3.1-flash-lite", "gemini"),
@@ -1358,9 +1352,7 @@ def _build_models_cascade(model_preference: str | None) -> list[tuple[str, str]]
             ("gemini-helium", "gemini"),
             ("qwen/qwen3.8-27b", "groq"),
             ("openai/gpt-oss-120b", "groq"),
-            ("llama-3.3-70b-versatile", "groq"),
             ("openai/gpt-oss-20b", "groq"),
-            ("llama-3.1-8b-instant", "groq"),
             ("gemma-4-31b-it", "gemini"),
             ("gemma-4-26b-a4b-it", "gemini"),
         ]
@@ -1377,9 +1369,7 @@ def _build_models_cascade(model_preference: str | None) -> list[tuple[str, str]]
             ("gemini-helium", "gemini"),
             ("qwen/qwen3.8-27b", "groq"),
             ("openai/gpt-oss-120b", "groq"),
-            ("llama-3.3-70b-versatile", "groq"),
             ("openai/gpt-oss-20b", "groq"),
-            ("llama-3.1-8b-instant", "groq"),
             ("gemma-4-31b-it", "gemini"),
             ("gemma-4-26b-a4b-it", "gemini"),
         ]
@@ -1464,6 +1454,7 @@ async def _summarize_inner(
     provider_429_models: dict[str, set[str]] = {}
     provider_exhausted_models: dict[str, set[str]] = {}
     provider_dump_overrides: dict[str, str] = {}
+    provider_413_counts: dict[str, int] = {}
     persona_temperature = round(random.uniform(0.95, 1.05), 2)
 
     for model_name, provider in models_cascade:
@@ -1537,10 +1528,15 @@ async def _summarize_inner(
                 if len(effective_dump) > 5500:
                     effective_dump = compress_thread_dump(effective_dump, 5500)
             else:
-                if len(effective_sys) > 8000:
-                    effective_sys = _cap_system_instruction(prompt, extra_rules, max_chars=8000)
-                if len(effective_dump) > 15000:
-                    effective_dump = compress_thread_dump(effective_dump, 15000)
+                # Groq free-tier on-demand TPM is ~6K-8K tokens; Cyrillic tokenizes at ~1.7-2.2 chars/token.
+                if len(effective_sys) > 6000:
+                    effective_sys = _cap_system_instruction(prompt, extra_rules, max_chars=6000)
+                if len(effective_dump) > 9500:
+                    effective_dump = compress_thread_dump(effective_dump, 9500)
+                if len(effective_sys) + len(effective_dump) > 11500:
+                    max_dump_for_groq = max(1200, 11500 - len(effective_sys))
+                    if len(effective_dump) > max_dump_for_groq:
+                        effective_dump = compress_thread_dump(effective_dump, max_dump_for_groq)
         elif provider == "gemini":
             if not is_persona and len(effective_dump) > 35000:
                 effective_dump = compress_thread_dump(effective_dump, 35000)
@@ -1921,14 +1917,36 @@ async def _summarize_inner(
                     logger.warning(f"⚠️ {provider} model {model_name} 404 on key ...{api_key[-6:]}. Cooling key-model 12h and trying next key.")
                     continue
                 if http_status == 413 or "too large" in err_lower or "context_length_exceeded" in err_lower:
-                    logger.warning(f"⚠️ {model_name}: request too large ({provider}). Trimming local {provider} copy by 40% (preserving OP head) and skipping to next model...")
-                    target_len = max(200, int(len(effective_dump) * 0.6))
+                    provider_413_counts[provider] = provider_413_counts.get(provider, 0) + 1
+                    shrink_ratio = 0.55
+                    m_lim = re.search(r"limit\s+(\d+)[,\s]+requested\s+(\d+)", err_lower)
+                    if m_lim:
+                        lim_tok = max(1, int(m_lim.group(1)))
+                        req_tok = max(1, int(m_lim.group(2)))
+                        if req_tok > lim_tok:
+                            total_chars = max(1, len(effective_sys) + len(effective_dump))
+                            desired_total_chars = total_chars * ((lim_tok * 0.80) / req_tok)
+                            desired_dump_chars = desired_total_chars - len(effective_sys)
+                            if len(effective_dump) > 0:
+                                shrink_ratio = max(0.20, min(0.75, desired_dump_chars / len(effective_dump)))
+                    target_len = max(200, int(len(effective_dump) * shrink_ratio))
                     trimmed_dump = compress_thread_dump(effective_dump, target_len)
                     provider_dump_overrides[provider] = trimmed_dump
                     effective_dump = trimmed_dump
                     messages[1]["content"] = effective_dump
+                    if provider_413_counts[provider] >= 2 and len(effective_dump) <= 1500:
+                        logger.warning(
+                            f"⚠️ {model_name}: request still too large ({provider}) after shrinking to {len(effective_dump)} chars. "
+                            f"Skipping remaining {provider} models..."
+                        )
+                        skip_providers.add(provider)
+                    else:
+                        logger.warning(
+                            f"⚠️ {model_name}: request too large ({provider}). Trimming local {provider} copy to {len(trimmed_dump)} chars "
+                            f"(ratio={shrink_ratio:.2f}, preserving OP head) and skipping to next model..."
+                        )
                     in_test = bool(os.environ.get("PYTEST_CURRENT_TEST"))
-                    await asyncio.sleep(0.01 if in_test else 2.5)
+                    await asyncio.sleep(0.01 if in_test else 0.2)
                     skip_model = True
                     break
                 if http_status == 401 or "unauthorized" in err_lower or "invalid api key" in err_lower:

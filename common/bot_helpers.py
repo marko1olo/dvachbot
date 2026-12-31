@@ -892,13 +892,24 @@ async def accept_duel_logic(message: types.Message, challenger_id: int, board_id
                                         loser_id  = challenger_id if winner_id == user_id else user_id
                                         winner_board_id = duel_board_id if winner_id == challenger_id else board_id
 
-                                        # 5% Rake to Abu's Fund and payout to winner
-                                        rake = max(1, int(amount * 0.05))
+                                        # 5% Rake to Abu's Fund (0% for pots <= 50,000 during tax holiday)
+                                        pot = amount * 2
+                                        tax_holiday_on = False
+                                        try:
+                                            from common.season_config import is_tax_holiday_active
+                                            tax_holiday_on = is_tax_holiday_active()
+                                        except Exception:
+                                            tax_holiday_on = False
+                                        if tax_holiday_on and pot <= 50_000:
+                                            rake = 0
+                                        else:
+                                            rake = max(1, int(amount * 0.05))
                                         net_win = amount - rake
-                                        winner_payout = (amount * 2) - rake
+                                        winner_payout = pot - rake
 
                                         await add_user_global_balance(db, winner_id, winner_board_id, winner_payout)
-                                        await add_to_abu_fund(db, rake)
+                                        if rake > 0:
+                                            await add_to_abu_fund(db, rake)
                                         await record_user_transaction(db, winner_id, winner_payout, 'duel', f'Победа в дуэли против [{get_anon_id(loser_id)}]')
 
                                         try:

@@ -306,6 +306,109 @@ class TestCasinoAndDrop(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(row)
             self.assertEqual(float(row[0]), 2500.0)
 
+    async def test_season_config_and_tax_holiday_casino_and_pvp(self):
+        """Verify season_config env defaults/phases and NY tax holiday across casino, dice & RR."""
+        import os
+        from datetime import datetime, timezone
+        from unittest.mock import patch
+        from common import season_config
+        import dice_duel_engine as dde
+        import russian_roulette_pvp as rrp
+
+        # 1. Unset env -> False / "off"
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("TAX_HOLIDAY_UNTIL", "TAX_HOLIDAY_FORCE", "NY_EVENT_START", "NY_EVENT_UNTIL", "NY_EVENT_ENABLED")
+        }
+        with patch.dict(os.environ, clean_env, clear=True):
+            self.assertFalse(season_config.is_tax_holiday_active())
+            self.assertFalse(season_config.is_ny_event_active())
+            self.assertEqual(season_config.get_ny_event_phase(), "off")
+            self.assertEqual(season_config.tax_holiday_remaining_str(), "")
+
+        # 2. Phases in MSK (UTC+3)
+        ev_env = {
+            "NY_EVENT_START": "2026-12-31T00:00:00Z",
+            "NY_EVENT_UNTIL": "2027-01-07T01:00:00Z",
+            "TAX_HOLIDAY_UNTIL": "2027-01-07T01:00:00Z",
+        }
+        def _utc(y, mo, d, h, mi=0):
+            return datetime(y, mo, d, h, mi, tzinfo=timezone.utc).timestamp()
+
+        with patch.dict(os.environ, {**clean_env, **ev_env}, clear=True):
+            self.assertTrue(season_config.is_tax_holiday_active(_utc(2026, 12, 31, 12)))
+            self.assertFalse(season_config.is_tax_holiday_active(_utc(2027, 1, 7, 1)))
+            self.assertTrue(season_config.tax_holiday_remaining_str(_utc(2027, 1, 6, 0)))
+            self.assertEqual(season_config.get_ny_event_phase(_utc(2026, 12, 31, 20)), "nye")
+            self.assertEqual(season_config.get_ny_event_phase(_utc(2027, 1, 1, 2)), "nye")
+            self.assertEqual(season_config.get_ny_event_phase(_utc(2027, 1, 1, 4)), "hangover")
+            self.assertEqual(season_config.get_ny_event_phase(_utc(2027, 1, 3, 12)), "holidays")
+            self.assertEqual(season_config.get_ny_event_phase(_utc(2027, 1, 6, 12)), "closing")
+            self.assertEqual(season_config.get_ny_event_phase(_utc(2027, 1, 7, 1)), "off")
+
+        # 3. Casino tax holiday ON: 0% jackpot tax, no OBEP raids, 0% rake on 2k..50k, 10% burn kept >50k
+        with patch.dict(os.environ, {**clean_env, "TAX_HOLIDAY_FORCE": "1"}, clear=True):
+            tax, payout, _ = casino_engine.calculate_jackpot_tax(net_profit=20_000, multiplier=5.0)
+            self.assertEqual(tax, 0)
+            self.assertEqual(payout, 20_000)
+            with patch("casino_engine.random.random", return_value=0.0):
+                raided, _ = casino_engine.check_casino_raid_trigger(balance=100_000, bet=10_000)
+                self.assertFalse(raided)
+            self.assertEqual(casino_engine.calculate_vip_table_rake(2_000), (0, 2_000))
+            self.assertEqual(casino_engine.calculate_vip_table_rake(50_000), (0, 50_000))
+            self.assertEqual(casino_engine.calculate_vip_table_rake(60_000), (6_000, 54_000))
+
+        # 4. Casino tax holiday OFF: normal taxes/rake restored
+        with patch.dict(os.environ, {**clean_env, "TAX_HOLIDAY_FORCE": "0"}, clear=True):
+            tax, payout, _ = casino_engine.calculate_jackpot_tax(net_profit=20_000, multiplier=5.0)
+            self.assertEqual(tax, 2_000)
+            self.assertEqual(payout, 18_000)
+            self.assertEqual(casino_engine.calculate_vip_table_rake(10_000), (200, 9_800))
+
+        # 5. Dice & RR tax holiday: 0% on pot <= 50k, 10% burn on pot > 50k (NOT added to Abu fund)
+        async with aiosqlite.connect(":memory:") as db:
+            await db.execute("CREATE TABLE Users (user_id INTEGER, board_id TEXT, balance REAL DEFAULT 0, active_items TEXT DEFAULT '{}', PRIMARY KEY(user_id, board_id))")
+            await db.execute("CREATE TABLE UserTransactions (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, amount REAL, category TEXT, description TEXT, timestamp REAL)")
+            await db.execute("CREATE TABLE GlobalStats (key TEXT PRIMARY KEY, value TEXT)")
+            await db.execute("CREATE TABLE Mutes (user_id INTEGER, board_id TEXT, mute_type TEXT, thread_id TEXT DEFAULT '', expires_at REAL, reason TEXT)")
+            for uid in (1, 2):
+                await db.execute("INSERT INTO Users (user_id, board_id, balance) VALUES (?, 'b', 100000.0)", (uid,))
+            await db.commit()
+
+            with patch.dict(os.environ, {**clean_env, "TAX_HOLIDAY_FORCE": "1"}, clear=True):
+                with patch("dice_duel_engine.get_pool", return_value=db), patch("russian_roulette_pvp.get_pool", return_value=db):
+                    # Dice pot = 20_000 <= 50_000 -> 0% rake
+                    g_small = {"game_id": "ds1", "board_id": "b", "player_1": 1, "player_2": 2, "bet": 10_000, "round": 1, "p1_rolls": {1: [2, 3]}, "p2_rolls": {1: [1, 2]}}
+                    dde.active_dice_games["ds1"] = g_small
+                    ok_ds, _, res_ds = await dde._finish_dice_game("ds1", winner_id=1, loser_id=2, reason="win", bot=None)
+                    self.assertTrue(ok_ds)
+                    self.assertEqual(res_ds["rake"], 0)
+                    self.assertEqual(res_ds["payout"], 20_000)
+
+                    # Dice pot = 60_000 > 50_000 -> 10% burn rake, NOT added to Abu fund
+                    g_big = {"game_id": "db1", "board_id": "b", "player_1": 1, "player_2": 2, "bet": 30_000, "round": 1, "p1_rolls": {1: [2, 3]}, "p2_rolls": {1: [1, 2]}}
+                    dde.active_dice_games["db1"] = g_big
+                    ok_db, _, res_db = await dde._finish_dice_game("db1", winner_id=1, loser_id=2, reason="win", bot=None)
+                    self.assertTrue(ok_db)
+                    self.assertEqual(res_db["rake"], 6_000)
+                    self.assertEqual(res_db["payout"], 54_000)
+
+                    # RR pot = 20_000 <= 50_000 -> 0% rake
+                    rr_small = {"game_id": "rs1", "board_id": "b", "challenger_id": 1, "acceptor_id": 2, "bet": 10_000, "current_chamber": 0, "state": "active", "finished": False}
+                    rrp.active_rr_games["rs1"] = rr_small
+                    await rrp._finish_rr_game("rs1", winner_id=1, loser_id=2, reason="shot", bot=None)
+                    self.assertEqual(rr_small["payout"], 20_000)
+
+                    # RR pot = 60_000 > 50_000 -> 10% burn rake
+                    rr_big = {"game_id": "rb1", "board_id": "b", "challenger_id": 1, "acceptor_id": 2, "bet": 30_000, "current_chamber": 0, "state": "active", "finished": False}
+                    rrp.active_rr_games["rb1"] = rr_big
+                    await rrp._finish_rr_game("rb1", winner_id=1, loser_id=2, reason="shot", bot=None)
+                    self.assertEqual(rr_big["payout"], 54_000)
+
+                    async with db.execute("SELECT value FROM GlobalStats WHERE key = 'abu_yacht_fund'") as cur:
+                        self.assertIsNone(await cur.fetchone())
+
 
 if __name__ == "__main__":
     unittest.main()

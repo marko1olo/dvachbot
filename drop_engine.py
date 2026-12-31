@@ -752,7 +752,7 @@ async def claim_money_drop(
             return False, "❌ Дроп не найден или уже был завершен.", None
 
         if record.status == "claimed":
-            winner = record.claimed_name or f"Анон #{record.claimed_by}"
+            winner = "другой анон"
             return False, f"❌ Этот дроп уже забрал {winner}!", record
 
         if record.status == "expired":
@@ -841,7 +841,7 @@ async def claim_money_drop(
                 if getattr(cur, "rowcount", 0) == 0:
                     raise RuntimeError("Drop already claimed or inactive in database")
             await add_user_global_balance(db_conn, claimer_id, claimer_board_id, record.amount)
-            await record_user_transaction(db_conn, claimer_id, record.amount, 'drop', f'Активация чека из треда от {record.donor_name}')
+            await record_user_transaction(db_conn, claimer_id, record.amount, 'drop', 'Активация чека из треда')
     except Exception as e:
         # Revert status on severe db failure
         async with drop_lock:

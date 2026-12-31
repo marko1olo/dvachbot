@@ -21,6 +21,7 @@ from aiogram.filters import Command, BaseFilter
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from common.db_pool import db_transaction, get_pool
+from common.season_config import is_tax_holiday_active
 from common.database import (
     add_to_abu_fund,
     add_user_global_balance,
@@ -558,10 +559,16 @@ async def create_bank_deposit(
                 f"Сбросьте розыск через взятку (<code>/bribe_cop</code>) или отсидите срок!"
             )
 
-        dirty_amt = float(ai_data.get("dirty_balance", 0.0) or 0.0)
+        try:
+            dirty_amt = float(ai_data.get("dirty_balance", 0.0) or 0.0)
+        except (ValueError, TypeError, OverflowError):
+            dirty_amt = 0.0
+        if not math.isfinite(dirty_amt) or dirty_amt < 0.0:
+            dirty_amt = 0.0
         cur_bal = await get_user_global_balance(db, user_id)
-        clean_bal = max(0.0, cur_bal - dirty_amt)
-        if dirty_amt > 0 and amount > clean_bal:
+        effective_dirty = dirty_amt if dirty_amt >= 1.0 else 0.0
+        clean_bal = max(0.0, cur_bal - effective_dirty)
+        if dirty_amt >= 1.0 and amount > clean_bal:
             return False, None, (
                 f"⛔ <b>СЛУЖБА БЕЗОПАСНОСТИ БАНКА АБУ:</b>\n"
                 f"Купюры светятся спецкраской после грабежа (меченых денег: {int(dirty_amt):,} ₪)!\n"
@@ -727,7 +734,8 @@ async def withdraw_bank_deposit(
         final_status = "withdrawn"
 
         if tier_id == "sych":
-            raw_fee = total_value * tier_info["withdrawal_fee_pct"]
+            eff_fee_pct = 0.0 if is_tax_holiday_active() else tier_info["withdrawal_fee_pct"]
+            raw_fee = total_value * eff_fee_pct
             fee_or_penalty = round(raw_fee, 2)
             if fee_or_penalty > total_value:
                 fee_or_penalty = total_value
@@ -1144,7 +1152,7 @@ def build_bank_hub_kb(dirty_balance: float = 0.0) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="💼 Биржа труда (/work)", callback_data="work_hub"),
         ],
     ]
-    if dirty_balance > 0:
+    if math.isfinite(dirty_balance) and dirty_balance >= 1.0:
         kb.append([
             InlineKeyboardButton(text="🧺 Отмыть меченые шекели (/launder)", callback_data="launder_hub"),
         ])
@@ -1442,10 +1450,11 @@ async def cmd_deposit(message: types.Message, board_id: str | None = None, strea
 
     # Интерактивный режим: выбор тарифа
     set_user_pending_deposit(user_id, "sych", chat_id=message.chat.id, board_id=b_id)
+    sych_fee_note = "0% — налоговые каникулы! 🎄" if is_tax_holiday_active() else "1% комиссия"
     text = (
         "🏦 <b>ОФОРМЛЕНИЕ ВКЛАДА В БАНК АБУ</b>\n\n"
         "Выбери один из доступных тарифов для надежного сохранения и преумножения шекелей:\n\n"
-        "1. 📦 <b>Сейф Сыча (0.5%/сутки)</b> — бессрочный, вывод в любой момент (1% комиссия)\n"
+        f"1. 📦 <b>Сейф Сыча (0.5%/сутки)</b> — бессрочный, вывод в любой момент ({sych_fee_note})\n"
         "2. 🍺 <b>Депозит Сыча (2.5%/сутки)</b> — заморозка 72ч (7.5% за срок), 0% комиссия\n"
         "3. 🚀 <b>Пирамида МММ Абу (6.0%/сутки)</b> — заморозка 24ч, 3% риск облавы ОБЭП (-50%)\n\n"
         "<i>Нажми на нужный тариф ниже или просто отправь сумму сообщением в чат:</i>"
@@ -1743,10 +1752,11 @@ async def cb_bank_deposit_menu(callback: types.CallbackQuery, board_id: str | No
         _msg = getattr(callback, "message", None)
         _chat_id = getattr(getattr(_msg, "chat", None), "id", None) or callback.from_user.id
         set_user_pending_deposit(callback.from_user.id, "sych", chat_id=_chat_id, board_id=board_id or "b")
+        sych_fee_note = "0% — налоговые каникулы! 🎄" if is_tax_holiday_active() else "1% комиссия"
         text = (
             "🏦 <b>ОФОРМЛЕНИЕ ВКЛАДА В БАНК АБУ</b>\n\n"
             "Выбери один из доступных тарифов для надежного сохранения и преумножения шекелей:\n\n"
-            "1. 📦 <b>Сейф Сыча (0.5%/сутки)</b> — бессрочный, вывод в любой момент (1% комиссия)\n"
+            f"1. 📦 <b>Сейф Сыча (0.5%/сутки)</b> — бессрочный, вывод в любой момент ({sych_fee_note})\n"
             "2. 🍺 <b>Депозит Сыча (2.5%/сутки)</b> — заморозка 72ч (7.5% за срок), 0% комиссия\n"
             "3. 🚀 <b>Пирамида МММ Абу (6.0%/сутки)</b> — заморозка 24ч, 3% риск облавы ОБЭП (-50%)\n\n"
             "<i>Нажми на нужный тариф ниже или напиши сумму сообщением прямо в чат:</i>"

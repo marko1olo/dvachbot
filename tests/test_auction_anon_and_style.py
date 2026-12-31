@@ -29,14 +29,17 @@ FORBIDDEN_VANITY_RE = re.compile(
 )
 
 
-def test_auto_auction_lots_are_strictly_anonymous_board_pins():
+def test_auto_auction_lots_are_strictly_anonymous_chaos_lots():
     lots = daily_abu_airdrop_engine.AUTO_AUCTION_LOTS
-    assert isinstance(lots, list) and len(lots) >= 1
+    assert isinstance(lots, list) and len(lots) == 4
+    expected_types = {"cyberchad_hit", "diplomatic_passport", "extinguisher_pack", "lootbox_bundle"}
+    seen_types = set()
 
     for item in lots:
         assert isinstance(item, tuple) and len(item) == 5
         lot_type, title, desc, start_price, min_step = item
-        assert lot_type == "board_pin", f"Non-anonymous auto-auction lot found: {item!r}"
+        assert lot_type in expected_types, f"Unexpected auto-auction lot found: {item!r}"
+        seen_types.add(lot_type)
         assert 15_000.0 <= float(start_price) <= 35_000.0
         assert 0 < float(min_step) < float(start_price)
 
@@ -45,6 +48,8 @@ def test_auto_auction_lots_are_strictly_anonymous_board_pins():
         assert not FORBIDDEN_CURRENCY_RE.search(combined), f"Forbidden currency leaked into auto-auction: {combined!r}"
         assert "в заголовке постов" not in combined.lower()
         assert "VIP" not in combined.upper()
+        assert "board_pin" not in combined.lower()
+    assert seen_types == expected_types
 
 
 def test_auction_lot_labels_and_empty_listing_do_not_sell_vanity_on_anon_board():
@@ -52,12 +57,11 @@ def test_auction_lot_labels_and_empty_listing_do_not_sell_vanity_on_anon_board()
         assert not FORBIDDEN_CURRENCY_RE.search(desc)
         assert "в профиле и постах" not in desc.lower()
         assert "у ника" not in desc.lower()
-        if lot_type in ("custom_role", "custom_badge"):
+        if lot_type in ("custom_role", "custom_badge", "board_pin"):
             assert "снят с автоторгов" in desc.lower()
-            assert "снят с автоторгов" in auction_engine.LOT_TYPE_LABELS[lot_type].lower()
+            assert "конвертируется" in auction_engine.LOT_TYPE_LABELS[lot_type].lower()
         else:
             assert "VIP" not in auction_engine.LOT_TYPE_LABELS[lot_type].upper()
-            assert "24ч" in auction_engine.LOT_TYPE_LABELS[lot_type]
 
 
 @pytest.mark.asyncio
@@ -98,6 +102,7 @@ def test_auction_formatters_preserve_bid_syntax_escape_html_and_currency():
     )
     assert "<script>" not in start_txt and "&lt;script&gt;alert(1)&lt;/script&gt;" in start_txt
     assert "<img " not in start_txt and "&lt;img src=x onerror=alert(2)&gt;" in start_txt
+    assert start_txt
     assert "<code>/bid 7 15000</code>" in start_txt
     assert "<code>/auction</code>" in start_txt
     assert "100%" in start_txt
@@ -176,63 +181,145 @@ def test_auction_formatters_preserve_bid_syntax_escape_html_and_currency():
     assert "дать честный шанс всем участникам" not in snipe_txt
 
 
-def test_legacy_custom_role_dm_matches_7_vs_30_day_duration():
-    dm_7 = auction_engine.format_auction_winner_dm({
+def test_legacy_auction_winner_dm_converts_without_vanity_or_pins():
+    dm_role = auction_engine.format_auction_winner_dm({
         "auction_id": 2,
         "lot_type": "custom_role",
-        "title": "Титул дня [Барон /b/]",
-        "description": "Уникальный кастомный титул на 7 дней",
+        "effective_lot_type": "cyberchad_hit",
+        "reward_converted_from": "custom_role",
+        "title": "Титул дня",
+        "description": "Legacy",
         "winning_bid": 25000,
     })
-    assert "на 7 дней" in dm_7
-    assert "на 30 дней" not in dm_7
+    assert "/chad_hit" in dm_role
+    assert "префикс" not in dm_role.lower()
 
-    dm_30 = auction_engine.format_auction_winner_dm({
+    dm_pin = auction_engine.format_auction_winner_dm({
         "auction_id": 3,
-        "lot_type": "custom_role",
-        "title": "Архив",
-        "description": "Олигарх /b/",
+        "lot_type": "board_pin",
+        "effective_lot_type": "extinguisher_pack",
+        "reward_converted_from": "board_pin",
+        "title": "Legacy Pin",
+        "description": "Legacy",
         "winning_bid": 50000,
     })
-    assert "на 30 дней" in dm_30
-    assert "на 7 дней" not in dm_30
+    assert "Огнетушитель ОБЭП" in dm_pin
+    assert "VIP-ваучер" not in dm_pin
 
 
 @pytest.mark.asyncio
-async def test_finish_active_auctions_honors_legacy_7_day_custom_role_and_100pct_burn(isolated_test_db):
+async def test_finish_active_auctions_converts_legacy_rows_with_100pct_burn_no_prefix(isolated_test_db):
+    import json as _json
     db = isolated_test_db
     await whale_economy_engine.ensure_auction_schema(db)
 
     now = time.time()
-    auc_id = await whale_economy_engine.create_auction(
-        db=db,
-        lot_type="custom_role",
-        title="Титул дня [Барон /b/]",
-        description="Уникальный кастомный титул на 7 дней",
-        start_price=25000.0,
-        min_bid_step=2500.0,
-        duration_sec=60.0,
-        board_id="b",
+    winner_role = 880101
+    winner_pin = 880102
+    await db.execute(
+        """
+        INSERT INTO Auctions (
+            lot_type, title, description, start_price, min_bid_step, current_bid,
+            current_winner_id, current_winner_name, board_id, status, starts_at, ends_at, created_at
+        ) VALUES ('custom_role', 'Legacy Role', 'Old desc', 25000.0, 2500.0, 30000.0, ?, 'Anon', 'b', 'active', ?, ?, ?)
+        """,
+        (winner_role, now - 3600, now - 5, now - 3600),
     )
-    winner_id = 880101
-    await common.database.add_user_global_balance(db, winner_id, "b", 100000.0)
-    bid_res = await whale_economy_engine.place_auction_bid(db, auc_id, winner_id, "Anon", 30000.0, "b")
-    assert bid_res["ok"] is True
-
-    await db.execute("UPDATE Auctions SET ends_at = ? WHERE id = ?", (now - 5.0, auc_id))
+    await db.execute(
+        """
+        INSERT INTO Auctions (
+            lot_type, title, description, start_price, min_bid_step, current_bid,
+            current_winner_id, current_winner_name, board_id, status, starts_at, ends_at, created_at
+        ) VALUES ('board_pin', 'Legacy Pin', 'Old pin', 20000.0, 2000.0, 25000.0, ?, 'Anon', 'b', 'active', ?, ?, ?)
+        """,
+        (winner_pin, now - 3600, now - 5, now - 3600),
+    )
+    await common.database.add_user_global_balance(db, winner_role, "b", 1000.0)
+    await common.database.add_user_global_balance(db, winner_pin, "b", 1000.0)
     fund_before = await common.database.get_abu_fund_total(db)
 
     finished = await whale_economy_engine.finish_active_auctions(db)
-    assert len(finished) == 1
+    assert len(finished) == 2
 
     fund_after = await common.database.get_abu_fund_total(db)
-    assert fund_after == pytest.approx(fund_before + 30000.0, abs=0.01)
+    assert fund_after == pytest.approx(fund_before + 55000.0, abs=0.01)
 
-    async with db.execute("SELECT prefix_expires_at FROM Users WHERE user_id = ? AND board_id = 'b'", (winner_id,)) as cur:
-        row = await cur.fetchone()
-        assert row is not None
-        ttl_days = (float(row[0]) - now) / 86400.0
-        assert 6.9 <= ttl_days <= 7.1, f"Expected 7-day expiry for legacy 7d lot, got {ttl_days:.2f} days"
+    async with db.execute("SELECT custom_prefix, active_items FROM Users WHERE user_id = ? AND board_id = 'b'", (winner_role,)) as cur:
+        prefix_val, raw_ai = await cur.fetchone()
+        assert not prefix_val
+        ai = _json.loads(raw_ai)
+        assert ai.get("cyberchad_hit_vouchers") == 1
+        assert "custom_title" not in ai
+
+    async with db.execute("SELECT active_items FROM Users WHERE user_id = ? AND board_id = 'b'", (winner_pin,)) as cur:
+        (raw_ai_pin,) = await cur.fetchone()
+        ai_pin = _json.loads(raw_ai_pin)
+        assert ai_pin.get("extinguisher_obep") is True
+        assert ai_pin.get("extinguisher_obep_charges") == 2
+        assert "pin_vouchers" not in ai_pin and "vip_pin_voucher" not in ai_pin
+
+
+def test_auction_and_daily_airdrop_mask_isolated_users():
+    iso_uid = 990077
+    norm_uid = 990088
+    from common.anon_identity import get_anon_id
+
+    pub = auction_engine.format_auction_public_announcement({
+        "auction_id": 11,
+        "lot_type": "cyberchad_hit",
+        "title": "Test",
+        "winning_bid": 20000,
+        "winner_id": iso_uid,
+        "winner_name": "Анон [Кек1]",
+        "winner_is_isolated": True,
+    })
+    assert get_anon_id(iso_uid) not in pub
+    assert "Кек1" not in pub
+    assert "<b>Анон</b>" in pub
+
+    daily_txt = daily_abu_airdrop_engine.format_daily_board_announcement(
+        winners=[iso_uid, norm_uid],
+        pool_size=20,
+        payout=5000,
+        isolated_ids={iso_uid},
+    )
+    assert get_anon_id(iso_uid) not in daily_txt
+    assert "[Анон]" in daily_txt
+    assert get_anon_id(norm_uid) in daily_txt
+
+    listing_txt = auction_engine._format_auction_listing_text(
+        [{
+            "id": 11,
+            "lot_type": "cyberchad_hit",
+            "title": "Hit",
+            "description": "desc",
+            "start_price": 20000,
+            "current_bid": 25000,
+            "min_bid_step": 2000,
+            "time_left": 1800,
+            "current_winner_id": iso_uid,
+            "current_winner_name": f"Анон [{get_anon_id(iso_uid)}]",
+            "current_winner_is_isolated": True,
+        }],
+        page=1, total_pages=1, total_count=1,
+    )
+    assert get_anon_id(iso_uid) not in listing_txt
+    assert "(<b>Анон</b>)" in listing_txt
+
+    rem_txt = auction_engine.format_auction_ending_soon_reminder({
+        "id": 11,
+        "lot_type": "cyberchad_hit",
+        "title": "Hit",
+        "time_left": 1800,
+        "start_price": 20000,
+        "current_bid": 25000,
+        "min_bid_step": 2000,
+        "current_winner_id": iso_uid,
+        "current_winner_name": f"Анон [{get_anon_id(iso_uid)}]",
+        "current_winner_is_isolated": True,
+    })
+    assert get_anon_id(iso_uid) not in rem_txt
+    assert "лидер: <b>Анон</b>" in rem_txt
 
 
 def test_whale_safe_monocle_has_no_post_header_badge_claim_and_prices_unchanged():

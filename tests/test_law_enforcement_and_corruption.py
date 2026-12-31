@@ -195,7 +195,8 @@ async def test_cmd_dopros_and_admin_immunity():
         sent_html = msg_target.bot.send_message.call_args_list[0][1]["text"]
         assert "ПОВЕСТКА НА ДОПРОС В ОТДЕЛ «К»" in sent_html
         assert "555666" not in sent_html
-        assert "Анон [" in sent_html
+        assert "Анон [" not in sent_html
+        assert "Гражданин <b>Анон</b>" in sent_html
         assert len(ACTIVE_DOPROS) == 1
 
         dopros_id = list(ACTIVE_DOPROS.keys())[0]
@@ -279,4 +280,5 @@ async def test_cmd_fine_mechanics():
         assert "-15 ₪" in sent_html
         assert "+10 ₪" in sent_html
         assert "333555" not in sent_html
-        assert "Анон [" in sent_html
+        assert "Анон [" not in sent_html
+        assert "Анон" in sent_html
