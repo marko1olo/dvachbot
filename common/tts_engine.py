@@ -107,6 +107,14 @@ _RECENT_TTS_FALLBACKS: collections.deque[str] = collections.deque(maxlen=8)
 _PIPER_SYNTH_PARAMS: contextvars.ContextVar[Tuple[float, float, float, float]] = contextvars.ContextVar(
     "_PIPER_SYNTH_PARAMS", default=(1.0, 0.667, 0.80, 0.22)
 )
+_LAST_TTS_BACKEND_META: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "_LAST_TTS_BACKEND_META", default=""
+)
+
+
+def get_last_tts_meta() -> str:
+    """Returns the real TTS backend winner tag from the latest synthesis in the current context."""
+    return _LAST_TTS_BACKEND_META.get()
 _HELPLINE_CONTEXT_RE = re.compile(
     r"(?i)(?:психолог|помощ|довер|поддерж|кризис|суицид|позвон|обратит)"
 )
@@ -2074,11 +2082,13 @@ async def synthesize_cyberchad_voice_with_meta(
     :param voice_name: Optional explicit Gemini TTS prebuilt voice name (overrides persona map).
     :return: Tuple of (audio_bytes or None, used CyberchadPreset).
     """
+    _LAST_TTS_BACKEND_META.set("none")
     active_preset = get_preset(preset) if preset is not None else get_random_preset()
     female_mode = is_female_persona(persona_id)
 
     # Validation: If input is completely empty or whitespace, return gracefully without attempting synthesis
     if not text or not str(text).strip():
+        _LAST_TTS_BACKEND_META.set("none")
         return None, active_preset
 
     clean_text = clean_tts_text(text, max_chars=max_tts_chars)
@@ -2156,12 +2166,16 @@ async def synthesize_cyberchad_voice_with_meta(
         if primary_model_name and not female_mode:
             global _LAST_PIPER_MODEL
             _LAST_PIPER_MODEL = primary_model_name
+        _LAST_TTS_BACKEND_META.set(
+            f"cache:piper:{primary_model_name}" if primary_model_name else f"cache:edge:{active_voice}"
+        )
         logger.info(f"⚡ [TTS Cache HIT] Returning cached voice ({len(cached_audio)} bytes, model={primary_model_name or 'edge'}) for key {cache_key[:8]}")
         return cached_audio, active_preset
     if primary_model_name and preferred_model is None:
         # Backward compat: allow hit on model-agnostic keys pre-seeded by callers/tests
         legacy_cached = await get_cached_audio(base_cache_key)
         if legacy_cached:
+            _LAST_TTS_BACKEND_META.set("cache:legacy")
             logger.info(f"⚡ [TTS Cache HIT] Returning cached voice ({len(legacy_cached)} bytes, legacy key) for key {base_cache_key[:8]}")
             return legacy_cached, active_preset
 
@@ -2177,10 +2191,12 @@ async def synthesize_cyberchad_voice_with_meta(
     ffmpeg_bin = shutil.which("ffmpeg")
 
     global _edge_tts_cooldown_until, _edge_female_tts_cooldown_until
+    used_edge_voice: Optional[str] = None
 
     async def _try_edge_female_cascade() -> bool:
         """Runs a clean female Edge-TTS cascade for registered female personas (NO pitch-down)."""
         global _edge_female_tts_cooldown_until
+        nonlocal used_edge_voice
         alt_voice = (
             EDGE_FEMALE_FALLBACK_VOICES_EN[0]
             if active_voice == EDGE_FEMALE_FALLBACK_VOICES_RU[0]
@@ -2220,6 +2236,7 @@ async def synthesize_cyberchad_voice_with_meta(
                     await asyncio.wait_for(communicate.save(raw_mp3), timeout=attempt_timeout)
                     if os.path.exists(raw_mp3) and os.path.getsize(raw_mp3) >= min_voice_size:
                         edge_ok = True
+                        used_edge_voice = cand_voice
                         _edge_female_tts_cooldown_until = 0.0
                         break
                 except (asyncio.TimeoutError, TimeoutError, Exception) as attempt_err:
@@ -2239,6 +2256,7 @@ async def synthesize_cyberchad_voice_with_meta(
     async def _try_edge_male_cascade() -> bool:
         """Runs the pure-male Edge-TTS cascade (NO female SvetlanaNeural). Returns True on success."""
         global _edge_tts_cooldown_until
+        nonlocal used_edge_voice
         # Pure-male cascade:
         # Tier 1: Primary male voice with preset rate and pitch
         # Tier 2: Primary male voice with safe +0Hz pitch in case negative pitch Hz triggered dropout
@@ -2282,6 +2300,7 @@ async def synthesize_cyberchad_voice_with_meta(
                     await asyncio.wait_for(communicate.save(raw_mp3), timeout=attempt_timeout)
                     if os.path.exists(raw_mp3) and os.path.getsize(raw_mp3) >= min_voice_size:
                         edge_ok = True
+                        used_edge_voice = cand_voice
                         _edge_tts_cooldown_until = 0.0
                         break
                     sz = os.path.getsize(raw_mp3) if os.path.exists(raw_mp3) else 0
@@ -2332,6 +2351,7 @@ async def synthesize_cyberchad_voice_with_meta(
                 preset=active_preset,
             )
             if gemini_audio:
+                _LAST_TTS_BACKEND_META.set(_gemini_tag or "gemini")
                 return gemini_audio, active_preset
 
         # Primary/Secondary backend orchestration:
@@ -2356,6 +2376,7 @@ async def synthesize_cyberchad_voice_with_meta(
                     else base_cache_key
                 )
                 await put_cached_audio(f_store_key, female_piper_audio)
+                _LAST_TTS_BACKEND_META.set(f"piper:{f_store_model or 'female_unknown'}")
                 return female_piper_audio, active_preset
             logger.info(
                 f"ℹ️ [TTS] Female persona '{persona_id}' Gemini/local-female-Piper unavailable; "
@@ -2387,6 +2408,7 @@ async def synthesize_cyberchad_voice_with_meta(
                     else base_cache_key
                 )
                 await put_cached_audio(store_key, piper_audio)
+                _LAST_TTS_BACKEND_META.set(f"piper:{store_model or 'unknown'}")
                 return piper_audio, active_preset
             logger.info("ℹ️ [TTS] Piper local male unavailable/failed; falling back to Edge-TTS male cascade...")
             try:
@@ -2422,6 +2444,7 @@ async def synthesize_cyberchad_voice_with_meta(
                         else base_cache_key
                     )
                     await put_cached_audio(store_key, piper_audio)
+                    _LAST_TTS_BACKEND_META.set(f"piper:{store_model or 'unknown'}")
                     return piper_audio, active_preset
 
         if not edge_success:
@@ -2430,6 +2453,7 @@ async def synthesize_cyberchad_voice_with_meta(
             # For registered female personas (e.g. 'waifu'), clean female gTTS is permitted with NO pitch-down.
             if not female_mode and not allow_female_fallback:
                 logger.warning("🚫 [TTS] Fallback to female gTTS blocked (allow_female_fallback=False). Returning None.")
+                _LAST_TTS_BACKEND_META.set("none")
                 return None, active_preset
 
             try:
@@ -2448,10 +2472,12 @@ async def synthesize_cyberchad_voice_with_meta(
             except Exception as gtts_err:
                 gtts_desc = f"{type(gtts_err).__name__}: {gtts_err}" if str(gtts_err).strip() else type(gtts_err).__name__
                 logger.error(f"❌ [TTS] gTTS fallback failed: {gtts_desc}")
+                _LAST_TTS_BACKEND_META.set("none")
                 return None, active_preset
 
         if not os.path.exists(raw_mp3) or os.path.getsize(raw_mp3) == 0:
             logger.warning("⚠️ [TTS] Raw TTS file was empty or missing.")
+            _LAST_TTS_BACKEND_META.set("none")
             return None, active_preset
 
         # Step 2: Apply DSP & convert to OGG Opus via ffmpeg if available.
@@ -2461,7 +2487,14 @@ async def synthesize_cyberchad_voice_with_meta(
 
         if needs_cyborg_pitch_down and not ffmpeg_bin:
             logger.warning("🚫 [TTS] FFmpeg unavailable to pitch-shift gTTS audio. Suppressing output.")
+            _LAST_TTS_BACKEND_META.set("none")
             return None, active_preset
+
+        _winner_meta = (
+            ("gtts_female_clean" if female_mode else "gtts_cyborg_pitchdown")
+            if is_gtts_fallback
+            else f"edge:{used_edge_voice or active_voice}"
+        )
 
         if effective_apply_dsp and ffmpeg_bin:
             if female_mode:
@@ -2489,6 +2522,7 @@ async def synthesize_cyberchad_voice_with_meta(
                     data = await read_file_bytes_async(final_ogg)
                     # Cache successful synthesis for future rapid retrieval
                     await put_cached_audio(base_cache_key, data)
+                    _LAST_TTS_BACKEND_META.set(_winner_meta)
                     return data, active_preset
             except Exception as dsp_err:
                 logger.warning(f"⚠️ [TTS] FFmpeg DSP error ({dsp_err}), falling back...")
@@ -2497,6 +2531,7 @@ async def synthesize_cyberchad_voice_with_meta(
         # never leak unshifted female voice into production chat.
         if needs_cyborg_pitch_down:
             logger.warning("🚫 [TTS] FFmpeg pitch-shift failed or unavailable for gTTS fallback. Suppressing output.")
+            _LAST_TTS_BACKEND_META.set("none")
             return None, active_preset
 
         # Fallback to raw MP3 bytes if ffmpeg is unavailable or failed (male Edge-TTS or clean female persona)
@@ -2504,12 +2539,15 @@ async def synthesize_cyberchad_voice_with_meta(
             from common.async_file_io import read_file_bytes_async
             data = await read_file_bytes_async(raw_mp3)
             await put_cached_audio(base_cache_key, data)
+            _LAST_TTS_BACKEND_META.set(_winner_meta)
             return data, active_preset
 
+        _LAST_TTS_BACKEND_META.set("none")
         return None, active_preset
 
     except Exception as e:
         logger.error(f"❌ [TTS] Unexpected error in synthesize_cyberchad_voice_with_meta: {e}", exc_info=True)
+        _LAST_TTS_BACKEND_META.set("none")
         return None, active_preset
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

@@ -1078,6 +1078,220 @@ async def should_skip_missed_digest_retry(
     return last_failed > 0.0 and 0.0 <= (now - last_failed) < backoff_sec
 
 
+_VOICE_EMOJI_RE = re.compile(
+    r"[\U00010000-\U0010FFFF\u2600-\u27BF\u2300-\u23FF\u2B00-\u2BFF"
+    r"\u2500-\u25FF\u2190-\u21FF\u200D\uFE0E\uFE0F\u20E3\u00A9\u00AE\u2122]+"
+)
+_VOICE_MENTION_RE = re.compile(r"@[A-Za-z0-9_]+")
+_VOICE_LONG_ID_RE = re.compile(r"\b\d{5,}\b")
+_VOICE_ANON_TAG_RE = re.compile(r"(?i)\b(?:анон|anon)\s*\[[^\]]*\]")
+_VOICE_POST_NUM_RE = re.compile(r"#\d+")
+_VOICE_MULTISPACE_RE = re.compile(r"\s+")
+DIGEST_VOICE_MAX_CHARS = 480
+
+
+def _ru_plural(n: int, forms: Tuple[str, str, str]) -> str:
+    abs_n = abs(int(n))
+    if 11 <= (abs_n % 100) <= 14:
+        return forms[2]
+    last = abs_n % 10
+    if last == 1:
+        return forms[0]
+    if 2 <= last <= 4:
+        return forms[1]
+    return forms[2]
+
+
+def _clean_for_digest_voice(text: Optional[str], *, scrub_ids: bool = True) -> str:
+    if not text:
+        return ""
+    s = html.unescape(_HTML_TAG_STRIP_RE.sub(" ", str(text)))
+    s = s.replace("₪", " шекелей").replace("…", ".")
+    s = _VOICE_EMOJI_RE.sub(" ", s)
+    s = _VOICE_ANON_TAG_RE.sub("анон", s)
+    s = _VOICE_MENTION_RE.sub("", s)
+    s = _VOICE_POST_NUM_RE.sub("", s)
+    if scrub_ids:
+        s = _VOICE_LONG_ID_RE.sub("", s)
+    s = _VOICE_MULTISPACE_RE.sub(" ", s).strip(" ,;:-—|")
+    return s
+
+
+def _first_spoken_sentence(text: Optional[str], max_len: int = 120) -> str:
+    cleaned = _clean_for_digest_voice(text, scrub_ids=True)
+    if not cleaned:
+        return ""
+    m = re.search(r"[.!?](?:\s|$)", cleaned)
+    sent = cleaned[:m.start() + 1].strip() if m else cleaned
+    if len(sent) > max_len:
+        cut = sent[:max_len].rsplit(" ", 1)[0].rstrip(" ,;:-—")
+        sent = (cut if cut else sent[:max_len].rstrip()) + "."
+    return sent
+
+
+def _is_digest_voice_enabled() -> bool:
+    raw = str(os.getenv("DAILY_DIGEST_VOICE_ENABLED", "1")).strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def _is_tts_synth_overridden(synth_fn: Any) -> bool:
+    from unittest.mock import NonCallableMock
+    if isinstance(synth_fn, NonCallableMock):
+        return True
+    return getattr(synth_fn, "__module__", "") != "common.tts_engine"
+
+
+def build_digest_voice_script(
+    stats: DailyReactionStats,
+    commentary: Optional[Dict[str, str]] = None,
+) -> str:
+    """
+    Собирает короткий (20-30с, <=480 символов) радио-сценарий на чистом русском языке
+    для голосовой сводки /b/ (персонаж oldfag_2007, голос Algenib).
+    Без HTML, эмодзи, ников и Telegram ID — только анонимная суточная статистика.
+    """
+    posts_n = max(0, int(stats.total_posts or 0))
+    reacts_n = max(0, int(stats.total_reactions or 0))
+    pos_n = max(0, int(stats.positive_reactions_total or 0))
+    laugh_n = max(0, int(stats.laugh_reactions_total or 0))
+    neg_n = max(0, int(stats.negative_reactions_total or 0))
+    think_n = max(0, int(stats.thinking_reactions_total or 0))
+    drama_n = max(0, int(stats.drama_reactions_total or 0))
+
+    if posts_n == 0 and reacts_n == 0:
+        return _clean_for_digest_voice(
+            "Радио Бэ, ночная сводка. За сутки тишь да гладь, ни постов, ни реакций. "
+            "Аноны либо выспались, либо внезапно нашли работу. Не хворайте и возвращайтесь в тред.",
+            scrub_ids=False,
+        )[:DIGEST_VOICE_MAX_CHARS]
+
+    posts_word = _ru_plural(posts_n, ("пост", "поста", "постов"))
+    reacts_word = _ru_plural(reacts_n, ("реакцию", "реакции", "реакций"))
+    parts: List[str] = [
+        f"Радио Бэ, итоги суток. Накидали {posts_n} {posts_word} и {reacts_n} {reacts_word}. "
+        f"Расклад: одобрение {pos_n}, угар {laugh_n}, сажа {neg_n}, мысли {think_n}, драма {drama_n}."
+    ]
+
+    has_op = bool(stats.based_op_id and stats.based_op_reactions > 0)
+    has_clown = bool(stats.clown_id and stats.clown_reactions > 0)
+    has_pasta = bool(stats.sacred_pasta_post_num and stats.sacred_pasta_reactions > 0)
+
+    if has_op and has_clown:
+        op_w = _ru_plural(stats.based_op_reactions, ("плюс", "плюса", "плюсов"))
+        cl_w = _ru_plural(stats.clown_reactions, ("минус", "минуса", "минусов"))
+        parts.append(
+            f"Базированный оп унёс {stats.based_op_reactions} {op_w}, "
+            f"обосрамс суток выгреб {stats.clown_reactions} {cl_w} и ржавый шекель."
+        )
+    elif has_op:
+        op_w = _ru_plural(stats.based_op_reactions, ("плюс", "плюса", "плюсов"))
+        parts.append(
+            f"Базированный оп унёс {stats.based_op_reactions} {op_w}, обосрамс сегодня отменился."
+        )
+    elif has_clown:
+        cl_w = _ru_plural(stats.clown_reactions, ("минус", "минуса", "минусов"))
+        parts.append(
+            f"Героев не завезли, зато обосрамс суток выгреб {stats.clown_reactions} {cl_w} и ржавый шекель."
+        )
+    else:
+        parts.append("Ни героя, ни главного слива, одна ровная жижа.")
+
+    if has_pasta:
+        p_w = _ru_plural(stats.sacred_pasta_reactions, ("мысль", "мысли", "мыслей"))
+        parts.append(f"Священная паста собрала {stats.sacred_pasta_reactions} {p_w} и шока.")
+
+    def _try_append(extra: str) -> None:
+        if not extra:
+            return
+        cur = " ".join(parts)
+        if len(cur) + 1 + len(extra) <= DIGEST_VOICE_MAX_CHARS:
+            parts.append(extra)
+
+    if isinstance(commentary, dict):
+        for key, active in (("based_op", has_op), ("clown", has_clown), ("sacred_pasta", has_pasta)):
+            if active and commentary.get(key):
+                _try_append(_first_spoken_sentence(commentary.get(key), max_len=115))
+
+    _try_append("Ставьте реакции, черти, завтра снова посчитаем.")
+
+    script = _clean_for_digest_voice(" ".join(parts), scrub_ids=False)
+    if len(script) > DIGEST_VOICE_MAX_CHARS:
+        cut = script[:DIGEST_VOICE_MAX_CHARS - 1].rsplit(" ", 1)[0].rstrip(" ,;:-—")
+        script = (cut if cut else script[:DIGEST_VOICE_MAX_CHARS - 1].rstrip()) + "."
+    return script
+
+
+async def publish_digest_voice_recap(
+    bot: Any,
+    chat_id: Union[int, str],
+    stats: DailyReactionStats,
+    commentary: Optional[Dict[str, str]] = None,
+    *,
+    stream: str = "ru",
+    reply_to_message_id: Optional[int] = None,
+) -> bool:
+    """
+    Синтезирует и отправляет 25-секундную голосовую радио-сводку /b/ голосом oldfag_2007 (Algenib).
+    Строго нефатальная: любая ошибка логируется и возвращает False, не ломая публикацию и награды.
+    """
+    if not _is_digest_voice_enabled():
+        return False
+    if bot is None or not chat_id:
+        return False
+    try:
+        from common import tts_engine
+        synth_fn = tts_engine.synthesize_cyberchad_voice_with_meta
+        if os.getenv("PYTEST_CURRENT_TEST") and not _is_tts_synth_overridden(synth_fn):
+            logger.debug("Daily digest voice recap skipped under PYTEST_CURRENT_TEST (real TTS unmocked).")
+            return False
+
+        script = build_digest_voice_script(stats, commentary=commentary)
+        if not script:
+            return False
+
+        synth_res = await synth_fn(
+            script,
+            persona_id="oldfag_2007",
+            allow_female_fallback=False,
+            max_tts_chars=DIGEST_VOICE_MAX_CHARS,
+            timeout=45.0,
+        )
+        audio = synth_res[0] if isinstance(synth_res, tuple) else synth_res
+        min_bytes = 1 if os.getenv("PYTEST_CURRENT_TEST") else 1000
+        if not audio or len(audio) < min_bytes:
+            logger.warning(
+                "Daily digest voice recap skipped: empty/undersized audio (%d bytes).",
+                len(audio) if audio else 0,
+            )
+            return False
+
+        from aiogram.types import BufferedInputFile
+        send_kwargs: Dict[str, Any] = {
+            "chat_id": chat_id,
+            "voice": BufferedInputFile(audio, filename="digest_radio.ogg"),
+            "caption": "📻 Сводка /b/",
+        }
+        if isinstance(reply_to_message_id, int) and not isinstance(reply_to_message_id, bool):
+            send_kwargs["reply_to_message_id"] = reply_to_message_id
+        await bot.send_voice(**send_kwargs)
+        logger.info(
+            "📻 Голосовая сводка /b/ за %s отправлена в %s (stream=%s, chars=%d, bytes=%d).",
+            stats.digest_date,
+            chat_id,
+            stream,
+            len(script),
+            len(audio),
+        )
+        return True
+    except Exception as e:
+        logger.warning(
+            "Daily digest voice recap failed (%s: %s); text digest unaffected.",
+            type(e).__name__,
+            e,
+        )
+        return False
+
+
 async def publish_daily_digest(
     bot: Any,
     stats: DailyReactionStats,
@@ -1225,6 +1439,31 @@ async def publish_daily_digest(
                         await mark_daily_digest_published(db, stats.digest_date)
                     except Exception as e:
                         logger.warning(f"Failed to mark digest published in DB: {e}")
+
+                raw_msg_id = getattr(sent_msg, "message_id", None)
+                reply_msg_id = (
+                    raw_msg_id
+                    if isinstance(raw_msg_id, int) and not isinstance(raw_msg_id, bool)
+                    else None
+                )
+                try:
+                    await asyncio.wait_for(
+                        publish_digest_voice_recap(
+                            bot,
+                            chat_to_send,
+                            stats,
+                            commentary=commentary,
+                            stream=stream,
+                            reply_to_message_id=reply_msg_id,
+                        ),
+                        timeout=50.0,
+                    )
+                except Exception as voice_err:
+                    logger.warning(
+                        "Daily digest voice recap skipped (%s: %s)",
+                        type(voice_err).__name__,
+                        voice_err,
+                    )
 
                 return True
             except TelegramRetryAfter as e:

@@ -281,14 +281,40 @@ class TestAmuletMoodRotation:
         fallback_res = select_cyberchad_amulet_mood(board_id="b", mode="adoration", mood_override="non_existent_mood_123")
         assert fallback_res["id"] in CHAD_AMULET_ADORATION_MOODS
 
-    def test_select_cyberchad_amulet_mood_mix_no_consecutive_group_repeat(self):
-        """In mix mode, consecutive selections must never repeat the same mood group back-to-back."""
+    def test_select_cyberchad_amulet_mood_mix_sticky_per_user_and_rotates(self):
+        """In mix mode with user_id, mood group sticks for 3-4 replies, then rotates to a new group."""
+        from ai_manager import _USER_AMULET_STICKY_GROUP
+
+        _USER_AMULET_STICKY_GROUP.clear()
         for mode in ("adoration", "defense"):
-            chosen = [select_cyberchad_amulet_mood(board_id="b", mode=mode, preferred_group="mix") for _ in range(80)]
+            _USER_AMULET_STICKY_GROUP.clear()
+            chosen = [
+                select_cyberchad_amulet_mood(board_id="b", mode=mode, preferred_group="mix", user_id=10101)
+                for _ in range(40)
+            ]
             groups = [m["group"] for m in chosen]
-            for i in range(1, len(groups)):
-                assert groups[i] != groups[i - 1], f"Consecutive group repeat in {mode} at {i}: {groups[i]}"
+            # Collapse into runs: every completed run (all except possibly the last) must have length 3 or 4,
+            # and consecutive runs must switch to a different group.
+            runs: list[tuple[str, int]] = []
+            for g in groups:
+                if runs and runs[-1][0] == g:
+                    runs[-1] = (g, runs[-1][1] + 1)
+                else:
+                    runs.append((g, 1))
+            assert len(runs) >= 8
+            for i in range(1, len(runs)):
+                assert runs[i][0] != runs[i - 1][0]
+            for g, length in runs[:-1]:
+                assert length in (3, 4), f"Unexpected sticky run length {length} for {g} in {mode}: {runs}"
             assert set(groups) == {"kneel", "based", "serious", "grudge"}
+
+        # Different users get independent sticky groups on the same board
+        _USER_AMULET_STICKY_GROUP.clear()
+        seen_first_groups = {
+            select_cyberchad_amulet_mood(board_id="b", mode="adoration", preferred_group="mix", user_id=uid)["group"]
+            for uid in range(50001, 50040)
+        }
+        assert len(seen_first_groups) >= 3
 
     def test_select_cyberchad_amulet_mood_preferred_group_filters(self):
         """Explicit preferred_group restricts selections strictly to that group with anti-repeat."""

@@ -2314,6 +2314,13 @@ async def refund_all_pending_escrows():
                     except Exception as e:
                         print(f"⚠️ [Shutdown] Не удалось вернуть ставку TTT {gid}: {e}")
 
+        # Народный суд (/court) — возврат всех незакрытых ставок
+        try:
+            from court_engine import refund_all_active_court_bets
+            refunded += await refund_all_active_court_bets()
+        except Exception as e:
+            print(f"⚠️ [Shutdown] Ошибка при возврате ставок суда: {e}")
+
         print(f"💰 [Shutdown] Возвращено ставок: {refunded} активных PvP-игр.")
     except Exception as e:
         print(f"⚠️ [Shutdown] Ошибка при возврате ставок: {e}")
@@ -38234,6 +38241,7 @@ async def cb_prof_ledger(callback: types.CallbackQuery, board_id: str | None):
 from market_engine import market_router
 from bank_engine import bank_router
 from auction_engine import auction_router
+from court_engine import court_router
 from criminal_syndicate_engine import criminal_router
 from heist_and_loan_engine import heist_loan_router
 from admin_manager import archive_admin_router
@@ -38243,6 +38251,7 @@ from handlers.message_router import message_router
 dp.include_router(market_router)
 dp.include_router(bank_router)
 dp.include_router(auction_router)
+dp.include_router(court_router)
 dp.include_router(criminal_router)
 dp.include_router(heist_loan_router)
 dp.include_router(archive_admin_router)

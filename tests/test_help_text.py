@@ -240,8 +240,9 @@ def test_duel_help_invariants():
         assert "5%" in text_ru
         assert "95%" in text_ru
         assert "0%" in text_ru
+        expected_cap = "100,000" if page_key == "economy" else "1,000,000"
         assert "50" in text_ru
-        assert "50,000" in text_ru
+        assert expected_cap in text_ru
         assert "50%" in text_ru
         assert "30" in text_ru
 
@@ -249,7 +250,7 @@ def test_duel_help_invariants():
         assert "5%" in text_en
         assert "95%" in text_en
         assert "0%" in text_en
-        assert "50,000" in text_en
+        assert expected_cap in text_en
         assert "30" in text_en
 
 

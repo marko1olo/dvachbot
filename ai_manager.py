@@ -1408,7 +1408,7 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
         if has_cyberchad_amulet:
             _voice_pref_group = await get_user_cyberchad_amulet_mode(author_id, board_id)
             amulet_voice_mood = select_cyberchad_amulet_mood(
-                board_id, mode="adoration", preferred_group=_voice_pref_group
+                board_id, mode="adoration", preferred_group=_voice_pref_group, user_id=author_id
             )
 
         # Pre-check cooldown & per-board voice roast burst cap BEFORE spending Gemini 1-step STT+roast or TTS
@@ -5617,7 +5617,7 @@ AMULET_MODE_LABELS: dict[str, str] = {
 }
 
 AMULET_MODE_DESCRIPTIONS: dict[str, str] = {
-    "mix": "Авто-ротация всех стилей без повторов подряд: от абсурдного поклона до серьёзного разбора.",
+    "mix": "Настроение липнет к тебе на 3–4 ответа (у разных анонов — разное), потом само переключается на новый стиль.",
     "kneel": "Гротескный театр /b/: падает ниц, стелет ковры из слёз хейтеров и тащит холодный дошик на подносе.",
     "based": "Братский респект, сухой кивок и точное согласие по сути без лишнего цирка.",
     "serious": "Спокойный умный разбор без клоунады — по фактам и логике.",
@@ -5868,6 +5868,38 @@ _LEGACY_AMULET_MOOD_ALIASES: dict[str, str] = {
 
 _RECENT_CHAD_MOODS: dict[str, deque] = {}
 _RECENT_AMULET_MOODS: dict[tuple[str, str], deque] = {}
+_USER_AMULET_STICKY_GROUP: dict[tuple[str, int], dict[str, Any]] = {}
+AMULET_STICKY_MIN_REPLIES: int = 3
+AMULET_STICKY_MAX_REPLIES: int = 4
+
+
+def _pick_user_sticky_amulet_group(
+    board_id: str,
+    user_id: int,
+    available_groups: list[str],
+) -> str:
+    """
+    Держит одно настроение Оберега прилипшим к юзеру на 3-4 ответа подряд,
+    потом переключает на новую группу (у разных юзеров - независимые стили).
+    """
+    key = (board_id, int(user_id))
+    entry = _USER_AMULET_STICKY_GROUP.get(key)
+    if entry and entry.get("remaining", 0) > 0 and entry.get("group") in available_groups:
+        entry["remaining"] -= 1
+        return str(entry["group"])
+
+    prev_group = str(entry.get("group")) if entry else None
+    choices = [g for g in available_groups if g != prev_group] or list(available_groups)
+    new_group = random.choice(choices)
+    if len(_USER_AMULET_STICKY_GROUP) > 2000:
+        # Lightweight FIFO eviction of oldest entries
+        for old_k in list(_USER_AMULET_STICKY_GROUP.keys())[:500]:
+            _USER_AMULET_STICKY_GROUP.pop(old_k, None)
+    _USER_AMULET_STICKY_GROUP[key] = {
+        "group": new_group,
+        "remaining": random.randint(AMULET_STICKY_MIN_REPLIES, AMULET_STICKY_MAX_REPLIES) - 1,
+    }
+    return new_group
 
 
 def select_cyberchad_amulet_mood(
@@ -5875,10 +5907,12 @@ def select_cyberchad_amulet_mood(
     mode: str = "defense",
     mood_override: str | None = None,
     preferred_group: str | None = None,
+    user_id: int | None = None,
 ) -> dict:
     """
     Выбирает динамический оттенок реакции (adoration) или защиты (defense) для Оберега.
-    При preferred_group='mix' (или None) чередует и конкретные оттенки, и группы без повторов подряд.
+    При preferred_group='mix' (или None) и заданном user_id держит одну группу прилипшей к юзеру
+    на 3-4 ответа подряд (разные стили у разных людей), затем переключает на новую группу.
     """
     registry = CHAD_AMULET_ADORATION_MOODS if mode == "adoration" else CHAD_AMULET_DEFENSE_MOODS
     if mood_override:
@@ -5895,9 +5929,19 @@ def select_cyberchad_amulet_mood(
 
     recent = _RECENT_AMULET_MOODS[key]
     norm_group = str(preferred_group or "mix").strip().lower()
+    available_groups = list(dict.fromkeys(
+        str(v.get("group")) for v in registry.values() if v.get("group")
+    ))
 
     if norm_group in ("kneel", "based", "serious", "grudge"):
-        group_keys = [k for k, v in registry.items() if v.get("group") == norm_group]
+        target_group = norm_group
+    elif isinstance(user_id, int) and not isinstance(user_id, bool) and user_id > 0 and available_groups:
+        target_group = _pick_user_sticky_amulet_group(board_id, user_id, available_groups)
+    else:
+        target_group = None
+
+    if target_group:
+        group_keys = [k for k, v in registry.items() if v.get("group") == target_group]
         if not group_keys:
             group_keys = list(registry.keys())
         available_keys = [k for k in group_keys if k not in recent]
@@ -5905,15 +5949,10 @@ def select_cyberchad_amulet_mood(
             last_id = recent[-1] if recent else None
             available_keys = [k for k in group_keys if k != last_id] or group_keys
     else:
-        last_id = recent[-1] if recent else None
-        last_group = registry[last_id].get("group") if last_id and last_id in registry else None
-        available_keys = [
-            k for k in registry.keys()
-            if k not in recent and (last_group is None or registry[k].get("group") != last_group)
-        ]
+        # Без user_id: ротация без жёсткого запрета одной группы подряд
+        available_keys = [k for k in registry.keys() if k not in recent]
         if not available_keys:
-            available_keys = [k for k in registry.keys() if k not in recent]
-        if not available_keys:
+            last_id = recent[-1] if recent else None
             available_keys = [k for k in registry.keys() if k != last_id] or list(registry.keys())
 
     chosen_key = random.choice(available_keys)
@@ -7357,7 +7396,7 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
             effective_target_mode = "caller"
             system_prompt = CYBERCHAD_AMULET_DEFENSE_PROMPT
             _t_pref_mode = await get_user_cyberchad_amulet_mode(target_author_id, board_id)
-            defense_mood = select_cyberchad_amulet_mood(board_id, mode="defense", preferred_group=_t_pref_mode)
+            defense_mood = select_cyberchad_amulet_mood(board_id, mode="defense", preferred_group=_t_pref_mode, user_id=target_author_id)
             active_amulet_group = defense_mood.get("group")
             _def_desc = (
                 f"Пост #{post_num} содержит наезд на защищённую реплику — разнеси наезд без связывания авторов!"
@@ -7379,7 +7418,7 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
             effective_target_mode = "target"
             system_prompt = CYBERCHAD_AMULET_DEFENSE_PROMPT
             _c_pref_mode = await get_user_cyberchad_amulet_mode(user_id, board_id)
-            defense_mood = select_cyberchad_amulet_mood(board_id, mode="defense", preferred_group=_c_pref_mode)
+            defense_mood = select_cyberchad_amulet_mood(board_id, mode="defense", preferred_group=_c_pref_mode, user_id=user_id)
             active_amulet_group = defense_mood.get("group")
             _target_desc = (
                 f"Разнеси реплику оппонента («{parent_post_text_clean[:500]}») без связывания авторов и тегов."
@@ -7398,7 +7437,7 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
             is_adoration_mode = True
             system_prompt = CYBERCHAD_AMULET_ADORATION_PROMPT
             _c_pref_mode = await get_user_cyberchad_amulet_mode(user_id, board_id)
-            adoration_mood = select_cyberchad_amulet_mood(board_id, mode="adoration", preferred_group=_c_pref_mode)
+            adoration_mood = select_cyberchad_amulet_mood(board_id, mode="adoration", preferred_group=_c_pref_mode, user_id=user_id)
             active_amulet_group = adoration_mood.get("group")
             user_prompt_text = (
                 f"{rich_context}{_iso_privacy_note}\n\n"
@@ -7507,7 +7546,7 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
                         is_defense_mode = True
                         system_prompt = CYBERCHAD_AMULET_DEFENSE_PROMPT
                         _f_pref_mode = await get_user_cyberchad_amulet_mode(amulet_owner_in_fight, board_id)
-                        defense_mood = select_cyberchad_amulet_mood(board_id, mode="defense", preferred_group=_f_pref_mode)
+                        defense_mood = select_cyberchad_amulet_mood(board_id, mode="defense", preferred_group=_f_pref_mode, user_id=amulet_owner_in_fight)
                         active_amulet_group = defense_mood.get("group")
                         opp_entries = [
                             e for e in recent_entries
@@ -8183,7 +8222,7 @@ async def schedule_persona_reply(bot, board_id: str, target_post_num: int, conte
                 persona_prompt = CYBERCHAD_AMULET_ADORATION_PROMPT
                 caption_label = ''
                 _t_pref_mode = await get_user_cyberchad_amulet_mode(target_author_id, board_id)
-                adoration_mood = select_cyberchad_amulet_mood(board_id, mode="adoration", preferred_group=_t_pref_mode)
+                adoration_mood = select_cyberchad_amulet_mood(board_id, mode="adoration", preferred_group=_t_pref_mode, user_id=target_author_id)
                 active_amulet_group = adoration_mood.get("group")
                 user_prompt = (
                     f"{rich_context}{_reply_iso_note}\n\n"
@@ -8197,7 +8236,7 @@ async def schedule_persona_reply(bot, board_id: str, target_post_num: int, conte
                 persona_prompt = CYBERCHAD_AMULET_DEFENSE_PROMPT
                 caption_label = ''
                 _p_pref_mode = await get_user_cyberchad_amulet_mode(parent_author_id, board_id)
-                defense_mood = select_cyberchad_amulet_mood(board_id, mode="defense", preferred_group=_p_pref_mode)
+                defense_mood = select_cyberchad_amulet_mood(board_id, mode="defense", preferred_group=_p_pref_mode, user_id=parent_author_id)
                 active_amulet_group = defense_mood.get("group")
                 _reply_def_desc = (
                     f"Пост #{target_post_num} содержит наезд на защищённую реплику — разнеси наезд без связывания авторов!"

@@ -1630,7 +1630,11 @@ async def fire_anchor_post(
         preset_key = pick_voice_preset_for_persona(spec.persona_id)
         model_choices = PERSONA_PREFERRED_MODELS.get(spec.persona_id, (None,))
         preferred_model = random.choice(model_choices)
-        from common.tts_engine import is_female_persona, synthesize_cyberchad_voice_with_meta
+        from common.tts_engine import (
+            get_last_tts_meta,
+            is_female_persona,
+            synthesize_cyberchad_voice_with_meta,
+        )
         allow_female_fb = is_female_persona(spec.persona_id)
         expected_gemini_voice = "default"
         try:
@@ -1664,6 +1668,13 @@ async def fire_anchor_post(
             voice_bytes = voice_res[0] if isinstance(voice_res, tuple) else voice_res
             used_preset = voice_res[1] if isinstance(voice_res, tuple) and len(voice_res) >= 2 else None
             used_tts_meta = voice_res[2] if isinstance(voice_res, tuple) and len(voice_res) >= 3 else None
+            if not used_tts_meta:
+                try:
+                    _last_meta = get_last_tts_meta()
+                except Exception:
+                    _last_meta = ""
+                if _last_meta and _last_meta != "none":
+                    used_tts_meta = _last_meta
         except (asyncio.TimeoutError, Exception) as tts_err:
             err_detail = f"{type(tts_err).__name__}: {tts_err}" if str(tts_err).strip() else type(tts_err).__name__
             print(
