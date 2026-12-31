@@ -935,6 +935,49 @@ async def cmd_court(message: types.Message, board_id: Optional[str] = None, stre
     spawn_task(_broadcast_trial_card(message.bot, trial, exclude_uid=caller_id), name=f"court_push_{trial_id}")
 
 
+@court_router.callback_query(F.data == "court:info")
+async def cb_court_info(callback: types.CallbackQuery, board_id: Optional[str] = None) -> None:
+    """Shows live active trial status (with vote/bet buttons) or concise /court launch rules."""
+    b_id = board_id or "b"
+    now = time.time()
+    async with _state_lock:
+        active_tid = _board_active_trial.get(b_id)
+        trial = _active_trials.get(active_tid) if active_tid else None
+        if trial is not None and (trial.resolved or now >= trial.expires_at):
+            trial = None
+
+    if trial is not None:
+        async with trial.lock:
+            text = _format_trial_card(trial)
+            kb = _build_trial_keyboard(trial)
+    else:
+        text = (
+            f"⚖️ <b>Народный суд /{html.escape(b_id)}/</b>\n\n"
+            "Сейчас активного заседания нет.\n"
+            "Чтобы открыть суд, ответь <b>реплаем</b> на пост другого анона командой "
+            "<code>/court</code> (или <code>/суд</code>, <code>/трибунал</code>).\n\n"
+            f"⏳ Длительность: <b>5 мин</b> · Кворум: <b>{COURT_MIN_VOTES}+</b>\n"
+            f"💸 Ставка: <b>{COURT_BET_AMOUNT} ₪</b> (до {COURT_MAX_BETS_PER_USER} ставок, "
+            f"{int(COURT_BURN_RATE * 100)}% в Фонд Абу)\n"
+            "🔨 Виновен → мут на <b>10 мин</b> (отклоняется <code>/amulet</code>)."
+        )
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🔙 В меню", callback_data="menu_main")],
+        ])
+
+    await safe_callback_answer(callback)
+    if callback.message:
+        try:
+            await callback.message.answer(
+                text,
+                reply_markup=kb,
+                parse_mode="HTML",
+                disable_notification=True,
+            )
+        except (TelegramBadRequest, TelegramForbiddenError):
+            pass
+
+
 @court_router.callback_query(F.data.startswith("court:"))
 async def cb_court_action(callback: types.CallbackQuery, board_id: Optional[str] = None) -> None:
     """Handles free votes and fixed 250 ₪ pari-mutuel bets on active court trials."""

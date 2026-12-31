@@ -987,6 +987,13 @@ def get_casino_hub_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="💸 Дроп шекелей", callback_data="cas:menu:drop"),
         ],
         [
+            InlineKeyboardButton(text="📈 Тотализатор (/bet)", callback_data="bet:hub"),
+            InlineKeyboardButton(text="🎤 Баттл (/battle)", callback_data="battle:hub"),
+        ],
+        [
+            InlineKeyboardButton(text="⚖️ Народный суд (/court)", callback_data="court:info"),
+        ],
+        [
             InlineKeyboardButton(text="🛒 В Магазин (/shop)", callback_data="shop_main_hub"),
             InlineKeyboardButton(text="💼 На Работу (/work)", callback_data="work_main_hub"),
         ],

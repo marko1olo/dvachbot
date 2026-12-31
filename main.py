@@ -2321,6 +2321,20 @@ async def refund_all_pending_escrows():
         except Exception as e:
             print(f"⚠️ [Shutdown] Ошибка при возврате ставок суда: {e}")
 
+        # Анонимный тотализатор (/bet) — возврат всех незакрытых ставок
+        try:
+            from bet_engine import refund_all_active_bets
+            refunded += await refund_all_active_bets()
+        except Exception as e:
+            print(f"⚠️ [Shutdown] Ошибка при возврате ставок тотализатора: {e}")
+
+        # Голосовые баттлы 1v1 (/battle) — возврат всех незакрытых ставок
+        try:
+            from battle_engine import refund_all_active_battles
+            refunded += await refund_all_active_battles()
+        except Exception as e:
+            print(f"⚠️ [Shutdown] Ошибка при возврате ставок баттлов: {e}")
+
         print(f"💰 [Shutdown] Возвращено ставок: {refunded} активных PvP-игр.")
     except Exception as e:
         print(f"⚠️ [Shutdown] Ошибка при возврате ставок: {e}")
@@ -14457,6 +14471,7 @@ def _get_tgach_rates_content():
     res = ["📈 <b>ПРАЙС-ЛИСТ И КУРСЫ TGACH PAY / EXCHANGE</b>\n"]
     res.append("💰 <b>Доходы:</b> Реферал <code>+1488₪</code> | Тред <code>+150₪</code> | Смена <code>+15–160₪</code> | Daily <code>+100–2,000 ₪</code> (x2 в НГ-ивент) | Реакции <code>+150..850 ₪</code> / <code>-75..-320 ₪</code>\n")
     res.append("🛒 <b>Магазин:</b> Говно/Аминазин <code>100₪</code> | Заточка/VIP <code>400₪</code> | Мут-Ган/Щит <code>600–800₪</code> | Фольга/Понос <code>800₪</code> | Дворник/Шиза <code>1000₪</code> | Пасскод <code>1488₪</code> | Пативэн <code>2000₪</code>\n")
+    res.append("⚔️ <b>Движ и ставки:</b> <code>/court</code> (суд, 250₪, 15% в Фонд Абу) | <code>/bet</code> (тотализатор треда) | <code>/battle</code> (голосовой баттл 1v1)\n")
     res.append("💎 <b>Курс крипты (за 100 ₪):</b>")
     for code, rate in list(FAKE_CRYPTO_RATES.items())[:4]:
         crypto_val = 100 / rate
@@ -14471,6 +14486,10 @@ def _get_tgach_rates_content():
         [
             InlineKeyboardButton(text="🎰 Казино Тгача", callback_data="cas:hub"),
             InlineKeyboardButton(text="💸 Дроп шекелей", callback_data="cas:menu:drop"),
+        ],
+        [
+            InlineKeyboardButton(text="📈 Тотализатор /bet", callback_data="bet:hub"),
+            InlineKeyboardButton(text="🎤 Баттл /battle", callback_data="battle:hub"),
         ],
         [
             InlineKeyboardButton(text="💳 Кошелек", callback_data="prof_wallet"),
@@ -25624,6 +25643,9 @@ def get_quick_menu_keyboard(board_id: str, stream: str = 'ru') -> InlineKeyboard
         btn_threads = "🧵 Threads"
         btn_drop = "💸 Drop"
         btn_roll = "🎲 Roll 0-100"
+        btn_bet = "📈 Bet Pool"
+        btn_battle = "🎤 1v1 Battle"
+        btn_court = "⚖️ People's Court"
         btn_hent = "🔞 Hentai"
         btn_neko = "🐱 Neko / Waifu"
         btn_loli = "🍭 Loli"
@@ -25646,6 +25668,9 @@ def get_quick_menu_keyboard(board_id: str, stream: str = 'ru') -> InlineKeyboard
         btn_threads = "🧵 スレ一覧"
         btn_drop = "💸 ドロップ"
         btn_roll = "🎲 ロール"
+        btn_bet = "📈 予想プール"
+        btn_battle = "🎤 1v1バトル"
+        btn_court = "⚖️ 人民裁判"
         btn_hent = "🔞 ヘンタイ"
         btn_neko = "🐱 ネコ / 嫁"
         btn_loli = "🍭 ロリ"
@@ -25668,6 +25693,9 @@ def get_quick_menu_keyboard(board_id: str, stream: str = 'ru') -> InlineKeyboard
         btn_threads = "🧵 Список тредов"
         btn_drop = "💸 Дроп шекелей"
         btn_roll = "🎲 Ролл 0-100"
+        btn_bet = "📈 Тотализатор"
+        btn_battle = "🎤 Баттл 1v1"
+        btn_court = "⚖️ Народный суд"
         btn_hent = "🔞 Хентай"
         btn_neko = "🐱 Нэко / Вайфу"
         btn_loli = "🍭 Лоли"
@@ -25687,6 +25715,8 @@ def get_quick_menu_keyboard(board_id: str, stream: str = 'ru') -> InlineKeyboard
         [InlineKeyboardButton(text=btn_shop, callback_data="menu_shop"), InlineKeyboardButton(text=btn_inv, callback_data="menu_inv")],
         [InlineKeyboardButton(text=btn_profile, callback_data="menu_profile"), InlineKeyboardButton(text=btn_threads, callback_data="menu_threads")],
         [InlineKeyboardButton(text=btn_drop, callback_data="cas:menu:drop"), InlineKeyboardButton(text=btn_roll, callback_data="menu_roll")],
+        [InlineKeyboardButton(text=btn_bet, callback_data="bet:hub"), InlineKeyboardButton(text=btn_battle, callback_data="battle:hub")],
+        [InlineKeyboardButton(text=btn_court, callback_data="court:info")],
         [InlineKeyboardButton(text=btn_hent, callback_data="menu_hent"), InlineKeyboardButton(text=btn_neko, callback_data="menu_neko"), InlineKeyboardButton(text=btn_loli, callback_data="menu_loli")],
         [InlineKeyboardButton(text=btn_18hub, callback_data="menu_18hub")],
         [InlineKeyboardButton(text=btn_rates, callback_data="menu_rates"), InlineKeyboardButton(text=btn_stats, callback_data="menu_stats")],
@@ -34667,6 +34697,16 @@ async def periodic_economy_broadcast():
             "• 💹 <code>/economy_stats</code> — HD-срез экономики борды\n\n"
             "👉 Жми кнопки снизу и врывайся в оборот!"
         ),
+        (
+            "⚖️ <b>КРОВЬ, ШЕКЕЛИ И ХАОС В /b/</b> 🔥\n\n"
+            "Хватит дрочить на графики — пора ставить на чужое позорище и резать уши войсами:\n\n"
+            "• ⚖️ <code>/court</code> — народный суд (реплай, 5 мин, ставка 250 ₪, мут и войс-вердикт!)\n"
+            "• 📈 <code>/bet</code> — анонимный тотализатор на любой шизо-исход в треде\n"
+            "• 🎤 <code>/battle</code> — голосовой баттл 1v1 (реплай, пусть борда выберет царя микрофона)\n"
+            "• 🧿 <code>/amulet</code> — оберег от Киберчеда и дубинки суда (5 стилей)\n"
+            "• 🎄 <code>/ny_gift</code> — забери новогодний подарок 2027, пока не разгребли\n\n"
+            "👇 <i>Врывайся с кнопок ниже — казна Абу ждёт твои шекели!</i>"
+        ),
     ]
 
     while True:
@@ -34687,6 +34727,11 @@ async def periodic_economy_broadcast():
                     InlineKeyboardButton(text="💰 Daily", callback_data="economy_daily"),
                     InlineKeyboardButton(text="🔨 Работа", callback_data="economy_work"),
                     InlineKeyboardButton(text="🎲 Dice", callback_data="economy_dice"),
+                ],
+                [
+                    InlineKeyboardButton(text="📈 Тотализатор", callback_data="bet:hub"),
+                    InlineKeyboardButton(text="⚖️ Суд /b/", callback_data="court:info"),
+                    InlineKeyboardButton(text="🎤 Баттл", callback_data="battle:hub"),
                 ],
                 [
                     InlineKeyboardButton(text="📊 Прайс & Курсы TGACH PAY", callback_data="scam_rates"),
@@ -35876,7 +35921,7 @@ async def setup_bot_commands(bots: dict):
         BotCommand(command="inv", description="🎒 Инвентарь и баффы"),
         BotCommand(command="wardrobe", description="👗 Бутик одежды и гардероб"),
 
-        # Экономика, банки, рынок и работа (11)
+        # Экономика, банки, рынок и работа (15)
         BotCommand(command="wallet", description="💳 Баланс шекелей и кошелек"),
         BotCommand(command="bank", description="🏦 Банк Абу и вклады под %"),
         BotCommand(command="market", description="🏪 P2P Барахолка и рынок лотов"),
@@ -35897,7 +35942,7 @@ async def setup_bot_commands(bots: dict):
         BotCommand(command="casino", description="🎰 Казино (/slots, /bj, /poker)"),
         BotCommand(command="duel", description="⚔️ Вызвать анона на дуэль (50/50)"),
         BotCommand(command="duel_rr", description="💀 Русская рулетка PvP с мутом"),
-        BotCommand(command="dice", description="🎲 Бросить кости / PvP Дайс"),
+        BotCommand(command="bet", description="📈 Анонимный тотализатор треда"),
         BotCommand(command="dice_duel", description="🎲 PvP Дайс-дуэль на шекели"),
         BotCommand(command="ttt", description="❌⭕ Крестики-нолики на ставку"),
         BotCommand(command="abu_fund", description="🛥️ Казна Яхты Абу"),
@@ -35921,7 +35966,7 @@ async def setup_bot_commands(bots: dict):
         BotCommand(command="curse", description="🚽 Слабительное (понос в треде)"),
         BotCommand(command="pepperspray", description="🧯 Залить перцовкой"),
         BotCommand(command="votemute", description="🗳️ Народный шизо-мут"),
-        BotCommand(command="voteban", description="🔨 Народный вотебан / вотум"),
+        BotCommand(command="court", description="⚖️ Народный суд /b/ (ставка 250₪, реплай)"),
         BotCommand(command="dopros", description="📋 Допрос в Отделе «К»"),
         BotCommand(command="fine", description="🪪 Штраф от дружинника"),
         BotCommand(command="heist", description="🦹 Налёт на инкассаторов Банка Абу"),
@@ -35952,8 +35997,8 @@ async def setup_bot_commands(bots: dict):
         BotCommand(command="femboy", description="✨ Фембои / Трапы 18+"),
         BotCommand(command="succubus", description="😈 Суккубы 18+"),
         BotCommand(command="waifu", description="👧 Случайная вайфу / аниме-арт"),
-        BotCommand(command="furry", description="🦊 Фурри-арт"),
-        BotCommand(command="gatari", description="🧛 Серия Monogatari"),
+        BotCommand(command="ny_gift", description="🎄 Новогодний подарок 2027"),
+        BotCommand(command="amulet", description="🧿 Оберег от Киберчеда (5 стилей)"),
         BotCommand(command="summarize", description="📝 ИИ-пересказ треда"),
         BotCommand(command="slop", description="🤖 Настройки нейрослопа"),
         BotCommand(command="roast", description="🔥 Персональный AI-роаст"),
@@ -35964,13 +36009,10 @@ async def setup_bot_commands(bots: dict):
         BotCommand(command="deanon", description="🎭 Шуточный деанон"),
         BotCommand(command="nsfw", description="🔞 Спойлеры NSFW (on/off)"),
 
-        # Тематические режимы и утилиты (6)
+        # Тематические режимы и утилиты (3 — ровно 100 слотов без обрезки [:100])
         BotCommand(command="invite_pic", description="🖼️ Картинка-инвайт с QR"),
         BotCommand(command="anime", description="🌸 Аниме-режим"),
-        BotCommand(command="gopnik", description="🧢 Режим гопника"),
-        BotCommand(command="zaputin", description="🇷🇺 Z-режим"),
-        BotCommand(command="schizo", description="🌀 Режим шизофазии"),
-        BotCommand(command="stop", description="⏹️ Остановить режим на доске")
+        BotCommand(command="battle", description="🎤 Голосовой баттл 1v1 (реплай)")
     ]
 
     # 2. Инструменты администратора (скрыты от обычных пользователей, доступны только в scope=BotCommandScopeChat для ADMIN_IDS)
@@ -38242,6 +38284,8 @@ from market_engine import market_router
 from bank_engine import bank_router
 from auction_engine import auction_router
 from court_engine import court_router
+from bet_engine import bet_router
+from battle_engine import battle_router
 from criminal_syndicate_engine import criminal_router
 from heist_and_loan_engine import heist_loan_router
 from admin_manager import archive_admin_router
@@ -38252,6 +38296,8 @@ dp.include_router(market_router)
 dp.include_router(bank_router)
 dp.include_router(auction_router)
 dp.include_router(court_router)
+dp.include_router(bet_router)
+dp.include_router(battle_router)
 dp.include_router(criminal_router)
 dp.include_router(heist_loan_router)
 dp.include_router(archive_admin_router)
