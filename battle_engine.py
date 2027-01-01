@@ -19,13 +19,14 @@ import re
 import secrets
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from aiogram import F, Router, types
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import BaseFilter, Command
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from common.anon_identity import get_anon_id
 from common.bot_helpers import safe_callback_answer
 from common.cyberchad_coordinator import AI_AUTHOR_IDS, is_ai_authored_post, is_mimicry_uid
 from common.database import (
@@ -55,7 +56,10 @@ BATTLE_MAX_TEXT_CHARS: int = 400
 BATTLE_MAX_VOICE_DURATION_SEC: int = 90
 BATTLE_MAX_VOICE_BYTES: int = 8 * 1024 * 1024
 BATTLE_EXCERPT_MAX_CHARS: int = 220
-BATTLE_STT_TIMEOUT_SEC: float = 30.0
+BATTLE_STT_TIMEOUT_SEC: float = 12.0
+BATTLE_STT_WALL_CLOCK_SEC: float = 25.0
+BATTLE_SPECTATOR_WINDOW_SEC: float = 1800.0
+BATTLE_SPECTATOR_MAX_RECIPIENTS: int = 25
 BATTLE_VOICE_FALLBACK_MARKER: str = "[Голосовое сообщение — не удалось расшифровать]"
 
 BATTLE_JUDGES: Tuple[str, ...] = ("cyberchad", "bunker_schizo", "oldfag_2007")
@@ -104,6 +108,8 @@ class BattleDuel:
     accept_expires_at: float
     submit_expires_at: float = 0.0
     stream: str = "ru"
+    challenger_label: str = "Анон №1"
+    opponent_label: str = "Анон №2"
     status: str = "pending"  # "pending" | "active" | "resolved"
     challenger_paid: int = 0
     opponent_paid: int = 0
@@ -122,7 +128,121 @@ _active_battles: Dict[str, BattleDuel] = {}
 _board_active_battle: Dict[str, str] = {}
 _user_active_battle: Dict[int, str] = {}
 _user_battle_cooldowns: Dict[int, float] = {}
+_in_flight_battle_callers: Set[int] = set()
 _state_lock = LazyLock()
+
+
+def _format_public_label(user_id: Optional[int], is_isolated: bool = False) -> str:
+    """Returns deterministic Anon [Tag] for non-isolated users, bare 'Анон' otherwise."""
+    if is_isolated or not user_id or user_id <= 0:
+        return "Анон"
+    return f"Анон [{get_anon_id(int(user_id))}]"
+
+
+async def ensure_escrow_tables(db: Any) -> None:
+    """Ensures lightweight persistent escrow state table exists."""
+    await db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS ChaosEscrowState (
+            engine TEXT NOT NULL,
+            item_id TEXT NOT NULL,
+            board_id TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            PRIMARY KEY (engine, item_id)
+        )
+        """
+    )
+
+
+async def _persist_battle_escrow(db: Any, battle: BattleDuel) -> None:
+    stakes: Dict[str, int] = {}
+    if battle.challenger_paid > 0:
+        stakes[str(battle.challenger_id)] = int(battle.challenger_paid)
+    if battle.opponent_paid > 0:
+        stakes[str(battle.opponent_id)] = int(battle.opponent_paid)
+    if not stakes:
+        return
+    now = time.time()
+    payload = json.dumps({
+        "battle_id": battle.battle_id,
+        "board_id": battle.board_id,
+        "post_num": battle.post_num,
+        "stakes": stakes,
+    }, ensure_ascii=False)
+    await ensure_escrow_tables(db)
+    await db.execute(
+        """
+        INSERT INTO ChaosEscrowState (engine, item_id, board_id, payload_json, created_at, updated_at)
+        VALUES ('battle', ?, ?, ?, ?, ?)
+        ON CONFLICT(engine, item_id) DO UPDATE SET
+            payload_json = excluded.payload_json,
+            updated_at = excluded.updated_at
+        """,
+        (battle.battle_id, battle.board_id, payload, battle.created_at, now),
+    )
+
+
+async def _delete_battle_escrow(db: Any, battle_id: str) -> None:
+    try:
+        await ensure_escrow_tables(db)
+        await db.execute(
+            "DELETE FROM ChaosEscrowState WHERE engine = 'battle' AND item_id = ?",
+            (battle_id,),
+        )
+    except Exception as exc:
+        logger.debug("battle: escrow delete skipped for %s: %s", battle_id, exc)
+
+
+async def reconcile_stale_escrows(db: Any = None) -> int:
+    """Refunds orphaned active battle stakes stored in ChaosEscrowState after crash/restart."""
+    conn = db or await get_pool()
+    async with db_transaction(conn):
+        await ensure_escrow_tables(conn)
+        async with conn.execute(
+            "SELECT item_id, board_id, payload_json FROM ChaosEscrowState WHERE engine = 'battle'"
+        ) as cur:
+            rows = await cur.fetchall()
+    if not rows:
+        return 0
+
+    async with _state_lock:
+        live_ids = set(_active_battles.keys())
+
+    refunded_entries = 0
+    for item_id, board_id, raw_json in rows:
+        if item_id in live_ids:
+            continue
+        try:
+            payload = json.loads(raw_json) if raw_json else {}
+        except (TypeError, ValueError):
+            payload = {}
+        stakes = payload.get("stakes") if isinstance(payload, dict) else {}
+        if not isinstance(stakes, dict):
+            stakes = {}
+        eff_board = str(payload.get("board_id") or board_id or "b")
+        async with db_transaction(conn):
+            cur_del = await conn.execute(
+                "DELETE FROM ChaosEscrowState WHERE engine = 'battle' AND item_id = ?",
+                (item_id,),
+            )
+            if not getattr(cur_del, "rowcount", 0):
+                continue
+            for uid_str, amt_raw in stakes.items():
+                try:
+                    uid = int(uid_str)
+                    amt = int(amt_raw)
+                except (TypeError, ValueError):
+                    continue
+                if uid > 0 and amt > 0:
+                    await add_user_global_balance(conn, uid, eff_board, amt)
+                    await record_user_transaction(
+                        conn, uid, amt, "battle_refund",
+                        f"Автовозврат ставки баттла #{item_id} после перезапуска",
+                    )
+                    refunded_entries += 1
+    return refunded_entries
 
 
 def _fmt_shekels(amount: int) -> str:
@@ -181,8 +301,8 @@ def _build_challenge_keyboard(battle: BattleDuel) -> InlineKeyboardMarkup:
     bid = battle.battle_id
     return InlineKeyboardMarkup(inline_keyboard=[
         [
-            InlineKeyboardButton(text="✅ Принять вызов", callback_data=f"battle:accept:{bid}"),
-            InlineKeyboardButton(text="❌ Отклонить / отменить", callback_data=f"battle:decline:{bid}"),
+            InlineKeyboardButton(text="✅ Принять", callback_data=f"battle:accept:{bid}"),
+            InlineKeyboardButton(text="❌ Отмена", callback_data=f"battle:decline:{bid}"),
         ],
     ])
 
@@ -239,9 +359,11 @@ def _format_challenge_card(battle: BattleDuel) -> str:
 
 def _format_closed_card(battle: BattleDuel, summary: Dict[str, Any]) -> str:
     outcome = summary.get("outcome", "expired")
+    c_lbl = html.escape(battle.challenger_label or "Анон")
+    o_lbl = html.escape(battle.opponent_label or "Анон")
     labels = {
-        "challenger": "🏆 Победил Анон №1",
-        "opponent": "🏆 Победил Анон №2",
+        "challenger": f"🏆 Победил {c_lbl}",
+        "opponent": f"🏆 Победил {o_lbl}",
         "declined": "❌ Вызов отклонён (возврат 100%)",
         "expired": "⏳ Время принятия истекло (возврат 100%)",
         "no_submissions": "🤷 Никто не сдал панч (возврат 100%)",
@@ -256,8 +378,11 @@ def _format_closed_card(battle: BattleDuel, summary: Dict[str, Any]) -> str:
 
 def _format_result_card(battle: BattleDuel, summary: Dict[str, Any]) -> str:
     outcome = summary["outcome"]
+    safe_board = html.escape(battle.board_id)
     judge_id = summary.get("judge_id") or "cyberchad"
     judge_label = JUDGE_LABELS.get(judge_id, "Киберчед")
+    c_lbl = html.escape(battle.challenger_label or "Анон")
+    o_lbl = html.escape(battle.opponent_label or "Анон")
     c_line = html.escape(battle.challenger_line or "(не сдано)")
     o_line = html.escape(battle.opponent_line or "(не сдано)")
     total_pot = int(summary.get("total_pot", 0))
@@ -266,7 +391,7 @@ def _format_result_card(battle: BattleDuel, summary: Dict[str, Any]) -> str:
     verdict = html.escape(summary.get("verdict") or "")
 
     if outcome == "no_submissions":
-        header = "🤷 <b>БАТТЛ /b/: НЕЯВКА ОБЕИХ СТОРОН</b>"
+        header = f"🤷 <b>БАТТЛ /{safe_board}/: НЕЯВКА ОБЕИХ СТОРОН</b>"
         money_line = (
             f"↩️ <b>Возврат 100%:</b> {_fmt_shekels(total_pot)} возвращены обоим участникам."
             if total_pot > 0
@@ -274,9 +399,9 @@ def _format_result_card(battle: BattleDuel, summary: Dict[str, Any]) -> str:
         )
         verdict_block = f"\n💬 <b>Судья ({judge_label}):</b> {verdict}" if verdict else ""
     else:
-        winner_tag = "Анон №1" if outcome == "challenger" else "Анон №2"
+        winner_tag = c_lbl if outcome == "challenger" else o_lbl
         reason_tag = " (техническая победа)" if summary.get("forfeit") else ""
-        header = f"🏆 <b>БАТТЛ /b/: ПОБЕДИЛ {winner_tag}{reason_tag}!</b>"
+        header = f"🏆 <b>БАТТЛ /{safe_board}/: ПОБЕДИЛ {winner_tag}{reason_tag}!</b>"
         if total_pot > 0:
             money_line = (
                 f"💰 <b>Банк:</b> {_fmt_shekels(total_pot)} → "
@@ -295,8 +420,8 @@ def _format_result_card(battle: BattleDuel, summary: Dict[str, Any]) -> str:
         f"{header}\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"👤 <b>Пост-повод:</b> <code>#{battle.post_num}</code>\n"
-        f"🅰️ <b>Анон №1:</b> «{c_line}»\n"
-        f"🅱️ <b>Анон №2:</b> «{o_line}»\n"
+        f"🅰️ <b>{c_lbl}:</b> «{c_line}»\n"
+        f"🅱️ <b>{o_lbl}:</b> «{o_line}»\n"
         f"{money_line}{verdict_block}{amulet_note}"
     )
 
@@ -314,6 +439,113 @@ async def _is_user_isolated_db(db: Any, user_id: int) -> bool:
     except Exception as exc:
         logger.debug("battle: failed to read is_isolated for %s: %s", user_id, exc)
         return False
+
+
+async def _get_isolated_user_ids_db(db: Any, user_ids: List[int]) -> Set[int]:
+    """Returns subset of user_ids with is_isolated=1 on any board row (chunked <=500)."""
+    clean_ids = list({int(uid) for uid in user_ids if uid and int(uid) > 0})
+    if not db or not clean_ids:
+        return set()
+    isolated: Set[int] = set()
+    try:
+        for idx in range(0, len(clean_ids), 500):
+            chunk = clean_ids[idx:idx + 500]
+            ph = ",".join("?" for _ in chunk)
+            async with db.execute(
+                f"SELECT DISTINCT user_id FROM Users WHERE user_id IN ({ph}) AND COALESCE(is_isolated, 0) = 1",
+                chunk,
+            ) as cur:
+                for row in await cur.fetchall():
+                    if row and row[0] is not None:
+                        isolated.add(int(row[0]))
+    except Exception as exc:
+        logger.debug("battle: batch is_isolated lookup failed: %s", exc)
+    return isolated
+
+
+async def _resolve_post_by_num(post_num: int, board_id: Optional[str] = None) -> Tuple[Optional[int], Optional[int], Optional[Dict[str, Any]]]:
+    """Resolves (post_num, author_id, post_data) directly by post_num for 1-tap battle:quick."""
+    if not post_num or post_num <= 0:
+        return None, None, None
+    post_data: Optional[Dict[str, Any]] = None
+    author_id: Optional[int] = None
+    try:
+        import shared_state
+
+        async with shared_state.storage_lock:
+            stored = shared_state.messages_storage.get(int(post_num))
+            if isinstance(stored, dict):
+                if board_id is None or stored.get("board_id") == board_id:
+                    post_data = dict(stored)
+                    raw_author = stored.get("author_id")
+                    author_id = int(raw_author) if raw_author is not None else None
+    except Exception as exc:
+        logger.debug("battle: memory post_num lookup failed for #%s: %s", post_num, exc)
+
+    if post_data is None or author_id is None:
+        try:
+            db_post = await get_post_by_num(int(post_num))
+            if isinstance(db_post, dict):
+                if board_id is None or db_post.get("board_id") == board_id:
+                    post_data = db_post
+                    if db_post.get("author_id") is not None:
+                        author_id = int(db_post["author_id"])
+        except Exception as exc:
+            logger.debug("battle: DB post_num lookup failed for #%s: %s", post_num, exc)
+
+    if post_data is None or author_id is None:
+        return None, None, None
+    return int(post_num), author_id, post_data
+
+
+async def _broadcast_battle_start_notice(bot: Any, battle: BattleDuel) -> None:
+    """Compact silent spectator ping to hottest 30m non-isolated posters when a battle goes live."""
+    if not bot:
+        return
+    try:
+        db = await get_pool()
+        cutoff = time.time() - BATTLE_SPECTATOR_WINDOW_SEC
+        exclude_ids = {battle.challenger_id, battle.opponent_id} | set(AI_AUTHOR_IDS)
+        recent_uids: List[int] = []
+        async with db.execute(
+            "SELECT author_id, MAX(timestamp) AS last_ts FROM Posts "
+            "WHERE board_id = ? AND timestamp >= ? AND author_id > 0 AND IFNULL(is_shadow, 0) = 0 "
+            "GROUP BY author_id ORDER BY last_ts DESC",
+            (battle.board_id, cutoff),
+        ) as cur:
+            for row in await cur.fetchall():
+                if row and row[0] is not None:
+                    uid = int(row[0])
+                    if uid > 0 and uid not in exclude_ids and not is_mimicry_uid(uid):
+                        recent_uids.append(uid)
+        if not recent_uids:
+            return
+        isolated_ids = await _get_isolated_user_ids_db(db, recent_uids)
+        recipients = [uid for uid in recent_uids if uid not in isolated_ids][:BATTLE_SPECTATOR_MAX_RECIPIENTS]
+        pot_str = _fmt_shekels(battle.challenger_paid + battle.opponent_paid)
+        text = (
+            f"🎤 <b>В /{html.escape(battle.board_id)}/ начался баттл #{battle.post_num}!</b>\n"
+            f"На кону: <b>{pot_str}</b> · Раунд панчей: {int(BATTLE_SUBMIT_SEC)} сек."
+        )
+        for uid in recipients:
+            if battle.resolved:
+                break
+            try:
+                await bot.send_message(
+                    chat_id=uid,
+                    text=text,
+                    parse_mode="HTML",
+                    disable_notification=True,
+                )
+            except TelegramRetryAfter as exc:
+                await asyncio.sleep(min(float(exc.retry_after), 2.0))
+            except (TelegramForbiddenError, TelegramBadRequest):
+                pass
+            except Exception as exc:
+                logger.debug("battle: spectator push failed for %s: %s", uid, exc)
+            await asyncio.sleep(0.05)
+    except Exception as exc:
+        logger.debug("battle: spectator notice error for %s: %s", battle.battle_id, exc)
 
 
 async def _check_mute_state(db: Any, user_id: int, board_id: str) -> Tuple[bool, bool]:
@@ -529,20 +761,29 @@ async def _transcribe_voice_for_battle(bot: Any, message: types.Message) -> str:
             tokens = [os.getenv("GROQ_API_KEY") or ""]
 
         client = get_shared_http_client()
+        deadline = time.monotonic() + BATTLE_STT_WALL_CLOCK_SEC
         for token in tokens:
             if not token:
                 continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.5:
+                logger.warning("battle: STT wall-clock budget (%.1fs) exhausted", BATTLE_STT_WALL_CLOCK_SEC)
+                break
+            per_req_timeout = min(BATTLE_STT_TIMEOUT_SEC, remaining)
             try:
-                resp = await client.post(
-                    "https://api.groq.com/openai/v1/audio/transcriptions",
-                    headers={"Authorization": f"Bearer {token}"},
-                    files={"file": ("speech.ogg", audio_bytes, "audio/ogg")},
-                    data={
-                        "model": "whisper-large-v3-turbo",
-                        "response_format": "json",
-                        "prompt": "Разговорная речь на русском языке, без субтитров и титров.",
-                    },
-                    timeout=BATTLE_STT_TIMEOUT_SEC,
+                resp = await asyncio.wait_for(
+                    client.post(
+                        "https://api.groq.com/openai/v1/audio/transcriptions",
+                        headers={"Authorization": f"Bearer {token}"},
+                        files={"file": ("speech.ogg", audio_bytes, "audio/ogg")},
+                        data={
+                            "model": "whisper-large-v3-turbo",
+                            "response_format": "json",
+                            "prompt": "Разговорная речь на русском языке, без субтитров и титров.",
+                        },
+                        timeout=per_req_timeout,
+                    ),
+                    timeout=per_req_timeout,
                 )
                 if resp.status_code == 200:
                     cand = _clean_text((resp.json() or {}).get("text") or "", max_chars=BATTLE_MAX_TEXT_CHARS)
@@ -553,6 +794,8 @@ async def _transcribe_voice_for_battle(bot: Any, message: types.Message) -> str:
                     groq_pool.penalize_token(token, 90.0, model="whisper-large-v3-turbo")
                 elif resp.status_code in (401, 403) and hasattr(groq_pool, "ban_token"):
                     groq_pool.ban_token(token)
+            except asyncio.TimeoutError:
+                logger.warning("battle: Groq STT timed out after %.1fs", per_req_timeout)
             except Exception as exc:
                 logger.warning("battle: Groq STT attempt failed: %s", exc)
     except Exception as exc:
@@ -645,113 +888,118 @@ async def resolve_battle(battle_id: str, bots: Any = None) -> Optional[Dict[str,
         if battle.resolved:
             return None
         prev_status = battle.status
-        battle.resolved = True
-        battle.status = "resolved"
         timer_to_cancel = battle.timer_task
-        battle.timer_task = None
         cards_snapshot = list(battle.cards)
         c_line = battle.challenger_line
         o_line = battle.opponent_line
         c_paid = battle.challenger_paid
         o_paid = battle.opponent_paid
 
+        total_pot = c_paid + o_paid
+        summary: Dict[str, Any] = {
+            "battle_id": battle.battle_id,
+            "board_id": battle.board_id,
+            "post_num": battle.post_num,
+            "outcome": "expired",
+            "winner_id": None,
+            "loser_id": None,
+            "judge_id": None,
+            "verdict": "",
+            "forfeit": False,
+            "loser_had_amulet": False,
+            "total_pot": total_pot,
+            "payout": 0,
+            "abu_burn": 0,
+            "refunds": {},
+        }
+
+        if prev_status == "pending":
+            summary["outcome"] = "expired"
+            refunds: Dict[int, int] = {}
+            if c_paid > 0:
+                refunds[battle.challenger_id] = c_paid
+            if o_paid > 0:
+                refunds[battle.opponent_id] = o_paid
+            summary["refunds"] = refunds
+        elif c_line is None and o_line is None:
+            summary["outcome"] = "no_submissions"
+            summary["judge_id"] = random.choice(BATTLE_JUDGES)
+            summary["verdict"] = "Никто не явился на сцену. Касса возвращает шекели полностью."
+            refunds = {}
+            if c_paid > 0:
+                refunds[battle.challenger_id] = c_paid
+            if o_paid > 0:
+                refunds[battle.opponent_id] = o_paid
+            summary["refunds"] = refunds
+        elif c_line is not None and o_line is None:
+            summary["outcome"] = "challenger"
+            summary["winner_id"] = battle.challenger_id
+            summary["loser_id"] = battle.opponent_id
+            summary["forfeit"] = True
+            summary["judge_id"] = random.choice(BATTLE_JUDGES)
+            summary["verdict"] = "Анон №2 слился и не сдал панч вовремя. Техническая победа уходит Анону №1!"
+        elif o_line is not None and c_line is None:
+            summary["outcome"] = "opponent"
+            summary["winner_id"] = battle.opponent_id
+            summary["loser_id"] = battle.challenger_id
+            summary["forfeit"] = True
+            summary["judge_id"] = random.choice(BATTLE_JUDGES)
+            summary["verdict"] = "Анон №1 сам бросил вызов и зассал сдать панч. Техническая победа уходит Анону №2!"
+        else:
+            judge_id = random.choice(BATTLE_JUDGES)
+            winner_side, verdict = await _judge_duel_with_llm(battle, judge_id)
+            summary["outcome"] = winner_side
+            summary["judge_id"] = judge_id
+            summary["verdict"] = verdict
+            summary["winner_id"] = battle.challenger_id if winner_side == "challenger" else battle.opponent_id
+            summary["loser_id"] = battle.opponent_id if winner_side == "challenger" else battle.challenger_id
+
+        loser_id = summary.get("loser_id")
+        if loser_id:
+            try:
+                from ai_manager import check_user_has_cyberchad_amulet
+
+                summary["loser_had_amulet"] = bool(await check_user_has_cyberchad_amulet(loser_id, battle.board_id))
+            except Exception as exc:
+                logger.debug("battle: amulet flavor check failed for %s: %s", loser_id, exc)
+
+        db = await get_pool()
+        if summary["refunds"]:
+            async with db_transaction(db):
+                for uid, amt in summary["refunds"].items():
+                    if amt > 0:
+                        await add_user_global_balance(db, uid, battle.board_id, amt)
+                        await record_user_transaction(
+                            db, uid, amt, "battle_refund",
+                            f"Возврат ставки баттла #{battle.battle_id} ({summary['outcome']})",
+                        )
+                await _delete_battle_escrow(db, battle.battle_id)
+        elif summary["winner_id"] is not None and total_pot > 0:
+            burn = int(total_pot * BATTLE_BURN_RATE)
+            payout = total_pot - burn
+            abu_burn = burn + (total_pot - payout - burn)
+            summary["payout"] = payout
+            summary["abu_burn"] = abu_burn
+            async with db_transaction(db):
+                if payout > 0:
+                    await add_user_global_balance(db, int(summary["winner_id"]), battle.board_id, payout)
+                    await record_user_transaction(
+                        db, int(summary["winner_id"]), payout, "battle_win",
+                        f"Победа в баттле #{battle.battle_id}",
+                    )
+                if abu_burn > 0:
+                    await add_to_abu_fund(db, abu_burn, donor_id=0, reason=f"battle_burn:{battle.battle_id}")
+                await _delete_battle_escrow(db, battle.battle_id)
+        else:
+            await _delete_battle_escrow(db, battle.battle_id)
+
+        battle.resolved = True
+        battle.status = "resolved"
+        battle.timer_task = None
+
     await _pop_battle_registries(battle)
     if timer_to_cancel is not None and timer_to_cancel is not asyncio.current_task() and not timer_to_cancel.done():
         timer_to_cancel.cancel()
-
-    total_pot = c_paid + o_paid
-    summary: Dict[str, Any] = {
-        "battle_id": battle.battle_id,
-        "board_id": battle.board_id,
-        "post_num": battle.post_num,
-        "outcome": "expired",
-        "winner_id": None,
-        "loser_id": None,
-        "judge_id": None,
-        "verdict": "",
-        "forfeit": False,
-        "loser_had_amulet": False,
-        "total_pot": total_pot,
-        "payout": 0,
-        "abu_burn": 0,
-        "refunds": {},
-    }
-
-    if prev_status == "pending":
-        summary["outcome"] = "expired"
-        refunds: Dict[int, int] = {}
-        if c_paid > 0:
-            refunds[battle.challenger_id] = c_paid
-        if o_paid > 0:
-            refunds[battle.opponent_id] = o_paid
-        summary["refunds"] = refunds
-    elif c_line is None and o_line is None:
-        summary["outcome"] = "no_submissions"
-        summary["judge_id"] = random.choice(BATTLE_JUDGES)
-        summary["verdict"] = "Никто не явился на сцену. Касса возвращает шекели полностью."
-        refunds = {}
-        if c_paid > 0:
-            refunds[battle.challenger_id] = c_paid
-        if o_paid > 0:
-            refunds[battle.opponent_id] = o_paid
-        summary["refunds"] = refunds
-    elif c_line is not None and o_line is None:
-        summary["outcome"] = "challenger"
-        summary["winner_id"] = battle.challenger_id
-        summary["loser_id"] = battle.opponent_id
-        summary["forfeit"] = True
-        summary["judge_id"] = random.choice(BATTLE_JUDGES)
-        summary["verdict"] = "Анон №2 слился и не сдал панч вовремя. Техническая победа уходит Анону №1!"
-    elif o_line is not None and c_line is None:
-        summary["outcome"] = "opponent"
-        summary["winner_id"] = battle.opponent_id
-        summary["loser_id"] = battle.challenger_id
-        summary["forfeit"] = True
-        summary["judge_id"] = random.choice(BATTLE_JUDGES)
-        summary["verdict"] = "Анон №1 сам бросил вызов и зассал сдать панч. Техническая победа уходит Анону №2!"
-    else:
-        judge_id = random.choice(BATTLE_JUDGES)
-        winner_side, verdict = await _judge_duel_with_llm(battle, judge_id)
-        summary["outcome"] = winner_side
-        summary["judge_id"] = judge_id
-        summary["verdict"] = verdict
-        summary["winner_id"] = battle.challenger_id if winner_side == "challenger" else battle.opponent_id
-        summary["loser_id"] = battle.opponent_id if winner_side == "challenger" else battle.challenger_id
-
-    loser_id = summary.get("loser_id")
-    if loser_id:
-        try:
-            from ai_manager import check_user_has_cyberchad_amulet
-
-            summary["loser_had_amulet"] = bool(await check_user_has_cyberchad_amulet(loser_id, battle.board_id))
-        except Exception as exc:
-            logger.debug("battle: amulet flavor check failed for %s: %s", loser_id, exc)
-
-    db = await get_pool()
-    if summary["refunds"]:
-        async with db_transaction(db):
-            for uid, amt in summary["refunds"].items():
-                if amt > 0:
-                    await add_user_global_balance(db, uid, battle.board_id, amt)
-                    await record_user_transaction(
-                        db, uid, amt, "battle_refund",
-                        f"Возврат ставки баттла #{battle.battle_id} ({summary['outcome']})",
-                    )
-    elif summary["winner_id"] is not None and total_pot > 0:
-        burn = int(total_pot * BATTLE_BURN_RATE)
-        payout = total_pot - burn
-        abu_burn = burn + (total_pot - payout - burn)
-        summary["payout"] = payout
-        summary["abu_burn"] = abu_burn
-        async with db_transaction(db):
-            if payout > 0:
-                await add_user_global_balance(db, int(summary["winner_id"]), battle.board_id, payout)
-                await record_user_transaction(
-                    db, int(summary["winner_id"]), payout, "battle_win",
-                    f"Победа в баттле #{battle.battle_id}",
-                )
-            if abu_burn > 0:
-                await add_to_abu_fund(db, abu_burn, donor_id=0, reason=f"battle_burn:{battle.battle_id}")
 
     bot = _resolve_bot_for_board(battle.board_id, bots=bots)
     if bot is not None:
@@ -812,6 +1060,7 @@ async def refund_all_active_battles() -> int:
                                 f"Возврат ставки баттла #{battle.battle_id}: остановка бота",
                             )
                             refunded_count += 1
+                        await _delete_battle_escrow(db, battle.battle_id)
                 except Exception as exc:
                     logger.error("battle: shutdown refund failed for %s: %s", battle.battle_id, exc, exc_info=True)
 
@@ -822,17 +1071,25 @@ async def refund_all_active_battles() -> int:
 
 
 class IsActiveBattleReplyFilter(BaseFilter):
-    """Matches ONLY replies by an active battler to a stored battle prompt message."""
+    """Matches ONLY non-command replies by an active battler to a stored battle prompt message."""
 
     async def __call__(self, message: types.Message) -> bool:
         user = getattr(message, "from_user", None)
         reply = getattr(message, "reply_to_message", None)
         if not user or not reply:
             return False
-        has_voice = getattr(message, "voice", None) is not None
         raw_text = getattr(message, "text", None)
+        if isinstance(raw_text, str) and raw_text.strip().startswith("/"):
+            return False
+        raw_caption = getattr(message, "caption", None)
+        if isinstance(raw_caption, str) and raw_caption.strip().startswith("/"):
+            return False
+        has_voice = getattr(message, "voice", None) is not None
+        has_video_note = getattr(message, "video_note", None) is not None
+        has_audio = getattr(message, "audio", None) is not None
         has_text = isinstance(raw_text, str) and bool(raw_text.strip())
-        if not (has_voice or has_text):
+        has_caption = isinstance(raw_caption, str) and bool(raw_caption.strip())
+        if not (has_voice or has_video_note or has_audio or has_text or has_caption):
             return False
         uid = user.id
         reply_chat = getattr(reply, "chat", None)
@@ -904,6 +1161,132 @@ async def _record_battle_submission(
         await message.reply("✅ Панч принят! Ждём ответ оппонента…")
 
 
+async def _create_battle_challenge(
+    *,
+    bot: Any,
+    db: Any,
+    b_id: str,
+    caller_id: int,
+    post_num: int,
+    opponent_id: int,
+    post_data: Optional[Dict[str, Any]],
+    stake: int,
+    fallback_text: str = "",
+    stream: str = "ru",
+) -> Tuple[Optional[BattleDuel], Optional[str]]:
+    """Validates gates, deducts stake FIRST, then registers BattleDuel (no dangling state)."""
+    if opponent_id == caller_id:
+        return None, "❌ Нельзя вызывать на баттл самого себя."
+
+    if (
+        opponent_id in AI_AUTHOR_IDS
+        or opponent_id <= 0
+        or is_mimicry_uid(opponent_id)
+        or (bot is not None and opponent_id == getattr(bot, "id", None))
+        or is_ai_authored_post(post_data)
+    ):
+        return None, "❌ Нельзя вызывать на баттл ИИ или системные посты."
+
+    if await _is_user_isolated_db(db, opponent_id):
+        return None, "❌ Этот анон сейчас недоступен для вызова на баттл."
+
+    opp_pub_muted, _ = await _check_mute_state(db, opponent_id, b_id)
+    if opp_pub_muted:
+        return None, "🔇 Этот анон сейчас в муте и не может принять вызов на баттл."
+
+    challenger_label = _format_public_label(caller_id, is_isolated=False)
+    opponent_label = _format_public_label(opponent_id, is_isolated=False)
+    now = time.time()
+    async with _state_lock:
+        if caller_id in _in_flight_battle_callers:
+            return None, "⏳ Вызов уже оформляется — не жми дважды."
+        existing_bid = _board_active_battle.get(b_id)
+        existing = _active_battles.get(existing_bid) if existing_bid else None
+        if existing is not None and not existing.resolved:
+            return None, f"🎤 На /{html.escape(b_id)}/ уже идёт баттл по посту <code>#{existing.post_num}</code>. Дождись финала!"
+        if caller_id in _user_active_battle or opponent_id in _user_active_battle:
+            return None, "⏳ Один из участников уже занят в другом баттле."
+        last_cd = _user_battle_cooldowns.get(caller_id, 0.0)
+        if now - last_cd < BATTLE_USER_COOLDOWN_SEC:
+            rem = int(BATTLE_USER_COOLDOWN_SEC - (now - last_cd))
+            return None, f"⏳ Кулдаун на вызов: подожди ещё {rem // 60} мин. {rem % 60} сек."
+
+        battle_id = secrets.token_hex(4)
+        while battle_id in _active_battles:
+            battle_id = secrets.token_hex(4)
+        _in_flight_battle_callers.add(caller_id)
+
+    try:
+        excerpt = _strip_excerpt(post_data.get("content") if isinstance(post_data, dict) else None)
+        if excerpt == "(пост без текста)" and fallback_text:
+            excerpt = _strip_excerpt(fallback_text)
+
+        battle = BattleDuel(
+            battle_id=battle_id,
+            board_id=b_id,
+            post_num=int(post_num),
+            challenger_id=int(caller_id),
+            opponent_id=int(opponent_id),
+            stake=int(stake),
+            excerpt=excerpt,
+            created_at=now,
+            accept_expires_at=now + BATTLE_ACCEPT_SEC,
+            stream=stream or "ru",
+            challenger_label=challenger_label,
+            opponent_label=opponent_label,
+        )
+
+        if stake > 0:
+            deduct_ok = False
+            new_bal = 0.0
+            async with db_transaction(db):
+                deduct_ok, new_bal = await deduct_user_global_balance(db, caller_id, b_id, stake)
+                if deduct_ok:
+                    await record_user_transaction(
+                        db, caller_id, -stake, "battle_bet",
+                        f"Ставка вызова в баттле #{battle_id}",
+                    )
+                    battle.challenger_paid = stake
+                    try:
+                        await _persist_battle_escrow(db, battle)
+                    except Exception:
+                        battle.challenger_paid = 0
+                        raise
+            if not deduct_ok:
+                return None, f"❌ Недостаточно шекелей! Нужно {_fmt_shekels(stake)} (баланс: {int(new_bal)} ₪)."
+
+        conflict_err: Optional[str] = None
+        async with _state_lock:
+            existing_bid = _board_active_battle.get(b_id)
+            existing = _active_battles.get(existing_bid) if existing_bid else None
+            if existing is not None and not existing.resolved:
+                conflict_err = f"🎤 На /{html.escape(b_id)}/ уже идёт баттл по посту <code>#{existing.post_num}</code>. Дождись финала!"
+            elif caller_id in _user_active_battle or opponent_id in _user_active_battle:
+                conflict_err = "⏳ Один из участников уже занят в другом баттле."
+            else:
+                _active_battles[battle_id] = battle
+                _board_active_battle[b_id] = battle_id
+                _user_active_battle[caller_id] = battle_id
+                _user_active_battle[opponent_id] = battle_id
+                _user_battle_cooldowns[caller_id] = now
+
+        if conflict_err is not None:
+            if battle.challenger_paid > 0:
+                async with db_transaction(db):
+                    await add_user_global_balance(db, caller_id, b_id, battle.challenger_paid)
+                    await record_user_transaction(
+                        db, caller_id, battle.challenger_paid, "battle_refund",
+                        f"Отмена дубля баттла #{battle_id}",
+                    )
+                    await _delete_battle_escrow(db, battle_id)
+            return None, conflict_err
+
+        return battle, None
+    finally:
+        async with _state_lock:
+            _in_flight_battle_callers.discard(caller_id)
+
+
 @battle_router.message(Command("battle", "баттл", "версус", "дуэль_гс", ignore_case=True, ignore_mention=True))
 async def cmd_battle(message: types.Message, board_id: Optional[str] = None, stream: str = "ru") -> None:
     """Shows the /battle hub or initiates an anonymous 1v1 roast duel as a reply."""
@@ -941,90 +1324,24 @@ async def cmd_battle(message: types.Message, board_id: Optional[str] = None, str
         await message.reply(_format_hub_text(b_id), reply_markup=_build_hub_keyboard(), parse_mode="HTML")
         return
 
-    if opponent_id == caller_id:
-        await message.reply("❌ Нельзя вызывать на баттл самого себя.")
+    fallback_txt = ""
+    if message.reply_to_message:
+        fallback_txt = getattr(message.reply_to_message, "text", None) or getattr(message.reply_to_message, "caption", None) or ""
+    battle, err = await _create_battle_challenge(
+        bot=message.bot,
+        db=db,
+        b_id=b_id,
+        caller_id=caller_id,
+        post_num=post_num,
+        opponent_id=opponent_id,
+        post_data=post_data,
+        stake=stake,
+        fallback_text=fallback_txt,
+        stream=stream,
+    )
+    if err or battle is None:
+        await message.reply(err or "❌ Не удалось создать баттл.", parse_mode="HTML")
         return
-
-    if (
-        opponent_id in AI_AUTHOR_IDS
-        or opponent_id <= 0
-        or is_mimicry_uid(opponent_id)
-        or (message.bot is not None and opponent_id == getattr(message.bot, "id", None))
-        or is_ai_authored_post(post_data)
-    ):
-        await message.reply("❌ Нельзя вызывать на баттл ИИ или системные посты.")
-        return
-
-    if await _is_user_isolated_db(db, opponent_id):
-        await message.reply("🧘 Этот анон сейчас в самоизоляции — вызвать на баттл нельзя.")
-        return
-
-    now = time.time()
-    async with _state_lock:
-        existing_bid = _board_active_battle.get(b_id)
-        existing = _active_battles.get(existing_bid) if existing_bid else None
-        if existing is not None and not existing.resolved:
-            await message.reply(
-                f"🎤 На /{html.escape(b_id)}/ уже идёт баттл по посту <code>#{existing.post_num}</code>. Дождись финала!",
-                parse_mode="HTML",
-            )
-            return
-        if caller_id in _user_active_battle or opponent_id in _user_active_battle:
-            await message.reply("⏳ Один из участников уже занят в другом баттле.")
-            return
-        last_cd = _user_battle_cooldowns.get(caller_id, 0.0)
-        if now - last_cd < BATTLE_USER_COOLDOWN_SEC:
-            rem = int(BATTLE_USER_COOLDOWN_SEC - (now - last_cd))
-            await message.reply(f"⏳ Кулдаун на вызов: подожди ещё {rem // 60} мин. {rem % 60} сек.")
-            return
-
-        battle_id = secrets.token_hex(4)
-        while battle_id in _active_battles:
-            battle_id = secrets.token_hex(4)
-
-        excerpt = _strip_excerpt(post_data.get("content") if isinstance(post_data, dict) else None)
-        if excerpt == "(пост без текста)" and message.reply_to_message:
-            excerpt = _strip_excerpt(
-                getattr(message.reply_to_message, "text", None) or getattr(message.reply_to_message, "caption", None)
-            )
-
-        battle = BattleDuel(
-            battle_id=battle_id,
-            board_id=b_id,
-            post_num=int(post_num),
-            challenger_id=int(caller_id),
-            opponent_id=int(opponent_id),
-            stake=int(stake),
-            excerpt=excerpt,
-            created_at=now,
-            accept_expires_at=now + BATTLE_ACCEPT_SEC,
-            stream=stream or "ru",
-        )
-        _active_battles[battle_id] = battle
-        _board_active_battle[b_id] = battle_id
-        _user_active_battle[caller_id] = battle_id
-        _user_active_battle[opponent_id] = battle_id
-
-    if stake > 0:
-        deduct_ok = False
-        new_bal = 0.0
-        async with db_transaction(db):
-            deduct_ok, new_bal = await deduct_user_global_balance(db, caller_id, b_id, stake)
-            if deduct_ok:
-                await record_user_transaction(
-                    db, caller_id, -stake, "battle_bet",
-                    f"Ставка вызова в баттле #{battle_id}",
-                )
-        if not deduct_ok:
-            await _pop_battle_registries(battle)
-            await message.reply(
-                f"❌ Недостаточно шекелей! Нужно {_fmt_shekels(stake)} (баланс: {int(new_bal)} ₪)."
-            )
-            return
-        battle.challenger_paid = stake
-
-    async with _state_lock:
-        _user_battle_cooldowns[caller_id] = now
 
     card_text = _format_challenge_card(battle)
     kb = _build_challenge_keyboard(battle)
@@ -1058,8 +1375,99 @@ async def cmd_battle(message: types.Message, board_id: Optional[str] = None, str
     async with battle.lock:
         if not battle.resolved and battle.status == "pending":
             battle.timer_task = spawn_task(
-                _run_battle_timer(battle_id, BATTLE_ACCEPT_SEC, bots=message.bot),
-                name=f"battle_accept_{battle_id}",
+                _run_battle_timer(battle.battle_id, BATTLE_ACCEPT_SEC, bots=message.bot),
+                name=f"battle_accept_{battle.battle_id}",
+            )
+
+
+@battle_router.callback_query(F.data.startswith("battle:quick:"))
+async def cb_battle_quick(callback: types.CallbackQuery, board_id: Optional[str] = None, stream: str = "ru") -> None:
+    """1-tap viral battle launcher: callback_data='battle:quick:{post_num}:{stake}'."""
+    if not callback.from_user or not callback.data:
+        await safe_callback_answer(callback)
+        return
+    parts = callback.data.split(":")
+    if len(parts) != 4 or not (parts[2].isascii() and parts[2].isdecimal()) or not (parts[3].isascii() and parts[3].isdecimal()):
+        await safe_callback_answer(callback, "⚠️ Неверная кнопка баттла.", show_alert=True)
+        return
+    post_num = int(parts[2])
+    stake = int(parts[3])
+    if stake != 0 and not (BATTLE_MIN_STAKE <= stake <= BATTLE_MAX_STAKE):
+        await safe_callback_answer(callback, "⚠️ Недопустимая ставка.", show_alert=True)
+        return
+
+    b_id = board_id or "b"
+    caller_id = callback.from_user.id
+    db = await get_pool()
+    if await _is_user_isolated_db(db, caller_id):
+        await safe_callback_answer(callback, "🧘 В режиме самоизоляции баттлы недоступны.", show_alert=True)
+        return
+    is_public_muted, is_shadow_muted = await _check_mute_state(db, caller_id, b_id)
+    if is_public_muted:
+        await safe_callback_answer(callback, "🔇 Замученным нельзя вызывать на баттл.", show_alert=True)
+        return
+    if is_shadow_muted:
+        await safe_callback_answer(callback, "🎤 Вызов зарегистрирован.")
+        return
+
+    resolved_num, opponent_id, post_data = await _resolve_post_by_num(post_num, board_id=b_id)
+    if not resolved_num or opponent_id is None:
+        await safe_callback_answer(callback, "⚠️ Пост не найден.", show_alert=True)
+        return
+
+    battle, err = await _create_battle_challenge(
+        bot=callback.bot,
+        db=db,
+        b_id=b_id,
+        caller_id=caller_id,
+        post_num=resolved_num,
+        opponent_id=opponent_id,
+        post_data=post_data,
+        stake=stake,
+        stream=stream,
+    )
+    if err or battle is None:
+        await safe_callback_answer(callback, _TAG_RE.sub("", err or "Не удалось создать баттл."), show_alert=True)
+        return
+
+    await safe_callback_answer(callback, f"🎤 Вызов #{battle.post_num} отправлен!")
+    card_text = _format_challenge_card(battle)
+    kb = _build_challenge_keyboard(battle)
+    if callback.message:
+        try:
+            sent = await callback.message.answer(card_text, reply_markup=kb, parse_mode="HTML")
+            if sent and getattr(sent, "chat", None) and getattr(sent, "message_id", None):
+                async with battle.lock:
+                    battle.cards.append((sent.chat.id, sent.message_id))
+        except (TelegramBadRequest, TelegramForbiddenError):
+            pass
+
+    if callback.bot is not None:
+        try:
+            dm_sent = await callback.bot.send_message(
+                chat_id=opponent_id,
+                text=(
+                    f"🎤 <b>Тебя вызвали на анонимный баттл /{html.escape(b_id)}/!</b>\n"
+                    f"Пост: <code>#{battle.post_num}</code> · Ставка: <b>{_fmt_shekels(stake)}</b>\n\n"
+                    f"«{html.escape(battle.excerpt)}»\n\n"
+                    f"У тебя <b>{int(BATTLE_ACCEPT_SEC)} сек.</b>, чтобы принять или отклонить."
+                ),
+                reply_markup=kb,
+                parse_mode="HTML",
+            )
+            if dm_sent and getattr(dm_sent, "chat", None) and getattr(dm_sent, "message_id", None):
+                async with battle.lock:
+                    battle.cards.append((dm_sent.chat.id, dm_sent.message_id))
+        except (TelegramForbiddenError, TelegramBadRequest, TelegramRetryAfter):
+            pass
+        except Exception as exc:
+            logger.debug("battle: quick DM challenge failed for %s: %s", opponent_id, exc)
+
+    async with battle.lock:
+        if not battle.resolved and battle.status == "pending":
+            battle.timer_task = spawn_task(
+                _run_battle_timer(battle.battle_id, BATTLE_ACCEPT_SEC, bots=callback.bot),
+                name=f"battle_accept_{battle.battle_id}",
             )
 
 
@@ -1103,35 +1511,46 @@ async def cb_battle_action(callback: types.CallbackQuery, board_id: Optional[str
         if uid not in (battle.challenger_id, battle.opponent_id):
             await safe_callback_answer(callback, "⛔ Отклонить могут только участники дуэли.", show_alert=True)
             return
+        # Decline: keep safe_callback_answer outside battle.lock & pop registry AFTER commit
+        decline_toast = ""
+        decline_alert = False
+        decline_ok = False
         timer_to_cancel: Optional[asyncio.Task[Any]] = None
         cards_snapshot: List[Tuple[int, int]] = []
         refund_items: List[Tuple[int, int]] = []
         async with battle.lock:
             if battle.resolved or battle.status != "pending":
-                await safe_callback_answer(callback, "⏳ Дуэль уже началась или закрыта.", show_alert=True)
-                return
-            battle.resolved = True
-            battle.status = "resolved"
-            timer_to_cancel = battle.timer_task
-            battle.timer_task = None
-            cards_snapshot = list(battle.cards)
-            if battle.challenger_paid > 0:
-                refund_items.append((battle.challenger_id, battle.challenger_paid))
-            if battle.opponent_paid > 0:
-                refund_items.append((battle.opponent_id, battle.opponent_paid))
+                decline_toast = "⏳ Дуэль уже началась или закрыта."
+                decline_alert = True
+            else:
+                timer_to_cancel = battle.timer_task
+                cards_snapshot = list(battle.cards)
+                if battle.challenger_paid > 0:
+                    refund_items.append((battle.challenger_id, battle.challenger_paid))
+                if battle.opponent_paid > 0:
+                    refund_items.append((battle.opponent_id, battle.opponent_paid))
+                if refund_items:
+                    db = await get_pool()
+                    async with db_transaction(db):
+                        for r_uid, amt in refund_items:
+                            await add_user_global_balance(db, r_uid, b_id, amt)
+                            await record_user_transaction(
+                                db, r_uid, amt, "battle_refund",
+                                f"Отмена баттла #{battle.battle_id}",
+                            )
+                        await _delete_battle_escrow(db, battle.battle_id)
+                battle.resolved = True
+                battle.status = "resolved"
+                battle.timer_task = None
+                decline_ok = True
+
+        if not decline_ok:
+            await safe_callback_answer(callback, decline_toast, show_alert=decline_alert)
+            return
 
         await _pop_battle_registries(battle)
         if timer_to_cancel is not None and timer_to_cancel is not asyncio.current_task() and not timer_to_cancel.done():
             timer_to_cancel.cancel()
-        if refund_items:
-            db = await get_pool()
-            async with db_transaction(db):
-                for r_uid, amt in refund_items:
-                    await add_user_global_balance(db, r_uid, b_id, amt)
-                    await record_user_transaction(
-                        db, r_uid, amt, "battle_refund",
-                        f"Отмена баттла #{battle.battle_id}",
-                    )
         await safe_callback_answer(callback, "❌ Баттл отменён, ставки возвращены.")
         if callback.bot and cards_snapshot:
             closed = _format_closed_card(battle, {"outcome": "declined"})
@@ -1168,6 +1587,12 @@ async def cb_battle_action(callback: types.CallbackQuery, board_id: Optional[str
                             db, uid, -battle.stake, "battle_bet",
                             f"Ставка принятия баттла #{battle.battle_id}",
                         )
+                        battle.opponent_paid = battle.stake
+                        try:
+                            await _persist_battle_escrow(db, battle)
+                        except Exception:
+                            battle.opponent_paid = 0
+                            raise
                     else:
                         insufficient_bal = new_bal
             if insufficient_bal is None:
@@ -1205,6 +1630,7 @@ async def cb_battle_action(callback: types.CallbackQuery, board_id: Optional[str
             ),
             reply_markup=None,
         )
+        failed_dm_users: List[int] = []
         for p_uid, label in ((battle.challenger_id, "Анон №1"), (battle.opponent_id, "Анон №2")):
             try:
                 p_msg = await bot.send_message(
@@ -1221,9 +1647,27 @@ async def cb_battle_action(callback: types.CallbackQuery, board_id: Optional[str
                     async with battle.lock:
                         battle.prompt_message_ids.add((p_msg.chat.id, p_msg.message_id))
             except (TelegramForbiddenError, TelegramBadRequest, TelegramRetryAfter):
+                failed_dm_users.append(p_uid)
+            except Exception as exc:
+                failed_dm_users.append(p_uid)
+                logger.debug("battle: prompt DM failed for %s: %s", p_uid, exc)
+
+        if failed_dm_users and callback.message and hasattr(callback.message, "answer"):
+            try:
+                fallback_msg = await callback.message.answer(
+                    f"⚠️ <b>ЛС одного из дуэлянтов закрыто</b> — сдайте панч командой "
+                    f"<code>/battle_say &lt;панч&gt;</code> (осталось {int(BATTLE_SUBMIT_SEC)} сек.)!",
+                    parse_mode="HTML",
+                )
+                if fallback_msg and getattr(fallback_msg, "chat", None) and getattr(fallback_msg, "message_id", None):
+                    async with battle.lock:
+                        battle.prompt_message_ids.add((fallback_msg.chat.id, fallback_msg.message_id))
+            except (TelegramForbiddenError, TelegramBadRequest, TelegramRetryAfter):
                 pass
             except Exception as exc:
-                logger.debug("battle: prompt DM failed for %s: %s", p_uid, exc)
+                logger.debug("battle: group fallback prompt failed: %s", exc)
+
+        spawn_task(_broadcast_battle_start_notice(bot, battle), name=f"battle_spectate_{battle.battle_id}")
 
     async with battle.lock:
         if not battle.resolved and battle.status == "active":
@@ -1258,7 +1702,7 @@ async def cmd_battle_say(message: types.Message) -> None:
 
 @battle_router.message(IsActiveBattleReplyFilter())
 async def handle_active_battle_reply(message: types.Message) -> None:
-    """Captures a voice or text punch ONLY when replying to a stored battle prompt."""
+    """Captures a voice/text/caption punch or cleanly intercepts unsupported media so private lines never leak."""
     caller = message.from_user
     if not caller:
         return
@@ -1272,6 +1716,19 @@ async def handle_active_battle_reply(message: types.Message) -> None:
     if getattr(message, "voice", None) is not None:
         text = await _transcribe_voice_for_battle(message.bot, message)
         await _record_battle_submission(message, battle, uid, text, input_type="voice")
+        return
+
+    raw_caption = getattr(message, "caption", None)
+    if isinstance(raw_caption, str) and raw_caption.strip():
+        await _record_battle_submission(message, battle, uid, raw_caption, input_type="caption")
+        return
+
+    if getattr(message, "video_note", None) is not None or getattr(message, "audio", None) is not None:
+        await message.reply(
+            "⚠️ Для баттла отправь <b>голосовое сообщение</b> (ГС) или текст "
+            "(либо <code>/battle_say &lt;панч&gt;</code>). Кружки и аудиофайлы не улетели в общую ленту.",
+            parse_mode="HTML",
+        )
         return
 
     raw_text = message.text if isinstance(message.text, str) else ""

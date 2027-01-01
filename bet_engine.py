@@ -14,18 +14,22 @@ from __future__ import annotations
 
 import asyncio
 import html
+import json
 import logging
 import re
 import secrets
 import time
+from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from datetime import datetime, timezone
+from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 
 from aiogram import F, Router, types
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from common.anon_identity import get_anon_id
 from common.bot_helpers import safe_callback_answer
 from common.cyberchad_coordinator import AI_AUTHOR_IDS, is_ai_authored_post, is_mimicry_uid
 from common.database import (
@@ -71,9 +75,12 @@ BET_QUESTION_MAX_LEN: int = 140
 BET_OPTION_MIN_LEN: int = 1
 BET_OPTION_MAX_LEN: int = 32
 
-BET_MAX_PUSH_RECIPIENTS: int = 50
+BET_MAX_PUSH_RECIPIENTS: int = 30
 BET_PUSH_DELAY_SEC: float = 0.05
-BET_ACTIVE_WINDOW_SEC: float = 86400.0
+BET_ACTIVE_WINDOW_SEC: float = 1800.0
+BET_PEAK_AUTOSEED_SLOTS_UTC: Tuple[Tuple[int, int], ...] = ((15, 0), (18, 30))
+BET_PEAK_AUTOSEED_MIN_POSTS_30M: int = 25
+BET_RECENT_RESULTS_LIMIT: int = 3
 
 _VALID_PRESETS: Tuple[str, ...] = ("even_odd", "double", "ai_roast")
 _SPACE_RE = re.compile(r"\s+")
@@ -110,6 +117,7 @@ class BetMarket:
     anchor_post_num: int = 0
     target_post_num: int = 0
     stream: str = "ru"
+    creator_label: str = "Анон"
     phase: str = "betting"  # "betting" | "locked" | "voting" | "resolved"
     bet_sides: Dict[int, str] = field(default_factory=dict)
     bet_amounts: Dict[int, int] = field(default_factory=dict)
@@ -156,7 +164,131 @@ class BetMarket:
 _active_markets: Dict[str, BetMarket] = {}
 _board_active_market: Dict[str, str] = {}
 _user_bet_cooldowns: Dict[int, float] = {}
+_recent_results: Dict[str, Deque[str]] = {}
+_autoseed_rotation_idx: int = 0
 _state_lock = LazyLock()
+
+
+def _format_public_label(user_id: Optional[int], is_isolated: bool = False) -> str:
+    """Returns deterministic Anon [Tag] for non-isolated human creators, bare 'Анон' otherwise."""
+    if is_isolated or not user_id or user_id <= 0:
+        return "Анон"
+    return f"Анон [{get_anon_id(int(user_id))}]"
+
+
+async def ensure_escrow_tables(db: Any) -> None:
+    """Ensures lightweight persistent escrow state table exists."""
+    await db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS ChaosEscrowState (
+            engine TEXT NOT NULL,
+            item_id TEXT NOT NULL,
+            board_id TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            PRIMARY KEY (engine, item_id)
+        )
+        """
+    )
+
+
+async def _persist_market_escrow(db: Any, market: BetMarket) -> None:
+    stakes = {str(uid): int(amt) for uid, amt in market.bet_amounts.items() if amt > 0}
+    if not stakes:
+        return
+    now = time.time()
+    payload = json.dumps({
+        "market_id": market.market_id,
+        "board_id": market.board_id,
+        "market_type": market.market_type,
+        "stakes": stakes,
+    }, ensure_ascii=False)
+    await ensure_escrow_tables(db)
+    await db.execute(
+        """
+        INSERT INTO ChaosEscrowState (engine, item_id, board_id, payload_json, created_at, updated_at)
+        VALUES ('bet', ?, ?, ?, ?, ?)
+        ON CONFLICT(engine, item_id) DO UPDATE SET
+            payload_json = excluded.payload_json,
+            updated_at = excluded.updated_at
+        """,
+        (market.market_id, market.board_id, payload, market.created_at, now),
+    )
+
+
+async def _delete_market_escrow(db: Any, market_id: str) -> None:
+    try:
+        await ensure_escrow_tables(db)
+        await db.execute(
+            "DELETE FROM ChaosEscrowState WHERE engine = 'bet' AND item_id = ?",
+            (market_id,),
+        )
+    except Exception as exc:
+        logger.debug("bet: escrow delete skipped for %s: %s", market_id, exc)
+
+
+async def reconcile_stale_escrows(db: Any = None) -> int:
+    """Refunds orphaned active bet stakes stored in ChaosEscrowState after crash/restart."""
+    conn = db or await get_pool()
+    async with db_transaction(conn):
+        await ensure_escrow_tables(conn)
+        async with conn.execute(
+            "SELECT item_id, board_id, payload_json FROM ChaosEscrowState WHERE engine = 'bet'"
+        ) as cur:
+            rows = await cur.fetchall()
+    if not rows:
+        return 0
+
+    async with _state_lock:
+        live_ids = set(_active_markets.keys())
+
+    refunded_entries = 0
+    for item_id, board_id, raw_json in rows:
+        if item_id in live_ids:
+            continue
+        try:
+            payload = json.loads(raw_json) if raw_json else {}
+        except (TypeError, ValueError):
+            payload = {}
+        stakes = payload.get("stakes") if isinstance(payload, dict) else {}
+        if not isinstance(stakes, dict):
+            stakes = {}
+        eff_board = str(payload.get("board_id") or board_id or "b")
+        async with db_transaction(conn):
+            cur_del = await conn.execute(
+                "DELETE FROM ChaosEscrowState WHERE engine = 'bet' AND item_id = ?",
+                (item_id,),
+            )
+            if not getattr(cur_del, "rowcount", 0):
+                continue
+            for uid_str, amt_raw in stakes.items():
+                try:
+                    uid = int(uid_str)
+                    amt = int(amt_raw)
+                except (TypeError, ValueError):
+                    continue
+                if uid > 0 and amt > 0:
+                    await add_user_global_balance(conn, uid, eff_board, amt)
+                    await record_user_transaction(
+                        conn, uid, amt, "bet_refund",
+                        f"Автовозврат ставки #{item_id} после перезапуска",
+                    )
+                    refunded_entries += 1
+    return refunded_entries
+
+
+def _record_recent_result(market: BetMarket, summary: Dict[str, Any]) -> None:
+    winner_side = summary.get("winner_side")
+    pot = int(summary.get("total_pot", 0) or 0)
+    if winner_side in ("a", "b"):
+        outcome_short = f"🏆 {html.escape(_side_label(market, winner_side))}"
+    else:
+        outcome_short = "↩️ Возврат"
+    q_short = html.escape(market.question[:42] + ("…" if len(market.question) > 42 else ""))
+    line = f"• {outcome_short} ({_fmt_shekels(pot)}) — <i>{q_short}</i>"
+    dq = _recent_results.setdefault(market.board_id, deque(maxlen=BET_RECENT_RESULTS_LIMIT))
+    dq.appendleft(line)
 
 
 def _fmt_shekels(amount: int) -> str:
@@ -199,19 +331,20 @@ def _format_hub_text(board_id: str, active: Optional[BetMarket]) -> str:
             f"💰 Банк: <b>{_fmt_shekels(active.total_pot)}</b> · {phase_map.get(active.phase, active.phase)}"
         )
     else:
-        lines.append("Сейчас активного рынка нет — запусти авто-пари в 1 клик или создай своё!")
+        lines.append("Жми одну кнопку — откроем авто-рынок прямо сейчас:")
+
+    recent_lines = list(_recent_results.get(board_id) or ())
+    if recent_lines:
+        lines.append("")
+        lines.append("🕘 <b>Последние исходы:</b>")
+        lines.extend(recent_lines)
 
     lines.extend([
-        "",
-        "⚡ <b>Быстрые авто-рынки (расчёт по постам БД):</b>",
-        "• <code>Чёт/Нечёт</code> — чётность поста #anchor+15",
-        "• <code>Дубль</code> — совпадение последних 2 цифр (00..99) в 7 постах",
-        "• <code>Влёт ИИ</code> — пост Киберчеда/Кибервайфу/Шизика за 10 мин",
         "",
         "✍️ <b>Своё пари (расчёт оракулами):</b>",
         "<code>/bet Вопрос | Вариант А | Вариант Б</code>",
         f"<i>Ставки: {_fmt_shekels(BET_MIN_AMOUNT)}–{_fmt_shekels(BET_MAX_PER_USER)} · "
-        f"1 сторона на анона · комиссия {int(BET_BURN_RATE * 100)}% в Фонд Абу.</i>",
+        f"комиссия {int(BET_BURN_RATE * 100)}% в Фонд Абу.</i>",
     ])
     return "\n".join(lines)
 
@@ -220,15 +353,15 @@ def _build_hub_keyboard(active: Optional[BetMarket]) -> InlineKeyboardMarkup:
     rows: List[List[InlineKeyboardButton]] = []
     if active is not None and not active.resolved:
         rows.append([
-            InlineKeyboardButton(text="🔄 Открыть активный рынок", callback_data=f"bet:refresh:{active.market_id}"),
+            InlineKeyboardButton(text="🔄 Открыть рынок", callback_data=f"bet:refresh:{active.market_id}"),
         ])
     else:
         rows.append([
-            InlineKeyboardButton(text="🎲 Чёт / Нечёт (+15)", callback_data="bet:preset:even_odd"),
-            InlineKeyboardButton(text="🎰 Дубль (7 постов)", callback_data="bet:preset:double"),
+            InlineKeyboardButton(text="🎲 Чёт/Нечёт (+15 постов)", callback_data="bet:preset:even_odd"),
         ])
         rows.append([
-            InlineKeyboardButton(text="🤖 Влёт ИИ (10 мин)", callback_data="bet:preset:ai_roast"),
+            InlineKeyboardButton(text="🎰 Дубль (7)", callback_data="bet:preset:double"),
+            InlineKeyboardButton(text="🤖 Влёт ИИ", callback_data="bet:preset:ai_roast"),
         ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -238,22 +371,32 @@ def _build_market_keyboard(market: BetMarket) -> Optional[InlineKeyboardMarkup]:
     if market.resolved:
         return None
     if market.phase == "betting":
-        label_a = f"🅰️ {market.option_a} " if len(market.option_a) <= 5 else "🅰️ "
-        label_b = f"🅱️ {market.option_b} " if len(market.option_b) <= 5 else "🅱️ "
+        short_a = market.option_a[:6]
+        short_b = market.option_b[:6]
         return InlineKeyboardMarkup(inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text=f"{label_a}{amt} ₪",
+                    text=f"🅰️ {short_a}: {amt}₪",
                     callback_data=f"bet:pick:{mid}:a:{amt}",
                 )
-                for amt in BET_QUICK_AMOUNTS
+                for amt in BET_QUICK_AMOUNTS[:2]
+            ] + [
+                InlineKeyboardButton(
+                    text=f"🅰️ {BET_QUICK_AMOUNTS[2]}₪",
+                    callback_data=f"bet:pick:{mid}:a:{BET_QUICK_AMOUNTS[2]}",
+                ),
             ],
             [
                 InlineKeyboardButton(
-                    text=f"{label_b}{amt} ₪",
+                    text=f"🅱️ {short_b}: {amt}₪",
                     callback_data=f"bet:pick:{mid}:b:{amt}",
                 )
-                for amt in BET_QUICK_AMOUNTS
+                for amt in BET_QUICK_AMOUNTS[:2]
+            ] + [
+                InlineKeyboardButton(
+                    text=f"🅱️ {BET_QUICK_AMOUNTS[2]}₪",
+                    callback_data=f"bet:pick:{mid}:b:{BET_QUICK_AMOUNTS[2]}",
+                ),
             ],
             [
                 InlineKeyboardButton(text="🔄 Обновить", callback_data=f"bet:refresh:{mid}"),
@@ -264,11 +407,11 @@ def _build_market_keyboard(market: BetMarket) -> Optional[InlineKeyboardMarkup]:
         return InlineKeyboardMarkup(inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text=f"🅰️ {market.option_a[:22]} ({market.votes_a})",
+                    text=f"🅰️ {market.option_a[:12]} ({market.votes_a})",
                     callback_data=f"bet:vote:{mid}:a",
                 ),
                 InlineKeyboardButton(
-                    text=f"🅱️ {market.option_b[:22]} ({market.votes_b})",
+                    text=f"🅱️ {market.option_b[:12]} ({market.votes_b})",
                     callback_data=f"bet:vote:{mid}:b",
                 ),
             ],
@@ -310,6 +453,7 @@ def _format_market_card(market: BetMarket) -> str:
     else:
         status_line = "🏁 <b>Рынок завершён</b>"
 
+    creator_disp = html.escape(market.creator_label or "Анон")
     return (
         f"{title} · <b>/{safe_board}/</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
@@ -318,8 +462,8 @@ def _format_market_card(market: BetMarket) -> str:
         f"🅱️ <b>{safe_b}:</b> {_fmt_shekels(market.pot_b)} ({market.bettors_b} анон.)\n"
         f"💰 <b>Общий банк:</b> {_fmt_shekels(market.total_pot)}\n\n"
         f"{status_line}\n"
-        f"<i>Создал: Анон · макс. {_fmt_shekels(BET_MAX_PER_USER)} на одну сторону · "
-        f"комиссия {int(BET_BURN_RATE * 100)}% в Фонд Абу.</i>"
+        f"<i>Создал: {creator_disp} · макс. {_fmt_shekels(BET_MAX_PER_USER)} на одну сторону · "
+        f"комиссия {int(BET_BURN_RATE * 100)}% в Фонд Абу · все ставки на одну сторону — полный возврат.</i>"
     )
 
 
@@ -434,12 +578,35 @@ async def _get_posts_after_anchor(db: Any, board_id: str, anchor_post_num: int, 
         return [int(r[0]) for r in rows if r and r[0] is not None]
 
 
+async def _get_isolated_user_ids_db(db: Any, user_ids: List[int]) -> Set[int]:
+    """Returns subset of user_ids with is_isolated=1 on any board row (chunked <=500)."""
+    clean_ids = list({int(uid) for uid in user_ids if uid and int(uid) > 0})
+    if not db or not clean_ids:
+        return set()
+    isolated: Set[int] = set()
+    try:
+        for idx in range(0, len(clean_ids), 500):
+            chunk = clean_ids[idx:idx + 500]
+            ph = ",".join("?" for _ in chunk)
+            async with db.execute(
+                f"SELECT DISTINCT user_id FROM Users WHERE user_id IN ({ph}) AND COALESCE(is_isolated, 0) = 1",
+                chunk,
+            ) as cur:
+                for row in await cur.fetchall():
+                    if row and row[0] is not None:
+                        isolated.add(int(row[0]))
+    except Exception as exc:
+        logger.debug("bet: batch is_isolated lookup failed: %s", exc)
+    return isolated
+
+
 async def _find_ai_post_in_window(
     db: Any,
     board_id: str,
     min_ts: float,
     max_ts: float,
 ) -> Optional[int]:
+    """Matches ONLY spontaneous AI persona interventions (is_sage=True), blocking forced user summons."""
     async with db.execute(
         "SELECT post_num, author_id, content FROM Posts "
         "WHERE board_id = ? AND timestamp > ? AND timestamp <= ? ORDER BY post_num ASC",
@@ -448,7 +615,19 @@ async def _find_ai_post_in_window(
         rows = await cur.fetchall()
     for row in rows:
         post_num, author_id, raw_content = row[0], row[1], row[2]
-        if is_ai_authored_post({"author_id": author_id, "content": raw_content}):
+        if not is_ai_authored_post({"author_id": author_id, "content": raw_content}):
+            continue
+        parsed: Dict[str, Any] = {}
+        if isinstance(raw_content, dict):
+            parsed = raw_content
+        elif isinstance(raw_content, str):
+            try:
+                loaded = json.loads(raw_content)
+                if isinstance(loaded, dict):
+                    parsed = loaded
+            except (TypeError, ValueError):
+                parsed = {}
+        if parsed.get("is_sage") is True or parsed.get("is_spontaneous") is True:
             return int(post_num)
     return None
 
@@ -573,7 +752,7 @@ async def _edit_market_cards(
 
 
 async def _broadcast_market_card(bot: Any, market: BetMarket, exclude_uid: int) -> None:
-    """Delivers lightweight interactive market cards to up to 50 recent 24h active users."""
+    """Delivers lightweight interactive market cards to up to 30 recent 30m active non-isolated users."""
     if not bot:
         return
     try:
@@ -589,25 +768,45 @@ async def _broadcast_market_card(bot: Any, market: BetMarket, exclude_uid: int) 
         recent_uids: List[int] = []
         try:
             async with db.execute(
-                "SELECT DISTINCT author_id FROM Posts WHERE board_id = ? AND timestamp >= ? AND author_id > 0",
+                "SELECT author_id, MAX(timestamp) AS last_ts FROM Posts "
+                "WHERE board_id = ? AND timestamp >= ? AND author_id > 0 AND IFNULL(is_shadow, 0) = 0 "
+                "GROUP BY author_id ORDER BY last_ts DESC",
                 (market.board_id, cutoff_ts),
             ) as cur:
                 for row in await cur.fetchall():
                     if row and row[0] is not None:
                         recent_uids.append(int(row[0]))
         except Exception as exc:
-            logger.debug("bet: 24h active author query failed: %s", exc)
+            logger.debug("bet: 30m active author query failed: %s", exc)
 
-        active_users = list(b_data.get("users", {}).get("active", []))
-        merged = recent_uids + [u for u in active_users if isinstance(u, int) and u > 0]
-        raw_recipients = [
-            uid for uid in merged
-            if uid > 0 and uid not in exclude_ids and not is_mimicry_uid(uid)
+        recent_clean: List[int] = []
+        seen_r: Set[int] = set()
+        for uid in recent_uids:
+            if uid > 0 and uid not in exclude_ids and not is_mimicry_uid(uid) and uid not in seen_r:
+                seen_r.add(uid)
+                recent_clean.append(uid)
+
+        active_users = [
+            int(u) for u in b_data.get("users", {}).get("active", [])
+            if isinstance(u, int) and u > 0
         ]
-        if not raw_recipients:
+        fallback_raw = [
+            uid for uid in active_users
+            if uid not in exclude_ids and uid not in seen_r and not is_mimicry_uid(uid)
+        ]
+        fallback_ranked = (
+            await event_push_engine._prioritize_active_recipients(fallback_raw, market.board_id, db=db)
+            if fallback_raw else []
+        )
+        merged = recent_clean + [uid for uid in fallback_ranked if uid not in seen_r]
+        if not merged:
             return
 
-        recipients = await event_push_engine._prioritize_active_recipients(raw_recipients, market.board_id, db=db)
+        isolated_ids = await _get_isolated_user_ids_db(db, merged)
+        recipients = [uid for uid in merged if uid not in isolated_ids]
+        if not recipients:
+            return
+
         text = _format_market_card(market)
         kb = _build_market_keyboard(market)
         for uid in recipients[:BET_MAX_PUSH_RECIPIENTS]:
@@ -713,12 +912,16 @@ async def resolve_bet_market(
                         await add_to_abu_fund(
                             db, summary["abu_burn"], donor_id=0, reason=f"bet_burn:{market.market_id}",
                         )
+                    await _delete_market_escrow(db, market.market_id)
             except Exception:
                 market.resolution_note = prev_note
                 raise
+        else:
+            await _delete_market_escrow(db, market.market_id)
 
         market.resolved = True
         market.phase = "resolved"
+        _record_recent_result(market, summary)
         task_to_cancel = market.poll_task
         market.poll_task = None
         cards_snapshot = list(market.cards)
@@ -947,6 +1150,7 @@ async def refund_all_active_bets() -> int:
                                 f"Возврат ставки #{market.market_id}: остановка бота",
                             )
                             refunded_count += 1
+                        await _delete_market_escrow(db, market.market_id)
                 except Exception as exc:
                     logger.error("bet: shutdown refund failed for %s: %s", market.market_id, exc, exc_info=True)
 
@@ -992,12 +1196,18 @@ async def _register_market(
     creator_id: int,
     stream: str = "ru",
     custom_spec: Optional[Tuple[str, str, str]] = None,
+    bypass_cooldown: bool = False,
 ) -> Tuple[Optional[BetMarket], Optional[str]]:
     """Checks active board lock & 5-min user cooldown, then registers a new market."""
     db = await get_pool()
     anchor_post_num = 0
     if market_type in ("even_odd", "double"):
         anchor_post_num = await _get_board_max_post_num(db, board_id)
+
+    creator_label = "Анон"
+    if creator_id > 0:
+        is_iso = await _is_user_isolated_db(db, creator_id)
+        creator_label = _format_public_label(creator_id, is_isolated=is_iso)
 
     now = time.time()
     async with _state_lock:
@@ -1009,10 +1219,11 @@ async def _register_market(
                 f"«{html.escape(existing.question)}». Дождись расчёта!"
             )
 
-        last_cd = _user_bet_cooldowns.get(creator_id, 0.0)
-        if now - last_cd < BET_USER_COOLDOWN_SEC:
-            rem = int(BET_USER_COOLDOWN_SEC - (now - last_cd))
-            return None, f"⏳ Кулдаун на создание пари: подожди ещё {rem // 60} мин. {rem % 60} сек."
+        if not bypass_cooldown and creator_id > 0:
+            last_cd = _user_bet_cooldowns.get(creator_id, 0.0)
+            if now - last_cd < BET_USER_COOLDOWN_SEC:
+                rem = int(BET_USER_COOLDOWN_SEC - (now - last_cd))
+                return None, f"⏳ Кулдаун на создание пари: подожди ещё {rem // 60} мин. {rem % 60} сек."
 
         market_id = secrets.token_hex(4)
         while market_id in _active_markets:
@@ -1031,7 +1242,7 @@ async def _register_market(
             bet_close_at = now + BET_DOUBLE_BET_WINDOW_SEC
             expires_at = now + BET_DOUBLE_MAX_SEC
         elif market_type == "ai_roast":
-            question = "Влетит ли ИИ-персона (Киберчед/Кибервайфу/Шизик) на доске за 10 минут?"
+            question = "Влетит ли ИИ-персона спонтанно на доске за 10 минут?"
             option_a, option_b = "Да", "Нет"
             bet_close_at = now + BET_AI_ROAST_BET_WINDOW_SEC
             expires_at = now + BET_AI_ROAST_MAX_SEC
@@ -1055,12 +1266,145 @@ async def _register_market(
             anchor_post_num=anchor_post_num,
             target_post_num=target_post_num,
             stream=stream or "ru",
+            creator_label=creator_label,
         )
         _active_markets[market_id] = market
         _board_active_market[board_id] = market_id
-        _user_bet_cooldowns[creator_id] = now
+        if not bypass_cooldown and creator_id > 0:
+            _user_bet_cooldowns[creator_id] = now
 
     return market, None
+
+
+BET_AUTOSEED_STAT_KEY: str = "bet_autoseed_last_slot"
+
+
+async def _get_autoseed_last_slot(db: Any) -> str:
+    try:
+        async with db.execute(
+            "SELECT value FROM GlobalStats WHERE key = ?",
+            (BET_AUTOSEED_STAT_KEY,),
+        ) as cur:
+            row = await cur.fetchone()
+            return str(row[0]) if row and row[0] is not None else ""
+    except Exception as exc:
+        logger.debug("bet: failed to read %s: %s", BET_AUTOSEED_STAT_KEY, exc)
+        return ""
+
+
+async def _claim_autoseed_slot(db: Any, slot_key: str) -> bool:
+    """Atomically persists slot_key in GlobalStats so restarts inside the same minute never double-fire."""
+    try:
+        async with db_transaction(db):
+            async with db.execute(
+                "SELECT value FROM GlobalStats WHERE key = ?",
+                (BET_AUTOSEED_STAT_KEY,),
+            ) as cur:
+                row = await cur.fetchone()
+                if row and str(row[0]) == slot_key:
+                    return False
+            await db.execute(
+                "INSERT INTO GlobalStats (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (BET_AUTOSEED_STAT_KEY, slot_key),
+            )
+        return True
+    except Exception as exc:
+        logger.warning("bet: failed to persist %s=%s: %s", BET_AUTOSEED_STAT_KEY, slot_key, exc)
+        return False
+
+
+async def maybe_autoseed_peak_bet_market(
+    bots: Any,
+    board_id: str = "b",
+    *,
+    now_ts: Optional[float] = None,
+    min_posts_30m: int = BET_PEAK_AUTOSEED_MIN_POSTS_30M,
+    slot_key: Optional[str] = None,
+) -> Optional[BetMarket]:
+    """Seeds one rotating auto-settled market on /b/ when traffic is hot and lobby is empty."""
+    global _autoseed_rotation_idx
+    db = await get_pool()
+    if slot_key:
+        if await _get_autoseed_last_slot(db) == slot_key:
+            return None
+    if await _get_active_market_for_board(board_id) is not None:
+        return None
+    curr_ts = time.time() if now_ts is None else float(now_ts)
+    cutoff = curr_ts - BET_ACTIVE_WINDOW_SEC
+    try:
+        async with db.execute(
+            "SELECT COUNT(*) FROM Posts WHERE board_id = ? AND timestamp >= ? AND author_id > 0 AND IFNULL(is_shadow, 0) = 0",
+            (board_id, cutoff),
+        ) as cur:
+            row = await cur.fetchone()
+            recent_posts = int(row[0] or 0) if row else 0
+    except Exception as exc:
+        logger.debug("bet: autoseed activity check failed: %s", exc)
+        return None
+    if recent_posts < min_posts_30m:
+        return None
+
+    if slot_key and not await _claim_autoseed_slot(db, slot_key):
+        return None
+
+    preset = _VALID_PRESETS[_autoseed_rotation_idx % len(_VALID_PRESETS)]
+    _autoseed_rotation_idx += 1
+    market, err = await _register_market(
+        board_id=board_id,
+        market_type=preset,
+        creator_id=0,
+        stream="ru",
+        bypass_cooldown=True,
+    )
+    if err or market is None:
+        return None
+
+    bot = _resolve_bot_for_board(board_id, bots=bots)
+    if bot is not None:
+        try:
+            from post_processor import process_new_post
+            from shared_state import NewPostParams
+
+            await process_new_post(NewPostParams(
+                bot_instance=bot,
+                board_id=board_id,
+                user_id=0,
+                content={
+                    "type": "text",
+                    "text": _format_market_card(market) + "\n\n<i>👉 Жми /bet, чтобы залететь в банк!</i>",
+                    "is_system_message": True,
+                    "archive_allowed": True,
+                },
+                reply_to_post=None,
+                is_shadow_muted=False,
+                stream="ru",
+            ))
+        except Exception as exc:
+            logger.warning("bet: autoseed board post failed: %s", exc)
+        _start_market_background_tasks(bot, market)
+    return market
+
+
+async def bet_peak_autoseed_loop(bots: Any, board_id: str = "b") -> None:
+    """
+    Background peak-hour auto-seeder: runs at 15:00 UTC (18:00 MSK) and 18:30 UTC (21:30 MSK).
+    Persists last fired slot in GlobalStats['bet_autoseed_last_slot'] to prevent restart duplicates.
+    """
+    while True:
+        try:
+            now_dt = datetime.now(timezone.utc)
+            slot_key = f"{now_dt.strftime('%Y-%m-%d')}:{now_dt.hour:02d}:{now_dt.minute:02d}"
+            if (now_dt.hour, now_dt.minute) in BET_PEAK_AUTOSEED_SLOTS_UTC:
+                await maybe_autoseed_peak_bet_market(
+                    bots, board_id=board_id, now_ts=now_dt.timestamp(), slot_key=slot_key,
+                )
+            await asyncio.sleep(30.0)
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            logger.error("bet: autoseed loop error: %s", exc, exc_info=True)
+            await asyncio.sleep(60.0)
 
 
 def _start_market_background_tasks(bot: Any, market: BetMarket) -> None:
@@ -1300,6 +1644,8 @@ async def cb_bet_pick(callback: types.CallbackQuery, board_id: Optional[str] = N
             return
 
     toast_text = ""
+    toast_alert = False
+    should_sync = False
     card_text = ""
     kb: Optional[InlineKeyboardMarkup] = None
     cards_snapshot: List[Tuple[int, int]] = []
@@ -1307,49 +1653,55 @@ async def cb_bet_pick(callback: types.CallbackQuery, board_id: Optional[str] = N
 
     async with market.lock:
         if market.resolved or market.phase != "betting" or now >= market.bet_close_at:
-            await safe_callback_answer(callback, "🔒 Приём ставок закрыт.", show_alert=True)
-            return
+            toast_text = "🔒 Приём ставок закрыт."
+            toast_alert = True
+        else:
+            locked_side = market.bet_sides.get(uid)
+            curr_stake = market.bet_amounts.get(uid, 0)
+            if locked_side is not None and locked_side != side:
+                toast_text = "⛔ Нельзя ставить на обе стороны одного рынка!"
+                toast_alert = True
+            elif curr_stake + amount > BET_MAX_PER_USER:
+                toast_text = f"⛔ Лимит на анона: {_fmt_shekels(BET_MAX_PER_USER)} (уже стоит {_fmt_shekels(curr_stake)})."
+                toast_alert = True
+            else:
+                side_lbl = _side_label(market, side)
+                deduct_ok = False
+                new_bal = 0.0
+                async with db_transaction(db):
+                    deduct_ok, new_bal = await deduct_user_global_balance(db, uid, market.board_id, amount)
+                    if deduct_ok:
+                        await record_user_transaction(
+                            db, uid, -amount, "bet_stake",
+                            f"Ставка в тотализаторе #{market.market_id} ({side_lbl})",
+                        )
+                        market.bet_sides[uid] = side
+                        market.bet_amounts[uid] = curr_stake + amount
+                        try:
+                            await _persist_market_escrow(db, market)
+                        except Exception:
+                            if curr_stake == 0:
+                                market.bet_sides.pop(uid, None)
+                                market.bet_amounts.pop(uid, None)
+                            else:
+                                market.bet_amounts[uid] = curr_stake
+                            raise
+                if not deduct_ok:
+                    toast_text = f"❌ Недостаточно шекелей! Нужно {amount} ₪ (баланс: {int(new_bal)} ₪)."
+                    toast_alert = True
+                else:
+                    toast_text = (
+                        f"💸 Ставка {_fmt_shekels(amount)} на «{side_lbl}» принята! "
+                        f"(всего: {_fmt_shekels(market.bet_amounts[uid])})"
+                    )
+                    card_text = _format_market_card(market)
+                    kb = _build_market_keyboard(market)
+                    cards_snapshot = list(market.cards)
+                    should_sync = True
 
-        locked_side = market.bet_sides.get(uid)
-        if locked_side is not None and locked_side != side:
-            await safe_callback_answer(callback, "⛔ Нельзя ставить на обе стороны одного рынка!", show_alert=True)
-            return
-
-        curr_stake = market.bet_amounts.get(uid, 0)
-        if curr_stake + amount > BET_MAX_PER_USER:
-            await safe_callback_answer(
-                callback,
-                f"⛔ Лимит на анона: {_fmt_shekels(BET_MAX_PER_USER)} (уже стоит {_fmt_shekels(curr_stake)}).",
-                show_alert=True,
-            )
-            return
-
-        side_lbl = _side_label(market, side)
-        async with db_transaction(db):
-            ok, new_bal = await deduct_user_global_balance(db, uid, market.board_id, amount)
-            if not ok:
-                await safe_callback_answer(
-                    callback,
-                    f"❌ Недостаточно шекелей! Нужно {amount} ₪ (баланс: {int(new_bal)} ₪).",
-                    show_alert=True,
-                )
-                return
-            await record_user_transaction(
-                db, uid, -amount, "bet_stake",
-                f"Ставка в тотализаторе #{market.market_id} ({side_lbl})",
-            )
-
-        market.bet_sides[uid] = side
-        market.bet_amounts[uid] = curr_stake + amount
-        toast_text = (
-            f"💸 Ставка {_fmt_shekels(amount)} на «{side_lbl}» принята! "
-            f"(всего: {_fmt_shekels(market.bet_amounts[uid])})"
-        )
-        card_text = _format_market_card(market)
-        kb = _build_market_keyboard(market)
-        cards_snapshot = list(market.cards)
-
-    await safe_callback_answer(callback, toast_text)
+    await safe_callback_answer(callback, toast_text, show_alert=toast_alert)
+    if not should_sync:
+        return
     await _sync_cards_after_action(callback, market.market_id, card_text, kb, cards_snapshot)
 
 
@@ -1391,28 +1743,42 @@ async def cb_bet_vote(callback: types.CallbackQuery, board_id: Optional[str] = N
         return
 
     now = time.time()
+    toast_text = ""
+    toast_alert = False
+    should_sync = False
+    card_text = ""
+    kb: Optional[InlineKeyboardMarkup] = None
+    cards_snapshot: List[Tuple[int, int]] = []
     async with market.lock:
         if market.resolved or now >= market.expires_at:
-            await safe_callback_answer(callback, "⏳ Голосование уже закрыто.", show_alert=True)
-            return
-        if market.phase != "voting":
-            if now >= market.bet_close_at:
+            toast_text = "⏳ Голосование уже закрыто."
+            toast_alert = True
+        elif market.phase != "voting" and now < market.bet_close_at:
+            toast_text = "⏳ Голосование оракулов ещё не началось."
+            toast_alert = True
+        elif uid == market.creator_id:
+            toast_text = "⛔ Создатель пари не может быть оракулом!"
+            toast_alert = True
+        elif market.bet_amounts.get(uid, 0) > 0:
+            toast_text = "⛔ Участники со ставками не могут судить собственный рынок!"
+            toast_alert = True
+        elif uid in market.oracle_votes:
+            toast_text = "⛔ Ты уже проголосовал — менять нельзя!"
+            toast_alert = True
+        else:
+            if market.phase != "voting":
                 market.phase = "voting"
-            else:
-                await safe_callback_answer(callback, "⏳ Голосование оракулов ещё не началось.", show_alert=True)
-                return
-        if uid in market.oracle_votes:
-            await safe_callback_answer(callback, "⛔ Ты уже проголосовал — менять нельзя!", show_alert=True)
-            return
+            market.oracle_votes[uid] = side
+            side_lbl = _side_label(market, side)
+            toast_text = f"🗳️ Голос за «{side_lbl}» учтён!"
+            card_text = _format_market_card(market)
+            kb = _build_market_keyboard(market)
+            cards_snapshot = list(market.cards)
+            should_sync = True
 
-        market.oracle_votes[uid] = side
-        side_lbl = _side_label(market, side)
-        toast_text = f"🗳️ Голос за «{side_lbl}» учтён!"
-        card_text = _format_market_card(market)
-        kb = _build_market_keyboard(market)
-        cards_snapshot = list(market.cards)
-
-    await safe_callback_answer(callback, toast_text)
+    await safe_callback_answer(callback, toast_text, show_alert=toast_alert)
+    if not should_sync:
+        return
     await _sync_cards_after_action(callback, market.market_id, card_text, kb, cards_snapshot)
 
 

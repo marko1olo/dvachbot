@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import json
 import logging
 import random
 import re
@@ -17,14 +18,16 @@ import secrets
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from aiogram import F, Router, types
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from common.anon_identity import get_anon_id
 from common.bot_helpers import safe_callback_answer
+from common.config import ADMIN_IDS
 from common.cyberchad_coordinator import AI_AUTHOR_IDS, is_ai_authored_post, is_mimicry_uid
 from common.database import (
     add_to_abu_fund,
@@ -46,10 +49,15 @@ COURT_DURATION_SEC: float = 300.0
 COURT_MUTE_DURATION_SEC: int = 600
 COURT_BET_AMOUNT: int = 250
 COURT_MAX_BETS_PER_USER: int = 4
+COURT_INITIATOR_MAX_BETS: int = 1
+COURT_INITIATOR_MIN_POSTS: int = 3
 COURT_BURN_RATE: float = 0.15
 COURT_MIN_VOTES: int = 3
 COURT_USER_COOLDOWN_SEC: float = 600.0
-COURT_MAX_PUSH_RECIPIENTS: int = 60
+COURT_DEFENDANT_COOLDOWN_SEC: float = 3600.0
+COURT_MAX_POST_AGE_SEC: float = 86400.0
+COURT_MAX_PUSH_RECIPIENTS: int = 30
+COURT_RECENT_WINDOW_SEC: float = 1800.0
 COURT_PUSH_DELAY_SEC: float = 0.05
 COURT_EXCERPT_MAX_CHARS: int = 220
 
@@ -86,6 +94,7 @@ class CourtTrial:
     created_at: float
     expires_at: float
     stream: str = "ru"
+    defendant_label: str = "Анон"
     votes: Dict[int, str] = field(default_factory=dict)
     bet_sides: Dict[int, str] = field(default_factory=dict)
     bet_counts: Dict[int, int] = field(default_factory=dict)
@@ -136,7 +145,140 @@ class CourtTrial:
 _active_trials: Dict[str, CourtTrial] = {}
 _board_active_trial: Dict[str, str] = {}
 _user_court_cooldowns: Dict[int, float] = {}
+_defendant_court_cooldowns: Dict[int, float] = {}
 _state_lock = LazyLock()
+
+
+def _extract_post_timestamp(post_data: Optional[Dict[str, Any]]) -> Optional[float]:
+    if not isinstance(post_data, dict):
+        return None
+    raw_ts = post_data.get("timestamp")
+    if raw_ts is None:
+        return None
+    if isinstance(raw_ts, datetime):
+        return raw_ts.timestamp()
+    try:
+        val = float(raw_ts)
+        return val if val > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _format_public_label(user_id: Optional[int], is_isolated: bool = False) -> str:
+    """Returns deterministic Anon [Tag] for non-isolated users, bare 'Анон' otherwise."""
+    if is_isolated or not user_id or user_id <= 0:
+        return "Анон"
+    return f"Анон [{get_anon_id(int(user_id))}]"
+
+
+async def ensure_escrow_tables(db: Any) -> None:
+    """Ensures lightweight persistent escrow state table exists."""
+    await db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS ChaosEscrowState (
+            engine TEXT NOT NULL,
+            item_id TEXT NOT NULL,
+            board_id TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            PRIMARY KEY (engine, item_id)
+        )
+        """
+    )
+
+
+async def _persist_trial_escrow(db: Any, trial: CourtTrial) -> None:
+    """Persists active trial bets so crashed trials can be refunded on startup."""
+    bets = {
+        str(uid): int(count * COURT_BET_AMOUNT)
+        for uid, count in trial.bet_counts.items()
+        if count > 0
+    }
+    if not bets:
+        return
+    now = time.time()
+    payload = json.dumps({
+        "trial_id": trial.trial_id,
+        "board_id": trial.board_id,
+        "post_num": trial.post_num,
+        "bets": bets,
+    }, ensure_ascii=False)
+    await ensure_escrow_tables(db)
+    await db.execute(
+        """
+        INSERT INTO ChaosEscrowState (engine, item_id, board_id, payload_json, created_at, updated_at)
+        VALUES ('court', ?, ?, ?, ?, ?)
+        ON CONFLICT(engine, item_id) DO UPDATE SET
+            payload_json = excluded.payload_json,
+            updated_at = excluded.updated_at
+        """,
+        (trial.trial_id, trial.board_id, payload, trial.created_at, now),
+    )
+
+
+async def _delete_trial_escrow(db: Any, trial_id: str) -> None:
+    try:
+        await ensure_escrow_tables(db)
+        await db.execute(
+            "DELETE FROM ChaosEscrowState WHERE engine = 'court' AND item_id = ?",
+            (trial_id,),
+        )
+    except Exception as exc:
+        logger.debug("court: escrow delete skipped for %s: %s", trial_id, exc)
+
+
+async def reconcile_stale_escrows(db: Any = None) -> int:
+    """
+    Refunds any orphaned active court bets persisted in ChaosEscrowState after a crash/restart.
+    Skips trials currently active in RAM. Safe to call repeatedly (idempotent delete inside tx).
+    """
+    conn = db or await get_pool()
+    async with db_transaction(conn):
+        await ensure_escrow_tables(conn)
+        async with conn.execute(
+            "SELECT item_id, board_id, payload_json FROM ChaosEscrowState WHERE engine = 'court'"
+        ) as cur:
+            rows = await cur.fetchall()
+    if not rows:
+        return 0
+
+    async with _state_lock:
+        live_ids = set(_active_trials.keys())
+
+    refunded_entries = 0
+    for item_id, board_id, raw_json in rows:
+        if item_id in live_ids:
+            continue
+        try:
+            payload = json.loads(raw_json) if raw_json else {}
+        except (TypeError, ValueError):
+            payload = {}
+        bets = payload.get("bets") if isinstance(payload, dict) else {}
+        if not isinstance(bets, dict):
+            bets = {}
+        eff_board = str(payload.get("board_id") or board_id or "b")
+        async with db_transaction(conn):
+            cur_del = await conn.execute(
+                "DELETE FROM ChaosEscrowState WHERE engine = 'court' AND item_id = ?",
+                (item_id,),
+            )
+            if not getattr(cur_del, "rowcount", 0):
+                continue
+            for uid_str, amt_raw in bets.items():
+                try:
+                    uid = int(uid_str)
+                    amt = int(amt_raw)
+                except (TypeError, ValueError):
+                    continue
+                if uid > 0 and amt > 0:
+                    await add_user_global_balance(conn, uid, eff_board, amt)
+                    await record_user_transaction(
+                        conn, uid, amt, "court_refund",
+                        f"Автовозврат ставки суда #{item_id} после перезапуска",
+                    )
+                    refunded_entries += 1
+    return refunded_entries
 
 
 def _fmt_shekels(amount: int) -> str:
@@ -187,19 +329,20 @@ def _format_trial_card(trial: CourtTrial) -> str:
     rem_min, rem_s = divmod(rem_sec, 60)
     safe_excerpt = html.escape(trial.excerpt)
     max_stake = COURT_BET_AMOUNT * COURT_MAX_BETS_PER_USER
+    def_label = html.escape(trial.defendant_label or "Анон")
     return (
         f"⚖️ <b>НАРОДНЫЙ СУД /{html.escape(trial.board_id)}/</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"👤 <b>Подсудимый:</b> Анон (пост <code>#{trial.post_num}</code>)\n"
+        f"👤 <b>Подсудимый:</b> {def_label} (пост <code>#{trial.post_num}</code>)\n"
         f"📝 <b>Материалы дела:</b> «{safe_excerpt}»\n\n"
         f"📊 <b>Голоса (кворум {COURT_MIN_VOTES}+):</b>\n"
         f"  🔨 Виновен: <b>{trial.guilty_votes}</b> | 👑 База: <b>{trial.innocent_votes}</b>\n"
         f"💰 <b>Тотализатор (банк {_fmt_shekels(trial.total_pot)}):</b>\n"
         f"  🔨 {_fmt_shekels(trial.guilty_pot)} | 👑 {_fmt_shekels(trial.innocent_pot)}\n\n"
         f"⏳ <b>До вердикта:</b> {rem_min:02d}:{rem_s:02d}\n"
-        f"<i>Фиксированная ставка {COURT_BET_AMOUNT} ₪ (до {COURT_MAX_BETS_PER_USER} ставок / "
-        f"{_fmt_shekels(max_stake)} на одну сторону). Комиссия при розыгрыше: "
-        f"{int(COURT_BURN_RATE * 100)}% в Фонд Абу. Виновен → мут на 10 мин.</i>"
+        f"<i>Ставка {COURT_BET_AMOUNT} ₪ (до {COURT_MAX_BETS_PER_USER} шт. / "
+        f"{_fmt_shekels(max_stake)}, инициатор — {COURT_INITIATOR_MAX_BETS} шт.). "
+        f"Комиссия: {int(COURT_BURN_RATE * 100)}% в Фонд Абу. Виновен → мут на 10 мин.</i>"
     )
 
 
@@ -233,15 +376,16 @@ def _format_result_card(trial: CourtTrial, summary: Dict[str, Any]) -> str:
     payouts_count = len(summary.get("payouts", {}))
     refunds_count = len(summary.get("refunds", {}))
 
+    def_label = html.escape(trial.defendant_label or "Анон")
     if outcome == "guilty":
         header = "🔨 <b>ПРИГОВОР НАРОДНОГО СУДА: ВИНОВЕН!</b>"
         if summary.get("amulet_deflected"):
             penalty_line = "🧿 <b>Наказание:</b> Оберег от Киберчеда отклонил дубинку — мут отменён!"
         else:
-            penalty_line = f"🔇 <b>Наказание:</b> Анон (пост <code>#{trial.post_num}</code>) получил мут на <b>10 минут</b>."
+            penalty_line = f"🔇 <b>Наказание:</b> {def_label} (пост <code>#{trial.post_num}</code>) получил мут на <b>10 минут</b>."
     elif outcome == "innocent":
         header = "👑 <b>ПРИГОВОР НАРОДНОГО СУДА: БАЗА (ОПРАВДАН)!</b>"
-        penalty_line = f"🕊️ Анон (пост <code>#{trial.post_num}</code>) полностью оправдан."
+        penalty_line = f"🕊️ {def_label} (пост <code>#{trial.post_num}</code>) полностью оправдан."
     elif outcome == "mistrial_tie":
         header = "⚖️ <b>НАРОДНЫЙ СУД: НИЧЬЯ!</b>"
         penalty_line = "Мнения палаты разделились поровну — приговора нет."
@@ -273,7 +417,7 @@ def _format_result_card(trial: CourtTrial, summary: Dict[str, Any]) -> str:
     return (
         f"{header}\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"👤 <b>Подсудимый:</b> Анон (пост <code>#{trial.post_num}</code>)\n"
+        f"👤 <b>Подсудимый:</b> {def_label} (пост <code>#{trial.post_num}</code>)\n"
         f"📊 <b>Итоги:</b> 🔨 Виновен <b>{g_votes}</b> | 👑 База <b>{i_votes}</b>\n"
         f"{penalty_line}\n"
         f"{money_line}"
@@ -295,6 +439,85 @@ async def _is_user_isolated_db(db: Any, user_id: int) -> bool:
         return False
 
 
+async def _get_isolated_user_ids_db(db: Any, user_ids: List[int]) -> Set[int]:
+    """Returns subset of user_ids with is_isolated=1 on any board row (chunked <=500)."""
+    clean_ids = list({int(uid) for uid in user_ids if uid and int(uid) > 0})
+    if not db or not clean_ids:
+        return set()
+    isolated: Set[int] = set()
+    try:
+        for idx in range(0, len(clean_ids), 500):
+            chunk = clean_ids[idx:idx + 500]
+            ph = ",".join("?" for _ in chunk)
+            async with db.execute(
+                f"SELECT DISTINCT user_id FROM Users WHERE user_id IN ({ph}) AND COALESCE(is_isolated, 0) = 1",
+                chunk,
+            ) as cur:
+                for row in await cur.fetchall():
+                    if row and row[0] is not None:
+                        isolated.add(int(row[0]))
+    except Exception as exc:
+        logger.debug("court: batch is_isolated lookup failed: %s", exc)
+    return isolated
+
+
+async def _get_user_posts_count_db(db: Any, user_id: int) -> int:
+    """Returns total non-shadow posts count for initiator anti-abuse gate."""
+    if not db or not user_id or user_id <= 0:
+        return 0
+    try:
+        async with db.execute(
+            "SELECT COALESCE(MAX(posts_count), 0) FROM Users WHERE user_id = ?",
+            (int(user_id),),
+        ) as cur:
+            row = await cur.fetchone()
+            users_cnt = int(row[0] or 0) if row else 0
+        if users_cnt >= COURT_INITIATOR_MIN_POSTS:
+            return users_cnt
+        async with db.execute(
+            "SELECT COUNT(*) FROM Posts WHERE author_id = ? AND IFNULL(is_shadow, 0) = 0",
+            (int(user_id),),
+        ) as cur:
+            row_p = await cur.fetchone()
+            return max(users_cnt, int(row_p[0] or 0) if row_p else 0)
+    except Exception as exc:
+        logger.debug("court: posts_count lookup failed for %s: %s", user_id, exc)
+        return 0
+
+
+async def _resolve_post_by_num(post_num: int, board_id: Optional[str] = None) -> Tuple[Optional[int], Optional[int], Optional[Dict[str, Any]]]:
+    """Resolves (post_num, author_id, post_data) directly by post_num for 1-tap court:quick."""
+    if not post_num or post_num <= 0:
+        return None, None, None
+    post_data: Optional[Dict[str, Any]] = None
+    author_id: Optional[int] = None
+    try:
+        import shared_state
+
+        async with shared_state.storage_lock:
+            stored = shared_state.messages_storage.get(int(post_num))
+            if isinstance(stored, dict):
+                if board_id is None or stored.get("board_id") == board_id:
+                    post_data = dict(stored)
+                    raw_author = stored.get("author_id")
+                    author_id = int(raw_author) if raw_author is not None else None
+    except Exception as exc:
+        logger.debug("court: memory post_num lookup failed for #%s: %s", post_num, exc)
+
+    if post_data is None or author_id is None:
+        try:
+            db_post = await get_post_by_num(int(post_num))
+            if isinstance(db_post, dict):
+                if board_id is None or db_post.get("board_id") == board_id:
+                    post_data = db_post
+                    if db_post.get("author_id") is not None:
+                        author_id = int(db_post["author_id"])
+        except Exception as exc:
+            logger.debug("court: DB post_num lookup failed for #%s: %s", post_num, exc)
+
+    if post_data is None or author_id is None:
+        return None, None, None
+    return int(post_num), author_id, post_data
 async def _check_mute_state(db: Any, user_id: int, board_id: str) -> Tuple[bool, bool]:
     """Returns (is_public_muted, is_shadow_muted) without leaking shadow mutes."""
     from votemute_engine import _check_public_and_shadow_mute
@@ -369,7 +592,8 @@ async def _apply_court_mute(db: Any, defendant_id: int, board_id: str, duration_
     async with db_transaction(db):
         existing_exp = 0.0
         async with db.execute(
-            "SELECT MAX(expires_at) FROM Mutes WHERE user_id = ? AND board_id = ? AND mute_type = 'mute'",
+            "SELECT MAX(expires_at) FROM Mutes "
+            "WHERE user_id = ? AND board_id = ? AND mute_type = 'mute' AND (thread_id IS NULL OR thread_id = '')",
             (defendant_id, board_id),
         ) as cur:
             row = await cur.fetchone()
@@ -377,11 +601,13 @@ async def _apply_court_mute(db: Any, defendant_id: int, board_id: str, duration_
                 existing_exp = float(row[0])
         target_exp = max(existing_exp, new_exp)
         await db.execute(
-            "DELETE FROM Mutes WHERE user_id = ? AND board_id = ? AND mute_type = 'mute'",
+            "DELETE FROM Mutes "
+            "WHERE user_id = ? AND board_id = ? AND mute_type = 'mute' AND (thread_id IS NULL OR thread_id = '')",
             (defendant_id, board_id),
         )
         await db.execute(
-            "INSERT INTO Mutes (user_id, board_id, mute_type, expires_at) VALUES (?, ?, 'mute', ?)",
+            "INSERT INTO Mutes (user_id, board_id, mute_type, thread_id, expires_at, reason) "
+            "VALUES (?, ?, 'mute', NULL, ?, 'court_mute')",
             (defendant_id, board_id, target_exp),
         )
 
@@ -512,7 +738,7 @@ async def _edit_trial_cards(
 
 
 async def _broadcast_trial_card(bot: Any, trial: CourtTrial, exclude_uid: int) -> None:
-    """Delivers lightweight interactive trial cards to recent active board users."""
+    """Delivers lightweight interactive trial cards to hottest 30m active posters first (non-isolated)."""
     if not bot:
         return
     try:
@@ -520,14 +746,53 @@ async def _broadcast_trial_card(bot: Any, trial: CourtTrial, exclude_uid: int) -
         import shared_state
 
         b_data = shared_state.board_data.get(trial.board_id, {})
-        active_users = list(b_data.get("users", {}).get("active", []))
         banned_users = set(b_data.get("users", {}).get("banned", []))
-        exclude_ids = {exclude_uid, trial.defendant_id, trial.initiator_id} | banned_users
-        raw_recipients = [uid for uid in active_users if uid not in exclude_ids and isinstance(uid, int) and uid > 0]
-        if not raw_recipients:
-            return
+        exclude_ids = {exclude_uid, trial.defendant_id, trial.initiator_id} | banned_users | set(AI_AUTHOR_IDS)
         db = await get_pool()
-        recipients = await event_push_engine._prioritize_active_recipients(raw_recipients, trial.board_id, db=db)
+
+        recent_30m: List[int] = []
+        cutoff_30m = time.time() - COURT_RECENT_WINDOW_SEC
+        try:
+            async with db.execute(
+                "SELECT author_id, MAX(timestamp) AS last_ts FROM Posts "
+                "WHERE board_id = ? AND timestamp >= ? AND author_id > 0 AND IFNULL(is_shadow, 0) = 0 "
+                "GROUP BY author_id ORDER BY last_ts DESC",
+                (trial.board_id, cutoff_30m),
+            ) as cur:
+                for row in await cur.fetchall():
+                    if row and row[0] is not None:
+                        recent_30m.append(int(row[0]))
+        except Exception as exc:
+            logger.debug("court: 30m active query failed: %s", exc)
+
+        active_users = [
+            int(uid) for uid in b_data.get("users", {}).get("active", [])
+            if isinstance(uid, int) and uid > 0
+        ]
+        recent_clean: List[int] = []
+        seen_r: Set[int] = set()
+        for uid in recent_30m:
+            if uid > 0 and uid not in exclude_ids and not is_mimicry_uid(uid) and uid not in seen_r:
+                seen_r.add(uid)
+                recent_clean.append(uid)
+
+        fallback_raw = [
+            uid for uid in active_users
+            if uid not in exclude_ids and uid not in seen_r and not is_mimicry_uid(uid)
+        ]
+        fallback_ranked = (
+            await event_push_engine._prioritize_active_recipients(fallback_raw, trial.board_id, db=db)
+            if fallback_raw else []
+        )
+        merged = recent_clean + [uid for uid in fallback_ranked if uid not in seen_r]
+        if not merged:
+            return
+
+        isolated_ids = await _get_isolated_user_ids_db(db, merged)
+        recipients = [uid for uid in merged if uid not in isolated_ids]
+        if not recipients:
+            return
+
         text = _format_trial_card(trial)
         kb = _build_trial_keyboard(trial)
         for uid in recipients[:COURT_MAX_PUSH_RECIPIENTS]:
@@ -713,18 +978,8 @@ async def resolve_court_trial(trial_id: str, bots: Any = None) -> Optional[Dict[
     async with trial.lock:
         if trial.resolved:
             return None
-        trial.resolved = True
-        timer_to_cancel = trial.timer_task
-        trial.timer_task = None
-        cards_snapshot = list(trial.cards)
-
-        async with _state_lock:
-            _active_trials.pop(trial_id, None)
-            if _board_active_trial.get(trial.board_id) == trial_id:
-                _board_active_trial.pop(trial.board_id, None)
 
         summary = _compute_settlement_plan(trial)
-
         db = await get_pool()
         if summary["refunds"] or summary["payouts"] or summary["abu_burn"] > 0:
             async with db_transaction(db):
@@ -746,6 +1001,19 @@ async def resolve_court_trial(trial_id: str, bots: Any = None) -> Optional[Dict[
                     await add_to_abu_fund(
                         db, summary["abu_burn"], donor_id=0, reason=f"court_burn:{trial.trial_id}",
                     )
+                await _delete_trial_escrow(db, trial.trial_id)
+        else:
+            await _delete_trial_escrow(db, trial.trial_id)
+
+        trial.resolved = True
+        timer_to_cancel = trial.timer_task
+        trial.timer_task = None
+        cards_snapshot = list(trial.cards)
+
+        async with _state_lock:
+            _active_trials.pop(trial_id, None)
+            if _board_active_trial.get(trial.board_id) == trial_id:
+                _board_active_trial.pop(trial.board_id, None)
 
     if timer_to_cancel is not None and timer_to_cancel is not asyncio.current_task() and not timer_to_cancel.done():
         timer_to_cancel.cancel()
@@ -814,6 +1082,7 @@ async def refund_all_active_court_bets() -> int:
                                 f"Возврат ставки суда #{trial.trial_id}: остановка бота",
                             )
                             refunded_count += 1
+                        await _delete_trial_escrow(db, trial.trial_id)
                 except Exception as exc:
                     logger.error("court: shutdown refund failed for %s: %s", trial.trial_id, exc, exc_info=True)
 
@@ -821,6 +1090,95 @@ async def refund_all_active_court_bets() -> int:
             timer_to_cancel.cancel()
 
     return refunded_count
+
+
+async def _open_court_trial(
+    *,
+    bot: Any,
+    db: Any,
+    b_id: str,
+    caller_id: int,
+    post_num: int,
+    defendant_id: int,
+    post_data: Optional[Dict[str, Any]],
+    fallback_text: str = "",
+    stream: str = "ru",
+) -> Tuple[Optional[CourtTrial], Optional[str]]:
+    """Validates gates and creates a new anonymous CourtTrial (shared by /court & court:quick)."""
+    if defendant_id == caller_id:
+        return None, "❌ Нельзя подавать в суд на самого себя."
+
+    if (
+        defendant_id in AI_AUTHOR_IDS
+        or defendant_id <= 0
+        or is_mimicry_uid(defendant_id)
+        or (bot is not None and defendant_id == getattr(bot, "id", None))
+        or is_ai_authored_post(post_data)
+    ):
+        return None, "❌ Системные и ИИ-посты не подсудны народному суду."
+
+    if defendant_id in ADMIN_IDS:
+        return None, "❌ Администрацию нельзя судить народным судом."
+
+    now = time.time()
+    post_ts = _extract_post_timestamp(post_data)
+    if post_ts is not None and (now - post_ts) > COURT_MAX_POST_AGE_SEC:
+        return None, "❌ Можно судить только свежие посты (не старше 24 часов)."
+
+    if await _is_user_isolated_db(db, defendant_id):
+        return None, "❌ Этот пост сейчас недоступен для народного суда."
+
+    caller_posts = await _get_user_posts_count_db(db, caller_id)
+    if caller_posts < COURT_INITIATOR_MIN_POSTS:
+        return None, f"❌ Чтобы созывать суд, нужно минимум {COURT_INITIATOR_MIN_POSTS} поста на борде."
+
+    defendant_label = _format_public_label(defendant_id, is_isolated=False)
+    async with _state_lock:
+        existing_tid = _board_active_trial.get(b_id)
+        existing = _active_trials.get(existing_tid) if existing_tid else None
+        if existing is not None and not existing.resolved and now < existing.expires_at:
+            rem_sec = max(1, int(existing.expires_at - now))
+            return None, (
+                f"⚖️ На /{html.escape(b_id)}/ уже идёт заседание по посту <code>#{existing.post_num}</code> "
+                f"(осталось {rem_sec // 60}:{rem_sec % 60:02d}). Дождись вердикта!"
+            )
+
+        last_cd = _user_court_cooldowns.get(caller_id, 0.0)
+        if now - last_cd < COURT_USER_COOLDOWN_SEC:
+            rem = int(COURT_USER_COOLDOWN_SEC - (now - last_cd))
+            return None, f"⏳ Кулдаун на созыв суда: подожди ещё {max(1, rem // 60)} мин. {rem % 60} сек."
+
+        def_last_cd = _defendant_court_cooldowns.get(defendant_id, 0.0)
+        if now - def_last_cd < COURT_DEFENDANT_COOLDOWN_SEC:
+            rem_def = int(COURT_DEFENDANT_COOLDOWN_SEC - (now - def_last_cd))
+            return None, f"⏳ На этого анона недавно уже подавали в суд — подожди {max(1, rem_def // 60)} мин."
+
+        trial_id = secrets.token_hex(4)
+        while trial_id in _active_trials:
+            trial_id = secrets.token_hex(4)
+
+        excerpt = _strip_excerpt(post_data.get("content") if isinstance(post_data, dict) else None)
+        if excerpt == "(пост без текста)" and fallback_text:
+            excerpt = _strip_excerpt(fallback_text)
+
+        trial = CourtTrial(
+            trial_id=trial_id,
+            board_id=b_id,
+            post_num=int(post_num),
+            defendant_id=int(defendant_id),
+            initiator_id=int(caller_id),
+            excerpt=excerpt,
+            created_at=now,
+            expires_at=now + COURT_DURATION_SEC,
+            stream=stream or "ru",
+            defendant_label=defendant_label,
+        )
+        _active_trials[trial_id] = trial
+        _board_active_trial[b_id] = trial_id
+        _user_court_cooldowns[caller_id] = now
+        _defendant_court_cooldowns[defendant_id] = now
+
+    return trial, None
 
 
 @court_router.message(Command("court", "суд", "трибунал", ignore_case=True, ignore_mention=True))
@@ -857,63 +1215,23 @@ async def cmd_court(message: types.Message, board_id: Optional[str] = None, stre
         )
         return
 
-    if defendant_id == caller_id:
-        await message.reply("❌ Нельзя подавать в суд на самого себя.")
+    fallback_txt = ""
+    if message.reply_to_message:
+        fallback_txt = getattr(message.reply_to_message, "text", None) or getattr(message.reply_to_message, "caption", None) or ""
+    trial, err = await _open_court_trial(
+        bot=message.bot,
+        db=db,
+        b_id=b_id,
+        caller_id=caller_id,
+        post_num=post_num,
+        defendant_id=defendant_id,
+        post_data=post_data,
+        fallback_text=fallback_txt,
+        stream=stream,
+    )
+    if err or trial is None:
+        await message.reply(err or "❌ Не удалось открыть суд.", parse_mode="HTML")
         return
-
-    if (
-        defendant_id in AI_AUTHOR_IDS
-        or defendant_id <= 0
-        or is_mimicry_uid(defendant_id)
-        or (message.bot is not None and defendant_id == getattr(message.bot, "id", None))
-        or is_ai_authored_post(post_data)
-    ):
-        await message.reply("❌ Системные и ИИ-посты не подсудны народному суду.")
-        return
-
-    now = time.time()
-    async with _state_lock:
-        existing_tid = _board_active_trial.get(b_id)
-        existing = _active_trials.get(existing_tid) if existing_tid else None
-        if existing is not None and not existing.resolved and now < existing.expires_at:
-            rem_sec = max(1, int(existing.expires_at - now))
-            await message.reply(
-                f"⚖️ На /{html.escape(b_id)}/ уже идёт заседание по посту <code>#{existing.post_num}</code> "
-                f"(осталось {rem_sec // 60}:{rem_sec % 60:02d}). Дождись вердикта!",
-                parse_mode="HTML",
-            )
-            return
-
-        last_cd = _user_court_cooldowns.get(caller_id, 0.0)
-        if now - last_cd < COURT_USER_COOLDOWN_SEC:
-            rem = int(COURT_USER_COOLDOWN_SEC - (now - last_cd))
-            await message.reply(f"⏳ Кулдаун на созыв суда: подожди ещё {max(1, rem // 60)} мин. {rem % 60} сек.")
-            return
-
-        trial_id = secrets.token_hex(4)
-        while trial_id in _active_trials:
-            trial_id = secrets.token_hex(4)
-
-        excerpt = _strip_excerpt(post_data.get("content") if isinstance(post_data, dict) else None)
-        if excerpt == "(пост без текста)" and message.reply_to_message:
-            excerpt = _strip_excerpt(
-                getattr(message.reply_to_message, "text", None) or getattr(message.reply_to_message, "caption", None)
-            )
-
-        trial = CourtTrial(
-            trial_id=trial_id,
-            board_id=b_id,
-            post_num=int(post_num),
-            defendant_id=int(defendant_id),
-            initiator_id=int(caller_id),
-            excerpt=excerpt,
-            created_at=now,
-            expires_at=now + COURT_DURATION_SEC,
-            stream=stream or "ru",
-        )
-        _active_trials[trial_id] = trial
-        _board_active_trial[b_id] = trial_id
-        _user_court_cooldowns[caller_id] = now
 
     card_text = _format_trial_card(trial)
     kb = _build_trial_keyboard(trial)
@@ -929,10 +1247,74 @@ async def cmd_court(message: types.Message, board_id: Optional[str] = None, stre
             trial.cards.append((sent.chat.id, sent.message_id))
 
     trial.timer_task = spawn_task(
-        _run_trial_timer(trial_id, COURT_DURATION_SEC, bots=message.bot),
-        name=f"court_timer_{trial_id}",
+        _run_trial_timer(trial.trial_id, COURT_DURATION_SEC, bots=message.bot),
+        name=f"court_timer_{trial.trial_id}",
     )
-    spawn_task(_broadcast_trial_card(message.bot, trial, exclude_uid=caller_id), name=f"court_push_{trial_id}")
+    spawn_task(_broadcast_trial_card(message.bot, trial, exclude_uid=caller_id), name=f"court_push_{trial.trial_id}")
+
+
+@court_router.callback_query(F.data.startswith("court:quick:"))
+async def cb_court_quick(callback: types.CallbackQuery, board_id: Optional[str] = None, stream: str = "ru") -> None:
+    """1-tap viral launcher: opens a Народный суд trial directly by post_num (no manual Reply)."""
+    if not callback.from_user or not callback.data:
+        await safe_callback_answer(callback)
+        return
+    parts = callback.data.split(":")
+    if len(parts) != 3 or not (parts[2].isascii() and parts[2].isdecimal()):
+        await safe_callback_answer(callback, "⚠️ Неверная ссылка на пост.", show_alert=True)
+        return
+    post_num = int(parts[2])
+    b_id = board_id or "b"
+    caller_id = callback.from_user.id
+
+    db = await get_pool()
+    if await _is_user_isolated_db(db, caller_id):
+        await safe_callback_answer(callback, "🧘 В режиме самоизоляции суд недоступен.", show_alert=True)
+        return
+    is_public_muted, is_shadow_muted = await _check_mute_state(db, caller_id, b_id)
+    if is_public_muted:
+        await safe_callback_answer(callback, "🔇 Замученным нельзя открывать суд.", show_alert=True)
+        return
+    if is_shadow_muted:
+        await safe_callback_answer(callback, "⚖️ Заседание зарегистрировано.")
+        return
+
+    resolved_num, defendant_id, post_data = await _resolve_post_by_num(post_num, board_id=b_id)
+    if not resolved_num or defendant_id is None:
+        await safe_callback_answer(callback, "⚠️ Пост не найден.", show_alert=True)
+        return
+
+    trial, err = await _open_court_trial(
+        bot=callback.bot,
+        db=db,
+        b_id=b_id,
+        caller_id=caller_id,
+        post_num=resolved_num,
+        defendant_id=defendant_id,
+        post_data=post_data,
+        stream=stream,
+    )
+    if err or trial is None:
+        await safe_callback_answer(callback, _TAG_RE.sub("", err or "Не удалось открыть суд."), show_alert=True)
+        return
+
+    await safe_callback_answer(callback, f"⚖️ Суд по #{trial.post_num} открыт!")
+    card_text = _format_trial_card(trial)
+    kb = _build_trial_keyboard(trial)
+    if callback.message:
+        try:
+            sent = await callback.message.answer(card_text, reply_markup=kb, parse_mode="HTML")
+            if sent and getattr(sent, "chat", None) and getattr(sent, "message_id", None):
+                async with trial.lock:
+                    trial.cards.append((sent.chat.id, sent.message_id))
+        except (TelegramBadRequest, TelegramForbiddenError):
+            pass
+
+    trial.timer_task = spawn_task(
+        _run_trial_timer(trial.trial_id, COURT_DURATION_SEC, bots=callback.bot),
+        name=f"court_timer_{trial.trial_id}",
+    )
+    spawn_task(_broadcast_trial_card(callback.bot, trial, exclude_uid=caller_id), name=f"court_push_{trial.trial_id}")
 
 
 @court_router.callback_query(F.data == "court:info")
@@ -1021,66 +1403,83 @@ async def cb_court_action(callback: types.CallbackQuery, board_id: Optional[str]
         return
 
     toast_text = ""
+    toast_alert = False
+    should_sync = False
     card_text = ""
     kb: Optional[InlineKeyboardMarkup] = None
     cards_snapshot: List[Tuple[int, int]] = []
 
     async with trial.lock:
         if trial.resolved or time.time() >= trial.expires_at:
-            await safe_callback_answer(callback, "⏳ Заседание уже закрыто.", show_alert=True)
-            return
-
-        if action == "vote":
+            toast_text = "⏳ Заседание уже закрыто."
+            toast_alert = True
+        elif action == "vote":
             if uid in trial.votes:
-                await safe_callback_answer(callback, "⛔ Ты уже проголосовал — менять нельзя!", show_alert=True)
-                return
-            locked_bet_side = trial.bet_sides.get(uid)
-            if locked_bet_side and locked_bet_side != side:
-                await safe_callback_answer(callback, "⛔ Нельзя голосовать против своей ставки!", show_alert=True)
-                return
-            trial.votes[uid] = side
-            toast_text = "🔨 Голос «Виновен» учтён!" if side == "guilty" else "👑 Голос «База» учтён!"
+                toast_text = "⛔ Ты уже проголосовал — менять нельзя!"
+                toast_alert = True
+            else:
+                locked_bet_side = trial.bet_sides.get(uid)
+                if locked_bet_side and locked_bet_side != side:
+                    toast_text = "⛔ Нельзя голосовать против своей ставки!"
+                    toast_alert = True
+                else:
+                    trial.votes[uid] = side
+                    toast_text = "🔨 Голос «Виновен» учтён!" if side == "guilty" else "👑 Голос «База» учтён!"
+                    should_sync = True
         else:
             locked_vote_side = trial.votes.get(uid)
             locked_bet_side = trial.bet_sides.get(uid)
-            if (locked_bet_side and locked_bet_side != side) or (locked_vote_side and locked_vote_side != side):
-                await safe_callback_answer(callback, "⛔ Можно ставить только на одну сторону!", show_alert=True)
-                return
+            max_bets = COURT_INITIATOR_MAX_BETS if uid == trial.initiator_id else COURT_MAX_BETS_PER_USER
             curr_cnt = trial.bet_counts.get(uid, 0)
-            if curr_cnt >= COURT_MAX_BETS_PER_USER:
-                await safe_callback_answer(
-                    callback,
-                    f"⛔ Лимит: макс. {COURT_MAX_BETS_PER_USER} ставок ({_fmt_shekels(COURT_MAX_BETS_PER_USER * COURT_BET_AMOUNT)}).",
-                    show_alert=True,
-                )
-                return
-
-            async with db_transaction(db):
-                ok, new_bal = await deduct_user_global_balance(db, uid, trial.board_id, COURT_BET_AMOUNT)
-                if not ok:
-                    await safe_callback_answer(
-                        callback,
-                        f"❌ Недостаточно шекелей! Нужно {COURT_BET_AMOUNT} ₪ (баланс: {int(new_bal)} ₪).",
-                        show_alert=True,
+            if (locked_bet_side and locked_bet_side != side) or (locked_vote_side and locked_vote_side != side):
+                toast_text = "⛔ Можно ставить только на одну сторону!"
+                toast_alert = True
+            elif curr_cnt >= max_bets:
+                if uid == trial.initiator_id:
+                    toast_text = f"⛔ Инициатор суда может сделать максимум {COURT_INITIATOR_MAX_BETS} ставку!"
+                else:
+                    toast_text = f"⛔ Лимит: макс. {COURT_MAX_BETS_PER_USER} ставок ({_fmt_shekels(COURT_MAX_BETS_PER_USER * COURT_BET_AMOUNT)})."
+                toast_alert = True
+            else:
+                deduct_ok = False
+                new_bal = 0.0
+                async with db_transaction(db):
+                    deduct_ok, new_bal = await deduct_user_global_balance(db, uid, trial.board_id, COURT_BET_AMOUNT)
+                    if deduct_ok:
+                        await record_user_transaction(
+                            db, uid, -COURT_BET_AMOUNT, "court_bet",
+                            f"Ставка в народном суде #{trial.trial_id} ({side})",
+                        )
+                        trial.bet_sides[uid] = side
+                        trial.bet_counts[uid] = curr_cnt + 1
+                        try:
+                            await _persist_trial_escrow(db, trial)
+                        except Exception:
+                            if curr_cnt == 0:
+                                trial.bet_sides.pop(uid, None)
+                                trial.bet_counts.pop(uid, None)
+                            else:
+                                trial.bet_counts[uid] = curr_cnt
+                            raise
+                if not deduct_ok:
+                    toast_text = f"❌ Недостаточно шекелей! Нужно {COURT_BET_AMOUNT} ₪ (баланс: {int(new_bal)} ₪)."
+                    toast_alert = True
+                else:
+                    side_lbl = "Виновен" if side == "guilty" else "База"
+                    toast_text = (
+                        f"💸 Ставка {COURT_BET_AMOUNT} ₪ на «{side_lbl}» принята! "
+                        f"({trial.bet_counts[uid]}/{max_bets})"
                     )
-                    return
-                await record_user_transaction(
-                    db, uid, -COURT_BET_AMOUNT, "court_bet",
-                    f"Ставка в народном суде #{trial.trial_id} ({side})",
-                )
-            trial.bet_sides[uid] = side
-            trial.bet_counts[uid] = curr_cnt + 1
-            side_lbl = "Виновен" if side == "guilty" else "База"
-            toast_text = (
-                f"💸 Ставка {COURT_BET_AMOUNT} ₪ на «{side_lbl}» принята! "
-                f"({trial.bet_counts[uid]}/{COURT_MAX_BETS_PER_USER})"
-            )
+                    should_sync = True
 
-        card_text = _format_trial_card(trial)
-        kb = _build_trial_keyboard(trial)
-        cards_snapshot = list(trial.cards)
+        if should_sync:
+            card_text = _format_trial_card(trial)
+            kb = _build_trial_keyboard(trial)
+            cards_snapshot = list(trial.cards)
 
-    await safe_callback_answer(callback, toast_text)
+    await safe_callback_answer(callback, toast_text, show_alert=toast_alert)
+    if not should_sync:
+        return
 
     origin_pair: Optional[Tuple[int, int]] = None
     if callback.message and getattr(callback.message, "chat", None) and getattr(callback.message, "message_id", None):

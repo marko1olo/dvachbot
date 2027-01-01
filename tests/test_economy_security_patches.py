@@ -158,23 +158,27 @@ async def test_wealth_tax_includes_bank_deposits():
             """)
             await db.commit()
 
-            # Insert a user with 500 ₪ in wallet, but 100,000 ₪ in active BankDeposit
-            # Total wealth = 100,500 ₪ -> Tax = calculate_daily_wealth_tax(100,500)
+            # Insert a user with 200 ₪ in wallet and 100,000 ₪ in active BankDeposit.
+            # Total wealth = 100,200 ₪ -> with the 50% bank deposit discount,
+            # tax = 319.14 ₪ (> 200 ₪ wallet), so wallet drains to 0.0 and excess spills into BankDeposit.
             uid = 777001
-            await db.execute("INSERT INTO Users (user_id, board_id, balance) VALUES (?, 'b', 500.0)", (uid,))
+            wallet_bal = 200.0
+            bank_bal = 100000.0
+            await db.execute("INSERT INTO Users (user_id, board_id, balance) VALUES (?, 'b', ?)", (uid, wallet_bal))
             await db.execute("""
                 INSERT INTO BankDeposits (user_id, board_id, tier_id, principal, daily_rate, created_at, locked_until, last_accrual_at, accrued_interest, status)
-                VALUES (?, 'b', 'sych', 100000.0, 0.005, 1787000000, 1787000000, 1787000000, 0.0, 'active')
-            """, (uid,))
+                VALUES (?, 'b', 'sych', ?, 0.005, 1787000000, 1787000000, 1787000000, 0.0, 'active')
+            """, (uid, bank_bal))
             await db.commit()
 
-            expected_tax = calculate_daily_wealth_tax(100500.0)
-            assert expected_tax > 0  # Tier 2 tax
+            expected_tax = calculate_daily_wealth_tax(wallet_bal + bank_bal, bank_balance=bank_bal)
+            assert expected_tax > wallet_bal  # Must exceed wallet so bank deduction is exercised
 
             affected_cnt, confiscated, details = await apply_daily_wealth_tax(db)
 
             assert affected_cnt == 1
             assert confiscated == expected_tax
+            assert details[0]["from_wallet"] == wallet_bal
 
             # Check user wallet: should be drained down to 0
             async with db.execute("SELECT balance FROM Users WHERE user_id = ?", (uid,)) as c:
@@ -182,8 +186,9 @@ async def test_wealth_tax_includes_bank_deposits():
                 assert row[0] == 0.0
 
             # Check user bank deposit: remaining tax should be deducted from principal
-            rem_tax = expected_tax - 500.0
-            expected_new_princ = round(100000.0 - rem_tax, 2)
+            rem_tax = round(expected_tax - wallet_bal, 2)
+            assert round(details[0]["from_bank"], 2) == rem_tax
+            expected_new_princ = round(bank_bal - rem_tax, 2)
             async with db.execute("SELECT principal FROM BankDeposits WHERE user_id = ?", (uid,)) as c:
                 row = await c.fetchone()
                 assert row[0] == expected_new_princ

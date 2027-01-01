@@ -927,8 +927,14 @@ async def _get_author_prefix(author_id: int, board_id: str = "") -> str:
 
                 # Punitive debuff icons only (vanity badge_color, custom_prefix,
                 # and wardrobe emojis are banned from public anonymous headers).
-                if items.get("shit_until", 0) > now_ts:
-                    badge_parts.append("💩")
+                shit_until_raw = items.get("shit_until", 0)
+                if isinstance(shit_until_raw, (int, float)) and not isinstance(shit_until_raw, bool) and shit_until_raw > now_ts:
+                    try:
+                        raw_stacks = items.get("shit_stacks", 1)
+                        shit_stacks = int(raw_stacks) if not isinstance(raw_stacks, bool) and raw_stacks is not None else 1
+                    except (TypeError, ValueError):
+                        shit_stacks = 1
+                    badge_parts.append(f"💩×{shit_stacks}" if shit_stacks > 1 else "💩")
                 if items.get("vomit_until", 0) > now_ts:
                     badge_parts.append("🤮")
                 if items.get("flag_ua_until", 0) > now_ts:

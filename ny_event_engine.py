@@ -36,6 +36,7 @@ import asyncio
 import json
 import logging
 import random
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -89,6 +90,7 @@ NY_HELI_ANNOUNCEMENTS = [
         "Бухой пилот Абу снова промахнулся мимо яхты и высыпал мешок бабок прямо на головы "
         "<b>{count}</b> случайным живым анонам!\n"
         "💰 Всего с неба ебануло: <code>{total:,} ₪</code> (от <code>{min_amt:,}</code> до <code>{max_amt:,} ₪</code> на рыло).\n"
+        "{winners_line}"
         "{bonus_line}\n"
         "<i>Не спи в салате — пиши посты и забирай /ny_gift, пока налоговая бухает!</i>"
     ),
@@ -96,18 +98,23 @@ NY_HELI_ANNOUNCEMENTS = [
         "🍾 <b>ВНЕЗАПНЫЙ НОВОГОДНИЙ ДОЖДЬ ИЗ ШЕКЕЛЕЙ!</b> 🎆\n\n"
         "Печатный станок в подвале Абу сорвало с катушек: <b>{count}</b> рандомных дегенератов "
         "получили по куску праздничного пирога!\n"
-        "💸 Роздано в толпу: <code>{total:,} ₪</code>.\n"
+        "💸 Раздано в толпу: <code>{total:,} ₪</code>.\n"
+        "{winners_line}"
         "{bonus_line}\n"
-        "<i>Имена не палим — анонимность, блядь, святое. Кто ещё не забрал халяву — жми /ny_gift!</i>"
+        "<i>Без деанона — только анон-теги, а теневые вообще не светятся. Кто ещё не забрал халяву — жми /ny_gift!</i>"
     ),
     (
         "🎅 <b>ДЕД АБУ РАСКИДЫВАЕТ НАЛИЧКУ С БАЛКОНА!</b> 🚁\n\n"
         "Пока нормальные люди жрут бутерброды с икрой, мы залили <b>{total:,} ₪</b> "
         "прямо в карманы <b>{count}</b> случайным обитателям /b/!\n"
+        "{winners_line}"
         "{bonus_line}\n"
         "<i>Шитпости чаще, проверяй /wallet и не забудь про /ny_gift — скоро каникулы 0% кончатся.</i>"
     ),
 ]
+
+_milestone_tts_failures: Dict[str, int] = {}
+NY_MILESTONE_TTS_MAX_RETRIES = 3
 
 NYE_DRUNK_CYBERCHAD_TOAST_TEXT = (
     "С Новым 2027-м, блядь, дегенераты! Куранты ебашат, оливье уже с душком, "
@@ -349,7 +356,7 @@ async def _grant_ny_gift_in_tx(
     fund_total = await get_abu_fund_total(db)
     base_cash = NY_GIFT_BASE_CASH if fund_total >= NY_GIFT_BASE_CASH else NY_GIFT_SOFT_FALLBACK_CASH
     used_fallback = base_cash < NY_GIFT_BASE_CASH
-    fund_deduct = min(fund_total, float(base_cash)) if fund_total > 0 else 0.0
+    orig_ai = dict(ai)
 
     # 2. Roll 1x Gold Safe + 2x Trash Lootbox
     _, g_title, _, g_payload, g_cash = lootbox_engine.roll_gold_safe(ai)
@@ -392,8 +399,14 @@ async def _grant_ny_gift_in_tx(
             extra_gold_cash += int(sc_final)
             drops_summary.append(surprise_label)
 
-    # Extra cash beyond base_cash is drawn safely from fund if available (never negative)
+    # Deduct FULL total_cash (capped at fund_total so fund never goes negative) to eliminate unbacked mints
     total_cash = int(base_cash + g_final_cash + trash_total_cash + surprise_cash + extra_gold_cash)
+    fund_deduct = min(fund_total, float(total_cash)) if fund_total > 0 else 0.0
+    if fund_total < float(total_cash):
+        logger.warning(
+            f"[ny_event] {source_tag} user={user_id} fund shortfall: "
+            f"total_cash={total_cash}, fund_total={fund_total:.2f}, unbacked={float(total_cash) - fund_deduct:.2f}"
+        )
     if fund_deduct > 0:
         await deduct_from_abu_fund(db, fund_deduct, reason=f"{source_tag}_{user_id}")
 
@@ -407,14 +420,20 @@ async def _grant_ny_gift_in_tx(
     )
 
     ai[NY_GIFT_CLAIM_KEY] = True
+    changed_inv_keys = {
+        k for k, v in ai.items()
+        if isinstance(k, str) and (k not in orig_ai or orig_ai.get(k) != v)
+    }
+    sync_keys = tuple(sorted(changed_inv_keys | {
+        "pills_gun", "shit_gun", "extinguisher_obep", "extinguisher_obep_charges",
+        "cyberchad_amulet", "cyberchad_amulet_enabled", "cyberchad_amulet_expires",
+        NY_GIFT_CLAIM_KEY,
+    }))
     await _sync_gift_claim_cross_board(db, int(user_id), board_id, ai, board_rows)
     await sync_cross_board_combat_state(
         db, int(user_id), board_id, ai,
-        keys=(
-            "pills_gun", "shit_gun", "extinguisher_obep", "extinguisher_obep_charges",
-            "cyberchad_amulet", "cyberchad_amulet_enabled", "cyberchad_amulet_expires",
-            NY_GIFT_CLAIM_KEY,
-        ),
+        keys=sync_keys,
+        sync_wardrobe_wear=True,
     )
 
     return {
@@ -837,12 +856,25 @@ async def execute_helicopter_money_drop(
         if bonus_trash_uids
         else ""
     )
-    # Strict isolation safety: count-only summary (never exposes get_anon_id of isolated users!)
+    # Strict isolation safety: show [anon_id] ONLY for non-isolated winners; isolated users stay count-only.
+    from common.anon_identity import get_anon_id
+    visible_labels = [f"<code>[{get_anon_id(uid)}]</code>" for uid in payouts if uid not in isolated_ids]
+    iso_count = sum(1 for uid in payouts if uid in isolated_ids)
+    winner_parts: List[str] = []
+    if visible_labels:
+        shown = ", ".join(visible_labels[:10])
+        if len(visible_labels) > 10:
+            shown += f" и ещё +{len(visible_labels) - 10}"
+        winner_parts.append(shown)
+    if iso_count > 0:
+        winner_parts.append(f"+{iso_count} анон(а) в тени")
+    winners_line = f"🏆 <b>Счастливчики:</b> {' '.join(winner_parts)}\n" if winner_parts else ""
     announce = random.choice(NY_HELI_ANNOUNCEMENTS).format(
         count=len(payouts),
         total=total_paid + total_bonus_cash,
         min_amt=min_amt,
         max_amt=max_amt,
+        winners_line=winners_line,
         bonus_line=bonus_line,
     )
     await _publish_ny_board_post(bots, announce, banner_category="newyear")
@@ -858,15 +890,18 @@ async def execute_helicopter_money_drop(
 
 
 async def run_ny_milestone(db: Any, bots: Any, milestone_key: str, now_ts: Optional[float] = None) -> Dict[str, Any]:
-    """Executes one-shot milestone exactly once (restart-safe via GlobalStats)."""
+    """Executes one-shot milestone exactly once (restart-safe via GlobalStats); flag is set AFTER publish."""
     from common.db_pool import db_lock, db_transaction
 
     ts = time.time() if now_ts is None else float(now_ts)
     async with db_lock:
-        async with db_transaction(db):
-            if await _get_global_stat(db, milestone_key) == "1":
-                return {"status": "skipped", "reason": "already_done"}
-            await _set_global_stat(db, milestone_key, "1")
+        if await _get_global_stat(db, milestone_key) == "1":
+            return {"status": "skipped", "reason": "already_done"}
+
+    async def _mark_milestone_done() -> None:
+        async with db_lock:
+            async with db_transaction(db):
+                await _set_global_stat(db, milestone_key, "1")
 
     if milestone_key == MILESTONE_COUNTDOWN_KEY:
         text = (
@@ -876,7 +911,10 @@ async def run_ny_milestone(db: Any, bots: Any, milestone_key: str, now_ts: Optio
             "• 📉 Налоговые каникулы: <b>0%</b> на всё богачество (инспекция бухает до 7 января!)\n"
             "• 🚁 Вертолётные шекели продолжают сыпаться на рандоме!"
         )
-        await _publish_ny_board_post(bots, text, banner_category="newyear")
+        pnum = await _publish_ny_board_post(bots, text, banner_category="newyear")
+        if not pnum:
+            return {"status": "failed", "reason": "publish_failed", "milestone": milestone_key}
+        await _mark_milestone_done()
         return {"status": "success", "milestone": milestone_key}
 
     if milestone_key == MILESTONE_TOAST_KEY:
@@ -892,18 +930,32 @@ async def run_ny_milestone(db: Any, bots: Any, milestone_key: str, now_ts: Optio
         except Exception as tts_err:
             logger.warning(f"[ny_event] NYE voice toast TTS failed: {tts_err}")
 
+        if not voice_bytes:
+            fails = _milestone_tts_failures.get(milestone_key, 0) + 1
+            _milestone_tts_failures[milestone_key] = fails
+            if fails < NY_MILESTONE_TTS_MAX_RETRIES:
+                logger.warning(
+                    f"[ny_event] Deferring {milestone_key} (TTS empty/failed {fails}/{NY_MILESTONE_TTS_MAX_RETRIES})"
+                )
+                return {"status": "failed", "reason": "tts_failed", "milestone": milestone_key, "attempt": fails}
+        else:
+            _milestone_tts_failures.pop(milestone_key, None)
+
         toast_caption = (
             "🥂 <b>С НОВЫМ 2027 ГОДОМ, /b/! ПЬЯНЫЙ ТОСТ КИБЕРЧЕДА!</b> 🎆\n\n"
             f"{NYE_DRUNK_CYBERCHAD_TOAST_TEXT}\n\n"
             "🎁 Забирай <code>/ny_gift</code> • Сейчас летит праздничный вертолёт по <code>2 027 ₪</code>!"
         )
-        await _publish_ny_board_post(
+        pnum = await _publish_ny_board_post(
             bots,
             toast_caption,
             banner_category="newyear",
             voice_bytes=voice_bytes,
             voice_caption=toast_caption[:900],
         )
+        if not pnum:
+            return {"status": "failed", "reason": "publish_failed", "milestone": milestone_key}
+        await _mark_milestone_done()
         heli_res = await execute_helicopter_money_drop(
             db,
             bots,
@@ -920,7 +972,10 @@ async def run_ny_milestone(db: Any, bots: Any, milestone_key: str, now_ts: Optio
             "В <code>/daily</code> сегодня выдаётся <b>+1 000 ₪ на рассол + пачка Аминазина (pills)</b>!\n"
             "🎁 И не тормози: <code>/ny_gift</code> всё ещё раздаётся всем, кто не забрал."
         )
-        await _publish_ny_board_post(bots, text, banner_category="newyear")
+        pnum = await _publish_ny_board_post(bots, text, banner_category="newyear")
+        if not pnum:
+            return {"status": "failed", "reason": "publish_failed", "milestone": milestone_key}
+        await _mark_milestone_done()
         return {"status": "success", "milestone": milestone_key}
 
     if milestone_key == MILESTONE_TAX_WARN_KEY:
@@ -930,7 +985,10 @@ async def run_ny_milestone(db: Any, bots: Any, milestone_key: str, now_ts: Optio
             "Прячьте лишнее в банк (скидка 50%), сливайте в /whale_safe и /auction "
             "или успевайте урвать <code>/ny_gift</code>, пока лавочка не захлопнулась!"
         )
-        await _publish_ny_board_post(bots, text, banner_category="newyear")
+        pnum = await _publish_ny_board_post(bots, text, banner_category="newyear")
+        if not pnum:
+            return {"status": "failed", "reason": "publish_failed", "milestone": milestone_key}
+        await _mark_milestone_done()
         return {"status": "success", "milestone": milestone_key}
 
     if milestone_key == MILESTONE_CLOSING_KEY:
@@ -940,13 +998,16 @@ async def run_ny_milestone(db: Any, bots: Any, milestone_key: str, now_ts: Optio
             "Спасибо, что проебали эти праздники в /b/ вместе с нами. Дальше — суровые будни, "
             "ежедневный налог, <code>/raid_oligarch</code> и вечный распил казны Абу (<code>/abu_fund</code>)!"
         )
-        await _publish_ny_board_post(bots, text, banner_category="newyear")
+        pnum = await _publish_ny_board_post(bots, text, banner_category="newyear")
+        if not pnum:
+            return {"status": "failed", "reason": "publish_failed", "milestone": milestone_key}
+        await _mark_milestone_done()
         return {"status": "success", "milestone": milestone_key}
 
     return {"status": "skipped", "reason": "unknown_milestone"}
 
 
-@ny_event_router.message(F.text.regexp(r"^/(ny_gift|подарок|нг_подарок)(?:@\w+)?(?:\s|$)"))
+@ny_event_router.message(F.text.regexp(r"^/(ny_gift|подарок|нг_подарок)(?:@\w+)?(?:\s|$)", flags=re.IGNORECASE))
 async def cmd_ny_gift(message: types.Message, board_id: str | None = None, **kwargs):
     """Handler for /ny_gift (aliases: /подарок, /нг_подарок; /нг kept free for /holiday mode)."""
     from common.db_pool import get_pool
@@ -961,6 +1022,34 @@ async def cmd_ny_gift(message: types.Message, board_id: str | None = None, **kwa
         await message.reply(f"❌ {res.get('error', 'Подарок недоступен.')}")
         return
     await message.reply(format_ny_gift_message(res, is_auto=False), parse_mode="HTML")
+
+
+@ny_event_router.callback_query(F.data == "ny:claim_gift")
+async def cb_ny_claim_gift(callback: types.CallbackQuery, board_id: str | None = None, **kwargs):
+    """Inline button callback handler for onboarding /ny_gift claim."""
+    from common.bot_helpers import safe_callback_answer
+    from common.db_pool import get_pool
+
+    user_id = callback.from_user.id if callback.from_user else 0
+    if not user_id:
+        await safe_callback_answer(callback)
+        return
+    eff_board = board_id or "b"
+    db = await get_pool()
+    res = await claim_ny_gift(db, user_id, board_id=eff_board)
+    if not res.get("ok"):
+        await safe_callback_answer(callback, f"❌ {res.get('error', 'Подарок недоступен.')}"[:190], show_alert=True)
+        return
+    await safe_callback_answer(callback, f"🎁 +{int(res['total_cash']):,} ₪ получено!")
+    msg_target = callback.message
+    if msg_target is not None:
+        try:
+            await msg_target.answer(format_ny_gift_message(res, is_auto=False), parse_mode="HTML")
+        except Exception:
+            if callback.bot is not None:
+                await callback.bot.send_message(user_id, format_ny_gift_message(res, is_auto=False), parse_mode="HTML")
+    elif callback.bot is not None:
+        await callback.bot.send_message(user_id, format_ny_gift_message(res, is_auto=False), parse_mode="HTML")
 
 
 async def ny_helicopter_money_loop(bots: dict) -> None:

@@ -320,17 +320,21 @@ class TestNewYearModeAndMusicPreset:
         with patch("common.season_config.get_ny_event_phase", return_value="nye"):
             p_nye = ai_manager._build_cast_system_prompt("cyberchad", is_direct=True)
             p_nye_int = ai_manager._build_cast_system_prompt("interrogator", is_direct=True)
-        assert "НОВОГОДНЯЯ НОЧЬ" in p_nye
+        assert "СЕЗОННЫЙ ШТРИХ" in p_nye
+        assert "новогодняя ночь" in p_nye.lower()
         assert "петард" in p_nye.lower()
-        assert "НОВОГОДНЯЯ НОЧЬ" in p_nye_int
+        assert "СЕЗОННЫЙ ШТРИХ" in p_nye_int
 
         with patch("common.season_config.get_ny_event_phase", return_value="hangover"):
             p_hang = ai_manager._build_cast_system_prompt("cyberchad", is_direct=True)
             p_hang_w = ai_manager._build_cast_system_prompt("waifu", is_direct=True)
-        assert "ПОХМЕЛЬНОЕ УТРО" in p_hang
+        assert "СЕЗОННЫЙ ШТРИХ" in p_hang
+        assert "опционально" in p_hang.lower()
+        assert "утро 1 января" in p_hang.lower()
         assert "оливье" in p_hang.lower()
-        assert "перфоратор" in p_hang.lower()
-        assert "ПОХМЕЛЬНОЕ УТРО" in p_hang_w
+        assert "СЕЗОННЫЙ ШТРИХ" in p_hang_w
+        assert "опционально" in p_hang_w.lower()
+        assert "тёплой, игривой" in p_hang_w.lower()
 
     def test_ny_hangover_music_preset_exists_and_boosts_in_season(self):
         assert "ny_hangover" in ai_manager.MUSIC_ROAST_PRESETS

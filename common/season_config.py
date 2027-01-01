@@ -104,7 +104,7 @@ def get_ny_event_phase(now_ts: float | None = None) -> str:
 
     if (month == 12 and day == 31) or (month == 1 and day == 1 and hour < 6):
         return "nye"
-    if month == 1 and ((day == 1 and hour >= 6) or (day == 2 and hour < 12)):
+    if month == 1 and day == 1 and 6 <= hour < 15:
         return "hangover"
     if month == 1 and ((day == 6 and hour >= 12) or (day == 7 and hour < 4)):
         return "closing"

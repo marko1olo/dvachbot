@@ -51,6 +51,7 @@ UTC = timezone.utc
 BASED_OP_REWARD = 25000.0
 CLOWN_REWARD = 1.0
 SACRED_PASTA_REWARD = 5000.0
+MIN_SACRED_PASTA_REACTIONS = 2
 
 BASED_OP_TITLE = "👑 Базированный ОП суток"
 CLOWN_TITLE = "💩 Сорт говна суток"
@@ -372,13 +373,13 @@ async def collect_daily_reaction_stats(
             stats.clown_id = top_neg_author[0]
             stats.clown_reactions = top_neg_author[1]
 
-    # 3. Священная Паста: пост с наибольшим количеством уникальных реакций мыслей/шока/драмы.
+    # 3. Священная Паста: пост с наибольшим количеством уникальных реакций мыслей/шока/драмы (минимум 2).
     if post_thinking_map:
         top_post = max(
             post_thinking_map.items(),
             key=lambda x: (x[1][1], x[1][2], -x[1][4], -x[0])
         )
-        if top_post[1][1] > 0:
+        if top_post[1][1] >= MIN_SACRED_PASTA_REACTIONS:
             stats.sacred_pasta_post_num = top_post[0]
             stats.sacred_pasta_author_id = top_post[1][0]
             stats.sacred_pasta_reactions = top_post[1][1]
@@ -462,7 +463,8 @@ async def award_daily_digest_winners(
     db,
     stats: DailyReactionStats,
     force: bool = False,
-    is_published: bool = False
+    is_published: bool = False,
+    voice_script: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Атомарно начисляет шекели, записывает транзакции в UserTransactions,
@@ -583,7 +585,10 @@ async def award_daily_digest_winners(
             }
 
         # 3. Награждение Священной Пасты
-        if stats.sacred_pasta_author_id and stats.sacred_pasta_reactions > 0:
+        pasta_qualified = bool(
+            stats.sacred_pasta_author_id and stats.sacred_pasta_reactions >= MIN_SACRED_PASTA_REACTIONS
+        )
+        if pasta_qualified:
             await _apply_user_reward_and_badge(
                 user_id=stats.sacred_pasta_author_id,
                 amount=SACRED_PASTA_REWARD,
@@ -600,7 +605,14 @@ async def award_daily_digest_winners(
                 "reward": SACRED_PASTA_REWARD
             }
 
-        # 4. Сохранение записи в DailyDigestHistory
+        # 4. Сохранение записи в DailyDigestHistory (включая digest_voice_script для аудита)
+        payload_dict = stats.to_dict()
+        persisted_voice_script = (
+            voice_script
+            or _LAST_DIGEST_VOICE_SCRIPTS.get(stats.digest_date)
+            or build_digest_voice_script(stats)
+        )
+        payload_dict["digest_voice_script"] = persisted_voice_script
         record_data = {
             "digest_date": stats.digest_date,
             "total_posts": stats.total_posts,
@@ -611,12 +623,12 @@ async def award_daily_digest_winners(
             "clown_id": stats.clown_id,
             "clown_reactions": stats.clown_reactions,
             "clown_reward": CLOWN_REWARD if stats.clown_id else 0.0,
-            "sacred_pasta_post_num": stats.sacred_pasta_post_num,
-            "sacred_pasta_author_id": stats.sacred_pasta_author_id,
-            "sacred_pasta_reactions": stats.sacred_pasta_reactions,
-            "sacred_pasta_reward": SACRED_PASTA_REWARD if stats.sacred_pasta_author_id else 0.0,
+            "sacred_pasta_post_num": stats.sacred_pasta_post_num if pasta_qualified else None,
+            "sacred_pasta_author_id": stats.sacred_pasta_author_id if pasta_qualified else None,
+            "sacred_pasta_reactions": stats.sacred_pasta_reactions if pasta_qualified else 0,
+            "sacred_pasta_reward": SACRED_PASTA_REWARD if pasta_qualified else 0.0,
             "created_at": now_ts,
-            "payload_json": json.dumps(stats.to_dict(), ensure_ascii=False),
+            "payload_json": json.dumps(payload_dict, ensure_ascii=False),
             "is_published": bool(is_published),
         }
         await save_daily_digest_record(db, record_data)
@@ -640,7 +652,7 @@ async def award_daily_digest_winners(
                         anon_label="Анон" if is_op_iso else f"Анон [{get_anon_id(stats.based_op_id)}]",
                         user_id=None if is_op_iso else (stats.based_op_id if stats.based_op_id > 0 else None),
                     )
-                if stats.sacred_pasta_post_num and stats.sacred_pasta_author_id:
+                if stats.sacred_pasta_post_num and stats.sacred_pasta_author_id and pasta_qualified:
                     is_pasta_iso = stats.sacred_pasta_author_id in isolated_uids
                     record_lore_event(
                         "b",
@@ -778,7 +790,7 @@ def pick_digest_commentary_fallbacks(
     slots = (
         ("based_op", bool(stats.based_op_id and stats.based_op_reactions > 0), 1),
         ("clown", bool(stats.clown_id and stats.clown_reactions > 0), 2),
-        ("sacred_pasta", bool(stats.sacred_pasta_post_num and stats.sacred_pasta_reactions > 0), 3),
+        ("sacred_pasta", bool(stats.sacred_pasta_post_num and stats.sacred_pasta_reactions >= MIN_SACRED_PASTA_REACTIONS), 3),
     )
     for key, active, offset in slots:
         if not active:
@@ -820,8 +832,10 @@ async def generate_digest_commentary(
             f"sacred_pasta: #{stats.sacred_pasta_post_num}, {stats.sacred_pasta_reactions} мыслей/шока, фрагмент: «{snippet}»"
         )
 
+    current_year = datetime.now(UTC).year
     prompt = (
         "Ты — язвительный главред культовой анонимной газеты раздела /b/. "
+        f"Текущий год: {current_year} — НЕ упоминай 2023/2024 как текущий год. "
         "Напиши по 1-2 коротких хлестких ироничных предложения для каждой указанной номинации суточного дайджеста. "
         "Стиль: сухой ироничный цинизм классической имиджборды, без канцеляризма, без зумерского сленга "
         "(кринж, клоун, вайб, дофамин, токсик, ред флаг), без угроз, призывов к суициду, деанона и HTML-тегов. "
@@ -936,7 +950,7 @@ def format_daily_digest_card(
         )
 
     # Форматирование номинанта Священной Пасты
-    if stats.sacred_pasta_post_num and stats.sacred_pasta_reactions > 0:
+    if stats.sacred_pasta_post_num and stats.sacred_pasta_reactions >= MIN_SACRED_PASTA_REACTIONS:
         pasta_anon = _mask_anon(stats.sacred_pasta_author_id or 0)
         pasta_verdict = html.escape(verdicts["sacred_pasta"])
         raw_text = stats.sacred_pasta_snippet.strip()
@@ -1088,6 +1102,7 @@ _VOICE_ANON_TAG_RE = re.compile(r"(?i)\b(?:анон|anon)\s*\[[^\]]*\]")
 _VOICE_POST_NUM_RE = re.compile(r"#\d+")
 _VOICE_MULTISPACE_RE = re.compile(r"\s+")
 DIGEST_VOICE_MAX_CHARS = 480
+_LAST_DIGEST_VOICE_SCRIPTS: Dict[str, str] = {}
 
 
 def _ru_plural(n: int, forms: Tuple[str, str, str]) -> str:
@@ -1174,7 +1189,7 @@ def build_digest_voice_script(
 
     has_op = bool(stats.based_op_id and stats.based_op_reactions > 0)
     has_clown = bool(stats.clown_id and stats.clown_reactions > 0)
-    has_pasta = bool(stats.sacred_pasta_post_num and stats.sacred_pasta_reactions > 0)
+    has_pasta = bool(stats.sacred_pasta_post_num and stats.sacred_pasta_reactions >= MIN_SACRED_PASTA_REACTIONS)
 
     if has_op and has_clown:
         op_w = _ru_plural(stats.based_op_reactions, ("плюс", "плюса", "плюсов"))
@@ -1221,6 +1236,19 @@ def build_digest_voice_script(
     return script
 
 
+def _build_digest_voice_keyboard() -> Any:
+    """Compact inline action bar attached to the daily radio voice recap."""
+    from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[
+            InlineKeyboardButton(text="🎲 /bet", callback_data="bet:hub"),
+            InlineKeyboardButton(text="⚖️ Суд /b/", callback_data="court:info"),
+            InlineKeyboardButton(text="📊 /stats_hub", callback_data="shub:menu"),
+        ]]
+    )
+
+
 async def publish_digest_voice_recap(
     bot: Any,
     chat_id: Union[int, str],
@@ -1234,6 +1262,11 @@ async def publish_digest_voice_recap(
     Синтезирует и отправляет 25-секундную голосовую радио-сводку /b/ голосом oldfag_2007 (Algenib).
     Строго нефатальная: любая ошибка логируется и возвращает False, не ломая публикацию и награды.
     """
+    script = build_digest_voice_script(stats, commentary=commentary)
+    if script:
+        if len(_LAST_DIGEST_VOICE_SCRIPTS) >= 32:
+            _LAST_DIGEST_VOICE_SCRIPTS.pop(next(iter(_LAST_DIGEST_VOICE_SCRIPTS)), None)
+        _LAST_DIGEST_VOICE_SCRIPTS[stats.digest_date] = script
     if not _is_digest_voice_enabled():
         return False
     if bot is None or not chat_id:
@@ -1245,7 +1278,6 @@ async def publish_digest_voice_recap(
             logger.debug("Daily digest voice recap skipped under PYTEST_CURRENT_TEST (real TTS unmocked).")
             return False
 
-        script = build_digest_voice_script(stats, commentary=commentary)
         if not script:
             return False
 
@@ -1270,6 +1302,7 @@ async def publish_digest_voice_recap(
             "chat_id": chat_id,
             "voice": BufferedInputFile(audio, filename="digest_radio.ogg"),
             "caption": "📻 Сводка /b/",
+            "reply_markup": _build_digest_voice_keyboard(),
         }
         if isinstance(reply_to_message_id, int) and not isinstance(reply_to_message_id, bool):
             send_kwargs["reply_to_message_id"] = reply_to_message_id
@@ -1344,6 +1377,9 @@ async def publish_daily_digest(
         s_num = s.removeprefix("-")
         if s_num and s_num.isascii() and s_num.isdecimal():
             cid = int(s)
+            if cid in dead_ids:
+                logger.warning("Skipping dead archive channel %s from DEAD_ARCHIVE_CHANNEL_IDS.", cid)
+                return
             if not target_chat_id and cid in banned_ids:
                 return
             seen_candidates.add(s)
@@ -1382,7 +1418,7 @@ async def publish_daily_digest(
         from common.database import get_isolated_user_ids
         digest_uids = [u for u in (stats.based_op_id, stats.clown_id, stats.sacred_pasta_author_id) if u and u > 0]
         if digest_uids:
-            isolated_uids = await get_isolated_user_ids(digest_uids)
+            isolated_uids = await get_isolated_user_ids(digest_uids, db=db)
     except Exception:
         isolated_uids = set()
     commentary = await generate_digest_commentary(stats, stream=stream)
@@ -1682,7 +1718,13 @@ async def run_daily_reaction_digest(
 
     # 3. Публикация подтверждена — атомарно начисляем награды и фиксируем is_published=1
     await _clear_failed_digest_attempt(db, digest_date)
-    award_res = await award_daily_digest_winners(db, stats, force=force, is_published=True)
+    award_res = await award_daily_digest_winners(
+        db,
+        stats,
+        force=force,
+        is_published=True,
+        voice_script=_LAST_DIGEST_VOICE_SCRIPTS.get(digest_date),
+    )
     award_res["published"] = True
     award_res["stats"] = stats.to_dict()
     return award_res

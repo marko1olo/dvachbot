@@ -20,6 +20,7 @@ from aiogram.types import (
 
 import stats_v2
 import my_wrapped_generator
+from common import config as _common_config
 from common.anon_identity import get_anon_id
 from common.bot_helpers import safe_callback_answer, check_menu_owner
 
@@ -71,11 +72,18 @@ def build_stats_hub_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="🔄 Обновить Пульс", callback_data="shub:refresh")
         ]
     ]
-    if WEBAPP_STATS_URL:
+    if WEBAPP_STATS_URL and getattr(_common_config, "SITE_ONLINE", False):
         kb.insert(0, [
             InlineKeyboardButton(
                 text="📊 Открыть WebApp Дашборд",
                 web_app=WebAppInfo(url=WEBAPP_STATS_URL)
+            )
+        ])
+    else:
+        kb.insert(0, [
+            InlineKeyboardButton(
+                text="📊 Дашборд в боте (сайт на техобслуживании)",
+                callback_data="shub:site_offline",
             )
         ])
     return InlineKeyboardMarkup(inline_keyboard=kb)
@@ -249,13 +257,25 @@ async def on_stats_v2_callback(callback: types.CallbackQuery, board_id: str | No
     action = parts[1]
     msg = callback.message if isinstance(callback.message, types.Message) else None
 
-    if action == "refresh" or action == "home":
-        await safe_callback_answer(callback, "🔄 Обновляю пульс...")
+    if action == "site_offline":
+        await safe_callback_answer(
+            callback,
+            "🛠 Сайт tgach.top временно оффлайн — пользуйся кнопками постеров и Wrapped прямо в боте!",
+            show_alert=True,
+        )
+        return
+
+    if action in ("refresh", "home", "menu"):
+        await safe_callback_answer(callback, "📊 Открываю дашборд..." if action == "menu" else "🔄 Обновляю пульс...")
         try:
             text, _ = await asyncio.to_thread(stats_v2.generate_instant_snapshot_text, board_id=board_id)
             if msg:
-                if msg.photo:
-                    await msg.delete()
+                if action == "menu" or msg.photo:
+                    if action != "menu" and msg.photo:
+                        try:
+                            await msg.delete()
+                        except Exception:
+                            pass
                     await msg.answer(
                         text=text,
                         parse_mode="HTML",

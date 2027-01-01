@@ -210,5 +210,6 @@ admin_env = os.getenv("ADMINS", "")
 ADMIN_IDS = {int(s) for x in admin_env.split(",") if (s := x.strip()).isascii() and s.isdigit()}
 
 SITE_PUBLIC_BASE_URL = os.getenv("SITE_PUBLIC_BASE_URL", "https://tgach.top").rstrip("/")
+SITE_ONLINE = os.getenv("SITE_ONLINE", "0").strip().lower() in {"1", "true", "yes", "on"}
 AGENTROUTER_BASE_URL = os.getenv("AGENTROUTER_BASE_URL", "https://agentrouter.org/v1")
 AGENTROUTER_MODEL = os.getenv("AGENTROUTER_MODEL", "deepseek-v4.1-flash")

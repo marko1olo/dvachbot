@@ -355,12 +355,12 @@ def _format_thread_mirror(text: str) -> str:
 
     return (
         f"🌐 <b>[2CH.HK THREAD MIRROR // {board}]</b>\n\n"
-        f"<b>Аноним</b> <i>(ОП-ХУЙ)</i> <code>#{op_id}</code>:\n"
+        f"<b>Аноним</b> <i>(ОП-ХУЙ)</i> <code>#{op_id}</code> [{get_anon_id(op_id)}]:\n"
         f"<blockquote>{mutated}</blockquote>\n"
         f"<code>— Ответы на пост:</code>\n"
-        f"↳ <b>Аноним</b> <code>#{r1_id}</code>: &gt;&gt;{op_id}\n"
+        f"↳ <b>Аноним</b> <code>#{r1_id}</code> [{get_anon_id(r1_id)}]: &gt;&gt;{op_id}\n"
         f"<i>«{rep1}»</i>\n\n"
-        f"↳ <b>Аноним</b> <code>#{r2_id}</code>: &gt;&gt;{r1_id}\n"
+        f"↳ <b>Аноним</b> <code>#{r2_id}</code> [{get_anon_id(r2_id)}]: &gt;&gt;{r1_id}\n"
         f"<i>«{rep2}»</i>\n\n"
         f"↳ <b>Модератор</b> <code>#{r3_id}</code> 🛡️: &gt;&gt;{op_id}\n"
         f"<i>«{rep3} (ТРЕД УДАЛЕН ЗА НАРУШЕНИЕ ПРАВИЛ)»</i>\n\n"

@@ -53,10 +53,9 @@ NEWBIE_GRANT_MAX_POSTS = 3           # Грант выдается при posts_
 
 AUTO_AUCTION_DURATION_SEC = 86400.0  # 24 часа
 AUTO_AUCTION_LOTS = [
-    ("cyberchad_hit", "Анонимный разъёб от Киберчеда", "Ваучер на /chad_hit (или /разъеби) реплаем на любой пост: Киберчед врывается с голосовым разносом, а заказчика хуй кто спалит", 20_000.0, 2_000.0),
-    ("diplomatic_passport", "Дипломатический паспорт на 72ч", "Трое суток полного иммунитета от /shoot, /partyvan и /raid_oligarch — сиди и ржи, пока ОБЭП сосёт лапу", 25_000.0, 2_500.0),
-    ("extinguisher_pack", "Ящик огнетушителей ОБЭП (3×)", "Три заряда «Огнетушителя ОБЭП» против раскулачивания — туши жопу и налоговый рейд, когда пролетарии придут за заначкой", 18_000.0, 1_800.0),
-    ("lootbox_bundle", "Контрабандный мешок Абу (3× Сейф + 5× Пакет)", "Три Золотых Сейфа и пять Мусорных Пакетов прямо в инвентарь — крути гачу, пока пальцы не сотрёшь, без лишней клоунады", 30_000.0, 3_000.0),
+    ("cyberchad_hit", "Анонимный разъёб от Киберчеда", "Ваучер на /chad_hit (или /разъеби) реплаем на любой пост: Киберчед врывается с голосовым разносом, а заказчика хуй кто спалит", 5_000.0, 500.0),
+    ("diplomatic_passport", "Дипломатический паспорт на 72ч", "Трое суток полного иммунитета от /shoot, /partyvan и /raid_oligarch — сиди и ржи, пока ОБЭП сосёт лапу", 7_500.0, 750.0),
+    ("lootbox_bundle", "Контрабандный мешок Абу (3× Сейф + 5× Пакет)", "Три Золотых Сейфа и пять Мусорных Пакетов прямо в инвентарь — крути гачу, пока пальцы не сотрёшь, без лишней клоунады", 8_000.0, 800.0),
 ]
 
 
@@ -399,6 +398,22 @@ NEWBIE_GRANT_MESSAGES = [
 ]
 
 
+def build_newbie_grant_keyboard(*, ny_active: bool = False, ny_gift_claimed: bool = False):
+    """Builds 1-tap starter action buttons attached to the +500 ₪ newbie grant DM."""
+    from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+    rows = [
+        [InlineKeyboardButton(text="📦 Открыть пакет (150 ₪)", callback_data="shop_buy_lootbox_trash")],
+        [
+            InlineKeyboardButton(text="🎲 Поставить (/bet)", callback_data="bet:hub"),
+            InlineKeyboardButton(text="🎰 Слоты", callback_data="cas:hub"),
+        ],
+    ]
+    if ny_active and not ny_gift_claimed:
+        rows.append([InlineKeyboardButton(text="🎄 НГ-подарок 2027", callback_data="ny:claim_gift")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 # ─── Newbie Grant ──────────────────────────────────────────────────────────────
 
 async def check_and_grant_newbie_post_bonus(
@@ -525,11 +540,29 @@ async def check_and_grant_newbie_post_bonus(
 
         logger.info(f"[NewbieGrant] Granted {NEWBIE_GRANT_AMOUNT} ₪ to newbie {user_id}")
 
-        # Уведомление в ЛС
+        # Уведомление в ЛС с кнопками первого клика
         if bot is not None:
             pm_text = random.choice(NEWBIE_GRANT_MESSAGES)
+            ny_active = _is_ny_event_active()
+            ny_claimed = False
+            for r in user_rows:
+                raw_ai = r[1]
+                if not raw_ai:
+                    continue
+                try:
+                    if json.loads(raw_ai).get("ny_2027_gift_claimed"):
+                        ny_claimed = True
+                        break
+                except (json.JSONDecodeError, TypeError):
+                    continue
+            grant_kb = build_newbie_grant_keyboard(ny_active=ny_active, ny_gift_claimed=ny_claimed)
             try:
-                await bot.send_message(chat_id=user_id, text=pm_text, parse_mode="HTML")
+                await bot.send_message(
+                    chat_id=user_id,
+                    text=pm_text,
+                    reply_markup=grant_kb,
+                    parse_mode="HTML",
+                )
             except Exception as e:
                 logger.debug(f"[NewbieGrant] PM failed for {user_id}: {e}")
 

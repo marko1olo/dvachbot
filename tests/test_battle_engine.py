@@ -55,6 +55,8 @@ def _make_message(
     msg.text = text
     msg.caption = None
     msg.voice = voice
+    msg.video_note = None
+    msg.audio = None
     msg.bot = MagicMock()
     msg.bot.id = bot_id
     msg.bot.send_message = AsyncMock(side_effect=lambda chat_id, **kw: SimpleNamespace(
@@ -197,11 +199,13 @@ async def test_cmd_battle_hub_and_validations(isolated_test_db):
                 await battle_engine.cmd_battle(m_ai, board_id="b")
                 assert "ИИ или системные" in m_ai.reply.call_args.args[0]
 
-        # Isolated opponent forbidden
+        # Isolated opponent forbidden (neutral copy, zero isolation leak!)
         with patch("battle_engine._resolve_reply_target", AsyncMock(return_value=(14, 4004, {"content": "hi"}))):
             m_iso = _make_message(1001, text="/battle 200")
             await battle_engine.cmd_battle(m_iso, board_id="b")
-            assert "самоизоляции" in m_iso.reply.call_args.args[0]
+            iso_msg = m_iso.reply.call_args.args[0].lower()
+            assert "недоступен" in iso_msg
+            assert "самоизоляц" not in iso_msg
 
         # Insufficient balance releases reservation and does NOT charge cooldown
         with patch("battle_engine._resolve_reply_target", AsyncMock(return_value=(15, 2002, {"content": "fight"}))):

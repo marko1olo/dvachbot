@@ -449,7 +449,11 @@ async def test_anchor_failed_post_does_not_burn_counter_or_cooldown():
     assert len(anchor_bot._hourly_count[b]) == 0
     assert b not in anchor_bot._in_flight_ts
 
-    # Next tick can immediately retry
+    # Transient TTS failure triggers short 60s error backoff (never 480s smart-silence);
+    # once 60s elapses, next tick retries immediately without burning counter/cooldown.
+    assert anchor_bot.anchor_tick(b) is False
+    assert anchor_bot._last_silence_backoff_sec.get(b) == anchor_bot.TTS_ERROR_BACKOFF_SEC
+    anchor_bot._last_silence_backoff_ts[b] = time.time() - anchor_bot.TTS_ERROR_BACKOFF_SEC - 1.0
     assert anchor_bot.anchor_tick(b) is True
 
     # Successful post commits reset, cooldown, and hourly cap

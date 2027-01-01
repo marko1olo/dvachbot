@@ -55,6 +55,8 @@ __all__ = [
     "format_auction_start_announcement",
     "format_auction_ending_soon_reminder",
     "dispatch_auction_completion_notifications",
+    "build_auction_list_kb",
+    "build_auction_quick_bid_kb",
     "auction_bid_in_flight_guard",
     "is_bid_in_flight",
     "check_bid_debounce",
@@ -730,9 +732,50 @@ async def check_raid_proletarian(db, user_id: int) -> Tuple[bool, str]:
     return True, ""
 
 
-def build_auction_list_kb(page: int, total_pages: int) -> InlineKeyboardMarkup:
-    """Генерирует клавиатуру пагинации и хаб-навигации для активных аукционов."""
+def _compute_auction_next_min(auc: Dict[str, Any]) -> int:
+    """Computes the integer minimum valid next bid for an auction dict."""
+    has_winner = bool(auc.get("current_winner_id"))
+    start_price = float(auc.get("start_price") or auc.get("current_bid") or 0.0)
+    cur_bid = float(auc.get("current_bid") or start_price)
+    min_step = float(auc.get("min_bid_step") or 1000.0)
+    return int(math.ceil((cur_bid + min_step) if has_winner else start_price))
+
+
+def build_auction_quick_bid_kb(auc_id: int, next_min: int | float) -> InlineKeyboardMarkup:
+    """Builds a 1-tap inline quick-bid keyboard for auction announcements & reminders."""
+    amt = max(1, int(math.ceil(float(next_min))))
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(
+            text=f"💸 Ставка {format_shekels(amt)}",
+            callback_data=f"auc:quick_bid:{int(auc_id)}:{amt}",
+        ),
+        InlineKeyboardButton(text="🏛 Все лоты", callback_data="auc_page:1"),
+    ]])
+
+
+def build_auction_list_kb(
+    page: int,
+    total_pages: int,
+    page_auctions: Optional[List[Dict[str, Any]]] = None,
+) -> InlineKeyboardMarkup:
+    """Генерирует клавиатуру быстрых ставок, пагинации и хаб-навигации для активных аукционов."""
     rows: List[List[InlineKeyboardButton]] = []
+    if page_auctions:
+        quick_btns: List[InlineKeyboardButton] = []
+        for auc in page_auctions[:4]:
+            aid = int(auc.get("id") or auc.get("auction_id") or 0)
+            if aid <= 0:
+                continue
+            n_min = _compute_auction_next_min(auc)
+            quick_btns.append(
+                InlineKeyboardButton(
+                    text=f"💸 #{aid}: {format_shekels(n_min)}",
+                    callback_data=f"auc:quick_bid:{aid}:{n_min}",
+                )
+            )
+        for i in range(0, len(quick_btns), 2):
+            rows.append(quick_btns[i:i + 2])
+
     if total_pages > 1:
         nav_row: List[InlineKeyboardButton] = []
         if page > 1:
@@ -844,6 +887,7 @@ async def cmd_auction(message: types.Message, board_id: str | None = None, **kwa
         )
         await message.reply(
             f"🏛️ <b>Аукцион #{auc_id} успешно создан!</b>\n\n{ann_body}",
+            reply_markup=build_auction_quick_bid_kb(auc_id, start_price),
             parse_mode="HTML",
         )
         return
@@ -895,7 +939,7 @@ async def cmd_auction(message: types.Message, board_id: str | None = None, **kwa
 
     out_text = _format_auction_listing_text(page_auctions, page, total_pages, total_count)
 
-    kb = build_auction_list_kb(page, total_pages)
+    kb = build_auction_list_kb(page, total_pages, page_auctions=page_auctions)
     await message.reply(out_text, reply_markup=kb, parse_mode="HTML")
 
 
@@ -930,7 +974,7 @@ async def cb_auction_page(callback: types.CallbackQuery):
 
         out_text = _format_auction_listing_text(page_auctions, page, total_pages, total_count)
 
-        kb = build_auction_list_kb(page, total_pages)
+        kb = build_auction_list_kb(page, total_pages, page_auctions=page_auctions)
         await render_menu_transition(callback, out_text, kb, category="shop", prefer_banner=False)
     finally:
         if not answered:
@@ -941,6 +985,166 @@ async def cb_auction_page(callback: types.CallbackQuery):
 async def cb_auc_noop(callback: types.CallbackQuery):
     from common.bot_helpers import safe_callback_answer
     await safe_callback_answer(callback)
+
+
+@auction_router.callback_query(F.data.startswith("auc:quick_bid:"))
+async def cb_auction_quick_bid(callback: types.CallbackQuery, board_id: str | None = None):
+    """1-tap atomic bid handler for inline button auc:quick_bid:<lot_id>:<amount>."""
+    from common.bot_helpers import safe_callback_answer, check_user_is_muted, _get_user_active_items
+    from common.database import is_shadow_muted as check_db_shadow_muted
+    from common.spam_filter import is_user_in_memory_shadow_muted
+
+    user_id = callback.from_user.id if callback.from_user else 0
+    if not user_id:
+        await safe_callback_answer(callback, "⚠️ Не удалось определить пользователя.", show_alert=True)
+        return
+
+    parts = (callback.data or "").split(":")
+    if len(parts) != 4:
+        await safe_callback_answer(callback, "⚠️ Некорректная кнопка ставки.", show_alert=True)
+        return
+    try:
+        auction_id = int(parts[2])
+        bid_amount = float(parts[3])
+        if auction_id <= 0 or math.isnan(bid_amount) or math.isinf(bid_amount) or bid_amount <= 0:
+            raise ValueError("invalid")
+    except (ValueError, OverflowError):
+        await safe_callback_answer(callback, "⚠️ Некорректные параметры ставки.", show_alert=True)
+        return
+
+    eff_board = board_id or (
+        callback.message.board_id
+        if callback.message and isinstance(getattr(callback.message, "board_id", None), str)
+        else "b"
+    )
+    db = await get_pool()
+
+    if (
+        is_user_in_memory_shadow_muted(user_id, eff_board)
+        or await check_db_shadow_muted(user_id, eff_board, db=db)
+        or await check_user_is_muted(db, user_id, eff_board)
+    ):
+        await safe_callback_answer(callback, "🔇 Замученным нельзя делать ставки на аукционе.", show_alert=True)
+        return
+
+    try:
+        async with db.execute("SELECT MAX(COALESCE(is_isolated, 0)) FROM Users WHERE user_id = ?", (user_id,)) as iso_c:
+            iso_row = await iso_c.fetchone()
+            if iso_row and iso_row[0]:
+                await safe_callback_answer(
+                    callback,
+                    "🧘 В режиме самоизоляции ставки на аукционе заблокированы.",
+                    show_alert=True,
+                )
+                return
+    except Exception:
+        pass
+
+    try:
+        s_items = await _get_user_active_items(db, user_id, eff_board)
+        if int(s_items.get("wanted_stars", 0) or 0) >= 5:
+            await safe_callback_answer(
+                callback,
+                "🚨 Розыск 5★! Операции на аукционе заблокированы.",
+                show_alert=True,
+            )
+            return
+    except Exception:
+        pass
+
+    deb_ok, deb_err = check_bid_debounce(user_id)
+    if not deb_ok:
+        await safe_callback_answer(callback, deb_err, show_alert=True)
+        return
+
+    user_name = generate_anon_name(user_id)
+    try:
+        async with auction_bid_in_flight_guard(user_id):
+            res = await place_auction_bid(db, auction_id, user_id, user_name, bid_amount, eff_board)
+    except AuctionBidInFlightError as err_inflight:
+        await safe_callback_answer(callback, str(err_inflight), show_alert=True)
+        return
+
+    if not res.get("ok"):
+        err_msg = str(res.get("error") or "Ставка не прошла.")
+        await safe_callback_answer(callback, f"❌ {err_msg}"[:190], show_alert=True)
+        return
+
+    raw_step = res.get("min_bid_step")
+    if not isinstance(raw_step, (int, float)) or isinstance(raw_step, bool) or raw_step < 1:
+        raw_step = 1000.0
+        try:
+            async with db.execute("SELECT min_bid_step FROM Auctions WHERE id = ?", (auction_id,)) as sc:
+                s_row = await sc.fetchone()
+                if s_row and isinstance(s_row[0], (int, float)) and s_row[0] >= 1:
+                    raw_step = float(s_row[0])
+        except Exception:
+            pass
+    next_min = int(math.ceil(bid_amount + float(raw_step)))
+
+    # Notify outbid leader outside db_transaction (strictly mask isolated leader tag)
+    prev_winner_id = res.get("previous_winner")
+    if prev_winner_id and callback.bot is not None:
+        leader_is_iso = await _is_user_isolated_db(db, int(user_id))
+        public_leader_name = "Анон" if leader_is_iso else user_name
+        outbid_text = format_outbid_notification(
+            auction_id=auction_id,
+            lot_title=res.get("title", f"Лот #{auction_id}"),
+            refunded_amount=res.get("previous_bid", 0.0),
+            new_bid=bid_amount,
+            new_leader_name=public_leader_name,
+            min_bid_step=raw_step,
+        )
+        try:
+            await callback.bot.send_message(chat_id=prev_winner_id, text=outbid_text, parse_mode="HTML")
+        except Exception as e_outbid:
+            logger.debug(f"Failed to dispatch quick_bid outbid notification to {prev_winner_id}: {e_outbid}")
+
+    snipe_note = " • Анти-снайп +5м!" if res.get("extended") else ""
+    await safe_callback_answer(
+        callback,
+        f"🔨 Ставка {format_shekels(bid_amount)} принята! Ты лидер #{auction_id}.{snipe_note}"[:190],
+        show_alert=True,
+    )
+
+    if callback.message is not None:
+        try:
+            existing_kb = getattr(callback.message, "reply_markup", None)
+            existing_rows = getattr(existing_kb, "inline_keyboard", None) if existing_kb is not None else None
+            is_listing_kb = bool(
+                existing_rows
+                and any(
+                    getattr(btn, "callback_data", None) in ("market_main_hub", "bank_main_hub")
+                    for row in existing_rows
+                    for btn in row
+                )
+            )
+            if is_listing_kb and existing_rows:
+                prefix = f"auc:quick_bid:{auction_id}:"
+                updated_rows: List[List[InlineKeyboardButton]] = []
+                for row in existing_rows:
+                    new_row: List[InlineKeyboardButton] = []
+                    for btn in row:
+                        cb_data = getattr(btn, "callback_data", "") or ""
+                        if cb_data.startswith(prefix):
+                            new_row.append(
+                                InlineKeyboardButton(
+                                    text=f"💸 #{auction_id}: {format_shekels(next_min)}",
+                                    callback_data=f"auc:quick_bid:{auction_id}:{next_min}",
+                                )
+                            )
+                        else:
+                            new_row.append(btn)
+                    updated_rows.append(new_row)
+                await callback.message.edit_reply_markup(
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=updated_rows)
+                )
+            else:
+                await callback.message.edit_reply_markup(
+                    reply_markup=build_auction_quick_bid_kb(auction_id, next_min)
+                )
+        except Exception:
+            pass
 
 
 @auction_router.message(F.text.regexp(r"^/(bid|auction_bid|ставка)(?:@\w+)?(?:\s|$)", flags=re.IGNORECASE))
@@ -1068,12 +1272,13 @@ async def cmd_bid(message: types.Message):
                         raw_step = s_row[0]
             except Exception:
                 pass
+        leader_is_iso = await _is_user_isolated_db(db, int(user_id))
         outbid_text = format_outbid_notification(
             auction_id=auction_id,
             lot_title=lot_title,
             refunded_amount=refunded_amt,
             new_bid=bid_amount,
-            new_leader_name=user_name,
+            new_leader_name="Анон" if leader_is_iso else user_name,
             min_bid_step=raw_step,
         )
         try:

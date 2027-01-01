@@ -224,10 +224,10 @@ def test_get_help_keyboard_boards_and_quiet_callback_routing(monkeypatch):
     kb_no_quiet = bot_main.get_help_keyboard("boards", "b", "ru", quiet_count=0)
     assert "help:boards_quiet" not in [b.callback_data for b in _all_buttons(kb_no_quiet)]
 
-    # Quiet page offers return to active boards + help:main + menu_main
+    # Quiet page offers return to active boards + menu_threads (when SITE_ONLINE=False) + help:main + menu_main
     kb_quiet = bot_main.get_help_keyboard("boards_quiet", "b", "ru", quiet_count=15)
     cb_quiet = [b.callback_data for b in _all_buttons(kb_quiet) if b.callback_data]
-    assert cb_quiet == ["help:boards", "help:main", "menu_main"]
+    assert cb_quiet == ["help:boards", "menu_threads", "help:main", "menu_main"]
 
     # EN / JP labels (JP requires ENABLE_MULTILANG=True)
     kb_en = bot_main.get_help_keyboard("boards", "int", "en", quiet_count=3)

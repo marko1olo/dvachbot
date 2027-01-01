@@ -282,8 +282,8 @@ check_newbie_immunity = is_newbie
 
 async def check_target_grief_protection(message: Any, target_id: int, user_id: int, board_id: str) -> bool:
     """
-    Проверяет 5-минутное окно защиты цели от повторных атак (Anti-Griefing Target Immunity).
-    Если цель атаковали менее 5 минут назад, блокирует нападение и сохраняет предмет атакующему.
+    Проверяет окно защиты цели от повторных атак (Anti-Griefing Target Immunity; дефолт 90с в shared_state).
+    Если цель недавно атаковали, блокирует нападение и сохраняет предмет атакующему.
     """
     try:
         from main import is_admin

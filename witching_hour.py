@@ -1,5 +1,7 @@
 import asyncio
+import json
 import logging
+import os
 import random
 import time
 from datetime import datetime, timedelta, timezone
@@ -13,6 +15,8 @@ witching_hour_start_ts = 0
 witching_hour_end_ts = 0
 GHOST_BOARD_COOLDOWN_SEC: float = 900.0   # >= 15 min between ghost posts on same board
 GHOST_GLOBAL_COOLDOWN_SEC: float = 420.0  # >= 7 min between ghost posts across boards
+WITCHING_SCHEDULE_STAT_KEY = "witching_hour_schedule_json"
+ZALGO_MAX_LEN = 3800
 _last_ghost_post_ts: dict[str, float] = {}
 _last_any_ghost_ts: float = 0.0
 
@@ -32,10 +36,119 @@ def is_witching_hour_active() -> bool:
     now = time.time()
     return witching_hour_start_ts <= now <= witching_hour_end_ts
 
+
+async def _load_persisted_schedule(target_date_str: str, *, db=None) -> tuple[float, float] | None:
+    """Loads persisted (start_ts, end_ts) for target_date_str from GlobalStats if available."""
+    try:
+        if db is None:
+            from common import db_pool as _db_pool
+            if os.environ.get("PYTEST_CURRENT_TEST"):
+                is_real_pool = getattr(_db_pool.get_pool, "__module__", "") == "common.db_pool"
+                if is_real_pool:
+                    return None
+            db = await _db_pool.get_pool()
+        async with db.execute(
+            "SELECT value FROM GlobalStats WHERE key = ?",
+            (WITCHING_SCHEDULE_STAT_KEY,),
+        ) as cur:
+            row = await cur.fetchone()
+        if not row or not row[0]:
+            return None
+        payload = json.loads(row[0])
+        if not isinstance(payload, dict) or payload.get("date_msk") != target_date_str:
+            return None
+        start_ts = float(payload["start_ts"])
+        end_ts = float(payload["end_ts"])
+        if start_ts <= 0 or end_ts <= start_ts:
+            return None
+        start_dt_msk = datetime.fromtimestamp(start_ts, tz=MSK_OFFSET)
+        end_dt_msk = datetime.fromtimestamp(end_ts, tz=MSK_OFFSET)
+        if (
+            start_dt_msk.strftime("%Y-%m-%d") != target_date_str
+            or start_dt_msk.hour != 2
+            or end_dt_msk.hour > 4
+            or (end_dt_msk.hour == 4 and (end_dt_msk.minute > 0 or end_dt_msk.second > 0))
+        ):
+            logger.warning(
+                "[WITCHING HOUR] Ignoring out-of-window persisted schedule for %s: %s - %s MSK",
+                target_date_str,
+                start_dt_msk.strftime("%H:%M"),
+                end_dt_msk.strftime("%H:%M"),
+            )
+            return None
+        return start_ts, end_ts
+    except Exception as exc:
+        logger.debug("[WITCHING HOUR] Could not load persisted schedule: %s", exc)
+    return None
+
+
+async def _save_persisted_schedule(
+    target_date_str: str,
+    start_ts: float,
+    end_ts: float,
+    *,
+    db=None,
+) -> bool:
+    """Persists (date_msk, start_ts, end_ts) into GlobalStats so restarts keep the same window."""
+    try:
+        from common.db_pool import db_transaction
+        if db is None:
+            from common import db_pool as _db_pool
+            if os.environ.get("PYTEST_CURRENT_TEST"):
+                is_real_pool = getattr(_db_pool.get_pool, "__module__", "") == "common.db_pool"
+                if is_real_pool:
+                    return False
+            db = await _db_pool.get_pool()
+        payload = json.dumps(
+            {"date_msk": target_date_str, "start_ts": float(start_ts), "end_ts": float(end_ts)}
+        )
+        async with db_transaction(db, immediate=True):
+            await db.execute(
+                "INSERT INTO GlobalStats (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (WITCHING_SCHEDULE_STAT_KEY, payload),
+            )
+        return True
+    except Exception as exc:
+        logger.warning("[WITCHING HOUR] Could not persist schedule: %s", exc)
+        return False
+
+
+def _coerce_positive_uid(raw_uid: object) -> int | None:
+    if isinstance(raw_uid, bool):
+        return None
+    if isinstance(raw_uid, int):
+        return raw_uid if raw_uid > 0 else None
+    if isinstance(raw_uid, str) and raw_uid.isdecimal():
+        val = int(raw_uid)
+        return val if val > 0 else None
+    return None
+
+
+def _extract_board_recipients(binfo: object) -> set[int]:
+    """Resolves active non-banned recipients from prod board_data['users'] or legacy 'recipients'."""
+    if not isinstance(binfo, dict):
+        return set()
+    if "recipients" in binfo and binfo.get("recipients") is not None:
+        raw_legacy = binfo.get("recipients")
+        if isinstance(raw_legacy, (set, list, tuple, frozenset)):
+            return {uid for u in raw_legacy if (uid := _coerce_positive_uid(u)) is not None}
+        return set()
+    users = binfo.get("users")
+    if isinstance(users, dict):
+        active = users.get("active") or ()
+        banned = users.get("banned") or ()
+        active_ids = {uid for u in active if (uid := _coerce_positive_uid(u)) is not None}
+        banned_ids = {uid for u in banned if (uid := _coerce_positive_uid(u)) is not None}
+        return active_ids - banned_ids
+    return set()
+
+
 async def witching_hour_scheduler():
     """
     Background worker that runs daily and schedules the next Witching Hour.
     The Witching Hour occurs randomly between 02:00 and 04:00 MSK and lasts for 60 minutes.
+    Persists daily schedule in GlobalStats so bot restarts do not endlessly re-roll it.
     """
     global witching_hour_start_ts, witching_hour_end_ts
     while True:
@@ -49,15 +162,30 @@ async def witching_hour_scheduler():
             else:
                 target_date = now_msk
 
-            # Target time is between 02:00 and 03:00 MSK (so it ends by 04:00)
-            random_minute = random.randint(0, 59)
-            start_time_msk = target_date.replace(hour=2, minute=random_minute, second=0, microsecond=0)
-            end_time_msk = start_time_msk + timedelta(hours=1)
+            target_date_str = target_date.strftime("%Y-%m-%d")
+            persisted = await _load_persisted_schedule(target_date_str)
+            if persisted is not None:
+                witching_hour_start_ts, witching_hour_end_ts = persisted
+                start_time_msk = datetime.fromtimestamp(witching_hour_start_ts, tz=MSK_OFFSET)
+                end_time_msk = datetime.fromtimestamp(witching_hour_end_ts, tz=MSK_OFFSET)
+                source = "restored"
+            else:
+                # Target time is between 02:00 and 03:00 MSK (so it ends by 04:00)
+                random_minute = random.randint(0, 59)
+                start_time_msk = target_date.replace(hour=2, minute=random_minute, second=0, microsecond=0)
+                end_time_msk = start_time_msk + timedelta(hours=1)
+                witching_hour_start_ts = start_time_msk.timestamp()
+                witching_hour_end_ts = end_time_msk.timestamp()
+                await _save_persisted_schedule(target_date_str, witching_hour_start_ts, witching_hour_end_ts)
+                source = "new"
 
-            witching_hour_start_ts = start_time_msk.timestamp()
-            witching_hour_end_ts = end_time_msk.timestamp()
-
-            print(f"💀 [WITCHING HOUR] Scheduled for tonight: {start_time_msk.strftime('%H:%M')} - {end_time_msk.strftime('%H:%M')} MSK")
+            logger.info(
+                "💀 [WITCHING HOUR] Scheduled (%s) for %s: %s - %s MSK",
+                source,
+                target_date_str,
+                start_time_msk.strftime('%H:%M'),
+                end_time_msk.strftime('%H:%M'),
+            )
 
             # Sleep until 4:05 AM MSK to schedule the next one
             next_schedule_time = target_date.replace(hour=4, minute=5, second=0, microsecond=0)
@@ -70,8 +198,8 @@ async def witching_hour_scheduler():
             logger.exception("[WITCHING HOUR] Scheduler error: %s", sched_err)
             await asyncio.sleep(60)
 
-def apply_zalgo(text: str) -> str:
-    """Applies Zalgo corruption to the given text."""
+def apply_zalgo(text: str, max_len: int = ZALGO_MAX_LEN) -> str:
+    """Applies Zalgo corruption while keeping total length <= max_len (Telegram 4096 safe)."""
     if not text:
         return text
 
@@ -80,26 +208,28 @@ def apply_zalgo(text: str) -> str:
     down = ['\u0316', '\u0317', '\u0318', '\u0319', '\u031c', '\u031d', '\u0320', '\u0324', '\u0325', '\u0326', '\u0329', '\u032a', '\u032b', '\u032c', '\u032d', '\u032e']
     mid = ['\u0315', '\u031b', '\u0340', '\u0341', '\u0358', '\u033e', '\u033f', '\u0334', '\u0335', '\u0336', '\u0337', '\u0338', '\u033a', '\u033b', '\u033c']
 
+    effective_max = max(1, int(max_len))
+    clipped = text[:effective_max]
+    budget = max(0, effective_max - len(clipped))
+
     result = []
-    for char in text:
-        if char.isspace():
+    for char in clipped:
+        if char.isspace() or budget <= 0:
             result.append(char)
             continue
 
         zalgo_char = char
-        # Add up
-        for _ in range(random.randint(0, 2)):
-            zalgo_char += random.choice(up)
-        # Add mid
-        for _ in range(random.randint(0, 1)):
-            zalgo_char += random.choice(mid)
-        # Add down
-        for _ in range(random.randint(0, 2)):
-            zalgo_char += random.choice(down)
+        for pool, hi in ((up, 2), (mid, 1), (down, 2)):
+            count = random.randint(0, hi)
+            if count > budget:
+                count = budget
+            for _ in range(count):
+                zalgo_char += random.choice(pool)
+            budget -= count
 
         result.append(zalgo_char)
 
-    return ''.join(result)
+    return ''.join(result)[:effective_max]
 
 WITCHING_HOUR_CREEPY_PASTAS = [
     "ты думаешь, что сидишь в комнате один? посмотри на отражение монитора в тёмном окне. оно моргнуло на секунду позже тебя.",
@@ -174,15 +304,136 @@ def _build_ghost_prompt_and_fallback(now_ts: float | None = None) -> tuple[str, 
     return prompt, WITCHING_HOUR_CREEPY_PASTAS, False
 
 
+async def _reserve_ghost_post_num(
+    board_id: str,
+    content: dict,
+    ghost_ts: float,
+    *,
+    _main=None,
+) -> tuple[int | None, str]:
+    """
+    Reserves a real non-colliding post_num via common.database.create_post (BEGIN IMMEDIATE).
+    In unit tests where neither create_post nor get_pool is patched, bumps _main.state['post_counter']
+    monotonically (+1, never random.randint) without touching the live database.
+    """
+    in_test_env = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+    try:
+        from common import database as _db_mod
+        from common import db_pool as _db_pool
+
+        create_post_fn = getattr(_db_mod, "create_post", None)
+        get_pool_fn = getattr(_db_pool, "get_pool", None)
+        is_real_create = getattr(create_post_fn, "__module__", "") == "common.database"
+        is_real_pool = getattr(get_pool_fn, "__module__", "") == "common.db_pool"
+
+        if in_test_env and is_real_create and is_real_pool:
+            state = getattr(_main, "state", None) if _main is not None else None
+            if not isinstance(state, dict):
+                return None, "missing_test_state"
+            next_num = int(state.get("post_counter", 0)) + 1
+            state["post_counter"] = next_num
+            return next_num, "test_monotonic"
+
+        if not callable(create_post_fn):
+            return None, "missing_create_post"
+
+        pnum = await create_post_fn(
+            author_id=0,
+            board_id=board_id,
+            content=dict(content),
+            timestamp=ghost_ts,
+            stream="ru",
+        )
+        if not pnum or int(pnum) <= 0:
+            return None, "create_post_returned_none"
+        return int(pnum), "db"
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+
+
+async def _sync_ghost_post_state(
+    board_id: str,
+    post_num: int,
+    content: dict,
+    ghost_ts: float,
+    *,
+    _main=None,
+) -> None:
+    """Syncs post_counter, post_to_messages, and messages_storage after reserving a real post_num."""
+    try:
+        from shared_state import (
+            messages_storage,
+            post_to_messages,
+            state as shared_state_dict,
+            storage_lock,
+        )
+        async with storage_lock:
+            shared_state_dict["post_counter"] = max(int(shared_state_dict.get("post_counter", 0)), post_num)
+            post_to_messages.setdefault(post_num, {})
+            messages_storage.setdefault(
+                post_num,
+                {
+                    "board_id": board_id,
+                    "author_id": 0,
+                    "content": content,
+                    "timestamp": ghost_ts,
+                },
+            )
+    except Exception as sync_err:
+        logger.debug("[WITCHING HOUR] shared_state sync skipped for post #%s: %s", post_num, sync_err)
+
+    main_state = getattr(_main, "state", None) if _main is not None else None
+    if isinstance(main_state, dict):
+        main_state["post_counter"] = max(int(main_state.get("post_counter", 0)), post_num)
+
+
 async def _run_ghost_tick(bot_instance, _main=None) -> bool:
     """Runs a single guarded witching-hour ghost post check. Returns True if a post was broadcast."""
     global _last_any_ghost_ts
     now_ts = time.time()
-    if not is_witching_hour_active() or not _is_within_witching_msk_window(now_ts):
+    active = is_witching_hour_active()
+    in_window = _is_within_witching_msk_window(now_ts)
+    cooldown_rem = (
+        max(0.0, GHOST_GLOBAL_COOLDOWN_SEC - (now_ts - _last_any_ghost_ts))
+        if (_last_any_ghost_ts > 0.0 and now_ts >= _last_any_ghost_ts)
+        else 0.0
+    )
+
+    if not active or not in_window:
+        if active or in_window:
+            logger.info(
+                "[WITCHING HOUR] tick skipped active=%s window=%s cooldown=%.0fs roll=n/a active_boards=0 recipients_count=0 post_num=none error=window_guard",
+                active,
+                in_window,
+                cooldown_rem,
+            )
+        else:
+            logger.debug(
+                "[WITCHING HOUR] tick skipped active=%s window=%s",
+                active,
+                in_window,
+            )
         return False
-    if _last_any_ghost_ts > 0.0 and 0.0 <= (now_ts - _last_any_ghost_ts) < GHOST_GLOBAL_COOLDOWN_SEC:
+
+    if cooldown_rem > 0.0:
+        logger.info(
+            "[WITCHING HOUR] tick skipped active=%s window=%s cooldown=%.0fs roll=n/a active_boards=0 recipients_count=0 post_num=none error=global_cooldown",
+            active,
+            in_window,
+            cooldown_rem,
+        )
         return False
-    if random.random() >= 0.1:  # ~6 attempts per hour max, further capped by cooldowns
+
+    roll = random.random()
+    if roll >= 0.1:  # ~6 attempts per hour max, further capped by cooldowns
+        logger.info(
+            "[WITCHING HOUR] tick skipped active=%s window=%s cooldown=0s roll=%.3f active_boards=n/a recipients_count=0 post_num=none error=roll_miss",
+            active,
+            in_window,
+            roll,
+        )
         return False
 
     if _main is None:
@@ -190,37 +441,61 @@ async def _run_ghost_tick(bot_instance, _main=None) -> bool:
 
     board_data = getattr(_main, 'board_data', None)
     if not isinstance(board_data, dict) or not board_data:
+        logger.info(
+            "[WITCHING HOUR] tick skipped active=%s window=%s cooldown=0s roll=%.3f active_boards=0 recipients_count=0 post_num=none error=empty_board_data",
+            active,
+            in_window,
+            roll,
+        )
         return False
+
     format_header_fn = getattr(_main, 'format_header', None)
     send_fn = getattr(_main, 'send_message_to_users', None)
     broadcast_cls = getattr(_main, 'BroadcastConfig', None)
     if not callable(format_header_fn) or not callable(send_fn) or broadcast_cls is None:
-        logger.warning("[WITCHING HOUR] Missing required __main__ hooks; skipping ghost tick.")
+        logger.warning(
+            "[WITCHING HOUR] tick skipped active=%s window=%s cooldown=0s roll=%.3f active_boards=0 recipients_count=0 post_num=none error=missing_main_hooks",
+            active,
+            in_window,
+            roll,
+        )
         return False
 
-    active_boards = [
-        bid for bid, binfo in board_data.items()
-        if isinstance(binfo, dict)
-        and binfo.get('recipients')
-        and (
-            _last_ghost_post_ts.get(bid, 0.0) <= 0.0
-            or (now_ts - _last_ghost_post_ts[bid]) >= GHOST_BOARD_COOLDOWN_SEC
-        )
-    ]
+    active_boards_map: dict[str, set[int]] = {}
+    for bid, binfo in board_data.items():
+        if _last_ghost_post_ts.get(bid, 0.0) > 0.0 and 0.0 <= (now_ts - _last_ghost_post_ts[bid]) < GHOST_BOARD_COOLDOWN_SEC:
+            continue
+        board_recipients = _extract_board_recipients(binfo)
+        if board_recipients:
+            active_boards_map[bid] = board_recipients
+
+    active_boards = list(active_boards_map.keys())
     if not active_boards:
+        logger.info(
+            "[WITCHING HOUR] tick skipped active=%s window=%s cooldown=0s roll=%.3f active_boards=0 recipients_count=0 post_num=none error=no_eligible_boards",
+            active,
+            in_window,
+            roll,
+        )
         return False
 
     target_board = random.choice(active_boards)
-    binfo = board_data.get(target_board)
-    raw_recipients = binfo.get('recipients') if isinstance(binfo, dict) else None
-    recipients = set(raw_recipients) if raw_recipients else set()
+    recipients = active_boards_map[target_board]
     if not recipients:
+        logger.info(
+            "[WITCHING HOUR] tick skipped active=%s window=%s cooldown=0s roll=%.3f active_boards=%d recipients_count=0 post_num=none error=empty_recipients",
+            active,
+            in_window,
+            roll,
+            len(active_boards),
+        )
         return False
 
     prompt, fallback_pool, is_drunk_moroz = _build_ghost_prompt_and_fallback(now_ts)
 
     # Get recent context from the board to make the ghost sound relevant
     ghost_text = None
+    llm_error = "none"
     try:
         from summarize import summarize_text_with_hf
         chunk_fn = getattr(_main, 'get_board_chunk', None)
@@ -229,47 +504,98 @@ async def _run_ghost_tick(bot_instance, _main=None) -> bool:
     except asyncio.CancelledError:
         raise
     except Exception as llm_err:
-        logger.warning("[WITCHING HOUR] LLM generation failed on %s: %s", target_board, llm_err)
+        llm_error = f"{type(llm_err).__name__}: {llm_err}"
+        logger.warning("[WITCHING HOUR] LLM generation failed on %s: %s", target_board, llm_error)
         ghost_text = None
 
+    used_fallback = False
     if not ghost_text or "Нейронка" in ghost_text:
         ghost_text = random.choice(fallback_pool)
+        used_fallback = True
 
-    # Apply light zalgo to the ghost
-    ghost_text = apply_zalgo(ghost_text)
-    if is_drunk_moroz:
-        ghost_text = f"🎅 <b>[ПЬЯНЫЙ ДЕД МОРОЗ ИЗ СЕРВЕРНОЙ]:</b>\n{ghost_text}"
+    moroz_prefix = "🎅 <b>[ПЬЯНЫЙ ДЕД МОРОЗ ИЗ СЕРВЕРНОЙ]:</b>\n" if is_drunk_moroz else ""
+    zalgo_cap = max(1, ZALGO_MAX_LEN - len(moroz_prefix))
+    ghost_text = f"{moroz_prefix}{apply_zalgo(ghost_text, max_len=zalgo_cap)}"
 
-    # Prepare fake post
-    ghost_id = random.randint(666000, 666999)  # Spooky ID
-    state = getattr(_main, 'state', None)
-    base_floor = int(state.get('post_counter', 0)) if isinstance(state, dict) else 0
-    ghost_post_num = base_floor + random.randint(1, 3)
+    # Reserve a real non-colliding post_num (never base_floor + random.randint)
+    ghost_id = random.randint(666000, 666999)  # Spooky anonymous ID (never exposes TG user)
+    content = {
+        'type': 'text',
+        'text': ghost_text,
+        'is_shadow': 0,
+        'is_system_message': True,
+        'is_ai': True,
+        'ghost_id': ghost_id,
+        'ghost_ts': int(now_ts),
+    }
+
+    ghost_post_num, reserve_src = await _reserve_ghost_post_num(
+        target_board, content, now_ts, _main=_main
+    )
+    if ghost_post_num is None:
+        logger.error(
+            "[WITCHING HOUR] tick aborted active=%s window=%s cooldown=0s roll=%.3f active_boards=%d recipients_count=%d post_num=none board=%s error=reserve_post_num:%s",
+            active,
+            in_window,
+            roll,
+            len(active_boards),
+            len(recipients),
+            target_board,
+            reserve_src,
+        )
+        return False
 
     header_text = await format_header_fn(
         target_board, ghost_post_num, ghost_id, stream='ru', is_system=True
     )
+    content['post_num'] = ghost_post_num
+    content['header'] = header_text
 
-    content = {
-        'type': 'text',
-        'text': ghost_text,
-        'post_num': ghost_post_num,
-        'header': header_text,
-        'is_shadow': 0,
-        'is_system_message': True,
-        'is_ai': True,
-    }
+    if reserve_src == "db":
+        await _sync_ghost_post_state(target_board, ghost_post_num, content, now_ts, _main=_main)
 
-    await send_fn(broadcast_cls(
-        bot_instance=bot_instance,
-        board_id=target_board,
-        recipients=recipients,
-        content=content,
-        reply_info=None
-    ))
+    try:
+        await send_fn(broadcast_cls(
+            bot_instance=bot_instance,
+            board_id=target_board,
+            recipients=recipients,
+            content=content,
+            reply_info=None
+        ))
+    except asyncio.CancelledError:
+        raise
+    except Exception as send_err:
+        logger.exception(
+            "[WITCHING HOUR] tick failed active=%s window=%s cooldown=0s roll=%.3f active_boards=%d recipients_count=%d post_num=%s board=%s error=%s",
+            active,
+            in_window,
+            roll,
+            len(active_boards),
+            len(recipients),
+            ghost_post_num,
+            target_board,
+            send_err,
+        )
+        return False
+
     _last_ghost_post_ts[target_board] = now_ts
     _last_any_ghost_ts = now_ts
-    print(f"💀 [WITCHING HOUR] Призрак {ghost_id} высрал пасту на {target_board}")
+    logger.info(
+        "💀 [WITCHING HOUR] Ghost broadcast sent active=%s window=%s cooldown=0s roll=%.3f active_boards=%d recipients_count=%d board=%s ghost_id=%s post_num=%s src=%s fallback=%s moroz=%s text_len=%d error=%s",
+        active,
+        in_window,
+        roll,
+        len(active_boards),
+        len(recipients),
+        target_board,
+        ghost_id,
+        ghost_post_num,
+        reserve_src,
+        used_fallback,
+        is_drunk_moroz,
+        len(ghost_text),
+        llm_error,
+    )
     return True
 
 

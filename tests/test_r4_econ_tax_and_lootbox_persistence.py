@@ -37,9 +37,10 @@ async def test_wealth_tax_calculates_dynamic_interest_in_real_time(isolated_test
     db = isolated_test_db
     uid = 999001
     # User has 0 in wallet, but 100,000 in active BankDeposit
-    # Deposit created 2 days (172,800 seconds) ago with 2.5% daily rate (skuf tier)
-    # Expected dynamic interest = 100,000 * 0.025 * 2 = +5,000 ₪
-    # Total wealth = 100,000 + 5,000 = 105,000 ₪
+    # Deposit created 2 days (172,800s) ago with 2.5% daily rate (skuf tier) and 1-day lockup.
+    # Day 1 (locked, [base_ts, base_ts + 86400]): 100,000 * 0.025 = +2,500 ₪
+    # Day 2 (post-lock downgrade to sych 0.5%/day, [base_ts + 86400, base_ts + 172800]): 100,000 * 0.005 = +500 ₪
+    # Expected dynamic interest = +3,000 ₪ -> Total wealth = 103,000 ₪
     base_ts = 1787000000.0
     now_ts = base_ts + 2 * 86400.0
 
@@ -55,32 +56,34 @@ async def test_wealth_tax_calculates_dynamic_interest_in_real_time(isolated_test
     """, (uid, base_ts, base_ts + 86400, base_ts))
     await db.commit()
 
-    # Without dynamic interest, wealth would be 100,000 -> tax = 317.5 ₪ (with 50% bank deposit discount)
-    # With dynamic interest (+5,000 ₪), wealth is 105,000 -> tax = 342.5 ₪ (with 50% bank deposit discount)
+    # Without dynamic interest, wealth would be 100,000 -> tax = (135 + 500) * 0.5 = 317.5 ₪
+    # With dynamic interest (+3,000 ₪ after Day-2 downgrade to 0.5%/d), wealth is 103,000
+    # -> tax = (45,000 * 0.003 + 53,000 * 0.010) * 0.5 = (135 + 530) * 0.5 = 332.5 ₪
     tax_without_dynamic = db_mod.calculate_daily_wealth_tax(100000.0, bank_balance=100000.0)
-    tax_with_dynamic = db_mod.calculate_daily_wealth_tax(105000.0, bank_balance=105000.0)
+    tax_with_dynamic = db_mod.calculate_daily_wealth_tax(103000.0, bank_balance=103000.0)
     assert tax_without_dynamic == 317.5
-    assert tax_with_dynamic == 342.5
+    assert tax_with_dynamic == 332.5
     assert tax_with_dynamic > tax_without_dynamic
 
     affected_cnt, confiscated, details = await db_mod.apply_daily_wealth_tax(db, current_ts=now_ts)
 
     assert affected_cnt == 1
     assert confiscated == tax_with_dynamic
-    assert details[0]["old_wealth"] == 105000.0
+    assert details[0]["old_wealth"] == 103000.0
 
-    # Check BankDeposit record: tax (342.5 ₪) was deducted from principal
-    # Remaining principal = 100,000 - 342.5 = 99,657.5 ₪
-    # Accrued interest crystallized at 5,000 ₪
-    # last_accrual_at updated to now_ts
+    # Check BankDeposit record: tax (332.5 ₪) was deducted from principal
+    # Remaining principal = 100,000 - 332.5 = 99,667.5 ₪
+    # Accrued interest crystallized at 3,000 ₪ (Day 1 @ 2.5% + Day 2 @ 0.5%)
+    # daily_rate downgraded to sych post-lock rate (0.005); last_accrual_at updated to now_ts
     async with db.execute(
-        "SELECT principal, accrued_interest, last_accrual_at FROM BankDeposits WHERE user_id = ?",
+        "SELECT principal, accrued_interest, daily_rate, last_accrual_at FROM BankDeposits WHERE user_id = ?",
         (uid,)
     ) as c:
         row = await c.fetchone()
-        assert row[0] == 99657.5
-        assert row[1] == 5000.0
-        assert row[2] == now_ts
+        assert row[0] == 99667.5
+        assert row[1] == 3000.0
+        assert row[2] == pytest.approx(0.005, abs=1e-6)
+        assert row[3] == now_ts
 
 
 @pytest.mark.asyncio

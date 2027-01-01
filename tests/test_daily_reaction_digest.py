@@ -535,15 +535,15 @@ async def test_edge_case_tie_breaking_deterministic(isolated_test_db):
         (json.dumps(p502), t0 + 250)
     )
 
-    # --- Tie за Священную Пасту ---
-    # Пост 1 (t0 + 300): 2 реакции размышлений
-    p_pasta1 = {"text": "Ранняя мысль", "reactions": {"users": {"901": ["🤔", "🤯"]}}}
+    # --- Tie за Священную Пасту (минимум 2 уникальных реактора) ---
+    # Пост 1 (t0 + 300): 2 уникальных реактора размышлений
+    p_pasta1 = {"text": "Ранняя мысль", "reactions": {"users": {"901": ["🤔", "🤯"], "903": ["🧐"]}}}
     await db.execute(
         "INSERT INTO Posts (post_num, board_id, author_id, content, text_content, timestamp) VALUES (7001, 'b', 601, ?, 'Ранняя мысль', ?)",
         (json.dumps(p_pasta1), t0 + 300)
     )
-    # Пост 2 (t0 + 400): ТОЖЕ 2 реакции размышлений
-    p_pasta2 = {"text": "Поздняя мысль", "reactions": {"users": {"902": ["🤔", "🤯"]}}}
+    # Пост 2 (t0 + 400): ТОЖЕ 2 уникальных реактора размышлений
+    p_pasta2 = {"text": "Поздняя мысль", "reactions": {"users": {"902": ["🤔", "🤯"], "904": ["😱"]}}}
     await db.execute(
         "INSERT INTO Posts (post_num, board_id, author_id, content, text_content, timestamp) VALUES (7002, 'b', 602, ?, 'Поздняя мысль', ?)",
         (json.dumps(p_pasta2), t0 + 400)
@@ -568,7 +568,7 @@ async def test_edge_case_tie_breaking_deterministic(isolated_test_db):
     # Пост 7001 опубликован раньше 7002 -> пастой становится 7001
     assert stats.sacred_pasta_post_num == 7001
     assert stats.sacred_pasta_author_id == 601
-    assert stats.sacred_pasta_reactions == 1
+    assert stats.sacred_pasta_reactions == 2
 
 
 def test_edge_case_dangerous_html_and_special_chars():

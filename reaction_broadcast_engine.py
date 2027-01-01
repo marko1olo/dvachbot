@@ -323,6 +323,13 @@ REACTION_MOTIVATION_TEXTS: List[str] = [
         "• <code>/amulet</code> — Оберег от Киберчеда: блок <code>/chad_hit</code>, защита от наездов и 5 стилей ответа (от поклона до серьёзного разбора, дефолт — авто-микс!)\n"
         "• 🎁 Не забыл про <code>/ny_gift</code>? Забери, пока праздник не кончился!"
     ),
+    (
+        "💩 <b>ФАНАТСКИЕ ВОЙНЫ В /b/: НЕЛЕТАЛЬНУЮ БОЁВКУ БАФФНУЛИ!</b>\n\n"
+        "• <code>/shit</code> — копится до <b>20 зарядов</b> (<code>/buy говно 5</code> или кнопка ×5 в <code>/shop</code>), КД всего <b>3 сек</b>, слои стакаются до 3ч прямо в шапке поста: <b>💩×2, 💩×3...</b>\n"
+        "• <code>/vomit</code>, <code>/curse</code>, <code>/schizopill</code> — лёгкий КД 10 сек (оружие не лочится), а <code>/flag_ru</code> и <code>/flag_ua</code> вообще без КД!\n"
+        "• <code>/extinguish</code> смывает все слои разом, а Фольга и Берцы всё так же тащат.\n\n"
+        "<b>Закупайся в <code>/shop</code> и устраивай грязь в треде!</b>"
+    ),
 ]
 
 
@@ -375,7 +382,14 @@ def get_next_motivation_text() -> Tuple[int, str]:
     total_texts = len(REACTION_MOTIVATION_TEXTS)
 
     candidates = [i for i in range(total_texts) if i != last_idx]
-    chosen_idx = random.choice(candidates) if candidates else 0
+    spotlight_candidates = [
+        i for i in candidates
+        if any(tok in REACTION_MOTIVATION_TEXTS[i] for tok in ("/court", "/bet", "/battle", "/amulet"))
+    ]
+    if spotlight_candidates and random.random() < 0.35:
+        chosen_idx = random.choice(spotlight_candidates)
+    else:
+        chosen_idx = random.choice(candidates) if candidates else 0
 
     return chosen_idx, REACTION_MOTIVATION_TEXTS[chosen_idx]
 

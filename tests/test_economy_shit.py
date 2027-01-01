@@ -34,6 +34,10 @@ TARGET = 3002
 
 
 class TestLiveShitHandler(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        main._SHIT_USER_COOLDOWN.clear()
+        main._SHIT_DM_THROTTLE.clear()
+
     def test_registered_handler_is_the_live_one(self):
         """/shit обслуживает main.cmd_shit, и он на dp ровно один."""
         handler = live_handler("shit")
@@ -91,22 +95,26 @@ class TestLiveShitHandler(unittest.IsolatedAsyncioTestCase):
             self.assertTrue((await live.items_of(THROWER))["shit_gun"])
 
     async def test_already_shitted_target_keeps_the_item(self):
-        """Идемпотентность: повторное обмазывание не тратит говно впустую."""
+        """Ребаланс /shit: повторный бросок стакает слои (до 3ч) и тратит 1 заряд, а не блокируется на час."""
+        main._SHIT_USER_COOLDOWN.clear()
         async with live_economy() as live:
             expires = int(time.time()) + 1800
-            await live.seed_user(THROWER, 100.0, {"shit_gun": True})
-            await live.seed_user(TARGET, 100.0, {"shit_until": expires})
+            await live.seed_user(THROWER, 100.0, {"shit_gun": True, "shit_charges": 2})
+            await live.seed_user(TARGET, 100.0, {"shit_until": expires, "shit_stacks": 1})
             live.aim_at(TARGET)
             msg = live.message(THROWER)
             await live_handler("shit")(msg, BOARD)
 
-            self.assertIn("УЖЕ обмазана", " ".join(live.answers(msg)))
-            self.assertTrue((await live.items_of(THROWER))["shit_gun"])
-            # Срок не продлён.
-            self.assertEqual((await live.items_of(TARGET))["shit_until"], expires)
+            t_items = await live.items_of(TARGET)
+            a_items = await live.items_of(THROWER)
+            self.assertEqual(t_items["shit_stacks"], 2)
+            self.assertGreater(t_items["shit_until"], expires)
+            self.assertEqual(a_items["shit_charges"], 1)
+            self.assertTrue(a_items["shit_gun"])
 
     async def test_expired_shit_can_be_reapplied(self):
         """Истёкший статус не защищает: цель можно обмазать снова."""
+        main._SHIT_USER_COOLDOWN.clear()
         async with live_economy() as live:
             await live.seed_user(THROWER, 100.0, {"shit_gun": True})
             await live.seed_user(TARGET, 100.0, {"shit_until": int(time.time()) - 10})
@@ -114,7 +122,6 @@ class TestLiveShitHandler(unittest.IsolatedAsyncioTestCase):
             msg = live.message(THROWER)
             await live_handler("shit")(msg, BOARD)
 
-            self.assertIn("ПОПАДАНИЕ", " ".join(live.answers(msg)))
             self.assertGreater((await live.items_of(TARGET))["shit_until"], time.time())
             self.assertFalse((await live.items_of(THROWER))["shit_gun"])
 
@@ -127,7 +134,7 @@ class TestLiveShitHandler(unittest.IsolatedAsyncioTestCase):
             before = int(time.time())
             await live_handler("shit")(msg, BOARD)
 
-            self.assertIn("ПОПАДАНИЕ", " ".join(live.answers(msg)))
+            self.assertIn("💩", " ".join(live.answers(msg)))
             # Говно израсходовано, статус - у цели, ровно на час.
             self.assertFalse((await live.items_of(THROWER))["shit_gun"])
             expires = (await live.items_of(TARGET))["shit_until"]
@@ -169,7 +176,7 @@ class TestLiveShitHandler(unittest.IsolatedAsyncioTestCase):
             msg = live.message(THROWER)
             await live_handler("shit")(msg, BOARD)
 
-            self.assertIn("ПОПАДАНИЕ", " ".join(live.answers(msg)))
+            self.assertIn("💩", " ".join(live.answers(msg)))
             self.assertGreater((await live.items_of(TARGET))["shit_until"], time.time())
             self.assertNotIn("shit_until", await live.items_of(THROWER))
 

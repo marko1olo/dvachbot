@@ -72,7 +72,194 @@ import tracemalloc
 import uuid
 import math
 import random
-from common.anon_identity import get_anon_id, get_referral_code, safe_user_hash, generate_anon_name as _canonical_gen_anon_name
+from common.anon_identity import (
+    get_anon_id,
+    get_referral_code,
+    safe_user_hash,
+    generate_anon_name as _canonical_gen_anon_name,
+    format_admin_target_identity,
+    resolve_admin_target_user_id,
+)
+
+SHIT_MAX_CHARGES = 20
+SHIT_MAX_STACK_SECONDS = 3 * 3600
+SHIT_STACK_STEP_SECONDS = 1800
+_SHIT_USER_COOLDOWN: dict[int, list[float]] = {}
+_SHIT_DM_THROTTLE: dict[int, float] = {}
+
+
+def _get_shit_charges(active_items: dict) -> int:
+    raw = active_items.get("shit_charges")
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return max(0, raw)
+    try:
+        if raw is not None and not isinstance(raw, bool):
+            return max(0, int(raw))
+    except (TypeError, ValueError):
+        pass
+    return 1 if active_items.get("shit_gun") else 0
+
+
+def _consume_shit_charge(active_items: dict) -> int:
+    cur = _get_shit_charges(active_items)
+    if cur <= 0:
+        active_items["shit_gun"] = False
+        active_items["shit_charges"] = 0
+        return 0
+    rem = cur - 1
+    active_items["shit_charges"] = rem
+    active_items["shit_gun"] = rem > 0
+    return rem
+
+
+def _get_extinguisher_charges(active_items: dict) -> int:
+    if not isinstance(active_items, dict) or not active_items.get("extinguisher_obep"):
+        return 0
+    raw = active_items.get("extinguisher_obep_charges", 1)
+    if isinstance(raw, bool):
+        return 0
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _format_shit_layers_ru(count: int) -> str:
+    n = max(1, int(count or 1))
+    mod100 = n % 100
+    mod10 = n % 10
+    if 11 <= mod100 <= 14:
+        word = "слоёв"
+    elif mod10 == 1:
+        word = "слой"
+    elif 2 <= mod10 <= 4:
+        word = "слоя"
+    else:
+        word = "слоёв"
+    return f"{n} {word}"
+
+
+def _check_shit_cooldown(user_id: int, now_ts: float) -> int:
+    """Lightweight /shit rate-limit for fun poop fights: min 3s between throws, max 6 throws per 30s."""
+    hist = [t for t in _SHIT_USER_COOLDOWN.get(user_id, []) if (now_ts - t) < 30.0]
+    _SHIT_USER_COOLDOWN[user_id] = hist
+    if not hist:
+        return 0
+    since_last = now_ts - hist[-1]
+    if since_last < 3.0:
+        return max(1, int(3.0 - since_last + 0.999))
+    if len(hist) >= 6:
+        return max(1, int(30.0 - (now_ts - hist[0]) + 0.999))
+    return 0
+
+
+_NONLETHAL_CD: dict[tuple[str, int], float] = {}
+
+
+def _check_nonlethal_cooldown(kind: str, user_id: int, now_ts: float, cooldown_sec: float = 10.0) -> int:
+    """Lightweight per-command non-lethal meme combat cooldown (does NOT lock lethal weapons)."""
+    key = (kind, int(user_id))
+    last = _NONLETHAL_CD.get(key, 0.0)
+    if last > 0.0 and (now_ts - last) < cooldown_sec:
+        return max(1, int(cooldown_sec - (now_ts - last) + 0.999))
+    if len(_NONLETHAL_CD) > 5000:
+        for k_old in [k for k, v in _NONLETHAL_CD.items() if (now_ts - v) >= 60.0]:
+            _NONLETHAL_CD.pop(k_old, None)
+    return 0
+
+
+def _record_nonlethal_cooldown(kind: str, user_id: int, now_ts: float) -> None:
+    _NONLETHAL_CD[(kind, int(user_id))] = now_ts
+
+
+def _record_shit_throw(user_id: int, now_ts: float) -> None:
+    if len(_SHIT_USER_COOLDOWN) > 5000:
+        for uid_old in [k for k, v in _SHIT_USER_COOLDOWN.items() if not v or (now_ts - v[-1]) >= 30.0]:
+            _SHIT_USER_COOLDOWN.pop(uid_old, None)
+    hist = [t for t in _SHIT_USER_COOLDOWN.get(user_id, []) if (now_ts - t) < 30.0]
+    hist.append(now_ts)
+    _SHIT_USER_COOLDOWN[user_id] = hist
+
+
+def _is_site_online() -> bool:
+    """Reads SITE_ONLINE flag from common.config dynamically (default False)."""
+    try:
+        import common.config as _cfg
+        return bool(getattr(_cfg, "SITE_ONLINE", False))
+    except Exception:
+        return False
+
+
+def _format_admin_collision_message(raw_target: str, candidates: list[int], lang: str = 'ru') -> str:
+    lines = [f"  • {format_admin_target_identity(cid, stream=lang)}" for cid in candidates[:15]]
+    extra = f"\n  <i>...и ещё {len(candidates) - 15}</i>" if len(candidates) > 15 else ""
+    joined = "\n".join(lines) + extra
+    if lang == 'en':
+        return f"⚠️ Tag <code>{escape_html(raw_target)}</code> matches multiple users. Specify exact numeric ID:\n{joined}"
+    if lang == 'jp':
+        return f"⚠️ タグ <code>{escape_html(raw_target)}</code> が複数ユーザーに一致します。IDを指定してください:\n{joined}"
+    return f"⚠️ Тег <code>{escape_html(raw_target)}</code> совпадает у нескольких пользователей. Уточни числовой ID:\n{joined}"
+
+
+async def _resolve_admin_target_with_feedback(
+    message: Any,
+    raw_target: str,
+    board_id: str | None = None,
+    lang: str = 'ru',
+    *,
+    allow_unknown_numeric: bool = True,
+) -> tuple[int | None, bool]:
+    """Resolves admin target by numeric ID or anon tag; reports exact candidate IDs on collision."""
+    db = await get_pool()
+    uid, candidates = await resolve_admin_target_user_id(
+        db,
+        raw_target,
+        board_id=board_id,
+        allow_unknown_numeric=allow_unknown_numeric,
+    )
+    if len(candidates) > 1:
+        await message.answer(_format_admin_collision_message(raw_target, candidates, lang=lang), parse_mode="HTML")
+        return None, True
+    return uid, False
+
+
+async def _format_public_anon_label(db, uid: int | None, board_id: str = 'b', stream: str = 'ru') -> str:
+    """Public anonymous label 'Анон [Tag]', masked to plain 'Анон' ONLY when is_isolated=1."""
+    plain = "Anon" if stream in ("en", "int") else "Анон"
+    if not uid or uid <= 0:
+        return plain
+    if await _is_user_isolated_any(db, uid, board_id):
+        return plain
+    return f"{plain} [{get_anon_id(uid, stream=stream)}]"
+
+
+def _fmt_msk_time(dt_val: Any, with_seconds: bool = True) -> str:
+    """Formats aware datetime in MSK (UTC+3) for human-readable GlobalLogs."""
+    msk_dt = dt_val.astimezone(timezone(timedelta(hours=3)))
+    return msk_dt.strftime("%H:%M:%S MSK" if with_seconds else "%H:%M MSK")
+
+
+def _log_dm_command_telemetry(event: Any, board_id: str | None, user_id: int) -> None:
+    """Logs slash-command name (no args/PII) for DM observability."""
+    raw = (getattr(event, "text", None) or getattr(event, "caption", None) or "").strip()
+    if not raw.startswith("/"):
+        return
+    token = raw.split()[0].split("@")[0].lstrip("/").lower()[:32]
+    if not token:
+        return
+    chat_type = getattr(getattr(event, "chat", None), "type", "unknown") or "unknown"
+    try:
+        import common.database as _db_mod
+        telem_fn = getattr(_db_mod, "add_command_telemetry", None)
+        if callable(telem_fn):
+            spawn_task(telem_fn(token, board_id or "b", user_id, str(chat_type)))
+            return
+    except Exception:
+        pass
+    runtime_logger.info(
+        "cmd_telemetry cmd=/%s board=%s chat=%s uid_hash=%s",
+        token, board_id or "none", chat_type, safe_user_hash(user_id),
+    )
 import re
 import secrets
 import html
@@ -518,6 +705,8 @@ class BoardMiddleware(BaseMiddleware):
                 uid = user.id
                 if uid > 0:
                     weekly_active_users.setdefault(board_id, set()).add(uid)
+                if isinstance(event, types.Message) and uid > 0:
+                    _log_dm_command_telemetry(event, board_id, uid)
                 b_data = board_data.get(board_id)
                 if b_data:
                     is_user_admin = is_admin(uid, board_id)
@@ -3094,15 +3283,28 @@ async def _build_board_chunk_with_meta(
             if not text:
                 continue
 
-            # Strip literal [ContentType.*] tokens & prompt-injection markers
+            # Strip zero-width markers, embedded post headers, bot-promo/digest cards & prompt-injection markers
+            text = re.sub(r'[\u2060\u200b\u200c\u200d\ufeff]', '', text)
+            text = re.sub(r'(?im)^[ \t]*(?:###\s*(?:DIGEST|NEWSPAPER|АИРДРОП|НАЛОГОВЫЕ КАНИКУЛЫ)\s*###|Пост\s*№\s*\d+[^\n]*)[ \t]*\n?', '', text)
+            text = re.sub(r'Пост\s*№\s*\d+', '', text)
             text = _CONTENT_TYPE_TOKEN_RE.sub('', text)
             text = re.sub(r'\[/?(SYSTEM|ASSISTANT|USER)\]', '', text, flags=re.IGNORECASE)
             text = text.replace("<|im_start|>", "").replace("<|im_end|>", "").replace("<|endoftext|>", "")
             text = re.sub(r'[ \t]{2,}', ' ', text).strip()
 
-            # Filter out command spam and bare empty media markers
+            # Filter out command spam, bare empty media markers, and bot-promo / airdrop cards
             text_lower = text.strip().lower()
             if not text_lower or text_lower in _EMPTY_MEDIA_TOKENS:
+                continue
+            if (
+                text_lower.startswith("✅ подборка обновилась")
+                or "подборка обновилась" in text_lower and "закрытый каталог" in text_lower
+                or "горячие треды за 8 часов" in text_lower
+                or "утренний выпуск «вестник тгач»" in text_lower
+                or "газета тгача: хроника деградации" in text_lower
+                or "дроп шекелей" in text_lower and ("перехвачен" in text_lower or "успей забрать" in text_lower)
+                or "ежедневный аирдроп" in text_lower and "абу" in text_lower
+            ):
                 continue
             if text_lower.startswith('/') and len(text_lower.split()) <= 2:
                 cmd = text_lower.split()[0].lstrip('/')
@@ -4469,49 +4671,52 @@ async def help_broadcaster():
     await asyncio.gather(*tasks)
 async def send_welcome_sequence(bot: Bot, chat_id: int, board_id: str, stream: str = 'ru') -> bool:
     """
-    Отправляет новому пользователю структурированную приветственную последовательность:
-    1. Баннер + Манифест анонимной борды + Как общаться (постинг, реплаи, реакции) + Инлайн-кнопки меню.
-    2. Полный каталог досок + Ключевые команды для жизни + Официальные каналы/архивы (всё вместе, без рандома!).
+    Отправляет новому пользователю компактное приветствие (1 сообщение + 2×2 кнопки, без оффлайн-ссылок).
     """
     lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
     board_name = BOARD_CONFIG.get(board_id, {}).get('name', f"/{board_id}/")
 
-    # СООБЩЕНИЕ 1: Баннер + Манифест анонимной борды + Как общаться
     if lang == 'en':
         primary_message = (
-            f"⚡ <b>TGACH - Anonymous {board_name} in Telegram</b>\n\n"
-            "🌐 <b>Anonymous Imageboard:</b>\n"
-            "A true imageboard right inside Telegram: no VPNs, captchas, or censorship. "
-            "No usernames, profiles, or avatars: identity resets with every post. You are simply Anon among equals.\n\n"
-            "💬 <b>How to participate:</b>\n"
-            "• <b>Create a post:</b> Send any text, photo, video, or sticker to the bot - it instantly publishes to the board under an anonymous number.\n"
-            "• <b>Reply to Anon:</b> Use <b>Reply</b> to any post in the chat to link your answer.\n"
-            "• <b>Reactions:</b> 👍 awards shekels for quality content, 👎 sinks bad posts in sage.\n\n"
-            "☕ <i>Brew some tea and dive into the stream: you are home, Anon.</i>"
+            f"⚡ <b>TGACH — Anonymous {board_name}</b>\n\n"
+            "Send any text, photo, video, or sticker — it goes live anonymously. "
+            "Use <b>Reply</b> to answer posts; reactions move shekels (<code>+150..850 ₪</code> / <code>-75..-320 ₪</code>).\n\n"
+            "🔥 <b>Live right now:</b> <code>/bet</code> · <code>/court</code> · <code>/battle</code> · <code>/amulet</code> · <code>/ny_gift</code>\n"
+            "☕ <i>Jump in — no profiles, no logins.</i>"
         )
+        welcome_kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="📈 /bet Pool", callback_data="bet:hub"),
+             InlineKeyboardButton(text="📋 Full Menu", callback_data="menu_main")],
+            [InlineKeyboardButton(text="🔞 18+ Pack", callback_data="menu_18hub"),
+             InlineKeyboardButton(text="🟢 Live Boards", callback_data="help:boards")],
+        ])
     elif lang == 'jp':
         primary_message = (
-            f"⚡ <b>TGACH - Telegram内の完全匿名 {board_name}</b>\n\n"
-            "🌐 <b>完全匿名の掲示板文化:</b>\n"
-            "VPNやキャプチャなしで直感的に使えるリアルタイム掲示板。プロフィールやアイコン、履歴は存在せず、言葉そのものが評価される世界です。\n\n"
-            "💬 <b>使い方:</b>\n"
-            "• <b>投稿:</b> テキストや画像、動画を送るだけで、匿名番号で即座に板に流れます。\n"
-            "• <b>返信:</b> メッセージに<b>返信（Reply）</b>するとスレッドが繋がります。\n"
-            "• <b>リアクション:</b> 👍でシェケル獲得、👎でsage。\n\n"
-            "☕ <i>お茶を用意して、混沌のストリームへようこそ。ここは君の居場所だ、名無しさん。</i>"
+            f"⚡ <b>TGACH — 完全匿名 {board_name}</b>\n\n"
+            "テキストや画像・動画を送ると即座に匿名投稿。<b>返信（Reply）</b>で会話し、リアクションでシェケルが動きます。\n\n"
+            "🔥 <b>稼働中:</b> <code>/bet</code> · <code>/court</code> · <code>/battle</code> · <code>/amulet</code> · <code>/ny_gift</code>\n"
+            "☕ <i>登録不要。そのまま飛び込もう。</i>"
         )
+        welcome_kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="📈 /bet 予想", callback_data="bet:hub"),
+             InlineKeyboardButton(text="📋 全メニュー", callback_data="menu_main")],
+            [InlineKeyboardButton(text="🔞 18+ パック", callback_data="menu_18hub"),
+             InlineKeyboardButton(text="🟢 活発な板", callback_data="help:boards")],
+        ])
     else:
         primary_message = (
-            f"⚡ <b>ТГАЧ - Анонимная имиджборда {board_name} в Telegram</b>\n\n"
-            "🌐 <b>Анонимная имиджборда:</b>\n"
-            "Настоящая борда прямо в телеге: без VPN, капчи и цензуры. "
-            "Профилей, юзернеймов и аватарок нет: личность сбрасывается с каждым постом. Ты просто Анон среди равных.\n\n"
-            "💬 <b>Как здесь общаться:</b>\n"
-            "• <b>Пост в тред:</b> Просто отправь любой текст, фото, видео или стикер боту - оно мгновенно появится на доске под анонимным номером.\n"
-            "• <b>Ответ анону:</b> Сделай <b>Reply (Ответить)</b> на сообщение в чате, чтобы привязать ответ.\n"
-            "• <b>Реакции:</b> 👍 начисляет шекели автору за годный пост, 👎 топит сажей за хуйню.\n\n"
-            "☕ <i>Заваривай чай и вкатывайся в вечный тред: ты дома, Анон.</i>"
+            f"⚡ <b>ТГАЧ — анонимный {board_name} прямо в Telegram</b>\n\n"
+            "Кидай любой текст, фото, видео или стикер — оно сразу улетает в поток без ников и профилей. "
+            "<b>Reply</b> отвечает анону, реакции двигают шекели (<code>+150..850 ₪</code> за базу / <code>-75..-320 ₪</code> за сажу).\n\n"
+            "🔥 <b>Живой движ:</b> <code>/bet</code> · <code>/court</code> · <code>/battle</code> · <code>/amulet</code> · <code>/ny_gift</code>\n"
+            "☕ <i>Заваривай чай и вкатывайся — ты дома, Анон.</i>"
         )
+        welcome_kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="📈 /bet Тотализатор", callback_data="bet:hub"),
+             InlineKeyboardButton(text="📋 Всё меню", callback_data="menu_main")],
+            [InlineKeyboardButton(text="🔞 18+ пак", callback_data="menu_18hub"),
+             InlineKeyboardButton(text="🟢 Живые доски", callback_data="help:boards")],
+        ])
 
     primary_sent = False
     try:
@@ -4521,7 +4726,7 @@ async def send_welcome_sequence(bot: Bot, chat_id: int, board_id: str, stream: s
             chat_id=chat_id,
             caption=primary_message,
             category="start",
-            reply_markup=get_quick_menu_keyboard(board_id, stream=stream),
+            reply_markup=welcome_kb,
             parse_mode="HTML"
         )
         primary_sent = sent_banner is not None
@@ -4536,7 +4741,7 @@ async def send_welcome_sequence(bot: Bot, chat_id: int, board_id: str, stream: s
             await bot.send_message(
                 chat_id=chat_id,
                 text=primary_message,
-                reply_markup=get_quick_menu_keyboard(board_id, stream=stream),
+                reply_markup=welcome_kb,
                 parse_mode="HTML"
             )
             primary_sent = True
@@ -4544,24 +4749,11 @@ async def send_welcome_sequence(bot: Bot, chat_id: int, board_id: str, stream: s
             logger.warning(f"[welcome] Не удалось отправить приветствие {chat_id}: {e}")
             return False
 
-    await asyncio.sleep(1.5)
-
-    # СООБЩЕНИЕ 2: И каталог досок, И команды, И каналы/архивы (всё вместе, без рандома!)
-    secondary_message = generate_secondary_welcome_message(BOARD_CONFIG, lang=lang)
-    try:
-        await bot.send_message(
-            chat_id=chat_id,
-            text=secondary_message,
-            parse_mode="HTML",
-            disable_web_page_preview=True
-        )
-    except Exception as e:
-        logger.warning(f"[welcome] Не удалось отправить второе сообщение {chat_id}: {e}")
     return True
 async def send_active_pin_to_new_user(bot: Bot, user_id: int, board_id: str):
     """
     Проверяет, есть ли на доске активный глобальный закреп.
-    Если есть и он СВЕЖИЙ (< 48 часов) — отправляет. Старье не шлем.
+    Если есть и он СВЕЖИЙ (< 24 часов / 86400с) — отправляет. Старье не шлем.
     """
     b_data = board_data[board_id]
     pinned_post_num = b_data.get('active_pin')
@@ -5177,7 +5369,7 @@ def _build_main_shop_hub(user_id: int, balance: float):
 
 
 
-def _build_weapons_shop_content(user_id: int, balance: float):
+def _build_weapons_shop_content(user_id: int, balance: float, shit_charges: int | None = None):
     p_shit = get_current_item_price('shit', user_id=user_id, balance=balance)
     p_vomit = get_current_item_price('vomit', user_id=user_id, balance=balance)
     p_flag_ua = get_current_item_price('flag_ua', user_id=user_id, balance=balance)
@@ -5191,10 +5383,11 @@ def _build_weapons_shop_content(user_id: int, balance: float):
     p_van = get_current_item_price('partyvan', user_id=user_id, balance=balance)
     p_ext = get_current_item_price('extinguisher_obep', user_id=user_id, balance=balance)
 
+    shit_stock = f" [в кармане: {shit_charges}/{SHIT_MAX_CHARGES}]" if shit_charges is not None else ""
     text = (
         f"⚔️ <b>ЧЕРНЫЙ РЫНОК ОРУЖИЯ</b>\n"
         f"Баланс: <code>{int(balance):,} ₪</code>\n\n"
-        f"1. 🐒 <b>Говно</b> — <i>{p_shit} ₪</i> (Бросок /shit, дебафф 1-3ч 💩)\n"
+        f"1. 🐒 <b>Говно</b> — <i>{p_shit} ₪</i> (Бросок /shit, стек до {SHIT_MAX_CHARGES} шт, дебафф до 3ч 💩{shit_stock})\n"
         f"2. 🤮 <b>Блевота</b> — <i>{p_vomit} ₪</i> (/vomit на 1-3ч 🤮)\n"
         f"3. 🇺🇦 <b>Флаг UA</b> — <i>{p_flag_ua} ₪</i> (Повесить через /flag_ua 🇺🇦)\n"
         f"4. 🇷🇺 <b>Флаг RU</b> — <i>{p_flag_ru} ₪</i> (Повесить через /flag_ru 🇷🇺)\n"
@@ -5212,6 +5405,9 @@ def _build_weapons_shop_content(user_id: int, balance: float):
         [
             InlineKeyboardButton(text=f"🐒 Кусок говна ({p_shit}₪)", callback_data="shop_buy_shit"),
             InlineKeyboardButton(text=f"🤮 Блевота ({p_vomit}₪)", callback_data="shop_buy_vomit")
+        ],
+        [
+            InlineKeyboardButton(text=f"💩 Закупить говно ×5 ({p_shit * 5}₪)", callback_data="shop_buy_shit_5"),
         ],
         [
             InlineKeyboardButton(text=f"🇺🇦 Флаг Украины ({p_flag_ua}₪)", callback_data="shop_buy_flag_ua"),
@@ -6093,7 +6289,7 @@ async def cmd_buy(message: types.Message, board_id: str | None, stream: str = 'r
             "6. 🚮 Билет Дворника — 850 ₪ (<code>/buy 6</code> или <code>/buy дворник</code>)\n"
             "7. 🚔 Пативэн — 1500 ₪ (<code>/buy 7</code> или <code>/buy пативэн</code>)\n"
             "8. 🧯 Огнетушитель ОБЭП — 1200 ₪ (<code>/buy 8</code> или <code>/buy огнетушитель</code>)\n"
-            "9. 🐒 Говно — 80 ₪ (<code>/buy 9</code> или <code>/buy говно</code>)\n"
+            "9. 🐒 Говно — 80 ₪ (<code>/buy говно</code> или <code>/buy говно 5</code>, до 20 шт)\n"
             "10. 🤮 Блевота — 90 ₪ (<code>/buy 10</code> или <code>/buy блевота</code>)\n"
             "11. 🇺🇦 Флаг Украины — 120 ₪ (<code>/buy 11</code> или <code>/buy flag_ua</code>)\n"
             "12. 🇷🇺 Флаг России — 120 ₪ (<code>/buy 12</code> или <code>/buy flag_ru</code>)\n\n"
@@ -6110,7 +6306,16 @@ async def cmd_buy(message: types.Message, board_id: str | None, stream: str = 'r
         return
 
     raw_query = text_parts[1].strip()
-    item = resolve_shop_item(raw_query)
+    bulk_qty = 1
+    item = None
+    _m_bulk = re.fullmatch(r"(.+?)\s+(\d+)", raw_query)
+    if _m_bulk:
+        _base_item = resolve_shop_item(_m_bulk.group(1))
+        if _base_item == "shit":
+            item = "shit"
+            bulk_qty = max(1, min(SHIT_MAX_CHARGES, int(_m_bulk.group(2))))
+    if not item:
+        item = resolve_shop_item(raw_query)
     if not item:
         await message.reply(
             f"❌ Товар «{escape_html(raw_query)}» не найден в каталоге магазина!\n"
@@ -6120,7 +6325,10 @@ async def cmd_buy(message: types.Message, board_id: str | None, stream: str = 'r
         return
 
     db = await get_pool()
-    ok, msg, new_bal = await execute_shop_purchase(db, user_id, board_id, item)
+    if item == "shit" and bulk_qty > 1:
+        ok, msg, new_bal = await _execute_bulk_shit_purchase(db, user_id, board_id, bulk_qty)
+    else:
+        ok, msg, new_bal = await execute_shop_purchase(db, user_id, board_id, item)
     prefix = "✅ " if ok else ""
     await message.reply(f"{prefix}{msg}\n💳 Баланс: <code>{int(new_bal):,} ₪</code>", parse_mode="HTML")
 
@@ -6230,7 +6438,7 @@ async def cmd_use(message: types.Message, board_id: str | None, stream: str = 'r
 
     if resolved in ("pills", "аптечка", "аминазин"):
         DEBUFF_KEYS = (
-            "shit_until", "vomit_until", "flag_ua_until", "flag_ru_until",
+            "shit_until", "shit_stacks", "vomit_until", "flag_ua_until", "flag_ru_until",
             "peppersprayed_until", "cursed_until", "schizo_pill_until",
             "schizo_until", "foamed_until", "disarmed_until", "chloroformed_until", "foamed_reveal_until",
         )
@@ -6249,7 +6457,7 @@ async def cmd_use(message: types.Message, board_id: str | None, stream: str = 'r
                 if not active_items.get("pills_gun") and pills_cnt <= 0:
                     no_pills = True
                 else:
-                    had_debuff = any(_coerce_finite_ts(active_items.get(k)) > now for k in DEBUFF_KEYS)
+                    had_debuff = any(_coerce_finite_ts(active_items.get(k)) > now for k in DEBUFF_KEYS if k != "shit_stacks")
                     if not had_debuff:
                         async with db.execute(
                             "SELECT MAX(COALESCE(cursed_until, 0)) FROM Users WHERE user_id = ?",
@@ -6898,7 +7106,8 @@ async def cb_shop_cat_weapons(callback: types.CallbackQuery, board_id: str | Non
     user_id = callback.from_user.id
     db = await get_pool()
     balance = await get_user_global_balance(db, user_id)
-    text, kb = _build_weapons_shop_content(user_id, balance)
+    ai_shop = await _get_user_active_items(db, user_id, board_id)
+    text, kb = _build_weapons_shop_content(user_id, balance, shit_charges=_get_shit_charges(ai_shop))
     await _render_shop_subview(callback, text, kb, category="weapons")
     await safe_callback_answer(callback)
 
@@ -7755,9 +7964,15 @@ async def _build_inventory_content(user_id: int, board_id: str):
         buffs.append(f"🚮 <b>Билет Дворника:</b> {deletes_left} удалений (осталось {left_h}ч {left_m}мин)")
 
     shit_until = items.get("shit_until", 0)
-    if shit_until > now:
-        left_m = (shit_until - now) // 60
-        buffs.append(f"🐒 <b>Обмазан говном:</b> ({left_m} мин)")
+    if _coerce_finite_ts(shit_until) > now:
+        left_m = int((_coerce_finite_ts(shit_until) - now) // 60)
+        try:
+            _raw_ss = items.get("shit_stacks", 1)
+            _ss = max(1, int(_raw_ss)) if not isinstance(_raw_ss, bool) and _raw_ss is not None else 1
+        except (TypeError, ValueError):
+            _ss = 1
+        _ss_txt = f" ×{_ss}" if _ss > 1 else ""
+        buffs.append(f"🐒 <b>Обмазан говном{_ss_txt}:</b> ({left_m} мин)")
 
     vomit_until = items.get("vomit_until", 0)
     if vomit_until > now:
@@ -7796,8 +8011,9 @@ async def _build_inventory_content(user_id: int, board_id: str):
         weapons.append("🔪 <b>Заточка:</b> 1 шт. <i>(Реплай + /rob)</i>")
     if items.get("pepperspray_gun"):
         weapons.append("🧯 <b>Перцовый баллончик:</b> 1 шт. <i>(Авто-защита от /rob)</i>")
-    if items.get("shit_gun"):
-        weapons.append("🐒 <b>Кусок говна:</b> 1 шт. <i>(Реплай + /shit)</i>")
+    if items.get("shit_gun") or _get_shit_charges(items) > 0:
+        _sc = _get_shit_charges(items)
+        weapons.append(f"🐒 <b>Кусок говна:</b> {_sc} шт. <i>(Реплай + /shit)</i>")
     if items.get("vomit_gun"):
         weapons.append("🤮 <b>Блевота:</b> 1 шт. <i>(Реплай + /vomit)</i>")
     if items.get("flag_ua_gun"):
@@ -8218,11 +8434,14 @@ async def execute_shop_purchase(db, user_id: int, board_id: str, item: str) -> t
                 msg = f"🧯 Огнетушитель ОБЭП приобретен (зарядов: {cur_charges + 1}/3)!"
 
         elif item == "shit":
-            if active_items.get("shit_gun"):
-                err_msg = "Карманы уже полны говна! Сделай Reply + /shit"
+            cur_shit = _get_shit_charges(active_items)
+            if cur_shit >= SHIT_MAX_CHARGES:
+                err_msg = f"Карманы забиты под завязку (максимум {SHIT_MAX_CHARGES} шт.)! Сделай Reply + /shit"
             else:
+                new_shit = cur_shit + 1
                 active_items["shit_gun"] = True
-                msg = "🐒 Ты подобрал кусок говна! Сделай Reply на пост с командой /shit."
+                active_items["shit_charges"] = new_shit
+                msg = f"🐒 Ты подобрал кусок говна (зарядов: {new_shit}/{SHIT_MAX_CHARGES})! Сделай Reply на пост с командой /shit."
 
         elif item == "vomit":
             if active_items.get("vomit_gun"):
@@ -8246,7 +8465,7 @@ async def execute_shop_purchase(db, user_id: int, board_id: str, item: str) -> t
                 msg = "🇷🇺 Ты купил Флаг России! Сделай Reply на пост с командой /flag_ru."
 
         elif item == "pills":
-            DEBUFF_KEYS = ("shit_until", "vomit_until", "flag_ua_until", "flag_ru_until", "peppersprayed_until", "cursed_until", "schizo_pill_until", "schizo_until", "foamed_until", "disarmed_until", "chloroformed_until", "foamed_reveal_until")
+            DEBUFF_KEYS = ("shit_until", "shit_stacks", "vomit_until", "flag_ua_until", "flag_ru_until", "peppersprayed_until", "cursed_until", "schizo_pill_until", "schizo_until", "foamed_until", "disarmed_until", "chloroformed_until", "foamed_reveal_until")
             for k in DEBUFF_KEYS:
                 active_items.pop(k, None)
             await db.execute("UPDATE Users SET cursed_until = 0 WHERE user_id = ?", (user_id,))
@@ -8409,6 +8628,42 @@ async def execute_shop_purchase(db, user_id: int, board_id: str, item: str) -> t
 
 
 
+async def _execute_bulk_shit_purchase(db, user_id: int, board_id: str, qty: int) -> tuple[bool, str, float]:
+    """Buys up to `qty` shit charges sequentially via execute_shop_purchase (respects cap, daily limit & balance)."""
+    target_qty = max(1, min(SHIT_MAX_CHARGES, int(qty)))
+    bought = 0
+    last_msg = ""
+    last_bal = await get_user_global_balance(db, user_id)
+    stop_reason = ""
+    for _ in range(target_qty):
+        ok, m, last_bal = await execute_shop_purchase(db, user_id, board_id, "shit")
+        if not ok:
+            stop_reason = m
+            if bought == 0:
+                last_msg = m
+            break
+        bought += 1
+        last_msg = m
+    if bought == 0:
+        return False, last_msg or "Не удалось купить говно.", last_bal
+    if bought == 1 and target_qty == 1:
+        return True, last_msg, last_bal
+    ai_now = await _get_user_active_items(db, user_id, board_id)
+    cur_shit = _get_shit_charges(ai_now)
+    note = f"\n<i>(Остановлено: {stop_reason})</i>" if stop_reason else ""
+    return (
+        True,
+        f"🐒 Закуплено {bought} шт. говна (зарядов: {cur_shit}/{SHIT_MAX_CHARGES})! Reply + /shit.{note}",
+        last_bal,
+    )
+
+
+_WEAPON_SHOP_ITEMS = frozenset({
+    "shit", "shit_5", "vomit", "flag_ua", "flag_ru", "knife", "pepperspray",
+    "mute", "laxative", "schizopill", "janitor", "partyvan", "extinguisher_obep",
+})
+
+
 @dp.callback_query(F.data.startswith("shop_buy_"))
 async def cb_shop_buy(callback: types.CallbackQuery, board_id: str | None):
     board_id = board_id or 'b'
@@ -8419,13 +8674,20 @@ async def cb_shop_buy(callback: types.CallbackQuery, board_id: str | None):
     item = callback.data.replace("shop_buy_", "")
     db = await get_pool()
 
-    ok, msg, new_bal = await execute_shop_purchase(db, user_id, board_id, item)
-    await callback.answer(msg[:190], show_alert=True)
+    if item == "shit_5":
+        ok, msg, new_bal = await _execute_bulk_shit_purchase(db, user_id, board_id, 5)
+    else:
+        ok, msg, new_bal = await execute_shop_purchase(db, user_id, board_id, item)
+    await callback.answer(re.sub(r"<[^>]+>", "", msg)[:190], show_alert=True)
 
     if item in ("lootbox_whale", "whale_safe", "lootbox_trash", "lootbox_gold"):
         ai_updated = await _get_user_active_items(db, user_id, board_id)
         text, kb = _build_lootbox_opened_content(msg, user_id, new_bal, ai_updated)
         await _render_shop_subview(callback, text, kb, category="lootbox")
+    elif item in _WEAPON_SHOP_ITEMS:
+        ai_updated = await _get_user_active_items(db, user_id, board_id)
+        text, kb = _build_weapons_shop_content(user_id, new_bal, shit_charges=_get_shit_charges(ai_updated))
+        await _render_shop_subview(callback, text, kb, category="weapons")
     else:
         text, kb = _build_main_shop_hub(user_id, new_bal)
         await _render_shop_subview(callback, text, kb, category="shop")
@@ -8468,9 +8730,10 @@ async def _handle_shoot_bounce(ctx: ShootContext, duration_sec: int = 900):
         board_data[ctx.board_id]['mutes'][ctx.user_id] = datetime.now(UTC) + timedelta(seconds=eff_dur)
     await apply_regular_mute(ctx.user_id, ctx.board_id, eff_dur)
     await log_global_event('bot', f"🛡️ SHOOT_BOUNCE: Выстрел Anon[{get_anon_id(ctx.user_id)}] срикошетил от Anon[{get_anon_id(ctx.target_id)}] на /{ctx.board_id}/ (стрелок в муте на {dur_str})")
+    attacker_label = await _format_public_anon_label(ctx.db, ctx.user_id, ctx.board_id)
     bounce = (
         "🔰 <b>ЗЕРКАЛЬНЫЙ ЩИТ!</b>\n\n"
-        "Анон попытался выстрелить из Мут-Гана в автора этого поста, "
+        f"{attacker_label} попытался выстрелить из Мут-Гана в автора этого поста, "
         "но у цели сработал Зеркальный Щит!\n"
         f"Выстрел срикошетил. Стрелок улетает в мут на <b>{dur_str}</b> 🤡\n"
         "<i>(Щит цели израсходован.)</i>"
@@ -8515,10 +8778,11 @@ async def _handle_shoot_success(ctx: ShootContext):
         await sync_cross_board_combat_state(ctx.db, ctx.user_id, ctx.board_id, ctx.active_items, keys=("mute_gun",))
     await log_global_event('bot', f"💥 SHOOT: Юзер Anon[{get_anon_id(ctx.user_id)}] пристрелил Anon[{get_anon_id(ctx.target_id)}] на /{ctx.board_id}/ (мут на {mute_min}м)")
 
+    attacker_label = await _format_public_anon_label(ctx.db, ctx.user_id, ctx.board_id)
     helmet_note = "\n🪖 <i>Шлем ОМОНа поглотил 50% урона! Мут сокращен до 30 минут.</i>" if has_helmet else ""
     alert = (
         f"💥 <b>ВЫСТРЕЛ ИЗ МУТ-ГАНА!</b>\n\n"
-        f"Анон применил Мут-Ган и пристрелил автора этого поста!\n"
+        f"{attacker_label} применил Мут-Ган и пристрелил автора этого поста!\n"
         f"Жертва отправляется в мут на {mute_min} минут.{helmet_note}\n"
         f"<i>(Защита от Мут-Гана — Зеркальный Щит в /shop.)</i>"
     )
@@ -8720,8 +8984,8 @@ async def check_isolation_combat_guard(message: types.Message, attacker_id: int,
 
 async def check_target_grief_protection(message: types.Message, target_id: int, user_id: int, board_id: str) -> bool:
     """
-    Проверяет 5-минутное окно защиты цели от повторных атак (Anti-Griefing Target Immunity).
-    Если цель атаковали менее 5 минут назад, блокирует нападение и сохраняет предмет атакующему.
+    Проверяет 90-секундное окно защиты цели от повторных атак (Anti-Griefing Target Immunity).
+    Если цель атаковали менее 90 секунд назад, блокирует нападение и сохраняет предмет атакующему.
     """
     if is_admin(user_id, board_id):
         return False
@@ -9166,13 +9430,22 @@ async def cmd_shoot(message: types.Message, board_id: str | None, stream: str = 
 
     try:
         from common.anon_identity import generate_anon_name
-        shooter_name = generate_anon_name(user_id)
+        shooter_name = await _format_public_anon_label(db, user_id, board_id, stream=stream)
         wear_note = ("\n\n" + "\n".join(shoot_wear_alerts)) if shoot_wear_alerts else ""
+        shoot_target_pnum = await get_post_num_by_reply(message)
+        shoot_kb_rows = [
+            [InlineKeyboardButton(text="👗 Гардероб", callback_data="wardrobe_main")],
+        ]
+        if shoot_target_pnum:
+            shoot_kb_rows.append([
+                InlineKeyboardButton(text="⚖️ Оспорить в суде", callback_data=f"court:quick:{shoot_target_pnum}")
+            ])
         await message.bot.send_message(
             target_id,
             f"💥 <b>В тебя выстрелил {shooter_name} из Мут-Гана!</b>\n"
             f"Тебя отправили в мут на <b>{dur_str}</b> — ты временно не можешь писать на этой доске.\n"
             f"💡 Аноны могут опротестовать этот мут кнопкой в треде, либо ты можешь внести залог.{wear_note}",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=shoot_kb_rows),
             parse_mode="HTML"
         )
     except TelegramForbiddenError:
@@ -9346,9 +9619,10 @@ async def cmd_pepperspray(message: types.Message, board_id: str | None, stream: 
         await message.answer("🧯 У тебя нет Перцового баллончика! Купи его в магазине: /shop")
         return
     elif action_type == "shield_crack":
+        pepper_label = await _format_public_anon_label(db, user_id, board_id, stream=stream)
         if shield_left_min == 0:
             crack_board = "🔨 <b>ЗЕРКАЛО ПРОБИТО ПЕРЦОВКОЙ!</b>\nЕдкая струя расплавила слабый остаток Зеркального Щита жертвы — щит уничтожен!"
-            crack_dm = f"🔨 <b>ТВОЙ ЗЕРКАЛЬНЫЙ ЩИТ ДОБИТ ПЕРЦОВКОЙ В /{board_id}/!</b>\nАнон распылил в щит перцовку и снял остаток защиты."
+            crack_dm = f"🔨 <b>ТВОЙ ЗЕРКАЛЬНЫЙ ЩИТ ДОБИТ ПЕРЦОВКОЙ В /{board_id}/!</b>\n{pepper_label} распылил в щит перцовку и снял остаток защиты."
         else:
             crack_board = f"🔨 <b>ТРЕЩИНА В ЗЕРКАЛЕ!</b>\nСтруя перца затуманила Зеркальный Щит жертвы и срезала половину его времени (осталось ~{shield_left_min} мин)!"
             crack_dm = f"🔨 <b>ТВОЙ ЗЕРКАЛЬНЫЙ ЩИТ ПОМУТНЕЛ В /{board_id}/!</b>\nСтруя перцовки срезала 50% оставшегося времени щита (осталось ~{shield_left_min} мин)."
@@ -9411,11 +9685,12 @@ async def cmd_pepperspray(message: types.Message, board_id: str | None, stream: 
             await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
                              (json.dumps(active_items), user_id, board_id))
 
-    anon_target = generate_anon_name(target_id)
+    anon_target = await _format_public_anon_label(db, target_id, board_id, stream=stream)
+    pepper_attacker = await _format_public_anon_label(db, user_id, board_id, stream=stream)
     await message.bot.send_message(
         message.chat.id,
         f"🧯 <b>СТРУЯ В ЕБАЛО!</b>\n\n"
-        f"Анон выпустил струю жгучего перца в лицо <b>{anon_target}</b>!\n"
+        f"{pepper_attacker} выпустил струю жгучего перца в лицо <b>{anon_target}</b>!\n"
         f"Жертва ослеплена слезами и соплями на 1 час (запрещено нападать и грабить).\n"
         f"<i>(Перцовый баллончик израсходован)</i>",
         reply_to_message_id=message.reply_to_message.message_id,
@@ -9772,9 +10047,10 @@ async def cmd_rob(message: types.Message, board_id: str | None, stream: str = 'r
             f"Жертва выставила Зеркало! Твоя Заточка соскользнула, и ты в панике выронил <b>{loss} ₪</b> прямо в карман жертве!\n"
             f"<i>(Зеркало жертвы израсходовано)</i>"
         )
+        robber_label = await _format_public_anon_label(db, user_id, board_id, stream=stream)
         target_txt = (
             f"🪞 <b>ЗЕРКАЛО СРАБОТАЛО!</b>\n"
-            f"Анон попытался ограбить тебя с заточкой! Твое Зеркало отразило нападение: грабитель сам потерял <b>{loss} ₪</b> в твою пользу!"
+            f"{robber_label} попытался ограбить тебя с заточкой! Твое Зеркало отразило нападение: грабитель сам потерял <b>{loss} ₪</b> в твою пользу!"
         )
         try: await message.bot.send_message(target_id, target_txt, parse_mode="HTML")
         except Exception: pass
@@ -10088,17 +10364,25 @@ async def cmd_rob(message: types.Message, board_id: str | None, stream: str = 'r
     try:
         foil_price = BASE_SHOP_PRICES['tinfoil']
         knife_price = BASE_SHOP_PRICES['knife']
-        kb_rescue = InlineKeyboardMarkup(inline_keyboard=[
+        rob_target_pnum = await get_post_num_by_reply(message)
+        rob_kb_rows = [
             [InlineKeyboardButton(text=f"👽 Купить Шапочку из фольги ({foil_price} ₪)", callback_data="fast_rescue:buy_tinfoil")],
             [InlineKeyboardButton(text=f"🔪 Купить Заточку для мести ({knife_price} ₪)", callback_data="fast_rescue:buy_knife")],
-            [InlineKeyboardButton(text="🏪 Теневой магазин (/shop)", callback_data="shop_main_hub")]
-        ])
-        from common.anon_identity import generate_anon_name
-        robber_name = generate_anon_name(user_id)
+            [
+                InlineKeyboardButton(text="👗 Гардероб", callback_data="wardrobe_main"),
+                InlineKeyboardButton(text="🏪 Теневой магазин (/shop)", callback_data="shop_main_hub"),
+            ],
+        ]
+        if rob_target_pnum:
+            rob_kb_rows.append([
+                InlineKeyboardButton(text="⚖️ Оспорить в суде", callback_data=f"court:quick:{rob_target_pnum}")
+            ])
+        kb_rescue = InlineKeyboardMarkup(inline_keyboard=rob_kb_rows)
+        robber_name = await _format_public_anon_label(db, user_id, board_id, stream=stream)
         rob_wear_note = ("\n\n" + "\n".join(rob_wear_alerts)) if rob_wear_alerts else ""
         await message.bot.send_message(
             target_id,
-            f"🔪 <b>ТЕБЯ ОГРАБИЛ АНОН — {robber_name} В /{board_id}/!</b>\n\n"
+            f"🔪 <b>ТЕБЯ ОГРАБИЛ {robber_name} В /{board_id}/!</b>\n\n"
             f"Наглый грабитель с заточкой украл у тебя <b>{stolen:,} ₪</b>!\n\n"
             f"🛡️ <b>Совет по самообороне:</b> загляни в <b>/shop</b> и купи средства защиты (Шапочку из фольги, бронежилет), чтобы обезопасить свои шекели, или заточку для мести:{rob_wear_note}",
             reply_markup=kb_rescue,
@@ -10125,12 +10409,10 @@ async def cmd_shit(message: types.Message, board_id: str | None, stream: str = '
         return
 
     import time
-    from shared_state import (
-        register_attacker_effect,
-        get_combat_cooldown_remaining, set_combat_cooldown, register_target_attack
-    )
+    from shared_state import register_attacker_effect
     db = await get_pool()
-    current_time = int(time.time())
+    now_f = time.time()
+    current_time = int(now_f)
 
     target_id = await get_author_id_by_reply(message)
     if target_id == 0:
@@ -10149,14 +10431,17 @@ async def cmd_shit(message: types.Message, board_id: str | None, stream: str = '
     if await handle_attack_abuse_check(message, db, board_id, user_id, target_id):
         return
 
-    if await check_target_grief_protection(message, target_id, user_id, board_id):
+    active_items = await _get_user_active_items(db, user_id, board_id)
+    if _get_shit_charges(active_items) <= 0:
+        await message.answer("⚠️ У тебя нет куска говна в карманах! Купи его в /shop.")
         return
 
-    cd_rem = get_combat_cooldown_remaining(user_id)
-    if cd_rem > 0:
+    # Лёгкий отдельный кулдаун для /shit (3с, макс 6 бросков за 30с) без глобальной эскалации и без grief-лока.
+    shit_cd_rem = _check_shit_cooldown(user_id, now_f)
+    if shit_cd_rem > 0:
         await message.answer(
-            f"⏳ <b>Перезарядка!</b>\n"
-            f"Метнуть следующий кусок говна можно через <b>{cd_rem}с</b>.",
+            f"⏳ <b>Перезарядка говномёта!</b>\n"
+            f"Метнуть следующий кусок говна можно через <b>{shit_cd_rem}с</b> (макс 6 бросков за 30с).",
             parse_mode="HTML"
         )
         return
@@ -10170,31 +10455,28 @@ async def cmd_shit(message: types.Message, board_id: str | None, stream: str = '
         )
         return
 
-    active_items = await _get_user_active_items(db, user_id, board_id)
-    if not active_items.get("shit_gun"):
-        await message.answer("⚠️ У тебя нет куска говна в карманах! Купи его в /shop.")
-        return
-
     from common.bot_helpers import check_attacker_combat_debuffs
     if await check_attacker_combat_debuffs(message, active_items, current_time):
         return
 
     t_items = await _get_user_active_items(db, target_id, board_id)
-    if _coerce_finite_ts(t_items.get("shit_until")) > current_time:
-        await message.answer("⚠️ Жертва УЖЕ обмазана говном! Дай ей сначала отмыться.", parse_mode="HTML")
-        return
+    # Нелетальная боёвка ослаблена: /shit стакается поверх других визуальных дебаффов (лимит 2 снят).
 
-    from common.bot_helpers import get_active_visual_debuff_count
-    if get_active_visual_debuff_count(t_items, current_time) >= 2:
-        await message.answer(
-            "🛡️ <b>ПЕРЕНАСЫЩЕНИЕ БИОМАТЕРИАЛОМ!</b>\n"
-            "Жертва уже покрыта толстым слоем грязи и дебаффов (максимум 2 одновременно). Новый кусок говна соскальзывает и не держится!",
-            parse_mode="HTML"
-        )
-        return
+    _record_shit_throw(user_id, now_f)
 
-    active_items["shit_gun"] = False
-    set_combat_cooldown(user_id, 30)
+    def _apply_shit_stack(target_dict: dict, base_duration: int) -> tuple[int, int]:
+        prev_until = _coerce_finite_ts(target_dict.get("shit_until"))
+        if prev_until > current_time:
+            prev_stacks = max(1, int(target_dict.get("shit_stacks", 1) or 1))
+            new_stacks = prev_stacks + 1
+            added_sec = min(SHIT_STACK_STEP_SECONDS, base_duration)
+            new_until = min(int(prev_until) + added_sec, current_time + SHIT_MAX_STACK_SECONDS)
+        else:
+            new_stacks = 1
+            new_until = min(current_time + base_duration, current_time + SHIT_MAX_STACK_SECONDS)
+        target_dict["shit_until"] = new_until
+        target_dict["shit_stacks"] = new_stacks
+        return max(60, new_until - current_time), new_stacks
 
     from wardrobe_engine import get_wardrobe_total_stats, degrade_equipped_gear_on_combat
     attacker_stats = get_wardrobe_total_stats(active_items, current_time=current_time)
@@ -10206,14 +10488,14 @@ async def cmd_shit(message: types.Message, board_id: str | None, stream: str = '
         no_shit_gun = False
         async with db_transaction(db):
             active_items = await _get_user_active_items(db, user_id, board_id)
-            if not active_items.get("shit_gun"):
+            if _get_shit_charges(active_items) <= 0:
                 no_shit_gun = True
             else:
                 t_items = await _get_user_active_items(db, target_id, board_id)
-                active_items["shit_gun"] = False
+                _consume_shit_charge(active_items)
                 bw_hit, _ = degrade_equipped_gear_on_combat(t_items, action="boots", damage_pct=0.05)
                 await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
-                await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("shit_gun",))
+                await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("shit_gun", "shit_charges"))
                 if bw_hit:
                     await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(t_items), target_id, board_id))
                     await sync_cross_board_combat_state(db, target_id, board_id, t_items)
@@ -10237,28 +10519,32 @@ async def cmd_shit(message: types.Message, board_id: str | None, stream: str = '
         eff_san_red = max(0.0, san_reduction - tox_pierce)
         duration_sec = max(900, int(round(duration_sec * (1.0 - eff_san_red))))
 
-    dur_h = duration_sec // 3600
-    dur_m = (duration_sec % 3600) // 60
-    if dur_h > 0 and dur_m > 0:
-        dur_str = f"{dur_h}ч {dur_m}мин"
-    elif dur_h > 0:
-        dur_str = f"{dur_h}ч"
-    else:
-        dur_str = f"{dur_m}мин"
+    def _fmt_shit_dur(sec_val: int) -> str:
+        dh = sec_val // 3600
+        dm = (sec_val % 3600) // 60
+        if dh > 0 and dm > 0:
+            return f"{dh}ч {dm}мин"
+        if dh > 0:
+            return f"{dh}ч"
+        return f"{dm}мин"
+
+    dur_str = _fmt_shit_dur(duration_sec)
+    attacker_label = await _format_public_anon_label(db, user_id, board_id, stream=stream)
 
     if max(_coerce_finite_ts(t_items.get("reflect_shield_until")), _coerce_finite_ts(t_items.get("shield_until"))) > current_time:
         no_shit_gun = False
+        eff_dur_self = duration_sec
         async with db_transaction(db):
             active_items = await _get_user_active_items(db, user_id, board_id)
-            if not active_items.get("shit_gun"):
+            if _get_shit_charges(active_items) <= 0:
                 no_shit_gun = True
             else:
                 t_items = await _get_user_active_items(db, target_id, board_id)
-                active_items["shit_gun"] = False
+                _consume_shit_charge(active_items)
                 t_items["reflect_shield_until"] = 0
                 t_items["shield_until"] = 0
                 t_items["shield"] = False
-                active_items["shit_until"] = current_time + duration_sec
+                eff_dur_self, _ = _apply_shit_stack(active_items, duration_sec)
                 await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
                 await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(t_items), target_id, board_id))
                 await sync_cross_board_combat_state(db, user_id, board_id, active_items)
@@ -10267,8 +10553,9 @@ async def cmd_shit(message: types.Message, board_id: str | None, stream: str = '
             await message.answer("⚠️ У тебя нет куска говна в карманах! Купи его в /shop.")
             return
 
+        dur_str = _fmt_shit_dur(eff_dur_self)
         reply_txt = f"🪞 <b>РИКОШЕТ ЗЕРКАЛА ЗАДНЕГО ВИДА!</b>\nКусок говна со смачным звуком отскочил от Зеркала жертвы и залепил тебе все ебало!\nТеперь <b>ТЫ</b> обмазан говном на {dur_str}!\n<i>(Зеркало жертвы израсходовано)</i>"
-        target_txt = "🪞 <b>ЗЕРКАЛО ОТРАЗИЛО АТАКУ!</b>\nАнон попытался кинуть в тебя говном, но Зеркало отбило снаряд обратно в метателя!"
+        target_txt = f"🪞 <b>ЗЕРКАЛО ОТРАЗИЛО АТАКУ!</b>\n{attacker_label} попытался кинуть в тебя говном, но Зеркало отбило снаряд обратно в метателя!"
         try: await message.bot.send_message(target_id, target_txt, parse_mode="HTML")
         except Exception: pass
         await log_global_event('bot', f"🪞 SHIT_MIRROR: Говно от Anon[{get_anon_id(user_id)}] отражено зеркалом Anon[{get_anon_id(target_id)}] на /{board_id}/ (метатель в говне на {dur_str})")
@@ -10286,19 +10573,21 @@ async def cmd_shit(message: types.Message, board_id: str | None, stream: str = '
 
     if has_foil:
         no_shit_gun = False
+        eff_dur_self = duration_sec
         async with db_transaction(db):
             active_items = await _get_user_active_items(db, user_id, board_id)
-            if not active_items.get("shit_gun"):
+            if _get_shit_charges(active_items) <= 0:
                 no_shit_gun = True
             else:
-                active_items["shit_gun"] = False
-                active_items["shit_until"] = current_time + duration_sec
+                _consume_shit_charge(active_items)
+                eff_dur_self, _ = _apply_shit_stack(active_items, duration_sec)
                 await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
                 await sync_cross_board_combat_state(db, user_id, board_id, active_items)
         if no_shit_gun:
             await message.answer("⚠️ У тебя нет куска говна в карманах! Купи его в /shop.")
             return
 
+        dur_str = _fmt_shit_dur(eff_dur_self)
         await log_global_event('bot', f"👽 SHIT_FOIL: Говно от Anon[{get_anon_id(user_id)}] отскочило от фольги Anon[{get_anon_id(target_id)}] на /{board_id}/ (метатель в говне на {dur_str})")
         reply_txt = f"👽 <b>ШАПОЧКА ИЗ ФОЛЬГИ!</b>\nЖертва оказалась под защитой! Говно отскочило от фольги прямо тебе в лицо. Теперь ТЫ обмазан говном на {dur_str}!"
         await message.answer(reply_txt, parse_mode="HTML")
@@ -10306,14 +10595,24 @@ async def cmd_shit(message: types.Message, board_id: str | None, stream: str = '
 
     shit_wear_alerts: list[str] = []
     no_shit_gun = False
+    rem_shit_charges = 0
+    new_stacks = 1
+    eff_dur_target = duration_sec
+    target_ext_charges = 0
     async with db_transaction(db):
         active_items = await _get_user_active_items(db, user_id, board_id)
-        if not active_items.get("shit_gun"):
+        if _get_shit_charges(active_items) <= 0:
             no_shit_gun = True
         else:
             t_items = await _get_user_active_items(db, target_id, board_id)
-            active_items["shit_gun"] = False
-            t_items["shit_until"] = current_time + duration_sec
+            rem_shit_charges = _consume_shit_charge(active_items)
+            eff_dur_target, new_stacks = _apply_shit_stack(t_items, duration_sec)
+            if t_items.get("extinguisher_obep"):
+                try:
+                    raw_ec = t_items.get("extinguisher_obep_charges", 1)
+                    target_ext_charges = max(0, int(raw_ec)) if not isinstance(raw_ec, bool) else 0
+                except (TypeError, ValueError):
+                    target_ext_charges = 0
             try:
                 from wardrobe_engine import degrade_equipped_gear_on_combat
                 _, shit_wear_alerts = degrade_equipped_gear_on_combat(t_items, action="shit", damage_pct=0.05)
@@ -10329,30 +10628,48 @@ async def cmd_shit(message: types.Message, board_id: str | None, stream: str = '
                 "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
                 (target_id, board_id, json.dumps(t_items))
             )
-            await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("shit_gun",))
+            await sync_cross_board_combat_state(db, user_id, board_id, active_items, keys=("shit_gun", "shit_charges"))
             await sync_cross_board_combat_state(db, target_id, board_id, t_items)
     if no_shit_gun:
         await message.answer("⚠️ У тебя нет куска говна в карманах! Купи его в /shop.")
         return
-    await log_global_event('bot', f"💩 SHIT: Юзер Anon[{get_anon_id(user_id)}] обмазал говном Anon[{get_anon_id(target_id)}] на /{board_id}/ на {dur_str}")
-    register_attacker_effect("shit_gun", user_id, target_id, duration_sec)
-    register_target_attack(target_id)
+    dur_str = _fmt_shit_dur(eff_dur_target)
+    stack_note = f" (слой x{new_stacks})" if new_stacks > 1 else ""
+    await log_global_event('bot', f"💩 SHIT: Юзер Anon[{get_anon_id(user_id)}] обмазал говном Anon[{get_anon_id(target_id)}] на /{board_id}/ на {dur_str}{stack_note}")
+    register_attacker_effect("shit_gun", user_id, target_id, eff_dur_target)
     from common.debuff_phrases import get_shit_hit_text
-    await message.answer(get_shit_hit_text(dur_str), parse_mode="HTML")
+    extra_hit_line = f"\n<i>(Слоёв на цели: {new_stacks} · осталось зарядов: {rem_shit_charges})</i>" if (new_stacks > 1 or rem_shit_charges > 0) else ""
+    await message.answer(get_shit_hit_text(dur_str) + extra_hit_line, parse_mode="HTML")
+
+    # Троттлинг ЛС жертве: макс 1 DM за 60с на цель (защита от 429).
+    last_dm_ts = _SHIT_DM_THROTTLE.get(target_id, 0.0)
+    if (now_f - last_dm_ts) < 60.0:
+        return
+    if len(_SHIT_DM_THROTTLE) > 5000:
+        for t_old in [k for k, v in _SHIT_DM_THROTTLE.items() if (now_f - v) >= 60.0]:
+            _SHIT_DM_THROTTLE.pop(t_old, None)
+    _SHIT_DM_THROTTLE[target_id] = now_f
+
     try:
         pills_price = get_current_item_price('pills')
         foil_price = get_current_item_price('tinfoil')
-        kb_rescue = InlineKeyboardMarkup(inline_keyboard=[
+        kb_rows = [
             [InlineKeyboardButton(text=f"💊 Смыть говно Аминазином ({pills_price} ₪)", callback_data="fast_rescue:clean_pills")],
-            [InlineKeyboardButton(text=f"👽 Надеть Шапочку из фольги ({foil_price} ₪)", callback_data="fast_rescue:buy_tinfoil")]
-        ])
-        from common.anon_identity import generate_anon_name
-        attacker_name = generate_anon_name(user_id)
+            [InlineKeyboardButton(text=f"👽 Надеть Шапочку из фольги ({foil_price} ₪)", callback_data="fast_rescue:buy_tinfoil")],
+        ]
+        if target_ext_charges > 0:
+            kb_rows.append([
+                InlineKeyboardButton(
+                    text=f"🧯 Смыть Огнетушителем ({target_ext_charges} зар.)",
+                    callback_data="fast_rescue:extinguish",
+                )
+            ])
+        kb_rescue = InlineKeyboardMarkup(inline_keyboard=kb_rows)
         shit_wear_note = ("\n\n" + "\n".join(shit_wear_alerts)) if shit_wear_alerts else ""
         await message.bot.send_message(
             target_id,
-            f"🐒 <b>В ТЕБЯ КИНУЛ ГОВНОМ {attacker_name}!</b>\n"
-            f"Анон {attacker_name} обмазал тебя. У тебя статус 💩 на {dur_str}.\n\n"
+            f"🐒 <b>В ТЕБЯ КИНУЛ ГОВНОМ {attacker_label}!</b>\n"
+            f"{attacker_label} обмазал тебя{stack_note}. У тебя статус 💩 на {dur_str}.\n\n"
             f"⚡ <b>Быстрое спасение:</b> нажми кнопку ниже, чтобы мгновенно отмыться:{shit_wear_note}",
             reply_markup=kb_rescue,
             parse_mode="HTML"
@@ -10399,23 +10716,21 @@ async def cmd_vomit(message: types.Message, board_id: str | None, stream: str = 
     if await handle_attack_abuse_check(message, db, board_id, user_id, target_id):
         return
 
-    if await check_target_grief_protection(message, target_id, user_id, board_id):
-        return
-
-    cd_rem = get_combat_cooldown_remaining(user_id)
-    if cd_rem > 0:
+    # Нелетальная боёвка ослаблена: без grief-лока и глобального КД — лёгкий КД 10с.
+    v_cd_rem = _check_nonlethal_cooldown("vomit", user_id, float(current_time), cooldown_sec=10.0)
+    if v_cd_rem > 0:
         await message.answer(
             f"⏳ <b>Перезарядка!</b>\n"
-            f"Блевать снова можно через <b>{cd_rem}с</b>.",
+            f"Блевать снова можно через <b>{v_cd_rem}с</b>.",
             parse_mode="HTML"
         )
         return
 
     target_posts = await get_user_posts_count(db, target_id, board_id)
-    if target_posts < 50:
+    if target_posts < 15:
         await message.answer(
             "🔰 <b>ОТЛЁТ АТАКИ! ИММУНИТЕТ НОВИЧКА!</b>\n"
-            "Цель защищена статусом новичка (менее 50 постов на борде). Облевать новичка нельзя, блевота осталась при тебе.",
+            "Цель защищена статусом новичка (менее 15 постов на борде). Облевать новичка нельзя, блевота осталась при тебе.",
             parse_mode="HTML"
         )
         return
@@ -10434,17 +10749,8 @@ async def cmd_vomit(message: types.Message, board_id: str | None, stream: str = 
         await message.answer("⚠️ Жертва УЖЕ обблёвана с ног до головы! Дай ей сначала отмыться.", parse_mode="HTML")
         return
 
-    from common.bot_helpers import get_active_visual_debuff_count
-    if get_active_visual_debuff_count(t_items, current_time) >= 2:
-        await message.answer(
-            "🛡️ <b>ПЕРЕНАСЫЩЕНИЕ БИОМАТЕРИАЛОМ!</b>\n"
-            "Жертва уже покрыта толстым слоем грязи и дебаффов (максимум 2 одновременно). Брызги блевоты соскальзывают и не держатся!",
-            parse_mode="HTML"
-        )
-        return
-
-    active_items["vomit_gun"] = False
-    set_combat_cooldown(user_id, 60)
+    # Нелетальная боёвка ослаблена: блевота ложится поверх других визуальных дебаффов (лимит 2 снят).
+    _record_nonlethal_cooldown("vomit", user_id, float(current_time))
 
     # Рандомная длительность от 1 до 3 часов
     duration_sec = random.randint(3600, 10800)
@@ -10474,7 +10780,8 @@ async def cmd_vomit(message: types.Message, board_id: str | None, stream: str = 
             return
 
         reply_txt = f"🪞 <b>РИКОШЕТ ЗЕРКАЛА ЗАДНЕГО ВИДА!</b>\nСтруя блевоты со смачным звуком отскочила от Зеркала жертвы и залила тебя с ног до головы!\nТеперь <b>ТЫ</b> обблёван на {dur_str}!\n<i>(Зеркало жертвы израсходовано)</i>"
-        target_txt = "🪞 <b>ЗЕРКАЛО ОТРАЗИЛО АТАКУ!</b>\nАнон попытался облевать тебя, но Зеркало отразило брызги прямо в нападающего!"
+        vomit_attacker = await _format_public_anon_label(db, user_id, board_id, stream=stream)
+        target_txt = f"🪞 <b>ЗЕРКАЛО ОТРАЗИЛО АТАКУ!</b>\n{vomit_attacker} попытался облевать тебя, но Зеркало отразило брызги прямо в нападающего!"
         try: await message.bot.send_message(target_id, target_txt, parse_mode="HTML")
         except Exception: pass
         await log_global_event('bot', f"🪞 VOMIT_MIRROR: Блевота от Anon[{get_anon_id(user_id)}] отражена зеркалом Anon[{get_anon_id(target_id)}] на /{board_id}/ (метатель облёван на {dur_str})")
@@ -10519,6 +10826,7 @@ async def cmd_vomit(message: types.Message, board_id: str | None, stream: str = 
         return
 
     no_vomit_gun = False
+    target_ext_charges = 0
     async with db_transaction(db):
         active_items = await _get_user_active_items(db, user_id, board_id)
         if not active_items.get("vomit_gun"):
@@ -10527,6 +10835,7 @@ async def cmd_vomit(message: types.Message, board_id: str | None, stream: str = 
             t_items = await _get_user_active_items(db, target_id, board_id)
             active_items["vomit_gun"] = False
             t_items["vomit_until"] = current_time + duration_sec
+            target_ext_charges = _get_extinguisher_charges(t_items)
             await db.execute(
                 "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
                 "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
@@ -10550,10 +10859,18 @@ async def cmd_vomit(message: types.Message, board_id: str | None, stream: str = 
     try:
         pills_price = get_current_item_price('pills')
         foil_price = get_current_item_price('tinfoil')
-        kb_rescue = InlineKeyboardMarkup(inline_keyboard=[
+        kb_rows = [
             [InlineKeyboardButton(text=f"💊 Отмыться Аминазином ({pills_price} ₪)", callback_data="fast_rescue:clean_pills")],
             [InlineKeyboardButton(text=f"👽 Надеть Шапочку из фольги ({foil_price} ₪)", callback_data="fast_rescue:buy_tinfoil")]
-        ])
+        ]
+        if target_ext_charges > 0:
+            kb_rows.append([
+                InlineKeyboardButton(
+                    text=f"🧯 Смыть Огнетушителем ({target_ext_charges} зар.)",
+                    callback_data="fast_rescue:extinguish",
+                )
+            ])
+        kb_rescue = InlineKeyboardMarkup(inline_keyboard=kb_rows)
         await message.bot.send_message(
             target_id,
             f"🤮 <b>ТЕБЯ ОБЛЕВАЛИ!</b>\n"
@@ -10610,15 +10927,7 @@ async def cmd_flag_ua(message: types.Message, board_id: str | None, stream: str 
         await message.answer("⚠️ На жертве УЖЕ висит флаг Украины! Второй вешать некуда.", parse_mode="HTML")
         return
 
-    from common.bot_helpers import get_active_visual_debuff_count
-    if get_active_visual_debuff_count(t_items, current_time) >= 2 and not (_coerce_finite_ts(t_items.get("flag_ru_until")) > current_time):
-        await message.answer(
-            "🛡️ <b>ПЕРЕНАСЫЩЕНИЕ ДЕБАФФАМИ!</b>\n"
-            "Жертва уже перегружена дебаффами (максимум 2 одновременно). Флаг некуда прицепить!",
-            parse_mode="HTML"
-        )
-        return
-
+    # Нелетальная боёвка ослаблена: флаг Украины вешается поверх любых визуальных дебаффов (лимит 2 снят).
     # ФЛАГ УКРАИНЫ РАЗРЕШЕН ВСЕГДА (БЕЗ КУЛДАУНА)!
     # Рандомная длительность от 1 до 3 часов
     duration_sec = random.randint(3600, 10800)
@@ -10663,6 +10972,7 @@ async def cmd_flag_ua(message: types.Message, board_id: str | None, stream: str 
         return
 
     no_ua_gun = False
+    target_ext_charges = 0
     async with db_transaction(db):
         active_items = await _get_user_active_items(db, user_id, board_id)
         if not active_items.get("flag_ua_gun"):
@@ -10672,6 +10982,7 @@ async def cmd_flag_ua(message: types.Message, board_id: str | None, stream: str 
             active_items["flag_ua_gun"] = False
             t_items["flag_ua_until"] = current_time + duration_sec
             t_items["flag_ru_until"] = 0
+            target_ext_charges = _get_extinguisher_charges(t_items)
             await db.execute(
                 "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
                 "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
@@ -10693,10 +11004,18 @@ async def cmd_flag_ua(message: types.Message, board_id: str | None, stream: str 
     try:
         pills_price = get_current_item_price('pills')
         foil_price = get_current_item_price('tinfoil')
-        kb_rescue = InlineKeyboardMarkup(inline_keyboard=[
+        kb_rows = [
             [InlineKeyboardButton(text=f"💊 Снять флаг Аминазином ({pills_price} ₪)", callback_data="fast_rescue:clean_pills")],
             [InlineKeyboardButton(text=f"👽 Надеть Шапочку из фольги ({foil_price} ₪)", callback_data="fast_rescue:buy_tinfoil")]
-        ])
+        ]
+        if target_ext_charges > 0:
+            kb_rows.append([
+                InlineKeyboardButton(
+                    text=f"🧯 Смыть Огнетушителем ({target_ext_charges} зар.)",
+                    callback_data="fast_rescue:extinguish",
+                )
+            ])
+        kb_rescue = InlineKeyboardMarkup(inline_keyboard=kb_rows)
         await message.bot.send_message(
             target_id,
             f"🇺🇦 <b>НА ТЕБЯ ПОВЕСИЛИ ФЛАГ!</b>\n"
@@ -10753,15 +11072,7 @@ async def cmd_flag_ru(message: types.Message, board_id: str | None, stream: str 
         await message.answer("⚠️ На жертве УЖЕ висит флаг России! Второй вешать некуда.", parse_mode="HTML")
         return
 
-    from common.bot_helpers import get_active_visual_debuff_count
-    if get_active_visual_debuff_count(t_items, current_time) >= 2 and not (_coerce_finite_ts(t_items.get("flag_ua_until")) > current_time):
-        await message.answer(
-            "🛡️ <b>ПЕРЕНАСЫЩЕНИЕ ДЕБАФФАМИ!</b>\n"
-            "Жертва уже перегружена дебаффами (максимум 2 одновременно). Флаг некуда прицепить!",
-            parse_mode="HTML"
-        )
-        return
-
+    # Нелетальная боёвка ослаблена: флаг России вешается поверх любых визуальных дебаффов (лимит 2 снят).
     # ФЛАГ РОССИИ РАЗРЕШЕН ВСЕГДА (БЕЗ КУЛДАУНА)!
     # Рандомная длительность от 1 до 3 часов
     duration_sec = random.randint(3600, 10800)
@@ -10806,6 +11117,7 @@ async def cmd_flag_ru(message: types.Message, board_id: str | None, stream: str 
         return
 
     no_ru_gun = False
+    target_ext_charges = 0
     async with db_transaction(db):
         active_items = await _get_user_active_items(db, user_id, board_id)
         if not active_items.get("flag_ru_gun"):
@@ -10815,6 +11127,7 @@ async def cmd_flag_ru(message: types.Message, board_id: str | None, stream: str 
             active_items["flag_ru_gun"] = False
             t_items["flag_ru_until"] = current_time + duration_sec
             t_items["flag_ua_until"] = 0
+            target_ext_charges = _get_extinguisher_charges(t_items)
             await db.execute(
                 "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
                 "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
@@ -10836,10 +11149,18 @@ async def cmd_flag_ru(message: types.Message, board_id: str | None, stream: str 
     try:
         pills_price = get_current_item_price('pills')
         foil_price = get_current_item_price('tinfoil')
-        kb_rescue = InlineKeyboardMarkup(inline_keyboard=[
+        kb_rows = [
             [InlineKeyboardButton(text=f"💊 Снять флаг Аминазином ({pills_price} ₪)", callback_data="fast_rescue:clean_pills")],
             [InlineKeyboardButton(text=f"👽 Надеть Шапочку из фольги ({foil_price} ₪)", callback_data="fast_rescue:buy_tinfoil")]
-        ])
+        ]
+        if target_ext_charges > 0:
+            kb_rows.append([
+                InlineKeyboardButton(
+                    text=f"🧯 Смыть Огнетушителем ({target_ext_charges} зар.)",
+                    callback_data="fast_rescue:extinguish",
+                )
+            ])
+        kb_rescue = InlineKeyboardMarkup(inline_keyboard=kb_rows)
         await message.bot.send_message(
             target_id,
             f"🇷🇺 <b>НА ТЕБЯ ПОВЕСИЛИ ФЛАГ!</b>\n"
@@ -10865,7 +11186,7 @@ async def cmd_cure(message: types.Message, board_id: str | None, stream: str = '
     now = int(time.time())
     price = get_current_item_price('pills')
     DEBUFF_KEYS = (
-        "shit_until", "vomit_until", "flag_ua_until", "flag_ru_until",
+        "shit_until", "shit_stacks", "vomit_until", "flag_ua_until", "flag_ru_until",
         "peppersprayed_until", "cursed_until", "schizo_pill_until",
         "schizo_until", "foamed_until", "disarmed_until", "chloroformed_until", "foamed_reveal_until",
     )
@@ -10874,7 +11195,7 @@ async def cmd_cure(message: types.Message, board_id: str | None, stream: str = '
     balance = 0.0
     async with db_transaction(db):
         active_items = await _get_user_active_items(db, user_id, board_id)
-        has_debuff = any(_coerce_finite_ts(active_items.get(k)) > now for k in DEBUFF_KEYS)
+        has_debuff = any(_coerce_finite_ts(active_items.get(k)) > now for k in DEBUFF_KEYS if k != "shit_stacks")
         if not has_debuff:
             async with db.execute(
                 "SELECT MAX(COALESCE(cursed_until, 0)) FROM Users WHERE user_id = ?",
@@ -10966,7 +11287,7 @@ async def cmd_extinguish(message: types.Message, board_id: str | None, stream: s
         return
 
     DEBUFF_KEYS = (
-        "shit_until", "vomit_until", "flag_ua_until", "flag_ru_until",
+        "shit_until", "shit_stacks", "vomit_until", "flag_ua_until", "flag_ru_until",
         "peppersprayed_until", "cursed_until", "schizo_pill_until", "schizo_until",
         "foamed_until", "disarmed_until", "chloroformed_until", "foamed_reveal_until"
     )
@@ -10994,13 +11315,14 @@ async def cmd_extinguish(message: types.Message, board_id: str | None, stream: s
     if not target_id or target_id == 0 or target_id == user_id:
         ext_state = "ok"
         rem_charges = 0
+        washed_shit_stacks = 0
         async with db_lock:
             async with db_transaction(db):
                 active_items = await _get_user_active_items(db, user_id, board_id)
                 if not active_items.get("extinguisher_obep"):
                     ext_state = "no_gun"
                 else:
-                    has_debuff = any(_coerce_finite_ts(active_items.get(k)) > now for k in DEBUFF_KEYS)
+                    has_debuff = any(_coerce_finite_ts(active_items.get(k)) > now for k in DEBUFF_KEYS if k != "shit_stacks")
                     if not has_debuff:
                         async with db.execute("SELECT MAX(COALESCE(cursed_until, 0)) FROM Users WHERE user_id = ?", (user_id,)) as c:
                             row = await c.fetchone()
@@ -11009,6 +11331,8 @@ async def cmd_extinguish(message: types.Message, board_id: str | None, stream: s
                     if not has_debuff:
                         ext_state = "clean"
                     else:
+                        if _coerce_finite_ts(active_items.get("shit_until")) > now:
+                            washed_shit_stacks = max(1, int(active_items.get("shit_stacks", 1) or 1))
                         rem_charges = _consume_charge(active_items)
                         for k in DEBUFF_KEYS:
                             active_items.pop(k, None)
@@ -11020,6 +11344,8 @@ async def cmd_extinguish(message: types.Message, board_id: str | None, stream: s
                                 row_items = json.loads(raw_items) if raw_items else {}
                             except Exception:
                                 row_items = {}
+                            if _coerce_finite_ts(row_items.get("shit_until")) > now:
+                                washed_shit_stacks = max(washed_shit_stacks, max(1, int(row_items.get("shit_stacks", 1) or 1)))
                             for k in DEBUFF_KEYS:
                                 row_items.pop(k, None)
                             if b_row_id == board_id:
@@ -11048,10 +11374,11 @@ async def cmd_extinguish(message: types.Message, board_id: str | None, stream: s
         from shared_state import clear_combat_cooldown
         clear_combat_cooldown(user_id)
 
+        layers_note = f"\n💩 Смыто {_format_shit_layers_ru(washed_shit_stacks)} говна!" if washed_shit_stacks > 0 else ""
         await log_global_event('bot', f"🧯 EXTINGUISH_SELF: Юзер Anon[{get_anon_id(user_id)}] смыл с себя все дебаффы Огнетушителем ОБЭП на /{board_id}/ (осталось {rem_charges} зар.)")
         await message.reply(
             f"🧯 <b>ОГНЕТУШИТЕЛЬ ОБЭП: САМООЧИЩЕНИЕ!</b>\n"
-            f"Ты сорвал чеку и окатил себя плотной очищающей пеной!\n"
+            f"Ты сорвал чеку и окатил себя плотной очищающей пеной!{layers_note}\n"
             f"Все токсичные дебаффы (говно 💩, блевота 🤮, флаги 🇺🇦/🇷🇺, перец, понос и шиза) моментально смыты!\n"
             f"<i>(Осталось зарядов: {rem_charges}/3)</i>",
             parse_mode="HTML"
@@ -11061,7 +11388,7 @@ async def cmd_extinguish(message: types.Message, board_id: str | None, stream: s
     # 2. ПРИМЕНЕНИЕ С РЕПЛАЕМ НА ДРУГОГО ПОЛЬЗОВАТЕЛЯ
     t_items = await _get_user_active_items(db, target_id, board_id)
 
-    target_has_debuff = any(_coerce_finite_ts(t_items.get(k)) > now for k in DEBUFF_KEYS)
+    target_has_debuff = any(_coerce_finite_ts(t_items.get(k)) > now for k in DEBUFF_KEYS if k != "shit_stacks")
     if not target_has_debuff:
         async with db.execute("SELECT MAX(COALESCE(cursed_until, 0)) FROM Users WHERE user_id = ?", (target_id,)) as c:
             row = await c.fetchone()
@@ -11072,6 +11399,7 @@ async def cmd_extinguish(message: types.Message, board_id: str | None, stream: s
     if target_has_debuff:
         rescue_state = "ok"
         rem_charges = 0
+        washed_shit_stacks = 0
         async with db_lock:
             async with db_transaction(db):
                 active_items = await _get_user_active_items(db, user_id, board_id)
@@ -11079,6 +11407,8 @@ async def cmd_extinguish(message: types.Message, board_id: str | None, stream: s
                 if not active_items.get("extinguisher_obep"):
                     rescue_state = "no_gun"
                 else:
+                    if _coerce_finite_ts(t_items.get("shit_until")) > now:
+                        washed_shit_stacks = max(1, int(t_items.get("shit_stacks", 1) or 1))
                     rem_charges = _consume_charge(active_items)
                     for k in DEBUFF_KEYS:
                         t_items.pop(k, None)
@@ -11095,6 +11425,8 @@ async def cmd_extinguish(message: types.Message, board_id: str | None, stream: s
                             row_items = json.loads(raw_items) if raw_items else {}
                         except Exception:
                             row_items = {}
+                        if _coerce_finite_ts(row_items.get("shit_until")) > now:
+                            washed_shit_stacks = max(washed_shit_stacks, max(1, int(row_items.get("shit_stacks", 1) or 1)))
                         for k in DEBUFF_KEYS:
                             row_items.pop(k, None)
                         if b_row_id == board_id:
@@ -11111,10 +11443,11 @@ async def cmd_extinguish(message: types.Message, board_id: str | None, stream: s
         from shared_state import clear_combat_cooldown
         clear_combat_cooldown(target_id)
 
+        layers_note = f"\n💩 Смыто {_format_shit_layers_ru(washed_shit_stacks)} говна!" if washed_shit_stacks > 0 else ""
         await log_global_event('bot', f"🧯 EXTINGUISH_RESCUE: Юзер Anon[{get_anon_id(user_id)}] спас Anon[{get_anon_id(target_id)}] от дебаффов Огнетушителем ОБЭП на /{board_id}/ (осталось {rem_charges} зар.)")
         await message.reply(
             f"🧯 <b>СПАСАТЕЛЬНАЯ ОПЕРАЦИЯ ОБЭП!</b>\n\n"
-            f"Анон <b>[{get_anon_id(user_id)}]</b> вскрыл Огнетушитель ОБЭП и залил пеной жертву травли <b>[{get_anon_id(target_id)}]</b>!\n"
+            f"Анон <b>[{get_anon_id(user_id)}]</b> вскрыл Огнетушитель ОБЭП и залил пеной жертву травли <b>[{get_anon_id(target_id)}]</b>!{layers_note}\n"
             f"✨ Все дебаффы (говно 💩, блевота 🤮, флаги 🇺🇦/🇷🇺, понос и шиза) нейтрализованы!\n"
             f"<i>(У спасателя осталось зарядов: {rem_charges}/3)</i>",
             parse_mode="HTML"
@@ -11173,6 +11506,7 @@ async def cmd_extinguish(message: types.Message, board_id: str | None, stream: s
                     t_items["shield"] = False
                     for g in ("mute_gun", "partyvan_gun", "knife_gun", "shit_gun", "vomit_gun", "flag_ua_gun", "flag_ru_gun", "laxative_gun", "schizopill_gun"):
                         active_items.pop(g, None)
+                    active_items.pop("shit_charges", None)
                     active_items["foamed_until"] = now + 300
                     active_items["disarmed_until"] = now + 300
                     await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
@@ -11185,6 +11519,7 @@ async def cmd_extinguish(message: types.Message, board_id: str | None, stream: s
                     for g in ("mute_gun", "partyvan_gun", "knife_gun", "shit_gun", "vomit_gun", "flag_ua_gun", "flag_ru_gun", "laxative_gun", "schizopill_gun"):
                         if t_items.pop(g, None):
                             disarmed_target_guns.append(g)
+                    t_items.pop("shit_charges", None)
                     t_items["foamed_until"] = now + 300
                     t_items["disarmed_until"] = now + 300
                     t_items["foamed_reveal_until"] = now + 300
@@ -11254,9 +11589,6 @@ async def cmd_curse(message: types.Message, board_id: str | None, stream: str = 
     if await handle_attack_abuse_check(message, db, board_id, user_id, target_id):
         return
 
-    if await check_target_grief_protection(message, target_id, user_id, board_id):
-        return
-
     target_posts = await get_user_posts_count(db, target_id, board_id)
     if target_posts < 15:
         await message.answer(
@@ -11291,12 +11623,11 @@ async def cmd_curse(message: types.Message, board_id: str | None, stream: str = 
         )
         return
 
-    cd_rem = get_combat_cooldown_remaining(user_id)
+    cd_rem = _check_nonlethal_cooldown("curse", user_id, float(current_time), cooldown_sec=10.0)
     if cd_rem > 0:
-        cd_sec = cd_rem
         await message.answer(
             f"⏳ <b>Перезарядка слабительного!</b>\n"
-            f"Следующая доза доступна через <b>{cd_sec}с</b>.",
+            f"Следующая доза доступна через <b>{cd_rem}с</b>.",
             parse_mode="HTML"
         )
         return
@@ -11324,8 +11655,7 @@ async def cmd_curse(message: types.Message, board_id: str | None, stream: str = 
         return
 
     t_items = await _get_user_active_items(db, target_id, board_id)
-    register_target_attack(target_id)
-    set_combat_cooldown(user_id, 30)
+    _record_nonlethal_cooldown("curse", user_id, float(current_time))
 
     from wardrobe_engine import get_wardrobe_total_stats
     t_stats = get_wardrobe_total_stats(t_items, current_time=current_time)
@@ -11414,6 +11744,7 @@ async def cmd_curse(message: types.Message, board_id: str | None, stream: str = 
 
     curse_duration = 3600
     no_gun = False
+    target_ext_charges = 0
     async with db_lock:
         async with db_transaction(db):
             active_items = await _get_user_active_items(db, user_id, board_id)
@@ -11430,6 +11761,7 @@ async def cmd_curse(message: types.Message, board_id: str | None, stream: str = 
                 eff_debuff_red = max(0.0, min(0.60, debuff_red) - min(0.20, max(0, attacker_tox) * 0.002))
                 curse_duration = max(1200, int(round(base_curse_duration * (1.0 - eff_debuff_red))))
                 t_items["cursed_until"] = current_time + curse_duration
+                target_ext_charges = _get_extinguisher_charges(t_items)
                 await db.execute(
                     "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
                     "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
@@ -11452,12 +11784,26 @@ async def cmd_curse(message: types.Message, board_id: str | None, stream: str = 
     try:
         from common.anon_identity import generate_anon_name
         attacker_name = generate_anon_name(user_id)
+        pills_price = get_current_item_price('pills')
+        foil_price = get_current_item_price('tinfoil')
+        kb_rows = [
+            [InlineKeyboardButton(text=f"💊 Смыть Аминазином ({pills_price} ₪)", callback_data="fast_rescue:clean_pills")],
+            [InlineKeyboardButton(text=f"👽 Надеть Шапочку из фольги ({foil_price} ₪)", callback_data="fast_rescue:buy_tinfoil")],
+        ]
+        if target_ext_charges > 0:
+            kb_rows.append([
+                InlineKeyboardButton(
+                    text=f"🧯 Смыть Огнетушителем ({target_ext_charges} зар.)",
+                    callback_data="fast_rescue:extinguish",
+                )
+            ])
         await message.bot.send_message(
             target_id,
             f"🚽 <b>ТЕБЕ ПОДСЫПАЛИ СЛАБИТЕЛЬНОЕ В /{board_id}/!</b>\n"
             f"Анон {attacker_name} подлил тебе едкое слабительное.\n"
             f"Твои посты будут страдать словесным поносом следующие <b>{curse_duration // 60} мин</b>.\n\n"
             f"💡 <i>От дебаффов спасают Аминазин (/cure) и Сет «Палата №6»!</i>",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows),
             parse_mode="HTML"
         )
     except Exception:
@@ -11488,20 +11834,16 @@ async def cmd_schizopill(message: types.Message, board_id: str | None, stream: s
     db = await get_pool()
     current_time = int(time.time())
 
-    cd_rem = get_combat_cooldown_remaining(user_id)
+    cd_rem = _check_nonlethal_cooldown("schizopill", user_id, float(current_time), cooldown_sec=10.0)
     if cd_rem > 0:
-        cd_sec = cd_rem
         await message.answer(
             f"⏳ <b>Перезарядка Шизо-Таблетки!</b>\n"
-            f"Следующая таблетка доступна через <b>{cd_sec}с</b>.",
+            f"Следующая таблетка доступна через <b>{cd_rem}с</b>.",
             parse_mode="HTML"
         )
         return
 
     if await handle_attack_abuse_check(message, db, board_id, user_id, target_id):
-        return
-
-    if await check_target_grief_protection(message, target_id, user_id, board_id):
         return
 
     target_posts = await get_user_posts_count(db, target_id, board_id)
@@ -11546,8 +11888,7 @@ async def cmd_schizopill(message: types.Message, board_id: str | None, stream: s
         return
 
     t_items = await _get_user_active_items(db, target_id, board_id)
-    register_target_attack(target_id)
-    set_combat_cooldown(user_id, 30)
+    _record_nonlethal_cooldown("schizopill", user_id, float(current_time))
 
     from wardrobe_engine import get_wardrobe_total_stats
     t_stats = get_wardrobe_total_stats(t_items, current_time=current_time)
@@ -11635,6 +11976,7 @@ async def cmd_schizopill(message: types.Message, board_id: str | None, stream: s
         return
 
     no_gun = False
+    target_ext_charges = 0
     async with db_lock:
         async with db_transaction(db):
             active_items = await _get_user_active_items(db, user_id, board_id)
@@ -11644,6 +11986,7 @@ async def cmd_schizopill(message: types.Message, board_id: str | None, stream: s
             else:
                 active_items["schizopill_gun"] = False
                 t_items["schizo_pill_until"] = current_time + 3600
+                target_ext_charges = _get_extinguisher_charges(t_items)
                 await db.execute(
                     "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
                     "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
@@ -11665,11 +12008,25 @@ async def cmd_schizopill(message: types.Message, board_id: str | None, stream: s
     try:
         from common.anon_identity import generate_anon_name
         attacker_name = generate_anon_name(user_id)
+        pills_price = get_current_item_price('pills')
+        foil_price = get_current_item_price('tinfoil')
+        kb_rows = [
+            [InlineKeyboardButton(text=f"💊 Снять Аминазином ({pills_price} ₪)", callback_data="fast_rescue:clean_pills")],
+            [InlineKeyboardButton(text=f"👽 Надеть Шапочку из фольги ({foil_price} ₪)", callback_data="fast_rescue:buy_tinfoil")],
+        ]
+        if target_ext_charges > 0:
+            kb_rows.append([
+                InlineKeyboardButton(
+                    text=f"🧯 Смыть Огнетушителем ({target_ext_charges} зар.)",
+                    callback_data="fast_rescue:extinguish",
+                )
+            ])
         await message.bot.send_message(
             target_id,
             f"💊 <b>ТЕБЯ НАКАЧАЛ ШИЗО-ТАБЛЕТКАМИ {attacker_name}!</b>\n"
             f"Анон {attacker_name} подмешал тебе мощный психоделик. В течение 1 часа нейросеть будет переписывать все твои посты в бред шизофреника!\n\n"
             f"💡 <i>Снять шизу можно Аминазином в /shop или /cure!</i>",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows),
             parse_mode="HTML"
         )
     except Exception:
@@ -12029,9 +12386,10 @@ async def cmd_partyvan(message: types.Message, board_id: str | None, stream: str
             "Жертва выставила Зеркало! ОМОН приехал по ложному доносу, выломал дверь и <b>упаковал в автозак самого доносчика</b>!\n"
             "<i>(Зеркало жертвы израсходовано)</i>"
         )
+        pvan_attacker = await _format_public_anon_label(db, user_id, board_id, stream=stream)
         target_txt = (
             "🪞 <b>ЗЕРКАЛО ОТРАЗИЛО ПАТИВЭН!</b>\n"
-            "Анон попытался вызвать на тебя ОМОН, но Зеркало перенаправило наряд прямо к нему на адрес! Доносчик сам уехал в КПЗ!"
+            f"{pvan_attacker} попытался вызвать на тебя ОМОН, но Зеркало перенаправило наряд прямо к нему на адрес! Доносчик сам уехал в КПЗ!"
         )
         try: await message.bot.send_message(target_id, target_txt, parse_mode="HTML")
         except Exception: pass
@@ -12767,13 +13125,31 @@ async def cmd_daily(message: types.Message, board_id: str | None, stream: str = 
     cooldown_msg = None
     async with db_lock:
         ai = await _get_user_active_items(db, user_id, board_id)
-        last = ai.get("daily_last_claim", 0)
+        last = int(ai.get("daily_last_claim", 0) or 0)
+        prev_streak = int(ai.get("daily_streak", 0) or 0)
+        # Кросс-борд синхронизация: берём максимальный last_claim / streak со всех досок юзера.
+        try:
+            async with db.execute("SELECT active_items FROM Users WHERE user_id = ?", (user_id,)) as cur_d:
+                for (raw_ai_d,) in await cur_d.fetchall():
+                    if not raw_ai_d:
+                        continue
+                    try:
+                        parsed_d = json.loads(raw_ai_d) if isinstance(raw_ai_d, str) else dict(raw_ai_d)
+                    except Exception:
+                        continue
+                    if isinstance(parsed_d, dict):
+                        row_last = int(parsed_d.get("daily_last_claim", 0) or 0)
+                        if row_last > last:
+                            last = row_last
+                            prev_streak = max(prev_streak, int(parsed_d.get("daily_streak", 0) or 0))
+        except Exception:
+            pass
         since = now - last
 
         if since < cd:
             hours_left = (cd - since) // 3600
             mins_left = ((cd - since) % 3600) // 60
-            streak = ai.get("daily_streak", 1)
+            streak = max(1, prev_streak)
             progress_bar = "".join(["🟩" if i <= streak else "⬜" for i in range(1, 8)])
             cooldown_msg = (
                 f"⏳ <b>Ежедневный бонус уже получен!</b>\n\n"
@@ -12783,7 +13159,6 @@ async def cmd_daily(message: types.Message, board_id: str | None, stream: str = 
             )
         else:
             # Серия наград
-            prev_streak = ai.get("daily_streak", 0)
             if since < cd * 2 and prev_streak > 0:
                 streak = (prev_streak % 7) + 1
             else:
@@ -12826,12 +13201,15 @@ async def cmd_daily(message: types.Message, board_id: str | None, stream: str = 
 
             async with db_transaction(db):
                 await add_user_global_balance(db, user_id, board_id, cash_bonus)
+                await record_user_transaction(db, user_id, cash_bonus, "daily", f"Ежедневный бонус (день {streak}/7)")
                 await db.execute(
                     "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
                     (json.dumps(ai), user_id, board_id)
                 )
+                sync_keys = ["daily_last_claim", "daily_streak"]
                 if ny_sync_pills:
-                    await sync_cross_board_combat_state(db, user_id, board_id, ai, keys=("pills_count", "pills_gun"))
+                    sync_keys.extend(["pills_count", "pills_gun"])
+                await sync_cross_board_combat_state(db, user_id, board_id, ai, keys=tuple(sync_keys))
 
             new_balance = await get_user_global_balance(db, user_id)
 
@@ -12954,36 +13332,9 @@ def _parse_pay_amount(token: str, sender_balance: float) -> tuple[int | None, st
 
 
 async def _resolve_target_user_id(db, target_str: str) -> int | None:
-    """Определяет Telegram user_id по переданной строке (Anon-ID или числовой ID)."""
-    if not target_str:
-        return None
-    raw = target_str.strip("[]@ #").lower()
-    if not raw:
-        return None
-
-    # 1. Числовой Telegram ID
-    if raw.isascii() and raw.isdecimal() and len(raw) >= 6:
-        try:
-            tid = int(raw)
-            async with db.execute("SELECT 1 FROM Users WHERE user_id = ? LIMIT 1", (tid,)) as cursor:
-                if await cursor.fetchone():
-                    return tid
-        except Exception as e:
-            logger.error("Failed to delete message: %s", e, exc_info=True)
-            pass
-
-    # 2. Поиск по Anon ID среди пользователей в БД
-    try:
-        async with db.execute("SELECT DISTINCT user_id FROM Users LIMIT 5000") as cursor:
-            rows = await cursor.fetchall()
-            for r in rows:
-                uid = r[0]
-                if get_anon_id(uid).lower() == raw or get_anon_id(uid, "en").lower() == raw:
-                    return uid
-    except Exception:
-        pass
-
-    return None
+    """Определяет Telegram user_id по переданной строке (Anon-ID или числовой ID, без LIMIT 5000)."""
+    uid, _ = await resolve_admin_target_user_id(db, target_str, allow_unknown_numeric=False)
+    return uid
 
 
 
@@ -14686,7 +15037,7 @@ async def cb_fast_rescue(callback: types.CallbackQuery, board_id: str | None):
             if balance < cost:
                 answer_text = f"❌ Недостаточно шекелей! Нужно {cost} ₪, у тебя {int(balance)} ₪. Напиши /work."
             else:
-                DEBUFF_KEYS = ("shit_until", "vomit_until", "flag_ua_until", "flag_ru_until", "peppersprayed_until", "cursed_until", "schizo_pill_until", "schizo_until", "foamed_until", "disarmed_until", "chloroformed_until", "foamed_reveal_until")
+                DEBUFF_KEYS = ("shit_until", "shit_stacks", "vomit_until", "flag_ua_until", "flag_ru_until", "peppersprayed_until", "cursed_until", "schizo_pill_until", "schizo_until", "foamed_until", "disarmed_until", "chloroformed_until", "foamed_reveal_until")
                 async with db_transaction(db):
                     ok, _ = await deduct_user_global_balance(db, user_id, board_id, cost)
                     if ok:
@@ -14717,6 +15068,70 @@ async def cb_fast_rescue(callback: types.CallbackQuery, board_id: str | None):
                     )
                 else:
                     answer_text = "❌ Недостаточно шекелей!"
+
+        elif action == "extinguish":
+            from common.bot_helpers import _coerce_finite_ts
+            DEBUFF_KEYS = ("shit_until", "shit_stacks", "vomit_until", "flag_ua_until", "flag_ru_until", "peppersprayed_until", "cursed_until", "schizo_pill_until", "schizo_until", "foamed_until", "disarmed_until", "chloroformed_until", "foamed_reveal_until")
+            no_ext_charges = False
+            washed_stacks = 0
+            rem_ext = 0
+            async with db_transaction(db):
+                user_items = await _get_user_active_items(db, user_id, board_id)
+                raw_ext_c = user_items.get("extinguisher_obep_charges", 1)
+                try:
+                    ext_c = int(raw_ext_c) if not isinstance(raw_ext_c, bool) else 0
+                except (TypeError, ValueError):
+                    ext_c = 0
+                if not user_items.get("extinguisher_obep") or ext_c <= 0:
+                    no_ext_charges = True
+                else:
+                    rem_ext = max(0, ext_c - 1)
+                    if _coerce_finite_ts(user_items.get("shit_until")) > now:
+                        washed_stacks = max(1, int(user_items.get("shit_stacks", 1) or 1))
+                    for k in DEBUFF_KEYS:
+                        user_items.pop(k, None)
+                    if rem_ext <= 0:
+                        user_items.pop("extinguisher_obep", None)
+                        user_items.pop("extinguisher_obep_charges", None)
+                    else:
+                        user_items["extinguisher_obep"] = True
+                        user_items["extinguisher_obep_charges"] = rem_ext
+                    await db.execute("UPDATE Users SET cursed_until = 0 WHERE user_id = ?", (user_id,))
+                    async with db.execute("SELECT board_id, active_items FROM Users WHERE user_id = ?", (user_id,)) as cur:
+                        user_rows = await cur.fetchall()
+                    for b_row_id, raw_items in user_rows:
+                        try:
+                            row_items = json.loads(raw_items) if raw_items else {}
+                        except Exception:
+                            row_items = {}
+                        if _coerce_finite_ts(row_items.get("shit_until")) > now:
+                            washed_stacks = max(washed_stacks, max(1, int(row_items.get("shit_stacks", 1) or 1)))
+                        for k in DEBUFF_KEYS:
+                            row_items.pop(k, None)
+                        if b_row_id == board_id:
+                            row_items = user_items
+                        elif rem_ext <= 0:
+                            row_items.pop("extinguisher_obep", None)
+                            row_items.pop("extinguisher_obep_charges", None)
+                        else:
+                            row_items["extinguisher_obep"] = True
+                            row_items["extinguisher_obep_charges"] = rem_ext
+                        await db.execute(
+                            "UPDATE Users SET cursed_until = 0, active_items = ? WHERE user_id = ? AND board_id = ?",
+                            (json.dumps(row_items), user_id, b_row_id),
+                        )
+            if no_ext_charges:
+                answer_text = "❌ У тебя нет зарядов Огнетушителя ОБЭП! Купи в /shop."
+            else:
+                from shared_state import clear_combat_cooldown
+                clear_combat_cooldown(user_id)
+                layers_str = f" Смыто {_format_shit_layers_ru(washed_stacks)} говна!" if washed_stacks > 0 else ""
+                answer_text = f"🧯 Огнетушитель ОБЭП применён!{layers_str} Осталось зарядов: {rem_ext}/3."
+                edit_html = (
+                    f"🧯 <b>ТЫ ПОЛНОСТЬЮ ОЧИЩЕН ПЕНОЙ ОБЭП!</b>\n\n"
+                    f"{layers_str.strip() + chr(10) if layers_str else ''}"
+                    f"Все дебаффы смыты разом. Осталось зарядов: <b>{rem_ext}/3</b>."
+                )
 
         elif action == "buy_bribe":
             from votemute_engine import is_user_under_unbribable_mute
@@ -15774,7 +16189,7 @@ async def cmd_drop(message: types.Message, board_id: str | None, stream: str = '
             await message.reply(drop_engine.get_max_drop_rejection_message(amount), parse_mode="HTML")
             return
 
-        donor_name = "Анон"
+        donor_name = await _format_public_anon_label(db, user_id, board_id, stream=stream)
         ok, msg, drop_rec = await drop_engine.create_money_drop(
             donor_id=user_id,
             donor_name=donor_name,
@@ -16011,7 +16426,7 @@ async def cb_drop_handler(callback: types.CallbackQuery, board_id: str | None):
             await callback.answer("⏳ Этот дроп уже забрал другой анон!", show_alert=True)
             return
         drop_id = data[2] if len(data) > 2 else ""
-        claimer_name = "Анон"
+        claimer_name = await _format_public_anon_label(db, user_id, board_id)
         ok, msg, drop_rec = await drop_engine.claim_money_drop(
             drop_id=drop_id,
             claimer_id=user_id,
@@ -16028,8 +16443,8 @@ async def cb_drop_handler(callback: types.CallbackQuery, board_id: str | None):
         if not ok:
             await callback.answer(msg, show_alert=True)
             # If the drop was claimed, expired, or cancelled, immediately update the clicked message to remove the stale button!
-            safe_donor = "Анон"
-            safe_winner = "Анон"
+            safe_donor = escape_html(await _format_public_anon_label(db, getattr(drop_rec, "donor_id", None), board_id)) if drop_rec else "Анон"
+            safe_winner = escape_html(await _format_public_anon_label(db, getattr(drop_rec, "claimed_by", None), board_id)) if (drop_rec and getattr(drop_rec, "claimed_by", None)) else "Анон"
             if drop_rec and drop_rec.status == "claimed":
                 final_text = (
                     f"💸 <b>ДРОП ШЕКЕЛЕЙ ПЕРЕХВАЧЕН!</b>\n\n"
@@ -16120,7 +16535,7 @@ async def cb_drop_handler(callback: types.CallbackQuery, board_id: str | None):
             return
 
         await callback.answer(f"🎉 Ты успел забрать {int(drop_rec.amount)} ₪!", show_alert=True)
-        safe_donor = "Анон"
+        safe_donor = escape_html(await _format_public_anon_label(db, getattr(drop_rec, "donor_id", None), board_id))
         safe_claimer = escape_html(claimer_name or 'Анон')
         new_text = (
             f"💸 <b>ДРОП ШЕКЕЛЕЙ ПЕРЕХВАЧЕН!</b>\n\n"
@@ -16167,7 +16582,7 @@ async def cb_drop_handler(callback: types.CallbackQuery, board_id: str | None):
             await callback.answer(drop_engine.get_max_drop_rejection_message(amount), show_alert=True)
             return
 
-        donor_name = "Анон"
+        donor_name = await _format_public_anon_label(db, user_id, board_id)
         ok, msg, drop_rec = await drop_engine.create_money_drop(
             donor_id=user_id,
             donor_name=donor_name,
@@ -17765,8 +18180,9 @@ def _generate_passport_text(ctx: PassportContext) -> str:
         equipped.append(f"🚮 Дворник ({ctx.active_items.get('janitor_deletes_left', 0)})")
     if ctx.active_items.get("mute_gun"):
         equipped.append("🔫 Мут-Ган")
-    if ctx.active_items.get("shit_gun"):
-        equipped.append("💩 Говномёт")
+    if ctx.active_items.get("shit_gun") or _get_shit_charges(ctx.active_items) > 0:
+        _sc = _get_shit_charges(ctx.active_items)
+        equipped.append(f"💩 Говномёт ({_sc})" if _sc > 1 else "💩 Говномёт")
     if ctx.active_items.get("knife_gun"):
         equipped.append("🔪 Заточка")
     if ctx.active_items.get("partyvan_gun"):
@@ -17837,7 +18253,7 @@ def _generate_passport_text(ctx: PassportContext) -> str:
         f"🏷 <b>{labels[2]}:</b> {ctx.rank}\n"
         f"💼 <b>{labels[3]}:</b> {ctx.role}\n"
         f"💩 <b>{labels[4]}:</b> {ctx.post_count}\n"
-        f"💸 <b>{'Balance' if ctx.lang=='en' else ('残高' if ctx.lang=='jp' else 'Баланс')}:</b> {int(ctx.balance)} {'RUB' if ctx.lang!='jp' else 'ルーブル'} ({'Verified B' if ctx.is_verified else 'Limited A'})\n"
+        f"💸 <b>{'Balance' if ctx.lang=='en' else ('残高' if ctx.lang=='jp' else 'Баланс')}:</b> {int(ctx.balance)} ₪ ({'Verified B' if ctx.is_verified else 'Limited A'})\n"
         f"<code>{'—'*22}</code>\n"
         f"🧠 <b>{labels[5]}:</b> <i>{state_val}</i>\n"
         f"🎒 <b>{labels[6]}:</b> <i>{inv_val}</i>\n"
@@ -19419,23 +19835,25 @@ async def cmd_gunban(message: types.Message, board_id: str | None, stream: str =
     if message.reply_to_message:
         target_id = await get_author_id_by_reply(message)
     elif len((message.text or message.caption or "").split()) > 1:
-        try: target_id = int((message.text or message.caption or "").split()[1])
-        except Exception: pass
+        raw_t = (message.text or message.caption or "").split()[1]
+        target_id, collided = await _resolve_admin_target_with_feedback(message, raw_t, board_id, lang='en' if board_id == 'int' else 'ru')
+        if collided:
+            return
     lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
     if target_id == 0:
         await message.answer("⚠️ Невозможно применить к анонимному пользователю сайта (author_id=0).")
         return
     if not target_id:
-        await message.answer("ID/Reply needed." if lang != 'ru' else "Нужен ID или реплай.")
+        await message.answer("ID/Anon-tag/Reply needed." if lang != 'ru' else "Нужен ID, анон-тег или реплай.")
         try: await message.delete()
         except Exception: pass
         return
     try: await message.delete()
     except Exception: pass
-    target_anon = f"[{get_anon_id(target_id, stream=lang)}]"
-    if lang == 'en': msg = f"🕊️ Global Amnesty for <code>{target_anon}</code>..."
-    elif lang == 'jp': msg = f"🕊️ <code>{target_anon}</code> へのグローバル恩赦..."
-    else: msg = f"🕊️ Глобальная амнистия для <code>{target_anon}</code>..."
+    target_ident = format_admin_target_identity(target_id, stream=lang)
+    if lang == 'en': msg = f"🕊️ Global Amnesty for {target_ident}..."
+    elif lang == 'jp': msg = f"🕊️ {target_ident} へのグローバル恩赦..."
+    else: msg = f"🕊️ Глобальная амнистия для {target_ident}..."
     status_msg = await message.answer(msg, parse_mode="HTML")
     count = 0
     for b_id in BOARDS:
@@ -19458,10 +19876,10 @@ async def cmd_gunban(message: types.Message, board_id: str | None, stream: str =
             runtime_logger.error(f"Error during global unban on board {b_id} for user {target_id}: {e}", exc_info=True)
     from common.database import remove_global_mute
     await remove_global_mute(target_id)
-    await log_global_event('bot', f"🕊️ GUNBAN: Админ {message.from_user.id} ГЛОБАЛЬНО РАЗБАНИЛ {target_id} на {count} досках и снял ALL")
-    if lang == 'en': final = f"✅ Anon <code>{target_anon}</code> unbanned/unmuted on {count} boards and ALL."
-    elif lang == 'jp': final = f"✅ アノン <code>{target_anon}</code> を {count} 個の板およびALLでBAN/ミュート解除しました。"
-    else: final = f"✅ Анон <code>{target_anon}</code> разбанен/размучен на {count} досках и ALL."
+    await log_global_event('bot', f"🕊️ GUNBAN: Админ {message.from_user.id} ГЛОБАЛЬНО РАЗБАНИЛ {format_admin_target_identity(target_id, html=False)} на {count} досках и снял ALL")
+    if lang == 'en': final = f"✅ {target_ident} unbanned/unmuted on {count} boards and ALL."
+    elif lang == 'jp': final = f"✅ {target_ident} を {count} 個の板およびALLでBAN/ミュート解除しました。"
+    else: final = f"✅ {target_ident} разбанен/размучен на {count} досках и ALL."
     await status_msg.edit_text(final, parse_mode="HTML")
 
 @dp.message(Command("global_unmute", "gunmute"))
@@ -19471,18 +19889,20 @@ async def cmd_global_unmute(message: types.Message, board_id: str | None, stream
     """
     if not is_admin(message.from_user.id, board_id): return
     if not board_id: board_id = 'b'
+    lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
     target_id = None
     if message.reply_to_message:
         target_id = await get_author_id_by_reply(message)
     elif len((message.text or message.caption or "").split()) > 1:
-        try: target_id = int((message.text or message.caption or "").split()[1])
-        except Exception: pass
-    lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
+        raw_t = (message.text or message.caption or "").split()[1]
+        target_id, collided = await _resolve_admin_target_with_feedback(message, raw_t, board_id, lang=lang)
+        if collided:
+            return
     if target_id == 0:
         await message.answer("⚠️ Невозможно применить к анонимному пользователю сайта (author_id=0).")
         return
     if not target_id:
-        await message.answer("ID/Reply needed." if lang != 'ru' else "Нужен ID или реплай.")
+        await message.answer("ID/Anon-tag/Reply needed." if lang != 'ru' else "Нужен ID, анон-тег или реплай.")
         try: await message.delete()
         except Exception: pass
         return
@@ -19490,9 +19910,9 @@ async def cmd_global_unmute(message: types.Message, board_id: str | None, stream
     except Exception: pass
     from common.database import remove_global_mute
     await remove_global_mute(target_id)
-    await log_global_event('bot', f"🔊 GUNMUTE: Админ {message.from_user.id} ГЛОБАЛЬНО РАЗМУТИЛ {target_id} со всех досок и ALL")
-    target_anon = f"[{get_anon_id(target_id, stream=lang)}]"
-    msg = f"🔊 Анон <code>{target_anon}</code> глобально размучен со всех досок и ALL." if lang == 'ru' else f"🔊 Anon <code>{target_anon}</code> globally unmuted from all boards and ALL."
+    await log_global_event('bot', f"🔊 GUNMUTE: Админ {message.from_user.id} ГЛОБАЛЬНО РАЗМУТИЛ {format_admin_target_identity(target_id, html=False)} со всех досок и ALL")
+    target_ident = format_admin_target_identity(target_id, stream=lang)
+    msg = f"🔊 {target_ident} глобально размучен со всех досок и ALL." if lang == 'ru' else f"🔊 {target_ident} globally unmuted from all boards and ALL."
     await message.answer(msg, parse_mode="HTML")
 
 async def build_menu_header_text(user_id: int, board_id: str, stream: str = 'ru') -> str:
@@ -19707,18 +20127,20 @@ async def cmd_whois(message: types.Message, board_id: str | None, stream: str = 
         return
     if not board_id:
         board_id = 'b'
+    lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
     target_id = None
     if message.reply_to_message:
         target_id = await get_author_id_by_reply(message)
     elif len((message.text or message.caption or "").split()) > 1:
-        try: target_id = int((message.text or message.caption or "").split()[1])
-        except Exception: pass
-    lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
+        raw_t = (message.text or message.caption or "").split()[1]
+        target_id, collided = await _resolve_admin_target_with_feedback(message, raw_t, board_id, lang=lang)
+        if collided:
+            return
     if target_id == 0:
         await message.answer("⚠️ Невозможно применить к анонимному пользователю сайта (author_id=0).")
         return
     if not target_id:
-        await message.answer("ID needed." if lang == 'en' else "Нужен ID.")
+        await message.answer("ID or anon tag needed." if lang == 'en' else "Нужен ID, анон-тег или реплай.")
         return
 
     anon_name = generate_anon_name(target_id)
@@ -19747,6 +20169,7 @@ async def cmd_whois(message: types.Message, board_id: str | None, stream: str = 
 
     report = [header]
     report.append(f"🆔 <b>Анон-ID:</b> <code>[{get_anon_id(target_id, stream=lang)}]</code>")
+    report.append(f"🆔 <b>TG ID:</b> <code>{target_id}</code>")
 
     # 1. Текущая репутация (титул из reputation_engine)
     from common.reputation_engine import calculate_user_reputation, format_reputation_badge
@@ -22086,6 +22509,14 @@ async def _get_summarize_prompt_and_chunk(board_id: str, thread_id: str | None, 
     if not is_templated:
         prompt = adjust_prompt_paragraphs(prompt, paragraph_count, lang=lang)
 
+    _cur_year = datetime.now(UTC).year
+    if lang == 'en':
+        prompt += f"\n\n[Calendar: Today is {_cur_year}. Do not refer to past years as current.]"
+    elif lang == 'jp':
+        prompt += f"\n\n[カレンダー: 現在は{_cur_year}年です。過去の年を今年と誤認しないこと。]"
+    else:
+        prompt += f"\n\n[Календарь: Сегодня {_cur_year} год. Не называй прошлые годы текущим и не выдумывай шпионов/секретный лор из служебных карточек бота.]"
+
     return prompt, info_text, chunk, is_blat, is_warhammer
 
 def _get_random_mode_duration() -> int:
@@ -22485,26 +22916,29 @@ async def cmd_gban(message: types.Message, board_id: str | None, stream: str = '
     if not is_admin(message.from_user.id, board_id): return
     if not board_id: board_id = 'b'
     target_id = None
+    lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
+    target_id = None
     if message.reply_to_message:
         target_id = await get_author_id_by_reply(message)
     elif len((message.text or message.caption or "").split()) > 1:
-        try: target_id = int((message.text or message.caption or "").split()[1])
-        except Exception: pass
-    lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
+        raw_t = (message.text or message.caption or "").split()[1]
+        target_id, collided = await _resolve_admin_target_with_feedback(message, raw_t, board_id, lang=lang)
+        if collided:
+            return
     if target_id == 0:
         await message.answer("⚠️ Невозможно применить к анонимному пользователю сайта (author_id=0).")
         return
     if not target_id:
-        await message.answer("ID/Reply needed." if lang != 'ru' else "Нужен ID или реплай.")
+        await message.answer("ID/Anon-tag/Reply needed." if lang != 'ru' else "Нужен ID, анон-тег или реплай.")
         try: await message.delete()
         except Exception: pass
         return
     try: await message.delete()
     except Exception: pass
-    target_anon = f"[{get_anon_id(target_id, stream=lang)}]"
-    if lang == 'en': msg = f"🔨 GLOBAL BANNING <code>{target_anon}</code>..."
-    elif lang == 'jp': msg = f"🔨 <code>{target_anon}</code> をグローバルBAN中..."
-    else: msg = f"🔨 Выписываю ГЛОБАЛЬНЫЙ БАН для <code>{target_anon}</code>..."
+    target_ident = format_admin_target_identity(target_id, stream=lang)
+    if lang == 'en': msg = f"🔨 GLOBAL BANNING {target_ident}..."
+    elif lang == 'jp': msg = f"🔨 {target_ident} をグローバルBAN中..."
+    else: msg = f"🔨 Выписываю ГЛОБАЛЬНЫЙ БАН для {target_ident}..."
     status_msg = await message.answer(msg, parse_mode="HTML")
     banned_count = 0
     for b_id in BOARDS:
@@ -22523,10 +22957,10 @@ async def cmd_gban(message: types.Message, board_id: str | None, stream: str = '
                 b_data_local['spam_violations'].pop(target_id, None)
             banned_count += 1
         except Exception: pass
-    await log_global_event('bot', f"☢️ GBAN: Админ {message.from_user.id} выдал ГЛОБАЛЬНЫЙ БАН пользователю {target_id} на {banned_count} досках")
-    if lang == 'en': final = f"☠️ Anon <code>{target_anon}</code> destroyed on {banned_count} boards."
-    elif lang == 'jp': final = f"☠️ アノン <code>{target_anon}</code> を {banned_count} 個の板で抹殺しました。"
-    else: final = f"☠️ Анон <code>{target_anon}</code> уничтожен на {banned_count} досках."
+    await log_global_event('bot', f"☢️ GBAN: Админ {message.from_user.id} выдал ГЛОБАЛЬНЫЙ БАН пользователю {format_admin_target_identity(target_id, html=False)} на {banned_count} досках")
+    if lang == 'en': final = f"☠️ {target_ident} destroyed on {banned_count} boards."
+    elif lang == 'jp': final = f"☠️ {target_ident} を {banned_count} 個の板で抹殺しました。"
+    else: final = f"☠️ {target_ident} уничтожен на {banned_count} досках."
     await status_msg.edit_text(final, parse_mode="HTML")
 @dp.message(Command("gshadowmute"))
 async def cmd_gshadowmute(message: types.Message, board_id: str | None, stream: str = 'ru'):
@@ -22535,6 +22969,7 @@ async def cmd_gshadowmute(message: types.Message, board_id: str | None, stream: 
     """
     if not is_admin(message.from_user.id, board_id): return
     if not board_id: board_id = 'b'
+    lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
     args = (message.text or message.caption or "").split()[1:]
     target_id = None
     duration_str = "24h"
@@ -22543,19 +22978,18 @@ async def cmd_gshadowmute(message: types.Message, board_id: str | None, stream: 
         if args:
             duration_str = args[0]
     elif args:
-        try:
-            target_id = int(args[0])
-            if len(args) > 1:
-                duration_str = args[1]
-        except ValueError: pass
-    lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
+        target_id, collided = await _resolve_admin_target_with_feedback(message, args[0], board_id, lang=lang)
+        if collided:
+            return
+        if target_id is not None and len(args) > 1:
+            duration_str = args[1]
     if target_id == 0:
         await message.answer("⚠️ Невозможно применить к анонимному пользователю сайта (author_id=0).")
         return
     if not target_id:
-        if lang == 'en': usage = "Usage: <code>/gshadowmute &lt;id&gt; [time]</code> or reply."
-        elif lang == 'jp': usage = "使用法: <code>/gshadowmute &lt;ID&gt; [時間]</code> または返信。"
-        else: usage = "Использование: <code>/gshadowmute &lt;id&gt; [время]</code> или ответом."
+        if lang == 'en': usage = "Usage: <code>/gshadowmute &lt;id|tag&gt; [time]</code> or reply."
+        elif lang == 'jp': usage = "使用法: <code>/gshadowmute &lt;ID|タグ&gt; [時間]</code> または返信。"
+        else: usage = "Использование: <code>/gshadowmute &lt;id|тег&gt; [время]</code> или ответом."
         await message.answer(usage, parse_mode="HTML")
         try: await message.delete()
         except Exception: pass
@@ -22574,10 +23008,10 @@ async def cmd_gshadowmute(message: types.Message, board_id: str | None, stream: 
         return
     try: await message.delete()
     except Exception: pass
-    target_anon = f"[{get_anon_id(target_id, stream=lang)}]"
-    if lang == 'en': msg = f"👻 Applying GLOBAL SHADOW on <code>{target_anon}</code> ({time_str})..."
-    elif lang == 'jp': msg = f"👻 <code>{target_anon}</code> にグローバルシャドウを適用中 ({time_str})..."
-    else: msg = f"👻 Накладываю ГЛОБАЛЬНУЮ тень на <code>{target_anon}</code> ({time_str})..."
+    target_ident = format_admin_target_identity(target_id, stream=lang)
+    if lang == 'en': msg = f"👻 Applying GLOBAL SHADOW on {target_ident} ({time_str})..."
+    elif lang == 'jp': msg = f"👻 {target_ident} にグローバルシャドウを適用中 ({time_str})..."
+    else: msg = f"👻 Накладываю ГЛОБАЛЬНУЮ тень на {target_ident} ({time_str})..."
     status_msg = await message.answer(msg, parse_mode="HTML")
     mute_count = 0
     expires_dt = datetime.now(UTC) + timedelta(seconds=total_seconds)
@@ -22589,11 +23023,11 @@ async def cmd_gshadowmute(message: types.Message, board_id: str | None, stream: 
                 board_data[b_id]['shadow_mutes'][target_id] = expires_dt
             mute_count += 1
         except Exception: pass
-    await log_global_event('bot', f"👻 G-SHADOW: Админ {message.from_user.id} выдал ГЛОБАЛЬНУЮ ТЕНЬ {target_id} на {mute_count} досках до {expires_dt.strftime('%H:%M')}")
+    await log_global_event('bot', f"👻 G-SHADOW: Админ {message.from_user.id} выдал ГЛОБАЛЬНУЮ ТЕНЬ {format_admin_target_identity(target_id, html=False)} на {mute_count} досках до {_fmt_msk_time(expires_dt, with_seconds=False)}")
     if lang == 'en':
-        final = f"👻 <b>Global Shadowban Active.</b>\nTarget: <code>{target_anon}</code>\nBoards: {mute_count}\nDuration: {time_str}\n\n<i>Ignored everywhere.</i>"
+        final = f"👻 <b>Global Shadowban Active.</b>\nTarget: {target_ident}\nBoards: {mute_count}\nDuration: {time_str}\n\n<i>Ignored everywhere.</i>"
     elif lang == 'jp':
-        final = f"👻 <b>グローバルシャドウバン有効。</b>\n対象: <code>{target_anon}</code>\n板数: {mute_count}\n期間: {time_str}\n\n<i>どこでも無視されます。</i>"
+        final = f"👻 <b>グローバルシャドウバン有効。</b>\n対象: {target_ident}\n板数: {mute_count}\n期間: {time_str}\n\n<i>どこでも無視されます。</i>"
     else:
         final = f"👻 <b>Глобальный Shadowban активирован.</b>\nЦель: <code>{target_anon}</code>\nДосок: {mute_count}\nДлительность: {time_str}\n\n<i>Его посты будут молча игнорироваться везде.</i>"
     await status_msg.edit_text(final, parse_mode="HTML")
@@ -25140,33 +25574,33 @@ class NewThreadPublicContext:
 async def _notify_new_thread_public(ctx: NewThreadPublicContext) -> None:
     """Notifies the board that a new thread has been created."""
     board_id, b_data, title, thread_id, lang, now_dt, stream = ctx.board_id, ctx.b_data, ctx.title, ctx.thread_id, ctx.lang, ctx.now_dt, ctx.stream
+    site_on = _is_site_online()
     site_url = f"{SITE_PUBLIC_BASE_URL}/{board_id}/res/{thread_id}.html"
     safe_title = html.escape(title)
+    linked_title = f"<a href='{site_url}'>{safe_title}</a>" if site_on else safe_title
 
     notification_phrases = thread_messages.get(lang, {}).get('new_thread_public_notification', [])
     if lang == 'en':
-        default_notification_text = f"🌱 <b>New thread created:</b> <a href='{site_url}'>«{safe_title}»</a>"
+        default_notification_text = f"🌱 <b>New thread created:</b> «{linked_title}»"
         button_text = "Enter Thread"
         web_btn_text = "Read on Website 🌐"
     elif lang == 'jp':
-        default_notification_text = f"🌱 <b>新スレが立ちました:</b> <a href='{site_url}'>«{safe_title}»</a>"
+        default_notification_text = f"🌱 <b>新スレが立ちました:</b> «{linked_title}»"
         button_text = "スレを見る"
         web_btn_text = "サイトで読む 🌐"
     else:
-        default_notification_text = f"🌱 <b>Создан новый тред:</b> <a href='{site_url}'>«{safe_title}»</a>"
+        default_notification_text = f"🌱 <b>Создан новый тред:</b> «{linked_title}»"
         button_text = "Войти в тред"
         web_btn_text = "🌐 Читать на tgach.top"
 
-    notification_text = random.choice(notification_phrases).format(title=f"<a href='{site_url}'>{safe_title}</a>") if notification_phrases else default_notification_text
+    notification_text = random.choice(notification_phrases).format(title=linked_title) if notification_phrases else default_notification_text
     bot_username = BOARD_CONFIG[board_id]['username'].lstrip('@')
     deeplink_url = f"https://t.me/{bot_username}?start=thread_{thread_id}"
 
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="🚀 " + button_text, url=deeplink_url),
-            InlineKeyboardButton(text=web_btn_text, url=site_url)
-        ]
-    ])
+    _nt_row = [InlineKeyboardButton(text="🚀 " + button_text, url=deeplink_url)]
+    if site_on:
+        _nt_row.append(InlineKeyboardButton(text=web_btn_text, url=site_url))
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[_nt_row])
     content_notify = {
         'type': 'text',
         'text': notification_text,
@@ -25276,16 +25710,17 @@ async def cb_create_thread_confirm(callback: types.CallbackQuery, state: FSMCont
         await state.clear()
         return
 
-    # Начисляем автору 150 RUB за создание полезного треда
+    # Начисляем автору 150 ₪ за создание полезного треда (атомарно через db_transaction)
     try:
         db = await get_pool()
         async with db_lock:
-            await db.execute(
-                "INSERT INTO Users (user_id, board_id, balance) VALUES (?, ?, 150) "
-                "ON CONFLICT(user_id, board_id) DO UPDATE SET balance = balance + 150",
-                (user_id, board_id)
-            )
-            await db.commit()
+            async with db_transaction(db):
+                await db.execute(
+                    "INSERT INTO Users (user_id, board_id, balance) VALUES (?, ?, 150) "
+                    "ON CONFLICT(user_id, board_id) DO UPDATE SET balance = balance + 150",
+                    (user_id, board_id)
+                )
+                await record_user_transaction(db, user_id, 150, 'thread_create', f'Бонус за создание треда на /{board_id}/')
     except Exception as e:
         runtime_logger.warning("Failed rewarding thread creation: %s", e)
 
@@ -25342,24 +25777,14 @@ async def cb_create_thread_confirm(callback: types.CallbackQuery, state: FSMCont
 
     await _process_op_post_and_enter(callback, user_id, board_id, op_post_text, title, thread_id, lang, stream, thread_info)
 
-async def _resolve_admin_toggle_target(message: types.Message) -> int | None:
-    """Resolves moderation toggle target by reply, numeric Telegram ID, or Anon-ID tag."""
+async def _resolve_admin_toggle_target(message: types.Message, board_id: str | None = None, lang: str = 'ru') -> tuple[int | None, bool]:
+    """Resolves moderation toggle target by reply, numeric Telegram ID, or Anon-ID tag (reports collisions)."""
     if message.reply_to_message:
-        return await get_author_id_by_reply(message)
+        return await get_author_id_by_reply(message), False
     parts = (message.text or message.caption or "").split()
     if len(parts) <= 1:
-        return None
-    raw = parts[1].strip()
-    if raw.lstrip("-").isascii() and raw.lstrip("-").isdigit():
-        try:
-            return int(raw)
-        except ValueError:
-            return None
-    try:
-        db = await get_pool()
-        return await _resolve_target_user_id(db, raw)
-    except Exception:
-        return None
+        return None, False
+    return await _resolve_admin_target_with_feedback(message, parts[1].strip(), board_id=board_id, lang=lang)
 
 
 def _sync_user_setting_all_boards(target_id: int, field: str, value: Any) -> None:
@@ -25375,8 +25800,10 @@ def _sync_user_setting_all_boards(target_id: int, field: str, value: Any) -> Non
 async def cmd_toggle_gif(message: types.Message, board_id: str | None, stream: str = 'ru'):
 
     if not board_id or not is_admin(message.from_user.id, board_id): return
-    target_id = await _resolve_admin_toggle_target(message)
     lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
+    target_id, collided = await _resolve_admin_toggle_target(message, board_id=board_id, lang=lang)
+    if collided:
+        return
     if target_id == 0:
         await message.answer("⚠️ Невозможно применить к анонимному пользователю сайта (author_id=0).")
         return
@@ -25392,25 +25819,28 @@ async def cmd_toggle_gif(message: types.Message, board_id: str | None, stream: s
         return
     _sync_user_setting_all_boards(target_id, 'shadow_gif', new_val)
     act = "ЗАПРЕТИЛ GIF" if new_val else "РАЗРЕШИЛ GIF"
-    await log_global_event('bot', f"🖼️ GIF_TOGGLE: Админ {message.from_user.id} {act} пользователю {target_id} (global)")
+    await log_global_event('bot', f"🖼️ GIF_TOGGLE: Админ {message.from_user.id} {act} пользователю {format_admin_target_identity(target_id, html=False)} (global)")
+    target_ident = format_admin_target_identity(target_id, stream=lang)
     if lang == 'en':
         status = "BANNED 🚫 (Shadow)" if new_val else "ALLOWED ✅"
-        msg = f"GIFs for {target_id}: {status}"
+        msg = f"GIFs for {target_ident}: {status}"
     elif lang == 'jp':
         status = "禁止 🚫 (シャドウ)" if new_val else "許可 ✅"
-        msg = f"{target_id} のGIF: {status}"
+        msg = f"{target_ident} のGIF: {status}"
     else:
         status = "ЗАПРЕЩЕНЫ 🚫 (Теневой)" if new_val else "РАЗРЕШЕНЫ ✅"
-        msg = f"Гифки для {target_id} теперь: {status}"
-    await message.answer(msg)
+        msg = f"Гифки для {target_ident} теперь: {status}"
+    await message.answer(msg, parse_mode="HTML")
     try: await message.delete()
     except Exception: pass
 @dp.message(Command("togglestickers", "togglesticker"))
 async def cmd_toggle_stickers(message: types.Message, board_id: str | None, stream: str = 'ru'):
 
     if not board_id or not is_admin(message.from_user.id, board_id): return
-    target_id = await _resolve_admin_toggle_target(message)
     lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
+    target_id, collided = await _resolve_admin_toggle_target(message, board_id=board_id, lang=lang)
+    if collided:
+        return
     if target_id == 0:
         await message.answer("⚠️ Невозможно применить к анонимному пользователю сайта (author_id=0).")
         return
@@ -25426,26 +25856,28 @@ async def cmd_toggle_stickers(message: types.Message, board_id: str | None, stre
         return
     _sync_user_setting_all_boards(target_id, 'shadow_sticker', new_val)
     act = "ЗАПРЕТИЛ стикеры" if new_val else "РАЗРЕШИЛ стикеры"
-    await log_global_event('bot', f"🃏 STICK_TOGGLE: Админ {message.from_user.id} {act} пользователю {target_id} (global)")
-    target_anon = f"[{get_anon_id(target_id)}]"
+    await log_global_event('bot', f"🃏 STICK_TOGGLE: Админ {message.from_user.id} {act} пользователю {format_admin_target_identity(target_id, html=False)} (global)")
+    target_ident = format_admin_target_identity(target_id, stream=lang)
     if lang == 'en':
         status = "BANNED 🚫 (Shadow)" if new_val else "ALLOWED ✅"
-        msg = f"Stickers for Anon {target_anon}: {status}"
+        msg = f"Stickers for {target_ident}: {status}"
     elif lang == 'jp':
         status = "禁止 🚫 (シャドウ)" if new_val else "許可 ✅"
-        msg = f"アノン {target_anon} のステッカー: {status}"
+        msg = f"{target_ident} のステッカー: {status}"
     else:
         status = "ЗАПРЕЩЕНЫ 🚫 (Теневой)" if new_val else "РАЗРЕШЕНЫ ✅"
-        msg = f"Стикеры для Анона {target_anon} теперь: {status}"
-    await message.answer(msg)
+        msg = f"Стикеры для {target_ident} теперь: {status}"
+    await message.answer(msg, parse_mode="HTML")
     try: await message.delete()
     except Exception: pass
 @dp.message(Command("togglemedia"))
 async def cmd_toggle_media(message: types.Message, board_id: str | None, stream: str = 'ru'):
 
     if not board_id or not is_admin(message.from_user.id, board_id): return
-    target_id = await _resolve_admin_toggle_target(message)
     lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
+    target_id, collided = await _resolve_admin_toggle_target(message, board_id=board_id, lang=lang)
+    if collided:
+        return
     if target_id == 0:
         await message.answer("⚠️ Невозможно применить к анонимному пользователю сайта (author_id=0).")
         return
@@ -25462,26 +25894,28 @@ async def cmd_toggle_media(message: types.Message, board_id: str | None, stream:
     _sync_user_setting_all_boards(target_id, 'shadow_media', new_val)
     act = "ЗАПРЕТИЛ все медиа" if new_val else "РАЗРЕШИЛ медиа"
     mode_note = " (Text-only mode)" if new_val else ""
-    await log_global_event('bot', f"🔇 MEDIA_TOGGLE: Админ {message.from_user.id} {act} пользователю {target_id} (global){mode_note}")
-    target_anon = f"[{get_anon_id(target_id)}]"
+    await log_global_event('bot', f"🔇 MEDIA_TOGGLE: Админ {message.from_user.id} {act} пользователю {format_admin_target_identity(target_id, html=False)} (global){mode_note}")
+    target_ident = format_admin_target_identity(target_id, stream=lang)
     if lang == 'en':
         status = "BANNED 🚫 (Shadow) (Text only mode)" if new_val else "ALLOWED ✅"
-        msg = f"All Media for Anon {target_anon}: {status}"
+        msg = f"All Media for {target_ident}: {status}"
     elif lang == 'jp':
         status = "禁止 🚫 (シャドウ) (テキストのみ)" if new_val else "許可 ✅"
-        msg = f"アノン {target_anon} の全メディア: {status}"
+        msg = f"{target_ident} の全メディア: {status}"
     else:
         status = "ЗАПРЕЩЕНЫ 🚫 (Теневой) (Разрешен только текст)" if new_val else "РАЗРЕШЕНЫ ✅"
-        msg = f"Любые медиа для Анона {target_anon} теперь: {status}"
-    await message.answer(msg)
+        msg = f"Любые медиа для {target_ident} теперь: {status}"
+    await message.answer(msg, parse_mode="HTML")
     try: await message.delete()
     except Exception: pass
 @dp.message(Command("lie"))
 async def cmd_lie_media(message: types.Message, board_id: str | None, stream: str = 'ru'):
 
     if not board_id or not is_admin(message.from_user.id, board_id): return
-    target_id = await _resolve_admin_toggle_target(message)
     lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
+    target_id, collided = await _resolve_admin_toggle_target(message, board_id=board_id, lang=lang)
+    if collided:
+        return
     if target_id == 0:
         await message.answer("⚠️ Невозможно применить к анонимному пользователю сайта (author_id=0).")
         return
@@ -25497,9 +25931,9 @@ async def cmd_lie_media(message: types.Message, board_id: str | None, stream: st
         return
     _sync_user_setting_all_boards(target_id, 'lie_media', new_val)
     status = "ENABLED" if new_val else "DISABLED"
-    await log_global_event('bot', f"LIE_MEDIA_TOGGLE: admin {message.from_user.id} {status} archive media substitution for {target_id} (global)")
-    target_anon = f"[{get_anon_id(target_id)}]"
-    await message.answer(f"Lie media for Anon <code>{target_anon}</code>: {status}", parse_mode="HTML")
+    await log_global_event('bot', f"LIE_MEDIA_TOGGLE: admin {message.from_user.id} {status} archive media substitution for {format_admin_target_identity(target_id, html=False)} (global)")
+    target_ident = format_admin_target_identity(target_id, stream=lang)
+    await message.answer(f"Lie media for {target_ident}: {status}", parse_mode="HTML")
     try: await message.delete()
     except Exception: pass
 @dp.callback_query(F.data == "create_thread_edit", ThreadCreateStates.waiting_for_confirmation)
@@ -25710,6 +26144,10 @@ def get_quick_menu_keyboard(board_id: str, stream: str = 'ru') -> InlineKeyboard
         btn_boards = "🌐 Борды & Каналы"
         btn_admin = "🆘 Админ-связь"
 
+    _site_on = _is_site_online()
+    _utility_row = [InlineKeyboardButton(text=btn_banners, callback_data="menu_banners")]
+    if _site_on:
+        _utility_row.append(InlineKeyboardButton(text=btn_token, callback_data="menu_token"))
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=btn_wallet, callback_data="menu_wallet"), InlineKeyboardButton(text=btn_casino, callback_data="cas:hub")],
         [InlineKeyboardButton(text=btn_shop, callback_data="menu_shop"), InlineKeyboardButton(text=btn_inv, callback_data="menu_inv")],
@@ -25720,7 +26158,7 @@ def get_quick_menu_keyboard(board_id: str, stream: str = 'ru') -> InlineKeyboard
         [InlineKeyboardButton(text=btn_hent, callback_data="menu_hent"), InlineKeyboardButton(text=btn_neko, callback_data="menu_neko"), InlineKeyboardButton(text=btn_loli, callback_data="menu_loli")],
         [InlineKeyboardButton(text=btn_18hub, callback_data="menu_18hub")],
         [InlineKeyboardButton(text=btn_rates, callback_data="menu_rates"), InlineKeyboardButton(text=btn_stats, callback_data="menu_stats")],
-        [InlineKeyboardButton(text=btn_banners, callback_data="menu_banners"), InlineKeyboardButton(text=btn_token, callback_data="menu_token")],
+        _utility_row,
         [InlineKeyboardButton(text=btn_personal, callback_data="menu_personal"), InlineKeyboardButton(text=btn_invite, callback_data="menu_invite")],
         [InlineKeyboardButton(text=btn_boards, callback_data="menu_boards"), InlineKeyboardButton(text=btn_help, callback_data="menu_help")],
         [InlineKeyboardButton(text=btn_admin, callback_data="menu_admin")]
@@ -27499,19 +27937,19 @@ async def cmd_warn(message: types.Message, board_id: str | None, stream: str = '
         target_id = await get_author_id_by_reply(message)
         if args: reason = " ".join(args)
     elif args:
-        try:
-            target_id = int(args[0])
-            if len(args) > 1: reason = " ".join(args[1:])
-        except ValueError:
-            pass
+        target_id, collided = await _resolve_admin_target_with_feedback(message, args[0], board_id, lang=lang)
+        if collided:
+            return
+        if target_id is not None and len(args) > 1:
+            reason = " ".join(args[1:])
 
     if not target_id:
-        msg = "Usage: <code>/warn [reason]</code> (reply) or <code>/warn &lt;id&gt; [reason]</code>" if lang == 'en' else "Использование: <code>/warn [причина]</code> (в ответ на пост) или <code>/warn &lt;id&gt; [причина]</code>"
+        msg = "Usage: <code>/warn [reason]</code> (reply) or <code>/warn &lt;id|tag&gt; [reason]</code>" if lang == 'en' else "Использование: <code>/warn [причина]</code> (в ответ на пост) или <code>/warn &lt;id|тег&gt; [причина]</code>"
         await message.answer(msg, parse_mode="HTML")
         return
 
     db = await get_pool()
-    anon_name = generate_anon_name(target_id)
+    target_ident = format_admin_target_identity(target_id, stream=lang)
     is_auto_mute = False
     warns = 0
 
@@ -27530,21 +27968,21 @@ async def cmd_warn(message: types.Message, board_id: str | None, stream: str = '
     if is_auto_mute:
         # 24h auto-mute
         await apply_regular_mute(target_id, board_id, duration_seconds=86400, reason=f"admin:warn:{user_id}")
-        await log_global_event('bot', f"🚨 3/3 WARNS AUTO-MUTE: Мод {user_id} заварнил {target_id} на /{board_id}/ (3/3 -> мут на 24ч)")
+        await log_global_event('bot', f"🚨 3/3 WARNS AUTO-MUTE: Мод {user_id} заварнил {format_admin_target_identity(target_id, html=False)} на /{board_id}/ (3/3 -> мут на 24ч)")
 
         resp_text = (
             f"🚨 <b>3/3 ПРЕДУПРЕЖДЕНИЙ! АВТО-МУТ 24 ЧАСА!</b>\n\n"
-            f"Нарушитель: <b>{anon_name}</b>\n"
+            f"Нарушитель: {target_ident}\n"
             f"Причина: <i>{reason}</i>\n"
             f"Лимит предупреждений исчерпан. Выдан мут на 24 часа."
         )
         await message.answer(resp_text, parse_mode="HTML")
         await send_moderation_notice(target_id, "mute", board_id, duration="24h")
     else:
-        await log_global_event('bot', f"⚠️ WARN: Мод {user_id} вынес пред #{warns}/3 юзеру {target_id} на /{board_id}/: {reason}")
+        await log_global_event('bot', f"⚠️ WARN: Мод {user_id} вынес пред #{warns}/3 юзеру {format_admin_target_identity(target_id, html=False)} на /{board_id}/: {reason}")
         resp_text = (
             f"⚠️ <b>ПРЕДУПРЕЖДЕНИЕ [{warns}/3]</b>\n\n"
-            f"Анон <b>{anon_name}</b> получил официальное предупреждение.\n"
+            f"{target_ident} получил официальное предупреждение.\n"
             f"Причина: <i>{reason}</i>\n"
             f"<i>(При 3/3 нарушитель будет автоматически отправлен в мут на 24 часа)</i>"
         )
@@ -27571,16 +28009,17 @@ async def cmd_unwarn(message: types.Message, board_id: str | None, stream: str =
     if message.reply_to_message:
         target_id = await get_author_id_by_reply(message)
     elif args:
-        try: target_id = int(args[0])
-        except ValueError: pass
+        target_id, collided = await _resolve_admin_target_with_feedback(message, args[0], board_id, lang=lang)
+        if collided:
+            return
 
     if not target_id:
-        msg = "Usage: <code>/unwarn</code> (reply) or <code>/unwarn &lt;id&gt;</code>" if lang == 'en' else "Использование: <code>/unwarn</code> (в ответ на пост) или <code>/unwarn &lt;id&gt;</code>"
+        msg = "Usage: <code>/unwarn</code> (reply) or <code>/unwarn &lt;id|tag&gt;</code>" if lang == 'en' else "Использование: <code>/unwarn</code> (в ответ на пост) или <code>/unwarn &lt;id|тег&gt;</code>"
         await message.answer(msg, parse_mode="HTML")
         return
 
     db = await get_pool()
-    anon_name = generate_anon_name(target_id)
+    target_ident = format_admin_target_identity(target_id, stream=lang)
 
     async with db_lock:
         active_items = await _get_user_active_items(db, target_id, board_id)
@@ -27591,8 +28030,8 @@ async def cmd_unwarn(message: types.Message, board_id: str | None, stream: str =
                          (json.dumps(active_items), target_id, board_id))
         await db.commit()
 
-    await log_global_event('bot', f"✅ UNWARN: Мод {user_id} снял варн с {target_id} на /{board_id}/ (осталось {new_warns}/3)")
-    await message.answer(f"✅ Предупреждение снято с <b>{anon_name}</b>. Текущий счет: <b>{new_warns}/3</b>.", parse_mode="HTML")
+    await log_global_event('bot', f"✅ UNWARN: Мод {user_id} снял варн с {format_admin_target_identity(target_id, html=False)} на /{board_id}/ (осталось {new_warns}/3)")
+    await message.answer(f"✅ Предупреждение снято с {target_ident}. Текущий счет: <b>{new_warns}/3</b>.", parse_mode="HTML")
     try: await message.delete()
     except Exception: pass
 
@@ -27631,17 +28070,18 @@ async def cmd_mute(message: Message, board_id: str | None, stream: str = 'ru'):
         target_id = await get_author_id_by_reply(message)
         if args: duration_str = args[0]
     elif args:
-        try:
-            target_id = int(args[0])
-            if len(args) > 1: duration_str = args[1]
-        except ValueError: pass
+        target_id, collided = await _resolve_admin_target_with_feedback(message, args[0], board_id, lang=lang)
+        if collided:
+            return
+        if target_id is not None and len(args) > 1:
+            duration_str = args[1]
     if not target_id:
         if lang == 'en':
-            usage = "Usage: <code>/mute &lt;id&gt; [time]</code>"
+            usage = "Usage: <code>/mute &lt;id|tag&gt; [time]</code>"
         elif lang == 'jp':
-            usage = "使用法: <code>/mute &lt;ID&gt; [時間]</code>"
+            usage = "使用法: <code>/mute &lt;ID|タグ&gt; [時間]</code>"
         else:
-            usage = "Использование: <code>/mute &lt;id&gt; [время]</code>"
+            usage = "Использование: <code>/mute &lt;id|тег&gt; [время]</code>"
         await message.answer(usage, parse_mode="HTML")
         return
     try:
@@ -27667,14 +28107,14 @@ async def cmd_mute(message: Message, board_id: str | None, stream: str = 'ru'):
     async with storage_lock:
         board_data.setdefault(board_id, {}).setdefault('mutes', {})[target_id] = datetime.now(UTC) + timedelta(seconds=mute_seconds)
     await apply_regular_mute(target_id, board_id, mute_seconds, reason=f"admin:{message.from_user.id}")
-    await log_global_event('bot', f"🔇 MUTE: Мод {message.from_user.id} замутил {target_id} на /{board_id}/ на {duration_text}")
-    target_anon = f"[{get_anon_id(target_id, stream=lang)}]"
+    await log_global_event('bot', f"🔇 MUTE: Мод {message.from_user.id} замутил {format_admin_target_identity(target_id, html=False)} на /{board_id}/ на {duration_text}")
+    target_ident = format_admin_target_identity(target_id, stream=lang)
     if lang == 'en':
-        msg = f"🔇 Anon <code>{target_anon}</code> muted for {duration_text}. Deleted: {deleted}"
+        msg = f"🔇 {target_ident} muted for {duration_text}. Deleted: {deleted}"
     elif lang == 'jp':
-        msg = f"🔇 アノン <code>{target_anon}</code> を {duration_text} ミュートしました。削除: {deleted}"
+        msg = f"🔇 {target_ident} を {duration_text} ミュートしました。削除: {deleted}"
     else:
-        msg = f"🔇 Анон <code>{target_anon}</code> замучен на {duration_text}. Удалено: {deleted}"
+        msg = f"🔇 {target_ident} замучен на {duration_text}. Удалено: {deleted}"
     await message.answer(msg, parse_mode="HTML")
     await send_moderation_notice(target_id, "mute", board_id, duration=duration_text, deleted_posts=deleted, stream=stream)
     try: await message.delete()
@@ -27714,12 +28154,13 @@ async def cmd_unmute(message: types.Message, board_id: str | None, stream: str =
     else:
         parts = (message.text or message.caption or "").split()
         if len(parts) >= 2:
-            try: target_id = int(parts[1])
-            except ValueError: pass
+            target_id, collided = await _resolve_admin_target_with_feedback(message, parts[1], board_id, lang=lang)
+            if collided:
+                return
         if len(parts) >= 3 and parts[2].lower() in ("force", "f", "форс"):
             force_unmute = True
     if not target_id:
-        msg = "Need ID or reply." if lang == 'en' else ("IDまたは返信が必要です。" if lang == 'jp' else "Нужен ID или реплай.")
+        msg = "Need ID, anon tag, or reply." if lang == 'en' else ("IDまたは返信が必要です。" if lang == 'jp' else "Нужен ID, анон-тег или реплай.")
         await message.answer(msg); return
 
     from votemute_engine import check_user_unbribable_mute, lift_unbribable_folk_mute
@@ -27733,7 +28174,7 @@ async def cmd_unmute(message: types.Message, board_id: str | None, stream: str =
             await message.answer(
                 f"❌ <b>Этот мут наложен народом борды и не продается за взятки / админские помилования!</b>\n"
                 f"🔒 Срок Железного Народного Мута истечет через <b>~{rem_min} мин.</b>\n"
-                f"<i>(Для принудительного снятия администратором: <code>/unmute <id> force</code>)</i>",
+                f"<i>(Для принудительного снятия администратором: <code>/unmute &lt;id&gt; force</code>)</i>",
                 parse_mode="HTML"
             )
             return
@@ -27742,17 +28183,17 @@ async def cmd_unmute(message: types.Message, board_id: str | None, stream: str =
     async with storage_lock:
         if board_data.setdefault(board_id, {}).setdefault('mutes', {}).pop(target_id, None): unmuted = True
     await remove_regular_mute(target_id, board_id)
-    target_anon = f"[{get_anon_id(target_id)}]"
+    target_ident = format_admin_target_identity(target_id, stream=lang)
     if unmuted:
-        if lang == 'en': txt = f"🔊 Anon {target_anon} unmuted."
-        elif lang == 'jp': txt = f"🔊 アノン {target_anon} のミュートを解除しました。"
-        else: txt = f"🔊 Анон {target_anon} размучен."
-        await message.answer(txt)
+        if lang == 'en': txt = f"🔊 {target_ident} unmuted."
+        elif lang == 'jp': txt = f"🔊 {target_ident} のミュートを解除しました。"
+        else: txt = f"🔊 {target_ident} размучен."
+        await message.answer(txt, parse_mode="HTML")
     else:
-        if lang == 'en': txt = f"Anon {target_anon} was not muted."
-        elif lang == 'jp': txt = f"アノン {target_anon} はミュートされていません。"
-        else: txt = f"Анон {target_anon} не был в муте."
-        await message.answer(txt)
+        if lang == 'en': txt = f"{target_ident} was not muted."
+        elif lang == 'jp': txt = f"{target_ident} はミュートされていません。"
+        else: txt = f"{target_ident} не был в муте."
+        await message.answer(txt, parse_mode="HTML")
     try: await message.delete()
     except Exception: pass
 @dp.message(Command("shadowmute"))
@@ -27763,6 +28204,7 @@ async def cmd_shadowmute(message: Message, board_id: str | None, stream: str = '
     target_id = None
     target_board_id = None  # None means GLOBAL shadowmute across all boards
     duration_str = "24h"
+    lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
     if message.reply_to_message:
         target_id = await get_author_id_by_reply(message)
         target_post_num = await get_post_num_by_reply(message)
@@ -27777,31 +28219,30 @@ async def cmd_shadowmute(message: Message, board_id: str | None, stream: str = '
                 if cand_board in BOARD_CONFIG or cand_board == 'all':
                     target_board_id = cand_board
     elif args:
-        try:
-            target_id = int(args[0])
+        target_id, collided = await _resolve_admin_target_with_feedback(message, args[0], board_id, lang=lang)
+        if collided:
+            return
+        if target_id is not None:
             if len(args) > 1:
                 duration_str = args[1]
             if len(args) > 2:
                 cand_board = args[2].strip('/').lower()
                 if cand_board in BOARD_CONFIG or cand_board == 'all':
                     target_board_id = cand_board
-        except ValueError:
-            pass
 
     # If no board was found/specified, default to GLOBAL shadowmute
     is_global = (not target_board_id or target_board_id.upper() == 'ALL')
 
-    lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
     if target_id == 0:
         await message.answer("⚠️ Невозможно применить к анонимному пользователю сайта (author_id=0).")
         return
     if not target_id:
         if lang == 'en':
-            usage = "Usage: <code>/shadowmute &lt;user_id&gt; [time] [board]</code> or reply (defaults to global)."
+            usage = "Usage: <code>/shadowmute &lt;user_id|tag&gt; [time] [board]</code> or reply (defaults to global)."
         elif lang == 'jp':
-            usage = "使用法: <code>/shadowmute &lt;user_id&gt; [時間] [板]</code> または返信 (未指定時はグローバル)。"
+            usage = "使用法: <code>/shadowmute &lt;user_id|タグ&gt; [時間] [板]</code> または返信 (未指定時はグローバル)。"
         else:
-            usage = "Использование: <code>/shadowmute &lt;user_id&gt; [время] [доска]</code> или ответом на сообщение (по умолчанию глобально)."
+            usage = "Использование: <code>/shadowmute &lt;user_id|тег&gt; [время] [доска]</code> или ответом на сообщение (по умолчанию глобально)."
         await message.answer(usage, parse_mode="HTML")
         return
     try:
@@ -27813,6 +28254,7 @@ async def cmd_shadowmute(message: Message, board_id: str | None, stream: str = '
         total_seconds = min(total_seconds, 2592000)
         expires_dt = datetime.now(UTC) + timedelta(seconds=total_seconds)
 
+        target_ident = format_admin_target_identity(target_id, stream=lang)
         if is_global:
             async with storage_lock:
                 for b in BOARD_CONFIG.keys():
@@ -27821,29 +28263,27 @@ async def cmd_shadowmute(message: Message, board_id: str | None, stream: str = '
             await update_shadow_mute(target_id, 'ALL', expires_dt.timestamp())
             for b in BOARD_CONFIG.keys():
                 await update_shadow_mute(target_id, b, expires_dt.timestamp())
-            await log_global_event('bot', f"👻 GSHADOWMUTE: Мод {message.from_user.id} скрыл {target_id} ГЛОБАЛЬНО на {time_str}")
-            target_anon = f"[{get_anon_id(target_id, stream=lang)}]"
+            await log_global_event('bot', f"👻 GSHADOWMUTE: Мод {message.from_user.id} скрыл {format_admin_target_identity(target_id, html=False)} ГЛОБАЛЬНО на {time_str}")
             if lang == 'en':
-                msg = f"👻 Globally shadowmuted anon <code>{target_anon}</code> for {time_str} (all boards)."
+                msg = f"👻 Globally shadowmuted {target_ident} for {time_str} (all boards)."
             elif lang == 'jp':
-                msg = f"👻 アノン <code>{target_anon}</code> を全板で {time_str} グローバルシャドウミュートしました。"
+                msg = f"👻 {target_ident} を全板で {time_str} グローバルシャドウミュートしました。"
             else:
-                msg = f"👻 Анон <code>{target_anon}</code> тихо замучен <b>ГЛОБАЛЬНО (на всех досках)</b> на {time_str}."
+                msg = f"👻 {target_ident} тихо замучен <b>ГЛОБАЛЬНО (на всех досках)</b> на {time_str}."
             await message.answer(msg, parse_mode="HTML")
         else:
             async with storage_lock:
                 b_data = board_data[target_board_id]
                 b_data['shadow_mutes'][target_id] = expires_dt
             await update_shadow_mute(target_id, target_board_id, expires_dt.timestamp())
-            await log_global_event('bot', f"👻 SHADOWMUTE: Мод {message.from_user.id} скрыл {target_id} на /{target_board_id}/ до {expires_dt.strftime('%H:%M:%S')}")
+            await log_global_event('bot', f"👻 SHADOWMUTE: Мод {message.from_user.id} скрыл {format_admin_target_identity(target_id, html=False)} на /{target_board_id}/ до {_fmt_msk_time(expires_dt)}")
             board_name = BOARD_CONFIG.get(target_board_id, {}).get('name', target_board_id)
-            target_anon = f"[{get_anon_id(target_id, stream=lang)}]"
             if lang == 'en':
-                msg = f"👻 Shadowmuted anon <code>{target_anon}</code> for {time_str} on {board_name}."
+                msg = f"👻 Shadowmuted {target_ident} for {time_str} on {board_name}."
             elif lang == 'jp':
-                msg = f"👻 アノン <code>{target_anon}</code> を {board_name} で {time_str} シャドウミュートしました。"
+                msg = f"👻 {target_ident} を {board_name} で {time_str} シャドウミュートしました。"
             else:
-                msg = f"👻 Тихо замучен анон <code>{target_anon}</code> на {time_str} на доске {board_name}."
+                msg = f"👻 Тихо замучен {target_ident} на {time_str} на доске {board_name}."
             await message.answer(msg, parse_mode="HTML")
     except ValueError:
         err = "❌ Invalid format. Ex: <code>30m</code>, <code>2h</code>" if lang == 'en' else "❌ Неверный формат времени. Примеры: <code>30m</code>, <code>2h</code>, <code>1d</code>"
@@ -28010,22 +28450,21 @@ async def cmd_unshadowmute(message: types.Message, board_id: str | None, stream:
             if cand in BOARD_CONFIG or cand == 'all':
                 target_board_id = cand
     elif len(parts) > 1:
-        try:
-            target_id = int(parts[1])
-            if len(parts) > 2:
-                cand = parts[2].strip('/').lower()
-                if cand in BOARD_CONFIG or cand == 'all':
-                    target_board_id = cand
-        except ValueError:
-            pass
+        target_id, collided = await _resolve_admin_target_with_feedback(message, parts[1], effective_board, lang=lang)
+        if collided:
+            return
+        if target_id is not None and len(parts) > 2:
+            cand = parts[2].strip('/').lower()
+            if cand in BOARD_CONFIG or cand == 'all':
+                target_board_id = cand
 
     if not target_id:
         if lang == 'en':
-            msg = "Usage: <code>/unshadowmute &lt;id&gt; [board]</code> or reply."
+            msg = "Usage: <code>/unshadowmute &lt;id|tag&gt; [board]</code> or reply."
         elif lang == 'jp':
-            msg = "使用法: <code>/unshadowmute &lt;ID&gt; [板]</code> または返信。"
+            msg = "使用法: <code>/unshadowmute &lt;ID|タグ&gt; [板]</code> または返信。"
         else:
-            msg = "Использование: <code>/unshadowmute &lt;id&gt; [доска]</code> или ответом на сообщение."
+            msg = "Использование: <code>/unshadowmute &lt;id|тег&gt; [доска]</code> или ответом на сообщение."
         await message.answer(msg, parse_mode="HTML")
         return
 
@@ -28057,22 +28496,22 @@ async def cmd_unshadowmute(message: types.Message, board_id: str | None, stream:
         tb = target_board_id or effective_board
         await update_shadow_mute(target_id, tb, 0)
         await update_shadow_mute(target_id, 'ALL', 0)
-    target_anon = f"[{get_anon_id(target_id)}]"
+    target_ident = format_admin_target_identity(target_id, stream=lang)
     if was_muted:
         if lang == 'en':
-            resp = f"👻 Anon <code>{target_anon}</code> un-shadowmuted."
+            resp = f"👻 {target_ident} un-shadowmuted."
         elif lang == 'jp':
-            resp = f"👻 アノン <code>{target_anon}</code> のシャドウミュートを解除しました。"
+            resp = f"👻 {target_ident} のシャドウミュートを解除しました。"
         else:
-            resp = f"👻 С анона <code>{target_anon}</code> снят теневой мут."
+            resp = f"👻 С {target_ident} снят теневой мут."
         await message.answer(resp, parse_mode="HTML")
     else:
         if lang == 'en':
-            resp = f"Anon <code>{target_anon}</code> was not shadowmuted."
+            resp = f"{target_ident} was not shadowmuted."
         elif lang == 'jp':
-            resp = f"アノン <code>{target_anon}</code> はシャドウミュートされていません。"
+            resp = f"{target_ident} はシャドウミュートされていません。"
         else:
-            resp = f"Анон <code>{target_anon}</code> не был в теневом муте."
+            resp = f"{target_ident} не был в теневом муте."
         await message.answer(resp, parse_mode="HTML")
     try:
         await message.delete()
@@ -29604,7 +30043,8 @@ async def _publish_anime_post(
             user_id=user_id,
             content=content,
             reply_to_post=None,
-            stream=stream
+            stream=stream,
+            drop_source="anime:shadow_mute",
         ))
         post_num = 0
     else:
@@ -29668,6 +30108,13 @@ async def _process_loli_reward_and_risk(
     except Exception as err:
         runtime_logger.warning(f"Loli reward skipped (db unavailable): {err}")
         return
+    try:
+        from common.database import is_shadow_muted as _sm_loli_check
+        from common.spam_filter import is_user_in_memory_shadow_muted as _mem_sm_loli
+        if _mem_sm_loli(user_id, board_id) or await _sm_loli_check(user_id, board_id, db=db):
+            return
+    except Exception:
+        pass
     USER_LOLI_REWARD_COOLDOWN[user_id] = now
 
     if count <= 2:
@@ -29967,7 +30414,8 @@ async def cmd_dopros(message: types.Message, board_id: str | None):
         [InlineKeyboardButton(text="👉 Сдать соседа по борде", callback_data=f"dopros_snitch:{dopros_id}")]
     ])
 
-    target_anon = "Анон"
+    db_dop = await get_pool()
+    target_anon = await _format_public_anon_label(db_dop, target_id, board_id)
     text = (
         f"📋 <b>ПОВЕСТКА НА ДОПРОС В ОТДЕЛ «К» №{protocol_num}</b>\n\n"
         f"Гражданин <b>{target_anon}</b> вызван в кабинет №404 по подозрению в антисоветском шизопостинге, хранении запрещённых мемов и неуважении к товарищу майору!\n\n"
@@ -30212,7 +30660,7 @@ async def cmd_fine(message: types.Message, board_id: str | None):
     if act_target_fine > 0:
         USER_DRUZHINA_COOLDOWN[user_id] = now
 
-    target_anon = "Анон"
+    target_anon = await _format_public_anon_label(db, target_id, board_id)
     cd_line = (
         "<i>(Следующий рейд со штрафом доступен через 24 часа.)</i>"
         if act_target_fine > 0
@@ -31319,7 +31767,8 @@ async def cmd_admin(message: types.Message, board_id: str | None, stream: str = 
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📊 Статистика", callback_data=f"stats_{board_id}"),
          InlineKeyboardButton(text="🤬 Стоп-слова", callback_data=f"filter_list_{board_id}")],
-        [InlineKeyboardButton(text="🚫 Ограничения (Баны/Муты)", callback_data=f"restrictions_{board_id}")],
+        [InlineKeyboardButton(text="🚫 Ограничения (Баны/Муты)", callback_data=f"restrictions_{board_id}"),
+         InlineKeyboardButton(text="👻 Шедоу-лог", callback_data=f"shlog:all:{board_id}:0")],
         [InlineKeyboardButton(text="🔒 Локдаун (ВКЛ/ВЫКЛ)", callback_data="admin_menu:lockdown")],
         [InlineKeyboardButton(text="💾 Сохранить Бэкап", callback_data="save_all")],
     ])
@@ -31584,7 +32033,7 @@ async def admin_reaction_bans(callback: types.CallbackQuery):
     if not banned_users:
         response_text = f"На доске {board_name} нет пользователей с запретом на реакции."
     else:
-        user_list = "\n".join([f"  • Анон <code>[{get_anon_id(uid)}]</code>" for uid in sorted(list(banned_users))])
+        user_list = "\n".join([f"  • {format_admin_target_identity(uid)}" for uid in sorted(list(banned_users))])
         response_text = f"<b>🚫 Пользователи с запретом на реакции на доске {board_name}:</b>\n\n{user_list}"
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="⬅️ Назад в меню", callback_data=f"admin_main_{board_id}")]
@@ -32044,6 +32493,7 @@ async def cmd_ban(message: types.Message, board_id: str | None, stream: str = 'r
                 if target_id is None and 'author_id' in db_p and db_p['author_id'] is not None:
                     target_id = db_p['author_id']
     parts = (message.text or message.caption or "").split()
+    lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
     if len(parts) >= 2:
         raw_target = parts[1].lstrip('#').strip()
         if raw_target.isascii() and raw_target.isdecimal():
@@ -32056,9 +32506,13 @@ async def cmd_ban(message: types.Message, board_id: str | None, stream: str = 'r
                     board_id = db_p.get('board_id')
             else:
                 target_id = val
+        else:
+            target_id, collided = await _resolve_admin_target_with_feedback(message, raw_target, board_id, lang=lang)
+            if collided:
+                return
 
     if target_id is None:
-        await message.answer("Нужно ответить на сообщение или указать ID/номер поста: <code>/ban &lt;id|post_num&gt;</code>", parse_mode="HTML")
+        await message.answer("Нужно ответить на сообщение или указать ID/анон-тег/номер поста: <code>/ban &lt;id|tag|post_num&gt;</code>", parse_mode="HTML")
         return
 
     if target_id == 0:
@@ -32096,7 +32550,7 @@ async def cmd_ban(message: types.Message, board_id: str | None, stream: str = 'r
         except Exception: pass
         return
 
-    anon_name = generate_anon_name(target_id)
+    target_ident = format_admin_target_identity(target_id, stream=lang)
     post_info_str = f" (пост #{target_post_num})" if target_post_num else ""
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [
@@ -32104,7 +32558,7 @@ async def cmd_ban(message: types.Message, board_id: str | None, stream: str = 'r
             InlineKeyboardButton(text="❌ Отмена", callback_data="admin_action:cancel:0:0:0")
         ]
     ])
-    await message.answer(f"⚠️ Вы уверены, что хотите забанить <b>{anon_name}</b>{post_info_str} (Анон-ID: <code>[{get_anon_id(target_id)}]</code>) и снести его посты?", parse_mode="HTML", reply_markup=kb)
+    await message.answer(f"⚠️ Вы уверены, что хотите забанить {target_ident}{post_info_str} и снести его посты?", parse_mode="HTML", reply_markup=kb)
     try: await message.delete()
     except Exception: pass
 
@@ -32113,7 +32567,7 @@ async def execute_ban(bot, message, target_id: int, board_id: str, admin_id: int
         board_id = 'b'
     # При бане удаляем посты спамера за последние 24 часа (1440 минут)
     deleted_posts = await delete_user_posts(bot, target_id, 1440, board_id)
-    await log_global_event('bot', f"🔨 BAN: Мод {admin_id} забанил {target_id} на /{board_id}/ (удалено {deleted_posts} пст)")
+    await log_global_event('bot', f"🔨 BAN: Мод {admin_id} забанил {format_admin_target_identity(target_id, html=False)} на /{board_id}/ (удалено {deleted_posts} пст)")
     async with storage_lock:
         b_data = board_data.get(board_id) or board_data.get('b', {})
         if 'users' in b_data:
@@ -32132,11 +32586,11 @@ async def execute_ban(bot, message, target_id: int, board_id: str, admin_id: int
     await update_user_status(target_id, board_id, 'banned')
     lang = 'en' if board_id == 'int' else 'ru'
     board_name = BOARD_CONFIG.get(board_id, {}).get('name', board_id)
-    anon_name = generate_anon_name(target_id)
+    target_ident = format_admin_target_identity(target_id, stream=lang)
     if lang == 'en':
-        response_text = f"✅ Faggot <b>{anon_name}</b> has been banned from {board_name}.\nDeleted posts: {deleted_posts}"
+        response_text = f"✅ {target_ident} has been banned from {board_name}.\nDeleted posts: {deleted_posts}"
     else:
-        response_text = f"✅ Хуесос <b>{anon_name}</b> забанен на доске {board_name}\nУдалено его постов: {deleted_posts}"
+        response_text = f"✅ {target_ident} забанен на доске {board_name}\nУдалено его постов: {deleted_posts}"
     await message.edit_text(response_text, parse_mode="HTML")
     await send_moderation_notice(target_id, "ban", board_id, deleted_posts=deleted_posts)
 
@@ -32193,12 +32647,22 @@ async def cmd_wipe(message: types.Message, board_id: str | None, stream: str = '
                     duration_str = arg_lower
         else:
             lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
-            if lang == 'en':
-                err_msg = "❌ Invalid User ID or Post Number. Reply to a post or specify: <code>/wipe &lt;post_num|user_id&gt; [time] [global]</code>"
-            else:
-                err_msg = "❌ Неверный номер поста или ID пользователя. Ответьте на сообщение или укажите: <code>/wipe &lt;post_num|user_id&gt; [время] [global]</code>"
-            await message.answer(err_msg, parse_mode="HTML")
-            return
+            target_id, collided = await _resolve_admin_target_with_feedback(message, raw_target, board_id, lang=lang)
+            if collided:
+                return
+            if target_id is None:
+                if lang == 'en':
+                    err_msg = "❌ Invalid User ID, Anon Tag, or Post Number. Reply to a post or specify: <code>/wipe &lt;post_num|user_id|tag&gt; [time] [global]</code>"
+                else:
+                    err_msg = "❌ Неверный номер поста, ID или анон-тег. Ответьте на сообщение или укажите: <code>/wipe &lt;post_num|user_id|тег&gt; [время] [global]</code>"
+                await message.answer(err_msg, parse_mode="HTML")
+                return
+            for arg in command_args[1:]:
+                arg_lower = arg.lower().strip()
+                if arg_lower in ("global", "all_boards", "везде", "все_доски", "вседоски"):
+                    is_global = True
+                elif arg_lower:
+                    duration_str = arg_lower
 
     if target_id is None:
         lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
@@ -32282,7 +32746,7 @@ async def cmd_wipe(message: types.Message, board_id: str | None, stream: str = '
 
     board_label = "ВСЕХ досках" if is_global else f"/{board_id}/"
     await message.answer(
-        f"⚠️ Вайп: <b>{anon_name}</b> (Анон-ID: <code>[{get_anon_id(target_id)}]</code>) на {board_label} {time_label}.\n"
+        f"⚠️ Вайп: {format_admin_target_identity(target_id)} на {board_label} {time_label}.\n"
         f"Нажмите подтверждение — шедоумут и удаление постов применятся только после этого.",
         parse_mode="HTML", reply_markup=kb
     )
@@ -32312,14 +32776,14 @@ async def execute_wipe(bot, message, target_id: int, board_id: str, admin_id: in
 
     deleted_count = await delete_user_posts(bot, target_id, minutes, effective_board_id)
     board_log_str = "ВСЕХ досках" if is_global else f"/{effective_board_id}/"
-    await log_global_event('bot', f"🚮 WIPE: Мод {admin_id} удалил {deleted_count} постов юзера {target_id} на {board_log_str} (глубина {minutes}м, шедоумут {smute_seconds}с)")
-    anon_name = generate_anon_name(target_id)
+    await log_global_event('bot', f"🚮 WIPE: Мод {admin_id} удалил {deleted_count} постов юзера {format_admin_target_identity(target_id, html=False)} на {board_log_str} (глубина {minutes}м, шедоумут {smute_seconds}с)")
     lang = 'en' if effective_board_id == 'int' else 'ru'
+    target_ident = format_admin_target_identity(target_id, stream=lang)
     time_label = f"{minutes}m" if minutes < 60 else (f"{minutes//60}h" if minutes < 1440 else (f"{minutes//1440}d" if minutes < 500000 else "ALL"))
     if lang == 'en':
-        text = f"🚮 Posts by <b>{anon_name}</b> ({time_label}) on {board_log_str} were wiped.\nTotal deleted: <b>{deleted_count}</b>\n👻 User shadowmuted for at least 1h."
+        text = f"🚮 Posts by {target_ident} ({time_label}) on {board_log_str} were wiped.\nTotal deleted: <b>{deleted_count}</b>\n👻 User shadowmuted for at least 1h."
     else:
-        text = f"🚮 Посты от <b>{anon_name}</b> ({time_label}) на {board_log_str} удалены.\nСнесено постов и копий: <b>{deleted_count}</b>\n👻 Автору выдан шедоумут минимум на 1 час."
+        text = f"🚮 Посты от {target_ident} ({time_label}) на {board_log_str} удалены.\nСнесено постов и копий: <b>{deleted_count}</b>\n👻 Автору выдан шедоумут минимум на 1 час."
     try:
         await message.edit_text(text, parse_mode="HTML")
     except Exception:
@@ -32408,45 +32872,44 @@ async def cmd_restrict_anime(message: Message, board_id: str | None, stream: str
     if not board_id:
         board_id = 'b'
 
+    lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
     target_id = None
     args = (message.text or message.caption or "").split()
     if message.reply_to_message:
         target_id = await get_author_id_by_reply(message)
-    elif len(args) > 1 and args[1].isdecimal():
-        # isdecimal, не isdigit — см. пояснение в cmd_random_media
-        target_id = int(args[1])
-
-    lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
+    elif len(args) > 1:
+        target_id, collided = await _resolve_admin_target_with_feedback(message, args[1], board_id, lang=lang)
+        if collided:
+            return
 
     if not target_id:
-        msg = "Usage: <code>/restrict_anime &lt;id&gt;</code> or reply." if lang != 'ru' else "Использование: <code>/restrict_anime &lt;id&gt;</code> или ответ на сообщение."
+        msg = "Usage: <code>/restrict_anime &lt;id|tag&gt;</code> or reply." if lang != 'ru' else "Использование: <code>/restrict_anime &lt;id|тег&gt;</code> или ответ на сообщение."
         await message.answer(msg, parse_mode="HTML")
         return
 
     b_data = board_data[board_id]
+    target_ident = format_admin_target_identity(target_id, stream=lang)
     async with storage_lock:
         if target_id in b_data['anime_strict_limits']:
             b_data['anime_strict_limits'].remove(target_id)
             action_log = "REMOVED FROM STRICT LIMITS"
-            target_anon = f"[{get_anon_id(target_id)}]"
             if lang == 'en':
-                res = f"✅ Anon <code>{target_anon}</code> removed from strict anime limits."
+                res = f"✅ {target_ident} removed from strict anime limits."
             elif lang == 'jp':
-                res = f"✅ アノン <code>{target_anon}</code> のアニメリミットを解除しました。"
+                res = f"✅ {target_ident} のアニメリミットを解除しました。"
             else:
-                res = f"✅ С анона <code>{target_anon}</code> снято жесткое ограничение на аниме."
+                res = f"✅ С {target_ident} снято жесткое ограничение на аниме."
         else:
             b_data['anime_strict_limits'].add(target_id)
             action_log = "ADDED TO STRICT LIMITS (10/day)"
-            target_anon = f"[{get_anon_id(target_id)}]"
             if lang == 'en':
-                res = f"🚫 Anon <code>{target_anon}</code> now restricted to 10 anime images per 24h."
+                res = f"🚫 {target_ident} now restricted to 10 anime images per 24h."
             elif lang == 'jp':
-                res = f"🚫 アノン <code>{target_anon}</code> に1日10枚の制限をかけました。"
+                res = f"🚫 {target_ident} に1日10枚の制限をかけました。"
             else:
-                res = f"🚫 Анону <code>{target_anon}</code> установлено ограничение: 10 картинок в сутки."
+                res = f"🚫 Для {target_ident} установлено ограничение: 10 картинок в сутки."
 
-    await log_global_event('bot', f"🔰 ANIME_LIMIT: Админ {message.from_user.id} {action_log} для {target_id} на /{board_id}/")
+    await log_global_event('bot', f"🔰 ANIME_LIMIT: Админ {message.from_user.id} {action_log} для {format_admin_target_identity(target_id, html=False)} на /{board_id}/")
     await message.answer(res, parse_mode="HTML")
     try:
         await message.delete()
@@ -32458,6 +32921,7 @@ async def cmd_shadowmute_threads(message: Message, board_id: str | None, stream:
     if not board_id or not is_admin(message.from_user.id, board_id) or board_id not in THREAD_BOARDS:
         await message.delete()
         return
+    lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
     args = (message.text or message.caption or "").split()[1:]
     target_id = None
     duration_str = "10m"
@@ -32465,11 +32929,11 @@ async def cmd_shadowmute_threads(message: Message, board_id: str | None, stream:
         target_id = await get_author_id_by_reply(message)
         if args: duration_str = args[0]
     elif args:
-        try:
-            target_id = int(args[0])
-            if len(args) > 1: duration_str = args[1]
-        except ValueError: pass
-    lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
+        target_id, collided = await _resolve_admin_target_with_feedback(message, args[0], board_id, lang=lang)
+        if collided:
+            return
+        if target_id is not None and len(args) > 1:
+            duration_str = args[1]
     if target_id == 0:
         await message.answer("⚠️ Невозможно применить к анонимному пользователю сайта (author_id=0).")
         return
@@ -32498,10 +32962,10 @@ async def cmd_shadowmute_threads(message: Message, board_id: str | None, stream:
         thread_info.setdefault('local_shadow_mutes', {})[target_id] = expires_ts
     phrases = thread_messages.get(lang, {}).get('shadowmute_threads_success', ["Shadowmuted in threads."])
     response_text = random.choice(phrases).format(
-        user_id=f"[{get_anon_id(target_id)}]",
+        user_id=format_admin_target_identity(target_id, stream=lang),
         duration=str(int(total_seconds / 60))
     )
-    await message.answer(response_text)
+    await message.answer(response_text, parse_mode="HTML")
     await message.delete()
 @dp.message(Command("deletethread", "delthread", "delete_thread"))
 async def cmd_delete_thread(message: Message, board_id: str | None, stream: str = 'ru'):
@@ -32707,15 +33171,14 @@ async def cmd_unban(message: types.Message, board_id: str | None, stream: str = 
 
     args = (message.text or message.caption or "").split()
     if len(args) >= 2:
-        try:
-            target_id = int(args[1])
-        except ValueError:
-            pass
+        target_id, collided = await _resolve_admin_target_with_feedback(message, args[1], board_id, lang=lang)
+        if collided:
+            return
 
     if target_id is None:
-        if lang == 'en': usage = "Usage: <code>/unban &lt;user_id&gt;</code> or reply to user message."
-        elif lang == 'jp': usage = "使用法: <code>/unban &lt;user_id&gt;</code> またはユーザーメッセージに返信します。"
-        else: usage = "Использование: <code>/unban &lt;user_id&gt;</code> или ответ на сообщение пользователя."
+        if lang == 'en': usage = "Usage: <code>/unban &lt;user_id|tag&gt;</code> or reply to user message."
+        elif lang == 'jp': usage = "使用法: <code>/unban &lt;user_id|タグ&gt;</code> またはユーザーメッセージに返信します。"
+        else: usage = "Использование: <code>/unban &lt;user_id|тег&gt;</code> или ответ на сообщение пользователя."
         await message.answer(usage, parse_mode="HTML")
         try: await message.delete()
         except Exception: pass
@@ -32734,18 +33197,18 @@ async def cmd_unban(message: types.Message, board_id: str | None, stream: str = 
     if is_global_request:
         from common.database import remove_global_mute
         await remove_global_mute(target_id)
-    target_anon = f"[{get_anon_id(target_id)}]"
+    target_ident = format_admin_target_identity(target_id, stream=lang)
     if unbanned or is_global_request:
         await add_or_activate_user(target_id, board_id)
-        if lang == 'en': msg = f"Anon {target_anon} unbanned on {board_name}."
-        elif lang == 'jp': msg = f"アノン {target_anon} のBANを解除しました ({board_name})。"
-        else: msg = f"Анон {target_anon} разбанен на доске {board_name}."
-        await message.answer(msg)
+        if lang == 'en': msg = f"{target_ident} unbanned on {board_name}."
+        elif lang == 'jp': msg = f"{target_ident} のBANを解除しました ({board_name})。"
+        else: msg = f"{target_ident} разбанен на доске {board_name}."
+        await message.answer(msg, parse_mode="HTML")
     else:
-        if lang == 'en': msg = f"Anon {target_anon} was not banned."
-        elif lang == 'jp': msg = f"アノン {target_anon} はBANされていません。"
-        else: msg = f"Анон {target_anon} не был забанен на этой доске."
-        await message.answer(msg)
+        if lang == 'en': msg = f"{target_ident} was not banned."
+        elif lang == 'jp': msg = f"{target_ident} はBANされていません。"
+        else: msg = f"{target_ident} не был забанен на этой доске."
+        await message.answer(msg, parse_mode="HTML")
     try: await message.delete()
     except Exception: pass
 @dp.message(Command("token"))
@@ -34378,15 +34841,26 @@ async def periodic_thread_digest():
                 clean_title = clean_html_tags(raw_title).strip()
                 truncated_title = clean_title[:42] + (".." if len(clean_title) > 42 else "")
                 safe_title = html.escape(truncated_title)
-                url = f"https://tgach.top/{t['board_id']}/res/{t['thread_id']}.html"
-                digest_text += f"{i}. <a href='{url}'>{safe_title}</a> (💬 {t.get('posts_count', 0)})\n"
-            digest_text += "\n🚀 <i>Открывай тред по ссылке или создавай свой в /thread/!</i>"
-            digest_keyboard = InlineKeyboardMarkup(inline_keyboard=[
-                [
-                    InlineKeyboardButton(text="🔥 Каталог тредов", url=f"{SITE_PUBLIC_BASE_URL}/thread/"),
-                    InlineKeyboardButton(text="⚡ Быстрое меню", callback_data="menu_main"),
-                ]
-            ])
+                if _is_site_online():
+                    url = f"https://tgach.top/{t['board_id']}/res/{t['thread_id']}.html"
+                    digest_text += f"{i}. <a href='{url}'>{safe_title}</a> (💬 {t.get('posts_count', 0)})\n"
+                else:
+                    digest_text += f"{i}. <b>{safe_title}</b> (💬 {t.get('posts_count', 0)})\n"
+            digest_text += "\n🚀 <i>Открывай список тредов кнопкой ниже или создавай свой в /thread/!</i>"
+            if _is_site_online():
+                digest_keyboard = InlineKeyboardMarkup(inline_keyboard=[
+                    [
+                        InlineKeyboardButton(text="🔥 Каталог тредов", url=f"{SITE_PUBLIC_BASE_URL}/thread/"),
+                        InlineKeyboardButton(text="⚡ Быстрое меню", callback_data="menu_main"),
+                    ]
+                ])
+            else:
+                digest_keyboard = InlineKeyboardMarkup(inline_keyboard=[
+                    [
+                        InlineKeyboardButton(text="🧵 Список тредов", callback_data="menu_threads"),
+                        InlineKeyboardButton(text="⚡ Быстрое меню", callback_data="menu_main"),
+                    ]
+                ])
             target_boards = ['thread', 'b'] if now.hour >= 18 else ['thread']
             canonical_pnum = None
             for board_id in target_boards:
@@ -34454,6 +34928,7 @@ async def periodic_newspaper_broadcast():
         sleep_seconds = max(5, (target - now).total_seconds())
         await asyncio.sleep(sleep_seconds)
         try:
+            now = datetime.now(timezone.utc)
             yesterday = (now - timedelta(days=1)).strftime("%Y-%m-%d")
             url = f"{SITE_PUBLIC_BASE_URL}/newspaper/{yesterday}"
             daily_posts_cnt = 0
@@ -34472,6 +34947,12 @@ async def periodic_newspaper_broadcast():
 
             headline, subtitle = random.choice(NEWSPAPER_HEADERS)
             pulse_line = f"\n📊 <b>Пульс суток:</b> <code>{daily_posts_cnt:,}</code> постов живых анонов\n" if daily_posts_cnt > 0 else "\n"
+            site_on = _is_site_online()
+            link_line = (
+                f"👉 <b>Читать выпуск:</b> <a href='{url}'>{url}</a>"
+                if site_on
+                else "👉 <i>Свежие сводки и статистика доступны прямо в боте:</i> <code>/stats</code> • <code>/summarize</code>"
+            )
             newspaper_text = (
                 f"{headline}\n"
                 f"<i>{subtitle} · Выпуск от {yesterday}</i>\n"
@@ -34481,11 +34962,16 @@ async def periodic_newspaper_broadcast():
                 f"• Топ горячих тредов и народных срачей\n"
                 f"• Сводка происшествий, экономика и индекс сычства\n\n"
                 f"🔥 <b>Живой движ прямо сейчас:</b> <code>/court</code> • <code>/bet</code> • <code>/battle</code> • <code>/amulet</code> • <code>/ny_gift</code>\n\n"
-                f"👉 <b>Читать выпуск:</b> <a href='{url}'>{url}</a>"
+                f"{link_line}"
+            )
+            first_btn = (
+                InlineKeyboardButton(text="📰 Читать выпуск", url=url)
+                if site_on
+                else InlineKeyboardButton(text="🧵 Список тредов", callback_data="menu_threads")
             )
             newspaper_keyboard = InlineKeyboardMarkup(inline_keyboard=[
                 [
-                    InlineKeyboardButton(text="📰 Читать выпуск", url=url),
+                    first_btn,
                     InlineKeyboardButton(text="📊 ИИ & Статистика", callback_data="help:ai"),
                 ],
                 [
@@ -34713,7 +35199,7 @@ async def periodic_economy_broadcast():
             "Хватит дрочить на графики — пора ставить на чужое позорище и резать уши войсами:\n\n"
             "• ⚖️ <code>/court</code> — народный суд (реплай, 5 мин, ставка 250 ₪, мут и войс-вердикт!)\n"
             "• 📈 <code>/bet</code> — анонимный тотализатор на любой шизо-исход в треде\n"
-            "• 🎤 <code>/battle</code> — голосовой баттл 1v1 (реплай, пусть борда выберет царя микрофона)\n"
+            "• 🎤 <code>/battle</code> — голосовой баттл 1v1 (реплай, судит ИИ)\n"
             "• 🧿 <code>/amulet</code> — оберег от Киберчеда и дубинки суда (5 стилей)\n"
             "• 🎄 <code>/ny_gift</code> — забери новогодний подарок 2027, пока не разгребли\n\n"
             "👇 <i>Врывайся с кнопок ниже — казна Абу ждёт твои шекели!</i>"
@@ -35275,12 +35761,12 @@ async def wealth_tax_daily_loop(bots: dict[str, Bot]):
             )
             await asyncio.sleep(sleep_seconds)
 
-            # Проснулись ровно в 04:00 MSK!
+            # Проснулись ровно в 04:00 MSK! (допуск +5s от раннего пробуждения loop'а)
             # Проверяем налоговые каникулы (NY 2027) до любых списаний и без сдвига last_wealth_tax_run!
             db = await get_pool()
             now_ts = datetime.now(timezone.utc).timestamp()
             from common.season_config import is_tax_holiday_active, tax_holiday_remaining_str
-            if is_tax_holiday_active(now_ts):
+            if is_tax_holiday_active(now_ts + 5.0):
                 rem_str = tax_holiday_remaining_str(now_ts) or "до окончания праздников"
                 day_key = f"ny_2027_tax_holiday_notice_{now_msk.strftime('%Y-%m-%d')}"
                 already_posted = False
@@ -35327,47 +35813,21 @@ async def wealth_tax_daily_loop(bots: dict[str, Bot]):
                 await asyncio.sleep(3600)
                 continue
 
-            # Если налоговые каникулы закончились (например 7 января 04:00 MSK), даём один финальный разнос и списываем только 1 день.
+            # Если налоговые каникулы закончились (например 7 января 04:00 MSK), закрывающий пост публикует
+            # ny_event_engine.MILESTONE_CLOSING_KEY — здесь только помечаем флаг без дубля поста.
             if os.getenv("TAX_HOLIDAY_UNTIL"):
                 closed_posted = False
                 had_holiday_notice = False
                 async with db_lock:
                     async with db.execute(
                         "SELECT key FROM GlobalStats WHERE key = 'ny_2027_tax_closed_notice' "
-                        "OR key LIKE 'ny_2027_tax_holiday_notice_%' LIMIT 5"
+                        "OR key = 'ny_2027_ms_closing_0107' "
+                        "OR key LIKE 'ny_2027_tax_holiday_notice_%' LIMIT 10"
                     ) as cur:
                         gkeys = [r[0] for r in await cur.fetchall()]
-                        closed_posted = 'ny_2027_tax_closed_notice' in gkeys
+                        closed_posted = ('ny_2027_tax_closed_notice' in gkeys) or ('ny_2027_ms_closing_0107' in gkeys)
                         had_holiday_notice = any(k.startswith('ny_2027_tax_holiday_notice_') for k in gkeys)
-                if had_holiday_notice and not closed_posted and 'b' in board_data:
-                    recipients = (
-                        board_data['b']['users']['active']
-                        - board_data['b']['users']['banned']
-                    )
-                    if recipients:
-                        close_text = (
-                            "🚨 <b>ПРАЗДНИКИ ВСЁ, СУКИ! НАЛОГОВАЯ ПРОТРЕЗВЕЛА!</b>\n\n"
-                            "Оливье доедено, шампанское выссано, каникулы закончились. "
-                            "Абу возвращается с паяльником и включает стандартное суточное раскулачивание "
-                            "(списываем строго за <b>1 день</b>, без долгов за праздники). Прячьте шекели!"
-                        )
-                        content_obj = {
-                            'type': 'text',
-                            'text': close_text,
-                            'is_system_message': True,
-                            'archive_allowed': True,
-                        }
-                        pnum = await create_post(board_id='b', author_id=0, content=content_obj, timestamp=now_ts)
-                        if pnum:
-                            header_base = await format_header('b', pnum, is_system=True)
-                            content_obj['header'] = f"### КОНЕЦ КАНИКУЛ ###\n{header_base}"
-                            await update_post_content(pnum, content_obj)
-                            await enqueue_board_message('b', {
-                                "recipients": recipients,
-                                "content": content_obj,
-                                "post_num": pnum,
-                                "board_id": 'b',
-                            })
+                if had_holiday_notice and not closed_posted:
                     async with db_lock:
                         await db.execute(
                             "INSERT INTO GlobalStats (key, value) VALUES ('ny_2027_tax_closed_notice', '1') "
@@ -35551,6 +36011,67 @@ async def auction_finalizer_loop(bots: Any = None):
 _WITCHING_HOUR_TASKS: dict[str, Any] = {}
 
 
+async def _announce_wave13_combat_buff_once(bots: dict[str, Bot]) -> None:
+    """One-shot restart-safe /b/ announcement of the non-lethal combat buff & live chaos features."""
+    stat_key = "wave13_combat_buff_announced_2027_01"
+    try:
+        await asyncio.sleep(18.0)
+        db = await get_pool()
+        async with db.execute("SELECT value FROM GlobalStats WHERE key = ?", (stat_key,)) as cur:
+            row = await cur.fetchone()
+            if row and str(row[0]) == "1":
+                return
+        b_bot = bots.get("b") or bots.get("ru") or next((v for v in bots.values() if v is not None), None)
+        if b_bot is None:
+            return
+        text = (
+            "💩 <b>АБУ ОТКРУТИЛ ГАЙКИ: НЕЛЕТАЛЬНАЯ БОЁВКА БАФНУТА!</b> 🔥\n\n"
+            "Слышали нытьё, что «убили какашки» — вернули весёлую мясорубку:\n"
+            "• <b>/shit (говно):</b> стакается до <b>20 зарядов</b> и до <b>3 часов</b>! "
+            "Отдельный КД <b>3 сек</b> (макс 6 за 30с), <b>без</b> grief-лока и <b>без</b> потолка в 2 дебаффа!\n"
+            "• <b>/vomit (блевота), /curse (слабительное), /schizopill (шиза):</b> "
+            "<b>без</b> grief-лока, лёгкий КД <b>10 сек</b> (не лочит пушки!), "
+            "блевота теперь бьёт с 15 постов и ложится поверх других дебаффов!\n"
+            "• <b>/flag_ru и /flag_ua:</b> вообще <b>без КД</b> и <b>без лимита дебаффов</b>!\n"
+            "• <b>/extinguish (Огнетушитель ОБЭП):</b> теперь в 1 клик смывает <b>ВСЕ слои говна</b> сразу "
+            "(кнопка прямо в ЛС жертве!).\n\n"
+            "⚔️ <i>Защита новичков (&lt;15 постов), админов, изоляции, берцев, фольги и летальных мутов (/shoot, /partyvan, /rob) сохранена.</i>\n\n"
+            "🎲 <b>Заодно в боте:</b>\n"
+            "• <code>/court</code> — Народный суд 5м (кворум 3, голосовой приговор)\n"
+            "• <code>/bet</code> — Тотализатор (авто-рынки в 18:00 и 21:30 МСК!)\n"
+            "• <code>/battle</code> — Голосовой баттл 1v1 • <code>/amulet</code> — Оберег (5 стилей)\n"
+            "• В дропах и новостях вернули системные теги <code>[Анонов]</code>, а старт аукционов снижен до <b>5–8k ₪</b>!"
+        )
+        content = {
+            "type": "text",
+            "text": text,
+            "is_system_message": True,
+            "archive_allowed": True,
+        }
+        pnum = await process_new_post(NewPostParams(
+            bot_instance=b_bot,
+            board_id="b",
+            user_id=0,
+            content=content,
+            reply_to_post=None,
+            is_shadow_muted=False,
+            stream="ru",
+        ))
+        if pnum:
+            async with db_lock:
+                async with db_transaction(db):
+                    await db.execute(
+                        "INSERT INTO GlobalStats (key, value) VALUES (?, '1') "
+                        "ON CONFLICT(key) DO UPDATE SET value = '1'",
+                        (stat_key,),
+                    )
+            runtime_logger.info("✓ [Wave13] One-shot non-lethal combat buff announced on /b/ as post #%s", pnum)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        runtime_logger.warning("[Wave13] One-shot combat buff announcement failed: %s", exc)
+
+
 async def start_background_tasks(bots: dict[str, Bot], healthcheck_site: web.TCPSite | None):
 
     from conan import conan_roaster
@@ -35632,6 +36153,12 @@ async def start_background_tasks(bots: dict[str, Bot], healthcheck_site: web.TCP
         "ny_event_scheduler": lambda: __import__('ny_event_engine', fromlist=['ny_event_scheduler_loop']).ny_event_scheduler_loop(bots),
         "ny_helicopter_money": lambda: __import__('ny_event_engine', fromlist=['ny_helicopter_money_loop']).ny_helicopter_money_loop(bots),
     }
+    try:
+        from bet_engine import bet_peak_autoseed_loop as _bet_autoseed_loop
+        tasks_to_run["bet_peak_autoseed"] = lambda _fn=_bet_autoseed_loop: _fn(bots)
+    except Exception:
+        pass
+    tasks_to_run["wave13_combat_buff_announcer"] = lambda: _announce_wave13_combat_buff_once(bots)
     _wh_bot = bots.get('ru') or bots.get('b') or (active_bots_list[0] if active_bots_list else None)
     _wh_sched_task = _WITCHING_HOUR_TASKS.get("witching_hour_scheduler")
     if _wh_sched_task is None or (callable(getattr(_wh_sched_task, "done", None)) and _wh_sched_task.done()):
@@ -35909,7 +36436,7 @@ async def setup_bot_commands(bots: dict):
 
     # 1. Публичные команды для всех пользователей (BotCommandScopeDefault) — ровно 100/100 слотов без утечек админки
     user_commands = [
-        # Навигация и база (11)
+        # Навигация и база (12) — /battle, /extinguish подняты в топ-40
         BotCommand(command="start", description="🚀 Запустить бота / статус"),
         BotCommand(command="help", description="❓ Справка по всем командам"),
         BotCommand(command="menu", description="📋 Главное интерактивное меню"),
@@ -35919,8 +36446,9 @@ async def setup_bot_commands(bots: dict):
         BotCommand(command="create", description="✏️ Создать новый тред"),
         BotCommand(command="search", description="🔍 Поиск постов по тексту"),
         BotCommand(command="app", description="📱 Открыть Web Mini App"),
-        BotCommand(command="token", description="🔑 Токен для сайта tgach.top"),
         BotCommand(command="wiki", description="📖 Энциклопедия и правила"),
+        BotCommand(command="battle", description="🎤 Голосовой баттл 1v1 (реплай)"),
+        BotCommand(command="extinguish", description="🧯 Огнетушитель ОБЭП (смыть дебаффы)"),
 
         # Профиль, RPG, шмот и ачивки (8)
         BotCommand(command="passport", description="🪪 Подробный паспорт анона"),
@@ -36023,7 +36551,7 @@ async def setup_bot_commands(bots: dict):
         # Тематические режимы и утилиты (3 — ровно 100 слотов без обрезки [:100])
         BotCommand(command="invite_pic", description="🖼️ Картинка-инвайт с QR"),
         BotCommand(command="anime", description="🌸 Аниме-режим"),
-        BotCommand(command="battle", description="🎤 Голосовой баттл 1v1 (реплай)")
+        BotCommand(command="token", description="🔑 Токен для сайта tgach.top"),
     ]
 
     # 2. Инструменты администратора (скрыты от обычных пользователей, доступны только в scope=BotCommandScopeChat для ADMIN_IDS)
@@ -37432,19 +37960,31 @@ def format_boards_menu_text(
             header = f"📁 <b>Quiet Boards ({len(quiet)})</b>"
             note = "<i>No posts in the last 30 days, but all boards stay open and accept posts.</i>"
             tg_hdr = "🤖 <b>Quiet Telegram Bots:</b>"
-            web_hdr = "🌐 <b>Web Boards (<a href=\"https://tgach.top\">tgach.top</a>):</b>"
+            web_hdr = (
+                "🌐 <b>Web Boards (<a href=\"https://tgach.top\">tgach.top</a>):</b>"
+                if _is_site_online()
+                else "🌐 <b>Web Boards (site temporarily offline):</b>"
+            )
             empty_txt = "<i>All boards are active right now.</i>"
         elif lang == 'jp':
             header = f"📁 <b>静かな板 ({len(quiet)})</b>"
             note = "<i>直近30日の投稿はありませんが、すべての板は引き続き利用・投稿できます。</i>"
             tg_hdr = "🤖 <b>静かなTelegramボット板:</b>"
-            web_hdr = "🌐 <b>Web板 (<a href=\"https://tgach.top\">tgach.top</a>):</b>"
+            web_hdr = (
+                "🌐 <b>Web板 (<a href=\"https://tgach.top\">tgach.top</a>):</b>"
+                if _is_site_online()
+                else "🌐 <b>Web板 (サイト一時停止中):</b>"
+            )
             empty_txt = "<i>現在すべての板が稼働中です。</i>"
         else:
             header = f"📁 <b>Тихие доски ({len(quiet)})</b>"
             note = "<i>За последние 30 дней постов не было, но все разделы работают — переходы и постинг открыты.</i>"
             tg_hdr = "🤖 <b>Тихие Telegram-боты:</b>"
-            web_hdr = "🌐 <b>Тематические доски на сайте (<a href=\"https://tgach.top\">tgach.top</a>):</b>"
+            web_hdr = (
+                "🌐 <b>Тематические доски на сайте (<a href=\"https://tgach.top\">tgach.top</a>):</b>"
+                if _is_site_online()
+                else "🌐 <b>Тематические веб-доски (сайт временно недоступен):</b>"
+            )
             empty_txt = "<i>Все доски сейчас активны — тихих разделов нет.</i>"
 
         parts = [header, "", note]
@@ -37474,12 +38014,17 @@ def format_boards_menu_text(
         )
         empty_active = "<i>No posts in the last 30 days — browse all boards below.</i>"
         quiet_line = f"📁 <b>Quiet boards ({len(quiet)}):</b> no posts in 30d — still open (tap button below)."
+        web_footer_en = (
+            "🌐 <b>Official Web Portal:</b>\n"
+            "• <a href=\"https://tgach.top\">tgach.top</a> — WebApp, catalog, search &amp; radio\n\n"
+            if _is_site_online()
+            else ""
+        )
         footer = (
             "📢 <b>Official Telegram Channels:</b>\n"
             "• <b>News &amp; Updates:</b> @tgach_bot\n"
             "• <b>Permanent Post Archive:</b> @tgchan_archive\n\n"
-            "🌐 <b>Official Web Portal:</b>\n"
-            "• <a href=\"https://tgach.top\">tgach.top</a> — WebApp, catalog, search &amp; radio\n\n"
+            f"{web_footer_en}"
             "🆘 <b>Support &amp; Feedback:</b>\n"
             "• <a href=\"https://t.me/voprosy?start=rba30\">TGACH Support Bot</a>"
         )
@@ -37492,12 +38037,17 @@ def format_boards_menu_text(
         )
         empty_active = "<i>直近30日の投稿はありません — 下のボタンから全板を確認できます。</i>"
         quiet_line = f"📁 <b>静かな板 ({len(quiet)}):</b> 30日間投稿なし（下のボタンで展開・投稿可）。"
+        web_footer_jp = (
+            "🌐 <b>公式Webポータル:</b>\n"
+            "• <a href=\"https://tgach.top\">tgach.top</a> — WebApp、スレ一覧、検索、ラジオ\n\n"
+            if _is_site_online()
+            else ""
+        )
         footer = (
             "📢 <b>公式Telegramチャンネル:</b>\n"
             "• <b>速報・アプデ:</b> @tgach_bot\n"
             "• <b>永久ログ保管庫:</b> @tgchan_archive\n\n"
-            "🌐 <b>公式Webポータル:</b>\n"
-            "• <a href=\"https://tgach.top\">tgach.top</a> — WebApp、スレ一覧、検索、ラジオ\n\n"
+            f"{web_footer_jp}"
             "🆘 <b>サポート・連絡先:</b>\n"
             "• <a href=\"https://t.me/voprosy?start=rba30\">TGちゃんお問い合わせ</a>"
         )
@@ -37510,12 +38060,17 @@ def format_boards_menu_text(
         )
         empty_active = "<i>За последние 30 дней постов пока не было — все доски доступны ниже.</i>"
         quiet_line = f"📁 <b>Тихие доски ({len(quiet)}):</b> без постов за 30 дней — всё ещё открыты (кнопка ниже)."
+        web_footer_ru = (
+            "🌐 <b>Официальный веб-портал:</b>\n"
+            "• <a href=\"https://tgach.top\">tgach.top</a> — WebApp, каталог тредов, поиск и Тгач.Радио\n\n"
+            if _is_site_online()
+            else ""
+        )
         footer = (
             "📢 <b>Официальные Telegram-каналы:</b>\n"
             "• <b>Новости &amp; Апдейты:</b> @tgach_bot\n"
             "• <b>Вечный архив тредов:</b> @tgchan_archive\n\n"
-            "🌐 <b>Официальный веб-портал:</b>\n"
-            "• <a href=\"https://tgach.top\">tgach.top</a> — WebApp, каталог тредов, поиск и Тгач.Радио\n\n"
+            f"{web_footer_ru}"
             "🆘 <b>Техподдержка и связь:</b>\n"
             "• <a href=\"https://t.me/voprosy?start=rba30\">Обратная связь ТГАЧ</a>"
         )
@@ -37636,17 +38191,26 @@ def get_help_keyboard(
                 quiet_btn_text = f"📁 Тихие доски{suffix}"
             builder.button(text=quiet_btn_text, callback_data="help:boards_quiet")
         if lang == 'en':
-            builder.button(text="🌐 Open tgach.top", url="https://tgach.top")
+            if _is_site_online():
+                builder.button(text="🌐 Open tgach.top", url="https://tgach.top")
+            else:
+                builder.button(text="📋 Full Menu", callback_data="menu_main")
             builder.button(text="📢 News @tgach_bot", url="https://t.me/tgach_bot")
             builder.button(text="📂 Archive @tgchan_archive", url="https://t.me/tgchan_archive")
             builder.button(text="🆘 Support & FAQ", url="https://t.me/voprosy?start=rba30")
         elif lang == 'jp':
-            builder.button(text="🌐 tgach.top を開く", url="https://tgach.top")
+            if _is_site_online():
+                builder.button(text="🌐 tgach.top を開く", url="https://tgach.top")
+            else:
+                builder.button(text="📋 全メニュー", callback_data="menu_main")
             builder.button(text="📢 @tgach_bot チャンネル", url="https://t.me/tgach_bot")
             builder.button(text="📂 @tgchan_archive 過去ログ", url="https://t.me/tgchan_archive")
             builder.button(text="🆘 サポート・問い合わせ", url="https://t.me/voprosy?start=rba30")
         else:
-            builder.button(text="🌐 Открыть tgach.top", url="https://tgach.top")
+            if _is_site_online():
+                builder.button(text="🌐 Открыть tgach.top", url="https://tgach.top")
+            else:
+                builder.button(text="📋 Всё меню", callback_data="menu_main")
             builder.button(text="📢 Канал @tgach_bot", url="https://t.me/tgach_bot")
             builder.button(text="📂 Архив @tgchan_archive", url="https://t.me/tgchan_archive")
             builder.button(text="🆘 Поддержка / Вопросы", url="https://t.me/voprosy?start=rba30")
@@ -37659,7 +38223,10 @@ def get_help_keyboard(
         btn_active = "🟢 Active boards" if lang == 'en' else ("🟢 活発な板へ戻る" if lang == 'jp' else "🟢 К живым доскам")
         btn_web = "🌐 Open tgach.top" if lang == 'en' else ("🌐 tgach.top を開く" if lang == 'jp' else "🌐 Открыть tgach.top")
         builder.button(text=btn_active, callback_data="help:boards")
-        builder.button(text=btn_web, url="https://tgach.top")
+        if _is_site_online():
+            builder.button(text=btn_web, url="https://tgach.top")
+        else:
+            builder.button(text="🧵 Threads" if lang == 'en' else ("🧵 スレ一覧" if lang == 'jp' else "🧵 Список тредов"), callback_data="menu_threads")
         builder.button(text=btn_back, callback_data="help:main")
         builder.button(text=btn_menu, callback_data="menu_main")
         builder.adjust(1, 1, 2)
@@ -38445,6 +39012,20 @@ async def main():
                 print(f"💸 [DropEngine] Восстановлено {loaded_drops} активных дропов шекелей.")
         except Exception as e:
             print(f"⚠️ Ошибка инициализации DropEngine: {e}")
+        try:
+            db_conn_esc = await get_pool()
+            for _eng_name in ("court_engine", "bet_engine", "battle_engine"):
+                try:
+                    _eng_mod = __import__(_eng_name)
+                    _rec_fn = getattr(_eng_mod, "reconcile_stale_escrows", None)
+                    if callable(_rec_fn):
+                        _refunded = await _rec_fn(db_conn_esc)
+                        if _refunded:
+                            print(f"💰 [{_eng_name}] Возвращено зависших эскроу: {_refunded}")
+                except Exception as _esc_err:
+                    print(f"⚠️ [{_eng_name}] reconcile_stale_escrows error: {_esc_err}")
+        except Exception as _esc_outer:
+            print(f"⚠️ Ошибка инициализации reconcile_stale_escrows: {_esc_outer}")
         await asyncio.to_thread(__import__, 'banner_manager')
         background_tasks = await start_background_tasks(GLOBAL_BOTS, healthcheck_site)
         print("⏳ Даем 1.5 секунд на инициализацию...")

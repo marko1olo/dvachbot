@@ -246,9 +246,9 @@ async def test_auction_pagination_with_25_lots_never_exceeds_telegram_limit(isol
     for i in range(1, 26):
         await create_auction(
             db,
-            lot_type="custom_role",
-            title=f"Супер-титул #{i} Двачера",
-            description=f"Эксклюзивный почетный статус #{i}",
+            lot_type="cyberchad_hit",
+            title=f"Заказ Киберчеда #{i}",
+            description=f"Анонимный голосовой разнос #{i}",
             start_price=10000.0 * i,
             min_bid_step=1000.0,
             duration_sec=7200.0,
@@ -272,7 +272,9 @@ async def test_auction_pagination_with_25_lots_never_exceeds_telegram_limit(isol
     assert "Стр. 1/7" in reply_text
     assert "лотов: 25" in reply_text
     assert kb is not None
-    assert len(kb.inline_keyboard[0]) == 3  # Back, Status, Forward
+    assert len(kb.inline_keyboard[0]) == 2  # Quick-bid buttons (4 lots -> 2x2 grid)
+    assert kb.inline_keyboard[0][0].callback_data.startswith("auc:quick_bid:")
+    assert len(kb.inline_keyboard[2]) == 3  # Back, Status, Forward
 
     # 2. /auction 2
     msg_p2 = MagicMock()
@@ -310,7 +312,7 @@ async def test_cmd_bid_guards(isolated_test_db):
     db = isolated_test_db
     await ensure_auction_schema(db)
     auc_id = await create_auction(
-        db, lot_type="board_pin", title="Pin test", description="desc",
+        db, lot_type="diplomatic_passport", title="Passport test", description="desc",
         start_price=5000.0, min_bid_step=500.0, duration_sec=3600.0
     )
 

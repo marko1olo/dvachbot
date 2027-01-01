@@ -181,7 +181,7 @@ async def test_hub_custom_validation_xss_escape_cooldown_and_anonymity(isolated_
         assert "<script>" not in card_html
         assert "1001" not in card_html
         assert "real_1001" not in card_html
-        assert "Анон" in card_html
+        assert "Анон [" in card_html
 
         # Second market on same board rejected
         m_dup = _make_message(1002, "/bet Второй рынок? | А | Б")
@@ -446,10 +446,10 @@ async def test_ai_roast_ignores_pre_close_and_plain_system_posts(isolated_test_d
         assert await bet_engine.evaluate_market_step("airoast1", now=t0 + 260.0, bots=bot) is None
         assert m1.phase == "locked"
 
-        # Real AI persona post after bet_close_at resolves immediately as 'a' (Да)
+        # Real spontaneous AI persona post after bet_close_at resolves immediately as 'a' (Да)
         await _seed_post(
             db, 504, author_id=0,
-            content={"type": "text", "text": "хаха лох", "is_ai": True, "persona_id": "cyberwaifu"},
+            content={"type": "text", "text": "хаха лох", "is_ai": True, "is_sage": True, "persona_id": "cyberwaifu"},
             ts=t0 + 240.0,
         )
         s1 = await bet_engine.evaluate_market_step("airoast1", now=t0 + 260.0, bots=bot)
@@ -516,13 +516,15 @@ async def test_custom_oracle_voting_quorum_tie_one_side_and_shutdown_refund(isol
         assert s2["winner_side"] is None
         assert s2["refund_reason"] == "no_quorum"
 
-        # 3. Tie in oracle votes -> 100% refund
+        # 3. Tie in oracle votes from NON-bettors -> 100% refund (bettors blocked from voting!)
         m3 = _create_market_direct(
             market_id="oracle03", market_type="custom", created_at=t0, bet_window=300.0, max_window=420.0, phase="voting",
         )
         m3.bet_sides = {7001: "a", 7002: "b"}
         m3.bet_amounts = {7001: 100, 7002: 100}
-        m3.oracle_votes = {7001: "a", 7002: "b", 7003: "a", 7004: "b"}
+        m3.oracle_votes = {7003: "a", 7004: "b", 7005: "a"}
+        await _seed_user(db, 7006, 1000)
+        m3.oracle_votes[7006] = "b"
         s3 = await bet_engine.evaluate_market_step("oracle03", now=t0 + 425.0, bots=bot)
         assert s3["winner_side"] is None
         assert s3["refund_reason"] == "tie"

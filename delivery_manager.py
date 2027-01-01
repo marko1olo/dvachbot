@@ -4,6 +4,7 @@ from common.config import (
     BOT_PRIORITY_PRESSURE_SLICE_AGE_SEC, BOT_DELIVERY_INITIAL_CHUNK_SIZE,
     BOT_PRIORITY_SPLIT_MIN_PASSIVE, BOT_PASSIVE_MAX_PREEMPTIONS,
     SITE_PUBLIC_BASE_URL,
+    SITE_ONLINE,
     BOT_CONTROLLED_STOP_DRAIN_TIMEOUT_SEC,
 )
 
@@ -2105,7 +2106,14 @@ async def board_help_worker(board_id: str, extended_interval: bool = False):
                 if stream == 'en':
                     kb_by_choice = {
                         1: [[InlineKeyboardButton(text="📚 Help Hub", callback_data="help:main"), InlineKeyboardButton(text="⚡ Quick Menu", callback_data="menu_main")]],
-                        2: [[InlineKeyboardButton(text="🌐 Boards Hub", callback_data="help:boards"), InlineKeyboardButton(text="🌐 tgach.top", url="https://tgach.top")]],
+                        2: (
+                            [[InlineKeyboardButton(text="🌐 Boards Hub", callback_data="help:boards"), InlineKeyboardButton(text="🌐 tgach.top", url="https://tgach.top")]]
+                            if SITE_ONLINE else
+                            [
+                                [InlineKeyboardButton(text="🌐 Boards Hub", callback_data="help:boards"), InlineKeyboardButton(text="🧵 Threads", callback_data="menu_threads")],
+                                [InlineKeyboardButton(text="🎰 Bets", callback_data="bet:hub"), InlineKeyboardButton(text="⚖️ Court", callback_data="court:info")],
+                            ]
+                        ),
                         3: [[InlineKeyboardButton(text="⚡ Quick Menu", callback_data="menu_main"), InlineKeyboardButton(text="🖼 Banner Gallery", callback_data="menu_banners")]],
                         4: [[InlineKeyboardButton(text="🎭 Speech Modes", callback_data="help:modes"), InlineKeyboardButton(text="⚡ Quick Menu", callback_data="menu_main")]],
                         5: [[InlineKeyboardButton(text="📢 @tgach_bot", url="https://t.me/tgach_bot"), InlineKeyboardButton(text="🗄 Archive", url="https://t.me/tgchan_archive")]],
@@ -2119,7 +2127,14 @@ async def board_help_worker(board_id: str, extended_interval: bool = False):
                 elif stream == 'jp':
                     kb_by_choice = {
                         1: [[InlineKeyboardButton(text="📚 ヘルプ一覧", callback_data="help:main"), InlineKeyboardButton(text="⚡ メニュー", callback_data="menu_main")]],
-                        2: [[InlineKeyboardButton(text="🌐 板＆リンク", callback_data="help:boards"), InlineKeyboardButton(text="🌐 tgach.top", url="https://tgach.top")]],
+                        2: (
+                            [[InlineKeyboardButton(text="🌐 板＆リンク", callback_data="help:boards"), InlineKeyboardButton(text="🌐 tgach.top", url="https://tgach.top")]]
+                            if SITE_ONLINE else
+                            [
+                                [InlineKeyboardButton(text="🌐 板＆リンク", callback_data="help:boards"), InlineKeyboardButton(text="🧵 スレ一覧", callback_data="menu_threads")],
+                                [InlineKeyboardButton(text="🎰 予想", callback_data="bet:hub"), InlineKeyboardButton(text="⚖️ 裁判", callback_data="court:info")],
+                            ]
+                        ),
                         3: [[InlineKeyboardButton(text="⚡ メニュー", callback_data="menu_main"), InlineKeyboardButton(text="🖼 バナーギャラリー", callback_data="menu_banners")]],
                         4: [[InlineKeyboardButton(text="🎭 会話モード", callback_data="help:modes"), InlineKeyboardButton(text="⚡ メニュー", callback_data="menu_main")]],
                         5: [[InlineKeyboardButton(text="📢 @tgach_bot", url="https://t.me/tgach_bot"), InlineKeyboardButton(text="🗄 アーカイブ", url="https://t.me/tgchan_archive")]],
@@ -2133,7 +2148,14 @@ async def board_help_worker(board_id: str, extended_interval: bool = False):
                 else:
                     kb_by_choice = {
                         1: [[InlineKeyboardButton(text="📚 Справка /help", callback_data="help:main"), InlineKeyboardButton(text="⚡ Быстрое меню", callback_data="menu_main")]],
-                        2: [[InlineKeyboardButton(text="🌐 Доски & Каналы", callback_data="help:boards"), InlineKeyboardButton(text="🌐 tgach.top", url="https://tgach.top")]],
+                        2: (
+                            [[InlineKeyboardButton(text="🌐 Доски & Каналы", callback_data="help:boards"), InlineKeyboardButton(text="🌐 tgach.top", url="https://tgach.top")]]
+                            if SITE_ONLINE else
+                            [
+                                [InlineKeyboardButton(text="🌐 Доски & Каналы", callback_data="help:boards"), InlineKeyboardButton(text="🧵 Треды", callback_data="menu_threads")],
+                                [InlineKeyboardButton(text="🎰 Пари", callback_data="bet:hub"), InlineKeyboardButton(text="⚖️ Суд", callback_data="court:info")],
+                            ]
+                        ),
                         3: [[InlineKeyboardButton(text="⚡ Быстрое меню", callback_data="menu_main"), InlineKeyboardButton(text="🖼 Галерея баннеров", callback_data="menu_banners")]],
                         4: [[InlineKeyboardButton(text="🎭 Шизо-Режимы", callback_data="help:modes"), InlineKeyboardButton(text="⚡ Быстрое меню", callback_data="menu_main")]],
                         5: [[InlineKeyboardButton(text="📢 @tgach_bot", url="https://t.me/tgach_bot"), InlineKeyboardButton(text="🗄 Архив", url="https://t.me/tgchan_archive")]],
@@ -2918,22 +2940,25 @@ async def site_posts_broadcaster():
                                     base_url = getattr(main, 'SITE_PUBLIC_BASE_URL', None) or SITE_PUBLIC_BASE_URL
                                     site_url = f"{base_url}/{board_id}/res/{post_num}.html"
                                     if post_stream == 'en':
+                                        link_line = f"🔗 <a href='{site_url}'>Open on Website</a>" if SITE_ONLINE else "👇 Open in bot below"
                                         notify_text = (
                                             f"🌱 <b>New thread on website!</b>\n\n"
                                             f"📝 {html.escape(title_preview)}\n\n"
-                                            f"🔗 <a href='{site_url}'>Open on Website</a>"
+                                            f"{link_line}"
                                         )
                                     elif post_stream == 'jp':
+                                        link_line = f"🔗 <a href='{site_url}'>サイトで開く</a>" if SITE_ONLINE else "👇 下のボタンからボットで開く"
                                         notify_text = (
                                             f"🌱 <b>サイトで新しいスレが作成されました！</b>\n\n"
                                             f"📝 {html.escape(title_preview)}\n\n"
-                                            f"🔗 <a href='{site_url}'>サイトで開く</a>"
+                                            f"{link_line}"
                                         )
                                     else:
+                                        link_line = f"🔗 <a href='{site_url}'>Читать на сайте</a>" if SITE_ONLINE else "👇 Открыть тред кнопкой ниже"
                                         notify_text = (
                                             f"🌱 <b>На сайте создан новый тред!</b>\n\n"
                                             f"📝 {html.escape(title_preview)}\n\n"
-                                            f"🔗 <a href='{site_url}'>Читать на сайте</a>"
+                                            f"{link_line}"
                                         )
                                     broadcast_content = {
                                         'type': 'text',
@@ -2946,10 +2971,20 @@ async def site_posts_broadcaster():
                                     if post.get('reply_to_post_num'):
                                         broadcast_content['reply_to_post'] = post['reply_to_post_num']
                                     bot_username = BOARD_CONFIG.get(board_id, {}).get('username', '').lstrip('@')
-                                    new_thread_buttons = [InlineKeyboardButton(text="🌐 Читать на tgach.top", url=site_url)]
-                                    if bot_username and board_id in THREAD_BOARDS:
-                                        new_thread_buttons.append(InlineKeyboardButton(text="🚀 Войти в тред", url=f"https://t.me/{bot_username}?start=thread_{post_num}"))
-                                    broadcast_keyboard = InlineKeyboardMarkup(inline_keyboard=[new_thread_buttons])
+                                    if SITE_ONLINE:
+                                        new_thread_buttons = [InlineKeyboardButton(text="🌐 Читать на tgach.top", url=site_url)]
+                                        if bot_username and board_id in THREAD_BOARDS:
+                                            new_thread_buttons.append(InlineKeyboardButton(text="🚀 Войти в тред", url=f"https://t.me/{bot_username}?start=thread_{post_num}"))
+                                        broadcast_keyboard = InlineKeyboardMarkup(inline_keyboard=[new_thread_buttons])
+                                    else:
+                                        row_top = [InlineKeyboardButton(text="🧵 Треды", callback_data="menu_threads")]
+                                        if bot_username and board_id in THREAD_BOARDS:
+                                            row_top.append(InlineKeyboardButton(text="🚀 Войти в тред", url=f"https://t.me/{bot_username}?start=thread_{post_num}"))
+                                        row_bottom = [
+                                            InlineKeyboardButton(text="🎰 Пари", callback_data="bet:hub"),
+                                            InlineKeyboardButton(text="⚖️ Суд", callback_data="court:info"),
+                                        ]
+                                        broadcast_keyboard = InlineKeyboardMarkup(inline_keyboard=[row_top, row_bottom])
                                 else:
                                     broadcast_content = real_content
                                     broadcast_keyboard = None

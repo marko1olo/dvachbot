@@ -243,7 +243,7 @@ async def sync_janitor_state(db, user_id: int, items: dict) -> None:
 
 _CROSS_BOARD_COMBAT_STATE_KEYS = (
     "mute_gun", "knife_gun", "pepperspray_gun", "partyvan_gun",
-    "shit_gun", "vomit_gun", "laxative_gun", "schizopill_gun",
+    "shit_gun", "shit_charges", "shit_stacks", "vomit_gun", "laxative_gun", "schizopill_gun",
     "megaphone_gun", "flag_ru_gun", "flag_ua_gun", "pills_gun",
     "reflect_shield_until", "shield_until", "shield_active", "shield_gun", "shield",
     "tinfoil_hat", "tinfoil_until", "tinfoil",
@@ -2549,36 +2549,14 @@ render_menu_view = render_menu_transition
 
 
 async def resolve_target_user_id(db, target_str: str) -> int | None:
-    """Определяет Telegram user_id по переданной строке (Anon-ID или числовой ID)."""
-    if not target_str:
-        return None
-    raw = target_str.strip("[]@ #").lower()
-    if not raw:
-        return None
-
-    # 1. Числовой Telegram ID
-    if raw.isascii() and raw.isdecimal() and len(raw) >= 6:
-        try:
-            tid = int(raw)
-            async with db.execute("SELECT 1 FROM Users WHERE user_id = ? LIMIT 1", (tid,)) as cursor:
-                if await cursor.fetchone():
-                    return tid
-        except Exception:
-            pass
-
-    # 2. Поиск по Anon ID среди пользователей в БД
-    try:
-        from common.anon_identity import get_anon_id
-        async with db.execute("SELECT DISTINCT user_id FROM Users LIMIT 5000") as cursor:
-            rows = await cursor.fetchall()
-            for r in rows:
-                uid = r[0]
-                if get_anon_id(uid).lower() == raw or get_anon_id(uid, "en").lower() == raw:
-                    return uid
-    except Exception:
-        pass
-
-    return None
+    """Определяет Telegram user_id по переданной строке (Anon-ID или числовой ID) без LIMIT 5000."""
+    from common.anon_identity import resolve_admin_target_user_id
+    uid, _ = await resolve_admin_target_user_id(
+        db,
+        target_str,
+        allow_unknown_numeric=False,
+    )
+    return uid
 
 
 def get_active_visual_debuff_count(items: dict, now: int | float | None = None) -> int:
@@ -2621,7 +2599,7 @@ async def check_attacker_combat_debuffs(message, active_items: dict, now: int | 
             await message.answer(
                 f"🧯 <b>ТЫ ОБЕЗОРУЖЕН ПЕНОЙ ОБЭП!</b>\n"
                 f"Руки и оружие залиты густой пеной — атаковать нельзя ещё <b>{_fmt_cd(disarmed_until)}</b>.\n"
-                f"<i>(Смыть можно Аминазином /cure или Огнетушителем /extinguish.)</i>",
+                f"<i>(Снять сразу все дебаффы: таблетка Аминазина из /shop (1 клик) или Огнетушитель ОБЭП /extinguish — 3 заряда, тушит себя/друга или заливает врага пеной.)</i>",
                 parse_mode="HTML",
             )
         return True
@@ -2632,7 +2610,7 @@ async def check_attacker_combat_debuffs(message, active_items: dict, now: int | 
             await message.answer(
                 f"🧯 <b>ТЫ ОСЛЕПЛЁН ПЕРЦОВКОЙ!</b>\n"
                 f"Глаза залиты слезами и жгучим перцем — прицелиться нельзя ещё <b>{_fmt_cd(pepper_until)}</b>.\n"
-                f"<i>(Промыть глаза можно Аминазином /cure или Огнетушителем /extinguish.)</i>",
+                f"<i>(Промыть глаза и снять все дебаффы: Аминазин из /shop (1 клик) или Огнетушитель ОБЭП /extinguish — 3 заряда, спасает тебя/друга или обезоруживает врага пеной.)</i>",
                 parse_mode="HTML",
             )
         return True

@@ -57,6 +57,219 @@ from delivery_manager import execute_delayed_edit, complete_media_group_after_de
 # when UserTransactions is unavailable in minimal test databases.
 _REACTION_REWARD_BATCH_SUMS: Dict[Tuple[int, str], int] = {}
 _REACTION_PENALTY_BATCH_SUMS: Dict[Tuple[int, str], int] = {}
+
+# Contextual discovery nudges (hostile reactions -> /court, hot argument -> /battle)
+_HOSTILE_NUDGE_EMOJIS = frozenset({"💩", "🤮", "🤡", "👎"})
+_HOSTILE_NUDGE_WINDOW_SEC = 600.0
+_HOSTILE_NUDGE_USER_COOLDOWN_SEC = 4 * 3600.0
+_HOSTILE_POST_REACTIONS: Dict[int, Dict[int, float]] = {}
+_HOSTILE_COURT_NOTIFIED_POSTS: Set[int] = set()
+_HOSTILE_COURT_USER_CD: Dict[int, float] = {}
+
+_HOT_ARG_WINDOW_SEC = 600.0
+_HOT_ARG_MIN_ALTERNATING_REPLIES = 6
+_HOT_ARG_PAIR_COOLDOWN_SEC = 6 * 3600.0
+_HOT_ARG_USER_COOLDOWN_SEC = 4 * 3600.0
+_PAIR_ARG_HISTORY: Dict[Tuple[int, int], List[Tuple[float, int]]] = {}
+_PAIR_BATTLE_CD: Dict[Tuple[int, int], float] = {}
+_USER_BATTLE_NUDGE_CD: Dict[int, float] = {}
+
+
+def _is_real_nudge_uid(uid: int | None) -> bool:
+    return bool(uid and uid > 0 and not (770100001 <= uid <= 770199999))
+
+
+async def _is_nudge_user_eligible(user_id: int, board_id: str, db: Any = None) -> bool:
+    if not _is_real_nudge_uid(user_id):
+        return False
+    b_data = board_data.get(board_id, {}) if isinstance(board_data, dict) else {}
+    u_set = b_data.get('user_settings', {}).get(user_id, {})
+    if isinstance(u_set, dict) and u_set.get('is_isolated'):
+        return False
+    try:
+        from common.spam_filter import is_user_in_memory_shadow_muted
+        if is_user_in_memory_shadow_muted(user_id, board_id):
+            return False
+    except Exception:
+        pass
+    try:
+        db_conn = db or await get_pool()
+        async with db_conn.execute(
+            "SELECT 1 FROM Users WHERE user_id = ? AND is_isolated = 1 LIMIT 1",
+            (user_id,),
+        ) as cur:
+            if await cur.fetchone():
+                return False
+        from common.database import is_shadow_muted as _db_sm_nudge
+        if await _db_sm_nudge(user_id, board_id, db=db_conn):
+            return False
+    except Exception:
+        pass
+    return True
+
+
+def _has_active_court_for_post(post_num: int) -> bool:
+    try:
+        import court_engine
+        trials = getattr(court_engine, "_active_trials", None) or {}
+        for tr in trials.values():
+            if getattr(tr, "post_num", None) == post_num and getattr(tr, "status", "active") in ("active", "open", "voting"):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _has_active_battle_for_pair(u1: int, u2: int) -> bool:
+    try:
+        import battle_engine
+        battles = getattr(battle_engine, "_active_battles", None) or {}
+        pair_set = {u1, u2}
+        for bt in battles.values():
+            c_id = getattr(bt, "challenger_id", None)
+            o_id = getattr(bt, "opponent_id", None)
+            if c_id is not None and o_id is not None and ({c_id, o_id} == pair_set):
+                if getattr(bt, "status", "active") not in ("finished", "resolved", "cancelled", "declined", "expired"):
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+async def _maybe_send_hostile_court_nudge(
+    bot: Any,
+    post_num: int,
+    author_id: int,
+    reactor_id: int,
+    newly_added_emojis: Set[str],
+    board_id: str,
+    now_ts: float | None = None,
+) -> bool:
+    if not bot or not post_num or not _is_real_nudge_uid(author_id) or not _is_real_nudge_uid(reactor_id):
+        return False
+    if author_id == reactor_id:
+        return False
+    if not (newly_added_emojis & _HOSTILE_NUDGE_EMOJIS):
+        return False
+    now = float(now_ts if now_ts is not None else time.time())
+    if post_num in _HOSTILE_COURT_NOTIFIED_POSTS:
+        return False
+    if (now - _HOSTILE_COURT_USER_CD.get(reactor_id, 0.0)) < _HOSTILE_NUDGE_USER_COOLDOWN_SEC:
+        return False
+
+    if len(_HOSTILE_POST_REACTIONS) > 5000:
+        stale_posts = [p for p, m in _HOSTILE_POST_REACTIONS.items() if not m or (now - max(m.values())) > _HOSTILE_NUDGE_WINDOW_SEC]
+        for p in stale_posts:
+            _HOSTILE_POST_REACTIONS.pop(p, None)
+    if len(_HOSTILE_COURT_NOTIFIED_POSTS) > 5000:
+        _HOSTILE_COURT_NOTIFIED_POSTS.clear()
+    if len(_HOSTILE_COURT_USER_CD) > 5000:
+        stale_u = [u for u, ts in _HOSTILE_COURT_USER_CD.items() if (now - ts) >= _HOSTILE_NUDGE_USER_COOLDOWN_SEC]
+        for u in stale_u:
+            _HOSTILE_COURT_USER_CD.pop(u, None)
+
+    reactors = _HOSTILE_POST_REACTIONS.setdefault(post_num, {})
+    for u_old in [u for u, ts in reactors.items() if (now - ts) > _HOSTILE_NUDGE_WINDOW_SEC]:
+        reactors.pop(u_old, None)
+    reactors[reactor_id] = now
+
+    if len(reactors) < 2:
+        return False
+    if _has_active_court_for_post(post_num):
+        return False
+    if not await _is_nudge_user_eligible(reactor_id, board_id):
+        return False
+
+    _HOSTILE_COURT_NOTIFIED_POSTS.add(post_num)
+    _HOSTILE_COURT_USER_CD[reactor_id] = now
+    try:
+        from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=f"⚖️ В суд #{post_num}", callback_data=f"court:quick:{post_num}")]
+        ])
+        await bot.send_message(
+            chat_id=reactor_id,
+            text=f"⚖️ Пост <b>#{post_num}</b> уже собрал {len(reactors)} негативных реакций — вынеси на народный суд?",
+            reply_markup=kb,
+            parse_mode="HTML",
+        )
+        return True
+    except Exception:
+        return False
+
+
+async def _maybe_send_hot_argument_battle_nudge(
+    bot: Any,
+    board_id: str,
+    user_id: int,
+    reply_to_post: int | None,
+    post_num: int,
+    now_ts: float | None = None,
+) -> bool:
+    if not bot or not reply_to_post or not post_num or not _is_real_nudge_uid(user_id):
+        return False
+    parent_author_id = None
+    try:
+        parent_post = messages_storage.get(reply_to_post)
+        if not parent_post:
+            parent_post = await get_post_by_num(reply_to_post)
+        if parent_post:
+            parent_author_id = parent_post.get("author_id")
+    except Exception:
+        parent_author_id = None
+    if not _is_real_nudge_uid(parent_author_id) or parent_author_id == user_id:
+        return False
+
+    now = float(now_ts if now_ts is not None else time.time())
+    pair_key = (min(user_id, int(parent_author_id)), max(user_id, int(parent_author_id)))
+
+    if len(_PAIR_ARG_HISTORY) > 5000:
+        stale_p = [k for k, evs in _PAIR_ARG_HISTORY.items() if not evs or (now - evs[-1][0]) > _HOT_ARG_WINDOW_SEC]
+        for k in stale_p:
+            _PAIR_ARG_HISTORY.pop(k, None)
+    if len(_PAIR_BATTLE_CD) > 5000:
+        for k in [pk for pk, ts in _PAIR_BATTLE_CD.items() if (now - ts) >= _HOT_ARG_PAIR_COOLDOWN_SEC]:
+            _PAIR_BATTLE_CD.pop(k, None)
+    if len(_USER_BATTLE_NUDGE_CD) > 5000:
+        for k in [uk for uk, ts in _USER_BATTLE_NUDGE_CD.items() if (now - ts) >= _HOT_ARG_USER_COOLDOWN_SEC]:
+            _USER_BATTLE_NUDGE_CD.pop(k, None)
+
+    hist = [ev for ev in _PAIR_ARG_HISTORY.get(pair_key, []) if (now - ev[0]) <= _HOT_ARG_WINDOW_SEC]
+    hist.append((now, user_id))
+    _PAIR_ARG_HISTORY[pair_key] = hist[-20:]
+
+    alternating_turns = 1
+    for prev_ev, cur_ev in zip(_PAIR_ARG_HISTORY[pair_key], _PAIR_ARG_HISTORY[pair_key][1:]):
+        if cur_ev[1] != prev_ev[1]:
+            alternating_turns += 1
+    if alternating_turns < _HOT_ARG_MIN_ALTERNATING_REPLIES:
+        return False
+    if (now - _PAIR_BATTLE_CD.get(pair_key, 0.0)) < _HOT_ARG_PAIR_COOLDOWN_SEC:
+        return False
+    if (now - _USER_BATTLE_NUDGE_CD.get(user_id, 0.0)) < _HOT_ARG_USER_COOLDOWN_SEC:
+        return False
+    if _has_active_battle_for_pair(pair_key[0], pair_key[1]):
+        return False
+    if not await _is_nudge_user_eligible(user_id, board_id):
+        return False
+
+    _PAIR_BATTLE_CD[pair_key] = now
+    _USER_BATTLE_NUDGE_CD[user_id] = now
+    try:
+        from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="🎤 Баттл 0 ₪", callback_data=f"battle:quick:{post_num}:0"),
+            InlineKeyboardButton(text="💰 500 ₪", callback_data=f"battle:quick:{post_num}:500"),
+        ]])
+        await bot.send_message(
+            chat_id=user_id,
+            text=f"🔥 У вас уже {alternating_turns} обменов репликами за 10м — вынеси спор на голосовой баттл 1v1?",
+            reply_markup=kb,
+            parse_mode="HTML",
+        )
+        return True
+    except Exception:
+        return False
 from broadcaster import send_message_to_users
 from post_helpers import format_header, format_thread_post_header
 from common.thread_manager import get_thread_info
@@ -1853,6 +2066,7 @@ async def handle_message_reaction(
                                                     ]
                                             notif_tpl = random.choice(notif_pool)
                                             notif_text = notif_tpl.format(amount=int(penalty_display), balance=int(global_balance)).replace("RUB", "₪").replace("₽", "₪")
+                                            notif_text += "\n💡 <i>Оспорь наезд в суде: /court · Оберег от травли: /amulet</i>"
                                             final_bot = bot_instance if bot_instance else reaction.bot
                                             pending_dm_notif = (final_bot, author_id, notif_text)
 
@@ -1939,6 +2153,15 @@ async def handle_message_reaction(
                         a_timestamps.append(now_n)
 
         final_bot_instance = bot_instance or bot or getattr(reaction, 'bot', None)
+        if newly_added and author_id and author_id != user_id and author_id != 0 and final_bot_instance:
+            spawn_task(_maybe_send_hostile_court_nudge(
+                final_bot_instance,
+                post_num,
+                author_id,
+                user_id,
+                newly_added,
+                board_id,
+            ))
         if author_id_for_notify and text_for_notify:
             logger.info(f"🔔 [REACTION_NOTIFY] Dispatching DM to author {author_id_for_notify} for post #{post_num} (emoji={notify_emoji}, reply_to={author_message_id_for_reply})")
             spawn_task(send_author_reaction_notification(
@@ -2948,7 +3171,9 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
                         content=c_dict,
                         reply_to_post=reply_to_post,
                         stream=stream,
-                        reply_to_message_id=reply_to_mid if reply_to_post else None
+                        reply_to_message_id=reply_to_mid if reply_to_post else None,
+                        drop_source="repost_spam",
+                        drop_reason=str(toxic_response or "repost_spam"),
                     ))
                     return
 
@@ -3141,9 +3366,13 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
             if is_sage: content['is_sage'] = True
 
             chunk_shadow_muted = is_shadow_muted
+            chunk_drop_source = "multi_reply:shadow_mute" if chunk_shadow_muted else ""
+            chunk_drop_reason = shadow_reason if chunk_shadow_muted else ""
             if not chunk_shadow_muted and text_chunk and not is_admin(user_id, board_id):
                 if is_spam_filtered(text_chunk, board_id, user_id, include_links=False):
                     chunk_shadow_muted = True
+                    chunk_drop_source = "multi_reply:spam_filter"
+                    chunk_drop_reason = "is_spam_filtered"
                 else:
                     spawn_task(check_and_send_contextual_reply(message.bot, user_id, text_chunk, board_id, stream=stream))
             elif not chunk_shadow_muted and text_chunk:
@@ -3170,7 +3399,9 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
                     content=content,
                     reply_to_post=post_num_to_reply,
                     stream=stream,
-                    reply_to_message_id=multi_reply_mid
+                    reply_to_message_id=multi_reply_mid,
+                    drop_source=chunk_drop_source,
+                    drop_reason=chunk_drop_reason,
                 ))
             else:
                 post_num = await process_new_post(shared_state.NewPostParams(
@@ -3187,6 +3418,14 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
                 if not post_num:
                     logger.error(f"❌ [MULTI_REPLY: PROCESS_NEW_POST_FAILED] user={user_id} board={board_id} reply_to={post_num_to_reply}")
                 if post_num:
+                    if post_num_to_reply and user_id > 0 and i == 0:
+                        spawn_task(_maybe_send_hot_argument_battle_nudge(
+                            message.bot,
+                            board_id,
+                            user_id,
+                            post_num_to_reply,
+                            post_num,
+                        ))
                     if multi_repost_registered and not multi_repost_backfilled and media_unique_id:
                         from common.database import register_media_repost
                         await register_media_repost(
@@ -3419,9 +3658,13 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
             except Exception:
                 pass
 
+    msg_drop_source = "handle_message:shadow_mute" if is_shadow_muted else ""
+    msg_drop_reason = shadow_reason if is_shadow_muted else ""
     if not is_shadow_muted and text_for_corpus and not is_admin(user_id, board_id):
         if is_spam_filtered(text_for_corpus, board_id, user_id, include_links=False):
             is_shadow_muted = True
+            msg_drop_source = "handle_message:spam_filter"
+            msg_drop_reason = "is_spam_filtered"
 
     if text_for_corpus and not is_shadow_muted:
         async with storage_lock: last_messages.append(text_for_corpus)
@@ -3432,11 +3675,18 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
         is_gif_msg = (message.content_type == 'animation') or (
             message.content_type == 'document' and _is_gif_document_message(message)
         )
-        if (is_gif_msg and user_settings.get('shadow_gif')) or \
-           (message.content_type == 'sticker' and user_settings.get('shadow_sticker')):
+        if is_gif_msg and user_settings.get('shadow_gif'):
             is_shadow_muted = True
+            if not msg_drop_source:
+                msg_drop_source, msg_drop_reason = "handle_message:shadow_gif", "Users.shadow_ban_gif=1"
+        elif message.content_type == 'sticker' and user_settings.get('shadow_sticker'):
+            is_shadow_muted = True
+            if not msg_drop_source:
+                msg_drop_source, msg_drop_reason = "handle_message:shadow_sticker", "Users.shadow_ban_sticker=1"
         if user_settings.get('shadow_media') and message.content_type != 'text':
             is_shadow_muted = True
+            if not msg_drop_source:
+                msg_drop_source, msg_drop_reason = "handle_message:shadow_media", "Users.shadow_ban_media=1"
     if is_sage: content['is_sage'] = True
 
     # --- НАЧАЛО ИЗМЕНЕНИЙ (Логика "Быстрой цитаты") ---
@@ -3466,7 +3716,9 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
             content=content,
             reply_to_post=reply_to_post,
             stream=stream,
-            reply_to_message_id=shadow_reply_mid
+            reply_to_message_id=shadow_reply_mid,
+            drop_source=msg_drop_source or "handle_message:shadow_mute",
+            drop_reason=msg_drop_reason,
         ))
     else:
         post_num = await process_new_post(shared_state.NewPostParams(
@@ -3502,6 +3754,14 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
             except (TelegramBadRequest, TelegramForbiddenError):
                 pass
         if post_num and user_id > 0 and not getattr(message.from_user, 'is_bot', False):
+            if reply_to_post:
+                spawn_task(_maybe_send_hot_argument_battle_nudge(
+                    message.bot,
+                    board_id,
+                    user_id,
+                    reply_to_post,
+                    post_num,
+                ))
             is_music = (message.content_type == 'audio') or (message.content_type == 'document' and is_music_document(message.document))
             voice_roast_fired = False
             if message.content_type in ('voice', 'video_note') and board_id != 'trash':

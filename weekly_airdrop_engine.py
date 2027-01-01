@@ -704,11 +704,17 @@ async def execute_weekly_airdrop(db, bots: dict[str, Bot]) -> dict:
     airdrop_kb = None
     try:
         from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
-        airdrop_kb = InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="💳 Кошелёк (/wallet)", callback_data="prof_wallet"),
-            InlineKeyboardButton(text="🛒 Магазин (/shop)", callback_data="prof_shop"),
-            InlineKeyboardButton(text="💰 Экономика", callback_data="help:economy"),
-        ]])
+        airdrop_kb = InlineKeyboardMarkup(inline_keyboard=[
+            [
+                InlineKeyboardButton(text="💳 Кошелёк", callback_data="prof_wallet"),
+                InlineKeyboardButton(text="🛒 Магазин", callback_data="prof_shop"),
+                InlineKeyboardButton(text="💰 Гайд", callback_data="help:economy"),
+            ],
+            [
+                InlineKeyboardButton(text="📈 Тотализатор (/bet)", callback_data="bet:hub"),
+                InlineKeyboardButton(text="⚖️ Суд (/court)", callback_data="court:info"),
+            ],
+        ])
     except Exception:
         airdrop_kb = None
     # Публикуем каноничный пост один раз, чтобы избежать дублирования post_num в Posts

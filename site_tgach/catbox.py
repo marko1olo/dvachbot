@@ -118,7 +118,7 @@ def _disable_bad_catbox_hash():
     _CATBOX_HASH_DISABLED = True
     _CATBOX_HASH_DISABLED_UNTIL = float("inf")
     if had_hash:
-        logger.warning("Catbox userhash rejected (invalid uploader); zeroed CATBOX_HASH and switched to anonymous upload.")
+        logger.warning("Catbox userhash rejected (invalid uploader); zeroed CATBOX_USER_HASH and switched to anonymous upload.")
 
 
 def _open_upload_file(file_source: str):

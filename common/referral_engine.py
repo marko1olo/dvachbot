@@ -183,6 +183,8 @@ def format_referral_dashboard_message(
     ref_link = build_referral_link(bot_username, ref_code)
     referrals_count = stats.get("referrals_count", 0)
     earned = stats.get("total_earned", referrals_count * REFERRAL_REWARD_REFERRER)
+    from common import config as _cfg
+    site_online = bool(getattr(_cfg, "SITE_ONLINE", False))
     site_url = f"{SITE_PUBLIC_BASE_URL.rstrip('/')}/{board_id}/"
 
     snippet = VIRAL_SNIPPETS.get(stream, VIRAL_SNIPPETS["ru"])
@@ -208,6 +210,8 @@ def format_referral_dashboard_message(
             [
                 InlineKeyboardButton(text="🖼 Card with QR", callback_data=f"gen_invite_pic:{board_id}"),
                 InlineKeyboardButton(text="🌐 Web Version", url=site_url)
+                if site_online
+                else InlineKeyboardButton(text="⚡ Main Menu", callback_data="menu_main")
             ]
         ])
     elif stream == "jp":
@@ -230,6 +234,8 @@ def format_referral_dashboard_message(
             [
                 InlineKeyboardButton(text="🖼 QRカード作成", callback_data=f"gen_invite_pic:{board_id}"),
                 InlineKeyboardButton(text="🌐 ウェブ版", url=site_url)
+                if site_online
+                else InlineKeyboardButton(text="⚡ メニュー", callback_data="menu_main")
             ]
         ])
     else:
@@ -252,6 +258,8 @@ def format_referral_dashboard_message(
             [
                 InlineKeyboardButton(text="🖼 Картинка с QR", callback_data=f"gen_invite_pic:{board_id}"),
                 InlineKeyboardButton(text="🌐 Веб-версия", url=site_url)
+                if site_online
+                else InlineKeyboardButton(text="⚡ Всё меню", callback_data="menu_main")
             ]
         ])
 

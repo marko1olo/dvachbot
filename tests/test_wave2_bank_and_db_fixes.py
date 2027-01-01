@@ -245,8 +245,7 @@ async def test_wealth_tax_and_raid_close_depleted_deposits_and_reject_zero_tx(is
     tx_id = await common.database.record_user_transaction(db, 710400, 0.0, "bank_wealth_tax", "zero row")
     assert tx_id is None
 
-    # 1. apply_daily_wealth_tax: deposit 7001 fully wiped by tax (wallet=0, bank=100, market=6000)
-    # Wait: total_wealth = 6100 > 5000, tax > 0 -> 100 drained from deposit 7001 -> status='closed'
+    # 1. apply_daily_wealth_tax: deposit 7001 fully wiped by tax (accrued_interest=1.0 drained before 7009; MarketListings excluded)
     u_app = 710401
     await db.execute("INSERT INTO Users (user_id, board_id, balance) VALUES (?, 'b', 0.0)", (u_app,))
     await db.execute(
@@ -260,6 +259,13 @@ async def test_wealth_tax_and_raid_close_depleted_deposits_and_reject_zero_tx(is
         """
         INSERT INTO BankDeposits (id, user_id, board_id, tier_id, principal, daily_rate, created_at, locked_until, last_accrual_at, accrued_interest, status)
         VALUES (7002, ?, 'b', 'sych', 0.0, 0.005, ?, 0.0, ?, 0.0, 'active')
+        """,
+        (u_app, now, now),
+    )
+    await db.execute(
+        """
+        INSERT INTO BankDeposits (id, user_id, board_id, tier_id, principal, daily_rate, created_at, locked_until, last_accrual_at, accrued_interest, status)
+        VALUES (7009, ?, 'b', 'sych', 0.0, 0.005, ?, 0.0, ?, 500000.0, 'active')
         """,
         (u_app, now, now),
     )

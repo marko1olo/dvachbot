@@ -377,7 +377,7 @@ async def test_daily_housekeeping_expires_market_seeds_auction_and_footer(isolat
 
     active_auctions = await whale_economy_engine.get_active_auctions(db)
     assert len(active_auctions) == 1
-    assert 15_000.0 <= float(active_auctions[0]["start_price"]) <= 35_000.0
+    assert 5_000.0 <= float(active_auctions[0]["start_price"]) <= 10_000.0
     mock_post.assert_awaited_once()
 
     summary = await daily_abu_airdrop_engine.fetch_daily_activity_summary(db)
@@ -396,4 +396,4 @@ async def test_daily_housekeeping_expires_market_seeds_auction_and_footer(isolat
     assert "Аукционы: <b>1</b>" in announcement
     assert "Базар: <b>1</b>" in announcement
     assert "Розыск: <b>1</b> (10,000 ₪)" in announcement
-    assert "/duel" in announcement and "/dice" in announcement and "/rr" in announcement and "/rob" in announcement
+    assert "/court" in announcement and "/bet" in announcement and "/battle" in announcement and "/duel_rr" in announcement and "/auction" in announcement

@@ -30,28 +30,13 @@ async def test_send_welcome_sequence_flow():
          patch("asyncio.sleep", new_callable=AsyncMock):
         await main.send_welcome_sequence(mock_bot, chat_id, board_id, stream="ru")
 
-        # 1. Verify Message 1 (Banner + Board Manifesto + Rules)
+        # 1. Verify compact single-message 2x2 onboarding (no offline tgach.top, no 24-button wall)
         assert mock_banner.called
         b_args, b_kwargs = mock_banner.call_args
         caption = b_kwargs.get("caption", "")
         assert "ТГАЧ" in caption
-        assert "Анонимная имиджборда" in caption
-        assert "Реинкарнация" not in caption
-        assert "духот" not in caption.lower()
-        assert "—" not in caption
-        assert "Как здесь общаться" in caption
-        assert "Пост в тред" in caption
-        assert "Reply" in caption
-        assert "Реакции" in caption
-        assert "РПГ" not in caption
-
-        # 2. Verify Message 2 (Catalog + Commands + Channels)
-        assert mock_bot.send_message.called
-        s_args, s_kwargs = mock_bot.send_message.call_args
-        sec_text = s_kwargs.get("text", "")
-        assert "/b/" in sec_text
-        assert "/settings" in sec_text
-        assert "/wallet" in sec_text
-        assert "@tgach_bot" in sec_text
-        assert "@tgchan_archive" in sec_text
-        assert "—" not in sec_text
+        assert "анонимный /b/" in caption.lower()
+        assert "tgach.top" not in caption
+        kb = b_kwargs.get("reply_markup")
+        assert kb is not None
+        assert sum(len(row) for row in kb.inline_keyboard) == 4

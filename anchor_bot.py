@@ -69,6 +69,7 @@ if TYPE_CHECKING:
 # TUNABLE CONSTANTS
 # ──────────────────────────────────────────
 MSG_INTERVAL: int = 90            # fire after every N messages on a board (anti-flood tuned from 40)
+QUIET_BOARD_MIN_MSGS: int = 5     # quiet steady-flow threshold for smaller non-/b/ boards (after >= 2*MIN_INTERVAL_SEC)
 MIN_INTERVAL_SEC: float = 1800.0  # no sooner than 30 min since last post (tuned from 600s)
 MAX_PER_HOUR: int = 2             # hard cap: max posts per board per hour (tuned from 4)
 CONTEXT_WINDOW: int = 15          # how many recent messages to sample for context
@@ -78,6 +79,8 @@ ANCHOR_MAX_WORDS: int = 150
 ANCHOR_MAX_CHARS: int = 920
 ANCHOR_MAX_TTS_CHARS: int = 980
 SMART_SILENCE_BACKOFF_SEC: float = 480.0  # avoid 3-in-3-min retry storm after smart silence
+TTS_ERROR_BACKOFF_SEC: float = 60.0       # short backoff on transient TTS timeout/429/failure (not smart silence)
+TARGET_MAX_AGE_SEC: float = 2400.0        # skip replying to stale posts (>40 min old) during dead hours
 
 _AI_SENDER_TITLES: frozenset[str] = frozenset(
     {
@@ -155,6 +158,7 @@ _SEEDED_BOARDS: set[str] = set()
 _msg_counter: dict[str, int] = defaultdict(int)
 _last_anchor_ts: dict[str, float] = defaultdict(float)
 _last_silence_backoff_ts: dict[str, float] = {}
+_last_silence_backoff_sec: dict[str, float] = {}
 _hourly_count: dict[str, deque] = defaultdict(lambda: deque())
 _in_flight_ts: dict[str, float] = {}
 _IN_FLIGHT_MAX_SEC: float = ANCHOR_TTS_TIMEOUT_SEC + 90.0
@@ -192,13 +196,22 @@ def _record_anchor_success(
     _msg_counter[board_id] = 0
     _last_anchor_ts[board_id] = ts
     _last_silence_backoff_ts.pop(board_id, None)
+    _last_silence_backoff_sec.pop(board_id, None)
     _hourly_count[board_id].append(ts)
     record_spontaneous_fired(board_id, target_author_id, now=ts)
 
 
-def _record_smart_silence_backoff(board_id: str, now: float | None = None) -> None:
-    """Applies a short retry backoff without burning counters, hourly cap, or coordinator budget."""
+def _record_smart_silence_backoff(
+    board_id: str,
+    now: float | None = None,
+    *,
+    duration_sec: float | None = None,
+) -> None:
+    """Applies a retry backoff without burning counters, hourly cap, or coordinator budget."""
     _last_silence_backoff_ts[board_id] = time.time() if now is None else now
+    _last_silence_backoff_sec[board_id] = (
+        SMART_SILENCE_BACKOFF_SEC if duration_sec is None else max(0.0, float(duration_sec))
+    )
 
 
 def anchor_tick(board_id: str) -> bool:
@@ -219,7 +232,8 @@ def anchor_tick(board_id: str) -> bool:
         return False
 
     last_backoff = _last_silence_backoff_ts.get(board_id, 0.0)
-    if last_backoff > 0.0 and 0.0 <= (now - last_backoff) < SMART_SILENCE_BACKOFF_SEC:
+    backoff_window = _last_silence_backoff_sec.get(board_id, SMART_SILENCE_BACKOFF_SEC)
+    if last_backoff > 0.0 and 0.0 <= (now - last_backoff) < backoff_window:
         return False
 
     allowed, _reason = can_fire_spontaneous(board_id, enforce_same_anon=False, now=now)
@@ -232,9 +246,11 @@ def anchor_tick(board_id: str) -> bool:
 
     # Trigger conditions:
     # 1. Active flow: reached MSG_INTERVAL (90) messages since last post (and >= MIN_INTERVAL_SEC)
-    # 2. Quiet steady flow: reached >= 10 messages AND >= 2 * MIN_INTERVAL_SEC (3600s / 60 min)
+    # 2. Quiet steady flow: reached >= 10 msgs on /b/ (or QUIET_BOARD_MIN_MSGS on smaller boards)
+    #    AND >= 2 * MIN_INTERVAL_SEC (3600s / 60 min)
+    quiet_min_msgs = 10 if board_id == "b" else QUIET_BOARD_MIN_MSGS
     is_count_trigger = (_msg_counter[board_id] >= MSG_INTERVAL)
-    is_time_trigger = (time_since_last >= (2.0 * MIN_INTERVAL_SEC) and _msg_counter[board_id] >= 10)
+    is_time_trigger = (time_since_last >= (2.0 * MIN_INTERVAL_SEC) and _msg_counter[board_id] >= quiet_min_msgs)
 
     if not (is_count_trigger or is_time_trigger):
         return False
@@ -553,6 +569,60 @@ async def _author_has_cyberchad_amulet(
         return False
 
 
+async def _author_disabled_ai_roasts(
+    author_id: int,
+    board_id: str,
+    *,
+    in_test_env: bool = False,
+) -> bool:
+    """Checks RAM user_settings + Users (disable_ai_roasts=1 or is_isolated=1) cross-board with test-pool safety."""
+    if (
+        not author_id
+        or isinstance(author_id, bool)
+        or author_id <= 0
+        or author_id in AI_AUTHOR_IDS
+        or is_mimicry_uid(author_id)
+    ):
+        return False
+    try:
+        import shared_state
+        b_data = getattr(shared_state, "board_data", {}).get(board_id)
+        if isinstance(b_data, dict):
+            u_map = b_data.get("user_settings")
+            if isinstance(u_map, dict):
+                u_entry = u_map.get(author_id)
+                if isinstance(u_entry, dict) and (
+                    u_entry.get("disable_ai_roasts")
+                    or u_entry.get("hide_ai_slop")
+                    or u_entry.get("is_isolated")
+                ):
+                    return True
+    except Exception:
+        pass
+    try:
+        import common.db_pool as _db_pool
+        if in_test_env:
+            is_real_pool = getattr(_db_pool.get_pool, "__module__", "") == "common.db_pool"
+            if is_real_pool:
+                return False
+        db = await _db_pool.get_pool()
+        async with db.execute(
+            "SELECT 1 FROM Users WHERE user_id = ? "
+            "AND (COALESCE(disable_ai_roasts, 0) = 1 OR COALESCE(is_isolated, 0) = 1) "
+            "LIMIT 1",
+            (int(author_id),),
+        ) as cur:
+            return bool(await cur.fetchone())
+    except Exception:
+        return False
+
+
+_IMMUNITY_BANNER_RE = re.compile(
+    r"(?:🛡\s*автор\s+поста\s*#|имеет\s+временный\s+иммунитет|защищён\s+оберегом\s+—)",
+    re.IGNORECASE,
+)
+
+
 async def _filter_eligible_worthy_candidates(
     board_id: str,
     worthy_candidates: dict[int, str],
@@ -562,7 +632,8 @@ async def _filter_eligible_worthy_candidates(
 ) -> tuple[dict[int, str], str]:
     """
     Filters candidate post IDs BEFORE sleeping / calling LLM:
-    drops already-replied posts, AI-authored posts, authors on same_anon_cooldown,
+    drops already-replied posts, system/immunity banners, AI-authored posts,
+    authors on same_anon_cooldown, authors with disable_ai_roasts=1,
     and authors protected by an active cyberchad_amulet.
     Returns (eligible_dict, empty_reason).
     """
@@ -575,7 +646,11 @@ async def _filter_eligible_worthy_candidates(
     removed_ai = False
     removed_cooldown = False
     removed_amulet = False
+    removed_opt_out = False
+    removed_system = False
+    removed_stale = False
     amulet_cache: dict[int, bool] = {}
+    opt_out_cache: dict[int, bool] = {}
 
     already_replied = await _find_replied_post_nums(
         board_id, set(remaining.keys()), in_test_env=in_test_env
@@ -588,13 +663,35 @@ async def _filter_eligible_worthy_candidates(
 
     eligible: dict[int, str] = {}
     for pnum, txt in remaining.items():
-        t_aid, _t_txt, t_is_ai = await _resolve_target_post_meta(
-            board_id, pnum, in_test_env=in_test_env
+        if txt and _IMMUNITY_BANNER_RE.search(str(txt)):
+            removed_system = True
+            continue
+        t_aid, t_txt, t_is_ai, t_ts = await _resolve_target_post_meta(
+            board_id, pnum, in_test_env=in_test_env, include_timestamp=True
         )
         if t_is_ai:
             removed_ai = True
             continue
+        if t_txt and _IMMUNITY_BANNER_RE.search(str(t_txt)):
+            removed_system = True
+            continue
+        if (
+            t_ts is not None
+            and t_ts > 0.0
+            and (ts - t_ts) > TARGET_MAX_AGE_SEC
+        ):
+            removed_stale = True
+            continue
         if t_aid is not None and t_aid > 0:
+            opted_out = opt_out_cache.get(t_aid)
+            if opted_out is None:
+                opted_out = await _author_disabled_ai_roasts(
+                    t_aid, board_id, in_test_env=in_test_env
+                )
+                opt_out_cache[t_aid] = opted_out
+            if opted_out:
+                removed_opt_out = True
+                continue
             _u_ok, u_reason = can_fire_spontaneous(
                 board_id, target_user_id=t_aid, now=ts
             )
@@ -614,10 +711,16 @@ async def _filter_eligible_worthy_candidates(
 
     if eligible:
         return eligible, "ok"
+    if removed_opt_out:
+        return {}, "disable_ai_roasts"
     if removed_amulet:
         return {}, "has_amulet"
     if removed_cooldown:
         return {}, "same_anon_cooldown"
+    if removed_system:
+        return {}, "system_banner_only"
+    if removed_stale:
+        return {}, "stale_targets_only"
     if removed_ai:
         return {}, "ai_authored_only"
     if removed_replied:
@@ -1325,10 +1428,11 @@ async def _resolve_target_post_meta(
     post_num: int | None,
     *,
     in_test_env: bool = False,
-) -> tuple[int | None, str, bool]:
-    """Resolves (author_id, own_text, is_ai) for a chosen target_post_num without mutating DB."""
+    include_timestamp: bool = False,
+) -> tuple[int | None, str, bool] | tuple[int | None, str, bool, float | None]:
+    """Resolves (author_id, own_text, is_ai[, timestamp]) for a target_post_num without mutating DB."""
     if not post_num or post_num <= 0:
-        return None, "", False
+        return (None, "", False, None) if include_timestamp else (None, "", False)
     post_data: dict[str, Any] | None = None
     try:
         import shared_state
@@ -1343,7 +1447,7 @@ async def _resolve_target_post_meta(
             from common.db_pool import get_pool
             db = await get_pool()
             async with db.execute(
-                "SELECT author_id, text_content, content FROM Posts WHERE board_id = ? AND post_num = ? LIMIT 1",
+                "SELECT author_id, text_content, content, timestamp FROM Posts WHERE board_id = ? AND post_num = ? LIMIT 1",
                 (board_id, post_num),
             ) as cur:
                 row = await cur.fetchone()
@@ -1358,12 +1462,13 @@ async def _resolve_target_post_meta(
                     "author_id": row[0],
                     "text_content": row[1] or "",
                     "content": parsed_c if isinstance(parsed_c, dict) else {},
+                    "timestamp": row[3],
                 }
         except Exception as exc:
             print(f"[Anchor] target meta lookup skipped for >>{post_num}: {exc}", flush=True)
 
     if not isinstance(post_data, dict):
-        return None, "", False
+        return (None, "", False, None) if include_timestamp else (None, "", False)
 
     raw_c = post_data.get("content")
     if isinstance(raw_c, dict):
@@ -1390,6 +1495,14 @@ async def _resolve_target_post_meta(
         or post_data.get("text")
         or ""
     ).strip()
+    if include_timestamp:
+        raw_ts = post_data.get("timestamp")
+        if raw_ts is None:
+            raw_ts = c_dict.get("timestamp")
+        ts_val: float | None = None
+        if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool):
+            ts_val = float(raw_ts)
+        return author_id, own_text, is_ai, ts_val
     return author_id, own_text, is_ai
 
 
@@ -1504,6 +1617,7 @@ async def fire_anchor_post(
 
         picked_post_num: int | None = None
         picked_target_text = ""
+        selected_length_profile: dict[str, Any] | None = None
         ctx_data = pre_ctx
         tail_lines = pre_tail_lines
         context_text = " ".join(tail_lines)
@@ -1561,6 +1675,8 @@ async def fire_anchor_post(
                 return False
             picked_post_num = decision.get("target_post_num")
             picked_target_text = str(decision.get("target_text") or "")
+            raw_prof = decision.get("length_profile")
+            selected_length_profile = raw_prof if isinstance(raw_prof, dict) else None
             sanitized, status = _validate_and_sanitize_candidate(decision["text"], combined_recent)
             if status != "ok" or not sanitized:
                 print(f"[Anchor:{spec.persona_id}] Smart silence: late guard aborted ({status}).", flush=True)
@@ -1604,7 +1720,23 @@ async def fire_anchor_post(
                 print(f"[Anchor:{spec.persona_id}] Smart silence: target >>{picked_post_num} is AI-authored.", flush=True)
                 _record_smart_silence_backoff(board_id)
                 return False
+            if resolved_target_text and _IMMUNITY_BANNER_RE.search(resolved_target_text):
+                print(
+                    f"[Anchor:{spec.persona_id}] Smart silence: target >>{picked_post_num} is a system immunity banner.",
+                    flush=True,
+                )
+                _record_smart_silence_backoff(board_id)
+                return False
             if picked_author_id and picked_author_id > 0:
+                if await _author_disabled_ai_roasts(
+                    picked_author_id, board_id, in_test_env=in_test_env
+                ):
+                    print(
+                        f"[Anchor:{spec.persona_id}] Smart silence: target >>{picked_post_num} opted out (disable_ai_roasts).",
+                        flush=True,
+                    )
+                    _record_smart_silence_backoff(board_id)
+                    return False
                 u_ok, u_reason = can_fire_spontaneous(
                     board_id,
                     target_user_id=picked_author_id,
@@ -1679,20 +1811,20 @@ async def fire_anchor_post(
             err_detail = f"{type(tts_err).__name__}: {tts_err}" if str(tts_err).strip() else type(tts_err).__name__
             print(
                 f"[Anchor:{spec.persona_id}] Voice synthesis timed out or failed: {err_detail}. "
-                "Aborting post to prevent text leak.",
+                f"Aborting post to prevent text leak (backoff={TTS_ERROR_BACKOFF_SEC:.0f}s).",
                 flush=True,
             )
-            _record_smart_silence_backoff(board_id)
+            _record_smart_silence_backoff(board_id, duration_sec=TTS_ERROR_BACKOFF_SEC)
             return False
 
         min_voice_size = 1 if in_test_env else 2500
         if not voice_bytes or len(voice_bytes) < min_voice_size:
             print(
                 f"[Anchor:{spec.persona_id}] TTS synthesis failed or audio too small (<{min_voice_size} bytes). "
-                "Aborting post to prevent text leak.",
+                f"Aborting post to prevent text leak (backoff={TTS_ERROR_BACKOFF_SEC:.0f}s).",
                 flush=True,
             )
-            _record_smart_silence_backoff(board_id)
+            _record_smart_silence_backoff(board_id, duration_sec=TTS_ERROR_BACKOFF_SEC)
             return False
 
         content: dict[str, Any] = {
@@ -1757,6 +1889,19 @@ async def fire_anchor_post(
                 record_used_persona_facts(board_id, picked_author_id, output_text=reply_text)
             except Exception as fc_err:
                 print(f"[Anchor:{spec.persona_id}] Fact cooldown record skipped: {fc_err}", flush=True)
+            try:
+                from ai_manager import maybe_send_persona_dm_hints
+                await maybe_send_persona_dm_hints(
+                    bot,
+                    picked_author_id,
+                    board_id,
+                    persona_id=spec.persona_id,
+                    persona_title=spec.title,
+                    has_amulet=False,
+                    is_roast=True,
+                )
+            except Exception as hint_err:
+                print(f"[Anchor:{spec.persona_id}] DM hint skipped: {hint_err}", flush=True)
 
         tts_meta_desc = (
             f"tts={used_tts_meta}"
@@ -1767,9 +1912,15 @@ async def fire_anchor_post(
                 f"piper_fallback={preferred_model or 'rotate'}"
             )
         )
+        _prof_obj = selected_length_profile
+        _prof_key = (
+            _prof_obj.get("tier") or _prof_obj.get("key") or "default"
+            if isinstance(_prof_obj, dict)
+            else "default"
+        )
         print(
             f"[Anchor:{spec.persona_id}] Voice post submitted on board '{board_id}' "
-            f"(reply_to={picked_post_num}, {tts_meta_desc}, bytes={len(voice_bytes)})",
+            f"(reply_to={picked_post_num}, profile={_prof_key}, {tts_meta_desc}, bytes={len(voice_bytes)})",
             flush=True,
         )
         return True

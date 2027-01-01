@@ -1429,7 +1429,9 @@ class MessageBroadcaster:
             # If blocked users exceed anomaly threshold mid-broadcast, trip immediately
             # to protect against foreign bot tokens or widespread Telegram outages.
             active_count = len(self.b_data.get('users', {}).get('active', set()))
-            cb_threshold = max(25, int(active_count * 0.10))
+            cb_min = max(1, int(os.getenv("BOT_CIRCUIT_BREAKER_MIN_BLOCKS", "200")))
+            cb_ratio = max(0.05, float(os.getenv("BOT_CIRCUIT_BREAKER_RATIO", "0.25")))
+            cb_threshold = max(cb_min, int(active_count * cb_ratio))
             if len(self.blocked_users) >= cb_threshold:
                 runtime_logger.critical(
                     f"🚨 [REAL-TIME CIRCUIT BREAKER] Broadcast on '{self.board_id}' tripped! "
@@ -2959,7 +2961,13 @@ class MessageBroadcaster:
                             raise
                         except TelegramBadRequest as mg_err:
                             err_low = mg_err.message.lower()
-                            if "user_is_blocked" in err_low:
+                            if (
+                                "user_is_blocked" in err_low
+                                or "chat not found" in err_low
+                                or "user not found" in err_low
+                                or "bot was blocked by the user" in err_low
+                                or "user is deactivated" in err_low
+                            ):
                                 self.blocked_users.add(uid)
                                 raise TelegramForbiddenError(method=mg_err.method, message=mg_err.message)
                             if "message to be replied not found" in err_low and reply_to_mid:

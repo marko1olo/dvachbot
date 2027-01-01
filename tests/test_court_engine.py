@@ -19,6 +19,7 @@ def _reset_court_state():
     court_engine._active_trials.clear()
     court_engine._board_active_trial.clear()
     court_engine._user_court_cooldowns.clear()
+    court_engine._defendant_court_cooldowns.clear()
     yield
     for trial in list(court_engine._active_trials.values()):
         if trial.timer_task and not trial.timer_task.done():
@@ -26,6 +27,7 @@ def _reset_court_state():
     court_engine._active_trials.clear()
     court_engine._board_active_trial.clear()
     court_engine._user_court_cooldowns.clear()
+    court_engine._defendant_court_cooldowns.clear()
 
 
 def _make_message(
@@ -74,12 +76,12 @@ def _make_callback(user_id: int, data: str, chat_id: int | None = None, msg_id: 
     return cb
 
 
-async def _seed_user(db, user_id: int, balance: float = 0.0, board_id: str = "b", is_isolated: int = 0) -> None:
+async def _seed_user(db, user_id: int, balance: float = 0.0, board_id: str = "b", is_isolated: int = 0, posts_count: int = 5) -> None:
     async with db_transaction(db):
         await db.execute(
-            "INSERT INTO Users (user_id, board_id, balance, is_isolated) VALUES (?, ?, ?, ?) "
-            "ON CONFLICT(user_id, board_id) DO UPDATE SET balance = ?, is_isolated = ?",
-            (user_id, board_id, balance, is_isolated, balance, is_isolated),
+            "INSERT INTO Users (user_id, board_id, balance, is_isolated, posts_count) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(user_id, board_id) DO UPDATE SET balance = ?, is_isolated = ?, posts_count = ?",
+            (user_id, board_id, balance, is_isolated, posts_count, balance, is_isolated, posts_count),
         )
 
 
@@ -146,7 +148,7 @@ async def test_cmd_court_rejects_non_reply_self_ai_and_cooldown(isolated_test_db
             await court_engine.cmd_court(m_ok, board_id="b")
             assert len(court_engine._active_trials) == 1
             card_sent = m_ok.answer.call_args.args[0]
-            assert "Анон" in card_sent
+            assert "Анон [" in card_sent
             assert "#12" in card_sent
             assert "2002" not in card_sent
             assert "real_2002" not in card_sent

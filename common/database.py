@@ -1597,10 +1597,19 @@ async def get_or_create_api_token(user_id: int, token_generator_func) -> str:
                 await db.execute("UPDATE Users SET api_token = NULL WHERE user_id = ?", (user_id,))
 
                 # Убедимся, что юзер существует
-                await db.execute(
-                    "INSERT OR IGNORE INTO Users (user_id, board_id, created_at) VALUES (?, 'b', ?)",
-                    (user_id, time.time())
-                )
+                try:
+                    await db.execute(
+                        "INSERT OR IGNORE INTO Users (user_id, board_id, created_at) VALUES (?, 'b', ?)",
+                        (user_id, time.time())
+                    )
+                except sqlite3.OperationalError as col_err:
+                    if "no column named created_at" in str(col_err).lower():
+                        await db.execute(
+                            "INSERT OR IGNORE INTO Users (user_id, board_id) VALUES (?, 'b')",
+                            (user_id,)
+                        )
+                    else:
+                        raise
 
                 await db.execute("UPDATE Users SET api_token = ? WHERE user_id = ? AND board_id = 'b'", (new_token, user_id))
 
@@ -2270,10 +2279,19 @@ async def add_or_activate_user(user_id: int, board_id: str):
                 db = await get_pool()
                 await db.execute("BEGIN IMMEDIATE")
 
-                await db.execute(
-                    "INSERT OR IGNORE INTO Users (user_id, board_id) VALUES (?, ?)",
-                    (user_id, board_id)
-                )
+                try:
+                    await db.execute(
+                        "INSERT OR IGNORE INTO Users (user_id, board_id, created_at) VALUES (?, ?, ?)",
+                        (user_id, board_id, time.time())
+                    )
+                except sqlite3.OperationalError as col_err:
+                    if "no column named created_at" in str(col_err).lower():
+                        await db.execute(
+                            "INSERT OR IGNORE INTO Users (user_id, board_id) VALUES (?, ?)",
+                            (user_id, board_id)
+                        )
+                    else:
+                        raise
                 await db.execute(
                     "UPDATE Users SET status = 'active' WHERE user_id = ? AND board_id = ?",
                     (user_id, board_id)
@@ -8635,12 +8653,20 @@ async def log_global_event(source: str, text: str):
     from common.anon_identity import get_anon_id
 
     if text:
+        # Mask phone numbers first so Anti-Dox logs never leak raw numbers AND never turn them into Anon[...].
+        text = re.sub(r'(?<!\d)\+\d[\d\s().-]{6,18}\d(?!\d)', '+[PHONE]', text)
+        text = re.sub(
+            r'(?i)\b((?:тел(?:ефон|\.)?|phone|номер|т\.)\s*[:=-]?\s*)\+?\d[\d\s().-]{6,18}\d(?!\d)',
+            r'\1[PHONE]',
+            text,
+        )
+
         def _replace_id(match):
             prefix = match.group(1) or ""
             uid = int(match.group(2))
             return f"{prefix}Anon[{get_anon_id(uid)}]"
 
-        text = re.sub(r'(?<![#№\d/])(\b)(\d{7,12})\b', _replace_id, text)
+        text = re.sub(r'(?<![#№\d/+])(\b)(\d{7,12})\b', _replace_id, text)
 
     async with db_lock:
         for attempt in range(10):
@@ -8675,8 +8701,17 @@ async def log_global_event(source: str, text: str):
 async def add_to_mod_queue(post_num: int, file_id: str, reason: str, score: float):
     """
     Добавляет пост в очередь на ручную проверку.
+    При score >= 0.9 и 'prohibited_content' в reason (и status='pending') атомарно
+    скрывает пост (Posts.is_shadow = 1) до ручной проверки владельца.
     """
     from common.db_pool import get_pool, db_lock
+
+    try:
+        score_val = float(score)
+    except (TypeError, ValueError):
+        score_val = 0.0
+    reason_str = str(reason or "")
+    should_shadow = score_val >= 0.9 and "prohibited_content" in reason_str.lower()
 
     async with db_lock:
         for attempt in range(10):
@@ -8685,8 +8720,11 @@ async def add_to_mod_queue(post_num: int, file_id: str, reason: str, score: floa
                 await db.execute("BEGIN IMMEDIATE")
 
                 # Проверяем, нет ли уже этого поста в очереди
-                async with db.execute("SELECT 1 FROM ModQueue WHERE post_num = ?", (post_num,)) as cursor:
-                    if await cursor.fetchone():
+                async with db.execute("SELECT status FROM ModQueue WHERE post_num = ?", (post_num,)) as cursor:
+                    existing = await cursor.fetchone()
+                    if existing:
+                        if should_shadow and str(existing[0] or "pending").lower() == "pending":
+                            await db.execute("UPDATE Posts SET is_shadow = 1 WHERE post_num = ?", (post_num,))
                         await db.execute("COMMIT")
                         return
 
@@ -8694,8 +8732,20 @@ async def add_to_mod_queue(post_num: int, file_id: str, reason: str, score: floa
                     "INSERT INTO ModQueue (post_num, file_id, reason, score, created_at) VALUES (?, ?, ?, ?, ?)",
                     (post_num, file_id, reason, score, time.time())
                 )
+                if should_shadow:
+                    await db.execute("UPDATE Posts SET is_shadow = 1 WHERE post_num = ?", (post_num,))
 
                 await db.execute("COMMIT")
+                if should_shadow:
+                    try:
+                        from shared_state import messages_storage
+                        cached = messages_storage.get(post_num)
+                        if isinstance(cached, dict):
+                            cached["is_shadow"] = 1
+                            if isinstance(cached.get("content"), dict):
+                                cached["content"]["is_shadow"] = 1
+                    except Exception:
+                        pass
                 return
             except sqlite3.OperationalError as e:
                 try: await db.execute("ROLLBACK")
@@ -10437,11 +10487,21 @@ async def add_user_global_balance(db, user_id: int, board_id: str | None, amount
     b_id = board_id or "b"
 
     async def _do_add():
-        await db.execute(
-            "INSERT INTO Users (user_id, board_id, balance) VALUES (?, ?, ?) "
-            "ON CONFLICT(user_id, board_id) DO UPDATE SET balance = ROUND(balance + ?, 2)",
-            (user_id, b_id, amount, amount)
-        )
+        try:
+            await db.execute(
+                "INSERT INTO Users (user_id, board_id, balance, created_at) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(user_id, board_id) DO UPDATE SET balance = ROUND(balance + ?, 2)",
+                (user_id, b_id, amount, time.time(), amount)
+            )
+        except sqlite3.OperationalError as col_err:
+            if "no column named created_at" in str(col_err).lower():
+                await db.execute(
+                    "INSERT INTO Users (user_id, board_id, balance) VALUES (?, ?, ?) "
+                    "ON CONFLICT(user_id, board_id) DO UPDATE SET balance = ROUND(balance + ?, 2)",
+                    (user_id, b_id, amount, amount)
+                )
+            else:
+                raise
         return await get_user_global_balance(db, user_id)
 
     async with db_transaction(db):
@@ -10617,13 +10677,16 @@ async def transfer_user_balance(
 
             new_receiver_bal = await add_user_global_balance(db, receiver_id, b_id, clean_amount)
 
+            from common.anon_identity import get_anon_id
+            sender_tag = f"[{get_anon_id(sender_id)}]"
+            receiver_tag = f"[{get_anon_id(receiver_id)}]"
             if clean_fee > 0:
-                await add_to_abu_fund(db, clean_fee, sender_id, f"Налог за перевод от {sender_id} к {receiver_id}")
+                await add_to_abu_fund(db, clean_fee, sender_id, f"Налог за перевод от {sender_tag} к {receiver_tag}")
 
-            desc_sender = description or f"Перевод анону {receiver_id}"
+            desc_sender = description or f"Перевод анону {receiver_tag}"
             if clean_fee > 0:
                 desc_sender += f" (Налог Абу: {clean_fee} ₪)"
-            desc_receiver = description or f"Перевод от анона {sender_id}"
+            desc_receiver = description or f"Перевод от анона {sender_tag}"
 
             await record_user_transaction(db, sender_id, -total_deduct, category, desc_sender)
             await record_user_transaction(db, receiver_id, clean_amount, category, desc_receiver)
@@ -10700,7 +10763,12 @@ async def get_user_id_by_referral_code(db, code: str) -> Optional[int]:
 # 🏛️ CAPITAL SINKS & WEALTH CONTAINMENT (АНТИИНФЛЯЦИОННЫЕ МЕХАНИЗМЫ)
 # =============================================================================
 
-def calculate_daily_wealth_tax(total_balance: float, bank_balance: float = 0.0, respect_holiday: bool = True) -> float:
+def calculate_daily_wealth_tax(
+    total_balance: float,
+    bank_balance: float = 0.0,
+    respect_holiday: bool = True,
+    idle_hours: float = 0.0,
+) -> float:
     """
     Ступенчатый прогрессивный налог на сверхнакопления (Demurrage / Дань на Яхту Абу):
     - Tier 0: 0 - 5,000 ₪ -> 0% (иммунитет нищих сычей)
@@ -10708,6 +10776,7 @@ def calculate_daily_wealth_tax(total_balance: float, bank_balance: float = 0.0, 
     - Tier 2: 50,001 - 500,000 ₪ -> 1.0% в сутки (~26.0% в месяц)
     - Tier 3: 500,001 - 5,000,000 ₪ -> 2.5% в сутки (~53.2% в месяц)
     - Tier 4: > 5,000,000 ₪ -> 5.0% в сутки (~78.5% в месяц)
+    - Idle surcharge: 1.5x при total_balance > 500,000 и idle_hours >= 72.0.
     Для вкладов в Банке Абу (bank_balance) действует пониженная ставка (скидка 50% на ставку налога).
     Во время налоговых каникул (is_tax_holiday_active()) при respect_holiday=True возвращает 0.0.
     """
@@ -10735,6 +10804,12 @@ def calculate_daily_wealth_tax(total_balance: float, bank_balance: float = 0.0, 
     if total_balance > 5000000:
         chunk = total_balance - 5000000.0
         tax += chunk * 0.050
+
+    clean_idle = 0.0
+    if isinstance(idle_hours, (int, float)) and not math.isnan(idle_hours) and not math.isinf(idle_hours) and idle_hours > 0:
+        clean_idle = float(idle_hours)
+    if total_balance > 500000 and clean_idle >= 72.0:
+        tax *= 1.5
 
     if bank_balance > 0 and total_balance > 0:
         effective_rate = tax / total_balance
@@ -10790,47 +10865,130 @@ async def apply_daily_wealth_tax(
             except Exception:
                 pass
 
-        query = """
-            WITH all_uids AS (
-                SELECT user_id FROM Users
-                UNION
-                SELECT user_id FROM BankDeposits WHERE status = 'active' AND (principal > 0 OR accrued_interest > 0)
-                UNION
-                SELECT seller_id AS user_id FROM MarketListings WHERE status = 'active'
-            ),
-            w AS (
-                SELECT user_id, SUM(balance) as wallet_bal FROM Users GROUP BY user_id
-            ),
-            b AS (
-                SELECT user_id, SUM(principal + accrued_interest) as bank_total
-                FROM BankDeposits
-                WHERE status = 'active' AND (principal > 0 OR accrued_interest > 0)
-                GROUP BY user_id
-            ),
-            m AS (
-                SELECT seller_id as user_id, SUM(price) as market_total
-                FROM MarketListings
-                WHERE status = 'active'
-                GROUP BY seller_id
-            )
-            SELECT a.user_id,
-                   COALESCE(w.wallet_bal, 0.0) as wallet_bal,
-                   COALESCE(b.bank_total, 0.0) as bank_bal,
-                   COALESCE(m.market_total, 0.0) as market_bal
-            FROM all_uids a
-            LEFT JOIN w ON a.user_id = w.user_id
-            LEFT JOIN b ON a.user_id = b.user_id
-            LEFT JOIN m ON a.user_id = m.user_id
-            LEFT JOIN (
-                SELECT user_id, MIN(COALESCE(is_isolated, 0)) as is_iso, COUNT(*) as u_cnt
-                FROM Users
-                GROUP BY user_id
-            ) iso ON a.user_id = iso.user_id
-            WHERE (COALESCE(w.wallet_bal, 0.0) + COALESCE(b.bank_total, 0.0) + COALESCE(m.market_total, 0.0)) > 5000
-              AND NOT (COALESCE(iso.u_cnt, 0) > 0 AND COALESCE(iso.is_iso, 0) = 1)
-        """
-        async with db.execute(query) as c:
-            rich_users = await c.fetchall()
+        # Batch-load active BankDeposits and accrue dynamic real-time interest BEFORE computing total_wealth & tax
+        # (fixes stale DB principal+accrued_interest under-taxation while keeping MarketListings excluded).
+        accrued_deps_by_uid: Dict[int, list[tuple]] = {}
+        dynamic_bank_by_uid: Dict[int, float] = {}
+        from whale_economy_engine import _accrue_bank_deposit_row
+        has_bank_deps = False
+        try:
+            async with db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='BankDeposits'") as bdc:
+                has_bank_deps = bool(await bdc.fetchone())
+        except Exception:
+            has_bank_deps = False
+        if has_bank_deps:
+            async with db.execute(
+                "SELECT id, principal, accrued_interest, daily_rate, last_accrual_at, created_at, locked_until, tier_id, user_id "
+                "FROM BankDeposits WHERE status = 'active' "
+                "ORDER BY principal DESC, id ASC"
+            ) as dep_all_c:
+                for dep_row in await dep_all_c.fetchall():
+                    d_uid = int(dep_row[8])
+                    dep_core = dep_row[:8]
+                    dep_id_v, dep_princ_v, dep_accr_v, eff_rate_v = _accrue_bank_deposit_row(dep_core, now_ts)
+                    accrued_deps_by_uid.setdefault(d_uid, []).append((dep_id_v, dep_princ_v, dep_accr_v, eff_rate_v))
+                    dynamic_bank_by_uid[d_uid] = round(dynamic_bank_by_uid.get(d_uid, 0.0) + dep_princ_v + dep_accr_v, 2)
+
+        wallet_by_uid: Dict[int, float] = {}
+        async with db.execute("SELECT user_id, SUM(balance) FROM Users GROUP BY user_id") as wc:
+            for w_uid, w_bal in await wc.fetchall():
+                wallet_by_uid[int(w_uid)] = float(w_bal or 0.0)
+
+        rich_users = []
+        for cand_uid in sorted(set(wallet_by_uid.keys()) | set(dynamic_bank_by_uid.keys())):
+            w_val = wallet_by_uid.get(cand_uid, 0.0)
+            b_val = dynamic_bank_by_uid.get(cand_uid, 0.0)
+            if (w_val + b_val) > 5000.0:
+                rich_users.append((cand_uid, w_val, b_val))
+
+        users_cols: set[str] = set()
+        try:
+            async with db.execute("PRAGMA table_info(Users)") as uinfo_c:
+                users_cols = {str(col[1]) for col in await uinfo_c.fetchall() if len(col) > 1}
+        except Exception:
+            users_cols = set()
+        has_is_isolated = "is_isolated" in users_cols
+        has_status = "status" in users_cols
+
+        has_user_tx = False
+        try:
+            async with db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='UserTransactions'") as txc:
+                has_user_tx = bool(await txc.fetchone())
+        except Exception:
+            has_user_tx = False
+
+        # Batch-load last meaningful post timestamps (chunks of 500) for idle surcharge & isolation dormancy guard.
+        last_post_ts_map: Dict[int, float] = {}
+        posts_lookup_failed = False
+        rich_uids = [int(r[0]) for r in rich_users]
+        has_posts_table = False
+        try:
+            async with db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='Posts'") as ptc:
+                has_posts_table = bool(await ptc.fetchone())
+        except Exception:
+            has_posts_table = False
+
+        if has_posts_table and rich_uids:
+            try:
+                has_text_content_col = False
+                async with db.execute("PRAGMA table_info(Posts)") as pinfo_c:
+                    for col in await pinfo_c.fetchall():
+                        if len(col) > 1 and col[1] == "text_content":
+                            has_text_content_col = True
+                            break
+                if has_text_content_col:
+                    text_expr_json = (
+                        "COALESCE("
+                        "NULLIF(json_extract(content, '$.text'), ''), "
+                        "NULLIF(json_extract(content, '$.caption'), ''), "
+                        "NULLIF(text_content, ''), ''"
+                        ")"
+                    )
+                    text_expr_plain = "COALESCE(text_content, content, '')"
+                else:
+                    text_expr_json = (
+                        "COALESCE("
+                        "NULLIF(json_extract(content, '$.text'), ''), "
+                        "NULLIF(json_extract(content, '$.caption'), ''), ''"
+                        ")"
+                    )
+                    text_expr_plain = "COALESCE(content, '')"
+                for i in range(0, len(rich_uids), 500):
+                    chunk = rich_uids[i:i + 500]
+                    ph = ",".join("?" for _ in chunk)
+                    async with db.execute(
+                        f"""
+                        SELECT author_id, MAX(timestamp)
+                        FROM Posts
+                        WHERE author_id IN ({ph})
+                          AND (
+                              CASE
+                                  WHEN json_valid(content) THEN (
+                                      json_extract(content, '$.type') IN (
+                                          'photo', 'video', 'audio', 'voice',
+                                          'document', 'video_note', 'media_group', 'animation'
+                                      )
+                                      OR json_extract(content, '$.file_id') IS NOT NULL
+                                      OR LENGTH(TRIM({text_expr_json})) >= 10
+                                      OR (
+                                          json_extract(content, '$.type') IS NULL
+                                          AND TRIM({text_expr_json}) = ''
+                                      )
+                                  )
+                                  ELSE LENGTH(TRIM({text_expr_plain})) >= 10
+                              END
+                          )
+                        GROUP BY author_id
+                        """,
+                        chunk,
+                    ) as pc:
+                        for a_id, max_ts in await pc.fetchall():
+                            if max_ts:
+                                last_post_ts_map[int(a_id)] = float(max_ts)
+            except Exception:
+                posts_lookup_failed = True
+        elif not has_posts_table:
+            posts_lookup_failed = True
 
         affected = 0
         total_confiscated = 0.0
@@ -10840,10 +10998,60 @@ async def apply_daily_wealth_tax(
             uid = row[0]
             wallet_bal = float(row[1] or 0.0)
             bank_bal = float(row[2] or 0.0)
-            market_bal = float(row[3] or 0.0)
-            total_wealth = wallet_bal + bank_bal + market_bal
+            total_wealth = wallet_bal + bank_bal
 
-            tax = calculate_daily_wealth_tax(total_wealth, bank_balance=bank_bal, respect_holiday=effective_respect_holiday)
+            if posts_lookup_failed:
+                idle_hours = 0.0
+            else:
+                last_ts = last_post_ts_map.get(int(uid))
+                idle_hours = max(0.0, (now_ts - last_ts) / 3600.0) if last_ts else 100.0
+
+            # Isolation exemption ONLY when ALL active rows have is_isolated=1 AND idle_hours >= 24 AND no recent active tx
+            if has_is_isolated:
+                if has_status:
+                    iso_sql = (
+                        "SELECT MIN(CASE WHEN status = 'active' THEN COALESCE(is_isolated, 0) ELSE 1 END), "
+                        "SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) "
+                        "FROM Users WHERE user_id = ?"
+                    )
+                else:
+                    iso_sql = (
+                        "SELECT MIN(COALESCE(is_isolated, 0)), COUNT(*) "
+                        "FROM Users WHERE user_id = ?"
+                    )
+                async with db.execute(iso_sql, (uid,)) as iso_c:
+                    iso_row = await iso_c.fetchone()
+                    is_fully_isolated = bool(
+                        iso_row and iso_row[1] and int(iso_row[1]) > 0 and int(iso_row[0] or 0) == 1
+                    )
+                if is_fully_isolated and not posts_lookup_failed and idle_hours >= 24.0:
+                    has_recent_tx = False
+                    if has_user_tx:
+                        try:
+                            async with db.execute(
+                                """
+                                SELECT 1 FROM UserTransactions
+                                WHERE user_id = ? AND timestamp >= ?
+                                  AND category NOT IN (
+                                      'tax', 'bank_wealth_tax', 'confiscation',
+                                      'daily_digest_reward', 'interest', 'bank_interest'
+                                  )
+                                LIMIT 1
+                                """,
+                                (uid, now_ts - 86400.0),
+                            ) as tx_chk:
+                                has_recent_tx = bool(await tx_chk.fetchone())
+                        except Exception:
+                            has_recent_tx = False
+                    if not has_recent_tx:
+                        continue
+
+            tax = calculate_daily_wealth_tax(
+                total_wealth,
+                bank_balance=bank_bal,
+                respect_holiday=effective_respect_holiday,
+                idle_hours=idle_hours,
+            )
             if tax <= 0:
                 continue
 
@@ -10861,20 +11069,10 @@ async def apply_daily_wealth_tax(
 
             # 2. Если в кошельке не хватило, списываем оставшийся налог с активных депозитов в банке
             if tax_to_deduct > 0.001 and bank_bal > 0:
-                from whale_economy_engine import _accrue_bank_deposit_row
-                async with db.execute(
-                    "SELECT id, principal, accrued_interest, daily_rate, last_accrual_at, created_at, locked_until, tier_id "
-                    "FROM BankDeposits WHERE user_id = ? AND status = 'active' "
-                    "ORDER BY principal DESC, id ASC",
-                    (uid,)
-                ) as dep_c:
-                    active_deps = await dep_c.fetchall()
-
-                for dep in active_deps:
+                active_deps = accrued_deps_by_uid.get(int(uid), [])
+                for dep_id, dep_princ, total_accr, eff_rate in active_deps:
                     if tax_to_deduct <= 0.001:
                         break
-                    dep_id = dep[0]
-                    _accr_dep_id, dep_princ, total_accr, eff_rate = _accrue_bank_deposit_row(dep, now_ts)
                     dep_val = round(dep_princ + total_accr, 2)
                     if dep_val <= 0:
                         await db.execute(
@@ -11147,10 +11345,33 @@ async def get_user_transaction_summary(db, user_id: int) -> dict:
     async with db_lock:
         return await _do_calc()
 
+async def _publish_abu_tier_after_commit(db, old_tier_id: int) -> None:
+    """Publishes Abu fund tier upgrade only AFTER caller's transaction commits (skips rolled-back writes)."""
+    try:
+        await asyncio.sleep(0.05)
+        async with db_lock:
+            committed_total = await get_abu_fund_total(db)
+        from abu_fund_lore import get_yacht_tier
+        committed_tier = get_yacht_tier(int(committed_total))
+        if committed_tier.tier_id <= old_tier_id:
+            return
+        from news_channel_publisher import publish_abu_fund_tier_upgrade
+        from shared_state import GLOBAL_BOTS
+        post_bot = GLOBAL_BOTS.get('b') or (list(GLOBAL_BOTS.values())[0] if GLOBAL_BOTS else None)
+        if post_bot:
+            await publish_abu_fund_tier_upgrade(post_bot, old_tier_id, committed_tier.tier_id, int(committed_total))
+    except Exception:
+        pass
+
+
 async def add_to_abu_fund(db, amount: float, donor_id: int = 0, reason: str = "") -> float:
     """Пополняет глобальный Фонд Яхты Абу и возвращает обновленный тотал."""
     if amount <= 0:
         return await get_abu_fund_total(db)
+    in_outer_tx = bool(
+        getattr(db_lock, "is_owned_by_current_task", lambda: False)()
+        or getattr(db, "in_transaction", False)
+    )
     old_total = await get_abu_fund_total(db)
     async def _do_add():
         try:
@@ -11170,18 +11391,21 @@ async def add_to_abu_fund(db, amount: float, donor_id: int = 0, reason: str = ""
             await _do_add()
     new_total = await get_abu_fund_total(db)
 
-    # Проверяем переход на новый уровень яхты Абу
+    # Проверяем переход на новый уровень яхты Абу (откладываем анонс до COMMIT при внешней транзакции)
     try:
         from abu_fund_lore import get_yacht_tier
         old_tier = get_yacht_tier(int(old_total))
         new_tier = get_yacht_tier(int(new_total))
         if new_tier.tier_id > old_tier.tier_id:
-            from news_channel_publisher import publish_abu_fund_tier_upgrade
-            from shared_state import GLOBAL_BOTS
             from common.task_manager import spawn_task
-            post_bot = GLOBAL_BOTS.get('b') or (list(GLOBAL_BOTS.values())[0] if GLOBAL_BOTS else None)
-            if post_bot:
-                spawn_task(publish_abu_fund_tier_upgrade(post_bot, old_tier.tier_id, new_tier.tier_id, int(new_total)))
+            if in_outer_tx:
+                spawn_task(_publish_abu_tier_after_commit(db, old_tier.tier_id))
+            else:
+                from news_channel_publisher import publish_abu_fund_tier_upgrade
+                from shared_state import GLOBAL_BOTS
+                post_bot = GLOBAL_BOTS.get('b') or (list(GLOBAL_BOTS.values())[0] if GLOBAL_BOTS else None)
+                if post_bot:
+                    spawn_task(publish_abu_fund_tier_upgrade(post_bot, old_tier.tier_id, new_tier.tier_id, int(new_total)))
     except Exception:
         pass
 
@@ -11224,6 +11448,137 @@ async def get_abu_fund_total(db) -> float:
         return await _do_get()
     async with db_lock:
         return await _do_get()
+
+
+CROSS_BOARD_LOAN_KEYS: Tuple[str, ...] = (
+    "loan_amount",
+    "loan_owed",
+    "loan_taken_at",
+    "loan_due_at",
+    "has_active_loan",
+    "microloan_debt",
+    "last_microloan",
+)
+
+
+async def get_global_daily_claim_state(db, user_id: int) -> Tuple[int, int]:
+    """Returns (max_daily_last_claim, daily_streak_for_latest) across ALL boards for user_id."""
+    if not isinstance(user_id, int) or user_id <= 0:
+        return 0, 0
+
+    async def _do_read() -> Tuple[int, int]:
+        best_ts = 0
+        best_streak = 0
+        try:
+            async with db.execute("SELECT active_items FROM Users WHERE user_id = ?", (user_id,)) as cur:
+                for (raw_ai,) in await cur.fetchall():
+                    if not raw_ai:
+                        continue
+                    try:
+                        ai = json.loads(raw_ai) if isinstance(raw_ai, str) else dict(raw_ai)
+                    except (TypeError, ValueError, json.JSONDecodeError):
+                        continue
+                    if not isinstance(ai, dict):
+                        continue
+                    ts = int(ai.get("daily_last_claim") or 0)
+                    st = int(ai.get("daily_streak") or 0)
+                    if ts > best_ts or (ts == best_ts and st > best_streak):
+                        best_ts = ts
+                        best_streak = st
+        except Exception:
+            return 0, 0
+        return best_ts, best_streak
+
+    if getattr(db_lock, "is_owned_by_current_task", lambda: False)():
+        return await _do_read()
+    async with db_lock:
+        return await _do_read()
+
+
+async def sync_daily_claim_cross_board(
+    db,
+    user_id: int,
+    source_board_id: str,
+    daily_last_claim: int,
+    daily_streak: int,
+) -> int:
+    """Propagates daily_last_claim and daily_streak across ALL board rows for user_id. Returns updated count."""
+    if not isinstance(user_id, int) or user_id <= 0:
+        return 0
+
+    async def _do_sync() -> int:
+        updated = 0
+        async with db.execute("SELECT board_id, active_items FROM Users WHERE user_id = ?", (user_id,)) as cur:
+            rows = await cur.fetchall()
+        for b_id, raw_ai in rows:
+            if b_id == source_board_id:
+                continue
+            try:
+                ai = json.loads(raw_ai) if isinstance(raw_ai, str) and raw_ai.strip() else (dict(raw_ai) if isinstance(raw_ai, dict) else {})
+            except (TypeError, ValueError, json.JSONDecodeError):
+                ai = {}
+            if not isinstance(ai, dict):
+                ai = {}
+            if ai.get("daily_last_claim") == int(daily_last_claim) and ai.get("daily_streak") == int(daily_streak):
+                continue
+            ai["daily_last_claim"] = int(daily_last_claim)
+            ai["daily_streak"] = int(daily_streak)
+            await db.execute(
+                "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                (json.dumps(ai, ensure_ascii=False), user_id, b_id),
+            )
+            updated += 1
+        return updated
+
+    if getattr(db_lock, "is_owned_by_current_task", lambda: False)():
+        return await _do_sync()
+    async with db_lock:
+        async with db_transaction(db):
+            return await _do_sync()
+
+
+async def sync_loan_state_cross_board(
+    db,
+    user_id: int,
+    source_board_id: str,
+    items: Dict[str, Any],
+) -> int:
+    """Propagates loan fields across ALL sibling board rows for user_id. Returns updated count."""
+    if not isinstance(user_id, int) or user_id <= 0 or not isinstance(items, dict):
+        return 0
+
+    async def _do_sync() -> int:
+        updated = 0
+        async with db.execute(
+            "SELECT board_id, active_items FROM Users WHERE user_id = ? AND board_id != ?",
+            (user_id, source_board_id),
+        ) as cur:
+            rows = await cur.fetchall()
+        for b_id, raw_ai in rows:
+            try:
+                ai = json.loads(raw_ai) if isinstance(raw_ai, str) and raw_ai.strip() else (dict(raw_ai) if isinstance(raw_ai, dict) else {})
+            except (TypeError, ValueError, json.JSONDecodeError):
+                ai = {}
+            if not isinstance(ai, dict):
+                ai = {}
+            changed = False
+            for k in CROSS_BOARD_LOAN_KEYS:
+                if k in items and (k not in ai or ai.get(k) != items[k]):
+                    ai[k] = items[k]
+                    changed = True
+            if changed:
+                await db.execute(
+                    "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                    (json.dumps(ai, ensure_ascii=False), user_id, b_id),
+                )
+                updated += 1
+        return updated
+
+    if getattr(db_lock, "is_owned_by_current_task", lambda: False)():
+        return await _do_sync()
+    async with db_lock:
+        async with db_transaction(db):
+            return await _do_sync()
 
 
 async def add_music_roast(
