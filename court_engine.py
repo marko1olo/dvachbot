@@ -27,7 +27,6 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from common.anon_identity import get_anon_id
 from common.bot_helpers import safe_callback_answer
-from common.config import ADMIN_IDS
 from common.cyberchad_coordinator import AI_AUTHOR_IDS, is_ai_authored_post, is_mimicry_uid
 from common.database import (
     add_to_abu_fund,
@@ -1116,9 +1115,6 @@ async def _open_court_trial(
         or is_ai_authored_post(post_data)
     ):
         return None, "❌ Системные и ИИ-посты не подсудны народному суду."
-
-    if defendant_id in ADMIN_IDS:
-        return None, "❌ Администрацию нельзя судить народным судом."
 
     now = time.time()
     post_ts = _extract_post_timestamp(post_data)

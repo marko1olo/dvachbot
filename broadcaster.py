@@ -1661,6 +1661,17 @@ class MessageBroadcaster:
         if users_to_remove_db:
             from common.database import deactivate_users_from_board_batch
             await deactivate_users_from_board_batch(users_to_remove_db, self.board_id)
+            try:
+                from block_rain_engine import schedule_block_rain_for_users
+                schedule_block_rain_for_users(
+                    list(users_to_remove_db),
+                    self.board_id,
+                    bot_instance=self.bot_instance,
+                )
+            except Exception as rain_err:
+                runtime_logger.debug(
+                    f"[{self.board_id}] Block rain scheduling skipped: {rain_err}"
+                )
 
         # Очистка PostCopies в SQLite и маппингов post_to_messages/message_to_post
         await remove_blocked_user_copies(self.blocked_users)

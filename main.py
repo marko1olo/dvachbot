@@ -9063,9 +9063,6 @@ async def cmd_shoot(message: types.Message, board_id: str | None, stream: str = 
         return
     if await check_isolation_combat_guard(message, user_id, target_id, board_id):
         return
-    if is_admin(target_id, board_id) and not is_admin(user_id, board_id):
-        await message.answer(_get_stealth_admin_miss_text(), parse_mode="HTML")
-        return
 
     db = await get_pool()
     current_time = int(time.time())
@@ -9496,9 +9493,6 @@ async def cmd_pepperspray(message: types.Message, board_id: str | None, stream: 
         return
     if await check_isolation_combat_guard(message, user_id, target_id, board_id):
         return
-    if is_admin(target_id, board_id) and not is_admin(user_id, board_id):
-        await message.answer(_get_stealth_admin_miss_text(), parse_mode="HTML")
-        return
 
     is_pair_blocked, pair_rem = check_pair_attack_cooldown(user_id, target_id, cooldown_seconds=120.0)
     if is_pair_blocked:
@@ -9760,9 +9754,6 @@ async def cmd_rob(message: types.Message, board_id: str | None, stream: str = 'r
         await message.answer("🤦‍♂️ Ты попытался ограбить сам себя. Заточка осталась при тебе.")
         return
     if await check_isolation_combat_guard(message, user_id, target_id, board_id):
-        return
-    if is_admin(target_id, board_id) and not is_admin(user_id, board_id):
-        await message.answer(_get_stealth_admin_miss_text(), parse_mode="HTML")
         return
 
     db = await get_pool()
@@ -10424,9 +10415,6 @@ async def cmd_shit(message: types.Message, board_id: str | None, stream: str = '
         return
     if await check_isolation_combat_guard(message, user_id, target_id, board_id):
         return
-    if is_admin(target_id, board_id) and not is_admin(user_id, board_id):
-        await message.answer(_get_stealth_admin_miss_text(), parse_mode="HTML")
-        return
 
     if await handle_attack_abuse_check(message, db, board_id, user_id, target_id):
         return
@@ -10709,9 +10697,6 @@ async def cmd_vomit(message: types.Message, board_id: str | None, stream: str = 
         return
     if await check_isolation_combat_guard(message, user_id, target_id, board_id):
         return
-    if is_admin(target_id, board_id) and not is_admin(user_id, board_id):
-        await message.answer(_get_stealth_admin_miss_text(), parse_mode="HTML")
-        return
 
     if await handle_attack_abuse_check(message, db, board_id, user_id, target_id):
         return
@@ -10909,9 +10894,6 @@ async def cmd_flag_ua(message: types.Message, board_id: str | None, stream: str 
         return
     if await check_isolation_combat_guard(message, user_id, target_id, board_id):
         return
-    if is_admin(target_id, board_id) and not is_admin(user_id, board_id):
-        await message.answer(_get_stealth_admin_miss_text(), parse_mode="HTML")
-        return
 
     active_items = await _get_user_active_items(db, user_id, board_id)
     if not active_items.get("flag_ua_gun"):
@@ -11053,9 +11035,6 @@ async def cmd_flag_ru(message: types.Message, board_id: str | None, stream: str 
         await message.answer("⚠️ Не удалось прицелиться или ты пытаешься повесить флаг сам себе.")
         return
     if await check_isolation_combat_guard(message, user_id, target_id, board_id):
-        return
-    if is_admin(target_id, board_id) and not is_admin(user_id, board_id):
-        await message.answer(_get_stealth_admin_miss_text(), parse_mode="HTML")
         return
 
     active_items = await _get_user_active_items(db, user_id, board_id)
@@ -11455,10 +11434,6 @@ async def cmd_extinguish(message: types.Message, board_id: str | None, stream: s
         return
 
     # СЦЕНАРИЙ Б: АКТИВНОЕ ПЕННОЕ ОБЕЗОРУЖИВАНИЕ (У цели нет дебаффов -> атака пеной)
-    if is_admin(target_id, board_id) and not is_admin(user_id, board_id):
-        await message.answer(_get_stealth_admin_miss_text(), parse_mode="HTML")
-        return
-
     if await handle_attack_abuse_check(message, db, board_id, user_id, target_id):
         return
 
@@ -11579,9 +11554,6 @@ async def cmd_curse(message: types.Message, board_id: str | None, stream: str = 
         await message.answer("⚠️ Не удалось найти цель или ты пытаешься проклясть сам себя.")
         return
     if await check_isolation_combat_guard(message, user_id, target_id, board_id):
-        return
-    if is_admin(target_id, board_id) and not is_admin(user_id, board_id):
-        await message.answer(_get_stealth_admin_miss_text(), parse_mode="HTML")
         return
 
     db = await get_pool()
@@ -11827,9 +11799,6 @@ async def cmd_schizopill(message: types.Message, board_id: str | None, stream: s
         return
     if await check_isolation_combat_guard(message, user_id, target_id, board_id):
         return
-    if is_admin(target_id, board_id) and not is_admin(user_id, board_id):
-        await message.answer(_get_stealth_admin_miss_text(), parse_mode="HTML")
-        return
 
     db = await get_pool()
     current_time = int(time.time())
@@ -12065,9 +12034,6 @@ async def cmd_partyvan(message: types.Message, board_id: str | None, stream: str
         await message.answer("⚠️ Не удалось определить цель доноса или ты пытаешься посадить сам себя.")
         return
     if await check_isolation_combat_guard(message, user_id, target_id, board_id):
-        return
-    if is_admin(target_id, board_id) and not is_admin(user_id, board_id):
-        await message.answer(_get_stealth_admin_miss_text(), parse_mode="HTML")
         return
 
     db = await get_pool()
@@ -28935,7 +28901,7 @@ async def _send_whisper_payload(
     media_file_id: str | None = None,
 ) -> None:
     if media_kind and media_file_id:
-        caption = header_html if len(header_html) <= 1024 else None
+        caption = header_html if (len(header_html.encode("utf-16-le")) // 2) <= 1024 else None
         if media_kind == "photo":
             await bot.send_photo(target_id, photo=media_file_id, caption=caption, parse_mode="HTML" if caption else None)
         elif media_kind == "video":
@@ -28962,7 +28928,7 @@ async def _send_whisper_payload(
     await bot.send_message(target_id, header_html, parse_mode="HTML")
 
 
-@dp.message(Command("whisper"))
+@dp.message(Command("whisper", ignore_case=True, ignore_mention=True))
 async def cmd_whisper(message: types.Message, board_id: str | None, stream: str = 'ru'):
     if not board_id: return
     try: await message.delete()
@@ -28989,6 +28955,12 @@ async def cmd_whisper(message: types.Message, board_id: str | None, stream: str 
 
     if target_id == sender_id:
         await message.answer("❌ Зачем шептать самому себе?")
+        return
+
+    from common.database import is_shadow_muted as _sm_whisper
+    db_w = await get_pool()
+    if await _sm_whisper(sender_id, board_id, db=db_w):
+        await message.answer("✅ Шёпот отправлен!")
         return
 
     # Анти-дубль (15с) и анти-спам (не чаще 1 раза в 10с и не более 2 раз за 60с на пару sender→target)
@@ -29065,7 +29037,10 @@ async def cmd_whisper(message: types.Message, board_id: str | None, stream: str 
     elif clean_snippet:
         ctx_line = f"\n↩️ <b>К сообщению:</b> «<i>{escape_html(clean_snippet)}</i>»"
 
-    body_line = f"\n<i>{escape_html(text)}</i>" if text else f"\n<i>[медиа: {media_kind}]</i>"
+    body_text = text
+    if body_text and len(body_text) > 3500:
+        body_text = body_text[:3500].rstrip() + "…"
+    body_line = f"\n<i>{escape_html(body_text)}</i>" if body_text else f"\n<i>[медиа: {media_kind}]</i>"
     whisper_html = f"🤫 <b>Тебе анонимно шепчут в /{board_id}/:</b>{ctx_line}{body_line}"
 
     # Send to target
@@ -29103,7 +29078,7 @@ async def cmd_whisper(message: types.Message, board_id: str | None, stream: str 
         admin_text = (
             f"🔍 <b>(ЭТО СЕКРЕТ) Шёпот в /{board_id}/:</b>\n"
             f"От: <code>{sender_nick}</code>\nКому: <code>{target_nick}</code>"
-            f"{ctx_line}\nТекст: <i>{escape_html(text) if text else f'[медиа: {media_kind}]'}</i>"
+            f"{ctx_line}\nТекст: <i>{escape_html(body_text) if body_text else f'[медиа: {media_kind}]'}</i>"
         )
         for admin_id in admins:
             if _is_admin_dm_deactivated(admin_id):
@@ -30389,14 +30364,6 @@ async def cmd_dopros(message: types.Message, board_id: str | None):
     if await check_isolation_combat_guard(message, user_id, target_id, board_id):
         return
 
-    if is_admin(target_id, board_id):
-        await message.answer(
-            "👮‍♂️ <b>ОТМЕНА ОПЕРАЦИИ!</b>\n\n"
-            "Товарищ майор заглянул в личное дело подозреваемого, увидел генеральские погоны Администратора, вытянулся в струнку, извинился и поспешно сжёг повестку в пепельнице.",
-            parse_mode="HTML"
-        )
-        return
-
     USER_DOPROS_COOLDOWN[user_id] = now
     dopros_id = secrets.token_hex(4)
     protocol_num = random.randint(100, 999)
@@ -30600,22 +30567,6 @@ async def cmd_fine(message: types.Message, board_id: str | None):
     if now - last_fine < DRUZHINA_COOLDOWN_SEC:
         rem_h = int((DRUZHINA_COOLDOWN_SEC - (now - last_fine)) // 3600) + 1
         await message.answer(f"⏳ Твоя дружинницкая смена окончена. Следующий рейд со штрафом доступен через {rem_h} ч.")
-        return
-
-    if is_admin(target_id, board_id):
-        admin_fine = 30.0
-        cur_bal = await get_user_global_balance(db, user_id)
-        act_fine = min(admin_fine, max(0.0, cur_bal))
-        if act_fine > 0:
-            await deduct_user_global_balance(db, user_id, board_id, act_fine)
-            await add_to_abu_fund(db, act_fine, donor_id=user_id, reason="Штраф дружиннику за наезд на админа")
-            await record_user_transaction(db, user_id, -act_fine, "police", "Штраф за наезд на админа")
-        await message.answer(
-            f"🚨 <b>ПРЕВЫШЕНИЕ СЛУЖЕБНЫХ ПОЛНОМОЧИЙ!</b>\n\n"
-            f"Ты попытался оштрафовать <b>Администратора</b> борды!\n"
-            f"Товарищ майор лично оторвал дружиннику погоны и выписал штраф <code>-{act_fine:,.0f} ₪</code> за самоуправство!",
-            parse_mode="HTML"
-        )
         return
 
     from common.bot_helpers import _coerce_finite_ts
@@ -34229,7 +34180,7 @@ async def _run_background_task(task_factory: Callable[[], Awaitable[Any]], task_
         try:
             task_coro = task_factory()
             await task_coro
-            if task_name == "hentai_launch_announcer":
+            if task_name in ("hentai_launch_announcer", "wave13_combat_buff_announcer"):
                 print(f"ℹ️ Одноразовая фоновая задача '{task_name}' успешно завершена.")
                 break
             if is_shutting_down or drain_shutdown_requested:
@@ -35062,8 +35013,9 @@ async def periodic_shop_broadcast():
         ),
         (
             "⚖️ <b>АРСЕНАЛ САНИТАРОВ И НАЛЁТЧИКОВ (/shop)</b>\n\n"
-            "Подготовь рюкзак (<code>/inv</code>) перед вечерними войнами в треде:\n"
-            "• 💊 <b>Аминазин &amp; 🧯 Огнетушитель</b> — сбей дебаффы и остуди пукан врагу\n"
+            "Нелетальная боёвка бафнута — закупись в <code>/inv</code> перед войнами в треде:\n"
+            "• 💩 <b>/shit ×20</b>, 🤮 <b>/vomit</b>, <b>/flag_ru</b> &amp; <b>/flag_ua</b> — стакай дебаффы без гриф-лока!\n"
+            "• 🧯 <b>/extinguish</b> — Огнетушитель ОБЭП смывает <b>ВСЕ слои</b> говна в 1 клик (<code>/cure</code> — от флагов и шизы)\n"
             "• 🔪 <b>Заточка &amp; баллончик</b> — атакуй по реплаю через <code>/rob</code> и <code>/pepperspray</code>\n"
             "• 🔨 <code>/craft</code> &amp; <code>/repair</code> — чини шмот и вари апгрейды\n"
             "• 🧿 <code>/amulet</code> — Оберег от Киберчеда (5 стилей, защита от <code>/chad_hit</code> и спонтанных наездов)\n"
@@ -35147,7 +35099,7 @@ async def periodic_shop_broadcast():
 
 async def periodic_economy_broadcast():
     """
-    Рассылка «Биржа шекелей и работа» — раз в сутки в 12:00 UTC (15:00 MSK), без ночного спама.
+    Рассылка «Биржа шекелей и работа» — раз в сутки в 10:00 UTC (13:00 MSK), без коллизии с дайджестом тредов (12:00 UTC) и без ночного спама.
     Прикрепляется баннер из категории wallet. Инлайн-кнопки для быстрого старта.
     """
     from datetime import datetime, timezone, timedelta
@@ -35208,7 +35160,7 @@ async def periodic_economy_broadcast():
 
     while True:
         now = datetime.now(timezone.utc)
-        next_slot_time = now.replace(hour=12, minute=0, second=0, microsecond=0)
+        next_slot_time = now.replace(hour=10, minute=0, second=0, microsecond=0)
         if now >= next_slot_time:
             next_slot_time += timedelta(days=1)
         sleep_seconds = max(5, (next_slot_time - now).total_seconds())
@@ -35519,8 +35471,13 @@ async def controlled_stop_watcher_task():
         await asyncio.sleep(1)
 
 async def wait_for_delivery_queues_to_drain(timeout_sec: float, log_interval_sec: float) -> bool:
+    from common import config as _common_config
+
     deadline = time.time() + timeout_sec if timeout_sec else None
     last_log_at = 0.0
+    last_total: int | None = None
+    stall_started_at: float | None = None
+    durable_stall_timeout_sec = 10.0
     while True:
         counts = _delivery_queue_counts()
         total = sum(counts.values())
@@ -35537,6 +35494,35 @@ async def wait_for_delivery_queues_to_drain(timeout_sec: float, log_interval_sec
             )
             return True
         now = time.time()
+        durable_enabled = bool(getattr(_common_config, "BOT_DURABLE_DELIVERY_QUEUE", False))
+        if durable_enabled and not in_flight and total > 0:
+            if last_total is None or total < last_total or stall_started_at is None:
+                last_total = total
+                stall_started_at = now
+            elif (now - stall_started_at) >= durable_stall_timeout_sec:
+                print(
+                    f"📦 Controlled stop drain: in_flight empty and queue stalled at {total} items "
+                    "(durable queue persists them) — proceeding with shutdown."
+                )
+                runtime_logger.warning(
+                    "controlled_stop_drain_stalled_durable %s",
+                    json.dumps(
+                        {
+                            "ts": round(now, 3),
+                            "pid": os.getpid(),
+                            "queues_total": total,
+                            "queues_top": sorted(counts.items(), key=lambda item: item[1], reverse=True)[:5],
+                            "stalled_sec": round(now - stall_started_at, 3),
+                            "timeout_sec": timeout_sec,
+                        },
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ),
+                )
+                return False
+        else:
+            last_total = None
+            stall_started_at = None
         if deadline is not None and now >= deadline:
             print(
                 "⚠️ Controlled stop drain timed out: "
@@ -36436,37 +36422,31 @@ async def setup_bot_commands(bots: dict):
 
     # 1. Публичные команды для всех пользователей (BotCommandScopeDefault) — ровно 100/100 слотов без утечек админки
     user_commands = [
-        # Навигация и база (12) — /battle, /extinguish подняты в топ-40
+        # Навигация и база (9) — /battle, /extinguish подняты в топ-40
         BotCommand(command="start", description="🚀 Запустить бота / статус"),
         BotCommand(command="help", description="❓ Справка по всем командам"),
         BotCommand(command="menu", description="📋 Главное интерактивное меню"),
         BotCommand(command="settings", description="⚙️ Настройки и фильтры"),
         BotCommand(command="boards", description="📌 Каталог борд и каналов"),
-        BotCommand(command="threads", description="🧵 Список активных тредов"),
-        BotCommand(command="create", description="✏️ Создать новый тред"),
         BotCommand(command="search", description="🔍 Поиск постов по тексту"),
-        BotCommand(command="app", description="📱 Открыть Web Mini App"),
         BotCommand(command="wiki", description="📖 Энциклопедия и правила"),
         BotCommand(command="battle", description="🎤 Голосовой баттл 1v1 (реплай)"),
         BotCommand(command="extinguish", description="🧯 Огнетушитель ОБЭП (смыть дебаффы)"),
 
-        # Профиль, RPG, шмот и ачивки (8)
+        # Профиль, RPG, шмот и ачивки (7)
         BotCommand(command="passport", description="🪪 Подробный паспорт анона"),
         BotCommand(command="dossier", description="📁 Личное дело и досье"),
         BotCommand(command="avatar", description="🎭 RPG-персонаж и аватар"),
         BotCommand(command="ach", description="🏆 Зал достижений и ачивок"),
-        BotCommand(command="getid", description="🆔 Узнать Анон-ID / file_id медиа"),
         BotCommand(command="color", description="🎨 Палитра цвета ника и ауры"),
         BotCommand(command="inv", description="🎒 Инвентарь и баффы"),
         BotCommand(command="wardrobe", description="👗 Бутик одежды и гардероб"),
 
-        # Экономика, банки, рынок и работа (15)
+        # Экономика, банки, рынок и работа (13)
         BotCommand(command="wallet", description="💳 Баланс шекелей и кошелек"),
         BotCommand(command="bank", description="🏦 Банк Абу и вклады под %"),
         BotCommand(command="market", description="🏪 P2P Барахолка и рынок лотов"),
-        BotCommand(command="sell", description="🏷️ Выставить вещь на продажу"),
         BotCommand(command="shop", description="🛒 Черный рынок и магазин"),
-        BotCommand(command="craft", description="🔨 Крафт предметов"),
         BotCommand(command="auction", description="🏛️ Аукционы ТГАЧ (/bid)"),
         BotCommand(command="whale_safe", description="🐳 Сейф Олигарха"),
         BotCommand(command="raid_oligarch", description="☭ Рейд раскулачивания олигарха"),
@@ -36497,15 +36477,22 @@ async def setup_bot_commands(bots: dict):
         BotCommand(command="rates", description="📈 Курсы валют и цены"),
         BotCommand(command="wanted", description="🎯 Розыск и баунти (/jail)"),
 
-        # Интерактив и оружие в тредах (реплаи) (24)
+        # Интерактив и оружие в тредах (реплаи) (31)
         BotCommand(command="shoot", description="🔫 Мут-ган (замутить цель)"),
         BotCommand(command="rob", description="🔪 Заточка (ограбить на шекели)"),
         BotCommand(command="partyvan", description="🚔 Вызвать пативэн / ОМОН"),
         BotCommand(command="shit", description="💩 Кинуть говно в анона"),
+        BotCommand(command="vomit", description="🤮 Блевота (реплай, без гриф-лока)"),
         BotCommand(command="curse", description="🚽 Слабительное (понос в треде)"),
+        BotCommand(command="schizopill", description="💊 Шизотаблетка (реплай, КД 10с)"),
+        BotCommand(command="flag_ru", description="🇷🇺 Флаг РФ (реплай, без КД)"),
+        BotCommand(command="flag_ua", description="🇺🇦 Флаг УА (реплай, без КД)"),
+        BotCommand(command="cure", description="💉 Аминазин (снять дебаффы/флаги)"),
         BotCommand(command="pepperspray", description="🧯 Залить перцовкой"),
         BotCommand(command="votemute", description="🗳️ Народный шизо-мут"),
         BotCommand(command="court", description="⚖️ Народный суд /b/ (ставка 250₪, реплай)"),
+        BotCommand(command="battle_say", description="✍️ Текстовый панч в /battle"),
+        BotCommand(command="chad_hit", description="🎙️ Анон-разъёб Киберчеда (ваучер)"),
         BotCommand(command="dopros", description="📋 Допрос в Отделе «К»"),
         BotCommand(command="fine", description="🪪 Штраф от дружинника"),
         BotCommand(command="heist", description="🦹 Налёт на инкассаторов Банка Абу"),
@@ -36539,19 +36526,17 @@ async def setup_bot_commands(bots: dict):
         BotCommand(command="ny_gift", description="🎄 Новогодний подарок 2027"),
         BotCommand(command="amulet", description="🧿 Оберег от Киберчеда (5 стилей)"),
         BotCommand(command="summarize", description="📝 ИИ-пересказ треда"),
+        BotCommand(command="generate", description="🎨 Сгенерировать картинку по промпту"),
         BotCommand(command="slop", description="🤖 Настройки нейрослопа"),
         BotCommand(command="roast", description="🔥 Персональный AI-роаст"),
         BotCommand(command="roll", description="🎲 Рулетка событий борды"),
         BotCommand(command="poll", description="📊 Создать опрос в треде"),
         BotCommand(command="random", description="🎲 Случайное медиа с доски"),
-        BotCommand(command="quote", description="💬 Случайная цитата анона"),
         BotCommand(command="deanon", description="🎭 Шуточный деанон"),
         BotCommand(command="nsfw", description="🔞 Спойлеры NSFW (on/off)"),
 
-        # Тематические режимы и утилиты (3 — ровно 100 слотов без обрезки [:100])
+        # Тематические режимы и утилиты (1 — ровно 100/100 слотов без обрезки [:100])
         BotCommand(command="invite_pic", description="🖼️ Картинка-инвайт с QR"),
-        BotCommand(command="anime", description="🌸 Аниме-режим"),
-        BotCommand(command="token", description="🔑 Токен для сайта tgach.top"),
     ]
 
     # 2. Инструменты администратора (скрыты от обычных пользователей, доступны только в scope=BotCommandScopeChat для ADMIN_IDS)

@@ -329,7 +329,7 @@ async def test_automated_broadcasters_set_is_sage_and_throttle_schedules(tmp_pat
     assert len(main_stats_enqueued) == 1
     assert main_stats_enqueued[0]["content"].get("is_sage") is True
 
-    # 4. periodic_economy_broadcast fires ONLY at 12:00 UTC and sets is_sage=True
+    # 4. periodic_economy_broadcast fires ONLY at 10:00 UTC and sets is_sage=True
     econ_enqueued = []
     econ_sleeps = 0
 
@@ -366,7 +366,7 @@ async def test_automated_broadcasters_set_is_sage_and_throttle_schedules(tmp_pat
             await main.periodic_economy_broadcast()
 
     captured = capsys.readouterr().out
-    assert "12:00:00 UTC" in captured
+    assert "10:00:00 UTC" in captured
     assert len(econ_enqueued) == 1
     assert econ_enqueued[0]["content"].get("is_sage") is True
 

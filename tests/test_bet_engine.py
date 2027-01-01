@@ -241,6 +241,11 @@ async def test_bet_hub_preset_mutes_and_isolation(isolated_test_db):
             assert market.market_type == "even_odd"
             assert market.anchor_post_num == 100
             assert market.target_post_num == 115
+            assert "секунда отправки" in market.question.lower()
+            assert "будет чётным" not in market.question.lower()
+            card_txt = bet_engine._format_market_card(market)
+            assert "секунды" in card_txt.lower()
+            assert "чётная или нечётная" in card_txt.lower()
 
 
 @pytest.mark.asyncio
@@ -295,7 +300,7 @@ async def test_even_odd_race_guard_resolution_and_remainder_burn(isolated_test_d
     market = _create_market_direct(
         market_id="evenodd1",
         market_type="even_odd",
-        question="Пост #115 чёт/нечёт?",
+        question="Секунда отправки 1-го поста от #115 — чётная или нечётная?",
         option_a="Чёт",
         option_b="Нечёт",
         anchor_post_num=100,
@@ -330,15 +335,17 @@ async def test_even_odd_race_guard_resolution_and_remainder_burn(isolated_test_d
         assert market.bet_amounts[4003] == 100
         assert market.phase == "locked"
 
-        # Target #115 skipped on another board, #116 (even -> 'a') lands on /b/
-        await _seed_post(db, 116)
+        # Target #115 skipped on another board, #117 (odd post number!) lands on an EVEN second (:02 -> 'a')
+        await _seed_post(db, 117, ts=1_800_000_002.0)
         summary = await bet_engine.evaluate_market_step("evenodd1", bots=bot)
         second = await bet_engine.resolve_bet_market("evenodd1", winner_side="b", bots=bot)
 
     assert second is None
     assert summary is not None
     assert summary["winner_side"] == "a"
-    assert "#116" in summary["resolution_note"]
+    assert "#117" in summary["resolution_note"]
+    assert ":02" in summary["resolution_note"]
+    assert "чётная" in summary["resolution_note"]
     assert summary["abu_burn"] == 46
     assert await get_user_global_balance(db, 4001) == 750 + 289
     assert await get_user_global_balance(db, 4002) == 900 + 115
@@ -351,6 +358,26 @@ async def test_even_odd_race_guard_resolution_and_remainder_burn(isolated_test_d
     assert posts_sent[0].content["is_system_message"] is True
     assert posts_sent[0].content["archive_allowed"] is True
     assert not posts_sent[0].content.get("is_ai")
+
+    # Even post number (#220) landing on an ODD timestamp second (:03) resolves to 'b' (Нечёт)
+    _create_market_direct(
+        market_id="evenodd2",
+        market_type="even_odd",
+        question="Секунда отправки 1-го поста от #220 — чётная или нечётная?",
+        option_a="Чёт",
+        option_b="Нечёт",
+        anchor_post_num=205,
+        target_post_num=220,
+        bet_window=300.0,
+        max_window=900.0,
+    )
+    await _seed_post(db, 220, ts=1_800_000_003.0)
+    with patch("post_processor.process_new_post", side_effect=_fake_post):
+        odd_summary = await bet_engine.evaluate_market_step("evenodd2", bots=bot)
+    assert odd_summary is not None
+    assert odd_summary["winner_side"] == "b"
+    assert ":03" in odd_summary["resolution_note"]
+    assert "нечётная" in odd_summary["resolution_note"]
 
 
 @pytest.mark.asyncio

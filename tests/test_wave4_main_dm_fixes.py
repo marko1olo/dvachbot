@@ -225,7 +225,9 @@ async def test_whisper_dedup_ratelimit_context_and_media():
     replied.text = "Пост #123456\nОчень важный текст про котов"
     replied.caption = None
 
-    with patch("main.get_author_id_by_reply", AsyncMock(return_value=3003)), \
+    with patch("main.get_pool", AsyncMock(return_value=MagicMock())), \
+         patch("common.database.is_shadow_muted", AsyncMock(return_value=False)), \
+         patch("main.get_author_id_by_reply", AsyncMock(return_value=3003)), \
          patch("post_helpers.extract_post_num_from_message", return_value=123456), \
          patch("main.BOARD_CONFIG", {"b": {"admins": set()}}):
 

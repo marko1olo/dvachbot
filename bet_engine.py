@@ -4,7 +4,7 @@ bet_engine.py — «Анонимный тотализатор треда» (/bet
 
 Provides scam-proof, 100% anonymous pari-mutuel board markets:
 1. Auto-settled live presets (polled cleanly from DB `Posts` with zero message_router hooks):
-   - even_odd: will board post #anchor+15 be even or odd?
+   - even_odd: will the timestamp second of the first board post at/after #anchor+15 be even or odd?
    - double:   will a double (00..99) appear in the next 7 posts after #anchor?
    - ai_roast: will an AI persona post on the board within 10 minutes (after betting closes)?
 2. Custom community markets (`/bet Вопрос | Вариант А | Вариант Б`):
@@ -86,7 +86,7 @@ _VALID_PRESETS: Tuple[str, ...] = ("even_odd", "double", "ai_roast")
 _SPACE_RE = re.compile(r"\s+")
 
 _PRESET_TITLES: Dict[str, str] = {
-    "even_odd": "🎲 Чёт/Нечёт #",
+    "even_odd": "🎲 Чёт/Нечёт секунды",
     "double": "🎰 Дубль в 7 постах",
     "ai_roast": "🤖 Влёт ИИ за 10 мин",
     "custom": "📊 Пари анонов",
@@ -357,7 +357,7 @@ def _build_hub_keyboard(active: Optional[BetMarket]) -> InlineKeyboardMarkup:
         ])
     else:
         rows.append([
-            InlineKeyboardButton(text="🎲 Чёт/Нечёт (+15 постов)", callback_data="bet:preset:even_odd"),
+            InlineKeyboardButton(text="🎲 Чёт/Нечёт секунды (+15)", callback_data="bet:preset:even_odd"),
         ])
         rows.append([
             InlineKeyboardButton(text="🎰 Дубль (7)", callback_data="bet:preset:double"),
@@ -432,7 +432,7 @@ def _format_market_card(market: BetMarket) -> str:
     safe_b = html.escape(market.option_b)
     title_prefix = _PRESET_TITLES.get(market.market_type, "📊 Пари")
     if market.market_type == "even_odd":
-        title = f"{title_prefix}{market.target_post_num}"
+        title = f"{title_prefix} (пост ≥#{market.target_post_num})"
     else:
         title = title_prefix
 
@@ -560,13 +560,38 @@ async def _get_board_max_post_num(db: Any, board_id: str) -> int:
         return int(row[0] or 0) if row else 0
 
 
-async def _find_first_post_at_or_after(db: Any, board_id: str, target_post_num: int) -> Optional[int]:
+def _parse_post_timestamp_int(raw_ts: Any) -> Optional[int]:
+    if raw_ts is None or isinstance(raw_ts, bool):
+        return None
+    if isinstance(raw_ts, (int, float)):
+        return int(raw_ts)
+    if isinstance(raw_ts, str):
+        s = raw_ts.strip()
+        if not s:
+            return None
+        try:
+            return int(float(s))
+        except ValueError:
+            try:
+                return int(datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp())
+            except ValueError:
+                return None
+    return None
+
+
+async def _find_first_post_at_or_after_with_ts(
+    db: Any,
+    board_id: str,
+    target_post_num: int,
+) -> Optional[Tuple[int, Optional[int]]]:
     async with db.execute(
-        "SELECT post_num FROM Posts WHERE board_id = ? AND post_num >= ? ORDER BY post_num ASC LIMIT 1",
+        "SELECT post_num, timestamp FROM Posts WHERE board_id = ? AND post_num >= ? ORDER BY post_num ASC LIMIT 1",
         (board_id, int(target_post_num)),
     ) as cur:
         row = await cur.fetchone()
-        return int(row[0]) if row and row[0] is not None else None
+        if not row or row[0] is None:
+            return None
+        return int(row[0]), _parse_post_timestamp_int(row[1])
 
 
 async def _get_posts_after_anchor(db: Any, board_id: str, anchor_post_num: int, limit: int) -> List[int]:
@@ -980,16 +1005,19 @@ async def evaluate_market_step(
                 card_text = _format_market_card(market)
                 kb = _build_market_keyboard(market)
 
-        found_post = await _find_first_post_at_or_after(db, market.board_id, market.target_post_num)
-        if found_post is not None:
-            winner = "a" if (found_post % 2 == 0) else "b"
-            parity_lbl = "чётный" if winner == "a" else "нечётный"
-            return await resolve_bet_market(
-                market_id,
-                winner_side=winner,
-                bots=bots,
-                resolution_note=f"Выпал пост #{found_post} ({parity_lbl})",
-            )
+        found = await _find_first_post_at_or_after_with_ts(db, market.board_id, market.target_post_num)
+        if found is not None:
+            found_post, post_ts_int = found
+            if post_ts_int is not None:
+                sec = post_ts_int % 60
+                winner = "a" if (sec % 2 == 0) else "b"
+                parity_lbl = "чётная" if winner == "a" else "нечётная"
+                return await resolve_bet_market(
+                    market_id,
+                    winner_side=winner,
+                    bots=bots,
+                    resolution_note=f"Выпал пост #{found_post} (время :{sec:02d}, {parity_lbl})",
+                )
         if curr_ts >= market.expires_at:
             return await resolve_bet_market(market_id, winner_side=None, bots=bots, refund_reason="timeout")
 
@@ -1232,7 +1260,7 @@ async def _register_market(
         target_post_num = 0
         if market_type == "even_odd":
             target_post_num = anchor_post_num + BET_EVEN_ODD_TARGET_OFFSET
-            question = f"Пост #{target_post_num} будет чётным или нечётным?"
+            question = f"Секунда отправки 1-го поста от #{target_post_num} — чётная или нечётная?"
             option_a, option_b = "Чёт", "Нечёт"
             bet_close_at = now + BET_EVEN_ODD_BET_WINDOW_SEC
             expires_at = now + BET_EVEN_ODD_MAX_SEC

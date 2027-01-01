@@ -425,17 +425,21 @@ async def test_7_court_collusion_age_admin_defendant_cd_and_quick_race(isolated_
     await _seed_post(db, 1502, 424242, ts=now - 60.0)
 
     with patch("court_engine._check_mute_state", AsyncMock(return_value=(False, False))), \
-         patch("court_engine.ADMIN_IDS", {424242}), \
          patch("court_engine.spawn_task", side_effect=lambda coro, name=None: coro.close()):
         cb_old = _make_cb(1001, "court:quick:1500")
         await court_engine.cb_court_quick(cb_old, board_id="b")
         assert not court_engine._active_trials
         assert "24 часов" in cb_old.answer.call_args.args[0]
 
-        cb_adm = _make_cb(1001, "court:quick:1502")
-        await court_engine.cb_court_quick(cb_adm, board_id="b")
-        assert not court_engine._active_trials
-        assert "Администрацию" in cb_adm.answer.call_args.args[0]
+        # Wave 14: admins are no longer immune to court (prevents easy admin fingerprinting)
+        with patch("common.config.ADMIN_IDS", {424242}):
+            cb_adm = _make_cb(1001, "court:quick:1502")
+            await court_engine.cb_court_quick(cb_adm, board_id="b")
+            assert len(court_engine._active_trials) == 1
+        court_engine._active_trials.clear()
+        court_engine._board_active_trial.clear()
+        court_engine._user_court_cooldowns.clear()
+        court_engine._defendant_court_cooldowns.clear()
 
         # Concurrent click by two friends on same fresh post opens strictly 1 trial
         cb_a = _make_cb(1001, "court:quick:1501")

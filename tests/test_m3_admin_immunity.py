@@ -258,6 +258,8 @@ class TestMainAdminImmunity(unittest.IsolatedAsyncioTestCase):
 
 
 class TestCombatTargetImmunity(unittest.IsolatedAsyncioTestCase):
+    """Admins must NOT be shielded by stealth misses in PvP commands (prevents admin deanonymization)."""
+
     def setUp(self):
         common.config.ADMIN_IDS.add(ADMIN_USER_ID)
         self.patch_pool = patch('main.get_pool', AsyncMock(return_value=AsyncMock()))
@@ -267,91 +269,129 @@ class TestCombatTargetImmunity(unittest.IsolatedAsyncioTestCase):
         common.config.ADMIN_IDS.discard(ADMIN_USER_ID)
         self.patch_pool.stop()
 
-    async def test_combat_target_immunity_shoot(self):
-        """Non-admin shooting an admin with /shoot must be blocked with stealth miss (no admin leak)."""
+    def _assert_not_stealth_miss(self, msg):
+        stealth_markers = ("ПРОМАХ!", "РИКОШЕТ!", "ОСЕЧКА!", "МИМО!", "СКРЫЛСЯ!", "НЕУДАЧА!", "Администратор")
+        for call in msg.answer.call_args_list + msg.reply.call_args_list:
+            txt = str(call.args[0]) if call.args else ""
+            for marker in stealth_markers:
+                self.assertNotIn(marker, txt)
+
+    async def test_combat_target_no_admin_immunity_shoot(self):
+        """Non-admin shooting an admin with /shoot proceeds to normal combat checks (no stealth miss)."""
         from main import cmd_shoot
 
         msg = MagicMock()
         msg.from_user.id = REGULAR_USER_ID
         msg.reply_to_message = MagicMock()
         msg.answer = AsyncMock()
+        msg.reply = AsyncMock()
 
-        with patch('main.get_author_id_by_reply', AsyncMock(return_value=ADMIN_USER_ID)):
+        with patch('main.get_author_id_by_reply', AsyncMock(return_value=ADMIN_USER_ID)), \
+             patch('main.check_isolation_combat_guard', AsyncMock(return_value=False)), \
+             patch('common.bot_helpers.check_user_is_muted', AsyncMock(return_value=False)), \
+             patch('common.database.is_shadow_muted', AsyncMock(return_value=False)), \
+             patch('main.get_user_posts_count', AsyncMock(return_value=1)) as mock_posts:
             await cmd_shoot(msg, TEST_BOARD)
-            msg.answer.assert_awaited()
-            self.assertNotIn("Администратор", msg.answer.call_args[0][0])
-            self.assertNotIn("админ", msg.answer.call_args[0][0].lower())
+            mock_posts.assert_awaited_once()
+            self._assert_not_stealth_miss(msg)
 
-    async def test_combat_target_immunity_pepperspray(self):
-        """Non-admin attacking an admin with /pepperspray must be blocked with stealth miss."""
+    async def test_combat_target_no_admin_immunity_pepperspray(self):
+        """Non-admin attacking an admin with /pepperspray proceeds to normal combat checks (no stealth miss)."""
         from main import cmd_pepperspray
 
         msg = MagicMock()
         msg.from_user.id = REGULAR_USER_ID
         msg.reply_to_message = MagicMock()
         msg.answer = AsyncMock()
+        msg.reply = AsyncMock()
 
-        with patch('main.get_author_id_by_reply', AsyncMock(return_value=ADMIN_USER_ID)):
+        with patch('main.get_author_id_by_reply', AsyncMock(return_value=ADMIN_USER_ID)), \
+             patch('main.check_isolation_combat_guard', AsyncMock(return_value=False)), \
+             patch('common.bot_helpers.check_user_is_muted', AsyncMock(return_value=False)), \
+             patch('common.database.is_shadow_muted', AsyncMock(return_value=False)), \
+             patch('main.handle_attack_abuse_check', AsyncMock(return_value=False)), \
+             patch('main.check_target_grief_protection', AsyncMock(return_value=False)), \
+             patch('main.get_user_posts_count', AsyncMock(return_value=1)) as mock_posts:
             await cmd_pepperspray(msg, TEST_BOARD)
-            msg.answer.assert_awaited()
-            self.assertNotIn("Администратор", msg.answer.call_args[0][0])
+            mock_posts.assert_awaited_once()
+            self._assert_not_stealth_miss(msg)
 
-    async def test_combat_target_immunity_rob(self):
-        """Non-admin robbing an admin with /rob must be blocked with stealth miss."""
+    async def test_combat_target_no_admin_immunity_rob(self):
+        """Non-admin robbing an admin with /rob proceeds to normal combat checks (no stealth miss)."""
         from main import cmd_rob
 
         msg = MagicMock()
         msg.from_user.id = REGULAR_USER_ID
         msg.reply_to_message = MagicMock()
         msg.answer = AsyncMock()
+        msg.reply = AsyncMock()
 
         with patch('main._get_user_active_items', AsyncMock(return_value={"knife_gun": True})), \
-             patch('main.get_author_id_by_reply', AsyncMock(return_value=ADMIN_USER_ID)):
+             patch('main.get_author_id_by_reply', AsyncMock(return_value=ADMIN_USER_ID)), \
+             patch('main.check_isolation_combat_guard', AsyncMock(return_value=False)), \
+             patch('common.bot_helpers.check_user_is_muted', AsyncMock(return_value=False)), \
+             patch('common.database.is_shadow_muted', AsyncMock(return_value=False)), \
+             patch('main.handle_attack_abuse_check', AsyncMock(return_value=False)), \
+             patch('main.check_target_grief_protection', AsyncMock(return_value=False)), \
+             patch('main.get_user_posts_count', AsyncMock(return_value=1)) as mock_posts:
             await cmd_rob(msg, TEST_BOARD)
-            msg.answer.assert_awaited()
-            self.assertNotIn("Администратор", msg.answer.call_args[0][0])
+            mock_posts.assert_awaited_once()
+            self._assert_not_stealth_miss(msg)
 
-    async def test_combat_target_immunity_curse(self):
-        """Non-admin cursing an admin with /curse must be blocked with stealth miss."""
+    async def test_combat_target_no_admin_immunity_curse(self):
+        """Non-admin cursing an admin with /curse proceeds to normal combat checks (no stealth miss)."""
         from main import cmd_curse
 
         msg = MagicMock()
         msg.from_user.id = REGULAR_USER_ID
         msg.reply_to_message = MagicMock()
         msg.answer = AsyncMock()
+        msg.reply = AsyncMock()
 
         with patch('main._get_user_active_items', AsyncMock(return_value={"laxative_gun": True})), \
-             patch('main.get_author_id_by_reply', AsyncMock(return_value=ADMIN_USER_ID)):
+             patch('main.get_author_id_by_reply', AsyncMock(return_value=ADMIN_USER_ID)), \
+             patch('main.check_isolation_combat_guard', AsyncMock(return_value=False)), \
+             patch('main.handle_attack_abuse_check', AsyncMock(return_value=False)), \
+             patch('main.get_user_posts_count', AsyncMock(return_value=1)) as mock_posts:
             await cmd_curse(msg, TEST_BOARD)
-            msg.answer.assert_awaited()
-            self.assertNotIn("Администратор", msg.answer.call_args[0][0])
+            mock_posts.assert_awaited_once()
+            self._assert_not_stealth_miss(msg)
 
-    async def test_combat_target_immunity_schizopill(self):
-        """Non-admin poisoning an admin with /schizopill must be blocked with stealth miss."""
+    async def test_combat_target_no_admin_immunity_schizopill(self):
+        """Non-admin poisoning an admin with /schizopill proceeds to normal combat checks (no stealth miss)."""
         from main import cmd_schizopill
 
         msg = MagicMock()
         msg.from_user.id = REGULAR_USER_ID
         msg.reply_to_message = MagicMock()
         msg.answer = AsyncMock()
+        msg.reply = AsyncMock()
 
         with patch('main._get_user_active_items', AsyncMock(return_value={"schizopill_gun": True})), \
-             patch('main.get_author_id_by_reply', AsyncMock(return_value=ADMIN_USER_ID)):
+             patch('main.get_author_id_by_reply', AsyncMock(return_value=ADMIN_USER_ID)), \
+             patch('main.check_isolation_combat_guard', AsyncMock(return_value=False)), \
+             patch('main.handle_attack_abuse_check', AsyncMock(return_value=False)), \
+             patch('main.get_user_posts_count', AsyncMock(return_value=1)) as mock_posts:
             await cmd_schizopill(msg, TEST_BOARD)
-            msg.answer.assert_awaited()
-            self.assertNotIn("Администратор", msg.answer.call_args[0][0])
+            mock_posts.assert_awaited_once()
+            self._assert_not_stealth_miss(msg)
 
-    async def test_combat_target_immunity_partyvan(self):
-        """Non-admin targeting an admin with /partyvan must be blocked with stealth miss."""
+    async def test_combat_target_no_admin_immunity_partyvan(self):
+        """Non-admin targeting an admin with /partyvan proceeds to normal combat checks (no stealth miss)."""
         from main import cmd_partyvan
 
         msg = MagicMock()
         msg.from_user.id = REGULAR_USER_ID
         msg.reply_to_message = MagicMock()
         msg.answer = AsyncMock()
+        msg.reply = AsyncMock()
 
         with patch('main._get_user_active_items', AsyncMock(return_value={"partyvan_gun": True})), \
-             patch('main.get_author_id_by_reply', AsyncMock(return_value=ADMIN_USER_ID)):
+             patch('main.get_author_id_by_reply', AsyncMock(return_value=ADMIN_USER_ID)), \
+             patch('main.check_isolation_combat_guard', AsyncMock(return_value=False)), \
+             patch('common.bot_helpers.check_user_is_muted', AsyncMock(return_value=False)), \
+             patch('common.database.is_shadow_muted', AsyncMock(return_value=False)), \
+             patch('main.get_user_posts_count', AsyncMock(return_value=1)) as mock_posts:
             await cmd_partyvan(msg, TEST_BOARD)
-            msg.answer.assert_awaited()
-            self.assertNotIn("Администратор", msg.answer.call_args[0][0])
+            mock_posts.assert_awaited_once()
+            self._assert_not_stealth_miss(msg)

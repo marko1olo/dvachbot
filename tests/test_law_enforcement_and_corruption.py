@@ -148,7 +148,7 @@ async def test_loli_explanation_mercy_and_fine():
         assert "-20 ₪" in text
 
 @pytest.mark.asyncio
-async def test_cmd_dopros_and_admin_immunity():
+async def test_cmd_dopros_no_admin_immunity_leak():
     user_id = 333444
     board_id = "b"
     USER_DOPROS_COOLDOWN.clear()
@@ -157,7 +157,7 @@ async def test_cmd_dopros_and_admin_immunity():
     mock_db = MagicMock()
     mock_db.execute = AsyncMock()
 
-    # Admin target -> rejected
+    # Admin target -> treated like a regular anon (no immunity leak!)
     msg_admin = MagicMock()
     msg_admin.from_user.id = user_id
     msg_admin.reply_to_message = MagicMock()
@@ -172,10 +172,16 @@ async def test_cmd_dopros_and_admin_immunity():
          patch("main.get_author_id_by_reply", AsyncMock(return_value=999999)), \
          patch("main.is_admin", return_value=True):
         await cmd_dopros(msg_admin, board_id)
-        msg_admin.answer.assert_called_once()
-        assert "ОТМЕНА ОПЕРАЦИИ!" in msg_admin.answer.call_args[0][0]
+        assert msg_admin.bot.send_message.call_count >= 1
+        admin_html = msg_admin.bot.send_message.call_args_list[0][1]["text"]
+        assert "ПОВЕСТКА НА ДОПРОС В ОТДЕЛ «К»" in admin_html
+        assert "Администратор" not in admin_html
+        assert "погоны" not in admin_html
+        assert "999999" not in admin_html
+        assert len(ACTIVE_DOPROS) == 1
 
     # Non-admin target -> summons protocol
+    ACTIVE_DOPROS.clear()
     USER_DOPROS_COOLDOWN.clear()
     msg_target = MagicMock()
     msg_target.from_user.id = user_id
@@ -195,8 +201,7 @@ async def test_cmd_dopros_and_admin_immunity():
         sent_html = msg_target.bot.send_message.call_args_list[0][1]["text"]
         assert "ПОВЕСТКА НА ДОПРОС В ОТДЕЛ «К»" in sent_html
         assert "555666" not in sent_html
-        assert "Анон [" not in sent_html
-        assert "Гражданин <b>Анон</b>" in sent_html
+        assert "Гражданин <b>Анон [" in sent_html
         assert len(ACTIVE_DOPROS) == 1
 
         dopros_id = list(ACTIVE_DOPROS.keys())[0]
@@ -243,20 +248,28 @@ async def test_cmd_fine_mechanics():
         msg.answer.assert_called_once()
         assert "Удостоверения дружинника" in msg.answer.call_args[0][0]
 
-    # 2. Has badge, targets admin -> druzhinnik gets fined!
+    # 2. Has badge, targets admin -> treated like a regular anon (no admin leak!)
     USER_DRUZHINA_COOLDOWN.clear()
     msg.answer.reset_mock()
+    msg.bot.send_message.reset_mock()
     with patch("main.get_pool", AsyncMock(return_value=mock_db)), \
          patch("main.get_author_id_by_reply", AsyncMock(return_value=target_id)), \
-         patch("main._get_user_active_items", AsyncMock(return_value={"badge_druzhinnik_expires": time.time() + 86400})), \
+         patch("main._get_user_active_items", AsyncMock(side_effect=[
+             {"badge_druzhinnik_expires": time.time() + 86400},
+             {}
+         ])), \
          patch("main.is_admin", return_value=True), \
          patch("main.get_user_global_balance", AsyncMock(return_value=50.0)), \
-         patch("main.deduct_user_global_balance", AsyncMock(return_value=(True, 20.0))), \
+         patch("main.deduct_user_global_balance", AsyncMock(return_value=(True, 35.0))), \
+         patch("main.add_user_global_balance", AsyncMock(return_value=60.0)), \
          patch("main.add_to_abu_fund", AsyncMock()), \
          patch("main.record_user_transaction", AsyncMock()):
         await cmd_fine(msg, board_id)
-        msg.answer.assert_called_once()
-        assert "ПРЕВЫШЕНИЕ СЛУЖЕБНЫХ ПОЛНОМОЧИЙ!" in msg.answer.call_args[0][0]
+        assert msg.bot.send_message.call_count >= 1
+        admin_fine_html = msg.bot.send_message.call_args_list[0][1]["text"]
+        assert "ШТРАФ ОТ НАРОДНОЙ ДРУЖИНЫ!" in admin_fine_html
+        assert "ПРЕВЫШЕНИЕ СЛУЖЕБНЫХ ПОЛНОМОЧИЙ!" not in admin_fine_html
+        assert "Администратор" not in admin_fine_html
 
     # 3. Successful fine against normal target
     USER_DRUZHINA_COOLDOWN.clear()
@@ -280,5 +293,4 @@ async def test_cmd_fine_mechanics():
         assert "-15 ₪" in sent_html
         assert "+10 ₪" in sent_html
         assert "333555" not in sent_html
-        assert "Анон [" not in sent_html
-        assert "Анон" in sent_html
+        assert "Анон [" in sent_html

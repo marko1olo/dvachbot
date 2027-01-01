@@ -7,6 +7,7 @@ import httpx
 import logging
 import asyncio
 import time
+from datetime import datetime, timezone
 from collections import deque
 from html.parser import HTMLParser
 from openai import AsyncOpenAI
@@ -1439,7 +1440,8 @@ async def _summarize_inner(
                 "- Cut the robotic/bureaucratic filler: NEVER start with phrases like 'В этом треде участники обсудили...', 'В данном обсуждении...', 'Подводя итоги...', 'Можно выделить следующие темы...'. Jump straight into the substance.\n"
                 "- Anchor claims to concrete facts, positions, conflicts, and short real quotes from the log. When post numbers (#123456 or >>123456) appear in the log, cite key posts explicitly as >>123456 (never invent fake post numbers).\n"
                 "- NEVER output empty angle brackets (<>), broken quote stubs, or placeholder links when a post has no number — either cite a real >>123456 from the log or omit the reference entirely.\n"
-                "- Write in a sharp, cynical, lively Russian imageboard /b/ tone with organic profanity where it fits the log — never dry, polite, corporate, or neutral staff-memo prose."
+                "- Write in a sharp, cynical, lively Russian imageboard /b/ tone with organic profanity where it fits the log — never dry, polite, corporate, or neutral staff-memo prose.\n"
+                f"- Current calendar year is {datetime.now(timezone.utc).year}: NEVER refer to 2023, 2024, or 2025 as the current year."
             )
         system_instruction = prompt + extra_rules
     else:
