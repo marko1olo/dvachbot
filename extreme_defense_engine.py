@@ -1637,7 +1637,7 @@ async def _ensure_post_shadowed(file_id: str, post_num: int = 0) -> Tuple[bool, 
             now_ts = time.time()
             async with db_transaction(db):
                 await db.executemany(
-                    "INSERT OR IGNORE INTO BroadcastQueue (post_num, created_at) VALUES (?, ?)",
+                    "INSERT OR IGNORE INTO BroadcastQueue (post_num, created_at, is_sent_to_tg) VALUES (?, ?, 1)",
                     [(int(pid), now_ts) for pid in sorted(set(affected)) if int(pid) > 0],
                 )
         except Exception as bq_err:

@@ -2115,40 +2115,108 @@ async def send_missed_messages(bot: Bot, board_id: str, user_id: int, target_loc
     return True, False
 
 
+_HELP_BROADCAST_STATE_FILE = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "data", "help_broadcast_state.json"
+)
+_HELP_DEFAULT_STATE_FILE = _HELP_BROADCAST_STATE_FILE
+_HELP_18PLUS_GUARANTEE_SEC = 36 * 3600.0
+
+
+def _help_state_io_enabled() -> bool:
+    if os.environ.get("PYTEST_CURRENT_TEST") and _HELP_BROADCAST_STATE_FILE == _HELP_DEFAULT_STATE_FILE:
+        return False
+    return True
+
+
+def _load_help_broadcast_state() -> dict:
+    if not _help_state_io_enabled():
+        return {}
+    try:
+        if os.path.exists(_HELP_BROADCAST_STATE_FILE):
+            with open(_HELP_BROADCAST_STATE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return data if isinstance(data, dict) else {}
+    except Exception as exc:
+        runtime_logger.warning(f"Failed to load help broadcast state: {exc}")
+    return {}
+
+
+def _save_help_broadcast_state(state: dict) -> None:
+    if not _help_state_io_enabled():
+        return
+    try:
+        state_dir = os.path.dirname(_HELP_BROADCAST_STATE_FILE)
+        if state_dir:
+            os.makedirs(state_dir, exist_ok=True)
+        tmp_path = f"{_HELP_BROADCAST_STATE_FILE}.tmp.{os.getpid()}"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False)
+        os.replace(tmp_path, _HELP_BROADCAST_STATE_FILE)
+    except Exception as exc:
+        runtime_logger.warning(f"Failed to save help broadcast state: {exc}")
+
+
 async def board_help_worker(board_id: str, extended_interval: bool = False):
     """
     Индивидуальный воркер регулярной рассылки помощи и советов.
     Интервал: 8–12ч для primary досок (/b/, /sex/), 16–24ч для secondary (/a/, /int/), без ночного спама 00:00–09:00 MSK.
-    Использует детерминированную рассинхронизацию (staggering) и проверку нагрузки (backpressure).
+    Переживает рестарты (сохраняет last_sent_ts в data/help_broadcast_state.json),
+    не сбрасывает 8–12ч сон при backpressure и гарантирует 18+ блок раз в 36ч на /b/ и /sex/.
     """
     # Размазываем начальный запуск по доскам (4 воркера вместо 26 — флуд не страшен)
     initial_stagger = (abs(hash(board_id)) % 4) * 120 + random.randint(30, 180)
     await asyncio.sleep(initial_stagger)
+    pending_due = False
     while True:
         try:
-            if extended_interval:
-                delay = random.randint(57600, 86400)  # 16–24 часа для /a/, /int/
-            else:
-                delay = random.randint(28800, 43200)  # 8–12 часов для /b/, /sex/
-            delay = shared_state.adjust_delay_for_msk_night(delay)
-            await asyncio.sleep(delay)
+            now_ts = time.time()
+            min_interval = 57600 if extended_interval else 28800
+            max_interval = 86400 if extended_interval else 43200
+            state = _load_help_broadcast_state()
+            b_state = state.get(board_id, {}) if isinstance(state.get(board_id), dict) else {}
+            last_sent_ts = float(b_state.get("last_sent_ts", 0.0) or 0.0)
 
-            # Проверка бэкпрешера: если доска или система перегружены рассылкой, уступаем дорогу пользовательским постам
+            if not pending_due:
+                target_delay = float(random.randint(min_interval, max_interval))
+                if last_sent_ts > 0.0:
+                    remaining = (last_sent_ts + target_delay) - now_ts
+                    delay = max(0.0, remaining)
+                else:
+                    delay = target_delay
+                delay = shared_state.adjust_delay_for_msk_night(delay, now_ts=now_ts)
+                if delay > 0.0:
+                    await asyncio.sleep(delay)
+                else:
+                    await asyncio.sleep(0)
+
+            # Повторная проверка ночных тихих часов перед отправкой без потери due-окна
+            night_wait = shared_state.adjust_delay_for_msk_night(0.0, now_ts=time.time())
+            if night_wait > 0.0:
+                pending_due = True
+                await asyncio.sleep(max(60.0, night_wait))
+                continue
+
+            # Проверка бэкпрешера: НЕ сбрасываем 8–12ч таймер, ждём короткий retry!
             queue = message_queues.get(board_id)
             if queue and queue.qsize() > 0:
-                runtime_logger.info(f"⏳ [{board_id}] Очередь занята ({queue.qsize()} сообщений), рассылка помощи отложена.")
+                pending_due = True
+                runtime_logger.info(f"⏳ [{board_id}] Очередь занята ({queue.qsize()} сообщений), рассылка помощи отложена на 5 мин.")
                 await asyncio.sleep(300)
                 continue
 
             if len(current_deliveries) > 3:
-                runtime_logger.info(f"⏳ [{board_id}] Высокая нагрузка системы ({len(current_deliveries)} активных доставок), помощь отложена.")
+                pending_due = True
+                runtime_logger.info(f"⏳ [{board_id}] Высокая нагрузка системы ({len(current_deliveries)} активных доставок), помощь отложена на 3 мин.")
                 await asyncio.sleep(180)
                 continue
 
             activity = await main.get_board_activity_last_hours(board_id, hours=24)
             if activity < 1: # Пропускаем только если за сутки не было ни одного поста
-                runtime_logger.info(f"💀 [{board_id}] Доска неактивна (акт: {activity}), пропускаем рассылку помощи.")
+                pending_due = True
+                runtime_logger.info(f"💀 [{board_id}] Доска неактивна (акт: {activity}), пропускаем рассылку помощи на 1ч.")
+                await asyncio.sleep(3600)
                 continue
+            pending_due = False
             b_data = board_data[board_id]
             streams_to_process = ['ru']
             if board_id == 'int':
@@ -2168,7 +2236,22 @@ async def board_help_worker(board_id: str, extended_interval: bool = False):
                 if not recipients:
                     continue
                 message_text = ""
-                choice = random.randint(1, 8)
+                now_pick_ts = time.time()
+                last_choice = int(b_state.get("last_choice", 0) or 0)
+                last_18plus_ts = float(b_state.get("last_18plus_ts", 0.0) or 0.0)
+                force_18plus = (
+                    board_id in ("b", "sex")
+                    and _help_state_io_enabled()
+                    and (now_pick_ts - last_18plus_ts) >= _HELP_18PLUS_GUARANTEE_SEC
+                )
+                if force_18plus:
+                    choice = 7
+                else:
+                    choice = random.randint(1, 8)
+                    if choice == last_choice and _help_state_io_enabled():
+                        alt = random.randint(1, 8)
+                        if alt != last_choice:
+                            choice = alt
                 if stream == 'en':
                     if choice == 1: message_text = random.choice(main.HELP_TEXT_EN_COMMANDS)
                     elif choice == 2: message_text = main.generate_boards_list(BOARD_CONFIG, 'en')
@@ -2333,7 +2416,16 @@ async def board_help_worker(board_id: str, extended_interval: bool = False):
                     'post_num': post_num, 'board_id': board_id,
                     'keyboard': help_kb,
                 })
-                runtime_logger.info(f"✅ [{board_id}] Помощь ({stream}) #{post_num} отправлена в очередь.")
+                sent_ts = time.time()
+                new_state = _load_help_broadcast_state()
+                prev_b = new_state.get(board_id, {}) if isinstance(new_state.get(board_id), dict) else {}
+                new_state[board_id] = {
+                    "last_sent_ts": sent_ts,
+                    "last_choice": int(choice),
+                    "last_18plus_ts": sent_ts if choice == 7 else float(prev_b.get("last_18plus_ts", 0.0) or 0.0),
+                }
+                _save_help_broadcast_state(new_state)
+                runtime_logger.info(f"✅ [{board_id}] Помощь ({stream}, topic={choice}) #{post_num} отправлена в очередь.")
         except asyncio.CancelledError:
             runtime_logger.info(f"ℹ️ Воркер помощи для [{board_id}] остановлен.")
             break

@@ -4738,7 +4738,7 @@ async def get_and_clear_broadcast_queue() -> list[dict]:
     Статус отправки выставляется отдельно через mark_broadcast_posts_sent()
     только после того, как бот смог обработать запись.
     """
-    from common.db_pool import get_pool, db_lock
+    from common.db_pool import get_pool, db_lock, db_transaction
 
     async with db_lock:
         for attempt in range(10):
@@ -4753,6 +4753,30 @@ async def get_and_clear_broadcast_queue() -> list[dict]:
                     return []
 
                 post_nums = [row[0] for row in rows]
+
+                # 1b. Никогда не переотправляем в TG посты, у которых уже есть доставленные копии
+                # (защита от случайных вставок в BroadcastQueue с default is_sent_to_tg=0 при WS-обновлениях/анбане).
+                already_delivered: set[int] = set()
+                for chunk in iter_sql_chunks(post_nums):
+                    placeholders = ','.join('?' for _ in chunk)
+                    async with db.execute(
+                        f"SELECT DISTINCT post_num FROM PostCopies WHERE post_num IN ({placeholders})",
+                        chunk,
+                    ) as pc_cur:
+                        already_delivered.update(int(r[0]) for r in await pc_cur.fetchall() if r[0])
+
+                if already_delivered:
+                    delivered_list = sorted(already_delivered)
+                    async with db_transaction(db):
+                        for chunk in iter_sql_chunks(delivered_list):
+                            placeholders = ','.join('?' for _ in chunk)
+                            await db.execute(
+                                f"UPDATE BroadcastQueue SET is_sent_to_tg = 1 WHERE post_num IN ({placeholders})",
+                                chunk,
+                            )
+                    post_nums = [pn for pn in post_nums if int(pn) not in already_delivered]
+                    if not post_nums:
+                        return []
 
                 # 2. Читаем контент постов ПАЧКАМИ
                 columns = []

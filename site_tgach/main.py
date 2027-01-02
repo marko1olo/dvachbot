@@ -7674,7 +7674,7 @@ async def api_mod_decision(data: ModDecision, user: dict = Depends(get_required_
                                 (json.dumps(p_content, ensure_ascii=False), int(data.post_num)),
                             )
                             await conn.execute(
-                                "INSERT OR IGNORE INTO BroadcastQueue (post_num, created_at) VALUES (?, ?)",
+                                "INSERT OR IGNORE INTO BroadcastQueue (post_num, created_at, is_sent_to_tg) VALUES (?, ?, 1)",
                                 (int(data.post_num), time.time()),
                             )
             log_system_event(f"✅ NEURO-MOD APPROVE: Post #{data.post_num}")

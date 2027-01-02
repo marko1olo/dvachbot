@@ -36650,6 +36650,14 @@ async def periodic_thread_digest():
                 db=db,
             )
             if not top_threads:
+                top_threads = await _filter_hot_threads_for_digest(
+                    raw_threads,
+                    max_age_hours=168.0,
+                    min_posts=2,
+                    limit=10,
+                    db=db,
+                )
+            if not top_threads:
                 continue
             digest_text = "🔥 <b>ГОРЯЧИЕ ТРЕДЫ ЗА 8 ЧАСОВ</b>\n\n"
             for i, t in enumerate(top_threads, 1):
@@ -37068,7 +37076,8 @@ async def periodic_economy_broadcast():
                 if board_id not in board_data:
                     continue
 
-                # Проверяем активность: только для досок с активом >= 60 постов в час
+                # Проверяем активность: не скипаем тихие выходные/праздники (15+ для /b/, 5+ для /thread/)
+                min_act = 5 if board_id == 'thread' else 15
                 try:
                     db_p = await get_pool()
                     one_h_ago = int(time.time()) - 3600

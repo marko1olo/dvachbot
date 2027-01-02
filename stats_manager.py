@@ -3,6 +3,7 @@ import shared_state
 import asyncio
 import json
 import math
+import time
 from datetime import datetime, timedelta, timezone
 import matplotlib
 matplotlib.use('Agg')
@@ -232,16 +233,64 @@ def _sync_collect_board_statistics(hour_ago, posts_meta_list):
             posts_per_hour[b_id] += 1
     return posts_per_hour
 
+_STATS_BROADCAST_STATE_FILE = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "data", "board_stats_broadcast_state.json"
+)
+_STATS_DEFAULT_STATE_FILE = _STATS_BROADCAST_STATE_FILE
+
+
+def _stats_state_io_enabled() -> bool:
+    if os.environ.get("PYTEST_CURRENT_TEST") and _STATS_BROADCAST_STATE_FILE == _STATS_DEFAULT_STATE_FILE:
+        return False
+    return True
+
+
+def _load_stats_broadcast_last_ts() -> float:
+    if not _stats_state_io_enabled():
+        return 0.0
+    try:
+        if os.path.exists(_STATS_BROADCAST_STATE_FILE):
+            with open(_STATS_BROADCAST_STATE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return float(data.get("last_sent_ts", 0.0) or 0.0) if isinstance(data, dict) else 0.0
+    except Exception:
+        pass
+    return 0.0
+
+
+def _save_stats_broadcast_last_ts(ts: float) -> None:
+    if not _stats_state_io_enabled():
+        return
+    try:
+        state_dir = os.path.dirname(_STATS_BROADCAST_STATE_FILE)
+        if state_dir:
+            os.makedirs(state_dir, exist_ok=True)
+        tmp_path = f"{_STATS_BROADCAST_STATE_FILE}.tmp.{os.getpid()}"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump({"last_sent_ts": float(ts)}, f)
+        os.replace(tmp_path, _STATS_BROADCAST_STATE_FILE)
+    except Exception:
+        pass
+
+
 async def board_statistics_broadcaster():
     """
     Раз в 12 часов (без ночного окна 00:00–09:00 MSK) собирает общую статистику и рассылает
     на каждую активную доску локализованные версии. Названия досок кликабельны.
+    Сохраняет last_sent_ts на диск, чтобы рестарты не сбрасывали 12-часовой цикл.
     """
     await asyncio.sleep(300)
     while True:
         try:
-            await asyncio.sleep(shared_state.adjust_delay_for_msk_night(43200)) # 12 часов (без ночи MSK)
+            now_ts = time.time()
+            last_sent_ts = _load_stats_broadcast_last_ts()
+            if last_sent_ts > 0.0:
+                base_wait = max(0.0, (last_sent_ts + 43200.0) - now_ts)
+            else:
+                base_wait = 43200.0
+            await asyncio.sleep(shared_state.adjust_delay_for_msk_night(base_wait, now_ts=now_ts)) # 12 часов (без ночи MSK)
             now = datetime.now(UTC)
+            sent_any = False
             hour_ago = now - timedelta(hours=1)
             posts_meta_for_analysis = []
             async with storage_lock:
@@ -335,7 +384,10 @@ async def board_statistics_broadcaster():
                         "post_num": post_num, "board_id": board_id,
                         "keyboard": stats_kb,
                     })
+                    sent_any = True
                     print(f"✅ [{board_id}] Статистика ({stream}) #{post_num} добавлена в очередь.")
+            if sent_any:
+                _save_stats_broadcast_last_ts(time.time())
         except Exception as e:
             print(f"❌ Ошибка в board_statistics_broadcaster: {e}")
             await asyncio.sleep(120)

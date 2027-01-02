@@ -777,7 +777,7 @@ async def _restore_temp_deepcheck_shadow(file_id: str) -> None:
         curr_ts = time.time()
         async with db_lock:
             await db.executemany(
-                "INSERT OR IGNORE INTO BroadcastQueue (post_num, created_at) VALUES (?, ?)",
+                "INSERT OR IGNORE INTO BroadcastQueue (post_num, created_at, is_sent_to_tg) VALUES (?, ?, 1)",
                 [(pid, curr_ts) for pid in restored_pids],
             )
     except Exception as bq_err:
@@ -991,7 +991,7 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str, initial_tags_st
                 db = await get_pool()
                 async with db_lock:
                     await db.execute(
-                        "INSERT OR IGNORE INTO BroadcastQueue (post_num, created_at) VALUES (?, ?)",
+                        "INSERT OR IGNORE INTO BroadcastQueue (post_num, created_at, is_sent_to_tg) VALUES (?, ?, 1)",
                         (pid, time.time()),
                     )
             except Exception as e:
@@ -1022,7 +1022,7 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str, initial_tags_st
                 db = await get_pool()
                 async with db_lock:
                     await db.execute(
-                        "INSERT OR IGNORE INTO BroadcastQueue (post_num, created_at) VALUES (?, ?)",
+                        "INSERT OR IGNORE INTO BroadcastQueue (post_num, created_at, is_sent_to_tg) VALUES (?, ?, 1)",
                         (pid, time.time()),
                     )
             except Exception as e:
@@ -1178,7 +1178,7 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str, initial_tags_st
                 db = await get_pool()
                 async with db_lock:
                     await db.execute(
-                        "INSERT OR IGNORE INTO BroadcastQueue (post_num, created_at) VALUES (?, ?)",
+                        "INSERT OR IGNORE INTO BroadcastQueue (post_num, created_at, is_sent_to_tg) VALUES (?, ?, 1)",
                         (pid, time.time()),
                     )
             except Exception as bq_e:
@@ -1400,7 +1400,7 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str, initial_tags_st
                             existing_posts = [r[0] for r in await cur.fetchall()]
                         if existing_posts:
                             await db.executemany(
-                                "INSERT OR IGNORE INTO BroadcastQueue (post_num, created_at) VALUES (?, ?)",
+                                "INSERT OR IGNORE INTO BroadcastQueue (post_num, created_at, is_sent_to_tg) VALUES (?, ?, 1)",
                                 [(p, curr_ts) for p in existing_posts],
                             )
             except Exception as db_ex:
@@ -1443,7 +1443,7 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str, initial_tags_st
                 db = await get_pool()
                 async with db_lock:
                     await db.execute(
-                        "INSERT OR IGNORE INTO BroadcastQueue (post_num, created_at) VALUES (?, ?)",
+                        "INSERT OR IGNORE INTO BroadcastQueue (post_num, created_at, is_sent_to_tg) VALUES (?, ?, 1)",
                         (pid, time.time()),
                     )
             except Exception as e:
@@ -1463,7 +1463,7 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str, initial_tags_st
                 db = await get_pool()
                 async with db_lock:
                     await db.execute(
-                        "INSERT OR IGNORE INTO BroadcastQueue (post_num, created_at) VALUES (?, ?)",
+                        "INSERT OR IGNORE INTO BroadcastQueue (post_num, created_at, is_sent_to_tg) VALUES (?, ?, 1)",
                         (pid, time.time()),
                     )
             except Exception as e:
