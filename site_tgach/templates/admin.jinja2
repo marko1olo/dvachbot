@@ -116,6 +116,7 @@
         }
         .admin-nav-btn:hover { background: var(--bg-hover); color: var(--text-primary); }
         .admin-nav-btn.active { background: var(--accent-primary); color: var(--text-button); }
+        .mod-filter-btn.active { background: var(--accent-primary); color: var(--text-button); border-color: var(--accent-primary); }
         /* Контент */
         .admin-content {
             background: var(--bg-post);
@@ -382,8 +383,15 @@
             <div id="mod_queue" class="tab-pane">
                 <div class="card">
                     <h3>🚨 Подозрительный контент (Очередь)</h3>
-                    <p style="color:#aaa; font-size:0.9em;">Сюда попадает Гей-порно, Лоли и другой контент с пограничным скором.</p>
-                    <button class="btn btn-secondary" onclick="loadModQueue()" style="margin-bottom:15px;">🔄 Обновить список</button>
+                    <p style="color:#aaa; font-size:0.9em;">Очередь ручной проверки с фильтрацией по типу события.</p>
+                    <div style="display:flex; flex-wrap:wrap; gap:8px; margin-bottom:15px; align-items:center;">
+                        <button class="btn btn-secondary" onclick="loadModQueue()">🔄 Обновить список</button>
+                        <button class="btn btn-secondary mod-filter-btn active" data-filter="all" onclick="setModQueueFilter('all', this)">Все</button>
+                        <button class="btn btn-secondary mod-filter-btn" data-filter="safety" onclick="setModQueueFilter('safety', this)">⚠️ Safety / Age</button>
+                        <button class="btn btn-secondary mod-filter-btn" data-filter="timeout" onclick="setModQueueFilter('timeout', this)">⏱ Таймаут ИИ</button>
+                        <button class="btn btn-secondary mod-filter-btn" data-filter="oversized" onclick="setModQueueFilter('oversized', this)">📦 >20MB / Unsupported</button>
+                        <span id="mod-queue-count" style="color:#aaa; font-size:0.85em; margin-left:auto;"></span>
+                    </div>
                     
                     <div id="mod-queue-grid" style="display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 15px;">
                     </div>
@@ -1390,67 +1398,99 @@
             }
         };
 
-        async function loadModQueue() { 
+        let _modQueueItems = [];
+        let _modQueueFilter = 'all';
+
+        function _classifyModQueueItem(item) {
+            const r = String((item && item.reason) || '').toLowerCase();
+            if (r.includes('too_large') || r.includes('file_too_big') || r.includes('format_unsupported') || r.includes('uninspected')) return 'oversized';
+            if (r.includes('timeout') || r.includes('ai check failure')) return 'timeout';
+            return 'safety';
+        }
+
+        function setModQueueFilter(filterKey, btnEl) {
+            _modQueueFilter = filterKey || 'all';
+            document.querySelectorAll('.mod-filter-btn').forEach(b => b.classList.remove('active'));
+            if (btnEl) btnEl.classList.add('active');
+            renderModQueue();
+        }
+
+        function renderModQueue() {
+            const grid = document.getElementById('mod-queue-grid');
+            const countEl = document.getElementById('mod-queue-count');
+            if (!grid) return;
+            grid.innerHTML = '';
+
+            const filtered = _modQueueFilter === 'all'
+                ? _modQueueItems
+                : _modQueueItems.filter(it => _classifyModQueueItem(it) === _modQueueFilter);
+
+            if (countEl) {
+                countEl.textContent = `Показано: ${filtered.length} из ${_modQueueItems.length}`;
+            }
+
+            if (filtered.length === 0) {
+                grid.innerHTML = _modQueueItems.length === 0
+                    ? '<p style="color:green;">✅ Чисто! Нейронка спокойна.</p>'
+                    : '<p style="color:#aaa;">В этом фильтре записей нет.</p>';
+                return;
+            }
+
+            filtered.forEach(item => {
+                const card = document.createElement('div');
+                card.style.cssText = 'background: #252525; border: 1px solid #ff4444; border-radius: 6px; padding: 10px; position:relative;';
+
+                const badgeColor = item.score > 0.9 ? '#ff0000' : '#ff8800';
+                let mediaHtml = '';
+                const modBoard = String(item.board_id || '');
+                const modPostNum = Number(item.post_num) || 0;
+                const modId = Number(item.id) || 0;
+                const modScore = Math.round((Number(item.score) || 0) * 100);
+                const modHref = item.thread_id
+                    ? `/${encodeURIComponent(modBoard)}/res/${Number(item.thread_id) || 0}.html#post-${modPostNum}`
+                    : `/${encodeURIComponent(modBoard)}/#post-${modPostNum}`;
+                const modThumb = safeUrl(item.thumb_url);
+                if (modThumb) {
+                    mediaHtml = `<a href="${esc(modHref)}" target="_blank"><img src="${esc(modThumb)}" referrerpolicy="no-referrer" style="max-width:100%; max-height:200px; border-radius:4px; display:block; margin: 0 auto;"></a>`;
+                }
+
+                card.innerHTML = `
+                    <div style="position:absolute; top:5px; right:5px; background:${badgeColor}; color:white; padding:2px 6px; border-radius:4px; font-weight:bold; font-size:12px;">
+                        ${esc(item.reason)} (${modScore}%)
+                    </div>
+                    <div style="margin-bottom:10px;">
+                        <b>/${esc(modBoard)}/ #${modPostNum}</b><br>
+                        <small style="color:#aaa;">ID: ${esc(item.author_id)}</small>
+                    </div>
+                    <div style="margin-bottom:10px; min-height:100px; background:#000; display:flex; align-items:center; justify-content:center;">
+                        ${mediaHtml || '<span style="color:#555">Без медиа</span>'}
+                    </div>
+                    <div style="font-size:0.9em; margin-bottom:10px; max-height:60px; overflow-y:auto; background:#333; padding:5px;">
+                        ${window.formatTextGlobal(item.content && item.content.text) || '<i>(Нет текста)</i>'}
+                    </div>
+                    <div style="display:grid; grid-template-columns: 1fr 1fr 1fr; gap:5px;">
+                        <button class="btn btn-secondary mod-decision-btn" data-queue-id="${modId}" data-post-num="${modPostNum}" data-action="ignore">Простить</button>
+                        <button class="btn btn-primary mod-decision-btn" data-queue-id="${modId}" data-post-num="${modPostNum}" data-action="delete" style="background:#e67e22;">Удалить</button>
+                        <button class="btn btn-primary mod-decision-btn" data-queue-id="${modId}" data-post-num="${modPostNum}" data-action="ban" style="background:#c0392b;">БАН + DEL</button>
+                    </div>
+                `;
+                grid.appendChild(card);
+            });
+            grid.onclick = (ev) => {
+                const btn = ev.target.closest('.mod-decision-btn');
+                if (!btn) return;
+                decideMod(Number(btn.dataset.queueId) || 0, Number(btn.dataset.postNum) || 0, btn.dataset.action);
+            };
+        }
+
+        async function loadModQueue() {
             const grid = document.getElementById('mod-queue-grid');
             grid.innerHTML = '<p>Загрузка...</p>';
             try {
                 const res = await fetch('/api/admin/mod_queue');
                 const items = await res.json();
-                grid.innerHTML = '';
-                
-                if (items.length === 0) {
-                    grid.innerHTML = '<p style="color:green;">✅ Чисто! Нейронка спокойна.</p>';
-                    return;
-                }
-
-                items.forEach(item => {
-                    const card = document.createElement('div');
-                    card.style.cssText = 'background: #252525; border: 1px solid #ff4444; border-radius: 6px; padding: 10px; position:relative;';
-                    
-                    // Красная подсветка причины
-                    const badgeColor = item.score > 0.9 ? '#ff0000' : '#ff8800';
-                    
-                    let mediaHtml = '';
-                    const modBoard = String(item.board_id || '');
-                    const modPostNum = Number(item.post_num) || 0;
-                    const modId = Number(item.id) || 0;
-                    const modScore = Math.round((Number(item.score) || 0) * 100);
-                    const modHref = item.thread_id
-                        ? `/${encodeURIComponent(modBoard)}/res/${Number(item.thread_id) || 0}.html#post-${modPostNum}`
-                        : `/${encodeURIComponent(modBoard)}/#post-${modPostNum}`;
-                    const modThumb = safeUrl(item.thumb_url);
-                    if (modThumb) {
-                        // Добавляем no-referrer, чтобы админ видел картинку с зеркала
-                        mediaHtml = `<a href="${esc(modHref)}" target="_blank"><img src="${esc(modThumb)}" referrerpolicy="no-referrer" style="max-width:100%; max-height:200px; border-radius:4px; display:block; margin: 0 auto;"></a>`;
-                    }
-
-                    card.innerHTML = `
-                        <div style="position:absolute; top:5px; right:5px; background:${badgeColor}; color:white; padding:2px 6px; border-radius:4px; font-weight:bold; font-size:12px;">
-                            ${esc(item.reason)} (${modScore}%)
-                        </div>
-                        <div style="margin-bottom:10px;">
-                            <b>/${esc(modBoard)}/ #${modPostNum}</b><br>
-                            <small style="color:#aaa;">ID: ${esc(item.author_id)}</small>
-                        </div>
-                        <div style="margin-bottom:10px; min-height:100px; background:#000; display:flex; align-items:center; justify-content:center;">
-                            ${mediaHtml || '<span style="color:#555">Без медиа</span>'}
-                        </div>
-                        <div style="font-size:0.9em; margin-bottom:10px; max-height:60px; overflow-y:auto; background:#333; padding:5px;">
-                            ${window.formatTextGlobal(item.content && item.content.text) || '<i>(Нет текста)</i>'}
-                        </div>
-                        <div style="display:grid; grid-template-columns: 1fr 1fr 1fr; gap:5px;">
-                            <button class="btn btn-secondary mod-decision-btn" data-queue-id="${modId}" data-post-num="${modPostNum}" data-action="ignore">Простить</button>
-                            <button class="btn btn-primary mod-decision-btn" data-queue-id="${modId}" data-post-num="${modPostNum}" data-action="delete" style="background:#e67e22;">Удалить</button>
-                            <button class="btn btn-primary mod-decision-btn" data-queue-id="${modId}" data-post-num="${modPostNum}" data-action="ban" style="background:#c0392b;">БАН + DEL</button>
-                        </div>
-                    `;
-                    grid.appendChild(card);
-                });
-                grid.onclick = (ev) => {
-                    const btn = ev.target.closest('.mod-decision-btn');
-                    if (!btn) return;
-                    decideMod(Number(btn.dataset.queueId) || 0, Number(btn.dataset.postNum) || 0, btn.dataset.action);
-                };
+                _modQueueItems = Array.isArray(items) ? items : [];
+                renderModQueue();
             } catch (e) {
                 grid.innerHTML = '<p style="color:red">Ошибка загрузки</p>';
             }

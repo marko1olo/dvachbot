@@ -1041,9 +1041,11 @@ def _sanitize_verdict(
 ) -> str:
     pool = _DIGEST_COMMENTARY_POOLS.get(nomination, DIGEST_BASED_OP_COMMENTARY_POOL)
     try:
-        from common.persona_sanitizer import is_llm_refusal, sanitize_persona_output
+        from common.persona_sanitizer import is_fourth_wall_leak, is_llm_refusal, sanitize_persona_output
         if isinstance(text, str) and (
-            is_llm_refusal(text, strict_short=True) or _DIGEST_FOURTH_WALL_RE.search(text)
+            is_llm_refusal(text, strict_short=True)
+            or _DIGEST_FOURTH_WALL_RE.search(text)
+            or is_fourth_wall_leak(text)
         ):
             cleaned, _ = sanitize_persona_output(
                 None,
