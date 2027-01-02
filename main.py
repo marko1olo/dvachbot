@@ -38038,6 +38038,9 @@ async def start_background_tasks(bots: dict[str, Bot], healthcheck_site: web.TCP
         "hentai_launch_announcer": lambda: __import__('hentai_announce_helper').run_one_shot_b_sex_launch_announcement(
             bots, process_new_post, _collect_stacked_anime_downloads
         ),
+        "hentai_promo_broadcaster": lambda: __import__('hentai_promo_scheduler').periodic_hentai_promo_broadcaster(
+            bots, get_activity_fn=get_board_activity_last_hours
+        ),
         "ny_event_scheduler": lambda: __import__('ny_event_engine', fromlist=['ny_event_scheduler_loop']).ny_event_scheduler_loop(bots),
         "ny_helicopter_money": lambda: __import__('ny_event_engine', fromlist=['ny_helicopter_money_loop']).ny_helicopter_money_loop(bots),
     }

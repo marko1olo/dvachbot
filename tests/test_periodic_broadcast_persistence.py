@@ -64,11 +64,10 @@ async def test_board_help_worker_persists_state_retries_backpressure_and_guarant
     assert 300 in sleeps
     assert sleeps[1] == 0
     assert len(enqueued) == 1
-    assert enqueued[0]["content"]["caption"] in help_text.HENTAI_INFO_TEXT_RU
+    assert enqueued[0]["content"]["caption"] in help_text.HELP_TEXT_COMMANDS
 
     saved = json.loads(state_file.read_text(encoding="utf-8"))
-    assert saved["b"]["last_choice"] == 7
-    assert saved["b"]["last_18plus_ts"] >= now_ts - 5.0
+    assert saved["b"]["last_choice"] == 1
     assert saved["b"]["last_sent_ts"] >= now_ts - 5.0
 
 

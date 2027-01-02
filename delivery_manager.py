@@ -2119,7 +2119,6 @@ _HELP_BROADCAST_STATE_FILE = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "data", "help_broadcast_state.json"
 )
 _HELP_DEFAULT_STATE_FILE = _HELP_BROADCAST_STATE_FILE
-_HELP_18PLUS_GUARANTEE_SEC = 36 * 3600.0
 
 
 def _help_state_io_enabled() -> bool:
@@ -2160,8 +2159,8 @@ async def board_help_worker(board_id: str, extended_interval: bool = False):
     """
     Индивидуальный воркер регулярной рассылки помощи и советов.
     Интервал: 8–12ч для primary досок (/b/, /sex/), 16–24ч для secondary (/a/, /int/), без ночного спама 00:00–09:00 MSK.
-    Переживает рестарты (сохраняет last_sent_ts в data/help_broadcast_state.json),
-    не сбрасывает 8–12ч сон при backpressure и гарантирует 18+ блок раз в 36ч на /b/ и /sex/.
+    Переживает рестарты (сохраняет last_sent_ts в data/help_broadcast_state.json)
+    и не сбрасывает 8–12ч сон при backpressure.
     """
     # Размазываем начальный запуск по доскам (4 воркера вместо 26 — флуд не страшен)
     initial_stagger = (abs(hash(board_id)) % 4) * 120 + random.randint(30, 180)
@@ -2236,22 +2235,12 @@ async def board_help_worker(board_id: str, extended_interval: bool = False):
                 if not recipients:
                     continue
                 message_text = ""
-                now_pick_ts = time.time()
                 last_choice = int(b_state.get("last_choice", 0) or 0)
-                last_18plus_ts = float(b_state.get("last_18plus_ts", 0.0) or 0.0)
-                force_18plus = (
-                    board_id in ("b", "sex")
-                    and _help_state_io_enabled()
-                    and (now_pick_ts - last_18plus_ts) >= _HELP_18PLUS_GUARANTEE_SEC
-                )
-                if force_18plus:
-                    choice = 7
-                else:
-                    choice = random.randint(1, 8)
-                    if choice == last_choice and _help_state_io_enabled():
-                        alt = random.randint(1, 8)
-                        if alt != last_choice:
-                            choice = alt
+                choice = random.randint(1, 8)
+                if choice == last_choice and _help_state_io_enabled():
+                    alt = random.randint(1, 8)
+                    if alt != last_choice:
+                        choice = alt
                 if stream == 'en':
                     if choice == 1: message_text = random.choice(main.HELP_TEXT_EN_COMMANDS)
                     elif choice == 2: message_text = main.generate_boards_list(BOARD_CONFIG, 'en')
@@ -2422,7 +2411,6 @@ async def board_help_worker(board_id: str, extended_interval: bool = False):
                 new_state[board_id] = {
                     "last_sent_ts": sent_ts,
                     "last_choice": int(choice),
-                    "last_18plus_ts": sent_ts if choice == 7 else float(prev_b.get("last_18plus_ts", 0.0) or 0.0),
                 }
                 _save_help_broadcast_state(new_state)
                 runtime_logger.info(f"✅ [{board_id}] Помощь ({stream}, topic={choice}) #{post_num} отправлена в очередь.")
