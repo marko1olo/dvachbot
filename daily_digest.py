@@ -1007,6 +1007,17 @@ def _format_digest_window_msk(stats: DailyReactionStats) -> str:
     except (OverflowError, OSError, ValueError, TypeError):
         return f"за сутки {stats.digest_date}"
 _HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
+_DIGEST_FOURTH_WALL_RE = re.compile(
+    r"(?i)(?:"
+    r"кусок\s+кода|"
+    r"сервер[аы]?\s+(?:гор[яи]т|дым[яи]т|пыла[юе]т|в\s+(?:синем\s+)?пламени)|"
+    r"в\s+синем\s+пламени|"
+    r"как\s+нейросет\w*|"
+    r"цифров\w+\s+гомункул\w*|"
+    r"я\s+просто\s+(?:бот|код|скрипт|программа|алгоритм)"
+    r")"
+)
+_LOGGED_DEAD_ARCHIVE_IDS: set[int] = set()
 
 
 def _digest_seed(digest_date: str, offset: int = 0) -> int:
@@ -1031,7 +1042,9 @@ def _sanitize_verdict(
     pool = _DIGEST_COMMENTARY_POOLS.get(nomination, DIGEST_BASED_OP_COMMENTARY_POOL)
     try:
         from common.persona_sanitizer import is_llm_refusal, sanitize_persona_output
-        if isinstance(text, str) and is_llm_refusal(text, strict_short=True):
+        if isinstance(text, str) and (
+            is_llm_refusal(text, strict_short=True) or _DIGEST_FOURTH_WALL_RE.search(text)
+        ):
             cleaned, _ = sanitize_persona_output(
                 None,
                 fallback_pool=pool,
@@ -1145,6 +1158,7 @@ async def generate_digest_commentary(
         "ЗАПРЕЩЁННЫЕ штампы: «персонаж дня», «местная сенсация», «местной сенсацией», «графоман», «настроение толпы», "
         "«балансом тянуть», «новогодняя дата отключила», «удивительно, но». "
         "Также запрещены зумерский сленг (кринж, клоун, вайб, дофамин, токсик, ред флаг), угрозы, суицид, деанон и HTML-теги. "
+        "Не ломай 4-ю стену: не называй анонов «куском кода», не упоминай ботов, нейросети или горящие серверы. "
         "Примеры нужного тона (не копируй дословно, держи планку):\n"
         '- based_op: "Хуй знает как, но ты высрал единственный внятный пост среди ночного поноса. Забирай бабки, завтра тебя всё равно обоссут."\n'
         '- clown: "Пять минусов на полторы тысячи постов — борда вообще охуела и размякла. Но даже этого хватило, чтобы ты унёс ржавый шекель."\n'
@@ -1814,7 +1828,14 @@ async def publish_daily_digest(
         if s_num and s_num.isascii() and s_num.isdecimal():
             cid = int(s)
             if cid in dead_ids:
-                logger.warning("Skipping dead archive channel %s from DEAD_ARCHIVE_CHANNEL_IDS.", cid)
+                if cid not in _LOGGED_DEAD_ARCHIVE_IDS:
+                    _LOGGED_DEAD_ARCHIVE_IDS.add(cid)
+                    logger.info(
+                        "Skipping dead archive channel %s from DEAD_ARCHIVE_CHANNEL_IDS (further skips logged at debug).",
+                        cid,
+                    )
+                else:
+                    logger.debug("Skipping dead archive channel %s from DEAD_ARCHIVE_CHANNEL_IDS.", cid)
                 return
             if not target_chat_id and cid in banned_ids:
                 return
@@ -1848,6 +1869,14 @@ async def publish_daily_digest(
         for row in archive_rows:
             if isinstance(row, dict):
                 _add_candidate(row.get("channel_id"))
+
+    if not candidates:
+        logger.error(
+            "⛔ Не удалось опубликовать суточный дайджест за %s: нет доступных каналов "
+            "(проверьте NEWS_CHANNEL_ID / BEST_CHANNEL_ID / STORAGE_CHANNELS и права бота в канале).",
+            stats.digest_date,
+        )
+        return False
 
     isolated_uids: set[int] = set()
     try:

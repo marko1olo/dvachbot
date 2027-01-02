@@ -4,9 +4,10 @@ bet_engine.py — «Анонимный тотализатор треда» (/bet
 
 Provides scam-proof, 100% anonymous pari-mutuel board markets:
 1. Auto-settled live presets (polled cleanly from DB `Posts` with zero message_router hooks):
-   - even_odd: will the timestamp second of the first board post at/after #anchor+15 be even or odd?
-   - double:   will a double (00..99) appear in the next 7 posts after #anchor?
-   - ai_roast: will an AI persona post on the board within 10 minutes (after betting closes)?
+   - even_odd:   will the timestamp second of the 15th next board post be even or odd?
+   - double:     will a double (00..99) appear in the next 7 posts?
+   - ai_roast:   will an AI persona post on the board within 10 minutes (after betting closes)?
+   - post_burst: will >=4 distinct human anons post within 10 minutes (after betting closes)?
 2. Custom community markets (`/bet Вопрос | Вариант А | Вариант Б`):
    - 300s betting window followed by 120s anonymous oracle voting (min 3 unique voters).
 """
@@ -71,6 +72,10 @@ BET_DOUBLE_MAX_SEC: float = 900.0
 BET_AI_ROAST_BET_WINDOW_SEC: float = 180.0
 BET_AI_ROAST_MAX_SEC: float = 600.0
 
+BET_POST_BURST_TARGET_AUTHORS: int = 4
+BET_POST_BURST_BET_WINDOW_SEC: float = 180.0
+BET_POST_BURST_MAX_SEC: float = 780.0
+
 BET_QUESTION_MIN_LEN: int = 6
 BET_QUESTION_MAX_LEN: int = 140
 BET_OPTION_MIN_LEN: int = 1
@@ -83,13 +88,16 @@ BET_PEAK_AUTOSEED_SLOTS_UTC: Tuple[Tuple[int, int], ...] = ((15, 0), (18, 30))
 BET_PEAK_AUTOSEED_MIN_POSTS_30M: int = 25
 BET_RECENT_RESULTS_LIMIT: int = 3
 
-_VALID_PRESETS: Tuple[str, ...] = ("even_odd", "double", "ai_roast")
+_EXCLUDED_NEWS_BOARDS: frozenset[str] = frozenset({"news", "updates", "announcements", "новости"})
+_VALID_PRESETS: Tuple[str, ...] = ("even_odd", "double", "ai_roast", "post_burst")
+_AUTOSEED_PRESETS: Tuple[str, ...] = ("double", "ai_roast", "post_burst")
 _SPACE_RE = re.compile(r"\s+")
 
 _PRESET_TITLES: Dict[str, str] = {
     "even_odd": "🎲 Чёт/Нечёт секунды",
     "double": "🎰 Дубль в 7 постах",
     "ai_roast": "🤖 Влёт ИИ за 10 мин",
+    "post_burst": f"🔥 Жар треда ({BET_POST_BURST_TARGET_AUTHORS}+ анона)",
     "custom": "📊 Пари анонов",
 }
 
@@ -285,6 +293,8 @@ def _record_recent_result(market: BetMarket, summary: Dict[str, Any]) -> None:
     has_payouts = bool(summary.get("payouts"))
     if winner_side in ("a", "b") and (pot <= 0 or has_payouts):
         outcome_short = f"🏆 {html.escape(_side_label(market, winner_side))}"
+    elif pot <= 0:
+        outcome_short = "⚪ Без ставок"
     else:
         outcome_short = "↩️ Возврат"
     q_short = html.escape(market.question[:42] + ("…" if len(market.question) > 42 else ""))
@@ -314,6 +324,10 @@ def _is_double(post_num: int) -> bool:
 
 def _side_label(market: BetMarket, side: str) -> str:
     return market.option_a if side == "a" else market.option_b
+
+
+def _is_news_board(board_id: Optional[str]) -> bool:
+    return str(board_id or "").lower().strip() in _EXCLUDED_NEWS_BOARDS
 
 
 def _is_non_private_chat(message: Any) -> bool:
@@ -380,7 +394,9 @@ def _format_hub_text(board_id: str, active: Optional[BetMarket]) -> str:
         "🌶 <b>Своё горячее пари (расчёт оракулами):</b>",
         "<code>/bet Сгорит ли тред за час? | Да | Нет</code>",
         f"<i>Ставки: {_fmt_shekels(BET_MIN_AMOUNT)}–{_fmt_shekels(BET_MAX_PER_USER)} · "
-        f"комиссия {int(BET_BURN_RATE * 100)}% в Фонд Абу · ставки в одну сторону = 100% возврат.</i>",
+        f"комиссия {int(BET_BURN_RATE * 100)}% (+остаток округления) в Фонд Абу · "
+        f"ставки в одну сторону = 100% возврат.</i>",
+        "<i>Пополнить баланс: /work · переводы: /pay</i>",
     ])
     return "\n".join(lines)
 
@@ -399,9 +415,20 @@ def _build_hub_keyboard(active: Optional[BetMarket]) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="🎰 Дубль в 7 постах", callback_data="bet:preset:double"),
             InlineKeyboardButton(text="🤖 Влёт ИИ за 10м", callback_data="bet:preset:ai_roast"),
         ])
+        rows.append([
+            InlineKeyboardButton(
+                text=f"🔥 {BET_POST_BURST_TARGET_AUTHORS}+ анона за 10м",
+                callback_data="bet:preset:post_burst",
+            ),
+        ])
     rows.append([
         InlineKeyboardButton(text="⚖️ Суд (/court)", callback_data="court:info"),
         InlineKeyboardButton(text="🎤 Баттл (/battle)", callback_data="battle:hub"),
+    ])
+    rows.append([
+        InlineKeyboardButton(text="💼 /work", callback_data="work_main_hub"),
+        InlineKeyboardButton(text="🎰 /casino", callback_data="casino_main_hub"),
+        InlineKeyboardButton(text="🏛 /auction", callback_data="auc_page:1"),
     ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -492,15 +519,14 @@ def _format_market_card(market: BetMarket) -> str:
     safe_b = html.escape(market.option_b)
     title_prefix = _PRESET_TITLES.get(market.market_type, "📊 Пари")
     if market.market_type == "even_odd":
-        title = f"{title_prefix} (пост ≥#{market.target_post_num})"
+        title = f"{title_prefix} (+{BET_EVEN_ODD_TARGET_OFFSET} постов)"
     else:
         title = title_prefix
 
     if market.phase == "betting":
         status_line = f"⏳ <b>Приём ставок:</b> {_fmt_mmss(market.bet_close_at - now)}"
         if market.market_type == "even_odd":
-            close_post = market.anchor_post_num + BET_EVEN_ODD_CLOSE_OFFSET
-            status_line += f" (или до поста <code>#{close_post}</code>)"
+            status_line += f" (или через {BET_EVEN_ODD_CLOSE_OFFSET} постов)"
         elif market.market_type == "double":
             status_line += f" (или {BET_DOUBLE_CLOSE_POSTS} поста)"
         if market.pot_a == 0 or market.pot_b == 0:
@@ -529,7 +555,8 @@ def _format_market_card(market: BetMarket) -> str:
         f"Банк: <b>{_fmt_shekels(market.total_pot)}</b>\n\n"
         f"{status_line}\n"
         f"<i>Создал: {creator_disp} · макс. {_fmt_shekels(BET_MAX_PER_USER)} на одну сторону · "
-        f"комиссия {int(BET_BURN_RATE * 100)}% в Фонд Абу · все ставки на одну сторону — полный возврат.</i>"
+        f"комиссия {int(BET_BURN_RATE * 100)}% (+остаток округления) в Фонд Абу · "
+        f"все ставки на одну сторону — полный возврат.</i>"
     )
 
 
@@ -540,6 +567,9 @@ def _format_closed_card_summary(market: BetMarket, summary: Dict[str, Any]) -> s
     payouts_count = len(summary.get("payouts", {}))
     if winner_side in ("a", "b") and (total_pot <= 0 or payouts_count > 0):
         outcome_label = f"Победа: {html.escape(_side_label(market, winner_side))}"
+    elif total_pot <= 0:
+        reason = _REFUND_REASON_LABELS.get(summary.get("refund_reason", ""), "отмена")
+        outcome_label = f"Закрыто без ставок ({html.escape(reason)})"
     elif winner_side in ("a", "b"):
         outcome_label = f"Возврат 100% (исход: {html.escape(_side_label(market, winner_side))})"
     else:
@@ -589,6 +619,8 @@ def _format_result_card(market: BetMarket, summary: Dict[str, Any]) -> str:
     if winner_side in ("a", "b"):
         win_lbl = html.escape(_side_label(market, winner_side))
         header = f"🏆 <b>ТОТАЛИЗАТОР /{safe_board}/: ПОБЕДА «{win_lbl}»!</b>"
+    elif total_pot <= 0:
+        header = f"⚪ <b>ТОТАЛИЗАТОР /{safe_board}/: закрыт без ставок</b>"
     else:
         header = f"↩️ <b>ТОТАЛИЗАТОР /{safe_board}/: возврат ставок</b>"
 
@@ -735,6 +767,30 @@ async def _get_isolated_user_ids_db(db: Any, user_ids: List[int]) -> Set[int]:
     except Exception as exc:
         logger.debug("bet: batch is_isolated lookup failed: %s", exc)
     return isolated
+
+
+async def _count_unique_human_authors_in_window(
+    db: Any,
+    board_id: str,
+    min_ts: float,
+    max_ts: float,
+) -> int:
+    """Counts distinct non-shadow human authors (excluding AI & mimicry UIDs) in (min_ts, max_ts]."""
+    async with db.execute(
+        "SELECT DISTINCT author_id FROM Posts "
+        "WHERE board_id = ? AND timestamp > ? AND timestamp <= ? "
+        "AND author_id > 0 AND IFNULL(is_shadow, 0) = 0",
+        (board_id, float(min_ts), float(max_ts)),
+    ) as cur:
+        rows = await cur.fetchall()
+    unique_humans: Set[int] = set()
+    for row in rows:
+        if not row or row[0] is None:
+            continue
+        aid = int(row[0])
+        if aid > 0 and aid not in AI_AUTHOR_IDS and not is_mimicry_uid(aid):
+            unique_humans.add(aid)
+    return len(unique_humans)
 
 
 async def _find_ai_post_in_window(
@@ -1078,7 +1134,15 @@ async def resolve_bet_market(
     if bot is not None:
         closed_text = _format_closed_card_summary(market, summary)
         await _edit_market_cards(bot, cards_snapshot, closed_text, reply_markup=None)
-        await _post_result_to_board(bot, market, summary)
+        if int(summary.get("total_pot", 0) or 0) > 0:
+            await _post_result_to_board(bot, market, summary)
+        else:
+            logger.info(
+                "bet: market %s (%s) on /%s/ closed with 0 pot — skipping board announcement.",
+                market_id,
+                market.market_type,
+                market.board_id,
+            )
 
     return summary
 
@@ -1198,6 +1262,36 @@ async def evaluate_market_step(
                     winner_side="b",
                     bots=bots,
                     resolution_note="За окно наблюдения ИИ-персоны не залетали",
+                )
+
+    elif market.market_type == "post_burst":
+        async with market.lock:
+            if market.resolved:
+                return None
+            if market.phase == "betting" and curr_ts >= market.bet_close_at:
+                market.phase = "locked"
+                phase_changed = True
+                cards_snapshot = list(market.cards)
+                card_text = _format_market_card(market)
+                kb = _build_market_keyboard(market)
+
+        if curr_ts >= market.bet_close_at:
+            author_cnt = await _count_unique_human_authors_in_window(
+                db, market.board_id, market.bet_close_at, market.expires_at,
+            )
+            if author_cnt >= BET_POST_BURST_TARGET_AUTHORS:
+                return await resolve_bet_market(
+                    market_id,
+                    winner_side="a",
+                    bots=bots,
+                    resolution_note=f"На борду залетели {author_cnt} живых анонов (нужно ≥{BET_POST_BURST_TARGET_AUTHORS})",
+                )
+            if curr_ts >= market.expires_at:
+                return await resolve_bet_market(
+                    market_id,
+                    winner_side="b",
+                    bots=bots,
+                    resolution_note=f"За 10 мин отметились только {author_cnt} живых анонов (нужно ≥{BET_POST_BURST_TARGET_AUTHORS})",
                 )
 
     else:  # custom oracle market
@@ -1375,12 +1469,12 @@ async def _register_market(
         target_post_num = 0
         if market_type == "even_odd":
             target_post_num = anchor_post_num + BET_EVEN_ODD_TARGET_OFFSET
-            question = f"Секунда отправки 1-го поста от #{target_post_num} — чётная или нечётная?"
+            question = f"Секунда отправки {BET_EVEN_ODD_TARGET_OFFSET}-го следующего поста — чётная или нечётная?"
             option_a, option_b = "Чёт", "Нечёт"
             bet_close_at = now + BET_EVEN_ODD_BET_WINDOW_SEC
             expires_at = now + BET_EVEN_ODD_MAX_SEC
         elif market_type == "double":
-            question = f"Выпадет ли дубль (00..99) в следующих {BET_DOUBLE_TARGET_POSTS} постах после #{anchor_post_num}?"
+            question = f"Выпадет ли дубль (00..99) в следующих {BET_DOUBLE_TARGET_POSTS} постах?"
             option_a, option_b = "Да", "Нет"
             bet_close_at = now + BET_DOUBLE_BET_WINDOW_SEC
             expires_at = now + BET_DOUBLE_MAX_SEC
@@ -1389,6 +1483,14 @@ async def _register_market(
             option_a, option_b = "Да", "Нет"
             bet_close_at = now + BET_AI_ROAST_BET_WINDOW_SEC
             expires_at = now + BET_AI_ROAST_MAX_SEC
+        elif market_type == "post_burst":
+            question = (
+                f"Зайдут ли минимум {BET_POST_BURST_TARGET_AUTHORS} живых анонов "
+                f"на /{board_id}/ за 10 мин после закрытия ставок?"
+            )
+            option_a, option_b = "Да", "Нет"
+            bet_close_at = now + BET_POST_BURST_BET_WINDOW_SEC
+            expires_at = now + BET_POST_BURST_MAX_SEC
         else:
             assert custom_spec is not None
             question, option_a, option_b = custom_spec
@@ -1517,7 +1619,7 @@ async def maybe_autoseed_peak_bet_market(
 ) -> Optional[BetMarket]:
     """Seeds one rotating auto-settled market on /b/ when traffic is hot and lobby is empty."""
     global _autoseed_rotation_idx
-    if str(board_id or "").lower().strip() in ("news", "updates", "announcements", "новости"):
+    if _is_news_board(board_id):
         return None
     db = await get_pool()
     if slot_key:
@@ -1545,11 +1647,12 @@ async def maybe_autoseed_peak_bet_market(
 
     if slot_key:
         preset_idx = _derive_slot_rotation_idx(slot_key)
+        preset = _AUTOSEED_PRESETS[preset_idx % len(_AUTOSEED_PRESETS)]
     else:
         preset_idx = await _load_persisted_rotation_idx(db)
         _autoseed_rotation_idx = (preset_idx + 1) % len(_VALID_PRESETS)
         await _save_persisted_rotation_idx(db, _autoseed_rotation_idx)
-    preset = _VALID_PRESETS[preset_idx]
+        preset = _VALID_PRESETS[preset_idx]
     market, err = await _register_market(
         board_id=board_id,
         market_type=preset,
@@ -1622,6 +1725,9 @@ def _start_market_background_tasks(bot: Any, market: BetMarket) -> None:
 async def cmd_bet(message: types.Message, board_id: Optional[str] = None, stream: str = "ru") -> None:
     """Opens the interactive /bet hub or creates a custom/preset anonymous market."""
     b_id = board_id or "b"
+    if _is_news_board(b_id):
+        await message.reply("📰 В новостном разделе тотализатор отключён.")
+        return
     caller = message.from_user
     if not caller:
         return
@@ -1787,6 +1893,9 @@ async def cb_bet_preset(callback: types.CallbackQuery, board_id: Optional[str] =
         return
 
     b_id = board_id or "b"
+    if _is_news_board(b_id):
+        await safe_callback_answer(callback, "📰 В новостном разделе тотализатор отключён.", show_alert=True)
+        return
     uid = callback.from_user.id
     db = await get_pool()
     if await _is_user_isolated_db(db, uid):
