@@ -56,7 +56,7 @@ AUTO_AUCTION_DURATION_SEC = 10800.0  # 3 часа (flash-аукцион, anti-sn
 AUTO_AUCTION_LOTS = [
     ("cyberchad_hit", "Анонимный разъёб от Киберчеда", "Ваучер на /chad_hit (или /разъеби) реплаем на любой пост: Киберчед врывается с голосовым разносом, а заказчика хуй кто спалит", 2_000.0, 250.0),
     ("extinguisher_pack", "Пакет Огнетушителей ОБЭП", "Аварийный набор огнетушителей ОБЭП в инвентарь — гаси дебаффы и отбивайся от рейдов с запасом", 3_000.0, 300.0),
-    ("lootbox_bundle", "Контрабандный мешок Абу (3× Сейф + 5× Пакет)", "Три Золотых Сейфа и пять Мусорных Пакетов прямо в инвентарь — крути гачу, пока пальцы не сотрёшь, без лишней клоунады", 3_500.0, 350.0),
+    ("lootbox_bundle", "Контрабандный мешок Абу (3× Сейф + 5× Пакет)", "Три Золотых Сейфа и пять Мусорных Пакетов прямо в инвентарь — крути гачу, пока пальцы не сотрёшь, без лишней клоунады", 1_800.0, 200.0),
     ("diplomatic_passport", "Дипломатический паспорт на 72ч", "Трое суток полного иммунитета от /shoot, /partyvan и /raid_oligarch — сиди и ржи, пока ОБЭП сосёт лапу", 5_000.0, 500.0),
 ]
 
@@ -144,7 +144,7 @@ async def run_daily_economy_housekeeping(db, bots: Optional[dict] = None) -> dic
     """
     Once-per-day economy maintenance:
     1. Expires stale P2P market listings via market_engine.expire_stale_market_listings().
-    2. If zero active auctions exist, seeds 1 rotating flash lot (2k-5k ₪, 3h) and announces it.
+    2. If zero active auctions exist, seeds 1 rotating flash lot (1.8k-5k ₪, 3h) and announces it.
     """
     result = {
         "expired_market": None,

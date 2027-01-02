@@ -1871,8 +1871,15 @@ async def message_worker(worker_name: str, board_id: str, bot_instance: Bot):
                 await asyncio.sleep(5)
                 try:
                     await queue.put(msg_data)
-                except Exception:
-                    pass
+                except Exception as put_err:
+                    runtime_logger.critical(
+                        f"{worker_name} | 🚨 Не удалось вернуть пост #{msg_data.get('post_num')} в очередь после closed database: {put_err}",
+                        exc_info=True,
+                    )
+                    try:
+                        await _persist_durable_delivery_item(board_id, msg_data, "requeue_failed")
+                    except Exception as persist_err:
+                        runtime_logger.critical(f"{worker_name} | 🚨 Потеря durable item #{msg_data.get('post_num')}: {persist_err}", exc_info=True)
                 continue
             runtime_logger.error(f"{worker_name} | ⛔ Ошибка обработки элемента: {str(e)[:200]}", exc_info=True)
 
@@ -2327,8 +2334,8 @@ async def complete_media_group_after_delay(media_group_key: str, bot_instance: B
                         resolved_caption = sanitize_fn(cleaned_cap) if sanitize_fn else html.escape(cleaned_cap)
                 if resolved_caption and (is_fwd or contains_board_post_header(resolved_caption)):
                     resolved_caption = format_forwarded_quote(resolved_caption, is_forward=is_fwd)
-            except Exception:
-                pass
+            except Exception as cap_err:
+                runtime_logger.warning(f"[MEDIAGRP] Late caption resolution failed for {media_group_key}: {cap_err}", exc_info=True)
             group['caption'] = resolved_caption
         else:
             group['caption'] = ""
@@ -2407,6 +2414,14 @@ async def complete_media_group_after_delay(media_group_key: str, bot_instance: B
         pass
     except Exception as e:
         runtime_logger.error(f"❌ [MEDIAGRP] Ошибка в complete_media_group_after_delay для {media_group_key}: {e}", exc_info=True)
+        try:
+            _mg_uid = int((group or {}).get('author_id') or 0)
+            _mg_bid = str((group or {}).get('board_id') or '')
+            if _mg_uid > 0:
+                from common.user_action_log import log_user_action_bg
+                log_user_action_bg(_mg_uid, "post_fail", board_id=_mg_bid, status="failed", target_ref=f"mg:{media_group_key}", detail=f"media_group_error: {type(e).__name__}: {e}")
+        except Exception:
+            pass
         current_media_groups.pop(media_group_key, None)
     finally:
         _release_media_group_timer(media_group_key)
@@ -2521,8 +2536,8 @@ async def process_complete_media_group(media_group_key: str, group: dict, bot_in
                                 details=original_caption[:250],
                                 extra_info=exp_str,
                             ))
-                        except Exception:
-                            pass
+                        except Exception as alert_err:
+                            runtime_logger.warning(f"[MEDIAGRP] send_auto_snitch_alert failed for user={user_id} board={board_id}: {alert_err}", exc_info=True)
             except Exception as mg_spam_err:
                 runtime_logger.debug(f"[MEDIAGRP] evaluate_message_for_autoshadowmute error: {mg_spam_err}")
         if not is_shadow_muted and is_spam_filtered(original_caption, board_id, user_id):

@@ -736,7 +736,11 @@ async def run_auto_ny_gift_wave(db: Any, bots: Any = None, now_ts: Optional[floa
 async def _fetch_heli_candidate_pool(db: Any, now_ts: float) -> Tuple[List[int], set[int]]:
     """Active non-banned users from last 7d posts (fallback: all active non-banned Users)."""
     users_cols = await _get_users_columns(db)
-    status_clause = "AND user_id NOT IN (SELECT user_id FROM Users WHERE status = 'banned')" if "status" in users_cols else ""
+    banned_posts_clause = (
+        "AND author_id NOT IN (SELECT user_id FROM Users WHERE status = 'banned')"
+        if "status" in users_cols
+        else ""
+    )
     since_7d = now_ts - 7 * 86400.0
     pool: List[int] = []
     try:
@@ -745,7 +749,7 @@ async def _fetch_heli_candidate_pool(db: Any, now_ts: float) -> Tuple[List[int],
         shadow_cond = "AND IFNULL(is_shadow, 0) = 0" if "is_shadow" in post_cols else ""
         async with db.execute(
             f"SELECT DISTINCT author_id FROM Posts WHERE timestamp >= ? AND author_id > 0 {shadow_cond} "
-            f"{status_clause.replace('user_id', 'author_id')}",
+            f"{banned_posts_clause}",
             (since_7d,),
         ) as cur:
             pool = [int(r[0]) for r in await cur.fetchall() if r[0]]

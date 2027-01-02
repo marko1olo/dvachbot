@@ -6,6 +6,7 @@ import os
 import logging
 import contextvars
 import time
+from typing import Optional
 from common.config import DB_NAME
 
 logger = logging.getLogger("db_pool")
@@ -147,11 +148,13 @@ class LazyLock:
         self._lock = None
         self._loop = None
         self._owner = None
+        self._owner_label = None
         self._depth = 0
         self._acquired_at = 0.0
         self._watchdog_timeout = self.WATCHDOG_TIMEOUT_SEC
         self._high_waiters = []  # list of (asyncio.Future, asyncio.Task)
         self._low_waiters = []   # list of (asyncio.Future, asyncio.Task)
+        self._waiter_labels = {}  # asyncio.Future -> optional owner_label
 
     def _ensure_loop(self):
         try:
@@ -162,10 +165,12 @@ class LazyLock:
             self._lock = asyncio.Lock()
             self._loop = loop
             self._owner = None
+            self._owner_label = None
             self._depth = 0
             self._acquired_at = 0.0
             self._high_waiters.clear()
             self._low_waiters.clear()
+            self._waiter_labels.clear()
         return loop
 
     def _get_lock(self):
@@ -212,6 +217,8 @@ class LazyLock:
         if is_dead or is_hung:
             duration = f"{now - self._acquired_at:.1f}s" if self._acquired_at > 0 else "unknown"
             owner_desc = f"{self._owner}" if self._owner else "None"
+            if self._owner_label:
+                owner_desc = f"{owner_desc} label={self._owner_label!r}"
             stack_info = ""
             if self._owner and hasattr(self._owner, "get_stack"):
                 try:
@@ -229,6 +236,7 @@ class LazyLock:
             )
             self._depth = 0
             self._owner = None
+            self._owner_label = None
             self._acquired_at = 0.0
             if self._lock and self._lock.locked():
                 try:
@@ -240,22 +248,26 @@ class LazyLock:
     def _wake_next(self):
         while self._high_waiters:
             fut, task = self._high_waiters.pop(0)
+            label = self._waiter_labels.pop(fut, None)
             if not fut.done():
                 self._owner = task
+                self._owner_label = label
                 self._depth = 1
                 self._acquired_at = time.monotonic()
                 fut.set_result(True)
                 return
         while self._low_waiters:
             fut, task = self._low_waiters.pop(0)
+            label = self._waiter_labels.pop(fut, None)
             if not fut.done():
                 self._owner = task
+                self._owner_label = label
                 self._depth = 1
                 self._acquired_at = time.monotonic()
                 fut.set_result(True)
                 return
 
-    async def acquire(self, timeout: float = None, priority: bool = False) -> bool:
+    async def acquire(self, timeout: float = None, priority: bool = False, owner_label: Optional[str] = None) -> bool:
         loop = self._ensure_loop()
         try:
             current = asyncio.current_task()
@@ -265,6 +277,8 @@ class LazyLock:
         # Реентерабельный повторный захват из той же таски
         if current is not None and self._owner is current:
             self._depth += 1
+            if self._owner_label is None and owner_label:
+                self._owner_label = owner_label
             return True
 
         self._check_watchdog()
@@ -274,12 +288,15 @@ class LazyLock:
                 self._wake_next()
             else:
                 self._owner = current
+                self._owner_label = owner_label
                 self._depth = 1
                 self._acquired_at = time.monotonic()
                 return True
 
         fut = loop.create_future()
         waiter_entry = (fut, current)
+        if owner_label:
+            self._waiter_labels[fut] = owner_label
         if priority:
             self._high_waiters.append(waiter_entry)
         else:
@@ -307,8 +324,10 @@ class LazyLock:
                 self._high_waiters.remove(waiter_entry)
             if waiter_entry in self._low_waiters:
                 self._low_waiters.remove(waiter_entry)
+            self._waiter_labels.pop(fut, None)
             if fut.done() and not fut.cancelled() and fut.exception() is None:
                 self._owner = current
+                self._owner_label = owner_label
                 self._depth = 1
                 self._acquired_at = time.monotonic()
                 self.release()
@@ -326,6 +345,7 @@ class LazyLock:
             if self._depth <= 0:
                 self._depth = 0
                 self._owner = None
+                self._owner_label = None
                 self._acquired_at = 0.0
                 if self._lock and self._lock.locked():
                     try:
@@ -336,6 +356,7 @@ class LazyLock:
         elif self._owner is None or getattr(self._owner, "done", lambda: False)():
             self._depth = 0
             self._owner = None
+            self._owner_label = None
             self._acquired_at = 0.0
             if self._lock and self._lock.locked():
                 try:
@@ -344,9 +365,9 @@ class LazyLock:
                     pass
             self._wake_next()
 
-    def prioritized(self):
+    def prioritized(self, owner_label: Optional[str] = None):
         """Контекстный менеджер для приоритетного захвата замка."""
-        return _PrioritizedLockContext(self)
+        return _PrioritizedLockContext(self, owner_label=owner_label)
 
     async def __aenter__(self):
         await self.acquire()
@@ -358,11 +379,12 @@ class LazyLock:
 
 
 class _PrioritizedLockContext:
-    def __init__(self, lock: LazyLock):
+    def __init__(self, lock: LazyLock, owner_label: Optional[str] = None):
         self._lock = lock
+        self._owner_label = owner_label
 
     async def __aenter__(self):
-        await self._lock.acquire(priority=True)
+        await self._lock.acquire(priority=True, owner_label=self._owner_label)
         return self._lock
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):

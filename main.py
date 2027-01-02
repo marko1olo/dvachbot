@@ -249,6 +249,18 @@ def _log_dm_command_telemetry(event: Any, board_id: str | None, user_id: int) ->
         return
     chat_type = getattr(getattr(event, "chat", None), "type", "unknown") or "unknown"
     try:
+        from common.user_action_log import log_user_action_bg
+        log_user_action_bg(
+            user_id,
+            "cmd",
+            board_id=board_id or "",
+            status="ok",
+            target_ref=f"cmd:/{token}",
+            meta={"chat_type": str(chat_type)},
+        )
+    except Exception:
+        pass
+    try:
         import common.database as _db_mod
         telem_fn = getattr(_db_mod, "add_command_telemetry", None)
         if callable(telem_fn):
@@ -668,6 +680,17 @@ class CallbackAnswerGuardMiddleware(BaseMiddleware):
                 last_time = _CALLBACK_DEBOUNCE_TRACKER.get(key, 0.0)
                 if (now - last_time) < _CALLBACK_DEBOUNCE_THRESHOLD:
                     # Rapid double-click detected: immediately answer to stop client spinner
+                    try:
+                        from common.user_action_log import log_user_action_bg
+                        log_user_action_bg(
+                            user_id,
+                            "callback",
+                            board_id=str(data.get("board_id") or ""),
+                            status="cooldown",
+                            target_ref=f"cb:{cb_data[:64]}",
+                        )
+                    except Exception:
+                        pass
                     await safe_callback_answer(event, "⏳ Запрос обрабатывается...", show_alert=False)
                     return None
                 _CALLBACK_DEBOUNCE_TRACKER[key] = now
@@ -711,6 +734,19 @@ class BoardMiddleware(BaseMiddleware):
                 if b_data:
                     is_user_admin = is_admin(uid, board_id)
                     if uid in b_data['users']['banned'] and not is_user_admin:
+                        try:
+                            from common.user_action_log import log_user_action_bg
+                            ev_kind = "callback" if isinstance(event, types.CallbackQuery) else "msg"
+                            log_user_action_bg(
+                                uid,
+                                "ban_block",
+                                board_id=board_id,
+                                status="blocked",
+                                target_ref=ev_kind,
+                                detail="Hard-banned user dropped by BoardMiddleware",
+                            )
+                        except Exception:
+                            pass
                         try:
                             if isinstance(event, types.Message):
                                 await event.delete()
@@ -2173,6 +2209,34 @@ async def _handle_telegram_forbidden_error(update) -> None:
             await deactivate_users_from_board_batch([user_id], board_id)
             print(f"🚫 [{board_id}] Юзер {user_id} блокнул бота. Пользователь деактивирован (профиль и баланс сохранены, RAM почистится автоматически).")
 
+def _extract_update_user_and_board(update) -> tuple[int, str, str]:
+    """Safely extracts (user_id, board_id, target_ref) from an aiogram Update (never bot's own ID)."""
+    uid = 0
+    board_id = ""
+    target_ref = ""
+    if update is None:
+        return uid, board_id, target_ref
+    cbq = getattr(update, "callback_query", None)
+    msg = getattr(update, "message", None)
+    if cbq is not None and getattr(cbq, "from_user", None) is not None:
+        uid = int(getattr(cbq.from_user, "id", 0) or 0)
+        cb_data = str(getattr(cbq, "data", "") or "")
+        target_ref = f"cb:{cb_data[:64]}" if cb_data else "cb"
+    elif msg is not None and getattr(msg, "from_user", None) is not None:
+        uid = int(getattr(msg.from_user, "id", 0) or 0)
+        raw_t = (getattr(msg, "text", None) or getattr(msg, "caption", None) or "").strip()
+        if raw_t.startswith("/"):
+            target_ref = f"cmd:{raw_t.split()[0].split('@')[0][:48]}"
+        else:
+            ctype = str(getattr(msg, "content_type", "") or "msg")
+            target_ref = f"msg:{ctype[:32]}"
+    try:
+        board_id = str(get_board_id(cbq or msg) or "")
+    except Exception:
+        board_id = ""
+    return uid, board_id, target_ref
+
+
 async def _handle_telegram_bad_request(exception: Exception, update) -> None:
     err_msg = str(exception).lower()
 
@@ -2189,7 +2253,14 @@ async def _handle_telegram_bad_request(exception: Exception, update) -> None:
     ):
         return
 
-    print(f"⚠️ TelegramBadRequest: {exception}")
+    logger.warning("⚠️ TelegramBadRequest: %s", exception)
+    uid, b_id, tref = _extract_update_user_and_board(update)
+    if uid > 0:
+        try:
+            from common.user_action_log import log_user_action_bg
+            log_user_action_bg(uid, "error", board_id=b_id, status="failed", target_ref=tref, detail=f"TelegramBadRequest: {exception}")
+        except Exception:
+            pass
 
     # Try to notify the user with a safe plain-text fallback
     chat_obj = None
@@ -2209,20 +2280,25 @@ async def _handle_telegram_bad_request(exception: Exception, update) -> None:
             else:
                 await chat_obj.answer("⚠️ Телега отклонила запрос. Пробуй снова.", parse_mode=None)
         except Exception as e:
-            logger.error("Failed to delete message: %s", e, exc_info=True)
-            pass
+            logger.error("Failed to send BadRequest fallback: %s", e, exc_info=True)
 
-    # Always clear locks if a command aborted due to BadRequest
-    user_id = chat_obj.from_user.id if chat_obj else None
-    if user_id:
-        user_spam_locks.pop(user_id, None)
-        generate_locks.pop(user_id, None)
+    # Always clear locks for the real initiating user (never the bot's own ID on callbacks)
+    if uid > 0:
+        user_spam_locks.pop(uid, None)
+        generate_locks.pop(uid, None)
 
 async def _handle_unhandled_exception(exception: Exception, update) -> None:
     import traceback
-    print("⛔⛔⛔ НЕПРЕДВИДЕННАЯ КРИТИЧЕСКАЯ ОШИБКА ⛔⛔⛔")
+    logger.error("⛔ НЕПРЕДВИДЕННАЯ КРИТИЧЕСКАЯ ОШИБКА: %s: %s", type(exception).__name__, exception, exc_info=True)
     print(f"Exception: {type(exception).__name__}: {exception}")
     traceback.print_exc()
+    uid, b_id, tref = _extract_update_user_and_board(update)
+    if uid > 0:
+        try:
+            from common.user_action_log import log_user_action_bg
+            log_user_action_bg(uid, "error", board_id=b_id, status="failed", target_ref=tref, detail=f"{type(exception).__name__}: {exception}")
+        except Exception:
+            pass
     if update:
         try:
             update_json = update.model_dump_json(exclude_none=True, indent=2)
@@ -2249,16 +2325,13 @@ async def _handle_unhandled_exception(exception: Exception, update) -> None:
                     await chat_obj.answer(random.choice(err_phrases), parse_mode=None)
                 else:
                     await chat_obj.answer("⚠️ Произошла ошибка при выполнении команды.\nРазработчик уже уведомлен.", parse_mode=None)
-            except Exception:
-                pass
+            except Exception as notify_err:
+                logger.warning("[error_handler] Failed to send error fallback to user: %s", notify_err)
 
-        # Always clear locks if a command crashed!
-        user_id = chat_obj.from_user.id if chat_obj else None
-        if not user_id and hasattr(update, "callback_query") and update.callback_query:
-            user_id = update.callback_query.from_user.id
-        if user_id:
-            user_spam_locks.pop(user_id, None)
-            generate_locks.pop(user_id, None)
+        # Always clear locks for the real initiating user!
+        if uid > 0:
+            user_spam_locks.pop(uid, None)
+            generate_locks.pop(uid, None)
 
 @dp.errors()
 async def global_error_handler(event: types.ErrorEvent) -> bool:
@@ -2278,7 +2351,14 @@ async def global_error_handler(event: types.ErrorEvent) -> bool:
         return True
 
     if isinstance(exception, (TelegramNetworkError, aiohttp.ClientConnectorError, asyncio.TimeoutError, TelegramRetryAfter)):
-        print(f"🌐 Перехвачена штатная сетевая ошибка/флуд-контроль: {type(exception).__name__}: {exception}. Выполнение не блокируется.")
+        logger.warning("🌐 Перехвачена штатная сетевая ошибка/флуд-контроль: %s: %s", type(exception).__name__, exception)
+        uid, b_id, tref = _extract_update_user_and_board(update)
+        if uid > 0:
+            try:
+                from common.user_action_log import log_user_action_bg
+                log_user_action_bg(uid, "error", board_id=b_id, status="failed", target_ref=tref, detail=f"{type(exception).__name__}: {exception}")
+            except Exception:
+                pass
         return True
 
     if isinstance(exception, TelegramForbiddenError):
@@ -5726,6 +5806,7 @@ def _resolve_lootbox_sellable_item_id(
     if not m:
         return None
     reward_title = re.sub(r"<[^>]+>", "", m.group(1)).strip().lower()
+    reward_title = re.sub(r"\s*[\(\[][^)\]]*[\)\]]\s*", " ", reward_title)
     norm_title = re.sub(r"[^\wа-яё]+", " ", reward_title, flags=re.IGNORECASE).strip()
     if not norm_title:
         return None
@@ -5735,19 +5816,22 @@ def _resolve_lootbox_sellable_item_id(
         sellable = get_user_sellable_items_list(active_items)
     except Exception:
         return None
+    if "мут ган" in norm_title and any(s_id == "mute" for s_id, _, _ in sellable):
+        return "mute"
     candidates: list[tuple[int, str]] = []
     for s_id, s_type, s_name in sellable:
         if s_type == "lootbox":
             continue
         if s_type == "clothing" and is_wardrobe_item_broken(active_items, s_id):
             continue
-        norm_name = re.sub(r"[^\wа-яё]+", " ", s_name.lower(), flags=re.IGNORECASE).strip()
+        base_name = re.sub(r"\s*\([^)]*\)\s*", " ", s_name.lower())
+        norm_name = re.sub(r"[^\wа-яё]+", " ", base_name, flags=re.IGNORECASE).strip()
         if not norm_name:
             continue
         if norm_name == norm_title:
             return s_id
-        if len(norm_name) >= 4 and norm_name in norm_title:
-            candidates.append((len(norm_name), s_id))
+        if (len(norm_name) >= 4 and norm_name in norm_title) or (len(norm_title) >= 5 and norm_title in norm_name):
+            candidates.append((min(len(norm_name), len(norm_title)), s_id))
     if candidates:
         candidates.sort(reverse=True)
         return candidates[0][1]
@@ -13288,17 +13372,12 @@ DAILY_STREAK_REWARDS = {
     7: {"cash": 2000, "item": "lootbox", "desc": "+2 000 ₪ и Мусорный Лутбокс 📦 (ДЖЕКПОТ СТРИКА!)"},
 }
 
-@dp.message(Command("daily", "bonus", "ежедневно", "бонус", ignore_case=True, ignore_mention=True))
-async def cmd_daily(message: types.Message, board_id: str | None, stream: str = 'ru'):
-    if not board_id: return
-    user_id = message.from_user.id
-    import time, json
-
-    db = await get_pool()
-    now = int(time.time())
+async def _execute_daily_claim(db, user_id: int, board_id: str, now: int | None = None) -> dict:
+    """Shared atomic daily streak claim across /daily command and bonus_daily/economy_daily callbacks."""
+    import json, time
+    now_ts = int(now if now is not None else time.time())
     cd = 86400  # 24 hours
 
-    cooldown_msg = None
     async with db_lock:
         ai = await _get_user_active_items(db, user_id, board_id)
         last = int(ai.get("daily_last_claim", 0) or 0)
@@ -13320,78 +13399,100 @@ async def cmd_daily(message: types.Message, board_id: str | None, stream: str = 
                             prev_streak = max(prev_streak, int(parsed_d.get("daily_streak", 0) or 0))
         except Exception:
             pass
-        since = now - last
+        since = now_ts - last
 
         if since < cd:
-            hours_left = (cd - since) // 3600
-            mins_left = ((cd - since) % 3600) // 60
-            streak = max(1, prev_streak)
-            progress_bar = "".join(["🟩" if i <= streak else "⬜" for i in range(1, 8)])
-            cooldown_msg = (
-                f"⏳ <b>Ежедневный бонус уже получен!</b>\n\n"
-                f"🔥 Твоя серия: <b>{streak}/7 дней</b>\n"
-                f"Прогресс: <code>[{progress_bar}]</code>\n\n"
-                f"Следующий бонус доступен через: <b>{hours_left}ч {mins_left}мин</b>"
-            )
+            return {
+                "ok": False,
+                "streak": max(1, prev_streak),
+                "hours_left": (cd - since) // 3600,
+                "mins_left": ((cd - since) % 3600) // 60,
+            }
+
+        if since < cd * 2 and prev_streak > 0:
+            streak = (prev_streak % 7) + 1
         else:
-            # Серия наград
-            if since < cd * 2 and prev_streak > 0:
-                streak = (prev_streak % 7) + 1
-            else:
-                streak = 1  # Сброс серии при пропуске
+            streak = 1
 
-            reward_info = DAILY_STREAK_REWARDS.get(streak, {"cash": 100, "item": None, "desc": "+100 ₪"})
-            cash_bonus = reward_info["cash"]
-            item_drop = reward_info["item"]
-            item_note = ""
-            ny_sync_pills = False
+        reward_info = DAILY_STREAK_REWARDS.get(streak, {"cash": 100, "item": None, "desc": "+100 ₪"})
+        cash_bonus = int(reward_info["cash"])
+        item_drop = reward_info["item"]
+        item_note = ""
+        sync_keys = ["daily_last_claim", "daily_streak"]
 
-            from common.season_config import is_ny_event_active
-            if is_ny_event_active(now):
-                cash_bonus *= 2
-                item_note += "\n🎄 <b>Новогодний ивент:</b> дневная награда удвоена (<b>x2</b>)!"
-            _msk_daily_dt = datetime.fromtimestamp(now, tz=timezone(timedelta(hours=3)))
-            if _msk_daily_dt.strftime("%Y-%m-%d") == "2027-01-01":
-                cash_bonus += 1000
-                ai["pills_count"] = int(ai.get("pills_count", 0) or 0) + 1
-                ai["pills_gun"] = True
-                ny_sync_pills = True
-                item_note += "\n🥂 <b>1 января (на рассол):</b> <code>+1 000 ₪</code> и <code>+1 💊 Аминазин</code>!"
+        from common.season_config import is_ny_event_active
+        if is_ny_event_active(now_ts):
+            cash_bonus *= 2
+            item_note += "\n🎄 <b>Новогодний ивент:</b> дневная награда удвоена (<b>x2</b>)!"
+        _msk_daily_dt = datetime.fromtimestamp(now_ts, tz=timezone(timedelta(hours=3)))
+        if _msk_daily_dt.strftime("%Y-%m-%d") == "2027-01-01":
+            cash_bonus += 1000
+            ai["pills_count"] = int(ai.get("pills_count", 0) or 0) + 1
+            ai["pills_gun"] = True
+            sync_keys.extend(["pills_count", "pills_gun"])
+            item_note += "\n🥂 <b>1 января (на рассол):</b> <code>+1 000 ₪</code> и <code>+1 💊 Аминазин</code>!"
 
-            if item_drop == "mute":
-                ai["mute_gun"] = True
-                item_note += "\n🔇 <b>Бонус стрика:</b> Получен заряженный Мут-Ган (/shoot)!"
-            elif item_drop == "lootbox":
-                try:
-                    import lootbox_engine
-                    tier, title, desc, payload, base_cash = lootbox_engine.roll_trash_lootbox()
-                    ai, loot_cash, recycle_note = lootbox_engine.apply_lootbox_reward(ai, payload, base_cash, case_type="trash")
-                    cash_bonus += loot_cash
-                    rec_str = f" ({recycle_note})" if recycle_note else ""
-                    item_note += f"\n📦 <b>ДЖЕКПОТ 7 ДНЯ:</b> Распакован лутбокс: <b>{title}</b>{rec_str}!"
-                except Exception:
-                    pass
+        if item_drop == "mute":
+            ai["mute_gun"] = True
+            sync_keys.append("mute_gun")
+            item_note += "\n🔇 <b>Бонус стрика:</b> Получен заряженный Мут-Ган (/shoot)!"
+        elif item_drop == "lootbox":
+            try:
+                import lootbox_engine
+                tier, title, desc, payload, base_cash = lootbox_engine.roll_trash_lootbox()
+                ai, loot_cash, recycle_note = lootbox_engine.apply_lootbox_reward(ai, payload, base_cash, case_type="trash")
+                cash_bonus += int(loot_cash)
+                rec_str = f" ({recycle_note})" if recycle_note else ""
+                item_note += f"\n📦 <b>ДЖЕКПОТ 7 ДНЯ:</b> Распакован лутбокс: <b>{title}</b>{rec_str}!"
+            except Exception:
+                pass
 
-            ai["daily_streak"] = streak
-            ai["daily_last_claim"] = now
+        ai["daily_streak"] = streak
+        ai["daily_last_claim"] = now_ts
 
-            async with db_transaction(db):
-                await add_user_global_balance(db, user_id, board_id, cash_bonus)
-                await record_user_transaction(db, user_id, cash_bonus, "daily", f"Ежедневный бонус (день {streak}/7)")
-                await db.execute(
-                    "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-                    (json.dumps(ai), user_id, board_id)
-                )
-                sync_keys = ["daily_last_claim", "daily_streak"]
-                if ny_sync_pills:
-                    sync_keys.extend(["pills_count", "pills_gun"])
-                await sync_cross_board_combat_state(db, user_id, board_id, ai, keys=tuple(sync_keys))
+        async with db_transaction(db):
+            await add_user_global_balance(db, user_id, board_id, cash_bonus)
+            await record_user_transaction(db, user_id, cash_bonus, "daily", f"Ежедневный бонус (день {streak}/7)")
+            await db.execute(
+                "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                (json.dumps(ai), user_id, board_id)
+            )
+            await sync_cross_board_combat_state(db, user_id, board_id, ai, keys=tuple(sync_keys))
 
-            new_balance = await get_user_global_balance(db, user_id)
+        new_balance = await get_user_global_balance(db, user_id)
 
-    if cooldown_msg:
+    return {
+        "ok": True,
+        "streak": streak,
+        "cash_bonus": cash_bonus,
+        "item_note": item_note,
+        "new_balance": new_balance,
+    }
+
+
+@dp.message(Command("daily", "bonus", "ежедневно", "бонус", ignore_case=True, ignore_mention=True))
+async def cmd_daily(message: types.Message, board_id: str | None, stream: str = 'ru'):
+    if not board_id: return
+    user_id = message.from_user.id
+    db = await get_pool()
+    res = await _execute_daily_claim(db, user_id, board_id)
+
+    if not res["ok"]:
+        streak = res["streak"]
+        progress_bar = "".join(["🟩" if i <= streak else "⬜" for i in range(1, 8)])
+        cooldown_msg = (
+            f"⏳ <b>Ежедневный бонус уже получен!</b>\n\n"
+            f"🔥 Твоя серия: <b>{streak}/7 дней</b>\n"
+            f"Прогресс: <code>[{progress_bar}]</code>\n\n"
+            f"Следующий бонус доступен через: <b>{res['hours_left']}ч {res['mins_left']}мин</b>"
+        )
         await message.answer(cooldown_msg, parse_mode="HTML")
         return
+
+    streak = res["streak"]
+    cash_bonus = res["cash_bonus"]
+    item_note = res["item_note"]
+    new_balance = res["new_balance"]
 
     progress_bar = "".join(["🟩" if i <= streak else "⬜" for i in range(1, 8)])
     next_day = (streak % 7) + 1
@@ -16127,34 +16228,22 @@ async def cb_casino_main_hub(callback: types.CallbackQuery, board_id: str | None
 async def cb_economy_daily(callback: types.CallbackQuery, board_id: str | None):
     board_id = board_id or "b"
     user_id = callback.from_user.id
-    import time, json
     db = await get_pool()
-    ai = await _get_user_active_items(db, user_id, board_id)
-
-    now = int(time.time())
-    last = ai.get("daily_last_claim", 0)
-    cd = 86400
-    since = now - last
-    if since < cd:
-        hours_left = (cd - since) // 3600
-        mins_left = ((cd - since) % 3600) // 60
-        await callback.answer(f"⏳ Бонус уже взят! След. через: {hours_left}ч {mins_left}м", show_alert=True)
-        return
-
-    streak = ai.get("daily_streak", 0)
-    streak = (streak + 1) if since < cd * 2 else 1
-    ai["daily_streak"] = streak
-    ai["daily_last_claim"] = now
-    bonus = 75
-    streak_bonus = min(streak - 1, 7) * 10
-    total_bonus = bonus + streak_bonus
-    new_balance = await add_user_global_balance(db, user_id, board_id, total_bonus)
-    async with db_transaction(db):
-        await db.execute(
-            "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-            (json.dumps(ai), user_id, board_id)
+    res = await _execute_daily_claim(db, user_id, board_id)
+    if not res["ok"]:
+        await callback.answer(
+            f"⏳ Бонус уже взят! След. через: {res['hours_left']}ч {res['mins_left']}м",
+            show_alert=True,
         )
-    await callback.answer(f"✅ Получено +{total_bonus} ₪! Баланс: {int(new_balance)} ₪", show_alert=True)
+        return
+    plain_note = re.sub(r"<[^>]+>", "", res["item_note"]).strip()
+    if len(plain_note) > 100:
+        plain_note = plain_note[:97].rstrip() + "..."
+    extra = f"\n{plain_note}" if plain_note else ""
+    await callback.answer(
+        f"✅ День {res['streak']}/7: +{res['cash_bonus']} ₪! Баланс: {int(res['new_balance']):,} ₪{extra}",
+        show_alert=True,
+    )
 
 @dp.callback_query(F.data == "economy_work")
 async def cb_economy_work(callback: types.CallbackQuery, board_id: str | None):
@@ -34015,12 +34104,20 @@ async def cmd_roll(message: types.Message, board_id: str | None, stream: str = '
 @dp.message(F.audio, ~F.media_group_id)
 async def handle_audio(message: Message, board_id: str | None, stream: str = 'ru'):
     user_id = message.from_user.id
-    if not board_id: return
+    if not board_id:
+        return
+    logger.info("📩 [MSG RECEIVED] user=%s chat=%s board=%s type=audio", user_id, getattr(getattr(message, "chat", None), "id", 0), board_id)
+    try:
+        from common.user_action_log import log_user_action_bg
+        log_user_action_bg(user_id, "media_upload", board_id=board_id, status="ok", target_ref="audio")
+    except Exception:
+        pass
     b_data = board_data[board_id]
     if not is_admin(user_id, board_id) and (
         user_id in b_data['users']['banned'] or
         (b_data['mutes'].get(user_id) and b_data['mutes'][user_id] > datetime.now(UTC))
     ):
+        logger.warning("🚫 [MEDIA DROPPED: BANNED/MUTED] type=audio user=%s board=%s", user_id, board_id)
         try:
             await message.delete()
         except TelegramBadRequest: pass
@@ -34028,12 +34125,14 @@ async def handle_audio(message: Message, board_id: str | None, stream: str = 'ru
     b_data['last_activity'][user_id] = datetime.now(UTC)
     spam_res = await check_spam(user_id, message, board_id)
     if spam_res == "DROP":
+        logger.warning("🚫 [MEDIA DROPPED: SPAM_DROP] type=audio user=%s board=%s", user_id, board_id)
         return
     elif not spam_res:
         try:
             await message.delete()
         except TelegramBadRequest: pass
         await apply_penalty(message.bot, user_id, 'audio', board_id)
+        return
     else:
         try:
             await message.delete()
@@ -34104,6 +34203,18 @@ async def handle_audio(message: Message, board_id: str | None, stream: str = 'ru
             is_shadow_muted=False,
             stream=stream
         ))
+        if not created_num:
+            logger.error("❌ [MEDIA_DROP] type=audio user=%s board=%s", user_id, board_id)
+            try:
+                from common.user_action_log import log_user_action_bg
+                log_user_action_bg(user_id, "post_fail", board_id=board_id, status="failed", target_ref="audio", detail="process_new_post returned None")
+            except Exception:
+                pass
+            try:
+                await message.answer("⚠️ Не удалось опубликовать аудио (временный сбой). Попробуй ещё раз.")
+            except (TelegramBadRequest, TelegramForbiddenError) as notify_err:
+                logger.warning("Failed to notify user=%s about dropped audio: %s", user_id, notify_err)
+            return
         if created_num and user_id > 0 and board_id != 'trash' and not getattr(message.from_user, 'is_bot', False):
             if MUSIC_ROASTS_ENABLED:
                 spawn_task(handle_music_roast(message.bot, message, board_id, stream=stream, post_num=created_num))
@@ -34117,11 +34228,19 @@ SITE_PUBLIC_BASE_URL = os.getenv("SITE_PUBLIC_BASE_URL", "https://tgach.top").rs
 @dp.message(F.voice, ~F.media_group_id)
 async def handle_voice(message: Message, board_id: str | None, stream: str = 'ru'):
     user_id = message.from_user.id
-    if not board_id: return
+    if not board_id:
+        return
+    logger.info("📩 [MSG RECEIVED] user=%s chat=%s board=%s type=voice", user_id, getattr(getattr(message, "chat", None), "id", 0), board_id)
+    try:
+        from common.user_action_log import log_user_action_bg
+        log_user_action_bg(user_id, "media_upload", board_id=board_id, status="ok", target_ref="voice")
+    except Exception:
+        pass
     b_data = board_data[board_id]
     if not is_admin(user_id, board_id) and (
         user_id in b_data['users']['banned'] or (b_data['mutes'].get(user_id) and b_data['mutes'][user_id] > datetime.now(UTC))
     ):
+        logger.warning("🚫 [MEDIA DROPPED: BANNED/MUTED] type=voice user=%s board=%s", user_id, board_id)
         try:
             await message.delete()
         except TelegramBadRequest: pass
@@ -34129,12 +34248,14 @@ async def handle_voice(message: Message, board_id: str | None, stream: str = 'ru
     b_data['last_activity'][user_id] = datetime.now(UTC)
     spam_res = await check_spam(user_id, message, board_id)
     if spam_res == "DROP":
+        logger.warning("🚫 [MEDIA DROPPED: SPAM_DROP] type=voice user=%s board=%s", user_id, board_id)
         return
     elif not spam_res:
         try:
             await message.delete()
         except TelegramBadRequest: pass
         await apply_penalty(message.bot, user_id, 'voice', board_id) # Voice often treated similarly for spam
+        return
     else:
         try:
             await message.delete()
@@ -34186,17 +34307,38 @@ async def handle_voice(message: Message, board_id: str | None, stream: str = 'ru
             is_shadow_muted=False,
             stream=stream
         ))
+        if not created_num:
+            logger.error("❌ [MEDIA_DROP] type=%s user=%s board=%s", content.get("type", "voice"), user_id, board_id)
+            try:
+                from common.user_action_log import log_user_action_bg
+                log_user_action_bg(user_id, "post_fail", board_id=board_id, status="failed", target_ref=str(content.get("type", "voice")), detail="process_new_post returned None")
+            except Exception:
+                pass
+            try:
+                await message.answer("⚠️ Не удалось опубликовать медиа (временный сбой). Попробуй ещё раз.")
+            except (TelegramBadRequest, TelegramForbiddenError) as notify_err:
+                logger.warning("Failed to notify user=%s about dropped %s: %s", user_id, content.get("type", "voice"), notify_err)
+            return
         # Запускаем STT-транскрипцию + 2ch-роаст параллельно (не блокирует pipeline)
-        spawn_task(transcribe_and_roast_voice_note(message.bot, message, board_id, stream=stream, post_num=created_num))
+        if board_id != 'trash':
+            spawn_task(transcribe_and_roast_voice_note(message.bot, message, board_id, stream=stream, post_num=created_num))
 
 @dp.message(F.video_note, ~F.media_group_id)
 async def handle_video_note(message: Message, board_id: str | None, stream: str = 'ru'):
     user_id = message.from_user.id
-    if not board_id: return
+    if not board_id:
+        return
+    logger.info("📩 [MSG RECEIVED] user=%s chat=%s board=%s type=video_note", user_id, getattr(getattr(message, "chat", None), "id", 0), board_id)
+    try:
+        from common.user_action_log import log_user_action_bg
+        log_user_action_bg(user_id, "media_upload", board_id=board_id, status="ok", target_ref="video_note")
+    except Exception:
+        pass
     b_data = board_data[board_id]
     if not is_admin(user_id, board_id) and (
         user_id in b_data['users']['banned'] or (b_data['mutes'].get(user_id) and b_data['mutes'][user_id] > datetime.now(UTC))
     ):
+        logger.warning("🚫 [MEDIA DROPPED: BANNED/MUTED] type=video_note user=%s board=%s", user_id, board_id)
         try:
             await message.delete()
         except TelegramBadRequest: pass
@@ -34204,12 +34346,14 @@ async def handle_video_note(message: Message, board_id: str | None, stream: str 
     b_data['last_activity'][user_id] = datetime.now(UTC)
     spam_res = await check_spam(user_id, message, board_id)
     if spam_res == "DROP":
+        logger.warning("🚫 [MEDIA DROPPED: SPAM_DROP] type=video_note user=%s board=%s", user_id, board_id)
         return
     elif not spam_res:
         try:
             await message.delete()
         except TelegramBadRequest: pass
         await apply_penalty(message.bot, user_id, 'video_note', board_id)
+        return
     else:
         try:
             await message.delete()
@@ -34262,8 +34406,21 @@ async def handle_video_note(message: Message, board_id: str | None, stream: str 
             is_shadow_muted=False,
             stream=stream
         ))
+        if not created_num:
+            logger.error("❌ [MEDIA_DROP] type=%s user=%s board=%s", content.get("type", "voice"), user_id, board_id)
+            try:
+                from common.user_action_log import log_user_action_bg
+                log_user_action_bg(user_id, "post_fail", board_id=board_id, status="failed", target_ref=str(content.get("type", "voice")), detail="process_new_post returned None")
+            except Exception:
+                pass
+            try:
+                await message.answer("⚠️ Не удалось опубликовать медиа (временный сбой). Попробуй ещё раз.")
+            except (TelegramBadRequest, TelegramForbiddenError) as notify_err:
+                logger.warning("Failed to notify user=%s about dropped %s: %s", user_id, content.get("type", "voice"), notify_err)
+            return
         # Запускаем STT-транскрипцию + 2ch-роаст параллельно (не блокирует pipeline)
-        spawn_task(transcribe_and_roast_voice_note(message.bot, message, board_id, stream=stream, post_num=created_num))
+        if board_id != 'trash':
+            spawn_task(transcribe_and_roast_voice_note(message.bot, message, board_id, stream=stream, post_num=created_num))
 
 
 
@@ -35940,9 +36097,10 @@ def _event_loop_stall_watchdog_loop():
 
 
 def start_event_loop_stall_watchdog():
-    global event_loop_stall_watchdog_started
+    global event_loop_stall_watchdog_started, event_loop_last_tick
     if event_loop_stall_watchdog_started:
         return
+    event_loop_last_tick = time.time()
     event_loop_stall_watchdog_started = True
     thread = threading.Thread(
         target=_event_loop_stall_watchdog_loop,

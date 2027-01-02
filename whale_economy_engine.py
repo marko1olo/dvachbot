@@ -634,78 +634,99 @@ async def finish_active_auctions(
 
                         if winner_id is not None and winning_bid > 0:
                             from common.bot_helpers import sync_cross_board_combat_state
-                            # 1. 100% Burn to Abu Yacht Fund
+                            # 1. 100% Burn to Abu Yacht Fund (escrow was already deducted before auction ended)
                             await add_to_abu_fund(db, winning_bid)
 
                             reward_board = board_id or "b"
+                            winner_status = None
                             async with db.execute(
-                                "SELECT board_id FROM Users WHERE user_id = ? ORDER BY (CASE WHEN board_id = ? THEN 0 ELSE 1 END), balance DESC LIMIT 1",
+                                """
+                                SELECT board_id, status FROM Users
+                                WHERE user_id = ?
+                                ORDER BY (CASE WHEN status = 'active' THEN 0 ELSE 1 END),
+                                         (CASE WHEN board_id = ? THEN 0 ELSE 1 END),
+                                         balance DESC
+                                LIMIT 1
+                                """,
                                 (winner_id, reward_board),
                             ) as wb_cur:
                                 wb_row = await wb_cur.fetchone()
-                                if wb_row and wb_row[0]:
-                                    reward_board = wb_row[0]
+                                if wb_row:
+                                    if wb_row[0]:
+                                        reward_board = wb_row[0]
+                                    winner_status = (wb_row[1] or "active").strip().lower()
 
-                            # 2. Award Reward (anonymous chaos lots; legacy DB rows converted without vanity writes)
                             effective_lot_type = LEGACY_AUCTION_LOT_CONVERSIONS.get(norm_lot_type, norm_lot_type)
                             reward_converted_from = norm_lot_type if effective_lot_type != norm_lot_type else None
-                            async with db.execute(
-                                "SELECT active_items FROM Users WHERE user_id = ? AND board_id = ?",
-                                (winner_id, reward_board)
-                            ) as sc:
-                                srow = await sc.fetchone()
-                            ai: Dict[str, Any] = {}
-                            ai_valid = True
-                            if srow and srow[0]:
-                                try:
-                                    parsed = json.loads(srow[0])
-                                    ai = parsed if isinstance(parsed, dict) else {}
-                                except (json.JSONDecodeError, TypeError, ValueError) as je:
-                                    logger.error(
-                                        f"[finish_active_auctions] Corrupt active_items JSON for winner {winner_id} auction #{auc_id}: {je}"
-                                    )
-                                    ai_valid = False
+                            reward_skipped_reason = None
+                            if wb_row is None:
+                                # Do not resurrect a deleted user row when granting auction prizes.
+                                reward_skipped_reason = "winner_deleted"
+                            elif winner_status == "banned":
+                                reward_skipped_reason = "winner_banned"
 
-                            if ai_valid and effective_lot_type in ALLOWED_AUCTION_LOT_TYPES:
-                                sync_keys: Tuple[str, ...] = ()
-                                if effective_lot_type == "cyberchad_hit":
-                                    ai["cyberchad_hit_vouchers"] = int(ai.get("cyberchad_hit_vouchers", 0) or 0) + 1
-                                    sync_keys = ("cyberchad_hit_vouchers",)
-                                elif effective_lot_type == "diplomatic_passport":
-                                    cur_dp = float(ai.get("diplomatic_passport_until") or 0.0)
-                                    base_dp = cur_dp if cur_dp > now else now
-                                    ai["diplomatic_passport"] = True
-                                    ai["diplomatic_passport_until"] = int(min(base_dp + 72 * 3600, now + 7 * 86400))
-                                    sync_keys = ("diplomatic_passport", "diplomatic_passport_until")
-                                elif effective_lot_type == "extinguisher_pack":
-                                    prev_c = int(ai.get("extinguisher_obep_charges", 1 if ai.get("extinguisher_obep") else 0) or 0)
-                                    add_c = 2 if reward_converted_from == "board_pin" else 3
-                                    ai["extinguisher_obep"] = True
-                                    ai["extinguisher_obep_charges"] = max(0, prev_c) + add_c
-                                    sync_keys = ("extinguisher_obep", "extinguisher_obep_charges")
-                                elif effective_lot_type == "lootbox_bundle":
-                                    ai["lootbox_gold"] = int(ai.get("lootbox_gold", 0) or 0) + 3
-                                    ai["lootbox_trash"] = int(ai.get("lootbox_trash", 0) or 0) + 5
-                                    sync_keys = ("lootbox_gold", "lootbox_trash")
+                            if reward_skipped_reason is None:
+                                # 2. Award Reward (anonymous chaos lots; legacy DB rows converted without vanity writes)
+                                async with db.execute(
+                                    "SELECT active_items FROM Users WHERE user_id = ? AND board_id = ?",
+                                    (winner_id, reward_board)
+                                ) as sc:
+                                    srow = await sc.fetchone()
+                                ai: Dict[str, Any] = {}
+                                ai_valid = True
+                                if srow and srow[0]:
+                                    try:
+                                        parsed = json.loads(srow[0])
+                                        ai = parsed if isinstance(parsed, dict) else {}
+                                    except (json.JSONDecodeError, TypeError, ValueError) as je:
+                                        logger.error(
+                                            f"[finish_active_auctions] Corrupt active_items JSON for winner {winner_id} auction #{auc_id}: {je}"
+                                        )
+                                        ai_valid = False
 
-                                await db.execute(
-                                    """
-                                    INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?)
-                                    ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items
-                                    """,
-                                    (winner_id, reward_board, json.dumps(ai, ensure_ascii=False))
-                                )
-                                if sync_keys:
-                                    await sync_cross_board_combat_state(
-                                        db, winner_id, reward_board, ai,
-                                        keys=sync_keys,
+                                if ai_valid and effective_lot_type in ALLOWED_AUCTION_LOT_TYPES:
+                                    sync_keys: Tuple[str, ...] = ()
+                                    if effective_lot_type == "cyberchad_hit":
+                                        ai["cyberchad_hit_vouchers"] = int(ai.get("cyberchad_hit_vouchers", 0) or 0) + 1
+                                        sync_keys = ("cyberchad_hit_vouchers",)
+                                    elif effective_lot_type == "diplomatic_passport":
+                                        cur_dp = float(ai.get("diplomatic_passport_until") or 0.0)
+                                        base_dp = cur_dp if cur_dp > now else now
+                                        ai["diplomatic_passport"] = True
+                                        ai["diplomatic_passport_until"] = int(min(base_dp + 72 * 3600, now + 7 * 86400))
+                                        sync_keys = ("diplomatic_passport", "diplomatic_passport_until")
+                                    elif effective_lot_type == "extinguisher_pack":
+                                        prev_c = int(ai.get("extinguisher_obep_charges", 1 if ai.get("extinguisher_obep") else 0) or 0)
+                                        add_c = 2 if reward_converted_from == "board_pin" else 3
+                                        ai["extinguisher_obep"] = True
+                                        ai["extinguisher_obep_charges"] = max(0, prev_c) + add_c
+                                        sync_keys = ("extinguisher_obep", "extinguisher_obep_charges")
+                                    elif effective_lot_type == "lootbox_bundle":
+                                        ai["lootbox_gold"] = int(ai.get("lootbox_gold", 0) or 0) + 3
+                                        ai["lootbox_trash"] = int(ai.get("lootbox_trash", 0) or 0) + 5
+                                        sync_keys = ("lootbox_gold", "lootbox_trash")
+
+                                    await db.execute(
+                                        """
+                                        INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?)
+                                        ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items
+                                        """,
+                                        (winner_id, reward_board, json.dumps(ai, ensure_ascii=False))
                                     )
+                                    if sync_keys:
+                                        await sync_cross_board_combat_state(
+                                            db, winner_id, reward_board, ai,
+                                            keys=sync_keys,
+                                        )
+                        else:
+                            reward_skipped_reason = None
 
                         finished_list.append({
                             "auction_id": auc_id,
                             "lot_type": lot_type,
                             "effective_lot_type": LEGACY_AUCTION_LOT_CONVERSIONS.get(norm_lot_type, norm_lot_type),
                             "reward_converted_from": (norm_lot_type if norm_lot_type in LEGACY_AUCTION_LOT_CONVERSIONS else None),
+                            "reward_skipped_reason": reward_skipped_reason,
                             "title": title,
                             "description": desc or "",
                             "winning_bid": winning_bid,

@@ -168,12 +168,15 @@ async def safe_edit_message_text(
                             request_timeout=request_timeout,
                             **kwargs,
                         )
-                    except Exception:
+                    except Exception as plain_cap_err:
+                        logging.getLogger("runtime").debug("safe_edit_message_text plain caption fallback failed (chat=%s, msg=%s): %s", chat_id, message_id, plain_cap_err)
                         return None
                 if _is_harmless_edit_error(cap_err_msg):
                     return None
+                logging.getLogger("runtime").debug("safe_edit_message_text caption fallback bad request (chat=%s, msg=%s): %s", chat_id, message_id, cap_err)
                 return None
-            except Exception:
+            except Exception as cap_ex:
+                logging.getLogger("runtime").debug("safe_edit_message_text caption fallback failed (chat=%s, msg=%s): %s", chat_id, message_id, cap_ex)
                 return None
         if _is_telegram_parse_error(err_msg):
             plain_text = _plain_utf16_clamp(truncated_text, 4096)
@@ -187,10 +190,12 @@ async def safe_edit_message_text(
                     request_timeout=request_timeout,
                     **kwargs,
                 )
-            except Exception:
+            except Exception as plain_err:
+                logging.getLogger("runtime").debug("safe_edit_message_text plain fallback failed (chat=%s, msg=%s): %s", chat_id, message_id, plain_err)
                 return None
         if _is_harmless_edit_error(err_msg):
             return None
+        logging.getLogger("runtime").debug("safe_edit_message_text bad request (chat=%s, msg=%s): %s", chat_id, message_id, e)
         return None
     except TelegramForbiddenError:
         return None
@@ -208,10 +213,12 @@ async def safe_edit_message_text(
                     request_timeout=request_timeout,
                     **kwargs,
                 )
-            except Exception:
+            except Exception as retry_err:
+                logging.getLogger("runtime").debug("safe_edit_message_text retry failed (chat=%s, msg=%s): %s", chat_id, message_id, retry_err)
                 return None
         return None
-    except Exception:
+    except Exception as ex:
+        logging.getLogger("runtime").debug("safe_edit_message_text exception (chat=%s, msg=%s): %s", chat_id, message_id, ex)
         return None
 
 
@@ -277,12 +284,15 @@ async def safe_edit_message_caption(
                             request_timeout=request_timeout,
                             **kwargs,
                         )
-                    except Exception:
+                    except Exception as plain_txt_err:
+                        logging.getLogger("runtime").debug("safe_edit_message_caption plain text fallback failed (chat=%s, msg=%s): %s", chat_id, message_id, plain_txt_err)
                         return None
                 if _is_harmless_edit_error(txt_err_msg):
                     return None
+                logging.getLogger("runtime").debug("safe_edit_message_caption text fallback bad request (chat=%s, msg=%s): %s", chat_id, message_id, txt_err)
                 return None
-            except Exception:
+            except Exception as txt_ex:
+                logging.getLogger("runtime").debug("safe_edit_message_caption text fallback failed (chat=%s, msg=%s): %s", chat_id, message_id, txt_ex)
                 return None
         if _is_telegram_parse_error(err_msg):
             plain_cap = _plain_utf16_clamp(truncated_caption, 1024)
@@ -296,10 +306,12 @@ async def safe_edit_message_caption(
                     request_timeout=request_timeout,
                     **kwargs,
                 )
-            except Exception:
+            except Exception as plain_cap_err:
+                logging.getLogger("runtime").debug("safe_edit_message_caption plain fallback failed (chat=%s, msg=%s): %s", chat_id, message_id, plain_cap_err)
                 return None
         if _is_harmless_edit_error(err_msg):
             return None
+        logging.getLogger("runtime").debug("safe_edit_message_caption bad request (chat=%s, msg=%s): %s", chat_id, message_id, e)
         return None
     except TelegramForbiddenError:
         return None
@@ -317,10 +329,12 @@ async def safe_edit_message_caption(
                     request_timeout=request_timeout,
                     **kwargs,
                 )
-            except Exception:
+            except Exception as retry_err:
+                logging.getLogger("runtime").debug("safe_edit_message_caption retry failed (chat=%s, msg=%s): %s", chat_id, message_id, retry_err)
                 return None
         return None
-    except Exception:
+    except Exception as ex:
+        logging.getLogger("runtime").debug("safe_edit_message_caption exception (chat=%s, msg=%s): %s", chat_id, message_id, ex)
         return None
 
 
@@ -351,10 +365,29 @@ async def safe_edit_message_media(
             return True
         if _is_harmless_edit_error(err_msg):
             return None
+        logging.getLogger("runtime").debug("safe_edit_message_media bad request (chat=%s, msg=%s): %s", chat_id, message_id, e)
         return None
     except TelegramForbiddenError:
         return None
-    except Exception:
+    except TelegramRetryAfter as e:
+        wait_s = float(getattr(e, "retry_after", 1) or 1)
+        if wait_s <= 3.0:
+            await asyncio.sleep(wait_s + 0.1)
+            try:
+                return await bot.edit_message_media(
+                    media=media,
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    reply_markup=reply_markup,
+                    request_timeout=request_timeout,
+                    **kwargs,
+                )
+            except Exception as retry_err:
+                logging.getLogger("runtime").debug("safe_edit_message_media retry failed (chat=%s, msg=%s): %s", chat_id, message_id, retry_err)
+                return None
+        return None
+    except Exception as ex:
+        logging.getLogger("runtime").debug("safe_edit_message_media exception (chat=%s, msg=%s): %s", chat_id, message_id, ex)
         return None
 
 
@@ -664,6 +697,7 @@ async def safe_edit_message(
         first_func = _try_caption if primary_is_caption else _try_text
         second_func = _try_text if primary_is_caption else _try_caption
         check_missing = _is_caption_missing_error if primary_is_caption else _is_text_missing_error
+        can_fallback = fallback_to_text if primary_is_caption else fallback_to_caption
 
         try:
             return await first_func(text, parse_mode)
@@ -671,7 +705,7 @@ async def safe_edit_message(
             err_msg = (getattr(e, "message", None) or str(e)).lower()
             if "message is not modified" in err_msg or "exactly the same" in err_msg:
                 return True
-            if check_missing(err_msg):
+            if can_fallback and check_missing(err_msg):
                 try:
                     return await second_func(text, parse_mode)
                 except TelegramBadRequest as e2:
@@ -765,7 +799,13 @@ def _quote_info_from_content(replied_content: dict | None) -> dict | None:
                 files.append({'type': _normalize_quote_file_type(item.get('type'))})
             else:
                 files.append({'type': 'file'})
-    if replied_content.get('file_id') or replied_content.get('image_bytes') or replied_content.get('image_url'):
+    if (
+        replied_content.get('file_id')
+        or replied_content.get('image_bytes')
+        or replied_content.get('image_url')
+        or replied_content.get('file_path')
+        or replied_content.get('voice_bytes')
+    ):
         files.append({'type': content_type})
     if content_type in {'sticker', 'video_note', 'voice'} and not files:
         files.append({'type': content_type})
@@ -1492,10 +1532,11 @@ async def delete_single_post(post_num: int, bot_instance: Bot, background: bool 
         import traceback; traceback.print_exc()
 
     try:
-        from delivery_manager import purge_deleted_post_from_delivery_queues
+        from delivery_manager import _cleanup_delivery_media, purge_deleted_post_from_delivery_queues
         purge_deleted_post_from_delivery_queues(post_num, board_id)
-    except Exception:
-        pass
+        _cleanup_delivery_media(int(post_num))
+    except Exception as cleanup_err:
+        logging.getLogger("runtime").debug("delete_single_post queue/media cleanup failed (post=#%s): %s", post_num, cleanup_err)
 
     channel_copies = await get_all_channel_copies(post_num)
     raw_copies = await get_post_copies(post_num)
@@ -1534,10 +1575,24 @@ async def delete_single_post(post_num: int, bot_instance: Bot, background: bool 
         archive_bot = GLOBAL_BOTS.get(ARCHIVE_POSTING_BOT_ID)
         deleter = archive_bot if archive_bot else (GLOBAL_BOTS.get(board_id) or bot_instance)
         for chan_id, msg_id in channel_copies:
-            try:
-                await deleter.delete_message(chat_id=chan_id, message_id=msg_id)
-            except Exception:
-                pass
+            bot_candidates = []
+            for cand in (deleter, GLOBAL_BOTS.get(board_id), bot_instance):
+                if cand and cand not in bot_candidates:
+                    bot_candidates.append(cand)
+            deleted_ch = False
+            last_ch_err = None
+            for cand in bot_candidates:
+                try:
+                    await cand.delete_message(chat_id=chan_id, message_id=msg_id)
+                    deleted_ch = True
+                    break
+                except Exception as ch_err:
+                    last_ch_err = ch_err
+            if not deleted_ch and last_ch_err is not None:
+                logging.getLogger("runtime").debug(
+                    "delete_single_post channel copy delete failed (post=#%s, chan=%s, msg=%s): %s",
+                    post_num, chan_id, msg_id, last_ch_err,
+                )
     deleted_channels_count = len(channel_copies) if channel_copies else 0
     if not messages_to_delete_info:
         return deleted_channels_count if deleted_channels_count > 0 else (1 if deleted_from_db else 0)
@@ -1715,8 +1770,10 @@ def _clean_posts_from_caches(posts_to_delete_nums: list[int]):
         post_id_str = str(post_id_int)
         for b in list(_THREAD_CACHE.keys()):
             if post_id_str in _THREAD_CACHE[b]:
-                try: _THREAD_CACHE[b].remove(post_id_str)
-                except Exception: pass
+                try:
+                    _THREAD_CACHE[b].remove(post_id_str)
+                except ValueError:
+                    pass
         for b in list(_VIDEO_CACHE.keys()):
             _VIDEO_CACHE[b] = [item for item in _VIDEO_CACHE[b] if item[0] != post_id_int]
         for b in list(_IMAGE_CACHE.keys()):
@@ -1770,7 +1827,10 @@ async def _delete_posts_from_pm_api(messages_to_delete_from_api: list, bot_insta
     for i in range(0, len(messages_to_delete_from_api), CHUNK_SIZE):
         chunk = messages_to_delete_from_api[i:i + CHUNK_SIZE]
         tasks = [_delete_message_with_retries(bot_instance, uid, mid, b_id) for uid, mid, b_id in chunk]
-        results = await asyncio.gather(*tasks)
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        for res in results:
+            if isinstance(res, BaseException):
+                logging.getLogger("runtime").debug("_delete_posts_from_pm_api item failed: %s", res)
         total_deleted_count += sum(1 for res in results if res is True)
         if i + CHUNK_SIZE < len(messages_to_delete_from_api):
             await asyncio.sleep(DELAY_BETWEEN_CHUNKS)
@@ -1795,6 +1855,14 @@ async def delete_user_posts(bot_instance: Bot, user_id: int, time_period_minutes
 
         for p_num in posts_to_delete_nums:
             posts_pending_deletion.add(p_num)
+
+        try:
+            from delivery_manager import _cleanup_delivery_media, purge_deleted_post_from_delivery_queues
+            for p_num in posts_to_delete_nums:
+                purge_deleted_post_from_delivery_queues(p_num, board_id if board_id != 'all' else None)
+                _cleanup_delivery_media(int(p_num))
+        except Exception as cleanup_err:
+            logging.getLogger("runtime").debug("delete_user_posts queue/media cleanup failed (user=%s): %s", user_id, cleanup_err)
 
         await _clean_posts_from_ram(posts_to_delete_nums, board_id)
         _clean_posts_from_caches(posts_to_delete_nums)

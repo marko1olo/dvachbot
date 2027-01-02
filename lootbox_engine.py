@@ -276,7 +276,7 @@ def format_pity_counter(active_items: Optional[Dict[str, Any]] = None) -> str:
     Formats the wardrobe pity counter status:
     `🛡️ Гарант гардероба: X/10 (через {10 - X} кейсов гарантирован шмот)`
     """
-    pity_counter = active_items.get("lootbox_pity_counter", 0) if active_items else 0
+    pity_counter = max(0, _safe_int(active_items.get("lootbox_pity_counter"), 0)) if isinstance(active_items, dict) else 0
     rem = max(0, LOOTBOX_PITY_THRESHOLD - pity_counter)
     return f"🛡️ Гарант гардероба: {pity_counter}/{LOOTBOX_PITY_THRESHOLD} (через {rem} кейсов гарантирован шмот)"
 
@@ -331,7 +331,7 @@ def roll_trash_lootbox(active_items: Optional[Dict[str, Any]] = None) -> Tuple[s
     active_items = _sanitize_active_items(active_items)
 
     # Pity System check (10 openings without wearable -> 11th is guaranteed)
-    pity_counter = active_items.get("lootbox_pity_counter", 0)
+    pity_counter = max(0, _safe_int(active_items.get("lootbox_pity_counter"), 0))
     if pity_counter >= LOOTBOX_PITY_THRESHOLD:
         cid, base_name, desc, slot, dur = random.choice(TRASH_PITY_WARDROBE_POOL)
         return (
@@ -484,7 +484,7 @@ def roll_gold_safe(active_items: Optional[Dict[str, Any]] = None) -> Tuple[str, 
     active_items = _sanitize_active_items(active_items)
 
     # Pity System check (10 openings without wearable -> 11th is guaranteed)
-    pity_counter = active_items.get("lootbox_pity_counter", 0)
+    pity_counter = max(0, _safe_int(active_items.get("lootbox_pity_counter"), 0))
     if pity_counter >= LOOTBOX_PITY_THRESHOLD:
         cid, base_name, desc, slot = random.choice(GOLD_PITY_WARDROBE_POOL)
         is_permanent_drop = (random.random() < 0.10)

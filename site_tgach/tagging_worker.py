@@ -264,7 +264,22 @@ async def _lookup_postfiles_thumbnail_id(db, file_id: str) -> str | None:
             (file_id, file_id),
         ) as cursor:
             row = await cursor.fetchone()
-            return row[0] if row else None
+            if row and row[0]:
+                return row[0]
+        # Fallback: some posts persisted thumbnail_file_id inside Posts.content JSON before PostFiles backfill
+        async with db.execute(
+            """
+            SELECT json_extract(p.content, '$.thumbnail_file_id') FROM Posts p
+            JOIN PostFiles pf ON pf.post_num = p.post_num
+            WHERE pf.original_file_id = ?
+              AND json_extract(p.content, '$.thumbnail_file_id') IS NOT NULL
+              AND json_extract(p.content, '$.thumbnail_file_id') != ?
+            LIMIT 1
+            """,
+            (file_id, file_id),
+        ) as cursor:
+            row2 = await cursor.fetchone()
+            return row2[0] if row2 else None
 
     try:
         cand = await execute_with_retry(_fetch, max_retries=3, base_delay=0.1)

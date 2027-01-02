@@ -1,8 +1,31 @@
 import asyncio
+import errno
 import logging
 import sys
 import weakref
 from typing import Set, Any, Optional
+
+_EXPECTED_WINERRORS = frozenset((10022, 10038, 10053, 10054, 10057, 10058))
+_EXPECTED_ERRNOS = frozenset(
+    getattr(errno, name)
+    for name in ("ECONNRESET", "ECONNABORTED", "EPIPE", "ENOTCONN", "EBADF")
+    if hasattr(errno, name)
+)
+
+
+def _is_expected_proactor_disconnect(exc: BaseException) -> bool:
+    if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+        return True
+    if isinstance(exc, OSError):
+        if getattr(exc, "winerror", None) in _EXPECTED_WINERRORS:
+            return True
+        if getattr(exc, "errno", None) in _EXPECTED_ERRNOS:
+            return True
+        return False
+    if isinstance(exc, ValueError):
+        low = str(exc).lower()
+        return any(tok in low for tok in ("closed pipe", "closed socket", "closed file"))
+    return False
 
 _background_tasks: Set[asyncio.Task] = set()
 _tracked_http_clients: weakref.WeakSet[Any] = weakref.WeakSet()
@@ -24,6 +47,10 @@ class ProactorNoiseFilter(logging.Filter):
             exc_val = record.exc_info[1]
             exc_text = f"{exc_type.__name__}: {exc_val}"
         combined = f"{msg}\n{exc_text}" if exc_text else msg
+
+        # Never suppress leaked task exceptions — those indicate missing error handling.
+        if "Task exception was never retrieved" in msg:
+            return True
 
         if (
             "WinError 10054" in combined
@@ -70,19 +97,26 @@ def install_proactor_safety_net() -> bool:
             def _patched_call_connection_lost(self, exc):
                 try:
                     orig_call_connection_lost(self, exc)
-                except (ConnectionResetError, OSError, ValueError):
+                except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError, ValueError) as caught:
+                    if not _is_expected_proactor_disconnect(caught):
+                        logger.error(
+                            "Unexpected error in _ProactorBasePipeTransport._call_connection_lost: %s: %s",
+                            type(caught).__name__, caught,
+                            exc_info=caught,
+                        )
+                        raise
                     try:
                         if hasattr(self, "_sock") and self._sock is not None:
                             self._sock.close()
                             self._sock = None
-                    except Exception:
-                        pass
+                    except Exception as close_err:
+                        logger.debug("Ignoring socket close error during connection_lost cleanup: %s", close_err)
                     if hasattr(self, "_server") and self._server is not None:
                         try:
                             self._server._detach(self)
                             self._server = None
-                        except Exception:
-                            pass
+                        except Exception as detach_err:
+                            logger.debug("Ignoring server detach error during connection_lost cleanup: %s", detach_err)
                     self._called_connection_lost = True
 
             _patched_call_connection_lost._is_proactor_safety_patched = True
@@ -96,16 +130,24 @@ def install_proactor_safety_net() -> bool:
                         orig_del(self, _warn)
                     else:
                         orig_del(self)
-                except (ValueError, OSError, AttributeError):
-                    pass
+                except (ValueError, OSError, AttributeError) as caught:
+                    if _is_expected_proactor_disconnect(caught):
+                        return
+                    if isinstance(caught, AttributeError) and any(
+                        tok in str(caught) for tok in ("_sock", "_closed", "_closing", "_loop")
+                    ):
+                        return
+                    raise
 
             _patched_del._is_proactor_safety_patched = True
             pe._ProactorBasePipeTransport.__del__ = _patched_del
 
-        logging.getLogger("asyncio").addFilter(ProactorNoiseFilter())
+        asyncio_logger = logging.getLogger("asyncio")
+        if not any(isinstance(f, ProactorNoiseFilter) for f in asyncio_logger.filters):
+            asyncio_logger.addFilter(ProactorNoiseFilter())
         return True
     except Exception as e:
-        logger.warning(f"Could not install Windows Proactor safety net: {e}")
+        logger.warning("Could not install Windows Proactor safety net: %s", e, exc_info=True)
         return False
 
 
@@ -167,8 +209,8 @@ def _is_http_client_closed(client: Any) -> bool:
             return True
         if getattr(client, "is_closed", False) is True:
             return True
-    except Exception:
-        pass
+    except Exception as e:
+        logger.debug("Could not inspect closed state for HTTP client %r: %s", client, e)
     return False
 
 
@@ -263,14 +305,14 @@ def spawn_task(coro: Any, name: Optional[str] = None) -> asyncio.Task:
     if len(_background_tasks) > 256:
         prune_done_tasks()
 
-    if not asyncio.iscoroutine(coro):
-        coro = _wrap_awaitable(coro)
-
     if name is None:
         try:
-            name = _derive_name(coro)
+            name = _derive_name(coro) or type(coro).__name__
         except Exception:
             name = None
+
+    if not asyncio.iscoroutine(coro):
+        coro = _wrap_awaitable(coro)
 
     try:
         try:
@@ -302,24 +344,46 @@ async def close_all_tasks(timeout: float = 10.0, close_http_clients: bool = True
             task.cancel()
 
         try:
-            await asyncio.wait_for(
-                asyncio.gather(*active_tasks, return_exceptions=True),
-                timeout=timeout
-            )
-        except asyncio.TimeoutError:
-            logger.warning(f"Timeout ({timeout}s) waiting for background tasks to cancel.")
+            done, pending = await asyncio.wait(active_tasks, timeout=timeout)
         except Exception as e:
-            logger.warning(f"Exception during background tasks cancellation: {e}")
+            logger.warning("Exception during background tasks cancellation: %s", e, exc_info=True)
+        else:
+            if pending:
+                hung_names = [t.get_name() for t in pending]
+                logger.warning(
+                    "Timeout (%.1fs) waiting for %d background task(s) to cancel: %s",
+                    timeout, len(hung_names), ", ".join(hung_names[:10]),
+                )
+            for task in done:
+                if not task.cancelled():
+                    try:
+                        res = task.exception()
+                    except asyncio.CancelledError:
+                        res = None
+                    if res is not None and task in _background_tasks:
+                        try:
+                            task.remove_done_callback(_on_task_done)
+                        except Exception:
+                            pass
+                        logger.error(
+                            "Фоновая задача %r завершилась с ошибкой при остановке: %s: %s",
+                            task.get_name(), type(res).__name__, res,
+                            exc_info=res,
+                        )
+                _background_tasks.discard(task)
 
-    _background_tasks.clear()
+    for done_task in [t for t in list(_background_tasks) if t.done()]:
+        _background_tasks.discard(done_task)
 
     if close_http_clients:
         try:
             import summarize
             if hasattr(summarize, "close_shared_http_client"):
                 await summarize.close_shared_http_client()
+        except ImportError as e:
+            logger.debug(f"Could not import summarize to close shared http client: {e}")
         except Exception as e:
-            logger.debug(f"Could not close shared http client from summarize: {e}")
+            logger.warning("Failed to close shared http client from summarize: %s", e, exc_info=True)
 
     await close_tracked_http_clients()
     logger.info("All background tasks and HTTP clients have been closed and drained.")

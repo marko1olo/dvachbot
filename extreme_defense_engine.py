@@ -648,6 +648,34 @@ def classify_extreme_media(tags_str: str, desc_str: str = "") -> Tuple[bool, str
 _EXTREME_STRIKES_CACHE: Dict[int, List[Dict[str, Any]]] = {}
 STRIKE_WINDOW_SECONDS = 172800  # 48 часов скользящее окно
 DUPLICATE_STRIKE_WINDOW_SECONDS = 120.0
+VETERAN_POSTS_THRESHOLD = 100
+STANDARD_STRIKE_THRESHOLD = 2
+VETERAN_STRIKE_THRESHOLD = 4
+
+
+async def get_extreme_strike_threshold(author_id: int) -> int:
+    """
+    Returns strike threshold for non-zero-tolerance categories (COPRO/GURO/REAL_GORE):
+      - Users with > 100 total posts across boards: 4 strikes (strikes 1..3 silently shadow-deleted).
+      - Users with <= 100 total posts: 2 strikes (existing policy).
+    """
+    if not author_id or author_id <= 0:
+        return STANDARD_STRIKE_THRESHOLD
+    try:
+        db = await get_pool()
+        async with db.execute(
+            "SELECT COALESCE(SUM(COALESCE(posts_count, 0)), 0) FROM Users WHERE user_id = ?",
+            (int(author_id),),
+        ) as cur:
+            row = await cur.fetchone()
+        total_posts = int(row[0] or 0) if row else 0
+        if total_posts > VETERAN_POSTS_THRESHOLD:
+            return VETERAN_STRIKE_THRESHOLD
+    except Exception as exc:
+        logger.warning("get_extreme_strike_threshold DB check failed for user=%s: %s", author_id, exc)
+    return STANDARD_STRIKE_THRESHOLD
+
+
 _STRIKE_LOCKS_BY_LOOP: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[int, asyncio.Lock]]" = (
     weakref.WeakKeyDictionary()
 )
@@ -958,7 +986,13 @@ async def send_auto_snitch_alert(
             )
             sent_count += 1
         except Exception as e:
-            logger.debug(f"[Auto-Snitch] Failed to notify admin {adm_id}: {e}")
+            logger.warning(f"[Auto-Snitch] Failed to notify admin {adm_id}: {e}")
+
+    if target_admins and sent_count == 0:
+        logger.error(
+            f"[Auto-Snitch] Alert delivery failed for ALL {len(target_admins)} admin(s) "
+            f"(user={user_id}, board=/{board_id}/, post=#{post_num or 0}, reason={reason[:120]})"
+        )
 
     return sent_count
 
@@ -1072,7 +1106,13 @@ async def send_safety_review_to_admins(
                 )
                 sent_count += 1
             except Exception as e2:
-                logger.debug(f"[SafetyReview] Text fallback failed for admin {adm_id}: {e2}")
+                logger.warning(f"[SafetyReview] Text fallback failed for admin {adm_id}: {e2}")
+
+    if target_admins and sent_count == 0:
+        logger.error(
+            f"[SafetyReview] Review delivery failed for ALL {len(target_admins)} admin(s) "
+            f"(file={file_id[:16]}, post=#{p_num_val}, user={uid_val}, reason={reason[:120]})"
+        )
 
     return sent_count
 
@@ -1105,8 +1145,11 @@ async def clear_user_extreme_strikes(author_id: int, board_id: Optional[str] = '
                         continue
                     try:
                         items = json.loads(raw_items)
-                    except Exception:
-                        items = {}
+                    except Exception as json_err:
+                        logger.debug(
+                            f"[clear_user_extreme_strikes] Corrupt active_items JSON for user {author_id} on /{b_id}/: {json_err}"
+                        )
+                        continue
                     if isinstance(items, dict) and "extreme_strikes" in items:
                         items["extreme_strikes"] = []
                         await db.execute(
@@ -1262,6 +1305,7 @@ async def execute_extreme_lockdown(
     offending_post_nums: List[int],
     permanent: bool = False,
     file_id: Optional[str] = None,
+    strike_threshold: Optional[int] = None,
 ):
     """
     Применяет полный локдаун к нарушителю (CSAM / Зоофилия / Живодерство / Копро / Гуро):
@@ -1283,39 +1327,45 @@ async def execute_extreme_lockdown(
     bot = _resolve_bot(bot)
 
     is_perm = permanent or (category in (ZERO_TOLERANCE_CATEGORIES - {'ANIMAL_ABUSE'}))
+    eff_threshold = int(strike_threshold) if strike_threshold and strike_threshold > 0 else STANDARD_STRIKE_THRESHOLD
     logger.critical(
-        f"🚨 [AUTO-DEFENSE LOCKDOWN] User {author_id} triggered {'ZERO-TOLERANCE' if is_perm else '>=2 strikes'} ({category}). Applying lockdown!"
+        f"🚨 [AUTO-DEFENSE LOCKDOWN] User {author_id} triggered {'ZERO-TOLERANCE' if is_perm else f'>={eff_threshold} strikes'} ({category}). Applying lockdown!"
     )
 
     candidate_file_ids: List[str] = []
     if file_id:
         candidate_file_ids.append(file_id)
     for s in _EXTREME_STRIKES_CACHE.get(author_id, []):
-        s_fid = s.get("file_id") if isinstance(s, dict) else None
-        if s_fid and s_fid not in candidate_file_ids:
-            candidate_file_ids.append(s_fid)
+        if not isinstance(s, dict):
+            continue
+        s_fids = ([s.get("file_id")] if s.get("file_id") else []) + list(s.get("file_ids") or [])
+        for s_fid in s_fids:
+            if s_fid and s_fid not in candidate_file_ids:
+                candidate_file_ids.append(s_fid)
     candidate_ips: List[str] = []
-    clean_post_nums = [int(p) for p in offending_post_nums if p and int(p) > 0]
+    clean_post_nums = list(dict.fromkeys(int(p) for p in offending_post_nums if p and int(p) > 0))
     if clean_post_nums:
         try:
             db = await get_pool()
-            placeholders = ",".join("?" for _ in clean_post_nums)
-            async with db.execute(
-                f"SELECT original_file_id, thumbnail_file_id FROM PostFiles WHERE post_num IN ({placeholders})",
-                clean_post_nums,
-            ) as cur:
-                for orig_fid, thumb_fid in await cur.fetchall():
-                    for fid in (orig_fid, thumb_fid):
-                        if fid and fid not in candidate_file_ids:
-                            candidate_file_ids.append(fid)
-            async with db.execute(
-                f"SELECT ip FROM Posts WHERE post_num IN ({placeholders}) AND ip IS NOT NULL AND ip != ''",
-                clean_post_nums,
-            ) as ip_cur:
-                for (raw_p_ip,) in await ip_cur.fetchall():
-                    clean_p_ip = str(raw_p_ip or "").strip()
-                    if clean_p_ip and clean_p_ip not in candidate_ips:
-                        candidate_ips.append(clean_p_ip)
+            for idx in range(0, len(clean_post_nums), 500):
+                chunk = clean_post_nums[idx:idx + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                async with db.execute(
+                    f"SELECT original_file_id, thumbnail_file_id FROM PostFiles WHERE post_num IN ({placeholders})",
+                    chunk,
+                ) as cur:
+                    for orig_fid, thumb_fid in await cur.fetchall():
+                        for fid in (orig_fid, thumb_fid):
+                            if fid and fid not in candidate_file_ids:
+                                candidate_file_ids.append(fid)
+                async with db.execute(
+                    f"SELECT ip FROM Posts WHERE post_num IN ({placeholders}) AND ip IS NOT NULL AND ip != ''",
+                    chunk,
+                ) as ip_cur:
+                    for (raw_p_ip,) in await ip_cur.fetchall():
+                        clean_p_ip = str(raw_p_ip or "").strip()
+                        if clean_p_ip and clean_p_ip not in candidate_ips:
+                            candidate_ips.append(clean_p_ip)
         except Exception as pf_err:
             logger.debug(f"[BannedHashes] PostFiles/Posts lookup error during lockdown: {pf_err}")
 
@@ -1334,8 +1384,10 @@ async def execute_extreme_lockdown(
             extra_file_ids=candidate_file_ids,
             offending_ips=candidate_ips,
         )
-    except Exception:
-        pass
+    except Exception as strike_err:
+        logger.warning(
+            f"[AUTO-DEFENSE] Failed to persist strike metadata for pardon (user={author_id}, category={category}): {strike_err}"
+        )
 
     # 1. Авто-тоггл медиа (shadow_ban_media = 1; nsfw_spoiler НЕ трогаем, чтобы не палить шедоубан входящими спойлерами!)
     try:
@@ -1390,7 +1442,7 @@ async def execute_extreme_lockdown(
         )
         await log_global_event(
             'bot',
-            f"🔇 AUTO-SHADOWMUTE: Юзер {author_id} получил {'ВЕЧНЫЙ шедоумут (до 2100)' if is_perm else f'шедоумут на {smute_duration}с'} на ВСЕХ досках (авто-защита {category})"
+            f"🔇 AUTO-SHADOWMUTE: Юзер {author_id} получил {'ВЕЧНЫЙ шедоумут (до 2100)' if is_perm else f'шедоумут на {smute_duration}с'} на ВСЕХ досках (авто-защита {category}: {reason[:100]})"
         )
     except Exception as e:
         logger.error(f"Failed to shadowmute {author_id}: {e}")
@@ -1441,13 +1493,13 @@ async def execute_extreme_lockdown(
 
         # Сначала удаляем конкретные зафиксированные посты с шок-контентом
         if delete_single_post and bot:
-            for p_num in offending_post_nums:
-                if p_num and p_num > 0:
-                    try:
-                        await delete_single_post(p_num, bot)
+            for p_num in clean_post_nums:
+                try:
+                    del_res = await delete_single_post(p_num, bot)
+                    if del_res:
                         deleted_count += 1
-                    except Exception as del_err:
-                        logger.warning(f"Failed to delete offending post #{p_num}: {del_err}")
+                except Exception as del_err:
+                    logger.warning(f"Failed to delete offending post #{p_num}: {del_err}")
 
         # Сносим посты юзера за последние 15 минут на ВСЕХ досках (старые нормальные посты не трогаем)
         if bot and delete_user_posts:
@@ -1466,14 +1518,17 @@ async def execute_extreme_lockdown(
         trigger_text = (
             "Нейросеть выявила критическое нарушение (Zero-Tolerance, 1 страйк)."
             if is_perm
-            else "Нейросеть выявила повторный сброс шок-контента (>=2 страйков за 48ч)."
+            else f"Нейросеть выявила повторный сброс шок-контента (>={eff_threshold} страйков за 48ч)."
         )
+        safe_cat = html_escape(str(category))
+        safe_board = html_escape(str(board_id))
+        safe_reason = html_escape(str(reason)[:300])
         alert_text = (
-            f"🚨 <b>АВТО-ЗАЩИТА: СПАМЕР {category} НЕЙТРАЛИЗОВАН</b>\n\n"
+            f"🚨 <b>АВТО-ЗАЩИТА: СПАМЕР {safe_cat} НЕЙТРАЛИЗОВАН</b>\n\n"
             f"{trigger_text}\n\n"
             f"👤 <b>User ID:</b> <code>{author_id}</code>\n"
-            f"📌 <b>Доска:</b> /{board_id}/\n"
-            f"🏷️ <b>Категория:</b> {category} ({reason})\n"
+            f"📌 <b>Доска:</b> /{safe_board}/\n"
+            f"🏷️ <b>Категория:</b> {safe_cat} ({safe_reason})\n"
             f"🗑 <b>Удалено постов:</b> {deleted_count} (зачистка за 15 минут)\n\n"
             f"🛡️ <b>Примененные санкции:</b>\n"
             f"• 🔇 <b>Media Toggle:</b> Все медиа запрещены (Text-only mode)\n"
@@ -1483,14 +1538,23 @@ async def execute_extreme_lockdown(
         markup = build_snitch_keyboard(
             user_id=author_id,
             board_id=board_id,
-            post_num=offending_post_nums[-1] if offending_post_nums else None
+            post_num=clean_post_nums[-1] if clean_post_nums else None
         )
         target_admins = get_all_admin_ids(board_id)
+        sent_admins = 0
         for adm in target_admins:
             try:
                 await bot.send_message(adm, alert_text, reply_markup=markup, parse_mode="HTML")
-            except Exception:
-                pass
+                sent_admins += 1
+            except Exception as adm_err:
+                logger.warning(
+                    f"[AUTO-DEFENSE] Failed to send lockdown alert to admin {adm} (user={author_id}, category={category}): {adm_err}"
+                )
+        if target_admins and sent_admins == 0:
+            logger.error(
+                f"[AUTO-DEFENSE] Lockdown alert failed for ALL {len(target_admins)} admin(s) "
+                f"(user={author_id}, category={category}, board=/{board_id}/)"
+            )
 
 
 # ==============================================================================
@@ -1518,23 +1582,37 @@ async def process_file_extreme_defense(
         f"⚠️ [EXTREME MEDIA DETECTED] File: {file_id[:16]}... | Category: {category} | Reason: {reason}"
     )
 
-    # Разрешаем post_num, author_id, board_id если они не переданы
+    # Разрешаем post_num, author_id, board_id если они не переданы.
+    # Если post_num передан явно (напр., анонимный пост author_id=0), НЕ перетираем его
+    # другим постом с тем же file_id из PostFiles.
     if not author_id or not post_num:
         try:
             db = await get_pool()
-            query = """
-                SELECT p.post_num, p.author_id, p.board_id
-                FROM Posts p
-                JOIN PostFiles pf ON p.post_num = pf.post_num
-                WHERE pf.original_file_id = ? OR pf.thumbnail_file_id = ?
-                ORDER BY p.post_num DESC LIMIT 1
-            """
-            async with db.execute(query, (file_id, file_id)) as cursor:
-                row = await cursor.fetchone()
-                if row:
+            row = None
+            if post_num and int(post_num) > 0:
+                async with db.execute(
+                    "SELECT post_num, author_id, board_id FROM Posts WHERE post_num = ? LIMIT 1",
+                    (int(post_num),),
+                ) as cursor:
+                    row = await cursor.fetchone()
+            if not row:
+                query = """
+                    SELECT p.post_num, p.author_id, p.board_id
+                    FROM Posts p
+                    JOIN PostFiles pf ON p.post_num = pf.post_num
+                    WHERE pf.original_file_id = ? OR pf.thumbnail_file_id = ?
+                    ORDER BY p.post_num DESC LIMIT 1
+                """
+                async with db.execute(query, (file_id, file_id)) as cursor:
+                    row = await cursor.fetchone()
+            if row:
+                if not post_num:
                     post_num = row[0]
+                if author_id is None:
                     author_id = row[1]
-                    board_id = board_id or row[2]
+                elif not author_id and int(row[0]) == int(post_num):
+                    author_id = row[1]
+                board_id = board_id or row[2]
         except Exception as e:
             logger.warning(f"Failed to lookup author for file {file_id}: {e}")
 
@@ -1606,16 +1684,16 @@ async def process_file_extreme_defense(
                 logger.warning(f"Failed to send ambiguous ANIMAL_ABUSE review DM: {rev_err}")
         return True
 
-    # Регистрируем страйк
+    # Регистрируем страйк и выбираем порог (4 для ветеранов > 100 постов, иначе 2)
+    strike_threshold = STANDARD_STRIKE_THRESHOLD if is_zero_tolerance else await get_extreme_strike_threshold(author_id)
     strikes = await register_extreme_strike(author_id, post_num, category, file_id, board_id)
     logger.warning(
-        f"⚠️ User {author_id} has {strikes} active extreme strikes ({category}) on /{board_id}/"
+        f"⚠️ User {author_id} has {strikes}/{strike_threshold} active extreme strikes ({category}) on /{board_id}/"
     )
 
-    if not is_zero_tolerance and strikes < 2:
-        # Страйк 1 (COPRO/GURO/REAL_GORE): Теневое скрытие поста и очистка архива
+    if not is_zero_tolerance and strikes < strike_threshold:
+        # До порога (COPRO/GURO/REAL_GORE): теневое скрытие поста и очистка архива/каналов
         shadow_ok, _ = await _ensure_post_shadowed(file_id, post_num)
-        # Если бот передан и есть post_num, сносим пост из каналов
         if bot and post_num > 0:
             try:
                 from common.database import get_all_channel_copies
@@ -1627,37 +1705,61 @@ async def process_file_extreme_defense(
                         bot
                     )
             except Exception as ch_err:
-                logger.warning(f"Strike 1 channel delete error for post #{post_num}: {ch_err}")
+                logger.warning(f"Strike {strikes} channel delete error for post #{post_num}: {ch_err}")
 
+        is_veteran_silent = (strike_threshold == VETERAN_STRIKE_THRESHOLD)
+        remaining = strike_threshold - strikes
         if shadow_ok:
-            log_msg = f"⚠️ AUTO-DEFENSE STRIKE 1: Пост #{post_num} юзера {author_id} скрыт (теги: {category}). При повторе будет локдаун."
-            extra_info = "Пост скрыт в тень. При повторе будет полный локдаун."
+            if is_veteran_silent:
+                log_msg = (
+                    f"⚠️ AUTO-DEFENSE STRIKE {strikes}/{strike_threshold} (silent veteran): "
+                    f"Пост #{post_num} юзера {author_id} молча скрыт в тень "
+                    f"(теги: {category}; причина: {reason[:100]}). До локдауна: {remaining}."
+                )
+            else:
+                log_msg = (
+                    f"⚠️ AUTO-DEFENSE STRIKE {strikes}: Пост #{post_num} юзера {author_id} скрыт "
+                    f"(теги: {category}; причина: {reason[:100]}). При повторе будет локдаун."
+                )
+            extra_info = (
+                f"Пост скрыт в тень. До локдауна осталось страйков: {remaining}."
+                if remaining > 1
+                else "Пост скрыт в тень. При повторе будет полный локдаун."
+            )
         else:
-            log_msg = f"⚠️ AUTO-DEFENSE STRIKE 1: НЕ УДАЛОСЬ скрыть пост #{post_num} юзера {author_id} в БД (теги: {category}). Требуется ручная проверка! При повторе будет локдаун."
+            log_msg = (
+                f"⚠️ AUTO-DEFENSE STRIKE {strikes}: НЕ УДАЛОСЬ скрыть пост #{post_num} юзера {author_id} в БД "
+                f"(теги: {category}; причина: {reason[:100]}). Требуется ручная проверка! "
+                f"({strikes}/{strike_threshold})"
+            )
             extra_info = "ВНИМАНИЕ: Не удалось подтвердить скрытие поста в БД (is_shadow). Требуется ручная проверка!"
 
         await log_global_event('bot', log_msg)
-        if bot:
+        # Для ветеранов (>100 постов) до 4-го страйка молча удаляем в тени без алертов,
+        # кроме случая, когда скрытие в БД НЕ подтвердилось (нужно ручное вмешательство).
+        if bot and (not is_veteran_silent or not shadow_ok):
             try:
                 await send_auto_snitch_alert(
                     bot=bot,
                     user_id=author_id,
                     board_id=board_id,
                     post_num=post_num,
-                    reason=f"Страйк 1 [{category}]: {reason}",
+                    reason=f"Страйк {strikes}/{strike_threshold} [{category}]: {reason}",
                     details=f"Шок-контент (теги: {tags[:120]}, описание: {description[:120]})",
                     extra_info=extra_info,
                 )
             except Exception as snitch_err:
-                logger.warning(f"Failed to send snitch alert on strike 1: {snitch_err}")
+                logger.warning(f"Failed to send snitch alert on strike {strikes}: {snitch_err}")
         return True
 
-    # ZERO-TOLERANCE (1-й страйк) или Страйк >= 2: ПОЛНЫЙ ЛОКДАУН
+    # ZERO-TOLERANCE (1-й страйк) или достигнут порог страйков (2 / 4 для ветеранов > 100 постов): ПОЛНЫЙ ЛОКДАУН
     if is_zero_tolerance:
-        try:
-            await apply_auto_censure(file_id, "shadow")
-        except Exception:
-            pass
+        zt_shadow_ok, _ = await _ensure_post_shadowed(file_id, post_num)
+        if not zt_shadow_ok:
+            logger.error(
+                f"🚨 [AUTO-DEFENSE] Failed to confirm shadow hide before ZERO-TOLERANCE lockdown "
+                f"(post=#{post_num}, user={author_id}, file={file_id[:16]}, category={category})"
+            )
 
     user_strikes_data = _EXTREME_STRIKES_CACHE.get(author_id, [])
     offending_posts = [s.get('post_num', 0) for s in user_strikes_data if s.get('post_num', 0) > 0]
@@ -1673,5 +1775,6 @@ async def process_file_extreme_defense(
         offending_post_nums=offending_posts,
         permanent=is_zero_tolerance,
         file_id=file_id,
+        strike_threshold=strike_threshold,
     )
     return True

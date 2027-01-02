@@ -1074,7 +1074,7 @@ async def _is_criminal_caller_blocked(
             is_muted = False
 
     if is_muted:
-        await message.answer("⛔ <b>Операция отклонена:</b> Вы находитесь в муте!", parse_mode="HTML")
+        await message.answer("🔇 <b>Не выйдет — ты в муте!</b> Сиди тихо, пока не выпустят.", parse_mode="HTML")
         return True
 
     if user_id in await _get_isolated_user_ids_safe(db, [user_id], board_id=board_id):
@@ -1250,8 +1250,8 @@ async def load_user_active_items(db: Any, user_id: int, board_id: str) -> Dict[s
         items = await _get_user_active_items(db, user_id, board_id)
         if isinstance(items, dict) and items:
             return items
-    except Exception:
-        pass
+    except Exception as _ai_err:
+        logger.warning(f"[CRIMINAL] _get_user_active_items failed ({board_id}): {_ai_err}")
 
     try:
         async with db.execute(
@@ -1276,8 +1276,8 @@ async def load_user_active_items(db: Any, user_id: int, board_id: str) -> Dict[s
                 data = json.loads(row[0])
                 if isinstance(data, dict):
                     return data
-    except Exception:
-        pass
+    except Exception as _xb_err:
+        logger.warning(f"[CRIMINAL] cross-board active_items fallback failed ({board_id}): {_xb_err}")
 
     return {}
 
@@ -1627,9 +1627,10 @@ async def execute_scout(
     if roll >= 0.75:  # 25% FAIL
         scout_cooldowns[(thief_id, target_id)] = now + SCOUT_COOLDOWN_SEC
         spotted_phrase = random.choice(SCOUT_FAIL_SPOTTED_PHRASES)
+        thief_lbl = "Анона" if thief_id in iso_ids else f"анона [<code>{thief_tag}</code>]"
         msg = (
             f"👀 <b>ПАЛЕВО НА ШМОНЕ!</b>\n"
-            f"Анон [<code>{target_tag}</code>] вовремя обернулся и заметил вороватые клешни анона [<code>{thief_tag}</code>]:\n"
+            f"Анон [<code>{target_tag}</code>] вовремя обернулся и заметил вороватые клешни {thief_lbl}:\n"
             f"<i>«{spotted_phrase}»</i>\n"
             f"🚨 Ты спалился! Повторный шмон этой цели заблокирован на <b>15 минут</b>!"
         )
@@ -1685,7 +1686,11 @@ async def execute_pickpocket(
     if thief_id == victim_id:
         return False, "🤡 Ты пытаешься обчистить сам себя? Ебать ты гений, позвони в дурку.", {"self_target": True}
 
-    thief_tag = format_anon_id(thief_id)
+    iso_pp = await _get_isolated_user_ids_safe(db, [thief_id, victim_id], board_id=board_id)
+    thief_is_iso = thief_id in iso_pp
+    thief_tag = "Анон" if thief_is_iso else format_anon_id(thief_id)
+    thief_tx_lbl = "Анона" if thief_is_iso else f"[{thief_tag}]"
+    thief_pp_lbl = "Анон" if thief_is_iso else f"Анон [<code>{thief_tag}</code>]"
     victim_tag = format_anon_id(victim_id)
 
     from common.database import (
@@ -1804,7 +1809,7 @@ async def execute_pickpocket(
                         db, thief_id, -paid_penalty, "pickpocket_penalty", f"Штраф за попадание под перцовку жертвы [{victim_tag}]"
                     )
                     await record_user_transaction(
-                        db, victim_id, paid_penalty, "pickpocket_compensation", f"Компенсация от карманника [{thief_tag}] за перцовку"
+                        db, victim_id, paid_penalty, "pickpocket_compensation", f"Компенсация от карманника {thief_tx_lbl} за перцовку"
                     )
 
             await save_user_active_items(db, thief_id, board_id, thief_items)
@@ -1819,7 +1824,7 @@ async def execute_pickpocket(
             )
             pepper_text = (
                 f"🧯 <b>ПЕРЦОВАЯ СТРУЯ В ЕБЛО! САМООБОРОНА СРАБОТАЛА!</b>\n"
-                f"Анон [<code>{thief_tag}</code>] попытался подрезать кошелек у анона [<code>{victim_tag}</code>], "
+                f"{thief_pp_lbl} попытался подрезать кошелек у анона [<code>{victim_tag}</code>], "
                 f"но нарвался на боевой перцовый баллончик «Шпага»!\n\n"
                 f"😵 Вор ослеплён едким газом на <b>30 минут</b>!\n"
                 f"🏷️ Статус: <b>[Крыса]</b> на 2 часа!\n"
@@ -1862,7 +1867,7 @@ async def execute_pickpocket(
                 await save_user_active_items(db, thief_id, board_id, thief_items)
                 await sync_user_criminal_status(db, thief_id, thief_items, sync_removals=True)
                 await record_user_transaction(
-                    db, victim_id, -stolen, "theft_victim", f"Срез кошелька карманником [{thief_tag}]"
+                    db, victim_id, -stolen, "theft_victim", f"Срез кошелька карманником {thief_tx_lbl}"
                 )
                 await record_user_transaction(
                     db, thief_id, stolen, "theft_dirty", f"Успешный карманный срез у анона [{victim_tag}]"
@@ -1912,7 +1917,7 @@ async def execute_pickpocket(
                         db, thief_id, -paid_penalty, "pickpocket_penalty", f"Штраф за провал карманной кражи у [{victim_tag}]"
                     )
                     await record_user_transaction(
-                        db, victim_id, paid_penalty, "pickpocket_compensation", f"Компенсация от пойманного карманника [{thief_tag}]"
+                        db, victim_id, paid_penalty, "pickpocket_compensation", f"Компенсация от пойманного карманника {thief_tx_lbl}"
                     )
 
             await save_user_active_items(db, thief_id, board_id, thief_items)
@@ -1927,7 +1932,7 @@ async def execute_pickpocket(
             loud_text = (
                 f"🐀 <b>КРЫСА ПОЙМАНА С ПОЛИЧНЫМ!</b>\n"
                 f"<i>«{fail_phrase}»</i>\n\n"
-                f"Анон [<code>{thief_tag}</code>] пытался втихаря срезать кошелек у анона [<code>{victim_tag}</code>], "
+                f"{thief_pp_lbl} пытался втихаря срезать кошелек у анона [<code>{victim_tag}</code>], "
                 f"но обосрался на весь тред и застрял пальцами в чужом кармане!\n\n"
                 f"🏷️ Статус: <b>[Крыса]</b> на 2 часа!\n"
                 f"{pen_line}"
@@ -2003,9 +2008,10 @@ async def execute_arrest(
         criminal_profile = get_criminal_profile(criminal_items)
 
         if criminal_profile["wanted_stars"] < 1:
+            criminal_clean_lbl = "Анона" if criminal_id in iso_arrest else f"анона [<code>{criminal_tag}</code>]"
             msg = (
                 f"🕊️ <b>ЧИСТ ПЕРЕД ЗАКОНОМ!</b>\n"
-                f"У анона [<code>{criminal_tag}</code>] нет активных звёзд розыска (0★).\n"
+                f"У {criminal_clean_lbl} нет активных звёзд розыска (0★).\n"
                 f"Дружинникам запрещено вязать законопослушных сычей!"
             )
             return False, msg, {"not_wanted": True}
@@ -2050,9 +2056,10 @@ async def execute_arrest(
                     if paid_fine > 0
                     else "💸 Штраф: <b>0 ₪</b> (на балансе пусто, в фонд ничего не зачислено).\n"
                 )
+                officer_bf_lbl = "Анон" if officer_id in iso_arrest else f"Анон [<code>{officer_tag}</code>]"
                 backfire_text = (
                     f"🚨 <b>ПАЛЁНАЯ КСИВА! Майор раскусил подделку!</b>\n"
-                    f"Анон [<code>{officer_tag}</code>] попытался задержать преступника по картонному удостоверению из перехода!\n"
+                    f"{officer_bf_lbl} попытался задержать преступника по картонному удостоверению из перехода!\n"
                     f"<i>«Ты кому эту туалетную бумагу суешь, щегол?! В дежурку его!»</i>\n\n"
                     f"⚖️ <b>Приговор фальшивомонетчику:</b>\n"
                     f"{fine_line}"
@@ -2105,9 +2112,10 @@ async def execute_arrest(
         abu_burn = round(bounty * BOUNTY_ABU_SHARE, 2)
 
         if officer_payout > 0:
+            criminal_tx_lbl = "Анона" if criminal_id in iso_arrest else f"[{criminal_tag}]"
             await add_user_global_balance(db, officer_id, board_id, officer_payout)
             await record_user_transaction(
-                db, officer_id, officer_payout, "bounty_reward", f"Награда за поимку преступника [{criminal_tag}] ({stars}★)"
+                db, officer_id, officer_payout, "bounty_reward", f"Награда за поимку преступника {criminal_tx_lbl} ({stars}★)"
             )
         if abu_burn > 0:
             await add_to_abu_fund(db, abu_burn, donor_id=criminal_id, reason=f"bounty_burn_{criminal_id}")
@@ -2137,10 +2145,11 @@ async def execute_arrest(
             criminal_items["dirty_balance"] = rem_dirty
             dirty_bonus = min(15000.0, round(seized_dirty * 0.15, 2))
             if dirty_bonus > 0:
+                criminal_tx_lbl = "Анона" if criminal_id in iso_arrest else f"[{criminal_tag}]"
                 await add_user_global_balance(db, officer_id, board_id, dirty_bonus)
                 await record_user_transaction(
                     db, officer_id, dirty_bonus, "bounty_reward",
-                    f"Премия за изъятие грязного общака [{criminal_tag}]"
+                    f"Премия за изъятие грязного общака {criminal_tx_lbl}"
                 )
             abu_dirty_share = round(seized_dirty - dirty_bonus, 2)
             if abu_dirty_share > 0:
@@ -2161,10 +2170,12 @@ async def execute_arrest(
             f"\n🧤 <b>Конфискация общака:</b> изъято <b>{seized_dirty:,.0f} ₪</b> меченых шекелей"
             + (f" (+<b>{dirty_bonus:,.0f} ₪</b> премия охотнику!)" if dirty_bonus > 0 else "!")
         )
+    officer_lbl = "Анон" if officer_id in iso_arrest else f"[<code>{officer_tag}</code>]"
+    criminal_lbl = "Анона" if criminal_id in iso_arrest else f"[<code>{criminal_tag}</code>]"
     arrest_msg = (
         f"👮‍♂️ <b>ОБЛАВА ДРУЖИННИКОВ! ВОР В ЗАКОНЕ ПРИНЯТ!</b>\n"
         f"<i>«{druzhina_phrase}»</i>\n\n"
-        f"Офицер [<code>{officer_tag}</code>] жестко положил преступника [<code>{criminal_tag}</code>] ({stars}★) мордой в асфальт!\n\n"
+        f"Офицер {officer_lbl} жестко положил преступника {criminal_lbl} ({stars}★) мордой в асфальт!\n\n"
         f"🔒 <b>Приговор суда:</b> <b>{jail_minutes} минут</b> в КПЗ (полный мут)!\n"
         f"💰 <b>Награда за голову:</b> <code>{bounty:,.2f} ₪</code>\n"
         f"  ├ Офицеру: <b>+{officer_payout:,.2f} ₪</b> (60%)\n"
@@ -2440,28 +2451,36 @@ async def cmd_pickpocket(message: types.Message, board_id: Optional[str] = None)
         await message.answer(reply_text, parse_mode="HTML")
         if meta.get("peppersprayed"):
             try:
-                thief_name = format_anon_id(user_id)
+                pp_iso = await _get_isolated_user_ids_safe(db, [user_id], board_id=board_id)
+                thief_dm_lbl = "Анон" if user_id in pp_iso else f"[<code>{format_anon_id(user_id)}</code>]"
                 await message.bot.send_message(
                     target_id,
                     f"🧯 <b>ТВОЙ ПЕРЦОВЫЙ БАЛЛОНЧИК СРАБОТАЛ В /{board_id}/!</b>\n"
-                    f"Карманник [<code>{thief_name}</code>] пытался срезать твой кошелек, но получил струю в лицо!\n"
+                    f"Карманник {thief_dm_lbl} пытался срезать твой кошелек, но получил струю в лицо!\n"
                     f"💰 Тебе выплачена компенсация: <b>+{meta.get('penalty', 0):,.0f} ₪</b> с кармана вора!",
                     parse_mode="HTML",
                 )
-            except Exception:
-                pass
+            except Exception as _dm_err:
+                if type(_dm_err).__name__ == "TelegramForbiddenError":
+                    logger.debug(f"[cmd_pickpocket] Victim DM blocked ({board_id}): {_dm_err}")
+                else:
+                    logger.warning(f"[cmd_pickpocket] Victim pepper DM failed ({board_id}): {_dm_err}")
         elif meta.get("caught"):
             try:
-                thief_name = format_anon_id(user_id)
+                pp_iso = await _get_isolated_user_ids_safe(db, [user_id], board_id=board_id)
+                thief_dm_lbl = "Анон" if user_id in pp_iso else f"[<code>{format_anon_id(user_id)}</code>]"
                 await message.bot.send_message(
                     target_id,
                     f"🐀 <b>ТЫ ПОЙМАЛ КАРМАННИКА С ПОЛИЧНЫМ В /{board_id}/!</b>\n"
-                    f"Вор [<code>{thief_name}</code>] пытался срезать твой кошелек, но спалился!\n"
+                    f"Вор {thief_dm_lbl} пытался срезать твой кошелек, но спалился!\n"
                     f"💰 Тебе выплачена компенсация: <b>+{meta.get('penalty', 0):,.0f} ₪</b>!",
                     parse_mode="HTML",
                 )
-            except Exception:
-                pass
+            except Exception as _dm_err:
+                if type(_dm_err).__name__ == "TelegramForbiddenError":
+                    logger.debug(f"[cmd_pickpocket] Victim DM blocked ({board_id}): {_dm_err}")
+                else:
+                    logger.warning(f"[cmd_pickpocket] Victim caught DM failed ({board_id}): {_dm_err}")
 
 
 @criminal_router.message(Command("arrest", "принять", "задержать", ignore_case=True, ignore_mention=True))
@@ -2504,19 +2523,23 @@ async def cmd_arrest(message: types.Message, board_id: Optional[str] = None):
     await message.answer(result_text, parse_mode="HTML")
     if ok_arrest:
         try:
-            officer_name = format_anon_id(user_id)
+            ar_iso = await _get_isolated_user_ids_safe(db, [user_id], board_id=board_id)
+            officer_dm_lbl = "Анон" if user_id in ar_iso else f"[<code>{format_anon_id(user_id)}</code>]"
             jail_min = res_arrest.get("jail_minutes", 15)
             await message.bot.send_message(
                 target_id,
                 f"👮‍♂️ <b>ТЕБЯ АРЕСТОВАЛА ДРУЖИНА В /{board_id}/!</b>\n"
-                f"Офицер [<code>{officer_name}</code>] задержал тебя по ориентировке.\n"
+                f"Офицер {officer_dm_lbl} задержал тебя по ориентировке.\n"
                 f"🔒 Срок в КПЗ: <b>{jail_min} минут</b>.\n"
                 f"Все заточки и отмычки конфискованы!\n"
                 f"💡 Ты можешь дать взятку (<code>/bribe</code>) для досрочного освобождения.",
                 parse_mode="HTML",
             )
-        except Exception:
-            pass
+        except Exception as _dm_err:
+            if type(_dm_err).__name__ == "TelegramForbiddenError":
+                logger.debug(f"[cmd_arrest] Arrested user DM blocked ({board_id}): {_dm_err}")
+            else:
+                logger.warning(f"[cmd_arrest] Arrested user DM failed ({board_id}): {_dm_err}")
 
 
 def build_darknet_keyboard(balance: float) -> InlineKeyboardMarkup:
@@ -2770,8 +2793,8 @@ async def cb_darknet_buy(callback_query: types.CallbackQuery, board_id: Optional
                 new_text = build_darknet_menu_text(new_bal, active_items)
                 new_kb = build_darknet_keyboard(new_bal)
                 await _update_darknet_or_banner_message(callback_query.message, new_text, new_kb)
-            except Exception:
-                pass
+            except Exception as _ui_err:
+                logger.warning(f"[cb_darknet_buy] Menu refresh failed ({board_id}): {_ui_err}")
         else:
             clean_text = re.sub(r"<[^>]+>", "", reply_text)[:190]
             await callback_query.answer(clean_text, show_alert=True)
@@ -2859,15 +2882,15 @@ async def cb_darknet_open_shop(callback_query: types.CallbackQuery, board_id: Op
         from main import cb_shop_main_hub
         await cb_shop_main_hub(callback_query, board_id=board_id)
         return
-    except Exception:
-        pass
+    except Exception as _sh_err:
+        logger.warning(f"[cb_darknet_open_shop] cb_shop_main_hub failed ({board_id}): {_sh_err}")
 
     try:
         from main import cb_prof_shop
         await cb_prof_shop(callback_query, board_id=board_id)
         return
-    except Exception:
-        pass
+    except Exception as _sh_err:
+        logger.warning(f"[cb_darknet_open_shop] cb_prof_shop failed ({board_id}): {_sh_err}")
 
     try:
         from main import _build_main_shop_hub
@@ -2875,8 +2898,8 @@ async def cb_darknet_open_shop(callback_query: types.CallbackQuery, board_id: Op
         text, kb = _build_main_shop_hub(user_id, bal)
         await render_menu_transition(callback_query, text, kb, category="shop", prefer_banner=True)
         return
-    except Exception:
-        pass
+    except Exception as _sh_err:
+        logger.warning(f"[cb_darknet_open_shop] _build_main_shop_hub fallback failed ({board_id}): {_sh_err}")
 
     await callback_query.answer()
     if callback_query.message:
@@ -3375,9 +3398,10 @@ async def execute_chloroform(
             db, thief_id, 0.0, "chloroform_use", f"Применение хлороформа на анона [{victim_tag}]"
         )
 
+    thief_cl_lbl = "Анон" if thief_id in iso_chlor else f"Анон [<code>{thief_tag}</code>]"
     msg = (
         f"🧪 <b>ХЛОРОФОРМ ПРИМЕНЁН!</b>\n"
-        f"Анон [<code>{thief_tag}</code>] подкрался сзади и прижал смоченную хлороформом тряпку к лицу анона [<code>{victim_tag}</code>]!\n\n"
+        f"{thief_cl_lbl} подкрался сзади и прижал смоченную хлороформом тряпку к лицу анона [<code>{victim_tag}</code>]!\n\n"
         f"💤 Жертва крепко спит и пускает слюни на <b>30 минут</b>!\n"
         f"🧯 Перцовый баллончик цели полностью отключен и не сработает!\n"
         f"🧪 Осталось флаконов хлороформа: <b>{thief_items['chloroform']}</b>"
@@ -3430,16 +3454,20 @@ async def cmd_chloroform(message: types.Message, board_id: Optional[str] = None)
     await message.answer(reply_text, parse_mode="HTML")
     if ok_chlor:
         try:
-            thief_name = format_anon_id(user_id)
+            cl_iso = await _get_isolated_user_ids_safe(db, [user_id], board_id=board_id)
+            thief_dm_lbl = "Анон" if user_id in cl_iso else f"Анон [<code>{format_anon_id(user_id)}</code>]"
             await message.bot.send_message(
                 target_id,
                 f"🧪 <b>ТЕБЯ УСЫПИЛИ ХЛОРОФОРМОМ В /{board_id}/!</b>\n"
-                f"Анон [<code>{thief_name}</code>] подкрался сзади и прижал смоченную хлороформом тряпку к твоему лицу.\n"
+                f"{thief_dm_lbl} подкрался сзади и прижал смоченную хлороформом тряпку к твоему лицу.\n"
                 f"Ты крепко спишь на 30 минут — твой перцовый баллончик временно отключен!",
                 parse_mode="HTML",
             )
-        except Exception:
-            pass
+        except Exception as _dm_err:
+            if type(_dm_err).__name__ == "TelegramForbiddenError":
+                logger.debug(f"[cmd_chloroform] Victim DM blocked ({board_id}): {_dm_err}")
+            else:
+                logger.warning(f"[cmd_chloroform] Victim DM failed ({board_id}): {_dm_err}")
 
 
 @criminal_router.message(

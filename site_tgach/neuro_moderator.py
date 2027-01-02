@@ -998,10 +998,12 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str, initial_tags_st
                             logger.error(f"[DeepCheck] execute_extreme_lockdown failed for {uid}: {ld_err}")
                             await update_shadow_mute(uid, "ALL", perm_ts, reason=f"auto_deepcheck_{(ext_category or 'csam').lower()}")
                     else:
-                        # Non-zero-tolerance (GURO/REAL_GORE/COPRO): enforce 2-strike policy
-                        # Strike 1 = shadow hide + snitch alert; Strike >= 2 in 48h = 24h lockdown
+                        # Non-zero-tolerance (GURO/REAL_GORE/COPRO): 4 strikes for veterans (>100 posts, silent shadow), else 2 strikes
                         try:
-                            from extreme_defense_engine import process_file_extreme_defense
+                            from extreme_defense_engine import (
+                                process_file_extreme_defense,
+                                get_extreme_strike_threshold,
+                            )
                             handled = await process_file_extreme_defense(
                                 bot=bot,
                                 file_id=file_id,
@@ -1017,10 +1019,11 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str, initial_tags_st
                                     send_auto_snitch_alert,
                                     execute_extreme_lockdown,
                                 )
+                                strike_threshold = await get_extreme_strike_threshold(uid)
                                 strikes = await register_extreme_strike(
                                     uid, pid, ext_category or "REAL_GORE", file_id, b_id
                                 )
-                                if strikes >= 2:
+                                if strikes >= strike_threshold:
                                     await execute_extreme_lockdown(
                                         bot=bot,
                                         author_id=uid,
@@ -1030,14 +1033,16 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str, initial_tags_st
                                         offending_post_nums=[pid],
                                         permanent=False,
                                         file_id=file_id,
+                                        strike_threshold=strike_threshold,
                                     )
-                                elif bot:
+                                    lockdown_notified_admins = True
+                                elif bot and strike_threshold <= 2:
                                     await send_auto_snitch_alert(
                                         bot=bot,
                                         user_id=uid,
                                         board_id=b_id,
                                         post_num=pid,
-                                        reason=f"Страйк 1 [{ext_category or 'REAL_GORE'}]: {ext_reason or description[:120]}",
+                                        reason=f"Страйк {strikes}/{strike_threshold} [{ext_category or 'REAL_GORE'}]: {ext_reason or description[:120]}",
                                         details=f"DeepCheck ({context_tags[:120]}): {description[:120]}",
                                         extra_info="Пост скрыт в тень. При повторе будет 24ч локдаун.",
                                     )
@@ -1046,9 +1051,14 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str, initial_tags_st
                             await update_shadow_mute(uid, b_id, duration_seconds=86400, reason=f"auto_copro_guro_{(ext_category or 'guro').lower()}")
                     banned_authors.add(uid)
 
-                    # Логируем событие в БД
-                    sanction_label = "PERMANENTLY shadowbanned" if is_zero_tolerance else "processed via 2-strike policy"
-                    log_msg = f"🛡️ SITE NEURO-MOD [{ext_category}]: User {uid} (IP: {ip_addr or 'unknown'}) {sanction_label} + media banned, post #{pid} wiped"
+                    # Логируем событие в БД (точное описание фактической санкции)
+                    if is_zero_tolerance:
+                        sanction_label = "PERMANENTLY shadowbanned + media banned, post wiped"
+                    elif lockdown_notified_admins:
+                        sanction_label = "strike threshold reached -> 24h shadowmute + media banned, post wiped"
+                    else:
+                        sanction_label = "post shadowed (no media ban yet)"
+                    log_msg = f"🛡️ SITE NEURO-MOD [{ext_category}]: User {uid} (IP: {ip_addr or 'unknown'}) {sanction_label} (post #{pid})"
                     spawn_task(log_global_event("site", log_msg))
 
                     # 3. Уведомляем админов только если execute_extreme_lockdown ещё не отправил карточку с кнопками

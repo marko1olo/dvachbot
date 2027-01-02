@@ -114,6 +114,27 @@ def _safe_ts(val: Any) -> int:
             return 0
     return 0
 
+
+def _parse_extinguisher_charges(val: Any, default: int = 1) -> int:
+    """Safely parses extinguisher_obep_charges without turning 0/bool/corrupt values into 1."""
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return 0
+    if isinstance(val, (int, float)):
+        if isinstance(val, float) and (math.isnan(val) or math.isinf(val)):
+            return 0
+        return max(0, int(val))
+    if isinstance(val, str):
+        try:
+            f = float(val.strip())
+            if math.isnan(f) or math.isinf(f):
+                return 0
+            return max(0, int(f))
+        except (ValueError, TypeError, OverflowError):
+            return 0
+    return 0
+
 market_router = Router(name="market_router")
 router = market_router  # Alias for backward compatibility
 
@@ -621,10 +642,15 @@ def extract_item_for_escrow(active_items: Dict[str, Any], item_id: str, item_typ
         if clean_id in ("extinguisher_obep", "extinguisher"):
             if not active_items.get("extinguisher_obep"):
                 return False, {}, "У вас нет Огнетушителя ОБЭП."
-            charges = active_items.pop("extinguisher_obep_charges", 1)
+            charges = _parse_extinguisher_charges(active_items.get("extinguisher_obep_charges"), default=1)
+            if charges <= 0:
+                active_items.pop("extinguisher_obep", None)
+                active_items.pop("extinguisher_obep_charges", None)
+                return False, {}, "❌ Твой Огнетушитель ОБЭП пуст (0 зарядов)."
+            active_items.pop("extinguisher_obep_charges", None)
             active_items.pop("extinguisher_obep", None)
             item_data["canonical_id"] = "extinguisher_obep"
-            item_data["charges"] = max(1, int(charges or 1))
+            item_data["charges"] = charges
             return True, item_data, ""
 
         gun_info = WEAPONS_CATALOG.get(clean_id, {})
@@ -645,10 +671,15 @@ def extract_item_for_escrow(active_items: Dict[str, Any], item_id: str, item_typ
         if clean_id in ("extinguisher_obep", "extinguisher"):
             if not active_items.get("extinguisher_obep"):
                 return False, {}, "У вас нет Огнетушителя ОБЭП."
-            charges = active_items.pop("extinguisher_obep_charges", 1)
+            charges = _parse_extinguisher_charges(active_items.get("extinguisher_obep_charges"), default=1)
+            if charges <= 0:
+                active_items.pop("extinguisher_obep", None)
+                active_items.pop("extinguisher_obep_charges", None)
+                return False, {}, "❌ Твой Огнетушитель ОБЭП пуст (0 зарядов)."
+            active_items.pop("extinguisher_obep_charges", None)
             active_items.pop("extinguisher_obep", None)
             item_data["canonical_id"] = "extinguisher_obep"
-            item_data["charges"] = max(1, int(charges or 1))
+            item_data["charges"] = charges
             return True, item_data, ""
 
         elif clean_id in ("pills", "pills_gun"):
@@ -864,9 +895,11 @@ def restore_item_to_active_items(active_items: Dict[str, Any], item_id: str, ite
 
     elif item_type == "weapon":
         if clean_id in ("extinguisher_obep", "extinguisher"):
-            charges = item_data.get("charges", 1)
-            active_items["extinguisher_obep"] = True
-            active_items["extinguisher_obep_charges"] = active_items.get("extinguisher_obep_charges", 0) + max(1, int(charges or 1))
+            charges = _parse_extinguisher_charges(item_data.get("charges"), default=1)
+            if charges > 0:
+                prev_c = _parse_extinguisher_charges(active_items.get("extinguisher_obep_charges"), default=0)
+                active_items["extinguisher_obep"] = True
+                active_items["extinguisher_obep_charges"] = prev_c + charges
         else:
             gun_info = WEAPONS_CATALOG.get(clean_id, {})
             gun_key = gun_info.get("gun_key", f"{clean_id}_gun")
@@ -874,9 +907,11 @@ def restore_item_to_active_items(active_items: Dict[str, Any], item_id: str, ite
 
     elif item_type == "pharma":
         if clean_id in ("extinguisher_obep", "extinguisher"):
-            charges = item_data.get("charges", 1)
-            active_items["extinguisher_obep"] = True
-            active_items["extinguisher_obep_charges"] = active_items.get("extinguisher_obep_charges", 0) + max(1, int(charges or 1))
+            charges = _parse_extinguisher_charges(item_data.get("charges"), default=1)
+            if charges > 0:
+                prev_c = _parse_extinguisher_charges(active_items.get("extinguisher_obep_charges"), default=0)
+                active_items["extinguisher_obep"] = True
+                active_items["extinguisher_obep_charges"] = prev_c + charges
         elif clean_id in ("pills", "pills_gun"):
             active_items["pills_count"] = active_items.get("pills_count", 0) + item_data.get("count", 1)
             active_items["pills_gun"] = True
@@ -1745,6 +1780,11 @@ def get_user_sellable_items_list(active_items: Dict[str, Any]) -> List[Tuple[str
         cid = info["id"]
         if cid in seen:
             continue
+        if cid == "extinguisher_obep":
+            if active_items.get("extinguisher_obep") and _parse_extinguisher_charges(active_items.get("extinguisher_obep_charges"), default=1) > 0:
+                found.append((cid, "weapon", info["name"]))
+                seen.add(cid)
+            continue
         gkey = info.get("gun_key", f"{cid}_gun")
         if active_items.get(gkey) or active_items.get(cid):
             found.append((cid, "weapon", info["name"]))
@@ -1787,8 +1827,9 @@ def get_user_sellable_items_list(active_items: Dict[str, Any]) -> List[Tuple[str
 
     # 5. Elite Relics & Special Gear
     if active_items.get("extinguisher_obep") and "extinguisher_obep" not in seen:
-        found.append(("extinguisher_obep", "weapon", "🧯 Огнетушитель ОБЭП"))
-        seen.add("extinguisher_obep")
+        if _parse_extinguisher_charges(active_items.get("extinguisher_obep_charges"), default=1) > 0:
+            found.append(("extinguisher_obep", "weapon", "🧯 Огнетушитель ОБЭП"))
+            seen.add("extinguisher_obep")
     if (active_items.get("lootbox_whale", 0) or active_items.get("whale_safe", 0)) and "lootbox_whale" not in seen:
         found.append(("lootbox_whale", "lootbox", "🐋 Сейф Олигарха"))
         seen.add("lootbox_whale")
@@ -2585,11 +2626,15 @@ async def cb_market_sell_item(callback: types.CallbackQuery, board_id: str | Non
                 db = await get_pool()
                 b_id = board_id or "b"
                 s_items = await _load_user_active_items_for_update(db, callback.from_user.id, b_id)
-                raw_ch = s_items.get("extinguisher_obep_charges", 1 if s_items.get("extinguisher_obep") else 1)
-                if not isinstance(raw_ch, bool):
-                    charge_count = max(1, int(raw_ch or 1))
+                charge_count = _parse_extinguisher_charges(
+                    s_items.get("extinguisher_obep_charges"),
+                    default=1 if s_items.get("extinguisher_obep") else 0,
+                )
             except Exception:
                 charge_count = 1
+            if charge_count <= 0:
+                await safe_callback_answer(callback, "❌ Твой Огнетушитель ОБЭП пуст (0 зарядов).", show_alert=True)
+                return
             if charge_count > 1:
                 charge_note = f"⚠️ <i>ВНИМАНИЕ: выставляются ВСЕ <b>{charge_count} зар.</b> одним лотом!</i>\n"
 

@@ -129,8 +129,8 @@ async def ensure_votemute_tables(db=None) -> None:
         );
         """)
         await db.execute("CREATE INDEX IF NOT EXISTS idx_user_immunity_exp ON UserImmunity(expires_at);")
-    except Exception:
-        pass
+    except Exception as _ddl_err:
+        logger.warning(f"[votemute] ensure UserImmunity DDL failed: {_ddl_err}")
     try:
         await db.execute("""
         CREATE TABLE IF NOT EXISTS VotemuteVoterBans (
@@ -141,14 +141,14 @@ async def ensure_votemute_tables(db=None) -> None:
         );
         """)
         await db.execute("CREATE INDEX IF NOT EXISTS idx_votemute_voter_bans_exp ON VotemuteVoterBans(expires_at);")
-    except Exception:
-        pass
+    except Exception as _ddl_err:
+        logger.warning(f"[votemute] ensure VotemuteVoterBans DDL failed: {_ddl_err}")
     try:
         await db.execute("CREATE INDEX IF NOT EXISTS idx_votemutes_target_status ON Votemutes(board_id, target_id, status);")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_votemutes_post_status ON Votemutes(post_num, status);")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_votemute_votes_voter ON VotemuteVotes(voter_id);")
-    except Exception:
-        pass
+    except Exception as _ddl_err:
+        logger.warning(f"[votemute] ensure Votemutes indexes failed: {_ddl_err}")
 
 
 # -----------------------------------------------------------------------------
@@ -276,8 +276,8 @@ async def resolve_votemute_token(token: str) -> Optional[Tuple[int, int]]:
                         async with db.execute("SELECT voter_id FROM VotemuteVotes WHERE vote_id = ?", (row[0],)) as vcur:
                             for vrow in await vcur.fetchall():
                                 voters.add(vrow[0])
-                    except Exception:
-                        pass
+                    except Exception as _vq_err:
+                        logger.warning(f"[votemute] resolve_votemute_token voters query failed (vote_id={row[0]}): {_vq_err}")
                     bcast = []
                     try:
                         bcast = json.loads(row[13]) if row[13] else []
@@ -1536,8 +1536,8 @@ async def start_or_add_vote(
                                     break
                             if pv not in seen_prior:
                                 seen_prior.append(pv)
-                    except Exception:
-                        pass
+                    except Exception as _cv_err:
+                        logger.warning(f"[votemute] prior covote clique scan failed (vote_id={vote_id}): {_cv_err}")
                 vm_mem = {
                     "key": vote_id,
                     "vote_id": vote_id,
@@ -1583,8 +1583,8 @@ async def start_or_add_vote(
                                 cq_uid = int(cqrow[0]) if cqrow and cqrow[0] else 0
                                 if cq_uid and cq_uid != voter_id and cq_uid not in clique_peers_check:
                                     clique_peers_check.append(cq_uid)
-                    except Exception:
-                        pass
+                    except Exception as _cq_err:
+                        logger.warning(f"[votemute] covote peer query failed (vote_id={vote_id}): {_cq_err}")
                     matched_peer = 0
                     matched_shared = 0
                     for peer_uid in clique_peers_check:
@@ -1970,16 +1970,16 @@ async def _check_public_and_shadow_mute(db, user_id: int, board_id: str) -> Tupl
                     row = await row
             if row is not None and not type(row).__name__.endswith("Mock"):
                 is_public = bool(row)
-        except Exception:
-            pass
+        except Exception as _m_err:
+            logger.warning(f"[votemute] DB Mutes check failed ({b_id}): {_m_err}")
 
     # 3. Compatibility fallback for tests mocking check_user_is_muted when not shadow-muted
     if not is_public and not is_shadow:
         try:
             if await check_user_is_muted(db, user_id, b_id):
                 is_public = True
-        except Exception:
-            pass
+        except Exception as _m_err:
+            logger.warning(f"[votemute] check_user_is_muted fallback failed ({b_id}): {_m_err}")
 
     return is_public, is_shadow
 
@@ -2101,8 +2101,8 @@ async def cmd_votemute(message: types.Message, board_id: Optional[str] = None):
                     await message.bot.send_message(
                         voter_id, fake_text, reply_markup=fake_kb, parse_mode="HTML"
                     )
-                except Exception:
-                    pass
+                except Exception as _fk_err:
+                    logger.warning(f"[votemute] fake shadow card DM failed ({board_id}): {_fk_err}")
         else:
             target_reply_id = message.reply_to_message.message_id if message.reply_to_message else None
             await message.answer(
@@ -2394,8 +2394,8 @@ async def cmd_votemute(message: types.Message, board_id: Optional[str] = None):
                         from common.database import get_isolated_user_ids
                         if target_id in await get_isolated_user_ids([target_id], db=db):
                             target_is_iso = True
-                    except Exception:
-                        pass
+                    except Exception as _iso_err:
+                        logger.warning(f"[votemute] get_isolated_user_ids failed in broadcast ({board_id}): {_iso_err}")
                     if not target_is_iso:
                         try:
                             if b_data.get("user_settings", {}).get(target_id, {}).get("is_isolated"):

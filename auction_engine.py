@@ -518,8 +518,8 @@ async def dispatch_auction_completion_notifications(
         winner_id = auc.get("winner_id")
         winning_bid = auc.get("winning_bid", 0.0)
 
-        # 1. Личное сообщение победителю в Telegram
-        if winner_id and winning_bid > 0 and b_bot:
+        # 1. Личное сообщение победителю в Telegram (не шлём забаненным / удалённым)
+        if winner_id and winning_bid > 0 and b_bot and not auc.get("reward_skipped_reason"):
             dm_text = format_auction_winner_dm(auc)
             try:
                 await b_bot.send_message(
@@ -1251,11 +1251,16 @@ async def cmd_bid(message: types.Message):
         f"\n\n{format_anti_sniping_notice(300)}"
         if res.get("extended") else ""
     )
-    prev_txt = (
-        f"\n\n🔄 <b>Авто-возврат депозита:</b> Бывшему лидеру <b>{generate_anon_name(res.get('previous_winner'))}</b> "
-        f"все 100% депозита улетели обратно на баланс — Абу не зажал ни гроша."
-        if res.get("previous_winner") else ""
-    )
+    prev_winner_id_msg = res.get("previous_winner")
+    if prev_winner_id_msg:
+        prev_is_iso = await _is_user_isolated_db(db, int(prev_winner_id_msg))
+        prev_label = "Анон" if prev_is_iso else generate_anon_name(prev_winner_id_msg)
+        prev_txt = (
+            f"\n\n🔄 <b>Авто-возврат депозита:</b> Бывшему лидеру <b>{prev_label}</b> "
+            f"все 100% депозита улетели обратно на баланс — Абу не зажал ни гроша."
+        )
+    else:
+        prev_txt = ""
 
     # Уведомление предыдущему лидеру о перебитии ставки и 100% эскроу-возврате
     if res.get("previous_winner"):
@@ -1945,7 +1950,7 @@ async def cmd_chad_hit(message: types.Message, board_id: str | None = None, **kw
         await message.reply("❌ Самозаказ? Не еби мозг, Киберчед не бьёт заказчика по его же просьбе.")
         return
 
-    # Respect cyberchad_amulet on target before burning voucher
+    # Respect cyberchad_amulet on target before burning voucher (fail-closed on lookup error)
     if target_author_id:
         try:
             from ai_manager import check_user_has_cyberchad_amulet
@@ -1955,8 +1960,13 @@ async def cmd_chad_hit(message: types.Message, board_id: str | None = None, **kw
                     parse_mode="HTML",
                 )
                 return
-        except Exception:
-            pass
+        except Exception as am_err:
+            logger.warning("[chad_hit] Amulet check failed (fail-closed, voucher kept): target=%s board=%s err=%s", target_author_id, board_id, am_err)
+            await message.reply(
+                "⚠️ Не удалось проверить Оберег цели — попробуй чуть позже. Ваучер не списан.",
+                parse_mode="HTML",
+            )
+            return
 
     # Atomically decrement voucher BEFORE any LLM/TTS call
     ok_dec, left_after = await _atomic_adjust_chad_hit_voucher(db, user_id, board_id, -1)

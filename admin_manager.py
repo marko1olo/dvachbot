@@ -448,8 +448,8 @@ async def cmd_filter(message: types.Message, board_id: str | None, stream: str =
                 try:
                     from common.spam_filter import _spam_filter_words
                     _spam_filter_words[board_id].add(word_to_add)
-                except Exception:
-                    pass
+                except Exception as _sf_err:
+                    logger.warning(f"[cmd_filter] Failed to sync added spam word to RAM ({board_id}): {_sf_err}")
                 if lang == 'en': msg = f"✅ Added '<code>{escape_html(word_to_add)}</code>'."
                 elif lang == 'jp': msg = f"✅ '<code>{escape_html(word_to_add)}</code>' を追加しました。"
                 else: msg = f"✅ Слово '<code>{escape_html(word_to_add)}</code>' добавлено."
@@ -469,8 +469,8 @@ async def cmd_filter(message: types.Message, board_id: str | None, stream: str =
             try:
                 from common.spam_filter import _spam_filter_words
                 _spam_filter_words[board_id].discard(word_to_remove)
-            except Exception:
-                pass
+            except Exception as _sf_err:
+                logger.warning(f"[cmd_filter] Failed to sync removed spam word from RAM ({board_id}): {_sf_err}")
             if removed:
                 if lang == 'en': msg = f"🗑 Removed '<code>{escape_html(word_to_remove)}</code>'."
                 elif lang == 'jp': msg = f"🗑 '<code>{escape_html(word_to_remove)}</code>' を削除しました。"
@@ -1030,8 +1030,8 @@ async def cmd_wipe(message: types.Message, board_id: str | None, stream: str = '
                     row = await cursor.fetchone()
                     if row:
                         target_id = row[0]
-            except Exception:
-                pass
+            except Exception as _cc_err:
+                logger.warning(f"[cmd_wipe] ChannelCopies target lookup failed ({board_id}): {_cc_err}")
         if command_args: duration_str = command_args[0]
     elif command_args:
         raw_target = command_args[0].lstrip('#').strip()

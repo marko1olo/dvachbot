@@ -55,7 +55,7 @@ class MultiStreamBotPool:
                 self.all_bots.append(bot)
                 self._main_bot_id = bot_id
             except Exception as e:
-                logger.error(f"Error loading main BOT_TOKEN into BotPool: {e}")
+                logger.error("Error loading main BOT_TOKEN into BotPool: %s", e, exc_info=True)
 
     def _load_dead_bots_cache(self):
         """Загружает кэш недавно умерших (Unauthorized) ботов с TTL 7 дней, чтобы не перебирать их после рестарта."""
@@ -82,7 +82,7 @@ class MultiStreamBotPool:
             if loaded:
                 logger.info(f"🔇 Loaded {loaded} cached dead bot_id(s) from dead_upload_bots.json")
         except Exception as e:
-            logger.debug(f"Failed to load dead bots cache: {e}")
+            logger.warning("Failed to load dead bots cache (%s): %s: %s", self._dead_bots_cache_path, type(e).__name__, e)
 
     def _save_dead_bots_cache(self):
         """Атомарно сохраняет dead bot_id (без секретов/токенов) на диск."""
@@ -98,7 +98,8 @@ class MultiStreamBotPool:
                     raw = json.loads(self._dead_bots_cache_path.read_text(encoding="utf-8"))
                     if isinstance(raw, dict):
                         existing = {k: v for k, v in raw.items() if isinstance(v, (int, float)) and (now - v) < 7 * 86400}
-                except Exception:
+                except Exception as read_err:
+                    logger.warning("Dead bots cache unreadable/corrupt (%s); rebuilding: %s", self._dead_bots_cache_path, read_err)
                     existing = {}
             for bid in self.disabled_bot_ids:
                 existing.setdefault(str(bid), now)
@@ -106,7 +107,7 @@ class MultiStreamBotPool:
             tmp_p.write_text(json.dumps(existing, indent=2), encoding="utf-8")
             tmp_p.replace(self._dead_bots_cache_path)
         except Exception as e:
-            logger.debug(f"Failed to save dead bots cache: {e}")
+            logger.warning("Failed to save dead bots cache (%s): %s: %s", self._dead_bots_cache_path, type(e).__name__, e)
 
     def _get_stream_pool(self, stream_code: str) -> str:
         if stream_code == 'en':
@@ -164,7 +165,12 @@ class MultiStreamBotPool:
 
         for t in tokens:
             try:
-                if ':' not in t: continue
+                if ':' not in t:
+                    logger.warning(
+                        "⚠️ Skipping malformed bot token '%s' for stream '%s' (missing ':')",
+                        secret_fingerprint(t), stream_code,
+                    )
+                    continue
                 bot_id = int(t.split(':')[0])
 
                 # Если бот помечен как мертвый, пропускаем
@@ -443,9 +449,28 @@ class MultiStreamBotPool:
         Автоматически обрабатывает FloodWait (кулдаун) и кросс-бот отказы.
         """
         import io
-        from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError, TelegramRetryAfter
+        from aiogram.exceptions import (
+            TelegramBadRequest,
+            TelegramForbiddenError,
+            TelegramNetworkError,
+            TelegramRetryAfter,
+            TelegramUnauthorizedError,
+        )
+
+        def _extract_bot_id(b) -> Optional[int]:
+            raw_id = getattr(b, 'id', None)
+            if isinstance(raw_id, int) and not isinstance(raw_id, bool) and raw_id > 0:
+                return raw_id
+            tok = getattr(b, 'token', None)
+            if isinstance(tok, str) and ':' in tok:
+                try:
+                    return int(tok.split(':', 1)[0])
+                except (ValueError, TypeError):
+                    return None
+            return None
 
         if not file_id or not isinstance(file_id, str) or file_id.startswith("<"):
+            logger.debug("download_media_bytes_with_pool skipped invalid file_id=%r", str(file_id)[:24] if file_id else file_id)
             return None
 
         owner_bot = None
@@ -453,13 +478,7 @@ class MultiStreamBotPool:
             owner_bot = self.get_bot_by_id(owner_id)
             if not owner_bot and extra_bots:
                 for eb in extra_bots:
-                    eb_id = getattr(eb, 'id', None)
-                    if not eb_id and hasattr(eb, 'token') and ':' in str(eb.token):
-                        try:
-                            eb_id = int(str(eb.token).split(':', 1)[0])
-                        except (ValueError, TypeError):
-                            eb_id = None
-                    if eb_id == owner_id:
+                    if _extract_bot_id(eb) == owner_id:
                         owner_bot = eb
                         break
 
@@ -468,18 +487,45 @@ class MultiStreamBotPool:
             extra_bots=extra_bots,
         )
         if primary_bot and primary_bot not in candidates:
-            candidates.insert(0, primary_bot)
+            p_bid = _extract_bot_id(primary_bot)
+            if p_bid is None or p_bid not in self.disabled_bot_ids:
+                candidates.insert(0, primary_bot)
+            else:
+                logger.debug("Skipping disabled primary_bot %s for file_id=%s", p_bid, file_id[:24])
 
+        if not candidates:
+            logger.warning(
+                "download_media_bytes_with_pool: no active candidate bots for file_id=%s (owner_id=%s)",
+                file_id[:24], owner_id,
+            )
+            return None
+
+        failures: List[str] = []
+        attempted = 0
         for bot_inst in candidates[:max_attempts]:
+            attempted += 1
+            bid = _extract_bot_id(bot_inst)
+            bid_label = str(bid) if bid is not None else "unknown"
             try:
                 buf = io.BytesIO()
                 if hasattr(bot_inst, 'download') and callable(bot_inst.download):
                     try:
                         await asyncio.wait_for(bot_inst.download(file_id, destination=buf), timeout=timeout_per_bot)
-                    except (TelegramRetryAfter, asyncio.TimeoutError, TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError):
+                    except (
+                        TelegramRetryAfter,
+                        asyncio.TimeoutError,
+                        TelegramBadRequest,
+                        TelegramForbiddenError,
+                        TelegramNetworkError,
+                        TelegramUnauthorizedError,
+                    ):
                         raise
-                    except Exception:
-                        pass
+                    except Exception as dl_err:
+                        logger.warning(
+                            "Unexpected error in bot.download (bot=%s, file_id=%s): %s: %s; trying get_file fallback",
+                            bid_label, file_id[:24], type(dl_err).__name__, dl_err,
+                        )
+                        failures.append(f"bot={bid_label}:download_{type(dl_err).__name__}")
                 if buf.tell() == 0 and hasattr(bot_inst, 'get_file') and hasattr(bot_inst, 'download_file'):
                     tg_file = await asyncio.wait_for(bot_inst.get_file(file_id), timeout=timeout_per_bot)
                     if tg_file and getattr(tg_file, 'file_path', None):
@@ -488,13 +534,71 @@ class MultiStreamBotPool:
                 data = buf.read()
                 if data:
                     return data
+                failures.append(f"bot={bid_label}:empty_response")
+            except TelegramUnauthorizedError as e:
+                logger.error(
+                    "🚨 Bot %s returned Unauthorized during download (file_id=%s): %s",
+                    bid_label, file_id[:24], e,
+                )
+                failures.append(f"bot={bid_label}:unauthorized")
+                if bid is not None:
+                    self.mark_bot_dead(bid)
+                continue
             except TelegramRetryAfter as e:
-                self.mark_bot_cooldown_by_bot(bot_inst, duration_sec=float(getattr(e, 'retry_after', 15) or 15))
+                retry_sec = float(getattr(e, 'retry_after', 15) or 15)
+                self.mark_bot_cooldown_by_bot(bot_inst, duration_sec=retry_sec)
+                failures.append(f"bot={bid_label}:429({retry_sec:.0f}s)")
                 continue
-            except (asyncio.TimeoutError, TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError):
+            except TelegramBadRequest as e:
+                err_text = str(e)
+                err_low = err_text.lower()
+                if "file is too big" in err_low or "file_too_big" in err_low:
+                    logger.warning(
+                        "⚠️ Media file is too big for Telegram Bot API download (file_id=%s, bot=%s): %s",
+                        file_id[:24], bid_label, err_text,
+                    )
+                    failures.append(f"bot={bid_label}:file_too_big")
+                    break
+                logger.debug(
+                    "TelegramBadRequest downloading file_id=%s via bot=%s: %s",
+                    file_id[:24], bid_label, err_text,
+                )
+                failures.append(f"bot={bid_label}:bad_request({err_text[:60]})")
                 continue
-            except Exception:
+            except asyncio.TimeoutError:
+                logger.debug(
+                    "Timeout (%.1fs) downloading file_id=%s via bot=%s",
+                    timeout_per_bot, file_id[:24], bid_label,
+                )
+                failures.append(f"bot={bid_label}:timeout({timeout_per_bot:.1f}s)")
                 continue
+            except TelegramForbiddenError as e:
+                logger.debug(
+                    "TelegramForbiddenError downloading file_id=%s via bot=%s: %s",
+                    file_id[:24], bid_label, e,
+                )
+                failures.append(f"bot={bid_label}:forbidden({str(e)[:60]})")
+                continue
+            except TelegramNetworkError as e:
+                logger.debug(
+                    "TelegramNetworkError downloading file_id=%s via bot=%s: %s",
+                    file_id[:24], bid_label, e,
+                )
+                failures.append(f"bot={bid_label}:network({str(e)[:60]})")
+                continue
+            except Exception as e:
+                logger.warning(
+                    "Unexpected error downloading file_id=%s via bot=%s: %s: %s",
+                    file_id[:24], bid_label, type(e).__name__, e,
+                    exc_info=True,
+                )
+                failures.append(f"bot={bid_label}:{type(e).__name__}")
+                continue
+
+        logger.warning(
+            "download_media_bytes_with_pool failed for file_id=%s after %d/%d bot(s): %s",
+            file_id[:24], attempted, len(candidates), "; ".join(failures[:12]),
+        )
         return None
 
     def get_main_bot(self) -> Optional[Bot]:
@@ -552,10 +656,13 @@ class MultiStreamBotPool:
             try:
                 asyncio.get_running_loop()
             except RuntimeError:
-                import traceback; traceback.print_exc()
+                logger.warning(
+                    "No running event loop while closing session for disabled bot %s; session will remain unclosed until shutdown.",
+                    bot_id,
+                )
             else:
                 from common.task_manager import spawn_task
-                spawn_task(self._close_bot_session(bot))
+                spawn_task(self._close_bot_session(bot), name=f"close_bot_session_{bot_id}")
 
         # Удаляем из bots_map во всех регионах и перестраиваем итераторы
         emptied_non_ru_streams: List[str] = []
@@ -581,8 +688,11 @@ class MultiStreamBotPool:
         try:
             bot_id = int(str(token).split(':', 1)[0])
             self.mark_bot_dead(bot_id)
-        except (TypeError, ValueError):
-            import traceback; traceback.print_exc()
+        except (TypeError, ValueError) as e:
+            logger.warning(
+                "Could not parse bot_id from token '%s' in mark_bot_dead_by_token: %s",
+                secret_fingerprint(token), e,
+            )
 
     async def _close_bot_session(self, bot: Bot):
         try:
@@ -596,8 +706,11 @@ class MultiStreamBotPool:
         for bot in self.all_bots:
             try:
                 await bot.session.close()
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning(
+                    "Error closing bot session (bot_id=%s): %s: %s",
+                    getattr(bot, "id", "?"), type(e).__name__, e,
+                )
         # Windows Proactor loop drain delay for SSL transports
         await asyncio.sleep(0.250)
 
@@ -605,5 +718,5 @@ class MultiStreamBotPool:
 try:
     global_bot_pool = MultiStreamBotPool()
 except Exception as e:
-    logger.critical(f"Failed to init BotPool: {e}")
+    logger.critical("Failed to init BotPool: %s", e, exc_info=True)
     global_bot_pool = None

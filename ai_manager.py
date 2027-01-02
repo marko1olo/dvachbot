@@ -250,8 +250,8 @@ async def _safe_send_voice_roast(
                     reply_to_message_id=reply_to_message_id
                 )
                 return True
-            except Exception:
-                pass
+            except Exception as _sv_err:
+                logger.warning(f"[_safe_send_voice_roast] bot.send_voice failed, falling back to reply_voice: {_sv_err}")
 
         if hasattr(message, "reply_voice"):
             try:
@@ -385,8 +385,8 @@ async def _safe_send_roast(
                         reply_to_message_id=reply_to_message_id
                     )
                     return True
-                except Exception:
-                    pass
+                except Exception as _sc_err:
+                    logger.warning(f"[_send_chunk] bot.send_message failed, falling back to reply: {_sc_err}")
 
             if is_first and hasattr(message, "reply"):
                 try:
@@ -1794,8 +1794,8 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
                                                             messages_storage[post_num].setdefault('content', {})['transcription'] = transcript or "[Тишина]"
                                                             if file_unique_id:
                                                                 messages_storage[post_num]['content'].setdefault('file_unique_id', file_unique_id)
-                                                except Exception:
-                                                    pass
+                                                except Exception as _vt_err:
+                                                    logger.warning(f"[Voice 1-Step] VoiceTranscriptions cache write failed: {_vt_err}")
                                                 return
 
                                             tr_clean = transcript.strip().lower()
@@ -1891,8 +1891,8 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
                                                     messages_storage[post_num].setdefault('content', {})['transcription'] = candidate_text or "[Тишина]"
                                                     if file_unique_id:
                                                         messages_storage[post_num]['content'].setdefault('file_unique_id', file_unique_id)
-                                        except Exception:
-                                            pass
+                                        except Exception as _vt_err:
+                                            logger.warning(f"[STT Fallback] VoiceTranscriptions cache write failed: {_vt_err}")
                                         return
 
                                     cand_clean = candidate_text.strip().lower()
@@ -4233,8 +4233,8 @@ async def handle_music_roast_batch(
                 logger.debug(f"[Music Roast Rate Limit] Direct PM send error ({_pm_err}), trying fallback reply...")
                 try:
                     await _safe_send_roast(lead_msg, f"🎵 {stub_text}", log_prefix="Music Flood Stub")
-                except Exception:
-                    pass
+                except Exception as _ms_err:
+                    logger.warning(f"[Music Roast Rate Limit] Fallback stub send failed ({board_id}): {_ms_err}")
 
             try:
                 from common.tts_engine import synthesize_cyberchad_voice_with_meta

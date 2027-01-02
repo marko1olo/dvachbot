@@ -378,7 +378,12 @@ def _format_trial_card(trial: CourtTrial) -> str:
 def _format_closed_card_summary(trial: CourtTrial, summary: Dict[str, Any]) -> str:
     outcome = summary.get("outcome", "mistrial_quorum")
     if outcome == "guilty":
-        verdict_label = "🔨 ВИНОВЕН (оберег отразил мут)" if summary.get("amulet_deflected") else "🔨 ВИНОВЕН (мут 10 мин)"
+        if summary.get("isolated_skipped"):
+            verdict_label = "🔨 ВИНОВЕН (самоизоляция, без мута)"
+        elif summary.get("amulet_deflected"):
+            verdict_label = "🔨 ВИНОВЕН (оберег отразил мут)"
+        else:
+            verdict_label = "🔨 ВИНОВЕН (мут 10 мин)"
     elif outcome == "innocent":
         verdict_label = "👑 БАЗА (оправдан)"
     elif outcome == "mistrial_tie":
@@ -1070,9 +1075,14 @@ async def resolve_court_trial(trial_id: str, bots: Any = None) -> Optional[Dict[
             summary["amulet_deflected"] = False
             summary["isolated_skipped"] = True
         else:
-            muted = await _apply_court_mute(db_iso, trial.defendant_id, trial.board_id)
-            summary["muted"] = muted
-            summary["amulet_deflected"] = not muted
+            try:
+                muted = await _apply_court_mute(db_iso, trial.defendant_id, trial.board_id)
+                summary["muted"] = muted
+                summary["amulet_deflected"] = not muted
+            except Exception as exc:
+                logger.error("court: failed to apply guilty mute for %s: %s", trial.trial_id, exc, exc_info=True)
+                summary["muted"] = False
+                summary["amulet_deflected"] = False
 
     trial.defendant_label = _format_public_label(trial.defendant_id, is_isolated=def_iso)
 

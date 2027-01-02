@@ -75,33 +75,33 @@ async def test_auction_lot_creation_validations(isolated_test_db):
     # Invalid start price
     with pytest.raises(ValueError, match="Стартовая цена"):
         await create_auction(
-            db, lot_type="custom_role", title="Role", description="Desc",
+            db, lot_type="cyberchad_hit", title="Hit", description="Desc",
             start_price=0.0, min_bid_step=100.0, duration_sec=3600.0
         )
 
     with pytest.raises(ValueError, match="Стартовая цена"):
         await create_auction(
-            db, lot_type="custom_role", title="Role", description="Desc",
+            db, lot_type="cyberchad_hit", title="Hit", description="Desc",
             start_price=-500.0, min_bid_step=100.0, duration_sec=3600.0
         )
 
     # Invalid min bid step
     with pytest.raises(ValueError, match="Минимальный шаг"):
         await create_auction(
-            db, lot_type="custom_role", title="Role", description="Desc",
+            db, lot_type="cyberchad_hit", title="Hit", description="Desc",
             start_price=1000.0, min_bid_step=0.0, duration_sec=3600.0
         )
 
     # Non-positive duration exploit (<= 0s)
     with pytest.raises(ValueError, match="Длительность аукциона"):
         await create_auction(
-            db, lot_type="custom_role", title="Role", description="Desc",
+            db, lot_type="cyberchad_hit", title="Hit", description="Desc",
             start_price=1000.0, min_bid_step=100.0, duration_sec=0.0
         )
 
     with pytest.raises(ValueError, match="Длительность аукциона"):
         await create_auction(
-            db, lot_type="custom_role", title="Role", description="Desc",
+            db, lot_type="cyberchad_hit", title="Hit", description="Desc",
             start_price=1000.0, min_bid_step=100.0, duration_sec=-60.0
         )
 
@@ -109,17 +109,15 @@ async def test_auction_lot_creation_validations(isolated_test_db):
 @pytest.mark.asyncio
 async def test_auction_case_insensitive_lot_type_awarding(isolated_test_db):
     """
-    Bug: If lot_type was created with mixed case like 'Custom_Role' or 'BOARD_PIN',
-    finish_active_auctions checked `lot_type == "custom_role"` and failed to award
-    the winner, burning their money for nothing.
-    Fix: Normalization of lot_type to lower case.
+    Bug: If lot_type was created with mixed case like 'CyberChad_Hit',
+    finish_active_auctions must normalize lot_type to lower case so winners still receive rewards.
     """
     db = isolated_test_db
     await ensure_auction_schema(db)
 
     # Create auction with uppercase/mixed lot_type
     auc_id = await create_auction(
-        db, lot_type="Custom_Role", title="[Элитный Анон]", description="[Элитный Анон]",
+        db, lot_type="CyberChad_Hit", title="Киберчед Хит", description="Ваучер /chad_hit",
         start_price=50000.0, min_bid_step=5000.0, duration_sec=120.0
     )
 
@@ -137,11 +135,12 @@ async def test_auction_case_insensitive_lot_type_awarding(isolated_test_db):
     assert len(finished) == 1
     assert finished[0]["winner_id"] == user_id
 
-    # Verify custom prefix was properly awarded to user
-    async with db.execute("SELECT custom_prefix FROM Users WHERE user_id = ?", (user_id,)) as c:
+    # Verify voucher reward was properly awarded to user (no vanity custom_prefix)
+    async with db.execute("SELECT active_items FROM Users WHERE user_id = ?", (user_id,)) as c:
         row = await c.fetchone()
         assert row is not None
-        assert row[0] == "[Элитный Анон]"
+        ai = json.loads(row[0] or "{}")
+        assert ai.get("cyberchad_hit_vouchers") == 1
 
 
 @pytest.mark.asyncio
@@ -155,7 +154,7 @@ async def test_auction_cancel_with_escrow_refund(isolated_test_db):
     await ensure_auction_schema(db)
 
     auc_id = await create_auction(
-        db, lot_type="board_pin", title="Pin /b/", description="24h pin",
+        db, lot_type="extinguisher_pack", title="ОБЭП ×3", description="3 charges",
         start_price=20000.0, min_bid_step=2000.0, duration_sec=3600.0
     )
 

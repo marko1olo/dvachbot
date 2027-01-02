@@ -58,6 +58,7 @@ BATTLE_MAX_VOICE_BYTES: int = 8 * 1024 * 1024
 BATTLE_EXCERPT_MAX_CHARS: int = 220
 BATTLE_STT_TIMEOUT_SEC: float = 12.0
 BATTLE_STT_WALL_CLOCK_SEC: float = 25.0
+BATTLE_JUDGE_TIMEOUT_SEC: float = 25.0
 BATTLE_SPECTATOR_WINDOW_SEC: float = 1800.0
 BATTLE_SPECTATOR_MAX_RECIPIENTS: int = 25
 BATTLE_VOICE_FALLBACK_MARKER: str = "[Голосовое сообщение — не удалось расшифровать]"
@@ -760,7 +761,10 @@ async def _judge_duel_with_llm(battle: BattleDuel, judge_id: str) -> Tuple[str, 
     try:
         from summarize import summarize_text_with_hf
 
-        raw = await summarize_text_with_hf(prompt, payload, model_preference="persona", output_format="text")
+        raw = await asyncio.wait_for(
+            summarize_text_with_hf(prompt, payload, model_preference="persona", output_format="text"),
+            timeout=BATTLE_JUDGE_TIMEOUT_SEC,
+        )
         if isinstance(raw, str) and raw.strip() and "Нейронка сдохла" not in raw:
             match = _JSON_OBJ_RE.search(raw)
             if match:
@@ -795,12 +799,18 @@ async def _transcribe_voice_for_battle(bot: Any, message: types.Message) -> str:
 
     audio_bytes = b""
     try:
-        file_info = await bot.get_file(file_id)
+        file_info = await asyncio.wait_for(bot.get_file(file_id), timeout=BATTLE_STT_TIMEOUT_SEC)
         if file_info and getattr(file_info, "file_path", None):
-            stream_io = await bot.download_file(file_info.file_path)
+            stream_io = await asyncio.wait_for(
+                bot.download_file(file_info.file_path),
+                timeout=BATTLE_STT_TIMEOUT_SEC,
+            )
             raw = stream_io.read() if hasattr(stream_io, "read") else stream_io.getvalue()
             if isinstance(raw, (bytes, bytearray)):
                 audio_bytes = bytes(raw)
+    except asyncio.TimeoutError:
+        logger.warning("battle: voice download timed out (%s) after %.1fs", file_id, BATTLE_STT_TIMEOUT_SEC)
+        return BATTLE_VOICE_FALLBACK_MARKER
     except Exception as exc:
         logger.warning("battle: voice download failed (%s): %s", file_id, exc)
         return BATTLE_VOICE_FALLBACK_MARKER

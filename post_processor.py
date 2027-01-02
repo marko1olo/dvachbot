@@ -300,12 +300,14 @@ class NewPostProcessor:
                                 if get_telegram_utf16_len(field_val) > body_budget:
                                     truncated = safe_html_truncate(field_val, max_units=body_budget)
                                     field_val = balance_html_tags(truncated)
-                            except Exception:
-                                pass
+                            except Exception as trunc_err:
+                                logger.warning("Truncation/balance failed in post_processor for post #%s: %s", self.current_post_num, trunc_err)
 
                             self.author_content[field_name] = f"{schizo_prefix}{field_val}{extra_footer}" 
-            except Exception:
-                pass
+            except asyncio.TimeoutError:
+                logger.warning("Timed out loading active_items/cursed_until for user=%s post #%s", self.user_id, self.current_post_num)
+            except Exception as tr_err:
+                logger.error("Failed applying content transformations for user=%s post #%s: %s", self.user_id, self.current_post_num, tr_err, exc_info=True)
 
         try:
             from common.latex_utils import normalize_latex

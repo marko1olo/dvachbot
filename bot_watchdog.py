@@ -1,4 +1,5 @@
 import atexit
+import io
 import json
 import os
 import queue as _queue_mod
@@ -6,6 +7,7 @@ import re
 import signal
 import subprocess
 import sys
+import traceback
 try:
     if sys.platform == "win32":
         for _stream in (sys.stdout, sys.stderr):
@@ -73,6 +75,12 @@ LOG_STALE_SEC = float(os.environ.get("BOT_WATCHDOG_LOG_STALE_SEC", "120"))
 RESTART_DELAY_SEC = float(os.environ.get("BOT_WATCHDOG_RESTART_DELAY_SEC", "5"))
 TAIL_READ_BYTES = int(os.environ.get("BOT_WATCHDOG_TAIL_READ_BYTES", "262144"))
 HEARTBEAT_STALE_SEC = float(os.environ.get("BOT_WATCHDOG_HEARTBEAT_STALE_SEC", "45"))
+EXIT_CODE_DEADLOCK = 42
+STDOUT_LOG_MAX_BYTES = 25 * 1024 * 1024
+STDOUT_LOG_BACKUP_COUNT = 5
+RAPID_CRASH_UPTIME_SEC = float(os.environ.get("BOT_WATCHDOG_RAPID_CRASH_UPTIME_SEC", "30"))
+MAX_RESTART_BACKOFF_SEC = float(os.environ.get("BOT_WATCHDOG_MAX_RESTART_BACKOFF_SEC", "60"))
+_last_heartbeat_err_log_mono = 0.0
 
 
 def _get_child_memory_metrics(child: subprocess.Popen) -> tuple[int | None, int | None]:
@@ -134,12 +142,26 @@ def _read_tail(path: Path, max_bytes: int = TAIL_READ_BYTES) -> str:
         return ""
 
 
+def _safe_float_ts(value) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _read_heartbeat() -> dict | None:
+    global _last_heartbeat_err_log_mono
     try:
         payload = json.loads(HEARTBEAT_LOG.read_text(encoding="utf-8"))
         if isinstance(payload, dict):
             return payload
-    except Exception:
+    except FileNotFoundError:
+        return None
+    except Exception as exc:
+        now_mono = time.monotonic()
+        if now_mono - _last_heartbeat_err_log_mono >= 60.0:
+            _last_heartbeat_err_log_mono = now_mono
+            log(f"Warning: failed to read/parse {HEARTBEAT_LOG.name}: {type(exc).__name__}: {exc}")
         return None
     return None
 
@@ -161,12 +183,13 @@ def _acquire_supervisor_lock() -> bool:
                         if "bot_watchdog" in cmd:
                             log(f"Another supervisor instance is already active (PID={old_pid}). Exiting immediately to prevent duplicates.")
                             return False
-        except Exception:
-            pass
+        except Exception as exc:
+            log(f"Warning: could not verify existing {SUPERVISOR_LOCK.name}: {type(exc).__name__}: {exc}")
     try:
         SUPERVISOR_LOCK.write_text(str(os.getpid()), encoding="utf-8")
         return True
-    except Exception:
+    except Exception as exc:
+        log(f"Warning: could not write {SUPERVISOR_LOCK.name}: {type(exc).__name__}: {exc}")
         return True
 
 
@@ -359,13 +382,19 @@ def _kill_pid_tree(pid: int, reason: str) -> None:
     log(f"Killing process tree pid={pid}; reason={reason}")
     if os.name == "nt":
         try:
-            subprocess.run(
+            proc = subprocess.run(
                 ["taskkill", "/PID", str(pid), "/T", "/F"],
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
                 timeout=15,
             )
+            if proc is not None and isinstance(getattr(proc, "returncode", None), int) and proc.returncode not in (0, 128):
+                stderr_snip = (getattr(proc, "stderr", "") or "").strip()[:200]
+                log(f"Warning: taskkill returned code={proc.returncode} for pid={pid} ({stderr_snip})")
         except subprocess.TimeoutExpired:
             log(f"taskkill timed out after 15s for pid={pid}")
         except OSError as exc:
@@ -378,11 +407,11 @@ def _kill_pid_tree(pid: int, reason: str) -> None:
                 for c in p.children(recursive=True):
                     try:
                         c.kill()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        log(f"Warning: failed killing child pid={getattr(c, 'pid', '?')}: {exc}")
                 p.kill()
-        except Exception:
-            pass
+        except Exception as exc:
+            log(f"Warning: POSIX kill tree failed for pid={pid}: {type(exc).__name__}: {exc}")
 
 
 def _clear_bot_lock(context: str = "") -> None:
@@ -425,18 +454,21 @@ def _is_restart_requested(child_start_time: float | None = None) -> bool:
             # 0-byte file: remove cleanly, never treat as restart request
             try:
                 BOT_RESTART_PATH.unlink(missing_ok=True)
-            except OSError:
-                pass
+            except OSError as exc:
+                log(f"Warning: could not remove 0-byte {BOT_RESTART_PATH.name}: {exc}")
             return False
         if child_start_time is not None and st.st_mtime < child_start_time:
             # Stale restart request predating current child launch; ignore and clean up
             try:
                 BOT_RESTART_PATH.unlink(missing_ok=True)
-            except OSError:
-                pass
+            except OSError as exc:
+                log(f"Warning: could not remove stale {BOT_RESTART_PATH.name}: {exc}")
             return False
         return True
-    except OSError:
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        log(f"Warning: could not check {BOT_RESTART_PATH.name}: {exc}")
         return False
 
 
@@ -461,6 +493,27 @@ def _resolve_bot_python_exe() -> str:
     if venv_posix.is_file():
         return str(venv_posix)
     return sys.executable
+
+
+def _rotate_stdout_log_files() -> bool:
+    """Rotates STDOUT_LOG (.1 .. .STDOUT_LOG_BACKUP_COUNT) when size >= STDOUT_LOG_MAX_BYTES."""
+    try:
+        if not STDOUT_LOG.exists() or STDOUT_LOG.stat().st_size < STDOUT_LOG_MAX_BYTES:
+            return False
+        for i in range(STDOUT_LOG_BACKUP_COUNT - 1, 0, -1):
+            old = STDOUT_LOG.with_name(f"{STDOUT_LOG.name}.{i}")
+            new = STDOUT_LOG.with_name(f"{STDOUT_LOG.name}.{i+1}")
+            if old.exists():
+                try:
+                    old.replace(new)
+                except OSError as exc:
+                    log(f"Warning: failed rotating {old.name} -> {new.name}: {exc}")
+        target = STDOUT_LOG.with_name(f"{STDOUT_LOG.name}.1")
+        STDOUT_LOG.replace(target)
+        return True
+    except OSError as exc:
+        log(f"Warning: stdout log rotation failed for {STDOUT_LOG.name}: {exc}")
+        return False
 
 
 def _start_child() -> subprocess.Popen:
@@ -496,34 +549,29 @@ def _start_child() -> subprocess.Popen:
     except Exception:
         pass
 
-    # Rotate stdout log if it exceeds 25 MB
-    try:
-        if STDOUT_LOG.exists() and STDOUT_LOG.stat().st_size >= 25 * 1024 * 1024:
-            for i in range(4, 0, -1):
-                old = STDOUT_LOG.with_name(f"{STDOUT_LOG.name}.{i}")
-                new = STDOUT_LOG.with_name(f"{STDOUT_LOG.name}.{i+1}")
-                if old.exists():
-                    try: old.replace(new)
-                    except OSError: pass
-            target = STDOUT_LOG.with_name(f"{STDOUT_LOG.name}.1")
-            try: STDOUT_LOG.replace(target)
-            except OSError: pass
-    except Exception:
-        pass
+    # Rotate stdout log if it exceeds STDOUT_LOG_MAX_BYTES (25 MB)
+    _rotate_stdout_log_files()
 
     stdout_fh = STDOUT_LOG.open("a", encoding="utf-8", buffering=1)
     stdout_fh.write(banner)
-    child = subprocess.Popen(
-        [python_exe, "-X", "utf8", "-u", "main.py"],
-        cwd=str(ROOT),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        env=env,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        bufsize=1,
-    )
+    try:
+        child = subprocess.Popen(
+            [python_exe, "-X", "utf8", "-u", "main.py"],
+            cwd=str(ROOT),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=env,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+    except Exception:
+        try:
+            stdout_fh.close()
+        except OSError:
+            pass
+        raise
     child._stdout_fh = stdout_fh  # type: ignore[attr-defined]
     pump_thread = threading.Thread(
         target=_pump_child_output,
@@ -581,31 +629,67 @@ def _pump_child_output(process: subprocess.Popen, stdout_fh) -> None:
 
     try:
         from common.secret_redaction import redact_secrets as _redact_line
-    except Exception:
+    except Exception as exc:
         _redact_line = None
+        sys.stderr.write(f"[Watchdog] Warning: secret_redaction unavailable in log pump: {type(exc).__name__}: {exc}\n")
+
+    can_rotate = isinstance(stdout_fh, io.IOBase) and getattr(stdout_fh, "name", None) == str(STDOUT_LOG)
+    bytes_written = 0
+    if can_rotate:
+        try:
+            bytes_written = STDOUT_LOG.stat().st_size
+        except OSError:
+            bytes_written = 0
+    write_errors = 0
+    redact_errors = 0
 
     try:
         for line in stream:
             if _redact_line is not None:
                 try:
                     line = _redact_line(line)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    redact_errors += 1
+                    if redact_errors == 1 or redact_errors % 500 == 0:
+                        sys.stderr.write(
+                            f"[Watchdog] Warning: redact_secrets failed (#{redact_errors}): {type(exc).__name__}: {exc}\n"
+                        )
+                    line = "[REDACT_ERROR: log line suppressed to avoid leaking secrets]\n"
             # Always write to file — this must never be skipped.
             try:
                 stdout_fh.write(line)
-            except OSError:
-                import traceback; traceback.print_exc()
+                if can_rotate:
+                    bytes_written += len(line.encode("utf-8", errors="replace"))
+                    if bytes_written >= STDOUT_LOG_MAX_BYTES:
+                        try:
+                            stdout_fh.flush()
+                            stdout_fh.close()
+                        except OSError:
+                            pass
+                        _rotate_stdout_log_files()
+                        try:
+                            stdout_fh = STDOUT_LOG.open("a", encoding="utf-8", buffering=1)
+                            process._stdout_fh = stdout_fh  # type: ignore[attr-defined]
+                            bytes_written = 0
+                        except OSError as reopen_err:
+                            sys.stderr.write(f"[Watchdog] Error reopening rotated stdout log: {reopen_err}\n")
+                            can_rotate = False
+            except OSError as exc:
+                write_errors += 1
+                if write_errors == 1 or write_errors % 500 == 0:
+                    sys.stderr.write(f"[Watchdog] Error writing child stdout log (#{write_errors}): {exc}\n")
             # Non-blocking console enqueue: drop if queue is full (console frozen).
             try:
                 console_queue.put_nowait(line)
             except _queue_mod.Full:
                 pass  # console is frozen/blocked — drop, do not block
+    except Exception as exc:
+        log(f"Error in child stdout pump thread (pid={getattr(process, 'pid', '?')}): {type(exc).__name__}: {exc}\n{traceback.format_exc()}")
     finally:
         try:
             stream.close()
-        except OSError:
-            import traceback; traceback.print_exc()
+        except OSError as exc:
+            sys.stderr.write(f"[Watchdog] Warning: closing child stdout pipe failed: {exc}\n")
         # Signal console writer to flush and stop.
         try:
             console_queue.put_nowait(None)
@@ -615,17 +699,26 @@ def _pump_child_output(process: subprocess.Popen, stdout_fh) -> None:
 
 def _close_child_log(process: subprocess.Popen) -> None:
     pump_thread = getattr(process, "_pump_thread", None)
+    pump_alive = False
     if pump_thread is not None:
         try:
             pump_thread.join(timeout=2)
+            pump_alive = bool(pump_thread.is_alive())
         except RuntimeError:
-            import traceback; traceback.print_exc()
+            traceback.print_exc()
     fh = getattr(process, "_stdout_fh", None)
     if fh is not None:
+        if pump_alive:
+            try:
+                fh.flush()
+            except OSError:
+                pass
+            log(f"Warning: log pump thread still active for pid={getattr(process, 'pid', '?')}; skipping fh.close() to avoid closing active log handle")
+            return
         try:
             fh.close()
-        except OSError:
-            import traceback; traceback.print_exc()
+        except OSError as exc:
+            log(f"Warning: failed closing child stdout log handle: {exc}")
 
 
 def _monitor_child(child: subprocess.Popen) -> bool:
@@ -654,7 +747,16 @@ def _monitor_child(child: subprocess.Popen) -> bool:
 
             return_code = child.poll()
             if return_code is not None:
-                log(f"Bot child exited pid={child.pid} code={return_code}")
+                child._last_exit_code = return_code  # type: ignore[attr-defined]
+                if return_code == EXIT_CODE_DEADLOCK:
+                    log(
+                        f"🚨 Bot child pid={child.pid} exited with code={return_code} "
+                        "(emergency event-loop deadlock restart triggered)!"
+                    )
+                elif return_code == 0:
+                    log(f"Bot child exited cleanly pid={child.pid} code=0")
+                else:
+                    log(f"⚠️ Bot child crashed/exited unexpectedly pid={child.pid} code={return_code}")
                 _close_child_log(child)
                 if _stop_requested():
                     log("Stop request detected after child exit; supervisor exits")
@@ -670,7 +772,7 @@ def _monitor_child(child: subprocess.Popen) -> bool:
                     if _is_bot_process(live_pid):
                         log(f"Lingering child process pid={live_pid} did not exit in time; killing...")
                         _kill_pid_tree(live_pid, "lingering_child_shutdown")
-                    BOT_LOCK.unlink(missing_ok=True)
+                    _clear_bot_lock("after lingering child cleanup")
                 elif live_pid and live_pid != child.pid:
                     is_descendant = False
                     try:
@@ -686,7 +788,7 @@ def _monitor_child(child: subprocess.Popen) -> bool:
                     if is_descendant:
                         log(f"Descendant process pid={live_pid} still alive; killing...")
                         _kill_pid_tree(live_pid, "descendant_child_cleanup")
-                        BOT_LOCK.unlink(missing_ok=True)
+                        _clear_bot_lock("after descendant cleanup")
                     else:
                         healthy, probe_details = _health_probe()
                         if not healthy:
@@ -695,7 +797,7 @@ def _monitor_child(child: subprocess.Popen) -> bool:
                                 "killing zombie process and restarting..."
                             )
                             _kill_pid_tree(live_pid, "unhealthy_zombie_cleanup")
-                            BOT_LOCK.unlink(missing_ok=True)
+                            _clear_bot_lock("after unhealthy zombie cleanup")
                         else:
                             log(
                                 f"Child exited while another healthy bot is active pid={live_pid}; "
@@ -703,7 +805,7 @@ def _monitor_child(child: subprocess.Popen) -> bool:
                             )
                             return True
                 else:
-                    BOT_LOCK.unlink(missing_ok=True)
+                    _clear_bot_lock("after child exit")
 
                 log(f"Bot child exited (code={return_code}). Supervisor will restart the bot...")
                 return False
@@ -719,7 +821,7 @@ def _monitor_child(child: subprocess.Popen) -> bool:
                 is_child_draining = bool(
                     heartbeat
                     and heartbeat.get("pid") == child.pid
-                    and float(heartbeat.get("ts", 0)) >= start_time
+                    and _safe_float_ts(heartbeat.get("ts", 0)) >= start_time
                     and (heartbeat.get("drain_shutdown_requested") or heartbeat.get("is_shutting_down"))
                 )
                 restart_requested = _is_restart_requested(child_start_time=start_time)
@@ -910,7 +1012,7 @@ def _monitor_child(child: subprocess.Popen) -> bool:
         _close_child_log(child)
         return True
     except Exception as exc:
-        log(f"Supervisor loop error: {type(exc).__name__}: {exc}")
+        log(f"Supervisor loop error: {type(exc).__name__}: {exc}\n{traceback.format_exc()}")
         _kill_tree(child, "supervisor_exception")
         _close_child_log(child)
         return False
@@ -923,6 +1025,7 @@ def main() -> int:
         return 0
     try:
         log("Supervisor started")
+        rapid_crashes = 0
         while True:
             if _stop_requested():
                 log("Stop request detected before child start; supervisor exits")
@@ -953,7 +1056,23 @@ def main() -> int:
                     )
                     _kill_pid_tree(live_pid, f"startup_health_failed: {details}")
                     _clear_bot_lock("stale zombie on startup")
-            child = _start_child()
+            try:
+                child_started_mono = time.monotonic()
+                child = _start_child()
+            except Exception as exc:
+                rapid_crashes += 1
+                delay = min(MAX_RESTART_BACKOFF_SEC, RESTART_DELAY_SEC * (2 ** max(0, rapid_crashes - 1)))
+                log(
+                    f"Failed to start bot child (attempt={rapid_crashes}): {type(exc).__name__}: {exc}\n"
+                    f"{traceback.format_exc()}"
+                    f"Retrying in {delay:.1f}s..."
+                )
+                try:
+                    time.sleep(delay)
+                except KeyboardInterrupt:
+                    log("Supervisor stopped by user during startup retry delay")
+                    return 0
+                continue
             should_exit = _monitor_child(child)
             if should_exit:
                 return 0
@@ -962,9 +1081,21 @@ def main() -> int:
                 log("Stop request detected before restart; supervisor exits")
                 _clear_bot_lock("before supervisor exit")
                 return 0
-            log(f"Restarting after {RESTART_DELAY_SEC}s")
+            uptime_sec = max(0.0, time.monotonic() - child_started_mono)
+            last_rc = getattr(child, "_last_exit_code", None)
+            if uptime_sec < RAPID_CRASH_UPTIME_SEC and last_rc not in (None, 0):
+                rapid_crashes += 1
+                delay = min(MAX_RESTART_BACKOFF_SEC, RESTART_DELAY_SEC * (2 ** max(0, rapid_crashes - 1)))
+                if rapid_crashes >= 3:
+                    log(
+                        f"⚠️ Rapid crash loop detected (streak={rapid_crashes}, last_code={last_rc}, uptime={uptime_sec:.1f}s)"
+                    )
+            else:
+                rapid_crashes = 0
+                delay = RESTART_DELAY_SEC
+            log(f"Restarting after {delay:.1f}s (uptime={uptime_sec:.1f}s, last_code={last_rc})")
             try:
-                time.sleep(RESTART_DELAY_SEC)
+                time.sleep(delay)
             except KeyboardInterrupt:
                 log("Supervisor stopped by user during restart delay")
                 return 0

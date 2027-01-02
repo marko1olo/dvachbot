@@ -1,7 +1,7 @@
 import json
 import time
 import unittest
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiosqlite
 import main
@@ -40,25 +40,55 @@ class TestEconomyDaily(unittest.IsolatedAsyncioTestCase):
             "INSERT INTO Users (user_id, board_id, balance, active_items) VALUES (?, ?, ?, ?)",
             (user_id, board_id, 100.0, json.dumps({}))
         )
+        await self.db.execute(
+            "INSERT INTO Users (user_id, board_id, balance, active_items) VALUES (?, ?, ?, ?)",
+            (user_id, "sex", 100.0, json.dumps({}))
+        )
         await self.db.commit()
 
         cb = MagicMock()
         cb.from_user = MagicMock(id=user_id)
         cb.answer = AsyncMock()
 
-        await main.cb_economy_daily(cb, board_id)
+        with patch("common.season_config.is_ny_event_active", return_value=False):
+            await main.cb_economy_daily(cb, board_id)
 
         cb.answer.assert_called_once()
         answer_text = cb.answer.call_args[0][0]
-        self.assertIn("✅ Получено +75 ₪!", answer_text)
-        self.assertIn("Баланс: 175 ₪", answer_text)
+        self.assertIn("✅ День 1/7: +100 ₪!", answer_text)
+        self.assertIn("Баланс: 300 ₪", answer_text)
 
-        async with self.db.execute("SELECT balance, active_items FROM Users WHERE user_id = ?", (user_id,)) as cur:
+        async with self.db.execute("SELECT balance, active_items FROM Users WHERE user_id = ? AND board_id = 'b'", (user_id,)) as cur:
             row = await cur.fetchone()
-            self.assertEqual(row[0], 175.0)
+            self.assertEqual(row[0], 200.0)
             items = json.loads(row[1])
             self.assertEqual(items["daily_streak"], 1)
             self.assertGreater(items["daily_last_claim"], 0)
+
+        # Cross-board cooldown: claiming on /sex/ immediately after /b/ must be blocked
+        cb2 = MagicMock()
+        cb2.from_user = MagicMock(id=user_id)
+        cb2.answer = AsyncMock()
+        with patch("common.season_config.is_ny_event_active", return_value=False):
+            await main.cb_economy_daily(cb2, "sex")
+        cb2.answer.assert_called_once()
+        self.assertIn("⏳ Бонус уже взят!", cb2.answer.call_args[0][0])
+
+    async def test_cb_economy_daily_ny_double_reward(self):
+        user_id = 998879
+        await self.db.execute(
+            "INSERT INTO Users (user_id, board_id, balance, active_items) VALUES (?, 'b', 100.0, ?)",
+            (user_id, json.dumps({}))
+        )
+        await self.db.commit()
+        cb = MagicMock()
+        cb.from_user = MagicMock(id=user_id)
+        cb.answer = AsyncMock()
+        with patch("common.season_config.is_ny_event_active", return_value=True):
+            await main.cb_economy_daily(cb, "b")
+        answer_text = cb.answer.call_args[0][0]
+        self.assertIn("+200 ₪", answer_text)
+        self.assertIn("Баланс: 300 ₪", answer_text)
 
     async def test_cb_economy_daily_cooldown(self):
         user_id = 998878

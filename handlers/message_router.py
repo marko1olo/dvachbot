@@ -3094,8 +3094,11 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
                             details=f"file_id={message.sticker.file_id[:40]}",
                             extra_info=exp_str
                         ))
-                    except Exception:
-                        pass
+                    except Exception as st_err:
+                        logger.error(
+                            "🚨 [CRASH_STICKER_PENALTY_FAILED] user=%s board=%s reason=%s err=%s",
+                            user_id, board_id, guard_reason, st_err, exc_info=True,
+                        )
                 return
 
         if not is_admin(user_id, board_id):
@@ -3306,9 +3309,21 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
         def replacer(match):
             plain_text_quote = clean_html_tags(match.group(0))
             return f"↪️ <code>{escape_html(plain_text_quote)}</code>"
-    except (TelegramBadRequest, TelegramForbiddenError): return
+    except (TelegramBadRequest, TelegramForbiddenError) as tg_err:
+        logger.warning("🚫 [MSG DROPPED: TG_ERR] user=%s board=%s err=%s", user_id, board_id, tg_err)
+        try:
+            from common.user_action_log import log_user_action_bg
+            log_user_action_bg(user_id, "error", board_id=board_id or "", status="failed", detail=f"{type(tg_err).__name__}: {tg_err}")
+        except Exception:
+            pass
+        return
     except Exception as e:
-        logger.error(f"Error in handle_message: {e}")
+        logger.error(f"Error in handle_message: {e}", exc_info=True)
+        try:
+            from common.user_action_log import log_user_action_bg
+            log_user_action_bg(user_id, "error", board_id=board_id or "", status="failed", detail=f"{type(e).__name__}: {e}")
+        except Exception:
+            pass
         return
     # Собираем текст для поиска мульти-ответов из текста или подписи к медиа (с сохранением HTML-сущностей)
     input_text = cursed_text_override if cursed_text_override else (html_text_content if html_text_content else (message.text or message.caption or ""))
@@ -3772,12 +3787,17 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
                 f"reply_to={reply_to_post} text={repr(text_for_corpus or content.get('text') or '')[:80]}"
             )
             try:
-                await message.reply(
+                from common.user_action_log import log_user_action_bg
+                log_user_action_bg(user_id, "post_fail", board_id=board_id, status="failed", detail="process_new_post returned None")
+            except Exception:
+                pass
+            try:
+                await message.answer(
                     "⚠️ Не удалось опубликовать пост (временный сбой). Попробуй ещё раз.",
                     parse_mode="HTML",
                 )
-            except (TelegramBadRequest, TelegramForbiddenError):
-                pass
+            except (TelegramBadRequest, TelegramForbiddenError) as notify_err:
+                logger.warning("Failed to notify user=%s about dropped post on /%s/: %s", user_id, board_id, notify_err)
         if post_num and user_id > 0 and not getattr(message.from_user, 'is_bot', False):
             if reply_to_post:
                 spawn_task(_maybe_send_hot_argument_battle_nudge(
@@ -4215,8 +4235,11 @@ async def process_shadow_reject(ctx: shared_state.ShadowRejectContext):
                                 "INSERT INTO sqlite_sequence (name, seq) VALUES ('Posts', ?)",
                                 (fake_post_num,)
                             )
-            except Exception:
-                pass
+            except Exception as seq_err:
+                logger.error(
+                    "🚨 [SHADOW_SEQ_ADVANCE_FAILED] board=%s fake_post_num=%s err=%s",
+                    ctx.board_id, fake_post_num, seq_err, exc_info=True,
+                )
 
     # Передаем реальный ctx.user_id вместо 0, чтобы сохранились VIP-префиксы, кастомные бейджи и авторский цвет
     b_data = board_data.get(ctx.board_id, {})
@@ -4423,9 +4446,18 @@ async def handle_media_group_init(message: Message, board_id: str | None, stream
     Собирает сообщения медиагруппы и НЕМЕДЛЕННО удаляет оригинал для консистентного UX.
     """
     media_group_id = message.media_group_id
-    user_id = message.from_user.id
+    from_user = getattr(message, "from_user", None)
+    if not from_user:
+        return
+    user_id = from_user.id
     if not board_id or not media_group_id:
         return
+    logger.info("📩 [MSG RECEIVED] user=%s chat=%s board=%s type=media_group mg=%s", user_id, getattr(getattr(message, "chat", None), "id", 0), board_id, media_group_id)
+    try:
+        from common.user_action_log import log_user_action_bg
+        log_user_action_bg(user_id, "media_upload", board_id=board_id, status="ok", target_ref=f"mg:{media_group_id}")
+    except Exception:
+        pass
     media_group_key = _media_group_state_key(message.chat.id, media_group_id)
     try:
         await message.delete()
@@ -4436,6 +4468,7 @@ async def handle_media_group_init(message: Message, board_id: str | None, stream
         return
     b_data = board_data.get(board_id)
     if not b_data:
+        logger.warning("🚫 [MG DROPPED: NO_BOARD] user=%s board=%s mg=%s", user_id, board_id, media_group_id)
         return None
     if not is_admin(user_id, board_id):
         # Shadow mute — silent drop (resilient to DB lock/timeouts)
@@ -4452,16 +4485,24 @@ async def handle_media_group_init(message: Message, board_id: str | None, stream
                     user_id, board_id, message, "media_group:shadow_mute", str(_mg_info.get("reason") or "Mutes.shadow")
                 )
                 return
-        except Exception:
+        except Exception as _sm_err:
+            logger.warning("handle_media_group_init get_shadow_mute_info failed for user=%s board=%s: %s", user_id, board_id, _sm_err)
             b_sm = b_data.get('shadow_mutes', {})
             if user_id in b_sm and b_sm[user_id] > datetime.now(UTC):
                 _spawn_media_group_shadow_log(user_id, board_id, message, "media_group:shadow_mute", "board_data.shadow_mutes")
                 return
         mutes = b_data.get('mutes', {})
         if user_id in b_data.get('users', {}).get('banned', set()):
+            logger.warning("🚫 [MG DROPPED: BANNED] user=%s board=%s mg=%s", user_id, board_id, media_group_id)
             _spawn_media_group_shadow_log(user_id, board_id, message, "media_group:banned", "users.banned")
             return
         if mutes.get(user_id) and mutes[user_id] > datetime.now(UTC):
+            logger.warning("🚫 [MG DROPPED: MUTE_ACTIVE] user=%s board=%s mg=%s", user_id, board_id, media_group_id)
+            try:
+                from common.user_action_log import log_user_action_bg
+                log_user_action_bg(user_id, "mute_block", board_id=board_id, status="blocked", target_ref=f"mg:{media_group_id}")
+            except Exception:
+                pass
             return
     b_data.setdefault('last_activity', {})[user_id] = datetime.now(UTC)
     active_users_set = b_data.setdefault('users', {}).setdefault('active', set())
@@ -4688,8 +4729,9 @@ async def handle_media_group_init(message: Message, board_id: str | None, stream
         group.get('raw_messages',[]).append(message)
         group.get('processed_messages', set()).add(message.message_id)
 
-    if effective_mg_key in media_group_timers:
-        media_group_timers[effective_mg_key].cancel()
-    media_group_timers[effective_mg_key] = spawn_task(
-        complete_media_group_after_delay(effective_mg_key, message.bot, delay=1.5)
-    )
+    async with media_group_creation_lock:
+        if effective_mg_key in media_group_timers:
+            media_group_timers[effective_mg_key].cancel()
+        media_group_timers[effective_mg_key] = spawn_task(
+            complete_media_group_after_delay(effective_mg_key, message.bot, delay=1.5)
+        )

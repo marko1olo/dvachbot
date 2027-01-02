@@ -74,6 +74,7 @@ New Text Document*.txt
 cookies*.json
 data/db_backup_*
 data/mirror_health.json
+data/banners_dim_cache.json
 recovery.sql
 TGACH_Backup_*
 common.rar

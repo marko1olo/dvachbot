@@ -27,6 +27,12 @@ PROJECT_ROOT = Path(__file__).parent
 BANNERS_DIR = PROJECT_ROOT / "assets" / "banners"
 DATA_BANNERS_DIR = PROJECT_ROOT / "data" / "banners"
 CACHE_FILE = PROJECT_ROOT / "data" / "banners_cache.json"
+DIM_CACHE_FILE = PROJECT_ROOT / "data" / "banners_dim_cache.json"
+
+_DEFAULT_PROJECT_ROOT = PROJECT_ROOT
+_DEFAULT_BANNERS_DIR = BANNERS_DIR
+_DEFAULT_DATA_BANNERS_DIR = DATA_BANNERS_DIR
+_DEFAULT_DIM_CACHE_FILE = DIM_CACHE_FILE
 
 IMAGE_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.webp')
 VIDEO_EXTENSIONS = ('.mp4', '.webm', '.mov')
@@ -42,6 +48,110 @@ MAX_TELEGRAM_PHOTO_DIMENSION = 10000
 MAX_TELEGRAM_PHOTO_RATIO = 20.0
 QUARANTINED_BANNERS: Set[str] = {"sample_b8d5a566f74cc07816a3635c6ef08a2a.jpg"}
 _VALIDATED_DIMENSIONS_CACHE: Dict[Tuple[str, int, int], Tuple[bool, Optional[str]]] = {}
+_PERSISTED_DIM_CACHE: Dict[str, Tuple[int, int, bool, Optional[str]]] = {}
+_DIM_CACHE_DIRTY: bool = False
+_DIM_CACHE_LOCK = threading.RLock()
+_DIM_CACHE_VERSION = 1
+
+
+def _get_dim_cache_file() -> Optional[Path]:
+    """Returns active dimension cache file path, isolating monkeypatched test dirs."""
+    if DIM_CACHE_FILE != _DEFAULT_DIM_CACHE_FILE:
+        return DIM_CACHE_FILE
+    if PROJECT_ROOT != _DEFAULT_PROJECT_ROOT:
+        return PROJECT_ROOT / "data" / "banners_dim_cache.json"
+    if BANNERS_DIR != _DEFAULT_BANNERS_DIR or DATA_BANNERS_DIR != _DEFAULT_DATA_BANNERS_DIR:
+        return None
+    return DIM_CACHE_FILE
+
+
+def _dim_cache_key(file_str: str) -> str:
+    """Builds a syscall-free cache key distinguishing assets/banners vs data/banners."""
+    norm = os.path.normcase(os.path.normpath(file_str))
+    for prefix, root_dir in (("assets", BANNERS_DIR), ("data", DATA_BANNERS_DIR)):
+        root_norm = os.path.normcase(os.path.normpath(os.fspath(root_dir)))
+        if norm == root_norm:
+            return prefix
+        sep_prefix = root_norm + os.sep
+        if norm.startswith(sep_prefix):
+            return f"{prefix}/{norm[len(sep_prefix):].replace(chr(92), '/')}"
+    return norm.replace(chr(92), "/")
+
+
+def _load_dim_cache() -> None:
+    """Loads persisted (size, mtime_ns) image dimension validation results from disk."""
+    global _DIM_CACHE_DIRTY
+    with _DIM_CACHE_LOCK:
+        _PERSISTED_DIM_CACHE.clear()
+        _DIM_CACHE_DIRTY = False
+        cache_path = _get_dim_cache_file()
+        if cache_path is None or not cache_path.exists():
+            return
+        try:
+            with open(cache_path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if not isinstance(raw, dict) or raw.get("v") != _DIM_CACHE_VERSION:
+                return
+            entries = raw.get("entries")
+            if not isinstance(entries, dict):
+                return
+            for k, val in entries.items():
+                if not isinstance(k, str) or not isinstance(val, list) or len(val) < 3:
+                    continue
+                size_v, mtime_v, ok_v = val[0], val[1], val[2]
+                err_v = val[3] if len(val) >= 4 else None
+                if (
+                    isinstance(size_v, int) and not isinstance(size_v, bool)
+                    and isinstance(mtime_v, int) and not isinstance(mtime_v, bool)
+                    and isinstance(ok_v, (int, bool))
+                    and (err_v is None or isinstance(err_v, str))
+                ):
+                    _PERSISTED_DIM_CACHE[k] = (size_v, mtime_v, bool(ok_v), err_v)
+        except Exception as e:
+            logger.warning(f"[banner_manager] Failed to load dim cache file {cache_path}: {e}")
+
+
+def _save_dim_cache(force: bool = False) -> bool:
+    """Atomically persists the banner dimension validation cache to disk."""
+    global _DIM_CACHE_DIRTY
+    with _DIM_CACHE_LOCK:
+        if not force and not _DIM_CACHE_DIRTY:
+            return False
+        cache_path = _get_dim_cache_file()
+        if cache_path is None:
+            return False
+        tmp_file = cache_path.parent / f"{cache_path.stem}_{os.getpid()}_{time.time_ns()}.tmp"
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            serial_entries = {
+                k: ([sz, mt, 1] if ok else [sz, mt, 0, err])
+                for k, (sz, mt, ok, err) in _PERSISTED_DIM_CACHE.items()
+            }
+            payload = {"v": _DIM_CACHE_VERSION, "entries": serial_entries}
+            with open(tmp_file, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
+                f.flush()
+                os.fsync(f.fileno())
+            max_retries = 8
+            for attempt in range(max_retries):
+                try:
+                    tmp_file.replace(cache_path)
+                    break
+                except (PermissionError, OSError):
+                    if attempt == max_retries - 1:
+                        raise
+                    time.sleep(0.015 * (attempt + 1))
+            _DIM_CACHE_DIRTY = False
+            return True
+        except Exception as e:
+            logger.warning(f"[banner_manager] Failed to save dim cache file {cache_path}: {e}")
+            try:
+                if tmp_file.exists():
+                    tmp_file.unlink()
+            except Exception:
+                pass
+            return False
+
 
 def validate_banner_dimensions(
     file_path: Union[str, Path],
@@ -54,6 +164,7 @@ def validate_banner_dimensions(
     3. File must be readable and uncorrupted.
     Returns (is_valid, error_reason).
     """
+    global _DIM_CACHE_DIRTY
     file_str = os.fspath(file_path)
     name = os.path.basename(file_str)
     if name in QUARANTINED_BANNERS:
@@ -70,23 +181,37 @@ def validate_banner_dimensions(
         cached = _VALIDATED_DIMENSIONS_CACHE.get(cache_key)
         if cached is not None:
             return cached
-        from PIL import Image
-        res: Tuple[bool, Optional[str]]
-        with Image.open(file_str) as img:
-            w, h = img.size
-            if w <= 0 or h <= 0:
-                res = (False, f"Invalid zero dimension: {w}x{h}")
-            elif max(w, h) > MAX_TELEGRAM_PHOTO_DIMENSION:
-                res = (False, f"Dimension exceeds {MAX_TELEGRAM_PHOTO_DIMENSION}px: {w}x{h}")
-            else:
-                ratio = max(w / h, h / w)
-                if ratio > MAX_TELEGRAM_PHOTO_RATIO:
-                    res = (False, f"Aspect ratio {ratio:.2f} exceeds max {MAX_TELEGRAM_PHOTO_RATIO}:1 ({w}x{h})")
+        dim_key = _dim_cache_key(file_str)
+        with _DIM_CACHE_LOCK:
+            persisted = _PERSISTED_DIM_CACHE.get(dim_key)
+        if persisted is not None and persisted[0] == st.st_size and persisted[1] == st.st_mtime_ns:
+            res = (persisted[2], persisted[3])
+            if len(_VALIDATED_DIMENSIONS_CACHE) > 15000:
+                _VALIDATED_DIMENSIONS_CACHE.clear()
+            _VALIDATED_DIMENSIONS_CACHE[cache_key] = res
+            return res
+        from PIL import Image, UnidentifiedImageError
+        try:
+            with Image.open(file_str) as img:
+                w, h = img.size
+                if w <= 0 or h <= 0:
+                    res = (False, f"Invalid zero dimension: {w}x{h}")
+                elif max(w, h) > MAX_TELEGRAM_PHOTO_DIMENSION:
+                    res = (False, f"Dimension exceeds {MAX_TELEGRAM_PHOTO_DIMENSION}px: {w}x{h}")
                 else:
-                    res = (True, None)
+                    ratio = max(w / h, h / w)
+                    if ratio > MAX_TELEGRAM_PHOTO_RATIO:
+                        res = (False, f"Aspect ratio {ratio:.2f} exceeds max {MAX_TELEGRAM_PHOTO_RATIO}:1 ({w}x{h})")
+                    else:
+                        res = (True, None)
+        except (UnidentifiedImageError, Image.DecompressionBombError) as pil_err:
+            res = (False, f"Image verify failed: {pil_err}")
         if len(_VALIDATED_DIMENSIONS_CACHE) > 15000:
             _VALIDATED_DIMENSIONS_CACHE.clear()
         _VALIDATED_DIMENSIONS_CACHE[cache_key] = res
+        with _DIM_CACHE_LOCK:
+            _PERSISTED_DIM_CACHE[dim_key] = (st.st_size, st.st_mtime_ns, res[0], res[1])
+            _DIM_CACHE_DIRTY = True
         return res
     except Exception as e:
         return False, f"Image verify failed: {e}"
@@ -298,15 +423,18 @@ def _init_banners():
     os.makedirs(DATA_BANNERS_DIR, exist_ok=True)
 
     _BANNER_PATHS.clear()
+    _load_dim_cache()
+    seen_dim_keys: Set[str] = set()
     all_files = []
     supported_exts = SUPPORTED_BANNER_EXTENSIONS
     splitext = os.path.splitext
     with os.scandir(BANNERS_DIR) as it:
         for entry in it:
             name = entry.name
-            if name in QUARANTINED_BANNERS:
-                continue
             if splitext(name)[1].lower() not in supported_exts:
+                continue
+            if name in QUARANTINED_BANNERS:
+                seen_dim_keys.add(_dim_cache_key(entry.path))
                 continue
             try:
                 if not entry.is_file():
@@ -314,6 +442,7 @@ def _init_banners():
                 st = entry.stat()
             except OSError:
                 continue
+            seen_dim_keys.add(_dim_cache_key(entry.path))
             is_valid, err = validate_banner_dimensions(entry.path, stat_result=st)
             if not is_valid:
                 logger.warning(f"[banner_manager] Quarantining invalid banner {name}: {err}")
@@ -333,15 +462,19 @@ def _init_banners():
                         if entry.is_dir(follow_symlinks=False):
                             scan_dirs.append(entry.path)
                             continue
-                        if name in QUARANTINED_BANNERS or name in _BANNER_PATHS:
-                            continue
                         if splitext(name)[1].lower() not in supported_exts:
+                            continue
+                        if name in QUARANTINED_BANNERS:
+                            seen_dim_keys.add(_dim_cache_key(entry.path))
+                            continue
+                        if name in _BANNER_PATHS:
                             continue
                         if not entry.is_file():
                             continue
                         st = entry.stat()
                     except OSError:
                         continue
+                    seen_dim_keys.add(_dim_cache_key(entry.path))
                     is_valid, err = validate_banner_dimensions(entry.path, stat_result=st)
                     if not is_valid:
                         logger.warning(f"[banner_manager] Quarantining invalid banner {name}: {err}")
@@ -352,6 +485,16 @@ def _init_banners():
         except OSError:
             continue
     all_files.sort()
+
+    with _DIM_CACHE_LOCK:
+        global _DIM_CACHE_DIRTY
+        stale_dim_keys = [k for k in _PERSISTED_DIM_CACHE if k not in seen_dim_keys]
+        if stale_dim_keys:
+            for k in stale_dim_keys:
+                _PERSISTED_DIM_CACHE.pop(k, None)
+            _DIM_CACHE_DIRTY = True
+    if _DIM_CACHE_DIRTY:
+        _save_dim_cache()
 
     _CATEGORIZED_BANNERS.clear()
     _CATEGORIZED_BANNERS["all"] = all_files.copy()

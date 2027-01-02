@@ -400,19 +400,25 @@ async def cb_work_action(callback: types.CallbackQuery, board_id: str | None = N
         await safe_callback_answer(callback)
         return
     if await check_user_is_muted(db, user_id, board_id):
-        await safe_callback_answer(callback, "⛔ Операция отклонена: Вы находитесь в муте!", show_alert=True)
+        await safe_callback_answer(callback, "🔇 Ты в муте — жди, пока выпустят.", show_alert=True)
         return
     try:
-        async with db.execute(
-            "SELECT MAX(COALESCE(is_isolated, 0)) FROM Users WHERE user_id = ?",
-            (user_id,),
-        ) as iso_c:
-            iso_row = await iso_c.fetchone()
-            if iso_row and iso_row[0]:
-                await safe_callback_answer(callback, "🧘 Вы находитесь в режиме самоизоляции.", show_alert=True)
-                return
+        from common.database import get_isolated_user_ids
+        if user_id in await get_isolated_user_ids([user_id], db=db):
+            await safe_callback_answer(callback, "🧘 В самоизоляции смены закрыты — выйди через /isolation.", show_alert=True)
+            return
     except Exception:
-        pass
+        try:
+            async with db.execute(
+                "SELECT MAX(COALESCE(is_isolated, 0)) FROM Users WHERE user_id = ?",
+                (user_id,),
+            ) as iso_c:
+                iso_row = await iso_c.fetchone()
+                if iso_row and iso_row[0]:
+                    await safe_callback_answer(callback, "🧘 В самоизоляции смены закрыты — выйди через /isolation.", show_alert=True)
+                    return
+        except Exception:
+            pass
 
     now = int(time.time())
 
@@ -634,8 +640,8 @@ async def cb_work_action(callback: types.CallbackQuery, board_id: str | None = N
                                 "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
                                 (json.dumps(other_data), user_id, other_b_id)
                             )
-            except Exception:
-                pass
+            except Exception as _sync_err:
+                logger.warning(f"[cb_work_action] Cross-board quest sync failed ({board_id}): {_sync_err}")
 
     if ans_text:
         clean_toast = re.sub(r'<[^>]+>', '', ans_text)
@@ -655,8 +661,8 @@ async def cb_work_action(callback: types.CallbackQuery, board_id: str | None = N
             await callback.message.edit_caption(caption=text, reply_markup=kb, parse_mode="HTML")
         else:
             await callback.message.edit_text(text=text, reply_markup=kb, parse_mode="HTML")
-    except Exception:
-        pass
+    except Exception as _card_err:
+        logger.warning(f"[cb_work_action] Work card refresh failed ({board_id}): {_card_err}")
 
 
 
@@ -704,19 +710,25 @@ async def cb_work_claim_quests(callback: types.CallbackQuery, board_id: str | No
         await safe_callback_answer(callback)
         return
     if await check_user_is_muted(db, user_id, board_id):
-        await safe_callback_answer(callback, "⛔ Операция отклонена: Вы находитесь в муте!", show_alert=True)
+        await safe_callback_answer(callback, "🔇 Ты в муте — премии подождут.", show_alert=True)
         return
     try:
-        async with db.execute(
-            "SELECT MAX(COALESCE(is_isolated, 0)) FROM Users WHERE user_id = ?",
-            (user_id,),
-        ) as iso_c:
-            iso_row = await iso_c.fetchone()
-            if iso_row and iso_row[0]:
-                await safe_callback_answer(callback, "🧘 Вы находитесь в режиме самоизоляции.", show_alert=True)
-                return
+        from common.database import get_isolated_user_ids
+        if user_id in await get_isolated_user_ids([user_id], db=db):
+            await safe_callback_answer(callback, "🧘 В самоизоляции премии заморожены — выйди через /isolation.", show_alert=True)
+            return
     except Exception:
-        pass
+        try:
+            async with db.execute(
+                "SELECT MAX(COALESCE(is_isolated, 0)) FROM Users WHERE user_id = ?",
+                (user_id,),
+            ) as iso_c:
+                iso_row = await iso_c.fetchone()
+                if iso_row and iso_row[0]:
+                    await safe_callback_answer(callback, "🧘 В самоизоляции премии заморожены — выйди через /isolation.", show_alert=True)
+                    return
+        except Exception:
+            pass
 
     ans_text = ""
     async with db_transaction(db):
@@ -840,7 +852,39 @@ async def cmd_heist(message: types.Message, board_id: str | None = None):
     if await _sm_heist(user_id, board_id, db=db):
         return
     if await check_user_is_muted(db, user_id, board_id):
-        await message.reply("⛔ <b>В муте грабить запрещено!</b>", parse_mode="HTML")
+        await message.reply("🔇 <b>В муте грабить нельзя — сиди тихо.</b>", parse_mode="HTML")
+        return
+
+    # Cross-board self-isolation guard on BOTH caller & target (before spending knife/CD/DM)
+    heist_iso_ids: set[int] = set()
+    try:
+        from common.database import get_isolated_user_ids
+        heist_iso_ids.update(await get_isolated_user_ids([user_id, target_id], db=db))
+    except Exception:
+        try:
+            async with db.execute(
+                "SELECT user_id FROM Users WHERE user_id IN (?, ?) AND COALESCE(is_isolated, 0) = 1 GROUP BY user_id",
+                (user_id, target_id),
+            ) as iso_c:
+                for row_i in await iso_c.fetchall():
+                    if row_i and row_i[0]:
+                        heist_iso_ids.add(int(row_i[0]))
+        except Exception:
+            pass
+    try:
+        import shared_state
+        bd = getattr(shared_state, "board_data", {}) or {}
+        u_settings = bd.get(board_id, {}).get("user_settings", {})
+        for uid_check in (user_id, target_id):
+            if isinstance(u_settings.get(uid_check), dict) and u_settings[uid_check].get("is_isolated"):
+                heist_iso_ids.add(uid_check)
+    except Exception:
+        pass
+    if user_id in heist_iso_ids:
+        await message.reply("🧘 <b>В самоизоляции грабить нельзя.</b> Выйди через <code>/isolation</code>.", parse_mode="HTML")
+        return
+    if target_id in heist_iso_ids:
+        await message.reply("🧘 <b>Цель в самоизоляции.</b> Анон недоступен — заточка сохранена.", parse_mode="HTML")
         return
 
     active_items = await _get_user_active_items(db, user_id, board_id)
@@ -1039,7 +1083,7 @@ async def cmd_heist(message: types.Message, board_id: str | None = None):
                 logger.warning(f"⚠️ [Economy] Fallback LLM rob judge failed: {fb_err}")
 
         if not result:
-            result = {"score": random.uniform(0.1, 0.85), "narrative": "ИИ-Судья недоступен, исход определен волей рандома."}
+            result = {"score": random.uniform(0.1, 0.85), "narrative": "ИИ-судья бухой и не ответил — кидаем монетку на удачу."}
 
         score = float(result.get("score", 0.0))
         narrative = str(result.get("narrative", "Что-то пошло не так."))
@@ -1087,8 +1131,11 @@ async def cmd_heist(message: types.Message, board_id: str | None = None):
                         f"🛡️ Купи перцовый баллончик или броню в <code>/shop</code> для защиты.",
                         parse_mode="HTML"
                     )
-                except Exception:
-                    pass
+                except Exception as _dm_err:
+                    if type(_dm_err).__name__ == "TelegramForbiddenError":
+                        logger.debug(f"[cmd_heist] Victim DM blocked ({board_id}): {_dm_err}")
+                    else:
+                        logger.warning(f"[cmd_heist] Victim DM failed ({board_id}): {_dm_err}")
 
             if stolen > 0:
                 await message.reply(f"✅ <b>УСПЕХ! (Оценка ИИ: {int(score*100)}/100)</b>\n<i>{safe_narrative}</i>\n\n💸 Ты виртуозно украл <b>{stolen} ₪</b>!", parse_mode="HTML")
@@ -1597,8 +1644,8 @@ async def cmd_curse(message: types.Message, board_id: str | None = None):
         try:
             await db.execute("UPDATE Users SET cursed_until = ? WHERE user_id = ? AND board_id = ?",
                              (curse_until, target_id, board_id))
-        except Exception:
-            pass
+        except Exception as _cur_err:
+            logger.warning(f"[cmd_curse] UPDATE Users.cursed_until failed ({board_id}): {_cur_err}")
         await db.commit()
     register_attacker_effect("laxative_gun", user_id, target_id, 3600)
 
@@ -1750,13 +1797,13 @@ async def cmd_mega(message: types.Message, board_id: str | None = None, stream: 
         try:
             if bot_inst:
                 await bot_inst.send_message(user_id, "📣 Твой пост успешно закреплен с помощью Мегафона!", parse_mode="HTML")
-        except Exception:
-            pass
+        except Exception as _mg_err:
+            logger.warning(f"[cmd_mega] Owner pin confirmation DM failed ({board_id}): {_mg_err}")
         try:
             if bot_inst:
                 await bot_inst.send_message(chat_id, "📣 <b>ВНИМАНИЕ!</b> Кто-то из анонов проплатил закрепление поста через Мегафон!", reply_to_message_id=target_msg_id, parse_mode="HTML")
-        except Exception:
-            pass
+        except Exception as _mg_err:
+            logger.warning(f"[cmd_mega] Chat megaphone announcement failed ({board_id}): {_mg_err}")
         try:
             await message.delete()
         except Exception:
@@ -1771,8 +1818,8 @@ async def cmd_mega(message: types.Message, board_id: str | None = None, stream: 
         try:
             if bot_inst:
                 await bot_inst.send_message(user_id, f"❌ Ошибка закрепления: {e}", parse_mode="HTML")
-        except Exception:
-            pass
+        except Exception as _mg_err:
+            logger.warning(f"[cmd_mega] Pin failure DM failed ({board_id}): {_mg_err}")
         try:
             await message.delete()
         except Exception:

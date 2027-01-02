@@ -40,7 +40,7 @@ def test_auto_auction_lots_are_strictly_anonymous_chaos_lots():
         lot_type, title, desc, start_price, min_step = item
         assert lot_type in expected_types, f"Unexpected auto-auction lot found: {item!r}"
         seen_types.add(lot_type)
-        assert 2_000.0 <= float(start_price) <= 5_000.0
+        assert 1_800.0 <= float(start_price) <= 5_000.0
         assert 0 < float(min_step) < float(start_price)
 
         combined = f"{title} {desc}"

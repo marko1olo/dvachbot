@@ -99,5 +99,5 @@ def test_flash_auto_auctions_config():
     }
     assert by_type["cyberchad_hit"][3:] == (2_000.0, 250.0)
     assert by_type["extinguisher_pack"][3:] == (3_000.0, 300.0)
-    assert by_type["lootbox_bundle"][3:] == (3_500.0, 350.0)
+    assert by_type["lootbox_bundle"][3:] == (1_800.0, 200.0)
     assert by_type["diplomatic_passport"][3:] == (5_000.0, 500.0)

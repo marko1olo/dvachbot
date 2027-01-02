@@ -1,6 +1,9 @@
 import asyncio
+import logging
 from typing import Optional
 from shared_state import *
+
+logger = logging.getLogger("bot_helpers")
 from aiogram import types
 from aiogram.types import Message, InlineKeyboardMarkup
 from aiogram.exceptions import TelegramBadRequest
@@ -503,8 +506,8 @@ class SafeMessageProxy:
         if self._msg and hasattr(self._msg, 'answer') and not isinstance(self._msg, types.InaccessibleMessage):
             try:
                 return await self._msg.answer(*args, **kwargs)
-            except Exception:
-                pass
+            except Exception as _ans_err:
+                logger.warning(f"[FakeMessage.answer] _msg.answer failed, falling back to send_message: {_ans_err}")
         target_chat_id = self.chat.id if (self.chat and hasattr(self.chat, 'id')) else (self.from_user.id if self.from_user else None)
         if self.bot and target_chat_id:
             text = args[0] if args else kwargs.pop('text', '')
