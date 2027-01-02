@@ -479,6 +479,11 @@ class DeliveryResults(list):
         self.stats = stats or {}
 
 async def _build_lie_media_content(content: dict, board_id: str) -> dict:
+    from delivery_manager import (
+        _lie_media_kind,
+        _lie_allowed_send_types,
+        _get_lie_archive_media,
+    )
     ctype = str(content.get('type') or '').split('.')[-1].lower()
     avoid_post_num = content.get('post_num')
     if ctype == 'media_group':
@@ -2767,6 +2772,7 @@ class MessageBroadcaster:
                 kb = self._build_collage_download_keyboard()
                 prev_fid, prev_bytes = await self._prepare_nsfw_collage_preview(current_content, doc_fid)
                 res_p = None
+                prev_reply_to_mid = reply_to_mid
                 for attempt_idx in range(2):
                     if not (prev_fid or prev_bytes):
                         break
@@ -2775,7 +2781,7 @@ class MessageBroadcaster:
                         'chat_id': uid,
                         'photo': prev_src,
                         'has_spoiler': True,
-                        'reply_to_message_id': reply_to_mid,
+                        'reply_to_message_id': prev_reply_to_mid,
                         'reply_markup': kb,
                         'disable_notification': is_sage,
                         'request_timeout': request_timeout,
@@ -2795,8 +2801,8 @@ class MessageBroadcaster:
                         if _is_blocked_bad_request(br_low):
                             self.blocked_users.add(uid)
                             raise TelegramForbiddenError(method=br_p.method, message=br_p.message)
-                        if "reply" in br_low and reply_to_mid:
-                            reply_to_mid = None
+                        if ("reply" in br_low or "replied" in br_low) and prev_reply_to_mid:
+                            prev_reply_to_mid = None
                             continue
                         if prev_fid and attempt_idx == 0:
                             self._failed_media_ids.add(prev_fid)
@@ -2815,7 +2821,7 @@ class MessageBroadcaster:
                 msg_n = await self.bot_instance.send_message(
                     chat_id=uid,
                     text=notice_plain[:4096],
-                    reply_to_message_id=reply_to_mid,
+                    reply_to_message_id=prev_reply_to_mid,
                     reply_markup=kb,
                     disable_notification=is_sage,
                     request_timeout=request_timeout,
@@ -2845,7 +2851,7 @@ class MessageBroadcaster:
                     try:
                         media_msg = await send_method(**media_plain_kwargs)
                     except TelegramBadRequest as bad_req:
-                        if "reply" in str(bad_req).lower() and media_plain_kwargs.get('reply_to_message_id'):
+                        if ("reply" in str(bad_req).lower() or "replied" in str(bad_req).lower()) and media_plain_kwargs.get('reply_to_message_id'):
                             media_plain_kwargs['reply_to_message_id'] = None
                             media_msg = await send_method(**media_plain_kwargs)
                         else:
@@ -2872,7 +2878,7 @@ class MessageBroadcaster:
                 try:
                     res = await send_method(**common_plain_kwargs)
                 except TelegramBadRequest as bad_req:
-                    if "reply" in str(bad_req).lower() and common_plain_kwargs.get('reply_to_message_id'):
+                    if ("reply" in str(bad_req).lower() or "replied" in str(bad_req).lower()) and common_plain_kwargs.get('reply_to_message_id'):
                         common_plain_kwargs['reply_to_message_id'] = None
                         res = await send_method(**common_plain_kwargs)
                     else:
@@ -3290,7 +3296,7 @@ class MessageBroadcaster:
                                 if _is_blocked_bad_request(prev_low):
                                     self.blocked_users.add(uid)
                                     raise TelegramForbiddenError(method=prev_br.method, message=prev_br.message)
-                                if "reply" in prev_low and common_kwargs.get('reply_to_message_id'):
+                                if ("reply" in prev_low or "replied" in prev_low) and common_kwargs.get('reply_to_message_id'):
                                     common_kwargs['reply_to_message_id'] = None
                                     continue
                                 if _telegram_parse_error(prev_low):
@@ -3321,7 +3327,7 @@ class MessageBroadcaster:
                                             request_timeout=request_timeout,
                                         )
                                     except TelegramBadRequest as txt_br:
-                                        if "reply" in str(txt_br).lower() and anchor_mid:
+                                        if ("reply" in str(txt_br).lower() or "replied" in str(txt_br).lower()) and anchor_mid:
                                             anchor_mid = None
                                             txt_m = await self.bot_instance.send_message(
                                                 chat_id=uid, text=part, parse_mode="HTML",

@@ -42,7 +42,7 @@ import random
 import re
 import difflib
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from aiogram import F, Router, types
 from aiogram.exceptions import TelegramBadRequest

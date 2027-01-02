@@ -129,7 +129,6 @@ async def _upload_logic(req_type, file_source, is_file=False):
     """
     Универсальная логика с защитой от спама (Backoff).
     """
-    global _CATBOX_GLOBAL_DISABLED_UNTIL
     if not is_catbox_available():
         return None
 

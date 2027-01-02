@@ -32,7 +32,7 @@ from common.task_manager import spawn_task
 from common.secret_redaction import secret_fingerprint
 from common.token_pool import groq_pool, google_pool
 from common.database import apply_auto_censure, get_post_by_num, update_shadow_mute, log_global_event, add_to_mod_queue
-from common.db_pool import db_lock
+from common.db_pool import db_lock, get_pool
 from common.bot_pool import global_bot_pool
 from site_tgach.admin_config import ADMIN_IDS
 

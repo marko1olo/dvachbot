@@ -2190,7 +2190,6 @@ async def synthesize_cyberchad_voice_with_meta(
     min_voice_size = 1 if in_test_env else 2000
     ffmpeg_bin = shutil.which("ffmpeg")
 
-    global _edge_tts_cooldown_until, _edge_female_tts_cooldown_until
     used_edge_voice: Optional[str] = None
 
     async def _try_edge_female_cascade() -> bool:

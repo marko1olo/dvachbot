@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 from typing import Optional
 from shared_state import *
 
@@ -13,11 +14,18 @@ import random
 from datetime import datetime, timezone
 UTC = timezone.utc
 from post_helpers import create_post, format_header
-from common.database import delete_post_by_num
-
-from common.database import update_board_settings
+from common.database import (
+    delete_post_by_num,
+    get_post_author_by_copy,
+    get_post_by_num,
+    get_post_info_by_copy,
+    log_global_event,
+    update_board_settings,
+)
 from post_helpers import update_post_content
 from common.anon_identity import generate_anon_name as _anon_identity_generate_anon_name
+
+MODE_COOLDOWN = 3600  # 1 hour cooldown between board mode switches
 
 async def _activate_mode(board_id: str, mode_to_enable: str):
     """
@@ -331,11 +339,12 @@ async def _safe_delete_user_message(message: types.Message):
 
 async def git_commit_and_push_db() -> bool:
 
-    if not GITHUB_TOKEN:
+    github_token = os.getenv("GITHUB_TOKEN", "").strip()
+    if not github_token:
         print("⚠️ GITHUB_TOKEN не настроен, бэкап в облако невозможен.")
         return False
     asyncio.get_running_loop()
-    return False # await loop.run_in_executor(git_executor, sync_git_operations_db, GITHUB_TOKEN)
+    return False # await loop.run_in_executor(git_executor, sync_git_operations_db, github_token)
 
 async def get_author_id_by_reply(msg: types.Message) -> int | None:
     if not msg.reply_to_message:

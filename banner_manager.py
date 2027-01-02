@@ -1258,7 +1258,6 @@ async def send_banner_message(
         # 1. If Telegram failed due to unclosed HTML tag in caption, retry with plain text caption
         if "can't parse entities" in err_text and parse_mode:
             try:
-                import re
                 plain_cap = re.sub(r'<[^>]+>', '', caption) if caption else ""
                 if is_vid:
                     msg = await bot.send_video(

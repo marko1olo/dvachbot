@@ -68,6 +68,7 @@ import logging
 import os
 import shutil
 import tempfile
+import traceback
 import tracemalloc
 import uuid
 import math
@@ -376,6 +377,7 @@ from site_tgach.tagging_worker import tagging_loop
 from ai_manager import transcribe_and_roast_voice_note, handle_music_roast, MUSIC_ROASTS_ENABLED
 from common.db_pool import create_pool, get_pool, db_lock, close_pool, LazyLock, db_transaction, sqlite_wal_checkpoint_task
 from common.secret_redaction import add_secret_redaction_filter, install_logging_redaction
+import text_assets
 from text_assets import (
     DVACH_STATS_CAPTIONS, DVACH_STATS_CAPTIONS_EN, DVACH_STATS_CAPTIONS_JP,
     ANIME_CMD_COOLDOWN_PHRASES, ANIME_CMD_COOLDOWN_PHRASES_EN, ANIME_CMD_COOLDOWN_PHRASES_JP,
@@ -22114,12 +22116,60 @@ class StackedAnimeHandler:
 
         banned_users = self.b_data.get('users', {}).get('banned', set())
         mutes_map = self.b_data.get('mutes', {})
-        if self.user_id in banned_users or (
-            mutes_map.get(self.user_id) and mutes_map[self.user_id] > datetime.now(UTC)
-        ):
+        now_dt = datetime.now(UTC)
+        mute_until = mutes_map.get(self.user_id)
+        is_banned = self.user_id in banned_users
+        is_muted = bool(mute_until and mute_until > now_dt)
+        if is_banned or is_muted:
+            cmd_token = ((self.message.text or "").split() or ["/anime"])[0][:32]
+            block_reason = "banned" if is_banned else "muted"
+            logger.warning(
+                "🚫 [ANIME CMD BLOCKED: %s] user=%s board=%s text=%r",
+                block_reason,
+                self.user_id,
+                self.board_id,
+                (self.message.text or "")[:120],
+            )
+            try:
+                from common.user_action_log import log_user_action_bg
+                log_user_action_bg(
+                    self.user_id,
+                    "ban_block" if is_banned else "mute_block",
+                    board_id=self.board_id,
+                    status="blocked",
+                    target_ref=f"cmd:{cmd_token}",
+                )
+            except Exception as _log_err:
+                logger.warning("Failed to log anime block action: %s", _log_err)
+            if is_banned:
+                if self.lang == 'en':
+                    block_msg = "🚫 You are blocked on this board and cannot use media commands."
+                elif self.lang == 'jp':
+                    block_msg = "🚫 この板ではブロックされているため、メディアコマンドは使用できません。"
+                else:
+                    block_msg = "🚫 Вы заблокированы на этой доске и не можете использовать медиа-команды."
+            else:
+                remaining_sec = max(1, int((mute_until - now_dt).total_seconds()))
+                rem_min, rem_sec = divmod(remaining_sec, 60)
+                if self.lang == 'en':
+                    block_msg = f"🔇 You are muted and cannot use media commands. Remaining: {rem_min}m {rem_sec}s."
+                elif self.lang == 'jp':
+                    block_msg = f"🔇 ミュート中のためメディアコマンドは使用できません。残り: {rem_min}分{rem_sec}秒。"
+                else:
+                    block_msg = f"🔇 Вы в муте и не можете использовать медиа-команды. Осталось: {rem_min}м {rem_sec}с."
+            try:
+                sent = await self.message.answer(block_msg)
+                spawn_task(delete_message_after_delay(sent, 10))
+            except (TelegramBadRequest, TelegramForbiddenError) as _reply_err:
+                logger.warning(
+                    "Failed to send anime block reply user=%s board=%s: %s",
+                    self.user_id,
+                    self.board_id,
+                    _reply_err,
+                )
             try:
                 await self.message.delete()
-            except TelegramBadRequest:
+            except (TelegramBadRequest, TelegramForbiddenError):
                 pass
             return
 
@@ -22220,11 +22270,33 @@ class StackedAnimeHandler:
                     msg = "🛑 制限中！24時間に10枚までです。管理人に連絡してください。"
                 else:
                     msg = "🛑 У вас жесткое ограничение: 10 картинок в сутки. Заебал спамить! По всем вопросам к админу."
+                logger.warning(
+                    "🚫 [ANIME CMD LIMIT: strict_daily] user=%s board=%s requested=%s used=%s",
+                    self.user_id,
+                    self.board_id,
+                    requested_count,
+                    tracker['count'],
+                )
+                try:
+                    from common.user_action_log import log_user_action_bg
+                    log_user_action_bg(
+                        self.user_id,
+                        "anime_limit",
+                        board_id=self.board_id,
+                        status="blocked",
+                        target_ref="strict_daily",
+                        detail=f"requested={requested_count} used={tracker['count']}",
+                    )
+                except Exception as _log_err:
+                    logger.warning("Failed to log strict daily limit action: %s", _log_err)
                 try:
                     sent = await self.message.answer(msg)
                     spawn_task(delete_message_after_delay(sent, 15))
+                except Exception as _reply_err:
+                    logger.warning("Failed to send strict daily limit reply user=%s board=%s: %s", self.user_id, self.board_id, _reply_err)
+                try:
                     await self.message.delete()
-                except Exception:
+                except (TelegramBadRequest, TelegramForbiddenError):
                     pass
                 return True
             if commit:
@@ -22249,11 +22321,33 @@ class StackedAnimeHandler:
 
             import random
             limit_msg = random.choice(phrases)
+            logger.warning(
+                "🚫 [ANIME CMD LIMIT: hourly] user=%s board=%s requested=%s used=%s",
+                self.user_id,
+                self.board_id,
+                requested_count,
+                user_hourly_image_count[self.user_id],
+            )
+            try:
+                from common.user_action_log import log_user_action_bg
+                log_user_action_bg(
+                    self.user_id,
+                    "anime_limit",
+                    board_id=self.board_id,
+                    status="cooldown",
+                    target_ref="hourly",
+                    detail=f"requested={requested_count} used={user_hourly_image_count[self.user_id]}",
+                )
+            except Exception as _log_err:
+                logger.warning("Failed to log hourly limit action: %s", _log_err)
             try:
                 sent = await self.message.answer(limit_msg)
                 spawn_task(delete_message_after_delay(sent, 15))
+            except Exception as _reply_err:
+                logger.warning("Failed to send hourly limit reply user=%s board=%s: %s", self.user_id, self.board_id, _reply_err)
+            try:
                 await self.message.delete()
-            except Exception:
+            except (TelegramBadRequest, TelegramForbiddenError):
                 pass
             return True
         return False
@@ -22282,9 +22376,30 @@ class StackedAnimeHandler:
                 minutes=max(1, IMAGE_SPAM_WINDOW // 60),
             )
             cooldown_msg = f"{part1}\n\n{part2}"
+            logger.warning(
+                "🚫 [ANIME CMD LIMIT: board_spam] user=%s board=%s requested=%s",
+                self.user_id,
+                self.board_id,
+                total_requested_images,
+            )
+            try:
+                from common.user_action_log import log_user_action_bg
+                log_user_action_bg(
+                    self.user_id,
+                    "anime_limit",
+                    board_id=self.board_id,
+                    status="cooldown",
+                    target_ref="board_spam",
+                    detail=f"requested={total_requested_images}",
+                )
+            except Exception as _log_err:
+                logger.warning("Failed to log board spam limit action: %s", _log_err)
             try:
                 sent_msg = await self.message.answer(cooldown_msg)
                 spawn_task(delete_message_after_delay(sent_msg, 10))
+            except (TelegramBadRequest, TelegramForbiddenError) as _reply_err:
+                logger.warning("Failed to send board spam limit reply user=%s board=%s: %s", self.user_id, self.board_id, _reply_err)
+            try:
                 await self.message.delete()
             except (TelegramBadRequest, TelegramForbiddenError):
                 pass
@@ -23418,7 +23533,7 @@ async def cmd_gshadowmute(message: types.Message, board_id: str | None, stream: 
     elif lang == 'jp':
         final = f"👻 <b>グローバルシャドウバン有効。</b>\n対象: {target_ident}\n板数: {mute_count}\n期間: {time_str}\n\n<i>どこでも無視されます。</i>"
     else:
-        final = f"👻 <b>Глобальный Shadowban активирован.</b>\nЦель: <code>{target_anon}</code>\nДосок: {mute_count}\nДлительность: {time_str}\n\n<i>Его посты будут молча игнорироваться везде.</i>"
+        final = f"👻 <b>Глобальный Shadowban активирован.</b>\nЦель: {target_ident}\nДосок: {mute_count}\nДлительность: {time_str}\n\n<i>Его посты будут молча игнорироваться везде.</i>"
     await status_msg.edit_text(final, parse_mode="HTML")
 @dp.message(Command("search"))
 async def cmd_search(message: types.Message, board_id: str | None, stream: str = 'ru'):
@@ -26466,6 +26581,7 @@ async def _process_op_post_and_enter(callback: types.CallbackQuery, user_id: int
         await callback.bot.send_message(user_id, enter_message, reply_markup=entry_keyboard, parse_mode="HTML")
     except (TelegramForbiddenError, TelegramBadRequest):
         pass
+    from post_processor import post_thread_notification_to_channel
     spawn_task(post_thread_notification_to_channel(
         bots=GLOBAL_BOTS, board_id=board_id, thread_id=thread_id,
         thread_info=thread_info, event_type='new_thread'
@@ -27521,6 +27637,7 @@ async def thread_activity_monitor(bots: dict[str, Bot]):
                     recent_posts_count = len(thread_posts_by_board.get(board_id, {}).get(thread_id, []))
                     ACTIVITY_THRESHOLD = 15
                     if recent_posts_count >= ACTIVITY_THRESHOLD:
+                        from post_processor import post_thread_notification_to_channel
                         thread_info['activity_notified'] = True
                         spawn_task(post_thread_notification_to_channel(
                             bots=bots,
@@ -30372,6 +30489,26 @@ async def check_anime_cmd_cooldown(
             elif commit:
                 b_data['last_anime_cmd_time'] = current_time
         if cooldown_is_active:
+            actor_obj = callback if is_callback and callback is not None else message
+            actor_uid = getattr(getattr(actor_obj, "from_user", None), "id", 0) or 0
+            logger.warning(
+                "⏳ [ANIME CMD COOLDOWN] user=%s board=%s is_callback=%s",
+                actor_uid,
+                board_id,
+                is_callback,
+            )
+            if actor_uid > 0:
+                try:
+                    from common.user_action_log import log_user_action_bg
+                    log_user_action_bg(
+                        actor_uid,
+                        "anime_cooldown",
+                        board_id=board_id,
+                        status="cooldown",
+                        target_ref="callback" if is_callback else "cmd",
+                    )
+                except Exception as _log_err:
+                    logger.warning("Failed to log anime cooldown action: %s", _log_err)
             if lang == 'en':
                 phrases = ANIME_CMD_COOLDOWN_PHRASES_EN
             elif lang == 'jp':
@@ -30383,17 +30520,17 @@ async def check_anime_cmd_cooldown(
                 if callback is not None:
                     try:
                         await callback.answer(cooldown_msg, show_alert=True)
-                    except Exception:
-                        pass
+                    except Exception as _cb_err:
+                        logger.warning("Failed to send anime cooldown callback alert user=%s board=%s: %s", actor_uid, board_id, _cb_err)
             else:
                 try:
                     sent_msg = await message.answer(cooldown_msg)
                     spawn_task(delete_message_after_delay(sent_msg, 15))
-                except Exception:
-                    pass
+                except Exception as _reply_err:
+                    logger.warning("Failed to send anime cooldown reply user=%s board=%s: %s", actor_uid, board_id, _reply_err)
                 try:
                     await message.delete()
-                except TelegramBadRequest:
+                except (TelegramBadRequest, TelegramForbiddenError):
                     pass
             return False
         return True
@@ -33010,6 +33147,7 @@ async def admin_save_all(callback: types.CallbackQuery):
         await run_wal_checkpoint(db, mode="PASSIVE", timeout=5.0, skip_if_busy=True)
     except Exception as e:
         runtime_logger.warning("admin_save_all checkpoint error: %s", e)
+    from bot_helpers import git_commit_and_push_db
     success = await git_commit_and_push_db()
     response_text = (
         ("✅ База данных успешно сохранена в GitHub." if success else "❌ Ошибка при создании бэкапа. См. логи.")

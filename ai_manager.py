@@ -914,7 +914,6 @@ def _collect_ram_isolated_user_ids(board_id: str | None = None) -> set[int]:
 
 async def _load_all_isolated_user_ids(board_id: str | None = None, *, use_db: bool = True) -> set[int]:
     """Loads ALL isolated user_ids on board_id (RAM + optional DB) for redacting third-party mentions."""
-    global _ISOLATED_SCAN_TAG_CACHE
     isolated = _collect_ram_isolated_user_ids(board_id)
     now_mono = time.monotonic()
     if use_db and not os.environ.get("PYTEST_CURRENT_TEST"):
