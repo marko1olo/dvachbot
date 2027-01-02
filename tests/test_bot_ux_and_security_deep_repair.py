@@ -116,7 +116,7 @@ async def test_setup_bot_commands_scopes_separation(mock_bot):
     private_names = {c.command for c in private_cmds}
     assert "start" in private_names
     assert "help" in private_names
-    assert "balance" in private_names
+    assert "wallet" in private_names
     assert "wardrobe" in private_names
 
     # 2. AllGroupChats (15-20 compact public commands)

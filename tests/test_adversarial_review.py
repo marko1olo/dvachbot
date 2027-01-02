@@ -286,12 +286,53 @@ def test_all_114_commands_unshadowed():
     assert "earn" in registered_commands
     assert "bomj" in registered_commands
 
-    # Verify every registered command in setup_bot_commands exists in registered_commands
-    # or has an active handler pattern
+    # Verify every registered command in setup_bot_commands resolves to an active handler
+    # (including MagicFilter-routed sub-routers like auction_router / ny_event_router).
+    import asyncio
+    from datetime import datetime
+    from unittest.mock import AsyncMock, MagicMock
+    from aiogram import Bot
+    from aiogram.types import Chat, Message, User
+
+    def _iter_handlers(router):
+        all_h = []
+        for h in router.message.handlers:
+            all_h.append((router, h))
+        for sub in router.sub_routers:
+            all_h.extend(_iter_handlers(sub))
+        return all_h
+
+    mock_bot = MagicMock(spec=Bot)
+    mock_bot.id = 123456789
+    mock_bot.get_me = AsyncMock(return_value=User(id=123456789, is_bot=True, first_name="DvachBot", username="dvach_test_bot"))
+    user = User(id=123456, is_bot=False, first_name="Anon", username="test_anon")
+    chat = Chat(id=-1001234567, type="supergroup", title="Test Board")
+    all_handlers = _iter_handlers(main.dp)
+
+    async def _resolves_via_dispatcher(cmd_name: str) -> bool:
+        msg = Message.model_construct(
+            message_id=100,
+            date=datetime.now(),
+            chat=chat,
+            from_user=user,
+            text=f"/{cmd_name}",
+        )
+        for router, handler in all_handlers:
+            if router == main._fallback_router:
+                continue
+            try:
+                res, _ = await handler.check(msg, bot=mock_bot, event_from_user=user, event_chat=chat)
+                if res:
+                    return True
+            except Exception:
+                pass
+        return False
+
     missing = []
     for cmd in set(commands):
         if cmd.lower() not in registered_commands:
-            missing.append(cmd)
+            if not asyncio.run(_resolves_via_dispatcher(cmd)):
+                missing.append(cmd)
 
     # Print if any missing
     assert not missing, f"Missing command handlers for: {missing}"

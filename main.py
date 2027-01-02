@@ -38511,11 +38511,11 @@ async def setup_bot_commands(bots: dict):
         BotCommand(command="roll", description="🎲 Рулетка событий борды"),
         BotCommand(command="poll", description="📊 Создать опрос в треде"),
         BotCommand(command="random", description="🎲 Случайное медиа с доски"),
-        BotCommand(command="deanon", description="🎭 Шуточный деанон"),
+        BotCommand(command="redact", description="✏️ Изменить последний пост (реплай)"),
         BotCommand(command="nsfw", description="🔞 Спойлеры NSFW (on/off)"),
 
         # Тематические режимы и утилиты (1 — ровно 100/100 слотов без обрезки [:100])
-        BotCommand(command="invite_pic", description="🖼️ Картинка-инвайт с QR"),
+        BotCommand(command="id", description="🆔 Узнать свой ID и статус"),
     ]
 
     # 2. Инструменты администратора (скрыты от обычных пользователей, доступны только в scope=BotCommandScopeChat для ADMIN_IDS)
