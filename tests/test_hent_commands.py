@@ -42,11 +42,13 @@ EXPECTED_ADULT_AND_ANIME_KEYS = {
     "waifu", "вайфу", "art", "арт", "animepic", "анимепик",
 }
 
-FORBIDDEN_MINOR_KEYS = (
+from help_text import FURROLOLI_COMMAND_ALIASES
+
+FORBIDDEN_MINOR_KEYS = tuple(dict.fromkeys((
     "loli", "lolicon", "lolis", "lol1", "lolico",
     "лоли", "лоликон", "дщдш", "дщдшсщт",
-    "furrololi", "furryloli", "lolifurry", "фуррилоли", "лолифурри",
-)
+    *FURROLOLI_COMMAND_ALIASES,
+)))
 
 
 def test_anime_keys_ordering_and_sync():
@@ -857,5 +859,47 @@ def test_site_re_anime_stack_ignores_urls_and_matches_valid_stacks():
     assert site_main.RE_ANIME_STACK.findall("see https://example.com/art and foo/hent") == []
     matches = site_main.RE_ANIME_STACK.findall("/hent5 /neko 3 /furry")
     assert [m[0].lower() for m in matches] == ["hent", "neko", "furry"]
+
+
+@pytest.mark.asyncio
+async def test_furrololi_and_furelole_full_wiring():
+    import help_text
+    from main import _INLINE_MEDIA_CMDS, setup_bot_commands, get_help_keyboard, build_18hub_menu, _build_anime_followup_keyboard
+
+    key_variants = ("furrololi", "фурелоле", "фурелоли", "фуррелоле", "fureloli", "furreloli", "furro_loli")
+    for alias in FURROLOLI_COMMAND_ALIASES:
+        assert ANIME_COMMAND_MAP[alias] is jt.get_furry_loli_image
+        assert alias in _INLINE_MEDIA_CMDS
+        assert help_text.get_help_hub_page(alias, lang="ru") == help_text.get_help_hub_page("hentai", lang="ru")
+
+    for alias in key_variants:
+        matches = RE_ANIME_STACK.findall(f"/{alias} 5")
+        assert matches and matches[0][0].lower() == alias and (matches[0][1] or matches[0][2]) == "5"
+
+        msg = MagicMock(text=f"/{alias} 4")
+        msg.from_user = SimpleNamespace(id=54321)
+        main.board_data["b"].setdefault("anime_strict_limits", set())
+        main.board_data["b"].setdefault("anime_daily_tracker", {})
+        handler = StackedAnimeHandler(msg, "b", "ru")
+        tasks, counts = handler._build_fetcher_tasks()
+        assert len(tasks) == 4
+        assert counts == {"furrololi": 4}
+
+    # Autocomplete menu includes /furrololi within exact 100-command cap (while /furry stays omitted)
+    mock_bot = MagicMock()
+    mock_bot.set_my_commands = AsyncMock(return_value=True)
+    with patch("main.ADMIN_IDS", [111222]):
+        await setup_bot_commands({"b": mock_bot})
+    user_cmds = [c.command for c in mock_bot.set_my_commands.call_args_list[0].args[0]]
+    assert len(user_cmds) == 100
+    assert "furrololi" in user_cmds
+
+    # Keyboards and routes expose furrololi/furry packs and strip numeric suffix for collage tags
+    assert main._QUICK_MENU_ANIME_ROUTES["menu_furrololi5"]["count"] == 5
+    assert main._QUICK_MENU_ANIME_ROUTES["menu_furrololi5"]["is_loli"] is True
+    assert "menu_furrololi" in {b.callback_data for r in get_help_keyboard("hentai", "b", "ru").inline_keyboard for b in r}
+    assert "menu_furrololi5" in {b.callback_data for r in build_18hub_menu("sex", lang="ru")[1].inline_keyboard for b in r}
+    assert "menu_furrololi5" in {b.callback_data for r in _build_anime_followup_keyboard("ru").inline_keyboard for b in r}
+
 
 
