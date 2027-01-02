@@ -214,14 +214,15 @@ async def test_publish_to_best_channel_tag_visibility_and_isolation(isolated_tes
         post_norm = {"author_id": norm_uid, "content": {"type": "text", "text": "База"}}
         assert await news_channel_publisher.publish_to_best_channel(mock_bot, "b", 901001, post_norm, 5) is True
         hdr_norm = mock_send.call_args.kwargs["header_text"]
-        assert f"<code>[{get_anon_id(norm_uid)}]</code>" in hdr_norm
+        assert get_anon_id(norm_uid) not in hdr_norm
+        assert "Автор:" not in hdr_norm
         assert str(norm_uid) not in hdr_norm
 
         post_iso = {"author_id": iso_uid, "content": {"type": "text", "text": "Скрытый"}}
         assert await news_channel_publisher.publish_to_best_channel(mock_bot, "b", 901002, post_iso, 5) is True
         hdr_iso = mock_send.call_args.kwargs["header_text"]
         assert get_anon_id(iso_uid) not in hdr_iso
-        assert "Автор:</b> Анон" in hdr_iso
+        assert "Автор:" not in hdr_iso
         assert str(iso_uid) not in hdr_iso
 
 

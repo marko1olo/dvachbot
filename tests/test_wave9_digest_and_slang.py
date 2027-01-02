@@ -245,17 +245,24 @@ async def test_legacy_recovery_failure_records_backoff_and_logs_error(isolated_t
 async def test_loop_caps_sleep_to_backoff_after_publish_failed(isolated_test_db, monkeypatch):
     db = isolated_test_db
     monkeypatch.setattr(daily_digest, "_LAST_FAILED_DIGEST_ATTEMPT", {})
-    yesterday_str = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
+    yesterday_str = "2027-01-01"
     await daily_digest._record_failed_digest_attempt(db, yesterday_str, now_ts=time.time())
 
     recorded_sleeps: list[float] = []
+
+    class _AfterSlotDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            base = datetime(2027, 1, 2, 7, 0, 0, tzinfo=timezone.utc)
+            return base if tz is not None else base.replace(tzinfo=None)
 
     async def _sleep_capture(sec: float):
         recorded_sleeps.append(sec)
         if len(recorded_sleeps) >= 2:
             raise asyncio.CancelledError()
 
-    with patch("common.db_pool.get_pool", new=AsyncMock(return_value=db)), \
+    with patch("daily_digest.datetime", _AfterSlotDatetime), \
+         patch("common.db_pool.get_pool", new=AsyncMock(return_value=db)), \
          patch("asyncio.sleep", side_effect=_sleep_capture):
         with pytest.raises(asyncio.CancelledError):
             await daily_digest.daily_reaction_digest_loop(bots={})

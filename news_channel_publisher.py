@@ -271,17 +271,9 @@ async def publish_to_best_channel(
         bot_info = await bot.get_me()
         bot_uname = bot_info.username or "tgach_bot"
 
-        author_id = int(post_data.get('author_id') or 0)
-        author_line = ""
-        if author_id > 0:
-            from common.database import get_isolated_user_ids
-            is_iso = author_id in await get_isolated_user_ids([author_id])
-            author_tag = "Анон" if is_iso else f"<code>[{get_anon_id(author_id)}]</code>"
-            author_line = f"\n👤 <b>Автор:</b> {author_tag}"
-
         header_text = (
             f"🔥 <b>ГОДНОТА С /{html.escape(str(board_id))}/ — {board_name}</b> (Пост #{post_num})\n"
-            f"⭐️ <b>Рейтинг:</b> +{likes_count} реакций{author_line}"
+            f"⭐️ <b>Рейтинг:</b> +{likes_count} реакций"
         )
 
         raw_text = content.get('text') or content.get('caption') or ''
@@ -338,14 +330,11 @@ async def publish_post_numeral_milestone(
 
     bot_info = await bot.get_me()
     bot_uname = bot_info.username or "tgach_bot"
-    from common.database import get_isolated_user_ids
-    is_iso = bool(author_id > 0 and author_id in await get_isolated_user_ids([author_id]))
-    anon_tag = "Аноним" if (author_id <= 0 or is_iso) else f"<code>[{get_anon_id(author_id)}]</code>"
 
     header_text = (
         f"🎰 {emoji} <b>{label} ПОЙМАН! Пост #{post_num} на /{html.escape(str(board_id))}/</b> {emoji}\n"
         f"🏛️ <b>Раздел:</b> {board_name}\n"
-        f"👤 <b>Счастливчик:</b> {anon_tag}"
+        f"👤 <b>Счастливчик:</b> Аноним"
     )
 
     raw_text = content.get('text') or content.get('caption') or ''

@@ -1090,7 +1090,6 @@ def format_daily_digest_card(
 
     # Форматирование номинанта Священной Пасты
     if stats.sacred_pasta_post_num and stats.sacred_pasta_reactions >= MIN_SACRED_PASTA_REACTIONS:
-        pasta_anon = _mask_anon(stats.sacred_pasta_author_id or 0)
         pasta_verdict = html.escape(verdicts["sacred_pasta"])
         pasta_count_line = pasta_line_tpl.format(n=stats.sacred_pasta_reactions)
         raw_text = stats.sacred_pasta_snippet.strip()
@@ -1100,7 +1099,7 @@ def format_daily_digest_card(
 
         pasta_block = (
             f"📜 <b>Священная Паста суток:</b>\n"
-            f"Пост <b>#{stats.sacred_pasta_post_num}</b> от <b>{pasta_anon}</b>\n"
+            f"Пост <b>#{stats.sacred_pasta_post_num}</b>\n"
             f"{pasta_count_line}\n"
             f"💬 <i>«{safe_snippet}»</i>\n"
             f"🗞 <i>«{pasta_verdict}»</i>\n"
@@ -1909,10 +1908,15 @@ async def run_daily_reaction_digest(
     return award_res
 
 
+# Целевое время запуска суточного дайджеста: 06:30 UTC (09:30 MSK)
+DIGEST_SCHEDULE_HOUR_UTC = 6
+DIGEST_SCHEDULE_MINUTE_UTC = 30
+
+
 async def daily_reaction_digest_loop(bots: Optional[Any] = None) -> None:
     """
     Периодический фоновый воркер суточного дайджеста.
-    Запускается в фоне, проверяет дату последнего запуска и срабатывает раз в сутки в 00:00 UTC.
+    Запускается в фоне, проверяет дату последнего запуска и срабатывает раз в сутки в 06:30 UTC (09:30 MSK).
     """
     from common.db_pool import get_pool, db_lock
 
@@ -1924,9 +1928,15 @@ async def daily_reaction_digest_loop(bots: Optional[Any] = None) -> None:
             db = await get_pool()
             now = datetime.now(UTC)
 
-            # Вычисляем время до следующего 00:05 UTC (небольшой буфер для завершения постов суток)
-            next_midnight = (now + timedelta(days=1)).replace(hour=0, minute=5, second=0, microsecond=0)
-            sleep_seconds = max(60.0, (next_midnight - now).total_seconds())
+            # Целевой слот запуска сегодня / завтра в 06:30 UTC (09:30 MSK)
+            today_slot = now.replace(
+                hour=DIGEST_SCHEDULE_HOUR_UTC,
+                minute=DIGEST_SCHEDULE_MINUTE_UTC,
+                second=0,
+                microsecond=0,
+            )
+            next_run = (today_slot + timedelta(days=1)) if now >= today_slot else today_slot
+            sleep_seconds = max(60.0, (next_run - now).total_seconds())
 
             # Проверяем дату последнего запуска из GlobalStats
             async with db_lock:
@@ -1936,7 +1946,7 @@ async def daily_reaction_digest_loop(bots: Optional[Any] = None) -> None:
                     row = await cur.fetchone()
                 last_run_ts = float(row[0]) if row and row[0] else 0.0
 
-            # Если сегодня еще не запускался за вчерашний день
+            # Если сегодня слот 09:30 MSK уже наступил, а дайджест за вчерашний день ещё не выходил
             yesterday_str = (now - timedelta(days=1)).strftime("%Y-%m-%d")
             async with db_lock:
                 async with db.execute(
@@ -1946,7 +1956,7 @@ async def daily_reaction_digest_loop(bots: Optional[Any] = None) -> None:
                     flag_row = await cur.fetchone()
                 already_awarded_yesterday = bool(flag_row and flag_row[0] == "1")
 
-            if not already_awarded_yesterday and (time.time() - last_run_ts > 43200):
+            if (now >= today_slot) and (not already_awarded_yesterday) and (time.time() - last_run_ts > 43200):
                 if await should_skip_missed_digest_retry(db, yesterday_str):
                     sleep_seconds = min(sleep_seconds, DIGEST_RETRY_BACKOFF_SEC)
                     logger.info(
@@ -1959,7 +1969,7 @@ async def daily_reaction_digest_loop(bots: Optional[Any] = None) -> None:
                     if isinstance(res, dict) and res.get("status") == "publish_failed":
                         sleep_seconds = min(sleep_seconds, DIGEST_RETRY_BACKOFF_SEC)
 
-            logger.info(f"Следующий суточный дайджест запланирован через {sleep_seconds / 3600:.2f} ч.")
+            logger.info(f"Следующий суточный дайджест запланирован через {sleep_seconds / 3600:.2f} ч. (09:30 MSK).")
             await asyncio.sleep(sleep_seconds)
 
             # Очередной запуск

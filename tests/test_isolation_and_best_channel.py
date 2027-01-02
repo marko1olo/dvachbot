@@ -49,7 +49,8 @@ async def test_best_channel_likes_threshold_and_anon_footer():
         assert "Открыть пост в боте" in footer_text
         header_text = kwargs.get('header_text', '')
         from common.anon_identity import get_anon_id
-        assert f"[{get_anon_id(778899)}]" in header_text
+        assert f"[{get_anon_id(778899)}]" not in header_text
+        assert "Автор" not in header_text
 
 
 @pytest.mark.asyncio
