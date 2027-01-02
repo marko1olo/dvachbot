@@ -313,6 +313,13 @@ MEDIA_BURST_BONUS = 6
 MEDIA_RATE_BONUS = 10
 MEDIA_MINUTE_BONUS = 15
 
+# Audio / Voice separate (non-album) flood guard
+AUDIO_BURST_LIMIT = 4           # Up to 4 separate audio/voice tracks in 10s
+AUDIO_BURST_WINDOW = 10.0
+AUDIO_MINUTE_LIMIT = 8          # Up to 8 separate audio/voice tracks in 60s
+AUDIO_MINUTE_WINDOW = 60.0
+_user_audio_timestamps: Dict[int, deque] = defaultdict(lambda: deque(maxlen=50))
+
 # Media Burst & Album Buffering
 MEDIA_BURST_GAP = 3.5          # Max gap between images in rapid series/album
 MEDIA_BURST_MAX_ITEMS = 10     # Max images in standard album buffer
@@ -380,6 +387,13 @@ def reset_short_gibberish_tracker(user_id: int | None = None):
         _short_gibberish_tracker.pop(user_id, None)
     else:
         _short_gibberish_tracker.clear()
+
+def reset_audio_flood_tracker(user_id: int | None = None):
+    """Resets separate audio/voice flood tracker for a user or globally."""
+    if user_id is not None:
+        _user_audio_timestamps.pop(user_id, None)
+    else:
+        _user_audio_timestamps.clear()
 
 def register_media_group(user_id: int, media_group_id: str, now_ts: float | None = None):
     """Explicitly registers an incoming media group for a user."""
@@ -677,6 +691,89 @@ RE_PHONE_DOX = re.compile(
     re.IGNORECASE
 )
 
+_RE_REASON_EMAIL = re.compile(r'\b([A-Za-z0-9._%+-])([A-Za-z0-9._%+-]*)(@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\b')
+_RE_REASON_CARD = re.compile(r'(?<!\d)(?:\d{4}[\s-]){3}\d{1,7}(?!\d)|(?<!\d)\d{13,19}(?!\d)')
+_RE_REASON_PASSPORT = re.compile(
+    r'(?i)(?:паспорт\w*\s*(?:сери[яи]\s*)?|сери[яи]\s*)\d{2}[\s-]?\d{2}\s*(?:номер|№|#)?\s*\d{6}\b'
+    r'|(?<!\d)\d{2}\s\d{2}\s\d{6}(?!\d)'
+)
+_RE_REASON_INTL_PHONE = re.compile(r'(?<!\d)\+\d(?:[\s\-\(\)\.\/]*\d){7,14}(?!\d)')
+_RE_REASON_IPV4 = re.compile(
+    r'(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![\d.])'
+)
+_RE_REASON_IPV6 = re.compile(
+    r'(?i)(?<![:\w])(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}(?![:\w])'
+    r'|(?<![:\w])(?:[0-9a-f]{1,4}:){1,6}:(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,5})?(?![:\w])'
+)
+_RE_REASON_FIO = re.compile(
+    r'\b([А-ЯЁ])[а-яё]{1,24}\s+([А-ЯЁ])[а-яё]{1,24}\s+([А-ЯЁ])[а-яё]{1,24}(?:ович|евич|ич|овна|евна|ична|инична)\b'
+)
+_RE_REASON_TG_ID_LABEL = re.compile(
+    r'(?i)(пользовател[яюей]\s+|user(?:_id)?[=:\s]+)(\d{5,15})\b'
+)
+_RE_REASON_RAW_TG_ID = re.compile(r'(?<![A-Za-z0-9_#№>=:.])(\d{8,15})(?![A-Za-z0-9_.])')
+_RE_FALLBACK_SECRET = re.compile(
+    r'(?<!\d)\d{8,12}:[A-Za-z0-9_-]{30,}'
+    r'|Bearer\s+[A-Za-z0-9._~+/=-]{20,}'
+    r'|\b(?:hf_[A-Za-z0-9]{30,}|(?:ghp|github_pat)_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}|gsk_[A-Za-z0-9]{20,}|AIza[A-Za-z0-9_-]{25,})\b',
+    re.IGNORECASE,
+)
+
+
+def mask_phone_for_log(phone: str) -> str:
+    """Returns a PII-safe phone mask such as '+380****331' or '+7****234'."""
+    raw = str(phone or "").strip()
+    digits = re.sub(r'\D', '', raw)
+    if len(digits) < 6:
+        return "***"
+    plus = "+" if raw.startswith("+") else ""
+    prefix = ""
+    if digits.startswith(("380", "375")) and len(digits) >= 11:
+        prefix = digits[:3]
+    elif digits.startswith(("7", "8")) and len(digits) >= 10:
+        prefix = digits[:1]
+    elif plus and len(digits) >= 10:
+        prefix = digits[:2]
+    tail_len = 3 if len(digits) - len(prefix) >= 7 else 2
+    tail = digits[-tail_len:] if len(digits) - tail_len >= 4 else ""
+    return f"{plus}{prefix}****{tail}"
+
+
+def mask_tg_id(user_id: int | str) -> str:
+    """Returns a PII-safe Telegram ID mask keeping only 2-3 trailing digits."""
+    digits = re.sub(r'\D', '', str(user_id or ""))
+    if len(digits) >= 5:
+        return f"***{digits[-3:]}"
+    if len(digits) >= 3:
+        return f"**{digits[-2:]}"
+    return "***"
+
+
+def redact_reason_pii(text: str) -> str:
+    """Redacts PII and secrets from moderation/shadow-reject reason strings (idempotent)."""
+    if not text or not isinstance(text, str):
+        return ""
+    out = text
+    try:
+        from common.secret_redaction import redact_secrets
+        out = redact_secrets(out)
+    except Exception:
+        out = _RE_FALLBACK_SECRET.sub("<secret-redacted>", out)
+    out = _RE_REASON_PASSPORT.sub("[ПАСПОРТ СКРЫТ]", out)
+    out = _RE_REASON_CARD.sub(
+        lambda m: f"****{re.sub(r'\D', '', m.group(0))[-4:]}",
+        out,
+    )
+    out = RE_PHONE_DOX.sub(lambda m: mask_phone_for_log(m.group(0)), out)
+    out = _RE_REASON_INTL_PHONE.sub(lambda m: mask_phone_for_log(m.group(0)), out)
+    out = _RE_REASON_EMAIL.sub(r'\1***\3', out)
+    out = _RE_REASON_IPV4.sub("[IP скрыт]", out)
+    out = _RE_REASON_IPV6.sub("[IP скрыт]", out)
+    out = _RE_REASON_FIO.sub(r'\1*** \2. \3.', out)
+    out = _RE_REASON_TG_ID_LABEL.sub(lambda m: f"{m.group(1)}{mask_tg_id(m.group(2))}", out)
+    out = _RE_REASON_RAW_TG_ID.sub(lambda m: mask_tg_id(m.group(1)), out)
+    return out
+
 
 RE_ZERO_WIDTH = re.compile(
     r'[\u200b-\u200f'  # Zero-width spaces, marks
@@ -891,8 +988,9 @@ def check_dox_content(
         return False, text, []
 
     masked_text = mask_phone_numbers(text) if mask else text
+    masked_phones = [mask_phone_for_log(p) for p in phones]
     logger.warning(
-        f"🛡️ ANTI-DOX: Leaked mobile phone number detected from user {user_id} on /{board_id}/: {phones}"
+        f"🛡️ ANTI-DOX: Leaked mobile phone number detected from user {user_id} on /{board_id}/: {masked_phones}"
     )
     return True, masked_text, phones
 
@@ -903,7 +1001,7 @@ def check_phone_dox(user_id: int, board_id: str, text: str) -> Tuple[bool, str, 
     """
     is_dox, masked, phones = check_dox_content(text, user_id=user_id, board_id=board_id, mask=True)
     if is_dox:
-        reason = f"Слив мобильного номера деанона (Anti-Dox: {phones[0]})"
+        reason = f"Слив мобильного номера деанона (Anti-Dox: {mask_phone_for_log(phones[0])})"
         return True, masked, reason
     return False, text, ""
 
@@ -918,6 +1016,8 @@ SPAM_RULES = {
     'photo': {'max_repeats': 4, 'max_per_window': 20, 'window_sec': 30},
     'video': {'max_repeats': 4, 'max_per_window': 20, 'window_sec': 30},
     'document': {'max_repeats': 4, 'max_per_window': 15, 'window_sec': 30},
+    'audio': {'max_repeats': 3, 'max_per_window': 9, 'window_sec': 60},
+    'voice': {'max_repeats': 3, 'max_per_window': 9, 'window_sec': 60},
     'media': {'max_repeats': 5, 'max_per_window': 20, 'window_sec': 30},
     # pseudo-type для медиагрупп — только flood-check, без rate-limit text-счётчика
     'media_group': {'max_repeats': 3, 'max_per_window': 6, 'window_sec': 30},
@@ -1127,7 +1227,7 @@ def is_bayan(
             if media_group_id and prev_mg and prev_mg == str(media_group_id):
                 continue
             if now - ts <= BAYAN_WINDOW_SEC and prev_fp == fp:
-                return True, f"Повтор сообщения/медиа (fingerprint: {fp})"
+                return True, f"Повтор сообщения/медиа (fingerprint: {redact_reason_pii(fp)})"
 
         # 2. Check near-duplicate text similarity (Levenstein/diff >= 85%)
         if fp.startswith("text:") and isinstance(content, str) and len(content.strip()) >= 10:
@@ -1148,7 +1248,7 @@ def is_bayan(
         b_tracker = _board_recent_fingerprints[board_id]
         for ts, prev_fp in b_tracker:
             if now - ts <= 3600.0 and prev_fp == fp:
-                return True, f"Медиа-баян на доске {board_id} (fingerprint: {fp})"
+                return True, f"Медиа-баян на доске {board_id} (fingerprint: {redact_reason_pii(fp)})"
 
     return False, ""
 
@@ -1241,7 +1341,8 @@ def check_flood(
     is_reply: bool = False,
     posts_count: int | None = None,
     is_media: bool = False,
-    media_group_id: str | None = None
+    media_group_id: str | None = None,
+    media_type: str | None = None,
 ) -> Tuple[bool, str]:
     """
     Checks if a user is flooding requests (burst and minute limit).
@@ -1296,8 +1397,44 @@ def check_flood(
             if record_history:
                 _seen_media_groups[user_id][mg_str] = {'first_ts': now, 'count': 1}
 
-    # 2. Media burst buffering: protects rapid image series / albums without media_group_id
-    if is_media:
+    # 1b. Separate (non-album) audio/voice flood guard:
+    # Photo-album burst buffer and veteran 2x multiplier must NOT let someone dump 31 tracks in 0.5s.
+    # Legit 1-4 track drops and media_group_id playlists remain allowed.
+    is_separate_audio = (not media_group_id) and (str(media_type or "").lower() in ('audio', 'voice'))
+    if is_separate_audio:
+        a_tracker = _user_audio_timestamps[user_id]
+        while a_tracker:
+            try:
+                if now - float(a_tracker[0]) > AUDIO_MINUTE_WINDOW:
+                    a_tracker.popleft()
+                else:
+                    break
+            except Exception:
+                a_tracker.popleft()
+        audio_now = now
+        if a_tracker:
+            try:
+                if audio_now < float(a_tracker[-1]):
+                    audio_now = float(a_tracker[-1])
+            except Exception:
+                pass
+        audio_timestamps = [float(ts) for ts in a_tracker if isinstance(ts, (int, float))]
+        audio_timestamps.append(audio_now)
+        audio_burst_cnt = sum(1 for ts in audio_timestamps if audio_now - ts <= AUDIO_BURST_WINDOW)
+        if audio_burst_cnt > AUDIO_BURST_LIMIT:
+            if record_history:
+                a_tracker.append(audio_now)
+            return True, f"Аудио-флуд: {audio_burst_cnt} аудио/голосовых за {AUDIO_BURST_WINDOW}с"
+        if len(audio_timestamps) > AUDIO_MINUTE_LIMIT:
+            if record_history:
+                a_tracker.append(audio_now)
+            return True, f"Аудио-флуд: {len(audio_timestamps)} аудио/голосовых за {AUDIO_MINUTE_WINDOW}с"
+        if record_history:
+            a_tracker.append(audio_now)
+
+    # 2. Media burst buffering: protects rapid image/video series without media_group_id
+    # Separate audio/voice posts are excluded from the 10-18 item album absorption buffer.
+    if is_media and not is_separate_audio:
         burst = _user_media_burst_tracker[user_id]
         if burst['last_ts'] > 0.0 and (now - burst['last_ts'] <= MEDIA_BURST_GAP):
             next_count = burst['count'] + 1
@@ -1350,8 +1487,8 @@ def check_flood(
     tier_rate = tier['rate_limit']
     tier_minute = tier['minute_limit']
 
-    # Apply media bonuses for media messages so albums/batches do not falsely trip flood
-    if is_media:
+    # Apply media bonuses for non-audio media messages so photo/video batches do not falsely trip flood
+    if is_media and not is_separate_audio:
         tier_burst += MEDIA_BURST_BONUS
         tier_rate += MEDIA_RATE_BONUS
         tier_minute += MEDIA_MINUTE_BONUS
@@ -1493,7 +1630,7 @@ def check_link_or_ad_spam(
     # Phone number / doxing leaks (+79..., 89..., +380..., +375...)
     if contains_phone_number(clean_text):
         phones = extract_phone_numbers(clean_text)
-        return True, f"Слив телефонного номера (Anti-Dox): {phones[0]}"
+        return True, f"Слив телефонного номера (Anti-Dox): {mask_phone_for_log(phones[0])}"
 
     # Permanent invite, promo, and ad/scam filter
     # URL_WHITELIST (tgchan_archive, tgach_archive, 2ch.hk, tgach.top, etc.) is strictly preserved
@@ -2166,6 +2303,7 @@ async def apply_shadow_mute_multi_boards(
     reset_short_gibberish_tracker(user_id)
     cross_board_spam_tracker.pop(user_id, None)
     _user_request_timestamps.pop(user_id, None)
+    _user_audio_timestamps.pop(user_id, None)
 
     # 2. Sync RAM board_data
     try:
@@ -2183,8 +2321,9 @@ async def apply_shadow_mute_multi_boards(
     if 'ALL' not in target_boards:
         target_boards.append('ALL')
 
+    safe_reason = redact_reason_pii(reason) if reason else 'auto_spam'
     records = [
-        (user_id, b, 'shadow', new_expires_at, reason or 'auto_spam')
+        (user_id, b, 'shadow', new_expires_at, safe_reason)
         for b in target_boards
     ]
 
@@ -2280,9 +2419,11 @@ async def apply_shadow_mute(
     try:
         _user_request_timestamps.pop(user_id, None)
         _user_request_timestamps.pop((user_id, board_id), None)
+        _user_audio_timestamps.pop(user_id, None)
     except Exception:
         pass
 
+    safe_reason = redact_reason_pii(reason) if reason else ""
     set_in_memory_shadow_mute(user_id, board_id, duration_seconds=duration_seconds)
 
     # Ensure ghost / shadow posts do not trigger exponential flood mute escalation
@@ -2292,7 +2433,7 @@ async def apply_shadow_mute(
         if info.get('is_muted'):
             return info.get('expires_at') or (now_ts + duration_seconds)
 
-    is_flood_reason = any(w in (reason or "").lower() for w in ("флуд", "flood", "burst", "постинг"))
+    is_flood_reason = any(w in safe_reason.lower() for w in ("флуд", "flood", "burst", "постинг"))
     if is_exponential and is_flood_reason:
         is_exponential = False
 
@@ -2302,7 +2443,7 @@ async def apply_shadow_mute(
     orig_fn = _orig_db_apply_shadow_mute or getattr(common.database, "apply_shadow_mute", None)
     if orig_fn and orig_fn is not apply_shadow_mute:
         exp_res = await orig_fn(
-            user_id, board_id, duration_seconds=duration_seconds, reason=reason, is_exponential=is_exponential
+            user_id, board_id, duration_seconds=duration_seconds, reason=safe_reason, is_exponential=is_exponential
         )
         if exp_res:
             set_in_memory_shadow_mute(user_id, board_id, exp_res)
@@ -2472,7 +2613,7 @@ def check_sybil_and_wall_of_text_raid(
         # 2. Sybil Raid (different user, same wall of text within 30 min)
         # Replies quoting someone else's text are exempt from this hit and cannot act as Sybil source.
         if not prev_is_reply and prev_uid != user_id and not is_reply and now - prev_ts <= SYBIL_RAID_WINDOW_SEC:
-            return True, f"Сетка ботов / Sybil Raid: дубль длинного текста от пользователя {prev_uid}", 86400
+            return True, f"Сетка ботов / Sybil Raid: дубль длинного текста от пользователя {mask_tg_id(prev_uid)}", 86400
 
         # 3. Cross-board fast blast (same user, different board within 5 min)
         if prev_uid == user_id and prev_bid != board_id and now - prev_ts <= CROSS_BOARD_FAST_SEC:
@@ -2545,7 +2686,7 @@ CONSONANTS = set("бвгджзйклмнпрстфхцчшщbcdfghjklmnpqrstvwxz
 ALLOWED_NO_VOWEL_WORDS = {
     "спс", "ппц", "спб", "мск", "чзх", "нз", "кст", "крч", "пнх", "дтп",
     "смс", "чп", "ввп", "кгб", "фсб", "мвд", "блять", "хз", "мб", "ок",
-    "збс", "пжл", "ркн", "чсв", "ктс", "бтв", "кмк", "ггвп", "кдпв", "тлдр",
+    "збс", "пжл", "плс", "ркн", "чсв", "ктс", "бтв", "кмк", "ггвп", "кдпв", "тлдр",
     "в", "с", "к", "о", "у", "я", "и", "а", "не", "но", "он", "оч", "до",
     "из", "за", "по", "со", "ко", "во", "же", "ли", "бы", "то", "ну",
     "мда", "хд", "xd", "втф",
@@ -3012,15 +3153,19 @@ async def evaluate_message_for_autoshadowmute(
         text_content = raw_text_candidate
 
     # 1. Flood check
+    eff_media_type = raw_content_type if raw_content_type in ('audio', 'voice') else msg_type
     is_flood, flood_reason = check_flood(
         user_id, board_id, now_ts=now, is_reply=is_reply,
-        posts_count=posts_count, is_media=is_media, media_group_id=media_group_id
+        posts_count=posts_count, is_media=is_media, media_group_id=media_group_id,
+        media_type=eff_media_type,
     )
     if is_flood:
         from common.database import apply_shadow_mute
         tier = get_user_tier(posts_count or 0)
         base_mute = tier.get('flood_base_mute_sec', FLOOD_BASE_MUTE_SEC)
-        if not is_media and not media_group_id and text_content and "burst" in flood_reason.lower():
+        if "аудио-флуд" in flood_reason.lower():
+            base_mute = max(base_mute, FLOOD_BASE_MUTE_SEC)
+        elif not is_media and not media_group_id and text_content and "burst" in flood_reason.lower():
             m_burst = re.search(r'Burst флуд:\s*(\d+)\s*сообщений\s*за\s*([\d\.]+)с', flood_reason)
             b_cnt = int(m_burst.group(1)) if m_burst else 6
             b_win = float(m_burst.group(2)) if m_burst else 4.0
@@ -3205,7 +3350,7 @@ async def analyze_message_for_spam(
             return SpamResult.CLEAN, 0
     except Exception:
         pass
-    if msg_type == 'audio' or (content is None and msg_type is None):
+    if content is None and msg_type is None:
         return SpamResult.CLEAN, 0
 
     if content and not skip_cross_board and not is_forward:
@@ -3365,6 +3510,21 @@ def prune_stale_spam_filter_state(now_ts: float | None = None) -> dict[str, int]
     except Exception as e:
         logger.debug(f"Stage 4 _user_request_timestamps error: {e}")
         pruned["_user_request_timestamps"] = 0
+
+    # 4b. _user_audio_timestamps: {user_id: deque}
+    try:
+        stale_audio_users = []
+        for uid, tracker in list(_user_audio_timestamps.items()):
+            while tracker and (now - float(tracker[0]) > AUDIO_MINUTE_WINDOW):
+                tracker.popleft()
+            if not tracker:
+                stale_audio_users.append(uid)
+        for uid in stale_audio_users:
+            _user_audio_timestamps.pop(uid, None)
+        pruned["_user_audio_timestamps"] = len(stale_audio_users)
+    except Exception as e:
+        logger.debug(f"Stage 4b _user_audio_timestamps error: {e}")
+        pruned["_user_audio_timestamps"] = 0
 
     # 5. _bayan_tracker: {user_id: deque}
     try:

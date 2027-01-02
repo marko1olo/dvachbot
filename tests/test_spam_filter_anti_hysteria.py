@@ -131,7 +131,8 @@ def test_sybil_raid_detection():
     res_b, reason_b, mute_b = check_sybil_and_wall_of_text_raid(1002, "b", wall, now_ts=t0 + 120.0)
     assert res_b is True
     assert "Sybil Raid" in reason_b
-    assert "1001" in reason_b
+    assert "**01" in reason_b
+    assert "1001" not in reason_b
     assert mute_b == 86400
 
 
