@@ -280,7 +280,7 @@ def test_work_engine_fatigue_and_zero_balance_safety():
     fatigue_info = get_user_daily_fatigue_info(recent_shifts, now=now)
 
     assert fatigue_info["shifts_today"] == 25
-    assert fatigue_info["efficiency_pct"] == 20  # 20% floor
+    assert fatigue_info["efficiency_pct"] == 35  # 35% floor
     assert fatigue_info["recovery_sec"] > 0
 
     # Execute shift with high fatigue

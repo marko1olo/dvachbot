@@ -563,36 +563,69 @@ async def cb_work_action(callback: types.CallbackQuery, board_id: str | None = N
                     if _ts > work_timers.get(_job, 0):
                         work_timers[_job] = _ts
 
-                best_job = None
-                max_rem = 0
-
+                on_cd_jobs: list[tuple[int, str, str]] = []
                 for jid, jcfg in WORK_VACANCIES.items():
                     jcd = int(jcfg["cooldown_sec"] * cd_mult)
                     jlast = work_timers.get(jid, 0)
                     jpassed = now - jlast
                     if jpassed < jcd:
                         rem = jcd - jpassed
-                        if rem > max_rem:
-                            max_rem = rem
-                            best_job = (jid, jcfg["title"].split('/')[0].strip())
+                        on_cd_jobs.append((rem, jid, jcfg["title"].split('/')[0].strip()))
 
-                if not best_job:
+                if not on_cd_jobs:
                     ans_text = "❌ У тебя сейчас нет карьерных смен на кулдауне! Все работы и так свободны."
                 else:
-                    target_jid, target_title = best_job
-                    work_timers[target_jid] = 0
-                    set_user_work_cooldown(user_id, target_jid, 0)
-                    try:
-                        from common.work_engine import reset_job_timer
-                        reset_job_timer(user_id, target_jid)
-                    except Exception:
-                        pass
+                    # Always reset the longest cooldown so a can never feels wasted, plus 1–3 random extra jobs
+                    on_cd_jobs.sort(key=lambda item: item[0], reverse=True)
+                    roll_count = random.randint(2, 4)
+                    pick_count = min(len(on_cd_jobs), roll_count)
+                    selected_jobs = [on_cd_jobs[0]]
+                    if pick_count > 1 and len(on_cd_jobs) > 1:
+                        selected_jobs.extend(random.sample(on_cd_jobs[1:], pick_count - 1))
+
+                    reset_jids: list[str] = []
+                    reset_titles: list[str] = []
+                    from common.work_engine import relieve_fatigue_shifts, reset_job_timer
+                    for _rem, r_jid, r_title in selected_jobs:
+                        work_timers[r_jid] = 0
+                        set_user_work_cooldown(user_id, r_jid, 0)
+                        try:
+                            reset_job_timer(user_id, r_jid)
+                        except Exception:
+                            pass
+                        reset_jids.append(r_jid)
+                        reset_titles.append(r_title)
+
+                    relieved_shifts = relieve_fatigue_shifts(active_items, count=2, now=now)
+                    energy_boost = 0
+                    if "energy" in active_items:
+                        try:
+                            cur_en = float(active_items.get("energy") or 0)
+                            if cur_en < 5:
+                                energy_boost = random.randint(2, 4)
+                                active_items["energy"] = min(5, int(cur_en) + energy_boost)
+                        except (TypeError, ValueError):
+                            pass
+
                     remaining_today = record_flash_ultra_use(active_items, now=now, user_id=user_id)
                     should_persist = True
-                    ans_text = (
-                        f"⚡ Ты залпом въебал банку Flash Ultra с таурином! Кулдаун с вакансии «{target_title}» мгновенно сброшен! Бегом на смену! "
-                        f"<i>(Осталось банок на сегодня: {remaining_today}/2)</i>"
-                    )
+                    titles_str = ", ".join(f"«{t}»" for t in reset_titles)
+                    extras = []
+                    if relieved_shifts > 0:
+                        extras.append(f"сброшена усталость (−{relieved_shifts} смен.)")
+                    if energy_boost > 0:
+                        extras.append(f"+{energy_boost}⚡ энергии")
+                    extra_txt = f" ({', '.join(extras)})" if extras else ""
+                    if len(reset_titles) == 1:
+                        ans_text = (
+                            f"⚡ Ты залпом въебал банку Flash Ultra с таурином! Кулдаун с вакансии {titles_str} мгновенно сброшен{extra_txt}! "
+                            f"Бегом на смену! <i>(Осталось банок на сегодня: {remaining_today}/2)</i>"
+                        )
+                    else:
+                        ans_text = (
+                            f"⚡ Ты залпом въебал банку Flash Ultra с таурином! Сброшены кулдауны сразу с {len(reset_titles)} вакансий: "
+                            f"{titles_str}{extra_txt}! Бегом рубить шекели! <i>(Осталось банок на сегодня: {remaining_today}/2)</i>"
+                        )
 
         elif action == "sell_mother":
             if active_items.get("mother_sold") or shared_cooldowns.get("mother_sold", 0) > 0:
@@ -634,8 +667,15 @@ async def cb_work_action(callback: types.CallbackQuery, board_id: str | None = N
                         if action == "overtime":
                             if not isinstance(other_data.get("work_cooldowns"), dict):
                                 other_data["work_cooldowns"] = {}
-                            if other_data["work_cooldowns"].get(target_jid) != 0:
-                                other_data["work_cooldowns"][target_jid] = 0
+                            for r_jid in reset_jids:
+                                if other_data["work_cooldowns"].get(r_jid) != 0:
+                                    other_data["work_cooldowns"][r_jid] = 0
+                                    updated = True
+                            if "recent_shifts" in active_items and other_data.get("recent_shifts") != active_items["recent_shifts"]:
+                                other_data["recent_shifts"] = active_items["recent_shifts"]
+                                updated = True
+                            if "energy" in active_items and other_data.get("energy") != active_items["energy"]:
+                                other_data["energy"] = active_items["energy"]
                                 updated = True
                         if updated:
                             await db.execute(

@@ -1185,6 +1185,8 @@ def equip_item(active_items: Any, item_id: str) -> Tuple[bool, str]:
                     set_note += f"\n🏆 Достижение: {ach_info['name']}!"
 
     msg = f"Ты успешно надел <b>{item['name']}</b>!{set_note}"
+    if is_wardrobe_item_broken(active_items, item_id):
+        msg += f"\n⚠️ Сломано (0%) — почини: /repair {item_id}"
     if len(msg) > 190:
         msg = msg[:187] + "..."
     return True, msg
@@ -1488,7 +1490,13 @@ def repair_wardrobe_item(
         active_items[item_id]["durability"] = 100.0
         active_items[item_id]["broken"] = False
 
-    return True, f"Предмет {item_name} успешно отремонтирован до 100% за {cost:,.0f} ₪.", cost
+    now = _resolve_now()
+    _, _, _, is_active = _resolve_item_expiry_state(active_items, item_id, now)
+    expired_note = ""
+    if not is_active:
+        expired_note = " (⚠️ Срок истёк — чтобы статы работали, продли вещь в /shop!)"
+
+    return True, f"Предмет {item_name} успешно отремонтирован до 100% за {cost:,.0f} ₪.{expired_note}", cost
 
 
 # -----------------------------------------------------------------------------
@@ -2391,11 +2399,15 @@ def degrade_equipped_gear_on_combat(
 
     alerts = []
     any_applied = False
+    now = _resolve_now()
 
     for slot in slot_targets:
         normalized_slot = "torso" if slot == "body" else slot
         eq_id = active_items.get(f"equipped_{normalized_slot}")
         if eq_id and eq_id in CLOTHING_CATALOG:
+            _, _, _, is_active = _resolve_item_expiry_state(active_items, eq_id, now)
+            if not is_active:
+                continue
             old_dur = _parse_safe_float(active_items.get(f"{eq_id}_durability"), default=100.0)
             ok, msg = apply_armor_durability_hit(active_items, slot=normalized_slot, damage_pct=damage_pct, auto_unequip=auto_unequip)
             if ok:
@@ -2433,10 +2445,13 @@ def degrade_equipped_gear_on_work(
         return False, []
 
     candidates = []
+    now = _resolve_now()
     for slot in ("feet", "torso", "head"):
         eq_id = active_items.get(f"equipped_{slot}")
         if eq_id and eq_id in CLOTHING_CATALOG:
-            candidates.append((slot, eq_id))
+            _, _, _, is_active = _resolve_item_expiry_state(active_items, eq_id, now)
+            if is_active:
+                candidates.append((slot, eq_id))
 
     if not candidates:
         return False, []

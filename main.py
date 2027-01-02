@@ -5913,7 +5913,12 @@ def _build_lootbox_opened_content(
     ]
     if resolved_sell_id:
         kb_rows.append([
-            InlineKeyboardButton(text="🏷 Продать на Барахолке", callback_data=f"market_sell_item:{resolved_sell_id}")
+            InlineKeyboardButton(text="👗 Гардероб (/wardrobe)", callback_data="wardrobe_dressing_room"),
+            InlineKeyboardButton(text="🏷 На Барахолку", callback_data=f"market_sell_item:{resolved_sell_id}"),
+        ])
+    else:
+        kb_rows.append([
+            InlineKeyboardButton(text="👗 Гардероб (/wardrobe)", callback_data="wardrobe_dressing_room"),
         ])
     kb_rows.append([
         InlineKeyboardButton(text="📋 Шансы и таблица дропов", callback_data="shop_cat_lootbox"),
@@ -13474,7 +13479,7 @@ async def _execute_daily_claim(db, user_id: int, board_id: str, now: int | None 
         elif item_drop == "lootbox":
             try:
                 import lootbox_engine
-                tier, title, desc, payload, base_cash = lootbox_engine.roll_trash_lootbox()
+                tier, title, desc, payload, base_cash = lootbox_engine.roll_trash_lootbox(active_items=ai)
                 ai, loot_cash, recycle_note = lootbox_engine.apply_lootbox_reward(ai, payload, base_cash, case_type="trash")
                 cash_bonus += int(loot_cash)
                 rec_str = f" ({recycle_note})" if recycle_note else ""
@@ -13557,7 +13562,7 @@ async def cmd_daily(message: types.Message, board_id: str | None, stream: str = 
 # ══════════════════════════════════════════════════════════════════════════════
 # /pay — Перевод шекелей другому анону (через Reply или /pay <anon_id> <amount>)
 # ══════════════════════════════════════════════════════════════════════════════
-def _parse_pay_amount(token: str, sender_balance: float) -> tuple[int | None, str | None]:
+def _parse_pay_amount(token: str, sender_balance: float, *, fee_pct: float | None = None) -> tuple[int | None, str | None]:
     """
     Разбирает сумму перевода из текстового токена.
     Поддерживает: '500', '500₪', '5k', '50к', '1.5k', '1m', '1.5m', '100kk', '1b', '2б',
@@ -13583,7 +13588,7 @@ def _parse_pay_amount(token: str, sender_balance: float) -> tuple[int | None, st
         best = 0
         while low <= high:
             mid = (low + high) // 2
-            if mid + calculate_transfer_fee(mid) <= sender_balance:
+            if mid + calculate_transfer_fee(mid, rate_pct=fee_pct) <= sender_balance:
                 best = mid
                 low = mid + 1
             else:
@@ -13674,6 +13679,15 @@ async def cmd_pay(message: types.Message, board_id: str | None, stream: str = 'r
         return
     sender_bal = await get_user_global_balance(db, sender_id)
     sender_anon = get_anon_id(sender_id)
+    from common.pay_stats import (
+        format_pay_fee_summary,
+        get_pay_fee_quote,
+        get_user_total_posts_safe,
+        _format_pct as _fmt_pay_pct,
+    )
+    sender_total_posts = await get_user_total_posts_safe(db, sender_id)
+    fee_quote = get_pay_fee_quote(sender_total_posts)
+    eff_fee_pct = fee_quote.effective_pct
 
     raw_text = (raw_command_text or message.text or message.caption or "").strip()
     parts = raw_text.split()
@@ -13687,7 +13701,7 @@ async def cmd_pay(message: types.Message, board_id: str | None, stream: str = 'r
     if message.reply_to_message:
         target_user_id = await get_author_id_by_reply(message)
         if args:
-            amount, err_reason = _parse_pay_amount(args[0], sender_bal)
+            amount, err_reason = _parse_pay_amount(args[0], sender_bal, fee_pct=eff_fee_pct)
     # Сценарий 2: /pay <target> <amount> или /pay <amount> <target>
     elif len(args) >= 2:
         target_candidate = args[0]
@@ -13698,24 +13712,24 @@ async def cmd_pay(message: types.Message, board_id: str | None, stream: str = 'r
 
         if target_1:
             target_user_id = target_1
-            amount, err_reason = _parse_pay_amount(amt_candidate, sender_bal)
+            amount, err_reason = _parse_pay_amount(amt_candidate, sender_bal, fee_pct=eff_fee_pct)
         elif target_2:
             target_user_id = target_2
-            amount, err_reason = _parse_pay_amount(target_candidate, sender_bal)
+            amount, err_reason = _parse_pay_amount(target_candidate, sender_bal, fee_pct=eff_fee_pct)
         else:
-            amt_parsed, err = _parse_pay_amount(amt_candidate, sender_bal)
+            amt_parsed, err = _parse_pay_amount(amt_candidate, sender_bal, fee_pct=eff_fee_pct)
             if amt_parsed is not None:
                 target_user_id = await _resolve_target_user_id(db, target_candidate)
                 amount, err_reason = amt_parsed, err
             else:
-                amt_parsed_rev, err_rev = _parse_pay_amount(target_candidate, sender_bal)
+                amt_parsed_rev, err_rev = _parse_pay_amount(target_candidate, sender_bal, fee_pct=eff_fee_pct)
                 if amt_parsed_rev is not None:
                     target_user_id = await _resolve_target_user_id(db, amt_candidate)
                     amount, err_reason = amt_parsed_rev, err_rev
                 else:
                     amount, err_reason = None, err or err_rev or "invalid_format"
     elif len(args) == 1:
-        amt_parsed, err_single = _parse_pay_amount(args[0], sender_bal)
+        amt_parsed, err_single = _parse_pay_amount(args[0], sender_bal, fee_pct=eff_fee_pct)
         if amt_parsed is not None:
             amount = amt_parsed
         else:
@@ -13735,6 +13749,8 @@ async def cmd_pay(message: types.Message, board_id: str | None, stream: str = 'r
             "2. <b>По Анон-ID или Telegram ID:</b>\n"
             "• <code>/pay [Локада6] 500</code>\n"
             "• <code>/pay 123456789 500</code>\n\n"
+            f"🏛 <b>Комиссия сейчас:</b> {format_pay_fee_summary(fee_quote)}\n"
+            "<i>Скидка за стаж: 50+ постов −1% · 250+ −2% · 1000+ −3% (мин. 0,5%–1%, в каникулы 0%). Тариф меняется каждые 6ч (2/3/5/7%).</i>\n\n"
             f"💳 <i>Твой баланс: <b>{int(sender_bal):,} ₪</b></i>",
             parse_mode="HTML"
         )
@@ -13915,7 +13931,7 @@ async def cmd_pay(message: types.Message, board_id: str | None, stream: str = 'r
         await message.reply("🏦 <b>Финмониторинг Абу заблокировал перевод!</b>\nМаксимальная сумма одной транзакции — <b>10 000 000 ₪</b>. Не ломай экономику борды, олигарх мамкин.", parse_mode="HTML")
         return
 
-    fee = calculate_transfer_fee(amount)
+    fee = calculate_transfer_fee(amount, rate_pct=eff_fee_pct)
     total_deduct = amount + fee
 
     target_anon = get_anon_id(target_user_id)
@@ -13976,7 +13992,7 @@ async def cmd_pay(message: types.Message, board_id: str | None, stream: str = 'r
             f"💸 <b>Не хватает шекелей на кармане!</b>\n\n"
             f"💳 Твой баланс: <code>{int(sender_bal):,} ₪</code>\n"
             f"💰 Сумма перевода: <code>{amount:,} ₪</code>\n"
-            f"🏛 Налог Абу (комиссия): <code>{fee:,} ₪</code>\n"
+            f"🏛 Налог Абу ({_fmt_pay_pct(eff_fee_pct)}): <code>{fee:,} ₪</code>\n"
             f"🧾 Итого к списанию: <b>{total_deduct:,} ₪</b>\n\n"
             f"<i>Не хватает: <code>{int(total_deduct - sender_bal):,} ₪</code>. Иди заработай на помойке: /work</i>",
             parse_mode="HTML"
@@ -14024,7 +14040,12 @@ async def cmd_pay(message: types.Message, board_id: str | None, stream: str = 'r
     ]
     flavor = random.choice(flavors)
 
-    fee_str = f"<code>{fee:,} ₪</code>" if fee > 0 else "<i>без комиссии</i>"
+    fee_label_pct = _fmt_pay_pct(eff_fee_pct)
+    if fee > 0:
+        disc_part = f", {fee_quote.tier_label} −{_fmt_pay_pct(fee_quote.discount_pct)}" if fee_quote.discount_pct > 0 else ""
+        fee_str = f"<code>{fee:,} ₪</code> ({fee_label_pct}, «{fee_quote.window_label}»{disc_part})"
+    else:
+        fee_str = f"<i>без комиссии (0%, {fee_quote.window_label})</i>"
     await message.reply(
         f"💸 <b>ПЕРЕВОД УСПЕШНО ПРОВЕДЁН!</b>\n\n"
         f"📤 <b>Отправитель:</b> [<code>{sender_anon}</code>]\n"
@@ -14705,13 +14726,13 @@ async def classic_duel_watchdog_step(bot: Bot | None = None):
                 muted_duels.append((ch_id, duel))
                 continue
 
-            elapsed = now - duel["ts"]
+            elapsed = now - duel.get("ts", duel.get("created_at", now))
             if elapsed > _DUEL_TIMEOUT:
                 _active_duels.pop(ch_id, None)
                 expired_duels.append((ch_id, duel))
             else:
                 # Dynamic live update of remaining time every 15s — only on challenger's message
-                last_tick = duel.get("last_tick_ts", duel["ts"])
+                last_tick = duel.get("last_tick_ts", duel.get("ts", duel.get("created_at", now)))
                 if now - last_tick >= 15.0:
                     duel["last_tick_ts"] = now
                     rem = max(0, int(_DUEL_TIMEOUT - elapsed))
@@ -15163,7 +15184,10 @@ async def cb_select_method_expired(callback: types.CallbackQuery):
 def _get_tgach_rates_content():
     res = ["📈 <b>ПРАЙС-ЛИСТ И КУРСЫ TGACH PAY / EXCHANGE</b>\n"]
     from common.referral_engine import REFERRAL_REWARD_REFERRER
+    from common.pay_stats import format_pay_fee_summary, get_pay_fee_quote
+    _pay_q_rates = get_pay_fee_quote(0)
     res.append(f"💰 <b>Доходы:</b> Реферал <code>+{int(REFERRAL_REWARD_REFERRER):,}₪</code> | Тред <code>+150₪</code> | Смена <code>+15–160₪</code> | Daily <code>+100–2,000 ₪</code> (x2 в НГ-ивент) | Реакции <code>+150..850 ₪</code> / <code>-75..-320 ₪</code>\n")
+    res.append(f"💸 <b>Тариф /pay сейчас:</b> {format_pay_fee_summary(_pay_q_rates)} · ветеранам скидка −1/−2/−3%\n")
     res.append("🛒 <b>Магазин:</b> Говно/Аминазин <code>100₪</code> | Заточка/VIP <code>400₪</code> | Мут-Ган/Щит <code>600–800₪</code> | Фольга/Понос <code>800₪</code> | Дворник/Шиза <code>1000₪</code> | Пасскод <code>1488₪</code> | Пативэн <code>2000₪</code>\n")
     res.append("⚔️ <b>Движ и ставки:</b> <code>/court</code> (суд, 250₪, 15% в Фонд Абу) | <code>/bet</code> (тотализатор треда) | <code>/battle</code> (голосовой баттл 1v1)\n")
     res.append("💎 <b>Курс крипты (за 100 ₪):</b>")
@@ -15932,16 +15956,20 @@ async def cb_work_do(callback: types.CallbackQuery, board_id: str | None = None)
                 }
                 d_name = item_names.get(dropped_item, dropped_item)
                 if dropped_item in ["trash_lootbox", "lootbox_trash", "gold_safe", "lootbox_gold"]:
-                    # Instant lootbox roll & payout
+                    # Instant lootbox roll & payout through SSOT apply_lootbox_reward (preserves pity, clothing TTL & cashback)
                     if dropped_item in ["trash_lootbox", "lootbox_trash"]:
-                        _, lb_title, _, lb_payload, lb_cash = lootbox_engine.roll_trash_lootbox()
+                        _, lb_title, _, lb_payload, lb_cash = lootbox_engine.roll_trash_lootbox(active_items=items)
+                        lb_case_type = "trash"
                     else:
-                        _, lb_title, _, lb_payload, lb_cash = lootbox_engine.roll_gold_safe()
-                    if lb_cash > 0:
-                        await add_user_global_balance(db, user_id, board_id, lb_cash)
-                    if lb_payload:
-                        items.update(lb_payload)
-                    drop_note = f"\n📦 НАЙДЕН КЕЙС ({d_name})! Открыт: {lb_title} (+{lb_cash} ₪)"
+                        _, lb_title, _, lb_payload, lb_cash = lootbox_engine.roll_gold_safe(active_items=items)
+                        lb_case_type = "gold"
+                    items, lb_final_cash, lb_rec_note = lootbox_engine.apply_lootbox_reward(
+                        items, lb_payload, lb_cash, case_type=lb_case_type
+                    )
+                    if lb_final_cash > 0:
+                        await add_user_global_balance(db, user_id, board_id, lb_final_cash)
+                    rec_suffix = f" ({lb_rec_note})" if lb_rec_note else ""
+                    drop_note = f"\n📦 НАЙДЕН КЕЙС ({d_name})! Открыт: {lb_title} (+{lb_final_cash} ₪){rec_suffix}"
                 elif dropped_item in ["tinfoil_hat", "tinfoil"]:
                     items["tinfoil_hat"] = int(time.time()) + 21600
                     items["tinfoil_until"] = int(time.time()) + 21600
@@ -16285,10 +16313,10 @@ async def cb_casino_main_hub(callback: types.CallbackQuery, board_id: str | None
             f"💳 Твой баланс: <code>{int(balance)} ₪</code>\n\n"
             f"Выбирай стол и умножай шекели:\n"
             f"• 🎰 <b>Слоты 777</b> — Джекпот x50, Бриллианты x25, Вишенки x8\n"
-            f"• 💰 <b>Монетка 50/50</b> — Орел или Решка с множителем x1.95\n"
+            f"• 💰 <b>Монетка 50/50</b> — Орел или Решка с множителем x1.96\n"
             f"• 🃏 <b>Блэкджек 21</b> — Классическая карточная битва против дилера (x2 / x2.5)\n"
-            f"• 💀 <b>Русская Рулетка</b> — 1 патрон на 6 камор. Серия выживания до x5.0!\n"
-            f"• ❌⭕ <b>Крестики-Нолики</b> — PvP дуэль 3x3 на шекели (/ttt, таймер 60с)\n"
+            f"• 💀 <b>Русская Рулетка</b> — 1 патрон на 6 камор. Серия выживания до x2.33!\n"
+            f"• ❌⭕ <b>Крестики-Нолики</b> — PvP дуэль 3x3 на шекели (/ttt, таймер 120с)\n"
             f"• 💸 <b>Дроп денег</b> — Раздать шекели в тред на реакцию"
         )
         await render_menu_transition(callback, caption, kb, category="casino", prefer_banner=True)
@@ -17030,10 +17058,10 @@ async def cmd_casino_hub(message: types.Message, board_id: str | None, stream: s
         f"💳 Твой баланс: <code>{int(balance)} ₪</code>\n\n"
         f"Выбирай стол и умножай шекели:\n"
         f"• 🎰 <b>Слоты 777</b> — Джекпот x50, Бриллианты x25, Вишенки x8\n"
-        f"• 💰 <b>Монетка 50/50</b> — Орел или Решка с множителем x1.95\n"
+        f"• 💰 <b>Монетка 50/50</b> — Орел или Решка с множителем x1.96\n"
         f"• 🃏 <b>Блэкджек 21</b> — Классическая карточная битва против дилера (x2 / x2.5)\n"
-        f"• 💀 <b>Русская Рулетка</b> — 1 патрон на 6 камор. Серия выживания до x5.0!\n"
-        f"• ❌⭕ <b>Крестики-Нолики</b> — PvP дуэль 3x3 на шекели (/ttt, таймер 60с)\n"
+        f"• 💀 <b>Русская Рулетка</b> — 1 патрон на 6 камор. Серия выживания до x2.33!\n"
+        f"• ❌⭕ <b>Крестики-Нолики</b> — PvP дуэль 3x3 на шекели (/ttt, таймер 120с)\n"
         f"• 💸 <b>Дроп денег</b> — Раздать шекели в тред на реакцию"
     )
     from banner_manager import send_banner_message
@@ -17072,13 +17100,13 @@ async def _show_slots_lobby(bot, chat_id: int, user_id: int, board_id: str, bet:
         f"💳 Твой баланс: <code>{int(balance)} ₪</code>\n"
         f"💰 Выбранная ставка: <code>{bet} ₪</code>\n\n"
         f"📊 <b>Таблица выплат:</b>\n"
-        f"• 👑👑👑 <b>Три Короны 777</b> — x60.0 (🔥 МЕГА-ДЖЕКПОТ!)\n"
+        f"• 👑👑👑 <b>Три Короны 777</b> — x50.0 (🔥 МЕГА-ДЖЕКПОТ!)\n"
         f"• 💎💎💎 <b>Три Бриллианта</b> — x25.0 (💎 СУПЕР-ЗАНОС!)\n"
-        f"• 🍒🍒🍒 <b>Три Вишенки</b> — x9.0\n"
-        f"• 🍋🍋🍋 <b>Три Лимона</b> — x5.0\n"
-        f"• 🍀🍀🍀 <b>Три Клевера</b> — x3.0\n"
-        f"• 👑👑 <b>Пара Корон</b> — x4.0\n"
-        f"• 💎💎 <b>Пара Бриллиантов</b> — x2.5\n"
+        f"• 🍒🍒🍒 <b>Три Вишенки</b> — x8.0\n"
+        f"• 🍋🍋🍋 <b>Три Лимона</b> — x4.0\n"
+        f"• 🍀🍀🍀 <b>Три Клевера</b> — x2.5\n"
+        f"• 👑👑 <b>Пара Корон</b> — x4.5\n"
+        f"• 💎💎 <b>Пара Бриллиантов</b> — x2.8\n"
         f"• ⭐ <b>Любая другая пара</b> — x1.8\n"
         f"• 💀💀💀 <b>Три Черепа</b> — Сгорание ставки\n\n"
         f"👇 Выбери размер ставки и нажми «Крутить барабан»:"
@@ -17199,8 +17227,8 @@ async def _run_slots_spin(bot, chat_id: int, user_id: int, board_id: str, bet: i
 
         lootbox_bonus_note = ""
         if mult >= 50.0:
-            tier, lb_title, _, lb_payload, lb_cash = lootbox_engine.roll_gold_safe()
             user_items = await _get_user_active_items(db, user_id, board_id)
+            tier, lb_title, _, lb_payload, lb_cash = lootbox_engine.roll_gold_safe(active_items=user_items)
             user_items, final_cash, recycle_note = lootbox_engine.apply_lootbox_reward(user_items, lb_payload, lb_cash, case_type="gold")
             if final_cash > 0: await add_user_global_balance(db, user_id, board_id, final_cash)
             from achievements_engine import check_and_unlock_achievement
@@ -17210,15 +17238,17 @@ async def _run_slots_spin(bot, chat_id: int, user_id: int, board_id: str, bet: i
                 lootbox_bonus_note += f"\n🏆 <b>ДОСТИЖЕНИЕ:</b> {ach_info['name']} (+{ach_info['reward_cash']} ₪)!"
             await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(user_items), user_id, board_id))
             await sync_cross_board_combat_state(db, user_id, board_id, user_items)
-            lootbox_bonus_note += f"\n👑 <b>БОНУС СЛОТОВ:</b> Открыт Золотой Сейф: <b>{lb_title}</b>!"
+            rec_suffix = f" ({recycle_note})" if recycle_note else ""
+            lootbox_bonus_note += f"\n👑 <b>БОНУС СЛОТОВ:</b> Открыт Золотой Сейф: <b>{lb_title}</b>{rec_suffix}!"
         elif mult >= 15.0:
-            tier, lb_title, _, lb_payload, lb_cash = lootbox_engine.roll_trash_lootbox()
             user_items = await _get_user_active_items(db, user_id, board_id)
+            tier, lb_title, _, lb_payload, lb_cash = lootbox_engine.roll_trash_lootbox(active_items=user_items)
             user_items, final_cash, recycle_note = lootbox_engine.apply_lootbox_reward(user_items, lb_payload, lb_cash, case_type="trash")
             if final_cash > 0: await add_user_global_balance(db, user_id, board_id, final_cash)
             await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(user_items), user_id, board_id))
             await sync_cross_board_combat_state(db, user_id, board_id, user_items)
-            lootbox_bonus_note = f"\n📦 <b>БОНУС СЛОТОВ:</b> Открыт Мусорный Лутбокс: <b>{lb_title}</b> (+{final_cash} ₪)!"
+            rec_suffix = f" ({recycle_note})" if recycle_note else ""
+            lootbox_bonus_note = f"\n📦 <b>БОНУС СЛОТОВ:</b> Открыт Мусорный Лутбокс: <b>{lb_title}</b> (+{final_cash} ₪){rec_suffix}!"
 
         if win_amt > 0:
             tax_amt = 0
@@ -17349,7 +17379,7 @@ async def _show_coinflip_lobby(bot, chat_id: int, user_id: int, board_id: str, b
         f"💰 Выбранная ставка: <code>{bet} ₪</code>\n\n"
         f"🎯 <b>Правила:</b>\n"
         f"• Шанс победы: <b>50%</b>\n"
-        f"• Коэффициент выигрыша: <b>x1.95</b>\n"
+        f"• Коэффициент выигрыша: <b>x1.96</b>\n"
         f"• Угадай, какой стороной выпадет шекель — 🦅 Орёл или 👑 Решка!\n\n"
         f"👇 Выбери ставку и сторону для броска:"
     )
@@ -17806,8 +17836,8 @@ async def _show_roulette_lobby(bot, chat_id: int, user_id: int, board_id: str, b
         f"🎯 <b>Правила:</b>\n"
         f"• Барабан на 6 камор, 1 боевой патрон (16.67% летальность).\n"
         f"• Каждый успешный спуск увеличивает твой куш:\n"
-        f"  1 выстрел: <b>x1.25</b> | 2 выстрела: <b>x1.50</b>\n"
-        f"  3 выстрела: <b>x2.00</b> | 4 выстрела: <b>x3.00</b> | 5 выстрелов: <b>x5.00+</b>\n"
+        f"  1 выстрел: <b>x1.12</b> | 2 выстрела: <b>x1.35</b>\n"
+        f"  3 выстрела: <b>x1.62</b> | 4 выстрела: <b>x1.94</b> | 5 выстрелов: <b>x2.33+</b>\n"
         f"• В любой момент после выстрела можно нажать <b>Забрать куш</b>.\n\n"
         f"👇 Выбери ставку и нажми «Взвести курок»:"
     )
@@ -17942,9 +17972,9 @@ async def _cb_casino_handler_impl(callback: types.CallbackQuery, board_id: str |
             f"💳 Твой баланс: <code>{int(balance)} ₪</code>\n\n"
             f"Выбирай стол и умножай шекели:\n"
             f"• 🎰 <b>Слоты 777</b> — Джекпот x50, Бриллианты x25, Вишенки x8\n"
-            f"• 💰 <b>Монетка 50/50</b> — Орел или Решка с множителем x1.95\n"
+            f"• 💰 <b>Монетка 50/50</b> — Орел или Решка с множителем x1.96\n"
             f"• 🃏 <b>Блэкджек 21</b> — Классическая карточная битва против дилера (x2 / x2.5)\n"
-            f"• 💀 <b>Русская Рулетка</b> — 1 патрон на 6 камор. Серия выживания до x5.0!\n"
+            f"• 💀 <b>Русская Рулетка</b> — 1 патрон на 6 камор. Серия выживания до x2.33!\n"
             f"• 💸 <b>Дроп денег</b> — Раздать шекели в тред на реакцию"
         )
         await render_menu_transition(callback, caption, kb, category="casino", prefer_banner=True)
@@ -18266,6 +18296,7 @@ async def _cb_casino_handler_impl(callback: types.CallbackQuery, board_id: str |
                 f"<b>{result_title}</b>\n"
                 f"• Ставка: <code>{bet} ₪</code> | Выплата: <b>+{payout} ₪</b>\n"
                 f"💳 Баланс: <code>{int(new_bal)} ₪</code>"
+                f"{tax_note}"
             )
             kb = casino_engine.get_blackjack_replay_keyboard(bet, balance=int(new_bal))
             from banner_manager import send_banner_message

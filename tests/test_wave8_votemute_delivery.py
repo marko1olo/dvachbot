@@ -268,9 +268,9 @@ async def test_build_deeplink_and_reply_markup_forwarded(isolated_test_db):
             assert mock_push.call_args.kwargs["start_payload"] == "sp_1"
 
 
-def test_push_votemute_open_default_votes_req_is_5():
+def test_push_votemute_open_default_votes_req_is_3():
     sig = inspect.signature(event_push_engine.push_votemute_open)
-    assert sig.parameters["votes_req"].default == 5
+    assert sig.parameters["votes_req"].default == 3
     assert sig.parameters["votes_req"].default == votemute_engine.VOTES_REQUIRED
 
 

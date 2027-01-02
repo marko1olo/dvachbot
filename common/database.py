@@ -701,7 +701,7 @@ async def _create_tables(db):
             referrer_id INTEGER NOT NULL,
             referred_id INTEGER NOT NULL UNIQUE,
             board_id TEXT NOT NULL DEFAULT 'b',
-            reward_amount REAL DEFAULT 1488.0,
+            reward_amount REAL DEFAULT 22320.0,
             created_at REAL NOT NULL,
             status TEXT DEFAULT 'active'
         );
@@ -1103,7 +1103,7 @@ async def _apply_migrations(db):
                 referrer_id INTEGER NOT NULL,
                 referred_id INTEGER NOT NULL UNIQUE,
                 board_id TEXT NOT NULL DEFAULT 'b',
-                reward_amount REAL DEFAULT 1488.0,
+                reward_amount REAL DEFAULT 22320.0,
                 created_at REAL NOT NULL,
                 status TEXT DEFAULT 'active'
             );
@@ -11355,13 +11355,15 @@ def calculate_win_tax(net_profit: float, respect_holiday: bool = True) -> tuple[
     return tax, round(net_profit - tax, 2)
 
 
-def calculate_transfer_fee(amount: float) -> float:
+def calculate_transfer_fee(amount: float, *, rate_pct: Optional[float] = None) -> float:
     """
-    Налог 5% на прямые переводы шекелей между пользователями (в фонд Абу).
+    Налог на прямые переводы шекелей между пользователями (в фонд Абу).
+    Без rate_pct использует базовые 5%; с rate_pct — динамический тариф из common.pay_stats.
     """
     if not isinstance(amount, (int, float)) or amount <= 0:
         return 0.0
-    return round(amount * 0.05, 2)
+    rate = 0.05 if rate_pct is None else max(0.0, float(rate_pct) / 100.0)
+    return round(amount * rate, 2)
 
 
 

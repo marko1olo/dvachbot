@@ -260,3 +260,133 @@ async def test_periodic_publisher_sends_weekly_chronicle_silently():
     assert kw["chat_id"] == 777
     assert kw["disable_notification"] is True
     assert kw["text"] == "<b>Хроника недели</b>"
+
+
+def test_dynamic_pay_fee_windows_veteran_tiers_and_holiday():
+    from common.database import calculate_transfer_fee
+    from main import _parse_pay_amount
+
+    # Default backward-compatible signature remains 5%
+    assert calculate_transfer_fee(1000) == 50.0
+    assert calculate_transfer_fee(1000, rate_pct=2.0) == 20.0
+    assert calculate_transfer_fee(1000, rate_pct=0.0) == 0.0
+
+    # Tax holiday forces 0% for everyone
+    with patch("common.season_config.is_tax_holiday_active", return_value=True):
+        q_new = pay_stats.get_pay_fee_quote(0, now_ts=1798800000.0)
+        q_old = pay_stats.get_pay_fee_quote(1500, now_ts=1798800000.0)
+        assert q_new.is_holiday is True and q_new.effective_pct == 0.0
+        assert q_old.is_holiday is True and q_old.effective_pct == 0.0
+        assert "0%" in pay_stats.format_pay_fee_summary(q_old)
+
+    # Outside holiday: verify all 4 window rates appear across 200 deterministic slots
+    with patch("common.season_config.is_tax_holiday_active", return_value=False):
+        seen_bases = set()
+        base_ts = 1799400000.0
+        for slot_i in range(80):
+            q = pay_stats.get_pay_fee_quote(0, now_ts=base_ts + slot_i * 6 * 3600)
+            seen_bases.add(q.base_pct)
+        assert seen_bases == {2.0, 3.0, 5.0, 7.0}
+
+        # Pick a 5% window slot and check veteran discounts
+        ts_5 = next(
+            base_ts + i * 6 * 3600
+            for i in range(80)
+            if pay_stats.get_pay_window_rate(base_ts + i * 6 * 3600)[0] == 5.0
+        )
+        assert pay_stats.get_pay_fee_quote(10, now_ts=ts_5).effective_pct == 5.0
+        assert pay_stats.get_pay_fee_quote(60, now_ts=ts_5).effective_pct == 4.0
+        assert pay_stats.get_pay_fee_quote(300, now_ts=ts_5).effective_pct == 3.0
+        q_old_5 = pay_stats.get_pay_fee_quote(1200, now_ts=ts_5)
+        assert q_old_5.effective_pct == 2.0 and q_old_5.tier_label == "Олдфаг"
+        assert "Олдфаг" in pay_stats.format_pay_fee_summary(q_old_5)
+
+        # Pick a 2% window slot and verify floor (1.0% for <1000, 0.5% for >=1000)
+        ts_2 = next(
+            base_ts + i * 6 * 3600
+            for i in range(80)
+            if pay_stats.get_pay_window_rate(base_ts + i * 6 * 3600)[0] == 2.0
+        )
+        assert pay_stats.get_pay_fee_quote(10, now_ts=ts_2).effective_pct == 2.0
+        assert pay_stats.get_pay_fee_quote(300, now_ts=ts_2).effective_pct == 1.0
+        assert pay_stats.get_pay_fee_quote(1200, now_ts=ts_2).effective_pct == 0.5
+
+    # _parse_pay_amount('all') respects dynamic fee_pct
+    amt_0, _ = _parse_pay_amount("all", 1000, fee_pct=0.0)
+    amt_2, _ = _parse_pay_amount("all", 1000, fee_pct=2.0)
+    amt_7, _ = _parse_pay_amount("all", 1000, fee_pct=7.0)
+    assert amt_0 == 1000
+    assert amt_2 > amt_7
+    assert amt_2 + calculate_transfer_fee(amt_2, rate_pct=2.0) <= 1000
+    assert amt_7 + calculate_transfer_fee(amt_7, rate_pct=7.0) <= 1000
+
+
+@pytest.mark.asyncio
+async def test_cmd_pay_help_shows_dynamic_fee_and_veteran_discount(isolated_test_db):
+    import main as main_mod
+
+    db = isolated_test_db
+    await db.execute("INSERT OR IGNORE INTO Boards (board_id, name) VALUES ('b', '/b/')")
+    await db.execute("INSERT INTO Users (user_id, board_id, balance, posts_count, is_isolated) VALUES (9901, 'b', 5000, 1200, 0)")
+    await db.commit()
+
+    msg = MagicMock()
+    msg.from_user = SimpleNamespace(id=9901)
+    msg.reply_to_message = None
+    msg.text = "/pay"
+    msg.caption = None
+    msg.reply = AsyncMock()
+
+    with patch.object(main_mod, "get_pool", AsyncMock(return_value=db)), \
+         patch("common.season_config.is_tax_holiday_active", return_value=False):
+        await main_mod.cmd_pay(msg, board_id="b", stream="ru")
+    txt = msg.reply.call_args.args[0]
+    assert "Комиссия сейчас:" in txt
+    assert "Скидка за стаж:" in txt
+    assert "50+ постов" in txt and "1000+" in txt
+
+
+@pytest.mark.asyncio
+async def test_flash_ultra_resets_multiple_random_jobs_and_relieves_fatigue(isolated_test_db):
+    import common.work_engine as we
+    import economy_extension
+    import shared_state
+
+    db = isolated_test_db
+    shared_state._GLOBAL_WORK_COOLDOWNS.clear()
+    uid = 994411
+    now = 1798800000
+    vac_ids = list(we.WORK_VACANCIES.keys())[:5]
+    items = {
+        "work_shifts": 50,
+        "energy": 1,
+        "work_cooldowns": {jid: now for jid in vac_ids},
+        "recent_shifts": {"bottles": [now - 1000 * i for i in range(1, 9)]},  # 8 shifts -> 85%
+    }
+    await db.execute("INSERT OR IGNORE INTO Boards (board_id, name) VALUES ('b', '/b/')")
+    await db.execute("INSERT INTO Users (user_id, board_id, balance, active_items) VALUES (?, 'b', 1000, ?)", (uid, json.dumps(items)))
+    await db.commit()
+
+    cb = MagicMock()
+    cb.from_user = SimpleNamespace(id=uid)
+    cb.data = "work_overtime"
+    cb.answer = AsyncMock()
+    cb.message = None
+
+    with patch("time.time", return_value=now), \
+         patch("random.randint", side_effect=[3, 3]), \
+         patch.object(economy_extension, "get_pool", AsyncMock(return_value=db)), \
+         patch("common.bot_helpers.check_menu_owner", return_value=True), \
+         patch("common.bot_helpers.check_user_is_muted", AsyncMock(return_value=False)), \
+         patch("common.database.is_shadow_muted", AsyncMock(return_value=False)):
+        await economy_extension.cb_work_action(cb, board_id="b", original_user_id=uid)
+
+    ans = cb.answer.call_args.args[0]
+    assert "сразу с 3 вакансий" in ans
+    async with db.execute("SELECT active_items FROM Users WHERE user_id = ? AND board_id = 'b'", (uid,)) as cur:
+        saved = json.loads((await cur.fetchone())[0])
+    cleared = [jid for jid in vac_ids if saved["work_cooldowns"].get(jid) == 0]
+    assert len(cleared) == 3
+    assert saved["energy"] == 4
+    # 8 -> 6 shifts -> back to 100%!
+    assert we.get_user_daily_fatigue_info(saved["recent_shifts"], now=now)["efficiency_pct"] == 100

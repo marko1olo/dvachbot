@@ -241,21 +241,21 @@ def test_work_fatigue_recovery_time_calculation():
     assert info0["recovery_sec"] == 0
     assert info0["recovery_text"] == ""
 
-    # Case 2: 4 shifts (Tier 2: 80% efficiency, oldest shift occurred 2 hours ago = now - 7200)
+    # Case 2: 7 shifts (Tier 2: 85% efficiency, oldest shift occurred 2 hours ago = now - 7200)
     recent_shifts = {
-        "bottles": [now - 7200, now - 5400, now - 3600, now - 1800]
+        "bottles": [now - 7200 + i * 300 for i in range(7)]
     }
     info1 = get_user_daily_fatigue_info(recent_shifts, now=now)
-    assert info1["shifts_today"] == 4
-    assert info1["efficiency_pct"] == 80
+    assert info1["shifts_today"] == 7
+    assert info1["efficiency_pct"] == 85
     # Oldest shift was 2h ago, so it will expire in 22h (86400 - 7200 = 79200s)
     assert info1["recovery_sec"] == 79200
     assert "22 ч." in info1["recovery_text"]
 
     # Verify badge formatting
     badge = format_fatigue_badge(info1)
-    assert "Эффективность: 80%" in badge
-    assert "усталость -20%" in badge
+    assert "Эффективность: 85%" in badge
+    assert "усталость -15%" in badge
     assert "спад через 22 ч." in badge
 
 

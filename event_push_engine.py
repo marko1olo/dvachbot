@@ -21,6 +21,7 @@ event_push_engine.py — Система пуш-уведомлений об иг�
 from __future__ import annotations
 
 import asyncio
+import html
 import inspect
 import logging
 import time
@@ -111,13 +112,27 @@ def _can_push(
     return allowed
 
 
+def _plural_votes(n: int) -> str:
+    """Возвращает правильное склонение слова 'голос' для числа n."""
+    n_abs = abs(int(n))
+    mod100 = n_abs % 100
+    mod10 = n_abs % 10
+    if 11 <= mod100 <= 14:
+        return "голосов"
+    if mod10 == 1:
+        return "голос"
+    if 2 <= mod10 <= 4:
+        return "голоса"
+    return "голосов"
+
+
 def _build_deeplink(
     bot_username: str,
     event_type: str,
     start_payload: Optional[str] = None,
 ) -> str:
     """Строит deeplink для кнопки перехода в бот (поддерживает ?start=<payload>)."""
-    clean = bot_username.lstrip("@")
+    clean = (bot_username or "dvach_chatbot").lstrip("@") or "dvach_chatbot"
     base = f"https://t.me/{clean}"
     if start_payload:
         safe_payload = quote(str(start_payload).strip(), safe="-_")
@@ -169,6 +184,15 @@ async def _prioritize_active_recipients(
         logger.debug(f"[event_push] Не удалось проверить blocked-юзеров /{board_id}/: {e}")
 
     filtered = [uid for uid in deduped if uid not in blocked_ids]
+    if not filtered:
+        return []
+    try:
+        from common.database import get_isolated_user_ids
+        isolated_ids = await get_isolated_user_ids(filtered, db=db)
+        if isolated_ids:
+            filtered = [uid for uid in filtered if uid not in isolated_ids]
+    except Exception as e:
+        logger.debug(f"[event_push] Не удалось проверить isolated-юзеров /{board_id}/: {e}")
     if not filtered:
         return []
     allowed_set = set(filtered)
@@ -283,6 +307,15 @@ async def _filter_recent_board_posters(
     allowed_set = {uid for uid in deduped if uid not in blocked_ids}
     if not allowed_set:
         return []
+    try:
+        from common.database import get_isolated_user_ids
+        isolated_ids = await get_isolated_user_ids(list(allowed_set), db=db)
+        if isolated_ids:
+            allowed_set -= isolated_ids
+    except Exception as e:
+        logger.debug(f"[event_push] Не удалось проверить isolated-юзеров /{board_id}/: {e}")
+    if not allowed_set:
+        return []
 
     cutoff_ts = time.time() - window_sec
     ordered: list[int] = []
@@ -370,6 +403,8 @@ async def push_event_to_board(
     button_labels = {
         "duel_open":     "⚔️ Принять дуэль!",
         "rr_open":       "🔫 Сыграть в рулетку!",
+        "dice_open":     "🎲 Принять кости!",
+        "ttt_open":      "⭕❌ Крестики-нолики!",
         "raid_oligarch": "🚩 Участвовать в рейде!",
         "market_event":  "🛒 В чёрный рынок (/shop)",
         "wealth_tax":    "🏛 Посмотреть итоги",
@@ -516,13 +551,14 @@ async def push_duel_open(
     event_id: Optional[str] = None,
 ) -> int:
     """Пуш при открытом вызове на классическую дуэль."""
+    safe_challenger = html.escape(str(challenger_anon_id or "Анон"))
     return await push_event_to_board(
         bot=bot,
         board_id=board_id,
         event_type="duel_open",
         headline="⚔️ ОТКРЫТЫЙ ВЫЗОВ НА ДУЭЛЬ!",
         body_lines=[
-            f"👤 Аноним <b>[{challenger_anon_id}]</b> бросил открытый вызов!",
+            f"👤 Аноним <b>[{safe_challenger}]</b> бросил открытый вызов!",
             f"💰 Ставка: <code>{amount:,} ₪</code>",
             "",
             "<i>Кто первый нажмёт — тот и соперник. Победитель забирает куш.</i>",
@@ -546,13 +582,14 @@ async def push_rr_open(
     event_id: Optional[str] = None,
 ) -> int:
     """Пуш при открытом вызове на русскую рулетку."""
+    safe_challenger = html.escape(str(challenger_anon_id or "Анон"))
     return await push_event_to_board(
         bot=bot,
         board_id=board_id,
         event_type="rr_open",
         headline="🔫 РУССКАЯ РУЛЕТКА — ОТКРЫТЫЙ СТОЛ!",
         body_lines=[
-            f"🎰 Аноним <b>[{challenger_anon_id}]</b> зарядил барабан!",
+            f"🎰 Аноним <b>[{safe_challenger}]</b> зарядил барабан!",
             f"💀 Ставка: <code>{bet:,} ₪</code>",
             "",
             "<i>6 камер, 1 пуля, 2 игрока. Кто рискнёт?</i>",
@@ -577,17 +614,18 @@ async def push_raid_oligarch(
     event_id: Optional[str] = None,
 ) -> int:
     """Пуш при запуске рейда на олигарха."""
+    safe_oligarch = html.escape(str(oligarch_anon_id or "Анон"))
     return await push_event_to_board(
         bot=bot,
         board_id=board_id,
         event_type="raid_oligarch",
         headline="🚩 РЕЙД ПРОЛЕТАРИАТА! РАСКУЛАЧИВАЕМ ОЛИГАРХА!",
         body_lines=[
-            f"🐳 Цель: Олигарх <b>[{oligarch_anon_id}]</b>",
+            f"🐳 Цель: Олигарх <b>[{safe_oligarch}]</b>",
             f"💎 Состояние жертвы: <code>{oligarch_balance:,} ₪</code>",
-            f"🪙 Дележ рабочим: <code>~{potential_loot:,} ₪</code> на 5 человек",
+            f"🪙 Дележ рабочим: <code>~{potential_loot:,} ₪</code> на участника",
             "",
-            "🛠 Нужно <b>5 пролетариев</b> (баланс &lt; 5,000 ₪, постов ≥ 25).",
+            "🛠 Нужно <b>3–5 пролетариев</b> (капитал &lt; 25,000 ₪, постов ≥ 25).",
             "<i>Напиши /raid_oligarch чтобы участвовать!</i>",
         ],
         exclude_uid=exclude_uid,
@@ -601,11 +639,16 @@ async def push_market_event(
     bot: Any,
     board_id: str,
     event_text: str,
+    reply_markup: Any = None,
+    start_payload: Optional[str] = None,
+    event_id: Optional[str] = None,
 ) -> int:
     """Пуш при смене конъюнктуры чёрного рынка (00:00 MSK)."""
-    # Обрезаем HTML-теги из event_text для краткого превью
+    # Обрезаем HTML-теги и экранируем остаток для безопасного HTML в Telegram
     import re
-    clean_preview = re.sub(r"<[^>]+>", "", event_text)[:120]
+    stripped = re.sub(r"<[^>]+>", "", str(event_text or "")).strip()
+    is_truncated = len(stripped) > 120
+    clean_preview = html.escape(stripped[:120] + ("…" if is_truncated else ""))
 
     return await push_event_to_board(
         bot=bot,
@@ -613,10 +656,13 @@ async def push_market_event(
         event_type="market_event",
         headline="📉 СВОДКА ЧЁРНОГО РЫНКА ОБНОВЛЕНА",
         body_lines=[
-            f"<i>{clean_preview}...</i>",
+            f"<i>{clean_preview}</i>",
             "",
             "Цены на снаряжение в <b>/shop</b> изменились!",
         ],
+        reply_markup=reply_markup,
+        start_payload=start_payload,
+        event_id=event_id,
     )
 
 
@@ -626,7 +672,7 @@ async def push_votemute_open(
     post_num: int,
     target_anon_id: Optional[str] = None,
     votes_count: int = 1,
-    votes_req: int = 5,
+    votes_req: int = 3,
     exclude_uid: Optional[int] = None,
     user_ids: Optional[list[int]] = None,
     reply_markup: Any = None,
@@ -646,7 +692,7 @@ async def push_votemute_open(
             f"🗳 Собрано голосов: {votes_count}/{votes_req}",
             "⏳ Голосование активно: ~10 мин.",
             "",
-            f"<i>Для принятия решения требуется {votes_req} голосов. Присоединяйся к голосованию!</i>",
+            f"<i>Для принятия решения требуется {votes_req} {_plural_votes(votes_req)}. Присоединяйся к голосованию!</i>",
         ],
         exclude_uid=exclude_uid,
         user_ids=user_ids,
@@ -665,22 +711,31 @@ async def push_whale_drop(
     item_title: str,
     burned_to_abu: int | float,
     exclude_uid: Optional[int] = None,
+    reply_markup: Any = None,
+    start_payload: Optional[str] = None,
+    event_id: Optional[str] = None,
 ) -> int:
     """Пуш при выпадении редкого/элитного дропа из Сейфа Китов."""
+    safe_winner = html.escape(str(winner_anon_id or "Анон"))
+    safe_tier = html.escape(str(tier_name or ""))
+    safe_item = html.escape(str(item_title or ""))
     return await push_event_to_board(
         bot=bot,
         board_id=board_id,
         event_type="whale_drop",
         headline="🐋💎 РЕДКИЙ ДРОП ИЗ СЕЙФА КИТОВ!",
         body_lines=[
-            f"👤 Счастливчик: Анон <b>[{winner_anon_id}]</b>",
-            f"🌟 Категория: <b>{tier_name}</b>",
-            f"🎁 Награда: <b>{item_title}</b>",
+            f"👤 Счастливчик: Анон <b>[{safe_winner}]</b>",
+            f"🌟 Категория: <b>{safe_tier}</b>",
+            f"🎁 Награда: <b>{safe_item}</b>",
             f"🔥 Сожжено в Фонд Яхты Абу: <code>{int(burned_to_abu):,} ₪</code>",
             "",
-            "<i>Олигархи продолжают финансировать яхту Падишаха!</i>",
+            "<i>Олигархи продолжают финансировать яхту Падишаха! (/whale_safe)</i>",
         ],
         exclude_uid=exclude_uid,
+        reply_markup=reply_markup,
+        start_payload=start_payload,
+        event_id=event_id,
     )
 
 
@@ -691,21 +746,28 @@ async def push_raid_success(
     confiscated: int | float,
     per_voter: int | float,
     exclude_uid: Optional[int] = None,
+    reply_markup: Any = None,
+    start_payload: Optional[str] = None,
+    event_id: Optional[str] = None,
 ) -> int:
     """Пуш при успешном раскулачивании олигарха рабочим рейдом ОБЭП."""
+    safe_target = html.escape(str(target_anon_id or "Анон"))
     return await push_event_to_board(
         bot=bot,
         board_id=board_id,
         event_type="raid_success",
         headline="☭ РАСКУЛАЧИВАНИЕ ОЛИГАРХА ЗАВЕРШЕНО!",
         body_lines=[
-            f"🎯 Экспроприирован капитал: Анон <b>[{target_anon_id}]</b>",
+            f"🎯 Экспроприирован капитал: Анон <b>[{safe_target}]</b>",
             f"💰 Всего конфисковано: <code>{int(confiscated):,} ₪</code>",
-            f"🛠 5 рабочих получили по: <code>+{int(per_voter):,} ₪</code>",
+            f"🛠 Доля каждому участнику: <code>+{int(per_voter):,} ₪</code>",
             f"🔥 70% ушло в Фонд Яхты Абу!",
             "",
-            "<i>Рабочий класс одержал победу над капиталом!</i>",
+            "<i>Рабочий класс одержал победу над капиталом! (/raid_oligarch)</i>",
         ],
         exclude_uid=exclude_uid,
+        reply_markup=reply_markup,
+        start_payload=start_payload,
+        event_id=event_id,
     )
 

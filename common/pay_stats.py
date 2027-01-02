@@ -8,10 +8,14 @@ Used by:
 """
 from __future__ import annotations
 
+import hashlib
 import html
+import math
 import re
+import time
 from collections import defaultdict
 from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, Set, Tuple
 
 from common.anon_identity import get_anon_id
@@ -20,6 +24,158 @@ from common.cyberchad_coordinator import AI_AUTHOR_IDS, is_mimicry_uid
 _FEE_RE = re.compile(r"Налог Абу:\s*([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
 _VIRTUAL_START = 770100001
 _VIRTUAL_END = 770199999
+_MSK_TZ = timezone(timedelta(hours=3))
+PAY_FEE_WINDOW_HOURS = 6
+
+
+@dataclass(frozen=True)
+class PayFeeQuote:
+    base_pct: float
+    discount_pct: float
+    effective_pct: float
+    tier_label: str
+    window_label: str
+    remaining_str: str
+    is_holiday: bool
+    total_posts: int
+    next_switch_ts: float
+
+
+def _format_pct(pct: float) -> str:
+    if abs(pct - round(pct)) < 1e-6:
+        return f"{int(round(pct))}%"
+    return f"{pct:.1f}%".replace(".", ",")
+
+
+def _format_window_remaining(sec: float) -> str:
+    rem = max(60, int(round(sec)))
+    h = rem // 3600
+    m = (rem % 3600) // 60
+    if h > 0:
+        return f"{h}ч {m}м"
+    return f"{m}м"
+
+
+def get_veteran_fee_discount(total_posts: int) -> Tuple[float, str]:
+    """Returns (discount_pct_points, tier_label) based on total non-shadow posts."""
+    posts = max(0, int(total_posts or 0))
+    if posts >= 1000:
+        return 3.0, "Олдфаг"
+    if posts >= 250:
+        return 2.0, "Ветеран"
+    if posts >= 50:
+        return 1.0, "Свой"
+    return 0.0, "Новичок"
+
+
+def get_pay_window_rate(now_ts: Optional[float] = None) -> Tuple[float, str, str, bool, float]:
+    """
+    Deterministic rotating 6-hour MSK transfer fee window:
+      - Tax holiday active -> 0% («Налоговые каникулы 🎄»)
+      - Otherwise hashed by MSK date + 6h slot:
+        20% «Щедрый Абу» (2%), 20% «Скидочное окно» (3%), 45% «Обычный тариф» (5%), 15% «Жадный Абу» (7%)
+    Returns (base_pct, window_label, remaining_str, is_holiday, next_switch_ts).
+    """
+    ts = float(now_ts if now_ts is not None else time.time())
+    dt_msk = datetime.fromtimestamp(ts, tz=timezone.utc).astimezone(_MSK_TZ)
+    slot = dt_msk.hour // PAY_FEE_WINDOW_HOURS
+    slot_end_hour = (slot + 1) * PAY_FEE_WINDOW_HOURS
+    if slot_end_hour >= 24:
+        next_dt = (dt_msk + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    else:
+        next_dt = dt_msk.replace(hour=slot_end_hour, minute=0, second=0, microsecond=0)
+    next_ts = next_dt.timestamp()
+    rem_str = _format_window_remaining(next_ts - ts)
+
+    try:
+        from common.season_config import is_tax_holiday_active
+        if is_tax_holiday_active(ts):
+            return 0.0, "Налоговые каникулы 🎄", rem_str, True, next_ts
+    except Exception:
+        pass
+
+    date_key = dt_msk.strftime("%Y-%m-%d")
+    digest = hashlib.sha256(f"tgach_pay_fee:{date_key}:{slot}".encode("utf-8")).digest()
+    bucket = digest[0] % 100
+    if bucket < 20:
+        return 2.0, "Щедрый Абу 🔥", rem_str, False, next_ts
+    if bucket < 40:
+        return 3.0, "Скидочное окно ✨", rem_str, False, next_ts
+    if bucket < 85:
+        return 5.0, "Обычный тариф", rem_str, False, next_ts
+    return 7.0, "Жадный Абу 💸", rem_str, False, next_ts
+
+
+def get_pay_fee_quote(total_posts: int = 0, now_ts: Optional[float] = None) -> PayFeeQuote:
+    """Computes effective /pay transfer fee combining the current 6h MSK window and veteran post discount."""
+    posts = max(0, int(total_posts or 0))
+    base_pct, window_label, rem_str, is_holiday, next_ts = get_pay_window_rate(now_ts=now_ts)
+    discount_pct, tier_label = get_veteran_fee_discount(posts)
+    if is_holiday or base_pct <= 0.0:
+        eff_pct = 0.0
+        eff_disc = 0.0
+    else:
+        min_floor = 0.5 if posts >= 1000 else 1.0
+        eff_pct = max(min_floor, round(base_pct - discount_pct, 2))
+        eff_disc = max(0.0, round(base_pct - eff_pct, 2))
+    return PayFeeQuote(
+        base_pct=base_pct,
+        discount_pct=eff_disc,
+        effective_pct=eff_pct,
+        tier_label=tier_label,
+        window_label=window_label,
+        remaining_str=rem_str,
+        is_holiday=is_holiday,
+        total_posts=posts,
+        next_switch_ts=next_ts,
+    )
+
+
+def compute_pay_fee(amount: float, fee_pct: float) -> float:
+    """Calculates fee in shekels for a transfer amount and percentage rate."""
+    if not isinstance(amount, (int, float)) or isinstance(amount, bool):
+        return 0.0
+    if math.isnan(amount) or math.isinf(amount) or amount <= 0:
+        return 0.0
+    pct = max(0.0, float(fee_pct or 0.0))
+    if pct <= 0.0:
+        return 0.0
+    return round(float(amount) * (pct / 100.0), 2)
+
+
+async def get_user_total_posts_safe(db: Any, user_id: int) -> int:
+    """Fetches summed posts_count across boards for veteran fee discounts; returns 0 on mock/error."""
+    if db is None or not user_id or user_id <= 0 or not hasattr(db, "execute"):
+        return 0
+    try:
+        async with db.execute(
+            "SELECT COALESCE(SUM(posts_count), 0) FROM Users WHERE user_id = ?",
+            (int(user_id),),
+        ) as cur:
+            row = await cur.fetchone()
+        if not row:
+            return 0
+        val = row[0]
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and not math.isnan(val):
+            return max(0, int(val))
+    except Exception:
+        return 0
+    return 0
+
+
+def format_pay_fee_summary(quote: PayFeeQuote) -> str:
+    """Concise Russian HTML label explaining current window rate and veteran discount."""
+    eff_s = _format_pct(quote.effective_pct)
+    base_s = _format_pct(quote.base_pct)
+    if quote.is_holiday:
+        return f"<b>0%</b> ({quote.window_label})"
+    if quote.discount_pct > 0:
+        disc_s = _format_pct(quote.discount_pct)
+        return (
+            f"<b>{eff_s}</b> (тариф «{quote.window_label}» {base_s}, "
+            f"скидка {quote.tier_label} −{disc_s}, смена через {quote.remaining_str})"
+        )
+    return f"<b>{eff_s}</b> («{quote.window_label}», смена через {quote.remaining_str})"
 
 
 @dataclass
@@ -366,5 +522,5 @@ def format_pay_stats_html(
         bs = _mask_user_label(stats.biggest_tip_sender_id, iso_set, mask_fn, stream=stream)
         br = _mask_user_label(stats.biggest_tip_receiver_id, iso_set, mask_fn, stream=stream)
         lines.append(f"• Рекордный перевод: {bs} → {br} (<b>{_fmt_shekels_plain(stats.biggest_tip_amount)}</b>)")
-    lines.append("<i>Кинуть монетку автору реплаем: <code>/pay 500</code> (5% в Фонд Абу).</i>")
+    lines.append("<i>Кинуть монетку автору реплаем: <code>/pay 500</code> (тариф плавает 2–7%, ветеранам скидка, в каникулы 0%).</i>")
     return "\n".join(lines)

@@ -614,6 +614,27 @@ def roll_gold_safe(active_items: Optional[Dict[str, Any]] = None) -> Tuple[str, 
         )
 
 
+def _should_auto_equip_lootbox_item(
+    active_items: Dict[str, Any],
+    slot: str,
+    new_item_id: str,
+    new_is_perm: bool,
+    now: int,
+) -> bool:
+    """Prevents timed lootbox drops from overwriting active permanent gear (e.g. hat_golden_foil)."""
+    cur_id = active_items.get(f"equipped_{slot}")
+    if not cur_id or cur_id == new_item_id:
+        return True
+    cur_is_perm = bool(active_items.get(f"{cur_id}_is_permanent", False))
+    if not cur_is_perm or new_is_perm:
+        return True
+    cur_broken = bool(active_items.get(f"{cur_id}_broken", False))
+    cur_dur = active_items.get(f"{cur_id}_durability")
+    if cur_broken or (isinstance(cur_dur, (int, float)) and not isinstance(cur_dur, bool) and cur_dur <= 0):
+        return True
+    return False
+
+
 def apply_lootbox_reward(
     active_items: Any,
     payload: Optional[Dict[str, Any]],
@@ -657,8 +678,11 @@ def apply_lootbox_reward(
                 recycle_msg = (recycle_msg + "\n" + note) if recycle_msg else note
             else:
                 add_item_duration(active_items, item_id, 0, is_permanent=True)
-                active_items[f"equipped_{slot}"] = item_id
-                note = f"🌟 <b>ПЕРМАНЕНТНЫЙ АПГРЕЙД!</b> «{item_name}» теперь навсегда в твоем гардеробе!"
+                if _should_auto_equip_lootbox_item(active_items, slot, item_id, True, now):
+                    active_items[f"equipped_{slot}"] = item_id
+                    note = f"🌟 <b>ПЕРМАНЕНТНЫЙ АПГРЕЙД!</b> «{item_name}» теперь навсегда в твоем гардеробе!"
+                else:
+                    note = f"🌟 <b>ПЕРМАНЕНТНЫЙ АПГРЕЙД!</b> «{item_name}» добавлен навсегда (надеть: /wardrobe)."
                 recycle_msg = (recycle_msg + "\n" + note) if recycle_msg else note
         else:
             if already_perm:
@@ -669,9 +693,13 @@ def apply_lootbox_reward(
                 recycle_msg = (recycle_msg + "\n" + note) if recycle_msg else note
             else:
                 add_item_duration(active_items, item_id, dur_hours, is_permanent=False)
-                active_items[f"equipped_{slot}"] = item_id
-                days_added = dur_hours // 24
-                note = f"⏳ <b>Продление экипировки:</b> +{days_added} дней к «{item_name}»!"
+                dur_h_int = max(0, _safe_int(dur_hours, 0))
+                dur_text = f"+{dur_h_int // 24} дней" if dur_h_int >= 24 else f"+{dur_h_int} ч."
+                if _should_auto_equip_lootbox_item(active_items, slot, item_id, False, now):
+                    active_items[f"equipped_{slot}"] = item_id
+                    note = f"⏳ <b>Продление экипировки:</b> {dur_text} к «{item_name}»!"
+                else:
+                    note = f"⏳ <b>В гардероб:</b> {dur_text} к «{item_name}» (вечный предмет остался надет — /wardrobe)."
                 recycle_msg = (recycle_msg + "\n" + note) if recycle_msg else note
 
         # Check wardrobe set achievements upon auto-equipping
@@ -716,9 +744,12 @@ def apply_lootbox_reward(
             active_items["tinfoil_hat"] = new_exp
             active_items["tinfoil_until"] = new_exp
             active_items["owned_hat_tinfoil"] = True
-            active_items["equipped_head"] = "hat_tinfoil"
             hours_added = added_sec // 3600
-            note = f"👽 <b>Шапочка из фольги:</b> +{hours_added} часов к длительности защиты!"
+            if _should_auto_equip_lootbox_item(active_items, "head", "hat_tinfoil", False, now):
+                active_items["equipped_head"] = "hat_tinfoil"
+                note = f"👽 <b>Шапочка из фольги:</b> +{hours_added} часов к длительности защиты!"
+            else:
+                note = f"👽 <b>Шапочка из фольги:</b> +{hours_added} часов защиты (текущий вечный шлем не снят — /wardrobe)!"
             recycle_msg = (recycle_msg + "\n" + note) if recycle_msg else note
 
         has_shield = any(k in payload for k in ("reflect_shield_until", "shield_until"))
@@ -1071,6 +1102,11 @@ def check_lootbox_debounce(user_id: int, min_interval: float = 1.0) -> Tuple[boo
     Возвращает (is_allowed, error_message).
     """
     now = time.time()
+    if len(user_lootbox_last_action) > 2000:
+        stale_cutoff = now - max(60.0, min_interval * 10.0)
+        stale_uids = [uid for uid, ts in user_lootbox_last_action.items() if ts <= stale_cutoff]
+        for uid in stale_uids:
+            user_lootbox_last_action.pop(uid, None)
     last = user_lootbox_last_action.get(user_id, 0.0)
     if now - last < min_interval:
         rem = round(min_interval - (now - last), 1)
@@ -1086,7 +1122,8 @@ def format_lootbox_result_card(
     item_desc: str,
     cashback_amount: int = 0,
     recycle_note: Optional[str] = None,
-    balance_after: Optional[int | float] = None
+    balance_after: Optional[int | float] = None,
+    active_items: Optional[Dict[str, Any]] = None,
 ) -> str:
     """
     Форматирует информативную карточку результата открытия лутбокса с четким бейджем редкости,
@@ -1103,9 +1140,76 @@ def format_lootbox_result_card(
         lines.append(f"💰 <b>Начислен кэшбэк:</b> +{format_shekels(cashback_amount)}")
     if recycle_note:
         lines.append(f"\n{recycle_note}")
+    if active_items is not None:
+        lines.append(f"\n{format_pity_counter(active_items)}")
     if balance_after is not None:
         lines.append(f"\n💳 Твой баланс: <b>{format_shekels(balance_after)}</b>")
     return "\n".join(lines)
+
+
+def get_lootbox_reward_action_keyboard(
+    payload: Optional[Dict[str, Any]] = None,
+    case_type: str = "trash",
+    sellable_item_id: Optional[str] = None,
+    active_items: Optional[Dict[str, Any]] = None,
+) -> InlineKeyboardMarkup:
+    """
+    1-тап клавиатура действий после выпадения награды из лутбокса/сейфа:
+    - надеть выпавшую вещь или открыть гардероб
+    - продать дроп на Барахолке (если указан sellable_item_id)
+    - открыть ещё кейс того же типа или вернуться к таблице дропов / в магазин.
+    """
+    rows: List[List[InlineKeyboardButton]] = []
+    safe_payload = payload if isinstance(payload, dict) else {}
+    safe_items = _sanitize_active_items(active_items)
+
+    item_id = safe_payload.get("item_id")
+    if isinstance(item_id, str) and item_id:
+        slot = str(safe_payload.get("slot") or "")
+        already_equipped = bool(slot and safe_items.get(f"equipped_{slot}") == item_id)
+        if already_equipped:
+            rows.append([
+                InlineKeyboardButton(text="🪞 Открыть гардероб (/wardrobe)", callback_data="wardrobe_dressing_room"),
+            ])
+        else:
+            rows.append([
+                InlineKeyboardButton(text="🎽 Надеть", callback_data=f"wardrobe_equip_{item_id}"),
+                InlineKeyboardButton(text="🪞 Гардероб", callback_data="wardrobe_dressing_room"),
+            ])
+    elif is_wearable_reward(safe_payload):
+        rows.append([
+            InlineKeyboardButton(text="🪞 Открыть гардероб (/wardrobe)", callback_data="wardrobe_dressing_room"),
+        ])
+
+    if sellable_item_id:
+        rows.append([
+            InlineKeyboardButton(
+                text="🏷 Продать на Барахолке",
+                callback_data=f"market_sell_item:{sellable_item_id}",
+            )
+        ])
+
+    canon_key = normalize_lootbox_key(case_type)
+    reopen_labels = {
+        "lootbox_trash": "🗑️ Ещё Пакет",
+        "lootbox_gold": "👑 Ещё Сейф",
+        "lootbox_whale": "🐋 Ещё Сейф Олигарха",
+    }
+    if canon_key in reopen_labels:
+        rows.append([
+            InlineKeyboardButton(text=reopen_labels[canon_key], callback_data=f"shop_buy_{canon_key}"),
+            InlineKeyboardButton(text="📋 Шансы дропа", callback_data="shop_cat_lootbox"),
+        ])
+    else:
+        rows.append([
+            InlineKeyboardButton(text="📋 Шансы дропа", callback_data="shop_cat_lootbox"),
+        ])
+
+    rows.append([
+        InlineKeyboardButton(text="🏬 В Магазин (/shop)", callback_data="shop_main_hub"),
+        InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main"),
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def roll_whale_safe(active_items: Optional[Dict[str, Any]] = None) -> Tuple[str, str, str, Dict[str, Any], int]:

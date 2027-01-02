@@ -563,11 +563,11 @@ class TestEconomicMathInvariantsAndLimits:
     def test_work_engine_fatigue_curve(self):
         """
         Validates rolling 24h fatigue efficiency brackets:
-        - Shifts 1-3:  100%
-        - Shifts 4-6:   80%
-        - Shifts 7-10:  55%
-        - Shifts 11-15: 35%
-        - Shifts 16+:   20%
+        - Shifts 1-6:  100%
+        - Shifts 7-10:  85%
+        - Shifts 11-15: 65%
+        - Shifts 16-20: 50%
+        - Shifts 21+:   35%
         """
         now = time.time()
 
@@ -578,21 +578,25 @@ class TestEconomicMathInvariantsAndLimits:
         assert f1["shifts_today"] == 2
         assert f1["efficiency_pct"] == 100
 
-        f4 = get_user_daily_fatigue_info(make_shifts(4), now=now)
-        assert f4["shifts_today"] == 4
-        assert f4["efficiency_pct"] == 80
+        f4 = get_user_daily_fatigue_info(make_shifts(6), now=now)
+        assert f4["shifts_today"] == 6
+        assert f4["efficiency_pct"] == 100
 
         f8 = get_user_daily_fatigue_info(make_shifts(8), now=now)
         assert f8["shifts_today"] == 8
-        assert f8["efficiency_pct"] == 55
+        assert f8["efficiency_pct"] == 85
 
         f12 = get_user_daily_fatigue_info(make_shifts(12), now=now)
         assert f12["shifts_today"] == 12
-        assert f12["efficiency_pct"] == 35
+        assert f12["efficiency_pct"] == 65
 
-        f20 = get_user_daily_fatigue_info(make_shifts(20), now=now)
-        assert f20["shifts_today"] == 20
-        assert f20["efficiency_pct"] == 20
+        f18 = get_user_daily_fatigue_info(make_shifts(18), now=now)
+        assert f18["shifts_today"] == 18
+        assert f18["efficiency_pct"] == 50
+
+        f22 = get_user_daily_fatigue_info(make_shifts(22), now=now)
+        assert f22["shifts_today"] == 22
+        assert f22["efficiency_pct"] == 35
 
     def test_work_engine_max_reward_cap_45000(self):
         """

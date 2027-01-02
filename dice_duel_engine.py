@@ -123,8 +123,8 @@ def check_user_active_in_any_game(user_id: int, current_game_id: Optional[str] =
                 return "в русской рулетке"
             else:
                 user_active_rr_game.pop(user_id, None)
-    except Exception:
-        pass
+    except Exception as e:
+        shared_state.runtime_logger.debug(f"[DiceDuel] active RR check skipped: {e}")
 
     # 3. Check Tic-Tac-Toe
     try:
@@ -136,8 +136,8 @@ def check_user_active_in_any_game(user_id: int, current_game_id: Optional[str] =
                 return "в крестиках-ноликах"
             else:
                 user_active_ttt_session.pop(user_id, None)
-    except Exception:
-        pass
+    except Exception as e:
+        shared_state.runtime_logger.debug(f"[DiceDuel] active TTT check skipped: {e}")
 
     return None
 
@@ -429,14 +429,24 @@ def get_dice_roll_keyboard(
     ])
 
 
-def get_dice_finished_keyboard(game_id: str, bet: int) -> InlineKeyboardMarkup:
+def get_dice_finished_keyboard(game_id: str, bet: int, balance: Optional[int] = None) -> InlineKeyboardMarkup:
     """Keyboard displayed when a game finishes."""
-    return InlineKeyboardMarkup(inline_keyboard=[
+    buttons = [
         [
             InlineKeyboardButton(text=f"🔄 Реванш ({bet:,} ₪)", callback_data=f"dice_rematch:{game_id}"),
             InlineKeyboardButton(text="🎰 Меню Казино", callback_data="cas:hub")
+        ],
+        [
+            InlineKeyboardButton(text="🎲 Новая ставка", callback_data="cas:menu:dice"),
+            InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main")
         ]
-    ])
+    ]
+    if balance is not None and balance < MIN_DICE_BET:
+        buttons.append([
+            InlineKeyboardButton(text="💼 Пойти на работу (/work)", callback_data="work_hub"),
+            InlineKeyboardButton(text="🎁 Ежедневный бонус (/daily)", callback_data="bonus_daily")
+        ])
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
 def format_dice_bet_amount(amount: int) -> str:
@@ -494,11 +504,21 @@ def get_dice_lobby_keyboard(balance: int = 1000, current_bet: int = 100, target_
         ],
         preset_row,
         ctrl_row,
+    ]
+    if balance < MIN_DICE_BET:
+        buttons.append([
+            InlineKeyboardButton(text="💼 Пойти на работу (/work)", callback_data="work_hub"),
+            InlineKeyboardButton(text="🎁 Ежедневный бонус (/daily)", callback_data="bonus_daily"),
+        ])
+    buttons.extend([
         [
             InlineKeyboardButton(text="⚔️ Меню Дуэлей (/duel)", callback_data="cas:menu:duel"),
             InlineKeyboardButton(text="🔙 Меню Казино", callback_data="cas:hub")
+        ],
+        [
+            InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main")
         ]
-    ]
+    ])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
@@ -1242,7 +1262,8 @@ async def _finish_dice_game(
                     f"👑 <b>ПОБЕДА В ДАЙС-ДУЭЛИ #{game_id}!</b>\n\n"
                     f"👤 Соперник: <b>Анон [{loser_anon}]</b>\n"
                     f"💰 Твой чистый выигрыш: <b>+{win_payout:,} ₪</b> зачислен на баланс!\n"
-                    f"{rake_label}"
+                    f"{rake_label}\n\n"
+                    f"<i>Зачётная катка? Кинуть сопернику на чай реплаем на его пост: <code>/pay &lt;сумма&gt;</code></i>"
                 )
                 spawn_task(send_pvp_direct_notification(bot, winner_id, win_notify_text), name="pvp_notify_dice_win")
             if loser_id:
@@ -1283,7 +1304,7 @@ async def _finish_dice_game(
 
         if bot:
             dice_mult = round(win_payout / max(1, bet), 2)
-            if win_payout >= 100000 and dice_mult >= 5.0:
+            if win_payout >= 100000:
                 spawn_task(broadcast_dice_announcement(bot, board_id, announcement), name="dice_bcast_win")
             if win_payout >= 300000 and winner_id:
                 try:
@@ -1664,6 +1685,7 @@ async def dice_watchdog_step(bot=None):
     now = time.time()
     expired_games = []
     expired_pending = []
+    refunded_pending = set()
     muted_pending = []
     live_tick_games = []
     pending_snapshots = []
@@ -1738,6 +1760,7 @@ async def dice_watchdog_step(bot=None):
                         user_active_dice_game.pop(tgt_id, None)
                     expired_pending.append(gid)
             if should_refund:
+                refunded_pending.add(gid)
                 try:
                     db_inst = await get_pool()
                     async with db_lock:
@@ -1790,18 +1813,20 @@ async def dice_watchdog_step(bot=None):
                 bcast_list = [(game["chat_id"], game["msg_id"])]
 
         if bot and p1:
+            ref_clause = "ставка возвращена на баланс" if gid in refunded_pending else "ставка не списывалась"
             exp_dm_text = (
                 f"⏳ <b>ВЫЗОВ НА PvP ДАЙС-ДУЭЛЬ ИСТЕК</b>\n\n"
                 f"Ни один анон не принял твой вызов на дуэль в кости (<b>{bet:,} ₪</b>) за 10 минут.\n"
-                f"Вызов аннулирован, ставка не списывалась."
+                f"Вызов аннулирован, {ref_clause}."
             )
             spawn_task(send_pvp_direct_notification(bot, p1, exp_dm_text), name="pvp_notify_dice_expired")
 
         if bot and bcast_list:
+            ref_clause_pub = "ставка возвращена" if gid in refunded_pending else "ставка не списана"
             exp_text = (
                 "⏳ <b>ВЫЗОВ НА PvP ДАЙС-ДУЭЛЬ ИСТЕК!</b>\n\n"
                 "Ни один анон не принял вызов на кости за 10 минут.\n"
-                "Вызов аннулирован, ставка не списана."
+                f"Вызов аннулирован, {ref_clause_pub}."
             )
             for chat_id, msg_id in bcast_list:
                 await safe_edit_dice_message(bot, chat_id, msg_id, exp_text, reply_markup=None)
@@ -1990,7 +2015,16 @@ def register_dice_duel_handlers(dp: Any):
         )
 
         if not ok:
-            await message.answer(err_or_msg, parse_mode="HTML")
+            err_kb = None
+            if "Недостаточно шекелей" in err_or_msg:
+                from casino_engine import get_casino_insufficient_funds_keyboard
+                err_kb = get_casino_insufficient_funds_keyboard(int(user_bal))
+            else:
+                err_kb = InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(text="🎲 Открыть лобби", callback_data="cas:menu:dice"),
+                    InlineKeyboardButton(text="🔙 Меню Казино", callback_data="cas:hub"),
+                ]])
+            await message.answer(err_or_msg, reply_markup=err_kb, parse_mode="HTML")
             return
 
         async with dice_engine_lock:
@@ -2091,7 +2125,15 @@ def register_dice_duel_handlers(dp: Any):
             await message.answer("❌ У тебя нет активных созданных вызовов.", parse_mode="HTML")
             return
 
-        ok, msg = await cancel_dice_challenge(found_gid, user_id)
+        async with dice_engine_lock:
+            game = active_dice_games.get(found_gid)
+            bcast_list = list(game.get("broadcast_msgs", [])) if game else []
+
+        ok, msg = await cancel_dice_challenge(found_gid, user_id, bot=message.bot)
+        if ok and bcast_list and message.bot:
+            cancel_text = "🗑 <b>Вызов на кости отменен.</b>"
+            for chat_id, msg_id in bcast_list:
+                await safe_edit_dice_message(message.bot, chat_id, msg_id, cancel_text, reply_markup=None)
         await message.answer(msg, parse_mode="HTML")
 
     # -------------------------------------------------------------------------
@@ -2107,6 +2149,17 @@ def register_dice_duel_handlers(dp: Any):
             shared_state.runtime_logger.warning(
                 f"[DiceDuel] accept FAILED gid={game_id} uid={user_id}: {msg_text}"
             )
+            async with dice_engine_lock:
+                g_now = active_dice_games.get(game_id)
+                g_state = g_now.get("state") if g_now else None
+                is_dead = (g_now is None) or g_now.get("finished") or (g_state != "pending")
+            if is_dead:
+                dead_text = (
+                    "🎲 <b>ВЫЗОВ УЖЕ ПРИНЯТ!</b> Дуэль идёт на новой карточке."
+                    if g_state in ("playing", "rolling", "resolving")
+                    else msg_text
+                )
+                await safe_edit_callback_message(callback, dead_text, reply_markup=None)
             await safe_callback_answer(callback, _strip_html(msg_text), show_alert=True)
             return
 
@@ -2225,13 +2278,10 @@ def register_dice_duel_handlers(dp: Any):
             for f_text in anim_frames:
                 try:
                     frame_body = format_dice_game_message(game) + f"\n\n{f_text}"
-                    if getattr(msg_obj, "photo", None):
-                        await msg_obj.edit_caption(caption=frame_body, parse_mode="HTML")
-                    else:
-                        await msg_obj.edit_text(frame_body, parse_mode="HTML")
+                    await safe_edit_dice_message(callback.bot, msg_obj.chat.id, msg_obj.message_id, frame_body, reply_markup=None)
                     await asyncio.sleep(0.4)
-                except Exception:
-                    pass
+                except Exception as anim_err:
+                    shared_state.runtime_logger.debug(f"[DiceDuel] anim frame skipped: {anim_err}")
 
         try:
             ok, msg_text, updated_game = await execute_player_roll(game_id, user_id, callback.bot)
@@ -2264,6 +2314,12 @@ def register_dice_duel_handlers(dp: Any):
             game = active_dice_games.get(game_id)
             if not game or game.get("finished"):
                 await safe_callback_answer(callback, "❌ Игра уже завершена.", show_alert=True)
+                return
+            if game.get("state") == "resolving":
+                await safe_callback_answer(callback, "⏳ Раунд уже завершается...", show_alert=False)
+                return
+            if game.get("state") not in ("playing", "rolling"):
+                await safe_callback_answer(callback, "❌ Сейчас нельзя сдаться.", show_alert=True)
                 return
             if user_id not in (game["player_1"], game["player_2"]):
                 await safe_callback_answer(callback, "❌ Ты не игрок этой партии.", show_alert=True)
@@ -2393,10 +2449,10 @@ def register_dice_duel_handlers(dp: Any):
                     async with dice_engine_lock:
                         if new_game_id in active_dice_games:
                             active_dice_games[new_game_id].setdefault("broadcast_msgs", []).append((other_player, bcast_sent.message_id))
-                except Exception:
-                    pass
-        except Exception:
-            pass
+                except Exception as dm_err:
+                    shared_state.runtime_logger.debug(f"[DiceDuel] rematch DM send failed: {dm_err}")
+        except Exception as rem_err:
+            shared_state.runtime_logger.debug(f"[DiceDuel] rematch card send failed: {rem_err}")
 
     @dp.callback_query(F.data.startswith("dice_lobby_bet:"))
     async def cb_dice_lobby_bet(callback: CallbackQuery):
@@ -2420,21 +2476,15 @@ def register_dice_duel_handlers(dp: Any):
         target_str = f"🎯 <b>Цель:</b> Анон <code>[{get_anon_id(target_id)}]</code>\n" if target_id else ""
         msg_obj = callback.message if isinstance(callback.message, Message) else None
         if msg_obj:
-            try:
-                body = (
-                    f"🎲 <b>PvP КОСТИ / ДАЙС-ДУЭЛЬ НА ШЕКЕЛИ</b>\n\n"
-                    f"💳 <b>Твой баланс:</b> <code>{int(user_bal):,} ₪</code>\n"
-                    f"💰 <b>Ставка:</b> <code>{bet:,} ₪</code>\n"
-                    f"{target_str}\n"
-                    f"💡 <i>Дубли побеждают при ничьей, 6+6 = 0% комиссии!</i>\n"
-                    f"Выбери ставку и режим броска:"
-                )
-                if getattr(msg_obj, "photo", None):
-                    await msg_obj.edit_caption(caption=body, reply_markup=lobby_kb, parse_mode="HTML")
-                else:
-                    await msg_obj.edit_text(body, reply_markup=lobby_kb, parse_mode="HTML")
-            except Exception:
-                pass
+            body = (
+                f"🎲 <b>PvP КОСТИ / ДАЙС-ДУЭЛЬ НА ШЕКЕЛИ</b>\n\n"
+                f"💳 <b>Твой баланс:</b> <code>{int(user_bal):,} ₪</code>\n"
+                f"💰 <b>Ставка:</b> <code>{bet:,} ₪</code>\n"
+                f"{target_str}\n"
+                f"💡 <i>Дубли побеждают при ничьей, 6+6 = 0% комиссии!</i>\n"
+                f"Выбери ставку и режим броска:"
+            )
+            await safe_edit_callback_message(callback, body, reply_markup=lobby_kb)
         await safe_callback_answer(callback)
 
     @dp.callback_query(F.data.startswith("dice_create_fast:"))
@@ -2508,8 +2558,8 @@ def register_dice_duel_handlers(dp: Any):
                         parse_mode="HTML",
                         on_sent=_on_sent,
                     )
-                except Exception:
-                    pass
+                except Exception as bcast_err:
+                    shared_state.runtime_logger.debug(f"[DiceDuel] fast broadcast failed: {bcast_err}")
             spawn_task(_do_broadcast(), name=f"dice_bcast_fast_{game_id}")
             if target_id is None:
                 _spawn_dice_open_push(
@@ -2521,8 +2571,8 @@ def register_dice_duel_handlers(dp: Any):
                     num_dice=num_dice,
                     reply_markup=kb,
                 )
-        except Exception:
-            pass
+        except Exception as card_err:
+            shared_state.runtime_logger.debug(f"[DiceDuel] fast challenge card send failed: {card_err}")
 
     dp.callback_query(F.data == "menu_duel")(cb_menu_duel_alias)
 
@@ -2536,18 +2586,19 @@ async def cb_menu_duel_alias(callback: CallbackQuery):
     async with db_lock:
         bal = await get_user_global_balance(db, user_id)
     kb_lobby = get_dice_lobby_keyboard(balance=int(bal), current_bet=100)
-    try:
-        await callback.message.edit_text(
-            f"🎲 <b>PvP КОСТИ / ДАЙС-ДУЭЛЬ НА ШЕКЕЛИ</b>\n\n"
-            f"💳 <b>Твой баланс:</b> <code>{int(bal):,} ₪</code>\n"
-            f"💰 <b>Ставка:</b> <code>100 ₪</code>\n\n"
-            f"💡 <i>Дубли побеждают при ничьей, 6+6 = 0% комиссии!</i>\n"
-            f"Выбери ставку и режим броска:",
-            reply_markup=kb_lobby,
-            parse_mode="HTML"
-        )
-    except Exception:
-        pass
+    body = (
+        f"🎲 <b>PvP КОСТИ / ДАЙС-ДУЭЛЬ НА ШЕКЕЛИ</b>\n\n"
+        f"💳 <b>Твой баланс:</b> <code>{int(bal):,} ₪</code>\n"
+        f"💰 <b>Ставка:</b> <code>100 ₪</code>\n\n"
+        f"💡 <i>Дубли побеждают при ничьей, 6+6 = 0% комиссии!</i>\n"
+        f"Выбери ставку и режим броска:"
+    )
+    edited = await safe_edit_callback_message(callback, body, reply_markup=kb_lobby)
+    if not edited and getattr(callback, "message", None):
+        try:
+            await callback.message.answer(body, reply_markup=kb_lobby, parse_mode="HTML")
+        except Exception as e:
+            shared_state.runtime_logger.debug(f"[DiceDuel] menu_duel fallback failed: {e}")
 
 
 # Auto-register handlers into module-level router

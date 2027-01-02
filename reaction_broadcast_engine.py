@@ -7,7 +7,7 @@ to users (Direct Messages / PM) urging them to actively react to posts in the fe
 Explains the economic and social mechanics:
 - Likes / Fire / Base: +150..850 ₪ (weighted crits) shekels to author balance (max 3 paid likes/day per pair), 3-4+ likes elevates to "Best" channel.
 - Dislikes / Poop / Vomit: -75..-320 ₪ penalty deducted from author balance, drowned in sewage.
-- Direct tips (/pay): reply /pay <amount> to reward an author directly (5% fee burned to Abu Fund, counted in daily news digest & Sunday weekly chronicle).
+- Direct tips (/pay): reply /pay <amount> to reward an author directly (dynamic 2–7% fee window with veteran discount, 0% on tax holidays, counted in daily news digest & Sunday weekly chronicle).
 - Clown: marks clown posters, tears off masks.
 """
 
@@ -339,7 +339,7 @@ REACTION_MOTIVATION_TEXTS: List[str] = [
         "• Жми <b>👍 / 🔥</b> — казна докинет автору <b>+150–850 ₪</b> бесплатно.\n"
         "• Ответь реплаем <code>/pay 500</code> (или любую сумму) — <b>отсыпь шекелей прямо со своего кошелька!</b>\n\n"
         "Все донаты <code>/pay</code> считаются в <b>суточном дайджесте новостей</b> и <b>воскресной хронике</b>: "
-        "там видно, кто щедрейший меценат и кто больше всех собрал на чай! <i>(5% налог уходит в Фонд Абу.)</i>"
+        "там видно, кто щедрейший меценат и кто больше всех собрал на чай! <i>(Комиссия плавает 2–7%, ветеранам скидка до −3%, в каникулы 0%.)</i>"
     ),
     (
         "💸 <b>СТАЛ БОГАЧЕ? НЕ ЧАХНИ НАД ШЕКЕЛЯМИ — ПРОСПОНСИРУЙ ТРЕД!</b>\n\n"
@@ -354,7 +354,7 @@ REACTION_MOTIVATION_TEXTS: List[str] = [
         "Не жмись: влепи <b>🔥</b> и докинь от души реплаем <code>/pay 250</code> или <code>/pay 1000</code>!\n"
         "• И ты в топе щедрейших донатеров в новостном дайджесте.\n"
         "• И автор не сдохнет от голода и принесёт ещё базы.\n\n"
-        "<i>5% комиссия капает в Фонд Абу. Переводы между анонами — в зачёт и в суточную сводку, и в воскресные графики!</i>"
+        "<i>Комиссия плавает (2–7% по 6ч окнам, ветеранам дешевле до −3%, в каникулы 0%). Переводы — в зачёт и в суточную сводку, и в воскресные графики!</i>"
     ),
     (
         "🎭 <b>РЕАКЦИИ + /pay = ТОПЛИВО ДЛЯ ЖИВОГО /b/!</b>\n\n"

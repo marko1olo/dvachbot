@@ -86,6 +86,8 @@ BOUNTY_ABU_SHARE = 0.40
 
 # In-memory scout cooldown registry: (thief_id, target_id) -> timestamp
 scout_cooldowns: Dict[Tuple[int, int], float] = {}
+# Concurrency guard preventing double-charge on simultaneous /scout taps
+_SCOUT_IN_FLIGHT: Set[Tuple[int, int]] = set()
 
 WANTED_BROADCAST_MIN_STARS = 2
 WANTED_BROADCAST_MIN_BOUNTY = 10_000.0
@@ -1087,6 +1089,109 @@ async def _is_criminal_caller_blocked(
     return False
 
 
+async def _is_criminal_cb_blocked(
+    db: Any,
+    callback_query: types.CallbackQuery,
+    user_id: int,
+    board_id: str,
+    *,
+    allow_arrest_escape: bool = False,
+) -> bool:
+    """Checks shadow-mute (silent), non-arrest mute, and self-isolation for Darknet callbacks."""
+    from common.bot_helpers import check_user_is_muted, safe_callback_answer
+    from common.database import is_shadow_muted as _is_sm
+
+    if await _is_sm(user_id, board_id, db=db):
+        await safe_callback_answer(callback_query)
+        return True
+
+    is_muted = await check_user_is_muted(db, user_id, board_id)
+    if is_muted and allow_arrest_escape:
+        now_ts = time.time()
+        has_non_arrest_mute = await _has_other_active_public_mute(db, user_id, board_id, now_ts)
+        if not has_non_arrest_mute:
+            try:
+                caller_items = await load_user_active_items(db, user_id, board_id)
+                if _has_active_unbribable_mute(caller_items, now_ts):
+                    has_non_arrest_mute = True
+            except Exception:
+                pass
+        if not has_non_arrest_mute:
+            is_muted = False
+
+    if is_muted:
+        await safe_callback_answer(
+            callback_query,
+            "🔇 Не выйдет — ты в муте! Дождись окончания срока.",
+            show_alert=True,
+        )
+        return True
+
+    if user_id in await _get_isolated_user_ids_safe(db, [user_id], board_id=board_id):
+        await safe_callback_answer(
+            callback_query,
+            "🧘 В режиме самоизоляции операции Даркнета заблокированы (/isolation).",
+            show_alert=True,
+        )
+        return True
+
+    return False
+
+
+def _truncate_board_html(text: str, limit: int = 1490) -> str:
+    """Truncates HTML board text strictly at a newline boundary to prevent broken tags."""
+    if len(text) <= limit:
+        return text
+    cutoff = limit - 6
+    nl = text.rfind("\n", 0, cutoff)
+    if nl > 200:
+        return text[:nl] + "\n..."
+    return text[:cutoff] + "\n..."
+
+
+def build_criminal_crosslink_keyboard(
+    *,
+    include_launder: bool = False,
+    include_darknet: bool = True,
+    include_loan: bool = False,
+    include_work: bool = True,
+    include_bank: bool = False,
+    include_heist: bool = False,
+) -> InlineKeyboardMarkup:
+    """Builds compact inline cross-loop navigation keyboard using verified routes."""
+    rows: List[List[InlineKeyboardButton]] = []
+    primary: List[InlineKeyboardButton] = []
+    if include_darknet:
+        primary.append(InlineKeyboardButton(text="🕶️ Даркнет", callback_data="darknet_hub"))
+    if include_launder:
+        primary.append(InlineKeyboardButton(text="🧺 Отмыть", callback_data="launder_hub"))
+    if include_heist:
+        primary.append(InlineKeyboardButton(text="🚨 Налёт", callback_data="heist_hub"))
+    if primary:
+        rows.append(primary[:3])
+
+    secondary: List[InlineKeyboardButton] = []
+    if include_work:
+        secondary.append(InlineKeyboardButton(text="💼 /work", callback_data="work_main_hub"))
+    if include_loan:
+        secondary.append(InlineKeyboardButton(text="💸 Займ", callback_data="loan_hub"))
+    if include_bank:
+        secondary.append(InlineKeyboardButton(text="🏦 /bank", callback_data="bank_main_hub"))
+    if secondary:
+        rows.append(secondary[:3])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _extract_target_arg(message: types.Message) -> str:
+    raw_text = None
+    try:
+        raw_text = getattr(message, "text", None) or getattr(message, "caption", None)
+    except Exception:
+        return ""
+    parts = (raw_text or "").strip().split()
+    return parts[1].strip() if len(parts) >= 2 else ""
+
+
 async def check_and_release_sentence_served(
     db: Any,
     user_id: int,
@@ -1492,54 +1597,52 @@ async def safe_resolve_target(message: types.Message, db: Any = None) -> Optiona
         except Exception:
             pass
 
-        chat_id = message.reply_to_message.chat.id
-        msg_id = message.reply_to_message.message_id
+        reply_msg = message.reply_to_message
+        reply_chat = getattr(reply_msg, "chat", None)
+        chat_id = getattr(reply_chat, "id", None)
+        msg_id = getattr(reply_msg, "message_id", None)
 
-        # Shared state message to post fallback
-        try:
-            import shared_state
-            async with shared_state.storage_lock:
-                p_num = shared_state.message_to_post.get((chat_id, msg_id))
-                if p_num and p_num in shared_state.messages_storage:
-                    author_id = shared_state.messages_storage[p_num].get("author_id")
-                    if author_id:
-                        return int(author_id)
-        except Exception:
-            pass
-
-        # Database post copy lookup fallback
-        try:
-            from common.database import get_post_info_by_copy
-            info = await get_post_info_by_copy(chat_id, msg_id)
-            if info and len(info) > 1 and info[1]:
-                return int(info[1])
-        except Exception:
-            pass
-
-        if message.reply_to_message.from_user:
-            return int(message.reply_to_message.from_user.id)
-
-    # 2. Argument-based resolution (e.g. /pickpocket [Локада6], /scout 12345678, /arrest [Анон4])
-    raw_text = None
-    try:
-        raw_text = getattr(message, "text", None) or getattr(message, "caption", None)
-    except Exception:
-        pass
-    text = raw_text or ""
-    parts = text.strip().split()
-    if len(parts) >= 2:
-        candidate = parts[1].strip()
-        if candidate:
+        if chat_id is not None and msg_id is not None:
+            # Shared state message to post fallback
             try:
-                if db is None:
-                    from common.db_pool import get_pool
-                    db = await get_pool()
-                from common.bot_helpers import resolve_target_user_id
-                resolved = await resolve_target_user_id(db, candidate)
-                if resolved and resolved > 0:
-                    return int(resolved)
+                import shared_state
+                async with shared_state.storage_lock:
+                    p_num = shared_state.message_to_post.get((chat_id, msg_id))
+                    if p_num and p_num in shared_state.messages_storage:
+                        author_id = shared_state.messages_storage[p_num].get("author_id")
+                        if author_id:
+                            return int(author_id)
             except Exception:
                 pass
+
+            # Database post copy lookup fallback
+            try:
+                from common.database import get_post_info_by_copy
+                info = await get_post_info_by_copy(chat_id, msg_id)
+                if info and len(info) > 1 and info[1]:
+                    return int(info[1])
+            except Exception:
+                pass
+
+        reply_from = getattr(reply_msg, "from_user", None)
+        if reply_from and not getattr(reply_from, "is_bot", False):
+            uid = getattr(reply_from, "id", None)
+            if uid and int(uid) > 0:
+                return int(uid)
+
+    # 2. Argument-based resolution (e.g. /pickpocket [Локада6], /scout 12345678, /arrest [Анон4])
+    candidate = _extract_target_arg(message)
+    if candidate:
+        try:
+            if db is None:
+                from common.db_pool import get_pool
+                db = await get_pool()
+            from common.bot_helpers import resolve_target_user_id
+            resolved = await resolve_target_user_id(db, candidate)
+            if resolved and resolved > 0:
+                return int(resolved)
+        except Exception:
+            pass
 
     return None
 
@@ -1564,100 +1667,152 @@ async def execute_scout(
     - 25% fail: target spots thief with salty 2ch alert, gives 15m cooldown.
     """
     now = time.time()
-    iso_ids = await _get_isolated_user_ids_safe(db, [thief_id, target_id], board_id=board_id)
-    thief_tag = "Анон" if thief_id in iso_ids else format_anon_id(thief_id)
-    target_tag = "Анон" if target_id in iso_ids else format_anon_id(target_id)
-    target_label = "Анона" if target_id in iso_ids else f"анона [<code>{target_tag}</code>]"
-
-    if target_id in iso_ids:
+    if thief_id == target_id:
         return (
             False,
-            "🧘 <b>ЦЕЛЬ В САМОИЗОЛЯЦИИ!</b>\nАнон недоступен для шмона — деньги сохранены.",
-            {"isolated": True},
+            "🤡 <b>ТЫ ЕБАНУЛСЯ?</b> Нельзя шмонать собственные карманы — деньги сохранены. Ответь реплаем на чужой пост или укажи [Анон-ID].",
+            {"self_target": True},
         )
 
-    # Cooldown check
-    cd_until = scout_cooldowns.get((thief_id, target_id), 0.0)
-    if cd_until > now:
-        rem_min = int(cd_until - now) // 60 + 1
+    flight_key = (thief_id, target_id)
+    if flight_key in _SCOUT_IN_FLIGHT:
+        return (
+            False,
+            "⏳ <b>ШМОН УЖЕ В ПРОЦЕССЕ!</b> Подожди секунду, повторное списание заблокировано.",
+            {"in_flight": True},
+        )
+    _SCOUT_IN_FLIGHT.add(flight_key)
+    try:
+        iso_ids = await _get_isolated_user_ids_safe(db, [thief_id, target_id], board_id=board_id)
+        thief_tag = "Анон" if thief_id in iso_ids else format_anon_id(thief_id)
+        target_tag = "Анон" if target_id in iso_ids else format_anon_id(target_id)
+        target_label = "Анона" if target_id in iso_ids else f"анона [<code>{target_tag}</code>]"
+
+        if target_id in iso_ids:
+            return (
+                False,
+                "🧘 <b>ЦЕЛЬ В САМОИЗОЛЯЦИИ!</b>\n"
+                "У этого анона включён режим /isolation — шмон, карманная кража и хлороформ на него не работают.\n"
+                "💸 Деньги сохранены (0 ₪ списано). Попробуй другого участника треда или загляни в <code>/wanted</code>!",
+                {"isolated": True},
+            )
+
+        # Cooldown check
+        cd_until = scout_cooldowns.get((thief_id, target_id), 0.0)
+        if cd_until > now:
+            rem_min = int(cd_until - now) // 60 + 1
+            msg = (
+                f"⛔ <b>ТЫ НА СТРЕМЕ!</b>\n"
+                f"Анон [<code>{target_tag}</code>] тебя уже спалил на шмоне и держит руку на кармане!\n"
+                f"Подожди еще <b>{rem_min} мин.</b>, прежде чем снова совать к нему клешни!"
+            )
+            return False, msg, {"cooldown": True, "cooldown_left": cd_until - now}
+
+        # Balance check and deduction (dynamic scout cost, atomic transaction to prevent double-charge)
+        from common.database import deduct_user_global_balance, get_user_global_balance, record_user_transaction
+        from common.db_pool import db_transaction
+
+        async with db_transaction(db):
+            thief_balance = await get_user_global_balance(db, thief_id)
+            scout_cost = calculate_scout_cost(thief_balance)
+            if thief_balance < scout_cost:
+                msg = (
+                    f"❌ <b>НИЩИЙ РАЗВЕДЧИК!</b>\n"
+                    f"На проведение шмона и подкуп информаторов нужно <b>{scout_cost:,.0f} ₪</b>.\n"
+                    f"У тебя на руках всего <code>{thief_balance:,.2f} ₪</code>. Заработай на заводе (<code>/work</code>) или возьми займ (<code>/loan</code>)!"
+                )
+                return False, msg, {"insufficient_funds": True, "required_cost": scout_cost}
+
+            # Verify target exists in Users before burning scout_cost
+            target_exists = True
+            try:
+                async with db.execute("SELECT 1 FROM Users WHERE user_id = ? LIMIT 1", (target_id,)) as tc:
+                    target_exists = bool(await tc.fetchone())
+            except Exception:
+                target_exists = True
+            if not target_exists:
+                return (
+                    False,
+                    "👻 <b>ЦЕЛЬ НЕ НАЙДЕНА!</b>\nТакого анона нет в базе борды — деньги сохранены (0 ₪ списано).",
+                    {"target_not_found": True},
+                )
+
+            ok_deduct, _ = await deduct_user_global_balance(db, thief_id, board_id, scout_cost)
+            if not ok_deduct:
+                return False, "❌ Ошибка списания средств на разведку.", {}
+
+            await record_user_transaction(
+                db, thief_id, -scout_cost, "scout_cost", f"Оплата шмона карманов {target_label}"
+            )
+
+        # Target state inspection
+        target_items = await load_user_active_items(db, target_id, board_id)
+        target_profile = get_criminal_profile(target_items)
+
+        # 5G-Jammer stealth defense (existing contract: cost burns in jammed noise)
+        if target_profile["is_jammed"]:
+            msg = (
+                f"📡 <b>СИГНАЛ ЗАГЛУШЕН!</b>\n"
+                f"У цели [<code>{target_tag}</code>] активирована подпольная <b>5G-глушилка</b>!\n"
+                f"Все частоты забиты помехами и белым шумом. Шмон сорван, {scout_cost:,.0f} ₪ сгорели в эфире!"
+            )
+            return False, msg, {"jammed": True, "scout_cost": scout_cost}
+
+        # Roll success (75% / 25%)
+        if roll is None:
+            roll = random.random()
+
+        if roll >= 0.75:  # 25% FAIL
+            scout_cooldowns[(thief_id, target_id)] = now + SCOUT_COOLDOWN_SEC
+            spotted_phrase = random.choice(SCOUT_FAIL_SPOTTED_PHRASES)
+            thief_lbl = "Анона" if thief_id in iso_ids else f"анона [<code>{thief_tag}</code>]"
+            msg = (
+                f"👀 <b>ПАЛЕВО НА ШМОНЕ!</b>\n"
+                f"Анон [<code>{target_tag}</code>] вовремя обернулся и заметил вороватые клешни {thief_lbl}:\n"
+                f"<i>«{spotted_phrase}»</i>\n"
+                f"🚨 Ты спалился! Повторный шмон этой цели заблокирован на <b>15 минут</b>!"
+            )
+            return False, msg, {"spotted": True, "cooldown_until": now + SCOUT_COOLDOWN_SEC, "scout_cost": scout_cost}
+
+        # 75% SUCCESS: disclose dossier
+        target_balance = await get_user_global_balance(db, target_id)
+        wealth_bracket = get_target_wealth_bracket(target_balance)
+        armor_desc = detect_target_armor(target_items)
+        traps = detect_target_traps(target_items, now=now)
+        traps_desc = "\n".join(f"  • {t}" for t in traps) if traps else "  • Ловушек не обнаружено (карманы нараспашку)"
+        scout_comment = random.choice(SCOUT_SUCCESS_COMMENTARY)
+
+        intel_lines: List[str] = []
+        if target_profile["wanted_stars"] > 0:
+            intel_lines.append(
+                f"⭐ <b>В розыске:</b> {target_profile['wanted_stars']}★ "
+                f"(баунти <code>{target_profile['bounty_pool']:,.0f} ₪</code> — можно <code>/arrest</code>!)"
+            )
+        if target_profile["dirty_balance"] >= 1.0:
+            intel_lines.append(
+                f"🧤 <b>Есть грязный кэш:</b> <code>{target_profile['dirty_balance']:,.0f} ₪</code> (при аресте 50% конфискуют)"
+            )
+        intel_block = ("\n" + "\n".join(intel_lines) + "\n") if intel_lines else ""
+
         msg = (
-            f"⛔ <b>ТЫ НА СТРЕМЕ!</b>\n"
-            f"Анон [<code>{target_tag}</code>] тебя уже спалил на шмоне и держит руку на кармане!\n"
-            f"Подожди еще <b>{rem_min} мин.</b>, прежде чем снова совать к нему клешни!"
+            f"🔍 <b>ДОСЬЕ ШМОНА: Анон [<code>{target_tag}</code>]</b>\n"
+            f"🧐 <i>«{scout_comment}»</i>\n\n"
+            f"💰 <b>Категория капитала:</b> {wealth_bracket}\n"
+            f"🛡️ <b>Экипированная броня:</b> {armor_desc}\n"
+            f"{intel_block}"
+            f"⚠️ <b>Обнаруженные ловушки:</b>\n"
+            f"{traps_desc}\n\n"
+            f"🗝️ <i>Дальше: <code>/pickpocket</code> (отмычка), <code>/chloroform</code> (отключить перцовку) или <code>/darknet</code>.</i>"
         )
-        return False, msg, {"cooldown": True, "cooldown_left": cd_until - now}
-
-    # Balance check and deduction (dynamic scout cost)
-    from common.database import deduct_user_global_balance, get_user_global_balance, record_user_transaction
-    thief_balance = await get_user_global_balance(db, thief_id)
-    scout_cost = calculate_scout_cost(thief_balance)
-    if thief_balance < scout_cost:
-        msg = (
-            f"❌ <b>НИЩИЙ РАЗВЕДЧИК!</b>\n"
-            f"На проведение шмона и подкуп информаторов нужно <b>{scout_cost:,.0f} ₪</b>.\n"
-            f"У тебя на руках всего <code>{thief_balance:,.2f} ₪</code>. Пиздуй работать на завод!"
-        )
-        return False, msg, {"insufficient_funds": True, "required_cost": scout_cost}
-
-    ok_deduct, _ = await deduct_user_global_balance(db, thief_id, board_id, scout_cost)
-    if not ok_deduct:
-        return False, "❌ Ошибка списания средств на разведку.", {}
-
-    await record_user_transaction(
-        db, thief_id, -scout_cost, "scout_cost", f"Оплата шмона карманов {target_label}"
-    )
-
-    # Target state inspection
-    target_items = await load_user_active_items(db, target_id, board_id)
-    target_profile = get_criminal_profile(target_items)
-
-    # 5G-Jammer stealth defense
-    if target_profile["is_jammed"]:
-        msg = (
-            f"📡 <b>СИГНАЛ ЗАГЛУШЕН!</b>\n"
-            f"У цели [<code>{target_tag}</code>] активирована подпольная <b>5G-глушилка</b>!\n"
-            f"Все частоты забиты помехами и белым шумом. Шмон сорван, {scout_cost:,.0f} ₪ сгорели в эфире!"
-        )
-        return False, msg, {"jammed": True, "scout_cost": scout_cost}
-
-    # Roll success (75% / 25%)
-    if roll is None:
-        roll = random.random()
-
-    if roll >= 0.75:  # 25% FAIL
-        scout_cooldowns[(thief_id, target_id)] = now + SCOUT_COOLDOWN_SEC
-        spotted_phrase = random.choice(SCOUT_FAIL_SPOTTED_PHRASES)
-        thief_lbl = "Анона" if thief_id in iso_ids else f"анона [<code>{thief_tag}</code>]"
-        msg = (
-            f"👀 <b>ПАЛЕВО НА ШМОНЕ!</b>\n"
-            f"Анон [<code>{target_tag}</code>] вовремя обернулся и заметил вороватые клешни {thief_lbl}:\n"
-            f"<i>«{spotted_phrase}»</i>\n"
-            f"🚨 Ты спалился! Повторный шмон этой цели заблокирован на <b>15 минут</b>!"
-        )
-        return False, msg, {"spotted": True, "cooldown_until": now + SCOUT_COOLDOWN_SEC}
-
-    # 75% SUCCESS: disclose dossier
-    target_balance = await get_user_global_balance(db, target_id)
-    wealth_bracket = get_target_wealth_bracket(target_balance)
-    armor_desc = detect_target_armor(target_items)
-    traps = detect_target_traps(target_items, now=now)
-    traps_desc = "\n".join(f"  • {t}" for t in traps) if traps else "  • Ловушек не обнаружено (карманы нараспашку)"
-    scout_comment = random.choice(SCOUT_SUCCESS_COMMENTARY)
-
-    msg = (
-        f"🔍 <b>ДОСЬЕ ШМОНА: Анон [<code>{target_tag}</code>]</b>\n"
-        f"🧐 <i>«{scout_comment}»</i>\n\n"
-        f"💰 <b>Категория капитала:</b> {wealth_bracket}\n"
-        f"🛡️ <b>Экипированная броня:</b> {armor_desc}\n"
-        f"⚠️ <b>Обнаруженные ловушки:</b>\n"
-        f"{traps_desc}\n\n"
-        f"🗝️ <i>Совет щипача: проверь наличие отмычки перед срезом кошелька (/pickpocket)!</i>"
-    )
-    return True, msg, {
-        "wealth_bracket": wealth_bracket,
-        "armor": armor_desc,
-        "traps": traps,
-    }
+        return True, msg, {
+            "wealth_bracket": wealth_bracket,
+            "armor": armor_desc,
+            "traps": traps,
+            "scout_cost": scout_cost,
+            "wanted_stars": target_profile["wanted_stars"],
+        }
+    finally:
+        _SCOUT_IN_FLIGHT.discard(flight_key)
 
 
 # -----------------------------------------------------------------------------
@@ -1707,10 +1862,12 @@ async def execute_pickpocket(
 
         # 1. Lockpick requirement
         if thief_profile["lockpick"] < 1:
+            thief_bal_for_price = await get_user_global_balance(db, thief_id)
+            lockpick_price = get_darknet_item_price("lockpick", thief_bal_for_price)
             msg = (
                 f"🗝️ <b>НЕТ ОТМЫЧКИ!</b>\n"
                 f"Чтобы ювелирно подрезать кошелёк в толпе, нужна воровская отмычка.\n"
-                f"Загляни на подпольный Даркнет: <code>/darknet</code> (цена: 400 ₪)."
+                f"Загляни на подпольный Даркнет: <code>/darknet</code> (твоя цена: {lockpick_price:,} ₪)."
             )
             return False, msg, {"no_lockpick": True}
 
@@ -1882,7 +2039,7 @@ async def execute_pickpocket(
                     f"💰 Срезано грязных шекелей: <b>+{stolen:,.2f} ₪</b>\n"
                     f"⭐ Твой розыск: <b>{new_stars}★</b> (Баунти за твою голову: <code>{new_bounty:,.2f} ₪</code>)\n"
                     f"🗝️ Осталось отмычек: <b>{thief_items['lockpick']}</b>\n\n"
-                    f"⚠️ <i>Шекели помечены как грязные! Отмывай их через синдикат или бойся дружинников!</i>"
+                    f"⚠️ <i>Шекели помечены как грязные! Отмывай через <code>/launder</code> или бойся дружинников (<code>/bribe_cop</code>, <code>/wanted</code>)!</i>"
                 )
                 return True, dm_text, {
                     "silent": True,
@@ -2215,9 +2372,10 @@ async def handle_darknet_item_buy(
         return (
             False,
             f"❌ Неизвестный товар Даркнета: <code>{html.escape(str(item_id))}</code>.\n"
-            f"Доступный ассортимент: <code>lockpick</code> (отмычка), <code>fake_ksiva</code> (палёная ксива), "
-            f"<code>jammer</code> (глушилка), <code>master_key</code> (монтировка), <code>bribe_envelope</code> (взятка), "
-            f"<code>chloroform</code> (хлороформ).",
+            f"Доступный ассортимент: <code>lockpick</code>, <code>fake_ksiva</code>, "
+            f"<code>jammer</code>, <code>master_key</code>, <code>bribe_envelope</code>, "
+            f"<code>chloroform</code>, <code>fake_passport</code>, <code>lawyer</code>.\n"
+            f"Каталог с кнопками: <code>/darknet</code>.",
             {},
         )
 
@@ -2265,7 +2423,7 @@ async def handle_darknet_item_buy(
                     f"Для покупки {item_name} требуется: <b>{price:,.0f} ₪</b>.\n"
                     f"💵 Твой баланс: <code>{balance:,.2f} ₪</code>.\n"
                     f"❗ Не хватает: <b>{missing:,.2f} ₪</b>.\n\n"
-                    f"💡 Заработай недостающую сумму на заводе (<code>/work</code>) или сбрось розыск по таймеру отсидки!"
+                    f"💡 Заработай на заводе (<code>/work</code>), продай лут (<code>/market</code>), возьми займ (<code>/loan</code>) или отмой грязные (<code>/launder</code>)!"
                 )
                 raise _TransactionAbort((False, msg, {"insufficient_funds": True, "required": price, "balance": balance, "missing": missing}))
 
@@ -2296,7 +2454,6 @@ async def handle_darknet_item_buy(
                 curr_stars = int(active_items.get("wanted_stars", 0) or 0)
                 if curr_stars > 0:
                     clear_wanted_status(active_items)
-                    await sync_user_criminal_status(db, user_id, active_items, sync_removals=True)
                     extra_note = "\n🪪 <b>Личность изменена: все звёзды розыска сняты (0★)! Счета разблокированы.</b>"
             elif item_id == "lawyer":
                 active_items["lawyer"] = int(active_items.get("lawyer", 0) or 0) + 1
@@ -2309,7 +2466,6 @@ async def handle_darknet_item_buy(
                     active_items["wanted_stars"] = new_s
                     active_items["bounty_pool"] = new_bp
                     active_items["bounty"] = new_bp
-                    await sync_user_criminal_status(db, user_id, active_items, sync_removals=True)
                     extra_note = f"\n⚖️ <b>Адвокат обжаловал арест: -{drop}★ розыска! Текущий уровень: {new_s}★.</b>"
                     if curr_stars >= 5 and new_s < 5:
                         extra_note += "\n🔓 <b>Банковские счета разблокированы!</b>"
@@ -2339,10 +2495,10 @@ async def handle_darknet_item_buy(
 # Aiogram Message Handlers
 # -----------------------------------------------------------------------------
 
-@criminal_router.message(Command("scout", "шмон", "разведка", ignore_case=True, ignore_mention=True))
+@criminal_router.message(Command("scout", "скаут", "шмон", "разведка", ignore_case=True, ignore_mention=True))
 async def cmd_scout(message: types.Message, board_id: Optional[str] = None):
     """
-    Handler for /scout, /шмон, /разведка.
+    Handler for /scout, /скаут, /шмон, /разведка.
     """
     user_id = message.from_user.id if message.from_user else 0
     if not user_id:
@@ -2358,11 +2514,21 @@ async def cmd_scout(message: types.Message, board_id: Optional[str] = None):
 
     target_id = await safe_resolve_target(message, db=db)
     if not target_id:
-        await message.answer(
-            "👀 <b>КОГО ШМОНАТЬ-ТО, СЫЧ?</b>\n"
-            "Ответь <b>реплаем</b> на сообщение жертвы в треде, чтобы заглянуть в её карманы!",
-            parse_mode="HTML",
-        )
+        arg = _extract_target_arg(message)
+        if arg:
+            safe_arg = html.escape(arg[:40])
+            await message.answer(
+                f"👀 <b>КОГО ШМОНАТЬ-ТО, СЫЧ?</b>\n"
+                f"Не удалось однозначно найти анона <code>{safe_arg}</code> (или тег не уникален).\n"
+                f"Ответь <b>реплаем</b> на сообщение цели в треде или укажи точный <code>[Анон-ID]</code>!",
+                parse_mode="HTML",
+            )
+        else:
+            await message.answer(
+                "👀 <b>КОГО ШМОНАТЬ-ТО, СЫЧ?</b>\n"
+                "Ответь <b>реплаем</b> на сообщение жертвы в треде (или укажи <code>/scout [Анон-ID]</code>), чтобы заглянуть в её карманы!",
+                parse_mode="HTML",
+            )
         return
 
     if target_id == user_id:
@@ -2372,8 +2538,18 @@ async def cmd_scout(message: types.Message, board_id: Optional[str] = None):
         )
         return
 
-    _, report, _ = await execute_scout(db, user_id, target_id, board_id)
-    await message.answer(report, parse_mode="HTML")
+    ok_scout, report, meta = await execute_scout(db, user_id, target_id, board_id)
+    kb = None
+    if meta.get("insufficient_funds"):
+        kb = build_criminal_crosslink_keyboard(include_darknet=False, include_work=True, include_loan=True, include_bank=True)
+    elif ok_scout:
+        caller_items = await load_user_active_items(db, user_id, board_id)
+        has_dirty = get_criminal_profile(caller_items)["dirty_balance"] >= 1.0
+        kb = build_criminal_crosslink_keyboard(include_darknet=True, include_launder=has_dirty, include_work=True)
+    sent = await message.answer(report, reply_markup=kb, parse_mode="HTML")
+    if kb is not None and sent is not None:
+        from common.bot_helpers import track_menu_owner
+        track_menu_owner(sent, user_id)
 
 
 @criminal_router.message(Command("pickpocket", "карманник", "щипач", ignore_case=True, ignore_mention=True))
@@ -2398,9 +2574,12 @@ async def cmd_pickpocket(message: types.Message, board_id: Optional[str] = None)
 
     target_id = await safe_resolve_target(message, db=db)
     if not target_id:
+        arg = _extract_target_arg(message)
+        extra = f"\nАнон <code>{html.escape(arg[:40])}</code> не найден или тег неоднозначен." if arg else ""
         await message.answer(
-            "🧤 <b>КОГО ЩИПАТЬ-ТО, ДОЛБОЁБ?</b>\n"
-            "Ответь <b>реплаем</b> на сообщение жертвы в треде, чтобы незаметно срезать кошелёк!",
+            "🧤 <b>КОГО ЩИПАТЬ-ТО, ДОЛБОЁБ?</b>"
+            f"{extra}\n"
+            "Ответь <b>реплаем</b> на сообщение жертвы в треде (или укажи <code>/pickpocket [Анон-ID]</code>), чтобы незаметно срезать кошелёк!",
             parse_mode="HTML",
         )
         return
@@ -2505,9 +2684,12 @@ async def cmd_arrest(message: types.Message, board_id: Optional[str] = None):
 
     target_id = await safe_resolve_target(message, db=db)
     if not target_id:
+        arg = _extract_target_arg(message)
+        extra = f"\nАнон <code>{html.escape(arg[:40])}</code> не найден или тег неоднозначен." if arg else ""
         await message.answer(
-            "👮 <b>ПРИЕМ НА МЕСТЕ!</b>\n"
-            "Ответь <b>реплаем</b> на сообщение преступника, чтобы провести задержание!",
+            "👮 <b>ПРИЕМ НА МЕСТЕ!</b>"
+            f"{extra}\n"
+            "Ответь <b>реплаем</b> на сообщение преступника (или укажи <code>/arrest [Анон-ID]</code>), чтобы провести задержание!",
             parse_mode="HTML",
         )
         return
@@ -2532,7 +2714,7 @@ async def cmd_arrest(message: types.Message, board_id: Optional[str] = None):
                 f"Офицер {officer_dm_lbl} задержал тебя по ориентировке.\n"
                 f"🔒 Срок в КПЗ: <b>{jail_min} минут</b>.\n"
                 f"Все заточки и отмычки конфискованы!\n"
-                f"💡 Ты можешь дать взятку (<code>/bribe</code>) для досрочного освобождения.",
+                f"💡 Выход раньше срока: <code>/lawyer</code> (адвокат), <code>/bribe_cop</code> (взятка следаку) или <code>/jail</code> (статус).",
                 parse_mode="HTML",
             )
         except Exception as _dm_err:
@@ -2579,7 +2761,8 @@ def build_darknet_keyboard(balance: float) -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(text="🔄 Обновить", callback_data="darknet_refresh"),
-                InlineKeyboardButton(text="🛒 Обычный магазин (/shop)", callback_data="darknet_open_shop"),
+                InlineKeyboardButton(text="🧺 Прачечная", callback_data="launder_hub"),
+                InlineKeyboardButton(text="🛒 /shop", callback_data="darknet_open_shop"),
             ],
         ]
     )
@@ -2621,6 +2804,10 @@ def build_darknet_menu_text(balance: float, user_items: Optional[Dict[str, Any]]
             inv_parts.append(f"📡 Глушилка: {rem}м")
         if inv_parts:
             lines.append("🎒 <b>Твой воровской инвентарь:</b> " + ", ".join(inv_parts))
+        if profile["dirty_balance"] >= 1.0:
+            lines.append("🧺 <i>Есть меченый кэш — отмывай через <code>/launder</code>!</i>")
+        if profile["wanted_stars"] > 0:
+            lines.append("🚨 <i>Сброс розыска: <code>/bribe_cop</code>, <code>/lawyer</code>, <code>/fake_passport</code> или <code>/surrender</code></i>")
 
     lines.append("\n<b>Ассортимент каталога:</b>")
     for key, item in DARKNET_CATALOG.items():
@@ -2629,6 +2816,7 @@ def build_darknet_menu_text(balance: float, user_items: Optional[Dict[str, Any]]
         lines.append(f"└ {item['desc']}")
         lines.append(f"🛒 <i>Купить:</i> <code>/buy_darknet {key}</code>\n")
 
+    lines.append("🔗 <i>Связки: <code>/launder</code> · <code>/heist</code> · <code>/loan</code> · <code>/wanted</code> · <code>/jail</code> · <code>/work</code> · <code>/bank</code> · <code>/market</code> · <code>/auction</code></i>")
     lines.append("⚠️ <i>Все сделки окончательны. Нажмите кнопку ниже для моментальной покупки:</i>")
     return "\n".join(lines)
 
@@ -2667,7 +2855,10 @@ async def cmd_darknet(message: types.Message, board_id: Optional[str] = None):
 
     text = build_darknet_menu_text(bal, items)
     kb = build_darknet_keyboard(bal)
-    await message.answer(text, reply_markup=kb, parse_mode="HTML")
+    sent = await message.answer(text, reply_markup=kb, parse_mode="HTML")
+    if sent is not None:
+        from common.bot_helpers import track_menu_owner
+        track_menu_owner(sent, user_id)
 
 
 def _is_media_message(message: Any) -> bool:
@@ -2768,10 +2959,16 @@ async def cb_darknet_buy(callback_query: types.CallbackQuery, board_id: Optional
     """
     Interactive inline button handler for darknet purchasing with exception safety.
     """
+    from common.bot_helpers import check_menu_owner, safe_callback_answer
+
     try:
         user_id = callback_query.from_user.id if callback_query.from_user else 0
         if not user_id:
-            await callback_query.answer("❌ Ошибка авторизации.", show_alert=True)
+            await safe_callback_answer(callback_query, "❌ Ошибка авторизации.", show_alert=True)
+            return
+
+        if not check_menu_owner(callback_query):
+            await safe_callback_answer(callback_query, "⛔ Это чужое меню! Открой своё через /darknet", show_alert=True)
             return
 
         if not board_id:
@@ -2781,6 +2978,15 @@ async def cb_darknet_buy(callback_query: types.CallbackQuery, board_id: Optional
 
         from common.db_pool import get_pool
         db = await get_pool()
+        canonical = resolve_darknet_item_id(item_id)
+        if await _is_criminal_cb_blocked(
+            db,
+            callback_query,
+            user_id,
+            board_id,
+            allow_arrest_escape=canonical in ("bribe_envelope", "fake_passport", "lawyer"),
+        ):
+            return
 
         ok, reply_text, active_items = await handle_darknet_item_buy(db, user_id, board_id, item_id)
 
@@ -2788,7 +2994,7 @@ async def cb_darknet_buy(callback_query: types.CallbackQuery, board_id: Optional
         new_bal = await get_user_global_balance(db, user_id)
 
         if ok:
-            await callback_query.answer("✅ Товар успешно куплен!", show_alert=False)
+            await safe_callback_answer(callback_query, "✅ Товар успешно куплен!", show_alert=False)
             try:
                 new_text = build_darknet_menu_text(new_bal, active_items)
                 new_kb = build_darknet_keyboard(new_bal)
@@ -2796,15 +3002,11 @@ async def cb_darknet_buy(callback_query: types.CallbackQuery, board_id: Optional
             except Exception as _ui_err:
                 logger.warning(f"[cb_darknet_buy] Menu refresh failed ({board_id}): {_ui_err}")
         else:
-            clean_text = re.sub(r"<[^>]+>", "", reply_text)[:190]
-            await callback_query.answer(clean_text, show_alert=True)
+            clean_text = html.unescape(re.sub(r"<[^>]+>", "", reply_text))[:190]
+            await safe_callback_answer(callback_query, clean_text, show_alert=True)
     except Exception as e:
         logger.error(f"[cb_darknet_buy] Error: {e}", exc_info=True)
-        try:
-            from common.bot_helpers import safe_callback_answer
-            await safe_callback_answer(callback_query, "❌ Ошибка при покупке на Даркнете.", show_alert=True)
-        except Exception:
-            pass
+        await safe_callback_answer(callback_query, "❌ Ошибка при покупке на Даркнете.", show_alert=True)
 
 
 @criminal_router.callback_query(F.data == "darknet_hub")
@@ -2813,25 +3015,39 @@ async def cb_darknet_hub(callback_query: types.CallbackQuery, board_id: Optional
     Navigation handler for opening the Darknet catalog hub.
     Transitions seamlessly without emitting false 'Каталог уже актуален' toasts.
     """
-    user_id = callback_query.from_user.id if callback_query.from_user else 0
-    if not user_id:
-        from common.bot_helpers import safe_callback_answer
-        await safe_callback_answer(callback_query)
-        return
+    from common.bot_helpers import check_menu_owner, render_menu_transition, safe_callback_answer, track_menu_owner
 
-    if not board_id:
-        board_id = getattr(callback_query.message, "board_id", None) or "b"
+    try:
+        user_id = callback_query.from_user.id if callback_query.from_user else 0
+        if not user_id:
+            await safe_callback_answer(callback_query)
+            return
 
-    from common.db_pool import get_pool
-    db = await get_pool()
-    from common.database import get_user_global_balance
-    bal = await get_user_global_balance(db, user_id)
-    items = await load_user_active_items(db, user_id, board_id)
+        if not check_menu_owner(callback_query):
+            await safe_callback_answer(callback_query, "⛔ Это чужое меню! Открой своё через /darknet", show_alert=True)
+            return
 
-    text = build_darknet_menu_text(bal, items)
-    kb = build_darknet_keyboard(bal)
-    from common.bot_helpers import render_menu_transition
-    await render_menu_transition(callback_query, text, kb, prefer_banner=False)
+        if not board_id:
+            board_id = getattr(callback_query.message, "board_id", None) or "b"
+
+        from common.db_pool import get_pool
+        db = await get_pool()
+        from common.database import get_user_global_balance, is_shadow_muted as _is_sm
+        if await _is_sm(user_id, board_id, db=db):
+            await safe_callback_answer(callback_query)
+            return
+
+        bal = await get_user_global_balance(db, user_id)
+        items = await load_user_active_items(db, user_id, board_id)
+
+        text = build_darknet_menu_text(bal, items)
+        kb = build_darknet_keyboard(bal)
+        if callback_query.message is not None:
+            track_menu_owner(callback_query.message, user_id)
+        await render_menu_transition(callback_query, text, kb, prefer_banner=False)
+    except Exception as e:
+        logger.error(f"[cb_darknet_hub] Error: {e}", exc_info=True)
+        await safe_callback_answer(callback_query, "❌ Не удалось открыть Даркнет.", show_alert=True)
 
 
 @criminal_router.callback_query(F.data == "darknet_refresh")
@@ -2839,29 +3055,37 @@ async def cb_darknet_refresh(callback_query: types.CallbackQuery, board_id: Opti
     """
     Explicit refresh button handler inside /darknet menu.
     """
-    user_id = callback_query.from_user.id if callback_query.from_user else 0
-    if not user_id:
-        from common.bot_helpers import safe_callback_answer
-        await safe_callback_answer(callback_query)
-        return
+    from common.bot_helpers import check_menu_owner, safe_callback_answer
 
-    if not board_id:
-        board_id = getattr(callback_query.message, "board_id", None) or "b"
+    try:
+        user_id = callback_query.from_user.id if callback_query.from_user else 0
+        if not user_id:
+            await safe_callback_answer(callback_query)
+            return
 
-    from common.db_pool import get_pool
-    db = await get_pool()
-    from common.database import get_user_global_balance
-    new_bal = await get_user_global_balance(db, user_id)
-    items = await load_user_active_items(db, user_id, board_id)
+        if not check_menu_owner(callback_query):
+            await safe_callback_answer(callback_query, "⛔ Это чужое меню! Открой своё через /darknet", show_alert=True)
+            return
 
-    new_text = build_darknet_menu_text(new_bal, items)
-    new_kb = build_darknet_keyboard(new_bal)
-    from common.bot_helpers import safe_callback_answer
-    modified = await _update_darknet_or_banner_message(callback_query.message, new_text, new_kb)
-    if modified:
-        await safe_callback_answer(callback_query, "🔄 Каталог обновлен!")
-    else:
-        await safe_callback_answer(callback_query, "Каталог уже актуален.")
+        if not board_id:
+            board_id = getattr(callback_query.message, "board_id", None) or "b"
+
+        from common.db_pool import get_pool
+        db = await get_pool()
+        from common.database import get_user_global_balance
+        new_bal = await get_user_global_balance(db, user_id)
+        items = await load_user_active_items(db, user_id, board_id)
+
+        new_text = build_darknet_menu_text(new_bal, items)
+        new_kb = build_darknet_keyboard(new_bal)
+        modified = await _update_darknet_or_banner_message(callback_query.message, new_text, new_kb)
+        if modified:
+            await safe_callback_answer(callback_query, "🔄 Каталог обновлен!")
+        else:
+            await safe_callback_answer(callback_query, "Каталог уже актуален.")
+    except Exception as e:
+        logger.error(f"[cb_darknet_refresh] Error: {e}", exc_info=True)
+        await safe_callback_answer(callback_query, "❌ Ошибка обновления каталога.", show_alert=True)
 
 
 @criminal_router.callback_query(F.data == "darknet_open_shop")
@@ -2869,10 +3093,16 @@ async def cb_darknet_open_shop(callback_query: types.CallbackQuery, board_id: Op
     """
     Redirect button to /shop or shop hub. Transitions seamlessly to main shop banner.
     """
+    from common.bot_helpers import safe_callback_answer
+
     if not board_id:
         board_id = getattr(callback_query.message, "board_id", None) or "b"
 
     user_id = callback_query.from_user.id if callback_query.from_user else 0
+    if not user_id:
+        await safe_callback_answer(callback_query)
+        return
+
     from common.db_pool import get_pool
     db = await get_pool()
     from common.database import get_user_global_balance
@@ -2901,7 +3131,7 @@ async def cb_darknet_open_shop(callback_query: types.CallbackQuery, board_id: Op
     except Exception as _sh_err:
         logger.warning(f"[cb_darknet_open_shop] _build_main_shop_hub fallback failed ({board_id}): {_sh_err}")
 
-    await callback_query.answer()
+    await safe_callback_answer(callback_query)
     if callback_query.message:
         await callback_query.message.answer(
             "🛒 Для перехода в легальный магазин используй команду <code>/shop</code>.",
@@ -2948,14 +3178,19 @@ async def cmd_buy_darknet(message: types.Message, board_id: Optional[str] = None
             "• 📡 <code>jammer</code> (5G-глушилка) — блокировка слежки на 1 час (/scout)\n"
             "• 🗝️ <code>master_key</code> (монтировка) — +20% к успеху взломов и краж\n"
             "• ✉️ <code>bribe_envelope</code> (конверт со взяткой) — сброс 1★ розыска (/bribe_cop)\n"
-            "• 🧪 <code>chloroform</code> (хлороформ) — усыпление жертвы на 30 мин (/chloroform)\n\n"
+            "• 🧪 <code>chloroform</code> (хлороформ) — усыпление жертвы на 30 мин (/chloroform)\n"
+            "• 🪪 <code>fake_passport</code> (паспорт) — полный сброс розыска 0★ (/fake_passport)\n"
+            "• ⚖️ <code>lawyer</code> (адвокат) — апелляция -3★ и снятие ареста КПЗ (/lawyer)\n\n"
             "💡 <b>Примеры покупки:</b>\n"
             "  ├ <code>/buy_darknet отмычка</code>\n"
             "  ├ <code>/buy_darknet ксива</code>\n"
             "  ├ <code>/buy_darknet глушилка</code>\n"
             "  ├ <code>/buy_darknet монтировка</code>\n"
             "  ├ <code>/buy_darknet конверт со взяткой</code>\n"
-            "  └ <code>/buy_darknet хлороформ</code>\n\n"
+            "  ├ <code>/buy_darknet хлороформ</code>\n"
+            "  ├ <code>/buy_darknet паспорт</code>\n"
+            "  └ <code>/buy_darknet адвокат</code>\n\n"
+            "🔗 <i>Связки: <code>/launder</code> · <code>/heist</code> · <code>/loan</code> · <code>/wanted</code> · <code>/jail</code> · <code>/surrender</code></i>\n"
             "🛒 Интерактивный каталог с кнопками: <code>/darknet</code>"
         )
         await message.answer(help_msg, parse_mode="HTML")
@@ -3086,10 +3321,12 @@ async def execute_bribe_cop(
                         f"❗ Не хватает: <b>{missing:,.2f} ₪</b>.\n\n"
                         "💡 <i>Как решить проблему:</i>\n"
                         "• Заработай шекели на сменах: <code>/work</code>\n"
-                        "• Нанять адвоката для апелляции: <code>/lawyer</code>\n"
-                        "• Сменить документы: <code>/fake_passport</code> или в <code>/darknet</code>\n"
-                        "• Сдаться с повинной и отсидеть короткий срок: <code>/surrender</code>\n"
-                        "• Или подождать 30 минут — звёзды розыска спадают автоматически по таймеру!"
+                        + ("• Отмой грязные шекели: <code>/launder</code>\n" if profile["dirty_balance"] >= 1.0 else "")
+                        + "• Продай лут на барахолке (<code>/market</code>) или возьми займ (<code>/loan</code>)\n"
+                        + "• Нанять адвоката для апелляции: <code>/lawyer</code>\n"
+                        + "• Сменить документы: <code>/fake_passport</code> или в <code>/darknet</code>\n"
+                        + "• Сдаться с повинной и отсидеть короткий срок: <code>/surrender</code>\n"
+                        + "• Или подождать 30 минут — звёзды розыска спадают автоматически по таймеру!"
                     )
                     raise _TransactionAbort((False, msg, {"no_envelope": True, "insufficient_funds": True, "required": total_cost, "balance": balance, "missing": missing}))
 
@@ -3244,13 +3481,10 @@ async def format_wanted_board(db: Any) -> str:
         dirty_tag = f" | 🧤 {dirty:,.0f}₪" if dirty >= 100 else ""
         lines.append(f"<b>{idx}.</b> {c_label} (/{b_id}/) — {star_icons} <b>{stars}★</b> (<code>{bounty:,.0f} ₪</code>{dirty_tag})")
 
-    lines.append("\n👮 <i>Арест: <code>/arrest</code> (Reply или ID) | Шмон: <code>/scout</code></i>")
-    lines.append("✉️ <i>Сбросить розыск без отсидки: <code>/bribe_cop</code>.</i>")
+    lines.append("\n👮 <i>Арест: <code>/arrest</code> (Reply/ID) | Шмон: <code>/scout</code> | КПЗ: <code>/jail</code></i>")
+    lines.append("✉️ <i>Сбросить розыск: <code>/bribe_cop</code>, <code>/lawyer</code>, <code>/fake_passport</code>, <code>/surrender</code> | Отмыв: <code>/launder</code></i>")
 
-    result = "\n".join(lines)
-    if len(result) > 1490:
-        result = result[:1480] + "\n..."
-    return result
+    return _truncate_board_html("\n".join(lines), limit=1490)
 
 
 @criminal_router.message(
@@ -3274,24 +3508,31 @@ async def cmd_wanted(message: types.Message, board_id: Optional[str] = None):
     db = await get_pool()
 
     text = await format_wanted_board(db)
-    await message.answer(text, parse_mode="HTML")
+    kb = build_criminal_crosslink_keyboard(include_darknet=True, include_launder=True, include_work=True, include_bank=True)
+    sent = await message.answer(text, reply_markup=kb, parse_mode="HTML")
+    uid = message.from_user.id if message.from_user else 0
+    if uid and sent is not None:
+        from common.bot_helpers import track_menu_owner
+        track_menu_owner(sent, uid)
 
 
 async def format_jail_board(db: Any, caller_id: Optional[int] = None) -> str:
     """
     Форматирует статус КПЗ и список текущих арестантов (строго Топ-10, <1500 символов).
+    Исключает shadow-муты, чтобы не раскрывать скрытую модерацию и не засорять КПЗ.
     """
     now_ts = time.time()
+    public_mute_filter = "(mute_type IS NULL OR LOWER(mute_type) NOT LIKE '%shadow%')"
     caller_jail = None
     if caller_id:
         async with db.execute(
-            "SELECT expires_at, reason FROM Mutes WHERE user_id = ? AND expires_at > ? LIMIT 1",
+            f"SELECT expires_at, reason FROM Mutes WHERE user_id = ? AND {public_mute_filter} AND expires_at > ? LIMIT 1",
             (caller_id, now_ts),
         ) as cur:
             caller_jail = await cur.fetchone()
 
     async with db.execute(
-        "SELECT user_id, expires_at, reason FROM Mutes WHERE expires_at > ? ORDER BY expires_at DESC LIMIT 10",
+        f"SELECT user_id, expires_at, reason FROM Mutes WHERE {public_mute_filter} AND expires_at > ? ORDER BY expires_at DESC LIMIT 10",
         (now_ts,),
     ) as cur:
         inmates = await cur.fetchall()
@@ -3303,7 +3544,7 @@ async def format_jail_board(db: Any, caller_id: Optional[int] = None) -> str:
         reason = html.escape(str(caller_jail[1] or "Без статьи")[:40])
         lines.append("⚠️ <b>ТЫ НАХОДИШЬСЯ ПОД АРЕСТОМ!</b>")
         lines.append(f"⏳ Срок: <b>{rem_m} мин.</b> | Статья: <i>{reason}</i>")
-        lines.append("🕊️ Досрочный размут: <code>/bribe</code> (индульгенция).\n")
+        lines.append("🕊️ Досрочно: <code>/lawyer</code> (арест), <code>/bribe_cop</code> или <code>/bribe</code>.\n")
 
     if not inmates:
         lines.append("🕊️ <b>В камерах пусто!</b> На борде царит покой и порядок.")
@@ -3316,11 +3557,8 @@ async def format_jail_board(db: Any, caller_id: Optional[int] = None) -> str:
             clean_reason = html.escape(str(r_text or "Без статьи")[:30])
             lines.append(f"<b>{idx}.</b> {i_label} — <b>{rem_m} мин.</b> (<i>{clean_reason}</i>)")
 
-    lines.append("\n👮 <i>Посадить преступника в КПЗ: <code>/arrest</code> [Reply].</i>")
-    result = "\n".join(lines)
-    if len(result) > 1490:
-        result = result[:1480] + "\n..."
-    return result
+    lines.append("\n👮 <i>Арест: <code>/arrest</code> [Reply/ID] | Розыск: <code>/wanted</code> | Даркнет: <code>/darknet</code></i>")
+    return _truncate_board_html("\n".join(lines), limit=1490)
 
 
 @criminal_router.message(
@@ -3343,7 +3581,11 @@ async def cmd_jail(message: types.Message, board_id: Optional[str] = None):
     db = await get_pool()
 
     text = await format_jail_board(db, caller_id)
-    await message.answer(text, parse_mode="HTML")
+    kb = build_criminal_crosslink_keyboard(include_darknet=True, include_work=True, include_bank=True)
+    sent = await message.answer(text, reply_markup=kb, parse_mode="HTML")
+    if caller_id and sent is not None:
+        from common.bot_helpers import track_menu_owner
+        track_menu_owner(sent, caller_id)
 
 
 async def execute_chloroform(
@@ -3443,9 +3685,12 @@ async def cmd_chloroform(message: types.Message, board_id: Optional[str] = None)
 
     target_id = await safe_resolve_target(message, db=db)
     if not target_id:
+        arg = _extract_target_arg(message)
+        extra = f"\nАнон <code>{html.escape(arg[:40])}</code> не найден или тег неоднозначен." if arg else ""
         await message.answer(
-            "🧪 <b>КОГО УСЫПЛЯТЬ-ТО?</b>\n"
-            "Ответь <b>реплаем</b> на сообщение жертвы в треде, чтобы усыпить её хлороформом!",
+            "🧪 <b>КОГО УСЫПЛЯТЬ-ТО?</b>"
+            f"{extra}\n"
+            "Ответь <b>реплаем</b> на сообщение жертвы в треде (или укажи <code>/chloroform [Анон-ID]</code>), чтобы усыпить её хлороформом!",
             parse_mode="HTML",
         )
         return
@@ -3494,26 +3739,46 @@ async def cmd_fake_passport(message: types.Message, board_id: Optional[str] = No
     if not board_id:
         board_id = getattr(message, "board_id", None) or "b"
 
-    from common.db_pool import get_pool
+    from common.db_pool import db_transaction, get_pool
     db = await get_pool()
     if await _is_criminal_caller_blocked(db, message, user_id, board_id, allow_arrest_escape=True):
         return
 
-    items = await load_user_active_items(db, user_id, board_id)
-    pass_cnt = int(items.get("fake_passport", 0) or 0)
+    consumed = False
+    clean_keep = False
+    rem_pass = 0
+    async with db_transaction(db):
+        items = await load_user_active_items(db, user_id, board_id)
+        pass_cnt = int(items.get("fake_passport", 0) or 0)
+        stars = int(get_criminal_profile(items).get("wanted_stars", 0) or 0)
 
-    if pass_cnt >= 1:
-        items["fake_passport"] = pass_cnt - 1
-        clear_wanted_status(items)
-        await sync_user_criminal_status(db, user_id, items, sync_removals=True)
-        await save_user_active_items(db, user_id, board_id, items)
+        if pass_cnt >= 1:
+            if stars <= 0:
+                clean_keep = True
+                rem_pass = pass_cnt
+            else:
+                items["fake_passport"] = pass_cnt - 1
+                rem_pass = items["fake_passport"]
+                clear_wanted_status(items)
+                await save_user_active_items(db, user_id, board_id, items)
+                await sync_user_criminal_status(db, user_id, items, sync_removals=True)
+                consumed = True
+
+    if clean_keep:
+        await message.answer(
+            f"🕊️ <b>У тебя и так 0★ розыска!</b> Поддельный паспорт сохранён в инвентаре ({rem_pass} шт.).",
+            parse_mode="HTML",
+        )
+        return
+
+    if consumed:
         await message.answer(
             "🪪 <b>ПОДДЕЛЬНЫЙ ПАСПОРТ АКТИВИРОВАН!</b>\n\n"
             "Твоя личность в ориентировках МВД полностью изменена.\n"
             "Все звёзды розыска сброшены (0★), уголовное преследование прекращено!\n"
             "🔓 <b>Банковские счета и переводы разблокированы.</b>\n"
-            f"<i>(Осталось паспортов в инвентаре: {items['fake_passport']} шт.)</i>",
-            parse_mode="HTML"
+            f"<i>(Осталось паспортов в инвентаре: {rem_pass} шт.)</i>",
+            parse_mode="HTML",
         )
         return
 
@@ -3551,32 +3816,64 @@ async def cmd_lawyer(message: types.Message, board_id: Optional[str] = None):
     if await _is_criminal_caller_blocked(db, message, user_id, board_id, allow_arrest_escape=True):
         return
 
-    items = await load_user_active_items(db, user_id, board_id)
-    lawyer_cnt = int(items.get("lawyer", 0) or 0)
-    stars = int(items.get("wanted_stars", 0) or 0)
+    now_ts = time.time()
+    deleted_arrests = 0
+    has_protected_mute = False
+    consumed = False
+    clean_keep = False
+    stars = 0
+    stars_dropped = 0
+    new_stars = 0
+    rem_lawyer = 0
 
-    if lawyer_cnt >= 1:
-        now_ts = time.time()
-        deleted_arrests = 0
-        has_protected_mute = _has_active_unbribable_mute(items, now_ts)
-        async with db_transaction(db):
-            items["lawyer"] = lawyer_cnt - 1
-            stars_dropped = min(3, stars)
-            new_stars = max(0, stars - stars_dropped)
-            curr_bounty = float(items.get("bounty_pool") or 0.0)
-            new_bounty = max(0.0, round(curr_bounty * (new_stars / stars), 2)) if stars > 0 and new_stars > 0 else 0.0
-            items["wanted_stars"] = new_stars
-            items["bounty_pool"] = new_bounty
-            items["bounty"] = new_bounty
-            await sync_user_criminal_status(db, user_id, items, sync_removals=True)
-            await save_user_active_items(db, user_id, board_id, items)
+    async with db_transaction(db):
+        items = await load_user_active_items(db, user_id, board_id)
+        lawyer_cnt = int(items.get("lawyer", 0) or 0)
+        stars = int(get_criminal_profile(items).get("wanted_stars", 0) or 0)
 
-            # Снимаем ТОЛЬКО арест в Mutes (без обхода /partyvan, /votemute и админ-мутов)
-            if not has_protected_mute:
-                deleted_arrests = await _delete_only_arrest_mutes(db, user_id)
-            if not has_protected_mute:
-                has_protected_mute = await _has_other_active_public_mute(db, user_id, board_id, now_ts)
+        if lawyer_cnt >= 1:
+            has_arrest_mute = False
+            try:
+                async with db.execute(
+                    f"SELECT 1 FROM Mutes WHERE user_id = ? AND {_ARREST_MUTE_SQL} AND expires_at > ? LIMIT 1",
+                    (user_id, now_ts),
+                ) as ac:
+                    has_arrest_mute = bool(await ac.fetchone())
+            except Exception:
+                has_arrest_mute = False
 
+            if stars <= 0 and not has_arrest_mute:
+                clean_keep = True
+                rem_lawyer = lawyer_cnt
+            else:
+                has_protected_mute = _has_active_unbribable_mute(items, now_ts)
+                items["lawyer"] = lawyer_cnt - 1
+                rem_lawyer = items["lawyer"]
+                stars_dropped = min(3, stars)
+                new_stars = max(0, stars - stars_dropped)
+                curr_bounty = float(items.get("bounty_pool") or 0.0)
+                new_bounty = max(0.0, round(curr_bounty * (new_stars / stars), 2)) if stars > 0 and new_stars > 0 else 0.0
+                items["wanted_stars"] = new_stars
+                items["bounty_pool"] = new_bounty
+                items["bounty"] = new_bounty
+                await save_user_active_items(db, user_id, board_id, items)
+                await sync_user_criminal_status(db, user_id, items, sync_removals=True)
+
+                # Снимаем ТОЛЬКО арест в Mutes (без обхода /partyvan, /votemute и админ-мутов)
+                if not has_protected_mute:
+                    deleted_arrests = await _delete_only_arrest_mutes(db, user_id)
+                if not has_protected_mute:
+                    has_protected_mute = await _has_other_active_public_mute(db, user_id, board_id, now_ts)
+                consumed = True
+
+    if clean_keep:
+        await message.answer(
+            f"🕊️ <b>Ты чист (0★) и не под арестом!</b> Услуга адвоката сохранена ({rem_lawyer} шт.).",
+            parse_mode="HTML",
+        )
+        return
+
+    if consumed:
         if deleted_arrests > 0 and not has_protected_mute:
             try:
                 from shared_state import board_data
@@ -3596,8 +3893,8 @@ async def cmd_lawyer(message: types.Message, board_id: Optional[str] = None):
             f"Адвокат подал жалобу в прокуратуру на нарушения следователя.\n"
             f"Розыск снижен на <b>-{stars_dropped}★</b> (текущий уровень: <b>{new_stars}★</b>)!\n"
             f"{arrest_note}{unlock_msg}\n"
-            f"<i>(Осталось услуг адвоката: {items['lawyer']} шт.)</i>",
-            parse_mode="HTML"
+            f"<i>(Осталось услуг адвоката: {rem_lawyer} шт.)</i>",
+            parse_mode="HTML",
         )
         return
 
@@ -3634,55 +3931,56 @@ async def cmd_surrender(message: types.Message, board_id: Optional[str] = None):
     if await _is_criminal_caller_blocked(db, message, user_id, board_id, allow_arrest_escape=True):
         return
 
-    items = await load_user_active_items(db, user_id, board_id)
-    stars = int(items.get("wanted_stars", 0) or 0)
-
-    if stars <= 0:
-        await message.answer("🕊️ <b>Вы чисты перед законом!</b> Сдаваться не в чем.", parse_mode="HTML")
-        return
-
-    jail_minutes = min(45, max(10, stars * 10))
     now = time.time()
-    exp_ts = now + (jail_minutes * 60)
-    reason_text = f"Арест дружинниками (явка с повинной, было {stars}★)"
-
+    jail_minutes = 0
     async with db_transaction(db):
-        clear_wanted_status(items)
-        await sync_user_criminal_status(db, user_id, items, sync_removals=True)
-        await save_user_active_items(db, user_id, board_id, items)
+        items = await load_user_active_items(db, user_id, board_id)
+        stars = int(get_criminal_profile(items).get("wanted_stars", 0) or 0)
+        if stars > 0:
+            jail_minutes = min(45, max(10, stars * 10))
+            exp_ts = now + (jail_minutes * 60)
+            reason_text = f"Арест дружинниками (явка с повинной, было {stars}★)"
+            clear_wanted_status(items)
+            await save_user_active_items(db, user_id, board_id, items)
+            await sync_user_criminal_status(db, user_id, items, sync_removals=True)
 
-        # Ставим мут ареста без дубликатов (thread_id='' для PK в Mutes + DELETE старого arrest)
-        try:
-            await db.execute(
-                "DELETE FROM Mutes WHERE user_id = ? AND board_id = ? AND mute_type = 'arrest'",
-                (user_id, board_id),
-            )
+            # Ставим мут ареста без дубликатов (thread_id='' для PK в Mutes + DELETE старого arrest)
             try:
                 await db.execute(
-                    """
-                    INSERT OR REPLACE INTO Mutes (user_id, board_id, mute_type, thread_id, expires_at, reason)
-                    VALUES (?, ?, 'arrest', '', ?, ?)
-                    """,
-                    (user_id, board_id, exp_ts, reason_text),
+                    "DELETE FROM Mutes WHERE user_id = ? AND board_id = ? AND mute_type = 'arrest'",
+                    (user_id, board_id),
                 )
-            except Exception as col_err:
-                if "no column named thread_id" in str(col_err).lower():
+                try:
                     await db.execute(
                         """
-                        INSERT OR REPLACE INTO Mutes (user_id, board_id, mute_type, expires_at, reason)
-                        VALUES (?, ?, 'arrest', ?, ?)
+                        INSERT OR REPLACE INTO Mutes (user_id, board_id, mute_type, thread_id, expires_at, reason)
+                        VALUES (?, ?, 'arrest', '', ?, ?)
                         """,
                         (user_id, board_id, exp_ts, reason_text),
                     )
-                else:
-                    raise
-        except Exception as e:
-            logger.warning(f"Error setting surrender mute: {e}")
+                except Exception as col_err:
+                    if "no column named thread_id" in str(col_err).lower():
+                        await db.execute(
+                            """
+                            INSERT OR REPLACE INTO Mutes (user_id, board_id, mute_type, expires_at, reason)
+                            VALUES (?, ?, 'arrest', ?, ?)
+                            """,
+                            (user_id, board_id, exp_ts, reason_text),
+                        )
+                    else:
+                        raise
+            except Exception as e:
+                logger.warning(f"Error setting surrender mute: {e}")
+
+    if jail_minutes <= 0:
+        await message.answer("🕊️ <b>Вы чисты перед законом!</b> Сдаваться не в чем.", parse_mode="HTML")
+        return
 
     await message.answer(
         f"🏛️ <b>ЯВКА С ПОВИННОЙ ОФОРМЛЕНА!</b>\n\n"
         f"Следователь принял чистосердечное признание. Все звёзды розыска аннулированы (0★)!\n"
         f"Срок отсидки в КПЗ: <b>{jail_minutes} минут</b>.\n"
-        f"После отбытия срока ограничение будет автоматически снято, а счета разблокированы.",
-        parse_mode="HTML"
+        f"После отбытия срока ограничение будет автоматически снято, а счета разблокированы.\n"
+        f"<i>Проверить статус: <code>/jail</code> | Досрочно: <code>/lawyer</code>.</i>",
+        parse_mode="HTML",
     )

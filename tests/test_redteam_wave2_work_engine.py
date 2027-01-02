@@ -403,16 +403,16 @@ def test_future_timestamp_fatigue_resilience():
     """
     now = int(time.time())
     items = {
-        "work_shifts": 3,
+        "work_shifts": 6,
         "work_cooldowns": {},
         "recent_shifts": {
-            "bottles": [now + 999999, now - 3000, now - 2000, now - 1000]  # One future timestamp, 3 valid
+            "bottles": [now + 999999, now - 6000, now - 5000, now - 4000, now - 3000, now - 2000, now - 1000]  # One future timestamp, 6 valid
         }
     }
 
-    # Should only count 3 valid recent shifts (total_shifts_today = 3), ignoring future timestamp.
-    # Shift #4 applies 80% efficiency (-20% fatigue).
+    # Should only count 6 valid recent shifts (total_shifts_today = 6), ignoring future timestamp.
+    # Shift #7 applies 85% efficiency (-15% fatigue).
     success, amount, msg, _ = execute_job_action("bottles", items)
     assert success is True
-    assert "смена #4" in msg
-    assert "-20%" in msg
+    assert "смена #7" in msg
+    assert "-15%" in msg

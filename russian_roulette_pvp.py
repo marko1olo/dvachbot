@@ -96,8 +96,7 @@ def _parse_rr_bet_arg(raw: str, balance: float) -> Optional[int]:
         if not math.isnan(val) and not math.isinf(val) and val > 0 and val.is_integer():
             return int(val)
     except (ValueError, TypeError, OverflowError):
-        pass
-    return None
+        return None
 
 # -----------------------------------------------------------------------------
 # Configuration Constants
@@ -142,8 +141,8 @@ def check_user_active_in_any_game(user_id: int, current_game_id: Optional[str] =
                 return "в дайс-дуэли"
             else:
                 user_active_dice_game.pop(user_id, None)
-    except Exception:
-        pass
+    except Exception as e:
+        logger.debug(f"[RR] active Dice check skipped: {e}")
 
     # 3. Check Tic-Tac-Toe
     try:
@@ -155,8 +154,8 @@ def check_user_active_in_any_game(user_id: int, current_game_id: Optional[str] =
                 return "в крестиках-ноликах"
             else:
                 user_active_ttt_session.pop(user_id, None)
-    except Exception:
-        pass
+    except Exception as e:
+        logger.debug(f"[RR] active TTT check skipped: {e}")
 
     return None
 
@@ -663,11 +662,21 @@ def get_rr_lobby_keyboard(bet: int, balance: int = 1000, target_id: Optional[int
         [InlineKeyboardButton(text=f"💀 Бросить вызов ({format_rr_bet_amount(bet)})", callback_data=f"rr:create:{bet}{target_tag}")],
         preset_row,
         ctrl_row,
+    ]
+    if balance < MIN_RR_BET:
+        buttons.append([
+            InlineKeyboardButton(text="💼 Пойти на работу (/work)", callback_data="work_hub"),
+            InlineKeyboardButton(text="🎁 Ежедневный бонус (/daily)", callback_data="bonus_daily"),
+        ])
+    buttons.extend([
         [
             InlineKeyboardButton(text="🎲 Дайс-Дуэль (/dice)", callback_data="cas:menu:dice"),
             InlineKeyboardButton(text="🔙 Меню Казино", callback_data="cas:hub"),
+        ],
+        [
+            InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main"),
         ]
-    ]
+    ])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
@@ -691,7 +700,16 @@ def get_rr_game_keyboard(
 ) -> InlineKeyboardMarkup:
     """Keyboard during active game, personalized per player or shared in group."""
     if is_finished:
-        return InlineKeyboardMarkup(inline_keyboard=[])
+        return InlineKeyboardMarkup(inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🔄 Новый вызов (/rr)", callback_data="cas:menu:duel_rr"),
+                InlineKeyboardButton(text="🎰 Меню Казино", callback_data="cas:hub"),
+            ],
+            [
+                InlineKeyboardButton(text="💼 На работу (/work)", callback_data="work_hub"),
+                InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main"),
+            ]
+        ])
     if is_shared_chat:
         tag = f" (Анон [{turn_anon}])" if turn_anon else ""
         shoot_btn = InlineKeyboardButton(text=f"💥 СПУСТИТЬ КУРОК!{tag}", callback_data=f"rr_shoot:{game_id}")
@@ -1223,7 +1241,7 @@ async def accept_rr_challenge(game_id: str, acceptor_id: int, bot: Any = None) -
                     await add_user_global_balance(db, challenger_id, board_id, bet)
                     await record_user_transaction(db, challenger_id, bet, 'rr_pvp', f'Возврат ставки: вызов #{game_id} аннулирован')
         if ch_restrict == "isolated":
-            return False, "🧘 Создатель дуэли ушёл в самоизоляцию. Игра отменена.", None
+            return False, "❌ Вызов аннулирован. Игра отменена.", None
         if ch_restrict == "banned":
             return False, "⛔ Создатель дуэли заблокирован. Игра отменена.", None
         return False, "🔇 Создатель дуэли находится в муте. Игра отменена.", None
@@ -1609,7 +1627,8 @@ async def _finish_rr_game(
         win_notify_text = (
             f"👑 <b>ПОБЕДА В РУССКОЙ РУЛЕТКЕ #{game_id}!</b>\n\n"
             f"👤 Соперник: <b>Анон [{lose_anon}]</b>\n"
-            f"💰 Твой чистый выигрыш: <b>+{win_payout:,} ₪</b> (банк {pot:,} ₪ за вычетом {rake_short}) зачислен на баланс!"
+            f"💰 Твой чистый выигрыш: <b>+{win_payout:,} ₪</b> (банк {pot:,} ₪ за вычетом {rake_short}) зачислен на баланс!\n\n"
+            f"<i>Зачётная дуэль? Кинуть сопернику на чай реплаем на его пост: <code>/pay &lt;сумма&gt;</code></i>"
         )
         if reason == "shot":
             lose_notify_text = (
@@ -1617,7 +1636,8 @@ async def _finish_rr_game(
                 f"👤 Соперник: <b>Анон [{win_anon}]</b>\n"
                 f"Камора #{cur_ch + 1} оказалась заряжена.\n"
                 f"💸 Списано: <b>-{bet:,} ₪</b>.\n"
-                f"🔇 Наложен <b>МУТ НА 30 МИНУТ</b>."
+                f"🔇 Наложен <b>МУТ НА 30 МИНУТ</b>.\n"
+                f"<i>Пока в муте, доступны одиночное /casino и /work!</i>"
             )
         elif reason == "timeout":
             lose_notify_text = (
@@ -1659,6 +1679,7 @@ async def rr_watchdog_step(bot=None):
     now = time.time()
     expired_games = []
     expired_pending = []
+    refunded_pending = set()
     muted_pending = []
     live_tick_games = []
     pending_snapshots = []
@@ -1740,6 +1761,7 @@ async def rr_watchdog_step(bot=None):
                         user_active_rr_game.pop(tgt_id, None)
                     expired_pending.append(gid)
             if should_refund:
+                refunded_pending.add(gid)
                 try:
                     db_inst = await get_pool()
                     async with db_lock:
@@ -1776,17 +1798,19 @@ async def rr_watchdog_step(bot=None):
             game = active_rr_games.get(gid)
         if not game:
             continue
+        ref_clause_pub = "ставка возвращена" if gid in refunded_pending else "ставка не списана"
+        ref_clause_dm = "ставка возвращена на баланс" if gid in refunded_pending else "ставка не списывалась"
         expired_text = (
             "⏳ <b>ВЫЗОВ В РУССКУЮ РУЛЕТКУ ИСТЕК!</b>\n\n"
             "Ни один анон не принял вызов на дуэль за 10 минут.\n"
-            "Вызов аннулирован, ставка не списана."
+            f"Вызов аннулирован, {ref_clause_pub}."
         )
         ch_id = game.get("challenger_id")
         if bot and ch_id:
             exp_dm_text = (
                 f"⏳ <b>ВЫЗОВ В РУССКУЮ РУЛЕТКУ ИСТЕК</b>\n\n"
                 f"Ни один анон не принял твой вызов на дуэль (<b>{game.get('bet', 0):,} ₪</b>) за 10 минут.\n"
-                f"Вызов аннулирован, ставка не списывалась."
+                f"Вызов аннулирован, {ref_clause_dm}."
             )
             spawn_task(send_pvp_direct_notification(bot, ch_id, exp_dm_text), name="pvp_notify_rr_expired")
 
@@ -1806,23 +1830,27 @@ async def rr_watchdog_step(bot=None):
         if not game:
             continue
         if r_reason == "isolated":
-            muted_text = (
+            dm_text = (
                 "🧘 <b>ВЫЗОВ В РУССКУЮ РУЛЕТКУ АННУЛИРОВАН</b>\n\n"
-                "Создатель вызова ушёл в самоизоляцию. Дуэль отменена, ставка не списана."
+                "В режиме самоизоляции дуэли запрещены. Ставка не списана."
+            )
+            muted_text = (
+                "❌ <b>ВЫЗОВ В РУССКУЮ РУЛЕТКУ АННУЛИРОВАН</b>\n\n"
+                "Дуэль отменена, ставка не списана."
             )
         elif r_reason == "banned":
-            muted_text = (
+            dm_text = muted_text = (
                 "⛔ <b>ВЫЗОВ В РУССКУЮ РУЛЕТКУ АННУЛИРОВАН</b>\n\n"
                 "Создатель вызова был заблокирован. Дуэль отменена, ставка не списана."
             )
         else:
-            muted_text = (
+            dm_text = muted_text = (
                 "🔇 <b>ВЫЗОВ В РУССКУЮ РУЛЕТКУ АННУЛИРОВАН</b>\n\n"
                 "Создатель вызова был замучен. Дуэль отменена, ставка не списана."
             )
         ch_id = game.get("challenger_id")
         if bot and ch_id:
-            spawn_task(send_pvp_direct_notification(bot, ch_id, muted_text), name="pvp_notify_rr_muted")
+            spawn_task(send_pvp_direct_notification(bot, ch_id, dm_text), name="pvp_notify_rr_muted")
 
         all_msgs = game.get("broadcast_msgs") or []
         if not all_msgs and game.get("chat_id") and game.get("msg_id"):
@@ -2075,7 +2103,15 @@ async def cmd_russian_roulette(message: types.Message, board_id: str | None = No
 
     ok, err_text, game_id = await create_rr_challenge(board_id, user_id, bet, target_id=target_id)
     if not ok:
-        await message.answer(err_text, parse_mode="HTML")
+        if "Недостаточно шекелей" in err_text:
+            from casino_engine import get_casino_insufficient_funds_keyboard
+            err_kb = get_casino_insufficient_funds_keyboard(int(balance))
+        else:
+            err_kb = InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="💀 Открыть лобби (/rr)", callback_data="cas:menu:duel_rr"),
+                InlineKeyboardButton(text="🔙 Меню Казино", callback_data="cas:hub"),
+            ]])
+        await message.answer(err_text, reply_markup=err_kb, parse_mode="HTML")
         return
 
     game = active_rr_games[game_id]
@@ -2198,11 +2234,12 @@ async def cb_rr_lobby(callback: types.CallbackQuery, board_id: str | None = None
     if msg_obj:
         try:
             await msg_obj.edit_caption(caption=text, reply_markup=kb, parse_mode="HTML")
-        except Exception:
-            try:
-                await msg_obj.edit_text(text=text, reply_markup=kb, parse_mode="HTML")
-            except Exception:
-                pass
+        except TelegramBadRequest as e:
+            if "message is not modified" not in str(e).lower():
+                await safe_edit_callback_message(callback, text, reply_markup=kb)
+        except Exception as e:
+            logger.debug(f"[RR] lobby edit_caption fallback: {e}")
+            await safe_edit_callback_message(callback, text, reply_markup=kb)
     await safe_callback_answer(callback)
 
 
@@ -2293,6 +2330,26 @@ async def cb_rr_create(callback: types.CallbackQuery, board_id: str | None = Non
         except Exception:
             pass
     spawn_task(_do_broadcast(), name=f"rr_bcast_cb_{game_id}")
+    if target_id is None:
+        try:
+            import inspect as _inspect
+            from event_push_engine import push_rr_open
+            _push_kwargs = {
+                "bot": callback.bot,
+                "board_id": board_id,
+                "challenger_anon_id": get_anon_id(user_id),
+                "bet": bet,
+                "exclude_uid": user_id,
+            }
+            _sig_params = _inspect.signature(push_rr_open).parameters
+            _accepts_var_kw = any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in _sig_params.values())
+            if _accepts_var_kw or "reply_markup" in _sig_params:
+                _push_kwargs["reply_markup"] = kb
+            if _accepts_var_kw or "start_payload" in _sig_params:
+                _push_kwargs["start_payload"] = f"rr_{game_id}"
+            spawn_task(push_rr_open(**_push_kwargs), name=f"rr_push_open_cb_{game_id}")
+        except Exception as push_err:
+            logger.debug(f"[RR] cb_rr_create push skipped: {push_err}")
 
 @rr_router.callback_query(F.data.startswith("rr_accept:"))
 async def cb_rr_accept(callback: types.CallbackQuery, board_id: str | None = None):
@@ -2413,9 +2470,17 @@ async def cb_rr_shoot(callback: types.CallbackQuery):
     if not ok:
         async with rr_lock:
             g_now = active_rr_games.get(game_id)
-            is_dead = (g_now is None) or g_now.get("finished") or (g_now.get("state") != "playing")
+            is_finished_now = bool(g_now and g_now.get("finished"))
+            is_dead = (g_now is None) or is_finished_now or (g_now.get("state") != "playing")
         if is_dead:
-            await safe_edit_callback_message(callback, action_text, reply_markup=None)
+            if is_finished_now and g_now:
+                await safe_edit_callback_message(
+                    callback,
+                    format_rr_game_message(g_now),
+                    reply_markup=get_rr_game_keyboard(game_id, is_finished=True),
+                )
+            else:
+                await safe_edit_callback_message(callback, action_text, reply_markup=None)
         await safe_callback_answer(callback, _strip_html(action_text), show_alert=True)
         return
 

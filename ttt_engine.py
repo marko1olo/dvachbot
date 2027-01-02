@@ -348,6 +348,7 @@ class TicTacToeGame:
     rematch_used: bool = False
     rematch_in_flight: bool = False
     start_screens_sent: bool = False
+    finish_quote: Optional[str] = None
 
     @property
     def pot(self) -> int:
@@ -418,8 +419,8 @@ def check_user_active_in_any_game(user_id: int, current_game_id: Optional[str] =
                 return "в дайс-дуэли"
             else:
                 user_active_dice_game.pop(user_id, None)
-    except Exception:
-        pass
+    except Exception as e:
+        logger.debug(f"[TTT] active Dice check skipped: {e}")
 
     # 3. Check Russian Roulette
     try:
@@ -431,8 +432,8 @@ def check_user_active_in_any_game(user_id: int, current_game_id: Optional[str] =
                 return "в русской рулетке"
             else:
                 user_active_rr_game.pop(user_id, None)
-    except Exception:
-        pass
+    except Exception as e:
+        logger.debug(f"[TTT] active RR check skipped: {e}")
 
     return None
 
@@ -489,11 +490,21 @@ def get_ttt_lobby_keyboard(bet: int, balance: int = 1000, target_user_id: int = 
         [InlineKeyboardButton(text=f"⚔️ Бросить вызов ({format_bet_amount(bet)})", callback_data=f"ttt:create:{bet}{t_tag}")],
         preset_row,
         ctrl_row,
+    ]
+    if balance < MIN_TTT_BET:
+        buttons.append([
+            InlineKeyboardButton(text="💼 Пойти на работу (/work)", callback_data="work_hub"),
+            InlineKeyboardButton(text="🎁 Ежедневный бонус (/daily)", callback_data="bonus_daily"),
+        ])
+    buttons.extend([
         [
             InlineKeyboardButton(text="🎲 Дуэли (/duel)", callback_data="cas:menu:duel"),
             InlineKeyboardButton(text="🔙 Меню Казино", callback_data="cas:hub"),
+        ],
+        [
+            InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main"),
         ]
-    ]
+    ])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
@@ -555,6 +566,9 @@ def get_ttt_game_keyboard(game: TicTacToeGame, include_rematch: bool = True) -> 
             InlineKeyboardButton(text="🎮 Новая ставка", callback_data="cas:menu:ttt"),
             InlineKeyboardButton(text="🔙 Меню Казино", callback_data="cas:hub")
         ])
+        buttons.append([
+            InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main")
+        ])
 
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
@@ -612,7 +626,9 @@ def render_game_text(game: TicTacToeGame) -> str:
             rake_label = f"Рейк Абу 5%: {rake:,} ₪"
         net_win = game.pot - rake
 
-        win_quote = random.choice(TTT_WIN_PUNCHLINES).strip("«»")
+        if not game.finish_quote:
+            game.finish_quote = random.choice(TTT_WIN_PUNCHLINES).strip("«»")
+        win_quote = game.finish_quote
         return (
             f"🏆 <b>ИГРА ЗАВЕРШЕНА: ПОБЕДА!</b>\n\n"
             f"👑 Победитель: {winner_emoji} <b>Анон [{winner_anon}]</b>\n"
@@ -623,7 +639,9 @@ def render_game_text(game: TicTacToeGame) -> str:
     elif game.finish_reason == "draw":
         fee = max(1, int(game.bet * ABU_DRAW_FEE_PERCENT))
         refund = game.bet - fee
-        draw_quote = random.choice(TTT_DRAW_PUNCHLINES).strip("«»")
+        if not game.finish_quote:
+            game.finish_quote = random.choice(TTT_DRAW_PUNCHLINES).strip("«»")
+        draw_quote = game.finish_quote
         return (
             f"🤝 <b>ИГРА ЗАВЕРШЕНА: БОЕВАЯ НИЧЬЯ!</b>\n\n"
             f"Ни один из гроссмейстеров не смог продавить оборону!\n"
@@ -644,7 +662,9 @@ def render_game_text(game: TicTacToeGame) -> str:
             rake = max(1, int(game.pot * ABU_WIN_RAKE_PERCENT))
             rake_label = f"Рейк Абу 5%: {rake:,} ₪"
         net_win = game.pot - rake
-        timeout_quote = random.choice(TTT_TIMEOUT_PUNCHLINES).strip("«»")
+        if not game.finish_quote:
+            game.finish_quote = random.choice(TTT_TIMEOUT_PUNCHLINES).strip("«»")
+        timeout_quote = game.finish_quote
         return (
             f"⏰ <b>ИГРА ЗАВЕРШЕНА: ТАЙМАУТ (120 сек)!</b>\n\n"
             f"💤 <b>Анон [{loser_anon}]</b> пропустил время хода и получает тех-луз!\n"
@@ -663,7 +683,9 @@ def render_game_text(game: TicTacToeGame) -> str:
             rake = max(1, int(game.pot * ABU_WIN_RAKE_PERCENT))
             rake_label = f"Рейк Абу 5%: {rake:,} ₪"
         net_win = game.pot - rake
-        surrender_quote = random.choice(TTT_SURRENDER_PUNCHLINES).strip("«»")
+        if not game.finish_quote:
+            game.finish_quote = random.choice(TTT_SURRENDER_PUNCHLINES).strip("«»")
+        surrender_quote = game.finish_quote
         return (
             f"🏳️ <b>ИГРА ЗАВЕРШЕНА: КАПИТУЛЯЦИЯ!</b>\n\n"
             f"<b>Анон [{loser_anon}]</b> выбросил белый флаг!\n"
@@ -1387,7 +1409,7 @@ async def accept_ttt_challenge(
                     await add_user_global_balance(db, game.challenger_id, game.board_id, game.bet)
                     await record_user_transaction(db, game.challenger_id, game.bet, "ttt", f"Возврат ставки: вызов #{game_id} аннулирован")
         if ch_restrict == "isolated":
-            return False, "🧘 Создатель вызова ушёл в самоизоляцию. Вызов отменён.", None
+            return False, "❌ Вызов аннулирован.", None
         if ch_restrict == "banned":
             return False, "⛔ Создатель вызова заблокирован. Вызов отменён.", None
         return False, "❌ Создатель вызова был замучен. Вызов отменён.", None
@@ -1599,7 +1621,8 @@ async def finish_ttt_game(
                 f"👑 <b>ПОБЕДА В КРЕСТИКАХ-НОЛИКАХ #{game.game_id}!</b>\n\n"
                 f"👤 Соперник: <b>Анон [{loser_anon}]</b>\n"
                 f"Ты собрал выигрышную линию!\n"
-                f"💰 Твой чистый выигрыш: <b>+{net_win:,} ₪</b> (банк {game.pot:,} ₪ за вычетом рейка {rake:,} ₪ в Казну Абу) зачислен на баланс!"
+                f"💰 Твой чистый выигрыш: <b>+{net_win:,} ₪</b> (банк {game.pot:,} ₪ за вычетом рейка {rake:,} ₪ в Казну Абу) зачислен на баланс!\n\n"
+                f"<i>Зачётная партия? Кинуть сопернику на чай реплаем на его пост: <code>/pay &lt;сумма&gt;</code></i>"
             )
             lose_notify_text = (
                 f"💀 <b>ПОРАЖЕНИЕ В КРЕСТИКАХ-НОЛИКАХ #{game.game_id}</b>\n\n"
@@ -1978,7 +2001,15 @@ async def cmd_ttt(message: Message, board_id: Optional[str] = None, stream: str 
         stream=stream
     )
     if not ok or not game:
-        await message.answer(err)
+        if "Недостаточно шекелей" in err:
+            from casino_engine import get_casino_insufficient_funds_keyboard
+            err_kb = get_casino_insufficient_funds_keyboard(int(balance))
+        else:
+            err_kb = InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="❌⭕ Открыть лобби (/ttt)", callback_data="cas:menu:ttt"),
+                InlineKeyboardButton(text="🔙 Меню Казино", callback_data="cas:hub"),
+            ]])
+        await message.answer(err, reply_markup=err_kb, parse_mode="HTML")
         return
 
     kb = get_ttt_challenge_keyboard(game.game_id)
@@ -2516,8 +2547,8 @@ async def cb_ttt_rematch(callback: CallbackQuery):
     if not sent_msg and msg_obj:
         try:
             sent_msg = await msg_obj.answer(card_text, reply_markup=kb, parse_mode="HTML")
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"[TTT] rematch fallback answer failed: {e}")
     if not sent_msg and callback.bot:
         try:
             sent_msg = await callback.bot.send_message(
@@ -2526,8 +2557,8 @@ async def cb_ttt_rematch(callback: CallbackQuery):
                 reply_markup=kb,
                 parse_mode="HTML",
             )
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"[TTT] rematch send_message failed: {e}")
     if sent_msg:
         raw_sent_chat = getattr(getattr(sent_msg, "chat", None), "id", None)
         sent_chat_id = raw_sent_chat if (isinstance(raw_sent_chat, int) and not isinstance(raw_sent_chat, bool)) else target_chat_id
@@ -2567,6 +2598,7 @@ async def ttt_watchdog_step(bot=None):
     """
     now = time.time()
     expired_pending = []
+    refunded_pending = set()
     muted_pending = []
     live_tick_games = []
     timeout_active_games = []
@@ -2646,6 +2678,7 @@ async def ttt_watchdog_step(bot=None):
                         user_active_ttt_session.pop(tgt_id, None)
                     expired_pending.append(gid)
             if should_refund:
+                refunded_pending.add(gid)
                 try:
                     db_inst = await get_pool()
                     async with db_lock:
@@ -2738,18 +2771,20 @@ async def ttt_watchdog_step(bot=None):
         if not game:
             continue
         bot_to_use = bot or game.bot_instance
+        ref_clause_dm = "ставка возвращена на баланс" if gid in refunded_pending else "ставка не списывалась"
+        ref_clause_pub = "ставка возвращена" if gid in refunded_pending else "ставка не списана"
         if bot_to_use and game.challenger_id:
             exp_dm_text = (
                 f"⏳ <b>ВЫЗОВ В КРЕСТИКИ-НОЛИКИ ИСТЕК</b>\n\n"
                 f"Ни один анон не принял твой вызов на <b>{game.bet:,} ₪</b> за 10 минут.\n"
-                f"Вызов аннулирован, ставка не списывалась."
+                f"Вызов аннулирован, {ref_clause_dm}."
             )
             spawn_task(send_pvp_direct_notification(bot_to_use, game.challenger_id, exp_dm_text), name="pvp_notify_ttt_expired")
 
         exp_board_text = (
             "⏳ <b>ВЫЗОВ В КРЕСТИКИ-НОЛИКИ ИСТЕК!</b>\n\n"
             "Ни один анон не принял вызов за 10 минут.\n"
-            "Вызов аннулирован, ставка не списана."
+            f"Вызов аннулирован, {ref_clause_pub}."
         )
         if bot_to_use and getattr(game, "broadcast_msgs", None):
             for chat_id, msg_id in list(game.broadcast_msgs):
@@ -2778,22 +2813,26 @@ async def ttt_watchdog_step(bot=None):
             continue
         bot_to_use = bot or game.bot_instance
         if r_reason == "isolated":
-            muted_text = (
+            dm_text = (
                 "🧘 <b>ВЫЗОВ В КРЕСТИКИ-НОЛИКИ АННУЛИРОВАН</b>\n\n"
-                "Создатель вызова ушёл в самоизоляцию. Игра отменена, ставка не списана."
+                "В режиме самоизоляции игры запрещены. Ставка не списана."
+            )
+            muted_text = (
+                "❌ <b>ВЫЗОВ В КРЕСТИКИ-НОЛИКИ АННУЛИРОВАН</b>\n\n"
+                "Игра отменена, ставка не списана."
             )
         elif r_reason == "banned":
-            muted_text = (
+            dm_text = muted_text = (
                 "⛔ <b>ВЫЗОВ В КРЕСТИКИ-НОЛИКИ АННУЛИРОВАН</b>\n\n"
                 "Создатель вызова был заблокирован. Игра отменена, ставка не списана."
             )
         else:
-            muted_text = (
+            dm_text = muted_text = (
                 "🔇 <b>ВЫЗОВ В КРЕСТИКИ-НОЛИКИ АННУЛИРОВАН</b>\n\n"
                 "Создатель вызова был замучен. Игра отменена, ставка не списана."
             )
         if bot_to_use and game.challenger_id:
-            spawn_task(send_pvp_direct_notification(bot_to_use, game.challenger_id, muted_text), name="pvp_notify_ttt_muted")
+            spawn_task(send_pvp_direct_notification(bot_to_use, game.challenger_id, dm_text), name="pvp_notify_ttt_muted")
 
         if bot_to_use and getattr(game, "broadcast_msgs", None):
             for chat_id, msg_id in list(game.broadcast_msgs):

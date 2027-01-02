@@ -8,11 +8,14 @@ Features interactive lobbies, non-triggering previews, bet adjusters, and atomic
 import random
 import time
 import asyncio
+import logging
 import math
 from contextlib import asynccontextmanager
 from typing import List, Tuple, Dict, Optional, Any
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from common.season_config import is_tax_holiday_active
+
+logger = logging.getLogger(__name__)
 
 # Global lock for thread-safe active sessions
 session_lock = asyncio.Lock()
@@ -224,8 +227,8 @@ async def transfer_tax_to_abu_fund(db, tax_amount: int) -> None:
     try:
         from common.database import add_to_abu_fund
         await add_to_abu_fund(db, tax_amount)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("[Casino] transfer_tax_to_abu_fund failed (tax=%s): %s", tax_amount, exc)
 
 
 SLOT_SYMBOLS = [
@@ -412,8 +415,12 @@ def clean_casino_cache():
         if ts < cutoff:
             _inflight_in_progress.pop(uid, None)
     for uid, lock in list(_user_inflight_locks.items()):
-        if not lock.locked() and uid not in user_casino_last_action:
+        if not lock.locked() and uid not in user_casino_last_action and uid not in _inflight_in_progress:
             _user_inflight_locks.pop(uid, None)
+    if len(user_win_streaks) > 10000:
+        for uid in list(user_win_streaks.keys()):
+            if uid not in user_casino_last_action and uid not in _inflight_in_progress:
+                user_win_streaks.pop(uid, None)
 
 
 def check_casino_cooldown(user_id: int, cooldown_sec: float = CASINO_COOLDOWN_SECONDS) -> CooldownResult:
@@ -622,7 +629,7 @@ def play_russian_roulette_shot(user_id: int, bet: int) -> Tuple[bool, float, int
 
     try:
         b_clean = int(bet) if not (isinstance(bet, float) and (math.isnan(bet) or math.isinf(bet))) else MIN_CASINO_BET
-    except Exception:
+    except (ValueError, TypeError, OverflowError):
         b_clean = MIN_CASINO_BET
     b_clean = min(MAX_ROULETTE_BET, max(MIN_CASINO_BET, b_clean))
 
@@ -994,6 +1001,10 @@ def get_casino_hub_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="⚖️ Народный суд (/court)", callback_data="court:info"),
         ],
         [
+            InlineKeyboardButton(text="🏦 Банк Абу (/bank)", callback_data="bank_main_hub"),
+            InlineKeyboardButton(text="🛒 Барахолка (/market)", callback_data="market_main_hub"),
+        ],
+        [
             InlineKeyboardButton(text="🛒 В Магазин (/shop)", callback_data="shop_main_hub"),
             InlineKeyboardButton(text="💼 На Работу (/work)", callback_data="work_main_hub"),
         ],
@@ -1068,7 +1079,7 @@ def get_slots_lobby_keyboard(bet: int = 100, balance: int = 10000) -> InlineKeyb
         InlineKeyboardButton(text=format_bet_amount(p), callback_data=f"cas:slots:lobby:{p}")
         for p in presets
     ]
-    spin_text = f"🎰 Крутить барабан (1000 ₪)" if bet == 1000 else f"🎰 Крутить барабан ({format_shekels(bet)})"
+    spin_text = f"🎰 Крутить барабан ({format_shekels(bet)})"
     buttons = [
         [InlineKeyboardButton(text=spin_text, callback_data=f"cas:slots:spin:{bet}")],
         preset_row,
@@ -1238,17 +1249,17 @@ def get_blackjack_replay_keyboard(bet: int = 100, balance: int = 10000) -> Inlin
     dynamic_max = min(MAX_CASINO_BET, get_max_bet_for_balance(balance))
     bet = min(dynamic_max, max(MIN_CASINO_BET, bet))
     double_bet = min(dynamic_max, min(balance, bet * 2)) if balance >= bet * 2 else bet
+    top_row = [InlineKeyboardButton(text=f"🔄 Повторить ({format_shekels(bet)})", callback_data=f"cas:bj:start:{bet}")]
+    if balance >= bet * 2 and double_bet > bet:
+        top_row.append(InlineKeyboardButton(text=f"⚡ Удвоить ({format_shekels(double_bet)})", callback_data=f"cas:bj:start:{double_bet}"))
     buttons = [
-        [
-            InlineKeyboardButton(text=f"🔄 Повторить ({format_shekels(bet)})", callback_data=f"cas:bj:start:{bet}"),
-            InlineKeyboardButton(text=f"⚡ Удвоить ({format_shekels(double_bet)})", callback_data=f"cas:bj:start:{double_bet}")
-        ],
+        top_row,
         [
             InlineKeyboardButton(text="⚙️ Выбрать ставку", callback_data=f"cas:bj:lobby:{bet}"),
             InlineKeyboardButton(text="◀️ Назад в Казино", callback_data="cas:hub"),
         ],
     ]
-    if balance < MIN_CASINO_BET:
+    if balance < MIN_CASINO_BET or balance < bet:
         buttons.append([
             InlineKeyboardButton(text="💼 Пойти на работу (/work)", callback_data="work_hub"),
             InlineKeyboardButton(text="🎁 Ежедневный бонус (/daily)", callback_data="bonus_daily"),

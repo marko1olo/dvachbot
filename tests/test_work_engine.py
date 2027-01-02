@@ -427,8 +427,8 @@ async def test_build_work_card_length_under_1024_all_tiers():
             assert f"{shifts} смен" in caption
 
             # 2. Keyboard structure assertion
-            # 13 rows of vacancies (13 rows of 2 = 26) + 4 rows side hustles + 2 rows nav = 19 rows
-            assert len(markup.inline_keyboard) == 19
+            # 13 rows of vacancies (13 rows of 2 = 26) + 4 rows side hustles + 3 cross-link rows + 2 rows nav = 22 rows
+            assert len(markup.inline_keyboard) == 22
 
             # 3. Check badge states on vacancy buttons
             all_buttons = [btn for row in markup.inline_keyboard[:13] for btn in row]
@@ -683,16 +683,16 @@ def test_night_shift_active_and_multiplier():
 def test_global_daily_fatigue_scale_tiers():
     """
     Verifies the 5 distinct global daily fatigue tiers:
-    1–3 shifts: 100%
-    4–6 shifts: 80% (-20%)
-    7–10 shifts: 55% (-45%)
-    11–15 shifts: 35% (-65%)
-    16+ shifts: 20% (-80% floor)
+    1–6 shifts: 100%
+    7–10 shifts: 85% (-15%)
+    11–15 shifts: 65% (-35%)
+    16–20 shifts: 50% (-50%)
+    21+ shifts: 35% (-65% floor)
     """
     now = int(time.time())
 
-    # Tier 1: Shifts 1-3 (100% payout, no fatigue note)
-    for prior_count in [0, 1, 2]:
+    # Tier 1: Shifts 1-6 (100% payout, no fatigue note)
+    for prior_count in [0, 1, 2, 3, 4, 5]:
         prior_shifts = [now - 1000 - i * 60 for i in range(prior_count)]
         items = {
             "work_shifts": 50,
@@ -706,23 +706,7 @@ def test_global_daily_fatigue_scale_tiers():
             assert reward == 100, f"Expected 100 at prior={prior_count}, got {reward}"
             assert "Усталость" not in msg
 
-    # Tier 2: Shifts 4-6 (80% payout)
-    for prior_count in [3, 4, 5]:
-        prior_shifts = [now - 1000 - i * 60 for i in range(prior_count)]
-        items = {
-            "work_shifts": 50,
-            "work_cooldowns": {},
-            "recent_shifts": {"bottles": prior_shifts},
-            "unlocked_achievements": ["ach_first_work", "ach_work_10", "ach_work_50"]
-        }
-        with patch("random.random", return_value=0.5), patch("random.randint", return_value=100):
-            succ, reward, msg, _ = execute_job_action("bottles", items)
-            assert succ is True
-            assert reward == 80
-            assert f"смена #{prior_count + 1}" in msg
-            assert "-20%" in msg
-
-    # Tier 3: Shifts 7-10 (55% payout)
+    # Tier 2: Shifts 7-10 (85% payout)
     for prior_count in [6, 7, 8, 9]:
         prior_shifts = [now - 1000 - i * 60 for i in range(prior_count)]
         items = {
@@ -734,12 +718,44 @@ def test_global_daily_fatigue_scale_tiers():
         with patch("random.random", return_value=0.5), patch("random.randint", return_value=100):
             succ, reward, msg, _ = execute_job_action("bottles", items)
             assert succ is True
-            assert reward == 55
+            assert reward == 85
             assert f"смена #{prior_count + 1}" in msg
-            assert "-45%" in msg
+            assert "-15%" in msg
 
-    # Tier 4: Shifts 11-15 (35% payout)
+    # Tier 3: Shifts 11-15 (65% payout)
     for prior_count in [10, 11, 12, 13, 14]:
+        prior_shifts = [now - 1000 - i * 60 for i in range(prior_count)]
+        items = {
+            "work_shifts": 50,
+            "work_cooldowns": {},
+            "recent_shifts": {"bottles": prior_shifts},
+            "unlocked_achievements": ["ach_first_work", "ach_work_10", "ach_work_50"]
+        }
+        with patch("random.random", return_value=0.5), patch("random.randint", return_value=100):
+            succ, reward, msg, _ = execute_job_action("bottles", items)
+            assert succ is True
+            assert reward == 65
+            assert f"смена #{prior_count + 1}" in msg
+            assert "-35%" in msg
+
+    # Tier 4: Shifts 16-20 (50% payout)
+    for prior_count in [15, 16, 17, 18, 19]:
+        prior_shifts = [now - 1000 - i * 60 for i in range(prior_count)]
+        items = {
+            "work_shifts": 50,
+            "work_cooldowns": {},
+            "recent_shifts": {"bottles": prior_shifts},
+            "unlocked_achievements": ["ach_first_work", "ach_work_10", "ach_work_50"]
+        }
+        with patch("random.random", return_value=0.5), patch("random.randint", return_value=100):
+            succ, reward, msg, _ = execute_job_action("bottles", items)
+            assert succ is True
+            assert reward == 50
+            assert f"смена #{prior_count + 1}" in msg
+            assert "-50%" in msg
+
+    # Tier 5: Shifts 21+ (35% floor payout)
+    for prior_count in [20, 25, 30]:
         prior_shifts = [now - 1000 - i * 60 for i in range(prior_count)]
         items = {
             "work_shifts": 50,
@@ -754,22 +770,6 @@ def test_global_daily_fatigue_scale_tiers():
             assert f"смена #{prior_count + 1}" in msg
             assert "-65%" in msg
 
-    # Tier 5: Shifts 16+ (20% floor payout)
-    for prior_count in [15, 20, 25]:
-        prior_shifts = [now - 1000 - i * 60 for i in range(prior_count)]
-        items = {
-            "work_shifts": 50,
-            "work_cooldowns": {},
-            "recent_shifts": {"bottles": prior_shifts},
-            "unlocked_achievements": ["ach_first_work", "ach_work_10", "ach_work_50"]
-        }
-        with patch("random.random", return_value=0.5), patch("random.randint", return_value=100):
-            succ, reward, msg, _ = execute_job_action("bottles", items)
-            assert succ is True
-            assert reward == 20
-            assert f"смена #{prior_count + 1}" in msg
-            assert "-80%" in msg
-
 
 def test_global_fatigue_cross_vacancy():
     """
@@ -778,24 +778,24 @@ def test_global_fatigue_cross_vacancy():
     Prevents button-mashing across all 26 vacancies.
     """
     now = int(time.time())
-    # User completed 3 shifts across 3 different vacancies in the last 24h
+    # User completed 6 shifts across 3 different vacancies in the last 24h
     items = {
         "work_shifts": 50,
         "work_cooldowns": {},
         "recent_shifts": {
-            "bottles": [now - 3600],
-            "sweeper": [now - 2400],
-            "shoplifter": [now - 1200],
+            "bottles": [now - 3600, now - 3500],
+            "sweeper": [now - 2400, now - 2300],
+            "shoplifter": [now - 1200, now - 1100],
         },
         "unlocked_achievements": ["ach_first_work", "ach_work_10", "ach_work_50"]
     }
 
-    # Working 'courier' now is the 4th shift overall -> 80% multiplier (-20% fatigue)
+    # Working 'courier' now is the 7th shift overall -> 85% multiplier (-15% fatigue)
     with patch("random.random", return_value=0.5), patch("random.randint", return_value=100):
         succ, reward, msg, _ = execute_job_action("courier", items)
         assert succ is True
-        assert reward == 80
-        assert "⚡ Усталость: -20% (смена #4)" in msg
+        assert reward == 85
+        assert "⚡ Усталость: -15% (смена #7)" in msg
 
 
 def test_multiplier_hard_cap_2_25x():
@@ -877,67 +877,65 @@ def test_get_user_daily_fatigue_info_all_tiers():
     from common.work_engine import get_user_daily_fatigue_info, format_fatigue_badge
     now = 1700000000
 
-    # 1. Tier 1: 0-3 shifts (100% efficiency, next_tier_at: 4)
-    for count in [0, 1, 2, 3]:
+    # 1. Tier 1: 0-6 shifts (100% efficiency, next_tier_at: 7)
+    for count in [0, 1, 3, 6]:
         shifts = {"bottles": [now - i * 100 for i in range(count)]}
         info = get_user_daily_fatigue_info(shifts, now=now)
         assert info["shifts_today"] == count
         assert info["efficiency_pct"] == 100
-        assert info["tier_desc"] == "1-3 смены (100%)"
-        assert info["next_tier_at"] == 4
+        assert info["tier_desc"] == "1–6 смен (100%)"
+        assert info["next_tier_at"] == 7
         badge = format_fatigue_badge(info)
         assert badge == f"⚡ Смена за сутки: {count} | Эффективность: 100%"
 
-    # 2. Tier 2: 4-6 shifts (80% efficiency, next_tier_at: 7)
-    # format_fatigue_badge appends " • спад {recovery_text}" when eff < 100 and recovery_text is set.
-    # Shifts are spaced 100s apart, so oldest shift decays in ~86400 - (count-1)*100 sec → recovery_text is set.
-    for count in [4, 5, 6]:
+    # 2. Tier 2: 7-10 shifts (85% efficiency, next_tier_at: 11)
+    for count in [7, 8, 10]:
         shifts = {"bottles": [now - i * 100 for i in range(count)]}
         info = get_user_daily_fatigue_info(shifts, now=now)
         assert info["shifts_today"] == count
-        assert info["efficiency_pct"] == 80
-        assert info["tier_desc"] == "4-6 смен (80%)"
-        assert info["next_tier_at"] == 7
+        assert info["efficiency_pct"] == 85
+        assert info["tier_desc"] == "7–10 смен (85%)"
+        assert info["next_tier_at"] == 11
         assert info["recovery_text"], "recovery_text must be non-empty when shifts are within 24h window"
         badge = format_fatigue_badge(info)
-        expected_prefix = f"⚡ Смена за сутки: {count} | Эффективность: 80% (усталость -20%"
+        expected_prefix = f"⚡ Смена за сутки: {count} | Эффективность: 85% (усталость -15%"
         assert badge.startswith(expected_prefix), f"badge={badge!r}"
         assert " • спад " in badge, f"expected recovery suffix in badge: {badge!r}"
 
-    # 3. Tier 3: 7-10 shifts (55% efficiency, next_tier_at: 11)
-    for count in [7, 8, 9, 10]:
-        shifts = {"bottles": [now - i * 100 for i in range(count)]}
-        info = get_user_daily_fatigue_info(shifts, now=now)
-        assert info["shifts_today"] == count
-        assert info["efficiency_pct"] == 55
-        assert info["tier_desc"] == "7-10 смен (55%)"
-        assert info["next_tier_at"] == 11
-        badge = format_fatigue_badge(info)
-        expected_prefix = f"⚡ Смена за сутки: {count} | Эффективность: 55% (усталость -45%"
-        assert badge.startswith(expected_prefix), f"badge={badge!r}"
-
-    # 4. Tier 4: 11-15 shifts (35% efficiency, next_tier_at: 16)
+    # 3. Tier 3: 11-15 shifts (65% efficiency, next_tier_at: 16)
     for count in [11, 13, 15]:
         shifts = {"bottles": [now - i * 100 for i in range(count)]}
         info = get_user_daily_fatigue_info(shifts, now=now)
         assert info["shifts_today"] == count
-        assert info["efficiency_pct"] == 35
-        assert info["tier_desc"] == "11-15 смен (35%)"
+        assert info["efficiency_pct"] == 65
+        assert info["tier_desc"] == "11–15 смен (65%)"
         assert info["next_tier_at"] == 16
         badge = format_fatigue_badge(info)
-        expected_prefix = f"⚡ Смена за сутки: {count} | Эффективность: 35% (усталость -65%"
+        expected_prefix = f"⚡ Смена за сутки: {count} | Эффективность: 65% (усталость -35%"
         assert badge.startswith(expected_prefix), f"badge={badge!r}"
 
-    # 5. Tier 5: 16+ shifts (20% floor efficiency, next_tier_at: None)
-    for count in [16, 20, 50]:
+    # 4. Tier 4: 16-20 shifts (50% efficiency, next_tier_at: 21)
+    for count in [16, 18, 20]:
         shifts = {"bottles": [now - i * 100 for i in range(count)]}
         info = get_user_daily_fatigue_info(shifts, now=now)
         assert info["shifts_today"] == count
-        assert info["efficiency_pct"] == 20
-        assert info["tier_desc"] == "16+ смен (20%)"
+        assert info["efficiency_pct"] == 50
+        assert info["tier_desc"] == "16–20 смен (50%)"
+        assert info["next_tier_at"] == 21
+        badge = format_fatigue_badge(info)
+        expected_prefix = f"⚡ Смена за сутки: {count} | Эффективность: 50% (усталость -50%"
+        assert badge.startswith(expected_prefix), f"badge={badge!r}"
+
+    # 5. Tier 5: 21+ shifts (35% floor efficiency, next_tier_at: None)
+    for count in [21, 25, 50]:
+        shifts = {"bottles": [now - i * 100 for i in range(count)]}
+        info = get_user_daily_fatigue_info(shifts, now=now)
+        assert info["shifts_today"] == count
+        assert info["efficiency_pct"] == 35
+        assert info["tier_desc"] == "21+ смен (35%)"
         assert info["next_tier_at"] is None
         badge = format_fatigue_badge(info)
-        expected_prefix = f"⚡ Смена за сутки: {count} | Эффективность: 20% (усталость -80%"
+        expected_prefix = f"⚡ Смена за сутки: {count} | Эффективность: 35% (усталость -65%"
         assert badge.startswith(expected_prefix), f"badge={badge!r}"
 
 
@@ -1004,12 +1002,12 @@ async def test_work_ui_transparency_in_menu_and_result():
     )
     await db_conn.commit()
 
-    # User with 4 shifts today (80% tier)
+    # User with 7 shifts today (85% tier)
     items = {
-        "work_shifts": 4,
+        "work_shifts": 7,
         "work_cooldowns": {},
         "recent_shifts": {
-            "bottles": [now - 3000, now - 2000, now - 1000, now - 500]
+            "bottles": [now - 6000, now - 5000, now - 4000, now - 3000, now - 2000, now - 1000, now - 500]
         }
     }
     await db_conn.execute(
@@ -1020,13 +1018,13 @@ async def test_work_ui_transparency_in_menu_and_result():
 
     with patch("main.get_pool", return_value=db_conn):
         caption, _ = await main._build_work_card(888, "b")
-        assert "⚡ Смена за сутки: 4 | Эффективность: 80% (усталость -20%" in caption
+        assert "⚡ Смена за сутки: 7 | Эффективность: 85% (усталость -15%" in caption
 
     # Check shift execution result includes fatigue status
     with patch("random.random", return_value=0.5), patch("random.randint", return_value=100):
-        # 5th shift -> Tier 2 (80%)
+        # 8th shift -> Tier 2 (85%)
         succ, change, msg, drop = execute_job_action("bottles", items)
         assert succ is True
-        assert "⚡ Смена за сутки: 5 | Эффективность: 80% (усталость -20%" in msg
+        assert "⚡ Смена за сутки: 8 | Эффективность: 85% (усталость -15%" in msg
 
     await db_conn.close()

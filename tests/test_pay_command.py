@@ -90,6 +90,8 @@ async def test_cmd_pay_self_transfer():
     mock_msg.reply = AsyncMock()
 
     with patch("main.get_pool", new=AsyncMock(return_value=MagicMock(commit=AsyncMock()))), \
+         patch("main._is_user_isolated_any", new=AsyncMock(return_value=False)), \
+         patch("common.pay_stats.get_user_total_posts_safe", new=AsyncMock(return_value=0)), \
          patch("main.get_user_global_balance", new=AsyncMock(return_value=5000)), \
          patch("main.get_author_id_by_reply", new=AsyncMock(return_value=123456)):
         await cmd_pay(mock_msg, board_id="b")
@@ -111,6 +113,8 @@ async def test_cmd_pay_bot_transfer():
     mock_msg.reply = AsyncMock()
 
     with patch("main.get_pool", new=AsyncMock(return_value=MagicMock(commit=AsyncMock()))), \
+         patch("main._is_user_isolated_any", new=AsyncMock(return_value=False)), \
+         patch("common.pay_stats.get_user_total_posts_safe", new=AsyncMock(return_value=0)), \
          patch("main.get_user_global_balance", new=AsyncMock(return_value=5000)), \
          patch("main.get_author_id_by_reply", new=AsyncMock(return_value=0)):
         await cmd_pay(mock_msg, board_id="b")
@@ -187,6 +191,8 @@ async def test_cmd_pay_target_muted():
     db.commit = AsyncMock()
 
     with patch("main.get_pool", new=AsyncMock(return_value=db)), \
+         patch("main._is_user_isolated_any", new=AsyncMock(return_value=False)), \
+         patch("common.pay_stats.get_user_total_posts_safe", new=AsyncMock(return_value=0)), \
          patch("main.get_user_global_balance", new=AsyncMock(return_value=10000)), \
          patch("main.get_author_id_by_reply", new=AsyncMock(return_value=654321)):
         await cmd_pay(mock_msg, board_id="b")
@@ -220,6 +226,8 @@ async def test_cmd_pay_sender_muted():
     db.commit = AsyncMock()
 
     with patch("main.get_pool", new=AsyncMock(return_value=db)), \
+         patch("main._is_user_isolated_any", new=AsyncMock(return_value=False)), \
+         patch("common.pay_stats.get_user_total_posts_safe", new=AsyncMock(return_value=0)), \
          patch("main.get_user_global_balance", new=AsyncMock(return_value=10000)), \
          patch("main.get_author_id_by_reply", new=AsyncMock(return_value=654321)):
         await cmd_pay(mock_msg, board_id="b")

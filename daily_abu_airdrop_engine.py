@@ -410,6 +410,9 @@ def build_newbie_grant_keyboard(*, ny_active: bool = False, ny_gift_claimed: boo
             InlineKeyboardButton(text="🎲 Поставить (/bet)", callback_data="bet:hub"),
             InlineKeyboardButton(text="🎰 Слоты", callback_data="cas:hub"),
         ],
+        [
+            InlineKeyboardButton(text="🤝 +22,320 ₪ за друга (/ref)", callback_data="prof_ref"),
+        ],
     ]
     if ny_active and not ny_gift_claimed:
         rows.append([InlineKeyboardButton(text="🎄 НГ-подарок 2027", callback_data="ny:claim_gift")])

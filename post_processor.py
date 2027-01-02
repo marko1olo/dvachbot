@@ -408,6 +408,17 @@ class NewPostProcessor:
                 spawn_task(check_and_grant_newbie_post_bonus(self.user_id, self.board_id, self.bot_instance))
             except Exception:
                 pass
+            try:
+                from common.referral_engine import activate_pending_referral
+                from common.db_pool import get_pool as _get_ref_pool
+
+                async def _maybe_activate_ref(_uid: int = self.user_id, _bid: str = self.board_id, _bot=self.bot_instance, _stream: str = self.stream):
+                    _db = await _get_ref_pool()
+                    await activate_pending_referral(_db, _bot, _uid, board_id=_bid, stream=_stream)
+
+                spawn_task(_maybe_activate_ref(), name=f"ref_activate_{self.user_id}")
+            except Exception:
+                pass
 
         if self.current_post_num is None:
             logger.error(

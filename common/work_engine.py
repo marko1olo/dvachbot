@@ -1971,15 +1971,64 @@ def _clean_recent_shifts(
     return cleaned, all_valid
 
 
+def get_fatigue_tier(shifts_count: int) -> Tuple[int, str, Optional[int]]:
+    """
+    Single source of truth for rolling 24h /work fatigue efficiency:
+      - 1–6 shifts:  100% (comfortable daily play)
+      - 7–10 shifts:  85%
+      - 11–15 shifts: 65%
+      - 16–20 shifts: 50%
+      - 21+ shifts:   35% floor
+    """
+    n = max(0, _safe_int(shifts_count))
+    if n <= 6:
+        return 100, "1–6 смен (100%)", 7
+    if n <= 10:
+        return 85, "7–10 смен (85%)", 11
+    if n <= 15:
+        return 65, "11–15 смен (65%)", 16
+    if n <= 20:
+        return 50, "16–20 смен (50%)", 21
+    return 35, "21+ смен (35%)", None
+
+
+def relieve_fatigue_shifts(active_items: Dict[str, Any], count: int = 2, now: Optional[float] = None) -> int:
+    """Removes up to `count` oldest timestamps from rolling 24h `recent_shifts` (e.g. Flash Ultra boost)."""
+    if not isinstance(active_items, dict) or count <= 0:
+        return 0
+    now_val = time.time() if (now is None or isinstance(now, bool)) else _safe_float(now, default=time.time())
+    cleaned, _ = _clean_recent_shifts(active_items.get("recent_shifts"), now_val)
+    if not cleaned:
+        return 0
+    entries: List[Tuple[float, str, int]] = []
+    for jid, ts_list in cleaned.items():
+        for idx, ts_val in enumerate(ts_list):
+            entries.append((ts_val, jid, idx))
+    entries.sort(key=lambda item: item[0])
+    to_drop: Dict[str, set[int]] = {}
+    removed = 0
+    for _ts_val, jid, idx in entries[:count]:
+        to_drop.setdefault(jid, set()).add(idx)
+        removed += 1
+    updated: Dict[str, List[float]] = {}
+    for jid, ts_list in cleaned.items():
+        drop_idxs = to_drop.get(jid)
+        kept = [v for i, v in enumerate(ts_list) if not drop_idxs or i not in drop_idxs]
+        if kept:
+            updated[jid] = kept
+    active_items["recent_shifts"] = updated
+    return removed
+
+
 def get_user_daily_fatigue_info(recent_shifts: Any, now: Optional[float] = None) -> Dict[str, Any]:
     """
     Returns daily fatigue metrics for the rolling 24-hour window across all vacancies.
     Returns:
         {
             'shifts_today': N,
-            'efficiency_pct': 100/80/55/35/20,
-            'tier_desc': '1-3 смены (100%)',
-            'next_tier_at': 4,
+            'efficiency_pct': 100/85/65/50/35,
+            'tier_desc': '1–6 смен (100%)',
+            'next_tier_at': 7,
             'recovery_sec': seconds_until_first_shift_decay,
             'recovery_text': human_readable_recovery_time
         }
@@ -1992,30 +2041,11 @@ def get_user_daily_fatigue_info(recent_shifts: Any, now: Optional[float] = None)
     _, all_valid = _clean_recent_shifts(recent_shifts, now_val)
     total_shifts_today = len(all_valid)
 
-    if total_shifts_today <= 3:
-        eff = 100
-        desc = "1-3 смены (100%)"
-        next_at = 4
-    elif total_shifts_today <= 6:
-        eff = 80
-        desc = "4-6 смен (80%)"
-        next_at = 7
-    elif total_shifts_today <= 10:
-        eff = 55
-        desc = "7-10 смен (55%)"
-        next_at = 11
-    elif total_shifts_today <= 15:
-        eff = 35
-        desc = "11-15 смен (35%)"
-        next_at = 16
-    else:
-        eff = 20
-        desc = "16+ смен (20%)"
-        next_at = None
+    eff, desc, next_at = get_fatigue_tier(total_shifts_today)
 
     recovery_sec = 0
     recovery_text = ""
-    if all_valid and total_shifts_today > 3:
+    if all_valid and total_shifts_today > 6:
         oldest_ts = min(all_valid)
         recovery_sec = max(0, int(oldest_ts + 86400 - now_val))
         if recovery_sec > 0:
@@ -2602,13 +2632,8 @@ def execute_job_action(
 
         salary_mult = round(salary_mult, 2)
 
-        # Global Daily Fatigue System (Cross-Vacancy, 24-Hour Rolling Window)
-        # Scale:
-        #   Shifts 1–3:  100% (mult = 1.00)
-        #   Shifts 4–6:   80% (mult = 0.80)
-        #   Shifts 7–10:  55% (mult = 0.55)
-        #   Shifts 11–15: 35% (mult = 0.35)
-        #   Shifts 16+:   20% (mult = 0.20 floor)
+        # Global Daily Fatigue System (Cross-Vacancy, 24-Hour Rolling Window, SSOT via get_fatigue_tier)
+        # Scale: 1–6: 100% | 7–10: 85% | 11–15: 65% | 16–20: 50% | 21+: 35% floor
         cleaned_shifts, all_valid_ts = _clean_recent_shifts(
             current_items.get("recent_shifts"),
             now,
@@ -2618,19 +2643,11 @@ def execute_job_action(
         total_shifts_today = len(all_valid_ts)
         current_shift_num = total_shifts_today + 1
 
-        if current_shift_num <= 3:
-            fatigue_mult = 1.00
-        elif current_shift_num <= 6:
-            fatigue_mult = 0.80
-        elif current_shift_num <= 10:
-            fatigue_mult = 0.55
-        elif current_shift_num <= 15:
-            fatigue_mult = 0.35
-        else:
-            fatigue_mult = 0.20
+        eff_pct, _tier_desc, _next_tier = get_fatigue_tier(current_shift_num)
+        fatigue_mult = eff_pct / 100.0
 
         rec_text = ""
-        if all_valid_ts and current_shift_num > 3:
+        if all_valid_ts and current_shift_num > 6:
             oldest_ts = min(all_valid_ts)
             rec_sec = max(0, int(oldest_ts + 86400 - now))
             if rec_sec > 0:

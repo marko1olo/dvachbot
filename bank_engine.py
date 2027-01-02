@@ -546,9 +546,18 @@ async def create_bank_deposit(
         if active_count >= MAX_ACTIVE_DEPOSITS_PER_USER:
             return False, None, f"Достигнут лимит активных вкладов ({active_count}/{MAX_ACTIVE_DEPOSITS_PER_USER} шт). Снимите старые вклады перед открытием новых."
 
-        # Security checks: розыск и меченые шекели (канонический кросс-бордовый агрегатор)
+        # Security checks: розыск (с авто-сбросом истёкшего срока) и меченые шекели
         from common.bot_helpers import _get_user_active_items
         ai_data = await _get_user_active_items(db, user_id, b_id)
+        try:
+            from criminal_syndicate_engine import apply_wanted_decay, check_and_release_sentence_served
+            if await check_and_release_sentence_served(db, user_id, b_id, ai_data, current_ts=now):
+                ai_data = await _get_user_active_items(db, user_id, b_id)
+            elif apply_wanted_decay(ai_data, current_ts=now):
+                from criminal_syndicate_engine import sync_user_criminal_status
+                await sync_user_criminal_status(db, user_id, ai_data)
+        except Exception as e:
+            logger.debug(f"[create_bank_deposit] Wanted decay check error for {user_id}: {e}")
 
         wanted_stars = int(ai_data.get("wanted_stars", 0) or 0)
         if wanted_stars >= 5:
@@ -672,8 +681,8 @@ async def withdraw_bank_deposit(
                 elif apply_wanted_decay(ai_data, current_ts=now):
                     from criminal_syndicate_engine import sync_user_criminal_status
                     await sync_user_criminal_status(db, user_id, ai_data)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.debug(f"[withdraw_bank_deposit] Wanted decay check error for {user_id}: {e}")
             wanted_stars = int(ai_data.get("wanted_stars", 0) or 0)
             if wanted_stars >= 5:
                 return (
@@ -684,8 +693,8 @@ async def withdraw_bank_deposit(
                     f"Сбросьте розыск через взятку (<code>/bribe_cop</code>), адвоката (<code>/lawyer</code>), "
                     f"поддельный паспорт (<code>/darknet</code>) или отсидите срок!"
                 )
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"[withdraw_bank_deposit] Wanted security check error for {user_id}: {e}")
 
     async with db_transaction(db):
         async with db.execute(
@@ -762,7 +771,7 @@ async def withdraw_bank_deposit(
                 final_status = "broken_early"
 
                 if fee_or_penalty > 0:
-                    await add_to_abu_fund(db, fee_or_penalty, donor_id=user_id, reason=f"Штраф за досрочное снятие Депозита Сыча #{deposit_id}")
+                    await add_to_abu_fund(db, fee_or_penalty, donor_id=user_id, reason=f"Штраф за досрочное снятие Депозита Скуфа #{deposit_id}")
             else:
                 interest_paid = round(total_accrued, 2)
                 fee_or_penalty = 0.0
@@ -1080,6 +1089,11 @@ def build_bank_dashboard_view(
     total_bank = round(total_principal + total_accrued, 2)
     total_wealth = round(wallet_balance + total_bank, 2)
 
+    holiday_line = (
+        "\n🎄 <i>Налоговые каникулы: комиссия Сейфа Сыча 0%!</i>"
+        if is_tax_holiday_active()
+        else ""
+    )
     lines = [
         "🏦 <b>БАНК АБУ — ЗАЩИЩЕННЫЙ СЕЙФ</b>\n",
         f"💰 <b>Кошелек:</b> <code>{wallet_balance:,.2f} ₪</code> <i>(уязвим для /rob)</i>",
@@ -1087,7 +1101,7 @@ def build_bank_dashboard_view(
         f"📈 <b>Накопленные %:</b> <code>+{total_accrued:,.2f} ₪</code>",
         f"💵 <b>Всего в Банке:</b> <code>{total_bank:,.2f} ₪</code>",
         f"💎 <b>Капитал:</b> <code>{total_wealth:,.2f} ₪</code>",
-        "<i>ℹ️ Вклады: скидка 50% на налог на богатство (не 100% освобождение); полный иммунитет — /isolation на всех активных досках (простой 24ч+).</i>\n",
+        f"<i>ℹ️ Вклады: скидка 50% на налог на богатство; полный иммунитет — /isolation (24ч+).</i>{holiday_line}\n",
         "<code>────────────────────────</code>",
         "📊 <b>ТВОИ ДЕПОЗИТЫ:</b>",
     ]
@@ -1170,6 +1184,11 @@ def build_bank_hub_kb(dirty_balance: float = 0.0) -> InlineKeyboardMarkup:
         InlineKeyboardButton(text="🏬 Торговый Хаб (/shop)", callback_data="shop_main_hub"),
     ])
     kb.append([
+        InlineKeyboardButton(text="🏛 Аукцион (/auction)", callback_data="auc_page:1"),
+        InlineKeyboardButton(text="🎲 Ставки (/bet)", callback_data="bet:hub"),
+    ])
+    kb.append([
+        InlineKeyboardButton(text="◀️ Назад", callback_data="shub:economy"),
         InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main"),
     ])
     return InlineKeyboardMarkup(inline_keyboard=kb)
@@ -1352,7 +1371,8 @@ async def cmd_bank(message: types.Message, board_id: str | None = None, stream: 
         from common.bot_helpers import _get_user_active_items
         active_items = await _get_user_active_items(db, user_id, b_id)
         dirty_bal = float(active_items.get("dirty_balance", 0.0) or 0.0)
-    except Exception:
+    except Exception as e:
+        logger.debug(f"[cmd_bank] dirty_balance check error for {user_id}: {e}")
         dirty_bal = 0.0
 
     text, kb = build_bank_dashboard_view(wallet_balance, total_principal, total_accrued, deposits, dirty_balance=dirty_bal)
@@ -1630,7 +1650,9 @@ async def cmd_withdraw(message: types.Message, board_id: str | None = None, stre
 
         if target_dep["is_locked"]:
             # Показываем предупреждение о досрочном снятии
-            penalty_val = round(target_dep["principal"] * (0.03 if target_dep["tier_id"] == "skuf" else 0.10), 2)
+            tier_cfg = BANK_TIERS.get(target_dep["tier_id"], BANK_TIERS["skuf"])
+            penalty_pct = float(tier_cfg.get("early_penalty_pct", 0.03) or 0.03)
+            penalty_val = round(target_dep["principal"] * penalty_pct, 2)
             payout_val = round(target_dep["principal"] - penalty_val, 2)
             rem_str = format_remaining_time(target_dep["remaining_lock_sec"])
 
@@ -1640,7 +1662,7 @@ async def cmd_withdraw(message: types.Message, board_id: str | None = None, stre
                 f"Вклад заблокирован еще на <b>{rem_str}</b>.\n\n"
                 f"При досрочном выводе:\n"
                 f"• Сгорят ВСЕ начисленные проценты: <b>+{target_dep['accrued_interest']:,.2f} ₪</b>\n"
-                f"• Штраф: <b>-{penalty_val:,.2f} ₪</b>\n"
+                f"• Штраф ({int(penalty_pct * 100)}%): <b>-{penalty_val:,.2f} ₪</b>\n"
                 f"• Вы получите на руки: <b>{payout_val:,.2f} ₪</b>\n\n"
                 f"Вы действительно хотите сорвать вклад?"
             )
@@ -1651,7 +1673,13 @@ async def cmd_withdraw(message: types.Message, board_id: str | None = None, stre
                     InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main"),
                 ],
             ])
-            await message.answer(warn_text, reply_markup=kb, parse_mode="HTML")
+            sent_warn = await message.answer(warn_text, reply_markup=kb, parse_mode="HTML")
+            if sent_warn is not None:
+                from common.bot_helpers import track_menu_owner
+                w_chat_id = getattr(getattr(sent_warn, "chat", None), "id", None)
+                w_msg_id = getattr(sent_warn, "message_id", None)
+                if isinstance(w_chat_id, int) and isinstance(w_msg_id, int) and isinstance(user_id, int):
+                    track_menu_owner((w_chat_id, w_msg_id), user_id)
             return
 
         # Штатный вывод
@@ -1660,12 +1688,15 @@ async def cmd_withdraw(message: types.Message, board_id: str | None = None, stre
             await message.answer(f"❌ Ошибка вывода: {_format_bank_html_err(err, 'Ошибка вывода')}", parse_mode="HTML")
             return
 
+        default_note = "\n🚨 <b>ОБЛАВА ОБЭП!</b> 50% суммы конфисковано в пользу государства." if is_default else ""
+        wallet_bal = await get_user_global_balance(db, user_id)
         resp = (
-            f"💵 <b>ВЫВОД ИЗ БАНКА АБУ ВЫПОЛНЕН!</b>\n\n"
+            f"💵 <b>ВЫВОД ИЗ БАНКА АБУ ВЫПОЛНЕН!</b>{default_note}\n\n"
             f"💰 <b>Зачислено в кошелек:</b> <code>+{payout:,.2f} ₪</code>\n"
             f"📦 <b>Тело вклада:</b> <code>{principal:,.2f} ₪</code>\n"
             f"📈 <b>Выплаченные проценты:</b> <code>+{interest:,.2f} ₪</code>\n"
-            f"🏛 <b>Удержано (комиссия/штраф):</b> <code>{fee:,.2f} ₪</code>"
+            f"🏛 <b>Удержано (комиссия/штраф):</b> <code>{fee:,.2f} ₪</code>\n"
+            f"💳 <b>Баланс кошелька:</b> <code>{wallet_bal:,.2f} ₪</code>"
         )
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="🏦 В Банк Абу", callback_data="bank_main_hub")],
@@ -2178,19 +2209,40 @@ async def cb_bank_withdraw_confirm(callback: types.CallbackQuery, board_id: str 
             answered = True
             return
 
-        resp = (
-            f"⚠️ <b>ВКЛАД #{dep_id} ДОСРОЧНО ЗАКРЫТ СО ШТРАФОМ</b>\n\n"
-            f"💰 <b>Выплачено на баланс:</b> <code>+{payout:,.2f} ₪</code>\n"
-            f"💸 <b>Удержан штраф в Фонд Абу:</b> <code>-{penalty:,.2f} ₪</code>\n"
-            f"🔥 <i>Все начисленные проценты аннулированы.</i>"
-        )
+        if is_default:
+            resp = (
+                f"💵 <b>ВЫВОД ИЗ БАНКА АБУ ВЫПОЛНЕН!</b>\n"
+                f"🚨 <b>ОБЛАВА ОБЭП!</b> 50% суммы конфисковано в пользу государства.\n\n"
+                f"💰 <b>Выплачено на баланс:</b> <code>+{payout:,.2f} ₪</code>\n"
+                f"📦 <b>Тело вклада:</b> <code>{principal:,.2f} ₪</code>\n"
+                f"📈 <b>Начисленные проценты:</b> <code>+{interest:,.2f} ₪</code>\n"
+                f"🏛 <b>Конфисковано:</b> <code>-{penalty:,.2f} ₪</code>"
+            )
+            toast = "🚨 Вывод завершён (облава ОБЭП -50%)"
+        elif penalty <= 0.0:
+            resp = (
+                f"💵 <b>ВКЛАД #{dep_id} УСПЕШНО ЗАКРЫТ (УЖЕ РАЗБЛОКИРОВАН)!</b>\n\n"
+                f"💰 <b>Выплачено на баланс:</b> <code>+{payout:,.2f} ₪</code>\n"
+                f"📦 <b>Тело вклада:</b> <code>{principal:,.2f} ₪</code>\n"
+                f"📈 <b>Выплаченные проценты:</b> <code>+{interest:,.2f} ₪</code>\n"
+                f"✅ <i>Штраф не удержан — срок блокировки уже истёк.</i>"
+            )
+            toast = "✅ Вклад закрыт без штрафа!"
+        else:
+            resp = (
+                f"⚠️ <b>ВКЛАД #{dep_id} ДОСРОЧНО ЗАКРЫТ СО ШТРАФОМ</b>\n\n"
+                f"💰 <b>Выплачено на баланс:</b> <code>+{payout:,.2f} ₪</code>\n"
+                f"💸 <b>Удержан штраф в Фонд Абу:</b> <code>-{penalty:,.2f} ₪</code>\n"
+                f"🔥 <i>Все начисленные проценты аннулированы.</i>"
+            )
+            toast = "✅ Досрочный вывод завершен"
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="◀️ Назад к вкладам", callback_data="bank_withdraw_menu")],
             [InlineKeyboardButton(text="🏦 В Банк Абу", callback_data="bank_main_hub")],
             [InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main")],
         ])
         await _render_bank_view(callback, resp, kb, category="bank", original_user_id=original_user_id or user_id)
-        await safe_callback_answer(callback, "✅ Досрочный вывод завершен", show_alert=False)
+        await safe_callback_answer(callback, toast, show_alert=False)
         answered = True
     finally:
         if not answered:
@@ -2285,7 +2337,7 @@ async def handle_chat_deposit_amount(
     ok, dep, err = await create_bank_deposit(db, user_id, b_id, canon_tier, amount)
 
     if not ok:
-        clean_err = err if ("<b>" in str(err) or "<code>" in str(err)) else html.escape(str(err or "Ошибка оформления вклада"))
+        clean_err = _format_bank_html_err(err, "Ошибка оформления вклада")
         await message.answer(f"❌ <b>Ошибка оформления вклада:</b>\n{clean_err}", parse_mode="HTML")
         return
 
