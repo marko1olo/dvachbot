@@ -38545,7 +38545,7 @@ async def setup_bot_commands(bots: dict):
         BotCommand(command="debug_memory", description="🧠 Статистика памяти")
     ]
 
-    # Компактный список для всех групп (BotCommandScopeAllGroupChats: 15-20 команд)
+    # Компактный список для всех групп (BotCommandScopeAllGroupChats: 20 команд)
     group_commands = [
         BotCommand(command="help", description="❓ Справка по командам"),
         BotCommand(command="boards", description="📌 Каталог борд и каналов"),
@@ -38557,19 +38557,14 @@ async def setup_bot_commands(bots: dict):
         BotCommand(command="shoot", description="🔫 Мут-ган (замутить цель)"),
         BotCommand(command="duel", description="⚔️ Дуэль на шекели (50/50)"),
         BotCommand(command="casino", description="🎰 Подпольное казино"),
-        BotCommand(command="dice", description="🎲 Бросить кости"),
         BotCommand(command="lootbox", description="📦 Открыть кейс / лутбокс"),
         BotCommand(command="summarize", description="📝 ИИ-пересказ треда"),
         BotCommand(command="stats", description="📊 Статистика доски"),
         BotCommand(command="top", description="🏆 Топ пользователей"),
         BotCommand(command="report", description="🚨 Пожаловаться модераторам"),
-        BotCommand(command="feedback", description="💬 Обратная связь"),
-        BotCommand(command="wiki", description="📖 Правила и энциклопедия"),
         BotCommand(command="fap", description="🔞 18+ хентай-арт"),
         BotCommand(command="loli", description="🍭 Аниме-арт (/loli)"),
         BotCommand(command="neko", description="🐱 Нэко-девочка 18+"),
-        BotCommand(command="waifu", description="👧 Случайная вайфу"),
-        BotCommand(command="auction", description="🏛️ Аукционы ТГАЧ"),
         BotCommand(command="shop", description="🛒 Магазин / Оружие"),
         BotCommand(command="work", description="💼 Работа / Биржа труда"),
     ]
