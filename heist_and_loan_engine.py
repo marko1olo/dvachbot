@@ -1253,10 +1253,13 @@ async def resolve_heist(
             "а пулемёт «Корд» заклинило на третьем выстреле!"
         )
         result_summary["win_phrase"] = win_flavor
-        crew_mentions = ", ".join(
-            f"<b>{html.escape(str(lobby.participant_names.get(uid) or _format_heist_anon_label(uid)))}</b>"
-            for uid in crew_ids
-        )
+        crew_labels: List[str] = []
+        for uid in crew_ids:
+            if await check_participant_isolated(db, uid, lobby.board_id):
+                crew_labels.append("<b>Анон</b>")
+            else:
+                crew_labels.append(f"<b>{html.escape(str(lobby.participant_names.get(uid) or _format_heist_anon_label(uid)))}</b>")
+        crew_mentions = ", ".join(crew_labels)
         win_text = (
             "💥 <b>НАЛЁТ УСПЕШЕН! БРОНЕВИК РАЗГРОМЛЕН!</b>\n\n"
             f"{win_flavor}\n\n"
@@ -1334,10 +1337,13 @@ async def resolve_heist(
         )
         result_summary["lose_phrase"] = lose_flavor
         result_summary["fines"] = fines_confiscated
-        crew_mentions = ", ".join(
-            f"<b>{html.escape(str(lobby.participant_names.get(uid) or _format_heist_anon_label(uid)))}</b>"
-            for uid in crew_ids
-        )
+        crew_labels = []
+        for uid in crew_ids:
+            if await check_participant_isolated(db, uid, lobby.board_id):
+                crew_labels.append("<b>Анон</b>")
+            else:
+                crew_labels.append(f"<b>{html.escape(str(lobby.participant_names.get(uid) or _format_heist_anon_label(uid)))}</b>")
+        crew_mentions = ", ".join(crew_labels)
         lose_text = (
             "💀 <b>ФИАСКО! ОБЛАВА ИНКАССАТОРОВ АБУ!</b>\n\n"
             f"{lose_flavor}\n\n"
@@ -1819,7 +1825,9 @@ async def process_borrow_loan(
                             try:
                                 sib_ai = json.loads(sib_raw) if isinstance(sib_raw, str) else sib_raw
                                 if isinstance(sib_ai, dict):
-                                    dirty_bal += _sanitize_dirty_balance(sib_ai.get("dirty_balance", 0.0))
+                                    # dirty_balance is mirrored across boards by save_user_active_items;
+                                    # take MAX instead of summing to avoid 2x-3x phantom wealth rejection.
+                                    dirty_bal = max(dirty_bal, _sanitize_dirty_balance(sib_ai.get("dirty_balance", 0.0)))
                             except (ValueError, TypeError):
                                 continue
                 except Exception as sib_err:

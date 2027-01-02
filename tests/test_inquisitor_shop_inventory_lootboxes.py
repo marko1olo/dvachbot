@@ -145,7 +145,7 @@ class TestShopBuyCommands:
         # Verify key prices listed
         assert "300 ₪" in reply_text  # knife / pepperspray
         assert "500 ₪" in reply_text  # mute / laxative
-        assert "1500 ₪" in reply_text  # partyvan
+        assert "1,500 ₪" in reply_text  # partyvan
         assert "аптечка" in reply_text.lower()
         assert "щит" in reply_text.lower()
         assert "фольга" in reply_text.lower()

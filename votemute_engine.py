@@ -866,7 +866,7 @@ def get_votemute_card_text(
             f"📊 <b>Итог:</b> Собрано <b>{votes_count}/{req}</b> голосов анонов (против: {no_votes})!\n"
             "━━━━━━━━━━━━━━━━━━\n"
             "🔒 <b>Вердикт:</b> <b>ЖЕЛЕЗНЫЙ НАРОДНЫЙ МУТ на 30 минут</b>.\n"
-            "<i>Этот мут не снимается взятками в /shop и защищен от помилований.</i>"
+            "<i>Этот мут не снимается взятками в /shop (отменить может только админ).</i>"
         )
 
     if is_rejected:
@@ -889,6 +889,11 @@ def get_votemute_card_text(
             "🕊️ <i>Голосование закрыто, претензии аннулированы.</i>"
         )
 
+    quorum_note = (
+        f" (порог повышен по активности/антибригаде: {req})"
+        if req > VOTES_REQUIRED
+        else ""
+    )
     return (
         "⚖️ <b>НАРОДНЫЙ ВОТУМ НЕДОВЕРИЯ / ШИЗО-МУТ</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
@@ -896,7 +901,7 @@ def get_votemute_card_text(
         f"📊 <b>Голосование:</b> 🔨 За: <b>{votes_count}/{req}</b> | 🕊️ Против: <b>{no_votes}</b>\n"
         f"⏳ <b>Осталось времени:</b> ~<b>{time_left_min} мин.</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
-        f"<i>Жми кнопку ниже (За {votes_count}/{req}, осталось {time_left_min} мин.). При наборе {req} голосов «ЗА» "
+        f"<i>Жми кнопку ниже (За {votes_count}/{req}, осталось {time_left_min} мин.). При наборе {req} голосов «ЗА»{quorum_note} "
         f"(перевес ≥ {margin_req}) на автора поста наложится ЖЕЛЕЗНЫЙ МУТ на 30 минут, который нельзя снять за взятки в /shop!</i>"
     )
 
@@ -2384,11 +2389,25 @@ async def cmd_votemute(message: types.Message, board_id: Optional[str] = None):
                         on_sent=_on_sent,
                     )
                 elif recipients:
+                    target_is_iso = False
+                    try:
+                        from common.database import get_isolated_user_ids
+                        if target_id in await get_isolated_user_ids([target_id], db=db):
+                            target_is_iso = True
+                    except Exception:
+                        pass
+                    if not target_is_iso:
+                        try:
+                            if b_data.get("user_settings", {}).get(target_id, {}).get("is_isolated"):
+                                target_is_iso = True
+                        except Exception:
+                            pass
+                    push_target_label = "Анон" if target_is_iso else get_anon_id(target_id)
                     sent_push = await event_push_engine.push_votemute_open(
                         bot=message.bot,
                         board_id=board_id,
                         post_num=post_num,
-                        target_anon_id=get_anon_id(target_id),
+                        target_anon_id=push_target_label,
                         votes_count=current_votes,
                         votes_req=req_votes,
                         exclude_uid=voter_id,
@@ -2757,7 +2776,8 @@ async def callback_menu_votemute(callback: types.CallbackQuery):
         "• Ответь <code>/votemute</code> или <code>/voteban</code> на пост нарушителя.\n"
         f"• Если <b>{VOTES_REQUIRED}–{DYNAMIC_QUORUM_MAX} уникальных проверенных анонов</b> (динамический кворум по активности борды) нажмут «За» в течение 10 минут — нарушитель получит "
         "<b>ЖЕЛЕЗНЫЙ МУТ на 30 минут</b>.\n"
-        "• 🚫 <b>Особенность:</b> Этот мут НЕЛЬЗЯ снять за шекели через /shop (взятки заблокированы) и админские команды!"
+        "• 🚫 <b>Особенность:</b> Этот мут НЕЛЬЗЯ снять за шекели через /shop (взятки заблокированы); отменить может только админ.\n"
+        f"• 📋 Голосовать могут аноны с ≥{MIN_POSTS_REQUIRED_FOR_QUORUM} постами за 7 дней."
     )
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🔙 Назад в меню", callback_data="menu_help")]

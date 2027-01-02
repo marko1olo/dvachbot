@@ -782,47 +782,70 @@ DIGEST_LEAD_TEMPLATES: Tuple[str, ...] = (
 
 DIGEST_FOOTER_TEMPLATES: Tuple[str, ...] = (
     "Не нойте потом в треде — жмите реакции, иначе корону снова унесут случайные ебланы.",
-    "Плюсуйте годноту и топите понос: завтра в 03:00 МСК табло снова всё запишет.",
+    "Плюсуйте годноту и топите понос: завтра в 09:30 МСК табло снова всё запишет.",
     "Лень жать кнопку — не скулите, что пять минусов решают судьбу раздела.",
     "Голосуйте руками, а не соплями в реплаях. Следующий расчёт ровно через сутки.",
     "Хотите другую доску почёта — вставайте с дивана и ставьте сажу тем, кто заслужил.",
     "Архив не прощает: ставьте реакции честно, завтра снова вскроем свежую смену.",
 )
 
+def _format_digest_count_line(template: str, n: int) -> str:
+    n_int = int(n)
+    return template.format(
+        n=n_int,
+        plus_w=_ru_plural(n_int, ("живой плюс", "живых плюса", "живых плюсов")),
+        plus_bare=_ru_plural(n_int, ("плюс", "плюса", "плюсов")),
+        like_w=_ru_plural(n_int, ("живой лайк", "живых лайка", "живых лайков")),
+        vote_gen=_ru_plural(n_int, ("одобрительного голоса", "одобрительных голосов", "одобрительных голосов")),
+        rx_gen=_ru_plural(n_int, ("живой реакции", "живых реакций", "живых реакций")),
+        minus_live=_ru_plural(n_int, ("живой минус", "живых минуса", "живых минусов")),
+        minus_bare=_ru_plural(n_int, ("минус", "минуса", "минусов")),
+        dislike_live=_ru_plural(n_int, ("живой дизлайк", "живых дизлайка", "живых дизлайков")),
+        dislike_mod=_ru_plural(n_int, ("Скромный", "Скромных", "Скромных")),
+        sazha_poke=_ru_plural(n_int, ("живой тычок", "живых тычка", "живых тычков")),
+        sazha_portion=_ru_plural(n_int, ("порцию", "порции", "порций")),
+        neg_rx=_ru_plural(n_int, ("отрицательную реакцию", "отрицательные реакции", "отрицательных реакций")),
+        thought_live=_ru_plural(n_int, ("живую мысль", "живых мысли", "живых мыслей")),
+        thought_rx=_ru_plural(n_int, ("реакцию", "реакции", "реакций")),
+        shock_rx=_ru_plural(n_int, ("живую реакцию", "живых реакции", "живых реакций")),
+        vote_live=_ru_plural(n_int, ("живой голос", "живых голоса", "живых голосов")),
+    )
+
+
 DIGEST_OP_LINE_TEMPLATES: Tuple[str, ...] = (
-    "Забрал <b>{n}</b> живых плюсов и угара — редкость для этой ямы.",
-    "Выжал <b>{n}</b> одобрительных голосов, пока остальные месили жижу.",
-    "Срубил <b>{n}</b> живых лайков от людей, а не от ботов.",
-    "Набил <b>{n}</b> плюсов и оставил весь раздел глотать пыль.",
-    "Собрал <b>{n}</b> живых реакций одобрения — касса сегодня твоя.",
-    "Вытащил <b>{n}</b> плюсов без накрутки и самобуста.",
+    "Забрал <b>{n}</b> {plus_w} и угара — редкость для этой ямы.",
+    "Выжал <b>{n}</b> {vote_gen}, пока остальные месили жижу.",
+    "Срубил <b>{n}</b> {like_w} от людей, а не от ботов.",
+    "Набил <b>{n}</b> {plus_bare} и оставил весь раздел глотать пыль.",
+    "Собрал <b>{n}</b> {rx_gen} одобрения — касса сегодня твоя.",
+    "Вытащил <b>{n}</b> {plus_bare} без накрутки и самобуста.",
 )
 
 DIGEST_CLOWN_LINE_LOW_TEMPLATES: Tuple[str, ...] = (
-    "Всего <b>{n}</b> живых минусов — борда сегодня размякла и зажала сажу.",
-    "<b>{n}</b> живых минусов, и этого хватило — раздел обленился в край.",
-    "Поймал <b>{n}</b> минусов — мало, но остальные вообще ссали жать кнопку.",
-    "Скромные <b>{n}</b> живых дизлайков: даже хейтеры сегодня спят.",
-    "Наскрёб <b>{n}</b> минусов — слабый урожай, но ты всё равно первый снизу.",
-    "Ровно <b>{n}</b> живых тычков сажи — народ зажал помидоры, но приз твой.",
+    "Всего <b>{n}</b> {minus_live} — борда сегодня размякла и зажала сажу.",
+    "<b>{n}</b> {minus_live}, и этого хватило — раздел обленился в край.",
+    "Поймал <b>{n}</b> {minus_bare} — мало, но остальные вообще ссали жать кнопку.",
+    "{dislike_mod} <b>{n}</b> {dislike_live}: даже хейтеры сегодня спят.",
+    "Наскрёб <b>{n}</b> {minus_bare} — слабый урожай, но ты всё равно первый снизу.",
+    "Ровно <b>{n}</b> {sazha_poke} сажи — народ зажал помидоры, но приз твой.",
 )
 
 DIGEST_CLOWN_LINE_HIGH_TEMPLATES: Tuple[str, ...] = (
-    "Поймал <b>{n}</b> живых минусов и ссаных тряпок от борды.",
-    "Огрёб <b>{n}</b> живых дизлайков и сажи — единодушие редкое.",
-    "Собрал <b>{n}</b> живых минусов в табло без права апелляции.",
-    "Народ дружно накидал <b>{n}</b> порций сажи и блевоты.",
-    "Выгреб <b>{n}</b> живых минусов — тред не пожалел лопат.",
-    "Схлопотал <b>{n}</b> отрицательных реакций от живых людей.",
+    "Поймал <b>{n}</b> {minus_live} и ссаных тряпок от борды.",
+    "Огрёб <b>{n}</b> {dislike_live} и сажи — единодушие редкое.",
+    "Собрал <b>{n}</b> {minus_live} в табло без права апелляции.",
+    "Народ дружно накидал <b>{n}</b> {sazha_portion} сажи и блевоты.",
+    "Выгреб <b>{n}</b> {minus_live} — тред не пожалел лопат.",
+    "Схлопотал <b>{n}</b> {neg_rx} от живых людей.",
 )
 
 DIGEST_PASTA_LINE_TEMPLATES: Tuple[str, ...] = (
-    "Заставил народ зависнуть: <b>{n}</b> живых мыслей, шока и драмы.",
-    "Вклинил ступор в головы: <b>{n}</b> реакций размышлений и охуевания.",
-    "Поймал <b>{n}</b> живых реакций шока, драмы и тяжелых дум.",
-    "Нагнал философии на <b>{n}</b> живых голосов без мимиков.",
+    "Заставил народ зависнуть: <b>{n}</b> {thought_live}, шока и драмы.",
+    "Вклинил ступор в головы: <b>{n}</b> {thought_rx} размышлений и охуевания.",
+    "Поймал <b>{n}</b> {shock_rx} шока, драмы и тяжелых дум.",
+    "Нагнал философии на <b>{n}</b> {vote_live} без мимиков.",
     "Пробил броню ленты: <b>{n}</b> мыслей, шока и драмы в сумме.",
-    "Собрал <b>{n}</b> живых реакций задумавшихся анонов.",
+    "Собрал <b>{n}</b> {rx_gen} задумавшихся анонов.",
 )
 
 _RECENT_DIGEST_VERDICTS: deque[str] = deque(maxlen=18)
@@ -1053,7 +1076,7 @@ def format_daily_digest_card(
     if stats.based_op_id and stats.based_op_reactions > 0:
         op_anon = _mask_anon(stats.based_op_id)
         op_verdict = html.escape(verdicts["based_op"])
-        op_count_line = op_line_tpl.format(n=stats.based_op_reactions)
+        op_count_line = _format_digest_count_line(op_line_tpl, stats.based_op_reactions)
         op_block = (
             f"👑 <b>Базированный ОП суток:</b>\n"
             f"👉 <b>{op_anon}</b>\n"
@@ -1072,9 +1095,9 @@ def format_daily_digest_card(
         clown_anon = _mask_anon(stats.clown_id)
         clown_verdict = html.escape(verdicts["clown"])
         if stats.clown_reactions <= 5:
-            clown_count_line = clown_low_tpl.format(n=stats.clown_reactions)
+            clown_count_line = _format_digest_count_line(clown_low_tpl, stats.clown_reactions)
         else:
-            clown_count_line = clown_high_tpl.format(n=stats.clown_reactions)
+            clown_count_line = _format_digest_count_line(clown_high_tpl, stats.clown_reactions)
         clown_block = (
             f"💩 <b>Обосрамс суток:</b>\n"
             f"👉 <b>{clown_anon}</b>\n"
@@ -1091,7 +1114,7 @@ def format_daily_digest_card(
     # Форматирование номинанта Священной Пасты
     if stats.sacred_pasta_post_num and stats.sacred_pasta_reactions >= MIN_SACRED_PASTA_REACTIONS:
         pasta_verdict = html.escape(verdicts["sacred_pasta"])
-        pasta_count_line = pasta_line_tpl.format(n=stats.sacred_pasta_reactions)
+        pasta_count_line = _format_digest_count_line(pasta_line_tpl, stats.sacred_pasta_reactions)
         raw_text = stats.sacred_pasta_snippet.strip()
         if len(raw_text) > 180:
             raw_text = raw_text[:180] + "..."

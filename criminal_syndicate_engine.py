@@ -969,6 +969,56 @@ async def _has_other_active_public_mute(db: Any, user_id: int, board_id: str, no
         return True
 
 
+async def _get_isolated_user_ids_safe(
+    db: Any,
+    user_ids: List[int] | Set[int],
+    board_id: Optional[str] = None,
+) -> Set[int]:
+    """Returns isolated user IDs across DB + RAM, safe on minimal test schemas."""
+    clean_ids = sorted({int(u) for u in user_ids if isinstance(u, int) and not isinstance(u, bool) and u > 0})
+    if not clean_ids:
+        return set()
+    iso_ids: Set[int] = set()
+    try:
+        from common.database import get_isolated_user_ids
+        iso_ids.update(await get_isolated_user_ids(clean_ids, db=db))
+    except Exception:
+        for chunk_start in range(0, len(clean_ids), 500):
+            chunk = clean_ids[chunk_start:chunk_start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            try:
+                async with db.execute(
+                    f"SELECT user_id FROM Users WHERE user_id IN ({placeholders}) AND COALESCE(is_isolated, 0) = 1 GROUP BY user_id",
+                    tuple(chunk),
+                ) as cur:
+                    for row in await cur.fetchall():
+                        if row and row[0]:
+                            iso_ids.add(int(row[0]))
+            except Exception:
+                break
+    try:
+        import shared_state
+        bd = getattr(shared_state, "board_data", {}) or {}
+        boards_to_check = [board_id] if (board_id and board_id in bd) else list(bd.keys())
+        for b_key in boards_to_check:
+            u_settings = bd.get(b_key, {}).get("user_settings", {})
+            if not isinstance(u_settings, dict):
+                continue
+            for uid in clean_ids:
+                if uid not in iso_ids and isinstance(u_settings.get(uid), dict) and u_settings[uid].get("is_isolated"):
+                    iso_ids.add(uid)
+    except Exception:
+        pass
+    return iso_ids
+
+
+def _format_masked_anon_label(user_id: int, isolated_ids: Set[int]) -> str:
+    """Returns 'Анон' if isolated, else '[<code>TAG</code>]'."""
+    if user_id in isolated_ids:
+        return "Анон"
+    return f"[<code>{format_anon_id(user_id)}</code>]"
+
+
 async def _is_criminal_caller_blocked(
     db: Any,
     message: types.Message,
@@ -1027,20 +1077,12 @@ async def _is_criminal_caller_blocked(
         await message.answer("⛔ <b>Операция отклонена:</b> Вы находитесь в муте!", parse_mode="HTML")
         return True
 
-    try:
-        async with db.execute(
-            "SELECT MAX(COALESCE(is_isolated, 0)) FROM Users WHERE user_id = ?",
-            (user_id,),
-        ) as iso_c:
-            iso_row = await iso_c.fetchone()
-            if iso_row and iso_row[0]:
-                await message.answer(
-                    "🧘 Вы находитесь в режиме самоизоляции. Криминальные операции заблокированы.",
-                    parse_mode="HTML",
-                )
-                return True
-    except Exception:
-        pass
+    if user_id in await _get_isolated_user_ids_safe(db, [user_id], board_id=board_id):
+        await message.answer(
+            "🧘 Вы находитесь в режиме самоизоляции. Криминальные операции заблокированы.",
+            parse_mode="HTML",
+        )
+        return True
 
     return False
 
@@ -1515,14 +1557,24 @@ async def execute_scout(
 ) -> Tuple[bool, str, Dict[str, Any]]:
     """
     Executes criminal scouting on target.
-    - Costs 150 ₪.
+    - Dynamic cost (150..15,000 ₪ based on caller balance).
+    - Respects victim self-isolation (refuses before charging scout_cost and masks tag).
     - Blocked if target has active jammer_until > now.
     - 75% success: discloses wealth bracket, equipped armor, traps.
     - 25% fail: target spots thief with salty 2ch alert, gives 15m cooldown.
     """
     now = time.time()
-    thief_tag = format_anon_id(thief_id)
-    target_tag = format_anon_id(target_id)
+    iso_ids = await _get_isolated_user_ids_safe(db, [thief_id, target_id], board_id=board_id)
+    thief_tag = "Анон" if thief_id in iso_ids else format_anon_id(thief_id)
+    target_tag = "Анон" if target_id in iso_ids else format_anon_id(target_id)
+    target_label = "Анона" if target_id in iso_ids else f"анона [<code>{target_tag}</code>]"
+
+    if target_id in iso_ids:
+        return (
+            False,
+            "🧘 <b>ЦЕЛЬ В САМОИЗОЛЯЦИИ!</b>\nАнон недоступен для шмона — деньги сохранены.",
+            {"isolated": True},
+        )
 
     # Cooldown check
     cd_until = scout_cooldowns.get((thief_id, target_id), 0.0)
@@ -1552,7 +1604,7 @@ async def execute_scout(
         return False, "❌ Ошибка списания средств на разведку.", {}
 
     await record_user_transaction(
-        db, thief_id, -scout_cost, "scout_cost", f"Оплата шмона карманов анона [{target_tag}]"
+        db, thief_id, -scout_cost, "scout_cost", f"Оплата шмона карманов {target_label}"
     )
 
     # Target state inspection
@@ -1913,8 +1965,9 @@ async def execute_arrest(
     if officer_id == criminal_id:
         return False, "🤡 Ты решил надеть наручники на самого себя? Вызывайте санитаров!", {"self_target": True}
 
-    officer_tag = format_anon_id(officer_id)
-    criminal_tag = format_anon_id(criminal_id)
+    iso_arrest = await _get_isolated_user_ids_safe(db, [officer_id, criminal_id], board_id=board_id)
+    officer_tag = "Анон" if officer_id in iso_arrest else format_anon_id(officer_id)
+    criminal_tag = "Анон" if criminal_id in iso_arrest else format_anon_id(criminal_id)
 
     from common.database import (
         add_to_abu_fund,
@@ -3156,16 +3209,17 @@ async def format_wanted_board(db: Any) -> str:
 
     sorted_criminals = sorted(wanted_map.items(), key=lambda x: (x[1][0], x[1][1]), reverse=True)
     top_list = sorted_criminals[:10]  # Строгое ограничение Топ-10
+    iso_wanted = await _get_isolated_user_ids_safe(db, [c_id for c_id, _ in top_list])
 
     lines = [
         "🚨 <b>ДОСКА ОРИЕНТИРОВОК ДРУЖИНЫ / РОЗЫСК (WANTED)</b>\n",
         f"Всего в федеральном розыске: <b>{len(sorted_criminals)}</b> беглецов.\n",
     ]
     for idx, (c_id, (stars, bounty, dirty, b_id)) in enumerate(top_list, 1):
-        tag = format_anon_id(c_id)
+        c_label = _format_masked_anon_label(c_id, iso_wanted)
         star_icons = "⭐️" * stars
         dirty_tag = f" | 🧤 {dirty:,.0f}₪" if dirty >= 100 else ""
-        lines.append(f"<b>{idx}.</b> [<code>{tag}</code>] (/{b_id}/) — {star_icons} <b>{stars}★</b> (<code>{bounty:,.0f} ₪</code>{dirty_tag})")
+        lines.append(f"<b>{idx}.</b> {c_label} (/{b_id}/) — {star_icons} <b>{stars}★</b> (<code>{bounty:,.0f} ₪</code>{dirty_tag})")
 
     lines.append("\n👮 <i>Арест: <code>/arrest</code> (Reply или ID) | Шмон: <code>/scout</code></i>")
     lines.append("✉️ <i>Сбросить розыск без отсидки: <code>/bribe_cop</code>.</i>")
@@ -3231,12 +3285,13 @@ async def format_jail_board(db: Any, caller_id: Optional[int] = None) -> str:
     if not inmates:
         lines.append("🕊️ <b>В камерах пусто!</b> На борде царит покой и порядок.")
     else:
+        iso_inmates = await _get_isolated_user_ids_safe(db, [i_id for i_id, _, _ in inmates])
         lines.append(f"👥 <b>Текущие арестанты в камерах (Топ-{len(inmates)}):</b>")
         for idx, (i_id, exp_at, r_text) in enumerate(inmates, 1):
-            i_tag = format_anon_id(i_id)
+            i_label = _format_masked_anon_label(i_id, iso_inmates)
             rem_m = int(max(1, (exp_at - now_ts) // 60))
             clean_reason = html.escape(str(r_text or "Без статьи")[:30])
-            lines.append(f"<b>{idx}.</b> [<code>{i_tag}</code>] — <b>{rem_m} мин.</b> (<i>{clean_reason}</i>)")
+            lines.append(f"<b>{idx}.</b> {i_label} — <b>{rem_m} мин.</b> (<i>{clean_reason}</i>)")
 
     lines.append("\n👮 <i>Посадить преступника в КПЗ: <code>/arrest</code> [Reply].</i>")
     result = "\n".join(lines)
@@ -3281,8 +3336,9 @@ async def execute_chloroform(
     from common.db_pool import db_transaction
 
     now = time.time()
-    thief_tag = format_anon_id(thief_id)
-    victim_tag = format_anon_id(victim_id)
+    iso_chlor = await _get_isolated_user_ids_safe(db, [thief_id, victim_id], board_id=board_id)
+    thief_tag = "Анон" if thief_id in iso_chlor else format_anon_id(thief_id)
+    victim_tag = "Анон" if victim_id in iso_chlor else format_anon_id(victim_id)
 
     async with db_transaction(db):
         thief_items = await load_user_active_items(db, thief_id, board_id)
@@ -3296,6 +3352,13 @@ async def execute_chloroform(
 
         if thief_id == victim_id:
             return False, "🤡 <b>ТЫ ЕБАНУЛСЯ?</b> Решил сам себе подышать хлороформом? Ответь реплаем на пост жертвы!", {}
+
+        if victim_id in iso_chlor:
+            return (
+                False,
+                "🧘 <b>ЦЕЛЬ В САМОИЗОЛЯЦИИ!</b>\nАнон недоступен — флакон хлороформа сохранён.",
+                {"isolated": True},
+            )
 
         victim_items = await load_user_active_items(db, victim_id, board_id)
         thief_items["chloroform"] = chlor_count - 1

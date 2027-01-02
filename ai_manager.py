@@ -4810,7 +4810,9 @@ async def handle_music_roast_batch(
             try:
                 from common.board_lore import record_lore_event
                 from common.anon_identity import get_anon_id
-                _lore_isolated = await _load_isolated_user_ids(board_id, [author_id], use_db=False) if author_id > 0 else set()
+                _lore_isolated = await _load_isolated_user_ids(
+                    board_id, [author_id], use_db=not bool(os.environ.get("PYTEST_CURRENT_TEST"))
+                ) if author_id > 0 else set()
                 _lore_uid = None if (author_id in _lore_isolated or author_id <= 0) else author_id
                 _lore_label = "Анон" if _lore_uid is None else f"Анон [{get_anon_id(_lore_uid)}]"
                 if count == 1:

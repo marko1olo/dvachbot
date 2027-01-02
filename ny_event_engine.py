@@ -408,14 +408,21 @@ async def _grant_ny_gift_in_tx(
         drops_summary.append(f"🗑️ Пакет #{idx + 1}: {t_title}")
 
     # 3. Guaranteed combat/survival goodies: pills + shit + extinguisher_obep
+    # Increment pills_count & shit_charges (not just legacy *_gun flags) so existing holders receive +1 net charge.
+    raw_pills = ai.get("pills_count", 0)
+    prev_pills = int(raw_pills) if isinstance(raw_pills, (int, float)) and not isinstance(raw_pills, bool) and raw_pills > 0 else (1 if ai.get("pills_gun") else 0)
+    ai["pills_count"] = prev_pills + 1
     ai["pills_gun"] = True
+    raw_shit = ai.get("shit_charges")
+    prev_shit = int(raw_shit) if isinstance(raw_shit, (int, float)) and not isinstance(raw_shit, bool) and raw_shit >= 0 else (1 if ai.get("shit_gun") else 0)
+    ai["shit_charges"] = min(20, prev_shit + 1)
     ai["shit_gun"] = True
     prev_ext = int(ai.get("extinguisher_obep_charges", 1 if ai.get("extinguisher_obep") else 0) or 0)
     new_ext = min(3, max(0, prev_ext) + 1)
     ai["extinguisher_obep"] = True
     ai["extinguisher_obep_charges"] = new_ext
     ext_note = "макс. 3/3" if new_ext == prev_ext else f"{new_ext}/3 зар."
-    drops_summary.append(f"💊 Аминазин + 💩 Кусок говна + 🧯 Огнетушитель ОБЭП ({ext_note})")
+    drops_summary.append(f"💊 Аминазин (+1) + 💩 Кусок говна ({ai['shit_charges']}/20) + 🧯 Огнетушитель ОБЭП ({ext_note})")
 
     # 4. 10% surprise roll
     surprise_label, surprise_payload, surprise_cash = _roll_ny_surprise(now_int)
@@ -465,7 +472,8 @@ async def _grant_ny_gift_in_tx(
         if isinstance(k, str) and (k not in orig_ai or orig_ai.get(k) != v)
     }
     sync_keys = tuple(sorted(changed_inv_keys | {
-        "pills_gun", "shit_gun", "extinguisher_obep", "extinguisher_obep_charges",
+        "pills_gun", "pills_count", "shit_gun", "shit_charges",
+        "extinguisher_obep", "extinguisher_obep_charges",
         "cyberchad_amulet", "cyberchad_amulet_enabled", "cyberchad_amulet_expires",
         NY_GIFT_CLAIM_KEY,
     }))
@@ -1089,16 +1097,37 @@ async def cb_ny_claim_gift(callback: types.CallbackQuery, board_id: str | None =
     if not res.get("ok"):
         await safe_callback_answer(callback, f"❌ {res.get('error', 'Подарок недоступен.')}"[:190], show_alert=True)
         return
-    await safe_callback_answer(callback, f"🎁 +{int(res['total_cash']):,} ₪ получено!")
+    gift_text = format_ny_gift_message(res, is_auto=False)
     msg_target = callback.message
+    chat_obj = getattr(msg_target, "chat", None)
+    chat_type = str(getattr(chat_obj, "type", "") or "").lower()
+    chat_id_val = getattr(chat_obj, "id", 0)
+    is_non_private = chat_type in ("channel", "group", "supergroup") or (
+        isinstance(chat_id_val, (int, float)) and not isinstance(chat_id_val, bool) and chat_id_val < 0
+    )
+    if is_non_private:
+        if callback.bot is not None:
+            try:
+                await callback.bot.send_message(user_id, gift_text, parse_mode="HTML")
+                await safe_callback_answer(callback, f"📩 +{int(res['total_cash']):,} ₪ — детали в личке!")
+            except (TelegramForbiddenError, TelegramBadRequest):
+                await safe_callback_answer(
+                    callback,
+                    f"🎁 +{int(res['total_cash']):,} ₪ получено! Напиши /ny_gift в личку боту.",
+                    show_alert=True,
+                )
+        else:
+            await safe_callback_answer(callback, f"🎁 +{int(res['total_cash']):,} ₪ получено!")
+        return
+    await safe_callback_answer(callback, f"🎁 +{int(res['total_cash']):,} ₪ получено!")
     if msg_target is not None:
         try:
-            await msg_target.answer(format_ny_gift_message(res, is_auto=False), parse_mode="HTML")
+            await msg_target.answer(gift_text, parse_mode="HTML")
         except Exception:
             if callback.bot is not None:
-                await callback.bot.send_message(user_id, format_ny_gift_message(res, is_auto=False), parse_mode="HTML")
+                await callback.bot.send_message(user_id, gift_text, parse_mode="HTML")
     elif callback.bot is not None:
-        await callback.bot.send_message(user_id, format_ny_gift_message(res, is_auto=False), parse_mode="HTML")
+        await callback.bot.send_message(user_id, gift_text, parse_mode="HTML")
 
 
 async def ny_helicopter_money_loop(bots: dict) -> None:

@@ -279,23 +279,23 @@ async def cmd_togglereactions(message: types.Message, board_id: str | None, stre
     if now_allowed:
         await remove_reaction_ban(target_id, board_id)
         await log_global_event('bot', f"🎭 REAC_OK: Админ {message.from_user.id} РАЗРЕШИЛ реакции для {target_id} на /{board_id}/")
-        target_anon = f"[{get_anon_id(target_id)}] (ID: <code>{target_id}</code>)"
+        target_anon = f"<b>[{get_anon_id(target_id)}]</b> (ID: <code>{target_id}</code>)"
         if lang == 'en':
-            response_text = f"✅ Anon <code>{target_anon}</code> can now use reactions again."
+            response_text = f"✅ Anon {target_anon} can now use reactions again."
         elif lang == 'jp':
-            response_text = f"✅ アノン <code>{target_anon}</code> のリアクション禁止を解除しました。"
+            response_text = f"✅ アノン {target_anon} のリアクション禁止を解除しました。"
         else:
-            response_text = f"✅ Анон <code>{target_anon}</code> теперь снова может ставить реакции."
+            response_text = f"✅ Анон {target_anon} теперь снова может ставить реакции."
     else:
         await add_reaction_ban(target_id, board_id)
         await log_global_event('bot', f"🎭 REAC_BAN: Админ {message.from_user.id} ЗАПРЕТИЛ реакции для {target_id} на /{board_id}/")
-        target_anon = f"[{get_anon_id(target_id)}] (ID: <code>{target_id}</code>)"
+        target_anon = f"<b>[{get_anon_id(target_id)}]</b> (ID: <code>{target_id}</code>)"
         if lang == 'en':
-            response_text = f"🚫 Anon <code>{target_anon}</code> is now banned from using reactions."
+            response_text = f"🚫 Anon {target_anon} is now banned from using reactions."
         elif lang == 'jp':
-            response_text = f"🚫 アノン <code>{target_anon}</code> のリアクションを禁止しました。"
+            response_text = f"🚫 アノン {target_anon} のリアクションを禁止しました。"
         else:
-            response_text = f"🚫 Анону <code>{target_anon}</code> теперь запрещено ставить реакции."
+            response_text = f"🚫 Анону {target_anon} теперь запрещено ставить реакции."
     try:
         await message.answer(response_text, parse_mode="HTML")
         await message.delete()
@@ -934,12 +934,16 @@ async def cmd_get_id(message: types.Message, board_id: str | None, stream: str =
         else:
             await message.answer(info, parse_mode="HTML")
     except (TelegramBadRequest, TelegramForbiddenError):
-        target_anon = f"[{get_anon_id(target_id)}] (ID: <code>{target_id}</code>)"
-        msg = f"Anon ID: <code>{target_anon}</code>"
+        if message.chat.type == "private":
+            msg = f"Anon ID: <b>[{get_anon_id(target_id)}]</b> (ID: <code>{target_id}</code>)"
+        else:
+            msg = f"Anon ID: <b>[{get_anon_id(target_id)}]</b>"
         await message.answer(msg, parse_mode="HTML")
     except Exception:
-        target_anon = f"[{get_anon_id(target_id)}] (ID: <code>{target_id}</code>)"
-        msg = f"Anon ID: <code>{target_anon}</code>"
+        if message.chat.type == "private":
+            msg = f"Anon ID: <b>[{get_anon_id(target_id)}]</b> (ID: <code>{target_id}</code>)"
+        else:
+            msg = f"Anon ID: <b>[{get_anon_id(target_id)}]</b>"
         await message.answer(msg, parse_mode="HTML")
     try:
         await message.delete()
@@ -1557,23 +1561,23 @@ async def cmd_restrict_anime(message: Message, board_id: str | None, stream: str
         if target_id in b_data['anime_strict_limits']:
             b_data['anime_strict_limits'].remove(target_id)
             action_log = "REMOVED FROM STRICT LIMITS"
-            target_anon = f"[{get_anon_id(target_id)}] (ID: <code>{target_id}</code>)"
+            target_anon = f"<b>[{get_anon_id(target_id)}]</b> (ID: <code>{target_id}</code>)"
             if lang == 'en':
-                res = f"✅ Anon <code>{target_anon}</code> removed from strict anime limits."
+                res = f"✅ Anon {target_anon} removed from strict anime limits."
             elif lang == 'jp':
-                res = f"✅ アノン <code>{target_anon}</code> のアニメリミットを解除しました。"
+                res = f"✅ アノン {target_anon} のアニメリミットを解除しました。"
             else:
-                res = f"✅ С анона <code>{target_anon}</code> снято жесткое ограничение на аниме."
+                res = f"✅ С анона {target_anon} снято жесткое ограничение на аниме."
         else:
             b_data['anime_strict_limits'].add(target_id)
             action_log = "ADDED TO STRICT LIMITS (10/day)"
-            target_anon = f"[{get_anon_id(target_id)}] (ID: <code>{target_id}</code>)"
+            target_anon = f"<b>[{get_anon_id(target_id)}]</b> (ID: <code>{target_id}</code>)"
             if lang == 'en':
-                res = f"🚫 Anon <code>{target_anon}</code> now restricted to 10 anime images per 24h."
+                res = f"🚫 Anon {target_anon} now restricted to 10 anime images per 24h."
             elif lang == 'jp':
-                res = f"🚫 アノン <code>{target_anon}</code> に1日10枚の制限をかけました。"
+                res = f"🚫 アノン {target_anon} に1日10枚の制限をかけました。"
             else:
-                res = f"🚫 Анону <code>{target_anon}</code> установлено ограничение: 10 картинок в сутки."
+                res = f"🚫 Анону {target_anon} установлено ограничение: 10 картинок в сутки."
 
     await log_global_event('bot', f"🛡️ ANIME_LIMIT: Админ {message.from_user.id} {action_log} для {target_id} на /{board_id}/")
     await message.answer(res, parse_mode="HTML")

@@ -582,6 +582,32 @@ def reset_combat_moderation_state():
 
 # --- AIOGRAM CALLBACK HANDLERS ---
 
+async def _format_public_anon_label(db: Any, user_id: int, board_id: str = "b") -> str:
+    """Returns 'Анон [Tag]' for non-isolated users, bare 'Анон' when is_isolated=1."""
+    if not user_id or user_id <= 0:
+        return "Анон"
+    try:
+        from shared_state import board_data
+        b_entry = board_data.get(board_id) if isinstance(board_data, dict) else None
+        if isinstance(b_entry, dict):
+            u_cfg = b_entry.get("user_settings", {}).get(user_id)
+            if isinstance(u_cfg, dict) and u_cfg.get("is_isolated", False):
+                return "Анон"
+    except Exception:
+        pass
+    if db is not None:
+        try:
+            async with db.execute(
+                "SELECT 1 FROM Users WHERE user_id = ? AND COALESCE(is_isolated, 0) = 1 LIMIT 1",
+                (int(user_id),),
+            ) as cur:
+                if await cur.fetchone():
+                    return "Анон"
+        except Exception:
+            pass
+    return f"Анон [{get_anon_id(user_id)}]"
+
+
 @combat_moderation_router.callback_query(F.data.startswith("cappeal:"))
 async def callback_combat_appeal(callback: types.CallbackQuery):
     """
@@ -685,6 +711,9 @@ async def callback_combat_appeal(callback: types.CallbackQuery):
         except Exception:
             fine_amount = float(ATTACKER_FALSE_REPORT_FINE)
 
+    attacker_label = await _format_public_anon_label(db, sess.attacker_id, sess.board_id)
+    target_label = await _format_public_anon_label(db, sess.target_id, sess.board_id)
+
     fine_ok = False
     try:
         from main import deduct_user_global_balance
@@ -702,7 +731,7 @@ async def callback_combat_appeal(callback: types.CallbackQuery):
             if fine_ok:
                 await record_user_transaction(
                     db, sess.attacker_id, -fine_amount, 'fine',
-                    f'Штраф за сорванный донос на Анона [{get_anon_id(sess.target_id)}]'
+                    f'Штраф за сорванный донос на {target_label}'
                 )
                 await add_to_abu_fund(db, int(fine_amount))
             else:
@@ -716,14 +745,14 @@ async def callback_combat_appeal(callback: types.CallbackQuery):
     await callback.answer("⚖️ Единогласный протест принят! Мут немедленно аннулирован!", show_alert=True)
 
     fine_line = (
-        f"• С доносчика <b>Анон [{get_anon_id(sess.attacker_id)}]</b> удержан штраф <code>-{int(fine_amount)} ₪</code> за клевету и телефонный терроризм!"
+        f"• С доносчика <b>{attacker_label}</b> удержан штраф <code>-{int(fine_amount)} ₪</code> за клевету и телефонный терроризм!"
         if fine_ok
-        else f"• С доносчика <b>Анон [{get_anon_id(sess.attacker_id)}]</b> не удалось удержать штраф <code>{int(fine_amount)} ₪</code> (недостаточно средств)."
+        else f"• С доносчика <b>{attacker_label}</b> не удалось удержать штраф <code>{int(fine_amount)} ₪</code> (недостаточно средств)."
     )
     overturn_text = (
         f"⚖️ <b>МУТ АННУЛИРОВАН ОБЩЕСТВОМ!</b> ⚖️\n\n"
         f"Аноны треда признали применение оружия <b>необоснованной истерикой</b> ({APPEAL_VOTES_REQUIRED}/{APPEAL_VOTES_REQUIRED} голосов).\n"
-        f"• С жертвы <b>Анон [{get_anon_id(sess.target_id)}]</b> немедленно сняты все наручники и ограничения!\n"
+        f"• С жертвы <b>{target_label}</b> немедленно сняты все наручники и ограничения!\n"
         f"• Выдан полный иммунитет от повторных атак на 1 час.\n"
         f"{fine_line}"
     )
@@ -818,7 +847,7 @@ async def callback_combat_bail(callback: types.CallbackQuery):
         from common.database import record_user_transaction, add_to_abu_fund
         from common.db_pool import db_transaction
 
-        target_anon = get_anon_id(sess.target_id)
+        target_label = await _format_public_anon_label(db, sess.target_id, sess.board_id)
         async with db_transaction(db):
             deduct_res = await deduct_user_global_balance(db, payer_id, sess.board_id, bail_cost)
             if isinstance(deduct_res, (tuple, list)) and len(deduct_res) > 0:
@@ -841,7 +870,7 @@ async def callback_combat_bail(callback: types.CallbackQuery):
                         await add_user_global_balance(db, payer_id, sess.board_id, bail_cost)
                         await record_user_transaction(
                             db, payer_id, bail_cost, 'bail_refund',
-                            f'Возврат залога (апелляция прошла раньше) за анона [{target_anon}]'
+                            f'Возврат залога (апелляция прошла раньше) за {target_label}'
                         )
                     except Exception as e:
                         logger.error(f"Failed to refund bail to {payer_id}: {e}")
@@ -858,7 +887,7 @@ async def callback_combat_bail(callback: types.CallbackQuery):
 
             await record_user_transaction(
                 db, payer_id, -bail_cost, 'bail',
-                f'Выкуп из-под ареста анона [{target_anon}]'
+                f'Выкуп из-под ареста {target_label}'
             )
             await add_to_abu_fund(db, int(bail_cost))
 
@@ -866,13 +895,14 @@ async def callback_combat_bail(callback: types.CallbackQuery):
         from shared_state import set_partyvan_victim_immunity
         set_partyvan_victim_immunity(sess.target_id, int(time.time()) + 3600)
 
-        payer_tag = "Жертва лично внесла" if payer_id == sess.target_id else f"Благородный Анон [{get_anon_id(payer_id)}] внёс"
+        payer_label = await _format_public_anon_label(db, payer_id, sess.board_id)
+        payer_tag = "Жертва лично внесла" if payer_id == sess.target_id else f"Благородный {payer_label} внёс"
         await safe_callback_answer(callback, "💸 Залог успешно принят! Анон освобожден из-под ареста!", show_alert=True)
 
         bail_text = (
             f"💸 <b>ВЫКУП ИЗ-ПОД АРЕСТА!</b> 💸\n\n"
             f"{payer_tag} залог майору в размере <code>{int(bail_cost)} ₪</code>.\n"
-            f"С <b>Анона [{get_anon_id(sess.target_id)}]</b> сняты все ограничения, выдан иммунитет на 1 час!"
+            f"С <b>{target_label}</b> сняты все ограничения, выдан иммунитет на 1 час!"
         )
         kb = get_combat_appeal_keyboard(session_id, is_bailed=True)
         try:

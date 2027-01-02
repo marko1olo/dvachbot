@@ -2140,6 +2140,13 @@ async def cb_market_lot(callback: types.CallbackQuery, board_id: str | None = No
         if meta.get("durability") is not None and not isinstance(meta.get("durability"), bool):
             desc_lines.append(f"🔧 <b>Прочность:</b> <code>{float(meta['durability']):.0f}%</code>")
 
+        if meta.get("charges") is not None and not isinstance(meta.get("charges"), bool):
+            try:
+                ch_val = int(meta["charges"])
+                if ch_val >= 1:
+                    desc_lines.append(f"🔋 <b>Зарядов:</b> <code>{ch_val} шт.</code>")
+            except (TypeError, ValueError):
+                pass
         if meta.get("defense"):
             desc_lines.append(f"🛡 <b>Защита:</b> +{meta['defense']}")
         if meta.get("toxicity"):
@@ -2485,7 +2492,10 @@ async def cb_market_cancel(callback: types.CallbackQuery, board_id: str | None =
 @market_router.callback_query(F.data.startswith("market_sell_menu"))
 async def cb_market_sell_menu(callback: types.CallbackQuery, board_id: str | None = None):
     """Интерактивное меню выбора предмета для продажи с пагинацией."""
-    from common.bot_helpers import safe_callback_answer
+    from common.bot_helpers import safe_callback_answer, check_menu_owner
+    if not check_menu_owner(callback):
+        await safe_callback_answer(callback, "⚠️ Это не твоё меню продажи! Открой своё через /sell.", show_alert=True)
+        return
     try:
         b_id = board_id or "b"
         user_id = callback.from_user.id
@@ -2553,9 +2563,13 @@ async def cb_market_sell_menu(callback: types.CallbackQuery, board_id: str | Non
 @market_router.callback_query(F.data.startswith("market_sell_item:"))
 async def cb_market_sell_item(callback: types.CallbackQuery, board_id: str | None = None):
     """Выбор цены для выставления выбранного предмета с пресетами."""
-    from common.bot_helpers import safe_callback_answer
+    from common.bot_helpers import safe_callback_answer, check_menu_owner
+    if not check_menu_owner(callback):
+        await safe_callback_answer(callback, "⚠️ Это не твоё меню продажи! Открой своё через /sell.", show_alert=True)
+        return
     try:
         item_id = callback.data.split(":", 1)[1]
+        clean_id = item_id.lower().strip()
         detected_type, item_name, _ = classify_item(item_id)
         safe_name = html.escape(item_name)
 
@@ -2564,17 +2578,42 @@ async def cb_market_sell_item(callback: types.CallbackQuery, board_id: str | Non
             if is_tax_holiday_active()
             else "<i>Налог Абу 5% будет удержан с продавца при покупке.</i>"
         )
-        presets = get_market_price_presets(item_id)
-        ref_price = _lookup_reference_shop_price(item_id)
+        charge_count = 1
+        charge_note = ""
+        if clean_id in ("extinguisher_obep", "extinguisher"):
+            try:
+                db = await get_pool()
+                b_id = board_id or "b"
+                s_items = await _load_user_active_items_for_update(db, callback.from_user.id, b_id)
+                raw_ch = s_items.get("extinguisher_obep_charges", 1 if s_items.get("extinguisher_obep") else 1)
+                if not isinstance(raw_ch, bool):
+                    charge_count = max(1, int(raw_ch or 1))
+            except Exception:
+                charge_count = 1
+            if charge_count > 1:
+                charge_note = f"⚠️ <i>ВНИМАНИЕ: выставляются ВСЕ <b>{charge_count} зар.</b> одним лотом!</i>\n"
+
+        base_ref = _lookup_reference_shop_price(item_id)
+        ref_price = (base_ref * charge_count) if (base_ref is not None and charge_count > 1) else base_ref
         preset_rows: List[List[InlineKeyboardButton]] = []
         if ref_price is not None:
-            suggested = get_suggested_market_price(item_id)
+            if charge_count > 1:
+                presets: List[int] = []
+                for pct in (0.50, 0.70, 0.90):
+                    pv = _round_to_10_min_50(ref_price * pct)
+                    if pv not in presets:
+                        presets.append(pv)
+                suggested = _round_to_10_min_50(ref_price * 0.70)
+            else:
+                presets = get_market_price_presets(item_id)
+                suggested = get_suggested_market_price(item_id)
             row: List[InlineKeyboardButton] = []
             for p_val in presets:
                 label = f"⭐ {p_val:,} ₪" if p_val == suggested else f"{p_val:,} ₪"
                 row.append(InlineKeyboardButton(text=label.replace(",", " "), callback_data=f"market_do_sell:{item_id}:{p_val}"))
             preset_rows.append(row)
         else:
+            presets = get_market_price_presets(item_id)
             preset_rows.append([
                 InlineKeyboardButton(text=f"{p_val} ₪", callback_data=f"market_do_sell:{item_id}:{p_val}")
                 for p_val in presets[:3]
@@ -2592,6 +2631,7 @@ async def cb_market_sell_item(callback: types.CallbackQuery, board_id: str | Non
         )
         text = (
             f"🏷 <b>ВЫСТАВЛЕНИЕ НА ПРОДАЖУ: {safe_name}</b>\n\n"
+            f"{charge_note}"
             f"{ref_note}"
             f"Выбери готовую цену из кнопок ниже или отправь в чат точную сумму:\n"
             f"<code>/sell {item_id} [цена]</code>\n\n"
@@ -2612,7 +2652,10 @@ async def cb_market_sell_item(callback: types.CallbackQuery, board_id: str | Non
 @market_router.callback_query(F.data.startswith("market_do_sell:"))
 async def cb_market_do_sell(callback: types.CallbackQuery, board_id: str | None = None):
     """Создание лота по нажатию кнопки готового пресета цены."""
-    from common.bot_helpers import safe_callback_answer
+    from common.bot_helpers import safe_callback_answer, check_menu_owner
+    if not check_menu_owner(callback):
+        await safe_callback_answer(callback, "⚠️ Это не твоё меню продажи! Открой своё через /sell.", show_alert=True)
+        return
     try:
         b_id = board_id or "b"
         user_id = callback.from_user.id

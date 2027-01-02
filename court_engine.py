@@ -408,7 +408,9 @@ def _format_result_card(trial: CourtTrial, summary: Dict[str, Any]) -> str:
     def_label = html.escape(trial.defendant_label or "Анон")
     if outcome == "guilty":
         header = "🔨 <b>ПРИГОВОР НАРОДНОГО СУДА: ВИНОВЕН!</b>"
-        if summary.get("amulet_deflected"):
+        if summary.get("isolated_skipped"):
+            penalty_line = "🧘 <b>Наказание:</b> подсудимый ушёл в самоизоляцию — мут не наложен."
+        elif summary.get("amulet_deflected"):
             penalty_line = "🧿 <b>Наказание:</b> Оберег от Киберчеда отклонил дубинку — мут отменён!"
         else:
             penalty_line = f"🔇 <b>Наказание:</b> {def_label} (пост <code>#{trial.post_num}</code>) получил мут на <b>10 минут</b>."
@@ -1060,14 +1062,18 @@ async def resolve_court_trial(trial_id: str, bots: Any = None) -> Optional[Dict[
     if timer_to_cancel is not None and timer_to_cancel is not asyncio.current_task() and not timer_to_cancel.done():
         timer_to_cancel.cancel()
 
-    if summary["outcome"] == "guilty":
-        db = await get_pool()
-        muted = await _apply_court_mute(db, trial.defendant_id, trial.board_id)
-        summary["muted"] = muted
-        summary["amulet_deflected"] = not muted
-
     db_iso = await get_pool()
     def_iso = await _is_user_isolated_db(db_iso, trial.defendant_id)
+    if summary["outcome"] == "guilty":
+        if def_iso:
+            summary["muted"] = False
+            summary["amulet_deflected"] = False
+            summary["isolated_skipped"] = True
+        else:
+            muted = await _apply_court_mute(db_iso, trial.defendant_id, trial.board_id)
+            summary["muted"] = muted
+            summary["amulet_deflected"] = not muted
+
     trial.defendant_label = _format_public_label(trial.defendant_id, is_isolated=def_iso)
 
     bot = _resolve_bot_for_board(trial.board_id, bots=bots)
@@ -1487,6 +1493,16 @@ async def cb_court_action(callback: types.CallbackQuery, board_id: Optional[str]
     if uid == trial.defendant_id:
         await safe_callback_answer(callback, "⛔ Подсудимый не может голосовать и ставить!", show_alert=True)
         return
+
+    if action == "vote":
+        voter_posts = await _get_user_posts_count_db(db, uid)
+        if voter_posts < COURT_INITIATOR_MIN_POSTS:
+            await safe_callback_answer(
+                callback,
+                f"⛔ Голосовать в суде можно от {COURT_INITIATOR_MIN_POSTS} постов на борде.",
+                show_alert=True,
+            )
+            return
 
     toast_text = ""
     toast_alert = False

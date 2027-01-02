@@ -734,7 +734,7 @@ def _heuristic_pick_winner(battle: BattleDuel) -> str:
 
 def _swap_anon_numbers_in_verdict(verdict: str) -> str:
     return re.sub(
-        r"(?i)(анон[ауе]?)\s*№\s*([12])",
+        r"(?i)(анон(?:а|у|е|ом)?)\s*№\s*([12])",
         lambda m: f"{m.group(1)} №{'2' if m.group(2) == '1' else '1'}",
         verdict,
     )
@@ -1150,6 +1150,11 @@ def _has_real_sticker(message: Any) -> bool:
     return sticker is not None and isinstance(getattr(sticker, "file_id", None), str)
 
 
+def _has_real_file_media(message: Any, attr_name: str) -> bool:
+    obj = getattr(message, attr_name, None)
+    return obj is not None and isinstance(getattr(obj, "file_id", None), str)
+
+
 class IsActiveBattleReplyFilter(BaseFilter):
     """Matches ONLY non-command replies by an active battler to a stored battle prompt message."""
 
@@ -1169,9 +1174,11 @@ class IsActiveBattleReplyFilter(BaseFilter):
         has_audio = getattr(message, "audio", None) is not None
         has_photo = _has_real_photo(message)
         has_sticker = _has_real_sticker(message)
+        has_animation = _has_real_file_media(message, "animation")
+        has_document = _has_real_file_media(message, "document")
         has_text = isinstance(raw_text, str) and bool(raw_text.strip())
         has_caption = isinstance(raw_caption, str) and bool(raw_caption.strip())
-        if not (has_voice or has_video_note or has_audio or has_photo or has_sticker or has_text or has_caption):
+        if not (has_voice or has_video_note or has_audio or has_photo or has_sticker or has_animation or has_document or has_text or has_caption):
             return False
         uid = user.id
         reply_chat = getattr(reply, "chat", None)
@@ -1824,6 +1831,11 @@ async def cmd_battle_say(message: types.Message) -> None:
     if not punch:
         await message.reply("ℹ️ Формат: <code>/battle_say &lt;твой панч&gt;</code>", parse_mode="HTML")
         return
+    if _is_non_private_chat(message):
+        try:
+            await message.delete()
+        except Exception:
+            pass
     await _record_battle_submission(message, battle, uid, punch, input_type="text")
 
 
@@ -1853,6 +1865,8 @@ async def handle_active_battle_reply(message: types.Message) -> None:
     if (
         getattr(message, "video_note", None) is not None
         or getattr(message, "audio", None) is not None
+        or _has_real_file_media(message, "animation")
+        or _has_real_file_media(message, "document")
         or _has_real_photo(message)
         or _has_real_sticker(message)
     ):

@@ -2294,13 +2294,11 @@ async def apply_mimic_reaction_to_post(
             past_penalties = _daily_mimic_author_penalties.get(author_id, [])
             cleaned_penalties = [t for t in past_penalties if (now_ts - t) < 86400.0]
             if is_pos and len(cleaned_rewards) < MAX_MIMIC_PAID_REACTIONS_PER_DAY:
-                db = await get_pool()
-                db_bonus_cnt = await _count_recent_mimic_tx(db, author_id, "reaction_mimicry_bonus", now_ts)
-                if db_bonus_cnt < MAX_MIMIC_PAID_REACTIONS_PER_DAY:
-                    cleaned_rewards.append(now_ts)
-                    _daily_mimic_author_rewards[author_id] = cleaned_rewards
-                    reward_amt = random.randint(150, 300)
-                    try:
+                try:
+                    db = await get_pool()
+                    db_bonus_cnt = await _count_recent_mimic_tx(db, author_id, "reaction_mimicry_bonus", now_ts)
+                    if (db_bonus_cnt or 0) < MAX_MIMIC_PAID_REACTIONS_PER_DAY:
+                        reward_amt = random.randint(150, 300)
                         async with db_transaction(db):
                             await db.execute(
                                 """
@@ -2319,21 +2317,23 @@ async def apply_mimic_reaction_to_post(
                                 "reaction_mimicry_bonus",
                                 f"Реакция анонов на пост #{post_num} ({''.join(clean_emojis)})",
                             )
-                    except Exception as econ_err:
-                        logger.debug(f"[apply_mimic_reaction] Reward DB error: {econ_err}")
-                elif cleaned_rewards:
-                    _daily_mimic_author_rewards[author_id] = cleaned_rewards
+                        cleaned_rewards.append(now_ts)
+                        _daily_mimic_author_rewards[author_id] = cleaned_rewards
+                    elif cleaned_rewards:
+                        _daily_mimic_author_rewards[author_id] = cleaned_rewards
+                except Exception as econ_err:
+                    logger.debug(f"[apply_mimic_reaction] Reward DB error: {econ_err}")
             else:
                 if cleaned_rewards:
                     _daily_mimic_author_rewards[author_id] = cleaned_rewards
                 else:
                     _daily_mimic_author_rewards.pop(author_id, None)
                 if is_neg and len(cleaned_penalties) < MAX_MIMIC_PENALTY_PER_DAY:
-                    db = await get_pool()
-                    db_pen_cnt = await _count_recent_mimic_tx(db, author_id, "reaction_mimicry_penalty", now_ts)
-                    if db_pen_cnt < MAX_MIMIC_PENALTY_PER_DAY:
-                        penalty_amt = random.randint(50, 100)
-                        try:
+                    try:
+                        db = await get_pool()
+                        db_pen_cnt = await _count_recent_mimic_tx(db, author_id, "reaction_mimicry_penalty", now_ts)
+                        if (db_pen_cnt or 0) < MAX_MIMIC_PENALTY_PER_DAY:
+                            penalty_amt = random.randint(50, 100)
                             async with db_transaction(db):
                                 async with db.execute("SELECT balance FROM Users WHERE user_id = ? AND board_id = ?", (author_id, effective_board_id)) as cur_bal:
                                     b_row = await cur_bal.fetchone()
@@ -2351,8 +2351,8 @@ async def apply_mimic_reaction_to_post(
                                             "reaction_mimicry_penalty",
                                             f"Штраф за реакции на пост #{post_num} ({''.join(clean_emojis)})",
                                         )
-                        except Exception as econ_err:
-                            logger.debug(f"[apply_mimic_reaction] Penalty DB error: {econ_err}")
+                    except Exception as econ_err:
+                        logger.debug(f"[apply_mimic_reaction] Penalty DB error: {econ_err}")
                 elif cleaned_penalties:
                     _daily_mimic_author_penalties[author_id] = cleaned_penalties
                 else:

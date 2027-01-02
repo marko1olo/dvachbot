@@ -508,11 +508,17 @@ async def test_drop_claim_escaping_and_not_modified():
 
     mock_drop = MagicMock()
     mock_drop.status = "claimed"
+    mock_drop.donor_id = 111
+    mock_drop.claimed_by = 222
     mock_drop.donor_name = "<evil_donor> & co"
     mock_drop.claimed_name = "<evil_claimer>"
     mock_drop.amount = 1000
 
+    async def _fake_label(_db, uid, _board_id):
+        return "<evil_donor> & co" if uid == 111 else "<evil_claimer>"
+
     with patch("main.get_pool", AsyncMock()), \
+         patch("main._format_public_anon_label", side_effect=_fake_label), \
          patch("drop_engine.claim_money_drop", AsyncMock(return_value=(False, "Уже забран", mock_drop))):
         await cb_drop_handler(cb, board_id="b")
 

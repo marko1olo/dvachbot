@@ -398,12 +398,15 @@ async def test_witching_hour_html_escape_think_strip_and_board_weighting():
         BroadcastConfig=shared_state.BroadcastConfig,
         get_board_chunk=AsyncMock(return_value="ctx"),
     )
-    with patch("witching_hour.time.time", return_value=night_ts), \
+    fake_cfg = {"me": {"token": "fake_me_tok"}, "b": {"token": "fake_b_tok"}}
+    bot_b = SimpleNamespace(token="fake_b_tok")
+    with patch.dict("common.board_config.BOARD_CONFIG", fake_cfg, clear=False), \
+         patch("witching_hour.time.time", return_value=night_ts), \
          patch("witching_hour.is_witching_hour_active", return_value=True), \
          patch("witching_hour.random.random", return_value=0.01), \
          patch("summarize.summarize_text_with_hf", AsyncMock(return_value="<think>secret</think>Тьма <script> & шум")), \
          patch("common.database.create_post", AsyncMock(return_value=51)):
-        ok = await witching_hour._run_ghost_tick(AsyncMock(), _main=fake_main)
+        ok = await witching_hour._run_ghost_tick(bot_b, _main=fake_main)
     assert ok is True
     cfg = send_mock.call_args.args[0]
     assert cfg.board_id == "b"  # tiny 5-user /me/ skipped when 20-user /b/ is active

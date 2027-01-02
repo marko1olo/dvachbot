@@ -218,7 +218,9 @@ class LazyLock:
                     import traceback
                     frames = self._owner.get_stack()
                     if frames:
-                        stack_info = "\n" + "".join(traceback.format_stack(frames[-1]))
+                        stack_info = "\n" + "".join(
+                            "".join(traceback.format_stack(fr, limit=1)) for fr in frames[-10:]
+                        )
                 except Exception:
                     pass
             reason = "завершился (done)" if is_dead else f"удерживает замок > {watchdog_threshold:.0f}с ({duration})"
@@ -1160,11 +1162,13 @@ async def safe_begin_immediate(db, priority: bool = False, max_retries: int = 5,
                     _task_tx_depth.set(depth + 1)
                     _task_safe_begin_acquired_lock.set(lock_acquired)
                     return True
-                if _is_sqlite_interrupted_error(e) and attempt < max_retries - 1:
-                    if db is _db_connection:
+                if _is_sqlite_interrupted_error(e):
+                    if db is _db_connection and attempt < max_retries - 1:
                         await recycle_interrupted_connection(db)
                         db = await get_pool()
                         continue
+                    # Non-shared broken connection cannot be recycled in-place — fail fast instead of spinning.
+                    raise
                 if ("locked" in err_str or "busy" in err_str) and attempt < max_retries - 1:
                     if lock_acquired:
                         db_lock.release()
