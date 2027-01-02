@@ -755,26 +755,39 @@ const AlertManager = {
     show(alert) {
         if (document.getElementById('system-alert-modal')) return;
         const safeContent = window.formatTextGlobal(alert.content);
-        
+        const safeImg = (alert.image_url && /^https?:\/\//i.test(String(alert.image_url).trim()))
+            ? String(alert.image_url).replace(/"/g, '&quot;')
+            : '';
+        const safeBtnLink = (alert.btn_link && (/^https?:\/\//i.test(String(alert.btn_link).trim()) || String(alert.btn_link).startsWith('/')))
+            ? String(alert.btn_link).replace(/"/g, '&quot;')
+            : '#';
+        const safeBtnText = alert.btn_text ? String(alert.btn_text).replace(/</g, '&lt;').replace(/>/g, '&gt;') : '';
+
         const modalHtml = `
-            <div id="system-alert-modal" class="modal" style="display:block; z-index: 10000; border: 2px solid var(--accent-primary); box-shadow: 0 0 20px rgba(0,0,0,0.5);">
+            <div id="system-alert-overlay" class="modal-overlay active" style="display:block !important; opacity:1 !important; visibility:visible !important; z-index:20050; background:rgba(0,0,0,0.75);"></div>
+            <div id="system-alert-modal" class="modal active" style="display:block !important; opacity:1 !important; visibility:visible !important; z-index:20051; border: 2px solid var(--accent-primary); box-shadow: 0 0 20px rgba(0,0,0,0.5);">
                 <h3 style="color: var(--accent-primary); margin-top:0;">${t('alert_title')}</h3>
-                ${alert.image_url ? `<img src="${alert.image_url}" referrerpolicy="no-referrer" style="max-width:100%; border-radius:4px; margin-bottom:10px;">` : ''}
-                <div style="font-size: 1.1em; margin-bottom: 20px; line-height: 1.5;">
+                ${safeImg ? `<img src="${safeImg}" referrerpolicy="no-referrer" style="max-width:100%; border-radius:4px; margin-bottom:10px;">` : ''}
+                <div style="font-size: 1.1em; margin-bottom: 20px; line-height: 1.5; max-height: 55vh; overflow-y: auto;">
                     ${safeContent}
                 </div>
-                ${alert.btn_text ? `
-                    <a href="${alert.btn_link || '#'}" target="_blank" class="btn btn-primary" style="width:100%; display:block; text-align:center; margin-bottom:10px;">
-                        ${alert.btn_text}
+                ${safeBtnText ? `
+                    <a href="${safeBtnLink}" target="_blank" rel="noopener noreferrer" class="btn btn-primary" style="width:100%; display:block; text-align:center; margin-bottom:10px; box-sizing:border-box;">
+                        ${safeBtnText}
                     </a>
                 ` : ''}
                 <button id="alert-close-btn" class="btn btn-secondary" style="width: 100%;">${t('alert_read_btn')}</button>
             </div>
-            <div id="system-alert-overlay" class="modal-overlay" style="display:block; z-index: 9999;"></div>
         `;
         document.body.insertAdjacentHTML('beforeend', modalHtml);
         document.body.style.overflow = 'hidden';
-        document.getElementById('alert-close-btn').onclick = async () => {
+        const dismissAlert = async () => {
+            const modalEl = document.getElementById('system-alert-modal');
+            const overlayEl = document.getElementById('system-alert-overlay');
+            if (modalEl) modalEl.remove();
+            if (overlayEl) overlayEl.remove();
+            document.body.style.overflow = '';
+            document.removeEventListener('keydown', onEsc);
             try {
                 await fetch('/api/my-alerts/read', {
                     method: 'POST',
@@ -782,11 +795,14 @@ const AlertManager = {
                     body: JSON.stringify({ alert_id: alert.id })
                 });
             } catch(e) { console.warn('[AlertManager] Failed to mark alert as read:', e); }
-            document.getElementById('system-alert-modal').remove();
-            document.getElementById('system-alert-overlay').remove();
-            document.body.style.overflow = '';
             setTimeout(() => this.check(), 1000);
         };
+        const onEsc = (ev) => {
+            if (ev.key === 'Escape') dismissAlert();
+        };
+        document.getElementById('alert-close-btn').onclick = dismissAlert;
+        document.getElementById('system-alert-overlay').onclick = dismissAlert;
+        document.addEventListener('keydown', onEsc);
     }
 };
 const ReportManager = {
