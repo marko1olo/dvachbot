@@ -764,8 +764,8 @@ const AlertManager = {
         const safeBtnText = alert.btn_text ? String(alert.btn_text).replace(/</g, '&lt;').replace(/>/g, '&gt;') : '';
 
         const modalHtml = `
-            <div id="system-alert-overlay" class="modal-overlay active" style="display:block !important; opacity:1 !important; visibility:visible !important; z-index:20050; background:rgba(0,0,0,0.75);"></div>
-            <div id="system-alert-modal" class="modal active" style="display:block !important; opacity:1 !important; visibility:visible !important; z-index:20051; border: 2px solid var(--accent-primary); box-shadow: 0 0 20px rgba(0,0,0,0.5);">
+            <div id="system-alert-overlay" class="modal-overlay active" style="display:block !important; opacity:1 !important; visibility:visible !important; z-index:20050 !important; backdrop-filter:none !important; -webkit-backdrop-filter:none !important; background:rgba(0,0,0,0.75) !important;"></div>
+            <div id="system-alert-modal" class="modal active" style="display:block !important; opacity:1 !important; visibility:visible !important; z-index:20051 !important; border: 2px solid var(--accent-primary); box-shadow: 0 0 20px rgba(0,0,0,0.5);">
                 <h3 style="color: var(--accent-primary); margin-top:0;">${t('alert_title')}</h3>
                 ${safeImg ? `<img src="${safeImg}" referrerpolicy="no-referrer" style="max-width:100%; border-radius:4px; margin-bottom:10px;">` : ''}
                 <div style="font-size: 1.1em; margin-bottom: 20px; line-height: 1.5; max-height: 55vh; overflow-y: auto;">
