@@ -214,10 +214,15 @@ async def test_push_raid_oligarch_and_eligibility_threshold(isolated_test_db):
     assert cb_data.startswith("raid_join_")
     assert kwargs["start_payload"].startswith("raid_")
 
-    # With >=15 eligible users, crew requirement returns to 5
+    # With >=15 eligible 7d-active users, crew requirement returns to 5
+    now_ts = time.time()
     for uid in range(81100, 81115):
         await common.database.add_user_global_balance(db, uid, "b", 100.0)
         await db.execute("UPDATE Users SET posts_count = 30 WHERE user_id = ?", (uid,))
+        await db.execute(
+            "INSERT INTO Posts (board_id, author_id, content, timestamp) VALUES ('b', ?, '{}', ?)",
+            (uid, now_ts - 60.0),
+        )
     await db.commit()
     assert await auction_engine.get_required_raid_crew(db, "b") == 5
     auction_engine._ACTIVE_RAIDS.clear()
@@ -377,7 +382,7 @@ async def test_daily_housekeeping_expires_market_seeds_auction_and_footer(isolat
 
     active_auctions = await whale_economy_engine.get_active_auctions(db)
     assert len(active_auctions) == 1
-    assert 5_000.0 <= float(active_auctions[0]["start_price"]) <= 10_000.0
+    assert 1_800.0 <= float(active_auctions[0]["start_price"]) <= 5_000.0
     mock_post.assert_awaited_once()
 
     summary = await daily_abu_airdrop_engine.fetch_daily_activity_summary(db)

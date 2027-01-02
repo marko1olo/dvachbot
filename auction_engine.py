@@ -634,57 +634,84 @@ RAID_SMALL_BOARD_ELIGIBLE_THRESHOLD = 15
 async def get_required_raid_crew(db, board_id: Optional[str] = None) -> int:
     """
     Returns required crew size for /raid_oligarch lobbies:
-    3 when fewer than 15 eligible active proletarians exist, else 5.
+    3 when fewer than 15 eligible 7d-active proletarians exist, else 5.
+    Falls back to Users-only activity when a minimal mock DB lacks the Posts table.
     """
     try:
-        has_bank = False
-        async with db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='BankDeposits'") as tc:
+        async with db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='BankDeposits'"
+        ) as tc:
             has_bank = bool(await tc.fetchone())
+        async with db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='Posts'"
+        ) as ptc:
+            has_posts = bool(await ptc.fetchone())
 
-        if has_bank:
-            query = """
-                WITH u_agg AS (
-                    SELECT
-                        user_id,
-                        COALESCE(SUM(balance), 0.0) AS wallet_bal,
-                        COALESCE(SUM(posts_count), 0) AS total_posts,
-                        MAX(COALESCE(is_isolated, 0)) AS is_iso
-                    FROM Users
-                    WHERE user_id > 0
-                    GROUP BY user_id
+        params: List[Any] = []
+        active_cte = ""
+        active_join = ""
+        if has_posts:
+            async with db.execute("PRAGMA table_info(Posts)") as pinfo:
+                post_cols = {str(r[1]) for r in await pinfo.fetchall()}
+            shadow_conds = []
+            if "is_shadow" in post_cols:
+                shadow_conds.append("COALESCE(is_shadow, 0) = 0")
+            if "is_shadow_reject" in post_cols:
+                shadow_conds.append("COALESCE(is_shadow_reject, 0) = 0")
+            shadow_sql = (" AND " + " AND ".join(shadow_conds)) if shadow_conds else ""
+            cutoff_7d = time.time() - 7 * 86400.0
+            active_cte = f"""
+                active_7d AS (
+                    SELECT DISTINCT author_id AS user_id
+                    FROM Posts
+                    WHERE author_id > 0
+                      AND timestamp >= ?{shadow_sql}
                 ),
+            """
+            params.append(cutoff_7d)
+            active_join = "INNER JOIN active_7d a ON u.user_id = a.user_id"
+
+        bank_cte = ""
+        bank_join = ""
+        wealth_expr = "u.wallet_bal"
+        if has_bank:
+            bank_cte = """,
                 b_agg AS (
                     SELECT user_id, COALESCE(SUM(principal + accrued_interest), 0.0) AS bank_bal
                     FROM BankDeposits
                     WHERE status = 'active'
                     GROUP BY user_id
                 )
-                SELECT COUNT(*)
-                FROM u_agg u
-                LEFT JOIN b_agg b ON u.user_id = b.user_id
-                WHERE u.is_iso = 0
-                  AND u.total_posts >= ?
-                  AND (u.wallet_bal + COALESCE(b.bank_bal, 0.0)) < ?
             """
-        else:
-            query = """
-                WITH u_agg AS (
+            bank_join = "LEFT JOIN b_agg b ON u.user_id = b.user_id"
+            wealth_expr = "(u.wallet_bal + COALESCE(b.bank_bal, 0.0))"
+
+        query = f"""
+            WITH {active_cte}
+                u_agg AS (
                     SELECT
                         user_id,
                         COALESCE(SUM(balance), 0.0) AS wallet_bal,
                         COALESCE(SUM(posts_count), 0) AS total_posts,
-                        MAX(COALESCE(is_isolated, 0)) AS is_iso
+                        MAX(COALESCE(is_isolated, 0)) AS is_iso,
+                        MAX(CASE WHEN LOWER(COALESCE(status, 'active')) = 'banned' THEN 1 ELSE 0 END) AS is_banned,
+                        MAX(CASE WHEN LOWER(COALESCE(status, 'active')) = 'active' THEN 1 ELSE 0 END) AS has_active
                     FROM Users
                     WHERE user_id > 0
                     GROUP BY user_id
-                )
-                SELECT COUNT(*)
-                FROM u_agg u
-                WHERE u.is_iso = 0
-                  AND u.total_posts >= ?
-                  AND u.wallet_bal < ?
-            """
-        async with db.execute(query, (RAID_MIN_POSTS, RAID_PROLETARIAN_MAX_WEALTH)) as cur:
+                ){bank_cte}
+            SELECT COUNT(*)
+            FROM u_agg u
+            {active_join}
+            {bank_join}
+            WHERE u.is_iso = 0
+              AND u.is_banned = 0
+              AND u.has_active = 1
+              AND u.total_posts >= ?
+              AND {wealth_expr} < ?
+        """
+        params.extend([RAID_MIN_POSTS, RAID_PROLETARIAN_MAX_WEALTH])
+        async with db.execute(query, tuple(params)) as cur:
             row = await cur.fetchone()
             eligible_cnt = int(row[0] or 0) if row else RAID_SMALL_BOARD_ELIGIBLE_THRESHOLD
         return RAID_SMALL_BOARD_CREW if eligible_cnt < RAID_SMALL_BOARD_ELIGIBLE_THRESHOLD else RAID_DEFAULT_CREW

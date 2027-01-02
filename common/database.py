@@ -1562,6 +1562,7 @@ async def initialize_database():
             await _create_triggers(db)
             await _insert_initial_data(db)
             await seed_archive_channels_from_config(db=db, commit=False)
+            await _run_one_time_db_hygiene(db)
             if not ENABLE_REPLY_NOTIFICATIONS:
                 await db.execute("DELETE FROM NotificationQueue")
 
@@ -12828,3 +12829,148 @@ async def delete_channel_copies_by_posts(post_nums: list[int]) -> int:
             )
             deleted += max(0, res.rowcount or 0)
     return deleted
+
+
+_HYGIENE_SHADOW_REJECT_PII_KEY = "hygiene_shadow_reject_pii_v1"
+_HYGIENE_FILEREGISTRY_LEAKS_KEY = "hygiene_fileregistry_reasoning_leaks_v1"
+_FILEREGISTRY_REASONING_LEAK_PATTERNS = (
+    "%The user wants%",
+    "%I need to%",
+    "%<think>%",
+    "%Okay, let%",
+    "%Let's analyze%",
+    "%Let me analyze%",
+)
+
+
+async def redact_shadow_reject_logs_pii(db) -> int:
+    """
+    Idempotently redacts legacy raw PII (phones, TG IDs, secrets) in ShadowRejectLogs.drop_reason
+    using common.spam_filter.redact_reason_pii(). Untouched rows (e.g. '3+') are never modified.
+    Safe to call both standalone and inside an active outer transaction (uses SAVEPOINT).
+    """
+    async with db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ShadowRejectLogs'"
+    ) as tc:
+        if not await tc.fetchone():
+            return 0
+
+    from common.spam_filter import redact_reason_pii
+
+    async with db.execute(
+        "SELECT id, drop_reason FROM ShadowRejectLogs "
+        "WHERE drop_reason IS NOT NULL AND drop_reason != ''"
+    ) as cur:
+        rows = await cur.fetchall()
+
+    updates: list[tuple[str, int]] = []
+    for row in rows:
+        row_id, raw_reason = int(row[0]), str(row[1])
+        safe_reason = redact_reason_pii(raw_reason)
+        if safe_reason != raw_reason:
+            updates.append((safe_reason, row_id))
+
+    if not updates:
+        return 0
+
+    await db.execute("SAVEPOINT sp_redact_shadow_reject_pii")
+    try:
+        await db.executemany(
+            "UPDATE ShadowRejectLogs SET drop_reason = ? WHERE id = ?",
+            updates,
+        )
+        await db.execute("RELEASE SAVEPOINT sp_redact_shadow_reject_pii")
+    except Exception:
+        await db.execute("ROLLBACK TO SAVEPOINT sp_redact_shadow_reject_pii")
+        await db.execute("RELEASE SAVEPOINT sp_redact_shadow_reject_pii")
+        raise
+    return len(updates)
+
+
+async def clean_file_registry_reasoning_leaks(db) -> dict[str, int]:
+    """
+    Idempotently cleans legacy VLM reasoning leaks in FileRegistry without deleting PostFiles:
+    - Rows whose `tags` match reasoning leak patterns are reset to `tags = '[разное]'`
+      (picked up at low priority by tagging_worker.get_tasks(), settling to terminal 'разное'
+      after retry exhaustion so no infinite loop occurs), preserving `phash`/`blurhash`/`sha256`.
+    - Rows whose `description` matches reasoning leak patterns have `description` set to NULL
+      while leaving valid or terminal `tags` intact (zero unnecessary API re-tagging).
+    Safe to call both standalone and inside an active outer transaction (uses SAVEPOINT).
+    """
+    async with db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='FileRegistry'"
+    ) as tc:
+        if not await tc.fetchone():
+            return {"tags_reset": 0, "descriptions_cleared": 0}
+
+    pats = _FILEREGISTRY_REASONING_LEAK_PATTERNS
+    where_tags = " OR ".join(["tags LIKE ?"] * len(pats))
+    where_desc = " OR ".join(["description LIKE ?"] * len(pats))
+
+    await db.execute("SAVEPOINT sp_clean_fileregistry_leaks")
+    try:
+        tag_cur = await db.execute(
+            f"UPDATE FileRegistry "
+            f"SET tags = '[разное]', "
+            f"description = CASE WHEN description IS NOT NULL AND ({where_desc}) THEN NULL ELSE description END "
+            f"WHERE tags IS NOT NULL AND ({where_tags})",
+            pats + pats,
+        )
+        tags_reset = max(0, tag_cur.rowcount or 0)
+
+        desc_cur = await db.execute(
+            f"UPDATE FileRegistry "
+            f"SET description = NULL "
+            f"WHERE description IS NOT NULL AND ({where_desc})",
+            pats,
+        )
+        descriptions_cleared = max(0, desc_cur.rowcount or 0)
+        await db.execute("RELEASE SAVEPOINT sp_clean_fileregistry_leaks")
+    except Exception:
+        await db.execute("ROLLBACK TO SAVEPOINT sp_clean_fileregistry_leaks")
+        await db.execute("RELEASE SAVEPOINT sp_clean_fileregistry_leaks")
+        raise
+
+    return {"tags_reset": tags_reset, "descriptions_cleared": descriptions_cleared}
+
+
+async def _run_one_time_db_hygiene(db) -> dict[str, object]:
+    """
+    Runs one-time PII redaction and FileRegistry reasoning-leak cleanup once per DB lifetime,
+    gated by flags in SystemSettings so subsequent startups avoid full-table scans.
+    """
+    result: dict[str, object] = {
+        "shadow_reject_redacted": None,
+        "fileregistry_cleaned": None,
+    }
+    async with db.execute(
+        "SELECT key, value FROM SystemSettings WHERE key IN (?, ?)",
+        (_HYGIENE_SHADOW_REJECT_PII_KEY, _HYGIENE_FILEREGISTRY_LEAKS_KEY),
+    ) as cur:
+        flags = {str(r[0]): str(r[1]) for r in await cur.fetchall()}
+
+    if flags.get(_HYGIENE_SHADOW_REJECT_PII_KEY) != "1":
+        redacted = await redact_shadow_reject_logs_pii(db)
+        await db.execute(
+            "INSERT OR REPLACE INTO SystemSettings (key, value) VALUES (?, '1')",
+            (_HYGIENE_SHADOW_REJECT_PII_KEY,),
+        )
+        result["shadow_reject_redacted"] = redacted
+        if redacted:
+            logger.info("DB hygiene: redacted PII in %d ShadowRejectLogs row(s).", redacted)
+
+    if flags.get(_HYGIENE_FILEREGISTRY_LEAKS_KEY) != "1":
+        cleaned = await clean_file_registry_reasoning_leaks(db)
+        await db.execute(
+            "INSERT OR REPLACE INTO SystemSettings (key, value) VALUES (?, '1')",
+            (_HYGIENE_FILEREGISTRY_LEAKS_KEY,),
+        )
+        result["fileregistry_cleaned"] = cleaned
+        if cleaned["tags_reset"] or cleaned["descriptions_cleared"]:
+            logger.info(
+                "DB hygiene: FileRegistry leaks cleaned (tags_reset=%d, descriptions_cleared=%d).",
+                cleaned["tags_reset"],
+                cleaned["descriptions_cleared"],
+            )
+
+    return result
