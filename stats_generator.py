@@ -160,8 +160,37 @@ CHART_REGISTRY: tuple[dict[str, Any], ...] = (
 )
 
 
-def build_weekly_captions() -> list[str]:
-    """Builds Telegram album captions directly from CHART_REGISTRY (SSOT)."""
+def build_weekly_captions(summary: Optional[dict[str, Any]] = None) -> list[str]:
+    """Builds Telegram album captions directly from CHART_REGISTRY (SSOT), optionally enriched with live KPIs."""
+    summary_lines: dict[int, str] = {}
+    if isinstance(summary, dict) and summary:
+        p7 = f"{int(summary.get('posts_7d') or 0):,}".replace(",", " ")
+        dp = float(summary.get("delta_posts") or 0.0)
+        u7 = int(summary.get("uniq_7d") or 0)
+        du = float(summary.get("delta_wau") or 0.0)
+        peak = str(summary.get("peak_short") or "—")
+        summary_lines[0] = f"📈 <i>7д: {p7} пст ({dp:+.0f}%) · {u7} авт. ({du:+.0f}%) · пик {html.escape(peak)}</i>"
+
+        tw = summary.get("top_words_clean") or []
+        tw_txt = ", ".join(html.escape(str(w)) for w in tw[:3]) if tw else "—"
+        tox = float(summary.get("toxic_pct") or 0.0)
+        top_a = html.escape(str(summary.get("top_label") or "—"))
+        top_c = int(summary.get("top_cnt") or 0)
+        summary_lines[1] = f"💬 <i>Слова: {tw_txt} · мат {tox:.1f}% · лидер {top_a} ({top_c})</i>"
+
+        hrx = int(summary.get("human_rx_7d") or 0)
+        mrx = int(summary.get("mimic_rx_7d") or 0)
+        pcnt = int(summary.get("pay_count_7d") or 0)
+        pvol = _fmt_num(float(summary.get("pay_vol_7d") or 0.0))
+        fund = _fmt_num(float(summary.get("abu_fund") or 0.0))
+        summary_lines[2] = f"💰 <i>Реакции: {hrx}/{mrx} мим. · /pay: {pcnt} ({pvol} ₪) · Яхта: {fund} ₪</i>"
+
+        drp = int(summary.get("drops_7d") or 0)
+        vm = int(summary.get("votemutes_7d") or 0)
+        auc = int(summary.get("auctions_7d") or 0)
+        v_cnt = int(summary.get("voices_7d") or 0)
+        summary_lines[3] = f"🏆 <i>7д: дропы {drp} · вотумы {vm} · аукционы {auc} · войсы {v_cnt}</i>"
+
     captions: list[str] = []
     for chunk_idx in range(4):
         start = chunk_idx * 10
@@ -169,12 +198,18 @@ def build_weekly_captions() -> list[str]:
         if not chunk:
             continue
         icon, heading = ALBUM_HEADERS[chunk_idx]
-        lines = [f"{icon} <b>{heading}</b> {icon}", ""]
+        lines = [f"{icon} <b>{heading}</b> {icon}"]
+        if chunk_idx in summary_lines:
+            lines.append(summary_lines[chunk_idx])
+        lines.append("")
         for entry in chunk:
             lines.append(f"{entry['num']}. {entry['title']}")
         lines.append("")
-        lines.append("Смотри графики в альбоме 👇" if chunk_idx < 3 else "Финал еженедельного отчета! 🚀")
-        captions.append("\n".join(lines))
+        lines.append("Смотри графики в альбоме 👇" if chunk_idx < 3 else "Финал еженедельного отчета! Полная хроника — сообщением следом 🚀")
+        text = "\n".join(lines)
+        if len(text) > 1000:
+            text = text[:990].rstrip() + "…"
+        captions.append(text)
     return captions
 
 
@@ -2361,8 +2396,12 @@ def _generate_chart_29(thirty_days_ago, c, images, privacy: StatsPrivacyContext)
         ('daily_digest_reward', 'Награды дайджеста'),
         ('reaction_bonus', 'Бонус за реакции'),
         ('ny_auto_gift', 'Праздничные дары'),
-        ('ny_helicopter', 'Вертолёт ₪'),
+        ('ny_helicopter', 'Вертолёт'),
+        ('newbie_grant', 'Старт новичков'),
+        ('laundering', 'Отмыв /launder'),
+        ('block_rain_in', 'Дождь лива'),
         ('achievement', 'Ачивки'),
+        ('achievements', 'Ачивки (доп.)'),
     ]
     burn_labels = [
         ('tax', 'Налог'),
@@ -2372,10 +2411,29 @@ def _generate_chart_29(thirty_days_ago, c, images, privacy: StatsPrivacyContext)
         ('auction', 'Аукционы'),
         ('dossier', 'Досье'),
         ('darknet_buy', 'Даркнет'),
+        ('police', 'Штрафы / арест'),
+        ('bribe', 'Взятки'),
+        ('drop', 'Дропы в тред'),
+        ('scout_cost', 'Скауты'),
+        ('repair', 'Ремонт шмота'),
+        ('block_rain_out', 'Уход в дождь'),
         ('reaction_penalty', 'Штраф за реакции'),
     ]
     m_items = [(lbl, cat_map.get(k, (0, 0, 0))[0]) for k, lbl in mint_labels if cat_map.get(k, (0, 0, 0))[0] > 0]
     b_items = [(lbl, cat_map.get(k, (0, 0, 0))[1]) for k, lbl in burn_labels if cat_map.get(k, (0, 0, 0))[1] > 0]
+    pay_fee_30d = 0.0
+    pay_vol_30d = 0.0
+    pay_cnt_30d = 0
+    try:
+        from common.pay_stats import collect_pay_tip_stats_sync
+        _pst30 = collect_pay_tip_stats_sync(c, thirty_days_ago, time.time())
+        pay_fee_30d = _pst30.total_fee
+        pay_vol_30d = _pst30.total_volume
+        pay_cnt_30d = _pst30.transfer_count
+        if pay_fee_30d > 0:
+            b_items.append(('Комиссия /pay', pay_fee_30d))
+    except Exception:
+        pass
     mint_total = sum(v for _, v in m_items)
     burn_total = sum(v for _, v in b_items)
     casino_pos, casino_neg, casino_cnt = cat_map.get('casino', (0, 0, 0))
@@ -2420,11 +2478,11 @@ def _generate_chart_29(thirty_days_ago, c, images, privacy: StatsPrivacyContext)
         ax_b.xaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: _fmt_num(v)))
     ax_b.set_title(f'Сжигание (вывод): −{_fmt_num(burn_total)} ₪', fontsize=10.5, fontweight='bold', color=ACCENT_ROSE, pad=8)
 
-    # Bottom KPI cards
-    ax_k = fig.add_subplot(gs[1, :])
+    # Bottom KPI cards (full canvas width, zero border clipping)
+    ax_k = fig.add_axes([0.04, 0.085, 0.92, 0.16])
     ax_k.set_facecolor(THEME_BG)
     ax_k.set_xlim(0, 1)
-    ax_k.set_ylim(0, 1)
+    ax_k.set_ylim(-0.08, 1.08)
     ax_k.axis('off')
     net_delta = mint_total - burn_total
     cards = [
@@ -2434,17 +2492,17 @@ def _generate_chart_29(thirty_days_ago, c, images, privacy: StatsPrivacyContext)
         ("Оборот банка", f"{_fmt_num(bank_pos + bank_neg)} ₪", ACCENT_CYAN),
     ]
     for i, (lbl, val, col) in enumerate(cards):
-        x0 = 0.01 + i * 0.252
-        box = FancyBboxPatch((x0, 0.12), 0.224, 0.76, boxstyle='round,pad=0.0,rounding_size=0.04',
+        x0 = i * 0.256
+        box = FancyBboxPatch((x0, 0.08), 0.232, 0.80, boxstyle='round,pad=0.0,rounding_size=0.04',
                              facecolor=THEME_CARD, edgecolor=col, linewidth=1.4, transform=ax_k.transAxes, clip_on=False)
         ax_k.add_patch(box)
-        ax_k.text(x0 + 0.112, 0.66, lbl, ha='center', va='center', fontsize=8.5, color=TEXT_MUTED, transform=ax_k.transAxes)
-        ax_k.text(x0 + 0.112, 0.35, val, ha='center', va='center', fontsize=12.0, fontweight='bold', color=col, transform=ax_k.transAxes)
+        ax_k.text(x0 + 0.116, 0.65, lbl, ha='center', va='center', fontsize=8.6, color=TEXT_MUTED, transform=ax_k.transAxes)
+        ax_k.text(x0 + 0.116, 0.33, val, ha='center', va='center', fontsize=12.0, fontweight='bold', color=col, transform=ax_k.transAxes)
 
     _style_header(
         fig,
         "29. Экономика Абу: эмиссия и сжигание (30д)",
-        f"Транзакций: {sum(v[2] for v in cat_map.values()):,}  •  Ставок в казино: {casino_cnt:,}  •  Банк: {bank_cnt:,}".replace(",", " "),
+        f"Транзакций: {sum(v[2] for v in cat_map.values()):,}  •  Казино: {casino_cnt:,}  •  /pay: {pay_cnt_30d} ({_fmt_num(pay_vol_30d)} ₪)".replace(",", " "),
         accent=ACCENT_AMBER,
     )
     save_chart(images, '29_abu_economy.png', fig=fig)
@@ -3038,6 +3096,27 @@ def _generate_chart_39(thirty_days_ago, c: sqlite3.Cursor, images):
         except Exception:
             pass
 
+    t7 = time.time() - 7 * 86400
+    arena_7d = 0
+    if _table_exists(c, "Votemutes"):
+        try:
+            c.execute("SELECT COUNT(*) as n FROM Votemutes WHERE created_at > ?", (t7,))
+            arena_7d += int((c.fetchone() or {}).get('n', 0) or 0)
+        except Exception:
+            pass
+    if _table_exists(c, "Auctions"):
+        try:
+            c.execute("SELECT COUNT(*) as n FROM Auctions WHERE created_at > ?", (t7,))
+            arena_7d += int((c.fetchone() or {}).get('n', 0) or 0)
+        except Exception:
+            pass
+    if _table_exists(c, "UserTransactions"):
+        try:
+            c.execute("SELECT COUNT(*) as n FROM UserTransactions WHERE category IN ('court_bet','bet_stake','rr_pvp','ttt') AND timestamp > ?", (t7,))
+            arena_7d += int((c.fetchone() or {}).get('n', 0) or 0)
+        except Exception:
+            pass
+
     if not item_counts and rob_30 == 0:
         return
 
@@ -3077,23 +3156,24 @@ def _generate_chart_39(thirty_days_ago, c: sqlite3.Cursor, images):
         ax_l.text(0.5, 0.5, 'Нет открытий', ha='center', va='center', color=TEXT_MUTED)
     ax_l.set_title('Открыто кейсов и сейфов', fontsize=10.2, fontweight='bold', color=TEXT_MAIN, pad=8)
 
-    ax_k = fig.add_subplot(gs[1, :])
+    ax_k = fig.add_axes([0.04, 0.085, 0.92, 0.16])
     ax_k.set_facecolor(THEME_BG)
     ax_k.set_xlim(0, 1)
-    ax_k.set_ylim(0, 1)
+    ax_k.set_ylim(-0.08, 1.08)
     ax_k.axis('off')
     cards = [
         ("Грабежей (30д)", f"{rob_30:,}".replace(",", " "), ACCENT_ROSE),
         ("Оборот /rob (30д)", f"{_fmt_num(rob_vol)} ₪", ACCENT_AMBER),
         ("Владельцев шмота", f"{gear_holders:,}".replace(",", " "), ACCENT_CYAN),
+        ("Арена и вотумы (7д)", f"{arena_7d:,}".replace(",", " "), ACCENT_VIOLET),
     ]
     for i, (lbl, val, col) in enumerate(cards):
-        x0 = 0.01 + i * 0.336
-        box = FancyBboxPatch((x0, 0.14), 0.308, 0.72, boxstyle='round,pad=0.0,rounding_size=0.04',
+        x0 = i * 0.256
+        box = FancyBboxPatch((x0, 0.08), 0.232, 0.80, boxstyle='round,pad=0.0,rounding_size=0.04',
                              facecolor=THEME_CARD, edgecolor=col, linewidth=1.4, transform=ax_k.transAxes, clip_on=False)
         ax_k.add_patch(box)
-        ax_k.text(x0 + 0.154, 0.65, lbl, ha='center', va='center', fontsize=8.8, color=TEXT_MUTED, transform=ax_k.transAxes)
-        ax_k.text(x0 + 0.154, 0.35, val, ha='center', va='center', fontsize=12.8, fontweight='bold', color=col, transform=ax_k.transAxes)
+        ax_k.text(x0 + 0.116, 0.65, lbl, ha='center', va='center', fontsize=8.5, color=TEXT_MUTED, transform=ax_k.transAxes)
+        ax_k.text(x0 + 0.116, 0.33, val, ha='center', va='center', fontsize=12.0, fontweight='bold', color=col, transform=ax_k.transAxes)
 
     _style_header(
         fig,
@@ -3210,13 +3290,19 @@ def _generate_digest_narrative(facts: dict[str, Any], wall_budget_sec: float = 3
     return None
 
 
-def _generate_chart_40(cached_posts: list[CachedPost], c: sqlite3.Cursor, images, privacy: StatsPrivacyContext):
-    """Flagship Weekly Summary & Hall of Fame poster — privacy-clean, rich 7d facts, honest neutral footer."""
-    import textwrap as _tw
+def _compute_weekly_summary(
+    cached_posts: list[CachedPost],
+    c: sqlite3.Cursor,
+    privacy: StatsPrivacyContext,
+    *,
+    now_ts: Optional[float] = None,
+) -> dict[str, Any]:
+    """Computes one unified 7-day privacy-safe snapshot used by Chart 40, album captions, and Sunday Chronicle."""
+    from common.pay_stats import collect_pay_tip_stats_sync
 
-    now_ts = time.time()
-    t7 = now_ts - 7 * 86400
-    t14 = now_ts - 14 * 86400
+    ref_now = float(now_ts if now_ts is not None else time.time())
+    t7 = ref_now - 7 * 86400
+    t14 = ref_now - 14 * 86400
     week_posts = [p for p in cached_posts if p.ts > t7]
     prev_posts = [p for p in cached_posts if t14 < p.ts <= t7]
     posts_7d = len(week_posts)
@@ -3229,15 +3315,20 @@ def _generate_chart_40(cached_posts: list[CachedPost], c: sqlite3.Cursor, images
     delta_wau = ((uniq_7d - len(pub_prev_authors)) / len(pub_prev_authors) * 100.0) if pub_prev_authors else 0.0
 
     top_counter = Counter(p.author_id for p in week_posts if p.is_public_human)
-    if top_counter:
-        top_uid, top_cnt = top_counter.most_common(1)[0]
-        top_label = format_public_author(top_uid, privacy, compact=True)
-    else:
-        top_label, top_cnt = "—", 0
+    top_authors: list[tuple[str, int]] = [
+        (format_public_author(uid, privacy, compact=True), cnt)
+        for uid, cnt in top_counter.most_common(3)
+    ]
+    top_label, top_cnt = top_authors[0] if top_authors else ("—", 0)
+
+    board_counter = Counter(p.board_id for p in week_posts if p.board_id)
+    top_boards = board_counter.most_common(4)
 
     h_pos = sum(1 for p in week_posts for em in p.human_rx if em not in _NEG_RX_EMOJIS)
     h_neg = sum(1 for p in week_posts for em in p.human_rx if em in _NEG_RX_EMOJIS)
-    baza_pct = round(100.0 * h_pos / max(h_pos + h_neg, 1), 1) if (h_pos + h_neg) else 0.0
+    human_rx_7d = h_pos + h_neg
+    mimic_rx_7d = sum(len(p.mimic_rx) for p in week_posts)
+    baza_pct = round(100.0 * h_pos / max(human_rx_7d, 1), 1) if human_rx_7d else 0.0
 
     swear_hits = sum(1 for p in week_posts if p.is_public_human and p.text and _SWEAR_RE.search(p.text.lower()))
     pub_cnt = max(sum(1 for p in week_posts if p.is_public_human), 1)
@@ -3245,45 +3336,89 @@ def _generate_chart_40(cached_posts: list[CachedPost], c: sqlite3.Cursor, images
 
     day_h: Counter[tuple[str, int]] = Counter((p.msk_date, p.msk_hour) for p in week_posts)
     peak_slot = day_h.most_common(1)[0] if day_h else (("—", 0), 0)
-    top_words = Counter(w for p in week_posts if p.is_public_human for w in _tokenize_clean_words(p.text, privacy)).most_common(3)
+    peak_short = f"{peak_slot[0][0][5:]} {peak_slot[0][1]:02d}:00" if peak_slot[0][0] != "—" else "—"
+    top_words = Counter(w for p in week_posts if p.is_public_human for w in _tokenize_clean_words(p.text, privacy)).most_common(5)
+    top_words_clean = [w for w, _ in top_words if not _SWEAR_RE.search(w)]
 
-    # Economy burn/mint (7d) & Hall of Fame (DailyDigestHistory / MoneyDrops / Votemutes / Arena events)
-    burn_7d = mint_7d = 0.0
-    arena_events = 0
+    pay_stats = collect_pay_tip_stats_sync(c, t7, ref_now) if _table_exists(c, "UserTransactions") else None
+    if pay_stats is None:
+        from common.pay_stats import PayTipStats
+        pay_stats = PayTipStats()
+
+    burn_7d = mint_7d = casino_vol_7d = bank_vol_7d = rob_vol_7d = 0.0
+    arena_events = casino_cnt_7d = bank_cnt_7d = rob_cnt_7d = court_bets_7d = bet_stakes_7d = rr_pvp_7d = 0
     if _table_exists(c, "UserTransactions"):
         try:
             c.execute('''
                 SELECT
-                    SUM(CASE WHEN category IN ('tax','bank_wealth_tax','shop','burn_rake','auction','dossier','darknet_buy') AND amount < 0 THEN ABS(amount) ELSE 0 END) as burn,
-                    SUM(CASE WHEN category IN ('work','airdrop','daily_airdrop','daily_digest_reward','reaction_bonus') AND amount > 0 THEN amount ELSE 0 END) as mint,
+                    SUM(CASE WHEN category IN ('tax','bank_wealth_tax','shop','burn_rake','auction','dossier','darknet_buy','police','bribe','drop','scout_cost','repair','block_rain_out','reaction_penalty') AND amount < 0 THEN ABS(amount) ELSE 0 END) as burn,
+                    SUM(CASE WHEN category IN ('work','airdrop','daily_airdrop','daily_digest_reward','reaction_bonus','ny_auto_gift','ny_helicopter','newbie_grant','laundering','block_rain_in','achievement','achievements') AND amount > 0 THEN amount ELSE 0 END) as mint,
+                    SUM(CASE WHEN category='casino' THEN ABS(amount) ELSE 0 END) as cas_vol,
+                    SUM(CASE WHEN category='casino' THEN 1 ELSE 0 END) as cas_cnt,
+                    SUM(CASE WHEN category='bank' THEN ABS(amount) ELSE 0 END) as bnk_vol,
+                    SUM(CASE WHEN category='bank' THEN 1 ELSE 0 END) as bnk_cnt,
+                    SUM(CASE WHEN category='rob' THEN ABS(amount) ELSE 0 END) as rob_vol,
+                    SUM(CASE WHEN category='rob' THEN 1 ELSE 0 END) as rob_cnt,
+                    SUM(CASE WHEN category='court_bet' THEN 1 ELSE 0 END) as c_bet,
+                    SUM(CASE WHEN category='bet_stake' THEN 1 ELSE 0 END) as b_stake,
+                    SUM(CASE WHEN category='rr_pvp' THEN 1 ELSE 0 END) as rr_cnt,
                     SUM(CASE WHEN category IN ('auction','court_bet','bet_stake','rr_pvp','ttt') THEN 1 ELSE 0 END) as ev
                 FROM UserTransactions WHERE timestamp > ?
             ''', (t7,))
             er = c.fetchone() or {}
-            burn_7d = float(er.get('burn') or 0)
+            burn_7d = float(er.get('burn') or 0) + float(pay_stats.total_fee or 0)
             mint_7d = float(er.get('mint') or 0)
+            casino_vol_7d = float(er.get('cas_vol') or 0)
+            casino_cnt_7d = int(er.get('cas_cnt') or 0)
+            bank_vol_7d = float(er.get('bnk_vol') or 0)
+            bank_cnt_7d = int(er.get('bnk_cnt') or 0)
+            rob_vol_7d = float(er.get('rob_vol') or 0)
+            rob_cnt_7d = int(er.get('rob_cnt') or 0)
+            court_bets_7d = int(er.get('c_bet') or 0)
+            bet_stakes_7d = int(er.get('b_stake') or 0)
+            rr_pvp_7d = int(er.get('rr_cnt') or 0)
             arena_events = int(er.get('ev') or 0)
         except Exception:
             pass
 
-    drops_30 = 0
+    abu_fund = 0.0
+    if _table_exists(c, "GlobalStats"):
+        try:
+            c.execute("SELECT value FROM GlobalStats WHERE key='abu_yacht_fund' LIMIT 1")
+            fr = c.fetchone()
+            if fr and fr['value'] is not None:
+                abu_fund = float(fr['value'])
+        except Exception:
+            pass
+
+    drops_7d = 0
     drops_vol = 0.0
     if _table_exists(c, "MoneyDrops"):
         try:
             c.execute("SELECT COUNT(*) as n, SUM(COALESCE(amount,0)) as v FROM MoneyDrops WHERE status='claimed' AND created_at > ?", (t7,))
             dr = c.fetchone() or {}
-            drops_30 = int(dr.get('n') or 0)
+            drops_7d = int(dr.get('n') or 0)
             drops_vol = float(dr.get('v') or 0)
         except Exception:
             pass
 
-    votemutes_7d = 0
-    if _table_exists(c, "Votemutes"):
+    def _safe_count_since(tbl: str, ts_col: str) -> int:
+        if not _table_exists(c, tbl):
+            return 0
         try:
-            c.execute("SELECT COUNT(*) as n FROM Votemutes WHERE created_at > ?", (t7,))
-            votemutes_7d = int((c.fetchone() or {}).get('n') or 0)
+            if ts_col not in _table_columns(c, tbl):
+                return 0
+            c.execute(f"SELECT COUNT(*) as n FROM {tbl} WHERE {ts_col} > ?", (t7,))
+            return int((c.fetchone() or {}).get('n') or 0)
         except Exception:
-            pass
+            return 0
+
+    votemutes_7d = _safe_count_since("Votemutes", "created_at")
+    auctions_7d = _safe_count_since("Auctions", "created_at")
+    market_7d = _safe_count_since("MarketListings", "created_at")
+    voices_7d = _safe_count_since("VoiceTranscriptions", "created_at")
+    music_roasts_7d = _safe_count_since("MusicRoasts", "timestamp")
+    digests_7d = _safe_count_since("DailyDigestHistory", "created_at")
 
     record_day_str = "—"
     if _table_exists(c, "DailyDigestHistory"):
@@ -3296,6 +3431,195 @@ def _generate_chart_40(cached_posts: list[CachedPost], c: sqlite3.Cursor, images
         except Exception:
             pass
 
+    start_msk = _dt.datetime.fromtimestamp(t7, tz=_dt.timezone.utc).astimezone(MSK_TZ).strftime("%d.%m")
+    end_msk = _dt.datetime.fromtimestamp(ref_now, tz=_dt.timezone.utc).astimezone(MSK_TZ).strftime("%d.%m.%Y")
+
+    return {
+        "date_range_msk": f"{start_msk}–{end_msk} МСК",
+        "posts_7d": posts_7d,
+        "posts_prev": posts_prev,
+        "delta_posts": round(delta_posts, 1),
+        "uniq_7d": uniq_7d,
+        "uniq_prev": len(pub_prev_authors),
+        "delta_wau": round(delta_wau, 1),
+        "top_authors": top_authors,
+        "top_label": top_label,
+        "top_cnt": top_cnt,
+        "top_boards": top_boards,
+        "human_rx_7d": human_rx_7d,
+        "human_pos_7d": h_pos,
+        "human_neg_7d": h_neg,
+        "mimic_rx_7d": mimic_rx_7d,
+        "baza_pct": baza_pct,
+        "toxic_pct": toxic_pct,
+        "peak_slot_str": f"{peak_slot[0][0]} {peak_slot[0][1]:02d}:00 ({peak_slot[1]} пст)" if peak_slot[0][0] != "—" else "—",
+        "peak_short": peak_short,
+        "top_words": [w for w, _ in top_words],
+        "top_words_clean": top_words_clean,
+        "record_day_str": record_day_str,
+        "pay_stats": pay_stats,
+        "pay_count_7d": pay_stats.transfer_count,
+        "pay_vol_7d": pay_stats.total_volume,
+        "pay_fee_7d": pay_stats.total_fee,
+        "isolated_uids": set(privacy.isolated_uids),
+        "burn_7d": burn_7d,
+        "mint_7d": mint_7d,
+        "abu_fund": abu_fund,
+        "casino_vol_7d": casino_vol_7d,
+        "casino_cnt_7d": casino_cnt_7d,
+        "bank_vol_7d": bank_vol_7d,
+        "bank_cnt_7d": bank_cnt_7d,
+        "rob_vol_7d": rob_vol_7d,
+        "rob_cnt_7d": rob_cnt_7d,
+        "court_bets_7d": court_bets_7d,
+        "bet_stakes_7d": bet_stakes_7d,
+        "rr_pvp_7d": rr_pvp_7d,
+        "arena_events": arena_events,
+        "drops_7d": drops_7d,
+        "drops_vol": drops_vol,
+        "votemutes_7d": votemutes_7d,
+        "auctions_7d": auctions_7d,
+        "market_7d": market_7d,
+        "voices_7d": voices_7d,
+        "music_roasts_7d": music_roasts_7d,
+        "digests_7d": digests_7d,
+    }
+
+
+def build_weekly_chronicle_text(summary: dict[str, Any]) -> str:
+    """Renders the connected Sunday Weekly Chronicle HTML message from _compute_weekly_summary()."""
+    from common.pay_stats import PayTipStats, format_pay_stats_html
+
+    def _int_sp(val: Any) -> str:
+        return f"{int(val or 0):,}".replace(",", " ")
+
+    date_range = html.escape(str(summary.get("date_range_msk") or "7д МСК"))
+    p7 = _int_sp(summary.get("posts_7d"))
+    dp = float(summary.get("delta_posts") or 0.0)
+    u7 = int(summary.get("uniq_7d") or 0)
+    du = float(summary.get("delta_wau") or 0.0)
+    boards_list = summary.get("top_boards") or []
+    boards_txt = " · ".join(f"/{html.escape(str(b))}/ <b>{_int_sp(n)}</b>" for b, n in boards_list) if boards_list else "—"
+    authors_list = summary.get("top_authors") or []
+    authors_txt = (
+        " · ".join(f"<b>{html.escape(str(lbl))}</b> ({_int_sp(cnt)})" for lbl, cnt in authors_list)
+        if authors_list
+        else "—"
+    )
+    peak_txt = html.escape(str(summary.get("peak_slot_str") or "—"))
+    rec_txt = html.escape(str(summary.get("record_day_str") or "—"))
+
+    h_rx = int(summary.get("human_rx_7d") or 0)
+    h_pos = int(summary.get("human_pos_7d") or 0)
+    h_neg = int(summary.get("human_neg_7d") or 0)
+    m_rx = int(summary.get("mimic_rx_7d") or 0)
+    baza_pct = float(summary.get("baza_pct") or 0.0)
+    toxic_pct = float(summary.get("toxic_pct") or 0.0)
+    tw_clean = summary.get("top_words_clean") or summary.get("top_words") or []
+    words_txt = ", ".join(f"<code>{html.escape(str(w))}</code>" for w in tw_clean[:4]) if tw_clean else "—"
+
+    iso_set = set(summary.get("isolated_uids") or ())
+    pay_obj = summary.get("pay_stats")
+    if not isinstance(pay_obj, PayTipStats):
+        pay_obj = PayTipStats()
+    pay_block = format_pay_stats_html(
+        pay_obj,
+        isolated_user_ids=iso_set,
+        mask_fn=lambda uid: f"Анон [{get_anon_id(uid, stream='ru')}]",
+        heading="💸 <b>Меценаты недели (/pay):</b>",
+        always_nudge=True,
+    )
+
+    mint_7d = float(summary.get("mint_7d") or 0.0)
+    burn_7d = float(summary.get("burn_7d") or 0.0)
+    net_delta = mint_7d - burn_7d
+    abu_fund = float(summary.get("abu_fund") or 0.0)
+    cas_vol = float(summary.get("casino_vol_7d") or 0.0)
+    cas_cnt = int(summary.get("casino_cnt_7d") or 0)
+    bnk_cnt = int(summary.get("bank_cnt_7d") or 0)
+    auc_7d = int(summary.get("auctions_7d") or 0)
+    mkt_7d = int(summary.get("market_7d") or 0)
+    drops_7d = int(summary.get("drops_7d") or 0)
+    drops_vol = float(summary.get("drops_vol") or 0.0)
+
+    rob_cnt = int(summary.get("rob_cnt_7d") or 0)
+    rob_vol = float(summary.get("rob_vol_7d") or 0.0)
+    vm_7d = int(summary.get("votemutes_7d") or 0)
+    c_bet = int(summary.get("court_bets_7d") or 0)
+    b_stk = int(summary.get("bet_stakes_7d") or 0)
+    rr_cnt = int(summary.get("rr_pvp_7d") or 0)
+
+    voices_7d = int(summary.get("voices_7d") or 0)
+    music_7d = int(summary.get("music_roasts_7d") or 0)
+    digests_7d = int(summary.get("digests_7d") or 0)
+
+    delta_sign = "+" if net_delta >= 0 else "−"
+    text = (
+        f"📰 <b>ВОСКРЕСНАЯ ХРОНИКА ТГАЧ | {date_range}</b>\n"
+        f"<i>40 графиков выше — а здесь вся неделя одним связным разбором (только открытые живые профили).</i>\n\n"
+        f"⚡ <b>Пульс и доски</b>\n"
+        f"• Постов: <b>{p7}</b> (<b>{dp:+.1f}%</b> к пред. неделе) · Авторов: <b>{u7}</b> (<b>{du:+.1f}%</b>)\n"
+        f"• Доски: {boards_txt}\n"
+        f"• Топ открытых: {authors_txt}\n"
+        f"• Пик: <code>{peak_txt}</code> · Рекордный день: <code>{rec_txt}</code>\n\n"
+        f"🔥 <b>Реакции и лексикон</b>\n"
+        f"• Живые реакции: <b>{_int_sp(h_rx)}</b> (База {baza_pct:.0f}%: +{h_pos} / −{h_neg}) · мимики отдельно: {_int_sp(m_rx)}\n"
+        f"• Слова недели: {words_txt} · доля мата: <b>{toxic_pct:.1f}%</b>\n\n"
+        f"{pay_block}\n\n"
+        f"💰 <b>Экономика и Фонд Абу</b>\n"
+        f"• Эмиссия: <b>+{_fmt_num(mint_7d)} ₪</b> · Сжигание: <b>−{_fmt_num(burn_7d)} ₪</b> (дельта {delta_sign}{_fmt_num(abs(net_delta))} ₪)\n"
+        f"• Яхта Абу: <b>{_fmt_num(abu_fund)} ₪</b> · Казино: {_fmt_num(cas_vol)} ₪ ({cas_cnt}) · Банк: {bnk_cnt}\n"
+        f"• Аукционы: <b>{auc_7d}</b> · Барахолка <code>/market</code>: <b>{mkt_7d}</b> · Дропы: <b>{drops_7d}</b> ({_fmt_num(drops_vol)} ₪)\n\n"
+        f"⚔️ <b>Разборки, суды и арена</b>\n"
+        f"• Грабежи <code>/rob</code>: <b>{rob_cnt}</b> ({_fmt_num(rob_vol)} ₪) · Вотумы: <b>{vm_7d}</b>\n"
+        f"• Ставки <code>/court</code>: <b>{c_bet}</b> · <code>/bet</code>: <b>{b_stk}</b> · Рулетка <code>/duel_rr</code>: <b>{rr_cnt}</b>\n\n"
+        f"🧠 <b>ИИ-каст и выпуски</b>\n"
+        f"• Расшифровано войсов: <b>{voices_7d}</b> · Муз-роастов: <b>{music_7d}</b> · Дайджестов суток: <b>{digests_7d}</b>\n\n"
+        f"<i>Живой пульс в любой момент: /stats_hub · Наградить автора: реплай /pay 500 · "
+        f"Движ: /market, /auction, /court, /bet, /battle, /work.</i>"
+    )
+    if len(text) > 3950:
+        text = text[:3900].rstrip() + "…"
+    return text
+
+
+def _generate_chart_40(
+    cached_posts: list[CachedPost],
+    c: sqlite3.Cursor,
+    images,
+    privacy: StatsPrivacyContext,
+    summary: Optional[dict[str, Any]] = None,
+):
+    """Flagship Weekly Summary & Hall of Fame poster — privacy-clean, rich 7d facts incl. /pay tips."""
+    import textwrap as _tw
+
+    snap = summary if isinstance(summary, dict) else _compute_weekly_summary(cached_posts, c, privacy)
+    posts_7d = int(snap["posts_7d"])
+    delta_posts = float(snap["delta_posts"])
+    uniq_7d = int(snap["uniq_7d"])
+    delta_wau = float(snap["delta_wau"])
+    top_label = str(snap["top_label"])
+    top_cnt = int(snap["top_cnt"])
+    baza_pct = float(snap["baza_pct"])
+    toxic_pct = float(snap["toxic_pct"])
+    top_words = snap["top_words"]
+    burn_7d = float(snap["burn_7d"])
+    mint_7d = float(snap["mint_7d"])
+    arena_events = int(snap["arena_events"])
+    drops_7d = int(snap["drops_7d"])
+    drops_vol = float(snap["drops_vol"])
+    votemutes_7d = int(snap["votemutes_7d"])
+    record_day_str = str(snap["record_day_str"])
+    pay_stats = snap["pay_stats"]
+    pay_cnt = int(pay_stats.transfer_count)
+    pay_vol = float(pay_stats.total_volume)
+    pay_top_sender = (
+        format_public_author(pay_stats.top_sender_id, privacy, compact=True)
+        if pay_stats.top_sender_id
+        else "—"
+    )
+    pay_top_amt = float(pay_stats.top_sender_amount or 0.0)
+
     facts = {
         "posts_7d": posts_7d,
         "posts_delta_pct": round(delta_posts, 1),
@@ -3303,31 +3627,45 @@ def _generate_chart_40(cached_posts: list[CachedPost], c: sqlite3.Cursor, images
         "authors_delta_pct": round(delta_wau, 1),
         "top_public_author": top_label,
         "top_public_posts": top_cnt,
-        "peak_hour_msk": f"{peak_slot[0][0]} {peak_slot[0][1]:02d}:00 ({peak_slot[1]} пст)",
+        "peak_hour_msk": snap["peak_slot_str"],
         "human_base_reaction_pct": baza_pct,
         "swear_pct": toxic_pct,
         "burned_7d_shekels": int(burn_7d),
         "minted_7d_shekels": int(mint_7d),
+        "pay_transfers_7d": pay_cnt,
+        "pay_volume_7d_shekels": int(pay_vol),
+        "pay_top_donor": pay_top_sender if pay_cnt > 0 else None,
         "arena_events_7d": arena_events,
-        "drops_claimed_7d": drops_30,
-        "top_words": [w for w, _ in top_words],
+        "votemutes_7d": votemutes_7d,
+        "auctions_7d": int(snap["auctions_7d"]),
+        "market_7d": int(snap["market_7d"]),
+        "drops_claimed_7d": drops_7d,
+        "voices_7d": int(snap["voices_7d"]),
+        "music_roasts_7d": int(snap["music_roasts_7d"]),
+        "top_words": top_words[:3],
     }
 
     narrative = _generate_digest_narrative(facts, wall_budget_sec=35.0)
     if not narrative:
         posts_7d_str = f"{posts_7d:,}".replace(",", " ")
-        clean_words = [w for w, _ in top_words if not _SWEAR_RE.search(w)]
+        clean_words = snap["top_words_clean"]
         word_note = f"В лексиконе недели выделялось слово «{clean_words[0]}»," if clean_words else "Обсуждения недели держали ровный темп,"
+        pay_note = (
+            f" через /pay аноны перекинули друг другу {_fmt_num(pay_vol)} ₪ ({pay_cnt} пер.),"
+            if pay_cnt > 0
+            else ""
+        )
+        top_cnt_fmt = f"{top_cnt:,}".replace(",", " ")
         narrative = (
             f"За 7 дней борда выдала {posts_7d_str} постов ({delta_posts:+.1f}% к прошлой неделе) силами {uniq_7d} публичных авторов. "
-            f"Самый активный из открытых анонов — {top_label} ({top_cnt} пст), а в фонде Абу сгорело {_fmt_num(burn_7d)} ₪ при эмиссии {_fmt_num(mint_7d)} ₪. "
+            f"Лидер открытых — {top_label} ({top_cnt_fmt} пст),{pay_note} в фонде Абу сгорело {_fmt_num(burn_7d)} ₪ при эмиссии {_fmt_num(mint_7d)} ₪. "
             f"{word_note} доля мата держалась на отметке {toxic_pct:.1f}%."
         )
 
     wrapped = _tw.fill(narrative, width=68)
 
-    fig = _make_fig(1080, 760)
-    ax = fig.add_axes([0.04, 0.06, 0.92, 0.80])
+    fig = _make_fig(1080, 860)
+    ax = fig.add_axes([0.04, 0.05, 0.92, 0.81])
     ax.set_facecolor(THEME_BG)
     ax.set_xlim(0, 1)
     ax.set_ylim(0, 1)
@@ -3337,42 +3675,48 @@ def _generate_chart_40(cached_posts: list[CachedPost], c: sqlite3.Cursor, images
     kpis = [
         ("Постов (7д)", f"{posts_7d:,}".replace(",", " ") + f" ({delta_posts:+.0f}%)", ACCENT_CYAN),
         ("Авторы (7д)", f"{uniq_7d} ({delta_wau:+.0f}%)", ACCENT_BLUE),
-        ("База (живые ре.)", f"{baza_pct:.0f}%", ACCENT_MINT),
+        ("База (живые)", f"{baza_pct:.0f}%", ACCENT_MINT),
         ("Сожжено (7д)", f"{_fmt_num(burn_7d)} ₪", ACCENT_AMBER),
     ]
     for i, (lbl, val, col) in enumerate(kpis):
         x0 = i * 0.256
-        ax.add_patch(FancyBboxPatch((x0, 0.77), 0.232, 0.19, boxstyle='round,pad=0.0,rounding_size=0.03',
+        ax.add_patch(FancyBboxPatch((x0, 0.81), 0.232, 0.16, boxstyle='round,pad=0.0,rounding_size=0.03',
                                     facecolor=THEME_CARD, edgecolor=col, linewidth=1.4, transform=ax.transAxes, clip_on=False))
-        ax.text(x0 + 0.116, 0.90, lbl, ha='center', va='center', fontsize=8.8, color=TEXT_MUTED, transform=ax.transAxes)
-        ax.text(x0 + 0.116, 0.822, val, ha='center', va='center', fontsize=11.8, fontweight='bold', color=col, transform=ax.transAxes)
+        ax.text(x0 + 0.116, 0.92, lbl, ha='center', va='center', fontsize=8.8, color=TEXT_MUTED, transform=ax.transAxes)
+        ax.text(x0 + 0.116, 0.855, val, ha='center', va='center', fontsize=11.6, fontweight='bold', color=col, transform=ax.transAxes)
 
     # Narrative card
-    ax.add_patch(FancyBboxPatch((0.0, 0.27), 1.0, 0.44, boxstyle='round,pad=0.0,rounding_size=0.03',
+    ax.add_patch(FancyBboxPatch((0.0, 0.40), 1.0, 0.35, boxstyle='round,pad=0.0,rounding_size=0.03',
                                 facecolor=THEME_CARD, edgecolor=THEME_BORDER, linewidth=1.3, transform=ax.transAxes, clip_on=False))
-    ax.text(0.035, 0.65, "РЕДАКЦИОННАЯ СВОДКА НЕДЕЛИ", fontsize=9.2, fontweight='bold', color=ACCENT_AMBER, transform=ax.transAxes, ha='left', va='top')
-    ax.text(0.035, 0.56, wrapped, fontsize=11.6, color=TEXT_MAIN, transform=ax.transAxes, ha='left', va='top', linespacing=1.62)
+    ax.text(0.035, 0.70, "РЕДАКЦИОННАЯ СВОДКА НЕДЕЛИ", fontsize=9.2, fontweight='bold', color=ACCENT_AMBER, transform=ax.transAxes, ha='left', va='top')
+    ax.text(0.035, 0.545, wrapped, fontsize=11.4, color=TEXT_MAIN, transform=ax.transAxes, ha='left', va='center', linespacing=1.55)
 
-    # Bottom Hall of Fame strip
-    hof = [
-        ("Рекордный день", record_day_str),
-        ("Лидер открытых", f"{top_label} ({top_cnt} пст)"),
-        ("Чеки / дропы (7д)", f"{drops_30} шт / {_fmt_num(drops_vol)} ₪"),
-        ("Арена / голосования", f"{arena_events} соб. / {votemutes_7d} воутмутов"),
+    # Bottom Hall of Fame: 2 crisp rows x 3 cards (incl. /pay donors!)
+    top_cnt_str = f"{top_cnt:,}".replace(",", " ")
+    hof_cards = [
+        ("Рекордный день", record_day_str, TEXT_MAIN),
+        ("Лидер открытых", f"{top_label} ({top_cnt_str} пст)", ACCENT_CYAN),
+        ("Меценат /pay (7д)", f"{pay_top_sender} ({_fmt_num(pay_top_amt)} ₪)" if pay_cnt > 0 else "пока 0 переводов", ACCENT_MINT),
+        ("Переводы /pay (7д)", f"{pay_cnt} пер. / {_fmt_num(pay_vol)} ₪" if pay_cnt > 0 else "кинь /pay 500!", ACCENT_AMBER),
+        ("Чеки и дропы (7д)", f"{drops_7d} шт / {_fmt_num(drops_vol)} ₪", ACCENT_BLUE),
+        ("Арена и вотумы (7д)", f"{arena_events} соб. / {votemutes_7d} вотум.", ACCENT_VIOLET),
     ]
-    for i, (lbl, val) in enumerate(hof):
-        x0 = i * 0.256
-        ax.add_patch(FancyBboxPatch((x0, 0.03), 0.232, 0.19, boxstyle='round,pad=0.0,rounding_size=0.03',
-                                    facecolor='#0f1520', edgecolor=THEME_BORDER, linewidth=1.0, transform=ax.transAxes, clip_on=False))
-        ax.text(x0 + 0.116, 0.155, lbl, ha='center', va='center', fontsize=8.2, color=TEXT_MUTED, transform=ax.transAxes)
-        ax.text(x0 + 0.116, 0.085, val, ha='center', va='center', fontsize=9.0, fontweight='bold', color=TEXT_MAIN, transform=ax.transAxes)
+    for idx, (lbl, val, col) in enumerate(hof_cards):
+        row = idx // 3
+        col_i = idx % 3
+        x0 = col_i * 0.342
+        y0 = 0.19 if row == 0 else 0.02
+        ax.add_patch(FancyBboxPatch((x0, y0), 0.316, 0.14, boxstyle='round,pad=0.0,rounding_size=0.025',
+                                    facecolor='#0f1520', edgecolor=THEME_BORDER, linewidth=1.1, transform=ax.transAxes, clip_on=False))
+        ax.text(x0 + 0.158, y0 + 0.095, lbl, ha='center', va='center', fontsize=8.4, color=TEXT_MUTED, transform=ax.transAxes)
+        ax.text(x0 + 0.158, y0 + 0.042, val, ha='center', va='center', fontsize=9.6, fontweight='bold', color=col, transform=ax.transAxes)
 
     _style_header(
         fig,
         "40. Итоги недели и доска рекордов",
-        "Сводка 7 дней (МСК)  •  Только открытые живые профили  •  Арена, экономика и активность",
+        "Сводка 7 дней (МСК)  •  Только открытые профили  •  /pay, арена, экономика и активность",
         accent=ACCENT_CYAN,
-        footer_extra="Еженедельная сводка ТГАЧ",
+        footer_extra="Воскресная хроника ТГАЧ",
     )
     save_chart(images, '40_ai_digest.png', fig=fig)
 
@@ -3380,25 +3724,40 @@ def _generate_chart_40(cached_posts: list[CachedPost], c: sqlite3.Cursor, images
 # ---------------------------------------------------------------------------
 # Entry Point (single shared DB connection + single 30d post cache!)
 # ---------------------------------------------------------------------------
-def generate_all_charts():
-    """Generates all 40 weekly charts using a single read-only DB connection and cache."""
+def generate_all_charts_with_summary() -> tuple[list[tuple[str, io.BytesIO]], dict[str, Any], str]:
+    """Generates all 40 weekly charts + unified summary dict + Sunday Chronicle HTML in one read-only pass."""
     with matplotlib_guard():
         apply_dark_theme()
         return _generate_all_charts_locked()
 
 
-def _generate_all_charts_locked():
+def generate_all_charts():
+    """Generates all 40 weekly charts using a single read-only DB connection and cache."""
+    images, _summary, _chronicle = generate_all_charts_with_summary()
+    return images
+
+
+def _generate_all_charts_locked() -> tuple[list[tuple[str, io.BytesIO]], dict[str, Any], str]:
     thirty_days_ago = time.time() - (30 * 24 * 3600)
     images: list[tuple[str, io.BytesIO]] = []
+    summary: dict[str, Any] = {}
+    chronicle_text = ""
 
     with contextlib.closing(connect_stats_db()) as conn:
         conn.row_factory = dict_factory
         privacy = load_stats_privacy_context(conn)
         with contextlib.closing(conn.cursor()) as c:
             if not _table_exists(c, "Posts"):
-                return images
+                return images, summary, chronicle_text
             cached_posts = load_30d_posts_cache(c, thirty_days_ago, privacy)
             edges_data = _compute_reply_edges(cached_posts, c, thirty_days_ago, privacy)
+            try:
+                summary = _compute_weekly_summary(cached_posts, c, privacy)
+                chronicle_text = build_weekly_chronicle_text(summary)
+            except Exception as exc:
+                _CHART_LOGGER.warning("Error computing weekly summary: %s", exc)
+                summary = {}
+                chronicle_text = ""
 
             steps: tuple[tuple[str, Callable[[], None]], ...] = (
                 ("1", lambda: _generate_chart_1(thirty_days_ago, c, images, privacy)),
@@ -3440,7 +3799,7 @@ def _generate_all_charts_locked():
                 ("37", lambda: _generate_chart_37(cached_posts, thirty_days_ago, c, images, privacy)),
                 ("38", lambda: _generate_chart_38(cached_posts, images)),
                 ("39", lambda: _generate_chart_39(thirty_days_ago, c, images)),
-                ("40", lambda: _generate_chart_40(cached_posts, c, images, privacy)),
+                ("40", lambda: _generate_chart_40(cached_posts, c, images, privacy, summary=summary or None)),
             )
             for label, fn in steps:
                 try:
@@ -3449,7 +3808,7 @@ def _generate_all_charts_locked():
                     _CHART_LOGGER.warning("Error generating chart %s: %s", label, exc)
                     plt.close('all')
 
-    return images
+    return images, summary, chronicle_text
 
 
 def fetch_user_stats_data(user_id: int, board_id: str) -> dict:

@@ -39,14 +39,25 @@ POST_PUBLISH_COOLDOWN = 3600
 # at once (weekly publisher vs. an admin firing /bot_stats).
 _chart_generation_lock = asyncio.Lock()
 
-def _load_ssot_captions() -> list[str]:
+_latest_weekly_summary: dict[str, Any] = {}
+_latest_chronicle_text: str = ""
+
+
+def _load_ssot_captions(summary: dict[str, Any] | None = None) -> list[str]:
     """Loads album captions from stats_generator.CHART_REGISTRY when real module is loaded."""
     builder = getattr(_stats_generator, "build_weekly_captions", None)
     if callable(builder):
         try:
-            built = builder()
+            built = builder(summary=summary) if summary else builder()
             if isinstance(built, list) and built and all(isinstance(x, str) for x in built):
                 return built
+        except TypeError:
+            try:
+                built = builder()
+                if isinstance(built, list) and built and all(isinstance(x, str) for x in built):
+                    return built
+            except Exception:
+                pass
         except Exception:
             pass
     # Safe fallback used only if stats_generator is replaced by a test MagicMock.
@@ -61,9 +72,9 @@ def _load_ssot_captions() -> list[str]:
 CAPTIONS = _load_ssot_captions()
 
 
-def caption_for(chunk_idx: int) -> str:
+def caption_for(chunk_idx: int, summary: dict[str, Any] | None = None) -> str:
     """Подпись для альбома по его порядковому номеру (SSOT из stats_generator.CHART_REGISTRY)."""
-    captions = _load_ssot_captions()
+    captions = _load_ssot_captions(summary=summary)
     if chunk_idx < len(captions):
         return captions[chunk_idx]
     return f"📊 <b>Статистика Борды (Часть {chunk_idx + 1})</b> 📊"
@@ -145,8 +156,22 @@ def _drain_chart_buffers(images: Sequence[tuple]) -> list[tuple[str, bytes]]:
 
 async def get_stats_media_groups():
     """Generates the stats and builds a list of aiogram MediaGroups (max 10 items each)."""
+    global _latest_weekly_summary, _latest_chronicle_text
+    gen_with_summary = getattr(_stats_generator, "generate_all_charts_with_summary", None)
+    summary: dict[str, Any] = {}
+    chronicle = ""
     async with _chart_generation_lock:
-        images = await asyncio.to_thread(generate_all_charts)
+        if callable(gen_with_summary):
+            res = await asyncio.to_thread(gen_with_summary)
+            if isinstance(res, tuple) and len(res) == 3:
+                images, summary, chronicle = res
+            else:
+                images = res
+        else:
+            images = await asyncio.to_thread(generate_all_charts)
+
+    _latest_weekly_summary = summary if isinstance(summary, dict) else {}
+    _latest_chronicle_text = chronicle if isinstance(chronicle, str) else ""
 
     if not images:
         return []
@@ -158,7 +183,7 @@ async def get_stats_media_groups():
 
     for chunk_idx, chunk in enumerate(image_chunks):
         media_group = []
-        caption = caption_for(chunk_idx)
+        caption = caption_for(chunk_idx, summary=_latest_weekly_summary or None)
 
         for i, (name, payload) in enumerate(chunk):
             input_file = BufferedInputFile(payload, filename=name)
@@ -169,6 +194,56 @@ async def get_stats_media_groups():
         groups.append(media_group)
 
     return groups
+
+
+async def _send_text_resilient(
+    bot: Bot,
+    chat_id: int,
+    text: str,
+    *,
+    attempts: int = ARCHIVE_UPLOAD_ATTEMPTS,
+    context: str = "",
+):
+    """Sends a formatted HTML text chronicle resiliently without raising."""
+    if not text or not str(text).strip():
+        return None
+    extra_kwargs = {"disable_notification": True} if context.startswith(("broadcast", "archive")) else {}
+    for attempt in range(1, attempts + 1):
+        try:
+            return await asyncio.wait_for(
+                bot.send_message(
+                    chat_id=chat_id,
+                    text=text,
+                    parse_mode="HTML",
+                    disable_web_page_preview=True,
+                    **extra_kwargs,
+                ),
+                timeout=BROADCAST_SEND_TIMEOUT,
+            )
+        except TelegramRetryAfter as e:
+            delay = min(float(getattr(e, "retry_after", 5) or 5) + 1.0, BROADCAST_MAX_RETRY_AFTER)
+            logger.warning("Flood-wait %ss на текст %s (%s), попытка %s/%s", delay, chat_id, context, attempt, attempts)
+            await asyncio.sleep(delay)
+        except TelegramForbiddenError:
+            logger.warning("TelegramForbiddenError на текст %s (%s)", chat_id, context)
+            return "FORBIDDEN"
+        except TelegramBadRequest as e:
+            logger.warning("BadRequest на текст %s (%s): %s", chat_id, context, e)
+            msg_lower = str(e).lower()
+            if "chat not found" in msg_lower or "user not found" in msg_lower or "user is deactivated" in msg_lower:
+                return "CHAT_NOT_FOUND"
+            return None
+        except (TelegramNetworkError, asyncio.TimeoutError) as e:
+            logger.warning("Сетевой сбой на текст %s (%s): %s, попытка %s/%s",
+                           chat_id, context, type(e).__name__, attempt, attempts)
+            await asyncio.sleep(min(2 ** attempt, 30))
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning("Неожиданная ошибка текста на %s (%s): %s: %s",
+                           chat_id, context, type(e).__name__, e)
+            return None
+    return None
 
 
 async def _send_media_group_resilient(
@@ -230,7 +305,7 @@ def _apply_album_caption(media_group: Sequence[Any], chunk_idx: int) -> None:
     first = media_group[0]
     if hasattr(first, "caption"):
         try:
-            first.caption = caption_for(chunk_idx)
+            first.caption = caption_for(chunk_idx, summary=_latest_weekly_summary or None)
             first.parse_mode = "HTML"
         except (AttributeError, TypeError, ValueError) as e:
             logger.warning("Не удалось проставить подпись для части %s (%s): %s",
@@ -322,6 +397,10 @@ async def send_stats_to_user(bot: Bot, chat_id: int):
             await _send_media_group_resilient(bot, chat_id, media_group, context=f"part{idx + 1}")
             await asyncio.sleep(1)
 
+        chronicle_to_send = _latest_chronicle_text
+        if chronicle_to_send:
+            await _send_text_resilient(bot, chat_id, chronicle_to_send, context="chronicle")
+
         # Send a copy to the Archive Channel if not already there
         archive_channel_id = int(os.getenv("ARCHIVE_CHANNEL_ID", -1002827087363))
         if chat_id != archive_channel_id:
@@ -334,6 +413,8 @@ async def send_stats_to_user(bot: Bot, chat_id: int):
                     bot, archive_channel_id, media_group, context=f"archive-part{idx + 1}"
                 )
                 await asyncio.sleep(1)
+            if chronicle_to_send:
+                await _send_text_resilient(bot, archive_channel_id, chronicle_to_send, context="archive-chronicle")
     except asyncio.CancelledError:
         raise
     except TelegramForbiddenError:
@@ -393,7 +474,7 @@ def _snapshot_active_users(active_users_getter: Callable[[], Any]) -> list[int]:
 
 def _build_file_id_media_group(file_ids: Sequence[str], group_idx: int) -> list[InputMediaPhoto]:
     """Собирает альбом из уже загруженных file_id (без повторной заливки байтов)."""
-    caption = caption_for(group_idx)
+    caption = caption_for(group_idx, summary=_latest_weekly_summary or None)
     return [
         InputMediaPhoto(media=file_id, caption=caption, parse_mode="HTML") if i == 0
         else InputMediaPhoto(media=file_id)
@@ -425,6 +506,7 @@ async def _broadcast_to_users(b_bot: Bot, recipients: Sequence[int], uploaded_gr
         _build_file_id_media_group(file_ids, idx)
         for idx, file_ids in enumerate(uploaded_groups_file_ids)
     ]
+    chronicle_to_send = _latest_chronicle_text
     delivered = 0
     failed = 0
     for user_id in recipients:
@@ -441,6 +523,8 @@ async def _broadcast_to_users(b_bot: Bot, recipients: Sequence[int], uploaded_gr
                     await _purge_dead_user(user_id, 'b')
                 break  # заблокировал бота или чат мёртв — не долбим остальными частями
             await asyncio.sleep(BROADCAST_DELAY_BETWEEN_GROUPS)
+        if user_ok and chronicle_to_send:
+            await _send_text_resilient(b_bot, user_id, chronicle_to_send, context="broadcast-chronicle")
         if user_ok:
             delivered += 1
         else:
@@ -494,6 +578,11 @@ async def periodic_stats_publisher(bots: dict, active_users_getter):
 
             print(f"✅ [STATS PUBLISHER] Графики успешно отправлены в архивный канал "
                   f"({len(uploaded_groups_file_ids)} частей).")
+
+            if _latest_chronicle_text:
+                await _send_text_resilient(
+                    archive_bot, ARCHIVE_CHANNEL_ID, _latest_chronicle_text, context="archive-chronicle"
+                )
 
             # Освобождаем ~40 PNG из RAM: дальше рассылаем по file_id.
             media_groups.clear()

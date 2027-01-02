@@ -124,6 +124,16 @@ class DailyReactionStats:
     unique_human_reactors: int = 0
     mimicry_reactions_total: int = 0
     other_human_reactions_total: int = 0
+    pay_transfers_count: int = 0
+    pay_volume_total: float = 0.0
+    pay_fee_total: float = 0.0
+    pay_top_sender_id: Optional[int] = None
+    pay_top_sender_amount: float = 0.0
+    pay_top_receiver_id: Optional[int] = None
+    pay_top_receiver_amount: float = 0.0
+    pay_biggest_amount: float = 0.0
+    pay_biggest_sender_id: Optional[int] = None
+    pay_biggest_receiver_id: Optional[int] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -489,6 +499,23 @@ async def collect_daily_reaction_stats(
             stats.sacred_pasta_author_id = top_post[1][0]
             stats.sacred_pasta_reactions = top_post[1][1]
             stats.sacred_pasta_snippet = top_post[1][3]
+
+    # 4. Прямые переводы / чаевые (/pay) за те же сутки
+    try:
+        from common.pay_stats import collect_pay_tip_stats_async
+        pay_st = await collect_pay_tip_stats_async(db, start_ts, end_ts)
+        stats.pay_transfers_count = pay_st.transfer_count
+        stats.pay_volume_total = pay_st.total_volume
+        stats.pay_fee_total = pay_st.total_fee
+        stats.pay_top_sender_id = pay_st.top_sender_id
+        stats.pay_top_sender_amount = pay_st.top_sender_amount
+        stats.pay_top_receiver_id = pay_st.top_receiver_id
+        stats.pay_top_receiver_amount = pay_st.top_receiver_amount
+        stats.pay_biggest_amount = pay_st.biggest_tip_amount
+        stats.pay_biggest_sender_id = pay_st.biggest_tip_sender_id
+        stats.pay_biggest_receiver_id = pay_st.biggest_tip_receiver_id
+    except Exception as _pay_err:
+        logger.debug("Daily digest /pay stats skipped: %s", _pay_err)
 
     return stats
 
@@ -1325,6 +1352,28 @@ def format_daily_digest_card(
         else ""
     )
 
+    from common.pay_stats import PayTipStats, format_pay_stats_html
+    pay_obj = PayTipStats(
+        transfer_count=int(getattr(stats, "pay_transfers_count", 0) or 0),
+        total_volume=float(getattr(stats, "pay_volume_total", 0.0) or 0.0),
+        total_fee=float(getattr(stats, "pay_fee_total", 0.0) or 0.0),
+        top_sender_id=getattr(stats, "pay_top_sender_id", None),
+        top_sender_amount=float(getattr(stats, "pay_top_sender_amount", 0.0) or 0.0),
+        top_receiver_id=getattr(stats, "pay_top_receiver_id", None),
+        top_receiver_amount=float(getattr(stats, "pay_top_receiver_amount", 0.0) or 0.0),
+        biggest_tip_amount=float(getattr(stats, "pay_biggest_amount", 0.0) or 0.0),
+        biggest_tip_sender_id=getattr(stats, "pay_biggest_sender_id", None),
+        biggest_tip_receiver_id=getattr(stats, "pay_biggest_receiver_id", None),
+    )
+    pay_block = format_pay_stats_html(
+        pay_obj,
+        isolated_user_ids=iso_set,
+        mask_fn=_mask_anon,
+        stream=stream,
+        heading="💸 <b>Меценаты суток (/pay):</b>",
+        always_nudge=True,
+    )
+
     card = (
         f"📰 <b>СУТОЧНЫЙ ДАЙДЖЕСТ РЕАКЦИЙ ТГАЧ | {stats.digest_date}</b>\n"
         f"<i>{window_label} · только живые реакции без ботов</i>\n"
@@ -1340,7 +1389,8 @@ def format_daily_digest_card(
         f"────────────────────\n"
         f"{op_block}\n\n"
         f"{clown_block}\n\n"
-        f"{pasta_block}\n"
+        f"{pasta_block}\n\n"
+        f"{pay_block}\n"
         f"────────────────────\n"
         f"🎲 <i>{footer_line}</i>"
     )
@@ -1802,7 +1852,18 @@ async def publish_daily_digest(
     isolated_uids: set[int] = set()
     try:
         from common.database import get_isolated_user_ids
-        digest_uids = [u for u in (stats.based_op_id, stats.clown_id, stats.sacred_pasta_author_id) if u and u > 0]
+        digest_uids = [
+            u for u in (
+                stats.based_op_id,
+                stats.clown_id,
+                stats.sacred_pasta_author_id,
+                getattr(stats, "pay_top_sender_id", None),
+                getattr(stats, "pay_top_receiver_id", None),
+                getattr(stats, "pay_biggest_sender_id", None),
+                getattr(stats, "pay_biggest_receiver_id", None),
+            )
+            if u and u > 0
+        ]
         if digest_uids:
             isolated_uids = await get_isolated_user_ids(digest_uids, db=db)
     except Exception:
