@@ -91,6 +91,11 @@ from post_processor import NewPostProcessor, NewPostContext
 from text_assets import (
     CONTEXTUAL_REPLIES, CONTEXTUAL_REPLIES_EN, CONTEXTUAL_REPLIES_JP
 )
+from contextual_flavor import (
+    install_contextual_reply_extensions,
+    sanitize_text_for_contextual_trigger,
+)
+install_contextual_reply_extensions(CONTEXTUAL_REPLIES)
 from shizo_mode import SCHIZO_PHRASES_START
 from warhammer_mode import WH40K_PHRASES_START
 
@@ -152,6 +157,9 @@ async def check_and_send_contextual_reply(bot, user_id: int, text: str, board_id
     """
     if not text or not isinstance(text, str):
         return
+    sanitized_text = sanitize_text_for_contextual_trigger(text)
+    if not sanitized_text:
+        return
     lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
     if lang == 'en':
         replies_dict = CONTEXTUAL_REPLIES_EN
@@ -163,10 +171,10 @@ async def check_and_send_contextual_reply(bot, user_id: int, text: str, board_id
         for pattern, replies in replies_dict.items():
             is_match = False
             if isinstance(pattern, str):
-                if re.search(pattern, text, re.IGNORECASE):
+                if re.search(pattern, sanitized_text, re.IGNORECASE):
                     is_match = True
             elif hasattr(pattern, 'search'):
-                if pattern.search(text):
+                if pattern.search(sanitized_text):
                     is_match = True
             if is_match:
                 allowed, reason = _contextual_reply_allowed(user_id, board_id)

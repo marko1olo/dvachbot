@@ -2506,6 +2506,17 @@ async def complete_media_group_after_delay(media_group_key: str, bot_instance: B
                     c_type = c_type or 'photo'
             media_data = {'type': c_type, 'file_id': getattr(media_obj, 'file_id', None) if media_obj else None}
             if media_obj:
+                f_uid = getattr(media_obj, 'file_unique_id', None)
+                if isinstance(f_uid, str) and f_uid.strip():
+                    media_data['file_unique_id'] = f_uid.strip()
+                t_obj = getattr(media_obj, 'thumbnail', None) or getattr(media_obj, 'thumb', None)
+                if t_obj:
+                    t_fid = getattr(t_obj, 'file_id', None)
+                    t_uid = getattr(t_obj, 'file_unique_id', None)
+                    if isinstance(t_fid, str) and t_fid.strip() and t_fid.strip() != media_data.get('file_id'):
+                        media_data['thumbnail_file_id'] = t_fid.strip()
+                    if isinstance(t_uid, str) and t_uid.strip() and t_uid.strip() != media_data.get('file_unique_id'):
+                        media_data['thumbnail_file_unique_id'] = t_uid.strip()
                 file_name = getattr(media_obj, 'file_name', None)
                 mime_type = getattr(media_obj, 'mime_type', None)
                 if file_name:

@@ -2758,6 +2758,35 @@ def _format_shadow_text(raw_text: str) -> str:
     return RE_REPLY_QUOTE_FORMAT.sub(replacer, clean)
 
 
+def _extract_media_unique_meta(message: Any, media_type: Any, file_obj: Any) -> dict[str, str]:
+    """Extracts JSON-safe file_unique_id and thumbnail metadata from a Telegram media object."""
+    meta: dict[str, str] = {}
+    if not file_obj:
+        return meta
+    orig_fid = getattr(file_obj, 'file_id', None)
+    fuid = getattr(file_obj, 'file_unique_id', None)
+    if isinstance(fuid, str) and fuid.strip():
+        meta['file_unique_id'] = fuid.strip()
+
+    m_type = str(getattr(media_type, 'value', media_type) or '').lower()
+    thumb_obj = None
+    if m_type == 'photo':
+        photos = getattr(message, 'photo', None)
+        if isinstance(photos, (list, tuple)) and len(photos) > 1:
+            thumb_obj = photos[0]
+    else:
+        thumb_obj = getattr(file_obj, 'thumbnail', None) or getattr(file_obj, 'thumb', None)
+
+    if thumb_obj is not None:
+        tfid = getattr(thumb_obj, 'file_id', None)
+        if isinstance(tfid, str) and tfid.strip() and tfid.strip() != orig_fid:
+            meta['thumbnail_file_id'] = tfid.strip()
+        tfuid = getattr(thumb_obj, 'file_unique_id', None)
+        if isinstance(tfuid, str) and tfuid.strip() and tfuid.strip() != meta.get('file_unique_id'):
+            meta['thumbnail_file_unique_id'] = tfuid.strip()
+    return meta
+
+
 def _build_shadow_echo_content(message: Message) -> dict:
     c_type = str(getattr(message.content_type, 'value', message.content_type)).lower()
     content = {'type': c_type}
@@ -2774,6 +2803,7 @@ def _build_shadow_echo_content(message: Message) -> dict:
             file_obj = file_obj[-1]
         if file_obj:
             content['file_id'] = getattr(file_obj, 'file_id', None)
+            content.update(_extract_media_unique_meta(message, c_type, file_obj))
             fn = getattr(file_obj, 'file_name', None)
             mt = getattr(file_obj, 'mime_type', None)
             if fn:
@@ -2789,6 +2819,7 @@ def _build_shadow_echo_content(message: Message) -> dict:
         file_obj = getattr(message, c_type, None)
         if file_obj:
             content['file_id'] = getattr(file_obj, 'file_id', None)
+            content.update(_extract_media_unique_meta(message, c_type, file_obj))
     return content
 
 
@@ -3380,6 +3411,8 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
                         if isinstance(file_obj, list) and file_obj:
                             file_obj = file_obj[-1]
                         c_dict['file_id'] = getattr(file_obj, 'file_id', '') if file_obj else ''
+                        if file_obj:
+                            c_dict.update(_extract_media_unique_meta(message, c_type, file_obj))
                         if message.caption:
                             c_dict['caption'] = message.caption
                     await process_shadow_reject(shared_state.ShadowRejectContext(
@@ -3560,7 +3593,8 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
             if isinstance(file_obj, list):
                 file_obj = file_obj[-1]
             media_file_id = file_obj.file_id
-            media_unique_id = getattr(file_obj, 'file_unique_id', None)
+            media_meta.update(_extract_media_unique_meta(message, media_type, file_obj))
+            media_unique_id = media_meta.get('file_unique_id') or getattr(file_obj, 'file_unique_id', None)
             file_name = getattr(file_obj, 'file_name', None)
             mime_type = getattr(file_obj, 'mime_type', None)
             if file_name:
@@ -3855,7 +3889,8 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
             if safe_caption_html and (is_forward or contains_board_post_header(safe_caption_html)):
                 safe_caption_html = format_forwarded_quote(safe_caption_html, is_forward=is_forward)
         content.update({'file_id': file_id_obj.file_id, 'caption': safe_caption_html})
-        _media_unique_id = getattr(file_id_obj, 'file_unique_id', None)
+        content.update(_extract_media_unique_meta(message, message.content_type, file_id_obj))
+        _media_unique_id = content.get('file_unique_id') or getattr(file_id_obj, 'file_unique_id', None)
         file_name = getattr(file_id_obj, 'file_name', None)
         mime_type = getattr(file_id_obj, 'mime_type', None)
         if file_name:
@@ -3865,7 +3900,8 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
     elif message.content_type in ['sticker', 'video_note']:
         file_id_obj = getattr(message, message.content_type)
         content.update({'file_id': file_id_obj.file_id})
-        _media_unique_id = getattr(file_id_obj, 'file_unique_id', None)
+        content.update(_extract_media_unique_meta(message, message.content_type, file_id_obj))
+        _media_unique_id = content.get('file_unique_id') or getattr(file_id_obj, 'file_unique_id', None)
         if message.content_type == 'sticker' and message.sticker.emoji:
              text_for_corpus = message.sticker.emoji
 

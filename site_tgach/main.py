@@ -4920,6 +4920,10 @@ def _process_media_group(content: dict) -> None:
                     else f"media_{f_id[:8]}.mp4"
                 ),
             }
+            if item.get("file_unique_id"):
+                entry["file_unique_id"] = item.get("file_unique_id")
+            if item.get("thumbnail_file_unique_id"):
+                entry["thumbnail_file_unique_id"] = item.get("thumbnail_file_unique_id")
             if item.get("mime_type"):
                 entry["mime_type"] = item.get("mime_type")
             if item.get("is_collage"):
@@ -11940,7 +11944,8 @@ async def api_transcribe_voice(file_id: str, request: Request):
     try:
         async with db_lock, get_db_connection() as conn:
             await conn.execute(
-                "INSERT OR REPLACE INTO VoiceTranscriptions (file_id, transcription, created_at) VALUES (?, ?, ?)",
+                "INSERT INTO VoiceTranscriptions (file_id, transcription, created_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(file_id) DO UPDATE SET transcription = excluded.transcription, created_at = excluded.created_at",
                 (file_id, transcription_text, time.time()),
             )
     except Exception as e:

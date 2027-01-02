@@ -678,16 +678,25 @@ class NewPostProcessor:
                 for item in content_for_ram['media']:
                     if isinstance(item, dict):
                         m_val = item.get('media')
-                        cleaned_media.append({
+                        c_item = {
                             'type': item.get('type'),
-                            'file_id': getattr(m_val, 'file_id', None) or (m_val if isinstance(m_val, str) else None)
-                        })
+                            'file_id': item.get('file_id') or getattr(m_val, 'file_id', None) or (m_val if isinstance(m_val, str) else None)
+                        }
+                        for extra_k in ('file_unique_id', 'thumbnail_file_id', 'thumbnail_file_unique_id', 'filename', 'mime_type'):
+                            extra_v = item.get(extra_k)
+                            if isinstance(extra_v, str) and extra_v.strip():
+                                c_item[extra_k] = extra_v.strip()
+                        cleaned_media.append(c_item)
                     else:
                         m_val = getattr(item, 'media', None)
-                        cleaned_media.append({
+                        c_item = {
                             'type': getattr(item, 'type', None),
                             'file_id': getattr(m_val, 'file_id', None) or (m_val if isinstance(m_val, str) else None)
-                        })
+                        }
+                        m_uid = getattr(m_val, 'file_unique_id', None)
+                        if isinstance(m_uid, str) and m_uid.strip():
+                            c_item['file_unique_id'] = m_uid.strip()
+                        cleaned_media.append(c_item)
                 content_for_ram['media'] = cleaned_media
 
             chain_depth = 0
@@ -729,21 +738,51 @@ class NewPostProcessor:
         messages_to_process = sent_messages if isinstance(sent_messages, list) else [sent_messages]
         media_entries_for_db: list[tuple[str, str]] = []
         if self.final_content.get('type') == 'media_group' and messages_to_process:
+            orig_media = self.final_content.get('media') if isinstance(self.final_content.get('media'), list) else []
             new_media_items = []
-            for msg in messages_to_process:
+            for idx, msg in enumerate(messages_to_process):
                 item = {}
+                media_obj = None
                 p_attr = getattr(msg, 'photo', None)
                 v_attr = getattr(msg, 'video', None)
                 d_attr = getattr(msg, 'document', None)
                 a_attr = getattr(msg, 'audio', None)
                 if p_attr and hasattr(p_attr[-1], 'file_id') and isinstance(p_attr[-1].file_id, str):
-                    item = {'type': 'photo', 'file_id': p_attr[-1].file_id}
+                    media_obj = p_attr[-1]
+                    item = {'type': 'photo', 'file_id': media_obj.file_id}
+                    if len(p_attr) > 1 and isinstance(getattr(p_attr[0], 'file_id', None), str):
+                        item['thumbnail_file_id'] = p_attr[0].file_id
+                        t_uid = getattr(p_attr[0], 'file_unique_id', None)
+                        if isinstance(t_uid, str) and t_uid.strip():
+                            item['thumbnail_file_unique_id'] = t_uid.strip()
                 elif v_attr and hasattr(v_attr, 'file_id') and isinstance(v_attr.file_id, str):
+                    media_obj = v_attr
                     item = {'type': 'video', 'file_id': v_attr.file_id}
                 elif d_attr and hasattr(d_attr, 'file_id') and isinstance(d_attr.file_id, str):
+                    media_obj = d_attr
                     item = {'type': 'document', 'file_id': d_attr.file_id}
                 elif a_attr and hasattr(a_attr, 'file_id') and isinstance(a_attr.file_id, str):
+                    media_obj = a_attr
                     item = {'type': 'audio', 'file_id': a_attr.file_id}
+                if item and media_obj is not None:
+                    orig_item = orig_media[idx] if idx < len(orig_media) and isinstance(orig_media[idx], dict) else {}
+                    m_uid = getattr(media_obj, 'file_unique_id', None)
+                    if isinstance(m_uid, str) and m_uid.strip():
+                        item['file_unique_id'] = m_uid.strip()
+                    elif isinstance(orig_item.get('file_unique_id'), str) and orig_item['file_unique_id'].strip():
+                        item['file_unique_id'] = orig_item['file_unique_id'].strip()
+                    if item['type'] != 'photo':
+                        t_obj = getattr(media_obj, 'thumbnail', None) or getattr(media_obj, 'thumb', None)
+                        if t_obj:
+                            t_fid = getattr(t_obj, 'file_id', None)
+                            t_uid = getattr(t_obj, 'file_unique_id', None)
+                            if isinstance(t_fid, str) and t_fid.strip() and t_fid.strip() != item['file_id']:
+                                item['thumbnail_file_id'] = t_fid.strip()
+                            if isinstance(t_uid, str) and t_uid.strip() and t_uid.strip() != item.get('file_unique_id'):
+                                item['thumbnail_file_unique_id'] = t_uid.strip()
+                    for extra_k in ('thumbnail_file_id', 'thumbnail_file_unique_id', 'filename', 'mime_type'):
+                        if extra_k not in item and isinstance(orig_item.get(extra_k), str) and orig_item[extra_k].strip():
+                            item[extra_k] = orig_item[extra_k].strip()
                 if item:
                     new_media_items.append(item)
                     media_entries_for_db.append((item['type'], item['file_id']))
@@ -761,7 +800,9 @@ class NewPostProcessor:
         elif messages_to_process:
             msg = messages_to_process[0]
             file_id_to_persist = None
+            file_uid_to_persist = None
             thumb_id_to_persist = None
+            thumb_uid_to_persist = None
             file_type_to_persist = str(self.final_content.get('type') or '').split('.')[-1].lower()
             p_attr = getattr(msg, 'photo', None)
             v_attr = getattr(msg, 'video', None)
@@ -794,46 +835,63 @@ class NewPostProcessor:
                             p_rec['content']['preview_file_id'] = pfid
             elif file_type_to_persist == 'document' and d_attr and hasattr(d_attr, 'file_id') and isinstance(d_attr.file_id, str):
                 file_id_to_persist = d_attr.file_id
+                file_uid_to_persist = getattr(d_attr, 'file_unique_id', None)
                 file_type_to_persist = 'document'
                 t_obj = getattr(d_attr, 'thumbnail', None) or getattr(d_attr, 'thumb', None)
                 if t_obj and isinstance(getattr(t_obj, 'file_id', None), str):
                     thumb_id_to_persist = t_obj.file_id
+                    thumb_uid_to_persist = getattr(t_obj, 'file_unique_id', None)
             elif p_attr and hasattr(p_attr[-1], 'file_id') and isinstance(p_attr[-1].file_id, str):
                 file_id_to_persist = p_attr[-1].file_id
+                file_uid_to_persist = getattr(p_attr[-1], 'file_unique_id', None)
                 file_type_to_persist = file_type_to_persist or 'photo'
                 if len(p_attr) > 1 and hasattr(p_attr[0], 'file_id') and isinstance(p_attr[0].file_id, str):
                     thumb_id_to_persist = p_attr[0].file_id
+                    thumb_uid_to_persist = getattr(p_attr[0], 'file_unique_id', None)
             elif v_attr and hasattr(v_attr, 'file_id') and isinstance(v_attr.file_id, str):
                 file_id_to_persist = v_attr.file_id
+                file_uid_to_persist = getattr(v_attr, 'file_unique_id', None)
                 file_type_to_persist = file_type_to_persist or 'video'
                 t_obj = getattr(v_attr, 'thumbnail', None) or getattr(v_attr, 'thumb', None)
                 if t_obj and isinstance(getattr(t_obj, 'file_id', None), str):
                     thumb_id_to_persist = t_obj.file_id
+                    thumb_uid_to_persist = getattr(t_obj, 'file_unique_id', None)
             elif anim_attr and hasattr(anim_attr, 'file_id') and isinstance(anim_attr.file_id, str):
                 file_id_to_persist = anim_attr.file_id
+                file_uid_to_persist = getattr(anim_attr, 'file_unique_id', None)
                 file_type_to_persist = file_type_to_persist or 'animation'
                 t_obj = getattr(anim_attr, 'thumbnail', None) or getattr(anim_attr, 'thumb', None)
                 if t_obj and isinstance(getattr(t_obj, 'file_id', None), str):
                     thumb_id_to_persist = t_obj.file_id
+                    thumb_uid_to_persist = getattr(t_obj, 'file_unique_id', None)
             elif voice_attr and hasattr(voice_attr, 'file_id') and isinstance(voice_attr.file_id, str):
                 file_id_to_persist = voice_attr.file_id
+                file_uid_to_persist = getattr(voice_attr, 'file_unique_id', None)
                 file_type_to_persist = 'voice'
             elif a_attr and hasattr(a_attr, 'file_id') and isinstance(a_attr.file_id, str):
                 file_id_to_persist = a_attr.file_id
+                file_uid_to_persist = getattr(a_attr, 'file_unique_id', None)
                 file_type_to_persist = file_type_to_persist or 'audio'
                 t_obj = getattr(a_attr, 'thumbnail', None) or getattr(a_attr, 'thumb', None)
                 if t_obj and isinstance(getattr(t_obj, 'file_id', None), str):
                     thumb_id_to_persist = t_obj.file_id
+                    thumb_uid_to_persist = getattr(t_obj, 'file_unique_id', None)
             elif d_attr and hasattr(d_attr, 'file_id') and isinstance(d_attr.file_id, str):
                 file_id_to_persist = d_attr.file_id
+                file_uid_to_persist = getattr(d_attr, 'file_unique_id', None)
                 file_type_to_persist = file_type_to_persist or 'document'
                 t_obj = getattr(d_attr, 'thumbnail', None) or getattr(d_attr, 'thumb', None)
                 if t_obj and isinstance(getattr(t_obj, 'file_id', None), str):
                     thumb_id_to_persist = t_obj.file_id
+                    thumb_uid_to_persist = getattr(t_obj, 'file_unique_id', None)
             if file_id_to_persist:
                 self.final_content['file_id'] = file_id_to_persist
+                if isinstance(file_uid_to_persist, str) and file_uid_to_persist.strip() and not self.final_content.get('file_unique_id'):
+                    self.final_content['file_unique_id'] = file_uid_to_persist.strip()
                 if thumb_id_to_persist and not self.final_content.get('thumbnail_file_id'):
                     self.final_content['thumbnail_file_id'] = thumb_id_to_persist
+                if isinstance(thumb_uid_to_persist, str) and thumb_uid_to_persist.strip() and not self.final_content.get('thumbnail_file_unique_id'):
+                    self.final_content['thumbnail_file_unique_id'] = thumb_uid_to_persist.strip()
                 self.final_content.pop('image_url', None)
                 self.final_content.pop('image_bytes', None)
                 self.final_content.pop('preview_bytes', None)
