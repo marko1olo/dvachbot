@@ -662,7 +662,8 @@ async def cb_work_action(callback: types.CallbackQuery, board_id: str | None = N
         else:
             await callback.message.edit_text(text=text, reply_markup=kb, parse_mode="HTML")
     except Exception as _card_err:
-        logger.warning(f"[cb_work_action] Work card refresh failed ({board_id}): {_card_err}")
+        if "message is not modified" not in str(_card_err).lower():
+            logger.warning(f"[cb_work_action] Work card refresh failed ({board_id}): {_card_err}")
 
 
 

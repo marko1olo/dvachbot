@@ -928,6 +928,29 @@ def build_snitch_keyboard(user_id: int, board_id: str, post_num: int | None = No
     ])
 
 
+_DISABLED_ALERT_ADMINS: set[int] = set()
+_PERMANENT_ADMIN_DM_ERRORS = (
+    "user is deactivated",
+    "bot was blocked by the user",
+    "chat not found",
+    "user not found",
+)
+
+
+def _is_permanent_admin_dm_error(exc: Exception) -> bool:
+    low = str(exc).lower()
+    return any(tok in low for tok in _PERMANENT_ADMIN_DM_ERRORS)
+
+
+def _mark_admin_dm_disabled_if_permanent(adm_id: int, exc: Exception, ctx: str) -> bool:
+    if _is_permanent_admin_dm_error(exc):
+        if adm_id not in _DISABLED_ALERT_ADMINS:
+            _DISABLED_ALERT_ADMINS.add(adm_id)
+            logger.warning(f"[{ctx}] Admin {adm_id} permanently unreachable ({exc}); suppressing further alert retries.")
+        return True
+    return False
+
+
 async def send_auto_snitch_alert(
     bot: Any,
     user_id: int,
@@ -976,6 +999,8 @@ async def send_auto_snitch_alert(
 
     sent_count = 0
     for adm_id in target_admins:
+        if adm_id in _DISABLED_ALERT_ADMINS:
+            continue
         try:
             await bot.send_message(
                 adm_id,
@@ -986,7 +1011,8 @@ async def send_auto_snitch_alert(
             )
             sent_count += 1
         except Exception as e:
-            logger.warning(f"[Auto-Snitch] Failed to notify admin {adm_id}: {e}")
+            if not _mark_admin_dm_disabled_if_permanent(adm_id, e, "Auto-Snitch"):
+                logger.warning(f"[Auto-Snitch] Failed to notify admin {adm_id}: {e}")
 
     if target_admins and sent_count == 0:
         logger.error(
@@ -1073,6 +1099,8 @@ async def send_safety_review_to_admins(
 
     sent_count = 0
     for adm_id in target_admins:
+        if adm_id in _DISABLED_ALERT_ADMINS:
+            continue
         try:
             if image_bytes and len(image_bytes) > 64:
                 from aiogram.types import BufferedInputFile
@@ -1095,6 +1123,8 @@ async def send_safety_review_to_admins(
                 )
             sent_count += 1
         except Exception as e:
+            if _mark_admin_dm_disabled_if_permanent(adm_id, e, "SafetyReview"):
+                continue
             logger.debug(f"[SafetyReview] Photo send failed for admin {adm_id} ({e}), falling back to text.")
             try:
                 await bot.send_message(
@@ -1106,7 +1136,8 @@ async def send_safety_review_to_admins(
                 )
                 sent_count += 1
             except Exception as e2:
-                logger.warning(f"[SafetyReview] Text fallback failed for admin {adm_id}: {e2}")
+                if not _mark_admin_dm_disabled_if_permanent(adm_id, e2, "SafetyReview"):
+                    logger.warning(f"[SafetyReview] Text fallback failed for admin {adm_id}: {e2}")
 
     if target_admins and sent_count == 0:
         logger.error(
@@ -1543,13 +1574,16 @@ async def execute_extreme_lockdown(
         target_admins = get_all_admin_ids(board_id)
         sent_admins = 0
         for adm in target_admins:
+            if adm in _DISABLED_ALERT_ADMINS:
+                continue
             try:
                 await bot.send_message(adm, alert_text, reply_markup=markup, parse_mode="HTML")
                 sent_admins += 1
             except Exception as adm_err:
-                logger.warning(
-                    f"[AUTO-DEFENSE] Failed to send lockdown alert to admin {adm} (user={author_id}, category={category}): {adm_err}"
-                )
+                if not _mark_admin_dm_disabled_if_permanent(adm, adm_err, "AUTO-DEFENSE"):
+                    logger.warning(
+                        f"[AUTO-DEFENSE] Failed to send lockdown alert to admin {adm} (user={author_id}, category={category}): {adm_err}"
+                    )
         if target_admins and sent_admins == 0:
             logger.error(
                 f"[AUTO-DEFENSE] Lockdown alert failed for ALL {len(target_admins)} admin(s) "

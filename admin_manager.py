@@ -1254,6 +1254,27 @@ async def handle_snitch_callback(callback: types.CallbackQuery):
         alert_feedback = "Медиа навсегда запрещены для нарушителя"
 
     elif action == "pardon":
+        now_mono = time.monotonic()
+        pardon_cache = getattr(handle_snitch_callback, "_pardon_debounce", None)
+        if pardon_cache is None:
+            pardon_cache = {}
+            handle_snitch_callback._pardon_debounce = pardon_cache
+        if len(pardon_cache) > 256:
+            stale_keys = [k for k, ts in pardon_cache.items() if now_mono - ts > 60.0]
+            for sk in stale_keys:
+                pardon_cache.pop(sk, None)
+        pardon_key = (admin_id, target_id, post_num)
+        last_pardon_ts = pardon_cache.get(pardon_key, 0.0)
+        if last_pardon_ts and (now_mono - last_pardon_ts) < 30.0:
+            await safe_callback_answer(callback, "⏳ Уже оправдан только что.", show_alert=False)
+            if isinstance(callback.message, types.Message):
+                try:
+                    await callback.message.edit_reply_markup(reply_markup=None)
+                except Exception:
+                    pass
+            return
+        pardon_cache[pardon_key] = now_mono
+
         from common.database import add_or_activate_user, remove_global_mute
         from common.spam_filter import clear_in_memory_shadow_mutes
         from extreme_defense_engine import clear_user_extreme_strikes
