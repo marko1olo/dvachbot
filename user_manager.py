@@ -2221,6 +2221,7 @@ try:
     from wordcloud import WordCloud
     HAS_WORDCLOUD = True
 except ImportError:
+    WordCloud = None
     HAS_WORDCLOUD = False
 
 try:
@@ -2230,6 +2231,112 @@ try:
 except ImportError:
     GRAPH_LIBS_AVAILABLE = False
 
+
+def _resolve_wordcloud_font_path() -> Optional[str]:
+    """Finds a Cyrillic-capable TrueType font for WordCloud / Pillow fallback."""
+    candidates = [
+        r"C:\Windows\Fonts\arialbd.ttf",
+        r"C:\Windows\Fonts\DejaVuSans-Bold.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+        r"C:\Windows\Fonts\segoeuib.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ]
+    try:
+        import matplotlib.font_manager as fm
+        candidates.append(fm.findfont("DejaVu Sans"))
+    except Exception:
+        pass
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    return None
+
+
+def _render_wordcloud_pillow(words: list[str], width: int = 1000, height: int = 600, max_words: int = 120) -> io.BytesIO:
+    """Zero-dependency Pillow spiral word-cloud renderer with Cyrillic font support."""
+    import math
+    from collections import Counter
+    from PIL import Image, ImageDraw, ImageFont
+
+    freq = Counter(words).most_common(max_words)
+    canvas = Image.new("RGB", (width, height), (11, 15, 25))
+    draw = ImageDraw.Draw(canvas)
+    if not freq:
+        buf = io.BytesIO()
+        canvas.save(buf, "PNG")
+        buf.seek(0)
+        return buf
+
+    palette = [
+        (56, 189, 248),   # sky
+        (167, 139, 250),  # violet
+        (52, 211, 153),   # emerald
+        (251, 191, 36),   # amber
+        (251, 113, 133),  # rose
+        (226, 232, 240),  # slate-200
+        (96, 165, 250),   # blue
+        (192, 132, 252),  # purple
+    ]
+    font_path = _resolve_wordcloud_font_path()
+    font_cache: dict[int, Any] = {}
+
+    def _get_font(size: int):
+        sz = max(12, min(88, int(size)))
+        if sz not in font_cache:
+            if font_path:
+                font_cache[sz] = ImageFont.truetype(font_path, sz)
+            else:
+                font_cache[sz] = ImageFont.load_default()
+        return font_cache[sz]
+
+    max_cnt = max(cnt for _, cnt in freq)
+    min_cnt = min(cnt for _, cnt in freq)
+    span = max(1, max_cnt - min_cnt)
+    placed_boxes: list[tuple[int, int, int, int]] = []
+    rng = random.Random(42)
+    cx, cy = width // 2, height // 2
+    pad = 4
+
+    def _collides(box: tuple[int, int, int, int]) -> bool:
+        x0, y0, x1, y1 = box
+        if x0 < 16 or y0 < 16 or x1 > width - 16 or y1 > height - 16:
+            return True
+        for bx0, by0, bx1, by1 in placed_boxes:
+            if x0 < bx1 and x1 > bx0 and y0 < by1 and y1 > by0:
+                return True
+        return False
+
+    for idx, (word, cnt) in enumerate(freq):
+        weight = (cnt - min_cnt) / span if max_cnt != min_cnt else 0.7
+        font_size = int(16 + (weight ** 0.7) * 58)
+        color = palette[idx % len(palette)]
+        placed = False
+        for attempt_size in (font_size, int(font_size * 0.8), max(12, int(font_size * 0.65))):
+            font = _get_font(attempt_size)
+            bbox = draw.textbbox((0, 0), word, font=font)
+            tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+            start_angle = rng.uniform(0.0, math.tau)
+            for step in range(420):
+                angle = start_angle + step * 0.35
+                radius = step * 1.45
+                px = int(cx + radius * math.cos(angle) * 1.45 - tw / 2)
+                py = int(cy + radius * math.sin(angle) * 0.9 - th / 2)
+                box = (px - pad, py - pad, px + tw + pad, py + th + pad)
+                if not _collides(box):
+                    draw.text((px - bbox[0], py - bbox[1]), word, fill=color, font=font)
+                    placed_boxes.append(box)
+                    placed = True
+                    break
+            if placed:
+                break
+
+    buf = io.BytesIO()
+    canvas.save(buf, "PNG")
+    buf.seek(0)
+    return buf
+
+
 @router.message(Command("wordcloud", "words", "облако"))
 async def cmd_wordcloud(message: types.Message, board_id: str | None, stream: str = 'ru'):
     if not board_id: return
@@ -2237,10 +2344,6 @@ async def cmd_wordcloud(message: types.Message, board_id: str | None, stream: st
 
     try: spawn_task(delete_message_after_delay(message, 5))
     except Exception as e: runtime_logger.warning(f"Failed to spawn delete_message task: {e}")
-
-    if not HAS_WORDCLOUD or not GRAPH_LIBS_AVAILABLE:
-        await message.answer("❌ Компоненты WordCloud или Matplotlib не установлены.")
-        return
 
     wait_msg = "⏳ Собираю слова за последние 24 часа..."
     if lang == 'en': wait_msg = "⏳ Gathering words for the last 24 hours..."
@@ -2257,56 +2360,63 @@ async def cmd_wordcloud(message: types.Message, board_id: str | None, stream: st
 
         async with db_lock:
             async with db.execute(
-                "SELECT content FROM Posts WHERE board_id = ? AND timestamp > ?",
+                "SELECT content FROM Posts WHERE board_id = ? AND timestamp > ? AND IFNULL(is_shadow, 0) = 0",
                 (board_id, target_timestamp)
             ) as rows:
                 posts = await rows.fetchall()
 
         def process_posts(posts_list):
-            text_corpus = ""
+            text_corpus = []
             for row in posts_list:
                 try:
-                    content_dict = json.loads(row[0])
+                    content_dict = json.loads(row[0]) if isinstance(row[0], str) else (row[0] or {})
+                    if not isinstance(content_dict, dict):
+                        continue
+                    ctype = content_dict.get('type')
                     text = ""
-                    if content_dict.get('type') == 'text':
-                        text = content_dict.get('text', '')
-                    elif content_dict.get('type') in ['photo', 'video', 'animation', 'document']:
-                        text = content_dict.get('caption', '')
+                    if ctype == 'text':
+                        text = content_dict.get('text') or ''
+                    elif ctype in ('photo', 'video', 'animation', 'document', 'media_group'):
+                        text = content_dict.get('caption') or content_dict.get('text') or ''
 
                     if text:
-                        # Remove HTML tags
-                        text = re.sub(r'<[^>]+>', ' ', text)
-                        # Remove URLs
-                        text = re.sub(r'http[s]?://\S+', ' ', text)
-                        text_corpus += text + " "
+                        text = re.sub(r'<[^>]+>', ' ', str(text))
+                        text = re.sub(r'https?://\S+', ' ', text)
+                        text_corpus.append(text)
                 except Exception:
                     continue
 
-            words = re.findall(r'[а-яА-Яa-zA-Z]{3,}', text_corpus.lower())
-            return " ".join([w for w in words if w not in STOP_WORDS])
+            words = re.findall(r'[а-яА-ЯёЁa-zA-Z]{3,}', " ".join(text_corpus).lower())
+            return [w for w in words if w not in STOP_WORDS]
 
-        final_text = await asyncio.to_thread(process_posts, posts)
+        filtered_words = await asyncio.to_thread(process_posts, posts)
 
-        if not final_text.strip():
+        if not filtered_words:
             await status_message.edit_text("❌ Хуй там плавал, а не облако слов. Вы нафлудили слишком мало текста за сутки.")
             return
 
-        def generate_image(txt):
-            wc = WordCloud(
-                width=1000, height=600,
-                background_color='black',
-                colormap='viridis',
-                max_words=150,
-                collocations=False
-            )
-            wc.generate(txt)
+        def generate_image(word_list):
+            if HAS_WORDCLOUD and WordCloud is not None:
+                wc_kwargs = dict(
+                    width=1000, height=600,
+                    background_color='#0b0f19',
+                    colormap='viridis',
+                    max_words=150,
+                    collocations=False,
+                )
+                font_path = _resolve_wordcloud_font_path()
+                if font_path:
+                    wc_kwargs['font_path'] = font_path
+                wc = WordCloud(**wc_kwargs)
+                wc.generate(" ".join(word_list))
 
-            img_io = io.BytesIO()
-            wc.to_image().save(img_io, 'PNG')
-            img_io.seek(0)
-            return img_io
+                img_io = io.BytesIO()
+                wc.to_image().save(img_io, 'PNG')
+                img_io.seek(0)
+                return img_io
+            return _render_wordcloud_pillow(word_list, width=1000, height=600, max_words=120)
 
-        img_io = await asyncio.to_thread(generate_image, final_text)
+        img_io = await asyncio.to_thread(generate_image, filtered_words)
 
         caption = f"☁️ <b>Облако слов /{board_id}/ за 24 часа</b>"
         if lang == 'en': caption = f"☁️ <b>Word Cloud /{board_id}/ (24h)</b>"
