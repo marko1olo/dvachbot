@@ -7649,7 +7649,37 @@ async def api_mod_decision(data: ModDecision, user: dict = Depends(get_required_
         await delete_post_by_num(data.post_num)
         log_system_event(f"🗑️ NEURO-MOD DEL: Post #{data.post_num}")
     elif data.action == "ignore":
-        pass
+        # Actually clear blur / temp DeepCheck shadow on the post approved by the admin.
+        try:
+            from common.db_pool import db_transaction as _db_tx
+            conn = await get_pool()
+            async with _db_tx(conn):
+                async with conn.execute(
+                    "SELECT content, is_shadow FROM Posts WHERE post_num = ? LIMIT 1",
+                    (int(data.post_num),),
+                ) as cur:
+                    row = await cur.fetchone()
+                if row and row[0]:
+                    p_content = json.loads(row[0]) if isinstance(row[0], str) else dict(row[0])
+                    if isinstance(p_content, dict):
+                        changed = False
+                        if p_content.pop("is_censored", None):
+                            changed = True
+                        unshadow = bool(p_content.pop("deepcheck_temp_shadow", None))
+                        if unshadow:
+                            changed = True
+                        if changed:
+                            await conn.execute(
+                                "UPDATE Posts SET content = ?" + (", is_shadow = 0" if unshadow else "") + " WHERE post_num = ?",
+                                (json.dumps(p_content, ensure_ascii=False), int(data.post_num)),
+                            )
+                            await conn.execute(
+                                "INSERT OR IGNORE INTO BroadcastQueue (post_num, created_at) VALUES (?, ?)",
+                                (int(data.post_num), time.time()),
+                            )
+            log_system_event(f"✅ NEURO-MOD APPROVE: Post #{data.post_num}")
+        except Exception as ign_err:
+            logger.warning("Failed to clear blur on approve for post #%s: %s", data.post_num, ign_err)
     await resolve_mod_queue(data.queue_id)
     return {"status": "ok"}
 
