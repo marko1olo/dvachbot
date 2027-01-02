@@ -86,6 +86,9 @@ _AI_SENDER_TITLES: frozenset[str] = frozenset(
     {
         "киберчед",
         "cyberchad",
+        "кибервайфу",
+        "cyberwaifu",
+        "вайфу",
         "анкор",
         "anchor",
         "дежурный по 5g",
@@ -145,6 +148,8 @@ _SYSTEM_NOISE_MARKERS: tuple[str, ...] = (
     "подождите перед следующим",
     "аукцион завершён",
     "аукцион начался",
+    "тотализатор /b/",
+    "выпал пост #",
     "системное сообщение",
     "предупреждение модерации",
     "вы временно ограничены",
@@ -214,6 +219,16 @@ def _record_smart_silence_backoff(
     )
 
 
+def _is_ai_manager_board_busy(board_id: str) -> bool:
+    """Soft cross-check preventing Anchor from colliding with an active CyberChad/Waifu reply."""
+    try:
+        import ai_manager
+        active_boards = getattr(ai_manager, "_ACTIVE_CHAD_BOARDS", None)
+        return bool(isinstance(active_boards, (set, frozenset)) and board_id in active_boards)
+    except Exception:
+        return False
+
+
 def anchor_tick(board_id: str) -> bool:
     """
     Called on every new non-system post. Returns True when The Anchor should fire.
@@ -229,6 +244,9 @@ def anchor_tick(board_id: str) -> bool:
 
     in_flight_since = _in_flight_ts.get(board_id)
     if in_flight_since is not None and (now - in_flight_since) < _IN_FLIGHT_MAX_SEC:
+        return False
+
+    if _is_ai_manager_board_busy(board_id):
         return False
 
     last_backoff = _last_silence_backoff_ts.get(board_id, 0.0)
@@ -1560,6 +1578,10 @@ async def fire_anchor_post(
             print(f"[Anchor] Smart silence: board '{board_id}' blocked by coordinator ({reason})", flush=True)
             return False
 
+        if _is_ai_manager_board_busy(board_id):
+            print(f"[Anchor] Smart silence: board '{board_id}' busy with active persona reply", flush=True)
+            return False
+
         spec = persona or pick_anchor_persona(board_id)
         in_test_env = bool(os.environ.get("PYTEST_CURRENT_TEST"))
         recent = get_recent_persona_outputs(board_id)
@@ -1839,7 +1861,7 @@ async def fire_anchor_post(
             'is_anchor': True,
             'is_ai_roast': True,
             'is_ai': True,
-            'is_cyberchad': True,  # marks AI persona post (excluded by reaction_mimicry_worker & skipped by autoreplace/AI loops); persona_id carries identity
+            'is_cyberchad': spec.persona_id != 'waifu',  # marks non-waifu AI persona post; persona_id + is_ai/is_anchor carry exclusion identity
             'archive_allowed': True,
         }
         if picked_post_num:

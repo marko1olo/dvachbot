@@ -334,7 +334,7 @@ async def test_side_hustle_flyers_cop_ambush_and_payout(isolated_test_db):
         cb = _create_mock_callback(uid_ambush, "flyers")
         await cb_work_action(cb, board_id="b")
         ans = cb.answer.call_args[0][0]
-        assert "ПРИЕМУЩЕСТВО" in ans
+        assert "ПРИЁМ!" in ans
         bal = await get_user_global_balance(isolated_test_db, uid_ambush)
         assert bal == 0
 
@@ -677,9 +677,9 @@ async def test_auction_bids_validation_escrow_and_anti_snipe(isolated_test_db):
     """
     auc_id = await create_auction(
         isolated_test_db,
-        lot_type="board_pin",
-        title="VIP Top Pin",
-        description="24h board pin voucher",
+        lot_type="diplomatic_passport",
+        title="Diplomatic Passport",
+        description="72h immunity voucher",
         start_price=1000.0,
         min_bid_step=100.0,
         duration_sec=600.0

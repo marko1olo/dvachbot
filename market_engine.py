@@ -188,6 +188,7 @@ __all__ = [
     "buy_market_listing",
     "expire_stale_market_listings",
     "get_market_catalog",
+    "get_market_category_counts",
     "get_user_listings",
     "get_market_listing",
     "classify_item",
@@ -236,14 +237,14 @@ WEAPONS_CATALOG: Dict[str, Dict[str, Any]] = {
 }
 
 PHARMA_CATALOG: Dict[str, Dict[str, Any]] = {
-    "pills": {"id": "pills", "name": "💊 Аминазин", "desc": "Успокоительное против шизы."},
-    "pills_gun": {"id": "pills", "name": "💊 Аминазин", "desc": "Успокоительное против шизы."},
+    "pills": {"id": "pills", "name": "💊 Аминазин", "desc": "Дешёвая самоочистка только себя (/cure)."},
+    "pills_gun": {"id": "pills", "name": "💊 Аминазин", "desc": "Дешёвая самоочистка только себя (/cure)."},
     "shield": {"id": "shield", "name": "🔰 Зеркальный Щит", "desc": "Отражает атаки и выстрелы."},
     "shield_gun": {"id": "shield", "name": "🔰 Зеркальный Щит", "desc": "Отражает атаки и выстрелы."},
     "bribe": {"id": "bribe", "name": "📜 Взятка", "desc": "Индульгенция от пативэна и бана."},
     "tinfoil": {"id": "tinfoil", "name": "👽 Шапочка из фольги", "desc": "Защита от 5G и грабежа."},
     "tinfoil_hat": {"id": "tinfoil", "name": "👽 Шапочка из фольги", "desc": "Защита от 5G и грабежа."},
-    "extinguisher_obep": {"id": "extinguisher_obep", "name": "🧯 Огнетушитель ОБЭП", "desc": "Защита от раскулачивания ОБЭП."},
+    "extinguisher_obep": {"id": "extinguisher_obep", "name": "🧯 Огнетушитель ОБЭП", "desc": "3 зар.: щит от рейда ОБЭП, спасение союзника, пена/обезоруживание врага 5 мин."},
 }
 
 LOOTBOXES_CATALOG: Dict[str, Dict[str, Any]] = {
@@ -1626,22 +1627,139 @@ async def notify_seller_lot_sold(
 # UI Builders & Keyboards
 # -----------------------------------------------------------------------------
 
-def build_market_main_menu_kb() -> InlineKeyboardMarkup:
-    """Генерирует клавиатуру главного меню Барахолки."""
-    kb = [
+def _canonicalize_market_category(category: Optional[str]) -> Optional[str]:
+    if category in ("weapons", "weapon"):
+        return "weapon"
+    if category in ("clothes", "clothing", "wardrobe"):
+        return "clothing"
+    if category in ("pharma", "drugs"):
+        return "pharma"
+    if category in ("lootbox", "lootboxes", "boxes"):
+        return "lootbox"
+    return None
+
+
+async def get_market_category_counts(db, user_id: Optional[int] = None) -> Dict[str, int]:
+    """Returns live active lot counts per canonical category plus total ('all') and seller's 'my_lots'."""
+    await ensure_market_schema(db)
+    counts: Dict[str, int] = {
+        "weapon": 0,
+        "clothing": 0,
+        "pharma": 0,
+        "lootbox": 0,
+        "all": 0,
+        "my_lots": 0,
+    }
+    try:
+        async with db.execute(
+            "SELECT item_type, COUNT(*) FROM MarketListings WHERE status = 'active' GROUP BY item_type"
+        ) as c:
+            rows = await c.fetchall()
+        for row in rows:
+            if not row:
+                continue
+            canon = _canonicalize_market_category(str(row[0] or "").lower().strip())
+            cnt = int(row[1] or 0)
+            if canon:
+                counts[canon] += cnt
+            counts["all"] += cnt
+        if user_id:
+            async with db.execute(
+                "SELECT COUNT(*) FROM MarketListings WHERE status = 'active' AND seller_id = ?",
+                (int(user_id),),
+            ) as c_my:
+                r_my = await c_my.fetchone()
+                counts["my_lots"] = int(r_my[0] or 0) if r_my else 0
+    except Exception as e:
+        logger.debug("Failed loading market category counts: %s", e)
+    return counts
+
+
+def _format_lot_meta_badge(meta: Dict[str, Any]) -> str:
+    """Compact inline badge summarizing key lot attributes in catalog views."""
+    if not isinstance(meta, dict) or not meta:
+        return ""
+    tags: List[str] = []
+    if meta.get("is_permanent"):
+        tags.append("✨∞")
+    elif meta.get("expires_at") and not isinstance(meta.get("expires_at"), bool):
+        rem_h = max(0, int((float(_safe_ts(meta["expires_at"])) - time.time()) // 3600))
+        if rem_h > 0:
+            tags.append(f"⏳{rem_h}ч")
+    elif meta.get("remaining_seconds"):
+        rem_h = max(0, int(_safe_ts(meta["remaining_seconds"]) // 3600))
+        if rem_h > 0:
+            tags.append(f"⏳{rem_h}ч")
+    if meta.get("charges") is not None and not isinstance(meta.get("charges"), bool):
+        ch_val = _parse_extinguisher_charges(meta.get("charges"), default=0)
+        if ch_val >= 1:
+            tags.append(f"🔋{ch_val}з")
+    dur = meta.get("durability")
+    if isinstance(dur, (int, float)) and not isinstance(dur, bool) and float(dur) < 99.5:
+        tags.append(f"🔧{float(dur):.0f}%")
+    return f" [{' '.join(tags)}]" if tags else ""
+
+
+def _format_market_hub_text(wallet_balance: float, counts: Dict[str, int]) -> str:
+    total_active = int(counts.get("all", 0) or 0)
+    tax_line = (
+        "🎄 <b>Налог Абу:</b> 0% (налоговые каникулы!)\n\n"
+        if is_tax_holiday_active()
+        else "💸 <b>Налог Абу:</b> 5% с продавца при успешной сделке\n\n"
+    )
+    if total_active == 0:
+        market_status = (
+            "📭 <b>Витрина сейчас пуста</b> — будь первым, кто выставит лот!\n"
+            "<i>Жми «Продать предмет» ниже — подберём цену (50% / 70% / 90% от /shop) в 1 тап.</i>\n\n"
+        )
+    else:
+        my_lots = int(counts.get("my_lots", 0) or 0)
+        my_note = f" (из них твоих: <b>{my_lots}</b>)" if my_lots > 0 else ""
+        market_status = f"📦 <b>Активных лотов:</b> <b>{total_active}</b>{my_note}\n"
+    return (
+        "🛒 <b>P2P БАРАХОЛКА / ЧЁРНЫЙ РЫНОК ДВАЧА</b>\n\n"
+        "Здесь аноны продают и покупают редкое оружие, шмот, кейсы и аптеку без посредников.\n\n"
+        f"💰 <b>Твой кошелек:</b> <code>{wallet_balance:,.2f} ₪</code>\n"
+        f"{market_status}"
+        "🛡️ <b>Безопасность:</b> Эскроу-депонирование (предмет блокируется до покупки)\n"
+        f"{tax_line}"
+        "<i>Выбери категорию товаров ниже или выстави свой лот командой /sell:</i>"
+    )
+
+
+def build_market_main_menu_kb(
+    counts: Optional[Dict[str, int]] = None,
+    my_lots_count: int = 0,
+) -> InlineKeyboardMarkup:
+    """Генерирует клавиатуру главного меню Барахолки с живыми счётчиками категорий."""
+    def _lbl(base: str, key: str) -> str:
+        if counts is None:
+            return base
+        return f"{base} ({int(counts.get(key, 0) or 0)})"
+
+    my_cnt = my_lots_count if my_lots_count > 0 else int((counts or {}).get("my_lots", 0) or 0)
+    my_lots_label = f"📦 Мои лоты ({my_cnt})" if my_cnt > 0 else "📦 Мои лоты"
+    total_active = int(counts.get("all", 0) or 0) if counts is not None else -1
+
+    kb: List[List[InlineKeyboardButton]] = []
+    if total_active == 0:
+        kb.append([
+            InlineKeyboardButton(text="🏷 Выставить первый лот (/sell)", callback_data="market_sell_menu"),
+        ])
+    kb.extend([
         [
-            InlineKeyboardButton(text="⚔️ Оружие", callback_data="market_cat:weapon:price_asc:1"),
-            InlineKeyboardButton(text="👗 Шмот", callback_data="market_cat:clothing:price_asc:1"),
+            InlineKeyboardButton(text=_lbl("⚔️ Оружие", "weapon"), callback_data="market_cat:weapon:price_asc:1"),
+            InlineKeyboardButton(text=_lbl("👗 Шмот", "clothing"), callback_data="market_cat:clothing:price_asc:1"),
         ],
         [
-            InlineKeyboardButton(text="💊 Аптека", callback_data="market_cat:pharma:price_asc:1"),
-            InlineKeyboardButton(text="📦 Лутбоксы", callback_data="market_cat:lootbox:price_asc:1"),
+            InlineKeyboardButton(text=_lbl("💊 Аптека", "pharma"), callback_data="market_cat:pharma:price_asc:1"),
+            InlineKeyboardButton(text=_lbl("📦 Лутбоксы", "lootbox"), callback_data="market_cat:lootbox:price_asc:1"),
         ],
         [
-            InlineKeyboardButton(text="📋 Все лоты", callback_data="market_cat:all:price_asc:1"),
+            InlineKeyboardButton(text=_lbl("📋 Все лоты", "all"), callback_data="market_cat:all:price_asc:1"),
         ],
         [
-            InlineKeyboardButton(text="📦 Мои лоты", callback_data="market_my_lots:1"),
+            InlineKeyboardButton(text=my_lots_label, callback_data="market_my_lots:1"),
             InlineKeyboardButton(text="🏷 Продать предмет (/sell)", callback_data="market_sell_menu"),
         ],
         [
@@ -1649,9 +1767,13 @@ def build_market_main_menu_kb() -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="🏦 Банк Абу (/bank)", callback_data="bank_main_hub"),
         ],
         [
+            InlineKeyboardButton(text="🏛 Аукцион (/auction)", callback_data="auc_page:1"),
+            InlineKeyboardButton(text="📊 Пульс (/pulse)", callback_data="shub:menu"),
+        ],
+        [
             InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main"),
-        ]
-    ]
+        ],
+    ])
     return InlineKeyboardMarkup(inline_keyboard=kb)
 
 def build_my_lots_kb(items: List[Dict[str, Any]], page: int, total_pages: int) -> InlineKeyboardMarkup:
@@ -1699,12 +1821,31 @@ def build_market_catalog_kb(
     """Генерирует клавиатуру каталога Барахолки с пагинацией и сортировкой."""
     kb: List[List[InlineKeyboardButton]] = []
 
+    if not items:
+        kb.append([
+            InlineKeyboardButton(text="🏷 Выставить свой лот (/sell)", callback_data="market_sell_menu"),
+        ])
+        if _canonicalize_market_category(category):
+            kb.append([
+                InlineKeyboardButton(text="📋 Посмотреть все лоты", callback_data="market_cat:all:price_asc:1"),
+            ])
+        kb.append([
+            InlineKeyboardButton(text="📦 Мои лоты", callback_data="market_my_lots:1"),
+            InlineKeyboardButton(text="🏬 В Магазин (/shop)", callback_data="shop_main_hub"),
+        ])
+        kb.append([
+            InlineKeyboardButton(text="◀️ Назад в категории", callback_data="market_main_hub"),
+            InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main"),
+        ])
+        return InlineKeyboardMarkup(inline_keyboard=kb)
+
     # Кнопки каждого лота
     for item in items:
         price_str = f"{int(item['price']):,} ₪" if item['price'].is_integer() else f"{item['price']:,.2f} ₪"
+        badge = _format_lot_meta_badge(item.get("item_data") or {})
         kb.append([
             InlineKeyboardButton(
-                text=f"{item['item_name']} — {price_str}",
+                text=f"{item['item_name']}{badge} — {price_str}"[:60],
                 callback_data=f"market_lot:{item['id']}:{category}:{sort_order}:{page}"
             )
         ])
@@ -1767,13 +1908,75 @@ async def _render_market_view(
 # User Sellable Items Scanner
 # -----------------------------------------------------------------------------
 
+def _is_ts_expired(val: Any, now: float) -> bool:
+    if val is None or isinstance(val, bool):
+        return False
+    ts = _safe_ts(val)
+    return ts > 0 and ts <= now
+
+
+def _format_sellable_button_label(
+    active_items: Dict[str, Any],
+    item_id: str,
+    item_type: str,
+    item_name: str,
+) -> str:
+    clean_id = item_id.lower().strip()
+    meta_tags: List[str] = []
+    charge_count = 1
+    if clean_id in ("extinguisher_obep", "extinguisher"):
+        charge_count = max(1, _parse_extinguisher_charges(active_items.get("extinguisher_obep_charges"), default=1))
+        if charge_count > 1:
+            meta_tags.append(f"🔋{charge_count}з")
+    elif item_type == "lootbox":
+        alias_pair = (
+            ("lootbox_trash", "trash_lootbox") if clean_id == "lootbox_trash"
+            else ("lootbox_gold", "gold_safe") if clean_id == "lootbox_gold"
+            else ("lootbox_whale", "whale_safe") if clean_id == "lootbox_whale"
+            else (clean_id,)
+        )
+        cnt = sum(
+            int(v) if isinstance(v, int) and not isinstance(v, bool) else (1 if v else 0)
+            for v in (active_items.get(ak) for ak in alias_pair)
+        )
+        if cnt > 1:
+            meta_tags.append(f"x{cnt}")
+    elif clean_id == "pills":
+        cnt = active_items.get("pills_count", 0)
+        if isinstance(cnt, int) and not isinstance(cnt, bool) and cnt > 1:
+            meta_tags.append(f"x{cnt}")
+    elif clean_id == "bribe":
+        cnt = active_items.get("bribes_count", 0)
+        if isinstance(cnt, int) and not isinstance(cnt, bool) and cnt > 1:
+            meta_tags.append(f"x{cnt}")
+    elif item_type == "clothing":
+        if active_items.get(f"{clean_id}_is_permanent"):
+            meta_tags.append("✨∞")
+        dur_raw = active_items.get(f"{clean_id}_durability")
+        if isinstance(dur_raw, (int, float)) and not isinstance(dur_raw, bool) and float(dur_raw) < 99.5:
+            meta_tags.append(f"🔧{float(dur_raw):.0f}%")
+
+    base_ref = _lookup_reference_shop_price(clean_id)
+    if base_ref is not None:
+        suggested = _round_to_10_min_50(base_ref * charge_count * 0.70)
+        price_hint = f" ~{suggested:,}₪".replace(",", " ")
+    else:
+        price_hint = ""
+    meta_str = f" ({' '.join(meta_tags)})" if meta_tags else ""
+    return f"🏷 {item_name}{meta_str}{price_hint}"[:60]
+
+
 def get_user_sellable_items_list(active_items: Dict[str, Any]) -> List[Tuple[str, str, str]]:
     """
     Сканирует active_items пользователя и возвращает список доступных для продажи предметов:
     [(item_id, item_type, item_name), ...]
+    Сразу отсеивает пустые огнетушители, сломанный и просроченный шмот/расходники.
     """
+    from wardrobe_engine import is_wardrobe_item_broken
+
     found: List[Tuple[str, str, str]] = []
     seen = set()
+    now = time.time()
 
     # 1. Weapons
     for key, info in WEAPONS_CATALOG.items():
@@ -1790,11 +1993,19 @@ def get_user_sellable_items_list(active_items: Dict[str, Any]) -> List[Tuple[str
             found.append((cid, "weapon", info["name"]))
             seen.add(cid)
 
-    # 2. Wardrobe / Clothes
+    # 2. Wardrobe / Clothes (skip broken & expired so users don't hit dead errors after picking a price)
     for key, info in CLOTHING_CATALOG.items():
         if key in seen:
             continue
         if active_items.get(f"owned_{key}") or active_items.get(key):
+            if is_wardrobe_item_broken(active_items, key):
+                continue
+            is_perm = bool(active_items.get(f"{key}_is_permanent", False))
+            exp_ts = active_items.get(f"{key}_expires")
+            if key == "hat_tinfoil" and exp_ts is None:
+                exp_ts = active_items.get("tinfoil_until") or active_items.get("tinfoil_hat")
+            if not is_perm and _is_ts_expired(exp_ts, now):
+                continue
             found.append((key, "clothing", info["name"]))
             seen.add(key)
 
@@ -1806,13 +2017,25 @@ def get_user_sellable_items_list(active_items: Dict[str, Any]) -> List[Tuple[str
         if cid == "pills" and (active_items.get("pills_count", 0) > 0 or active_items.get("pills") or active_items.get("pills_gun")):
             found.append(("pills", "pharma", info["name"]))
             seen.add(cid)
-        elif cid == "shield" and (active_items.get("shield_until") or active_items.get("shield") or active_items.get("shield_gun")):
+        elif cid == "shield" and (active_items.get("shield_until") or active_items.get("reflect_shield_until") or active_items.get("shield") or active_items.get("shield_gun")):
+            sh_exp = active_items.get("shield_until") or active_items.get("reflect_shield_until")
+            if _is_ts_expired(sh_exp, now):
+                continue
             found.append(("shield", "pharma", info["name"]))
             seen.add(cid)
         elif cid == "bribe" and (active_items.get("bribes_count", 0) > 0 or active_items.get("bribe")):
             found.append(("bribe", "pharma", info["name"]))
             seen.add(cid)
         elif cid == "tinfoil" and "hat_tinfoil" not in seen and (active_items.get("tinfoil_until") or active_items.get("tinfoil_hat") or active_items.get("tinfoil")):
+            if is_wardrobe_item_broken(active_items, "hat_tinfoil"):
+                continue
+            tf_exp = max(
+                _safe_ts(active_items.get("tinfoil_until")),
+                _safe_ts(active_items.get("tinfoil_hat")),
+                _safe_ts(active_items.get("hat_tinfoil_expires")),
+            )
+            if not active_items.get("hat_tinfoil_is_permanent") and tf_exp > 0 and tf_exp <= now:
+                continue
             found.append(("tinfoil", "pharma", info["name"]))
             seen.add(cid)
 
@@ -1889,32 +2112,22 @@ async def cmd_market(message: types.Message, board_id: str | None = None, stream
             "<code>────────────────────────</code>",
         ]
         if not items:
-            lines.append("\n🛒 <b>На рынке пока нет товаров. Будь первым, кто выставит лот!</b>")
-            lines.append("<i>Выстави ненужный шмот или пушку командой <code>/sell &lt;предмет&gt; &lt;цена&gt;</code></i>")
+            lines.append("\n📭 <b>На рынке пока нет товаров. Будь первым, кто выставит лот!</b>")
+            lines.append("<i>Жми «Выставить свой лот» ниже — или сразу <code>/sell &lt;предмет&gt; &lt;цена&gt;</code></i>")
         else:
             for it in items:
                 p_str = f"{int(it['price']):,} ₪" if it['price'].is_integer() else f"{it['price']:,.2f} ₪"
+                badge = _format_lot_meta_badge(it.get("item_data") or {})
                 is_own = " <i>(твой лот)</i>" if it["seller_id"] == user_id else ""
-                lines.append(f"• <b>{html.escape(str(it['item_name']))}</b> — <code>{p_str}</code>{is_own}")
+                lines.append(f"• <b>{html.escape(str(it['item_name']))}</b>{badge} — <code>{p_str}</code>{is_own}")
         text = "\n".join(lines)
         kb = build_market_catalog_kb(category, "price_asc", page, total_pages, items)
         await _render_market_view(message, text, kb, category="market")
         return
 
-    tax_line = (
-        "🎄 <b>Налог Абу:</b> 0% (налоговые каникулы!)\n\n"
-        if is_tax_holiday_active()
-        else "💸 <b>Налог Абу:</b> 5% с продавца при успешной сделке\n\n"
-    )
-    text = (
-        "🛒 <b>P2P БАРАХОЛКА / ЧЁРНЫЙ РЫНОК ДВАЧА</b>\n\n"
-        "Здесь аноны продают и покупают редкое оружие, шмот, кейсы и аптеку без посредников.\n\n"
-        f"💰 <b>Твой кошелек:</b> <code>{wallet_balance:,.2f} ₪</code>\n"
-        "🛡️ <b>Безопасность:</b> Эскроу-депонирование (предмет блокируется до покупки)\n"
-        f"{tax_line}"
-        "<i>Выбери категорию товаров ниже или выстави свой лот командой /sell:</i>"
-    )
-    kb = build_market_main_menu_kb()
+    counts = await get_market_category_counts(db, user_id=user_id)
+    text = _format_market_hub_text(wallet_balance, counts)
+    kb = build_market_main_menu_kb(counts=counts)
     await _render_market_view(message, text, kb, category="market")
 
 
@@ -1955,10 +2168,51 @@ async def cmd_sell(message: types.Message, board_id: str | None = None, stream: 
         if resolved:
             item_id, item_type, item_name = resolved
             safe_name = html.escape(item_name)
+            active_items = await _load_user_active_items_for_update(db, user_id, b_id)
+            sellable_ids = {sid for sid, _, _ in get_user_sellable_items_list(active_items)}
+            charge_count = 1
+            if item_id in ("extinguisher_obep", "extinguisher"):
+                charge_count = max(1, _parse_extinguisher_charges(active_items.get("extinguisher_obep_charges"), default=1))
+            base_ref = _lookup_reference_shop_price(item_id)
+            ref_price = (base_ref * charge_count) if (base_ref is not None and charge_count > 1) else base_ref
+            suggested = (
+                _round_to_10_min_50(ref_price * 0.70)
+                if ref_price is not None
+                else get_suggested_market_price(item_id)
+            )
+            if item_id not in sellable_ids:
+                await message.answer(
+                    f"⚠️ Ты указал <b>{safe_name}</b>, но сейчас его нет в доступном для продажи инвентаре (или он сломан/истёк).\n"
+                    f"Открой /sell, чтобы увидеть, что можно выставить прямо сейчас, или закупись в /shop!",
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                        [InlineKeyboardButton(text="🎒 Мой инвентарь (/sell)", callback_data="market_sell_menu")],
+                        [InlineKeyboardButton(text="🏬 В Магазин (/shop)", callback_data="shop_main_hub")],
+                    ]),
+                    parse_mode="HTML",
+                )
+                return
+            presets = (
+                list(dict.fromkeys(_round_to_10_min_50(ref_price * p) for p in (0.50, 0.70, 0.90)))
+                if ref_price is not None
+                else get_market_price_presets(item_id)
+            )
+            preset_btns = [
+                InlineKeyboardButton(
+                    text=(f"⭐ {pv:,} ₪" if pv == suggested else f"{pv:,} ₪").replace(",", " "),
+                    callback_data=f"market_do_sell:{item_id}:{pv}",
+                )
+                for pv in presets[:3]
+            ]
+            ref_line = f"<i>Цена в /shop: ~{ref_price:,} ₪.</i>\n" if ref_price is not None else ""
             await message.answer(
-                f"⚠️ Ты указал предмет <b>{safe_name}</b>, но забыл указать цену продажи!\n"
-                f"Пример: <code>/sell {parts[0]} 500</code>",
-                parse_mode="HTML"
+                f"🏷 <b>{safe_name}</b> — жми готовую цену в 1 тап!\n"
+                f"{ref_line}"
+                f"Или введи свою: <code>/sell {html.escape(parts[0])} {suggested}</code>",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                    preset_btns,
+                    [InlineKeyboardButton(text="🎒 Все предметы", callback_data="market_sell_menu")],
+                ]),
+                parse_mode="HTML",
             )
             return
 
@@ -2032,10 +2286,13 @@ async def cmd_sell(message: types.Message, board_id: str | None = None, stream: 
         text = (
             "🎒 <b>ПРОДАЖА ПРЕДМЕТОВ НА БАЗАРЕ</b>\n\n"
             "Твой инвентарь пуст, нищеброд! Тебе нечего выставить на продажу.\n"
-            "Купи лут в /shop, выбей из кейсов или добудь в грабежах /rob."
+            "Выбей лут из кейсов /lootbox, купи в /shop или добудь на /work и в грабежах /rob."
         )
         kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="💼 Биржа труда (/work)", callback_data="work_hub")],
+            [
+                InlineKeyboardButton(text="📦 Лутбоксы (/lootbox)", callback_data="shop_cat_lootbox"),
+                InlineKeyboardButton(text="💼 Биржа (/work)", callback_data="work_main_hub"),
+            ],
             [InlineKeyboardButton(text="🏬 В Магазин (/shop)", callback_data="shop_main_hub")],
             [InlineKeyboardButton(text="🛒 В Барахолку", callback_data="market_main_hub")],
             [InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main")],
@@ -2043,14 +2300,25 @@ async def cmd_sell(message: types.Message, board_id: str | None = None, stream: 
         await _render_market_view(message, text, kb, category="market")
         return
 
+    per_page = 6
+    total_pages = max(1, math.ceil(len(sellable) / per_page))
+    page_items = sellable[:per_page]
     text = (
-        "🎒 <b>ВЫБЕРИ ПРЕДМЕТ ДЛЯ ПРОДАЖИ:</b>\n\n"
-        "Нажми на предмет из твоего инвентаря, чтобы выбрать цену лота:\n"
-        "<i>(Или укажи сразу: <code>/sell &lt;название&gt; &lt;цена&gt;</code>)</i>"
+        f"🎒 <b>ВЫБЕРИ ПРЕДМЕТ ДЛЯ ПРОДАЖИ (Стр. 1/{total_pages}):</b>\n\n"
+        "Нажми на предмет ниже — покажем цену в /shop и готовые пресеты:\n"
+        "<i>(Или сразу: <code>/sell &lt;название&gt; &lt;цена&gt;</code>)</i>"
     )
-    buttons = []
-    for s_id, s_type, s_name in sellable:
-        buttons.append([InlineKeyboardButton(text=f"🏷 {s_name}", callback_data=f"market_sell_item:{s_id}")])
+    buttons: List[List[InlineKeyboardButton]] = []
+    for s_id, s_type, s_name in page_items:
+        btn_text = _format_sellable_button_label(active_items, s_id, s_type, s_name)
+        buttons.append([InlineKeyboardButton(text=btn_text, callback_data=f"market_sell_item:{s_id}")])
+
+    if total_pages > 1:
+        buttons.append([
+            InlineKeyboardButton(text="◀️", callback_data="market_noop"),
+            InlineKeyboardButton(text=f"Стр. 1/{total_pages}", callback_data="market_sell_menu:1"),
+            InlineKeyboardButton(text="▶️", callback_data="market_sell_menu:2"),
+        ])
 
     buttons.append([InlineKeyboardButton(text="⬅️ Назад на Базар", callback_data="market_main_hub")])
     buttons.append([InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main")])
@@ -2076,21 +2344,9 @@ async def cb_market_main_hub(callback: types.CallbackQuery, board_id: str | None
         user_id = callback.from_user.id
         db = await get_pool()
         wallet_balance = await get_user_global_balance(db, user_id)
-
-        tax_line = (
-            "🎄 <b>Налог Абу:</b> 0% (налоговые каникулы!)\n\n"
-            if is_tax_holiday_active()
-            else "💸 <b>Налог Абу:</b> 5% с продавца при успешной сделке\n\n"
-        )
-        text = (
-            "🛒 <b>P2P БАРАХОЛКА / ЧЁРНЫЙ РЫНОК ДВАЧА</b>\n\n"
-            "Здесь аноны продают и покупают редкое оружие, шмот, кейсы и аптеку без посредников.\n\n"
-            f"💰 <b>Твой кошелек:</b> <code>{wallet_balance:,.2f} ₪</code>\n"
-            "🛡️ <b>Безопасность:</b> Эскроу-депонирование (предмет блокируется до покупки)\n"
-            f"{tax_line}"
-            "<i>Выбери категорию товаров ниже или выстави свой лот командой /sell:</i>"
-        )
-        kb = build_market_main_menu_kb()
+        counts = await get_market_category_counts(db, user_id=user_id)
+        text = _format_market_hub_text(wallet_balance, counts)
+        kb = build_market_main_menu_kb(counts=counts)
         await _render_market_view(callback, text, kb, category="market")
     finally:
         await safe_callback_answer(callback)
@@ -2116,10 +2372,11 @@ async def cb_market_cat(callback: types.CallbackQuery, board_id: str | None = No
             page = 1
 
         db = await get_pool()
-        cat_filter = None if category == "all" else category
+        canon_cat = _canonicalize_market_category(category)
+        cat_filter = None if category == "all" else (canon_cat or category)
         items, total_pages, total_count = await get_market_catalog(db, category=cat_filter, sort_order=sort_order, page=page, per_page=5)
 
-        cat_name = MARKET_CATEGORIES.get(category, "Все лоты")
+        cat_name = MARKET_CATEGORIES.get(canon_cat or category, "Все лоты")
         sort_labels = {"price_asc": "Дешевле", "price_desc": "Дороже", "newest": "Новые"}
         sort_label = sort_labels.get(sort_order, "По цене")
 
@@ -2130,14 +2387,15 @@ async def cb_market_cat(callback: types.CallbackQuery, board_id: str | None = No
         ]
 
         if not items:
-            lines.append("\n🛒 <b>На рынке пока нет товаров. Будь первым, кто выставит лот!</b>")
-            lines.append("<i>Выстави ненужный шмот или пушку командой <code>/sell &lt;предмет&gt; &lt;цена&gt;</code></i>")
+            lines.append("\n📭 <b>На рынке пока нет товаров. Будь первым, кто выставит лот!</b>")
+            lines.append("<i>Жми «Выставить свой лот» ниже — или сразу <code>/sell &lt;предмет&gt; &lt;цена&gt;</code></i>")
         else:
             for it in items:
                 p_str = f"{int(it['price']):,} ₪" if it['price'].is_integer() else f"{it['price']:,.2f} ₪"
+                badge = _format_lot_meta_badge(it.get("item_data") or {})
                 is_own = " <i>(твой лот)</i>" if it["seller_id"] == user_id else ""
                 safe_item_name = html.escape(it['item_name'])
-                lines.append(f"• <b>{safe_item_name}</b> — <code>{p_str}</code>{is_own}")
+                lines.append(f"• <b>{safe_item_name}</b>{badge} — <code>{p_str}</code>{is_own}")
 
         text = "\n".join(lines)
         kb = build_market_catalog_kb(category, sort_order, page, total_pages, items)
@@ -2204,11 +2462,26 @@ async def cb_market_lot(callback: types.CallbackQuery, board_id: str | None = No
             else f"🏛 <b>Комиссия рынка (5%):</b> <code>{fee_est:,.2f} ₪</code> <i>(продавец получит {payout_est:,.2f} ₪)</i>\n"
         )
 
+        wallet_balance = await get_user_global_balance(db, user_id)
+        balance_line = ""
+        if is_seller:
+            balance_line = "👤 <i>Это твой лот — можешь снять его ниже без комиссии.</i>\n"
+        else:
+            if wallet_balance >= price:
+                balance_line = f"💰 <b>Твой кошелек:</b> <code>{wallet_balance:,.2f} ₪</code> ✅\n"
+            else:
+                deficit = price - wallet_balance
+                balance_line = (
+                    f"💰 <b>Твой кошелек:</b> <code>{wallet_balance:,.2f} ₪</code> "
+                    f"(⚠️ не хватает <code>{deficit:,.2f} ₪</code> — добей на /work)\n"
+                )
+
         safe_lot_name = html.escape(lot['item_name'])
         text = (
             f"🏷 <b>ЛОТ #{lot['id']}: {safe_lot_name}</b>\n\n"
             f"📁 <b>Категория:</b> {MARKET_CATEGORIES.get(lot['item_type'], lot['item_type'])}\n"
             f"💰 <b>Цена лота:</b> <code>{price_str}</code>\n"
+            f"{balance_line}"
             f"{fee_line}"
             f"{desc_text}\n"
             f"🛡 <i>Товар депонирован на эскроу-складе и передается покупателю моментально.</i>"
@@ -2220,7 +2493,7 @@ async def cb_market_lot(callback: types.CallbackQuery, board_id: str | None = No
         else:
             kb_rows.append([InlineKeyboardButton(text=f"💰 Купить за {price_str}", callback_data=f"market_buy:{lot['id']}")])
 
-        cat = category or lot.get('item_type', 'weapons')
+        cat = category or lot.get('item_type', 'all')
         kb_rows.append([
             InlineKeyboardButton(text="◀️ Назад в каталог", callback_data=f"market_cat:{cat}:{sort_order}:{page}"),
             InlineKeyboardButton(text="🛒 Главная Базара", callback_data="market_main_hub"),
@@ -2238,6 +2511,7 @@ async def cb_market_lot(callback: types.CallbackQuery, board_id: str | None = No
 async def cb_market_buy(callback: types.CallbackQuery, board_id: str | None = None):
     """Покупка лота на Базаре."""
     from common.bot_helpers import safe_callback_answer
+    answered = False
     try:
         b_id = board_id or "b"
         buyer_id = callback.from_user.id
@@ -2251,6 +2525,7 @@ async def cb_market_buy(callback: types.CallbackQuery, board_id: str | None = No
         from common.database import is_shadow_muted as check_db_shadow_muted
         from common.bot_helpers import check_user_is_muted
         if await check_db_shadow_muted(buyer_id, b_id, db=db) or await check_user_is_muted(db, buyer_id, b_id):
+            answered = True
             await safe_callback_answer(callback, "🔇 Замученным нельзя покупать на базаре.", show_alert=True)
             return
 
@@ -2259,6 +2534,7 @@ async def cb_market_buy(callback: types.CallbackQuery, board_id: str | None = No
             from common.bot_helpers import _get_user_active_items
             b_items = await _get_user_active_items(db, buyer_id, b_id)
             if int(b_items.get("wanted_stars", 0) or 0) >= 5:
+                answered = True
                 await safe_callback_answer(
                     callback,
                     "🚨 Вы в федеральном розыске (5★)! Покупки на Базаре заблокированы полицией.",
@@ -2271,6 +2547,7 @@ async def cb_market_buy(callback: types.CallbackQuery, board_id: str | None = No
         ok, seller_id, price, payout, fee, item_dict, err = await buy_market_listing(db, lot_id, buyer_id, b_id)
 
         if not ok:
+            answered = True
             await safe_callback_answer(callback, f"❌ {str(err or 'Ошибка покупки')}"[:195], show_alert=True)
             return
 
@@ -2298,9 +2575,11 @@ async def cb_market_buy(callback: types.CallbackQuery, board_id: str | None = No
             [InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main")],
         ])
         await _render_market_view(callback, text, kb, category="market")
+        answered = True
         await safe_callback_answer(callback, "✅ Предмет успешно куплен!", show_alert=False)
     finally:
-        await safe_callback_answer(callback)
+        if not answered:
+            await safe_callback_answer(callback)
 
 
 
@@ -2474,6 +2753,10 @@ async def cb_market_my_lots(callback: types.CallbackQuery, board_id: str | None 
             )
             kb = InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(text="🏷 Продать предмет (/sell)", callback_data="market_sell_menu")],
+                [
+                    InlineKeyboardButton(text="📋 Все лоты", callback_data="market_cat:all:price_asc:1"),
+                    InlineKeyboardButton(text="🏛 Аукцион", callback_data="auc_page:1"),
+                ],
                 [InlineKeyboardButton(text="◀️ Назад на Базар", callback_data="market_main_hub")],
                 [InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main")],
             ])
@@ -2499,6 +2782,7 @@ async def cb_market_my_lots(callback: types.CallbackQuery, board_id: str | None 
 async def cb_market_cancel(callback: types.CallbackQuery, board_id: str | None = None):
     """Снятие лота с продажи и возврат предмета владельцу."""
     from common.bot_helpers import safe_callback_answer
+    answered = False
     try:
         b_id = board_id or "b"
         user_id = callback.from_user.id
@@ -2510,6 +2794,7 @@ async def cb_market_cancel(callback: types.CallbackQuery, board_id: str | None =
         ok, item_dict, err = await cancel_market_listing(db, lot_id, user_id, b_id)
 
         if not ok:
+            answered = True
             await safe_callback_answer(callback, f"❌ {str(err or 'Ошибка снятия')}"[:195], show_alert=True)
             return
 
@@ -2525,9 +2810,11 @@ async def cb_market_cancel(callback: types.CallbackQuery, board_id: str | None =
             [InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main")],
         ])
         await _render_market_view(callback, text, kb, category="market", prefer_banner=False)
+        answered = True
         await safe_callback_answer(callback, "✅ Лот снят с продажи", show_alert=False)
     finally:
-        await safe_callback_answer(callback)
+        if not answered:
+            await safe_callback_answer(callback)
 
 
 @market_router.callback_query(F.data.startswith("market_sell_menu"))
@@ -2555,10 +2842,13 @@ async def cb_market_sell_menu(callback: types.CallbackQuery, board_id: str | Non
             text = (
                 "🎒 <b>ПРОДАЖА ПРЕДМЕТОВ НА БАЗАРЕ</b>\n\n"
                 "Твой инвентарь пуст, нищеброд! Тебе нечего выставить на продажу.\n"
-                "Купи лут в /shop, выбей из кейсов или добудь в грабежах /rob."
+                "Выбей лут из кейсов /lootbox, купи в /shop или добудь на /work и в грабежах /rob."
             )
             kb = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="💼 Биржа труда (/work)", callback_data="work_hub")],
+                [
+                    InlineKeyboardButton(text="📦 Лутбоксы (/lootbox)", callback_data="shop_cat_lootbox"),
+                    InlineKeyboardButton(text="💼 Биржа (/work)", callback_data="work_main_hub"),
+                ],
                 [InlineKeyboardButton(text="🏬 В Магазин (/shop)", callback_data="shop_main_hub")],
                 [InlineKeyboardButton(text="◀️ Назад на Базар", callback_data="market_main_hub")],
                 [InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main")],
@@ -2574,12 +2864,13 @@ async def cb_market_sell_menu(callback: types.CallbackQuery, board_id: str | Non
 
         text = (
             f"🎒 <b>ВЫБЕРИ ПРЕДМЕТ ДЛЯ ПРОДАЖИ (Стр. {page}/{total_pages}):</b>\n\n"
-            "Нажми на предмет ниже, чтобы установить цену лота:\n"
+            "Нажми на предмет ниже — покажем цену в /shop и готовые пресеты:\n"
             "<i>(Или введи: <code>/sell &lt;предмет&gt; &lt;цена&gt;</code>)</i>"
         )
         buttons: List[List[InlineKeyboardButton]] = []
         for s_id, s_type, s_name in page_items:
-            buttons.append([InlineKeyboardButton(text=f"🏷 {s_name}", callback_data=f"market_sell_item:{s_id}")])
+            btn_text = _format_sellable_button_label(active_items, s_id, s_type, s_name)
+            buttons.append([InlineKeyboardButton(text=btn_text, callback_data=f"market_sell_item:{s_id}")])
 
         if total_pages > 1:
             nav_row: List[InlineKeyboardButton] = []
@@ -2619,6 +2910,30 @@ async def cb_market_sell_item(callback: types.CallbackQuery, board_id: str | Non
             if is_tax_holiday_active()
             else "<i>Налог Абу 5% будет удержан с продавца при покупке.</i>"
         )
+        if detected_type == "clothing":
+            try:
+                from wardrobe_engine import is_wardrobe_item_broken
+                db = await get_pool()
+                b_id = board_id or "b"
+                s_items = await _load_user_active_items_for_update(db, callback.from_user.id, b_id)
+                if s_items and (s_items.get(f"owned_{clean_id}") or s_items.get(clean_id)):
+                    if is_wardrobe_item_broken(s_items, clean_id):
+                        await safe_callback_answer(
+                            callback,
+                            "❌ Нельзя выставить сломанную вещь — сначала почини её через /repair!",
+                            show_alert=True,
+                        )
+                        return
+                    is_perm = bool(s_items.get(f"{clean_id}_is_permanent", False))
+                    exp_ts = s_items.get(f"{clean_id}_expires")
+                    if clean_id == "hat_tinfoil" and exp_ts is None:
+                        exp_ts = s_items.get("tinfoil_until") or s_items.get("tinfoil_hat")
+                    if not is_perm and _is_ts_expired(exp_ts, time.time()):
+                        await safe_callback_answer(callback, "⏳ Срок действия этого предмета уже истёк.", show_alert=True)
+                        return
+            except Exception as e:
+                logger.debug("Clothing precheck skipped in cb_market_sell_item: %s", e)
+
         charge_count = 1
         charge_note = ""
         if clean_id in ("extinguisher_obep", "extinguisher"):
@@ -2701,17 +3016,20 @@ async def cb_market_do_sell(callback: types.CallbackQuery, board_id: str | None 
     if not check_menu_owner(callback):
         await safe_callback_answer(callback, "⚠️ Это не твоё меню продажи! Открой своё через /sell.", show_alert=True)
         return
+    answered = False
     try:
         b_id = board_id or "b"
         user_id = callback.from_user.id
         parts = callback.data.split(":")
         if len(parts) != 3:
+            answered = True
             await safe_callback_answer(callback, "❌ Некорректный формат данных лота.", show_alert=True)
             return
 
         item_id = parts[1]
         price = parse_market_price(parts[2])
         if price is None:
+            answered = True
             await safe_callback_answer(callback, "❌ Некорректная цена.", show_alert=True)
             return
 
@@ -2721,6 +3039,7 @@ async def cb_market_do_sell(callback: types.CallbackQuery, board_id: str | None 
         from common.database import is_shadow_muted as check_db_shadow_muted
         from common.bot_helpers import check_user_is_muted
         if await check_db_shadow_muted(user_id, b_id, db=db) or await check_user_is_muted(db, user_id, b_id):
+            answered = True
             await safe_callback_answer(callback, "🔇 Замученным нельзя торговать на базаре.", show_alert=True)
             return
 
@@ -2729,6 +3048,7 @@ async def cb_market_do_sell(callback: types.CallbackQuery, board_id: str | None 
             from common.bot_helpers import _get_user_active_items
             s_items = await _get_user_active_items(db, user_id, b_id)
             if int(s_items.get("wanted_stars", 0) or 0) >= 5:
+                answered = True
                 await safe_callback_answer(
                     callback,
                     "🚨 Вы в федеральном розыске (5★)! Выставление лотов заблокировано полицией.",
@@ -2741,6 +3061,7 @@ async def cb_market_do_sell(callback: types.CallbackQuery, board_id: str | None 
         ok, listing, err = await create_market_listing(db, user_id, b_id, item_id, price)
 
         if not ok:
+            answered = True
             await safe_callback_answer(callback, f"❌ {str(err or 'Ошибка выставления')}"[:195], show_alert=True)
             return
 
@@ -2770,6 +3091,8 @@ async def cb_market_do_sell(callback: types.CallbackQuery, board_id: str | None 
             )
         except Exception:
             pass
+        answered = True
         await safe_callback_answer(callback, "✅ Лот успешно выставлен!", show_alert=False)
     finally:
-        await safe_callback_answer(callback)
+        if not answered:
+            await safe_callback_answer(callback)

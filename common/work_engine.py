@@ -2371,9 +2371,30 @@ def format_vacancy_dossier(
         f"⚠️ <b>Риск провала:</b> {risk_txt}",
         f"🎁 <b>Возможный лут:</b> {drop_txt}",
         f"👔 <b>Полезный шмот:</b> <i>{gear_rec_txt}</i>",
+        "🧭 <i>Дальше:</i> <code>/market</code> • <code>/auction</code> • <code>/bet</code> • <code>/court</code> • <code>/bank</code>",
     ]
 
     return "\n".join(lines)
+
+
+def get_work_crosslink_rows(has_lootbox: bool = False) -> List[List[Tuple[str, str]]]:
+    """
+    Single source of truth for compact /work cross-links into live economy loops.
+    Returns rows of (button_text, callback_data) tuples without top-level aiogram imports.
+    """
+    first_row: List[Tuple[str, str]] = [
+        ("🛒 Барахолка", "market_main_hub"),
+        ("🏛 Аукцион", "auc_page:1"),
+    ]
+    second_row: List[Tuple[str, str]] = [
+        ("📈 Ставки", "bet:hub"),
+        ("⚖️ Суд", "court:info"),
+    ]
+    third_row: List[Tuple[str, str]] = [
+        ("🏦 Банк Абу", "bank_main_hub"),
+        ("📦 Лутбоксы" if has_lootbox else "🛍 Магазин", "shop_cat_lootbox" if has_lootbox else "shop_main_hub"),
+    ]
+    return [first_row, second_row, third_row]
 
 
 def format_all_vacancies_summary(user_shifts: int = 0) -> str:
@@ -2425,7 +2446,7 @@ def execute_job_action(
             if cur_energy <= 0:
                 return JobResult(
                     False, 0,
-                    "⚡ У тебя закончилась энергия (0⚡)! Хлебни Flash Ultra (/work overtime) или откисни на диване (/rest), пока не сдох у станка.",
+                    "⚡ У тебя закончилась энергия (0⚡)! Хлебни Flash Ultra (кнопка «⚡ Въебать энергетик» в /work) или откисни на диване (/rest), пока не сдох у станка.",
                     None
                 )
 

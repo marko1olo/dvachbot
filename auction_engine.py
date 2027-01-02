@@ -229,7 +229,13 @@ def format_outbid_notification(
             step_val = 1000.0
     except (TypeError, ValueError):
         step_val = 1000.0
-    next_bid_int = int(math.ceil(float(new_bid) + step_val))
+    try:
+        bid_val = float(new_bid)
+        if math.isnan(bid_val) or math.isinf(bid_val) or bid_val < 0:
+            bid_val = 0.0
+    except (TypeError, ValueError):
+        bid_val = 0.0
+    next_bid_int = int(math.ceil(bid_val + step_val))
 
     return (
         f"🔔 <b>ВНИМАНИЕ! ТВОЮ СТАВКУ ПЕРЕБИЛИ!</b>\n\n"
@@ -796,6 +802,7 @@ def build_auction_list_kb(
         InlineKeyboardButton(text="🏦 Банк Абу (/bank)", callback_data="bank_main_hub"),
     ])
     rows.append([
+        InlineKeyboardButton(text="💼 Биржа (/work)", callback_data="work_main_hub"),
         InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main"),
     ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -917,7 +924,9 @@ async def cmd_auction(message: types.Message, board_id: str | None = None, **kwa
                 "• <b>Дипломатический паспорт</b> (72ч иммунитета)\n"
                 "• <b>Ящик огнетушителей ОБЭП</b> (×3)\n"
                 "• <b>Контрабандный мешок кейсов</b> (3× Сейф + 5× Пакет)\n\n"
-                "Новые флеш-торги (на 3 ч.) запускаются сами раз в сутки — заглядывай позже.\n"
+                "Новые флеш-торги (на 3 ч., старт 1 800–5 000 ₪) запускаются сами раз в сутки — заглядывай позже.\n"
+                "Пока ждёшь лот: <code>/whale_safe</code> (Сейф Олигарха, 70% сжигания) • "
+                "<code>/raid_oligarch</code> (рейд ОБЭП) • <code>/market</code> (P2P сделки)\n"
                 "Как стартует, тапай и копируй: <code>/bid &lt;ID&gt; &lt;сумма&gt;</code>\n"
                 "<i>Перебили ставку — 100% депозита прилетает обратно сразу, без наёбки.</i>"
             )
@@ -961,7 +970,11 @@ async def cb_auction_page(callback: types.CallbackQuery):
         db = await get_pool()
         auctions = await get_active_auctions(db, board_id)
         if not auctions:
-            await safe_callback_answer(callback, "Аукционы завершены или отсутствуют.", show_alert=True)
+            await safe_callback_answer(
+                callback,
+                "⏳ Активных торгов сейчас нет. Новый флеш-лот (3 ч., от 1 800 ₪) откроется сам — пока загляни в /market, /whale_safe или /raid_oligarch!",
+                show_alert=True,
+            )
             answered = True
             return
 
@@ -1096,7 +1109,12 @@ async def cb_auction_quick_bid(callback: types.CallbackQuery, board_id: str | No
             min_bid_step=raw_step,
         )
         try:
-            await callback.bot.send_message(chat_id=prev_winner_id, text=outbid_text, parse_mode="HTML")
+            await callback.bot.send_message(
+                chat_id=prev_winner_id,
+                text=outbid_text,
+                reply_markup=build_auction_quick_bid_kb(auction_id, next_min),
+                parse_mode="HTML",
+            )
         except Exception as e_outbid:
             logger.debug(f"Failed to dispatch quick_bid outbid notification to {prev_winner_id}: {e_outbid}")
 
@@ -1120,31 +1138,56 @@ async def cb_auction_quick_bid(callback: types.CallbackQuery, board_id: str | No
                 )
             )
             if is_listing_kb and existing_rows:
-                prefix = f"auc:quick_bid:{auction_id}:"
-                updated_rows: List[List[InlineKeyboardButton]] = []
+                # Re-render the active listing page so displayed bid/leader never goes stale
+                current_page = 1
                 for row in existing_rows:
-                    new_row: List[InlineKeyboardButton] = []
                     for btn in row:
-                        cb_data = getattr(btn, "callback_data", "") or ""
-                        if cb_data.startswith(prefix):
-                            new_row.append(
-                                InlineKeyboardButton(
-                                    text=f"💸 #{auction_id}: {format_shekels(next_min)}",
-                                    callback_data=f"auc:quick_bid:{auction_id}:{next_min}",
+                        btn_txt = str(getattr(btn, "text", "") or "")
+                        m_page = re.match(r"Стр\.\s*(\d+)/\d+", btn_txt)
+                        if m_page:
+                            current_page = int(m_page.group(1))
+                            break
+                refreshed_auctions = await get_active_auctions(db, eff_board)
+                if refreshed_auctions:
+                    per_page = 4
+                    total_count = len(refreshed_auctions)
+                    total_pages = max(1, math.ceil(total_count / per_page))
+                    current_page = max(1, min(current_page, total_pages))
+                    start_idx = (current_page - 1) * per_page
+                    page_auctions = refreshed_auctions[start_idx:start_idx + per_page]
+                    refreshed_text = _format_auction_listing_text(page_auctions, current_page, total_pages, total_count)
+                    refreshed_kb = build_auction_list_kb(current_page, total_pages, page_auctions=page_auctions)
+                    if getattr(callback.message, "photo", None) or getattr(callback.message, "caption", None) is not None:
+                        await callback.message.edit_caption(caption=refreshed_text, reply_markup=refreshed_kb, parse_mode="HTML")
+                    else:
+                        await callback.message.edit_text(text=refreshed_text, reply_markup=refreshed_kb, parse_mode="HTML")
+                else:
+                    prefix = f"auc:quick_bid:{auction_id}:"
+                    updated_rows: List[List[InlineKeyboardButton]] = []
+                    for row in existing_rows:
+                        new_row: List[InlineKeyboardButton] = []
+                        for btn in row:
+                            cb_data = getattr(btn, "callback_data", "") or ""
+                            if cb_data.startswith(prefix):
+                                new_row.append(
+                                    InlineKeyboardButton(
+                                        text=f"💸 #{auction_id}: {format_shekels(next_min)}",
+                                        callback_data=f"auc:quick_bid:{auction_id}:{next_min}",
+                                    )
                                 )
-                            )
-                        else:
-                            new_row.append(btn)
-                    updated_rows.append(new_row)
-                await callback.message.edit_reply_markup(
-                    reply_markup=InlineKeyboardMarkup(inline_keyboard=updated_rows)
-                )
+                            else:
+                                new_row.append(btn)
+                        updated_rows.append(new_row)
+                    await callback.message.edit_reply_markup(
+                        reply_markup=InlineKeyboardMarkup(inline_keyboard=updated_rows)
+                    )
             else:
                 await callback.message.edit_reply_markup(
                     reply_markup=build_auction_quick_bid_kb(auction_id, next_min)
                 )
-        except Exception:
-            pass
+        except Exception as e_ui:
+            if "message is not modified" not in str(e_ui).lower():
+                logger.debug(f"quick_bid UI refresh skipped for #{auction_id}: {e_ui}")
 
 
 @auction_router.message(F.text.regexp(r"^/(bid|auction_bid|ставка)(?:@\w+)?(?:\s|$)", flags=re.IGNORECASE))
@@ -1278,6 +1321,7 @@ async def cmd_bid(message: types.Message):
             except Exception:
                 pass
         leader_is_iso = await _is_user_isolated_db(db, int(user_id))
+        next_min_bid = int(math.ceil(bid_amount + float(raw_step)))
         outbid_text = format_outbid_notification(
             auction_id=auction_id,
             lot_title=lot_title,
@@ -1287,11 +1331,20 @@ async def cmd_bid(message: types.Message):
             min_bid_step=raw_step,
         )
         try:
-            await message.bot.send_message(chat_id=prev_winner_id, text=outbid_text, parse_mode="HTML")
+            await message.bot.send_message(
+                chat_id=prev_winner_id,
+                text=outbid_text,
+                reply_markup=build_auction_quick_bid_kb(auction_id, next_min_bid),
+                parse_mode="HTML",
+            )
         except Exception as e_outbid:
             logger.debug(f"Failed to dispatch outbid notification to {prev_winner_id}: {e_outbid}")
 
     kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="🏛 Все лоты", callback_data="auc_page:1"),
+            InlineKeyboardButton(text="🛒 Барахолка", callback_data="market_main_hub"),
+        ],
         [InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main")],
     ])
     await message.reply(
@@ -1346,6 +1399,10 @@ async def cmd_whale_safe(message: types.Message, board_id: str | None = None, **
         f"Твой новый баланс: <code>{format_shekels(res['new_balance'])}</code>"
     )
     kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="🏛 Аукцион", callback_data="auc_page:1"),
+            InlineKeyboardButton(text="💼 Биржа (/work)", callback_data="work_main_hub"),
+        ],
         [InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main")],
     ])
     await message.reply(text, reply_markup=kb, parse_mode="HTML")
@@ -1533,7 +1590,12 @@ async def cmd_raid_oligarch(message: types.Message, board_id: str | None = None,
     ])
 
     from common.anon_identity import generate_anon_name
-    tgt_str = f"Олигарх: <b>{generate_anon_name(target_id)}</b>" if target_id else "Самый богатый олигарх борды"
+    target_is_iso = bool(target_id and await _is_user_isolated_db(db, int(target_id)))
+    tgt_str = (
+        "Олигарх: <b>Анон</b>"
+        if target_is_iso
+        else (f"Олигарх: <b>{generate_anon_name(target_id)}</b>" if target_id else "Самый богатый олигарх борды")
+    )
     await message.reply(
         f"☭ <b>ОБЪЯВЛЕН НАРОДНЫЙ РЕЙД ОБЭП (/raid_oligarch)!</b>\n\n"
         f"🎯 <b>Цель:</b> {tgt_str}\n"
@@ -1554,7 +1616,7 @@ async def cmd_raid_oligarch(message: types.Message, board_id: str | None = None,
         oligarch_bal = 0
         if target_id:
             oligarch_bal = int(await _get_bal(db_push, target_id))
-        oligarch_anon = get_anon_id(target_id) if target_id else "???"
+        oligarch_anon = "Анон" if target_is_iso else (get_anon_id(target_id) if target_id else "???")
         potential_loot = min(int(oligarch_bal * 0.10 * 0.30), int(300_000 / max(1, required_crew)))
         _push_kwargs = {
             "bot": message.bot,
@@ -1653,7 +1715,13 @@ async def cb_raid_join(callback: types.CallbackQuery):
                 ],
             ])
             from common.anon_identity import generate_anon_name
-            tgt_str = f"Олигарх: <b>{generate_anon_name(raid['target_id'])}</b>" if raid['target_id'] else "Самый богатый олигарх борды"
+            raid_tgt_id = raid.get('target_id')
+            raid_tgt_iso = bool(raid_tgt_id and await _is_user_isolated_db(db, int(raid_tgt_id)))
+            tgt_str = (
+                "Олигарх: <b>Анон</b>"
+                if raid_tgt_iso
+                else (f"Олигарх: <b>{generate_anon_name(raid_tgt_id)}</b>" if raid_tgt_id else "Самый богатый олигарх борды")
+            )
             new_text = (
                 f"☭ <b>ОБЪЯВЛЕН НАРОДНЫЙ РЕЙД ОБЭП (/raid_oligarch)!</b>\n\n"
                 f"🎯 <b>Цель:</b> {tgt_str}\n"
@@ -1722,7 +1790,9 @@ async def cb_raid_join(callback: types.CallbackQuery):
         async with _raid_lock:
             _ACTIVE_RAIDS.pop(raid_id, None)
         from common.anon_identity import generate_anon_name, get_anon_id
-        oligarch_name = generate_anon_name(res['target_id'])
+        target_is_iso = await _is_user_isolated_db(db, int(res['target_id']))
+        oligarch_name = "Анон" if target_is_iso else generate_anon_name(res['target_id'])
+        target_anon_label = "Анон" if target_is_iso else f"Анон [{get_anon_id(res['target_id'])}]"
         crew_cnt = len(res.get("voters") or raid.get("voters") or []) or int(raid.get("required_crew", RAID_DEFAULT_CREW))
         try:
             from common.board_lore import record_lore_event
@@ -1730,7 +1800,7 @@ async def cb_raid_join(callback: types.CallbackQuery):
                 str(raid.get("board_id") or "b"),
                 "oligarch_raid",
                 f"раскулачили на {res['confiscated']:,.0f} ₪ ({crew_cnt} пролетариев, 70% сожжено)",
-                anon_label=f"Анон [{get_anon_id(res['target_id'])}]",
+                anon_label=target_anon_label,
                 user_id=res["target_id"] if res["target_id"] > 0 else None,
             )
         except Exception:
@@ -1792,7 +1862,7 @@ async def cb_raid_join(callback: types.CallbackQuery):
         try:
             from event_push_engine import push_raid_success
             from common.anon_identity import get_anon_id
-            target_anon = get_anon_id(res["target_id"])
+            target_anon = "Анон" if target_is_iso else get_anon_id(res["target_id"])
             spawn_task(push_raid_success(
                 bot=callback.bot,
                 board_id=raid["board_id"],

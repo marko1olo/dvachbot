@@ -350,7 +350,7 @@ async def _send_dm_panel(
 def _format_hub_text(board_id: str, active: Optional[BetMarket]) -> str:
     safe_board = html.escape(board_id)
     lines = [
-        f"<b>ТОТАЛИЗАТОР /{safe_board}/</b>",
+        f"🎲 <b>ТОТАЛИЗАТОР /{safe_board}/</b>",
     ]
     if active is not None and not active.resolved:
         phase_map = {
@@ -360,10 +360,14 @@ def _format_hub_text(board_id: str, active: Optional[BetMarket]) -> str:
         }
         lines.append(
             f"🔥 <b>Активный рынок:</b> {html.escape(active.question)}\n"
+            f"🅰️ {html.escape(active.option_a)}: {_fmt_shekels(active.pot_a)} · "
+            f"🅱️ {html.escape(active.option_b)}: {_fmt_shekels(active.pot_b)}\n"
             f"💰 Банк: <b>{_fmt_shekels(active.total_pot)}</b> · {phase_map.get(active.phase, active.phase)}"
         )
     else:
-        lines.append("Жми одну кнопку — откроем авто-рынок прямо сейчас:")
+        lines.append(
+            "Жми кнопку — рынок стартует в 1 тап, авто-расчёт прямо по БД (никого ждать не надо!):"
+        )
 
     recent_lines = list(_recent_results.get(board_id) or ())
     if recent_lines:
@@ -373,10 +377,10 @@ def _format_hub_text(board_id: str, active: Optional[BetMarket]) -> str:
 
     lines.extend([
         "",
-        "✍️ <b>Своё пари (расчёт оракулами):</b>",
-        "<code>/bet Вопрос | Вариант А | Вариант Б</code>",
+        "🌶 <b>Своё горячее пари (расчёт оракулами):</b>",
+        "<code>/bet Сгорит ли тред за час? | Да | Нет</code>",
         f"<i>Ставки: {_fmt_shekels(BET_MIN_AMOUNT)}–{_fmt_shekels(BET_MAX_PER_USER)} · "
-        f"комиссия {int(BET_BURN_RATE * 100)}% в Фонд Абу.</i>",
+        f"комиссия {int(BET_BURN_RATE * 100)}% в Фонд Абу · ставки в одну сторону = 100% возврат.</i>",
     ])
     return "\n".join(lines)
 
@@ -385,16 +389,20 @@ def _build_hub_keyboard(active: Optional[BetMarket]) -> InlineKeyboardMarkup:
     rows: List[List[InlineKeyboardButton]] = []
     if active is not None and not active.resolved:
         rows.append([
-            InlineKeyboardButton(text="🔄 Открыть рынок", callback_data=f"bet:refresh:{active.market_id}"),
+            InlineKeyboardButton(text="🔥 Открыть рынок и поставить", callback_data=f"bet:refresh:{active.market_id}"),
         ])
     else:
         rows.append([
-            InlineKeyboardButton(text="🎲 Чёт/Нечёт секунды (+15)", callback_data="bet:preset:even_odd"),
+            InlineKeyboardButton(text="🎲 Чёт/Нечёт сек. (+15)", callback_data="bet:preset:even_odd"),
         ])
         rows.append([
-            InlineKeyboardButton(text="🎰 Дубль (7)", callback_data="bet:preset:double"),
-            InlineKeyboardButton(text="🤖 Влёт ИИ", callback_data="bet:preset:ai_roast"),
+            InlineKeyboardButton(text="🎰 Дубль в 7 постах", callback_data="bet:preset:double"),
+            InlineKeyboardButton(text="🤖 Влёт ИИ за 10м", callback_data="bet:preset:ai_roast"),
         ])
+    rows.append([
+        InlineKeyboardButton(text="⚖️ Суд (/court)", callback_data="court:info"),
+        InlineKeyboardButton(text="🎤 Баттл (/battle)", callback_data="battle:hub"),
+    ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -405,21 +413,32 @@ def _trunc_btn_label(label: str, limit: int) -> str:
     return s[: max(1, limit - 1)].rstrip() + "…"
 
 
+def _format_implied_odds(total_pot: int, side_pot: int) -> str:
+    if side_pot <= 0 or total_pot <= side_pot:
+        return "—"
+    dist = int(total_pot * (1.0 - BET_BURN_RATE))
+    if dist <= 0:
+        return "—"
+    return f"x{dist / side_pot:.2f}"
+
+
 def _build_market_keyboard(market: BetMarket) -> Optional[InlineKeyboardMarkup]:
     mid = market.market_id
     if market.resolved:
         return None
     if market.phase == "betting":
-        short_a = _trunc_btn_label(market.option_a, 6)
-        short_b = _trunc_btn_label(market.option_b, 6)
+        short_a = _trunc_btn_label(market.option_a, 8)
+        short_b = _trunc_btn_label(market.option_b, 8)
         return InlineKeyboardMarkup(inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text=f"🅰️ {short_a}: {amt}₪",
-                    callback_data=f"bet:pick:{mid}:a:{amt}",
-                )
-                for amt in BET_QUICK_AMOUNTS[:2]
-            ] + [
+                    text=f"🅰️ {short_a} {BET_QUICK_AMOUNTS[0]}₪",
+                    callback_data=f"bet:pick:{mid}:a:{BET_QUICK_AMOUNTS[0]}",
+                ),
+                InlineKeyboardButton(
+                    text=f"🅰️ {BET_QUICK_AMOUNTS[1]}₪",
+                    callback_data=f"bet:pick:{mid}:a:{BET_QUICK_AMOUNTS[1]}",
+                ),
                 InlineKeyboardButton(
                     text=f"🅰️ {BET_QUICK_AMOUNTS[2]}₪",
                     callback_data=f"bet:pick:{mid}:a:{BET_QUICK_AMOUNTS[2]}",
@@ -427,11 +446,13 @@ def _build_market_keyboard(market: BetMarket) -> Optional[InlineKeyboardMarkup]:
             ],
             [
                 InlineKeyboardButton(
-                    text=f"🅱️ {short_b}: {amt}₪",
-                    callback_data=f"bet:pick:{mid}:b:{amt}",
-                )
-                for amt in BET_QUICK_AMOUNTS[:2]
-            ] + [
+                    text=f"🅱️ {short_b} {BET_QUICK_AMOUNTS[0]}₪",
+                    callback_data=f"bet:pick:{mid}:b:{BET_QUICK_AMOUNTS[0]}",
+                ),
+                InlineKeyboardButton(
+                    text=f"🅱️ {BET_QUICK_AMOUNTS[1]}₪",
+                    callback_data=f"bet:pick:{mid}:b:{BET_QUICK_AMOUNTS[1]}",
+                ),
                 InlineKeyboardButton(
                     text=f"🅱️ {BET_QUICK_AMOUNTS[2]}₪",
                     callback_data=f"bet:pick:{mid}:b:{BET_QUICK_AMOUNTS[2]}",
@@ -482,22 +503,29 @@ def _format_market_card(market: BetMarket) -> str:
             status_line += f" (или до поста <code>#{close_post}</code>)"
         elif market.market_type == "double":
             status_line += f" (или {BET_DOUBLE_CLOSE_POSTS} поста)"
+        if market.pot_a == 0 or market.pot_b == 0:
+            status_line += "\n<i>💡 Нужны ставки на обе стороны — иначе 100% возврат!</i>"
     elif market.phase == "voting":
         status_line = (
             f"🗳️ <b>Голосование оракулов:</b> {_fmt_mmss(market.expires_at - now)} · "
-            f"кворум {BET_ORACLE_MIN_VOTES}+ (🅰️ {market.votes_a} | 🅱️ {market.votes_b})"
+            f"кворум {BET_ORACLE_MIN_VOTES}+ (🅰️ {market.votes_a} | 🅱️ {market.votes_b})\n"
+            f"<i>Судят зрители без ставок (≥{BET_ORACLE_MIN_POSTS} поста).</i>"
         )
     elif market.phase == "locked":
         status_line = f"🔒 <b>Ставки закрыты!</b> Ждём исход (таймаут {_fmt_mmss(market.expires_at - now)})"
     else:
         status_line = "🏁 <b>Рынок завершён</b>"
 
+    odds_a = _format_implied_odds(market.total_pot, market.pot_a)
+    odds_b = _format_implied_odds(market.total_pot, market.pot_b)
+    odds_a_txt = f" · <code>{odds_a}</code>" if odds_a != "—" else ""
+    odds_b_txt = f" · <code>{odds_b}</code>" if odds_b != "—" else ""
     creator_disp = html.escape(market.creator_label or "Анон")
     return (
         f"{title} · <b>/{safe_board}/</b>\n"
         f"<b>{safe_q}</b>\n\n"
-        f"🅰️ <b>{safe_a}:</b> {_fmt_shekels(market.pot_a)} ({market.bettors_a} анон.)\n"
-        f"🅱️ <b>{safe_b}:</b> {_fmt_shekels(market.pot_b)} ({market.bettors_b} анон.)\n"
+        f"🅰️ <b>{safe_a}:</b> {_fmt_shekels(market.pot_a)} ({market.bettors_a} анон.){odds_a_txt}\n"
+        f"🅱️ <b>{safe_b}:</b> {_fmt_shekels(market.pot_b)} ({market.bettors_b} анон.){odds_b_txt}\n"
         f"Банк: <b>{_fmt_shekels(market.total_pot)}</b>\n\n"
         f"{status_line}\n"
         f"<i>Создал: {creator_disp} · макс. {_fmt_shekels(BET_MAX_PER_USER)} на одну сторону · "
@@ -1489,6 +1517,8 @@ async def maybe_autoseed_peak_bet_market(
 ) -> Optional[BetMarket]:
     """Seeds one rotating auto-settled market on /b/ when traffic is hot and lobby is empty."""
     global _autoseed_rotation_idx
+    if str(board_id or "").lower().strip() in ("news", "updates", "announcements", "новости"):
+        return None
     db = await get_pool()
     if slot_key:
         if await _get_autoseed_last_slot(db) == slot_key:
@@ -1646,14 +1676,22 @@ async def cmd_bet(message: types.Message, board_id: Optional[str] = None, stream
     else:
         await message.reply(
             "⚠️ Неверный формат.\n"
-            "Используй <code>/bet</code> для меню авто-пари или "
-            "<code>/bet Вопрос | Вариант А | Вариант Б</code>.",
+            "Жми <code>/bet</code> для авто-рынков в 1 тап или кинь своё пари:\n"
+            "<code>/bet Сгорит ли тред за час? | Да | Нет</code>",
             parse_mode="HTML",
         )
         return
 
     if err or market is None:
-        await message.reply(err or "⚠️ Не удалось создать рынок.", parse_mode="HTML")
+        active = await _get_active_market_for_board(b_id)
+        err_kb = (
+            InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="🔥 Открыть активный рынок", callback_data=f"bet:refresh:{active.market_id}")
+            ]])
+            if active is not None and not active.resolved
+            else None
+        )
+        await message.reply(err or "⚠️ Не удалось создать рынок.", reply_markup=err_kb, parse_mode="HTML")
         return
 
     sent = await message.answer(
@@ -1666,6 +1704,47 @@ async def cmd_bet(message: types.Message, board_id: Optional[str] = None, stream
             market.cards.append((sent.chat.id, sent.message_id))
 
     _start_market_background_tasks(message.bot, market)
+
+
+def _has_real_photo_msg(message: Any) -> bool:
+    raw = getattr(message, "photo", None)
+    return isinstance(raw, (list, tuple)) and len(raw) > 0
+
+
+async def _edit_or_send_text_message(
+    message: Any,
+    text: str,
+    reply_markup: Optional[InlineKeyboardMarkup],
+) -> Optional[Any]:
+    """Edits text message in place; falls back to answer() on photo banners or TelegramBadRequest."""
+    if not message:
+        return None
+    if _has_real_photo_msg(message) and hasattr(message, "answer"):
+        try:
+            return await message.answer(text, reply_markup=reply_markup, parse_mode="HTML")
+        except (TelegramBadRequest, TelegramForbiddenError) as exc:
+            logger.debug("bet: photo fallback answer failed: %s", exc)
+            return None
+    if hasattr(message, "edit_text"):
+        try:
+            edited = await message.edit_text(text, reply_markup=reply_markup, parse_mode="HTML")
+            return edited if getattr(edited, "message_id", None) else message
+        except TelegramBadRequest as exc:
+            if "message is not modified" in str(exc).lower():
+                return message
+            if hasattr(message, "answer"):
+                try:
+                    return await message.answer(text, reply_markup=reply_markup, parse_mode="HTML")
+                except (TelegramBadRequest, TelegramForbiddenError) as send_exc:
+                    logger.debug("bet: answer fallback failed: %s", send_exc)
+        except TelegramForbiddenError as exc:
+            logger.debug("bet: edit forbidden: %s", exc)
+    elif hasattr(message, "answer"):
+        try:
+            return await message.answer(text, reply_markup=reply_markup, parse_mode="HTML")
+        except (TelegramBadRequest, TelegramForbiddenError) as exc:
+            logger.debug("bet: direct answer failed: %s", exc)
+    return None
 
 
 @bet_router.callback_query(F.data == "bet:hub")
@@ -1694,10 +1773,7 @@ async def cb_bet_hub(callback: types.CallbackQuery, board_id: Optional[str] = No
         return
     await safe_callback_answer(callback)
     if callback.message:
-        try:
-            await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
-        except (TelegramBadRequest, TelegramForbiddenError):
-            await callback.message.answer(text, reply_markup=kb, parse_mode="HTML")
+        await _edit_or_send_text_message(callback.message, text, kb)
 
 
 @bet_router.callback_query(F.data.startswith("bet:preset:"))
@@ -1748,14 +1824,7 @@ async def cb_bet_preset(callback: types.CallbackQuery, board_id: Optional[str] =
             return
     else:
         await safe_callback_answer(callback, "🎲 Рынок открыт!")
-        sent = None
-        if callback.message:
-            try:
-                sent = await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
-                if not getattr(sent, "message_id", None):
-                    sent = callback.message
-            except (TelegramBadRequest, TelegramForbiddenError):
-                sent = await callback.message.answer(text, reply_markup=kb, parse_mode="HTML")
+        sent = await _edit_or_send_text_message(callback.message, text, kb) if callback.message else None
     if sent and getattr(sent, "chat", None) and getattr(sent, "message_id", None):
         async with market.lock:
             market.cards.append((sent.chat.id, sent.message_id))
@@ -1871,7 +1940,10 @@ async def cb_bet_pick(callback: types.CallbackQuery, board_id: Optional[str] = N
                                 market.bet_amounts[uid] = curr_stake
                             raise
                 if not deduct_ok:
-                    toast_text = f"❌ Недостаточно шекелей! Нужно {amount} ₪ (баланс: {int(new_bal)} ₪)."
+                    toast_text = (
+                        f"❌ Недостаточно шекелей! Нужно {amount} ₪ (баланс: {int(new_bal)} ₪). "
+                        f"Попробуй ставку меньше или сгоняй на /work!"
+                    )
                     toast_alert = True
                 else:
                     toast_text = (
@@ -1947,7 +2019,8 @@ async def cb_bet_vote(callback: types.CallbackQuery, board_id: Optional[str] = N
             toast_text = "⏳ Голосование уже закрыто."
             toast_alert = True
         elif market.phase != "voting" and now < market.bet_close_at:
-            toast_text = "⏳ Голосование оракулов ещё не началось."
+            rem_s = _fmt_mmss(market.bet_close_at - now)
+            toast_text = f"⏳ Голосование оракулов откроется после приёма ставок (через {rem_s})."
             toast_alert = True
         elif uid == market.creator_id:
             toast_text = "⛔ Создатель пари не может быть оракулом!"
@@ -1989,7 +2062,17 @@ async def cb_bet_refresh(callback: types.CallbackQuery, board_id: Optional[str] 
     async with _state_lock:
         market = _active_markets.get(market_id)
     if market is None or market.resolved:
-        await safe_callback_answer(callback, "⏳ Этот рынок уже завершён.", show_alert=True)
+        b_id_fallback = board_id or "b"
+        active_now = await _get_active_market_for_board(b_id_fallback)
+        if not _is_non_private_chat(callback.message) and callback.message:
+            await safe_callback_answer(callback, "⏳ Тот рынок уже закрыт — открыл свежее меню!", show_alert=False)
+            await _edit_or_send_text_message(
+                callback.message,
+                _format_hub_text(b_id_fallback, active_now),
+                _build_hub_keyboard(active_now),
+            )
+            return
+        await safe_callback_answer(callback, "⏳ Этот рынок уже завершён. Жми /bet, чтобы открыть новый!", show_alert=True)
         return
 
     b_id = market.board_id or board_id or "b"
@@ -2018,10 +2101,7 @@ async def cb_bet_refresh(callback: types.CallbackQuery, board_id: Optional[str] 
 
     await safe_callback_answer(callback, "🔄 Обновлено.")
     if callback.message:
-        try:
-            await callback.message.edit_text(card_text, reply_markup=kb, parse_mode="HTML")
-        except (TelegramBadRequest, TelegramForbiddenError) as exc:
-            logger.debug("bet: refresh edit skipped: %s", exc)
+        await _edit_or_send_text_message(callback.message, card_text, kb)
 
 
 async def _sync_cards_after_action(

@@ -430,6 +430,8 @@ async def cb_work_action(callback: types.CallbackQuery, board_id: str | None = N
     async with db_transaction(db):
         from common.bot_helpers import _get_user_active_items
         active_items = await _get_user_active_items(db, user_id, board_id)
+        if action in ("bottles", "dumpster", "flyers"):
+            active_items = await _load_merged_daily_quests_active_items(db, user_id, board_id, active_items)
         shared_cooldowns = get_user_work_cooldowns(user_id)
 
         # Gear buffs calculation (unified with common.work_engine SSOT, ignores broken/expired items)
@@ -511,7 +513,7 @@ async def cb_work_action(callback: types.CallbackQuery, board_id: str | None = N
             else:
                 active_items["last_flyers"] = now
                 set_user_work_cooldown(user_id, "last_flyers", now)
-                record_quest_progress(active_items, "side_hustle", now=now)
+                record_quest_progress(active_items, "risk_action", now=now)
                 should_persist = True
 
                 # 20% risk of cop ambush
@@ -654,21 +656,28 @@ async def cb_work_action(callback: types.CallbackQuery, board_id: str | None = N
                 pass
 
     # In-place refresh of the career work card
-    try:
-        from main import _build_work_card
-        text, kb = await _build_work_card(user_id, board_id)
-        if callback.message.photo:
-            await callback.message.edit_caption(caption=text, reply_markup=kb, parse_mode="HTML")
-        else:
-            await callback.message.edit_text(text=text, reply_markup=kb, parse_mode="HTML")
-    except Exception as _card_err:
-        if "message is not modified" not in str(_card_err).lower():
-            logger.warning(f"[cb_work_action] Work card refresh failed ({board_id}): {_card_err}")
+    if callback.message:
+        try:
+            from main import _build_work_card
+            text, kb = await _build_work_card(user_id, board_id)
+            if getattr(callback.message, "photo", None) or getattr(callback.message, "caption", None) is not None:
+                await callback.message.edit_caption(caption=text, reply_markup=kb, parse_mode="HTML")
+            else:
+                await callback.message.edit_text(text=text, reply_markup=kb, parse_mode="HTML")
+        except Exception as _card_err:
+            if "message is not modified" not in str(_card_err).lower():
+                logger.warning(f"[cb_work_action] Work card refresh failed ({board_id}): {_card_err}")
 
 
 
 @economy_router.callback_query(F.data == "work_quests")
-async def cb_work_quests(callback: types.CallbackQuery, board_id: str | None = None):
+async def cb_work_quests(callback: types.CallbackQuery, board_id: str | None = None, original_user_id: int | None = None):
+    from common.bot_helpers import check_menu_owner, safe_callback_answer
+
+    if not check_menu_owner(callback, original_user_id=original_user_id):
+        await safe_callback_answer(callback, "⛔ Это чужое меню! Открой своё через команду", show_alert=True)
+        return
+
     board_id = board_id or "b"
     user_id = callback.from_user.id
     db = await get_pool()
@@ -676,23 +685,21 @@ async def cb_work_quests(callback: types.CallbackQuery, board_id: str | None = N
         from common.bot_helpers import _get_user_active_items
         active_items = await _get_user_active_items(db, user_id, board_id)
         active_items = await _load_merged_daily_quests_active_items(db, user_id, board_id, active_items)
-        from common.daily_quests_engine import render_quests_text
-        text, can_claim = render_quests_text(active_items)
+        from common.daily_quests_engine import render_quests_text, build_quests_keyboard
+        text, _can_claim = render_quests_text(active_items)
 
-    kb_rows = []
-    if can_claim:
-        kb_rows.append([InlineKeyboardButton(text="🎁 Забрать премию от Абу (+7,500 ₪)", callback_data="work_claim_quests")])
-    kb_rows.append([InlineKeyboardButton(text="🔙 Назад к бирже", callback_data="work_refresh")])
-    kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
+    kb = build_quests_keyboard(active_items)
 
-    try:
-        if callback.message.photo:
-            await callback.message.edit_caption(caption=text, reply_markup=kb, parse_mode="HTML")
-        else:
-            await callback.message.edit_text(text=text, reply_markup=kb, parse_mode="HTML")
-    except Exception:
-        pass
-    await callback.answer()
+    if callback.message:
+        try:
+            if getattr(callback.message, "photo", None) or getattr(callback.message, "caption", None) is not None:
+                await callback.message.edit_caption(caption=text, reply_markup=kb, parse_mode="HTML")
+            else:
+                await callback.message.edit_text(text=text, reply_markup=kb, parse_mode="HTML")
+        except Exception as _q_err:
+            if "message is not modified" not in str(_q_err).lower():
+                logger.debug(f"[cb_work_quests] edit skipped ({board_id}): {_q_err}")
+    await safe_callback_answer(callback)
 
 
 @economy_router.callback_query(F.data == "work_claim_quests")
@@ -761,24 +768,23 @@ async def cb_work_claim_quests(callback: types.CallbackQuery, board_id: str | No
 
     try:
         clean_toast = re.sub(r'<[^>]+>', '', ans_text)
-        await callback.answer(clean_toast[:190], show_alert=True)
+        await safe_callback_answer(callback, clean_toast[:190], show_alert=True)
     except Exception:
         pass
 
     # In-place refresh of quests view
-    text, can_claim = render_quests_text(active_items)
-    kb_rows = []
-    if can_claim:
-        kb_rows.append([InlineKeyboardButton(text="🎁 Забрать премию от Абу (+7,500 ₪)", callback_data="work_claim_quests")])
-    kb_rows.append([InlineKeyboardButton(text="🔙 Назад к бирже", callback_data="work_refresh")])
-    kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
-    try:
-        if callback.message.photo:
-            await callback.message.edit_caption(caption=text, reply_markup=kb, parse_mode="HTML")
-        else:
-            await callback.message.edit_text(text=text, reply_markup=kb, parse_mode="HTML")
-    except Exception:
-        pass
+    from common.daily_quests_engine import build_quests_keyboard
+    text, _can_claim = render_quests_text(active_items)
+    kb = build_quests_keyboard(active_items)
+    if callback.message:
+        try:
+            if getattr(callback.message, "photo", None) or getattr(callback.message, "caption", None) is not None:
+                await callback.message.edit_caption(caption=text, reply_markup=kb, parse_mode="HTML")
+            else:
+                await callback.message.edit_text(text=text, reply_markup=kb, parse_mode="HTML")
+        except Exception as _cq_err:
+            if "message is not modified" not in str(_cq_err).lower():
+                logger.debug(f"[cb_work_claim_quests] edit skipped ({board_id}): {_cq_err}")
 
 # ====================
 # INTERACTIVE COMMANDS

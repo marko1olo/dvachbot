@@ -56,8 +56,114 @@ async def _safe_edit_status(status_msg: types.Message, text: str) -> None:
     except Exception:
         pass
 
+
+async def _build_live_activity_section(board_id: str | None = None) -> str:
+    """
+    Aggregates live economy & arena activity counts WITHOUT exposing any user_id or isolated tag.
+    Degrades cleanly to empty string if any backing table/module is unavailable.
+    """
+    import math
+    auc_count = 0
+    auc_min_next = 0
+    market_count = 0
+    bet_count = 0
+    court_count = 0
+    battle_count = 0
+
+    try:
+        from common.db_pool import get_pool
+        db = await get_pool()
+        if db is not None:
+            now_ts = time.time()
+            try:
+                if board_id:
+                    sql_auc = (
+                        "SELECT start_price, current_bid, min_bid_step, current_winner_id "
+                        "FROM Auctions WHERE status = 'active' AND ends_at > ? AND board_id = ?"
+                    )
+                    params_auc: tuple = (now_ts, board_id)
+                else:
+                    sql_auc = (
+                        "SELECT start_price, current_bid, min_bid_step, current_winner_id "
+                        "FROM Auctions WHERE status = 'active' AND ends_at > ?"
+                    )
+                    params_auc = (now_ts,)
+                async with db.execute(sql_auc, params_auc) as cur:
+                    rows = await cur.fetchall()
+                auc_count = len(rows)
+                next_bids = []
+                for start_p, cur_b, min_s, winner_id in rows:
+                    sp = float(start_p or cur_b or 0.0)
+                    cb = float(cur_b or sp)
+                    ms = float(min_s or 1000.0)
+                    next_bids.append(int(math.ceil((cb + ms) if winner_id else sp)))
+                if next_bids:
+                    auc_min_next = min(next_bids)
+            except Exception as e_auc:
+                logger.debug("Live activity Auctions query skipped: %s", e_auc)
+
+            try:
+                async with db.execute("SELECT COUNT(*) FROM MarketListings WHERE status = 'active'") as cur:
+                    m_row = await cur.fetchone()
+                    market_count = int(m_row[0] or 0) if m_row else 0
+            except Exception as e_mkt:
+                logger.debug("Live activity MarketListings query skipped: %s", e_mkt)
+    except Exception as e_db:
+        logger.debug("Live activity DB pool unavailable: %s", e_db)
+
+    now_ts = time.time()
+    try:
+        import bet_engine
+        markets = list(getattr(bet_engine, "_active_markets", {}).values())
+        bet_count = sum(
+            1
+            for m in markets
+            if not getattr(m, "resolved", False)
+            and (not board_id or getattr(m, "board_id", None) == board_id)
+        )
+    except Exception as e_bet:
+        logger.debug("Live activity bet_engine skipped: %s", e_bet)
+
+    try:
+        import court_engine
+        trials = list(getattr(court_engine, "_active_trials", {}).values())
+        court_count = sum(
+            1
+            for t in trials
+            if not getattr(t, "resolved", False)
+            and now_ts < float(getattr(t, "expires_at", 0.0) or 0.0)
+            and (not board_id or getattr(t, "board_id", None) == board_id)
+        )
+    except Exception as e_crt:
+        logger.debug("Live activity court_engine skipped: %s", e_crt)
+
+    try:
+        import battle_engine
+        battles = list(getattr(battle_engine, "_active_battles", {}).values())
+        battle_count = sum(
+            1
+            for b in battles
+            if getattr(b, "status", "") != "resolved"
+            and not getattr(b, "resolved", False)
+            and (not board_id or getattr(b, "board_id", None) == board_id)
+        )
+    except Exception as e_btl:
+        logger.debug("Live activity battle_engine skipped: %s", e_btl)
+
+    auc_txt = (
+        f"<b>{auc_count} лот.</b> (от <code>{auc_min_next:,} ₪</code>)"
+        if auc_count > 0 and auc_min_next > 0
+        else (f"<b>{auc_count} лот.</b>" if auc_count > 0 else "<b>нет</b>")
+    )
+    return (
+        "\n\n🔥 <b>ЖИВОЙ ОБОРОТ СЕЙЧАС:</b>\n"
+        f"🏛 Аукцион: {auc_txt} • 🛒 Барахолка: <b>{market_count}</b>\n"
+        f"📈 Ставки: <b>{bet_count}</b> • ⚖️ Суд: <b>{court_count}</b> • 🎤 Баттл: <b>{battle_count}</b>"
+    )
+
+
 def build_stats_hub_keyboard() -> InlineKeyboardMarkup:
-    """Builds the main dashboard keyboard with WebApp button and 4 category posters."""
+    """Builds the main dashboard keyboard with WebApp button, 4 category posters, and live game hubs."""
     kb = [
         [
             InlineKeyboardButton(text="💰 Экономика & Казино", callback_data="shub:economy"),
@@ -66,6 +172,22 @@ def build_stats_hub_keyboard() -> InlineKeyboardMarkup:
         [
             InlineKeyboardButton(text="🧠 Социология & Бифы", callback_data="shub:drama"),
             InlineKeyboardButton(text="🖼️ Мемы & Баянометр", callback_data="shub:memes")
+        ],
+        [
+            InlineKeyboardButton(text="🏛 Аукцион", callback_data="auc_page:1"),
+            InlineKeyboardButton(text="🛒 Барахолка", callback_data="market_main_hub"),
+        ],
+        [
+            InlineKeyboardButton(text="📈 Тотализатор", callback_data="bet:hub"),
+            InlineKeyboardButton(text="⚖️ Суд", callback_data="court:info"),
+        ],
+        [
+            InlineKeyboardButton(text="🎤 Баттл", callback_data="battle:hub"),
+            InlineKeyboardButton(text="🕶 Даркнет", callback_data="darknet_hub"),
+        ],
+        [
+            InlineKeyboardButton(text="💼 Биржа (/work)", callback_data="work_main_hub"),
+            InlineKeyboardButton(text="🏦 Банк Абу", callback_data="bank_main_hub"),
         ],
         [
             InlineKeyboardButton(text="🎴 Мой 2ch Wrapped", callback_data="shub:wrapped"),
@@ -107,6 +229,10 @@ def build_poster_nav_keyboard(current_category: str) -> InlineKeyboardMarkup:
             kb.append(buttons_row1[2:])
 
     kb.append([
+        InlineKeyboardButton(text="🏛 Аукцион", callback_data="auc_page:1"),
+        InlineKeyboardButton(text="🛒 Барахолка", callback_data="market_main_hub"),
+    ])
+    kb.append([
         InlineKeyboardButton(text="🎴 Мой Wrapped", callback_data="shub:wrapped"),
         InlineKeyboardButton(text="🏠 Главный Пульс", callback_data="shub:home")
     ])
@@ -116,14 +242,17 @@ def build_poster_nav_keyboard(current_category: str) -> InlineKeyboardMarkup:
 
 # --- 1. Hub / Pulse / Radar Commands ---
 @router.message(Command(
-    "stats_hub", "statshub", "stats2", "deck", "shub", "pulse", "radar", "analytics",
+    "stats_hub", "statshub", "stats2", "deck", "shub", "hub", "pulse", "radar", "analytics",
     "пульс", "стата2", "борда", "дашборд",
     ignore_case=True, ignore_mention=True
 ))
 async def cmd_stats_hub(message: types.Message, board_id: str | None = None, **kwargs):
-    """Entrypoint for standalone stats hub with instant snapshot."""
+    """Entrypoint for standalone stats hub with instant snapshot and live economy activity."""
     try:
         text, _ = await asyncio.to_thread(stats_v2.generate_instant_snapshot_text, board_id=board_id)
+        live_sec = await _build_live_activity_section(board_id=board_id)
+        if live_sec:
+            text = f"{text}{live_sec}"
         await message.reply(
             text=text,
             parse_mode="HTML",
@@ -282,6 +411,9 @@ async def on_stats_v2_callback(callback: types.CallbackQuery, board_id: str | No
         try:
             if action in ("refresh", "home", "menu"):
                 text, _ = await asyncio.to_thread(stats_v2.generate_instant_snapshot_text, board_id=board_id)
+                live_sec = await _build_live_activity_section(board_id=board_id)
+                if live_sec:
+                    text = f"{text}{live_sec}"
                 await callback.bot.send_message(
                     chat_id=target_uid,
                     text=text,
@@ -315,9 +447,13 @@ async def on_stats_v2_callback(callback: types.CallbackQuery, board_id: str | No
         await safe_callback_answer(callback, "📊 Открываю дашборд..." if action == "menu" else "🔄 Обновляю пульс...")
         try:
             text, _ = await asyncio.to_thread(stats_v2.generate_instant_snapshot_text, board_id=board_id)
+            live_sec = await _build_live_activity_section(board_id=board_id)
+            if live_sec:
+                text = f"{text}{live_sec}"
             if msg:
-                if action == "menu" or msg.photo:
-                    if action != "menu" and msg.photo:
+                is_media = bool(getattr(msg, "photo", None) or getattr(msg, "caption", None) is not None)
+                if action == "menu" or is_media:
+                    if action != "menu" and is_media:
                         try:
                             await msg.delete()
                         except Exception:
@@ -336,10 +472,14 @@ async def on_stats_v2_callback(callback: types.CallbackQuery, board_id: str | No
                         disable_web_page_preview=True
                     )
         except Exception as e:
-            logger.debug("Edit message skipped: %s", e)
+            if "message is not modified" not in str(e).lower():
+                logger.debug("Edit message skipped: %s", e)
         return
 
     if action == "wrapped":
+        if not callback.from_user:
+            await safe_callback_answer(callback, "⚠️ Не удалось определить пользователя.", show_alert=True)
+            return
         if not check_menu_owner(callback):
             await safe_callback_answer(callback, "⚠️ Это не твоё меню статистики.", show_alert=True)
             return
@@ -381,6 +521,9 @@ async def on_stats_v2_callback(callback: types.CallbackQuery, board_id: str | No
     }
 
     if action in generator_map:
+        if not callback.from_user:
+            await safe_callback_answer(callback, "⚠️ Не удалось определить пользователя.", show_alert=True)
+            return
         if not check_menu_owner(callback):
             await safe_callback_answer(callback, "⚠️ Это не твоё меню статистики.", show_alert=True)
             return

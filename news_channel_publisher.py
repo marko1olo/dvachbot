@@ -25,6 +25,7 @@ from aiogram.exceptions import (
 
 from common.config import *
 from common.board_config import BOARD_CONFIG
+from common.html_utils import balance_html_tags
 from common.text_utils import clean_html_tags, sanitize_html
 from common.database import (
     update_post_content, add_channel_copy
@@ -35,6 +36,100 @@ import shared_state
 logger = logging.getLogger("news_publisher")
 
 _IN_FLIGHT_BEST_POSTS: set[int] = set()
+
+_CASINO_QUOTES: tuple[str, ...] = (
+    "ОБЭП и налоговая Абу уже взяли счастливчика на карандаш.",
+    "Касса трещит, а отдел взысканий уже прогревает паяльник.",
+    "Не забудь занести десятину в фонд яхты, пока не пришли приставы.",
+    "Такой занос на /b/ видят реже, чем трезвого модератора в субботу.",
+)
+_RAID_QUOTES: tuple[str, ...] = (
+    "Средства направлены на полировку вертолётной площадки на яхте Падишаха.",
+    "Изъятое ушло в офшорный фонд — оффлайн-апелляция не предусмотрена.",
+    "Налог удержан без сантиментов: копить под матрасом на Тгаче опасно.",
+    "Падишах лично подписал ордер и передал привет любителям чахнуть над шекелями.",
+)
+_WHALE_QUOTES: tuple[str, ...] = (
+    "Падишах благодарит за щедрый взнос в корму офшорного флота.",
+    "Семьдесят процентов сгорело красиво — ровно по курсу яхтенного фонда.",
+    "Трофей ушёл в коллекцию, а дым от шекелей виден аж с /b/.",
+)
+
+
+def _utf16_len(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _truncate_html_to_utf16(text: str, max_units: int) -> str:
+    if max_units <= 0:
+        return ""
+    if _utf16_len(text) <= max_units:
+        return text
+    target = max(0, max_units - 3)
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if _utf16_len(text[:mid]) <= target:
+            lo = mid
+        else:
+            hi = mid - 1
+    chunk = text[:lo].rstrip()
+    # Не режем HTML-тег или HTML-сущность посередине
+    last_lt = chunk.rfind("<")
+    last_gt = chunk.rfind(">")
+    if last_lt > last_gt:
+        chunk = chunk[:last_lt].rstrip()
+    last_amp = chunk.rfind("&")
+    last_semi = chunk.rfind(";")
+    if last_amp > last_semi and (len(chunk) - last_amp) <= 10:
+        chunk = chunk[:last_amp].rstrip()
+    return balance_html_tags(chunk + "...")
+
+
+def _fit_channel_caption(header_text: str, body_text: str, footer_text: str, max_units: int) -> str:
+    """Собирает сообщение так, чтобы шапка и ссылка в подвале сохранялись при обрезке длинного тела."""
+    full_text = f"{header_text}\n\n{body_text}".strip()
+    if footer_text:
+        full_text = f"{full_text}\n\n{footer_text}".strip()
+    if _utf16_len(full_text) <= max_units:
+        return full_text
+    if body_text:
+        overhead = f"{header_text}\n\n\n\n{footer_text}".strip() if footer_text else header_text
+        budget = max_units - _utf16_len(overhead) - 4
+        if budget >= 24:
+            trimmed_body = _truncate_html_to_utf16(body_text, budget)
+            rebuilt = f"{header_text}\n\n{trimmed_body}".strip()
+            if footer_text:
+                rebuilt = f"{rebuilt}\n\n{footer_text}".strip()
+            if _utf16_len(rebuilt) <= max_units:
+                return rebuilt
+    return _truncate_html_to_utf16(full_text, max_units)
+
+
+async def _get_bot_username(bot: Bot) -> str:
+    try:
+        bot_info = await bot.get_me()
+        uname = getattr(bot_info, "username", None) if bot_info else None
+        if uname and isinstance(uname, str):
+            return html.escape(uname.lstrip("@").strip() or "tgach_bot", quote=True)
+    except Exception as e:
+        logger.debug("news_channel_publisher get_me fallback: %s", e)
+    return "tgach_bot"
+
+
+async def _format_public_anon_tag(user_id: int) -> str:
+    """Возвращает <code>[tag]</code> для открытых анонов и строго 'Анон' для изолированных или при сбое проверки."""
+    if not user_id or user_id <= 0:
+        return "Анон"
+    try:
+        from common.database import get_isolated_user_ids
+        iso_ids = await get_isolated_user_ids([user_id]) or set()
+        if user_id in iso_ids:
+            return "Анон"
+    except Exception as e:
+        logger.warning("news_channel_publisher get_isolated_user_ids fail-closed for uid=%s: %s", user_id, e)
+        return "Анон"
+    return f"<code>[{html.escape(str(get_anon_id(user_id)))}]</code>"
 
 
 def _build_media_group(resolved_items: list[tuple[str, object]], caption: str):
@@ -54,7 +149,7 @@ def get_target_channels() -> tuple[int, int]:
     """
     Возвращает единый канал (news_channel_id, news_channel_id).
     Канал «Тгач Новости» полностью интегрирует в себя «Лучшее» — весь топовый контент
-    (посты 5+ реакций, геты, джекпоты, апгрейды яхты Абу) публикуется в один официальный новостной канал.
+    (посты 4+ на /b/, 3+ на малых бордах, геты, джекпоты, апгрейды яхты Абу) публикуется в один официальный новостной канал.
     """
     primary_ch = int(os.getenv(
         "NEWS_CHANNEL_ID",
@@ -90,18 +185,14 @@ async def send_channel_content(
     if not channel_id or channel_id == 0:
         return None
 
-    full_text = f"{header_text}\n\n{body_text}".strip()
-    if footer_text:
-        full_text = f"{full_text}\n\n{footer_text}".strip()
-
-    # Ограничение по длине Telegram
+    # Ограничение по длине Telegram (с сохранением целых HTML-тегов и ссылки в подвале)
     content_type = content.get("type", "text")
     ct_str = str(content_type).split('.')[-1].lower()
 
     if ct_str in ('photo', 'video', 'animation', 'document', 'audio', 'voice', 'sticker', 'video_note', 'media_group'):
-        caption = full_text[:1020] + "..." if len(full_text) > 1024 else full_text
+        caption = _fit_channel_caption(header_text, body_text, footer_text, 1020)
     else:
-        caption = full_text[:4090] + "..." if len(full_text) > 4096 else full_text
+        caption = _fit_channel_caption(header_text, body_text, footer_text, 4090)
 
     resolved_group_items: list[tuple[str, object]] = []
     file_id = None
@@ -245,7 +336,7 @@ async def publish_to_best_channel(
     likes_count: int
 ) -> bool:
     """
-    Публикует пост в канал «Лучшее» при наборе 5+ реакций.
+    Публикует пост в канал «Лучшее» при наборе порога реакций (4+ на /b/, 3+ на малых бордах).
     Гарантирует атомарную защиту от повторных пересылок.
     """
     _, best_channel_id = get_target_channels()
@@ -268,8 +359,7 @@ async def publish_to_best_channel(
     try:
         # 2. Форматируем красивую карточку поста
         board_name = html.escape(str(BOARD_CONFIG.get(board_id, {}).get('name', f"/{board_id}/")))
-        bot_info = await bot.get_me()
-        bot_uname = bot_info.username or "tgach_bot"
+        bot_uname = await _get_bot_username(bot)
 
         header_text = (
             f"🔥 <b>ГОДНОТА С /{html.escape(str(board_id))}/ — {board_name}</b> (Пост #{post_num})\n"
@@ -279,7 +369,7 @@ async def publish_to_best_channel(
         raw_text = content.get('text') or content.get('caption') or ''
         sanitized_text = sanitize_html(raw_text) if raw_text else "<i>(Медиа-пост)</i>"
 
-        # Ссылки и подвал (без сырого TG ID; системный анон-тег указывается в шапке для неизолированных)
+        # Ссылки и подвал (без тега автора и без сырого TG ID по правилу e8a1d64a)
         footer_text = f"👉 <a href=\"https://t.me/{bot_uname}?start=post_{post_num}\">Открыть пост в боте</a>"
 
         # 3. Отправляем в канал
@@ -328,8 +418,7 @@ async def publish_post_numeral_milestone(
     emoji = random.choice(emojis)
     board_name = html.escape(str(BOARD_CONFIG.get(board_id, {}).get('name', f"/{board_id}/")))
 
-    bot_info = await bot.get_me()
-    bot_uname = bot_info.username or "tgach_bot"
+    bot_uname = await _get_bot_username(bot)
 
     header_text = (
         f"🎰 {emoji} <b>{label} ПОЙМАН! Пост #{post_num} на /{html.escape(str(board_id))}/</b> {emoji}\n"
@@ -374,11 +463,8 @@ async def publish_casino_jackpot_news(
     if win_amount < 300_000:
         return False
 
-    bot_info = await bot.get_me()
-    bot_uname = bot_info.username or "tgach_bot"
-    from common.database import get_isolated_user_ids
-    is_iso = bool(user_id > 0 and user_id in await get_isolated_user_ids([user_id]))
-    anon_tag = "Анон" if is_iso else f"<code>[{get_anon_id(user_id)}]</code>"
+    bot_uname = await _get_bot_username(bot)
+    anon_tag = await _format_public_anon_tag(user_id)
 
     header_text = "🎰🔥 <b>МЕГА-ЗАНОС В КАЗИНО ТГАЧА!</b> 🔥🎰"
 
@@ -401,7 +487,7 @@ async def publish_casino_jackpot_news(
     if symbols:
         lines.append(f"👑 <b>Комбинация:</b> {html.escape(str(symbols))}")
 
-    lines.append("\n💬 <i>«ОБЭП и налоговая инспекция Абу уже взяли счастливчика на карандаш!»</i>")
+    lines.append(f"\n💬 <i>«{random.choice(_CASINO_QUOTES)}»</i>")
     body_text = "\n".join(lines)
 
     footer_text = f"👉 <a href=\"https://t.me/{bot_uname}?start=casino\">Испытать удачу в казино</a>"
@@ -447,8 +533,7 @@ async def publish_abu_fund_tier_upgrade(
         perks = ["Золотой унитаз", "Вертолетная площадка"]
         quote = "Слава Падишаху!"
 
-    bot_info = await bot.get_me()
-    bot_uname = bot_info.username or "tgach_bot"
+    bot_uname = await _get_bot_username(bot)
 
     pct = (current_fund / target_fund * 100) if target_fund > 0 else 0
     filled_blocks = int(pct / 10)
@@ -497,11 +582,8 @@ async def publish_oligarch_raid_news(
     if not news_channel_id or news_channel_id == 0 or tax_amount < 50000:
         return False
 
-    bot_info = await bot.get_me()
-    bot_uname = bot_info.username or "tgach_bot"
-    from common.database import get_isolated_user_ids
-    is_iso = bool(user_id > 0 and user_id in await get_isolated_user_ids([user_id]))
-    anon_tag = "Анон" if is_iso else f"<code>[{get_anon_id(user_id)}]</code>"
+    bot_uname = await _get_bot_username(bot)
+    anon_tag = await _format_public_anon_tag(user_id)
 
     header_text = "🚨⚖️ <b>СПЕЦОПЕРАЦИЯ ОБЭП: РАСКУЛАЧИВАНИЕ ОЛИГАРХА!</b> ⚖️🚨"
 
@@ -510,7 +592,7 @@ async def publish_oligarch_raid_news(
         f"💸 <b>Изъято в казну Абу:</b> <code>-{tax_amount:,} ₪</code>",
         f"💳 <b>Остаток на счетах:</b> <code>{new_balance:,} ₪</code>",
         f"📋 <b>Основание:</b> {html.escape(str(reason))}\n",
-        "💬 <i>«Средства направлены на полировку вертолетной площадки на яхте Падишаха.»</i>"
+        "💬 <i>«" + random.choice(_RAID_QUOTES) + "»</i>"
     ]
     body_text = "\n".join(lines)
     footer_text = f"👉 <a href=\"https://t.me/{bot_uname}?start=abu_fund\">Казна Абу</a>"
@@ -541,11 +623,8 @@ async def publish_whale_safe_rare_drop(
     if not news_channel_id or news_channel_id == 0:
         return False
 
-    bot_info = await bot.get_me()
-    bot_uname = bot_info.username or "tgach_bot"
-    from common.database import get_isolated_user_ids
-    is_iso = bool(user_id > 0 and user_id in await get_isolated_user_ids([user_id]))
-    anon_tag = "Анон" if is_iso else f"<code>[{get_anon_id(user_id)}]</code>"
+    bot_uname = await _get_bot_username(bot)
+    anon_tag = await _format_public_anon_tag(user_id)
 
     header_text = "🐋💎 <b>ЛЕГЕНДАРНЫЙ ДРОП ИЗ СЕЙФА ОЛИГАРХА!</b> 💎🐋"
 
@@ -557,7 +636,7 @@ async def publish_whale_safe_rare_drop(
     ]
     if desc:
         lines.append(f"📝 <i>«{html.escape(str(desc))}»</i>")
-    lines.append("\n💬 <i>«Падишах выражает благодарность за щедрый вклад в офшорный фонд!»</i>")
+    lines.append(f"\n💬 <i>«{random.choice(_WHALE_QUOTES)}»</i>")
 
     body_text = "\n".join(lines)
     footer_text = f"👉 <a href=\"https://t.me/{bot_uname}?start=whale_safe\">Испытать удачу в Сейфе Китов</a>"

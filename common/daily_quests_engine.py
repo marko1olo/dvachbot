@@ -12,7 +12,7 @@ from typing import Dict, Any, Tuple, Optional
 QUEST_POOL = [
     {"id": "work_shifts", "title": "💼 Отработать 2 смены на любой карьере", "target": 2},
     {"id": "side_hustle", "title": "🍾 Выполнить 1 любую шабашку (бутылки/помойка/стикеры)", "target": 1},
-    {"id": "risk_action", "title": "🚪 Расклеить солевые стикеры или порыться в помойке", "target": 1},
+    {"id": "risk_action", "title": "🚪 Расклеить стикеры или порыться в помойке", "target": 1},
 ]
 
 DAILY_REWARD_CASH = 7500
@@ -32,11 +32,15 @@ def get_or_create_daily_quests(user_items: dict, now: Optional[int] = None) -> D
     """
     date_str = _get_current_date_str(now)
     dq = user_items.get("daily_quests")
-    if not dq or dq.get("date") != date_str:
+    if not dq or dq.get("date") != date_str or not isinstance(dq.get("quests"), list):
         quests = [
-            {"id": "work_shifts", "title": "💼 Отработать 2 смены на любой карьере", "target": 2, "progress": 0},
-            {"id": "side_hustle", "title": "🍾 Выполнить 1 любую шабашку (бутылки/помойка/стикеры)", "target": 1, "progress": 0},
-            {"id": "risk_action", "title": "🚪 Расклеить стикеры или порыться в помойке", "target": 1, "progress": 0},
+            {
+                "id": q["id"],
+                "title": q["title"],
+                "target": q["target"],
+                "progress": 0,
+            }
+            for q in QUEST_POOL
         ]
         dq = {
             "date": date_str,
@@ -76,12 +80,25 @@ def record_quest_progress(user_items: dict, event_type: str, count: int = 1, now
     return changed
 
 
+def _safe_quest_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return default
+
+
 def are_all_quests_completed(user_items: dict, now: Optional[int] = None) -> bool:
     dq = get_or_create_daily_quests(user_items, now=now)
     quests = dq.get("quests", [])
-    if not quests:
+    if not isinstance(quests, list) or not quests:
         return False
-    return all(q.get("progress", 0) >= q.get("target", 1) for q in quests)
+    return all(
+        _safe_quest_int(q.get("progress", 0)) >= max(1, _safe_quest_int(q.get("target", 1), 1))
+        for q in quests
+        if isinstance(q, dict)
+    )
 
 
 def claim_daily_quests_reward(user_items: dict, now: Optional[int] = None) -> Tuple[bool, int, str, Optional[str]]:
@@ -126,21 +143,86 @@ def render_quests_text(user_items: dict, now: Optional[int] = None) -> Tuple[str
         "Выполняй ежедневные задачи Двачера и забирай премию от Абу:\n"
     ]
 
+    reward_cash = _safe_quest_int(dq.get("reward_cash", DAILY_REWARD_CASH), DAILY_REWARD_CASH)
+
     for idx, q in enumerate(dq.get("quests", []), 1):
-        p = q.get("progress", 0)
-        t = q.get("target", 1)
+        if not isinstance(q, dict):
+            continue
+        p = _safe_quest_int(q.get("progress", 0))
+        t = max(1, _safe_quest_int(q.get("target", 1), 1))
         status_icon = "✅" if p >= t else f"⏳ <b>[{p}/{t}]</b>"
-        lines.append(f"{idx}. {q['title']}\n   Статус: {status_icon}")
+        lines.append(f"{idx}. {q.get('title', 'Наряд')}\n   Статус: {status_icon}")
 
     lines.append(f"<code>{'—'*28}</code>")
     if claimed:
         lines.append("🎁 <b>Статус:</b> Премия за сегодня уже получена! Жди 00:00 МСК.")
+        lines.append("📦 <i>Кейс ждёт в /shop → Лутбоксы.</i>")
+        lines.append("🧭 <i>Дальше:</i> <code>/market</code> • <code>/auction</code> • <code>/bet</code> • <code>/court</code> • <code>/battle</code> • <code>/bank</code>")
         can_claim = False
     elif all_done:
-        lines.append("🎉 <b>Все наряды закрыты!</b> Нажми кнопку ниже, чтобы забрать награду!")
+        lines.append(f"🎉 <b>Все наряды закрыты!</b> Забери <b>+{reward_cash:,} ₪</b> и лутбокс кнопкой ниже!")
         can_claim = True
     else:
-        lines.append("💡 <i>Закрой все пункты, чтобы забрать +7,500 ₪ и лутбокс.</i>")
+        lines.append(f"💡 <i>Закрой все пункты кнопками ниже, чтобы забрать +{reward_cash:,} ₪ и лутбокс.</i>")
+        lines.append("🧭 <i>После смены:</i> <code>/market</code> • <code>/auction</code> • <code>/bet</code> • <code>/court</code> • <code>/battle</code> • <code>/bank</code>")
         can_claim = False
 
     return "\n".join(lines), can_claim
+
+
+def build_quests_keyboard(user_items: dict, now: Optional[int] = None) -> Any:
+    """
+    Builds inline navigation keyboard for daily work quests:
+    - Claim button when all 3 quests are done (or Lootboxes button after claiming).
+    - 1-tap action buttons for incomplete quests (bottles / dumpster / flyers).
+    - Cross-links into live economy & social loops (market, auction, bet, court, bank).
+    """
+    from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+    dq = get_or_create_daily_quests(user_items, now=now)
+    claimed = bool(dq.get("claimed"))
+    all_done = are_all_quests_completed(user_items, now=now)
+    reward_cash = _safe_quest_int(dq.get("reward_cash", DAILY_REWARD_CASH), DAILY_REWARD_CASH)
+
+    rows = []
+    if all_done and not claimed:
+        rows.append([
+            InlineKeyboardButton(
+                text=f"🎁 Забрать премию от Абу (+{reward_cash:,} ₪)",
+                callback_data="work_claim_quests",
+            )
+        ])
+    elif claimed:
+        rows.append([
+            InlineKeyboardButton(text="📦 Открыть кейсы (/shop)", callback_data="shop_cat_lootbox"),
+        ])
+    else:
+        progress_map = {}
+        for q in dq.get("quests", []):
+            if isinstance(q, dict) and q.get("id"):
+                p = _safe_quest_int(q.get("progress", 0))
+                t = max(1, _safe_quest_int(q.get("target", 1), 1))
+                progress_map[q["id"]] = p >= t
+
+        hustle_row = []
+        if not progress_map.get("side_hustle", False):
+            hustle_row.append(InlineKeyboardButton(text="🍾 Бутылки", callback_data="work_bottles"))
+        if not progress_map.get("risk_action", False) or not progress_map.get("side_hustle", False):
+            hustle_row.append(InlineKeyboardButton(text="🗑 Помойка", callback_data="work_dumpster"))
+            hustle_row.append(InlineKeyboardButton(text="🚪 Стикеры", callback_data="work_flyers"))
+        if hustle_row:
+            rows.append(hustle_row)
+
+    rows.append([
+        InlineKeyboardButton(text="🛒 Барахолка", callback_data="market_main_hub"),
+        InlineKeyboardButton(text="🏛 Аукцион", callback_data="auc_page:1"),
+    ])
+    rows.append([
+        InlineKeyboardButton(text="📈 Ставки", callback_data="bet:hub"),
+        InlineKeyboardButton(text="⚖️ Суд", callback_data="court:info"),
+    ])
+    rows.append([
+        InlineKeyboardButton(text="🏦 Банк Абу", callback_data="bank_main_hub"),
+        InlineKeyboardButton(text="🔙 Назад к бирже", callback_data="work_refresh"),
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)

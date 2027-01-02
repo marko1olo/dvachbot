@@ -322,6 +322,9 @@ def _build_trial_keyboard(trial: CourtTrial) -> InlineKeyboardMarkup:
                 callback_data=f"court:bet:{tid}:innocent",
             ),
         ],
+        [
+            InlineKeyboardButton(text="🔄 Обновить", callback_data=f"court:refresh:{tid}"),
+        ],
     ])
 
 
@@ -362,14 +365,18 @@ def _format_trial_card(trial: CourtTrial) -> str:
     safe_excerpt = html.escape(trial.excerpt)
     max_stake = COURT_BET_AMOUNT * COURT_MAX_BETS_PER_USER
     def_label = html.escape(trial.defendant_label or "Анон")
+    missing_votes = max(0, COURT_MIN_VOTES - trial.total_votes)
+    quorum_note = (
+        f"ещё {missing_votes} гол." if missing_votes > 0 else "кворум собран ✅"
+    )
     return (
         f"<b>НАРОДНЫЙ СУД /{html.escape(trial.board_id)}/</b>\n"
         f"Подсудимый: <b>{def_label}</b> (пост <code>#{trial.post_num}</code>)\n"
         f"Материалы: «{safe_excerpt}»\n\n"
-        f"Голоса (кворум {COURT_MIN_VOTES}+): Виновен <b>{trial.guilty_votes}</b> | База <b>{trial.innocent_votes}</b>\n"
-        f"Банк {_fmt_shekels(trial.total_pot)}: {_fmt_shekels(trial.guilty_pot)} | {_fmt_shekels(trial.innocent_pot)}\n\n"
+        f"Голоса ({quorum_note}): Виновен <b>{trial.guilty_votes}</b> | База <b>{trial.innocent_votes}</b>\n"
+        f"Банк <b>{_fmt_shekels(trial.total_pot)}</b>: 🔨 {_fmt_shekels(trial.guilty_pot)} | 👑 {_fmt_shekels(trial.innocent_pot)}\n\n"
         f"До вердикта: <b>{rem_min:02d}:{rem_s:02d}</b>\n"
-        f"<i>Ставка {COURT_BET_AMOUNT} ₪ (до {COURT_MAX_BETS_PER_USER} шт. / "
+        f"<i>Голос бесплатный! Ставка {COURT_BET_AMOUNT} ₪ (до {COURT_MAX_BETS_PER_USER} шт. / "
         f"{_fmt_shekels(max_stake)}, инициатор — {COURT_INITIATOR_MAX_BETS} шт.). "
         f"Комиссия: {int(COURT_BURN_RATE * 100)}% в Фонд Абу. Виновен → мут на 10 мин.</i>"
     )
@@ -426,8 +433,11 @@ def _format_result_card(trial: CourtTrial, summary: Dict[str, Any]) -> str:
         header = "⚖️ <b>НАРОДНЫЙ СУД: НИЧЬЯ!</b>"
         penalty_line = "Мнения палаты разделились поровну — приговора нет."
     else:
+        missing = max(1, COURT_MIN_VOTES - (g_votes + i_votes))
         header = "⚖️ <b>НАРОДНЫЙ СУД: НЕТ КВОРУМА!</b>"
-        penalty_line = f"Не набрано минимальных {COURT_MIN_VOTES} голосов — дело закрыто."
+        penalty_line = (
+            f"Не хватило <b>{missing}</b> гол. до кворума ({COURT_MIN_VOTES}) — дело закрыто, ставки возвращены на 100%."
+        )
 
     if total_pot <= 0:
         money_line = "💰 <b>Банк:</b> 0 ₪ (ставок не было)."
@@ -1285,12 +1295,40 @@ async def cmd_court(message: types.Message, board_id: Optional[str] = None, stre
 
     post_num, defendant_id, post_data = await _resolve_reply_target(message)
     if not post_num or defendant_id is None:
+        now = time.time()
+        async with _state_lock:
+            active_tid = _board_active_trial.get(b_id)
+            live_trial = _active_trials.get(active_tid) if active_tid else None
+            if live_trial is not None and (live_trial.resolved or now >= live_trial.expires_at):
+                live_trial = None
+        if live_trial is not None and not message.reply_to_message:
+            async with live_trial.lock:
+                card_txt = _format_trial_card(live_trial)
+                card_kb = _build_trial_keyboard(live_trial)
+            await message.reply(card_txt, reply_markup=card_kb, parse_mode="HTML")
+            return
+        reply_warn = (
+            "⚠️ <i>Не нашёл этот пост на борде — отвечай реплаем именно на пост живого анона (а не на меню или старое сообщение).</i>\n\n"
+            if message.reply_to_message
+            else ""
+        )
+        idle_kb = InlineKeyboardMarkup(inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🎲 Тотализатор (/bet)", callback_data="bet:hub"),
+                InlineKeyboardButton(text="🎤 Баттл (/battle)", callback_data="battle:hub"),
+            ],
+            [InlineKeyboardButton(text="🔙 В меню", callback_data="menu_main")],
+        ])
         await message.reply(
-            "⚖️ <b>Народный суд /b/</b>\n\n"
+            f"⚖️ <b>Народный суд /{html.escape(b_id)}/</b>\n\n"
+            f"{reply_warn}"
             "Ответь реплаем на пост другого анона и напиши <code>/court</code> "
-            "(или <code>/суд</code>, <code>/трибунал</code>).\n"
-            f"⏳ Длительность: <b>5 мин</b> · Кворум: <b>{COURT_MIN_VOTES}</b> · "
-            f"Ставки: <b>{COURT_BET_AMOUNT} ₪</b> (до {COURT_MAX_BETS_PER_USER} шт.)",
+            "(или <code>/суд</code>, <code>/трибунал</code>) — либо жми кнопку ⚖️ под заминусованным постом.\n\n"
+            f"⏳ Длительность: <b>5 мин</b> · Кворум: <b>{COURT_MIN_VOTES}+</b> (голос бесплатный!)\n"
+            f"💸 Ставка: <b>{COURT_BET_AMOUNT} ₪</b> (до {COURT_MAX_BETS_PER_USER} шт., "
+            f"{int(COURT_BURN_RATE * 100)}% в Фонд Абу)\n"
+            "🔨 Виновен → мут на <b>10 мин</b> (отбивается <code>/amulet</code>).",
+            reply_markup=idle_kb,
             parse_mode="HTML",
         )
         return
@@ -1310,7 +1348,12 @@ async def cmd_court(message: types.Message, board_id: Optional[str] = None, stre
         stream=stream,
     )
     if err or trial is None:
-        await message.reply(err or "❌ Не удалось открыть суд.", parse_mode="HTML")
+        err_kb = None
+        if err and "уже идёт заседание" in err:
+            err_kb = InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="⚖️ Открыть активный суд", callback_data="court:info")
+            ]])
+        await message.reply(err or "❌ Не удалось открыть суд.", reply_markup=err_kb, parse_mode="HTML")
         return
 
     card_text = _format_trial_card(trial)
@@ -1434,14 +1477,17 @@ async def cb_court_info(callback: types.CallbackQuery, board_id: Optional[str] =
         text = (
             f"⚖️ <b>Народный суд /{html.escape(b_id)}/</b>\n\n"
             "Сейчас активного заседания нет.\n"
-            "Чтобы открыть суд, ответь <b>реплаем</b> на пост другого анона командой "
-            "<code>/court</code> (или <code>/суд</code>, <code>/трибунал</code>).\n\n"
-            f"⏳ Длительность: <b>5 мин</b> · Кворум: <b>{COURT_MIN_VOTES}+</b>\n"
-            f"💸 Ставка: <b>{COURT_BET_AMOUNT} ₪</b> (до {COURT_MAX_BETS_PER_USER} ставок, "
-            f"{int(COURT_BURN_RATE * 100)}% в Фонд Абу)\n"
+            "1️⃣ Ответь <b>реплаем</b> на кринжовый пост → <code>/court</code> (или <code>/суд</code>, <code>/трибунал</code>)\n"
+            "2️⃣ Аноны голосуют <b>бесплатно</b> или ставят по <b>250 ₪</b>\n"
+            f"3️⃣ За <b>5 мин</b> при кворуме <b>{COURT_MIN_VOTES}+</b> — приговор голосом дознавателя!\n\n"
+            f"💸 До {COURT_MAX_BETS_PER_USER} ставок ({int(COURT_BURN_RATE * 100)}% в Фонд Абу)\n"
             "🔨 Виновен → мут на <b>10 мин</b> (отклоняется <code>/amulet</code>)."
         )
         kb = InlineKeyboardMarkup(inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🎲 Тотализатор (/bet)", callback_data="bet:hub"),
+                InlineKeyboardButton(text="🎤 Баттл (/battle)", callback_data="battle:hub"),
+            ],
             [InlineKeyboardButton(text="🔙 В меню", callback_data="menu_main")],
         ])
 
@@ -1459,6 +1505,54 @@ async def cb_court_info(callback: types.CallbackQuery, board_id: Optional[str] =
                 disable_notification=True,
             )
         except (TelegramBadRequest, TelegramForbiddenError):
+            pass
+
+
+def _has_real_photo_msg(message: Any) -> bool:
+    raw = getattr(message, "photo", None)
+    return isinstance(raw, (list, tuple)) and len(raw) > 0
+
+
+@court_router.callback_query(F.data.startswith("court:refresh:"))
+async def cb_court_refresh(callback: types.CallbackQuery, board_id: Optional[str] = None) -> None:
+    """Refreshes an active court card in place (with photo-banner answer fallback)."""
+    if not callback.from_user or not callback.data:
+        await safe_callback_answer(callback)
+        return
+    parts = callback.data.split(":", 2)
+    trial_id = parts[2] if len(parts) == 3 else ""
+    async with _state_lock:
+        trial = _active_trials.get(trial_id)
+    if trial is None or trial.resolved or time.time() >= trial.expires_at:
+        await safe_callback_answer(callback, "⏳ Это заседание уже завершено. Новое: реплай → /court", show_alert=True)
+        return
+    async with trial.lock:
+        card_text = _format_trial_card(trial)
+        kb = _build_trial_keyboard(trial)
+        if callback.message and getattr(callback.message, "chat", None) and getattr(callback.message, "message_id", None):
+            pair = (callback.message.chat.id, callback.message.message_id)
+            if pair not in trial.cards:
+                trial.cards.append(pair)
+    await safe_callback_answer(callback, "🔄 Обновлено.")
+    msg = callback.message
+    if not msg:
+        return
+    if _has_real_photo_msg(msg) and hasattr(msg, "answer"):
+        try:
+            await msg.answer(card_text, reply_markup=kb, parse_mode="HTML")
+        except (TelegramBadRequest, TelegramForbiddenError):
+            pass
+        return
+    if hasattr(msg, "edit_text"):
+        try:
+            await msg.edit_text(card_text, reply_markup=kb, parse_mode="HTML")
+        except TelegramBadRequest as exc:
+            if "message is not modified" not in str(exc).lower() and hasattr(msg, "answer"):
+                try:
+                    await msg.answer(card_text, reply_markup=kb, parse_mode="HTML")
+                except (TelegramBadRequest, TelegramForbiddenError):
+                    pass
+        except TelegramForbiddenError:
             pass
 
 
@@ -1481,7 +1575,7 @@ async def cb_court_action(callback: types.CallbackQuery, board_id: Optional[str]
     async with _state_lock:
         trial = _active_trials.get(trial_id)
     if trial is None or trial.resolved or time.time() >= trial.expires_at:
-        await safe_callback_answer(callback, "⏳ Это заседание уже завершено.", show_alert=True)
+        await safe_callback_answer(callback, "⏳ Это заседание уже завершено. Новое: реплай → /court", show_alert=True)
         return
 
     uid = callback.from_user.id
@@ -1574,7 +1668,10 @@ async def cb_court_action(callback: types.CallbackQuery, board_id: Optional[str]
                                 trial.bet_counts[uid] = curr_cnt
                             raise
                 if not deduct_ok:
-                    toast_text = f"❌ Недостаточно шекелей! Нужно {COURT_BET_AMOUNT} ₪ (баланс: {int(new_bal)} ₪)."
+                    toast_text = (
+                        f"❌ Недостаточно шекелей! Нужно {COURT_BET_AMOUNT} ₪ (баланс: {int(new_bal)} ₪). "
+                        "Жми бесплатный голос — он тоже решает!"
+                    )
                     toast_alert = True
                 else:
                     side_lbl = "Виновен" if side == "guilty" else "База"

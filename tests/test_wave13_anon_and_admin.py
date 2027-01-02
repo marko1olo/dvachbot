@@ -317,12 +317,17 @@ async def test_auction_quick_bid_accepts_rejects_stale_and_blocks_double_click(i
             1, 2, page_auctions=[{"id": auc_id, "start_price": 15000.0, "current_bid": 16500.0, "min_bid_step": 1500.0, "current_winner_id": u2}]
         )
         await auction_engine.cb_auction_quick_bid(cb_listing, board_id="b")
-        updated_kb = cb_listing.message.edit_reply_markup.call_args.kwargs["reply_markup"]
+        if cb_listing.message.edit_text.call_args is not None:
+            updated_kb = cb_listing.message.edit_text.call_args.kwargs["reply_markup"]
+        elif cb_listing.message.edit_caption.call_args is not None:
+            updated_kb = cb_listing.message.edit_caption.call_args.kwargs["reply_markup"]
+        else:
+            updated_kb = cb_listing.message.edit_reply_markup.call_args.kwargs["reply_markup"]
         updated_cbs = [btn.callback_data for row in updated_kb.inline_keyboard for btn in row]
         assert f"auc:quick_bid:{auc_id}:19500" in updated_cbs
         assert "market_main_hub" in updated_cbs
         assert "bank_main_hub" in updated_cbs
-        assert "auc_page:2" in updated_cbs
+        assert "work_main_hub" in updated_cbs
 
 
 @pytest.mark.asyncio

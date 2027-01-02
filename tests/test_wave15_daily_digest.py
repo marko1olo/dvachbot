@@ -167,7 +167,7 @@ def test_format_card_honesty_low_neg_and_safeguards():
     assert "окно 01.01 03:00–02.01 03:00 МСК · только живые реакции без ботов" in card_low
     assert "от <b>17</b> живых анонов, без ботов/мимиков" in card_low
     assert "<b>4</b>" in card_low
-    assert any(tpl.format(n=4) in card_low for tpl in daily_digest.DIGEST_CLOWN_LINE_LOW_TEMPLATES)
+    assert any(daily_digest._format_digest_count_line(tpl, 4) in card_low for tpl in daily_digest.DIGEST_CLOWN_LINE_LOW_TEMPLATES)
     assert "━━━" not in card_low
     assert get_anon_id(444001, "ru") in card_low
     assert get_anon_id(444002, "ru") in card_low
@@ -189,7 +189,7 @@ def test_format_card_honesty_low_neg_and_safeguards():
         high_stats, stream="ru", isolated_user_ids={444001, 444002}
     )
     assert "(без ботов/мимиков)" in card_high
-    assert any(tpl.format(n=12) in card_high for tpl in daily_digest.DIGEST_CLOWN_LINE_HIGH_TEMPLATES)
+    assert any(daily_digest._format_digest_count_line(tpl, 12) in card_high for tpl in daily_digest.DIGEST_CLOWN_LINE_HIGH_TEMPLATES)
     assert get_anon_id(444001, "ru") not in card_high
     assert get_anon_id(444002, "ru") not in card_high
 

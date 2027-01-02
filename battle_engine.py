@@ -295,15 +295,20 @@ def _parse_stake_arg(raw_text: Optional[str]) -> Tuple[Optional[int], Optional[s
 def _build_hub_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🔄 Обновить статус", callback_data="battle:hub")],
+        [
+            InlineKeyboardButton(text="🎲 Тотализатор (/bet)", callback_data="bet:hub"),
+            InlineKeyboardButton(text="⚖️ Суд (/court)", callback_data="court:info"),
+        ],
     ])
 
 
 def _build_challenge_keyboard(battle: BattleDuel) -> InlineKeyboardMarkup:
     bid = battle.battle_id
+    accept_lbl = f"✅ Принять ({_fmt_shekels(battle.stake)})" if battle.stake > 0 else "✅ Принять (0 ₪)"
     return InlineKeyboardMarkup(inline_keyboard=[
         [
-            InlineKeyboardButton(text="✅ Принять", callback_data=f"battle:accept:{bid}"),
-            InlineKeyboardButton(text="❌ Отмена", callback_data=f"battle:decline:{bid}"),
+            InlineKeyboardButton(text=accept_lbl, callback_data=f"battle:accept:{bid}"),
+            InlineKeyboardButton(text="❌ Слиться", callback_data=f"battle:decline:{bid}"),
         ],
     ])
 
@@ -348,24 +353,26 @@ def _format_hub_text(board_id: str) -> str:
         deadline = active.accept_expires_at if active.status == "pending" else active.submit_expires_at
         rem_sec = max(0, int(deadline - now))
         status_line = (
-            f"Сейчас идёт дуэль: пост <code>#{active.post_num}</code> · "
+            f"🔥 <b>Сейчас на арене:</b> пост <code>#{active.post_num}</code> · "
             f"ставка <b>{_fmt_shekels(active.stake)}</b> · {phase} ({rem_sec} сек.)"
         )
     else:
         status_line = "Арена свободна: на доске нет активных баттлов."
 
     return (
-        f"<b>ГОЛОСОВОЙ БАТТЛ /{html.escape(board_id)}/</b>\n"
+        f"🎤 <b>ГОЛОСОВОЙ БАТТЛ /{html.escape(board_id)}/ — ПРОЖАРКА 1 НА 1</b>\n\n"
+        "Анонимная дуэль на панчах: записываешь <b>голосовое (ГС)</b> или кидаешь жёсткий текст "
+        "(если микрофон сдох) — а <b>ИИ-судья</b> (Киберчед, Дежурный по 5G или Олдфаг-2007) слушает, "
+        "ржёт, отдаёт банк победителю и <b>выкатывает голосовой вердикт в ленту!</b>\n\n"
         f"{status_line}\n\n"
-        f"Ответь реплаем на пост другого анона и отправь:\n"
-        f"<code>/battle [ставка]</code> (или <code>/баттл</code>, <code>/версус</code>, <code>/дуэль_гс</code>)\n\n"
-        f"• Ставка: <code>0</code> или <code>{BATTLE_MIN_STAKE}–{BATTLE_MAX_STAKE}</code> ₪ "
-        f"(по умолчанию {BATTLE_DEFAULT_STAKE} ₪)\n"
-        f"• Принятие вызова: <b>{int(BATTLE_ACCEPT_SEC)} сек.</b> (иначе возврат 100%)\n"
-        f"• Подача панча (ГС или текст ≤{BATTLE_MAX_TEXT_CHARS} симв.): "
-        f"<b>{int(BATTLE_SUBMIT_SEC)} сек.</b>\n"
-        f"• Комиссия при розыгрыше: <b>{int(BATTLE_BURN_RATE * 100)}%</b> в Фонд Абу\n"
-        f"• Судья: случайный персонаж (Киберчед, Дежурный по 5G, Олдфаг-2007). Оберег исход не меняет!"
+        "<b>Как зарубиться (3 шага):</b>\n"
+        f"1️⃣ Ответь <b>реплаем</b> на пост анона → <code>/battle {BATTLE_DEFAULT_STAKE}</code> "
+        "(или <code>/battle 0</code> — чисто за респект)\n"
+        f"2️⃣ Оппонент жмёт «✅ Принять» ({int(BATTLE_ACCEPT_SEC)} сек, если сольётся — возврат 100%)\n"
+        f"3️⃣ У каждого <b>{int(BATTLE_SUBMIT_SEC)} сек</b> на 1 панч: ГС (расшифруем сами) или текст ≤{BATTLE_MAX_TEXT_CHARS} симв.\n\n"
+        f"<i>Алиасы: <code>/баттл</code>, <code>/версус</code>, <code>/дуэль_гс</code> · "
+        f"Ставка: <code>0</code> или <code>{BATTLE_MIN_STAKE}–{BATTLE_MAX_STAKE}</code> ₪ · "
+        f"{int(BATTLE_BURN_RATE * 100)}% в Фонд Абу · оберег не спасает, решает только база!</i>"
     )
 
 
@@ -375,15 +382,16 @@ def _format_challenge_card(battle: BattleDuel) -> str:
         f"💰 <b>Ставка:</b> {_fmt_shekels(battle.stake)} с каждого "
         f"(банк {_fmt_shekels(battle.stake * 2)}, комиссия {int(BATTLE_BURN_RATE * 100)}% в Фонд Абу)"
         if battle.stake > 0
-        else "🤝 <b>Формат:</b> товарищеский баттл (0 ₪)"
+        else "🤝 <b>Формат:</b> товарищеский баттл (0 ₪ — чисто за респект)"
     )
     return (
-        f"<b>ВЫЗОВ НА БАТТЛ /{html.escape(battle.board_id)}/</b>\n"
+        f"🎤 <b>ВЫЗОВ НА ГОЛОСОВОЙ БАТТЛ /{html.escape(battle.board_id)}/</b>\n"
         f"Дуэлянты: Анон №1 vs Анон №2 (пост <code>#{battle.post_num}</code>)\n"
         f"Повод: «{html.escape(battle.excerpt)}»\n"
         f"{stake_line}\n"
-        f"На принятие: <b>{rem_sec // 60:02d}:{rem_sec % 60:02d}</b>\n"
-        f"<i>Принять может только вызванный анон. При отмене или таймауте — возврат 100%.</i>"
+        f"На принятие: <b>{rem_sec // 60:02d}:{rem_sec % 60:02d}</b>\n\n"
+        f"<i>Как это работает: жми «Принять» → кинь 1 панч ГС или текстом за {int(BATTLE_SUBMIT_SEC)} сек → "
+        "ИИ-судья вынесет голосовой вердикт в тред! При отмене или таймауте — возврат 100%.</i>"
     )
 
 
@@ -451,7 +459,8 @@ def _format_result_card(battle: BattleDuel, summary: Dict[str, Any]) -> str:
         f"Пост-повод: <code>#{battle.post_num}</code>\n"
         f"<b>{c_lbl}:</b> «{c_line}»\n"
         f"<b>{o_lbl}:</b> «{o_line}»\n"
-        f"{money_line}{verdict_block}{amulet_note}"
+        f"{money_line}{verdict_block}{amulet_note}\n"
+        f"<i>Есть чё ответить? Реплай на пост → <code>/battle {BATTLE_DEFAULT_STAKE}</code> (или <code>/battle 0</code> за респект).</i>"
     )
 
 
@@ -1422,7 +1431,10 @@ async def cmd_battle(message: types.Message, board_id: Optional[str] = None, str
 
     post_num, opponent_id, post_data = await _resolve_reply_target(message)
     if not post_num or opponent_id is None:
-        await message.reply(_format_hub_text(b_id), reply_markup=_build_hub_keyboard(), parse_mode="HTML")
+        warn = (
+            "⚠️ <i>Не нашёл этот пост в ленте — отвечай реплаем именно на пост другого анона (не на меню/канал/удалённый пост).</i>\n\n"
+        )
+        await message.reply(warn + _format_hub_text(b_id), reply_markup=_build_hub_keyboard(), parse_mode="HTML")
         return
 
     fallback_txt = ""
@@ -1600,6 +1612,49 @@ async def cb_battle_quick(callback: types.CallbackQuery, board_id: Optional[str]
             )
 
 
+def _has_real_photo_msg(message: Any) -> bool:
+    raw = getattr(message, "photo", None)
+    return isinstance(raw, (list, tuple)) and len(raw) > 0
+
+
+async def _edit_or_send_text_message(
+    message: Any,
+    text: str,
+    reply_markup: Optional[InlineKeyboardMarkup],
+) -> Optional[Any]:
+    """Edits text message in place; falls back to answer() on photo banners or TelegramBadRequest."""
+    if not message:
+        return None
+    if _has_real_photo_msg(message) and hasattr(message, "answer"):
+        try:
+            return await message.answer(text, reply_markup=reply_markup, parse_mode="HTML")
+        except (TelegramBadRequest, TelegramForbiddenError) as exc:
+            logger.debug("battle: hub photo fallback answer failed: %s", exc)
+            return None
+    if hasattr(message, "edit_text"):
+        try:
+            edited = await message.edit_text(text, reply_markup=reply_markup, parse_mode="HTML")
+            return edited if getattr(edited, "message_id", None) else message
+        except TelegramBadRequest as exc:
+            if "message is not modified" in str(exc).lower():
+                return message
+            if hasattr(message, "answer"):
+                try:
+                    return await message.answer(text, reply_markup=reply_markup, parse_mode="HTML")
+                except (TelegramBadRequest, TelegramForbiddenError) as send_exc:
+                    logger.debug("battle: hub answer fallback failed: %s", send_exc)
+        except TelegramForbiddenError as exc:
+            logger.debug("battle: hub edit forbidden: %s", exc)
+        except Exception as exc:
+            logger.debug("battle: hub edit failed: %s", exc)
+    elif hasattr(message, "answer"):
+        try:
+            return await message.answer(text, reply_markup=reply_markup, parse_mode="HTML")
+        except (TelegramBadRequest, TelegramForbiddenError) as exc:
+            logger.debug("battle: hub direct answer failed: %s", exc)
+    return None
+
+
 @battle_router.callback_query(F.data == "battle:hub")
 async def cb_battle_hub(callback: types.CallbackQuery, board_id: Optional[str] = None) -> None:
     """Shows or refreshes the interactive /battle hub card."""
@@ -1610,13 +1665,8 @@ async def cb_battle_hub(callback: types.CallbackQuery, board_id: Optional[str] =
         await _send_dm_panel(callback, text, kb, cmd_hint="/battle")
         return
     await safe_callback_answer(callback)
-    if callback.message and hasattr(callback.message, "edit_text"):
-        try:
-            await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
-        except (TelegramBadRequest, TelegramForbiddenError):
-            pass
-        except Exception as exc:
-            logger.debug("battle: hub edit failed: %s", exc)
+    if callback.message:
+        await _edit_or_send_text_message(callback.message, text, kb)
 
 
 @battle_router.callback_query(F.data.startswith("battle:"))
@@ -1771,9 +1821,10 @@ async def cb_battle_action(callback: types.CallbackQuery, board_id: Optional[str
                 p_msg = await bot.send_message(
                     chat_id=p_uid,
                     text=(
-                        f"🎤 <b>БАТТЛ НАЧАЛСЯ! Твоя роль: {label}</b>\n"
-                        f"Ответь <b>реплаем НА ЭТО СООБЩЕНИЕ</b> (голосовым или текстом ≤{BATTLE_MAX_TEXT_CHARS} симв.) "
+                        f"🎤 <b>ПРОЖАРКА 1v1 НАЧАЛАСЬ! Твоя роль: {label}</b>\n"
+                        f"Ответь <b>реплаем НА ЭТО СООБЩЕНИЕ</b> (голосовым до {BATTLE_MAX_VOICE_DURATION_SEC}с или текстом ≤{BATTLE_MAX_TEXT_CHARS} симв.) "
                         f"либо отправь <code>/battle_say &lt;панч&gt;</code>.\n"
+                        f"ИИ-судья вынесет голосовой вердикт в тред!\n"
                         f"⏳ Осталось: <b>{int(BATTLE_SUBMIT_SEC)} сек.</b>"
                     ),
                     parse_mode="HTML",

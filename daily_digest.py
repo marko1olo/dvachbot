@@ -109,13 +109,21 @@ class DailyReactionStats:
     drama_reactions_total: int = 0
     based_op_id: Optional[int] = None
     based_op_reactions: int = 0
+    based_op_top_post_num: Optional[int] = None
+    based_op_top_post_reactions: int = 0
+    based_op_snippet: str = ""
     clown_id: Optional[int] = None
     clown_reactions: int = 0
+    clown_top_post_num: Optional[int] = None
+    clown_top_post_reactions: int = 0
+    clown_snippet: str = ""
     sacred_pasta_post_num: Optional[int] = None
     sacred_pasta_author_id: Optional[int] = None
     sacred_pasta_reactions: int = 0
     sacred_pasta_snippet: str = ""
     unique_human_reactors: int = 0
+    mimicry_reactions_total: int = 0
+    other_human_reactions_total: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -140,12 +148,12 @@ def is_eligible_human_author(author_id: Optional[int]) -> bool:
 
 
 def extract_post_text(content: Any, text_content: Optional[str] = None) -> str:
-    """Извлекает читаемый текст поста для карточки."""
+    """Извлекает читаемый текст или подпись медиапоста для карточки."""
     if text_content and isinstance(text_content, str) and text_content.strip():
         return text_content.strip()
 
     if isinstance(content, dict):
-        txt = content.get("text") or content.get("text_content") or ""
+        txt = content.get("text") or content.get("caption") or content.get("text_content") or ""
         if isinstance(txt, str) and txt.strip():
             return txt.strip()
 
@@ -153,7 +161,7 @@ def extract_post_text(content: Any, text_content: Optional[str] = None) -> str:
         try:
             parsed = json.loads(content)
             if isinstance(parsed, dict):
-                txt = parsed.get("text") or parsed.get("text_content") or ""
+                txt = parsed.get("text") or parsed.get("caption") or parsed.get("text_content") or ""
                 if isinstance(txt, str) and txt.strip():
                     return txt.strip()
         except Exception:
@@ -202,7 +210,7 @@ async def collect_daily_reaction_stats(
         async with db.execute(query_fallback, (start_ts, end_ts)) as cur:
             rows = await cur.fetchall()
 
-    stats.total_posts = len(rows)
+    stats.total_posts = 0
 
     author_pos_counts: Dict[int, int] = defaultdict(int)
     author_neg_counts: Dict[int, int] = defaultdict(int)
@@ -210,8 +218,10 @@ async def collect_daily_reaction_stats(
     author_neg_reactors: Dict[int, Set[int]] = defaultdict(set)
     author_earliest_ts: Dict[int, float] = {}
     all_human_reactors: Set[int] = set()
-    # post_num -> (author_id, thinking_or_drama_votes, unique_reactor_count, text_snippet, timestamp)
+    # post_num -> (author_id, votes, unique_reactor_count, text_snippet, timestamp)
     post_thinking_map: Dict[int, Tuple[int, int, int, str, float]] = {}
+    author_pos_posts: Dict[int, List[Tuple[int, int, int, str, float]]] = defaultdict(list)
+    author_neg_posts: Dict[int, List[Tuple[int, int, int, str, float]]] = defaultdict(list)
 
     for row in rows:
         post_num = row[0]
@@ -223,6 +233,8 @@ async def collect_daily_reaction_stats(
 
         if is_shadow:
             continue
+
+        stats.total_posts += 1
 
         if is_eligible_human_author(author_id):
             if author_id not in author_earliest_ts:
@@ -243,10 +255,16 @@ async def collect_daily_reaction_stats(
         if not isinstance(reactions_users, dict):
             continue
 
+        post_pos_votes = 0
+        post_pos_reactors: Set[int] = set()
+        post_neg_votes = 0
+        post_neg_reactors: Set[int] = set()
         post_thinking_votes = 0
         post_thinking_reactors: Set[int] = set()
         seen_post_buckets: Set[Tuple[int, str]] = set()
         seen_post_nominations: Set[Tuple[int, str]] = set()
+        seen_post_other_reactors: Set[Tuple[int, str]] = set()
+        seen_mimic_buckets: Set[Tuple[int, str]] = set()
         text_snippet = extract_post_text(content_dict, raw_text_content)
 
         for reactor_raw, emoji_list in reactions_users.items():
@@ -255,8 +273,23 @@ async def collect_daily_reaction_stats(
             except (ValueError, TypeError):
                 reactor_id = 0
 
-            # Строго исключаем синтетические реакции мимикрии (770100001..770199999)
+            # Реакции мимикрии учитываем отдельно для телеметрии, никогда не примешивая к живым наградам
             if is_virtual_mimic_user_id(reactor_id):
+                if isinstance(emoji_list, (list, tuple, set)):
+                    for em in emoji_list:
+                        if not isinstance(em, str):
+                            continue
+                        if (
+                            em in POSITIVE_SET
+                            or em in LAUGH_SET
+                            or em in NEGATIVE_SET
+                            or em in THINKING_SET
+                            or em in DRAMA_SET
+                        ):
+                            mk = (reactor_id, em)
+                            if mk not in seen_mimic_buckets:
+                                seen_mimic_buckets.add(mk)
+                                stats.mimicry_reactions_total += 1
                 continue
 
             # Строго исключаем реакции автора на самого себя (anti-self-boost)
@@ -287,6 +320,13 @@ async def collect_daily_reaction_stats(
                     bucket = "drama"
                     nomination = "sacred_pasta"
                 else:
+                    # Не теряем живые реакции вне 5 корзин (🤝, 💋, 😎, ⚡ и т.п.) — фиксируем отдельно
+                    ok_key = (reactor_id, em)
+                    if em.strip() and ok_key not in seen_post_other_reactors:
+                        seen_post_other_reactors.add(ok_key)
+                        stats.other_human_reactions_total += 1
+                        if reactor_id > 0:
+                            all_human_reactors.add(reactor_id)
                     continue
 
                 bucket_key = (reactor_id, bucket)
@@ -316,25 +356,38 @@ async def collect_daily_reaction_stats(
 
                 if nomination == "based_op":
                     author_pos_counts[author_id] += 1
+                    post_pos_votes += 1
                     if reactor_id > 0:
                         author_pos_reactors[author_id].add(reactor_id)
+                        post_pos_reactors.add(reactor_id)
                 elif nomination == "clown":
                     author_neg_counts[author_id] += 1
+                    post_neg_votes += 1
                     if reactor_id > 0:
                         author_neg_reactors[author_id].add(reactor_id)
+                        post_neg_reactors.add(reactor_id)
                 elif nomination == "sacred_pasta":
                     post_thinking_votes += 1
                     if reactor_id > 0:
                         post_thinking_reactors.add(reactor_id)
 
-        if post_thinking_votes > 0 and is_eligible_human_author(author_id):
-            post_thinking_map[post_num] = (
-                author_id,
-                post_thinking_votes,
-                len(post_thinking_reactors),
-                text_snippet,
-                row_ts,
-            )
+        if is_eligible_human_author(author_id):
+            if post_pos_votes > 0:
+                author_pos_posts[author_id].append(
+                    (post_num, post_pos_votes, len(post_pos_reactors), text_snippet, row_ts)
+                )
+            if post_neg_votes > 0:
+                author_neg_posts[author_id].append(
+                    (post_num, post_neg_votes, len(post_neg_reactors), text_snippet, row_ts)
+                )
+            if post_thinking_votes > 0:
+                post_thinking_map[post_num] = (
+                    author_id,
+                    post_thinking_votes,
+                    len(post_thinking_reactors),
+                    text_snippet,
+                    row_ts,
+                )
 
     stats.unique_human_reactors = len(all_human_reactors)
 
@@ -376,6 +429,16 @@ async def collect_daily_reaction_stats(
         )
         stats.based_op_id = top_pos_author[0]
         stats.based_op_reactions = top_pos_author[1]
+        pos_posts = author_pos_posts.get(stats.based_op_id) or []
+        if pos_posts:
+            live_pos = [p for p in pos_posts if not _is_deleted_post_snippet(p[3])]
+            best_pos_post = max(
+                live_pos or pos_posts,
+                key=lambda x: (x[1], x[2], -x[4], -x[0]),
+            )
+            stats.based_op_top_post_num = best_pos_post[0]
+            stats.based_op_top_post_reactions = best_pos_post[1]
+            stats.based_op_snippet = best_pos_post[3]
 
     # 2. Сорт говна: автор с наибольшим количеством уникальных негативных голосов.
     # Не выдаём одновременно based_op и clown одному и тому же анону, если есть второй кандидат.
@@ -400,6 +463,16 @@ async def collect_daily_reaction_stats(
         )
         stats.clown_id = top_neg_author[0]
         stats.clown_reactions = top_neg_author[1]
+        neg_posts = author_neg_posts.get(stats.clown_id) or []
+        if neg_posts:
+            live_neg = [p for p in neg_posts if not _is_deleted_post_snippet(p[3])]
+            worst_neg_post = max(
+                live_neg or neg_posts,
+                key=lambda x: (x[1], x[2], -x[4], -x[0]),
+            )
+            stats.clown_top_post_num = worst_neg_post[0]
+            stats.clown_top_post_reactions = worst_neg_post[1]
+            stats.clown_snippet = worst_neg_post[3]
 
     # 3. Священная Паста: пост с наибольшим количеством уникальных реакций мыслей/шока/драмы (минимум 2).
     pasta_candidates = [
@@ -637,7 +710,7 @@ async def award_daily_digest_winners(
                 "reward": SACRED_PASTA_REWARD
             }
 
-        # 4. Сохранение записи в DailyDigestHistory (включая digest_voice_script для аудита)
+        # 4. Сохранение записи в DailyDigestHistory (включая digest_voice_script и commentary для анти-повтора)
         payload_dict = stats.to_dict()
         persisted_voice_script = (
             voice_script
@@ -645,6 +718,8 @@ async def award_daily_digest_winners(
             or build_digest_voice_script(stats)
         )
         payload_dict["digest_voice_script"] = persisted_voice_script
+        if stats.digest_date in _LAST_DIGEST_COMMENTARY:
+            payload_dict["commentary"] = dict(_LAST_DIGEST_COMMENTARY[stats.digest_date])
         record_data = {
             "digest_date": stats.digest_date,
             "total_posts": stats.total_posts,
@@ -727,6 +802,10 @@ DIGEST_BASED_OP_COMMENTARY_POOL: Tuple[str, ...] = (
     "Забрал кассу честно и оставил остальных жрать архивную пыль. Не зазнавайся, тут с трона выкидывают быстрее, чем остывает доширак.",
     "Местная публика сегодня добрая как пьяный батя после зарплаты. Выноси двадцать пять косарей, пока не пересчитали.",
     "Если бы за хуйню тут не платили, раздел давно бы вымер, но сегодня повезло тебе. Считай, отбил подписку на собственные нервы.",
+    "Один приличный выстрел посреди ночного болота — и касса уехала к тебе. Не проеби темп до завтрашней сводки.",
+    "Даже самые угрюмые сычи сегодня дотянулись до лайка. Скринь момент, второй такой оттепели может не быть.",
+    "Зритель сегодня не плюнул в экран, а одобрительно хмыкнул. Для местной помойки это почти Нобелевка, забирай шекели.",
+    "Выехал из ямы на одной живой реплике и оставил соседей считать сажу. Потрать бабки с умом, а не на ссаную рулетку.",
 )
 
 DIGEST_CLOWN_COMMENTARY_POOL: Tuple[str, ...] = (
@@ -740,6 +819,10 @@ DIGEST_CLOWN_COMMENTARY_POOL: Tuple[str, ...] = (
     "Борда сегодня и так обленилась жать кнопки, но ради твоего шедевра даже она нашла силы. Цени признание, ёпта.",
     "За такую работу обычно доплачивают санитарам, но редакция сегодня щедрая. Получи свой ржавый грош и сиди тихо.",
     "Обычно тут спорят до утра, а тут все молча согласились, что это пиздец. Историческое единодушие, хоть и не в твою пользу.",
+    "Ни один адвокат в природе не отобьёт такой счёт на табло. Спрячь лицо в подушку и жди следующей смены.",
+    "Соседи по ветке не поленились оторвать жопу и вкатать сажу ровно по адресу. Монетка на проезд из позора уже в кармане.",
+    "В следующий раз хотя бы дочитай, что несёшь, прежде чем жать «отправить». Пока держи грош за чистосердечный самострел.",
+    "Выступил как сломанный кран в подъезде: много шума, вонь и дружное желание всех вокруг перекрыть вентиль.",
 )
 
 DIGEST_SACRED_PASTA_COMMENTARY_POOL: Tuple[str, ...] = (
@@ -753,6 +836,10 @@ DIGEST_SACRED_PASTA_COMMENTARY_POOL: Tuple[str, ...] = (
     "Текст пробил броню даже самым отбитым завсегдатаям. Завязывай с этим, а то раздел ещё начнёт думать на постоянку.",
     "В соседних ветках мерились картинками, а тут внезапно включили серое вещество. Пусть потомки расшифровывают этот выстрел в висок.",
     "Уровень охуевания в реакциях зашкалил выше нормы. Поздравляю, эта строка в архиве уже не запылится.",
+    "Редкая запись, которую не хочется сразу смыть в архивный унитаз. Заслуженная пятёра за сломанные шаблоны.",
+    "После такого текста в треде на пять минут повисла тишина. Удивительное дело, но даже ночные срачеры почесали репу.",
+    "Не знаю, под чем это писалось, но зал реально замер и вчитался. Пусть висит в летописи без подписи.",
+    "Слишком метко для случайного вброса в три ночи. Пятёра уже улетела, автор пусть сидит в тени и хихикает.",
 )
 
 _DIGEST_COMMENTARY_POOLS: Dict[str, Tuple[str, ...]] = {
@@ -849,6 +936,39 @@ DIGEST_PASTA_LINE_TEMPLATES: Tuple[str, ...] = (
 )
 
 _RECENT_DIGEST_VERDICTS: deque[str] = deque(maxlen=18)
+_LAST_DIGEST_COMMENTARY: Dict[str, Dict[str, str]] = {}
+
+
+async def _hydrate_recent_digest_verdicts(db: Any, limit: int = 6) -> int:
+    """Подгружает последние вердикты из DailyDigestHistory после рестарта (read-only)."""
+    if db is None or len(_RECENT_DIGEST_VERDICTS) >= 6:
+        return 0
+    loaded = 0
+    try:
+        async with db.execute(
+            "SELECT payload_json FROM DailyDigestHistory ORDER BY digest_date DESC LIMIT ?",
+            (int(limit),),
+        ) as cur:
+            rows = await cur.fetchall()
+        existing = set(_RECENT_DIGEST_VERDICTS)
+        for row in reversed(rows or ()):
+            raw_pj = row[0] if row else None
+            if not raw_pj or not isinstance(raw_pj, str):
+                continue
+            try:
+                pj = json.loads(raw_pj)
+            except Exception:
+                continue
+            comm = pj.get("commentary") if isinstance(pj, dict) else None
+            if isinstance(comm, dict):
+                for val in comm.values():
+                    if isinstance(val, str) and val.strip() and val not in existing:
+                        _RECENT_DIGEST_VERDICTS.append(val.strip())
+                        existing.add(val.strip())
+                        loaded += 1
+    except Exception as e:
+        logger.debug("Digest verdict hydration skipped: %s", e)
+    return loaded
 
 
 def _format_digest_window_msk(stats: DailyReactionStats) -> str:
@@ -958,15 +1078,29 @@ async def generate_digest_commentary(
         f"-{stats.negative_reactions_total} / 🤔{stats.thinking_reactions_total} / 😢{stats.drama_reactions_total})",
     ]
     if "based_op" in fallbacks:
-        summary_lines.append(f"based_op: {stats.based_op_reactions} положительных реакций")
+        op_snip = re.sub(r"\s+", " ", (stats.based_op_snippet or "").strip())[:140]
+        if stats.based_op_top_post_num and op_snip:
+            summary_lines.append(
+                f"based_op: {stats.based_op_reactions} положительных реакций; главный пост #{stats.based_op_top_post_num} ({stats.based_op_top_post_reactions} р.): «{op_snip}»"
+            )
+        elif stats.based_op_top_post_num:
+            summary_lines.append(
+                f"based_op: {stats.based_op_reactions} положительных реакций; главный пост #{stats.based_op_top_post_num} (медиа)"
+            )
+        else:
+            summary_lines.append(f"based_op: {stats.based_op_reactions} положительных реакций")
     if "clown" in fallbacks:
+        cl_snip = re.sub(r"\s+", " ", (stats.clown_snippet or "").strip())[:140]
+        cl_post_info = f"; главный пост #{stats.clown_top_post_num} ({stats.clown_top_post_reactions} р.)" if stats.clown_top_post_num else ""
+        if cl_post_info and cl_snip:
+            cl_post_info += f": «{cl_snip}»"
         if stats.clown_reactions <= 5:
             summary_lines.append(
-                f"clown: {stats.clown_reactions} негативных реакций "
+                f"clown: {stats.clown_reactions} негативных реакций{cl_post_info} "
                 "(МАЛО! Высмей обленившийся /b/, который размяк и зажал минусы, НЕ раздувай эти крохи до сенсации)"
             )
         else:
-            summary_lines.append(f"clown: {stats.clown_reactions} негативных реакций")
+            summary_lines.append(f"clown: {stats.clown_reactions} негативных реакций{cl_post_info}")
     if "sacred_pasta" in fallbacks:
         snippet = re.sub(r"\s+", " ", (stats.sacred_pasta_snippet or "").strip())[:160]
         summary_lines.append(
@@ -1029,6 +1163,33 @@ async def generate_digest_commentary(
         return fallbacks
 
 
+_DELETED_SNIPPET_MARKERS: Tuple[str, ...] = (
+    "[данные удалены автором]",
+    "[данные удалены]",
+    "[сообщение удалено]",
+    "[пост удалён автором]",
+)
+
+
+def _is_deleted_post_snippet(raw_text: Optional[str]) -> bool:
+    if not raw_text:
+        return False
+    norm = re.sub(r"\s+", " ", str(raw_text).strip()).lower()
+    return norm in _DELETED_SNIPPET_MARKERS
+
+
+def _format_digest_excerpt(raw_text: str, max_chars: int = 140) -> str:
+    cleaned = re.sub(r"\s+", " ", (raw_text or "").strip())
+    if not cleaned:
+        return "[Медиаконтент]"
+    if _is_deleted_post_snippet(cleaned):
+        return "[пост удалён автором]"
+    if len(cleaned) > max_chars:
+        cut = cleaned[:max_chars].rsplit(" ", 1)[0].rstrip(",;:-—")
+        cleaned = (cut if cut else cleaned[:max_chars].rstrip()) + "…"
+    return f"«{html.escape(cleaned)}»"
+
+
 def format_daily_digest_card(
     stats: DailyReactionStats,
     stream: str = 'ru',
@@ -1072,15 +1233,22 @@ def format_daily_digest_card(
     pasta_line_tpl = DIGEST_PASTA_LINE_TEMPLATES[_digest_seed(stats.digest_date, 26) % len(DIGEST_PASTA_LINE_TEMPLATES)]
     window_label = _format_digest_window_msk(stats)
 
-    # Форматирование номинанта Базированного ОП
+    # Форматирование номинанта Базированного ОП (с [Tag] для открытых анонов и ссылкой >>#post_num)
     if stats.based_op_id and stats.based_op_reactions > 0:
+        op_is_iso = stats.based_op_id in iso_set
         op_anon = _mask_anon(stats.based_op_id)
         op_verdict = html.escape(verdicts["based_op"])
         op_count_line = _format_digest_count_line(op_line_tpl, stats.based_op_reactions)
+        op_post_line = ""
+        if stats.based_op_top_post_num and not op_is_iso:
+            op_excerpt = _format_digest_excerpt(stats.based_op_snippet, max_chars=140)
+            op_rx_badge = f" (+{stats.based_op_top_post_reactions})" if stats.based_op_top_post_reactions > 0 else ""
+            op_post_line = f"📌 Пост <b>&gt;&gt;#{stats.based_op_top_post_num}</b>{op_rx_badge}: <i>{op_excerpt}</i>\n"
         op_block = (
             f"👑 <b>Базированный ОП суток:</b>\n"
             f"👉 <b>{op_anon}</b>\n"
             f"{op_count_line}\n"
+            f"{op_post_line}"
             f"🗞 <i>«{op_verdict}»</i>\n"
             f"💰 <i>Награда: +{int(BASED_OP_REWARD):,} ₪ и золотой бейдж в /passport.</i>"
         )
@@ -1090,18 +1258,25 @@ def format_daily_digest_card(
             "<i>Сегодня никто не заслужил уважения борды — сплошной порожняк.</i>"
         )
 
-    # Форматирование номинанта Сорта говна суток
+    # Форматирование номинанта Сорта говна суток (с [Tag] для открытых анонов и ссылкой >>#post_num)
     if stats.clown_id and stats.clown_reactions > 0:
+        clown_is_iso = stats.clown_id in iso_set
         clown_anon = _mask_anon(stats.clown_id)
         clown_verdict = html.escape(verdicts["clown"])
         if stats.clown_reactions <= 5:
             clown_count_line = _format_digest_count_line(clown_low_tpl, stats.clown_reactions)
         else:
             clown_count_line = _format_digest_count_line(clown_high_tpl, stats.clown_reactions)
+        clown_post_line = ""
+        if stats.clown_top_post_num and not clown_is_iso:
+            clown_excerpt = _format_digest_excerpt(stats.clown_snippet, max_chars=140)
+            clown_rx_badge = f" (-{stats.clown_top_post_reactions})" if stats.clown_top_post_reactions > 0 else ""
+            clown_post_line = f"📌 Пост <b>&gt;&gt;#{stats.clown_top_post_num}</b>{clown_rx_badge}: <i>{clown_excerpt}</i>\n"
         clown_block = (
             f"💩 <b>Обосрамс суток:</b>\n"
             f"👉 <b>{clown_anon}</b>\n"
             f"{clown_count_line}\n"
+            f"{clown_post_line}"
             f"🗞 <i>«{clown_verdict}»</i>\n"
             f"🪙 <i>Утешительный приз: 1 ржавый шекель на проезд.</i>"
         )
@@ -1111,20 +1286,25 @@ def format_daily_digest_card(
             "<i>Удивительно, но сегодня обошлось без эпических сливов.</i>"
         )
 
-    # Форматирование номинанта Священной Пасты
+    # Форматирование номинанта Священной Пасты (без [Tag] автора по правилу e8a1d64a)
     if stats.sacred_pasta_post_num and stats.sacred_pasta_reactions >= MIN_SACRED_PASTA_REACTIONS:
         pasta_verdict = html.escape(verdicts["sacred_pasta"])
         pasta_count_line = _format_digest_count_line(pasta_line_tpl, stats.sacred_pasta_reactions)
         raw_text = stats.sacred_pasta_snippet.strip()
         if len(raw_text) > 180:
             raw_text = raw_text[:180] + "..."
-        safe_snippet = html.escape(raw_text) if raw_text else "<i>[Медиаконтент]</i>"
+        safe_snippet = html.escape(raw_text) if raw_text else "[Медиаконтент]"
+        pasta_quote_line = (
+            f"💬 <i>«{safe_snippet}»</i>\n"
+            if raw_text and not _is_deleted_post_snippet(raw_text)
+            else f"💬 <i>{_format_digest_excerpt(stats.sacred_pasta_snippet, max_chars=180)}</i>\n"
+        )
 
         pasta_block = (
             f"📜 <b>Священная Паста суток:</b>\n"
             f"Пост <b>#{stats.sacred_pasta_post_num}</b>\n"
             f"{pasta_count_line}\n"
-            f"💬 <i>«{safe_snippet}»</i>\n"
+            f"{pasta_quote_line}"
             f"🗞 <i>«{pasta_verdict}»</i>\n"
             f"💰 <i>Премия автору: +{int(SACRED_PASTA_REWARD):,} ₪ и почетный статус.</i>"
         )
@@ -1139,6 +1319,11 @@ def format_daily_digest_card(
         if stats.unique_human_reactors > 0
         else " (без ботов/мимиков)"
     )
+    other_note = (
+        f" | ✨ Прочие: <b>{stats.other_human_reactions_total}</b>"
+        if stats.other_human_reactions_total > 0
+        else ""
+    )
 
     card = (
         f"📰 <b>СУТОЧНЫЙ ДАЙДЖЕСТ РЕАКЦИЙ ТГАЧ | {stats.digest_date}</b>\n"
@@ -1151,7 +1336,7 @@ def format_daily_digest_card(
         f"😂 Угар/Ор: <b>{stats.laugh_reactions_total}</b> | "
         f"💩 Сажа/Минус: <b>{stats.negative_reactions_total}</b> | "
         f"🤔 Мысли/Шок: <b>{stats.thinking_reactions_total}</b> | "
-        f"😢 Драма: <b>{stats.drama_reactions_total}</b>)\n\n"
+        f"😢 Драма: <b>{stats.drama_reactions_total}</b>{other_note})\n\n"
         f"────────────────────\n"
         f"{op_block}\n\n"
         f"{clown_block}\n\n"
@@ -1622,7 +1807,12 @@ async def publish_daily_digest(
             isolated_uids = await get_isolated_user_ids(digest_uids, db=db)
     except Exception:
         isolated_uids = set()
+    await _hydrate_recent_digest_verdicts(db)
     commentary = await generate_digest_commentary(stats, stream=stream)
+    if commentary:
+        if len(_LAST_DIGEST_COMMENTARY) >= 32:
+            _LAST_DIGEST_COMMENTARY.pop(next(iter(_LAST_DIGEST_COMMENTARY)), None)
+        _LAST_DIGEST_COMMENTARY[stats.digest_date] = dict(commentary)
     card_text = format_daily_digest_card(stats, stream=stream, commentary=commentary, isolated_user_ids=isolated_uids)
     if len(card_text) > 4096:
         plain_card = html.unescape(_HTML_TAG_STRIP_RE.sub("", card_text))

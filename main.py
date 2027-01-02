@@ -592,8 +592,8 @@ RE_POST_HEADER_CLEAN = re.compile(r'^(Пост №\d+.*?\n|Post No\.\d+.*?\n)', 
 RE_SYSTEM_HEADER_CLEAN = re.compile(r'^(###.*?###|<i>.*?</i>)\s*\n?', flags=re.MULTILINE)
 _ANIME_KEYS_SORTED = sorted(ANIME_COMMAND_MAP.keys(), key=len, reverse=True)
 _ANIME_CMDS_PATTERN = "|".join(re.escape(k) for k in _ANIME_KEYS_SORTED)
-RE_ANIME_CMD = re.compile(rf"^/({_ANIME_CMDS_PATTERN})(?:@\w+)?(?=\s|\d|$)", re.IGNORECASE)
-RE_ANIME_STACK = re.compile(rf"(?<![A-Za-z0-9_.:/\-])/({_ANIME_CMDS_PATTERN})(?:@\w+)?(?=\s|\d|$)(?:(\d+)|(?:\s+(\d+)))?", re.IGNORECASE)
+RE_ANIME_CMD = re.compile(rf"^/({_ANIME_CMDS_PATTERN})(?:@\w+)?(?:\d+)?/?(?=\s|$)", re.IGNORECASE)
+RE_ANIME_STACK = re.compile(rf"(?<![A-Za-z0-9_.:/\-])/({_ANIME_CMDS_PATTERN})(?:@\w+)?(?:(\d+)/?(?=\s|$)|/?(?:\s+(\d+))?(?=\s|$))", re.IGNORECASE)
 RE_REPLY_QUOTE = re.compile(r'(Пост №|Post No\.)(<[^>]+>)*(\s*<[^>]+>)*(\d+)')
 RE_REPLY_QUOTE_FORMAT = re.compile(r'(Пост №|Post No\.)(<[^>]+>)*(\s*<[^>]+>)*(\d+)')
 RE_MULTI_REPLY = re.compile(r'>>(\d+)')
@@ -5522,8 +5522,8 @@ def _build_weapons_shop_content(user_id: int, balance: float, shit_charges: int 
         f"9. 💊 <b>Шизо-Таблетка</b> — <i>{p_schizo} ₪</i> (Шиза: /schizopill)\n"
         f"10. 🚮 <b>Билет Дворника</b> — <i>{p_jan} ₪</i> (Удаление /del на 6ч)\n"
         f"11. 🚔 <b>Пативэн</b> — <i>{p_van} ₪</i> (ОМОН на 5-30м: /partyvan)\n"
-        f"12. 🧯 <b>Огнетушитель ОБЭП</b> — <i>{p_ext} ₪</i> (Анти-рейд и /extinguish)\n\n"
-        f"💡 <i>Смыть дебаффы: Аминазин в Аптеке или /extinguish!</i>"
+        f"12. 🧯 <b>Огнетушитель ОБЭП (3 заряда)</b> — <i>{p_ext} ₪</i> — 3 в 1: авто-щит от <code>/raid_oligarch</code> (спасает до 10% капитала / 1M ₪), отмыв союзника или себя (<code>/extinguish</code>, все слои 💩×N) и пенное обезоруживание врага на 5 мин!\n\n"
+        f"💡 <i>Чем отличается от Аминазина? Аминазин (/cure, 60 ₪) — дешёвая таблетка только для себя; Огнетушитель защищает от рейда ОБЭП, спасает союзника и глушит врага!</i>"
     )
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [
@@ -5713,7 +5713,7 @@ def _build_pharma_shop_content(user_id: int, balance: float):
     text = (
         f"💊 <b>АПТЕКА, ЗАЩИТА И КОРРУПЦИЯ</b>\n"
         f"Твой баланс: <code>{int(balance):,} ₪</code>\n\n"
-        f"1. 💊 <b>Аминазин</b> — <i>{p_pills} ₪</i> (Моментально смывает ВСЕ дебаффы: флаги UA/RU 🇺🇦🇷🇺, говно 💩, блевоту 🤮, понос и шизу. Команда: /cure)\n"
+        f"1. 💊 <b>Аминазин</b> — <i>{p_pills} ₪</i> (Дешёвое самоочищение <b>только для себя</b>: смывает флаги UA/RU 🇺🇦🇷🇺, говно 💩, блевоту 🤮, понос, шизу и пену. Команда: /cure. <i>Для анти-рейда ОБЭП, лечения союзника и пенной атаки бери Огнетушитель в Оружии!</i>)\n"
         f"2. 🪞 <b>Зеркальный щит (1ч)</b> — <i>{p_shield} ₪</i> (Отражает любые PvP-атаки и дебаффы прямо в нападающего!)\n"
         f"3. 📜 <b>Взятка модератору</b> — <i>{p_bribe} ₪</i> (Моментально снимает обычный мут. Команда: /bribe)\n"
         f"4. 👽 <b>Шапочка из фольги (6ч)</b> — <i>{p_foil} ₪</i> (Пассивная защита от грабежа и говна)\n"
@@ -6491,13 +6491,13 @@ async def cmd_buy(message: types.Message, board_id: str | None, stream: str = 'r
             f"5. 💊 Шизотаблетка — {p('schizopill'):,} ₪ (<code>/buy 5</code> или <code>/buy шизотаблетка</code>)\n"
             f"6. 🚮 Билет Дворника — {p('janitor'):,} ₪ (<code>/buy 6</code> или <code>/buy дворник</code>)\n"
             f"7. 🚔 Пативэн — {p('partyvan'):,} ₪ (<code>/buy 7</code> или <code>/buy пативэн</code>)\n"
-            f"8. 🧯 Огнетушитель ОБЭП — {p('extinguisher_obep'):,} ₪ (<code>/buy 8</code> или <code>/buy огнетушитель</code>)\n"
+            f"8. 🧯 Огнетушитель ОБЭП (3 зар., анти-рейд/союзник/пена 5м) — {p('extinguisher_obep'):,} ₪ (<code>/buy 8</code> или <code>/buy огнетушитель</code>)\n"
             f"9. 🐒 Говно — {p('shit'):,} ₪ (<code>/buy говно</code> или <code>/buy говно 5</code>, до 20 шт)\n"
             f"10. 🤮 Блевота — {p('vomit'):,} ₪ (<code>/buy 10</code> или <code>/buy блевота</code>)\n"
             f"11. 🇺🇦 Флаг Украины — {p('flag_ua'):,} ₪ (<code>/buy 11</code> или <code>/buy flag_ua</code>)\n"
             f"12. 🇷🇺 Флаг России — {p('flag_ru'):,} ₪ (<code>/buy 12</code> или <code>/buy flag_ru</code>)\n\n"
             "<b>💊 Аптека, защита и кейсы:</b>\n"
-            f"• 💊 Аптечка (Аминазин) — {p('pills'):,} ₪ (<code>/buy аптечка</code>)\n"
+            f"• 💊 Аптечка (Аминазин, самоочищение /cure) — {p('pills'):,} ₪ (<code>/buy аптечка</code>)\n"
             f"• 🪞 Зеркальный щит — {p('shield'):,} ₪ (<code>/buy щит</code>)\n"
             f"• 👽 Фольга (Шапочка) — {p('tinfoil'):,} ₪ (<code>/buy фольга</code>)\n"
             f"• 📦 Мусорный пакет — {p('lootbox_trash'):,} ₪ (<code>/buy кейс</code>)\n"
@@ -7966,7 +7966,7 @@ async def cb_wiki_cat_weapons(callback: types.CallbackQuery, board_id: str | Non
         "4. 🐒 <b>Кусок говна (/shit) и 🚽 Слабительное (/curse):</b>\n"
         "• <i>Эффект:</i> Говно ~1ч / понос ~1ч (до <b>78 мин</b> с Токсичностью, снижается Рассудком; защита: Берцы ОМОНа / Кибер-Ушанка / Сет Палата №6).\n\n"
         "5. 🧯 <b>Огнетушитель ОБЭП (/extinguish, 3 заряда):</b>\n"
-        "• <i>Эффект:</i> Смывает дебаффы с себя/другого ИЛИ <b>обезоруживает врага пеной на 5 мин</b> (вскрывая цифровой стелс!).\n\n"
+        "• <i>Эффект:</i> Смывает ВСЕ слои дебаффов с себя/союзника (в отличие от Аминазина только на себя), <b>обезоруживает врага пеной на 5 мин</b> (вскрывая стелс!) И <b>автоматически гасит рейд <code>/raid_oligarch</code></b> (экономит до 10% капитала / 1M ₪)!\n\n"
         "6. 🚔 <b>Пативэн-Ган (/partyvan):</b>\n"
         "• <i>Эффект:</i> Автозак на <b>3ч → 1.5ч → 45м → 20м</b> за 24ч (&lt;50 постов — отлёт без траты рации).\n\n"
         "☣️ <b>Бонус Токсичности (шмот /wardrobe):</b>\n"
@@ -8044,8 +8044,9 @@ async def cb_wiki_cat_pharma(callback: types.CallbackQuery, board_id: str | None
     board_id = board_id or "b"
     text = (
         "💊 <b>СПРАВОЧНИК: АПТЕКА И ЗАЩИТА</b>\n\n"
-        "1. 💊 <b>Аминазин:</b>\n"
-        "• Моментально смывает дебаффы (говно, понос, шизофрению).\n\n"
+        "1. 💊 <b>Аминазин (/cure):</b>\n"
+        "• Дешёвое разовое самоочищение <b>только для себя</b>: смывает говно, блевоту, флаги, понос, шизу и пену.\n"
+        "• <i>Не спасает от рейда ОБЭП, не лечит союзника и не атакует — для этого нужен Огнетушитель ОБЭП в Оружии.</i>\n\n"
         "2. 🔰 <b>Зеркальный Щит:</b>\n"
         "• Действует 1 час. Отражает атаки и дебаффы обратно в нападающего!\n\n"
         "3. 📜 <b>Взятка (Индульгенция):</b>\n"
@@ -10838,7 +10839,12 @@ async def cmd_shit(message: types.Message, board_id: str | None, stream: str = '
     await log_global_event('bot', f"💩 SHIT: Юзер Anon[{get_anon_id(user_id)}] обмазал говном Anon[{get_anon_id(target_id)}] на /{board_id}/ на {dur_str}{stack_note}")
     register_attacker_effect("shit_gun", user_id, target_id, eff_dur_target)
     from common.debuff_phrases import get_shit_hit_text
-    extra_hit_line = f"\n<i>(Слоёв на цели: {new_stacks} · осталось зарядов: {rem_shit_charges})</i>" if (new_stacks > 1 or rem_shit_charges > 0) else ""
+    from combat_moderation_engine import format_shit_brawl_status
+    extra_hit_line = (
+        f"\n<i>({format_shit_brawl_status(new_stacks, eff_dur_target, rem_shit_charges, max_cap_sec=SHIT_MAX_STACK_SECONDS)})</i>"
+        if (new_stacks > 1 or rem_shit_charges >= 0)
+        else ""
+    )
     await message.answer(get_shit_hit_text(dur_str) + extra_hit_line, parse_mode="HTML")
 
     # Троттлинг ЛС жертве: макс 1 DM за 60с на цель (защита от 429).
@@ -13978,23 +13984,36 @@ async def cmd_pay(message: types.Message, board_id: str | None, stream: str = 'r
         return
 
     # Атомарная транзакция
+    iso_blocked = None
     async with db_transaction(db):
-        sender_bal_fresh = await get_user_global_balance(db, sender_id)
-        if sender_bal_fresh < total_deduct:
-            await message.reply("❌ Недостаточно средств на момент проведения транзакции.", parse_mode="HTML")
-            return
+        if await _is_user_isolated_any(db, sender_id, board_id):
+            iso_blocked = "sender"
+        elif await _is_user_isolated_any(db, target_user_id, board_id):
+            iso_blocked = "target"
+        else:
+            sender_bal_fresh = await get_user_global_balance(db, sender_id)
+            if sender_bal_fresh < total_deduct:
+                await message.reply("❌ Недостаточно средств на момент проведения транзакции.", parse_mode="HTML")
+                return
 
-        ok, new_sender_bal = await deduct_user_global_balance(db, sender_id, board_id, total_deduct)
-        if not ok:
-            await message.reply("❌ Ошибка при списании шекелей из казны.", parse_mode="HTML")
-            return
+            ok, new_sender_bal = await deduct_user_global_balance(db, sender_id, board_id, total_deduct)
+            if not ok:
+                await message.reply("❌ Ошибка при списании шекелей из казны.", parse_mode="HTML")
+                return
 
-        await add_user_global_balance(db, target_user_id, board_id, amount)
-        if fee > 0:
-            await add_to_abu_fund(db, fee, sender_id, f"Налог за перевод от [{sender_anon}] к [{target_anon}]")
-        await record_user_transaction(db, sender_id, -total_deduct, 'pay', f'Перевод анону [{target_anon}] (Налог Абу: {fee} ₪)')
-        await record_user_transaction(db, target_user_id, amount, 'pay', f'Перевод от анона [{sender_anon}]')
-        receiver_bal = await get_user_global_balance(db, target_user_id)
+            await add_user_global_balance(db, target_user_id, board_id, amount)
+            if fee > 0:
+                await add_to_abu_fund(db, fee, sender_id, f"Налог за перевод от [{sender_anon}] к [{target_anon}]")
+            await record_user_transaction(db, sender_id, -total_deduct, 'pay', f'Перевод анону [{target_anon}] (Налог Абу: {fee} ₪)')
+            await record_user_transaction(db, target_user_id, amount, 'pay', f'Перевод от анона [{sender_anon}]')
+            receiver_bal = await get_user_global_balance(db, target_user_id)
+
+    if iso_blocked == "sender":
+        await message.answer("🧘 <b>Вы находитесь в режиме самоизоляции.</b> Перевод шекелей недоступен (капитал заморожен).", parse_mode="HTML")
+        return
+    if iso_blocked == "target":
+        await message.reply("🧘 <b>Перевод невозможен!</b>\nПолучатель находится в режиме самоизоляции и не принимает переводы.", parse_mode="HTML")
+        return
 
     flavors = [
         "Шекели успешно перекочевали в чужой карман.",
@@ -14018,6 +14037,16 @@ async def cmd_pay(message: types.Message, board_id: str | None, stream: str = 'r
     )
 
     # Уведомление получателю в ЛС
+    pay_dm_kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="🎰 Казино (/casino)", callback_data="cas:hub"),
+            InlineKeyboardButton(text="🛒 Магазин (/shop)", callback_data="shop_main_hub"),
+        ],
+        [
+            InlineKeyboardButton(text="🏦 В Банк (/bank)", callback_data="bank_main"),
+            InlineKeyboardButton(text="💰 Кошелёк (/wallet)", callback_data="prof_wallet"),
+        ],
+    ])
     try:
         await message.bot.send_message(
             target_user_id,
@@ -14025,6 +14054,7 @@ async def cmd_pay(message: types.Message, board_id: str | None, stream: str = 'r
             f"Щедрый анон [<code>{sender_anon}</code>] подогрел тебя на <b>+{amount:,} ₪</b>!\n"
             f"💳 Твой новый баланс: <code>{int(receiver_bal):,} ₪</code>\n\n"
             f"<i>Можешь спустить их в /casino или купить заточку в /shop</i>",
+            reply_markup=pay_dm_kb,
             parse_mode="HTML"
         )
     except Exception:
@@ -14962,10 +14992,10 @@ async def cmd_wallet(message: types.Message, board_id: str | None, stream: str =
                 history_body += f"🔴 {amt_str} ₪ ({desc_safe})\n"
             else:
                 history_body += f"⚪️ 0 ₪ ({desc_safe})\n"
-        history_body += f"🟡 <b>{int(balance):,} ₪</b> (Доступно к выводу и тратам)\n"
+        history_body += f"🟡 <b>{int(balance):,} ₪</b> (Доступно для трат, ставок и /bank)\n"
     elif balance > 0 or is_new_wallet:
         history_body += f"🟢 +{int(balance):,} ₪ (Стартовый баланс / Активность)\n"
-        history_body += f"🟡 <b>{int(balance):,} ₪</b> (Доступно к выводу и тратам)\n"
+        history_body += f"🟡 <b>{int(balance):,} ₪</b> (Доступно для трат, ставок и /bank)\n"
     else:
         if last_failed > 0:
             history_body += f"🔴 -{int(last_failed):,} ₪ (Gateway Reject: 115-FZ)\n"
@@ -14988,6 +15018,8 @@ async def cmd_wallet(message: types.Message, board_id: str | None, stream: str =
     if stars > 0:
         text += f"\n🚨 <b>Статус розыска:</b> {'⭐️' * stars} (Награда за голову: <code>{int(bounty):,} ₪</code>! Сбрось через /bribe_cop или жди ареста)"
 
+    from common.referral_engine import REFERRAL_REWARD_REFERRER
+    _ref_bonus_int = int(REFERRAL_REWARD_REFERRER)
     bot_user = await message.bot.get_me()
     ref_code = get_referral_code(user_id)
     async with db_transaction(db):
@@ -15009,11 +15041,11 @@ async def cmd_wallet(message: types.Message, board_id: str | None, stream: str =
                 InlineKeyboardButton(text="🏆 Trophies (/ach)", callback_data="achievements_view")
             ],
             [
-                InlineKeyboardButton(text="💸 Withdraw", callback_data="start_withdrawal"),
+                InlineKeyboardButton(text="💸 Withdraw (prank 🤡)", callback_data="start_withdrawal"),
                 InlineKeyboardButton(text="📊 Rates", callback_data="scam_rates")
             ],
             [
-                InlineKeyboardButton(text="🤝 Invite Friend (+1488 ₪)", switch_inline_query=f"\nJoin Tgach! Referral: {ref_link}")
+                InlineKeyboardButton(text=f"🤝 Invite Friend (+{_ref_bonus_int:,} ₪)", switch_inline_query=f"\nJoin Tgach! Referral (+{_ref_bonus_int:,} ₪): {ref_link}")
             ]
         ])
     else:
@@ -15031,11 +15063,11 @@ async def cmd_wallet(message: types.Message, board_id: str | None, stream: str =
                 InlineKeyboardButton(text="🏆 Достижения (/ach)", callback_data="achievements_view")
             ],
             [
-                InlineKeyboardButton(text="💸 Вывести средства", callback_data="start_withdrawal"),
+                InlineKeyboardButton(text="💸 Вывод (шутка 🤡)", callback_data="start_withdrawal"),
                 InlineKeyboardButton(text="📊 Курс биржи", callback_data="scam_rates")
             ],
             [
-                InlineKeyboardButton(text="🤝 Пригласить друга (+1488 ₪)", switch_inline_query=f"\nЗаходи в Тгач! За каждого друга начисляют +1488 шекелей и платят за реакции! Моя ссылка: {ref_link}")
+                InlineKeyboardButton(text=f"🤝 Пригласить друга (+{_ref_bonus_int:,} ₪)", switch_inline_query=f"\nЗаходи в Тгач! За каждого друга начисляют +{_ref_bonus_int:,} шекелей и платят за реакции! Моя ссылка: {ref_link}")
             ]
         ])
 
@@ -15070,7 +15102,11 @@ async def cb_start_withdrawal(callback: types.CallbackQuery, state: FSMContext, 
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🟢 Sberbank", callback_data="wd_method_sber"), InlineKeyboardButton(text="🟡 Tinkoff", callback_data="wd_method_tinkoff")],[InlineKeyboardButton(text="💠 СБП (По номеру)", callback_data="wd_method_sbp"), InlineKeyboardButton(text="🔵 ВТБ", callback_data="wd_method_vtb")],[InlineKeyboardButton(text="💵 USDT (TRC20)", callback_data="wd_method_usdt"), InlineKeyboardButton(text="🟠 Bitcoin (BTC)", callback_data="wd_method_btc")],[InlineKeyboardButton(text="🔷 Ethereum (ETH)", callback_data="wd_method_eth"), InlineKeyboardButton(text="🟣 Solana (SOL)", callback_data="wd_method_sol")],[InlineKeyboardButton(text="🔍 Monero (XMR)", callback_data="wd_method_xmr")],[InlineKeyboardButton(text="🔙 Назад", callback_data="menu_main")]
     ])
 
-    wd_text = f"💸 <b>Вывод средств</b>\nДоступно: {int(balance)} ₪\n\n👇 Выберите метод вывода:"
+    wd_text = (
+        f"💸 <b>Вывод средств (шуточный симулятор 🤡)</b>\n"
+        f"Доступно: {int(balance)} ₪ <i>(внутренние фантики борды — реальные рубли/крипта не выводятся!)</i>\n\n"
+        "👇 Выберите «метод» для пранка:"
+    )
     await _render_shop_subview(callback, wd_text, kb, category="wallet")
     await state.set_state(WithdrawalStates.choosing_method)
 
@@ -15126,7 +15162,8 @@ async def cb_select_method_expired(callback: types.CallbackQuery):
 
 def _get_tgach_rates_content():
     res = ["📈 <b>ПРАЙС-ЛИСТ И КУРСЫ TGACH PAY / EXCHANGE</b>\n"]
-    res.append("💰 <b>Доходы:</b> Реферал <code>+1488₪</code> | Тред <code>+150₪</code> | Смена <code>+15–160₪</code> | Daily <code>+100–2,000 ₪</code> (x2 в НГ-ивент) | Реакции <code>+150..850 ₪</code> / <code>-75..-320 ₪</code>\n")
+    from common.referral_engine import REFERRAL_REWARD_REFERRER
+    res.append(f"💰 <b>Доходы:</b> Реферал <code>+{int(REFERRAL_REWARD_REFERRER):,}₪</code> | Тред <code>+150₪</code> | Смена <code>+15–160₪</code> | Daily <code>+100–2,000 ₪</code> (x2 в НГ-ивент) | Реакции <code>+150..850 ₪</code> / <code>-75..-320 ₪</code>\n")
     res.append("🛒 <b>Магазин:</b> Говно/Аминазин <code>100₪</code> | Заточка/VIP <code>400₪</code> | Мут-Ган/Щит <code>600–800₪</code> | Фольга/Понос <code>800₪</code> | Дворник/Шиза <code>1000₪</code> | Пасскод <code>1488₪</code> | Пативэн <code>2000₪</code>\n")
     res.append("⚔️ <b>Движ и ставки:</b> <code>/court</code> (суд, 250₪, 15% в Фонд Абу) | <code>/bet</code> (тотализатор треда) | <code>/battle</code> (голосовой баттл 1v1)\n")
     res.append("💎 <b>Курс крипты (за 100 ₪):</b>")
@@ -15778,15 +15815,20 @@ async def _build_work_card(user_id: int, board_id: str) -> tuple[str, InlineKeyb
         InlineKeyboardButton(text="🔄 Обновить", callback_data="work_refresh")
     ])
 
-    # Navigation rows
+    # Navigation rows (unified SSOT cross-links via common.work_engine)
+    from common.work_engine import get_work_crosslink_rows
+    _has_lb = bool(
+        items.get("lootbox_trash", 0) or items.get("lootbox_gold", 0) or items.get("lootbox_whale", 0)
+    )
+    for _xl_row in get_work_crosslink_rows(has_lootbox=_has_lb):
+        kb_buttons.append([InlineKeyboardButton(text=_lbl, callback_data=_cb) for _lbl, _cb in _xl_row])
     kb_buttons.append([
-        InlineKeyboardButton(text="🛒 В Магазин (/shop)", callback_data="shop_main_hub"),
-        InlineKeyboardButton(text="💰 Кошелек", callback_data="prof_wallet")
+        InlineKeyboardButton(text="💰 Кошелек", callback_data="prof_wallet"),
+        InlineKeyboardButton(text="🎭 Персонаж RPG", callback_data="avatar_view"),
     ])
     alerts_off = items.get("work_alerts_disabled", False)
     alerts_btn_label = "🔕 Уведомления: ВЫКЛ" if alerts_off else "🔔 Уведомления: ВКЛ"
     kb_buttons.append([
-        InlineKeyboardButton(text="🎭 Персонаж RPG", callback_data="avatar_view"),
         InlineKeyboardButton(text=alerts_btn_label, callback_data="work_toggle_alerts")
     ])
 
@@ -18642,9 +18684,14 @@ async def cmd_passport(message: types.Message, board_id: str | None = None, stre
         ],
         [
             InlineKeyboardButton(text="🛒 В магазин", callback_data="shop_main_hub"),
-            InlineKeyboardButton(text="🔄 Обновить", callback_data="prof_card"),
+            InlineKeyboardButton(text="🛍 Барахолка", callback_data="market_main_hub"),
         ],
         [
+            InlineKeyboardButton(text="💼 Работа", callback_data="work_main_hub"),
+            InlineKeyboardButton(text="🏴‍☠️ Даркнет", callback_data="darknet_hub"),
+        ],
+        [
+            InlineKeyboardButton(text="🔄 Обновить", callback_data="prof_card"),
             InlineKeyboardButton(text="⬅️ Главное меню", callback_data="menu_main"),
         ],
     ])
@@ -18790,9 +18837,14 @@ async def cb_prof_card(callback: types.CallbackQuery, board_id: str | None, stre
         ],
         [
             InlineKeyboardButton(text="🛒 В магазин", callback_data="shop_main_hub"),
-            InlineKeyboardButton(text="🔄 Обновить", callback_data="prof_card"),
+            InlineKeyboardButton(text="🛍 Барахолка", callback_data="market_main_hub"),
         ],
         [
+            InlineKeyboardButton(text="💼 Работа", callback_data="work_main_hub"),
+            InlineKeyboardButton(text="🏴‍☠️ Даркнет", callback_data="darknet_hub"),
+        ],
+        [
+            InlineKeyboardButton(text="🔄 Обновить", callback_data="prof_card"),
             InlineKeyboardButton(text="⬅️ Главное меню", callback_data="menu_main"),
         ],
     ])
@@ -19685,15 +19737,35 @@ async def cmd_dossier(message: types.Message, board_id: str | None = None, strea
         f"📑 <i>{escape_html(chosen_footer)}</i>"
     ])
 
+    lines.append(
+        "\n<i>Движ: /auction • /bet • /court • /battle • /darknet • /market</i>"
+    )
     dossier_text = "\n".join(lines)
+    dossier_kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="🪪 Мой паспорт", callback_data="prof_card"),
+            InlineKeyboardButton(text="💰 Кошелёк", callback_data="prof_wallet"),
+        ],
+        [
+            InlineKeyboardButton(text="🛒 Магазин", callback_data="shop_main_hub"),
+            InlineKeyboardButton(text="🛍 Барахолка", callback_data="market_main_hub"),
+        ],
+        [
+            InlineKeyboardButton(text="💼 Работа", callback_data="work_main_hub"),
+            InlineKeyboardButton(text="🏴‍☠️ Даркнет", callback_data="darknet_hub"),
+        ],
+    ])
     from banner_manager import send_banner_message
-    await send_banner_message(
+    sent_dossier = await send_banner_message(
         bot=message.bot,
         chat_id=message.chat.id,
         caption=dossier_text,
+        reply_markup=dossier_kb,
         category="schizo",
         parse_mode="HTML"
     )
+    if sent_dossier and hasattr(sent_dossier, "message_id") and getattr(sent_dossier, "chat", None):
+        _record_menu_owner(sent_dossier.chat.id, sent_dossier.message_id, caller_id)
 
 
 
@@ -21730,8 +21802,9 @@ async def cmd_start(message: types.Message, state: FSMContext, board_id: str | N
     if command_payload and command_payload.lower() in ("token", "token_request"):
         await cmd_token(message, board_id, stream=stream)
         return
-    if command_payload and command_payload.lower() in ("bet", "court", "stats_hub"):
-        payload_key = command_payload.lower()
+    _payload_low = command_payload.lower() if command_payload else ""
+    if command_payload and _payload_low in ("bet", "court", "stats_hub", "casino", "abu_fund", "whale_safe"):
+        payload_key = _payload_low
         if payload_key == "bet":
             from bet_engine import cmd_bet
             await cmd_bet(message, board_id=board_id, stream=stream)
@@ -21744,10 +21817,60 @@ async def cmd_start(message: types.Message, state: FSMContext, board_id: str | N
             from stats_hub_router import cmd_stats_hub
             await cmd_stats_hub(message, board_id=board_id, stream=stream)
             return
+        if payload_key == "casino":
+            await cmd_casino_hub(message, board_id=board_id, stream=stream)
+            return
+        if payload_key == "abu_fund":
+            await cmd_abu_fund(message, board_id=board_id, stream=stream)
+            return
+        if payload_key == "whale_safe":
+            from auction_engine import cmd_whale_safe
+            await cmd_whale_safe(message, board_id=board_id)
+            return
+    if command_payload and _payload_low.startswith("post_"):
+        _raw_pnum = _payload_low[5:]
+        if _raw_pnum.isascii() and _raw_pnum.isdecimal() and int(_raw_pnum) > 0:
+            _pnum = int(_raw_pnum)
+            from common.database import get_post_by_num
+            _post = await get_post_by_num(_pnum)
+            if not _post or _post.get("is_shadow"):
+                await message.answer(f"📭 Пост <code>#{_pnum}</code> не найден или скрыт.", parse_mode="HTML")
+                return
+            _p_board = escape_html(str(_post.get("board_id") or board_id))
+            _p_content = _post.get("content")
+            if isinstance(_p_content, str):
+                try:
+                    _p_content = json.loads(_p_content)
+                except Exception:
+                    _p_content = {"text": _p_content}
+            _p_text = ""
+            if isinstance(_p_content, dict):
+                _p_text = str(_p_content.get("text") or _p_content.get("caption") or "").strip()
+            if not _p_text:
+                _p_text = str(_post.get("text_content") or "").strip()
+            if len(_p_text) > 600:
+                _p_text = _p_text[:600].rstrip() + "…"
+            _body = escape_html(_p_text) if _p_text else "<i>[Медиапост]</i>"
+            await message.answer(
+                f"📌 <b>Пост #{_pnum}</b> (<code>/{_p_board}/</code>)\n\n"
+                f"{_body}\n\n"
+                f"<i>↩️ Чтобы ответить в тред: напиши</i> <code>&gt;&gt;{_pnum} свой текст</code>",
+                parse_mode="HTML",
+            )
+            return
+    _reserved_start_payloads = {
+        "token", "token_request", "bet", "court", "stats_hub",
+        "start", "help", "menu", "shop", "work", "casino", "wallet",
+        "abu_fund", "whale_safe",
+    }
     if (
         command_payload
-        and command_payload.lower().startswith(("ref_", "ref-", "r_"))
-        and not command_payload.lower().startswith("thread_")
+        and _payload_low not in _reserved_start_payloads
+        and not _payload_low.startswith(("thread_", "post_"))
+        and (
+            _payload_low.startswith(("ref_", "ref-", "r_"))
+            or (len(command_payload) >= 4 and re.fullmatch(r"[A-Za-z0-9_-]+", command_payload) is not None)
+        )
     ):
         try:
             from common.referral_engine import process_start_referral
@@ -21891,7 +22014,7 @@ async def cmd_start(message: types.Message, state: FSMContext, board_id: str | N
                 "🌐 <b>完全匿名の掲示板文化</b>\n"
                 "Telegram内で蘇るクラシックな画像掲示板。VPNやキャプチャなしで即座にアクセス。プロフィールもアイコンも履歴も存在しません。言葉そのものが評価される世界です。\n\n"
                 "⚙️ <b>自律的に呼吸するシステム</b>\n"
-                "返信でスレッドが形成され、リアクションがシェケル(+150..850 / -75..-320 ₪)を動かします。<code>/court</code>(人民裁判)・<code>/bet</code>(賭け)・<code>/battle</code>(音声バトル)・<code>/amulet</code>(5スタイル)・AI人格(キберчед/キбервайфу)が稼働中。\n\n"
+                "返信でスレッドが形成され、リアクションがシェケル(+150..850 / -75..-320 ₪)を動かします。<code>/court</code>(人民裁判)・<code>/bet</code>(賭け)・<code>/battle</code>(音声バトル)・<code>/amulet</code>(5スタイル)・AI人格(サイバーチャド/サイバーワイフ)が稼働中。\n\n"
                 "☕ <b>深夜の居場所</b>\n"
                 "SNSの虚飾から離れ、日常では言えない本音や深夜の思索、アニメや不条理なユーモアを自由に語り合えます。\n\n"
                 "<i>お茶を用意して、混沌のストリームへようこそ。ここは君の居場所だ、名無しさん。</i>"
@@ -21980,14 +22103,15 @@ async def cb_set_stream(callback: types.CallbackQuery, board_id: str | None, str
             except Exception:
                 pass
     await safe_callback_answer(callback)
-@dp.message(Command(commands=['b', 'po', 'pol', 'a', 'sex', 'vg', 'int', 'test', 'trash', 'ai']))
+@dp.message(F.text.regexp(r"(?i)^/(?:b|po|pol|a|sex|vg|int|test|trash|ai)(?:@\w+)?/?(?=\s|$)"))
 async def cmd_show_board_info(message: types.Message, board_id: str | None, stream: str = 'ru'):
     """
     Отвечает на команду с названием доски, предоставляя информацию о ней.
     """
     if not board_id: return
     lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
-    requested_board_alias = (message.text or message.caption or "").lstrip('/')
+    raw_cmd_tok = ((message.text or message.caption or "").split() or [""])[0]
+    requested_board_alias = raw_cmd_tok.split("@", 1)[0].lstrip('/').rstrip('/').lower()
     if requested_board_alias == 'pol': requested_board_alias = 'po'
     if requested_board_alias not in BOARD_CONFIG:
         await message.delete()
@@ -22538,7 +22662,7 @@ async def cmd_nsfw(message: types.Message, board_id: str | None, stream: str = '
         await message.answer(err)
 
 
-@dp.message(F.text.regexp(rf"(?i)^/({_ANIME_CMDS_PATTERN})(?:@\w+)?(?=\s|\d|$)"))
+@dp.message(F.text.regexp(rf"(?i)^/({_ANIME_CMDS_PATTERN})(?:@\w+)?(?:\d+)?/?(?=\s|$)"))
 async def handle_stacked_anime_commands(message: types.Message, board_id: str | None, stream: str = 'ru'):
     """
     Универсальный обработчик для всех аниме-команд.
@@ -25445,7 +25569,17 @@ async def _handle_quick_menu_invite(callback, board_id: str, lang: str):
         source_list = INVITE_TEXTS
     txt_raw = random.choice(source_list)
     txt = txt_raw.replace("@dvach_chatbot", board_username).replace("@tgchan_chatbot", board_username)
-    await callback.message.answer(f"<code>{escape_html(txt)}</code>", parse_mode="HTML")
+    user_id = callback.from_user.id if getattr(callback, "from_user", None) else None
+    _, share_url, ref_block, share_btn = await _build_invite_referral_context(user_id, board_username, txt, lang)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=share_btn, url=share_url)],
+    ])
+    await callback.message.answer(
+        f"<code>{escape_html(txt)}</code>\n\n{ref_block}",
+        reply_markup=kb,
+        parse_mode="HTML",
+        disable_web_page_preview=True,
+    )
 
 async def _handle_quick_menu_admin(callback, lang: str):
     contact_url = "https://t.me/voprosy?start=rba30"

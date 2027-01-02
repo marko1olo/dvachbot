@@ -2007,15 +2007,16 @@ async def transcribe_and_roast_voice_note(bot, message: Message, board_id: str =
             except Exception as roast_err:
                 logger.warning(f"⚠️ Ошибка генерации роаста: {roast_err}")
 
-                roasts = CONTEXTUAL_REPLIES.get(r'\b(голосов[ауи]|кружоч[еик]|гс|записал|послушай|аудио)\b', [
-                    "Полминуты мычал в микрофон как конченый, а мысли ровно хуй да нихуя. Закрой ебало или пиши буквами, долбоёб.",
-                    "Нахуя ты этот тухлый высер надиктовал с таким важным еблом? Вытри слюни и сформулируй хоть одну живую мысль, уёбок.",
-                    "Поток бессвязной хуйни ради самого факта записи. Зря только кислород переводил, блядь.",
-                    "Голосовуха ни о чём — ни дикции, ни смысла, одна ебучая вода. Проспись нахуй, оратор комнатный.",
-                    "Записал какую-то унылую ссанину и сидит довольный. Убери потный палец от микрофона нахуй.",
-                    "Тридцать секунд пиздежа в пустоту — даже сломанный домофон в подъезде звучит умнее тебя, сука.",
-                ])
-                roast = random.choice(roasts)
+        if not roast and not has_cyberchad_amulet:
+            _voice_fallback_pool = CONTEXTUAL_REPLIES.get(r'\b(голосов[ауи]|кружоч[еик]|гс|записал|послушай|аудио)\b', [
+                "Полминуты мычал в микрофон как конченый, а мысли ровно хуй да нихуя. Закрой ебало или пиши буквами, долбоёб.",
+                "Нахуя ты этот тухлый высер надиктовал с таким важным еблом? Вытри слюни и сформулируй хоть одну живую мысль, уёбок.",
+                "Поток бессвязной хуйни ради самого факта записи. Зря только кислород переводил, блядь.",
+                "Голосовуха ни о чём — ни дикции, ни смысла, одна ебучая вода. Проспись нахуй, оратор комнатный.",
+                "Записал какую-то унылую ссанину и сидит довольный. Убери потный палец от микрофона нахуй.",
+                "Тридцать секунд пиздежа в пустоту — даже сломанный домофон в подъезде звучит умнее тебя, сука.",
+            ])
+            roast = pick_non_repeating_fallback(_voice_fallback_pool, get_recent_persona_outputs(board_id))
 
         if not roast and has_cyberchad_amulet:
             roast = pick_amulet_fallback_roast(
@@ -3381,7 +3382,7 @@ def format_music_style_rating(rating: str | None, *, style: str = "roast") -> st
     if not rating:
         return default_txt
     r = _strip_music_unknown_artifacts(clean_html_tags(str(rating))).strip()
-    r = re.sub(r'^[«"\'\`]+|[»"\'\`]+$', '', r).strip()
+    r = re.sub(r'^[«"\'\`]+|[»"\'\`;,]+$', '', r).strip()
     r = re.sub(r'💩', emoji, r)
     r = re.sub(rf'{emoji}(?:\s*{emoji})+', emoji, r).strip()
     r = re.sub(r'(\))\s*(?:/?\s*\d*\s*/?\s*10\s*' + emoji + r'?|' + emoji + r')+\s*$', r'\1', r).strip()
@@ -6568,18 +6569,32 @@ async def build_cyberchad_context(
             p_clean = _strip_isolated_anon_tags(p_clean, isolated_user_ids)
 
             if p_clean:
+                _is_waifu_ctx = (persona_id == "waifu")
                 if is_parent_chad:
-                    rel_instruction = (
-                        f"🎯 ДИАЛОГ С КИБЕРЧЕДОМ: Собеседник ({author_handle}) обращается НАПРЯМУЮ К ТЕБЕ (Киберчеду), отвечая на твою реплику >>{parent_pnum}.\n"
-                        f"Отвечай ему ПРЕДМЕТНО по сути его претензии, спора или вопроса! Разнеси его аргументы и логику, кроя отборными хуями, но оставаясь строго в контексте темы спора!"
-                    )
+                    if _is_waifu_ctx:
+                        rel_instruction = (
+                            f"🎯 ОТВЕТ КИБЕРВАЙФУ НА ВЕТКУ: Собеседник ({author_handle}) отвечает на предыдущий пост персоны «{p_sender}» (>>{parent_pnum}) и зовёт именно ТЕБЯ — Кибервайфу.\n"
+                            f"Отвечай тепло, игриво и с лёгкой ехидной подколкой строго в СВОЁМ образе Кибервайфу! Не перенимай грубость и мат Киберчеда!"
+                        )
+                    else:
+                        rel_instruction = (
+                            f"🎯 ДИАЛОГ С КИБЕРЧЕДОМ: Собеседник ({author_handle}) обращается НАПРЯМУЮ К ТЕБЕ (Киберчеду), отвечая на твою реплику >>{parent_pnum}.\n"
+                            f"Отвечай ему ПРЕДМЕТНО по сути его претензии, спора или вопроса! Разнеси его аргументы и логику, кроя отборными хуями, но оставаясь строго в контексте темы спора!"
+                        )
                 elif author_id and p_aid and author_id != p_aid:
-                    rel_instruction = (
-                        f"🎯 РЕПЛАЙ АНОНА НА ДРУГОГО АНОНА: Собеседник ({author_handle}) отвечает на пост >>{parent_pnum} ({p_sender}).\n"
-                        f"• Если {author_handle} призывает тебя разобраться, наехать, оценить или обоссать автора поста >>{parent_pnum} (например, пишет «обоссы», «поясни за него», «глянь на этого дауна», «скажи ему» и т.п.) — ТВОЯ ГЛАВНАЯ ЦЕЛЬ ДЛЯ АТАКИ — АВТОР ЦИТИРУЕМОГО ПОСТА ({p_sender})! Обоссы {p_sender} за его пост/вложение >>{parent_pnum}, а автора призывающего реплая ({author_handle}) можешь мимоходом пнуть за стукачество или немощность.\n"
-                        f"• Если {author_handle} и {p_sender} спорят между собой — вмешайся как доминант треда и уничтожь того, кто порет большую дичь!\n"
-                        f"• ВНИМАНИЕ: это ДВА РАЗНЫХ ЧЕЛОВЕКА! Пост >>{parent_pnum} написал {p_sender}, а реплай написал {author_handle}! СТРОЖАЙШЕ ЗАПРЕЩЕНО называть их вслух «из первого блока» или «из второго блока»!"
-                    )
+                    if _is_waifu_ctx:
+                        rel_instruction = (
+                            f"🎯 РЕПЛАЙ АНОНА НА ДРУГОГО АНОНА: Собеседник ({author_handle}) отвечает на пост >>{parent_pnum} ({p_sender}) и зовёт ТЕБЯ — Кибервайфу.\n"
+                            f"Отреагируй с тёплой иронией, игриво и остроумно по сути обоих постов, без грубого мата и агрессии!\n"
+                            f"• ВНИМАНИЕ: это ДВА РАЗНЫХ ЧЕЛОВЕКА! Пост >>{parent_pnum} написал {p_sender}, а реплай написал {author_handle}! Не путай их и не называй «из первого/второго блока»!"
+                        )
+                    else:
+                        rel_instruction = (
+                            f"🎯 РЕПЛАЙ АНОНА НА ДРУГОГО АНОНА: Собеседник ({author_handle}) отвечает на пост >>{parent_pnum} ({p_sender}).\n"
+                            f"• Если {author_handle} призывает тебя разобраться, наехать, оценить или обоссать автора поста >>{parent_pnum} (например, пишет «обоссы», «поясни за него», «глянь на этого дауна», «скажи ему» и т.п.) — ТВОЯ ГЛАВНАЯ ЦЕЛЬ ДЛЯ АТАКИ — АВТОР ЦИТИРУЕМОГО ПОСТА ({p_sender})! Обоссы {p_sender} за его пост/вложение >>{parent_pnum}, а автора призывающего реплая ({author_handle}) можешь мимоходом пнуть за стукачество или немощность.\n"
+                            f"• Если {author_handle} и {p_sender} спорят между собой — вмешайся как доминант треда и уничтожь того, кто порет большую дичь!\n"
+                            f"• ВНИМАНИЕ: это ДВА РАЗНЫХ ЧЕЛОВЕКА! Пост >>{parent_pnum} написал {p_sender}, а реплай написал {author_handle}! СТРОЖАЙШЕ ЗАПРЕЩЕНО называть их вслух «из первого блока» или «из второго блока»!"
+                        )
                 else:
                     rel_instruction = (
                         f"Автор целевого сообщения ({author_handle}) продолжает свою ветку >>{parent_pnum}. Держи нить разговора!"
@@ -6608,7 +6623,7 @@ async def build_cyberchad_context(
 
     # === [БЛОК 0: ТВОЁ ТЕКУЩЕЕ НАСТРОЕНИЕ (ЭМОЦИОНАЛЬНЫЙ ФОКУС)] ===
     block_mood = ""
-    if include_mood:
+    if include_mood and persona_id != "waifu":
         selected_mood = None
         if isinstance(mood_flavor, dict):
             selected_mood = mood_flavor
@@ -7681,10 +7696,15 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
                 )
             else:
                 target_directive = ""
+            _cta_line = (
+                "ТВОЙ ОТВЕТ В ОБРАЗЕ КИБЕРВАЙФУ — тепло, игриво, без злобы и мата (верни строго валидный JSON согласно инструкции):"
+                if persona_id == "waifu"
+                else "ТВОЙ ВЕРДИКТ И РАЗНОС (верни строго валидный JSON согласно инструкции):"
+            )
             user_prompt_text = (
                 f"{rich_context}{target_directive}{_injection_note}\n\n"
                 f"{_len_hint}\n"
-                f"ТВОЙ ВЕРДИКТ И РАЗНОС (верни строго валидный JSON согласно инструкции):"
+                f"{_cta_line}"
             )
     else:
         # Спонтанная интервенция в срач — синхронизирована с effective_spontaneous_cooldown() (1200с днём / 2400с ночью)
@@ -7719,6 +7739,14 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
                     if not _can_spont:
                         logger.info(f"⏳ [Cyberchad Intervention] Shared spontaneous budget blocked ({_spont_cd_reason}) on /{board_id}/ — silent skip.")
                         return False
+                    try:
+                        import anchor_bot as _anchor_mod
+                        _anchor_inflight = getattr(_anchor_mod, "_in_flight_ts", None)
+                        if isinstance(_anchor_inflight, dict) and board_id in _anchor_inflight:
+                            logger.info(f"⏳ [Cyberchad Intervention] Anchor already in-flight on /{board_id}/ — skipping spontaneous collision.")
+                            return False
+                    except Exception:
+                        pass
 
                     should_intervene = True
                     is_direct_mode = False
@@ -8342,6 +8370,14 @@ async def schedule_persona_reply(bot, board_id: str, target_post_num: int, conte
             if not _can_spont:
                 logger.info(f"⏳ [schedule_persona_reply] Spontaneous budget blocked ({_spont_reason}) on /{board_id}/ — silent skip.")
                 return
+            try:
+                import anchor_bot as _anchor_mod
+                _anchor_inflight = getattr(_anchor_mod, "_in_flight_ts", None)
+                if isinstance(_anchor_inflight, dict) and board_id in _anchor_inflight:
+                    logger.info(f"⏳ [schedule_persona_reply] Anchor already in-flight on /{board_id}/ — skipping spontaneous collision.")
+                    return
+            except Exception:
+                pass
 
         # Задержка естественности (45-90s for spontaneous pacing; 6-18s for direct dialogue)
         if not is_admin_trigger:
@@ -8490,10 +8526,15 @@ async def schedule_persona_reply(bot, board_id: str, target_post_num: int, conte
                 persona_prompt = _build_cast_system_prompt(persona_id, is_direct=is_dialogue)
                 caption_label = (persona_spec.caption or '').strip()
                 _len_hint = build_length_mirror_hint(context_text, length_profile=_reply_len_profile)
+                _reply_cta = (
+                    "ТВОЙ ОТВЕТ В ОБРАЗЕ КИБЕРВАЙФУ — тепло, игриво, без злобы и мата (верни строго валидный JSON согласно инструкции):"
+                    if persona_id == "waifu"
+                    else "ТВОЙ ВЕРДИКТ И РАЗНОС (верни строго валидный JSON согласно инструкции):"
+                )
                 user_prompt = (
                     f"{rich_context}\n\n"
                     f"{_len_hint}\n"
-                    f"ТВОЙ ВЕРДИКТ И РАЗНОС (верни строго валидный JSON согласно инструкции):"
+                    f"{_reply_cta}"
                 )
 
             if is_dialogue and target_author_id and target_author_id > 0 and hasattr(bot, "send_chat_action"):

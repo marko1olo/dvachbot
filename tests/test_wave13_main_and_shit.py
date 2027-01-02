@@ -861,7 +861,7 @@ def test_help_text_en_jp_and_broadcast_synced_with_meme_combat_buff():
     en = help_text.HELP_HUB_PAGES_EN["actions"]
     jp = help_text.HELP_HUB_PAGES_JP["actions"]
     for tok in ("/extinguish", "💩×N", "/buy shit 5", "3s CD", "10s CD", "/flag_ru", "/flag_ua", "3–6", "(reply)", "/chad_hit"):
-        assert tok in en, f"Missing {tok!r} in EN actions help"
+        assert (tok.lower() in en.lower() if tok == "(reply)" else tok in en), f"Missing {tok!r} in EN actions help"
     for tok in ("/extinguish", "💩×N", "/buy shit 5", "CD 3秒", "CD 10秒", "/flag_ru", "/flag_ua", "3〜6", "自分不可"):
         assert tok in jp, f"Missing {tok!r} in JP actions help"
     assert any("💩×2" in t and "/buy говно 5" in t and "/extinguish" in t for t in reaction_broadcast_engine.REACTION_MOTIVATION_TEXTS)

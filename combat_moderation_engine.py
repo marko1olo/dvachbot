@@ -29,6 +29,7 @@ from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 from common.db_pool import get_pool
 from common.anon_identity import get_anon_id
+from common.bot_helpers import safe_callback_answer
 
 COOLDOWN_STORAGE = "combat_cooldowns.json"
 _COOLDOWN_FILE_LOCK = threading.Lock()
@@ -66,7 +67,7 @@ def load_combat_cooldowns():
     if not os.path.exists(COOLDOWN_STORAGE):
         return
     try:
-        with open(COOLDOWN_STORAGE, "r") as f:
+        with open(COOLDOWN_STORAGE, "r", encoding="utf-8") as f:
             data = json.load(f)
             now = time.time()
             cutoff_pair = now - 1800.0
@@ -516,6 +517,93 @@ def format_duration_str(seconds: int) -> str:
     return f"{seconds}с"
 
 
+CLEANSE_ITEM_ROLES: Dict[str, Dict[str, Any]] = {
+    "pills": {
+        "name": "💊 Аминазин",
+        "command": "/cure",
+        "self_cleanse": True,
+        "ally_rescue": False,
+        "offensive_disarm": False,
+        "anti_obep_raid": False,
+        "summary": "Дешёвая самоочистка (60 ₪): смывает все дебаффы и КД боя ТОЛЬКО с себя.",
+    },
+    "extinguisher_obep": {
+        "name": "🧯 Огнетушитель ОБЭП",
+        "command": "/extinguish",
+        "charges": 3,
+        "self_cleanse": True,
+        "ally_rescue": True,
+        "offensive_disarm": True,
+        "anti_obep_raid": True,
+        "summary": (
+            "Тактический мультитул (3 заряда): "
+            "1) пассивно тушит рейд ОБЭП; "
+            "2) Reply по грязному союзнику — смывает дебаффы с другого; "
+            "3) Reply по чистому врагу — пена на 5 мин, выбивает всё оружие и вскрывает стелс; "
+            "4) без реплая — аварийная самоочистка (для себя выгоднее /cure)."
+        ),
+    },
+}
+
+
+def classify_extinguisher_mode(
+    user_id: int,
+    target_id: Optional[int] = None,
+    target_has_debuff: bool = False,
+) -> str:
+    """
+    Classifies /extinguish usage mode so callers/UI can clearly explain why it differs from Аминазин:
+      - 'self_cleanse': no reply / self reply (backup cleanse; /cure is cheaper)
+      - 'ally_rescue': reply on a debuffed anon (unique to extinguisher_obep)
+      - 'offensive_disarm': reply on a clean anon (5-min foamy disarm + stealth reveal; unique)
+    """
+    if not target_id or target_id <= 0 or target_id == user_id:
+        return "self_cleanse"
+    return "ally_rescue" if target_has_debuff else "offensive_disarm"
+
+
+def format_extinguisher_vs_aminazin_guide(
+    pills_price: int = 60,
+    ext_price: int = 1200,
+    charges: int = 3,
+) -> str:
+    """Returns crisp player-facing comparison between Аминазин (/cure) and Огнетушитель ОБЭП (/extinguish)."""
+    eff_charges = max(1, int(charges or 1))
+    per_charge = int(round(max(0, int(ext_price or 0)) / eff_charges))
+    return (
+        f"💊 <b>Аминазин (/cure, {int(pills_price):,} ₪):</b> дешёвая самоочистка только себя.\n"
+        f"🧯 <b>Огнетушитель ОБЭП (/extinguish, {int(ext_price):,} ₪ / {eff_charges} зар., ~{per_charge:,} ₪/зар.):</b> "
+        f"пассивный щит от рейда ОБЭП + отмыть союзника (Reply) + обезоружить врага пеной на 5 мин со вскрытием стелса (Reply). "
+        f"<i>Для одной самоочистки выгоднее /cure!</i>"
+    )
+
+
+def format_shit_brawl_status(
+    stacks: int,
+    duration_sec: int,
+    rem_charges: int,
+    max_cap_sec: int = 3 * 3600,
+) -> str:
+    """Formats concise feedback for non-lethal /shit stacking brawls."""
+    eff_stacks = max(1, int(stacks or 1))
+    eff_rem = max(0, int(rem_charges or 0))
+    cap_tag = " (кап)" if duration_sec >= max_cap_sec else ""
+    dur_txt = format_duration_str(max(0, int(duration_sec or 0)))
+    ammo_txt = f"зарядов: {eff_rem}" if eff_rem > 0 else "карманы пусты — пополни в /shop"
+    return f"Слоёв на цели: {eff_stacks} ({dur_txt}{cap_tag}) · {ammo_txt}"
+
+
+async def _persist_victim_immunity(db: Any, user_id: int, expires_at: float) -> None:
+    """Best-effort persistence of post-appeal/bail victim immunity across bot restarts."""
+    if not db or not user_id or user_id <= 0:
+        return
+    try:
+        from common.database import record_user_immunity
+        await record_user_immunity(db, int(user_id), "votemute", float(expires_at))
+    except Exception as imm_err:
+        logger.debug(f"Could not persist combat victim immunity for {user_id}: {imm_err}")
+
+
 def create_combat_appeal_session(
     board_id: str,
     attacker_id: int,
@@ -620,30 +708,30 @@ async def callback_combat_appeal(callback: types.CallbackQuery):
     async with _COMBAT_ENGINE_LOCK:
         sess = active_combat_appeals.get(session_id)
         if not sess:
-            await callback.answer("⏳ Время на опротестование этого мута истекло.", show_alert=True)
+            await safe_callback_answer(callback, "⏳ Время на опротестование этого мута истекло.", show_alert=True)
             return
 
         if sess.is_appealed:
-            await callback.answer("⚖️ Этот мут уже был отменен общественным голосованием анонов.", show_alert=True)
+            await safe_callback_answer(callback, "⚖️ Этот мут уже был отменен общественным голосованием анонов.", show_alert=True)
             return
 
         if sess.is_bailed or getattr(sess, "_is_processing_bail", False):
-            await callback.answer("💸 Этот мут уже был снят внесением залога (взятки).", show_alert=True)
+            await safe_callback_answer(callback, "💸 Этот мут уже был снят внесением залога (взятки).", show_alert=True)
             return
 
         # 1. Attacker cannot appeal own attack
         if voter_id == sess.attacker_id:
-            await callback.answer("🚫 Доносчик не может голосовать за отмену собственного доноса!", show_alert=True)
+            await safe_callback_answer(callback, "🚫 Доносчик не может голосовать за отмену собственного доноса!", show_alert=True)
             return
 
         # 2. Target cannot self-vote
         if voter_id == sess.target_id:
-            await callback.answer("🚫 Жертва не может голосовать сама за себя! Нужна поддержка других анонов треда.", show_alert=True)
+            await safe_callback_answer(callback, "🚫 Жертва не может голосовать сама за себя! Нужна поддержка других анонов треда.", show_alert=True)
             return
 
         # 3. Double-voting check
         if voter_id in sess.voters:
-            await callback.answer("⚠️ Ты уже отдал свой голос за отмену этого мута!", show_alert=False)
+            await safe_callback_answer(callback, "⚠️ Ты уже отдал свой голос за отмену этого мута!", show_alert=False)
             return
 
     # 4. Voter eligibility: minimum 10 posts to avoid burner bot brigades
@@ -651,25 +739,25 @@ async def callback_combat_appeal(callback: types.CallbackQuery):
     voter_posts = await get_user_posts_count(db, voter_id, sess.board_id)
 
     if voter_posts < 10:
-        await callback.answer("⛔ Голосовать за апелляцию могут только участники с 10+ постами на борде.", show_alert=True)
+        await safe_callback_answer(callback, "⛔ Голосовать за апелляцию могут только участники с 10+ постами на борде.", show_alert=True)
         return
 
     async with _COMBAT_ENGINE_LOCK:
         sess = active_combat_appeals.get(session_id)
         if not sess:
-            await callback.answer("⏳ Время на опротестование этого мута истекло.", show_alert=True)
+            await safe_callback_answer(callback, "⏳ Время на опротестование этого мута истекло.", show_alert=True)
             return
 
         if sess.is_appealed:
-            await callback.answer("⚖️ Этот мут уже был отменен общественным голосованием анонов.", show_alert=True)
+            await safe_callback_answer(callback, "⚖️ Этот мут уже был отменен общественным голосованием анонов.", show_alert=True)
             return
 
         if sess.is_bailed or getattr(sess, "_is_processing_bail", False):
-            await callback.answer("💸 Этот мут уже был снят внесением залога (взятки).", show_alert=True)
+            await safe_callback_answer(callback, "💸 Этот мут уже был снят внесением залога (взятки).", show_alert=True)
             return
 
         if voter_id in sess.voters:
-            await callback.answer("⚠️ Ты уже отдал свой голос за отмену этого мута!", show_alert=False)
+            await safe_callback_answer(callback, "⚠️ Ты уже отдал свой голос за отмену этого мута!", show_alert=False)
             return
 
         # Add vote
@@ -677,7 +765,7 @@ async def callback_combat_appeal(callback: types.CallbackQuery):
         current_votes = len(sess.voters)
 
         if current_votes < APPEAL_VOTES_REQUIRED:
-            await callback.answer(f"⚖️ Твой протест учтен ({current_votes}/{APPEAL_VOTES_REQUIRED})!", show_alert=False)
+            await safe_callback_answer(callback, f"⚖️ Твой протест учтен ({current_votes}/{APPEAL_VOTES_REQUIRED})!", show_alert=False)
             # Update button text
             kb = get_combat_appeal_keyboard(session_id, current_votes, APPEAL_VOTES_REQUIRED)
             try:
@@ -690,11 +778,13 @@ async def callback_combat_appeal(callback: types.CallbackQuery):
         sess.is_appealed = True
         active_combat_appeals.pop(session_id, None)
 
-    # Immediately remove mute and set 1 hour immunity
+    # Immediately remove mute and set 1 hour immunity (memory + best-effort DB persistence)
     from common.bot_helpers import remove_regular_mute
     await remove_regular_mute(sess.target_id, sess.board_id)
     from shared_state import set_partyvan_victim_immunity
-    set_partyvan_victim_immunity(sess.target_id, int(time.time()) + 3600)
+    immunity_until = int(time.time()) + 3600
+    set_partyvan_victim_immunity(sess.target_id, immunity_until)
+    await _persist_victim_immunity(db, sess.target_id, float(immunity_until))
 
     # Fine the false accuser / abusive attacker (scaled by attacker capital)
     fine_amount = float(ATTACKER_FALSE_REPORT_FINE)
@@ -742,7 +832,7 @@ async def callback_combat_appeal(callback: types.CallbackQuery):
     except Exception as e:
         logger.error(f"Error fining attacker {sess.attacker_id}: {e}")
 
-    await callback.answer("⚖️ Единогласный протест принят! Мут немедленно аннулирован!", show_alert=True)
+    await safe_callback_answer(callback, "⚖️ Единогласный протест принят! Мут немедленно аннулирован!", show_alert=True)
 
     fine_line = (
         f"• С доносчика <b>{attacker_label}</b> удержан штраф <code>-{int(fine_amount)} ₪</code> за клевету и телефонный терроризм!"
@@ -893,7 +983,9 @@ async def callback_combat_bail(callback: types.CallbackQuery):
 
         await remove_regular_mute(sess.target_id, sess.board_id)
         from shared_state import set_partyvan_victim_immunity
-        set_partyvan_victim_immunity(sess.target_id, int(time.time()) + 3600)
+        immunity_until = int(time.time()) + 3600
+        set_partyvan_victim_immunity(sess.target_id, immunity_until)
+        await _persist_victim_immunity(db, sess.target_id, float(immunity_until))
 
         payer_label = await _format_public_anon_label(db, payer_id, sess.board_id)
         payer_tag = "Жертва лично внесла" if payer_id == sess.target_id else f"Благородный {payer_label} внёс"
