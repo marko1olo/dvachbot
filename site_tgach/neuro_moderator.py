@@ -281,9 +281,241 @@ def _build_gemini_native_payload(
     return payload
 
 
+def _extract_json_dict_from_raw(raw_content: str, *, context_label: str) -> dict | None:
+    """Strips <think> / markdown fences and parses a non-empty JSON dict from model text."""
+    content = (raw_content or "").strip()
+    if "<think>" in content:
+        content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
+        if "<think>" in content:
+            content = re.sub(r"<think>.*", "", content, flags=re.DOTALL).strip()
+    if "```" in content:
+        match = re.search(r"```(?:json)?(.*?)```", content, re.DOTALL)
+        if match:
+            content = match.group(1).strip()
+    json_match = re.search(r"\{.*\}", content, re.DOTALL)
+    if json_match:
+        content = json_match.group(0).strip()
+    if not content:
+        logger.debug(f"{context_label} response was empty / pure reasoning without JSON payload")
+        return None
+    try:
+        parsed = json.loads(content)
+    except json.JSONDecodeError as jde:
+        logger.warning(f"{context_label} JSON Parse Warning: {jde} | Raw AI Response: {raw_content[:150]}")
+        return None
+    if isinstance(parsed, dict) and parsed:
+        return parsed
+    logger.warning(f"{context_label} returned invalid/empty JSON ({type(parsed).__name__}) | Raw AI Response: {raw_content[:150]}")
+    return None
+
+
+def _build_groq_vision_messages(messages: list) -> list:
+    """Shrinks inline data-URL images when needed so Groq Vision (qwen/qwen3.8-27b) stays well under request caps."""
+    try:
+        from site_tgach.vision import prepare_image_for_groq
+    except Exception:
+        return messages
+    out: list = []
+    for m in messages:
+        if not isinstance(m, dict) or not isinstance(m.get("content"), list):
+            out.append(m)
+            continue
+        new_parts = []
+        for part in m["content"]:
+            if isinstance(part, dict) and part.get("type") == "image_url":
+                url_val = (part.get("image_url") or {}).get("url") or ""
+                if isinstance(url_val, str) and url_val.startswith("data:image/") and ";base64," in url_val:
+                    b64_part = url_val.split(";base64,", 1)[1]
+                    try:
+                        raw_bytes = base64.b64decode(b64_part)
+                        if len(raw_bytes) > 80_000:
+                            shrunk = prepare_image_for_groq(raw_bytes, max_size=640)
+                            if shrunk:
+                                new_url = f"data:image/jpeg;base64,{base64.b64encode(shrunk).decode('utf-8')}"
+                                new_parts.append({"type": "image_url", "image_url": {"url": new_url}})
+                                continue
+                    except Exception:
+                        pass
+            new_parts.append(part)
+        out.append({**m, "content": new_parts})
+    return out
+
+
+async def _call_groq_models_json(
+    messages: list,
+    models: list[str],
+    strategies: list[dict],
+    groq_max_tokens: int,
+    *,
+    is_vision_second_opinion: bool = False,
+) -> tuple[dict | None, bool]:
+    """Tries Groq models in order. Returns (parsed_dict_or_None, had_safety_refusal)."""
+    had_refusal = False
+    eff_messages = _build_groq_vision_messages(messages) if is_vision_second_opinion else messages
+    no_groq_tokens = False
+    for current_model in models:
+        if no_groq_tokens:
+            break
+        for _i in range(2):
+            token = groq_pool.get_token()
+            if not token:
+                logger.error("❌ No Groq tokens available; falling back to Gemini.")
+                no_groq_tokens = True
+                break
+
+            for strategy in strategies:
+                try:
+                    async with _get_neuromod_http_client(strategy["proxy"]) as client:
+                        groq_payload = {
+                            "model": current_model,
+                            "messages": eff_messages,
+                            "max_tokens": groq_max_tokens,
+                            "temperature": 0.1,
+                        }
+                        resp = await _execute_groq_post(
+                            client,
+                            "https://api.groq.com/openai/v1/chat/completions",
+                            headers={"Authorization": f"Bearer {token}"},
+                            json_data=groq_payload,
+                        )
+                        if resp.status_code == 400 and any(
+                            k in resp.text.lower()
+                            for k in ("max_tokens", "max_completion_tokens", "max completion tokens")
+                        ):
+                            rlow = resp.text.lower()
+                            retry_payload = dict(groq_payload)
+                            m_cap = re.search(
+                                r"(?:less than or equal to|<=|at most|maximum[^0-9]{0,20}|exceeds[^0-9]{0,20})\s*(\d+)",
+                                rlow,
+                            )
+                            if (
+                                m_cap
+                                and 1 <= int(m_cap.group(1)) < groq_max_tokens
+                                and not any(u in rlow for u in ("unsupported", "unknown", "unrecognized", "not allowed"))
+                            ):
+                                retry_payload["max_tokens"] = int(m_cap.group(1))
+                            else:
+                                retry_payload.pop("max_tokens", None)
+                            logger.warning(
+                                f"⚠️ Groq 400 max_tokens for {current_model} ({resp.text[:120]}); "
+                                f"retrying with max_tokens={retry_payload.get('max_tokens', '<omitted>')}"
+                            )
+                            resp = await _execute_groq_post(
+                                client,
+                                "https://api.groq.com/openai/v1/chat/completions",
+                                headers={"Authorization": f"Bearer {token}"},
+                                json_data=retry_payload,
+                            )
+
+                        if resp.status_code == 200:
+                            rjson = resp.json() if hasattr(resp, "json") else {}
+                            choices = rjson.get("choices") if isinstance(rjson, dict) else None
+                            if not choices:
+                                logger.debug(f"DeepCheck Groq ({current_model}) returned 200 with no choices")
+                                return None, had_refusal
+                            raw_content = str(((choices[0] or {}).get("message") or {}).get("content") or "").strip()
+                            parsed = _extract_json_dict_from_raw(
+                                raw_content,
+                                context_label=f"DeepCheck Groq ({current_model})",
+                            )
+                            if parsed is not None:
+                                if is_vision_second_opinion:
+                                    logger.info(
+                                        f"✅ [DeepCheck] Groq Vision ({current_model}) resolved Gemini safety refusal."
+                                    )
+                                return parsed, False
+                            return None, had_refusal
+                        elif resp.status_code == 429:
+                            logger.warning(f"⚠️ Groq 429 Rate Limit for {current_model}. Penalizing key and cooling down 2.5s.")
+                            groq_pool.penalize_token(token, 120.0)
+                            await asyncio.sleep(2.5)
+                            break
+                        elif resp.status_code == 404:
+                            logger.warning(f"⚠️ Groq model {current_model} not found (404). Cooldown 2.5s, skipping model.")
+                            groq_pool.penalize_token(token, 2.5)
+                            await asyncio.sleep(2.5)
+                            break
+                        elif resp.status_code == 401:
+                            logger.warning(
+                                f"⚠️ Groq key {secret_fingerprint(token)} is unauthorized (401). Setting 15m cooldown."
+                            )
+                            groq_pool.penalize_token(token, 900.0)
+                            break
+                        else:
+                            logger.warning(f"DeepCheck HTTP Error {resp.status_code}: {resp.text}")
+                            if resp.status_code == 400 and any(
+                                w in resp.text.lower() for w in ("refusal", "safety", "prohibited", "content policy")
+                            ):
+                                logger.warning("DeepCheck API refusal/safety filter triggered.")
+                                had_refusal = True
+                                return None, True
+                            await asyncio.sleep(2.5)
+                            break
+                except Exception as e:
+                    err_str = str(e).lower()
+                    if (
+                        (re.search(r'\b401\b', err_str)
+                        or "unauthorized" in err_str
+                        or "invalid api key" in err_str)
+                        and "413" not in err_str
+                    ):
+                        logger.warning(
+                            f"⚠️ Groq key {secret_fingerprint(token)} is unauthorized (401 Exception). Setting 15m cooldown."
+                        )
+                        groq_pool.penalize_token(token, 900.0)
+                        break
+                    if "429" in err_str or "rate limit" in err_str:
+                        groq_pool.penalize_token(token, 120.0)
+                        await asyncio.sleep(2.5)
+                        break
+                    if "404" in err_str or "not found" in err_str:
+                        groq_pool.penalize_token(token, 2.5)
+                        await asyncio.sleep(2.5)
+                        break
+                    if strategy["proxy"] is not None:
+                        logger.warning(f"⚠️ [DeepCheck] Proxy connection failed ({e}), falling back to Direct connection...")
+                        continue
+                    logger.error(f"DeepCheck Req Failed ({strategy['name']}): {e}")
+                    await asyncio.sleep(2.5)
+                    break
+    return None, had_refusal
+
+
+async def _resolve_gemini_safety_refusal(
+    messages: list,
+    strategies: list[dict],
+    groq_max_tokens: int,
+    has_images: bool,
+    reason: str,
+) -> dict:
+    """When Gemini triggers PROHIBITED_CONTENT/safety, seek a second opinion from Groq Vision before quarantining."""
+    if has_images and GROQ_MODELS:
+        # Guard against unmocked live Groq traffic when a pytest test only fakes Gemini clients.
+        groq_tokens = groq_pool.get_all_active_tokens() if hasattr(groq_pool, "get_all_active_tokens") else []
+        if groq_tokens and not (
+            os.environ.get("PYTEST_CURRENT_TEST") and httpx.AsyncClient is _ORIG_HTTPX_ASYNC_CLIENT
+        ):
+            logger.info(
+                f"🔄 [DeepCheck] Gemini refused ({reason}); requesting Groq Vision second opinion ({GROQ_MODELS[0]})."
+            )
+            gv_res, _gv_ref = await _call_groq_models_json(
+                messages,
+                GROQ_MODELS,
+                strategies,
+                groq_max_tokens,
+                is_vision_second_opinion=True,
+            )
+            if isinstance(gv_res, dict) and gv_res:
+                return gv_res
+    return {"safety_refusal": True, "reason": reason}
+
+
 async def _safe_groq_json(messages, max_tokens: int | None = None):
     """
     Выполняет запрос к Groq и пытается вернуть JSON с автоматическим фолбэком по моделям.
+    Для изображений сначала используется Gemini (экономия Groq-квоты), но при Gemini safety/PROHIBITED_CONTENT
+    выполняется second-opinion проверка через Groq Vision (qwen/qwen3.8-27b), чтобы безобидный 2D-хентай не
+    улетал в ложный карантин. Если оба отказали — fail-closed (safety_refusal).
     """
     strategies = []
     if PROXY_URL:
@@ -296,139 +528,18 @@ async def _safe_groq_json(messages, max_tokens: int | None = None):
     )
     groq_max_tokens = max(int(max_tokens or 0), 4096)
 
-    # Groq models are text-only here: bypass Groq if images are present to avoid 400 errors
     if not has_images:
-        no_groq_tokens = False
-        for current_model in GROQ_TEXT_MODELS:
-            if no_groq_tokens:
-                break
-            for i in range(2):
-                token = groq_pool.get_token()
-                if not token:
-                    logger.error("❌ No Groq tokens available; falling back to Gemini.")
-                    no_groq_tokens = True
-                    break
-
-                for strategy in strategies:
-                    try:
-                        async with _get_neuromod_http_client(strategy["proxy"]) as client:
-                            groq_payload = {
-                                "model": current_model,
-                                "messages": messages,
-                                "max_tokens": groq_max_tokens,
-                                "temperature": 0.1,
-                            }
-                            resp = await _execute_groq_post(
-                                client,
-                                "https://api.groq.com/openai/v1/chat/completions",
-                                headers={"Authorization": f"Bearer {token}"},
-                                json_data=groq_payload,
-                            )
-                            if resp.status_code == 400 and any(
-                                k in resp.text.lower()
-                                for k in ("max_tokens", "max_completion_tokens", "max completion tokens")
-                            ):
-                                rlow = resp.text.lower()
-                                retry_payload = dict(groq_payload)
-                                m_cap = re.search(
-                                    r"(?:less than or equal to|<=|at most|maximum[^0-9]{0,20}|exceeds[^0-9]{0,20})\s*(\d+)",
-                                    rlow,
-                                )
-                                if (
-                                    m_cap
-                                    and 1 <= int(m_cap.group(1)) < groq_max_tokens
-                                    and not any(u in rlow for u in ("unsupported", "unknown", "unrecognized", "not allowed"))
-                                ):
-                                    retry_payload["max_tokens"] = int(m_cap.group(1))
-                                else:
-                                    retry_payload.pop("max_tokens", None)
-                                logger.warning(
-                                    f"⚠️ Groq 400 max_tokens for {current_model} ({resp.text[:120]}); "
-                                    f"retrying with max_tokens={retry_payload.get('max_tokens', '<omitted>')}"
-                                )
-                                resp = await _execute_groq_post(
-                                    client,
-                                    "https://api.groq.com/openai/v1/chat/completions",
-                                    headers={"Authorization": f"Bearer {token}"},
-                                    json_data=retry_payload,
-                                )
-
-                            if resp.status_code == 200:
-                                raw_content = resp.json()["choices"][0]["message"]["content"].strip()
-                                content = raw_content
-                                if "<think>" in content:
-                                    content = re.sub(r'<think>.*?</think>', '', content, flags=re.DOTALL).strip()
-                                    if "<think>" in content:
-                                        content = re.sub(r'<think>.*', '', content, flags=re.DOTALL).strip()
-                                if "```" in content:
-                                    match = re.search(r"```(?:json)?(.*?)```", content, re.DOTALL)
-                                    if match:
-                                        content = match.group(1).strip()
-                                # Извлекаем JSON объект по внешним фигурным скобкам, если модель добавила текст
-                                json_match = re.search(r"\{.*\}", content, re.DOTALL)
-                                if json_match:
-                                    content = json_match.group(0).strip()
-                                if not content:
-                                    logger.debug(f"DeepCheck response was pure reasoning without JSON payload from {current_model}")
-                                    return None
-                                try:
-                                    return json.loads(content)
-                                except json.JSONDecodeError as jde:
-                                    logger.warning(f"DeepCheck JSON Parse Warning: {jde} | Raw AI Response: {raw_content[:150]}")
-                                    return None
-                            elif resp.status_code == 429:
-                                logger.warning(f"⚠️ Groq 429 Rate Limit for {current_model}. Penalizing key and cooling down 2.5s.")
-                                groq_pool.penalize_token(token, 120.0)
-                                await asyncio.sleep(2.5)
-                                break
-                            elif resp.status_code == 404:
-                                logger.warning(f"⚠️ Groq model {current_model} not found (404). Cooldown 2.5s, skipping model.")
-                                groq_pool.penalize_token(token, 2.5)
-                                await asyncio.sleep(2.5)
-                                break
-                            elif resp.status_code == 401:
-                                logger.warning(
-                                    f"⚠️ Groq key {secret_fingerprint(token)} is unauthorized (401). Setting 15m cooldown."
-                                )
-                                groq_pool.penalize_token(token, 900.0)
-                                break
-                            else:
-                                logger.warning(
-                                    f"DeepCheck HTTP Error {resp.status_code}: {resp.text}"
-                                )
-                                if resp.status_code == 400 and any(w in resp.text.lower() for w in ("refusal", "safety", "prohibited", "content policy")):
-                                    logger.warning("DeepCheck API refusal/safety filter triggered.")
-                                    return {"safety_refusal": True, "reason": "Groq/API Safety Refusal"}
-                                await asyncio.sleep(2.5)
-                                break
-                    except Exception as e:
-                        err_str = str(e).lower()
-                        if (
-                            (re.search(r'\b401\b', err_str)
-                            or "unauthorized" in err_str
-                            or "invalid api key" in err_str)
-                            and "413" not in err_str
-                        ):
-                            logger.warning(
-                                f"⚠️ Groq key {secret_fingerprint(token)} is unauthorized (401 Exception). Setting 15m cooldown."
-                            )
-                            groq_pool.penalize_token(token, 900.0)
-                            break
-                        if "429" in err_str or "rate limit" in err_str:
-                            groq_pool.penalize_token(token, 120.0)
-                            await asyncio.sleep(2.5)
-                            break
-                        if "404" in err_str or "not found" in err_str:
-                            groq_pool.penalize_token(token, 2.5)
-                            await asyncio.sleep(2.5)
-                            break
-                        if strategy["proxy"] is not None:
-                            logger.warning(f"⚠️ [DeepCheck] Proxy connection failed ({e}), falling back to Direct connection...")
-                            continue
-                        else:
-                            logger.error(f"DeepCheck Req Failed ({strategy['name']}): {e}")
-                            await asyncio.sleep(2.5)
-                            break
+        text_res, text_refused = await _call_groq_models_json(
+            messages,
+            GROQ_TEXT_MODELS,
+            strategies,
+            groq_max_tokens,
+            is_vision_second_opinion=False,
+        )
+        if text_res is not None:
+            return text_res
+        if text_refused:
+            return {"safety_refusal": True, "reason": "Groq/API Safety Refusal"}
 
     # === РЕЗЕРВНЫЙ ФОЛБЭК НА GEMINI VISION (NATIVE generateContent + BLOCK_NONE) ===
     # Model-outermost, key-innermost so 429s on one model never skip healthier models.
@@ -489,7 +600,10 @@ async def _safe_groq_json(messages, max_tokens: int | None = None):
                                 resp_low = resp.text.lower()
                                 if any(w in resp_low for w in ("safety", "blocked", "blocklist", "refusal", "prohibited", "content_filter")):
                                     logger.warning(f"⚠️ [DeepCheck] Gemini 400 content safety refusal: {resp.text[:120]}")
-                                    return {"safety_refusal": True, "reason": f"Gemini Safety Refusal: {resp.text[:120]}"}
+                                    return await _resolve_gemini_safety_refusal(
+                                        messages, strategies, groq_max_tokens, has_images,
+                                        f"Gemini Safety Refusal: {resp.text[:120]}",
+                                    )
                                 retried_cfg = False
                                 if include_thinking and "thinking" in resp_low:
                                     include_thinking = False
@@ -531,17 +645,26 @@ async def _safe_groq_json(messages, max_tokens: int | None = None):
                             block_reason = prompt_feedback.get("blockReason")
                             if block_reason:
                                 logger.warning(f"⚠️ [DeepCheck] Gemini prompt blocked: {block_reason}")
-                                return {"safety_refusal": True, "reason": f"Gemini Safety Filter: {block_reason}"}
+                                return await _resolve_gemini_safety_refusal(
+                                    messages, strategies, groq_max_tokens, has_images,
+                                    f"Gemini Safety Filter: {block_reason}",
+                                )
                             for sr in prompt_feedback.get("safetyRatings") or []:
                                 if sr.get("blocked") is True:
                                     logger.warning(f"⚠️ [DeepCheck] Gemini prompt blocked by safety rating: {sr.get('category')}")
-                                    return {"safety_refusal": True, "reason": f"Gemini Safety Filter: {sr.get('category')}"}
+                                    return await _resolve_gemini_safety_refusal(
+                                        messages, strategies, groq_max_tokens, has_images,
+                                        f"Gemini Safety Filter: {sr.get('category')}",
+                                    )
 
                             candidates = resp_json.get("candidates") or []
                             if not candidates:
                                 if any(w in resp.text.lower() for w in ("safety", "block", "prohibited", "content_filter")):
                                     logger.warning("⚠️ [DeepCheck] Gemini returned 200 with empty candidates and safety block")
-                                    return {"safety_refusal": True, "reason": "Gemini Safety Filter: empty candidates"}
+                                    return await _resolve_gemini_safety_refusal(
+                                        messages, strategies, groq_max_tokens, has_images,
+                                        "Gemini Safety Filter: empty candidates",
+                                    )
                                 logger.warning(f"⚠️ [DeepCheck] Gemini Vision fallback ({g_model}) returned empty candidates")
                                 continue
 
@@ -549,7 +672,10 @@ async def _safe_groq_json(messages, max_tokens: int | None = None):
                             for sr in candidate.get("safetyRatings") or []:
                                 if sr.get("blocked") is True:
                                     logger.warning(f"⚠️ [DeepCheck] Gemini candidate blocked by safety rating: {sr.get('category')}")
-                                    return {"safety_refusal": True, "reason": f"Gemini Safety Filter: {sr.get('category')}"}
+                                    return await _resolve_gemini_safety_refusal(
+                                        messages, strategies, groq_max_tokens, has_images,
+                                        f"Gemini Safety Filter: {sr.get('category')}",
+                                    )
 
                             finish_reason = (candidate.get("finishReason") or "").lower()
                             parts_resp = (candidate.get("content") or {}).get("parts") or []
@@ -562,7 +688,10 @@ async def _safe_groq_json(messages, max_tokens: int | None = None):
                                 finish_reason == "other" and not raw_content
                             ):
                                 logger.warning(f"⚠️ [DeepCheck] Gemini safety filter refused content ({finish_reason})")
-                                return {"safety_refusal": True, "reason": f"Gemini Safety Filter: {finish_reason}"}
+                                return await _resolve_gemini_safety_refusal(
+                                    messages, strategies, groq_max_tokens, has_images,
+                                    f"Gemini Safety Filter: {finish_reason}",
+                                )
 
                             content = raw_content
                             if "<think>" in content:
