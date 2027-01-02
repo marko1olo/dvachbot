@@ -483,6 +483,7 @@ from help_text import (
     MECHANICS_INFO_TEXT_RU, MECHANICS_INFO_TEXT_EN, MECHANICS_INFO_TEXT_JP,
     HENTAI_INFO_TEXT_RU, HENTAI_INFO_TEXT_EN, HENTAI_INFO_TEXT_JP,
     CRIME_INFO_TEXT_RU, CRIME_INFO_TEXT_EN, CRIME_INFO_TEXT_JP,
+    FURROLOLI_COMMAND_ALIASES, HENTAI_HELP_ALIASES,
 )
 from japanese_translator import (
     anime_transform, get_monogatari_image,
@@ -579,12 +580,13 @@ ANIME_COMMAND_MAP = {
     "дщдшсщт": get_loli_image,
     "furry": get_furry_image,
     "furri": get_furry_image,
+    "fure": get_furry_image,
     "фурри": get_furry_image,
+    "фуре": get_furry_image,
+    "фурре": get_furry_image,
+    "фури": get_furry_image,
     "furrololi": get_furry_loli_image,
-    "furryloli": get_furry_loli_image,
-    "lolifurry": get_furry_loli_image,
-    "фуррилоли": get_furry_loli_image,
-    "лолифурри": get_furry_loli_image,
+    **{k: get_furry_loli_image for k in FURROLOLI_COMMAND_ALIASES if k != "furrololi"},
     "waifu": get_random_anime_image,
     "вайфу": get_random_anime_image,
     "art": get_random_anime_image,
@@ -22764,8 +22766,8 @@ class StackedAnimeHandler:
             },
             **{k: 'gatari' for k in ("gatari", "monogatari")},
             **{k: 'loli' for k in ("loli", "lolicon", "lolis", "lol1", "lolico", "лоли", "лоликон", "дщдш", "дщдшсщт")},
-            **{k: 'furrololi' for k in ("furrololi", "furryloli", "lolifurry", "фуррилоли", "лолифурри")},
-            **{k: 'furry' for k in ("furry", "furri", "фурри")},
+            **{k: 'furrololi' for k in FURROLOLI_COMMAND_ALIASES},
+            **{k: 'furry' for k in ("furry", "furri", "fure", "фурри", "фуре", "фурре", "фури")},
             **{k: 'waifu' for k in ("waifu", "вайфу", "art", "арт", "animepic", "анимепик")},
         }
 
@@ -24265,7 +24267,7 @@ async def cmd_help(message: types.Message, board_id: str | None = None, stream: 
         from help_text import get_help_hub_page
         start_text = get_help_hub_page(requested_cat, lang=lang)
         resolved_cat = "main" if start_text == get_help_hub_page("main", lang=lang) and requested_cat != "main" else requested_cat
-        if resolved_cat in ("anime", "18+", "nsfw", "fap", "loli", "neko", "хентай", "аниме", "арты"):
+        if resolved_cat in HENTAI_HELP_ALIASES:
             resolved_cat = "hentai"
         elif resolved_cat not in ("main", "chat", "economy", "media", "hentai", "ai", "modes", "actions", "settings", "all"):
             resolved_cat = "main"
@@ -25915,7 +25917,9 @@ _QUICK_MENU_ANIME_ROUTES: dict[str, dict[str, Any]] = {
     "menu_femboy": {"fetcher": get_femboy_image, "count": 3, "flavor": "hent", "is_nsfw": True, "is_loli": False},
     "menu_succubus": {"fetcher": get_succubus_image, "count": 3, "flavor": "hent", "is_nsfw": True, "is_loli": False},
     "menu_furry": {"fetcher": get_furry_image, "count": 3, "flavor": "furry", "is_nsfw": True, "is_loli": False},
+    "menu_furry5": {"fetcher": get_furry_image, "count": 5, "flavor": "furry", "is_nsfw": True, "is_loli": False},
     "menu_furrololi": {"fetcher": get_furry_loli_image, "count": 3, "flavor": "loli", "is_nsfw": True, "is_loli": True},
+    "menu_furrololi5": {"fetcher": get_furry_loli_image, "count": 5, "flavor": "loli", "is_nsfw": True, "is_loli": True},
     "menu_waifu": {"fetcher": get_random_anime_image, "count": 3, "flavor": "waifu", "is_nsfw": False, "is_loli": False},
     "menu_gatari": {"fetcher": get_monogatari_image, "count": 3, "flavor": "gatari", "is_nsfw": False, "is_loli": False},
 }
@@ -25942,6 +25946,7 @@ def build_18hub_menu(board_id: str, lang: str = 'ru') -> tuple[str, InlineKeyboa
         labels = {
             "hent5": "🔥 Hentai x5", "hent10": "📦 Hentai x10",
             "neko5": "🐱 Neko x5", "loli5": "🍭 Loli x5",
+            "furry5": "🦊 Furry x5", "furrololi5": "🐾 Furry Loli x5",
             "hent": "🔞 Hentai", "neko": "🐱 Neko", "yuri": "🌸 Yuri",
             "oppai": "🍒 Oppai", "ahegao": "🥵 Ahegao", "ass": "🍑 Ass/Thighs",
             "maid": "🎀 Maids", "milf": "🍷 Milfs", "femboy": "⚧ Femboys",
@@ -25965,6 +25970,7 @@ def build_18hub_menu(board_id: str, lang: str = 'ru') -> tuple[str, InlineKeyboa
         labels = {
             "hent5": "🔥 ヘンタイ x5", "hent10": "📦 ヘンタイ x10",
             "neko5": "🐱 ネコ x5", "loli5": "🍭 ロリ x5",
+            "furry5": "🦊 ケモノ x5", "furrololi5": "🐾 ケモノロリ x5",
             "hent": "🔞 ヘンタイ", "neko": "🐱 ネコ", "yuri": "🌸 百合",
             "oppai": "🍒 おっぱい", "ahegao": "🥵 アヘ顔", "ass": "🍑 お尻・太もも",
             "maid": "🎀 メイド", "milf": "🍷 熟女", "femboy": "⚧ 男の娘",
@@ -25988,6 +25994,7 @@ def build_18hub_menu(board_id: str, lang: str = 'ru') -> tuple[str, InlineKeyboa
         labels = {
             "hent5": "🔥 Хентай x5", "hent10": "📦 Хентай x10",
             "neko5": "🐱 Нэко x5", "loli5": "🍭 Лоли x5",
+            "furry5": "🦊 Фурри x5", "furrololi5": "🐾 Фурри-лоли x5",
             "hent": "🔞 Хентай", "neko": "🐱 Нэко", "yuri": "🌸 Юри",
             "oppai": "🍒 Оппай", "ahegao": "🥵 Ахегао", "ass": "🍑 Попки",
             "maid": "🎀 Горничные", "milf": "🍷 Милфы", "femboy": "⚧ Фембои",
@@ -25999,6 +26006,7 @@ def build_18hub_menu(board_id: str, lang: str = 'ru') -> tuple[str, InlineKeyboa
     row_layout = (
         (("hent5", "menu_hent5"), ("hent10", "menu_hent10")),
         (("neko5", "menu_neko5"), ("loli5", "menu_loli5")),
+        (("furry5", "menu_furry5"), ("furrololi5", "menu_furrololi5")),
         (("hent", "menu_hent"), ("neko", "menu_neko"), ("yuri", "menu_yuri")),
         (("oppai", "menu_oppai"), ("ahegao", "menu_ahegao"), ("ass", "menu_ass")),
         (("maid", "menu_maid"), ("milf", "menu_milf"), ("femboy", "menu_femboy")),
@@ -26018,18 +26026,21 @@ _ANIME_FOLLOWUP_ROWS: dict[str, tuple[tuple[tuple[str, str], ...], ...]] = {
         (("🔥 More Hentai", "menu_hent"), ("🐱 Neko / Waifu", "menu_neko")),
         (("🔥 Hentai x5", "menu_hent5"), ("📦 Hentai x10", "menu_hent10")),
         (("🐱 Neko x5", "menu_neko5"), ("🍭 Loli x5", "menu_loli5")),
+        (("🦊 Furry x5", "menu_furry5"), ("🐾 Furry Loli x5", "menu_furrololi5")),
         (("🔞 18+ Hub", "menu_18hub"), ("🔙 Menu", "menu_main")),
     ),
     "jp": (
         (("🔥 もっとヘンタイ", "menu_hent"), ("🐱 ネコ / 嫁", "menu_neko")),
         (("🔥 ヘンタイ x5", "menu_hent5"), ("📦 ヘンタイ x10", "menu_hent10")),
         (("🐱 ネコ x5", "menu_neko5"), ("🍭 ロリ x5", "menu_loli5")),
+        (("🦊 ケモノ x5", "menu_furry5"), ("🐾 ケモノロリ x5", "menu_furrololi5")),
         (("🔞 18+ハブ", "menu_18hub"), ("🔙 メニュー", "menu_main")),
     ),
     "ru": (
         (("🔥 Ещё хентая", "menu_hent"), ("🐱 Нэко / Вайфу", "menu_neko")),
         (("🔥 Хентай x5", "menu_hent5"), ("📦 Хентай x10", "menu_hent10")),
         (("🐱 Нэко x5", "menu_neko5"), ("🍭 Лоли x5", "menu_loli5")),
+        (("🦊 Фурри x5", "menu_furry5"), ("🐾 Фурри-лоли x5", "menu_furrololi5")),
         (("🔞 Хаб 18+", "menu_18hub"), ("🔙 Меню", "menu_main")),
     ),
 }
@@ -26623,7 +26634,7 @@ async def _handle_quick_menu_anime(
                 if mtype == "photo" and isinstance(b, (bytes, bytearray)) and b
             ]
             if len(static_photos) >= 3:
-                cat_tag = route_key.replace("menu_", "")
+                cat_tag = route_key.replace("menu_", "").rstrip("0123456789")
                 spawn_task(_spawn_anime_pack_collage(
                     bot=callback.bot,
                     board_id=board_id,
@@ -38501,6 +38512,7 @@ async def setup_bot_commands(bots: dict):
         BotCommand(command="milf", description="🍷 Милфы 18+"),
         BotCommand(command="femboy", description="✨ Фембои / Трапы 18+"),
         BotCommand(command="succubus", description="😈 Суккубы 18+"),
+        BotCommand(command="furrololi", description="🐾 Фурри-лоли 18+ (/фурелоле)"),
         BotCommand(command="waifu", description="👧 Случайная вайфу / аниме-арт"),
         BotCommand(command="ny_gift", description="🎄 Новогодний подарок 2027"),
         BotCommand(command="amulet", description="🧿 Оберег от Киберчеда (5 стилей)"),
@@ -38513,9 +38525,6 @@ async def setup_bot_commands(bots: dict):
         BotCommand(command="random", description="🎲 Случайное медиа с доски"),
         BotCommand(command="redact", description="✏️ Изменить последний пост (реплай)"),
         BotCommand(command="nsfw", description="🔞 Спойлеры NSFW (on/off)"),
-
-        # Тематические режимы и утилиты (1 — ровно 100/100 слотов без обрезки [:100])
-        BotCommand(command="id", description="🆔 Узнать свой ID и статус"),
     ]
 
     # 2. Инструменты администратора (скрыты от обычных пользователей, доступны только в scope=BotCommandScopeChat для ADMIN_IDS)
@@ -40109,20 +40118,26 @@ def get_help_keyboard(
             builder.button(text="🔞 Hentai (/fap)", callback_data="menu_hent")
             builder.button(text="🐱 Neko / Waifu", callback_data="menu_neko")
             builder.button(text="🍭 Loli (/loli)", callback_data="menu_loli")
+            builder.button(text="🐾 Furry Loli", callback_data="menu_furrololi")
+            builder.button(text="🦊 Furry (/furry)", callback_data="menu_furry")
             builder.button(text="🔞 18+ Hub", callback_data="menu_18hub")
         elif lang == 'jp':
             builder.button(text="🔞 ヘンタイ (/fap)", callback_data="menu_hent")
             builder.button(text="🐱 ネコ / 嫁", callback_data="menu_neko")
             builder.button(text="🍭 ロリ (/loli)", callback_data="menu_loli")
+            builder.button(text="🐾 ケモノロリ", callback_data="menu_furrololi")
+            builder.button(text="🦊 ケモノ", callback_data="menu_furry")
             builder.button(text="🔞 18+ハブ", callback_data="menu_18hub")
         else:
             builder.button(text="🔞 Хентай (/fap)", callback_data="menu_hent")
             builder.button(text="🐱 Нэко / Вайфу", callback_data="menu_neko")
             builder.button(text="🍭 Лоли (/loli)", callback_data="menu_loli")
+            builder.button(text="🐾 Фурри-лоли", callback_data="menu_furrololi")
+            builder.button(text="🦊 Фурри (/furry)", callback_data="menu_furry")
             builder.button(text="🔞 Хаб 18+", callback_data="menu_18hub")
         builder.button(text=btn_back, callback_data="help:main")
         builder.button(text=btn_menu, callback_data="menu_main")
-        builder.adjust(2, 2, 2)
+        builder.adjust(2, 2, 2, 2)
     elif category == "economy":
         btn_back = "⬅️ Back to Help" if lang == 'en' else ("⬅️ ヘルプ一覧" if lang == 'jp' else "⬅️ Назад в Справку")
         btn_menu = "⚡ Quick Menu" if lang == 'en' else ("⚡ クイックメニュー" if lang == 'jp' else "⚡ Быстрое меню")
@@ -40327,95 +40342,9 @@ STOP_WORDS = set([
 
 @dp.message(Command("wordcloud", "words", "облако", "слова"))
 async def cmd_wordcloud(message: types.Message, board_id: str | None, stream: str = 'ru'):
-    if not board_id: return
-    lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
-
-    try: spawn_task(delete_message_after_delay(message, 5))
-    except Exception as e: runtime_logger.warning(f"Failed to spawn delete_message task: {e}")
-
-    if not HAS_WORDCLOUD or not GRAPH_LIBS_AVAILABLE:
-        await message.answer("❌ Компоненты WordCloud или Matplotlib не установлены.")
-        return
-
-    wait_msg = "⏳ Собираю слова за последние 24 часа..."
-    if lang == 'en': wait_msg = "⏳ Gathering words for the last 24 hours..."
-    elif lang == 'jp': wait_msg = "⏳ 過去24時間の単語を収集中..."
-
-    status_message = await message.answer(wait_msg)
-
-    try:
-        db = await get_pool()
-
-        # 24 hours ago
-        target_timestamp = time.time() - 86400
-
-        async with db.execute(
-            "SELECT content FROM Posts WHERE board_id = ? AND timestamp > ?",
-            (board_id, target_timestamp)
-        ) as rows:
-            posts = await rows.fetchall()
-
-        def process_posts(posts_list):
-            text_corpus = ""
-            for row in posts_list:
-                try:
-                    content_dict = json.loads(row[0])
-                    text = ""
-                    if content_dict.get('type') == 'text':
-                        text = content_dict.get('text', '')
-                    elif content_dict.get('type') in ['photo', 'video', 'animation', 'document']:
-                        text = content_dict.get('caption', '')
-
-                    if text:
-                        # Remove HTML tags
-                        text = re.sub(r'<[^>]+>', ' ', text)
-                        # Remove URLs
-                        text = re.sub(r'http[s]?://\S+', ' ', text)
-                        text_corpus += text + " "
-                except Exception:
-                    continue
-
-            words = re.findall(r'[а-яА-Яa-zA-Z]{3,}', text_corpus.lower())
-            return " ".join([w for w in words if w not in STOP_WORDS])
-
-        final_text = await asyncio.to_thread(process_posts, posts)
-
-        if not final_text.strip():
-            await status_message.edit_text("❌ Хуй там плавал, а не облако слов. Вы нафлудили слишком мало текста за сутки.")
-            return
-
-        def generate_image(txt):
-            wc = WordCloud(
-                width=1000, height=600,
-                background_color='black',
-                colormap='viridis',
-                max_words=150,
-                collocations=False
-            )
-            wc.generate(txt)
-
-            img_io = io.BytesIO()
-            wc.to_image().save(img_io, 'PNG')
-            img_io.seek(0)
-            return img_io
-
-        img_io = await asyncio.to_thread(generate_image, final_text)
-
-        caption = f"☁️ <b>Облако слов /{board_id}/ за 24 часа</b>"
-        if lang == 'en': caption = f"☁️ <b>Word Cloud /{board_id}/ (24h)</b>"
-        elif lang == 'jp': caption = f"☁️ <b>ワードクラウド /{board_id}/ (24h)</b>"
-
-        await message.answer_photo(
-            photo=types.BufferedInputFile(img_io.read(), filename="wordcloud.png"),
-            caption=caption,
-            parse_mode="HTML"
-        )
-        await status_message.delete()
-
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        await status_message.edit_text(f"Произошла ошибка при генерации облака слов: {e}", parse_mode=None)
+    """Delegates to user_manager.cmd_wordcloud (zero-dep Pillow Cyrillic fallback when wordcloud pkg is absent)."""
+    import user_manager as _um
+    return await _um.cmd_wordcloud(message, board_id, stream=stream)
 
 _INLINE_MEDIA_CMDS = {
     "fap": ("18+ Хентай-пикча", "fap"),
@@ -40463,12 +40392,12 @@ _INLINE_MEDIA_CMDS = {
     "лоли": ("Аниме-арт / Лоли", "loli"),
     "furry": ("Фурри-арт", "furry"),
     "furri": ("Фурри-арт", "furry"),
+    "fure": ("Фурри-арт", "furry"),
     "фурри": ("Фурри-арт", "furry"),
-    "furrololi": ("18+ Фурри-лоли арт", "furrololi"),
-    "furryloli": ("18+ Фурри-лоли арт", "furrololi"),
-    "lolifurry": ("18+ Фурри-лоли арт", "furrololi"),
-    "фуррилоли": ("18+ Фурри-лоли арт", "furrololi"),
-    "лолифурри": ("18+ Фурри-лоли арт", "furrololi"),
+    "фуре": ("Фурри-арт", "furry"),
+    "фурре": ("Фурри-арт", "furry"),
+    "фури": ("Фурри-арт", "furry"),
+    **{k: ("18+ Фурри-лоли арт", "furrololi") for k in FURROLOLI_COMMAND_ALIASES},
     "waifu": ("Случайная аниме-вайфу", "waifu"),
     "вайфу": ("Случайная аниме-вайфу", "waifu"),
     "art": ("Случайный аниме-арт", "art"),
@@ -40612,6 +40541,26 @@ async def handle_inline_query(inline_query: types.InlineQuery):
                 )
                 if len(results) >= 25:
                     break
+
+        # 2b. Префиксный поиск среди медиа-алиасов (кириллица/транслит типа @bot фуре)
+        if len(results) < 25:
+            for alias, (desc, canonical) in _INLINE_MEDIA_CMDS.items():
+                if canonical in seen_cmds:
+                    continue
+                if alias.startswith(first_token) or first_token in alias:
+                    seen_cmds.add(canonical)
+                    results.append(
+                        types.InlineQueryResultArticle(
+                            id=f"inline_{canonical}",
+                            title=f"/{canonical} — {desc}",
+                            description=f"Отправить /{canonical} (добавь 1-20 для пака)",
+                            input_message_content=types.InputTextMessageContent(
+                                message_text=f"/{canonical}"
+                            )
+                        )
+                    )
+                    if len(results) >= 25:
+                        break
 
         # 3. Фолбэк на поиск по доске
         if not results:
