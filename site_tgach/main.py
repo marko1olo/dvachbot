@@ -7753,6 +7753,30 @@ for _slashless_route in (
     _register_trailing_slash_redirect(_slashless_route)
 
 
+@app.get("/admin", response_class=HTMLResponse)
+async def admin_dashboard(
+    request: Request, user: dict | None = Depends(get_optional_user)
+):
+    if not user:
+        return RedirectResponse("/login", status_code=303)
+    role = user.get("role", "user")
+    is_root = user.get("id") in ADMIN_IDS
+    if role == "user" and not is_root:
+        raise HTTPException(status_code=403, detail="Forbidden")
+    return templates.TemplateResponse(
+        request=request,
+        name="admin.jinja2",
+        context={
+            "request": request,
+            "boards": BOARD_CONFIG,
+            "site_mode": SITE_ACCESS_MODE,
+            "session": {"user": user},
+            "user_role": role,
+            "is_root": is_root,
+        },
+    )
+
+
 @app.api_route("/{board_id}", methods=["GET", "HEAD"])
 @app.api_route("/{board_id}/", methods=["GET", "HEAD"])
 async def read_board_index_redirect(board_id: str):
@@ -11413,30 +11437,6 @@ async def api_admin_reject_import(
     if req_id:
         await update_import_request_status(req_id, "rejected")
     return {"status": "ok"}
-
-
-@app.get("/admin", response_class=HTMLResponse)
-async def admin_dashboard(
-    request: Request, user: dict | None = Depends(get_optional_user)
-):
-    if not user:
-        return RedirectResponse("/login", status_code=303)
-    role = user.get("role", "user")
-    is_root = user.get("id") in ADMIN_IDS
-    if role == "user" and not is_root:
-        raise HTTPException(status_code=403, detail="Forbidden")
-    return templates.TemplateResponse(
-        request=request,
-        name="admin.jinja2",
-        context={
-            "request": request,
-            "boards": BOARD_CONFIG,
-            "site_mode": SITE_ACCESS_MODE,
-            "session": {"user": user},
-            "user_role": role,
-            "is_root": is_root,
-        },
-    )
 
 
 @app.get("/api/admin/system_health")

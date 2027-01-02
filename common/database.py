@@ -8931,7 +8931,7 @@ async def get_mod_queue() -> list[dict]:
     """Возвращает список подозрительных постов."""
     db = await get_pool()
     query = """
-        SELECT mq.id, mq.post_num, mq.reason, mq.score, mq.created_at, 
+        SELECT mq.id, mq.post_num, mq.file_id, mq.reason, mq.score, mq.created_at,
                p.content, p.board_id, p.author_id
         FROM ModQueue mq
         JOIN Posts p ON mq.post_num = p.post_num
@@ -8949,16 +8949,32 @@ async def get_mod_queue() -> list[dict]:
             else:
                 d = dict(zip(cols, row))
             try:
-                d['content'] = json.loads(d['content'])
+                content = json.loads(d['content']) if isinstance(d['content'], str) else (d['content'] or {})
+                d['content'] = content
                 thumb = ""
-                if d['content'].get('files'):
-                    for f in d['content']['files']:
-                        if f.get('thumbnail_url'): thumb = f['thumbnail_url']
-                        elif f.get('original_url'): thumb = f['original_url']
+                if isinstance(content, dict) and content.get('files'):
+                    for f in content['files']:
+                        if f.get('thumbnail_url'):
+                            thumb = f['thumbnail_url']
+                        elif f.get('original_url'):
+                            thumb = f['original_url']
+                        elif f.get('thumbnail_file_id'):
+                            thumb = f"/files/{f['thumbnail_file_id']}"
+                        elif f.get('original_file_id'):
+                            thumb = f"/thumb/{f['original_file_id']}"
                         break
+                if not thumb and isinstance(content, dict):
+                    if content.get('thumbnail_file_id'):
+                        thumb = f"/files/{content['thumbnail_file_id']}"
+                    elif content.get('file_id'):
+                        thumb = f"/thumb/{content['file_id']}"
+                    elif d.get('file_id'):
+                        thumb = f"/thumb/{d['file_id']}"
+                elif not thumb and d.get('file_id'):
+                    thumb = f"/thumb/{d['file_id']}"
                 d['thumb_url'] = thumb
-            except:
-                d['thumb_url'] = ""
+            except Exception:
+                d['thumb_url'] = f"/thumb/{d['file_id']}" if d.get('file_id') else ""
             results.append(d)
         return results
     finally:
