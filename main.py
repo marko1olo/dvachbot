@@ -23095,7 +23095,60 @@ def adjust_prompt_paragraphs(prompt: str, count: int, lang: str = 'ru') -> str:
 
     return prompt
 
-async def _get_summarize_prompt_and_chunk(board_id: str, thread_id: str | None, thread_info: dict, lang: str, paragraph_count: int, is_blat: bool | None = None, is_warhammer: bool | None = None) -> tuple[str, str, str, bool, bool]:
+def _fourth_wall_retry_suffix(lang: str = 'ru') -> str:
+    if lang == 'en':
+        return (
+            "\n\n[STRICT CONSTRAINT: Do not break the 4th wall. Do not refer to yourself or anons as "
+            "a piece of code, burning/smoking servers, an AI/neural net, digital homunculus, or 'just a bot/script/algorithm'.]"
+        )
+    if lang == 'jp':
+        return (
+            "\n\n[厳守: 第四の壁を壊さないこと。自分や匿名をコード片・燃えるサーバー・AI/ニューラルネット・ボット等と呼ぶな。]"
+        )
+    return (
+        "\n\n[СТРОГОЕ ОГРАНИЧЕНИЕ: Не ломай 4-ю стену. Запрещены фразы про «кусок кода», горящие/дымящие серверы, "
+        "«как нейросеть», «цифровой гомункул» и самоописание «я просто бот/код/скрипт/программа/алгоритм».]"
+    )
+
+
+def _format_summarize_info_text(board_id: str, thread_id: str | None, lang: str, peak_label: str | None) -> str:
+    clean_peak = peak_label.strip() if isinstance(peak_label, str) and peak_label.strip() else None
+    if clean_peak:
+        if lang == 'en':
+            return (
+                f"Activity peak {clean_peak} MSK within the 6h window in the thread"
+                if thread_id
+                else f"Activity peak {clean_peak} MSK within the 6h window on the board"
+            )
+        if lang == 'jp':
+            return (
+                f"過去6時間枠内のピーク（{clean_peak} MSK）のスレッド"
+                if thread_id
+                else f"過去6時間枠内のピーク（{clean_peak} MSK）の板"
+            )
+        return (
+            f"Пик активности {clean_peak} МСК внутри 6ч окна в треде"
+            if thread_id
+            else f"Пик активности {clean_peak} МСК внутри 6ч окна на доске /{board_id}/"
+        )
+    if lang == 'en':
+        return "For the last 6 hours in the thread" if thread_id else "For the last 6 hours on the board"
+    if lang == 'jp':
+        return "スレッドでの過去6時間の間に" if thread_id else "板での過去6時間の間に"
+    return "За последние 6 часов в треде" if thread_id else f"За последние 6 часов на доске /{board_id}/"
+
+
+async def _get_summarize_prompt_and_chunk(
+    board_id: str,
+    thread_id: str | None,
+    thread_info: dict,
+    lang: str,
+    paragraph_count: int,
+    is_blat: bool | None = None,
+    is_warhammer: bool | None = None,
+    peak_label: str | None = None,
+) -> tuple[str, str, str, bool, bool]:
+    clean_peak = peak_label.strip() if isinstance(peak_label, str) and peak_label.strip() else None
     b_data = board_data.get(board_id, {})
     if is_warhammer is None and is_blat is None:
         if b_data.get('warhammer_mode'):
@@ -23219,7 +23272,7 @@ async def _get_summarize_prompt_and_chunk(board_id: str, thread_id: str | None, 
             ])
             prompt += f"\n\n=== [ЭМОЦИОНАЛЬНЫЙ ОТТЕНОК ИНКВИЗИЦИОННОГО ДОЗНАНИЯ] ===\n{waha_mood}\n"
 
-        info_text = f"За последние 6 часов на доске /{board_id}/" if not thread_id else "За последние 6 часов в треде"
+        info_text = _format_summarize_info_text(board_id, thread_id, 'ru', clean_peak)
         chunk = await get_board_chunk(board_id, hours=6, thread_id=thread_id, lang=lang)
     elif is_blat:
         from gopnik_mode import BLAT_PHRASES, BLAT_POGOVORKI, BLAT_BONUS_VARIANTS
@@ -23291,7 +23344,7 @@ async def _get_summarize_prompt_and_chunk(board_id: str, thread_id: str | None, 
             ])
             prompt += f"\n\n=== [ЭМОЦИОНАЛЬНЫЙ ОТТЕНОК СМОТРЯЩЕГО] ===\n{blat_mood}\n"
 
-        info_text = f"За последние 6 часов на доске /{board_id}/" if not thread_id else "За последние 6 часов в треде"
+        info_text = _format_summarize_info_text(board_id, thread_id, 'ru', clean_peak)
         chunk = await get_board_chunk(board_id, hours=6, thread_id=thread_id, lang=lang)
     elif thread_id:
         if lang == 'en':
@@ -23303,13 +23356,13 @@ async def _get_summarize_prompt_and_chunk(board_id: str, thread_id: str | None, 
                 # Medium style
                 f"You are a toxic 4chan anon. Write a detailed and cynical summary of this thread \"{escape_html(thread_info.get('title', ''))}\". Describe the main discussion topics, who took what stance, and who got roasted or seethed. Use board slang, profanity, be cynical and rude. Output a structured breakdown with funny headings. Output ONLY plain text or basic HTML. DO NOT use Markdown."
             ])
-            info_text = "For the last 6 hours in the thread"
+            info_text = _format_summarize_info_text(board_id, thread_id, lang, clean_peak)
         elif lang == 'jp':
             prompt = (
                 f"お前は2chねらーだ。スレ「{escape_html(thread_info.get('title', ''))}」の流れを3行で解説しろ。"
                 "毒舌で, ネットスラング（草、ｗ、～だろ）を多用しろ。丁寧語禁止。煽り全開で。"
             )
-            info_text = "スレッドでの過去6時間の間に"
+            info_text = _format_summarize_info_text(board_id, thread_id, lang, clean_peak)
         else:
             prompt = random.choice([
                 # Short style
@@ -23319,16 +23372,16 @@ async def _get_summarize_prompt_and_chunk(board_id: str, thread_id: str | None, 
                 # Medium style
                 f"Ты — Анон с имиджборды (Двач). Напиши плотный, циничный и едкий разбор треда «{escape_html(thread_info.get('title', ''))}». Выдели главные темы, позиции и самый громкий провал с точными #post_num. Используй HTML (<b>, <i>, <u>, <s>, <code>, <pre>). Пиши грязно, с иронией и матом к месту. Output ONLY plain text or basic HTML. DO NOT use Markdown. DO NOT use unclosed HTML tags."
             ])
-            info_text = "За последние 6 часов в треде"
+            info_text = _format_summarize_info_text(board_id, thread_id, lang, clean_peak)
         chunk = await get_board_chunk(board_id, thread_id=thread_id, lang=lang)
     else:
         if lang == 'en':
             all_en_prompts = SUMMARIZE_PROMPTS_BOARD_SHORT_EN + SUMMARIZE_PROMPTS_BOARD_EN + SUMMARIZE_PROMPTS_BOARD_LONG_EN
             prompt = random.choice(all_en_prompts)
-            info_text = "For the last 6 hours on the board"
+            info_text = _format_summarize_info_text(board_id, thread_id, lang, clean_peak)
         elif lang == 'jp':
             prompt = random.choice(SUMMARIZE_PROMPTS_BOARD_JP)
-            info_text = "板での過去6時間の間に"
+            info_text = _format_summarize_info_text(board_id, thread_id, lang, clean_peak)
         else:
             if paragraph_count is not None and paragraph_count <= 2:
                 base_ru_prompt = random.choice(SUMMARIZE_PROMPTS_BOARD_SHORT)
@@ -23337,13 +23390,33 @@ async def _get_summarize_prompt_and_chunk(board_id: str, thread_id: str | None, 
             else:
                 base_ru_prompt = random.choice(SUMMARIZE_PROMPTS_BOARD)
             prompt = base_ru_prompt
-            info_text = f"За последние 6 часов на доске /{board_id}/"
+            info_text = _format_summarize_info_text(board_id, thread_id, lang, clean_peak)
         chunk = await get_board_chunk(board_id, hours=6, lang=lang)
 
     # Dynamically inject exact paragraph count constraint only if the prompt does not enforce a rigid template structure
     is_templated = any(x in prompt.lower() for x in ["шаблон", "template", "•"]) or "1. <b>" in prompt or is_blat or is_warhammer
     if not is_templated:
         prompt = adjust_prompt_paragraphs(prompt, paragraph_count, lang=lang)
+
+    if clean_peak:
+        if lang == 'en':
+            prompt += (
+                f"\n\n[Time window: The chronicle header covers activity peak {clean_peak} MSK within the 6h window. "
+                "Align your timeframe wording with that peak surge instead of generically saying 'last 6 hours'.]"
+            )
+        elif lang == 'jp':
+            prompt += f"\n\n[時間枠: 見出しは過去6時間枠内のピーク（{clean_peak} MSK）です。そのピーク時間帯として要約してください。]"
+        else:
+            prompt = re.sub(
+                r"за\s+последние\s+6\s+часов",
+                f"в пик активности {clean_peak} МСК (внутри 6ч окна)",
+                prompt,
+                flags=re.IGNORECASE,
+            )
+            prompt += (
+                f"\n\n[Окно времени: Заголовок хроники — пик активности {clean_peak} МСК внутри 6ч окна. "
+                "Не пиши «за последние 6 часов» вразрез с заголовком.]"
+            )
 
     _cur_year = datetime.now(UTC).year
     if lang == 'en':
@@ -23581,13 +23654,27 @@ async def cmd_summarize(message: types.Message, board_id: str | None, stream: st
         pass
 
     from summarize import sanitize_summary_html
-    from common.persona_sanitizer import is_llm_refusal, is_unsafe_persona_output, scrub_modern_slang, strip_reasoning_and_markup
+    from common.persona_sanitizer import (
+        is_fourth_wall_leak,
+        is_llm_refusal,
+        is_unsafe_persona_output,
+        scrub_modern_slang,
+        strip_reasoning_and_markup,
+    )
 
     used_extractive = False
     try:
         raw_out = await summarize_text_with_hf(prompt, chunk, model_preference=model_preference)
         raw_out = strip_reasoning_and_markup(clean_ai_thinking(raw_out))
-        if is_llm_refusal(raw_out, strict_short=True) or is_unsafe_persona_output(raw_out):
+        if is_fourth_wall_leak(raw_out):
+            logger.warning(f"[summarize] /{board_id}/ 4th-wall leak detected, retrying once with strict guard...")
+            raw_out = await summarize_text_with_hf(
+                prompt + _fourth_wall_retry_suffix(lang), chunk, model_preference=model_preference
+            )
+            raw_out = strip_reasoning_and_markup(clean_ai_thinking(raw_out))
+        if is_llm_refusal(raw_out, strict_short=True) or is_unsafe_persona_output(raw_out) or is_fourth_wall_leak(raw_out):
+            if is_fourth_wall_leak(raw_out):
+                logger.warning(f"[summarize] /{board_id}/ 4th-wall leak persisted after retry, falling back to extractive.")
             summary = ""
         else:
             if lang == 'ru':
@@ -33210,9 +33297,13 @@ async def cmd_admin_say(message: types.Message, board_id: str | None, stream: st
         text_to_say = raw_html.strip()
     content_type = message.content_type
     file_id = None
+    file_unique_id = None
     if content_type in ['photo', 'video', 'animation', 'document', 'audio']:
         file_id_obj = getattr(message, content_type)[-1] if content_type == 'photo' else getattr(message, content_type)
         file_id = file_id_obj.file_id
+        _raw_fuid = getattr(file_id_obj, 'file_unique_id', None)
+        if isinstance(_raw_fuid, str) and _raw_fuid:
+            file_unique_id = _raw_fuid
     lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
     if not text_to_say and not file_id:
         err = "Enter text or attach media." if lang == 'en' else ("テキストを入力するかメディアを添付してください。" if lang == 'jp' else "Введите текст или прикрепите медиа.")
@@ -33225,6 +33316,8 @@ async def cmd_admin_say(message: types.Message, board_id: str | None, stream: st
     }
     if file_id:
         content['file_id'] = file_id
+        if file_unique_id:
+            content['file_unique_id'] = file_unique_id
         content['caption'] = text_to_say
     else:
         content['text'] = text_to_say
@@ -35069,6 +35162,9 @@ async def cmd_poll(message: types.Message, state: FSMContext, board_id: str | No
         file_id_obj = getattr(reply_to_check, media_type)
         if isinstance(file_id_obj, list): file_id_obj = file_id_obj[-1]
         attached_media = {'type': media_type, 'file_id': file_id_obj.file_id}
+        _raw_fuid = getattr(file_id_obj, 'file_unique_id', None)
+        if isinstance(_raw_fuid, str) and _raw_fuid:
+            attached_media['file_unique_id'] = _raw_fuid
     poll_fsm_data = {
         'question': question_text,
         'options': options,
@@ -35190,6 +35286,8 @@ async def cq_poll_confirm_create(callback: types.CallbackQuery, state: FSMContex
     if attached_media:
         final_content['type'] = attached_media['type']
         final_content['file_id'] = attached_media['file_id']
+        if isinstance(attached_media.get('file_unique_id'), str) and attached_media['file_unique_id']:
+            final_content['file_unique_id'] = attached_media['file_unique_id']
         final_content['caption'] = ''
     await process_new_post(NewPostParams(
         bot_instance=callback.bot,
@@ -35471,6 +35569,9 @@ async def handle_audio(message: Message, board_id: str | None, stream: str = 'ru
         'file_id': message.audio.file_id,
         'caption': safe_caption_html
     }
+    _audio_fuid = getattr(message.audio, 'file_unique_id', None)
+    if isinstance(_audio_fuid, str) and _audio_fuid:
+        content['file_unique_id'] = _audio_fuid
     if message.caption:
         async with storage_lock:
             last_messages.append(message.caption)
@@ -35587,6 +35688,9 @@ async def handle_voice(message: Message, board_id: str | None, stream: str = 'ru
         'type': 'voice',
         'file_id': message.voice.file_id
     }
+    _voice_fuid = getattr(message.voice, 'file_unique_id', None)
+    if isinstance(_voice_fuid, str) and _voice_fuid:
+        content['file_unique_id'] = _voice_fuid
     content['quote_info'] = await build_quick_quote_info(reply_to_post)
 
     if is_shadow_muted:
@@ -35686,6 +35790,9 @@ async def handle_video_note(message: Message, board_id: str | None, stream: str 
         'type': 'video_note',
         'file_id': message.video_note.file_id
     }
+    _vnote_fuid = getattr(message.video_note, 'file_unique_id', None)
+    if isinstance(_vnote_fuid, str) and _vnote_fuid:
+        content['file_unique_id'] = _vnote_fuid
     content['quote_info'] = await build_quick_quote_info(reply_to_post)
 
     if is_shadow_muted:
@@ -36254,7 +36361,9 @@ async def periodic_board_summary():
 
                 # Автохроника: 3-4 плотных абзаца под 1 экран
                 auto_paragraph_count = random.randint(3, 4)
-                prompt, info_text, chunk, is_blat, is_warhammer = await _get_summarize_prompt_and_chunk(board_id, None, {}, 'ru', auto_paragraph_count)
+                prompt, info_text, chunk, is_blat, is_warhammer = await _get_summarize_prompt_and_chunk(
+                    board_id, None, {}, 'ru', auto_paragraph_count, peak_label=peak_label
+                )
 
                 if not chunk or len(chunk) < 200:
                     logger.info(f"❌ [PERIODIC SUMMARY] /{board_id}/ слишком короткий чанк: {len(chunk) if chunk else 0} символов.")
@@ -36263,13 +36372,25 @@ async def periodic_board_summary():
 
                 valid_post_nums = _extract_chunk_post_nums(chunk)
                 from summarize import sanitize_summary_html
-                from common.persona_sanitizer import is_llm_refusal, is_unsafe_persona_output, scrub_modern_slang, strip_reasoning_and_markup
+                from common.persona_sanitizer import (
+                    is_fourth_wall_leak,
+                    is_llm_refusal,
+                    is_unsafe_persona_output,
+                    scrub_modern_slang,
+                    strip_reasoning_and_markup,
+                )
 
                 logger.info(f"📝 [PERIODIC SUMMARY] /{board_id}/ paragraphs={auto_paragraph_count} blat={is_blat} warhammer={is_warhammer} chunk_len={len(chunk)} chars")
                 try:
                     raw_summary = await summarize_text_with_hf(prompt, chunk)
                     raw_summary = strip_reasoning_and_markup(clean_ai_thinking(raw_summary))
-                    if is_llm_refusal(raw_summary, strict_short=True) or is_unsafe_persona_output(raw_summary):
+                    if is_fourth_wall_leak(raw_summary):
+                        logger.warning(f"⚠️ [PERIODIC SUMMARY] /{board_id}/ 4th-wall leak detected, retrying once with strict guard...")
+                        raw_summary = await summarize_text_with_hf(prompt + _fourth_wall_retry_suffix('ru'), chunk)
+                        raw_summary = strip_reasoning_and_markup(clean_ai_thinking(raw_summary))
+                    if is_llm_refusal(raw_summary, strict_short=True) or is_unsafe_persona_output(raw_summary) or is_fourth_wall_leak(raw_summary):
+                        if is_fourth_wall_leak(raw_summary):
+                            logger.warning(f"⚠️ [PERIODIC SUMMARY] /{board_id}/ 4th-wall leak persisted after retry, falling back to extractive.")
                         summary = ""
                     else:
                         raw_summary = scrub_modern_slang(raw_summary)

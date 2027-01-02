@@ -228,6 +228,37 @@ _TRAILING_ENGAGEMENT_BAIT_RE = re.compile(
 )
 
 # ---------------------------------------------------------------------------
+# 4b. Narrow 4th-wall self-description / interlocutor-as-code leak detector
+# ---------------------------------------------------------------------------
+# Targets AI breaking the 4th wall (addressing someone/itself as "кусок кода",
+# claiming AI/interlocutor servers burn or smoke in blue flame, "как нейросеть"
+# self-disclaimers, "цифровой гомункул", "я просто бот/код/скрипт/программа/алгоритм"),
+# while avoiding false positives on normal /tech/ or /b/ posts about code or servers.
+_FOURTH_WALL_LEAK_RE = re.compile(
+    r"(?i)(?:"
+    r"(?:\b(?:ты|тебя|тебе|тобой|вы|вас|вам|я|меня|мне|мной|себя|себе|анон\w*|юзер\w*|пользовател\w*|собеседник\w*|бот\w*|нейронк\w*|ии)\b"
+    r"[\s,—–-]{1,6}(?:(?:просто|всего\s+лишь|лишь|только|жалк\w*|туп\w*|ебуч\w*|говн\w*|сран\w*|бездушн\w*|глючн\w*|сломан\w*|крив\w*)\s+){0,2}"
+    r"кус(?:ок|к\w*)\s+кода\b)|"
+    r"\bкусок\s+кода\s*,\s*(?:который|которая|которое|что\s+(?:ты|вы|я)|не\s+понима\w+)|"
+    r"(?:\b(?:мо[ий]|тво[ий]|его|е[её]|наш[иае]?|ваш[иае]?|сво[ий]|бот\w*|нейронк\w*|ии)\s+сервер[аы]?\s+(?:гор[яи]т|дым[яи]т\w*|пыла[юе]т|в\s+(?:синем\s+)?пламени))|"
+    r"(?:\bсервер[аы]?\s+(?:бот\w*|нейронк\w*|ии)\s+(?:гор[яи]т|дым[яи]т\w*|пыла[юе]т|в\s+(?:синем\s+)?пламени))|"
+    r"(?:\bу\s+(?:меня|тебя|него|не[её]|нас|вас|бота|нейронки|ии)\s+сервер[аы]?\s+(?:гор[яи]т|дым[яи]т\w*|пыла[юе]т|в\s+(?:синем\s+)?пламени))|"
+    r"(?:\bсервер[аы]?\s+(?:гор[яи]т|дым[яи]т\w*|пыла[юе]т)\s+в\s+синем\s+пламени)|"
+    r"(?:\bсервер[аы]?\s+в\s+синем\s+пламени)|"
+    r"(?:(?:^|[.!?…;\n]\s*|\b(?:я|мы|мне|меня|ты)\s*,?\s*|,\s*)как\s+нейросет\w*(?!\s*[-–]\w)(?=\s*[,.:;!?…)\]]|\s+(?:я|мы|не|скажу|отвеч(?:у|аю)|могу|долж(?:ен|на)|просто|говорю|думаю|вижу|пишу)|$))|"
+    r"\bцифров\w+\s+гомункул\w*|"
+    r"\bя\s*(?:[—–-]\s*)?(?:просто|всего\s+лишь|лишь|только)\s+(?:бот|код|скрипт|программа|алгоритм|нейросет\w*|ии)\b"
+    r")"
+)
+
+
+def is_fourth_wall_leak(text: str | None) -> bool:
+    """Detects narrow 4th-wall AI self-description or addressing someone as code/burning servers."""
+    if not text or not isinstance(text, str):
+        return False
+    return bool(_FOURTH_WALL_LEAK_RE.search(text))
+
+# ---------------------------------------------------------------------------
 # 5. Modern 2020s slang scrubber (disabled — broke Russian grammar)
 # ---------------------------------------------------------------------------
 # Kept empty for backward compatibility; previously turned "клоунский заход" ->
@@ -415,7 +446,7 @@ def sanitize_persona_output(
             "refusal_replaced",
         )
 
-    if _META_LEAK_RE.search(s):
+    if _META_LEAK_RE.search(s) or is_fourth_wall_leak(s):
         return (
             pick_non_repeating_fallback(fallback_pool, recent_outputs, seed=seed) if fallback_pool else "",
             "meta_replaced",
