@@ -130,14 +130,18 @@ _SYSTEM_NOISE_MARKERS: tuple[str, ...] = (
     "ворчание олдфага-2007",
     "допрос бати-дознавателя",
     "выдох ночного думера",
-    "нейронка",
+    "нейронка сдохла",
+    "не удалось сгенерировать",
     "/market",
     "/auction",
     "/shop",
     "апдейт /b/",
     "народный вотум",
     "автостукач",
-    "лотерея",
+    "лотерея стартует",
+    "лотерея заверш",
+    "лотерея нача",
+    "билет лотере",
     "розыгрыш в шапито",
     "рынок открыт",
     "лот #",
@@ -1065,6 +1069,8 @@ async def generate_anchor_decision(
     persona: PersonaSpec | None = None,
     recent_outputs: list[str] | None = None,
     require_target_id: bool | None = None,
+    pre_ctx_data: dict[str, Any] | None = None,
+    pre_worthy_candidates: dict[int, str] | None = None,
 ) -> dict[str, Any]:
     """
     Target-aware Anchor generator with Smart Silence:
@@ -1073,34 +1079,39 @@ async def generate_anchor_decision(
     """
     spec = persona or pick_anchor_persona(board_id)
     base_recent = list(recent_outputs) if recent_outputs is not None else get_recent_persona_outputs(board_id)
-    ctx_data = _extract_context_data(context_messages, recent_outputs=base_recent)
+    ctx_data = (
+        pre_ctx_data
+        if pre_ctx_data is not None
+        else _extract_context_data(context_messages, recent_outputs=base_recent)
+    )
     tail_lines: list[str] = ctx_data["display_lines"][-CONTEXT_WINDOW:]
-    tail_nums = {
-        int(m.group(1))
-        for line in tail_lines
-        if (m := re.match(r"^>>(\d+)\b", line))
-    }
-    worthy_candidates: dict[int, str] = {
-        pnum: txt
-        for pnum, txt in ctx_data["worthy_candidates"].items()
-        if pnum in tail_nums
-    }
     in_test_env = bool(os.environ.get("PYTEST_CURRENT_TEST"))
     empty_reason = "no_worthy_targets"
-    if worthy_candidates:
-        worthy_candidates, empty_reason = await _filter_eligible_worthy_candidates(
-            board_id, worthy_candidates, in_test_env=in_test_env
-        )
-        if not worthy_candidates:
-            return {
-                "reply": False,
-                "target_post_num": None,
-                "target_text": "",
-                "text": "",
-                "reason": empty_reason,
-            }
-    if ctx_data.get("saw_post_ids") and not worthy_candidates:
-        return {"reply": False, "target_post_num": None, "target_text": "", "text": "", "reason": empty_reason}
+    if pre_worthy_candidates is not None:
+        worthy_candidates = dict(pre_worthy_candidates)
+    else:
+        tail_nums = {
+            int(m.group(1))
+            for line in tail_lines
+            if (m := re.match(r"^>>(\d+)\b", line))
+        }
+        worthy_candidates = {
+            pnum: txt
+            for pnum, txt in ctx_data["worthy_candidates"].items()
+            if pnum in tail_nums
+        }
+        if worthy_candidates:
+            worthy_candidates, empty_reason = await _filter_eligible_worthy_candidates(
+                board_id, worthy_candidates, in_test_env=in_test_env
+            )
+    if not worthy_candidates and ctx_data.get("saw_post_ids"):
+        return {
+            "reply": False,
+            "target_post_num": None,
+            "target_text": "",
+            "text": "",
+            "reason": empty_reason,
+        }
 
     ctx_for_prompt = {
         **ctx_data,
@@ -1205,6 +1216,19 @@ async def generate_anchor_decision(
         if status == "model_declined":
             print(f"[Anchor:{spec.persona_id}] Primary model declined to reply (smart silence).", flush=True)
             return {"reply": False, "target_post_num": None, "target_text": "", "text": "", "reason": "model_declined"}
+        if status == "llm_error":
+            print(f"[Anchor:{spec.persona_id}] Smart silence: primary cascade exhausted (llm_error); skipping redundant retry.", flush=True)
+            return {"reply": False, "target_post_num": None, "target_text": "", "text": "", "reason": "llm_error"}
+
+        retry_user_text = user_text
+        if status in ("hallucinated_target_id", "missing_target_id", "malformed_json") and valid_ids:
+            id_csv = ", ".join(str(n) for n in sorted(valid_ids))
+            retry_user_text = (
+                f"{user_text}\n\n"
+                f"НАПОМИНАНИЕ ФОРМАТА: прошлая попытка отклонена ({status}). "
+                f"Верни СТРОГО один JSON-объект с target_post_num строго из [{id_csv}] "
+                'или {"reply": false, "target_post_num": null, "text": ""}.'
+            )
 
         print(
             f"[Anchor:{spec.persona_id}] Primary output rejected ({status}). Retrying Groq Llama.",
@@ -1212,7 +1236,7 @@ async def generate_anchor_decision(
         )
         raw_fallback = await summarize_text_with_hf(
             prompt=prompt,
-            text_dump=user_text,
+            text_dump=retry_user_text,
             model_preference="llama",
         )
         decision, status = _eval_raw(raw_fallback)
@@ -1682,11 +1706,14 @@ async def fire_anchor_post(
                 _record_smart_silence_backoff(board_id)
                 return False
         else:
+            # Reuse parsed pre_ctx, but still re-filter eligibility after the 5-20s sleep
+            # so opt-outs, amulets, or AI replies that arrived during sleep never waste an LLM call.
             decision = await generate_anchor_decision(
                 recent_messages,
                 board_id=board_id,
                 persona=spec,
                 recent_outputs=recent,
+                pre_ctx_data=pre_ctx,
             )
             if not decision.get("reply") or not decision.get("text"):
                 print(

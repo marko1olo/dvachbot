@@ -1066,8 +1066,16 @@ def _scrub_isolated_output(text: str | None, isolated_ids: set[int] | None = Non
 
 
 def _resolve_target_persona_id(text: str | None, target_post_data: dict | None = None) -> str:
-    """Resolves which persona should respond to a message/reply (including explicit waifu summons)."""
-    explicit = detect_requested_persona(text)
+    """Resolves which persona should respond to a message/reply (body only, ignores greentext quotes)."""
+    body_text = text or ""
+    if body_text:
+        try:
+            from common.cyberchad_decision import _split_quote_and_body
+            body_only, _ = _split_quote_and_body(body_text)
+            body_text = body_only
+        except Exception:
+            pass
+    explicit = detect_requested_persona(body_text) if body_text else None
     if explicit:
         return explicit
     if isinstance(target_post_data, dict):
@@ -1096,31 +1104,31 @@ def _safe_get_ny_event_phase() -> str:
 
 
 def _get_ny_phase_prompt_addon(persona_id: str) -> str:
-    """Returns a short optional NYE / hangover-morning flavor hint (never forced on every reply)."""
+    """Returns a short optional NYE / Jan-1 mood hint with zero Pink Elephant nouns."""
     phase = _safe_get_ny_event_phase()
     if phase == "nye":
         if persona_id == "waifu":
             return (
-                "\n\nСЕЗОННЫЙ ШТРИХ (НЕОБЯЗАТЕЛЬНО, НЕ БОЛЕЕ 1 ИЗ 5 ОТВЕТОВ):\n"
-                "Сейчас канун Нового года — если в тему, можешь легко и игриво подколоть про хлопушки или шампанское, "
-                "но НЕ тащи праздники в каждый ответ и оставайся тёплой, острой и живой без натужной патоки."
+                "\n\nСЕЗОННЫЙ ШТРИХ (ОПЦИОНАЛЬНО, НЕОБЯЗАТЕЛЬНО):\n"
+                "Сейчас новогодняя ночь — поддержи праздничную тему только если собеседник сам её поднял; "
+                "в остальном оставайся тёплой, игривой и живой строго по сути поста."
             )
         return (
-            "\n\nСЕЗОННЫЙ ШТРИХ (НЕОБЯЗАТЕЛЬНО, НЕ БОЛЕЕ 1 ИЗ 5 ОТВЕТОВ):\n"
-            "Сейчас новогодняя ночь — только если тема сама напрашивается, можешь едко вкинуть про ёбаные петарды "
-            "или палёное шампанское. НЕ повторяй это в каждом ответе и никакой открыточной патоки."
+            "\n\nСЕЗОННЫЙ ШТРИХ (ОПЦИОНАЛЬНО, НЕОБЯЗАТЕЛЬНО):\n"
+            "Сейчас новогодняя ночь — поддержи праздничную тему только если пост сам про неё; "
+            "иначе бей строго по конкретным словам и деталям поста без натужных сезонных штампов."
         )
     if phase == "hangover":
         if persona_id == "waifu":
             return (
-                "\n\nСЕЗОННЫЙ ШТРИХ (ОПЦИОНАЛЬНО, МАКС. 1 ИЗ 5 ОТВЕТОВ):\n"
-                "Утро 1 января: оставайся тёплой, игривой и лёгкой. Не ной в каждом посте про оливье и петарды — "
-                "упоминай их ТОЛЬКО если собеседник сам про них заговорил!"
+                "\n\nСЕЗОННЫЙ ШТРИХ (ОПЦИОНАЛЬНО):\n"
+                "Утро 1 января: оставайся тёплой, игривой и лёгкой. Реагируй строго на реальную тему сообщения — "
+                "праздничный контекст уместен лишь тогда, когда автор сам о нём говорит."
             )
         return (
-            "\n\nСЕЗОННЫЙ ШТРИХ (ОПЦИОНАЛЬНО, МАКС. 1 ИЗ 5 ОТВЕТОВ):\n"
-            "Утро 1 января: НЕ пихай в каждый ответ оливье, петарды и похмелье — шути про это "
-            "ТОЛЬКО если тема поста прямо об этом или про вчерашнюю пьянку. В остальном язви как обычно."
+            "\n\nСЕЗОННЫЙ ШТРИХ (ОПЦИОНАЛЬНО):\n"
+            "Утро 1 января: отвечай строго по реальным словам и теме поста. "
+            "Праздничные шутки уместны исключительно если автор сам заговорил о праздниках или вчерашней ночи."
         )
     return ""
 
@@ -7405,13 +7413,24 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
     # Также проверяем прямое текстовое упоминание Киберчеда / решение semantic router
     _decision_trigger = str(getattr(decision, "trigger_kind", "") or "").strip() if decision is not None else ""
     _decision_should = bool(getattr(decision, "should_respond", False)) if decision is not None else False
+    _decision_source = str(getattr(decision, "source", "") or "").strip() if decision is not None else ""
+    _decision_is_semantic = decision is not None and _decision_source not in ("legacy_fallback", "pre_gate")
     _is_prompt_injection = bool(getattr(decision, "is_prompt_injection", False)) if decision is not None else False
     _raw_target_mode = str(getattr(decision, "target_mode", "") or "").strip().lower() if decision is not None else ""
     _decision_duration_tier = getattr(decision, "duration_tier", None) if decision is not None else None
     _decision_persona_hint = getattr(decision, "persona_hint", None) if decision is not None else None
 
-    is_explicit_name_call = bool(text and CYBERCHAD_NAME_REGEX.search(text)) or (
-        _decision_should and _decision_trigger in ("direct_summon", "reply_to_ai")
+    if _decision_is_semantic and not _decision_should:
+        logger.debug(
+            f"[CyberchadIntervention] Respecting semantic decision should_respond=False "
+            f"(src={_decision_source}) on /{board_id}/ post #{post_num}."
+        )
+        return False
+
+    is_explicit_name_call = (
+        (_decision_should and _decision_trigger in ("direct_summon", "reply_to_ai"))
+        if _decision_is_semantic
+        else bool(text and CYBERCHAD_NAME_REGEX.search(text))
     )
     if not is_direct_reply_to_chad and is_explicit_name_call:
         is_direct_reply_to_chad = True
@@ -7712,19 +7731,23 @@ async def register_post_and_maybe_trigger_cyberchad_intervention(
         if now - last_interv < effective_spontaneous_cooldown(now):
             return False
 
-        if len(recent_entries) >= 4:
-            # Проверяем наличие как минимум 2 разных участников и агрессивных маркеров срача
+        semantic_fight_ok = _decision_is_semantic and _decision_should and _decision_trigger == "spontaneous_fight"
+        if semantic_fight_ok or len(recent_entries) >= 4:
+            # Проверяем наличие как минимум 2 разных участников и семантический триггер (или legacy pre-filter без decision)
             authors = {e[1] for e in recent_entries if e[1] not in AI_AUTHOR_IDS}
-            if len(authors) >= 2:
-                aggro_count = 0
-                aggro_patterns = (
-                    r'\b(хуй|пизд|ебл|чухан|омег|терпил|соси|чмо|клоун|долбоеб|высер|пасть|уеб|завали|заточку|говно)\b',
-                )
-                for _, _, msg_txt, _ in recent_entries:
-                    msg_low = msg_txt.lower()
-                    if any(re.search(pat, msg_low) for pat in aggro_patterns):
-                        aggro_count += 1
-                if aggro_count >= 2:
+            if semantic_fight_ok or len(authors) >= 2:
+                fight_triggered = semantic_fight_ok
+                if not fight_triggered:
+                    aggro_count = 0
+                    aggro_patterns = (
+                        r'(?:ху[йяею]|пизд|еб[лаио]|чухан|омег|омежк|терпил|соси|чмо|клоун|долбоеб|высер|пасть|уеб|завали|заточку|говн)',
+                    )
+                    for _, _, msg_txt, _ in recent_entries:
+                        msg_low = msg_txt.lower().replace('ё', 'е')
+                        if any(re.search(pat, msg_low) for pat in aggro_patterns):
+                            aggro_count += 1
+                    fight_triggered = aggro_count >= 2
+                if fight_triggered:
                     _spont_target_uid = recent_entries[-1][1] if recent_entries else user_id
                     _spont_target_text = recent_entries[-1][2] if recent_entries else text
                     _spont_target_pnum = recent_entries[-1][3] if recent_entries else post_num

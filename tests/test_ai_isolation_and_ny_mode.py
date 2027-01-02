@@ -322,7 +322,8 @@ class TestNewYearModeAndMusicPreset:
             p_nye_int = ai_manager._build_cast_system_prompt("interrogator", is_direct=True)
         assert "СЕЗОННЫЙ ШТРИХ" in p_nye
         assert "новогодняя ночь" in p_nye.lower()
-        assert "петард" in p_nye.lower()
+        assert "петард" not in p_nye.lower()
+        assert "шампанск" not in p_nye.lower()
         assert "СЕЗОННЫЙ ШТРИХ" in p_nye_int
 
         with patch("common.season_config.get_ny_event_phase", return_value="hangover"):
@@ -331,10 +332,12 @@ class TestNewYearModeAndMusicPreset:
         assert "СЕЗОННЫЙ ШТРИХ" in p_hang
         assert "опционально" in p_hang.lower()
         assert "утро 1 января" in p_hang.lower()
-        assert "оливье" in p_hang.lower()
+        assert "оливье" not in p_hang.lower()
+        assert "петард" not in p_hang.lower()
         assert "СЕЗОННЫЙ ШТРИХ" in p_hang_w
         assert "опционально" in p_hang_w.lower()
         assert "тёплой, игривой" in p_hang_w.lower()
+        assert "оливье" not in p_hang_w.lower()
 
     def test_ny_hangover_music_preset_exists_and_boosts_in_season(self):
         assert "ny_hangover" in ai_manager.MUSIC_ROAST_PRESETS
