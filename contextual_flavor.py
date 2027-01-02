@@ -1,13 +1,338 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
+import html
+import random
 import re
+import threading
+import time
+from collections import deque
 from collections.abc import MutableMapping
+from typing import Any
 
 
-CONTEXTUAL_REPLY_EXTENSIONS_RU: list[tuple[re.Pattern[str], list[str]]] = [
+MAX_TRIGGER_TEXT_LEN = 500
+MAX_TRIGGER_LINES = 8
+TOPIC_COOLDOWN_SEC = 1800.0
+GLOBAL_FLAVOR_COOLDOWN_SEC = 180.0
+REPLY_HISTORY_SIZE = 5
+_ECHO_PREFIX_LEN = 40
+
+# Precompiled sanitizer patterns (no extra LLM calls, strictly O(n))
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u2060\ufeff]+")
+_HTML_BLOCK_QUOTE_RE = re.compile(
+    r"<blockquote\b[^>]*>[\s\S]*?</blockquote>",
+    re.IGNORECASE,
+)
+_HTML_CODE_BLOCK_RE = re.compile(
+    r"<(?:pre|code)\b[^>]*>[\s\S]*?</(?:pre|code)>",
+    re.IGNORECASE,
+)
+_HTML_UNCLOSED_QUOTE_OR_CODE_RE = re.compile(
+    r"<(?:blockquote|pre|code)\b[^>]*>[\s\S]*$",
+    re.IGNORECASE,
+)
+_HTML_SOURCE_LINK_RE = re.compile(
+    r"<a\b[^>]*>\s*(?:source|src|источник|ссылка|оригинал|https?://[^<]*|www\.[^<]*)\s*</a>",
+    re.IGNORECASE,
+)
+_HTML_BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_MD_FENCED_CODE_RE = re.compile(r"```[\s\S]*?```")
+_MD_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+_URL_RE = re.compile(
+    r"(?:https?://|ftp://|www\.)\S+|"
+    r"\bt\.me/\S+|"
+    r"\b[\w.-]+\.(?:ru|com|org|net|io|ai|dev|top|ua|by|kz|html|htm|php|js|css|json)(?:/\S*)?(?=\s|$)",
+    re.IGNORECASE,
+)
+_REPLY_REF_RE = re.compile(r"(?:>>>/[a-z0-9_]+/\d*|>>\s*\d+|пост\s*[№#]\s*\d+)", re.IGNORECASE)
+_GREENTEXT_LINE_RE = re.compile(r"^\s*(?:>|»).*$")
+_BARE_COMMAND_RE = re.compile(
+    r"(?:^|\s)/[a-zA-Z][a-zA-Z0-9_]*(?:@[a-zA-Z0-9_]+)?(?=\s|$|[.,!?;:])"
+)
+_SLASH_BOARD_LINE_RE = re.compile(r"^\s*/[a-z0-9_]{1,12}/\s*$", re.IGNORECASE)
+_MULTISPACE_RE = re.compile(r"[ \t]+")
+_NON_WORD_RE = re.compile(r"[^a-zа-яё0-9]+", re.IGNORECASE)
+_WORD_CHAR_RE = re.compile(r"[a-zа-яё0-9]", re.IGNORECASE)
+
+# Runtime cooldown & diversity state (thread-safe, resettable in tests)
+_STATE_LOCK = threading.Lock()
+_TOPIC_LAST_HIT: dict[str, float] = {}
+_GLOBAL_LAST_HIT: float = float("-inf")
+_REPLY_RECENT_INDICES: dict[str, deque[int]] = {}
+_STATS: dict[str, int] = {
+    "checked": 0,
+    "sanitized_empty": 0,
+    "echo_blocked": 0,
+    "matched": 0,
+    "triggered": 0,
+    "cooldown_topic": 0,
+    "cooldown_global": 0,
+}
+_SANITIZE_CACHE: dict[str, str] = {}
+_SANITIZE_CACHE_MAX = 16
+_SANITIZE_CACHE_MAX_LEN = 4096
+_ECHO_SIGNATURES: frozenset[str] = frozenset()
+_ECHO_PREFIXES: tuple[str, ...] = ()
+
+
+def _normalize_echo(text: str) -> str:
+    return _NON_WORD_RE.sub(" ", text.lower()).strip()
+
+
+def _is_reply_echo(normalized_text: str) -> bool:
+    if not normalized_text or not _ECHO_SIGNATURES:
+        return False
+    if normalized_text in _ECHO_SIGNATURES:
+        return True
+    if len(normalized_text) >= _ECHO_PREFIX_LEN:
+        for prefix in _ECHO_PREFIXES:
+            if prefix in normalized_text:
+                return True
+    return False
+
+
+def sanitize_text_for_contextual_trigger(text: str) -> str:
+    """Strip quotes, greentext, code, URLs, reply refs, bare /commands, and copypastas."""
+    if not text or not isinstance(text, str):
+        return ""
+
+    cleaned = _ZERO_WIDTH_RE.sub("", text)
+    # Drop HTML quote/code containers and boilerplate source links before unescaping.
+    cleaned = _HTML_BLOCK_QUOTE_RE.sub(" ", cleaned)
+    cleaned = _HTML_CODE_BLOCK_RE.sub(" ", cleaned)
+    cleaned = _HTML_SOURCE_LINK_RE.sub(" ", cleaned)
+    # Handle truncated/unclosed <blockquote/<pre/<code leftovers before stripping tags.
+    cleaned = _HTML_UNCLOSED_QUOTE_OR_CODE_RE.sub(" ", cleaned)
+    cleaned = _HTML_BR_RE.sub("\n", cleaned)
+    cleaned = _HTML_TAG_RE.sub(" ", cleaned)
+    cleaned = html.unescape(cleaned)
+
+    # Drop Markdown code blocks and inline code.
+    cleaned = _MD_FENCED_CODE_RE.sub(" ", cleaned)
+    cleaned = _MD_INLINE_CODE_RE.sub(" ", cleaned)
+
+    # Drop URLs and reply references (>>123, Пост №123) before line-based quote filtering.
+    cleaned = _URL_RE.sub(" ", cleaned)
+    cleaned = _REPLY_REF_RE.sub(" ", cleaned)
+
+    kept_lines: list[str] = []
+    for raw_line in cleaned.splitlines():
+        if _GREENTEXT_LINE_RE.match(raw_line):
+            continue
+        if _SLASH_BOARD_LINE_RE.match(raw_line):
+            continue
+        line = _BARE_COMMAND_RE.sub(" ", raw_line)
+        line = _MULTISPACE_RE.sub(" ", line).strip()
+        if line and _WORD_CHAR_RE.search(line):
+            kept_lines.append(line)
+
+    if not kept_lines:
+        return ""
+    if len(kept_lines) > MAX_TRIGGER_LINES:
+        return ""
+
+    result = "\n".join(kept_lines)
+    if len(result) > MAX_TRIGGER_TEXT_LEN:
+        return ""
+
+    if _is_reply_echo(_normalize_echo(result)):
+        with _STATE_LOCK:
+            _STATS["echo_blocked"] += 1
+        return ""
+
+    return result
+
+
+def _cached_sanitize_for_match(text: str) -> str:
+    if not text or not isinstance(text, str):
+        return ""
+    if len(text) > _SANITIZE_CACHE_MAX_LEN:
+        return sanitize_text_for_contextual_trigger(text)
+    with _STATE_LOCK:
+        cached = _SANITIZE_CACHE.get(text)
+    if cached is not None:
+        return cached
+    cleaned = sanitize_text_for_contextual_trigger(text)
+    with _STATE_LOCK:
+        if len(_SANITIZE_CACHE) >= _SANITIZE_CACHE_MAX:
+            _SANITIZE_CACHE.pop(next(iter(_SANITIZE_CACHE)), None)
+        _SANITIZE_CACHE[text] = cleaned
+    return cleaned
+
+
+def reset_contextual_flavor_state() -> None:
+    """Clear runtime topic/global cooldowns, reply-rotation history, cache, and counters."""
+    global _GLOBAL_LAST_HIT
+    with _STATE_LOCK:
+        _TOPIC_LAST_HIT.clear()
+        _GLOBAL_LAST_HIT = float("-inf")
+        _REPLY_RECENT_INDICES.clear()
+        _SANITIZE_CACHE.clear()
+        for key in _STATS:
+            _STATS[key] = 0
+
+
+def get_contextual_flavor_stats() -> dict[str, Any]:
+    """Return a snapshot of runtime counters and active cooldowns."""
+    with _STATE_LOCK:
+        return {
+            **_STATS,
+            "active_topics": len(_TOPIC_LAST_HIT),
+            "last_global_hit": _GLOBAL_LAST_HIT if _GLOBAL_LAST_HIT > 0 else None,
+        }
+
+
+class _DiverseReplyList(list[str]):
+    """list[str] subclass that avoids repeating recent picks when indexed via random.choice."""
+
+    def __init__(self, category: str, items: list[str]) -> None:
+        super().__init__(items)
+        self._category = category
+
+    def __getitem__(self, index: Any) -> Any:
+        if isinstance(index, slice) or len(self) <= 1:
+            return super().__getitem__(index)
+        n = len(self)
+        idx = index % n
+        max_hist = min(n - 1, REPLY_HISTORY_SIZE)
+        with _STATE_LOCK:
+            recent = _REPLY_RECENT_INDICES.get(self._category)
+            if recent is None or recent.maxlen != max_hist:
+                recent = deque(maxlen=max_hist)
+                _REPLY_RECENT_INDICES[self._category] = recent
+            if idx in recent:
+                candidates = [i for i in range(n) if i not in recent]
+                if candidates:
+                    idx = random.choice(candidates)
+            recent.append(idx)
+        return super().__getitem__(idx)
+
+
+class _ContextualPattern:
+    """Pattern-like matcher combining text sanitization, compiled regex, and optional cooldowns."""
+
+    __slots__ = (
+        "category",
+        "_compiled",
+        "pattern",
+        "flags",
+        "enforce_cooldown",
+        "topic_cooldown_sec",
+        "global_cooldown_sec",
+    )
+
+    def __init__(
+        self,
+        category: str,
+        raw_pattern: str,
+        *,
+        flags: int = re.IGNORECASE,
+        enforce_cooldown: bool = False,
+        topic_cooldown_sec: float = TOPIC_COOLDOWN_SEC,
+        global_cooldown_sec: float = GLOBAL_FLAVOR_COOLDOWN_SEC,
+    ) -> None:
+        self.category = category
+        self._compiled = re.compile(raw_pattern, flags)
+        self.pattern = self._compiled.pattern
+        self.flags = self._compiled.flags
+        self.enforce_cooldown = enforce_cooldown
+        self.topic_cooldown_sec = max(0.0, float(topic_cooldown_sec))
+        self.global_cooldown_sec = max(0.0, float(global_cooldown_sec))
+
+    def with_runtime_cooldown(
+        self,
+        *,
+        topic_cooldown_sec: float = TOPIC_COOLDOWN_SEC,
+        global_cooldown_sec: float = GLOBAL_FLAVOR_COOLDOWN_SEC,
+    ) -> _ContextualPattern:
+        return _ContextualPattern(
+            self.category,
+            self.pattern,
+            flags=self.flags,
+            enforce_cooldown=True,
+            topic_cooldown_sec=topic_cooldown_sec,
+            global_cooldown_sec=global_cooldown_sec,
+        )
+
+    def _acquire_cooldown(self, now: float | None = None) -> bool:
+        global _GLOBAL_LAST_HIT
+        ts = time.monotonic() if now is None else now
+        with _STATE_LOCK:
+            if (
+                self.global_cooldown_sec > 0.0
+                and ts - _GLOBAL_LAST_HIT < self.global_cooldown_sec
+            ):
+                _STATS["cooldown_global"] += 1
+                return False
+            last_topic = _TOPIC_LAST_HIT.get(self.category, float("-inf"))
+            if (
+                self.topic_cooldown_sec > 0.0
+                and ts - last_topic < self.topic_cooldown_sec
+            ):
+                _STATS["cooldown_topic"] += 1
+                return False
+            _TOPIC_LAST_HIT[self.category] = ts
+            _GLOBAL_LAST_HIT = ts
+            _STATS["triggered"] += 1
+            return True
+
+    def search(self, text: str, *, now: float | None = None) -> re.Match[str] | None:
+        with _STATE_LOCK:
+            _STATS["checked"] += 1
+        cleaned = _cached_sanitize_for_match(text)
+        if not cleaned:
+            with _STATE_LOCK:
+                _STATS["sanitized_empty"] += 1
+            return None
+        match = self._compiled.search(cleaned)
+        if match is None:
+            return None
+        with _STATE_LOCK:
+            _STATS["matched"] += 1
+        if self.enforce_cooldown and not self._acquire_cooldown(now=now):
+            return None
+        return match
+
+    def match(self, text: str) -> re.Match[str] | None:
+        cleaned = _cached_sanitize_for_match(text)
+        return self._compiled.match(cleaned) if cleaned else None
+
+    def fullmatch(self, text: str) -> re.Match[str] | None:
+        cleaned = _cached_sanitize_for_match(text)
+        return self._compiled.fullmatch(cleaned) if cleaned else None
+
+    def __hash__(self) -> int:
+        return hash((self.category, self.pattern, self.flags, self.enforce_cooldown))
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, _ContextualPattern):
+            return NotImplemented
+        return (
+            self.category == other.category
+            and self.pattern == other.pattern
+            and self.flags == other.flags
+            and self.enforce_cooldown == other.enforce_cooldown
+        )
+
+    def __repr__(self) -> str:
+        return f"_ContextualPattern(category={self.category!r}, enforce_cooldown={self.enforce_cooldown})"
+
+
+# Consolidated, de-duplicated, high-precision contextual flavor rules.
+# Format: (category_slug, raw_regex, replies)
+_CONTEXTUAL_RULE_SPECS_RU: list[tuple[str, str, list[str]]] = [
     (
-        re.compile(r"\b(дедлок[а-я]*|deadlock|завис(?:л[аио]?|ает|ут|нет)?|повис(?:л[аио]?|ает|ут|нет)?|фриз[а-я]*|health|хелс[а-я]*|watchdog|рестарт[а-я]*|очеред[ьияей]*|лаг[аиову]*|таймаут[а-я]*|timeout)\b", re.IGNORECASE),
+        "deadlock_hang",
+        r"\b(?:"
+        r"дедлок(?:а|у|е|ом|и|ов)?|deadlock|"
+        r"watchdog|healthcheck|хелсчек(?:а|у|е)?|"
+        r"таймаут(?:а|у|е|ом|ы|ов)?|timeout|"
+        r"фриз(?:ит|ят|ы|ов)\b|"
+        r"(?:бот|серв(?:ак|ер)|сайт|тред|прод)\s+(?:завис|повис|упал|л[её]г)\w*|"
+        r"очередь\s+(?:встала|забилась|легла|сдохла|висит)"
+        r")\b",
         [
             "Опять тред завис, чини пидорас.",
             "В рот ебал твой watchdog, всё повисло к хуям.",
@@ -22,7 +347,16 @@ CONTEXTUAL_REPLY_EXTENSIONS_RU: list[tuple[re.Pattern[str], list[str]]] = [
         ],
     ),
     (
-        re.compile(r"\b(сайт[а-я]*|веб|фронт[а-я]*|бек(?:енд[а-я]*)?|кнопк[аеиу]|дизайн[а-я]*|интерфейс[а-я]*|мобилк[аеиу]|лендинг[а-я]*|css|html)\b", re.IGNORECASE),
+        "frontend_site",
+        r"\b(?:"
+        r"сайт(?:а|у|ом|е|ы|ов)?|"
+        r"веб-?(?:сайт|интерфейс|приложен\w*|верси\w*)|"
+        r"фронтенд\w*|б[эе]кенд\w*|"
+        r"в[её]рстк(?:а|е|и|у|ой)|"
+        r"редизайн\w*|лендинг\w*|"
+        r"мобилк(?:а|е|и|у)|"
+        r"css|html"
+        r")\b",
         [
             "Дизайн говно, автор мудак, верни мне мой 2007.",
             "UX/UI для геев, перекатывайся на сосач.",
@@ -37,7 +371,34 @@ CONTEXTUAL_REPLY_EXTENSIONS_RU: list[tuple[re.Pattern[str], list[str]]] = [
         ],
     ),
     (
-        re.compile(r"\b(режим[а-я]*|мод[аы]?|anime|аниме|warhammer|вах[аеу]?|польск[а-я]*|kurwa|паляниц[а-я]*|перемог[а-я]*|зрад[а-я]*|гопник[а-я]*|матриц[аеуы]|олдфаг[а-я]*|oldweb)\b", re.IGNORECASE),
+        "site_outage_cache",
+        r"\b(?:"
+        r"(?:сайт|tgach|тягач)\s+(?:упал|л[её]г|лежит|сдох|не\s+работает)|"
+        r"50[24]\s*(?:bad\s*gateway|gateway|ошибк\w*)?|"
+        r"редирект\w*\s+(?:сломал\w*|не\s+работа\w*|крив\w*)|"
+        r"websocket|вебсокет\w*|"
+        r"кэш\s+(?:протух|застрял|сломал\w*|не\s+сброс\w*|битый)|"
+        r"cdn\s+(?:л[её]г|упал|сдох|не\s+груз\w*)|"
+        r"favicon|фавикон\w*"
+        r")\b",
+        [
+            "Сайт упал к хуям, ложись спать.",
+            "Редирект на хуй оформлен.",
+            "Кэш протух, чисти давай.",
+            "Вебсокет сдох, коннекта нет.",
+            "Лента сдохла, пока ты как припадочный долбил F5 потными обрубками.",
+            "Уведомления сгнили в проводах, прямо как твой тупой мозг.",
+            "Статика сдохла, вёрстку порвало в хлам — любуйся 502-й ошибкой, уёбок.",
+            "Кэш воняет тухлым гноем хуже твоих нестираных трусов.",
+        ],
+    ),
+    (
+        "modes_meta",
+        r"\b(?:"
+        r"шизомод\w*|warhammer|вархаммер\w*|олдфаг\w*|ньюфаг\w*|oldweb|"
+        r"kurwa|паляниц\w*|"
+        r"режим\s+(?:гопника|шиза|аниме|вахи|матрицы|польши)"
+        r")\b",
         [
             "Шизик опять перекатился в свои режимы.",
             "Вкатился со своим аниме в /b/ — иди нахуй сразу.",
@@ -51,7 +412,14 @@ CONTEXTUAL_REPLY_EXTENSIONS_RU: list[tuple[re.Pattern[str], list[str]]] = [
         ],
     ),
     (
-        re.compile(r"\b(нейросет[ьияей]*|ии|ai|gpt|кодекс[а-я]*|codex|промпт[а-я]*|prompt|агент[а-я]*|модел[ьияей]*|llm)\b", re.IGNORECASE),
+        "ai_llm",
+        r"\b(?:"
+        r"нейросет(?:ь|и|ью|ей|ям|ях)|"
+        r"нейронк(?:а|е|и|у|ой)|"
+        r"chatgpt|чат\s*гпт|gpt(?:-\d[\w.]*)?|codex|llm|claude|deepseek|gemini|"
+        r"промпт(?:инг|ер\w*|ов|ом|ы|е|а|у)?|prompt|"
+        r"(?:ии|ai)[\s-]+(?:слоп\w*|параш\w*|бот\w*|модел\w*|агент\w*|картинк\w*|арт\w*|генерац\w*|контент\w*|текст\w*|порн\w*)"
+        r")\b",
         [
             "ГПТ-параша спок.",
             "Опять промптодауны набежали, кожаный мешок порвался.",
@@ -65,7 +433,13 @@ CONTEXTUAL_REPLY_EXTENSIONS_RU: list[tuple[re.Pattern[str], list[str]]] = [
         ],
     ),
     (
-        re.compile(r"\b(морал[ьияю]*|морализатор[а-я]*|цензур[а-я]*|нельзя|обидел[аи]?|оскорб[а-я]*|толерант[а-я]*|этик[аеиу]|банхаммер[а-я]*|правила)\b", re.IGNORECASE),
+        "moralizing",
+        r"\b(?:"
+        r"морализатор\w*|цензур(?:а|у|ы|е|ой)|толерантн\w*|банхаммер\w*|"
+        r"не\s+(?:оскорбляй|матерись|ругайся)|"
+        r"хватит\s+оскорбл\w*|"
+        r"наруша\w+\s+правил\w*\s+(?:борды|чата|группы|сообщества)"
+        r")\b",
         [
             "Какая мораль в /b/, ты ебанутый?",
             "Цензура для пидоров, оскорбляй красиво или иди нахуй.",
@@ -79,7 +453,17 @@ CONTEXTUAL_REPLY_EXTENSIONS_RU: list[tuple[re.Pattern[str], list[str]]] = [
         ],
     ),
     (
-        re.compile(r"\b(работ[аеуы]|офис[а-я]*|зарплат[а-я]*|дедлайн[а-я]*|митинг[а-я]*|созвон[а-я]*|менеджер[а-я]*|скрам[а-я]*|jira|таск[а-я]*|задач[аеиу]?)\b", re.IGNORECASE),
+        "office_work",
+        r"\b(?:"
+        r"офисн\w*|в\s+офисе|"
+        r"зарплат(?:а|у|ы|е|ой)|"
+        r"дедлайн(?:ы|ов|а|у|е)?|"
+        r"созвон(?:ы|ов|а|у|е)?|"
+        r"скрам\w*|scrum|jira|джир(?:а|у|е|ы)|таск-?трекер\w*|"
+        r"тимлид\w*|начальник(?:а|у|ом|е|и|ов)?|"
+        r"(?:пойти|идти|выйти|пора|снова)\s+на\s+работ\w*|"
+        r"(?:ненавижу|заебал[аи]?)\s+работ\w*"
+        r")\b",
         [
             "Созвон — полтора часа пиздежа ни о чём.",
             "Дедлайн горит, а я лежу на диване и пержу.",
@@ -93,7 +477,14 @@ CONTEXTUAL_REPLY_EXTENSIONS_RU: list[tuple[re.Pattern[str], list[str]]] = [
         ],
     ),
     (
-        re.compile(r"\b(крипт[аоуы]|биткоин[а-я]*|btc|эфир[а-я]*|eth|трейд[а-я]*|инвест[а-я]*|скам|скамер[а-я]*|бирж[аеиу]|токен[а-я]*|nft)\b", re.IGNORECASE),
+        "crypto_scam",
+        r"\b(?:"
+        r"крипт(?:а|у|ы|е|ой)|криптовалют\w*|биткоин\w*|btc|"
+        r"эфириум\w*|ethereum|щиткоин\w*|rug\s*pull|"
+        r"трейд(?:инг|ер\w*|е\b)|"
+        r"инвест(?:ор\w*|ици\w*)|"
+        r"скам(?:ер\w*)?|nft|нфт"
+        r")\b",
         [
             "Мамкин инвестор зашел на хаях, соси бибу.",
             "NFT — покупка воздуха для лохов, пикчу я и так сохранил.",
@@ -107,7 +498,16 @@ CONTEXTUAL_REPLY_EXTENSIONS_RU: list[tuple[re.Pattern[str], list[str]]] = [
         ],
     ),
     (
-        re.compile(r"\b(шахмат[а-я]*|(?:мат\s+в\s+(?:один|два|три|\d+)\s+ход\w*|шах\s+и\s+мат|поставил[аи]?\s+мат)|ферз[ьяюеи]*|кон(?:ь|я|ю|[её]м|е|ей|ях)|ладь[яиюей]+|рокировк[аеиу]|эндшпил[ьяюе]*|дебют[а-я]*|гамбит[а-я]*)\b", re.IGNORECASE),
+        "chess",
+        r"\b(?:"
+        r"шахмат(?:ы|ами|ах|н(?:ый|ую|ом|ого))?|"
+        r"шах\s+и\s+мат|мат\s+в\s+(?:один|два|три|\d+)\s+ход\w*|поставил[аи]?\s+мат|"
+        r"ферз(?:ь|я|ю|[её]м|е|ей)|"
+        r"рокировк(?:а|у|и|е|ой)|"
+        r"эндшпил(?:ь|я|ю|е)|"
+        r"гамбит(?:а|у|ом|е|ы)?|"
+        r"гроссмейстер\w*"
+        r")\b",
         [
             "Сыграл конем в букву Г, получил по лбу.",
             "Ебать ты гроссмейстер, мат в два хода словил.",
@@ -120,203 +520,13 @@ CONTEXTUAL_REPLY_EXTENSIONS_RU: list[tuple[re.Pattern[str], list[str]]] = [
         ],
     ),
     (
-        re.compile(r"\b(лог[аиовум]*|рассылк[аеиу]|fanout|получател[ьияей]*|юзер[а-я]*|подписчик[а-я]*|очеред[ьияей]*|доставк[аеиу]|delivery|priority|passive)\b", re.IGNORECASE),
-        [
-            "Логи как протокол вскрытия, без соплей.",
-            "Рассылка легла, сервер плачет кровавыми слезами.",
-            "Fanout обосрался, юзеры не получили ни хуя.",
-            "Доставка сдохла, Telegram нас забанил нахуй.",
-            "В логах всё залито красной подливой с самого утра, ебись в этом говне сам.",
-            "Юзеры кинули бота в бан ещё до того, как твой высер дополз до сети.",
-            "Очередь распухла как брюхо мёртвой скотины, а отправка всё равно мёртвая.",
-            "Твой приоритет в очереди — сосать последним у двери сортира.",
-        ],
-    ),
-    (
-        re.compile(r"\b(картин(?:к[аеиу]|ок)|аниме|лоли|booru|gelbooru|yande(?:\.re)?|konachan|danbooru|api|скачал[аио]?|download|timeout|source|rating|тег[аиовум]*)\b", re.IGNORECASE),
-        [
-            "Где пикчи, сука? Бура опять сдохла.",
-            "Аниме-девочки не пройдут, модер бдит.",
-            "Опять таймаут на скачке картинок, соси писос.",
-            "Теги кривые, бот скачал какую-то хуйню.",
-            "Бура сдохла, иди дрочи на голую стену, спермоглот потный.",
-            "Судя по твоим тегам, у тебя в башке вместо мозга залупа в малафье.",
-            "Накачал три терабайта рисованных задниц и обкончал весь стол, животное.",
-            "Прилетела мыльная блевотина вместо арта — сиди обтекай, дрочер.",
-        ],
-    ),
-    (
-        re.compile(r"\b(компиляц[а-я]*|compile|депло[йяюе]*|deploy|рестарт[а-я]*|перезапуск[а-я]*|процесс[а-я]*|pid|окн[оае]|stdout|stderr|консол[ьияюе]*|watchdog)\b", re.IGNORECASE),
-        [
-            "Скомпилировалось? Ну пиздец, теперь точно упадет в проде.",
-            "Деплой в пятницу — прощай выходные.",
-            "PID потеряли, процесс ушел в астрал.",
-            "В консоли насрано красным, чини давай.",
-            "Рестартнул прод и всё сгорело к хуям в жидком поносе — вот это руки из жопы.",
-            "В stderr сплошная кровавая блевота, а этот мудак клянётся, что локально работало.",
-            "Зомби-процесс жрёт память как больная тварь — вырубай нахуй с ноги.",
-            "Перезапуск не выпрямит твои кривые клешни из задницы, уёбок.",
-        ],
-    ),
-    (
-        re.compile(r"\b(регулярк[аеиу]|регулярок|regex|regexp|автореакц[а-я]*|автоответ[а-я]*|триггер[а-я]*|словар[ьияей]*|слов[оа]|фраз[аы]|реплик[аеиу]|реакц[а-я]*)\b", re.IGNORECASE),
-        [
-            "Регулярка сломала парсер к хуям.",
-            "Автоответ опять насрал невпопад, гпт-параша спок.",
-            "Триггер сработал на твою мамку.",
-            "Написал регулярку через жопу и сам в ней захлебнулся собственным поносом.",
-            "Триггер сработал и смачно харкнул тебе прямо в гнилое ебало.",
-            "Автоответ умнее тебя вдесятеро — хотя бы не скулит в темноте, как побитая сука.",
-            "Весь твой словарный запас поместится на обоссанном обрывке туалетной бумаги.",
-        ],
-    ),
-    (
-        re.compile(r"\b(настройк[аеиу]|конфиг[а-я]*|config|env|флаг[аиов]*|toggle|knob|лимит[а-я]*|budget|бюджет[а-я]*|таймаут[а-я]*|timeout|кулдаун[а-я]*|cooldown|параметр[а-я]*)\b", re.IGNORECASE),
-        [
-            "Конфиг кривой как твоя жизнь.",
-            "Флаг поднял, а толку ноль.",
-            "Лимиты кончились, соси лапу.",
-            "Таймаут сработал, кулдаун пошел.",
-            "Ковыряешь конфиг жирными от пота и спермы пальцами — неудивительно, что всё сдохло.",
-            "Лимиты сгорели, как твоя рожа от позора — сиди на кулдауне и глотай слюни, чмо.",
-            "Щёлкаешь флагами наугад, тупая макака, всё равно нихуя не заведётся.",
-            "Твой бюджет — два грязных медяка в проссаных штанах.",
-        ],
-    ),
-    (
-        re.compile(r"\b(провер[ья][а-я]*|тест[а-я]*|probe|smoke|пруф[а-я]*|доказ[а-я]*|метрик[аеиу]|стат[аеуы]|snapshot|снапшот[а-я]*|runtime|мониторинг[а-я]*)\b", re.IGNORECASE),
-        [
-            "Пруф или пиздабол?",
-            "Тесты упали, иди переделывай.",
-            "Метрики показывают, что сервер горит к хуям.",
-            "Снапшот кривой, рантайм сдох.",
-            "Тесты зелёные только потому, что ты гоняешь пустышки и жрёшь говно, пиздабол.",
-            "Без пруфов твой пиздёж стоит дешевле рваного гондона на обочине.",
-            "Мониторинг орёт матом, что всё сдохло, а этот кретин улыбается.",
-            "Твой smoke-тест выплюнул чёрную сажу прямо тебе в гнилую пасть.",
-        ],
-    ),
-    (
-        re.compile(r"\b(баг[аиову]*|bug|сломал[аио]?|сломалось|сломали|фикс[а-я]*|fix|патч[а-я]*|patch|регресс[а-я]*|откат[а-я]*|rollback|почин[а-я]*|чинить)\b", re.IGNORECASE),
-        [
-            "Не баг, а кривые руки разраба и костыль на синей изоленте.",
-            "Патч накатил, сломал старое.",
-            "Делай откат к хуям, всё сломалось.",
-            "Починил? Проверяй, жопа.",
-            "Закрыл один баг — насрал четырьмя новыми прямо в рот пользователям, выродок.",
-            "Твой фикс держится на гнилых соплях и слюне — развалится через минуту.",
-            "Откатывай назад бегом, пока прод не захлебнулся твоей ссаной подливой.",
-            "Кривые руки из раздолбанной жопы никаким патчем не исправишь, еблан.",
-        ],
-    ),
-    (
-        re.compile(r"\b(док[аеиу]|документац[а-я]*|аудит[а-я]*|audit|runbook|ранбук[а-я]*|чеклист[а-я]*|статус[а-я]*|рационал[а-я]*|rationale|отч[её]т[а-я]*|лог[аиов]*\s+агент[а-я]*)\b", re.IGNORECASE),
-        [
-            "Документация для лохов, настоящий код пишется вслепую.",
-            "Чеклист пустой, аудит провален.",
-            "Лог агента забит говном чуть более чем полностью.",
-            "Отчёт красивый, а внутри всё давно прогнило насквозь, как твоя печень.",
-            "Засунь свой чеклист себе в задницу — код от этих бумажек работать не станет.",
-            "Аудит показал ровно одно: ты бездарный, криворукий кусок дерьма.",
-            "Строчишь отчёты, чтобы прикрыть свою порванную жопу, когда всё рванёт.",
-        ],
-    ),
-    (
-        re.compile(r"\b(медленн[а-я]*|тормоз[а-я]*|тупит|лага[юет]+|latency|perf|performance|cpu|ram|памят[ьию]|утеч(?:к[аеиу]|ек)|leak|gc|close_wait|socket|сокет[а-я]*)\b", re.IGNORECASE),
-        [
-            "Лагает как сосач под ддосом.",
-            "Память течет как слезы ньюфага.",
-            "CPU загружен на 100%, майнер спалился.",
-            "GC пришел и схавал твою кучу говна.",
-            "Памяти ноль, мозгов ноль, железо хрипит как туберкулёзный бомж в канаве.",
-            "Тормозит не комп, а твоя пропитая башка с гнилым студнем внутри.",
-            "Сокеты сдохли, память течёт — короче, всё как твоя моча в штаны.",
-            "Код ползёт так медленно, будто его по дороге ебут без смазки.",
-        ],
-    ),
-    (
-        re.compile(r"\b(бан|ban|мут|mute|тенев[а-я]*|shadow|шадоу|спам[а-я]*|spam|фильтр[а-я]*|абуз[а-я]*|abuse|удалил[аи]?|удаля[юет]+|модер[а-я]*)\b", re.IGNORECASE),
-        [
-            "Модер — пидорас, бан прилетит ни за что.",
-            "Схватил теневой бан, кукарекай в пустоту.",
-            "Спам-фильтр обоссан.",
-            "Абузы летят, админ прячется.",
-            "Впаяли теневой мут — теперь сиди и скули сам с собой в обоссанном углу.",
-            "Вылетел в бан с пинком под ссаную жопу и ноешь в личку? Обтекай, сучка.",
-            "Снесли твой понос? Скажи спасибо, что не обоссали при всём треде.",
-            "Абузер с помойки, соси хуй вместо халявы.",
-        ],
-    ),
-    (
-        re.compile(r"\b(сайт\s+упал|страниц[аеуы]|лент[аеуы]|пост[аыов]*|редирект[а-я]*|redirect|websocket|ws|уведомлени[а-я]*|кэш[а-я]*|cache|cdn|статик[аеиу]|favicon|шаблон[а-я]*|template)\b", re.IGNORECASE),
-        [
-            "Сайт упал к хуям, ложись спать.",
-            "Редирект на хуй оформлен.",
-            "Кэш протух, чисти давай.",
-            "Вебсокет сдох, коннекта нет.",
-            "Лента сдохла, пока ты как припадочный долбил F5 потными обрубками.",
-            "Уведомления сгнили в проводах, прямо как твой тупой мозг.",
-            "Статика сдохла, вёрстку порвало в хлам — любуйся 502-й ошибкой, уёбок.",
-            "Кэш воняет тухлым гноем хуже твоих нестираных трусов.",
-        ],
-    ),
-    (
-        re.compile(r"\b(telegram|телеграм[а-я]*|bot\s*api|sendmessage|send_message|floodwait|flood\s*wait|429|rate\s*limit|ratelimit|networkerror|forbidden|blocked\s+by\s+user)\b", re.IGNORECASE),
-        [
-            "Телега выдала 429, жди теперь полчаса, дятел.",
-            "FloodWait прилетел, спамер спок.",
-            "Тебя юзер забанил, не пиши ему.",
-            "Network error, Дуров верни стену.",
-            "Телега послала тебя нахуй с кодом 403 — даже бездушные боты кидают тебя в ЧС.",
-            "FloodWait сработал, оторви слюнявые пальцы от экрана, спамер конченый.",
-            "429 Too Many Requests: ты заебал даже дата-центр Дурова своим поносом.",
-            "User blocked you — единственная честная реакция, которую ты заслужил.",
-        ],
-    ),
-    (
-        re.compile(r"\b(sqlite|sql|бд|баз[аеуы]|database|db|wal|shm|vacuum|pragma|quick_check|locked|lock|миграц[а-я]*|индекс[а-я]*)\b", re.IGNORECASE),
-        [
-            "База залочена, кто-то занял БД.",
-            "SQLite обосрался, WAL разбух.",
-            "Миграции накатились косо, переделывай.",
-            "База побилась к хуям, зовите админа.",
-            "`database is locked` — два кривых потока дерутся за одно корыто с подливой.",
-            "Забыл индекс поставить, теперь запрос ползёт как пьяный бомж без ног.",
-            "Накатил миграцию на прод без бэкапа? Готовь вазелин, сейчас выебут без смазки.",
-            "WAL раздуло как брюхо дохлой свиньи на жаре — чисти быстрее, дебил.",
-        ],
-    ),
-    (
-        re.compile(r"\b(utf-?8|unicode|cp1251|кодировк[аеиу]|кракозябр[а-я]*|mojibake|stdout|stderr|консол[ьияюе]*|окн[оае]|скрыт[а-я]*|hidden|visible|видим[а-я]*)\b", re.IGNORECASE),
-        [
-            "Опять кракозябры в логах, смени кодировку, даун.",
-            "UTF-8 слетел, теперь тут юникодная параша.",
-            "Скрытый процесс завис, хрен ты его найдешь.",
-            "Вместо текста вылезла `РџСЂРёРІРµС‚` — и та связнее, чем твой обычный пьяный бред.",
-            "Консоль харкнула тебе в глаз кракозябрами — смени `cp1251`, уёбище.",
-            "Спрятал консоль в надежде скрыть позор? Трейсбек всё равно лезет тебе в пасть.",
-            "UTF-8 с BOM в проекте — мгновенное обоссание на месте.",
-        ],
-    ),
-    (
-        re.compile(r"\b(срач[а-я]*|спор[аиов]*|аргумент[а-я]*|доказательств[ао]|пруф[а-я]*|источник[а-я]*|цитат[аеуы]|имхо|кажется|уверен[аы]?|правд[аеуы])\b", re.IGNORECASE),
-        [
-            "Опять срач ни о чем, диванные эксперты спок.",
-            "Пруф или пошел нахуй.",
-            "Имхо твое говно, никого не волнует.",
-            "Пруф кидай или сливайся под шконку.",
-            "Пиздишь как дышишь, а фактов ноль — завали пасть и вытри подливу со рта.",
-            "Твоё «имхо» весит ровно как жидкий пердёж в забитой маршрутке.",
-            "Кончились аргументы — побежал доёбываться до орфографии? Слит в парашу, свободен.",
-            "Сритесь громче, ублюдки — брызги говна ещё не до всех долетели.",
-        ],
-    ),
-]
-
-
-_CONTEXTUAL_REPLY_EXTRA_20260515_RU: list[tuple[re.Pattern[str], list[str]]] = [
-    (
-        re.compile(r"\b(сколько запросил[аи]?|количеств[оауе]?|добить|недодал[аио]?|картин(?:к[аеиу]|ок)|аниме|лоли|booru|gelbooru|yande(?:\.re)?|konachan|danbooru|rating|рейтинг[а-я]*|тег[аиовум]*|source|fallback|фолб[еэ]к[а-я]*)\b", re.IGNORECASE),
+        "booru_anime",
+        r"\b(?:"
+        r"gelbooru|danbooru|konachan|yande\.re|booru|rule34|e621|"
+        r"бур(?:а|у)\s+(?:опять\s+)?(?:сдохла|легла|упала|тупит)|"
+        r"недодал[аио]?\s+(?:картин|пикч|арт)\w*|"
+        r"сколько\s+(?:запросил|просил)[аи]?\s+(?:картин|пикч|арт)\w*"
+        r")\b",
         [
             "Сколько просили картинок — столько и дай, хули ты недоливы устраиваешь.",
             "Теги без приказа не трогай, руки оторву.",
@@ -329,7 +539,287 @@ _CONTEXTUAL_REPLY_EXTRA_20260515_RU: list[tuple[re.Pattern[str], list[str]]] = [
         ],
     ),
     (
-        re.compile(r"\b(креатив[а-я]*|стил[ьяюеи]*|панч[аией]*|punch|флейвор[а-я]*|flavor|вайб[а-я]*|атмосфер[аеуы]|смешн[а-я]*|язв[а-я]*|сарказм[а-я]*|ст[её]б[а-я]*|матерн[а-я]*|зл(?:ой|ого|ым)\s+юмор[а-я]*)\b", re.IGNORECASE),
+        "delivery_logs",
+        r"\b(?:"
+        r"fanout|"
+        r"рассылк(?:а|у|и|е|ой)\s+(?:легла|упала|сломалась|висит|не\s+ид[её]т|не\s+работает)|"
+        r"доставк(?:а|у|и)\s+(?:постов|сообщений)\s+(?:легла|упала|сломалась|не\s+работает)|"
+        r"очередь\s+(?:доставки|отправки|рассылки)|"
+        r"passive\s+queue|priority\s+queue"
+        r")\b",
+        [
+            "Логи как протокол вскрытия, без соплей.",
+            "Рассылка легла, сервер плачет кровавыми слезами.",
+            "Fanout обосрался, юзеры не получили ни хуя.",
+            "Доставка сдохла, Telegram нас забанил нахуй.",
+            "В логах всё залито красной подливой с самого утра, ебись в этом говне сам.",
+            "Юзеры кинули бота в бан ещё до того, как твой высер дополз до сети.",
+            "Очередь распухла как брюхо мёртвой скотины, а отправка всё равно мёртвая.",
+            "Твой приоритет в очереди — сосать последним у двери сортира.",
+        ],
+    ),
+    (
+        "deploy_process",
+        r"\b(?:"
+        r"компиляц(?:ия|ии|ию|ией)|"
+        r"депло(?:й|я|ю|е|ить|им)|deploy|"
+        r"(?:перезапуск|рестарт\w*)\s+(?:бота|серв\w*|процесса|контейнера)|"
+        r"зомби-?процесс\w*|"
+        r"start_bot|stop_bot|bot_watchdog|супервизор\w*|"
+        r"stdout|stderr|батник\w*|"
+        r"окно\s+логов|скрыт\w+\s+процесс\w*"
+        r")\b",
+        [
+            "Скомпилировалось? Ну пиздец, теперь точно упадет в проде.",
+            "Деплой в пятницу — прощай выходные.",
+            "PID потеряли, процесс ушел в астрал.",
+            "В консоли насрано красным, чини давай.",
+            "Рестартнул прод и всё сгорело к хуям в жидком поносе — вот это руки из жопы.",
+            "В stderr сплошная кровавая блевота, а этот мудак клянётся, что локально работало.",
+            "Зомби-процесс жрёт память как больная тварь — вырубай нахуй с ноги.",
+            "Перезапуск не выпрямит твои кривые клешни из задницы, уёбок.",
+        ],
+    ),
+    (
+        "regex_autotriggers",
+        r"\b(?:"
+        r"регуляр(?:к[аеиуой]|ок)|regex|regexp|"
+        r"автореакц(?:ия|ии|ию|ей)|"
+        r"автоответ(?:а|у|ы|ом|чик\w*)?|"
+        r"авто-?триггер\w*|"
+        r"триггер\w*\s+(?:сработал|на\s+слово|бота)"
+        r")\b",
+        [
+            "Регулярка сломала парсер к хуям.",
+            "Автоответ опять насрал невпопад, гпт-параша спок.",
+            "Триггер сработал на твою мамку.",
+            "Написал регулярку через жопу и сам в ней захлебнулся собственным поносом.",
+            "Триггер сработал и смачно харкнул тебе прямо в гнилое ебало.",
+            "Автоответ умнее тебя вдесятеро — хотя бы не скулит в темноте, как побитая сука.",
+            "Весь твой словарный запас поместится на обоссанном обрывке туалетной бумаги.",
+        ],
+    ),
+    (
+        "config_limits",
+        r"\b(?:"
+        r"конфиг(?:а|у|ом|е|и|ов)?|конфигурац\w*|"
+        r"feature-?flag\w*|фиче-?флаг\w*|"
+        r"кулдаун(?:а|у|ом|е|ы|ов)?|cooldown|"
+        r"бюджет\s+токен\w*|"
+        r"лимит\w*\s+(?:api|апи|запрос\w*|бот\w*|токен\w*|llm|дневн\w*)"
+        r")\b",
+        [
+            "Конфиг кривой как твоя жизнь.",
+            "Флаг поднял, а толку ноль.",
+            "Лимиты кончились, соси лапу.",
+            "Таймаут сработал, кулдаун пошел.",
+            "Ковыряешь конфиг жирными от пота и спермы пальцами — неудивительно, что всё сдохло.",
+            "Лимиты сгорели, как твоя рожа от позора — сиди на кулдауне и глотай слюни, чмо.",
+            "Щёлкаешь флагами наугад, тупая макака, всё равно нихуя не заведётся.",
+            "Твой бюджет — два грязных медяка в проссаных штанах.",
+        ],
+    ),
+    (
+        "tests_proofs",
+        r"\b(?:"
+        r"smoke-?тест\w*|юнит-?тест\w*|автотест\w*|pytest|"
+        r"тест(?:ы|ов)\s+(?:упали|сдохли|красные|зел[её]ные|говно|не\s+прошли)|"
+        r"мониторинг\w*\s+(?:лежит|упал|ор[её]т|молчит)|"
+        r"снапшот\w*|"
+        r"метрик(?:а|и|у|е)\s+(?:упали|горят|врут|крив\w*)"
+        r")\b",
+        [
+            "Пруф или пиздабол?",
+            "Тесты упали, иди переделывай.",
+            "Метрики показывают, что сервер горит к хуям.",
+            "Снапшот кривой, рантайм сдох.",
+            "Тесты зелёные только потому, что ты гоняешь пустышки и жрёшь говно, пиздабол.",
+            "Без пруфов твой пиздёж стоит дешевле рваного гондона на обочине.",
+            "Мониторинг орёт матом, что всё сдохло, а этот кретин улыбается.",
+            "Твой smoke-тест выплюнул чёрную сажу прямо тебе в гнилую пасть.",
+        ],
+    ),
+    (
+        "bugs_fixes",
+        r"\b(?:"
+        r"баг(?:и|ов|а|у|ом|е)?|багрепорт\w*|хотфикс\w*|багфикс\w*|"
+        r"регресси(?:я|и|ю|й)|роллбэк\w*|rollback|"
+        r"фикс(?:ить|ану\w*)?\s+(?:баг|код|бот|сайт|прод)|"
+        r"откат\w*\s+(?:патч|коммит|обнов\w*|верси\w*|прод|релиз)"
+        r")\b",
+        [
+            "Не баг, а кривые руки разраба и костыль на синей изоленте.",
+            "Патч накатил, сломал старое.",
+            "Делай откат к хуям, всё сломалось.",
+            "Починил? Проверяй, жопа.",
+            "Закрыл один баг — насрал четырьмя новыми прямо в рот пользователям, выродок.",
+            "Твой фикс держится на гнилых соплях и слюне — развалится через минуту.",
+            "Откатывай назад бегом, пока прод не захлебнулся твоей ссаной подливой.",
+            "Кривые руки из раздолбанной жопы никаким патчем не исправишь, еблан.",
+        ],
+    ),
+    (
+        "docs_audit",
+        r"\b(?:"
+        r"документаци(?:я|и|ю|ей)|ранбук\w*|runbook|"
+        r"чек-?лист\w*|техдолг\w*|"
+        r"аудит(?:а|у|е|ом)?\s+(?:кода|безопасности|базы|системы|проекта)|"
+        r"лог(?:а|и|ов)?\s+агент\w*"
+        r")\b",
+        [
+            "Документация для лохов, настоящий код пишется вслепую.",
+            "Чеклист пустой, аудит провален.",
+            "Лог агента забит говном чуть более чем полностью.",
+            "Отчёт красивый, а внутри всё давно прогнило насквозь, как твоя печень.",
+            "Засунь свой чеклист себе в задницу — код от этих бумажек работать не станет.",
+            "Аудит показал ровно одно: ты бездарный, криворукий кусок дерьма.",
+            "Строчишь отчёты, чтобы прикрыть свою порванную жопу, когда всё рванёт.",
+        ],
+    ),
+    (
+        "perf_lag",
+        r"\b(?:"
+        r"утечк(?:а|и|у|е|ой)\s+(?:памят\w*|ram|сокет\w*)|memory\s*leak|close_wait|"
+        r"cpu\s*(?:на\s*)?(?:100|9\d)%|"
+        r"лага(?:ет|ют|ло|ли)|лаг(?:и|ов)|latency|латенси|"
+        r"тормозит\s+(?:бот|сайт|серв\w*|интерфейс|приложен\w*|тг|телега)|"
+        r"не\s+хватает\s+(?:озу|ram|оперативк\w*)"
+        r")\b",
+        [
+            "Лагает как сосач под ддосом.",
+            "Память течет как слезы ньюфага.",
+            "CPU загружен на 100%, майнер спалился.",
+            "GC пришел и схавал твою кучу говна.",
+            "Памяти ноль, мозгов ноль, железо хрипит как туберкулёзный бомж в канаве.",
+            "Тормозит не комп, а твоя пропитая башка с гнилым студнем внутри.",
+            "Сокеты сдохли, память течёт — короче, всё как твоя моча в штаны.",
+            "Код ползёт так медленно, будто его по дороге ебут без смазки.",
+        ],
+    ),
+    (
+        "moderation_bans",
+        r"\b(?:"
+        r"тенев(?:ой|ого|ом)\s+(?:бан|мут)|shadow\s*(?:ban|mute)|шадоу\s*(?:бан|мут)|"
+        r"спам-?фильтр\w*|"
+        r"забанил(?:и|о)?\s+(?:меня|ни\s+за\s+что|аккаунт|просто\s+так)|"
+        r"отлетел\w*\s+в\s+(?:бан|мут)|"
+        r"в\s+(?:бан|мут)\s+(?:меня|улетел|сунуло|отправил\w*)|"
+        r"кинул(?:и|о)?\s+в\s+мут"
+        r")\b",
+        [
+            "Модер — пидорас, бан прилетит ни за что.",
+            "Схватил теневой бан, кукарекай в пустоту.",
+            "Спам-фильтр обоссан.",
+            "Абузы летят, админ прячется.",
+            "Впаяли теневой мут — теперь сиди и скули сам с собой в обоссанном углу.",
+            "Вылетел в бан с пинком под ссаную жопу и ноешь в личку? Обтекай, сучка.",
+            "Снесли твой понос? Скажи спасибо, что не обоссали при всём треде.",
+            "Абузер с помойки, соси хуй вместо халявы.",
+        ],
+    ),
+    (
+        "votemute_appeals",
+        r"\b(?:"
+        r"вотемут(?:а|у|ом|е)?|"
+        r"за\s*что\s*(?:мут|бан)|"
+        r"(?:прошу|дай(?:те)?)\s+(?:разбан|размут)\w*|"
+        r"разбань(?:те)?|размуть(?:те)?|"
+        r"стукач(?:и|а|у|ом|ей)?|"
+        r"настучал(?:а|и)?\s+(?:модер|админ)\w*"
+        r")\b",
+        [
+            "«За что мут?!» — за тупое ебало, словесный понос и чтобы тредом не воняло, вот за что.",
+            "Приполз на коленях клянчить разбан? Пососи под шконкой, вахтёр как раз пошёл ссать.",
+            "Вотемут — честный приговор: весь тред дружно спустил тебя в выгребную яму.",
+            "Стукачу первый хуй в жопу — сам бегал репортить и сам же отлетел с говном на щеках.",
+            "Разбанят тебя ровно никогда — заводи твинка и снова приноси сюда свою гнилую пасть.",
+            "Завали ебальник и сиди в муте, а то от твоей желчи даже монитор плавится.",
+            "Отлетел в мут с ноги и скулишь? На параше место ещё свободно, забирайся, сучка.",
+        ],
+    ),
+    (
+        "tg_api_limits",
+        r"\b(?:"
+        r"flood\s*wait|флуд\s*вейт\w*|rate\s*limit|ratelimit|"
+        r"429\s+too\s+many|too\s+many\s+requests|"
+        r"bot\s*api|send_?message|blocked\s+by\s+(?:the\s+)?user|network\s*error|"
+        r"телеграм(?:а|е|ом)?\s+(?:л[её]г|упал|лагает|не\s+грузит|выдал\s+429|забанил)"
+        r")\b",
+        [
+            "Телега выдала 429, жди теперь полчаса, дятел.",
+            "FloodWait прилетел, спамер спок.",
+            "Тебя юзер забанил, не пиши ему.",
+            "Network error, Дуров верни стену.",
+            "Телега послала тебя нахуй с кодом 403 — даже бездушные боты кидают тебя в ЧС.",
+            "FloodWait сработал, оторви слюнявые пальцы от экрана, спамер конченый.",
+            "429 Too Many Requests: ты заебал даже дата-центр Дурова своим поносом.",
+            "User blocked you — единственная честная реакция, которую ты заслужил.",
+        ],
+    ),
+    (
+        "sqlite_db",
+        r"\b(?:"
+        r"sqlite|sql\s*(?:запрос\w*|ошибк\w*|инъекц\w*)|"
+        r"database\s+is\s+locked|db\s+is\s+locked|wal-?файл\w*|"
+        r"база\s+(?:данных|залочена|упала|побилась|легла|сдохла)|"
+        r"бд\s+(?:залочена|упала|легла|побилась|сдохла|висит)|"
+        r"миграци(?:я|и|ю|ей)\s+(?:бд|баз\w*|схем\w*|упала|крив\w*)|"
+        r"quick_check|vacuum\s+into"
+        r")\b",
+        [
+            "База залочена, кто-то занял БД.",
+            "SQLite обосрался, WAL разбух.",
+            "Миграции накатились косо, переделывай.",
+            "База побилась к хуям, зовите админа.",
+            "`database is locked` — два кривых потока дерутся за одно корыто с подливой.",
+            "Забыл индекс поставить, теперь запрос ползёт как пьяный бомж без ног.",
+            "Накатил миграцию на прод без бэкапа? Готовь вазелин, сейчас выебут без смазки.",
+            "WAL раздуло как брюхо дохлой свиньи на жаре — чисти быстрее, дебил.",
+        ],
+    ),
+    (
+        "encoding_mojibake",
+        r"\b(?:"
+        r"utf-?8|cp1251|windows-?1251|mojibake|кракозябр\w*|"
+        r"кодировк(?:а|у|и|е|ой)|"
+        r"unicode(?:decode|encode)?error"
+        r")\b",
+        [
+            "Опять кракозябры в логах, смени кодировку, даун.",
+            "UTF-8 слетел, теперь тут юникодная параша.",
+            "Скрытый процесс завис, хрен ты его найдешь.",
+            "Вместо текста вылезла `РџСЂРёРІРµС‚` — и та связнее, чем твой обычный пьяный бред.",
+            "Консоль харкнула тебе в глаз кракозябрами — смени `cp1251`, уёбище.",
+            "Спрятал консоль в надежде скрыть позор? Трейсбек всё равно лезет тебе в пасть.",
+            "UTF-8 с BOM в проекте — мгновенное обоссание на месте.",
+        ],
+    ),
+    (
+        "drama_proofs",
+        r"\b(?:"
+        r"пруф(?:ы|ов|а|у)?\s*(?:или|где|кинь|кидай|дай|покажи|в\s+студию)|"
+        r"диванн\w+\s+эксперт\w*|"
+        r"срач(?:а|у|ом|е|и)?\s+(?:в\s+треде|разв[её]л\w*|устроил\w*|на\s+ровном)"
+        r")\b",
+        [
+            "Опять срач ни о чем, диванные эксперты спок.",
+            "Пруф или пошел нахуй.",
+            "Имхо твое говно, никого не волнует.",
+            "Пруф кидай или сливайся под шконку.",
+            "Пиздишь как дышишь, а фактов ноль — завали пасть и вытри подливу со рта.",
+            "Твоё «имхо» весит ровно как жидкий пердёж в забитой маршрутке.",
+            "Кончились аргументы — побежал доёбываться до орфографии? Слит в парашу, свободен.",
+            "Сритесь громче, ублюдки — брызги говна ещё не до всех долетели.",
+        ],
+    ),
+    (
+        "flavor_vibe",
+        r"\b(?:"
+        r"вайб(?:а|у|ом|е|ы|ов(?:ый|о))?|"
+        r"флейвор\w*|flavor|панчлайн\w*|"
+        r"зл(?:ой|ого|ым)\s+юмор\w*|"
+        r"сарказм(?:а|у|ом|е)?"
+        r")\b",
         [
             "Стиль говно, переделывай.",
             "Панч не зашел, иди тренируйся на кошках.",
@@ -342,18 +832,12 @@ _CONTEXTUAL_REPLY_EXTRA_20260515_RU: list[tuple[re.Pattern[str], list[str]]] = [
         ],
     ),
     (
-        re.compile(r"\b(видим[а-я]*\s+окн[оае]|скрыт[а-я]*\s+процесс[а-я]*|stdout|stderr|консол[ьияюе]*|батник[а-я]*|start_bot|stop_bot|супервизор[а-я]*|supervisor|окн[оае]\s+логов|лог[аиовум]*\s+в\s+окне)\b", re.IGNORECASE),
-        [
-            "Консоль должна показывать логи прямо, а не прятать их как девственность.",
-            "Где окно логов, опять все скрыл, шпион хренов?",
-            "Батник моргнул и сдох с подливой — поздравляю, криворукий админ.",
-            "Супервизор по кругу пинает разложившийся труп процесса, а толку всё равно хуй.",
-            "В консоли одна правда: всё разъёбано к хуям, чини своими руками из жопы.",
-            "Открыл чёрное окно с ошибками и мнишь себя хакером? Пошёл нахуй спать.",
-        ],
-    ),
-    (
-        re.compile(r"\b(альбом[а-я]*|медиагрупп[аеиуы]?|media_?group|карусел[ьия]*|несколько\s+фото|пачк[аеиу]\s+фото|галере[яиюей]*|пак\s+картинок)\b", re.IGNORECASE),
+        "media_albums",
+        r"\b(?:"
+        r"медиагрупп(?:а|ы|у|е|ой)|media_?group|"
+        r"альбом\s+(?:развалился|сломался|разбился|кривой|в\s+тг|в\s+телеге)|"
+        r"пачк(?:а|у|е)\s+(?:фоток|пикч|картинок|скринов)"
+        r")\b",
         [
             "Альбом развалился, собирай теперь этот мусор по частям.",
             "Медиагруппа пришла с опозданием, телега лагает.",
@@ -364,7 +848,14 @@ _CONTEXTUAL_REPLY_EXTRA_20260515_RU: list[tuple[re.Pattern[str], list[str]]] = [
         ],
     ),
     (
-        re.compile(r"\b(стикер[а-я]*|sticker|гиф(?:к[аеиу]|ок)?|gif|анимац[а-я]+|voice|войс[а-я]*|голосовух[аеиу]|audio|аудио|video|видео|video_note|кружоч(?:ек|к[аиуе]|ков)?)\b", re.IGNORECASE),
+        "voice_circles",
+        r"\b(?:"
+        r"войс(?:ы|ов|а|у|е)?|"
+        r"голосовух(?:а|и|у|е|ой)|"
+        r"голосовое\s+(?:сообщение|прислал\w*|записал\w*)|"
+        r"video_note|"
+        r"кружоч(?:ек|ка|ку|ке|ки|ков)\s+(?:в\s+тг|записал\w*|прислал\w*|скинул\w*|не\s+груз\w*|не\s+прогруз\w*)"
+        r")\b",
         [
             "Войсы для ленивых жоп, пиши буквами.",
             "Кружочек твой не прогрузился, запиши еще раз.",
@@ -375,7 +866,12 @@ _CONTEXTUAL_REPLY_EXTRA_20260515_RU: list[tuple[re.Pattern[str], list[str]]] = [
         ],
     ),
     (
-        re.compile(r"\b(реакц[а-я]*|emoji|эмодз[и]?|лайк[а-я]*|дизлайк[а-я]*|сердеч(?:к[оаи]|ек)|огон[ье]к|уведомлени[а-я]*|notify|notification)\b", re.IGNORECASE),
+        "emoji_likes",
+        r"\b(?:"
+        r"эмодзи-?дроч\w*|"
+        r"накрут(?:ка|или|ил)\s+(?:реакци\w*|лайк\w*|дизлайк\w*)|"
+        r"дизлайк(?:и|ов|а|у|нул\w*)\b"
+        r")\b",
         [
             "Эмодзи-дрочка уровня одноклассников, блевануть хочется.",
             "Дизлайк, отписка, репорт.",
@@ -386,7 +882,12 @@ _CONTEXTUAL_REPLY_EXTRA_20260515_RU: list[tuple[re.Pattern[str], list[str]]] = [
         ],
     ),
     (
-        re.compile(r"\b(опрос[а-я]*|poll|голосовани[а-я]*|вариант[а-я]*|процент[а-я]*|результат[а-я]*|кнопк[аеиу]\s+голос[а-я]*)\b", re.IGNORECASE),
+        "polls",
+        r"\b(?:"
+        r"опрос(?:а|ы|ов|у|е)?\s+(?:создай|сделай|запусти|прикрути|накруч\w*|говно)|"
+        r"голосовани(?:е|я|ю|ем)\s+(?:накруч\w*|в\s+треде|в\s+чате)|"
+        r"кнопк\w*\s+голос\w*"
+        r")\b",
         [
             "Результаты опроса накручены, расходимся.",
             "Варианты говно, проголосовал за твою мамку.",
@@ -397,22 +898,17 @@ _CONTEXTUAL_REPLY_EXTRA_20260515_RU: list[tuple[re.Pattern[str], list[str]]] = [
         ],
     ),
     (
-        re.compile(r"(?:^|\s)/(?:help|settings)\b|\b(настройк[а-я]*|команд[а-я]*|меню|toggle|переключ[а-я]*|флаг[аиов]*|режим\s+включ[а-я]*|режим\s+выключ[а-я]*)\b", re.IGNORECASE),
-        [
-            "В настройки полез — пикабушник что ли?",
-            "Меню перегружено, как голова админа с похмелья.",
-            "Тычешь кнопки наугад, надеясь найти кнопку «насыпать бабла»? Получишь только залупу за щеку.",
-            "Щёлкай настройками хоть до крови в пальцах — твои посты всё равно останутся говном.",
-            "Заблудился в трёх командах со слэшем, безмозглое быдло? Снеси телеграм.",
-            "Кнопки «перестать быть тупым мудаком» там нет, можешь не искать.",
-        ],
-    ),
-]
-
-
-_CONTEXTUAL_REPLY_NEW_202612_RU: list[tuple[re.Pattern[str], list[str]]] = [
-    (
-        re.compile(r"\b(казино|казик[аеиу]?|рулетк[аеиу]|слот[а-я]*|додеп[а-я]*|фриспин[а-я]*|ставк[аеиу]|ставок|букмекер[а-я]*|лудоман[а-я]*|джекпот[а-я]*|отыгра(?:т[ьс]+|лс[яь]|юс[ь])|проиграл[аио]?|слил\s+(?:бабки|деньги|баланс|аванс|вс[её]))\b", re.IGNORECASE),
+        "gambling",
+        r"\b(?:"
+        r"казик(?:а|у|е|ом)?|онлайн-?казино|"
+        r"(?:в|на|проеб\w+\s+в|слил\s+в|круч\w+\s+в)\s+казино|"
+        r"казино\s+(?:говно|скам|скрипт|подкруч\w*)|"
+        r"додеп(?:а|ы|ов|ну\w*)?|фриспин(?:а|ы|ов)?|лудоман(?:а|ы|ов|ия|ка)?|"
+        r"букмекер(?:а|ы|ов|к[аеиу])?|джекпот(?:а|ы)?|"
+        r"слот(?:ы|ах|ов)\s+(?:круч\w*|проеб\w*|слил|ебуч\w*)|"
+        r"слил\s+(?:бабки|деньги|баланс|аванс|зп|зарплату|вс[её])|"
+        r"отыгра(?:ться|лся|лась|юсь)"
+        r")\b",
         [
             "Просрал последние гроши в скрипте и делаешь вид, будто считал шансы? Пиздуй мыть сортиры, экономист параши.",
             "Ставь хоть свою блюющую мать в залог, всё равно уйдёшь с полной пастью говна, лудоман ебаный.",
@@ -424,19 +920,13 @@ _CONTEXTUAL_REPLY_NEW_202612_RU: list[tuple[re.Pattern[str], list[str]]] = [
         ],
     ),
     (
-        re.compile(r"\b(вотемут[а-я]*|votemute|разбан[а-я]*|размут[а-я]*|за\s*что\s*(?:мут|бан)|настучал[аи]?|стукач[а-я]*|репортнул[аи]?|репорт[аыов]*)\b", re.IGNORECASE),
-        [
-            "«За что мут?!» — за тупое ебало, словесный понос и чтобы тредом не воняло, вот за что.",
-            "Приполз на коленях клянчить разбан? Пососи под шконкой, вахтёр как раз пошёл ссать.",
-            "Вотемут — честный приговор: весь тред дружно спустил тебя в выгребную яму.",
-            "Стукачу первый хуй в жопу — сам бегал репортить и сам же отлетел с говном на щеках.",
-            "Разбанят тебя ровно никогда — заводи твинка и снова приноси сюда свою гнилую пасть.",
-            "Завали ебальник и сиди в муте, а то от твоей желчи даже монитор плавится.",
-            "Отлетел в мут с ноги и скулишь? На параше место ещё свободно, забирайся, сучка.",
-        ],
-    ),
-    (
-        re.compile(r"\b(бессонниц[аеуы]|не\s*сплю|всю\s*ночь|полноч[ьи]|(?:3|4|5)\s*(?:часа\s+)?утра|хочу\s*спать|не\s*выспал[а-я]*|будильник[а-я]*|недосып[а-я]*|кошмар[а-я]*)\b", re.IGNORECASE),
+        "insomnia",
+        r"\b(?:"
+        r"бессонниц(?:а|ы|у|е|ей)|не\s+выспал(?:ся|ась|ись)|хочу\s+спать|"
+        r"будильник(?:а|у|е|ом|и)?|недосып(?:а|у|е|ом)?|"
+        r"(?:3|4|5)\s*(?:часа\s+)?утра|"
+        r"не\s+сплю\s+(?:уже|трет\w*|втор\w*|всю|опять|из-?за|до)"
+        r")\b",
         [
             "Глубокая ночь, живые люди ебутся, а ты сидишь в /b/, нюхаешь собственный пердёж и тычешь F5.",
             "Хули ноешь про недосып, встал и пошёл жрать говно дальше, мешок с перегаром.",
@@ -448,7 +938,13 @@ _CONTEXTUAL_REPLY_NEW_202612_RU: list[tuple[re.Pattern[str], list[str]]] = [
         ],
     ),
     (
-        re.compile(r"\b(одиночеств[а-я]*|френдзон[а-я]*|бросил[аи]?|расстал(?:ис[ь]?|ся|ась)|изменил[аи]?|бывш(?:ая|ий|е[ейгмю]*)|некому\s*обнять|никому\s*не\s*нуж(?:ен|на|ны))\b", re.IGNORECASE),
+        "breakup_lonely",
+        r"\b(?:"
+        r"одиночеств(?:о|а|у|е|ом)|френдзон(?:а|ы|у|е|ой)|некому\s+обнять|"
+        r"(?:девушка|жена|баба|тян|парень|бывшая)\s+(?:бросил\w*|изменил\w*|уш(?:ла|[её]л))|"
+        r"бросила\s+меня|"
+        r"расстал(?:ись|ся|ась)\s+(?:с\s+|вчера|недавно)"
+        r")\b",
         [
             "Не ной про бывшую, она прямо сейчас заглатывает по гланды и даже про твой микроскопический стручок не вспоминает.",
             "Бросила? Правильно сделала — кому нахуй сдался ноющий кусок потного сала без денег и хуя.",
@@ -460,7 +956,16 @@ _CONTEXTUAL_REPLY_NEW_202612_RU: list[tuple[re.Pattern[str], list[str]]] = [
         ],
     ),
     (
-        re.compile(r"\b(прокрастинац[а-я]*|прокрастинир[а-я]*|влом|диплом[а-я]*|курсов(?:ая|ую|ой|ые|ых)|задолжал[аио]?|хвост[аыов]*|отчисл[а-я]*|завтра\s*сдавать)\b", re.IGNORECASE),
+        "procrastination_uni",
+        r"\b(?:"
+        r"прокрастинац(?:ия|ии|ию|ей)|прокрастинир\w*|"
+        r"дипломн(?:ая|ую|ой|ые|ых)|"
+        r"диплом\s+(?:писать|сдавать|защищать|не\s+готов|горит|проеб\w*)|"
+        r"курсов(?:ая|ую|ой)\s+(?:писать|сдавать|горит|не\s+готов\w*|проеб\w*|работ\w*)|"
+        r"отчисл(?:ят|или|ени\w*)|"
+        r"хвост(?:ы|ов)\s+(?:за\s+сесси\w*|в\s+унике|сдавать|висят|закрывать)|"
+        r"завтра\s+сдавать"
+        r")\b",
         [
             "Отчислили — ну и слава богу, хоть в туалете общаги одной блевотиной меньше.",
             "Завтра всё сдавать, а ты в проссаных трусах дрочишь ленту? Готовь сапоги и повестку, тупица.",
@@ -472,7 +977,14 @@ _CONTEXTUAL_REPLY_NEW_202612_RU: list[tuple[re.Pattern[str], list[str]]] = [
         ],
     ),
     (
-        re.compile(r"\b(видеокарт[а-я]*|видюх[а-я]*|фпс|fps|пинг[а-я]*|ping|роутер[а-я]*|вайфай[а-я]*|wi-?fi|ростелеком[а-я]*|бсод[а-я]*|bsod|троттл[а-я]*)\b", re.IGNORECASE),
+        "pc_hardware",
+        r"\b(?:"
+        r"видеокарт(?:а|у|ы|е|ой)|видюх(?:а|у|и|е|ой)|"
+        r"ростелеком(?:а|у|ом|е)?|бсод(?:а|ы|у|е)?|bsod|синий\s+экран|троттл(?:ит|инг\w*)|"
+        r"пинг\s*(?:\d{3,4}|высокий|скачет)|"
+        r"(?:вай-?фай|роутер)\s+(?:л[её]г|упал|отвалил\w*|не\s+ловит|сдох|тупит|дымит)|"
+        r"fps\s*(?:просел|упал|ниже|\b(?:[5-9]|1\d|20)\b)"
+        r")\b",
         [
             "Купил у майнеров обгоревшую видюху и ноешь, что она сдохла с вонью? Соси залупу, мамонт.",
             "Пинг 400, роутер дымит, провайдер срёт тебе прямо в провод — элитный гейминг в обоссаной хате.",
@@ -484,7 +996,13 @@ _CONTEXTUAL_REPLY_NEW_202612_RU: list[tuple[re.Pattern[str], list[str]]] = [
         ],
     ),
     (
-        re.compile(r"\b(кофеин[а-я]*|энергетик[а-я]*|монстер[а-я]*|ред\s*булл[а-я]*|сигарет[а-я]*|сиг[аиу]|покурить|вейп[а-я]*|подик[а-я]*|жиж[аеиу]|кальян[а-я]*|никотин[а-я]*)\b", re.IGNORECASE),
+        "caffeine_nicotine",
+        r"\b(?:"
+        r"энергетик(?:а|и|у|ов|ом)?|ред\s*булл\w*|"
+        r"сигарет(?:а|ы|у|ами|е)?|вейп(?:а|у|ы|ом|ер\w*|ить)?|"
+        r"подик(?:а|у|и|ом)?|кальян(?:а|у|ы|ом|е|к[аеиу])?|никотин(?:а|у|ом|е)?|"
+        r"стрел(?:яю|яет|ьнуть)\s+сиг\w*"
+        r")\b",
         [
             "Третья банка дешёвой химии с утра — сердце скоро высрет последний стук прямо у унитаза.",
             "Сосёшь сладкий подик и строишь из себя крутого? Выглядишь как пидорас с залупой во рту.",
@@ -496,7 +1014,17 @@ _CONTEXTUAL_REPLY_NEW_202612_RU: list[tuple[re.Pattern[str], list[str]]] = [
         ],
     ),
     (
-        re.compile(r"\b(кредит[а-я]*|микрозайм[а-я]*|мфо|коллектор[а-я]*|ипотек[а-я]*|просрочк[аеиу]|долг[аиовум]*|пристав[а-я]*|до\s*зарплаты)\b", re.IGNORECASE),
+        "loans_debt",
+        r"\b(?:"
+        r"микрозайм(?:а|ы|ов|у|е)?|мфо|коллектор(?:а|ы|ов|ам|ами)?|"
+        r"ипотек(?:а|у|и|е|ой)|"
+        r"просрочк(?:а|и|у|е|ой)\s+(?:по\s+кредит\w*|платеж\w*|мфо|долг\w*|займ\w*)|"
+        r"пристав(?:ы|ов|ам|ами)\s+(?:спис\w*|арест\w*|выгреб\w*|звон\w*)|"
+        r"до\s+зарплаты\s+(?:недел\w*|дней|дотянуть|денег|занять)|"
+        r"(?:в|под|взял\w*|полез\w*|лезть)\s+в?\s*кредит|"
+        r"кредитн\w+\s+истори\w*|"
+        r"долг(?:и|ов)\s+(?:по\s+кредит\w*|отдавать|выбива\w*|коллектор\w*|мфо|банк\w*)"
+        r")\b",
         [
             "Набрал микрозаймов на пойло, а теперь дрожишь в обоссаных трусах от каждого звонка? Финансист хуев.",
             "Приставы выгребли с карты даже последние три рубля — теперь сосёшь палец под столом.",
@@ -508,7 +1036,13 @@ _CONTEXTUAL_REPLY_NEW_202612_RU: list[tuple[re.Pattern[str], list[str]]] = [
         ],
     ),
     (
-        re.compile(r"\b(дурк[аеиу]|психушк[аеиу]|таблетк[аеиу]|таблеток|психоз[а-я]*|паничк[аеиу]|паническ[а-я]*|антидепрессант[а-я]*|феназепам[а-я]*|психиатр[а-я]*)\b", re.IGNORECASE),
+        "psych_ward",
+        r"\b(?:"
+        r"психушк(?:а|и|у|е|ой)|психоз(?:а|у|ы|е|ом)?|паничк(?:а|и|у|е|ой)|"
+        r"паническ(?:ая|ой|ую|ие)\s+атак\w*|"
+        r"антидепрессант(?:а|ы|ов|у|ом)?|феназепам(?:а|у|ом|е)?|психиатр(?:а|у|ом|ы|ов)?|"
+        r"забыл\w*\s+(?:выпить|сожрать)\s+таблетк\w*"
+        r")\b",
         [
             "Опять забыл сожрать утренние колёса, конченый? С экрана аж брызжет шизофазия с пеной.",
             "Паничка от стука в дверь? Забейся под проссанный матрас и трясись там, тряпка ебаная.",
@@ -520,7 +1054,14 @@ _CONTEXTUAL_REPLY_NEW_202612_RU: list[tuple[re.Pattern[str], list[str]]] = [
         ],
     ),
     (
-        re.compile(r"\b(маршрутк[аеиу]|метро|автобус[а-я]*|трамва[йяюем]*|пробк[аеиу]|пробках|жар[аеыу]|духот[аеыу]|мороз[а-я]*|холодрыг[аеиу]|слякот[ьию]+)\b", re.IGNORECASE),
+        "commute_heat",
+        r"\b(?:"
+        r"маршрутк(?:а|и|у|е|ой)|автобус(?:а|ы|е|ом|ов)?|трамва(?:й|я|ю|е|ем)|"
+        r"в\s+метро|"
+        r"(?:стоял|стою|торчу|застрял)\s+в\s+пробк\w*|"
+        r"жар(?:а|ы|у|е)\s+(?:невыносим\w*|адск\w*|пиздец|на\s+улиц\w*|в\s+квартир\w*)|"
+        r"духот(?:а|ы|е)\s+(?:в\s+метро|в\s+автобус\w*|в\s+квартир\w*|в\s+офис\w*|на\s+улиц\w*|невыносим\w*|адск\w*)"
+        r")\b",
         [
             "Зажат в потном автобусе носом в чужую вонючую подмышку? Вдыхай глубже, раб ебаный.",
             "В метро давка, под ногами мокрая жижа, в кармане залупа — доброе утро, нищук.",
@@ -532,7 +1073,13 @@ _CONTEXTUAL_REPLY_NEW_202612_RU: list[tuple[re.Pattern[str], list[str]]] = [
         ],
     ),
     (
-        re.compile(r"\b(водк[аеиу]|водяр[аеуы]|пал[её]нк[аеиу]|буха[а-я]*|перегар[а-я]*|белочк[аеиу]|запо[йеяю]+|опохмел[а-я]*|боярышник[а-я]*)\b", re.IGNORECASE),
+        "alcohol",
+        r"\b(?:"
+        r"водк(?:а|у|и|е|ой)|водяр(?:а|у|ы|е|ой)|пал[её]нк(?:а|у|и|е|ой)|"
+        r"перегар(?:а|у|ом|е)?|запо(?:й|я|е|ем|ю)|опохмел(?:а|иться|яюсь|ялся)?|боярышник(?:а|у|ом|е)?|"
+        r"словит?ь?\s+белочк\w*|"
+        r"(?<!не\s)(?:сижу|опять|уже|вчера)\s+буха(?:ю|л|ла|ем)"
+        r")\b",
         [
             "Глушишь палёнку из пластика в темноте у монитора? Вот она, элита в проссаных трусах.",
             "Перегаром от твоего текста несёт даже через провод — блевани в унитаз и заткни пасть.",
@@ -544,7 +1091,14 @@ _CONTEXTUAL_REPLY_NEW_202612_RU: list[tuple[re.Pattern[str], list[str]]] = [
         ],
     ),
     (
-        re.compile(r"\b(устал[аио]?|спин[аеуы]|болит|болят|поясниц[аеуы]|колен[ияей]*|голова\s*болит|помира[юет]+|развалива[юсьется]+|хруст[ият]+|здоровь[еяю])\b", re.IGNORECASE),
+        "body_pain",
+        r"\b(?:"
+        r"поясниц(?:а|ы|у|е|ой)|геморро(?:й|я|ем)|"
+        r"спин(?:а|у|ы)\s+(?:болит|отвалива\w*|заклини\w*|ноет|ломит)|"
+        r"колен(?:и|ки|ях)\s+(?:хруст\w*|болят|ноют|отвалива\w*)|"
+        r"голова\s+(?:болит|раскалыва\w*|трещит)|"
+        r"разваливаюсь\s+на\s+(?:части|куски)"
+        r")\b",
         [
             "У тебя не возрастное, а штатное гниение сыча: почка скулит от ссанины, колени хрустят, и всё это ради нуля перспектив.",
             "Поясницу заклинило в двадцать пять? Меньше сиди скрюченным уродом над хуйнёй по шестнадцать часов.",
@@ -556,7 +1110,13 @@ _CONTEXTUAL_REPLY_NEW_202612_RU: list[tuple[re.Pattern[str], list[str]]] = [
         ],
     ),
     (
-        re.compile(r"\b(айфон[а-я]*|андроид[а-я]*|сяоми|ксиоми|самсунг[а-я]*|смартфон[а-я]*|разбил[аи]?\s*экран|треснул\s*экран|батаре[яиюй]+|зарядк[аеиу])\b", re.IGNORECASE),
+        "phones",
+        r"\b(?:"
+        r"айфон(?:а|у|ом|е|ы|ов)?|андроид(?:а|у|ом|е|ы)?|"
+        r"сяоми|ксиоми|самсунг(?:а|у|ом|е)?|"
+        r"(?:разбил\w*|треснул)\s+экран|"
+        r"батаре(?:я|йка)\s+(?:сдохла|села|распухла|не\s+держит)"
+        r")\b",
         [
             "Ходишь с битым экраном в трещинах от малафьи и жира, а всё равно строишь из себя ценителя технологий.",
             "Взял новый айфон в три кредита, чтобы с потной харей листать анонимную помойку в темноте? Гений.",
@@ -568,7 +1128,14 @@ _CONTEXTUAL_REPLY_NEW_202612_RU: list[tuple[re.Pattern[str], list[str]]] = [
         ],
     ),
     (
-        re.compile(r"\b(автомобил[а-я]*|тачк[аеиу]|тачек|водил[аеуы]|гаишник[а-я]*|дпс|гибдд|бензин[а-я]*|техосмотр[а-я]*|автосервис[а-я]*)\b", re.IGNORECASE),
+        "cars",
+        r"\b(?:"
+        r"автомобил(?:ь|я|ю|ем|е|и|ей)|"
+        r"тачк(?:а|у|и|е|ой)\s+(?:гнил\w*|ржав\w*|сдох\w*|слом\w*|продал\w*|купил\w*|ремонт\w*)|"
+        r"гаишник(?:а|и|ов|у|ом)?|гибдд|дпс|"
+        r"техосмотр(?:а|у|е|ом)?|автосервис(?:а|у|е|ом)?|"
+        r"цен\w*\s+на\s+бензин"
+        r")\b",
         [
             "Гнилое ведро на лысой резине, а понтов, будто приехал не с потной общаги на ржавой помойке.",
             "Гаишник посмотрит в твою опухшую харю и сразу достанет трубку без единого слова.",
@@ -580,7 +1147,11 @@ _CONTEXTUAL_REPLY_NEW_202612_RU: list[tuple[re.Pattern[str], list[str]]] = [
         ],
     ),
     (
-        re.compile(r"\b(музык[аеиу]|рэп[а-я]*|наушник[а-я]*|плейлист[а-я]*|спотиф[а-я]*|трек[аиов]*|колонк[аеиу]|бумбокс[а-я]*)\b", re.IGNORECASE),
+        "music",
+        r"\b(?:"
+        r"плейлист(?:а|у|е|ы|ов)?|спотиф(?:ай|ая|ае|чик)\w*|бумбокс(?:а|у|е)?|рэпчик(?:а|у|ом)?|"
+        r"колонк(?:а|у|ой)\s+(?:в\s+подъезд\w*|ор[её]т|врубил\w*)"
+        r")\b",
         [
             "Слушаешь дерьмовый пердёж в засаленных наушниках и думаешь, что у тебя тонкий вкус? Блевать тянет.",
             "В твоём плейлисте одна ссанина для умственно отсталых, которую включают только под палёнку.",
@@ -592,7 +1163,12 @@ _CONTEXTUAL_REPLY_NEW_202612_RU: list[tuple[re.Pattern[str], list[str]]] = [
         ],
     ),
     (
-        re.compile(r"\b(футбол[а-я]*|хокке[йяюем]*|турник[а-я]*|пробежк[аеиу]|кроссовк[а-я]*|отжима[а-я]*|бицепс[а-я]*)\b", re.IGNORECASE),
+        "sports",
+        r"\b(?:"
+        r"турник(?:а|и|е|ах|ов)?|пробежк(?:а|у|и|е|ой)|"
+        r"отжима(?:ния|ться|юсь|лся)|бицепс(?:а|у|ы|ов)?|"
+        r"(?:смотрю|смотрел|включил)\s+(?:футбол|хоккей)"
+        r")\b",
         [
             "Единственный твой спорт — забег до толчка после тухлого хрючева и жим бутылки с дивана.",
             "Пять минут провисел на турнике как мешок с говном, сфоткал и месяц ноешь про мышцы?",
@@ -604,7 +1180,8 @@ _CONTEXTUAL_REPLY_NEW_202612_RU: list[tuple[re.Pattern[str], list[str]]] = [
         ],
     ),
     (
-        re.compile(r"\b(авито|avito|барахолк[аеиу]|перекуп[а-я]*|продам\s+срочно|авито\s*доставк[а-я]*)\b", re.IGNORECASE),
+        "avito",
+        r"\b(?:авито|avito|барахолк(?:а|и|у|е|ой)|перекуп(?:ы|а|ов|у|щи\w*)?|авито\s*доставк\w*|продам\s+срочно)\b",
         [
             "Торгуешься на Авито за триста рублей на поношенные трусы? Высшая точка деловой карьеры, ублюдок.",
             "Перекуп с помойки: впарил дохлый хлам и трясёшься, пока покупатель не вычислил твой грязный адрес.",
@@ -616,7 +1193,12 @@ _CONTEXTUAL_REPLY_NEW_202612_RU: list[tuple[re.Pattern[str], list[str]]] = [
         ],
     ),
     (
-        re.compile(r"\b(мент[аыову]*|полиц[ияюей]*|участков[а-я]*|протокол[а-я]*|отделени[еяю]|обезьянник[а-я]*)\b", re.IGNORECASE),
+        "police",
+        r"\b(?:"
+        r"мент(?:ы|ов|ами|ам|овк[аеиу]|у)|участков(?:ый|ого|ому|ым)|обезьянник(?:а|у|е|ом)?|"
+        r"принял(?:а|и)?\s+полици\w*|"
+        r"полици(?:я|и|ю|ей)\s+(?:приехал\w*|забрал\w*|повязал\w*|оштраф\w*|тормоз\w*)"
+        r")\b",
         [
             "Тебе в обезьяннике уже раскладушку по фамилии подписали, пьянь зассаная.",
             "Участковый при виде твоей рожи даже бумаги не достаёт — сразу пинает обратно в конуру.",
@@ -628,7 +1210,13 @@ _CONTEXTUAL_REPLY_NEW_202612_RU: list[tuple[re.Pattern[str], list[str]]] = [
         ],
     ),
     (
-        re.compile(r"\b(доллар[а-я]*|рубл[ьяейю]*|инфляц[а-я]*|подорожал[аио]?|ценник[а-я]*|наценк[аеиу]|курс\s*(?:валют|доллар|рубл))\b", re.IGNORECASE),
+        "currency_prices",
+        r"\b(?:"
+        r"инфляци(?:я|и|ю|ей)|подорожал(?:а|о|и)?|наценк(?:а|и|у|е|ой)|"
+        r"курс\s*(?:валют|доллар\w*|рубл\w*)|"
+        r"доллар\s+(?:по\s+\d+|вырос|упал|рухнул|пробил)|"
+        r"рубл(?:ь|я)\s+(?:рухнул|упал|обвалил\w*|укрепил\w*|пробил)"
+        r")\b",
         [
             "Опять ноешь про курс доллара со своими двумя сотнями в потном кулаке, экономист обоссаный?",
             "Подорожало всё, кроме твоей тупой работы — её как не брали даже за копейки, так и не берут.",
@@ -640,7 +1228,14 @@ _CONTEXTUAL_REPLY_NEW_202612_RU: list[tuple[re.Pattern[str], list[str]]] = [
         ],
     ),
     (
-        re.compile(r"\b(погод[аеуы]|дожд[ьяюеи]*|лив(?:ень|ня|ни)|сугроб[а-я]*|голол[её]д[а-я]*|снегопад[а-я]*)\b", re.IGNORECASE),
+        "weather",
+        r"\b(?:"
+        r"голол[её]д(?:а|у|е|ом)?|снегопад(?:а|у|е|ом|ы)?|сугроб(?:а|ы|ов|ах)?|"
+        r"холодрыг(?:а|и|е)|слякот(?:ь|и|ью)|"
+        r"лив(?:ень|ня|ни)\s+(?:на\s+улиц\w*|стеной|ль[её]т|опять)|"
+        r"погод(?:а|ы|у|е)\s+(?:говно|хуйн\w*|ужас\w*|дрянь|пиздец|срань|мерзк\w*)|"
+        r"дожд(?:ь|я|ём|ем)\s+(?:на\s+улиц\w*|ль[её]т|заебал\w*|хуярит|стеной|весь\s+день)"
+        r")\b",
         [
             "На улице мокрое говно под ногами, в голове пустота, в кармане ветер — полная гармония, урод.",
             "Какая разница, какая там погода, если ты третью неделю не вылезаешь из вонючей комнаты?",
@@ -652,7 +1247,15 @@ _CONTEXTUAL_REPLY_NEW_202612_RU: list[tuple[re.Pattern[str], list[str]]] = [
         ],
     ),
     (
-        re.compile(r"\b(шашлык[а-я]*|мангал[а-я]*|дач[аеиу]|комар[а-я]*|клещ[аеиу]*|палатк[аеиу]|шампур[а-я]*)\b", re.IGNORECASE),
+        "bbq_dacha",
+        r"\b(?:"
+        r"шашлык(?:и|а|ов|ом)?\s+(?:на\s+дач\w*|жар\w*|на\s+природ\w*|на\s+майск\w*)|"
+        r"мангал(?:а|у|е|ом)?\s+(?:разжиг\w*|разожг\w*|на\s+дач\w*|на\s+природ\w*)|"
+        r"на\s+дач(?:е|у)|"
+        r"комар(?:ы|ов|ами)\s+(?:зажр\w*|жрут|достал\w*|заебал\w*)|"
+        r"клещ(?:а|и|ей)\s+(?:поймал\w*|снял\w*|укус\w*|энцефалит\w*)|"
+        r"шампур(?:а|ы|ов)?"
+        r")\b",
         [
             "Пожрать горелого жира под тёплую сивуху среди комаров и потом дристать в кустах? Элитный отдых быдла.",
             "Какая тебе дача — там работать руками надо, а у тебя клешни только под мышку и дрочку заточены.",
@@ -664,7 +1267,12 @@ _CONTEXTUAL_REPLY_NEW_202612_RU: list[tuple[re.Pattern[str], list[str]]] = [
         ],
     ),
     (
-        re.compile(r"\b(пят[её]рочк[аеиу]|магнит[аеу]|дикси|вкусвилл[а-я]*|супермаркет[а-я]*|кассир[а-я]*)\b", re.IGNORECASE),
+        "supermarkets",
+        r"\b(?:"
+        r"пят[её]рочк(?:а|у|и|е|ой)|вкусвилл(?:а|у|е|ом)?|дикси|"
+        r"кассир(?:ша|ы|у|ом|ей)?|супермаркет(?:а|у|е|ы|ов)?|"
+        r"(?:в|из)\s+магнит[еа]"
+        r")\b",
         [
             "Стоишь на кассе с потным лбом и надеешься, что карта не уйдёт в отказ за два соткаря? Классика нищеты.",
             "Даже усталая кассирша на тебя смотрит как на кусок вонючей слизи у себя под прилавком.",
@@ -677,13 +1285,71 @@ _CONTEXTUAL_REPLY_NEW_202612_RU: list[tuple[re.Pattern[str], list[str]]] = [
     ),
 ]
 
-CONTEXTUAL_REPLY_EXTENSIONS_RU[:0] = _CONTEXTUAL_REPLY_EXTRA_20260515_RU + _CONTEXTUAL_REPLY_NEW_202612_RU
+
+def _build_echo_index(specs: list[tuple[str, str, list[str]]]) -> tuple[frozenset[str], tuple[str, ...]]:
+    exact: set[str] = set()
+    prefixes: set[str] = set()
+    for _category, _raw_pattern, replies in specs:
+        for reply in replies:
+            norm = _normalize_echo(reply)
+            if not norm:
+                continue
+            exact.add(norm)
+            if len(norm) >= _ECHO_PREFIX_LEN:
+                prefixes.add(norm[:_ECHO_PREFIX_LEN])
+    return frozenset(exact), tuple(prefixes)
 
 
-def install_contextual_reply_extensions(target: MutableMapping) -> None:
-    expanded = {}
+_ECHO_SIGNATURES, _ECHO_PREFIXES = _build_echo_index(_CONTEXTUAL_RULE_SPECS_RU)
+
+# Public pure list (no cooldown side effects on repeated test inspection; still sanitizes text).
+CONTEXTUAL_REPLY_EXTENSIONS_RU: list[tuple[_ContextualPattern, list[str]]] = [
+    (_ContextualPattern(category, raw_pattern, enforce_cooldown=False), list(replies))
+    for category, raw_pattern, replies in _CONTEXTUAL_RULE_SPECS_RU
+]
+
+
+def match_contextual_flavor(
+    text: str,
+    *,
+    enforce_cooldown: bool = False,
+    topic_cooldown_sec: float = TOPIC_COOLDOWN_SEC,
+    global_cooldown_sec: float = GLOBAL_FLAVOR_COOLDOWN_SEC,
+    now: float | None = None,
+) -> tuple[str, str] | None:
+    """Match sanitized text against flavor extensions and return (category, reply) or None."""
+    cleaned = sanitize_text_for_contextual_trigger(text)
+    if not cleaned:
+        return None
     for pattern, replies in CONTEXTUAL_REPLY_EXTENSIONS_RU:
-        expanded[pattern] = replies
+        if pattern._compiled.search(cleaned) is None:
+            continue
+        if enforce_cooldown:
+            runtime_pattern = pattern.with_runtime_cooldown(
+                topic_cooldown_sec=topic_cooldown_sec,
+                global_cooldown_sec=global_cooldown_sec,
+            )
+            if not runtime_pattern._acquire_cooldown(now=now):
+                return None
+        pool = _DiverseReplyList(pattern.category, replies)
+        return pattern.category, random.choice(pool)
+    return None
+
+
+def install_contextual_reply_extensions(
+    target: MutableMapping,
+    *,
+    topic_cooldown_sec: float = TOPIC_COOLDOWN_SEC,
+    global_cooldown_sec: float = GLOBAL_FLAVOR_COOLDOWN_SEC,
+) -> None:
+    """Prepend cooldown-protected, diversity-aware flavor extensions while preserving existing rules."""
+    expanded: dict[Any, Any] = {}
+    for pattern, replies in CONTEXTUAL_REPLY_EXTENSIONS_RU:
+        runtime_pattern = pattern.with_runtime_cooldown(
+            topic_cooldown_sec=topic_cooldown_sec,
+            global_cooldown_sec=global_cooldown_sec,
+        )
+        expanded[runtime_pattern] = _DiverseReplyList(pattern.category, list(replies))
     expanded.update(target)
     target.clear()
     target.update(expanded)
