@@ -3080,12 +3080,14 @@ def pick_music_review_style(mode: str | None = None) -> tuple[str, str]:
 
 # Rate limiting: хранит timestamps отправок треков по user_id для защиты от спама
 _music_roast_user_times: dict[int, list[float]] = {}
+_music_roast_last_flood_stub_ts: dict[int, float] = {}
 _music_roast_seen_mg: set[str] = set()
 _music_roast_mg_chunks: dict[str, int] = {}
 _music_roast_dedup_cache: "OrderedDict[str, tuple[float, str, str | None, str | None]]" = OrderedDict()
 _music_roast_in_flight_dedup: set[str] = set()
 MUSIC_ROAST_RATE_LIMIT = 5          # максимум 5 треков в час на юзера
 MUSIC_ROAST_RATE_WINDOW_SEC = 3600  # окно (1 час)
+MUSIC_ROAST_FLOOD_STUB_COOLDOWN_SEC = 600.0  # не спамить TTS-отлупом на каждый трек в одном флуд-залпе
 MUSIC_ROAST_DEDUP_WINDOW_SEC = 120.0  # дедупликация одинаковых треков между бордами (120с)
 MUSIC_ROAST_MAX_DEDUP_KEYS = 500
 MUSIC_ROAST_MAX_DURATION_SEC = 600  # макс. длительность трека (10 мин) — подкасты/аудиокниги/миксы пропускаем
@@ -3145,6 +3147,7 @@ MUSIC_ROAST_FLOOD_RESPONSES = [
     "Сглотни свой понос и сиди тихо. Следующий трек на ебало тебе натяну, говноед.",
     "Столько говна за час — это клиника. Выключи звук нахуй и не позорься.",
     "Заткни свою шарманку, выблядок. Перерыв на час, пошел нахуй отсюда.",
+    "Жди, тварь, я заебался слушать — перерыв на час.",
 ]
 
 DEFAULT_MUSIC_ROASTS = [
@@ -4033,6 +4036,12 @@ def _prune_music_roast_rate_limits(now_ts: float) -> None:
     ]
     for uid in stale_users:
         _music_roast_user_times.pop(uid, None)
+    stale_stubs = [
+        uid for uid, ts in _music_roast_last_flood_stub_ts.items()
+        if (now_ts - ts) >= MUSIC_ROAST_RATE_WINDOW_SEC
+    ]
+    for uid in stale_stubs:
+        _music_roast_last_flood_stub_ts.pop(uid, None)
     stale_mgs = [k for k in _music_roast_mg_chunks if k not in _music_roast_seen_mg]
     for k in stale_mgs:
         _music_roast_mg_chunks.pop(k, None)
@@ -4228,6 +4237,14 @@ async def handle_music_roast_batch(
             and len(_music_roast_user_times[sender_id]) < MUSIC_ROAST_RATE_LIMIT * MUSIC_ROAST_MAX_ALBUM_CHUNKS
         )
         if len(_music_roast_user_times[sender_id]) >= MUSIC_ROAST_RATE_LIMIT and not is_repeat_chunk:
+            last_stub_ts = _music_roast_last_flood_stub_ts.get(sender_id, -1e9)
+            if (_now - last_stub_ts) < MUSIC_ROAST_FLOOD_STUB_COOLDOWN_SEC:
+                logger.info(
+                    f"🤫 [Music Roast Rate Limit] Повторный флуд от {sender_id} "
+                    f"(отлуп уже отправлялся {int(_now - last_stub_ts)}с назад) — молчаливый пропуск без TTS."
+                )
+                return
+            _music_roast_last_flood_stub_ts[sender_id] = _now
             _flood_pool = MUSIC_ROAST_FLOOD_RESPONSES_EN if is_en_board else MUSIC_ROAST_FLOOD_RESPONSES
             stub_text = pick_non_repeating_fallback(_flood_pool, get_recent_persona_outputs(board_id))
             record_recent_persona_output(board_id, stub_text)

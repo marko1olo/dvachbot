@@ -593,9 +593,11 @@ def merge_user_active_items_rows(rows: list, board_id: str | None = None, user_i
                         all_recent_shifts.setdefault(jid, []).extend(timestamps)
             dq = d.get("daily_quests")
             if isinstance(dq, dict):
-                if dq.get("claimed"):
+                dq_date = str(dq.get("date") or "")
+                cur_date = str(merged_daily_quests.get("date") or "") if isinstance(merged_daily_quests, dict) else ""
+                if not merged_daily_quests or dq_date > cur_date:
                     merged_daily_quests = dq
-                elif not merged_daily_quests:
+                elif dq_date == cur_date and dq.get("claimed"):
                     merged_daily_quests = dq
 
     if all_recent_shifts:

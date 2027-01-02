@@ -686,6 +686,14 @@ async def cb_work_action(callback: types.CallbackQuery, board_id: str | None = N
                 logger.warning(f"[cb_work_action] Cross-board quest sync failed ({board_id}): {_sync_err}")
 
     if ans_text:
+        if should_persist and action in ("bottles", "dumpster", "flyers"):
+            try:
+                from common.daily_quests_engine import format_quests_ready_hint
+                _q_hint = format_quests_ready_hint(active_items, now=now)
+                if _q_hint:
+                    ans_text = f"{ans_text}\n{_q_hint}"
+            except Exception:
+                pass
         clean_toast = re.sub(r'<[^>]+>', '', ans_text)
         try:
             await callback.answer(clean_toast[:190], show_alert=True)

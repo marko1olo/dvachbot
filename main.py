@@ -841,7 +841,8 @@ def _enable_fatal_crash_dump() -> None:
             logger.error("Failed to delete message: %s", e, exc_info=True)
             pass
 
-_enable_fatal_crash_dump()
+if not os.environ.get("PYTEST_CURRENT_TEST"):
+    _enable_fatal_crash_dump()
 REALTIME_ARCHIVE_CHANNEL_ID = MIRROR_CHANNELS[0] if MIRROR_CHANNELS else 0
 # BEST_CHANNEL_ID, LIKES_THRESHOLD are canonical in shared_state.py
 THREAD_NOTIFY_THRESHOLD = 30 # Порог постов для отправки уведомления об активности
@@ -15873,9 +15874,16 @@ async def _build_work_card(user_id: int, board_id: str) -> tuple[str, InlineKeyb
         InlineKeyboardButton(text="🚪 Стикеры", callback_data="work_flyers"),
         InlineKeyboardButton(text="👵 Микрозайм", callback_data="work_microloan")
     ])
+    _quest_btn_text = "📋 Наряд дня"
+    try:
+        from common.daily_quests_engine import format_quests_ready_hint as _fq_hint, DAILY_REWARD_CASH as _dq_cash
+        if _fq_hint(items, now=int(now)):
+            _quest_btn_text = f"🎁 Забрать +{int(_dq_cash):,} ₪!"
+    except Exception:
+        pass
     kb_buttons.append([
         InlineKeyboardButton(text="⚡ Въебать энергетик", callback_data="work_overtime"),
-        InlineKeyboardButton(text="📋 Наряд дня", callback_data="work_quests")
+        InlineKeyboardButton(text=_quest_btn_text, callback_data="work_quests")
     ])
     kb_buttons.append([
         InlineKeyboardButton(text="💸 Продать мать", callback_data="work_sell_mother"),
@@ -16030,9 +16038,11 @@ async def cb_work_do(callback: types.CallbackQuery, board_id: str | None = None)
                 if not drop_note:
                     drop_note = f"\n🎁 НАХОДКА В СМЕНУ: {d_name} упал в карман!"
 
+            quest_hint = ""
             try:
-                from common.daily_quests_engine import record_quest_progress
+                from common.daily_quests_engine import record_quest_progress, format_quests_ready_hint
                 record_quest_progress(items, "work", now=now)
+                quest_hint = format_quests_ready_hint(items, now=now)
             except Exception:
                 pass
 
@@ -16042,7 +16052,7 @@ async def cb_work_do(callback: types.CallbackQuery, board_id: str | None = None)
                     "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
                     (user_id, board_id, json.dumps(items))
                 )
-            ans_text = outcome_msg + (drop_note if dropped_item else "")
+            ans_text = outcome_msg + (drop_note if dropped_item else "") + (f"\n{quest_hint}" if quest_hint else "")
         else:
             # Failure with penalty (soft overdraft defence)
             ok, rem_bal = await deduct_user_global_balance(db, user_id, board_id, amount_change)
@@ -36358,7 +36368,7 @@ async def periodic_board_summary():
                 }
                 if telegraph_keyboard is None:
                     telegraph_keyboard = InlineKeyboardMarkup(inline_keyboard=[[
-                        InlineKeyboardButton(text="📊 Пульс (/stats_hub)", callback_data="help:ai"),
+                        InlineKeyboardButton(text="📊 Пульс (/stats_hub)", callback_data="shub:menu"),
                         InlineKeyboardButton(text="⚡ Быстрое меню", callback_data="menu_main"),
                     ]])
                 pnum = await create_post(board_id=board_id, author_id=0, content=content_obj, timestamp=time.time())
