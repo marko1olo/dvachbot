@@ -4969,6 +4969,8 @@ def _cleanup_telegram_copies(con, retention_seconds, retention_limit, channel_re
     copy_floor_post_num = row[0] if row else 0
     copy_where = "post_num IN (SELECT post_num FROM Posts WHERE timestamp < ? AND post_num < ?)"
     _delete_in_chunks(con, "PostCopies", copy_where, (copy_cutoff, copy_floor_post_num))
+    collage_where = "parent_post_num IN (SELECT post_num FROM Posts WHERE timestamp < ? AND post_num < ?)"
+    _delete_in_chunks(con, "CollageCopies", collage_where, (copy_cutoff, copy_floor_post_num))
 
     # ChannelCopies retention (7 days)
     channel_cutoff = time.time() - channel_retention_seconds
@@ -10348,12 +10350,21 @@ async def clean_old_postcopies_daily(
             batch_size=max(100, int(batch_size)),
             max_batches=max_batches,
         )
-        if total_deleted > 0:
+        collage_deleted = await _chunked_delete_by_rowid(
+            db,
+            "CollageCopies",
+            "parent_post_num < ?",
+            (threshold_post_num,),
+            batch_size=max(100, int(batch_size)),
+            max_batches=max_batches,
+        )
+        if total_deleted > 0 or collage_deleted > 0:
             await _passive_wal_checkpoint(db)
             logging.getLogger("database").info(
-                f"[POSTCOPIES_CLEANUP] Deleted {total_deleted:,} old records (post_num < {threshold_post_num}). Retention {retention_days} days."
+                f"[POSTCOPIES_CLEANUP] Deleted {total_deleted:,} PostCopies and {collage_deleted:,} CollageCopies "
+                f"(post_num < {threshold_post_num}). Retention {retention_days} days."
             )
-        return total_deleted
+        return total_deleted + collage_deleted
     except Exception as e:
         import traceback
         traceback.print_exc()

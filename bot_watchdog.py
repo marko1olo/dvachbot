@@ -15,7 +15,7 @@ try:
             if callable(_reconf):
                 _reconf(encoding='utf-8')
 except Exception:
-    import traceback; traceback.print_exc()
+    traceback.print_exc()
 import threading
 import time
 import urllib.error

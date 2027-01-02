@@ -40288,6 +40288,7 @@ from battle_engine import battle_router
 from criminal_syndicate_engine import criminal_router
 from heist_and_loan_engine import heist_loan_router
 from admin_manager import archive_admin_router
+from shadow_audit import shadow_audit_router
 from ny_event_engine import ny_event_router
 from handlers.message_router import message_router
 
@@ -40300,6 +40301,7 @@ dp.include_router(battle_router)
 dp.include_router(criminal_router)
 dp.include_router(heist_loan_router)
 dp.include_router(archive_admin_router)
+dp.include_router(shadow_audit_router)
 dp.include_router(ny_event_router)
 
 # --- Fallback router: catches unhandled /commands AFTER all functional routers, but BEFORE message_router ---
