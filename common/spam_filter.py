@@ -930,11 +930,29 @@ IMAGE_SPAM_LIMIT = 60
 IMAGE_SPAM_WINDOW = 300
 
 
+_STOP_WORD_REGEX_CACHE: Dict[str, re.Pattern[str] | None] = {}
+_STOP_WORD_REGEX_CACHE_MAX = 512
+
+
+def _get_compiled_stop_word_regex(expr: str) -> re.Pattern[str] | None:
+    if expr in _STOP_WORD_REGEX_CACHE:
+        return _STOP_WORD_REGEX_CACHE[expr]
+    try:
+        pat: re.Pattern[str] | None = re.compile(expr, re.IGNORECASE)
+    except re.error:
+        pat = None
+    if len(_STOP_WORD_REGEX_CACHE) >= _STOP_WORD_REGEX_CACHE_MAX:
+        _STOP_WORD_REGEX_CACHE.pop(next(iter(_STOP_WORD_REGEX_CACHE)), None)
+    _STOP_WORD_REGEX_CACHE[expr] = pat
+    return pat
+
+
 def set_spam_filter_words(board_id: str, words: set):
     if words:
         _spam_filter_words[board_id] = {str(w).strip().lower() for w in words if str(w).strip()}
     else:
         _spam_filter_words[board_id] = set()
+    _STOP_WORD_REGEX_CACHE.clear()
 
 
 def _stop_word_matches(needle: str, haystack: str, use_substring: bool) -> bool:
@@ -999,12 +1017,9 @@ def is_spam_filtered(
         if raw_w.lower().startswith("re:"):
             expr = raw_w[3:].strip()
             if expr:
-                try:
-                    pat = re.compile(expr, re.IGNORECASE)
-                    if pat.search(clean_canonical) or pat.search(clean_with_cyrillic) or pat.search(clean_with_latin):
-                        return True
-                except re.error:
-                    pass
+                pat = _get_compiled_stop_word_regex(expr)
+                if pat is not None and (pat.search(clean_canonical) or pat.search(clean_with_cyrillic) or pat.search(clean_with_latin)):
+                    return True
             continue
         w = canonicalize_spam_text(raw_w).strip()
         if not w:
@@ -3040,14 +3055,18 @@ async def evaluate_message_for_autoshadowmute(
     # 2. Link / Ad / Scam spam check
     if text_content:
         acc_age_days = None
-        if (
-            RE_TG_PROMO.search(text_content)
-            or RE_CONTEXTUAL_AD_PHRASES.search(text_content)
-            or RE_BOT_MENTION.search(text_content)
-            or RE_LOOKUP_BOT_SCAM_PHRASES.search(text_content)
-            or RE_GIFT_SCAM_BRAND.search(text_content)
-        ):
-            acc_age_days = await get_user_account_age_days_async(user_id)
+        # Skip account-age DB lookup for established veterans (>=50 posts) or pure forwarded quotes
+        if posts_count is None or posts_count < 50:
+            age_check_text = text_content
+            if is_forward:
+                age_check_text, _ = _strip_quotes_and_headers(text_content, is_forward=True)
+            if age_check_text and (
+                RE_TG_PROMO.search(age_check_text)
+                or RE_CONTEXTUAL_AD_PHRASES.search(age_check_text)
+                or RE_BOT_MENTION.search(age_check_text)
+                or RE_LOOKUP_BOT_SCAM_PHRASES.search(age_check_text)
+            ):
+                acc_age_days = await get_user_account_age_days_async(user_id)
         is_link_spam, link_reason = check_link_or_ad_spam(
             user_id,
             board_id,

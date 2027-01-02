@@ -297,9 +297,19 @@ def _strip_negated_tags(tags_text: str) -> str:
     return ', '.join(kept)
 
 
+_TOKEN_RE_CACHE: Dict[str, re.Pattern[str]] = {}
+_CTX_TOKEN_RE_CACHE: Dict[str, re.Pattern[str]] = {}
+_TOKEN_RE_CACHE_MAX = 1024
+
+
 def _has_token(text: str, token: str) -> bool:
-    """Checks for an exact keyword match using hyphen/underscore-aware boundaries."""
-    return bool(re.search(rf'(?<![a-zA-Zа-яА-ЯёЁ0-9_-]){re.escape(token)}(?![a-zA-Zа-яА-ЯёЁ0-9_-])', text))
+    """Checks for an exact keyword match using cached hyphen/underscore-aware boundaries."""
+    pat = _TOKEN_RE_CACHE.get(token)
+    if pat is None:
+        pat = re.compile(rf'(?<![a-zA-Zа-яА-ЯёЁ0-9_-]){re.escape(token)}(?![a-zA-Zа-яА-ЯёЁ0-9_-])')
+        if len(_TOKEN_RE_CACHE) < _TOKEN_RE_CACHE_MAX:
+            _TOKEN_RE_CACHE[token] = pat
+    return bool(pat.search(text))
 
 
 def _any_token(text: str, tokens: Iterable[str]) -> bool:
@@ -308,12 +318,17 @@ def _any_token(text: str, tokens: Iterable[str]) -> bool:
 
 
 def _has_context_token(text: str, token: str) -> bool:
-    """Checks for a keyword match allowing underscore/space interchangeability with strict boundaries."""
-    parts = [re.escape(p) for p in token.replace(' ', '_').split('_') if p]
-    if not parts:
-        return False
-    pattern = r'[_ ]+'.join(parts)
-    return bool(re.search(rf'(?<![a-zA-Zа-яА-ЯёЁ0-9_-]){pattern}(?![a-zA-Zа-яА-ЯёЁ0-9_-])', text))
+    """Checks for a keyword match allowing underscore/space interchangeability with cached strict boundaries."""
+    pat = _CTX_TOKEN_RE_CACHE.get(token)
+    if pat is None:
+        parts = [re.escape(p) for p in token.replace(' ', '_').split('_') if p]
+        if not parts:
+            return False
+        pattern = r'[_ ]+'.join(parts)
+        pat = re.compile(rf'(?<![a-zA-Zа-яА-ЯёЁ0-9_-]){pattern}(?![a-zA-Zа-яА-ЯёЁ0-9_-])')
+        if len(_CTX_TOKEN_RE_CACHE) < _TOKEN_RE_CACHE_MAX:
+            _CTX_TOKEN_RE_CACHE[token] = pat
+    return bool(pat.search(text))
 
 
 def _any_context_token(text: str, tokens: Iterable[str]) -> bool:
@@ -651,6 +666,336 @@ DUPLICATE_STRIKE_WINDOW_SECONDS = 120.0
 VETERAN_POSTS_THRESHOLD = 100
 STANDARD_STRIKE_THRESHOLD = 2
 VETERAN_STRIKE_THRESHOLD = 4
+
+# ==============================================================================
+# 2.5 CACHED MEDIA VERDICT LOOKUP (ZERO NETWORK / ZERO VLM REUSE)
+# ==============================================================================
+
+TERMINAL_NON_EXTREME_TAGS = frozenset({
+    'download_failed', 'format_unsupported', 'error', 'error_too_large',
+    'error_no_tags', 'audio', 'voice', 'sticker', 'sticker_animated',
+    '[разное]', 'разное',
+})
+SAFETY_PENDING_TAGS = frozenset({'safety_rejected', 'safety_blocked'})
+_KNOWN_EXTREME_CATEGORIES = frozenset({'CSAM', 'ZOOPHILIA', 'ANIMAL_ABUSE', 'COPRO', 'GURO', 'REAL_GORE'})
+_BANNED_HASH_CATEGORY_PREFIXES = (
+    ('auto_csam', 'CSAM'),
+    ('auto_zoophilia', 'ZOOPHILIA'),
+    ('auto_animal_abuse', 'ANIMAL_ABUSE'),
+    ('auto_real_gore', 'REAL_GORE'),
+    ('auto_guro', 'GURO'),
+    ('auto_copro', 'COPRO'),
+)
+
+_MEDIA_VERDICT_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_MEDIA_VERDICT_CACHE_MAX = 4096
+_MEDIA_VERDICT_HIT_TTL = 300.0
+_MEDIA_VERDICT_EXTREME_TTL = 600.0
+_MEDIA_VERDICT_MISS_TTL = 30.0
+_MEDIA_VERDICT_IN_FLIGHT: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[str, asyncio.Future[Dict[str, Any]]]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _empty_media_verdict(source: str = "miss") -> Dict[str, Any]:
+    return {
+        "found": False,
+        "is_extreme": False,
+        "is_banned_hash": False,
+        "category": "",
+        "reason": "",
+        "tags": "",
+        "description": "",
+        "sha256": "",
+        "source": source,
+        "safety_pending": False,
+        "is_terminal": False,
+        "matched_file_id": "",
+    }
+
+
+def _parse_banned_hash_category(reason: str) -> str:
+    low = (reason or "").strip().lower()
+    for prefix, cat in _BANNED_HASH_CATEGORY_PREFIXES:
+        if low.startswith(prefix):
+            return cat
+    return "REAL_GORE"
+
+
+def clear_media_verdict_cache(
+    file_id: Optional[str] = None,
+    file_unique_id: Optional[str] = None,
+) -> None:
+    """Clears cached media verdicts for a specific file_id/file_unique_id, or all entries."""
+    if not file_id and not file_unique_id:
+        _MEDIA_VERDICT_CACHE.clear()
+        return
+    if file_id:
+        _MEDIA_VERDICT_CACHE.pop(f"fid:{file_id}", None)
+    if file_unique_id:
+        _MEDIA_VERDICT_CACHE.pop(f"fuid:{file_unique_id}", None)
+
+
+def _store_media_verdict_cache(
+    keys: List[str],
+    verdict: Dict[str, Any],
+    now: float,
+) -> None:
+    if not keys:
+        return
+    if len(_MEDIA_VERDICT_CACHE) >= _MEDIA_VERDICT_CACHE_MAX:
+        expired = [k for k, (exp, _) in list(_MEDIA_VERDICT_CACHE.items()) if exp <= now]
+        for k in expired:
+            _MEDIA_VERDICT_CACHE.pop(k, None)
+        if len(_MEDIA_VERDICT_CACHE) >= _MEDIA_VERDICT_CACHE_MAX:
+            oldest = sorted(_MEDIA_VERDICT_CACHE.items(), key=lambda kv: kv[1][0])[: max(256, len(_MEDIA_VERDICT_CACHE) // 4)]
+            for k, _ in oldest:
+                _MEDIA_VERDICT_CACHE.pop(k, None)
+    if verdict.get("is_extreme"):
+        ttl = _MEDIA_VERDICT_EXTREME_TTL
+    elif verdict.get("found"):
+        ttl = _MEDIA_VERDICT_HIT_TTL
+    else:
+        ttl = _MEDIA_VERDICT_MISS_TTL
+    exp_ts = now + ttl
+    cached_copy = dict(verdict)
+    for k in keys:
+        _MEDIA_VERDICT_CACHE[k] = (exp_ts, cached_copy)
+
+
+async def _fetch_fileregistry_row_by_id(db: Any, cand_id: str) -> Tuple[Optional[Any], str]:
+    """Indexed lookup preferring non-empty tagged rows across duplicate file_id entries."""
+    async with db.execute(
+        "SELECT sha256, file_id, tags, description FROM FileRegistry "
+        "WHERE file_id = ? "
+        "ORDER BY CASE WHEN tags IS NOT NULL AND tags != '' AND tags != '[разное]' THEN 0 ELSE 1 END "
+        "LIMIT 1",
+        (cand_id,),
+    ) as cur:
+        row = await cur.fetchone()
+    if row:
+        return row, "file_registry_id"
+    async with db.execute(
+        "SELECT sha256, file_id, tags, description FROM FileRegistry "
+        "WHERE thumbnail_id = ? "
+        "ORDER BY CASE WHEN tags IS NOT NULL AND tags != '' AND tags != '[разное]' THEN 0 ELSE 1 END "
+        "LIMIT 1",
+        (cand_id,),
+    ) as cur:
+        row = await cur.fetchone()
+    if row:
+        return row, "file_registry_thumb"
+    return None, ""
+
+
+async def _lookup_cached_media_verdict_db(
+    db: Any,
+    file_id: Optional[str],
+    file_unique_id: Optional[str],
+    board_id: Optional[str],
+) -> Dict[str, Any]:
+    row = None
+    source = "miss"
+
+    if file_id:
+        row, source = await _fetch_fileregistry_row_by_id(db, file_id)
+
+    # Reuse FileRegistry verdict across rotated Telegram file_ids via MediaReposts(file_unique_id) -> PostFiles
+    if row is None and file_unique_id:
+        repost_post_nums: List[int] = []
+        if board_id:
+            async with db.execute(
+                "SELECT first_post_num FROM MediaReposts "
+                "WHERE board_id = ? AND file_unique_id = ? AND first_post_num IS NOT NULL LIMIT 1",
+                (board_id, file_unique_id),
+            ) as cur:
+                mr_row = await cur.fetchone()
+                if mr_row and mr_row[0]:
+                    repost_post_nums.append(int(mr_row[0]))
+        if not repost_post_nums:
+            async with db.execute(
+                "SELECT first_post_num FROM MediaReposts "
+                "WHERE file_unique_id = ? AND first_post_num IS NOT NULL LIMIT 3",
+                (file_unique_id,),
+            ) as cur:
+                for mr_row in await cur.fetchall():
+                    if mr_row and mr_row[0]:
+                        p_num = int(mr_row[0])
+                        if p_num not in repost_post_nums:
+                            repost_post_nums.append(p_num)
+        if repost_post_nums:
+            placeholders = ",".join("?" for _ in repost_post_nums)
+            candidate_ids: List[str] = []
+            async with db.execute(
+                f"SELECT original_file_id, thumbnail_file_id FROM PostFiles WHERE post_num IN ({placeholders}) LIMIT 6",
+                repost_post_nums,
+            ) as cur:
+                for orig_fid, thumb_fid in await cur.fetchall():
+                    for cid in (orig_fid, thumb_fid):
+                        if cid and cid != file_id and cid not in candidate_ids:
+                            candidate_ids.append(str(cid))
+            for cid in candidate_ids:
+                cand_row, _ = await _fetch_fileregistry_row_by_id(db, cid)
+                if cand_row:
+                    row = cand_row
+                    source = "media_repost_fuid"
+                    break
+
+    if not row:
+        return _empty_media_verdict("miss")
+
+    sha_raw = str(row[0] or "").strip()
+    sha_base = sha_raw.split("_")[0] if sha_raw else ""
+    matched_fid = str(row[1] or file_id or "").strip()
+    tags_val = str(row[2] or "").strip()
+    desc_val = str(row[3] or "").strip()
+
+    # Check BannedHashes directly (catches DeepCheck-confirmed hashes even if tags were ambiguous/cleared)
+    if sha_base and len(sha_base) >= 16:
+        async with db.execute(
+            "SELECT reason FROM BannedHashes WHERE hash_value = ? OR hash_value = ? LIMIT 1",
+            (sha_base, sha_raw),
+        ) as cur:
+            bh_row = await cur.fetchone()
+        if bh_row:
+            bh_reason = str(bh_row[0] or "banned_hash")
+            bh_cat = _parse_banned_hash_category(bh_reason)
+            return {
+                "found": True,
+                "is_extreme": True,
+                "is_banned_hash": True,
+                "category": bh_cat,
+                "reason": bh_reason,
+                "tags": tags_val,
+                "description": desc_val,
+                "sha256": sha_base,
+                "source": "banned_hash",
+                "safety_pending": False,
+                "is_terminal": False,
+                "matched_file_id": matched_fid,
+            }
+
+    low_tags = tags_val.lower()
+    if low_tags in SAFETY_PENDING_TAGS:
+        return {
+            "found": True,
+            "is_extreme": False,
+            "is_banned_hash": False,
+            "category": "",
+            "reason": low_tags,
+            "tags": tags_val,
+            "description": desc_val,
+            "sha256": sha_base,
+            "source": source,
+            "safety_pending": True,
+            "is_terminal": False,
+            "matched_file_id": matched_fid,
+        }
+
+    if not tags_val or low_tags in TERMINAL_NON_EXTREME_TAGS:
+        return {
+            "found": True,
+            "is_extreme": False,
+            "is_banned_hash": False,
+            "category": "",
+            "reason": "",
+            "tags": tags_val,
+            "description": desc_val,
+            "sha256": sha_base,
+            "source": source,
+            "safety_pending": False,
+            "is_terminal": bool(low_tags in TERMINAL_NON_EXTREME_TAGS),
+            "matched_file_id": matched_fid,
+        }
+
+    is_ext, ext_cat, ext_reason = classify_extreme_media(tags_val, desc_val)
+    return {
+        "found": True,
+        "is_extreme": bool(is_ext),
+        "is_banned_hash": False,
+        "category": ext_cat if is_ext else "",
+        "reason": ext_reason if is_ext else "",
+        "tags": tags_val,
+        "description": desc_val,
+        "sha256": sha_base,
+        "source": source,
+        "safety_pending": False,
+        "is_terminal": False,
+        "matched_file_id": matched_fid,
+    }
+
+
+async def lookup_cached_media_verdict(
+    file_id: Optional[str] = None,
+    file_unique_id: Optional[str] = None,
+    board_id: Optional[str] = None,
+    db: Any = None,
+) -> Dict[str, Any]:
+    """
+    Reuses existing FileRegistry tags/description and BannedHashes verdicts with zero Telegram
+    downloads and zero VLM/LLM calls. Resolves across rotated file_ids via file_unique_id
+    (MediaReposts -> PostFiles -> FileRegistry) and thumbnail_id, with bounded TTL caching
+    and loop-aware in-flight coalescing for concurrent identical requests.
+    """
+    clean_fid = str(file_id or "").strip() or None
+    clean_fuid = str(file_unique_id or "").strip() or None
+    if not clean_fid and not clean_fuid:
+        return _empty_media_verdict("miss")
+
+    cache_keys: List[str] = []
+    if clean_fuid:
+        cache_keys.append(f"fuid:{clean_fuid}")
+    if clean_fid:
+        cache_keys.append(f"fid:{clean_fid}")
+
+    now = time.time()
+    for ck in cache_keys:
+        cached = _MEDIA_VERDICT_CACHE.get(ck)
+        if cached is not None:
+            exp_ts, val = cached
+            if exp_ts > now:
+                hit = dict(val)
+                hit["source"] = "cache"
+                return hit
+            _MEDIA_VERDICT_CACHE.pop(ck, None)
+
+    primary_key = cache_keys[0]
+    loop = asyncio.get_running_loop()
+    in_flight_map = _MEDIA_VERDICT_IN_FLIGHT.get(loop)
+    if db is None:
+        if in_flight_map is None:
+            in_flight_map = {}
+            _MEDIA_VERDICT_IN_FLIGHT[loop] = in_flight_map
+        existing_fut = in_flight_map.get(primary_key)
+        if existing_fut is not None and not existing_fut.done():
+            res = await asyncio.shield(existing_fut)
+            out = dict(res)
+            out["source"] = "cache"
+            return out
+        fut: asyncio.Future[Dict[str, Any]] = loop.create_future()
+        for ck in cache_keys:
+            in_flight_map[ck] = fut
+    else:
+        fut = None
+
+    try:
+        db_conn = db if db is not None else await get_pool()
+        verdict = await _lookup_cached_media_verdict_db(db_conn, clean_fid, clean_fuid, board_id)
+        _store_media_verdict_cache(cache_keys, verdict, time.time())
+        if fut is not None and not fut.done():
+            fut.set_result(verdict)
+        return dict(verdict)
+    except Exception as exc:
+        if fut is not None and not fut.done():
+            fut.set_exception(exc)
+            # Mark exception retrieved if no sibling awaited it
+            fut.exception()
+        raise
+    finally:
+        if fut is not None and in_flight_map is not None:
+            for ck in cache_keys:
+                if in_flight_map.get(ck) is fut:
+                    in_flight_map.pop(ck, None)
 
 
 async def get_extreme_strike_threshold(author_id: int) -> int:
@@ -1322,6 +1667,7 @@ async def _ban_file_hash_in_db(file_id: Optional[str], category: str, reason: st
                 "INSERT OR IGNORE INTO BannedHashes (hash_value, hash_type, reason) VALUES (?, 'sha256', ?)",
                 (sha_val, f"auto_{category.lower()}: {reason[:120]}"),
             )
+        clear_media_verdict_cache(file_id=file_id)
         logger.warning(f"🔒 [BannedHashes] Added sha256={sha_val[:12]}... ({category})")
     except Exception as e:
         logger.warning(f"Failed to record BannedHashes for {file_id}: {e}")
@@ -1602,13 +1948,20 @@ async def process_file_extreme_defense(
     description: str = "",
     post_num: Optional[int] = None,
     author_id: Optional[int] = None,
-    board_id: Optional[str] = None
+    board_id: Optional[str] = None,
+    force_category: Optional[str] = None,
+    force_reason: Optional[str] = None,
 ) -> bool:
     """
     Главная точка входа для проверки контента после теггинга нейросетью.
     Возвращает True если файл определен как экстремальный контент и обработан.
     """
-    is_ext, category, reason = classify_extreme_media(tags, description)
+    if force_category and force_category in _KNOWN_EXTREME_CATEGORIES:
+        is_ext = True
+        category = force_category
+        reason = force_reason or f"Cached/banned hash match: {force_category}"
+    else:
+        is_ext, category, reason = classify_extreme_media(tags, description)
     if not is_ext:
         return False
 
@@ -1617,9 +1970,10 @@ async def process_file_extreme_defense(
     )
 
     # Разрешаем post_num, author_id, board_id если они не переданы.
-    # Если post_num передан явно (напр., анонимный пост author_id=0), НЕ перетираем его
-    # другим постом с тем же file_id из PostFiles.
-    if not author_id or not post_num:
+    # Если post_num передан явно (напр., 0 для pre-post блока в check_spam или анонимный пост author_id=0),
+    # НЕ перетираем его чужим более старым постом с тем же file_id из PostFiles.
+    explicit_pre_post = (post_num == 0 and author_id is not None)
+    if not explicit_pre_post and (not author_id or post_num is None):
         try:
             db = await get_pool()
             row = None
@@ -1630,17 +1984,30 @@ async def process_file_extreme_defense(
                 ) as cursor:
                     row = await cursor.fetchone()
             if not row:
-                query = """
-                    SELECT p.post_num, p.author_id, p.board_id
-                    FROM Posts p
-                    JOIN PostFiles pf ON p.post_num = pf.post_num
-                    WHERE pf.original_file_id = ? OR pf.thumbnail_file_id = ?
-                    ORDER BY p.post_num DESC LIMIT 1
-                """
-                async with db.execute(query, (file_id, file_id)) as cursor:
+                if author_id and int(author_id) > 0:
+                    # Scope reverse lookup to the known author so reposts never steal another user's post_num
+                    query = """
+                        SELECT p.post_num, p.author_id, p.board_id
+                        FROM Posts p
+                        JOIN PostFiles pf ON p.post_num = pf.post_num
+                        WHERE (pf.original_file_id = ? OR pf.thumbnail_file_id = ?)
+                          AND p.author_id = ?
+                        ORDER BY p.post_num DESC LIMIT 1
+                    """
+                    params: tuple[Any, ...] = (file_id, file_id, int(author_id))
+                else:
+                    query = """
+                        SELECT p.post_num, p.author_id, p.board_id
+                        FROM Posts p
+                        JOIN PostFiles pf ON p.post_num = pf.post_num
+                        WHERE pf.original_file_id = ? OR pf.thumbnail_file_id = ?
+                        ORDER BY p.post_num DESC LIMIT 1
+                    """
+                    params = (file_id, file_id)
+                async with db.execute(query, params) as cursor:
                     row = await cursor.fetchone()
             if row:
-                if not post_num:
+                if post_num is None or (post_num == 0 and author_id is None):
                     post_num = row[0]
                 if author_id is None:
                     author_id = row[1]

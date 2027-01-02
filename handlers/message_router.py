@@ -536,8 +536,47 @@ import __main__ as main
 
 
 
-# Debuff LLM rate-limit tracker (protect against API spam on rapid user messages)
+# Debuff LLM rate-limit tracker & bounded rewrite cache (protect against API spam on rapid/repeated user messages)
 _LAST_DEBUFF_LLM_TS: dict[int, float] = {}
+_DEBUFF_LLM_CACHE: dict[tuple[str, str], tuple[float, str]] = {}
+_DEBUFF_LLM_CACHE_TTL_SEC = 600.0
+_DEBUFF_LLM_CACHE_MAX = 256
+
+
+def _is_meaningful_debuff_text(raw_text: str) -> bool:
+    if not raw_text or len(raw_text) < 5:
+        return False
+    stripped = _URL_OR_TG_LINK_RE.sub(" ", raw_text)
+    stripped = _INLINE_QUOTE_TOKEN_RE.sub(" ", stripped)
+    stripped = _INLINE_MENTION_RE.sub(" ", stripped).strip()
+    if len(stripped) < 5:
+        return False
+    return bool(re.search(r"[A-Za-zА-Яа-яЁё]{2,}", stripped))
+
+
+def _get_debuff_llm_cache(kind: str, raw_text: str, now_ts: float) -> str | None:
+    import hashlib
+    key = (kind, hashlib.sha256(" ".join(raw_text.lower().split()).encode("utf-8", errors="replace")).hexdigest()[:16])
+    entry = _DEBUFF_LLM_CACHE.get(key)
+    if entry is None:
+        return None
+    exp_ts, val = entry
+    if exp_ts > now_ts:
+        return val
+    _DEBUFF_LLM_CACHE.pop(key, None)
+    return None
+
+
+def _set_debuff_llm_cache(kind: str, raw_text: str, rewritten: str, now_ts: float) -> None:
+    import hashlib
+    if len(_DEBUFF_LLM_CACHE) >= _DEBUFF_LLM_CACHE_MAX:
+        for ck, (exp, _) in list(_DEBUFF_LLM_CACHE.items()):
+            if exp <= now_ts:
+                _DEBUFF_LLM_CACHE.pop(ck, None)
+        if len(_DEBUFF_LLM_CACHE) >= _DEBUFF_LLM_CACHE_MAX:
+            _DEBUFF_LLM_CACHE.pop(next(iter(_DEBUFF_LLM_CACHE)), None)
+    key = (kind, hashlib.sha256(" ".join(raw_text.lower().split()).encode("utf-8", errors="replace")).hexdigest()[:16])
+    _DEBUFF_LLM_CACHE[key] = (now_ts + _DEBUFF_LLM_CACHE_TTL_SEC, rewritten)
 
 # Cyberchad direct trigger rate-limit tracking (60s limit per user + 15s voice reject anti-flood)
 _CYBERCHAD_USER_LAST_DIRECT: dict[tuple[str, int], float] = {}
@@ -3361,23 +3400,30 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
             db_p = await get_pool()
             c_items = await _get_user_active_items(db_p, user_id, board_id)
             now_curr = time.time()
+            if len(_LAST_DEBUFF_LLM_TS) > 2000:
+                cutoff_dl = now_curr - 300.0
+                for dk, dts in list(_LAST_DEBUFF_LLM_TS.items()):
+                    if dts < cutoff_dl:
+                        _LAST_DEBUFF_LLM_TS.pop(dk, None)
             can_call_llm = (now_curr - _LAST_DEBUFF_LLM_TS.get(user_id, 0.0) >= 4.0)
 
             raw_text = (message.text or message.caption or "").strip()
-            # Вызываем LLM только на осмысленный текст (>= 5 символов и не чисто знаки препинания/эмодзи)
-            is_meaningful_text = len(raw_text) >= 5 and not bool(re.match(r"^[\W\d_]+$", raw_text))
+            # Вызываем LLM только на осмысленный текст (>= 5 символов, не голая ссылка/цитата/эмодзи)
+            is_meaningful_text = _is_meaningful_debuff_text(raw_text)
 
             if c_items.get("cursed_until", 0) > now_curr:
                 original_text = raw_text
-                rewritten = None
-                if can_call_llm and is_meaningful_text:
+                rewritten = _get_debuff_llm_cache("cursed", original_text, now_curr) if is_meaningful_text else None
+                if not rewritten and can_call_llm and is_meaningful_text:
                     _LAST_DEBUFF_LLM_TS[user_id] = now_curr
                     from summarize import dispatch_llm_completion
                     prompt = "Перепиши этот текст от лица человека, у которого прямо во время речи начался взрывной понос. Прерывай предложения многоточиями, вставляй крики боли (ААА, БЛЯЯ, УУУФ), звуки бульканья в животе (БУРЛК-БУРЛК) и панику. Обязательно сохрани изначальный смысл текста, но пропусти его через призму невыносимой боли в животе и попыток сдержать кал. Пиши грязно, сыро, без ИИ-шаблонов. Текст жертвы:"
                     try:
                         rewritten = await asyncio.wait_for(dispatch_llm_completion(prompt, original_text, model_preference="fast"), timeout=30.0)
-                        if len(rewritten) > 1000:
-                            rewritten = rewritten[:1000]
+                        if rewritten:
+                            if len(rewritten) > 1000:
+                                rewritten = rewritten[:1000]
+                            _set_debuff_llm_cache("cursed", original_text, rewritten, now_curr)
                     except Exception:
                         rewritten = None
 
@@ -3394,15 +3440,17 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
 
             if c_items.get("schizo_pill_until", 0) > now_curr and not cursed_text_override:
                 original_text = raw_text
-                rewritten = None
-                if can_call_llm and is_meaningful_text:
+                rewritten = _get_debuff_llm_cache("schizo", original_text, now_curr) if is_meaningful_text else None
+                if not rewritten and can_call_llm and is_meaningful_text:
                     _LAST_DEBUFF_LLM_TS[user_id] = now_curr
                     from summarize import dispatch_llm_completion
                     prompt = "Перепиши этот текст от лица абсолютно поехавшего шизофреника, конспиролога и параноика. Везде заговоры, рептилоиды, ЦРУ, излучение от вышек 5G и массоны. Перескакивай с мысли на мысль, пиши капсом случайные СЛОВА, используй много восклицательных знаков и вопросов. Сохрани изначальный смысл текста, но пропусти его через шизофазию и паранойю. Текст пациента:"
                     try:
                         rewritten = await asyncio.wait_for(dispatch_llm_completion(prompt, original_text, model_preference="fast"), timeout=30.0)
-                        if len(rewritten) > 1000:
-                            rewritten = rewritten[:1000]
+                        if rewritten:
+                            if len(rewritten) > 1000:
+                                rewritten = rewritten[:1000]
+                            _set_debuff_llm_cache("schizo", original_text, rewritten, now_curr)
                     except Exception:
                         rewritten = None
 
@@ -4119,26 +4167,35 @@ async def check_spam(user_id: int, msg: Message, board_id: str) -> bool:
             pass
         return "DROP"
 
-    # 0.5 Known Extreme Content (Copro / Guro) Pre-check
-    if f_id and raw_content_type in ('photo', 'video', 'animation', 'document'):
+    # 0.5 Known Extreme Content / BannedHashes Pre-check (reuses FileRegistry + file_unique_id + TTL cache; zero TG downloads / VLM calls)
+    if (f_id or f_uid) and raw_content_type in ('photo', 'video', 'animation', 'document', 'video_note'):
         try:
-            from extreme_defense_engine import classify_extreme_media, process_file_extreme_defense
-            db = await get_pool()
-            async with db.execute("SELECT tags, description FROM FileRegistry WHERE file_id = ? LIMIT 1", (f_id,)) as cur:
-                fr_row = await cur.fetchone()
-            if fr_row and fr_row[0]:
-                is_ext, ext_cat, ext_reason = classify_extreme_media(fr_row[0], fr_row[1] or "")
-                if is_ext:
-                    logger.warning(f"🚫 [EXTREME_MEDIA_FAST_BLOCK] user={user_id} file={f_id} matched {ext_cat} ({ext_reason})")
-                    spawn_task(process_file_extreme_defense(
-                        bot=msg.bot,
-                        file_id=f_id,
-                        tags=fr_row[0],
-                        description=fr_row[1] or "",
-                        author_id=user_id,
-                        board_id=board_id
-                    ))
-                    return True  # Route to process_shadow_reject!
+            from extreme_defense_engine import lookup_cached_media_verdict, process_file_extreme_defense
+            verdict = await lookup_cached_media_verdict(
+                file_id=f_id,
+                file_unique_id=f_uid,
+                board_id=board_id,
+            )
+            if verdict.get("is_extreme"):
+                ext_cat = verdict.get("category") or "REAL_GORE"
+                ext_reason = verdict.get("reason") or "cached extreme verdict"
+                v_src = verdict.get("source") or "cache"
+                logger.warning(
+                    f"🚫 [EXTREME_MEDIA_FAST_BLOCK] user={user_id} file={f_id} fuid={f_uid} "
+                    f"src={v_src} matched {ext_cat} ({ext_reason})"
+                )
+                spawn_task(process_file_extreme_defense(
+                    bot=msg.bot,
+                    file_id=verdict.get("matched_file_id") or f_id or "",
+                    tags=verdict.get("tags") or "",
+                    description=verdict.get("description") or "",
+                    post_num=0,
+                    author_id=user_id,
+                    board_id=board_id,
+                    force_category=ext_cat if verdict.get("is_banned_hash") else None,
+                    force_reason=ext_reason if verdict.get("is_banned_hash") else None,
+                ))
+                return True  # Route to process_shadow_reject!
         except Exception as fr_err:
             logger.debug(f"Extreme media registry pre-check failed: {fr_err}")
 
@@ -4912,6 +4969,58 @@ async def handle_media_group_init(message: Message, board_id: str | None, stream
             group = current_media_groups[overflow_key]
 
     group.get('source_message_ids', set()).add(message.message_id)
+    if group.get('extreme_blocked'):
+        return
+
+    # Known Extreme Content / BannedHashes cached pre-check for album items (zero TG downloads / VLM calls)
+    if not is_admin(user_id, board_id):
+        mg_c_type = str(getattr(message.content_type, 'value', message.content_type)).lower()
+        if mg_c_type in ('photo', 'video', 'animation', 'document', 'video_note'):
+            mg_obj = getattr(message, mg_c_type, None)
+            if isinstance(mg_obj, list) and mg_obj:
+                mg_obj = mg_obj[-1]
+            mg_fid = getattr(mg_obj, 'file_id', None) if mg_obj else None
+            mg_fuid = getattr(mg_obj, 'file_unique_id', None) if mg_obj else None
+            if mg_fid or mg_fuid:
+                try:
+                    from extreme_defense_engine import lookup_cached_media_verdict, process_file_extreme_defense
+                    mg_verdict = await lookup_cached_media_verdict(
+                        file_id=mg_fid,
+                        file_unique_id=mg_fuid,
+                        board_id=board_id,
+                    )
+                    if mg_verdict.get("is_extreme"):
+                        mg_cat = mg_verdict.get("category") or "REAL_GORE"
+                        mg_reason = mg_verdict.get("reason") or "cached extreme verdict"
+                        logger.warning(
+                            "🚫 [MG_EXTREME_MEDIA_FAST_BLOCK] user=%s board=%s file=%s fuid=%s src=%s cat=%s",
+                            user_id, board_id, mg_fid, mg_fuid, mg_verdict.get("source"), mg_cat,
+                        )
+                        group['extreme_blocked'] = True
+                        sent_media_groups.append(media_group_key)
+                        async with media_group_creation_lock:
+                            current_media_groups.pop(effective_mg_key, None)
+                            _mt_ext = media_group_timers.pop(effective_mg_key, None)
+                            if _mt_ext and not _mt_ext.done():
+                                _mt_ext.cancel()
+                        _spawn_media_group_shadow_log(
+                            user_id, board_id, message, "media_group:extreme_precheck", f"{mg_cat}: {mg_reason}"
+                        )
+                        spawn_task(process_file_extreme_defense(
+                            bot=message.bot,
+                            file_id=mg_verdict.get("matched_file_id") or mg_fid or "",
+                            tags=mg_verdict.get("tags") or "",
+                            description=mg_verdict.get("description") or "",
+                            post_num=0,
+                            author_id=user_id,
+                            board_id=board_id,
+                            force_category=mg_cat if mg_verdict.get("is_banned_hash") else None,
+                            force_reason=mg_reason if mg_verdict.get("is_banned_hash") else None,
+                        ))
+                        return
+                except Exception as mg_ext_err:
+                    logger.debug(f"Media group extreme pre-check failed: {mg_ext_err}")
+
     if message.message_id not in group.get('processed_messages', set()):
         group.get('raw_messages',[]).append(message)
         group.get('processed_messages', set()).add(message.message_id)
