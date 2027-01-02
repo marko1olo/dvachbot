@@ -3409,7 +3409,7 @@ app.mount(
     name="static",
 )
 templates = Jinja2Templates(directory=os.path.join(site_root, "templates"))
-templates.env.globals["static_version"] = "10.13"
+templates.env.globals["static_version"] = "10.14"
 # Wave 10: Active-vs-quiet board nav ordering (30d activity); quiet boards stay 100% accessible by URL.
 ACTIVE_BOARD_ORDER = (
     "b",

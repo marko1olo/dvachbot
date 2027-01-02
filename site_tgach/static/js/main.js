@@ -733,6 +733,7 @@ const BackButtonManager = {
 };
 const AlertManager = {
     init() {
+        if (window.location.pathname.startsWith('/admin')) return;
         if (document.body.dataset.userId) {
             this.check();
             setInterval(() => {
@@ -795,7 +796,6 @@ const AlertManager = {
                     body: JSON.stringify({ alert_id: alert.id })
                 });
             } catch(e) { console.warn('[AlertManager] Failed to mark alert as read:', e); }
-            setTimeout(() => this.check(), 1000);
         };
         const onEsc = (ev) => {
             if (ev.key === 'Escape') dismissAlert();
