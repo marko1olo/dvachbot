@@ -12,6 +12,7 @@ CONTROLLED_STOP_DRAIN_TIMEOUT_SEC: float = max(0.0, float(BOT_CONTROLLED_STOP_DR
 
 import os
 import asyncio
+from typing import Any
 import aiohttp
 import shared_state
 from shared_state import (
@@ -338,9 +339,21 @@ def prune_stale_cumulative_post_metrics(max_age_sec: float = 1800.0, max_keep: i
     return removed
 
 
+def _extract_collage_parent_post(item: Any) -> int:
+    if not isinstance(item, dict):
+        return 0
+    content = item.get("content")
+    if isinstance(content, dict) and content.get("is_collage"):
+        try:
+            return int(content.get("collage_parent_post") or 0)
+        except (TypeError, ValueError):
+            return 0
+    return 0
+
+
 def purge_deleted_post_from_delivery_queues(post_num: int, board_id: str = None) -> int:
     """
-    Instantly removes any pending delivery items for post_num from in-memory message_queues.
+    Instantly removes any pending delivery items for post_num (and its postless collage) from in-memory message_queues.
     Returns the number of purged queue items.
     """
     from collections import deque
@@ -353,7 +366,9 @@ def purge_deleted_post_from_delivery_queues(post_num: int, board_id: str = None)
         new_deque = deque()
         while q._queue:
             item = q._queue.popleft()
-            if isinstance(item, dict) and item.get("post_num") == post_num:
+            if isinstance(item, dict) and (
+                item.get("post_num") == post_num or _extract_collage_parent_post(item) == post_num
+            ):
                 removed_count += 1
             else:
                 new_deque.append(item)
@@ -476,7 +491,12 @@ def _spool_volatile_media_for_durable(post_num: int, content: dict) -> dict:
             runtime_logger.warning("delivery_media_spool_failed post=%s err=%s", post_num, exc)
             return content
 
-    has_fid = isinstance(content.get("file_id"), str) and bool(content.get("file_id").strip())
+    has_fid_raw = content.get("file_id")
+    has_fid = (
+        isinstance(has_fid_raw, str)
+        and bool(has_fid_raw.strip())
+        and not has_fid_raw.strip().startswith("<")
+    )
     if has_fid:
         return content
     raw_voice = content.get("voice_bytes")
@@ -487,7 +507,17 @@ def _spool_volatile_media_for_durable(post_num: int, content: dict) -> dict:
         drop_keys = ("voice_bytes",)
     elif isinstance(raw_image, (bytes, bytearray)) and raw_image:
         raw_bytes = bytes(raw_image)
-        ext = "ogg" if ct == "voice" else ("gif" if ct == "animation" else ("mp4" if ct == "video" else "jpg"))
+        orig_name = str(content.get("filename") or content.get("banner_filename") or "").strip()
+        ext_from_name = os.path.splitext(orig_name)[1].lstrip(".").lower()
+        if ext_from_name and ext_from_name.isalnum() and len(ext_from_name) <= 5:
+            ext = ext_from_name
+        else:
+            ext = (
+                "ogg" if ct == "voice" else
+                ("gif" if ct == "animation" else
+                 ("mp4" if ct == "video" else
+                  ("png" if ct == "document" else "jpg")))
+            )
         filename = f"media_{post_num}.{ext}"
         drop_keys = ("image_bytes",)
     else:
@@ -517,10 +547,13 @@ def _spool_volatile_media_for_durable(post_num: int, content: dict) -> dict:
         return content
 
 
-def _cleanup_delivery_media(post_num: int) -> None:
+def _cleanup_delivery_media(post_num: int, include_collage: bool = False) -> None:
     if post_num <= 0 or not os.path.isdir(_DELIVERY_MEDIA_DIR):
         return
-    for prefix in (f"voice_{post_num}.", f"media_{post_num}.", f"mg_{post_num}_"):
+    prefixes = [f"voice_{post_num}.", f"media_{post_num}.", f"mg_{post_num}_"]
+    if include_collage:
+        prefixes.append(f"collage_{post_num}.")
+    for prefix in prefixes:
         try:
             for name in os.listdir(_DELIVERY_MEDIA_DIR):
                 if name.startswith(prefix):
@@ -712,7 +745,10 @@ def _record_scheduler_dispatch(
     had_passive_waiting: bool,
     anti_starvation: bool = False,
 ) -> None:
-    if not isinstance(item, dict) or item.get("post_num") in posts_pending_deletion:
+    if not isinstance(item, dict):
+        return
+    pnum_check = item.get("post_num") or _extract_collage_parent_post(item)
+    if pnum_check and pnum_check in posts_pending_deletion:
         return
     if anti_starvation or _is_passive_delivery_item(item):
         _scheduler_consecutive_priority[board_id] = 0
@@ -1485,8 +1521,16 @@ class MessageDeliveryTask:
 
         self.passive_slice_size = _passive_slice_size_for_content(self.content, self.board_id)
 
-        if self.post_num in posts_pending_deletion:
-            runtime_logger.info(f"[{self.board_id}] Worker пропустил пост #{self.post_num}, т.к. он помечен на удаление.")
+        parent_collage_pnum = 0
+        if isinstance(self.content, dict) and self.content.get("is_collage"):
+            try:
+                parent_collage_pnum = int(self.content.get("collage_parent_post") or 0)
+            except (TypeError, ValueError):
+                parent_collage_pnum = 0
+        if (self.post_num and self.post_num in posts_pending_deletion) or (
+            parent_collage_pnum and parent_collage_pnum in posts_pending_deletion
+        ):
+            runtime_logger.info(f"[{self.board_id}] Worker пропустил пост #{self.post_num or parent_collage_pnum}, т.к. он помечен на удаление.")
             if self.msg_data.get("durable_delivery_id"):
                 await _delete_durable_delivery_item(self.msg_data, "post_pending_deletion")
             return
@@ -1555,7 +1599,8 @@ class MessageDeliveryTask:
         delivered_now_count = 0
         # Initialize cumulative delivery metrics before send to accurately account for durable restore prior deliveries
         prune_stale_cumulative_post_metrics()
-        post_key = (self.board_id, self.post_num)
+        metric_post_key_id = self.post_num if self.post_num is not None else f"collage:{parent_collage_pnum or id(self.msg_data)}"
+        post_key = (self.board_id, metric_post_key_id)
         cum = cumulative_post_metrics[post_key]
         if not cum['start_time']:
             cum['start_time'] = self.started_at or time.time()
@@ -1601,7 +1646,11 @@ class MessageDeliveryTask:
                 delivery_deferred_recipients=len(passive_recipients_for_later),
             ))
             delivered_now_count = len(delivery_results)
-            if self.post_num in posts_pending_deletion or getattr(delivery_results, "interrupted_reason", None) == "post_deleted_pending_deletion":
+            if (
+                (self.post_num and self.post_num in posts_pending_deletion)
+                or (parent_collage_pnum and parent_collage_pnum in posts_pending_deletion)
+                or getattr(delivery_results, "interrupted_reason", None) == "post_deleted_pending_deletion"
+            ):
                 passive_recipients_for_later.clear()
                 if self.msg_data.get("durable_delivery_id"):
                     await _delete_durable_delivery_item(self.msg_data, "post_pending_deletion")
@@ -1610,8 +1659,8 @@ class MessageDeliveryTask:
                         {"durable_delivery_id": planned_passive_durable_id, "post_num": self.post_num},
                         "post_pending_deletion_planned",
                     )
-                _cleanup_delivery_media(int(self.post_num or 0))
-                cumulative_post_metrics.pop((self.board_id, self.post_num), None)
+                _cleanup_delivery_media(int(self.post_num or parent_collage_pnum or 0), include_collage=True)
+                cumulative_post_metrics.pop(post_key, None)
                 runtime_logger.info(f"[{self.board_id}] Доставка поста #{self.post_num} отменена: пост удален.")
                 return
 
@@ -1727,11 +1776,11 @@ class MessageDeliveryTask:
             if self.msg_data.get("durable_delivery_id"):
                 await _delete_durable_delivery_item(self.msg_data, "completed")
             # Stage 3 milestone: Post delivery is completely finished for all recipients!
-            post_key = (self.board_id, self.post_num)
-            cum = cumulative_post_metrics.pop(post_key, None)
+            post_key_done = (self.board_id, metric_post_key_id)
+            cum = cumulative_post_metrics.pop(post_key_done, None)
             if cum:
                 elapsed = max(0.1, time.time() - cum['start_time'])
-                p_num = self.post_num if self.post_num is not None else "sys"
+                p_num = self.post_num if self.post_num is not None else (f"collage->{parent_collage_pnum}" if parent_collage_pnum else "sys")
                 p_total = cum['total'] or (cum['success'] + cum['errors'] + cum['blocks'])
                 log_msg = f"📊 Пост #{p_num} [/{self.board_id}/] разослан всем: {cum['success']}/{p_total} (прио: {cum['priority']}, пасс: {cum['passive']}) | Ошибок: {cum['errors']} | Блоков: {cum['blocks']} | Время: {elapsed:.1f}с"
                 try:

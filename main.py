@@ -591,7 +591,7 @@ RE_SYSTEM_HEADER_CLEAN = re.compile(r'^(###.*?###|<i>.*?</i>)\s*\n?', flags=re.M
 _ANIME_KEYS_SORTED = sorted(ANIME_COMMAND_MAP.keys(), key=len, reverse=True)
 _ANIME_CMDS_PATTERN = "|".join(re.escape(k) for k in _ANIME_KEYS_SORTED)
 RE_ANIME_CMD = re.compile(rf"^/({_ANIME_CMDS_PATTERN})(?:@\w+)?(?=\s|\d|$)", re.IGNORECASE)
-RE_ANIME_STACK = re.compile(rf"/({_ANIME_CMDS_PATTERN})(?:@\w+)?(?=\s|\d|$)(?:(\d+)|(?:\s+(\d+)))?", re.IGNORECASE)
+RE_ANIME_STACK = re.compile(rf"(?<![A-Za-z0-9_.:/\-])/({_ANIME_CMDS_PATTERN})(?:@\w+)?(?=\s|\d|$)(?:(\d+)|(?:\s+(\d+)))?", re.IGNORECASE)
 RE_REPLY_QUOTE = re.compile(r'(Пост №|Post No\.)(<[^>]+>)*(\s*<[^>]+>)*(\d+)')
 RE_REPLY_QUOTE_FORMAT = re.compile(r'(Пост №|Post No\.)(<[^>]+>)*(\s*<[^>]+>)*(\d+)')
 RE_MULTI_REPLY = re.compile(r'>>(\d+)')
@@ -3622,8 +3622,13 @@ async def _delete_user_posts_from_db(user_id: int, time_threshold_ts: float, boa
                     FROM PostCopies pc
                     JOIN Posts p ON pc.post_num = p.post_num
                     WHERE pc.post_num IN (SELECT value FROM json_each(?))
+                    UNION ALL
+                    SELECT col.recipient_id, col.message_id, p.board_id
+                    FROM CollageCopies col
+                    JOIN Posts p ON col.parent_post_num = p.post_num
+                    WHERE col.parent_post_num IN (SELECT value FROM json_each(?))
                 """
-                async with db.execute(query_copies, (posts_json,)) as cursor:
+                async with db.execute(query_copies, (posts_json, posts_json)) as cursor:
                     messages_to_delete_from_api = await cursor.fetchall()
 
                 query_channels = """
@@ -3637,6 +3642,7 @@ async def _delete_user_posts_from_db(user_id: int, time_threshold_ts: float, boa
 
                 # Delete all child tables referencing Posts FIRST to prevent FOREIGN KEY constraint failed
                 await db.execute("DELETE FROM PostFiles WHERE post_num IN (SELECT value FROM json_each(?))", (posts_json,))
+                await db.execute("DELETE FROM CollageCopies WHERE parent_post_num IN (SELECT value FROM json_each(?))", (posts_json,))
                 await db.execute("DELETE FROM PostCopies WHERE post_num IN (SELECT value FROM json_each(?))", (posts_json,))
                 await db.execute("DELETE FROM ChannelCopies WHERE post_num IN (SELECT value FROM json_each(?))", (posts_json,))
                 await db.execute("DELETE FROM BroadcastQueue WHERE post_num IN (SELECT value FROM json_each(?))", (posts_json,))
@@ -3681,13 +3687,13 @@ async def _clean_posts_from_ram(posts_to_delete_nums: list[int], board_id: str |
                                 threads_data[thread_id]['posts'].remove(post_num)
                         except (ValueError, KeyError):
                             pass
-            message_copies_in_mem = post_to_messages.pop(post_num, {})
-            for uid, mid_or_list in message_copies_in_mem.items():
-                if isinstance(mid_or_list, list):
-                    for mid in mid_or_list:
-                        message_to_post.pop((uid, mid), None)
-                else:
-                    message_to_post.pop((uid, mid_or_list), None)
+            for mem_map in (post_to_messages.pop(post_num, {}), collage_to_messages.pop(post_num, {})):
+                for uid, mid_or_list in mem_map.items():
+                    if isinstance(mid_or_list, list):
+                        for mid in mid_or_list:
+                            message_to_post.pop((uid, mid), None)
+                    else:
+                        message_to_post.pop((uid, mid_or_list), None)
 
 def _clean_posts_from_caches(posts_to_delete_nums: list[int]):
     from common.database import _THREAD_CACHE, _VIDEO_CACHE, _IMAGE_CACHE
@@ -3836,8 +3842,14 @@ async def execute_sdel_user_posts(bot_instance: Bot, user_id: int, time_period_m
                     JOIN Posts p ON pc.post_num = p.post_num
                     WHERE pc.post_num IN (SELECT value FROM json_each(?))
                       AND pc.recipient_id != ?
+                    UNION ALL
+                    SELECT col.recipient_id, col.message_id, p.board_id
+                    FROM CollageCopies col
+                    JOIN Posts p ON col.parent_post_num = p.post_num
+                    WHERE col.parent_post_num IN (SELECT value FROM json_each(?))
+                      AND col.recipient_id != ?
                 """
-                async with db.execute(query_copies, (posts_json, user_id)) as cursor:
+                async with db.execute(query_copies, (posts_json, user_id, posts_json, user_id)) as cursor:
                     messages_to_delete_from_api = await cursor.fetchall()
 
                 query_channels = """
@@ -3849,9 +3861,13 @@ async def execute_sdel_user_posts(bot_instance: Bot, user_id: int, time_period_m
                 async with db.execute(query_channels, (posts_json,)) as cursor:
                     channel_messages_to_delete = await cursor.fetchall()
 
-                # Удаляем копии других получателей из PostCopies, оставляем только копию автора
+                # Удаляем копии других получателей из PostCopies и CollageCopies, оставляем только копию автора
                 await db.execute(
                     "DELETE FROM PostCopies WHERE post_num IN (SELECT value FROM json_each(?)) AND recipient_id != ?",
+                    (posts_json, user_id)
+                )
+                await db.execute(
+                    "DELETE FROM CollageCopies WHERE parent_post_num IN (SELECT value FROM json_each(?)) AND recipient_id != ?",
                     (posts_json, user_id)
                 )
                 await db.execute(
@@ -3868,14 +3884,15 @@ async def execute_sdel_user_posts(bot_instance: Bot, user_id: int, time_period_m
             for p_num in user_posts:
                 if p_num in messages_storage:
                     messages_storage[p_num]['is_shadow'] = 1
-                copies = post_to_messages.get(p_num, {})
-                for uid, mid in list(copies.items()):
-                    if uid != user_id:
-                        if isinstance(mid, list):
-                            for m in mid: message_to_post.pop((uid, m), None)
-                        else:
-                            message_to_post.pop((uid, mid), None)
-                        copies.pop(uid, None)
+                for container in (post_to_messages, collage_to_messages):
+                    copies = container.get(p_num, {})
+                    for uid, mid in list(copies.items()):
+                        if uid != user_id:
+                            if isinstance(mid, list):
+                                for m in mid: message_to_post.pop((uid, m), None)
+                            else:
+                                message_to_post.pop((uid, mid), None)
+                            copies.pop(uid, None)
 
         return len(user_posts)
     except Exception as e:
@@ -4024,6 +4041,7 @@ async def _rollback_post_creation(post_num_to_delete: int):
     async with storage_lock:
         messages_storage.pop(post_num_to_delete, None)
         post_to_messages.pop(post_num_to_delete, None)
+        collage_to_messages.pop(post_num_to_delete, None)
         keys_to_del = [k for k, v in message_to_post.items() if v == post_num_to_delete]
         for k in keys_to_del:
             message_to_post.pop(k, None)
@@ -4360,8 +4378,17 @@ class ModeTransformer:
                     )
                     anime_img_url = None
                 if anime_img_url:
+                    dl_res = None
+                    try:
+                        dl_res = await _download_image_with_proxy(anime_img_url, timeout=8)
+                    except Exception:
+                        dl_res = None
                     text_content = self.modified_content.pop('text', '')
-                    self.modified_content.update({'type': 'photo', 'caption': text_content, 'image_url': anime_img_url})
+                    if isinstance(dl_res, tuple) and dl_res[0]:
+                        proc_bytes = await loop.run_in_executor(None, _resize_image_if_needed, dl_res[0])
+                        self.modified_content.update({'type': 'photo', 'caption': text_content, 'image_bytes': proc_bytes})
+                    else:
+                        self.modified_content.update({'type': 'photo', 'caption': text_content, 'image_url': anime_img_url})
         elif self.active_mode_key:
             current_text = self.modified_content.get(self.text_key, '')
             if current_text:
@@ -6171,7 +6198,7 @@ async def _send_banners_page(bot: Bot, chat_id: int, page: int, category: str = 
 
 
 
-@dp.message(Command("banner", "баннер", "banners", "баннеры", "gallery", "галерея", "art", "арт", ignore_case=True, ignore_mention=True))
+@dp.message(Command("banner", "баннер", "banners", "баннеры", "gallery", "галерея", ignore_case=True, ignore_mention=True))
 async def cmd_banners(message: types.Message, board_id: str | None = None, stream: str = 'ru'):
     if not board_id:
         return
@@ -21876,7 +21903,7 @@ async def cmd_start(message: types.Message, state: FSMContext, board_id: str | N
                 "Всё держится на реплаях и реакциях (+150..850 ₪ за базу / -75..-320 ₪ за сажу). Прямо в ленте работают: <code>/court</code> (народный суд с приговором), <code>/bet</code> (тотализатор треда), <code>/battle</code> (войс-баттл 1v1), <code>/amulet</code> (оберег с 5 стилями), <code>/ny_gift</code>, а ещё живые ИИ-персоны — пиши <b>киберчед</b>, <b>кибервайфу</b>, <b>шизик</b>, <b>олдфаг</b>, <b>думер</b>.\n\n"
                 "☕ <b>Ночная сычевальня</b>\n"
                 "Никаких обидчивых админов и правил про уважение. Пиши то, о чём молчишь в реале, или просто читай чужую шизу в три часа ночи. Если кто-то окончательно берега попутал - чат сам глушит его через вотум.\n\n"
-                "<i>Заходи в /b/ред, если скучно.</i>"
+                f"<i>Заходи в {escape_html(board_name)}, если скучно.</i>"
             )
 
         from banner_manager import send_banner_message
@@ -22024,7 +22051,11 @@ async def delete_thread_atomic(bot_instance: Bot, board_id: str, thread_id: str,
             message_copies = post_to_messages.pop(post_num, {})
             if message_copies:
                 for user_id, message_id in message_copies.items():
-                    message_to_post.pop((user_id, message_id), None)
+                    if isinstance(message_id, list):
+                        for mid in message_id:
+                            message_to_post.pop((user_id, mid), None)
+                    else:
+                        message_to_post.pop((user_id, message_id), None)
         delete_thread_data(board_id, thread_id)
 
         for uid in users_in_thread:
@@ -22051,6 +22082,18 @@ def _clamp_anime_request_count(raw_num: int, max_cap: int) -> int:
     return max(1, min(max_cap, raw_num))
 
 
+_RE_NOCOLLAGE_FLAG = re.compile(r"(?:^|\s)(?:--?no[-_]?collage|nocollage|без\s+коллажа)(?=\s|$)", re.IGNORECASE)
+
+
+def _extract_nocollage_flag(text: str) -> tuple[str, bool]:
+    """Extracts and strips optional nocollage opt-out flags from user anime caption."""
+    if not text:
+        return "", False
+    cleaned, count = _RE_NOCOLLAGE_FLAG.subn(" ", text)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+    return cleaned, count > 0
+
+
 class StackedAnimeHandler:
     def __init__(self, message: types.Message, board_id: str, stream: str):
         self.message = message
@@ -22063,9 +22106,24 @@ class StackedAnimeHandler:
         self.max_images_for_board = max(20, B_MAX_STACKED_ANIME_IMAGES) if board_id in ('b', 'sex') else 10
         self.pattern = _RE_ANIME_STACK
         self.matches = _RE_ANIME_STACK.findall(message.text or "")
+        self.nocollage = False
 
     async def process(self):
         if not self.matches:
+            return
+
+        banned_users = self.b_data.get('users', {}).get('banned', set())
+        mutes_map = self.b_data.get('mutes', {})
+        if self.user_id in banned_users or (
+            mutes_map.get(self.user_id) and mutes_map[self.user_id] > datetime.now(UTC)
+        ):
+            try:
+                await self.message.delete()
+            except TelegramBadRequest:
+                pass
+            return
+
+        if not await check_anime_cmd_cooldown(self.message, self.board_id, lang=self.lang, commit=False):
             return
 
         self._reset_hourly_counters()
@@ -22075,7 +22133,7 @@ class StackedAnimeHandler:
 
         self._log_if_capped(raw_requested_count, requested_count)
 
-        if await self._check_strict_daily_limit(requested_count):
+        if await self._check_strict_daily_limit(requested_count, commit=False):
             return
 
         if await self._check_hourly_limit(requested_count):
@@ -22088,20 +22146,26 @@ class StackedAnimeHandler:
         if not fetcher_tasks:
             return
 
-        self._increment_hourly_count(requested_count)
-        if self.board_id == 'b':
-            self._update_board_spam_tracker(len(fetcher_tasks))
-
         final_caption = self._generate_caption(command_counts)
 
         is_loli_cmd = 'loli' in command_counts
+        cat_tag = next(iter(command_counts.keys()), None) if len(command_counts) == 1 else "mix"
+        is_nsfw_hint = bool(
+            'loli' in command_counts
+            or 'fap' in command_counts
+            or self.board_id in ('sex', 'h')
+        )
         await _process_stacked_anime_command(
             message=self.message,
             board_id=self.board_id,
             fetcher_tasks=fetcher_tasks,
             caption=final_caption,
             stream=self.stream,
-            is_loli=is_loli_cmd
+            is_loli=is_loli_cmd,
+            nocollage=self.nocollage,
+            quota_tracker=self,
+            category_tag=cat_tag,
+            is_nsfw_hint=is_nsfw_hint,
         )
 
     def _reset_hourly_counters(self):
@@ -22142,7 +22206,7 @@ class StackedAnimeHandler:
                 ),
             )
 
-    async def _check_strict_daily_limit(self, requested_count: int) -> bool:
+    async def _check_strict_daily_limit(self, requested_count: int, commit: bool = True) -> bool:
         if self.user_id in self.b_data.get('anime_strict_limits', set()):
             tracker = self.b_data['anime_daily_tracker'][self.user_id]
             if self.current_time > tracker['reset_at']:
@@ -22163,8 +22227,19 @@ class StackedAnimeHandler:
                 except Exception:
                     pass
                 return True
-            tracker['count'] += requested_count
+            if commit:
+                tracker['count'] += requested_count
         return False
+
+    def _commit_strict_daily_limit(self, delivered_count: int) -> None:
+        if delivered_count <= 0:
+            return
+        if self.user_id in self.b_data.get('anime_strict_limits', set()):
+            tracker = self.b_data['anime_daily_tracker'][self.user_id]
+            if self.current_time > tracker['reset_at']:
+                tracker['count'] = 0
+                tracker['reset_at'] = self.current_time + 86400
+            tracker['count'] += delivered_count
 
     async def _check_hourly_limit(self, requested_count: int) -> bool:
         if user_hourly_image_count[self.user_id] + requested_count > HOURLY_IMAGE_LIMIT:
@@ -22202,8 +22277,10 @@ class StackedAnimeHandler:
             import random
             from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
             part1 = random.choice(phrases_cd)
-            # HARDCODED limits for the string since we stripped them from globals
-            part2 = random.choice(phrases_spam).format(limit=30, minutes=300 // 60)
+            part2 = random.choice(phrases_spam).format(
+                limit=IMAGE_SPAM_LIMIT,
+                minutes=max(1, IMAGE_SPAM_WINDOW // 60),
+            )
             cooldown_msg = f"{part1}\n\n{part2}"
             try:
                 sent_msg = await self.message.answer(cooldown_msg)
@@ -22232,7 +22309,7 @@ class StackedAnimeHandler:
                 )
             },
             **{k: 'gatari' for k in ("gatari", "monogatari")},
-            **{k: 'loli' for k in ("loli", "lolicon", "lolis", "лоли", "лоликон", "дщдш", "дщдшсщт")},
+            **{k: 'loli' for k in ("loli", "lolicon", "lolis", "lol1", "lolico", "лоли", "лоликон", "дщдш", "дщдшсщт")},
             **{k: 'furry' for k in ("furry", "furri", "фурри")},
             **{k: 'waifu' for k in ("waifu", "вайфу", "art", "арт", "animepic", "анимепик")},
         }
@@ -22261,7 +22338,9 @@ class StackedAnimeHandler:
         update_image_spam_tracker(self.board_id, task_count)
 
     def _generate_caption(self, command_counts: dict) -> str:
-        final_caption = self.pattern.sub('', self.message.text or "").strip()
+        raw_caption = self.pattern.sub('', self.message.text or "").strip()
+        raw_caption, self.nocollage = _extract_nocollage_flag(raw_caption)
+        final_caption = escape_html(raw_caption) if raw_caption else ""
 
         import random
         if not final_caption and random.random() < 0.30 and command_counts:
@@ -25301,9 +25380,10 @@ def build_18hub_menu(board_id: str, lang: str = 'ru') -> tuple[str, InlineKeyboa
             f"<i>14 art categories &amp; fast packs straight to the board</i>\n\n"
             f"• <b>Board Cap:</b> up to <b>{board_cap} pics</b> per roll "
             f"(<code>/fap {board_cap}</code> or mixes like <code>/neko 5 /oppai 5</code>)\n"
+            f"• <b>HD Collage:</b> auto bonus document for 3+ static pics (add <code>nocollage</code> to skip)\n"
             f"• <b>/loli Roulette:</b> hourly payout up to +250 ₪ (or bust risk)\n"
-            f"• <b>15% Bonus Drop:</b> +5 extra waifu pics on /b/, /h/, /a/, /sex/\n"
-            f"• <b>Spoilers:</b> <code>/nsfw on</code>{web_suffix}\n\n"
+            f"• <b>10–20% Bonus Drop:</b> +5 extra waifu pics on /b/, /h/, /a/, /sex/\n"
+            f"• <b>Spoilers:</b> <code>/nsfw on</code> (hides NSFW collages too){web_suffix}\n\n"
             f"👇 <i>Pick a quick pack or category below:</i>"
         )
         labels = {
@@ -25323,9 +25403,10 @@ def build_18hub_menu(board_id: str, lang: str = 'ru') -> tuple[str, InlineKeyboa
             f"<i>14カテゴリ＆まとめ出しをワンタップで投稿</i>\n\n"
             f"• <b>枚数上限:</b> 1回最大 <b>{board_cap}枚</b> "
             f"(<code>/fap {board_cap}</code> / コンボ <code>/neko 5 /oppai 5</code>)\n"
+            f"• <b>HDコラージュ:</b> 3枚以上で無編集コラージュ文書を自動添付 (<code>nocollage</code> で無効)\n"
             f"• <b>/loli ルーレット:</b> 1時間毎に最大 +250 ₪（摘発リスクあり）\n"
-            f"• <b>15%ボーナス:</b> /b/, /h/, /a/, /sex/ で5枚追加ドロップ\n"
-            f"• <b>モザイク:</b> <code>/nsfw on</code>{web_suffix}\n\n"
+            f"• <b>10〜20%ボーナス:</b> /b/, /h/, /a/, /sex/ で5枚追加ドロップ\n"
+            f"• <b>モザイク:</b> <code>/nsfw on</code>（NSFWコラージュも保護）{web_suffix}\n\n"
             f"👇 <i>パックまたはカテゴリを選択:</i>"
         )
         labels = {
@@ -25345,9 +25426,10 @@ def build_18hub_menu(board_id: str, lang: str = 'ru') -> tuple[str, InlineKeyboa
             f"<i>14 категорий артов и быстрые паки прямо в ленту</i>\n\n"
             f"• <b>Лимит борды:</b> до <b>{board_cap} артов</b> за раз "
             f"(<code>/fap {board_cap}</code> или миксы <code>/neko 5 /oppai 5</code>)\n"
+            f"• <b>HD-коллаж:</b> от 3 пикч без обрезки (отключить: <code>nocollage</code>)\n"
             f"• <b>/loli-рулетка:</b> раз в час награда до +250 ₪ (или облава)\n"
             f"• <b>Бонус-дроп:</b> +5 артов к запросу на /sex/, /h/, /a/ и /b/\n"
-            f"• <b>Спойлеры:</b> <code>/nsfw on</code>{web_suffix}\n\n"
+            f"• <b>Спойлеры:</b> <code>/nsfw on</code> (прячет и NSFW-коллажи){web_suffix}\n\n"
             f"Выбери пак или категорию:"
         )
         labels = {
@@ -25420,6 +25502,294 @@ def _pick_anime_success_phrases(flavor: str, lang: str) -> list[str]:
     return ANIME_CMD_SUCCESS_PHRASES_EN if lang == 'en' else (ANIME_CMD_SUCCESS_PHRASES_JP if lang == 'jp' else ANIME_CMD_SUCCESS_PHRASES)
 
 
+_COLLAGE_DL_COOLDOWNS: dict[tuple[int, int], float] = {}
+
+
+@dp.callback_query(F.data.startswith("dl_collage:"))
+async def handle_download_collage_callback(callback: types.CallbackQuery, board_id: str | None, stream: str = 'ru'):
+    """Отдаёт HD Zero-Crop коллаж документом по кнопке под спойлерным NSFW-превью."""
+    if not callback.from_user or not callback.message:
+        return
+    user_id = callback.from_user.id
+    fallback_board = board_id or 'b'
+    lang = stream if ENABLE_MULTILANG else ('en' if fallback_board == 'int' else 'ru')
+    try:
+        post_num = int((callback.data or "").split(":", 1)[1])
+        if post_num <= 0:
+            raise ValueError("non-positive post_num")
+    except Exception:
+        err = "Invalid collage ID." if lang == 'en' else ("無効なコラージュIDです。" if lang == 'jp' else "⚠️ Некорректный ID коллажа.")
+        await safe_callback_answer(callback, err, show_alert=True)
+        return
+
+    now_ts = time.time()
+    cd_key = (user_id, post_num)
+    if len(_COLLAGE_DL_COOLDOWNS) > 4096:
+        cutoff = now_ts - 60.0
+        for stale_k in [k for k, v in _COLLAGE_DL_COOLDOWNS.items() if v < cutoff]:
+            _COLLAGE_DL_COOLDOWNS.pop(stale_k, None)
+    last_dl = _COLLAGE_DL_COOLDOWNS.get(cd_key, 0.0)
+    if now_ts - last_dl < 15.0:
+        wait_msg = "⏳ Already sent recently, wait a few seconds." if lang == 'en' else ("⏳ 少し待ってから再試行してください。" if lang == 'jp' else "⏳ Коллаж уже отправлялся, подожди пару секунд.")
+        await safe_callback_answer(callback, wait_msg, show_alert=True)
+        return
+
+    if post_num in posts_pending_deletion:
+        gone = "🗑 Collage was deleted." if lang == 'en' else ("🗑 コラージュは削除されました。" if lang == 'jp' else "🗑 Коллаж был удалён.")
+        await safe_callback_answer(callback, gone, show_alert=True)
+        return
+
+    db_post = None
+    try:
+        db_post = await get_post_by_num(post_num)
+    except Exception:
+        db_post = None
+
+    mem_post = None
+    async with storage_lock:
+        if post_num in messages_storage:
+            mem_post = dict(messages_storage[post_num])
+
+    if not db_post and not mem_post:
+        gone = "🗑 Collage not found." if lang == 'en' else ("🗑 コラージュが見つかりません。" if lang == 'jp' else "🗑 Коллаж больше не существует.")
+        await safe_callback_answer(callback, gone, show_alert=True)
+        return
+
+    post_board = str((db_post or mem_post or {}).get("board_id") or fallback_board)
+    b_data = board_data.get(post_board) or board_data.get(fallback_board, {})
+    author_id = int((db_post or mem_post or {}).get("author_id") or 0)
+    is_shadow_post = bool((db_post or {}).get("is_shadow"))
+    if is_shadow_post and author_id != user_id and not is_admin(user_id, post_board):
+        await safe_callback_answer(callback, "🗑 Пост недоступен.", show_alert=True)
+        return
+
+    if user_id in b_data.get("users", {}).get("banned", set()):
+        deny = "🚫 Access denied." if lang == 'en' else ("🚫 アクセスが拒否されました。" if lang == 'jp' else "🚫 Доступ запрещён.")
+        await safe_callback_answer(callback, deny, show_alert=True)
+        return
+
+    has_access = (
+        user_id == author_id
+        or is_admin(user_id, post_board)
+        or user_id in b_data.get("users", {}).get("active", set())
+    )
+    if not has_access:
+        try:
+            async with db_lock:
+                db = await get_pool()
+                async with db.execute(
+                    "SELECT 1 FROM PostCopies WHERE post_num = ? AND recipient_id = ? LIMIT 1",
+                    (post_num, user_id),
+                ) as cur_cp:
+                    has_access = (await cur_cp.fetchone()) is not None
+        except Exception:
+            has_access = False
+    if not has_access:
+        deny = "🚫 Board access required." if lang == 'en' else ("🚫 板のアクセス権が必要です。" if lang == 'jp' else "🚫 Доступно только участникам этой доски.")
+        await safe_callback_answer(callback, deny, show_alert=True)
+        return
+
+    raw_content = (db_post or {}).get("content") or (mem_post or {}).get("content") or {}
+    if isinstance(raw_content, str):
+        try:
+            p_content = json.loads(raw_content)
+        except Exception:
+            p_content = {}
+    elif isinstance(raw_content, dict):
+        p_content = dict(raw_content)
+    else:
+        p_content = {}
+
+    mem_content = (mem_post or {}).get("content")
+    if isinstance(mem_content, dict):
+        for k in ("file_id", "image_bytes", "file_path", "filename", "is_collage", "collage", "caption", "text"):
+            if k not in p_content or not p_content.get(k):
+                if mem_content.get(k) is not None:
+                    p_content[k] = mem_content[k]
+
+    cap_val = str(p_content.get("caption") or "")
+    txt_val = str(p_content.get("text") or "")
+    nested_collage = p_content.get("collage") if isinstance(p_content.get("collage"), dict) else None
+    is_attached_collage = nested_collage is not None
+    if (
+        "[ДАННЫЕ УДАЛЕНЫ АВТОРОМ]" in cap_val
+        or "[ДАННЫЕ УДАЛЕНЫ АВТОРОМ]" in txt_val
+        or (not p_content.get("is_collage") and not is_attached_collage)
+    ):
+        gone = "🗑 Collage removed by author." if lang == 'en' else ("🗑 投稿者により削除されました。" if lang == 'jp' else "🗑 Коллаж был удалён автором.")
+        await safe_callback_answer(callback, gone, show_alert=True)
+        return
+
+    col_src = nested_collage if is_attached_collage else p_content
+    doc_fid = col_src.get("file_id")
+    if not isinstance(doc_fid, str) or not doc_fid.strip() or doc_fid.strip().startswith("<"):
+        doc_fid = None
+    fname = str(col_src.get("filename") or f"tgach_{post_board}_collage.jpg")
+    doc_source = None
+    need_persist_fid = False
+    spool_to_cleanup = None
+    cur_bot_id = getattr(callback.bot, "id", None)
+
+    doc_owner_id = None
+    if doc_fid:
+        usable_fid = doc_fid
+        try:
+            from common.database import get_file_mirrors, get_file_owner_id
+            doc_owner_id = await get_file_owner_id(doc_fid)
+            if cur_bot_id:
+                mirrors = await get_file_mirrors(doc_fid)
+                mir = mirrors.get(f"tg_bot_{cur_bot_id}") if isinstance(mirrors, dict) else None
+                if mir and mir != doc_fid:
+                    usable_fid = mir
+                elif doc_owner_id and int(doc_owner_id) != int(cur_bot_id):
+                    usable_fid = None
+        except Exception:
+            pass
+        if usable_fid:
+            doc_source = usable_fid
+
+    if doc_source is None:
+        raw_bytes = col_src.get("image_bytes")
+        if isinstance(raw_bytes, (bytes, bytearray)) and raw_bytes:
+            doc_source = types.BufferedInputFile(bytes(raw_bytes), filename=fname)
+            need_persist_fid = True
+        else:
+            cand_paths = []
+            fp = col_src.get("file_path")
+            if isinstance(fp, str) and fp:
+                cand_paths.append(fp)
+            for ext_c in ("png", "jpg", "jpeg", "webp"):
+                cand_paths.append(os.path.join("data", "delivery_media", f"collage_{post_num}.{ext_c}"))
+            for cp in cand_paths:
+                if cp and os.path.isfile(cp):
+                    try:
+                        def _read_collage_disk_sync(p: str) -> bytes:
+                            with open(p, "rb") as f_c:
+                                return f_c.read()
+                        disk_b = await asyncio.to_thread(_read_collage_disk_sync, cp)
+                        if disk_b:
+                            doc_source = types.BufferedInputFile(disk_b, filename=fname)
+                            spool_to_cleanup = cp if os.path.basename(cp).startswith(f"collage_{post_num}.") else None
+                            need_persist_fid = True
+                            break
+                    except Exception:
+                        pass
+
+    if doc_source is None and doc_fid:
+        try:
+            from common.bot_pool import global_bot_pool
+            extra_bots = [b for b in GLOBAL_BOTS.values() if b is not None]
+            dl_bytes = await global_bot_pool.download_media_bytes_with_pool(
+                doc_fid,
+                primary_bot=callback.bot,
+                owner_id=doc_owner_id,
+                extra_bots=extra_bots,
+            )
+            if isinstance(dl_bytes, (bytes, bytearray)) and dl_bytes:
+                doc_source = types.BufferedInputFile(bytes(dl_bytes), filename=fname)
+                need_persist_fid = True
+        except Exception:
+            doc_source = None
+
+    if doc_source is None:
+        miss = "⚠️ HD source is no longer available." if lang == 'en' else ("⚠️ HDファイルが利用できません。" if lang == 'jp' else "⚠️ HD-файл коллажа больше недоступен.")
+        await safe_callback_answer(callback, miss, show_alert=True)
+        return
+
+    _COLLAGE_DL_COOLDOWNS[cd_key] = now_ts
+    ack = "📄 Sending HD collage…" if lang == 'en' else ("📄 HDコラージュを送信中…" if lang == 'jp' else "📄 Отправляю HD-коллаж…")
+    await safe_callback_answer(callback, ack)
+
+    cap_out = f"📄 <b>HD-коллаж</b>" if lang == 'ru' else ("📄 <b>HD Collage</b>" if lang == 'en' else "📄 <b>HDコラージュ</b>")
+    try:
+        sent_msg = await callback.bot.send_document(
+            chat_id=callback.message.chat.id,
+            document=doc_source,
+            caption=cap_out,
+            parse_mode="HTML",
+            reply_to_message_id=callback.message.message_id,
+            disable_notification=True,
+            request_timeout=45,
+        )
+        uploaded_doc = getattr(sent_msg, "document", None)
+        new_fid = getattr(uploaded_doc, "file_id", None) if uploaded_doc else None
+        if isinstance(new_fid, str) and new_fid and need_persist_fid:
+            t_obj = getattr(uploaded_doc, "thumbnail", None) or getattr(uploaded_doc, "thumb", None)
+            new_thumb_fid = getattr(t_obj, "file_id", None) if t_obj else None
+            try:
+                from common.database import register_file_owner, add_file_mirror
+                if cur_bot_id:
+                    spawn_task(register_file_owner(new_fid, cur_bot_id))
+                    if doc_fid and doc_fid != new_fid:
+                        spawn_task(add_file_mirror(doc_fid, f"tg_bot_{cur_bot_id}", new_fid))
+                async with db_lock:
+                    db = await get_pool()
+                    async with db_transaction(db):
+                        async with db.execute("SELECT content FROM Posts WHERE post_num = ? LIMIT 1", (post_num,)) as cur_u:
+                            row_u = await cur_u.fetchone()
+                        if row_u:
+                            db_c = json.loads(row_u[0]) if isinstance(row_u[0], str) else dict(row_u[0])
+                            if isinstance(db_c, dict):
+                                if is_attached_collage:
+                                    col_d = dict(db_c.get("collage") or {}) if isinstance(db_c.get("collage"), dict) else {}
+                                    if not col_d.get("file_id") or str(col_d.get("file_id")).startswith("<"):
+                                        col_d["file_id"] = new_fid
+                                        if new_thumb_fid and not col_d.get("thumbnail_file_id"):
+                                            col_d["thumbnail_file_id"] = new_thumb_fid
+                                        col_d.pop("image_bytes", None)
+                                        col_d.pop("file_path", None)
+                                        db_c["collage"] = col_d
+                                        await db.execute(
+                                            "UPDATE Posts SET content = ? WHERE post_num = ?",
+                                            (json.dumps(db_c, default=_json_serializer), post_num),
+                                        )
+                                elif not db_c.get("file_id") or str(db_c.get("file_id")).startswith("<"):
+                                    db_c["file_id"] = new_fid
+                                    if new_thumb_fid and not db_c.get("thumbnail_file_id"):
+                                        db_c["thumbnail_file_id"] = new_thumb_fid
+                                    db_c.pop("image_bytes", None)
+                                    db_c.pop("file_path", None)
+                                    await db.execute(
+                                        "UPDATE Posts SET content = ? WHERE post_num = ?",
+                                        (json.dumps(db_c, default=_json_serializer), post_num),
+                                    )
+                async with storage_lock:
+                    if post_num in messages_storage and isinstance(messages_storage[post_num], dict):
+                        mc = messages_storage[post_num].get("content")
+                        if isinstance(mc, dict):
+                            if is_attached_collage:
+                                mc_col = dict(mc.get("collage") or {}) if isinstance(mc.get("collage"), dict) else {}
+                                if not mc_col.get("file_id") or str(mc_col.get("file_id")).startswith("<"):
+                                    mc_col["file_id"] = new_fid
+                                    if new_thumb_fid and not mc_col.get("thumbnail_file_id"):
+                                        mc_col["thumbnail_file_id"] = new_thumb_fid
+                                    mc_col.pop("image_bytes", None)
+                                    mc_col.pop("file_path", None)
+                                    mc["collage"] = mc_col
+                            elif not mc.get("file_id") or str(mc.get("file_id")).startswith("<"):
+                                mc["file_id"] = new_fid
+                                if new_thumb_fid and not mc.get("thumbnail_file_id"):
+                                    mc["thumbnail_file_id"] = new_thumb_fid
+                                mc.pop("image_bytes", None)
+                                mc.pop("file_path", None)
+                if spool_to_cleanup and os.path.isfile(spool_to_cleanup):
+                    os.remove(spool_to_cleanup)
+            except Exception as persist_err:
+                runtime_logger.warning("dl_collage_persist_failed post=%s err=%s", post_num, persist_err)
+    except Exception as send_err:
+        _COLLAGE_DL_COOLDOWNS.pop(cd_key, None)
+        runtime_logger.warning("dl_collage_send_failed post=%s uid=%s err=%s", post_num, user_id, send_err)
+        err_note = (
+            "⚠️ Failed to send HD collage. Try again shortly."
+            if lang == 'en'
+            else ("⚠️ HDコラージュの送信に失敗しました。少し後で再試行してください。" if lang == 'jp' else "⚠️ Не удалось отправить HD-коллаж. Попробуй ещё раз чуть позже.")
+        )
+        try:
+            await callback.message.answer(err_note)
+        except Exception:
+            pass
+
+
 async def _handle_quick_menu_anime(
     callback,
     board_id: str,
@@ -25436,7 +25806,49 @@ async def _handle_quick_menu_anime(
     is_loli = bool(route.get("is_loli"))
 
     user_id = callback.from_user.id
+    b_data = board_data[board_id]
+    banned_users = b_data.get('users', {}).get('banned', set())
+    mutes_map = b_data.get('mutes', {})
+    if user_id in banned_users or (
+        mutes_map.get(user_id) and mutes_map[user_id] > datetime.now(UTC)
+    ):
+        ban_msg = "🚫 Blocked or muted on this board." if lang == 'en' else ("🚫 この板では制限またはミュート中です。" if lang == 'jp' else "🚫 Вы заблокированы или в муте на этой борде.")
+        try:
+            await callback.answer(ban_msg, show_alert=True)
+        except Exception:
+            pass
+        return
+
     current_time = time.time()
+    if count >= 5 and is_anime_cmd_cooldown_active(board_id):
+        await check_anime_cmd_cooldown(
+            callback.message,
+            board_id,
+            lang=lang,
+            is_callback=True,
+            commit=False,
+            callback=callback,
+        )
+        return
+
+    if user_id in b_data.get('anime_strict_limits', set()):
+        tracker = b_data['anime_daily_tracker'][user_id]
+        if current_time > tracker['reset_at']:
+            tracker['count'] = 0
+            tracker['reset_at'] = current_time + 86400
+        if tracker['count'] + count > 10:
+            if lang == 'en':
+                strict_msg = "🛑 Strict limit! You are allowed only 10 images per 24h. Contact admin."
+            elif lang == 'jp':
+                strict_msg = "🛑 制限中！24時間に10枚までです。管理人に連絡してください。"
+            else:
+                strict_msg = "🛑 У вас жесткое ограничение: 10 картинок в сутки. Заебал спамить! По всем вопросам к админу."
+            try:
+                await callback.answer(strict_msg, show_alert=True)
+            except Exception:
+                pass
+            return
+
     if current_time - user_hourly_image_reset[user_id] > 3600:
         user_hourly_image_count[user_id] = 0
         user_hourly_image_reset[user_id] = current_time
@@ -25457,9 +25869,23 @@ async def _handle_quick_menu_anime(
             if isinstance(t, (int, float)) and current_time - float(t) < IMAGE_SPAM_WINDOW
         ]
         if len(image_spam_tracker['b']) + count > IMAGE_SPAM_LIMIT:
-            msg = "🚫 Limit reached. Wait." if lang == 'en' else "🚫 Лимит превышен. Ждите."
-            await callback.message.answer(msg)
+            if lang == 'en':
+                msg = f"🚫 Too many images on /b/ ({IMAGE_SPAM_LIMIT}/{max(1, IMAGE_SPAM_WINDOW // 60)}m). Wait or move to /a /sex."
+            elif lang == 'jp':
+                msg = f"🚫 /b/の画像上限（{IMAGE_SPAM_LIMIT}枚/{max(1, IMAGE_SPAM_WINDOW // 60)}分）に達しました。少し待つか /a /sex へ。"
+            else:
+                msg = f"🚫 Лимит картинок в /b/ ({IMAGE_SPAM_LIMIT} за {max(1, IMAGE_SPAM_WINDOW // 60)} мин) превышен. Ждите или идите в /a /sex."
+            try:
+                await callback.answer(msg, show_alert=True)
+            except Exception:
+                await callback.message.answer(msg)
             return
+
+    ack_text = "🌸 Fetching..." if lang == 'en' else ("🌸 検索中…" if lang == 'jp' else "🌸 Ищу арты…")
+    try:
+        await callback.answer(ack_text)
+    except Exception:
+        pass
 
     fetcher_tasks = [fetcher_func] * count
 
@@ -25472,77 +25898,132 @@ async def _handle_quick_menu_anime(
 
     search_msg = await callback.message.answer(random.choice(search_phrases), disable_notification=True)
     gate_acquired = False
+    successful_downloads = []
+    post_num = None
+    is_shadow = False
     try:
-        gate_wait_started = time.time()
-        await anime_media_gate.acquire()
-        gate_acquired = True
-        gate_wait_sec = time.time() - gate_wait_started
-        if gate_wait_sec > 0.05:
-            runtime_logger.warning(
-                "anime_media_wait %s",
-                json.dumps(
-                    {
-                        "ts": round(time.time(), 3),
-                        "board_id": board_id,
-                        "user_id": user_id,
-                        "wait_sec": round(gate_wait_sec, 3),
-                        "concurrency": ANIME_MEDIA_CONCURRENCY,
-                        "source": "quick_menu",
-                    },
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ),
+        try:
+            gate_wait_started = time.time()
+            await anime_media_gate.acquire()
+            gate_acquired = True
+            gate_wait_sec = time.time() - gate_wait_started
+            if gate_wait_sec > 0.05:
+                runtime_logger.warning(
+                    "anime_media_wait %s",
+                    json.dumps(
+                        {
+                            "ts": round(time.time(), 3),
+                            "board_id": board_id,
+                            "user_id": user_id,
+                            "wait_sec": round(gate_wait_sec, 3),
+                            "concurrency": ANIME_MEDIA_CONCURRENCY,
+                            "source": "quick_menu",
+                        },
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ),
+                )
+            successful_downloads = await _collect_stacked_anime_downloads(
+                fetcher_tasks,
+                board_id,
+                user_id,
+                "quick_menu",
             )
-        successful_downloads = await _collect_stacked_anime_downloads(
-            fetcher_tasks,
-            board_id,
-            user_id,
-            "quick_menu",
-        )
-        if not successful_downloads:
-            await search_msg.edit_text("Ничего не нашел или хосты не ответили :(" if lang != 'en' else "Nothing found or hosts timed out :(")
-            return
-        user_hourly_image_count[user_id] += len(successful_downloads)
-        if board_id == 'b':
-            done_ts = time.time()
-            for _ in range(len(successful_downloads)):
-                image_spam_tracker['b'].append(done_ts)
-        success_phrases = _pick_anime_success_phrases(flavor, lang)
-        caption = f"<i>{random.choice(success_phrases)}</i>"
-        content = _prepare_anime_content(successful_downloads, caption)
-        if route.get("is_nsfw") and isinstance(content, dict):
-            content.setdefault("is_nsfw", True)
-        b_data = board_data[board_id]
-        shadow_mutes = b_data.get('shadow_mutes', {})
-        is_shadow = (user_id in shadow_mutes and shadow_mutes[user_id] > datetime.now(UTC))
-        if not is_shadow:
+            if not successful_downloads:
+                empty_txt = "Nothing found or hosts timed out :(" if lang == 'en' else ("見つかりませんでした（タイムアウト） :(" if lang == 'jp' else "Ничего не нашел или хосты не ответили :(")
+                await search_msg.edit_text(empty_txt)
+                return
+
+            success_phrases = _pick_anime_success_phrases(flavor, lang)
+            caption = f"<i>{random.choice(success_phrases)}</i>"
+            content = _prepare_anime_content(successful_downloads, caption)
+            if route.get("is_nsfw") and isinstance(content, dict):
+                content.setdefault("is_nsfw", True)
+
+            shadow_mutes = b_data.get('shadow_mutes', {})
+            is_shadow = (user_id in shadow_mutes and shadow_mutes[user_id] > datetime.now(UTC))
+            if not is_shadow:
+                try:
+                    from common.database import is_shadow_muted as _check_db_sm_qm
+                    db_qm = await get_pool()
+                    is_shadow = bool(await _check_db_sm_qm(user_id, board_id, db=db_qm))
+                except Exception:
+                    pass
+
+            if is_shadow:
+                await process_shadow_reject(ShadowRejectContext(
+                    bot=callback.bot,
+                    board_id=board_id,
+                    user_id=user_id,
+                    content=content,
+                    reply_to_post=None,
+                    stream=effective_stream,
+                ))
+                try:
+                    await search_msg.delete()
+                except Exception:
+                    pass
+                return
+
+            if count >= 5:
+                async with anime_cmd_lock:
+                    async with storage_lock:
+                        board_data[board_id]['last_anime_cmd_time'] = time.time()
+            user_hourly_image_count[user_id] += len(successful_downloads)
+            if user_id in b_data.get('anime_strict_limits', set()):
+                b_data['anime_daily_tracker'][user_id]['count'] += len(successful_downloads)
+            if board_id == 'b':
+                done_ts = time.time()
+                for _ in range(len(successful_downloads)):
+                    image_spam_tracker['b'].append(done_ts)
+
+            post_num = await process_new_post(NewPostParams(
+                bot_instance=callback.bot,
+                board_id=board_id,
+                user_id=user_id,
+                content=content,
+                reply_to_post=None,
+                is_shadow_muted=False,
+                stream=effective_stream,
+            ))
             try:
-                from common.database import is_shadow_muted as _check_db_sm_qm
-                db_qm = await get_pool()
-                is_shadow = bool(await _check_db_sm_qm(user_id, board_id, db=db_qm))
+                await search_msg.delete()
             except Exception:
                 pass
-        await process_new_post(NewPostParams(
-            bot_instance=callback.bot,
-            board_id=board_id,
-            user_id=user_id,
-            content=content,
-            reply_to_post=None,
-            is_shadow_muted=is_shadow,
-            stream=effective_stream,
-        ))
-        await search_msg.delete()
+        finally:
+            if gate_acquired:
+                anime_media_gate.release()
+                gate_acquired = False
 
         if is_loli:
             spawn_task(_process_loli_reward_and_risk(callback.message, board_id, user_id, len(successful_downloads)))
 
-        if count >= 5 and board_id in ('b', 'h', 'a', 'sex'):
+        if _is_positive_post_num(post_num):
+            static_photos = [
+                b for (b, mtype, _ext) in successful_downloads
+                if mtype == "photo" and isinstance(b, (bytes, bytearray)) and b
+            ]
+            if len(static_photos) >= 3:
+                cat_tag = route_key.replace("menu_", "")
+                spawn_task(_spawn_anime_pack_collage(
+                    bot=callback.bot,
+                    board_id=board_id,
+                    user_id=user_id,
+                    photo_blobs=static_photos,
+                    reply_to_post=post_num,
+                    stream=effective_stream,
+                    is_nsfw=bool(route.get("is_nsfw") or is_loli or board_id in ('sex', 'h')),
+                    category_tag=cat_tag,
+                ))
+
+        if board_id in ('b', 'h', 'a', 'sex') and (count >= 5 or bool(route.get("is_nsfw"))):
             await _maybe_send_waifu_bonus_drop(
                 callback.bot,
                 callback.message.chat.id,
                 board_id,
                 user_id,
                 is_loli=is_loli,
+                stream=effective_stream,
             )
 
         if lang == 'en':
@@ -25558,14 +26039,11 @@ async def _handle_quick_menu_anime(
             pass
     except Exception as e:
         print(f"Error in menu anime: {e}")
+        err_txt = "An error occurred while loading art." if lang == 'en' else ("画像の読み込み中にエラーが発生しました。" if lang == 'jp' else "Произошла ошибка при загрузке.")
         try:
-            await search_msg.edit_text("Error occurred.")
+            await search_msg.edit_text(err_txt)
         except TelegramBadRequest:
             pass
-    finally:
-        if gate_acquired:
-            anime_media_gate.release()
-
 
 
 @dp.callback_query(F.data.startswith("menu_") & (F.data != "menu_votemute"))
@@ -25575,11 +26053,15 @@ async def handle_quick_menu_click(callback: types.CallbackQuery, state: FSMConte
     action = callback.data.split("_", 1)[1]
     user_id = callback.from_user.id
     lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
-    activation_text = "✅ Activated" if lang == 'en' else "✅ Активировано"
-    try:
-        await callback.answer(activation_text)
-    except TelegramBadRequest:
-        pass
+    if callback.data in _QUICK_MENU_ANIME_ROUTES:
+        await _handle_quick_menu_anime(callback, board_id, action, lang, stream=stream)
+        return
+    if action != "token":
+        activation_text = "✅ Activated" if lang == 'en' else ("✅ 有効化" if lang == 'jp' else "✅ Активировано")
+        try:
+            await callback.answer(activation_text)
+        except TelegramBadRequest:
+            pass
     if action == "personal":
         text, kb = get_personal_menu_keyboard(board_id, user_id, stream=stream)
         from common.bot_helpers import render_menu_transition
@@ -25599,6 +26081,14 @@ async def handle_quick_menu_click(callback: types.CallbackQuery, state: FSMConte
         fake_msg = SafeMessageProxy(callback.message, callback.from_user)
         await cmd_inventory(fake_msg, board_id, stream=stream)
     elif action == "threads":
+        if board_id not in THREAD_BOARDS:
+            msg_th = (
+                "ℹ️ Threads catalog works only on /thread/."
+                if lang == 'en'
+                else ("ℹ️ スレッド一覧は /thread/ のみ対応しています。" if lang == 'jp' else "ℹ️ Каталог тредов работает только на доске /thread/.")
+            )
+            await safe_callback_answer(callback, msg_th, show_alert=True)
+            return
         fake_msg = SafeMessageProxy(callback.message, callback.from_user)
         await cmd_threads(fake_msg, board_id, stream=stream)
     elif action == "rates":
@@ -25723,8 +26213,6 @@ async def handle_quick_menu_click(callback: types.CallbackQuery, state: FSMConte
         hub_text, hub_kb = build_18hub_menu(board_id, lang=lang)
         from common.bot_helpers import render_menu_transition
         await render_menu_transition(callback, hub_text, hub_kb, category="hentai", prefer_banner=True)
-    elif callback.data in _QUICK_MENU_ANIME_ROUTES:
-        await _handle_quick_menu_anime(callback, board_id, action, lang, stream=stream)
     elif action == "banners":
         try:
             await callback.answer()
@@ -26314,7 +26802,10 @@ THREADS_PER_PAGE = 10
 @dp.message(Command("threads"))
 async def cmd_threads(message: types.Message, board_id: str | None, stream: str = 'ru'):
     if not board_id or board_id not in THREAD_BOARDS:
-        await message.delete()
+        try:
+            await message.delete()
+        except Exception:
+            pass
         return
     user_id = message.from_user.id
     now = time.time()
@@ -27559,6 +28050,7 @@ async def auto_memory_cleaner():
                         for pnum in drop_pnums:
                             messages_storage.pop(pnum, None)
                             post_to_messages.pop(pnum, None)
+                            collage_to_messages.pop(pnum, None)
                         removed["evicted_posts_from_ram"] = len(drop_pnums)
 
                     copy_limit = max(100, int(MAX_COPY_MAP_POSTS_IN_MEMORY or 2000))
@@ -29519,6 +30011,47 @@ async def cmd_redact(message: types.Message, board_id: str | None, stream: str =
             logger.error("Failed to delete message: %s", e, exc_info=True)
             pass
 
+    # Get and delete any attached collage copies stored separately in CollageCopies/RAM
+    from common.database import get_collage_copies, delete_collage_copies
+    collage_copies = list(await get_collage_copies(post_num))
+    async with storage_lock:
+        ram_col = collage_to_messages.pop(post_num, {})
+        for c_uid, c_mid in ram_col.items():
+            if isinstance(c_mid, list):
+                for cm in c_mid:
+                    message_to_post.pop((c_uid, cm), None)
+                    if (c_uid, cm) not in collage_copies:
+                        collage_copies.append((c_uid, cm))
+            else:
+                message_to_post.pop((c_uid, c_mid), None)
+                if (c_uid, c_mid) not in collage_copies:
+                    collage_copies.append((c_uid, c_mid))
+    if collage_copies:
+        col_bot = GLOBAL_BOTS.get(post_board) or message.bot
+        for c_uid, c_mid in collage_copies:
+            try:
+                await col_bot.delete_message(chat_id=c_uid, message_id=c_mid)
+                success_count += 1
+                await asyncio.sleep(0.03)
+            except Exception:
+                try:
+                    await col_bot.edit_message_caption(
+                        chat_id=c_uid,
+                        message_id=c_mid,
+                        caption="<b>[ДАННЫЕ УДАЛЕНЫ АВТОРОМ]</b>",
+                        reply_markup=None,
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
+    await delete_collage_copies(post_num)
+    try:
+        from delivery_manager import _cleanup_delivery_media, purge_deleted_post_from_delivery_queues
+        purge_deleted_post_from_delivery_queues(post_num, post_board)
+        _cleanup_delivery_media(int(post_num), include_collage=True)
+    except Exception:
+        pass
+
     # Get and update all channel copies (mirrors)
     from common.database import get_all_channel_copies
     channel_copies = await get_all_channel_copies(post_num)
@@ -29555,10 +30088,16 @@ async def cmd_redact(message: types.Message, board_id: str | None, stream: str =
     async with storage_lock:
         if post_num in messages_storage:
             content_dict = messages_storage[post_num].get('content', {})
+            content_dict.pop('collage', None)
+            had_text = False
             if 'text' in content_dict:
                 content_dict['text'] = "[ДАННЫЕ УДАЛЕНЫ АВТОРОМ]"
+                had_text = True
             if 'caption' in content_dict:
                 content_dict['caption'] = "[ДАННЫЕ УДАЛЕНЫ АВТОРОМ]"
+                had_text = True
+            if not had_text:
+                content_dict['caption' if ('media' in content_dict or content_dict.get('file_id')) else 'text'] = "[ДАННЫЕ УДАЛЕНЫ АВТОРОМ]"
 
     # Update SQLite explicitly using the database connection
     try:
@@ -29567,7 +30106,27 @@ async def cmd_redact(message: types.Message, board_id: str | None, stream: str =
         if post_num in messages_storage:
             content_dict = messages_storage[post_num].get('content', {})
         else:
-            content_dict = {"type": "text", "text": "[ДАННЫЕ УДАЛЕНЫ АВТОРОМ]"}
+            existing_post_r = await get_post_by_num(post_num)
+            existing_c = (existing_post_r or {}).get('content')
+            if isinstance(existing_c, str):
+                try:
+                    existing_c = json.loads(existing_c)
+                except Exception:
+                    existing_c = None
+            if isinstance(existing_c, dict):
+                existing_c.pop('collage', None)
+                had_db_text = False
+                if 'text' in existing_c:
+                    existing_c['text'] = "[ДАННЫЕ УДАЛЕНЫ АВТОРОМ]"
+                    had_db_text = True
+                if 'caption' in existing_c:
+                    existing_c['caption'] = "[ДАННЫЕ УДАЛЕНЫ АВТОРОМ]"
+                    had_db_text = True
+                if not had_db_text:
+                    existing_c['caption' if ('media' in existing_c or existing_c.get('file_id')) else 'text'] = "[ДАННЫЕ УДАЛЕНЫ АВТОРОМ]"
+                content_dict = existing_c
+            else:
+                content_dict = {"type": "text", "text": "[ДАННЫЕ УДАЛЕНЫ АВТОРОМ]"}
         await update_post_content(post_num, content_dict)
     except Exception as e:
         runtime_logger.warning(f"Could not update db text for redact: {e}")
@@ -29712,7 +30271,7 @@ async def cmd_global_top(message: types.Message, board_id: str | None = None, st
         )
     except Exception: pass
 
-@dp.message(Command("anime", "nya", "kawai", "kawaii"))
+@dp.message(Command("anime", "nya", "kawai", "kawaii", ignore_case=True, ignore_mention=True))
 async def cmd_anime(message: types.Message, board_id: str | None, stream: str = 'ru'):
 
     try: spawn_task(delete_message_after_delay(message, 5))
@@ -29785,7 +30344,23 @@ async def cmd_anime(message: types.Message, board_id: str | None, stream: str = 
         await message.delete()
     except TelegramBadRequest:
         pass
-async def check_anime_cmd_cooldown(message: types.Message, board_id: str) -> bool:
+def is_anime_cmd_cooldown_active(board_id: str) -> bool:
+    """Non-mutating check whether board anime cooldown is currently active."""
+    current_time = time.time()
+    b_data = board_data.get(board_id) or {}
+    last_usage = b_data.get('last_anime_cmd_time', 0)
+    return (current_time - last_usage) < ANIME_CMD_COOLDOWN
+
+
+async def check_anime_cmd_cooldown(
+    message: types.Message,
+    board_id: str,
+    *,
+    lang: str = 'ru',
+    is_callback: bool = False,
+    commit: bool = True,
+    callback: types.CallbackQuery | None = None,
+) -> bool:
     current_time = time.time()
     async with anime_cmd_lock:
         cooldown_is_active = False
@@ -29794,19 +30369,32 @@ async def check_anime_cmd_cooldown(message: types.Message, board_id: str) -> boo
             last_usage = b_data.get('last_anime_cmd_time', 0)
             if current_time - last_usage < ANIME_CMD_COOLDOWN:
                 cooldown_is_active = True
-            else:
+            elif commit:
                 b_data['last_anime_cmd_time'] = current_time
         if cooldown_is_active:
-            cooldown_msg = random.choice(ANIME_CMD_COOLDOWN_PHRASES)
-            try:
-                sent_msg = await message.answer(cooldown_msg)
-                spawn_task(delete_message_after_delay(sent_msg, 15))
-            except Exception:
-                pass
-            try:
-                await message.delete()
-            except TelegramBadRequest:
-                pass
+            if lang == 'en':
+                phrases = ANIME_CMD_COOLDOWN_PHRASES_EN
+            elif lang == 'jp':
+                phrases = ANIME_CMD_COOLDOWN_PHRASES_JP
+            else:
+                phrases = ANIME_CMD_COOLDOWN_PHRASES
+            cooldown_msg = random.choice(phrases)
+            if is_callback:
+                if callback is not None:
+                    try:
+                        await callback.answer(cooldown_msg, show_alert=True)
+                    except Exception:
+                        pass
+            else:
+                try:
+                    sent_msg = await message.answer(cooldown_msg)
+                    spawn_task(delete_message_after_delay(sent_msg, 15))
+                except Exception:
+                    pass
+                try:
+                    await message.delete()
+                except TelegramBadRequest:
+                    pass
             return False
         return True
 
@@ -30244,9 +30832,10 @@ async def _collect_stacked_anime_downloads(
         if not retry_slots:
             break
 
-        # Ранняя отдача при хорошем частичном результате (>=70%) после таймаутов/сбоев или в refill-раунде
+        # Ранняя отдача при хорошем частичном результате (>=70%) после таймаутов/сбоев во 2+ раунде или при исчерпании половины бюджета
         if len(successful_by_slot) >= early_accept_min and (
-            had_download_failure or had_fetch_failure or round_index >= 1 or elapsed >= (total_budget_sec * 0.5)
+            (round_index >= 1 and (had_download_failure or had_fetch_failure))
+            or elapsed >= (total_budget_sec * 0.5)
         ):
             runtime_logger.info(
                 "anime_media_early_return %s",
@@ -30334,10 +30923,20 @@ async def _send_anime_publish_notification(
     message: types.Message,
     num_downloads: int,
     requested_count: int | None = None,
+    *,
+    lang: str = "ru",
 ) -> None:
-    success_phrase = random.choice(ANIME_CMD_SUCCESS_PHRASES)
+    if lang == "en":
+        success_phrase = random.choice(ANIME_CMD_SUCCESS_PHRASES_EN)
+        partial_suffix = "slow hosts skipped"
+    elif lang == "jp":
+        success_phrase = random.choice(ANIME_CMD_SUCCESS_PHRASES_JP)
+        partial_suffix = "応答遅いホストをスキップ"
+    else:
+        success_phrase = random.choice(ANIME_CMD_SUCCESS_PHRASES)
+        partial_suffix = "медленные хосты пропущены"
     if requested_count and num_downloads < requested_count:
-        status_note = f"{success_phrase} (+{num_downloads}/{requested_count}, медленные хосты пропущены)"
+        status_note = f"{success_phrase} (+{num_downloads}/{requested_count}, {partial_suffix})"
     else:
         status_note = f"{success_phrase} (+{num_downloads})"
     sent_notification = await message.bot.send_message(
@@ -30345,6 +30944,137 @@ async def _send_anime_publish_notification(
         text=status_note,
     )
     spawn_task(delete_message_after_delay(sent_notification, 15))
+
+
+def _is_positive_post_num(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+async def _spawn_anime_pack_collage(
+    *,
+    bot: Any,
+    board_id: str,
+    user_id: int,
+    photo_blobs: list[bytes],
+    reply_to_post: int,
+    stream: str = "ru",
+    is_nsfw: bool = True,
+    category_tag: str | None = None,
+) -> bool:
+    """Генерирует Zero-Crop HD-коллаж и отправляет ВСЕМ получателям борды документом БЕЗ номера поста."""
+    if not bot or len(photo_blobs) < 3 or not reply_to_post or reply_to_post <= 0:
+        return False
+    if reply_to_post in posts_pending_deletion:
+        return False
+    try:
+        from common.anime_collage import build_anime_collage
+        collage_out = await build_anime_collage(
+            photo_blobs,
+            board_id=board_id,
+            category_tag=category_tag,
+            prefer_png=False,
+            with_spoiler_preview=bool(is_nsfw),
+        )
+        lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
+        art_cnt = collage_out.meta.image_count
+        if lang == 'en':
+            collage_caption = f"🎨 <b>HD Collage</b> · {art_cnt} pics · <code>{collage_out.width}×{collage_out.height}</code>"
+        elif lang == 'jp':
+            collage_caption = f"🎨 <b>HDコラージュ</b> · {art_cnt}枚 · <code>{collage_out.width}×{collage_out.height}</code>"
+        else:
+            collage_caption = f"🎨 <b>HD-коллаж</b> · {art_cnt} артов · <code>{collage_out.width}×{collage_out.height}</code>"
+
+        b_entry = board_data.get(board_id) or {}
+        users_map = b_entry.get("users", {})
+        active_users = set(users_map.get("active", set()))
+        banned_users = set(users_map.get("banned", set()))
+        parent_mem = messages_storage.get(int(reply_to_post), {}) if isinstance(messages_storage, dict) else {}
+        parent_thread_id = parent_mem.get("thread_id") if isinstance(parent_mem, dict) else None
+        if not parent_thread_id and board_id in THREAD_BOARDS:
+            u_loc = b_entry.get("user_state", {}).get(user_id, {}).get("location")
+            if u_loc and u_loc != "main":
+                parent_thread_id = str(u_loc)
+
+        if ENABLE_MULTILANG and board_id != 'int' and not parent_thread_id:
+            stream_users = set(await get_stream_active_users(board_id, stream))
+            board_pool = active_users.intersection(stream_users)
+        else:
+            board_pool = set(active_users)
+        recipients = (board_pool | ({int(user_id)} if user_id and int(user_id) > 0 else set())) - banned_users
+        if not recipients and not parent_thread_id:
+            return False
+
+        collage_content = {
+            "type": "document",
+            "image_bytes": collage_out.data,
+            "filename": collage_out.filename,
+            "mime_type": f"image/{'png' if collage_out.ext == 'png' else 'jpeg'}",
+            "caption": collage_caption,
+            "is_collage": True,
+            "skip_post_header": True,
+            "collage_parent_post": int(reply_to_post),
+            "is_nsfw": bool(is_nsfw),
+            "is_censored": bool(is_nsfw),
+            "is_sage": True,
+            "archive_allowed": False,
+            "archive_skip": True,
+        }
+        if is_nsfw and getattr(collage_out, "preview_data", None):
+            collage_content["preview_bytes"] = collage_out.preview_data
+
+        enqueued_any = False
+        if parent_thread_id:
+            thread_info = (b_entry.get("threads_data") or {}).get(str(parent_thread_id))
+            if not thread_info:
+                try:
+                    from common.thread_manager import get_thread_info
+                    thread_info = get_thread_info(board_id, str(parent_thread_id))
+                except Exception:
+                    thread_info = None
+            subs = set(thread_info.get("subscribers", set())) if thread_info else set()
+            thread_recips = (subs | ({int(user_id)} if user_id and int(user_id) > 0 else set())) - banned_users
+            if thread_recips:
+                await enqueue_board_message(board_id, {
+                    "recipients": thread_recips,
+                    "content": dict(collage_content),
+                    "post_num": None,
+                    "board_id": board_id,
+                    "thread_id": str(parent_thread_id),
+                    "delivery_phase": "full",
+                })
+                enqueued_any = True
+            main_pool = (
+                active_users.intersection(set(await get_stream_active_users(board_id, stream)))
+                if (ENABLE_MULTILANG and board_id != 'int')
+                else set(active_users)
+            )
+            board_recips = (main_pool - thread_recips) - banned_users
+            if board_recips:
+                await enqueue_board_message(board_id, {
+                    "recipients": board_recips,
+                    "content": dict(collage_content),
+                    "post_num": None,
+                    "board_id": board_id,
+                    "thread_id": None,
+                    "delivery_phase": "full",
+                })
+                enqueued_any = True
+        else:
+            await enqueue_board_message(board_id, {
+                "recipients": recipients,
+                "content": collage_content,
+                "post_num": None,
+                "board_id": board_id,
+                "delivery_phase": "full",
+            })
+            enqueued_any = True
+        return enqueued_any
+    except Exception as exc:
+        runtime_logger.warning(
+            "anime_pack_collage_failed board=%s reply_to=%s err=%s",
+            board_id, reply_to_post, exc,
+        )
+        return False
 
 
 async def _publish_anime_post(
@@ -30377,7 +31107,6 @@ async def _publish_anime_post(
             content=content,
             reply_to_post=None,
             stream=stream,
-            drop_source="anime:shadow_mute",
         ))
         post_num = 0
     else:
@@ -30392,7 +31121,8 @@ async def _publish_anime_post(
         ))
 
     if post_num is not None and notify_user:
-        await _send_anime_publish_notification(message, num_downloads, requested_count)
+        lang_pub = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
+        await _send_anime_publish_notification(message, num_downloads, requested_count, lang=lang_pub)
     return post_num
 
 USER_LOLI_REWARD_COOLDOWN: dict[int, float] = {}
@@ -31013,7 +31743,12 @@ async def _maybe_send_waifu_bonus_drop(
     user_id: int,
     *,
     is_loli: bool = False,
+    stream: str | None = None,
 ) -> None:
+    b_entry = board_data.get(board_id, {})
+    shadow_mutes = b_entry.get('shadow_mutes', {})
+    if user_id in shadow_mutes and shadow_mutes[user_id] > datetime.now(UTC):
+        return
     drop_chance = 0.20 if board_id in ('sex', 'h') else (0.10 if board_id == 'b' else 0.15)
     if random.random() >= drop_chance:
         return
@@ -31023,12 +31758,18 @@ async def _maybe_send_waifu_bonus_drop(
         return
     from aiogram.types import InputMediaPhoto, InputMediaVideo
     user_nsfw_spoiler = bool(
-        board_data.get(board_id, {}).get('user_settings', {}).get(user_id, {}).get('nsfw')
+        b_entry.get('user_settings', {}).get(user_id, {}).get('nsfw')
     )
-    waifu_drop_caption = (
-        "✨ <b>Бонусный дроп вайфу</b> 🌸\n"
-        "<i>Дополнительная подборка к запросу</i>"
-    )
+    eff_lang = (stream if stream is not None else ('en' if board_id == 'int' else 'ru')) if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
+    if eff_lang == 'en':
+        waifu_drop_caption = "✨ <b>Bonus Waifu Drop</b> 🌸\n<i>Secret pack added to your roll</i>"
+    elif eff_lang == 'jp':
+        waifu_drop_caption = "✨ <b>ボーナス嫁ドロップ</b> 🌸\n<i>リクエストへのおまけパック</i>"
+    else:
+        waifu_drop_caption = (
+            "✨ <b>Бонусный дроп вайфу</b> 🌸\n"
+            "<i>Дополнительная подборка к запросу</i>"
+        )
     media = []
     gif_sources = []
     # Скачиваем локально с Referer/keep-alive — иначе Gelbooru/Danbooru блокируют fetch на стороне Telegram
@@ -31119,9 +31860,9 @@ async def _maybe_send_waifu_bonus_drop(
                 if len(media) == 1:
                     item = media[0]
                     if isinstance(item, InputMediaVideo):
-                        await bot.send_video(chat_id=chat_id, video=item.media, supports_streaming=True)
+                        await bot.send_video(chat_id=chat_id, video=item.media, caption=waifu_drop_caption, parse_mode='HTML', supports_streaming=True, has_spoiler=user_nsfw_spoiler)
                     else:
-                        await bot.send_photo(chat_id=chat_id, photo=item.media)
+                        await bot.send_photo(chat_id=chat_id, photo=item.media, caption=waifu_drop_caption, parse_mode='HTML', has_spoiler=user_nsfw_spoiler)
                 else:
                     await bot.send_media_group(chat_id=chat_id, media=media)
             except Exception as retry_err:
@@ -31151,9 +31892,9 @@ async def _maybe_send_waifu_bonus_drop(
                     if len(media) == 1:
                         item = media[0]
                         if isinstance(item, InputMediaVideo):
-                            await bot.send_video(chat_id=chat_id, video=item.media, caption=item.caption, parse_mode='HTML', supports_streaming=True)
+                            await bot.send_video(chat_id=chat_id, video=item.media, caption=item.caption, parse_mode='HTML', supports_streaming=True, has_spoiler=user_nsfw_spoiler)
                         else:
-                            await bot.send_photo(chat_id=chat_id, photo=item.media, caption=item.caption, parse_mode='HTML')
+                            await bot.send_photo(chat_id=chat_id, photo=item.media, caption=item.caption, parse_mode='HTML', has_spoiler=user_nsfw_spoiler)
                     else:
                         await bot.send_media_group(chat_id=chat_id, media=media)
                     handled_drop = True
@@ -31170,9 +31911,9 @@ async def _maybe_send_waifu_bonus_drop(
                     try:
                         cap = waifu_drop_caption if not caption_sent else None
                         if isinstance(m_item, InputMediaVideo):
-                            await bot.send_video(chat_id=chat_id, video=m_item.media, caption=cap, parse_mode='HTML', supports_streaming=True)
+                            await bot.send_video(chat_id=chat_id, video=m_item.media, caption=cap, parse_mode='HTML', supports_streaming=True, has_spoiler=user_nsfw_spoiler)
                         else:
-                            await bot.send_photo(chat_id=chat_id, photo=m_item.media, caption=cap, parse_mode='HTML')
+                            await bot.send_photo(chat_id=chat_id, photo=m_item.media, caption=cap, parse_mode='HTML', has_spoiler=user_nsfw_spoiler)
                         caption_sent = True
                     except Exception as item_err:
                         runtime_logger.debug(f"Skipping bad item in waifu drop: {item_err}")
@@ -31193,7 +31934,8 @@ async def _maybe_send_waifu_bonus_drop(
         try:
             await bot.send_animation(
                 chat_id=chat_id,
-                animation=gif_src
+                animation=gif_src,
+                has_spoiler=user_nsfw_spoiler,
             )
         except TelegramForbiddenError:
             runtime_logger.warning("TelegramForbiddenError sending event GIF animation")
@@ -31201,7 +31943,7 @@ async def _maybe_send_waifu_bonus_drop(
             delay = float(getattr(e, "retry_after", 5) or 5) + 1.0
             await asyncio.sleep(delay)
             try:
-                await bot.send_animation(chat_id=chat_id, animation=gif_src)
+                await bot.send_animation(chat_id=chat_id, animation=gif_src, has_spoiler=user_nsfw_spoiler)
             except Exception as retry_err:
                 runtime_logger.error(f"Failed retry sending GIF animation: {retry_err}")
         except TelegramBadRequest as e:
@@ -31216,17 +31958,21 @@ async def _process_stacked_anime_command(
     fetcher_tasks: list[Callable[[], Awaitable[Optional[str]]]],
     caption: str,
     stream: str = 'ru',
-    is_loli: bool = False
+    is_loli: bool = False,
+    *,
+    nocollage: bool = False,
+    quota_tracker: Any = None,
+    category_tag: str | None = None,
+    is_nsfw_hint: bool | None = None,
 ):
     """
     Универсальный обработчик для "стакающихся" аниме-команд.
     """
     working_msg = None
     gate_acquired = False
+    user_id = message.from_user.id
+    lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
     try:
-        if not await check_anime_cmd_cooldown(message, board_id):
-            return
-        user_id = message.from_user.id
         b_data = board_data[board_id]
         banned_users = b_data.get('users', {}).get('banned', set())
         mutes_map = b_data.get('mutes', {})
@@ -31235,103 +31981,169 @@ async def _process_stacked_anime_command(
             try: await message.delete()
             except TelegramBadRequest: pass
             return
+        shadow_mutes_pre = b_data.get('shadow_mutes', {})
+        is_shadow_pre = (
+            user_id in shadow_mutes_pre and shadow_mutes_pre[user_id] > datetime.now(UTC)
+        )
+        if not is_shadow_pre:
+            try:
+                from common.database import is_shadow_muted as _check_db_sm_pre
+                db_pre = await get_pool()
+                is_shadow_pre = bool(await _check_db_sm_pre(user_id, board_id, db=db_pre))
+            except Exception:
+                pass
+        if not is_shadow_pre and not await check_anime_cmd_cooldown(message, board_id, lang=lang):
+            return
         try: await message.delete()
         except TelegramBadRequest: pass
-        searching_phrase = random.choice(ANIME_CMD_SEARCHING_PHRASES)
-        working_msg = await message.bot.send_message(message.chat.id, searching_phrase, disable_notification=True)
-        gate_wait_started = time.time()
-        await anime_media_gate.acquire()
-        gate_acquired = True
-        gate_wait_sec = time.time() - gate_wait_started
-        if gate_wait_sec > 0.05:
-            runtime_logger.warning(
-                "anime_media_wait %s",
-                json.dumps(
-                    {
-                        "ts": round(time.time(), 3),
-                        "board_id": board_id,
-                        "user_id": user_id,
-                        "wait_sec": round(gate_wait_sec, 3),
-                        "concurrency": ANIME_MEDIA_CONCURRENCY,
-                    },
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ),
-            )
-        print(f"[{board_id}] Шаг 1: Запускаю {len(fetcher_tasks)} задач на получение URL для user {user_id}...")
-        successful_downloads = await _collect_stacked_anime_downloads(fetcher_tasks, board_id, user_id, "command")
-        if not successful_downloads:
-            raise ValueError("Не удалось скачать ни одного изображения.")
-
-        if len(successful_downloads) <= 10:
-            content = _prepare_anime_content(successful_downloads, caption)
-            await _publish_anime_post(
-                message,
-                board_id,
-                user_id,
-                content,
-                stream,
-                len(successful_downloads),
-                requested_count=len(fetcher_tasks),
-            )
+        if lang == 'en':
+            searching_phrase = random.choice(ANIME_CMD_SEARCHING_PHRASES_EN)
+        elif lang == 'jp':
+            searching_phrase = random.choice(ANIME_CMD_SEARCHING_PHRASES_JP)
         else:
-            chunks = [
-                successful_downloads[i:i + 10]
-                for i in range(0, len(successful_downloads), 10)
-            ]
-            total_chunks = len(chunks)
-            any_published = False
-            notified = False
-            for chunk_idx, chunk in enumerate(chunks):
-                chunk_caption = (
-                    caption
-                    if chunk_idx == 0
-                    else f"<i>({chunk_idx + 1}/{total_chunks})</i>"
+            searching_phrase = random.choice(ANIME_CMD_SEARCHING_PHRASES)
+        working_msg = await message.bot.send_message(message.chat.id, searching_phrase, disable_notification=True)
+        successful_downloads = []
+        first_post_num = None
+        is_nsfw_pack = bool(is_nsfw_hint) if is_nsfw_hint is not None else bool(is_loli or board_id in ('sex', 'h'))
+        try:
+            gate_wait_started = time.time()
+            await anime_media_gate.acquire()
+            gate_acquired = True
+            gate_wait_sec = time.time() - gate_wait_started
+            if gate_wait_sec > 0.05:
+                runtime_logger.warning(
+                    "anime_media_wait %s",
+                    json.dumps(
+                        {
+                            "ts": round(time.time(), 3),
+                            "board_id": board_id,
+                            "user_id": user_id,
+                            "wait_sec": round(gate_wait_sec, 3),
+                            "concurrency": ANIME_MEDIA_CONCURRENCY,
+                        },
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ),
                 )
-                chunk_content = _prepare_anime_content(chunk, chunk_caption)
-                if isinstance(chunk_content, dict):
-                    chunk_content.setdefault("is_nsfw", True)
-                    if chunk_idx > 0:
-                        chunk_content["is_sage"] = True
-                        chunk_content.setdefault("is_system_message", True)
-                        chunk_content.setdefault("archive_allowed", True)
-                is_last_chunk = (chunk_idx == total_chunks - 1)
-                post_num = await _publish_anime_post(
+            print(f"[{board_id}] Шаг 1: Запускаю {len(fetcher_tasks)} задач на получение URL для user {user_id}...")
+            successful_downloads = await _collect_stacked_anime_downloads(fetcher_tasks, board_id, user_id, "command")
+            if not successful_downloads:
+                raise ValueError("Не удалось скачать ни одного изображения.")
+
+            if len(successful_downloads) <= 10:
+                content = _prepare_anime_content(successful_downloads, caption)
+                if is_nsfw_pack and isinstance(content, dict):
+                    content.setdefault("is_nsfw", True)
+                first_post_num = await _publish_anime_post(
                     message,
                     board_id,
                     user_id,
-                    chunk_content,
+                    content,
                     stream,
-                    len(successful_downloads) if is_last_chunk else len(chunk),
-                    requested_count=len(fetcher_tasks) if is_last_chunk else None,
-                    notify_user=is_last_chunk,
-                )
-                if post_num is not None:
-                    any_published = True
-                    if is_last_chunk:
-                        notified = True
-            if any_published and not notified:
-                await _send_anime_publish_notification(
-                    message,
                     len(successful_downloads),
-                    len(fetcher_tasks),
+                    requested_count=len(fetcher_tasks),
                 )
+            else:
+                chunks = [
+                    successful_downloads[i:i + 10]
+                    for i in range(0, len(successful_downloads), 10)
+                ]
+                total_chunks = len(chunks)
+                any_published = False
+                notified = False
+                for chunk_idx, chunk in enumerate(chunks):
+                    chunk_caption = (
+                        caption
+                        if chunk_idx == 0
+                        else f"<i>({chunk_idx + 1}/{total_chunks})</i>"
+                    )
+                    chunk_content = _prepare_anime_content(chunk, chunk_caption)
+                    if isinstance(chunk_content, dict):
+                        if is_nsfw_pack:
+                            chunk_content.setdefault("is_nsfw", True)
+                        if chunk_idx > 0:
+                            chunk_content["is_sage"] = True
+                            chunk_content.setdefault("is_system_message", True)
+                            chunk_content.setdefault("archive_allowed", True)
+                    is_last_chunk = (chunk_idx == total_chunks - 1)
+                    post_num = await _publish_anime_post(
+                        message,
+                        board_id,
+                        user_id,
+                        chunk_content,
+                        stream,
+                        len(successful_downloads) if is_last_chunk else len(chunk),
+                        requested_count=len(fetcher_tasks) if is_last_chunk else None,
+                        notify_user=is_last_chunk,
+                    )
+                    if post_num is not None:
+                        if first_post_num is None:
+                            first_post_num = post_num
+                        any_published = True
+                        if is_last_chunk:
+                            notified = True
+                if any_published and not notified:
+                    await _send_anime_publish_notification(
+                        message,
+                        len(successful_downloads),
+                        len(fetcher_tasks),
+                        lang=lang,
+                    )
+        finally:
+            if gate_acquired:
+                anime_media_gate.release()
+                gate_acquired = False
+
+        # Commit hourly / daily / board spam quotas only on delivered real posts (exclude shadow-muted 0)
+        is_shadow_rejected_post = isinstance(first_post_num, int) and not isinstance(first_post_num, bool) and first_post_num <= 0
+        if _is_positive_post_num(first_post_num):
+            delivered_cnt = len(successful_downloads)
+            user_hourly_image_count[user_id] += delivered_cnt
+            if quota_tracker is not None and hasattr(quota_tracker, "_commit_strict_daily_limit"):
+                quota_tracker._commit_strict_daily_limit(delivered_cnt)
+            if board_id == 'b':
+                update_image_spam_tracker('b', delivered_cnt)
+
+            if not nocollage:
+                static_photos = [
+                    b for (b, mtype, _ext) in successful_downloads
+                    if mtype == "photo" and isinstance(b, (bytes, bytearray)) and b
+                ]
+                if len(static_photos) >= 3:
+                    spawn_task(_spawn_anime_pack_collage(
+                        bot=message.bot,
+                        board_id=board_id,
+                        user_id=user_id,
+                        photo_blobs=static_photos,
+                        reply_to_post=first_post_num,
+                        stream=stream,
+                        is_nsfw=is_nsfw_pack,
+                        category_tag=category_tag,
+                    ))
 
         # --- LOLI HOURLY RISK-REWARD EVENT ---
-        if is_loli:
+        if is_loli and not is_shadow_rejected_post:
             spawn_task(_process_loli_reward_and_risk(message, board_id, user_id, len(successful_downloads)))
 
-        # --- EVENT / WAIFU BONUS DROP LOGIC ---
-        await _maybe_send_waifu_bonus_drop(
-            message.bot,
-            message.chat.id,
-            board_id,
-            user_id,
-            is_loli=is_loli,
-        )
+        # --- EVENT / WAIFU BONUS DROP LOGIC (runs outside anime_media_gate lock!) ---
+        if not is_shadow_rejected_post:
+            await _maybe_send_waifu_bonus_drop(
+                message.bot,
+                message.chat.id,
+                board_id,
+                user_id,
+                is_loli=is_loli,
+                stream=stream,
+            )
     except ValueError as e:
         print(f"[{board_id}] Не удалось обработать команду для user {user_id}: {e}")
-        fail_text = "Не удалось получить контент. API недоступны или лимит исчерпан."
+        if lang == 'en':
+            fail_text = "Failed to fetch art. Hosts are unavailable or limits exceeded."
+        elif lang == 'jp':
+            fail_text = "画像を取得できませんでした。ホスト応答なしまたは上限です。"
+        else:
+            fail_text = "Не удалось получить контент. API недоступны или лимит исчерпан."
         error_msg = await message.bot.send_message(message.chat.id, fail_text)
         spawn_task(delete_message_after_delay(error_msg, 10))
     finally:
@@ -33422,8 +34234,10 @@ async def cmd_sdel(message: types.Message, board_id: str | None, stream: str = '
         try: await message.delete()
         except Exception: pass
         return
+    from common.database import get_collage_copies
     all_copies = await get_post_copies(post_num)
-    if not all_copies:
+    all_collage_copies = await get_collage_copies(post_num)
+    if not all_copies and not all_collage_copies:
         err = f"No copies found for #{post_num}." if lang == 'en' else f"Не найдено отправленных копий для поста #{post_num}."
         await message.answer(err)
         await message.delete()
@@ -33431,6 +34245,7 @@ async def cmd_sdel(message: types.Message, board_id: str | None, stream: str = '
     wait_txt = "🚮 Сношу посты этого юзера..." if lang != 'en' else "🚮 Wiping posts..."
     wait_msg = await message.answer(wait_txt)
     copies_to_delete = [(recipient_id, message_id, board_id) for recipient_id, message_id in all_copies if recipient_id != author_id]
+    copies_to_delete.extend((recipient_id, message_id, board_id) for recipient_id, message_id in all_collage_copies if recipient_id != author_id)
     deleted_count = await _delete_posts_from_pm_api(copies_to_delete, message.bot)
 
     # Сносим пост из каналов архива и зеркал
@@ -33444,6 +34259,7 @@ async def cmd_sdel(message: types.Message, board_id: str | None, stream: str = '
         async with db_lock:
             await db.execute("DELETE FROM ChannelCopies WHERE post_num = ?", (post_num,))
             await db.execute("DELETE FROM PostCopies WHERE post_num = ? AND recipient_id != ?", (post_num, author_id))
+            await db.execute("DELETE FROM CollageCopies WHERE parent_post_num = ? AND recipient_id != ?", (post_num, author_id))
             await db.execute("UPDATE Posts SET is_shadow = 1 WHERE post_num = ?", (post_num,))
             await db.commit()
     except Exception as db_err:
@@ -33453,14 +34269,15 @@ async def cmd_sdel(message: types.Message, board_id: str | None, stream: str = '
     async with storage_lock:
         if post_num in messages_storage:
             messages_storage[post_num]['is_shadow'] = 1
-        copies = post_to_messages.get(post_num, {})
-        for uid, mid in list(copies.items()):
-            if uid != author_id:
-                if isinstance(mid, list):
-                    for m in mid: message_to_post.pop((uid, m), None)
-                else:
-                    message_to_post.pop((uid, mid), None)
-                copies.pop(uid, None)
+        for container in (post_to_messages, collage_to_messages):
+            copies = container.get(post_num, {})
+            for uid, mid in list(copies.items()):
+                if uid != author_id:
+                    if isinstance(mid, list):
+                        for m in mid: message_to_post.pop((uid, m), None)
+                    else:
+                        message_to_post.pop((uid, mid), None)
+                    copies.pop(uid, None)
 
     await log_global_event('bot', f"👻 SDEL: Админ {message.from_user.id} скрытно удалил пост #{post_num} на /{board_id}/ (удалено {deleted_count} копий и архив)")
     if lang == 'en':
@@ -35274,6 +36091,7 @@ async def periodic_thread_digest():
                 fname, fid, img_bytes = await get_banner_delivery_payload_async(category="digest", bot_id=b_bot_id)
                 media_type = ('video' if is_video_banner(fname) else 'photo') if (fid or img_bytes) else 'text'
                 content = {
+                    'board_id': board_id,
                     'type': media_type,
                     'file_id': fid,
                     'image_bytes': img_bytes,
@@ -35284,23 +36102,25 @@ async def periodic_thread_digest():
                     'is_sage': True,
                     'archive_allowed': True
                 }
-                if canonical_pnum is None:
-                    canonical_pnum = await create_post(board_id=board_id, author_id=0, content=content, timestamp=time.time())
-                pnum = canonical_pnum
+                db_seed = dict(content)
+                db_seed.pop('image_bytes', None)
+                pnum = await create_post(board_id=board_id, author_id=0, content=db_seed, timestamp=time.time())
                 if pnum:
                     header_base = await format_header(board_id, pnum, is_system=True)
                     content['header'] = f"### DIGEST ###\n{header_base}"
-                    await update_post_content(pnum, content)
+                    db_upd = dict(content)
+                    db_upd.pop('image_bytes', None)
+                    await update_post_content(pnum, db_upd)
                     async with storage_lock:
                         messages_storage[pnum] = {
                             'author_id': 0,
                             'timestamp': datetime.now(UTC),
-                            'content': content,
+                            'content': dict(db_upd),
                             'board_id': board_id
                         }
                     await enqueue_board_message(board_id, {
                         "recipients": recipients,
-                        "content": content,
+                        "content": dict(content),
                         "post_num": pnum,
                         "board_id": board_id,
                         "keyboard": digest_keyboard,
@@ -35393,6 +36213,7 @@ async def periodic_newspaper_broadcast():
                 fname, fid, img_bytes = await get_banner_delivery_payload_async(category="newspaper", bot_id=b_bot_id)
                 media_type = ('video' if is_video_banner(fname) else 'photo') if (fid or img_bytes) else 'text'
                 content = {
+                    'board_id': board_id,
                     'type': media_type,
                     'file_id': fid,
                     'image_bytes': img_bytes,
@@ -35403,23 +36224,25 @@ async def periodic_newspaper_broadcast():
                     'is_sage': True,
                     'archive_allowed': True
                 }
-                if canonical_pnum is None:
-                    canonical_pnum = await create_post(board_id=board_id, author_id=0, content=content, timestamp=time.time())
-                pnum = canonical_pnum
+                db_seed = dict(content)
+                db_seed.pop('image_bytes', None)
+                pnum = await create_post(board_id=board_id, author_id=0, content=db_seed, timestamp=time.time())
                 if pnum:
                     header_base = await format_header(board_id, pnum, is_system=True)
                     content['header'] = f"### NEWSPAPER ###\n{header_base}"
-                    await update_post_content(pnum, content)
+                    db_upd = dict(content)
+                    db_upd.pop('image_bytes', None)
+                    await update_post_content(pnum, db_upd)
                     async with storage_lock:
                         messages_storage[pnum] = {
                             'author_id': 0,
                             'timestamp': datetime.now(UTC),
-                            'content': content,
+                            'content': dict(db_upd),
                             'board_id': board_id
                         }
                     await enqueue_board_message(board_id, {
                         "recipients": recipients,
-                        "content": content,
+                        "content": dict(content),
                         "post_num": pnum,
                         "board_id": board_id,
                         "keyboard": newspaper_keyboard,
@@ -35510,6 +36333,7 @@ async def periodic_shop_broadcast():
                 fname, fid, img_bytes = await get_banner_delivery_payload_async(category="shop", bot_id=b_bot_id)
                 media_type = ('video' if is_video_banner(fname) else 'photo') if (fid or img_bytes) else 'text'
                 content = {
+                    'board_id': board_id,
                     'type': media_type,
                     'file_id': fid,
                     'image_bytes': img_bytes,
@@ -35520,23 +36344,25 @@ async def periodic_shop_broadcast():
                     'is_sage': True,
                     'archive_allowed': True
                 }
-                if canonical_pnum is None:
-                    canonical_pnum = await create_post(board_id=board_id, author_id=0, content=content, timestamp=time.time())
-                pnum = canonical_pnum
+                db_seed = dict(content)
+                db_seed.pop('image_bytes', None)
+                pnum = await create_post(board_id=board_id, author_id=0, content=db_seed, timestamp=time.time())
                 if pnum:
                     header_base = await format_header(board_id, pnum, is_system=True)
                     content['header'] = f"### BLACK MARKET ###\n{header_base}"
-                    await update_post_content(pnum, content)
+                    db_upd = dict(content)
+                    db_upd.pop('image_bytes', None)
+                    await update_post_content(pnum, db_upd)
                     async with storage_lock:
                         messages_storage[pnum] = {
                             'author_id': 0,
                             'timestamp': datetime.now(UTC),
-                            'content': content,
+                            'content': dict(db_upd),
                             'board_id': board_id
                         }
                     await enqueue_board_message(board_id, {
                         "recipients": recipients,
-                        "content": content,
+                        "content": dict(content),
                         "post_num": pnum,
                         "board_id": board_id,
                         "keyboard": shop_keyboard,
@@ -35668,6 +36494,7 @@ async def periodic_economy_broadcast():
                 media_type = ('video' if is_video_banner(fname) else 'photo') if (fid or img_bytes) else 'text'
 
                 content = {
+                    'board_id': board_id,
                     'type': media_type,
                     'file_id': fid,
                     'image_bytes': img_bytes,
@@ -35678,23 +36505,25 @@ async def periodic_economy_broadcast():
                     'is_sage': True,
                     'archive_allowed': True
                 }
-                if canonical_pnum is None:
-                    canonical_pnum = await create_post(board_id=board_id, author_id=0, content=content, timestamp=time.time())
-                pnum = canonical_pnum
+                db_seed = dict(content)
+                db_seed.pop('image_bytes', None)
+                pnum = await create_post(board_id=board_id, author_id=0, content=db_seed, timestamp=time.time())
                 if pnum:
                     header_base = await format_header(board_id, pnum, is_system=True)
                     content['header'] = f"### ECONOMY ###\n{header_base}"
-                    await update_post_content(pnum, content)
+                    db_upd = dict(content)
+                    db_upd.pop('image_bytes', None)
+                    await update_post_content(pnum, db_upd)
                     async with storage_lock:
                         messages_storage[pnum] = {
                             'author_id': 0,
                             'timestamp': datetime.now(UTC),
-                            'content': content,
+                            'content': dict(db_upd),
                             'board_id': board_id
                         }
                     await enqueue_board_message(board_id, {
                         "recipients": recipients,
-                        "content": content,
+                        "content": dict(content),
                         "post_num": pnum,
                         "board_id": board_id,
                         "keyboard": keyboard
@@ -36221,9 +37050,11 @@ async def wealth_tax_daily_loop(bots: dict[str, Bot]):
                             "Жрите салаты, копите баланс и не забывайте забирать <code>/ny_gift</code>!"
                         )
                         content_obj = {
+                            'board_id': 'b',
                             'type': 'text',
                             'text': holiday_text,
                             'is_system_message': True,
+                            'is_sage': True,
                             'archive_allowed': True,
                         }
                         pnum = await create_post(board_id='b', author_id=0, content=content_obj, timestamp=now_ts)
@@ -36231,6 +37062,13 @@ async def wealth_tax_daily_loop(bots: dict[str, Bot]):
                             header_base = await format_header('b', pnum, is_system=True)
                             content_obj['header'] = f"### НАЛОГОВЫЕ КАНИКУЛЫ ###\n{header_base}"
                             await update_post_content(pnum, content_obj)
+                            async with storage_lock:
+                                messages_storage[pnum] = {
+                                    'author_id': 0,
+                                    'timestamp': datetime.now(UTC),
+                                    'content': dict(content_obj),
+                                    'board_id': 'b',
+                                }
                             await enqueue_board_message('b', {
                                 "recipients": recipients,
                                 "content": content_obj,
@@ -36384,26 +37222,32 @@ async def wealth_tax_daily_loop(bots: dict[str, Bot]):
                             )
                             if recipients:
                                 content_obj = {
+                                    'board_id': target_board,
                                     'type': 'text',
                                     'text': announcement_text,
                                     'is_system_message': True,
                                     'archive_allowed': True
                                 }
-                                if canonical_pnum is None:
-                                    canonical_pnum = await create_post(
-                                        board_id=target_board,
-                                        author_id=0,
-                                        content=content_obj,
-                                        timestamp=time.time()
-                                    )
-                                pnum = canonical_pnum
+                                pnum = await create_post(
+                                    board_id=target_board,
+                                    author_id=0,
+                                    content=content_obj,
+                                    timestamp=time.time()
+                                )
                                 if pnum:
                                     header_base = await format_header(target_board, pnum, is_system=True)
                                     content_obj['header'] = f"### ABU YACHT MILESTONE ###\n{header_base}"
                                     await update_post_content(pnum, content_obj)
+                                    async with storage_lock:
+                                        messages_storage[pnum] = {
+                                            'author_id': 0,
+                                            'timestamp': datetime.now(UTC),
+                                            'content': dict(content_obj),
+                                            'board_id': target_board
+                                        }
                                     await enqueue_board_message(target_board, {
                                         "recipients": recipients,
-                                        "content": content_obj,
+                                        "content": dict(content_obj),
                                         "post_num": pnum,
                                         "board_id": target_board
                                     })

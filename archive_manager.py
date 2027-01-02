@@ -870,7 +870,12 @@ async def _resolve_media_source(sender_bot: Bot, orig_fid: str, media_item: dict
             if media_item.get('voice_bytes'):
                 return BufferedInputFile(media_item['voice_bytes'], filename="cyberchad_roast.ogg")
             if media_item.get('image_bytes'):
-                return BufferedInputFile(media_item['image_bytes'], filename="image.jpg")
+                fname = (
+                    media_item.get('filename')
+                    or media_item.get('banner_filename')
+                    or ("document.png" if media_item.get('type') == 'document' else "image.jpg")
+                )
+                return BufferedInputFile(media_item['image_bytes'], filename=fname)
         return None
 
     try:
@@ -899,8 +904,9 @@ async def _resolve_media_source(sender_bot: Bot, orig_fid: str, media_item: dict
         file_bytes, _ = await _download_media_bytes(orig_fid)
         if file_bytes:
             m_type = (media_item.get('type') if media_item else '') or ''
-            ext = 'jpg' if 'photo' in m_type else ('mp4' if 'video' in m_type or 'anim' in m_type else 'dat')
-            return BufferedInputFile(file_bytes, filename=f"media.{ext}")
+            ext = 'jpg' if 'photo' in m_type else ('mp4' if 'video' in m_type or 'anim' in m_type else ('png' if 'document' in m_type else 'dat'))
+            fallback_name = (media_item.get('filename') if media_item else None) or f"media.{ext}"
+            return BufferedInputFile(file_bytes, filename=fallback_name)
 
     return orig_fid
 
@@ -1095,7 +1101,12 @@ async def _send_archive_single_media(sender_bot, channel_id: int, content: dict,
         if content.get('voice_bytes'):
             media_source = BufferedInputFile(content['voice_bytes'], filename="cyberchad_roast.ogg")
         elif content.get('image_bytes'):
-            media_source = BufferedInputFile(content['image_bytes'], filename="image.jpg")
+            fname = (
+                content.get('filename')
+                or content.get('banner_filename')
+                or ("collage.png" if ct_str == "document" else "image.jpg")
+            )
+            media_source = BufferedInputFile(content['image_bytes'], filename=fname)
     if not media_source:
         return None, []
 
@@ -1361,6 +1372,43 @@ async def _update_archive_post_content(post_num: int, content: dict, content_typ
     elif new_files_data:
         new_content['file_id'] = new_files_data[0]
         await register_file_owner(new_files_data[0], sender_bot_id)
+        if isinstance(new_files_data[0], str) and new_files_data[0].strip() and not new_files_data[0].strip().startswith('<'):
+            fid0 = new_files_data[0]
+            try:
+                import hashlib as _hl
+                from common.db_pool import get_pool, db_lock, db_transaction
+                mtype0 = str(content_type or 'photo').split('.')[-1].lower()
+                sha0 = _hl.sha256(fid0.encode('utf-8')).hexdigest()
+                async with db_lock:
+                    db = await get_pool()
+                    if not db:
+                        logger.warning(
+                            "DB pool unavailable while registering archive media (post_num=%s, file_id=%s)",
+                            post_num,
+                            fid0,
+                        )
+                    else:
+                        async with db_transaction(db):
+                            await db.execute(
+                                "INSERT OR IGNORE INTO FileRegistry (sha256, file_id, thumbnail_id, file_type, created_at) VALUES (?, ?, ?, ?, ?)",
+                                (sha0, fid0, None, mtype0, time.time()),
+                            )
+                            async with db.execute(
+                                "SELECT 1 FROM PostFiles WHERE post_num = ? AND original_file_id = ? LIMIT 1",
+                                (post_num, fid0),
+                            ) as cur_pf:
+                                if (await cur_pf.fetchone()) is None:
+                                    await db.execute(
+                                        "INSERT INTO PostFiles (post_num, file_type, original_file_id, thumbnail_file_id, original_url, thumbnail_url) VALUES (?, ?, ?, ?, ?, ?)",
+                                        (post_num, mtype0, fid0, None, None, None),
+                                    )
+            except Exception as e:
+                logger.warning(
+                    "Failed to register archive media in FileRegistry/PostFiles (post_num=%s, file_id=%s): %s",
+                    post_num,
+                    fid0,
+                    e,
+                )
     await update_post_content(post_num, new_content)
 
 async def post_archive_to_channel(bots: dict[str, Bot], file_path: str, board_id: str, thread_info: dict) -> None:

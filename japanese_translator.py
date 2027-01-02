@@ -2200,6 +2200,11 @@ GELBOORU_NSFW_BASE_TAGS = [
     "oral", "blowjob", "cum", "ahegao", "masturbation", "animated", "blush",
     "bondage", "feet", "nipples", "school_uniform", "yuri", "bikini", "lingerie", "hentai",
 ]
+# Conflict-free subset for Gelbooru rating:questionable with GELBOORU_NEGATIVE_TAGS
+_GELBOORU_QUESTIONABLE_BASE_TAGS = [
+    t for t in GELBOORU_NSFW_BASE_TAGS
+    if t not in ("sex", "oral", "blowjob", "cum", "masturbation", "hentai")
+]
 
 # Теги для нового API waifu.im
 WAIFUIM_SFW_TAGS = [
@@ -2774,8 +2779,8 @@ async def get_random_anime_image() -> Optional[str]:
             {"source": "nekos.best", "fetch_func": fetch_nekos_best, "params": {"category": random.choice(["waifu", "neko", "kitsune", "husbando"])}},
             # Aibooru (Questionable)
             {"source": "aibooru", "fetch_func": _fetch_from_booru_api, "params": {"booru_params": BooruAPIParams(**{"api_type": "aibooru", "base_tags": "1girl", "rating_tag": "rating:questionable"})}},
-            # Gelbooru (Questionable)
-            {"source": "gelbooru", "fetch_func": _fetch_from_booru_api, "params": {"booru_params": BooruAPIParams(**{"api_type": "gelbooru", "base_tags": random.choice(GELBOORU_NSFW_BASE_TAGS), "rating_tag": "rating:questionable"})}},
+            # Gelbooru (Questionable — conflict-free tags against GELBOORU_NEGATIVE_TAGS)
+            {"source": "gelbooru", "fetch_func": _fetch_from_booru_api, "params": {"booru_params": BooruAPIParams(**{"api_type": "gelbooru", "base_tags": random.choice(_GELBOORU_QUESTIONABLE_BASE_TAGS), "rating_tag": "rating:questionable"})}},
             # Danbooru (Questionable — max 2 tags to avoid HTTP 422)
             {"source": "danbooru", "fetch_func": _fetch_from_booru_api, "params": {"booru_params": BooruAPIParams(**{"api_type": "danbooru", "base_tags": "1girl", "rating_tag": "rating:q", "apply_negative_tags": False})}},
         ])
@@ -2960,60 +2965,60 @@ async def get_monogatari_image() -> Optional[str]:
         {"source": "aibooru", "fetch_func": _fetch_from_booru_api, "params": {"booru_params": BooruAPIParams(**{"api_type": "aibooru", "base_tags": "monogatari_(series)", "rating_tag": "rating:questionable"})}},
         {"source": "aibooru", "fetch_func": _fetch_from_booru_api, "params": {"booru_params": BooruAPIParams(**{"api_type": "aibooru", "base_tags": "monogatari_(series)", "rating_tag": "rating:explicit"})}},
         {"source": "aibooru", "fetch_func": _fetch_from_booru_api, "params": {"booru_params": BooruAPIParams(**{"api_type": "aibooru", "base_tags": "monogatari_(series)", "rating_tag": "rating:safe"})}},
-        # Konachan.net (SFW Moebooru mirror — real max_page=10)
+        # Konachan.net (SFW Moebooru mirror — pages >=6 are <2012)
         {
             "source": "konachan_net",
             "fetch_func": _fetch_from_yandere_paginated,
             "params": {
                 "base_tags": "monogatari_(series)",
                 "rating_tag": "rating:s",
-                "max_page": 10,
+                "max_page": 5,
                 "site_url": "https://konachan.net/post.json"
             }
         },
 
-        # Yande.re (Questionable — real max_page=6)
+        # Yande.re (Questionable — page >=6 is <2012)
         {
             "source": "yande.re",
             "fetch_func": _fetch_from_yandere_paginated,
             "params": {
                 "base_tags": "monogatari_(series)",
                 "rating_tag": "rating:q",
-                "max_page": 6,
+                "max_page": 5,
                 "site_url": "https://yande.re/post.json"
             }
         },
-        # Yande.re (Safe — real max_page=9)
+        # Yande.re (Safe — page >=9 is <2012)
         {
             "source": "yande.re",
             "fetch_func": _fetch_from_yandere_paginated,
             "params": {
                 "base_tags": "monogatari_(series)",
                 "rating_tag": "rating:s",
-                "max_page": 9,
+                "max_page": 8,
                 "site_url": "https://yande.re/post.json"
             }
         },
 
-        # Konachan (Questionable — real max_page=4)
+        # Konachan (Questionable — pages >=3 are <2012)
         {
             "source": "konachan",
             "fetch_func": _fetch_from_yandere_paginated,
             "params": {
                 "base_tags": "monogatari_(series)",
                 "rating_tag": "rating:q",
-                "max_page": 4,
+                "max_page": 2,
                 "site_url": "https://konachan.com/post.json"
             }
         },
-        # Konachan (Safe — real max_page=10)
+        # Konachan (Safe — pages >=6 are <2012)
         {
             "source": "konachan",
             "fetch_func": _fetch_from_yandere_paginated,
             "params": {
                 "base_tags": "monogatari_(series)",
                 "rating_tag": "rating:s",
-                "max_page": 10,
+                "max_page": 5,
                 "site_url": "https://konachan.com/post.json"
             }
         },
@@ -3376,10 +3381,10 @@ async def get_milf_image() -> Optional[str]:
 async def get_femboy_image() -> Optional[str]:
     return await _fetch_themed_nsfw(
         "Femboy",
-        yandere_tags=[("trap", 7)],
-        yandere_q_tags=[("trap", 12)],
-        konachan_tags=[("otoko_no_ko", 3), ("trap", 1)],
-        konachan_q_tags=[("otoko_no_ko", 3), ("trap", 1)],
+        yandere_tags=[("trap", 4)],
+        yandere_q_tags=[("trap", 7)],
+        konachan_tags=[("otoko_no_ko", 2), ("trap", 1)],
+        konachan_q_tags=[("otoko_no_ko", 2), ("trap", 1)],
         danbooru_tag=["otoko_no_ko", "trap", "femboy"],
         aibooru_tag=["otoko_no_ko", "otoko_no_ko", "trap"],
         rating_aibooru=["rating:explicit", "rating:questionable", "rating:explicit"],

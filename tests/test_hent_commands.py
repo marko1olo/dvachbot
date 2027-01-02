@@ -231,7 +231,6 @@ async def test_nsfw_dispatcher_priority_no_collision(text, expected_callback_nam
 @pytest.mark.asyncio
 async def test_cmd_nsfw_toggles_setting_and_reports_status():
     uid = 55443322
-    main.board_data.setdefault("b", {"user_settings": {}})
     main.board_data["b"].setdefault("user_settings", {})[uid] = {
         "nsfw": False, "hide": set(), "disable_ai_roasts": False, "hide_ai_slop": False,
     }
@@ -311,7 +310,8 @@ async def test_quick_menu_hent_and_neko_buttons_and_callbacks():
 def test_stacked_anime_handler_canonical_map_covers_adult_categories():
     msg = MagicMock(text="/neko /yuri /oppai /ahegao /ass /maid /milf /femboy /succubus /waifu")
     msg.from_user = SimpleNamespace(id=12345)
-    main.board_data.setdefault("b", {"anime_strict_limits": set(), "anime_daily_tracker": {}})
+    main.board_data["b"].setdefault("anime_strict_limits", set())
+    main.board_data["b"].setdefault("anime_daily_tracker", {})
     handler = StackedAnimeHandler(msg, "b", "ru")
     tasks, counts = handler._build_fetcher_tasks()
     assert len(tasks) == 10

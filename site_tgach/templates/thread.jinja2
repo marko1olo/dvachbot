@@ -357,7 +357,7 @@
                                     {% set file_orig_src = file.original_url or (file.original_file_id and '/files/' ~ file.original_file_id) %}
                                     {% set file_thumb_src = file.thumbnail_url or (file.thumbnail_file_id and '/files/' ~ file.thumbnail_file_id) or (file.original_file_id and '/thumb/' ~ file.original_file_id) or file.original_url or (file.original_file_id and '/files/' ~ file.original_file_id) %}
                                     {% if file.type == 'image' or file.type == 'photo' %}
-                                        <a href="{{ file_orig_src }}" target="_blank" class="file-thumb" data-filename="{{ file.filename }}" data-file-id="{{ file.original_file_id }}" data-type="image">
+                                        <a href="{{ file_orig_src }}" target="_blank" class="file-thumb" data-filename="{{ file.filename }}" data-file-id="{{ file.original_file_id }}" data-type="image"{% if file.is_collage %} data-is-collage="true"{% endif %}>
                                             {% if file.blurhash %}
                                                  <canvas class="blurhash-canvas" data-hash="{{ file.blurhash }}" width="32" height="32"></canvas>
                                             {% endif %}
@@ -366,6 +366,7 @@
                                                 data-file-id="{{ file.original_file_id }}"
                                                 class="post-image lazy-load{% if op_post.content.is_censored %} blurred-media{% endif %}" alt="[Пост /{{ board_id }}/ #{{ op_post.id }}] {{ op_post.content.text | striptags | truncate(80) }}" referrerpolicy="no-referrer" onerror="handleImageError(this)">
                                             <noscript><img src="{{ file_orig_src }}" alt="[Пост /{{ board_id }}/ #{{ op_post.id }}] {{ op_post.content.text | striptags | truncate(80) }}"></noscript>
+                                                            {% if file.is_collage %}<span class="lazy-badge collage-badge" title="HD Collage">COLLAGE</span>{% endif %}
                                                             {% if file.dupe_count is defined and file.dupe_count > 1 %}<div class="bayan-text">{{ file.dupe_count | bayan_label(request.state.lang) }}</div>{% endif %}
                                                     </a>
                                                 {% elif file.type == 'sticker' %}
@@ -621,7 +622,7 @@
                                                 {% set file_orig_src = file.original_url or (file.original_file_id and '/files/' ~ file.original_file_id) %}
                                                 {% set file_thumb_src = file.thumbnail_url or (file.thumbnail_file_id and '/files/' ~ file.thumbnail_file_id) or (file.original_file_id and '/thumb/' ~ file.original_file_id) or file.original_url or (file.original_file_id and '/files/' ~ file.original_file_id) %}
                                                 {% if file.type == 'image' or file.type == 'photo' %}
-                                                    <a href="{{ file_orig_src }}" target="_blank" class="file-thumb" data-filename="{{ file.filename }}" data-file-id="{{ file.original_file_id }}" data-type="image">
+                                                    <a href="{{ file_orig_src }}" target="_blank" class="file-thumb" data-filename="{{ file.filename }}" data-file-id="{{ file.original_file_id }}" data-type="image"{% if file.is_collage %} data-is-collage="true"{% endif %}>
                                                         {% if file.blurhash %}
                                                             <canvas class="blurhash-canvas" data-hash="{{ file.blurhash }}" width="32" height="32"></canvas>
                                                         {% endif %}
@@ -630,6 +631,7 @@
                                                             data-file-id="{{ file.original_file_id }}"
                                                             class="post-image lazy-load{% if reply.content.is_censored %} blurred-media{% endif %}" alt="[Пост /{{ board_id }}/ #{{ reply.id }}] {{ reply.content.text | striptags | truncate(80) }}" referrerpolicy="no-referrer" onerror="handleImageError(this)">
                                                         <noscript><img src="{{ file_orig_src }}" alt="[Пост /{{ board_id }}/ #{{ reply.id }}] {{ reply.content.text | striptags | truncate(80) }}"></noscript>
+                                                            {% if file.is_collage %}<span class="lazy-badge collage-badge" title="HD Collage">COLLAGE</span>{% endif %}
                                                             {% if file.dupe_count is defined and file.dupe_count > 1 %}<div class="bayan-text">{{ file.dupe_count | bayan_label(request.state.lang) }}</div>{% endif %}
                                                     </a>
                                                 {% elif file.type == 'sticker' %}

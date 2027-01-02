@@ -218,11 +218,12 @@
                                                  </a>
                                              </div>
                                          {% else %}
-                                             <a href="{{ file_orig_src }}" class="file-thumb" data-filename="{{ file.filename }}" data-file-id="{{ file.original_file_id }}">
+                                             <a href="{{ file_orig_src }}" class="file-thumb" data-filename="{{ file.filename }}" data-file-id="{{ file.original_file_id }}"{% if file.is_collage %} data-is-collage="true"{% endif %}>
                                                  {% if file.blurhash %}
                                                      <canvas class="blurhash-canvas" data-hash="{{ file.blurhash }}" width="32" height="32"></canvas>
                                                  {% endif %}
-                                                 <img loading="lazy" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" data-src="{{ file_thumb_src }}" data-file-id="{{ file.original_file_id }}" class="post-image lazy-load" alt="img" referrerpolicy="no-referrer" onload="this.classList.add('loaded')" onerror="handleImageError(this)">
+                                                 <img loading="lazy" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" data-src="{{ file_thumb_src }}" data-file-id="{{ file.original_file_id }}" class="post-image lazy-load{% if post.content.is_censored %} blurred-media{% endif %}" alt="img" referrerpolicy="no-referrer" onload="this.classList.add('loaded')" onerror="handleImageError(this)">
+                                                 {% if file.is_collage %}<span class="lazy-badge collage-badge" title="HD Collage">COLLAGE</span>{% endif %}
                                                  {% if file.dupe_count is defined and file.dupe_count > 1 %}<div class="bayan-text">{{ file.dupe_count | bayan_label(request.state.lang) }}</div>{% endif %}
                                              </a>
 
@@ -235,7 +236,7 @@
                                              {% if file.blurhash %}
                                                  <canvas class="blurhash-canvas" data-hash="{{ file.blurhash }}" width="32" height="32"></canvas>
                                              {% endif %}
-                                             <video class="post-image lazy-load" 
+                                             <video class="post-image lazy-load{% if post.content.is_censored %} blurred-media{% endif %}" 
                                                     preload="metadata" 
                                                     muted 
                                                     playsinline webkit-playsinline 

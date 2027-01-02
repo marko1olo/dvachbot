@@ -15,6 +15,7 @@ from common.database import (
     get_post_by_num,
     get_post_copies,
     add_post_copies,
+    add_collage_copies,
     get_file_owner_id,
     get_file_mirrors,
     add_file_mirror,
@@ -52,6 +53,47 @@ _BLOCKED_BAD_REQUEST_MARKERS = (
 
 def _is_blocked_bad_request(err_low: str) -> bool:
     return any(marker in err_low for marker in _BLOCKED_BAD_REQUEST_MARKERS)
+
+
+def _extract_msg_file_and_thumb(msg_obj) -> tuple[str | None, str | None]:
+    """Extract (file_id, thumbnail_file_id) from a sent Telegram Message."""
+    if not msg_obj:
+        return None, None
+    p_attr = getattr(msg_obj, 'photo', None)
+    if p_attr and hasattr(p_attr[-1], 'file_id') and isinstance(p_attr[-1].file_id, str):
+        thumb_fid = p_attr[0].file_id if len(p_attr) > 1 and isinstance(getattr(p_attr[0], 'file_id', None), str) else None
+        return p_attr[-1].file_id, thumb_fid
+    for attr_name in ('video', 'animation', 'document', 'audio', 'voice'):
+        attr = getattr(msg_obj, attr_name, None)
+        fid = getattr(attr, 'file_id', None) if attr else None
+        if isinstance(fid, str) and fid:
+            t_obj = getattr(attr, 'thumbnail', None) or getattr(attr, 'thumb', None)
+            t_fid = getattr(t_obj, 'file_id', None) if t_obj else None
+            return fid, (t_fid if isinstance(t_fid, str) and t_fid else None)
+    return None, None
+
+
+def _build_collage_preview_jpeg_sync(src_bytes: bytes, max_side: int = 2048, quality: int = 90) -> bytes:
+    """Create a Telegram-photo-safe (<=10MB, <=max_side px) JPEG preview from collage bytes."""
+    import io
+    from PIL import Image, ImageOps
+    with Image.open(io.BytesIO(src_bytes)) as im:
+        im = ImageOps.exif_transpose(im)
+        if im.mode != "RGB":
+            im = im.convert("RGB")
+        w, h = im.size
+        longest = max(w, h)
+        if longest > max_side:
+            scale = max_side / float(longest)
+            im = im.resize((max(1, int(round(w * scale))), max(1, int(round(h * scale)))), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=quality, subsampling=0, optimize=True)
+        out = buf.getvalue()
+        if len(out) > 9_400_000:
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=82, optimize=True)
+            out = buf.getvalue()
+        return out
 
 
 def add_you_to_my_posts_fast(text: str, user_id: int, post_authors: dict[int, int]) -> str:
@@ -545,7 +587,7 @@ class MessageBroadcaster:
         self.highlight_head_html = ""
         self.final_keyboard = self.keyboard
         self.post_num = self.content.get('post_num')
-        self.base_header_text = _normalize_ai_voice_header(self.content.get('header', ''), self.content)
+        self.base_header_text = "" if self.content.get('skip_post_header') else _normalize_ai_voice_header(self.content.get('header', ''), self.content)
         self.base_head_html = f"<i>{escape_html(html.unescape(self.base_header_text))}</i>" if self.base_header_text else ""
         self.raw_text = self.content.get('text') or self.content.get('caption') or ''
         # Переопределяется в _prepare_content_and_mentions, когда известен header.
@@ -556,9 +598,10 @@ class MessageBroadcaster:
         self._media_probe_done = False
         self._healed_media_cache = {}
         self._persisted_file_ids = set()
-        self._persist_file_id_retry_after: dict[str, float] = {}
+        self._persist_file_id_retry_after: dict[Any, float] = {}
         self._persist_file_id_cooldown_sec: float = 30.0
         self._failed_media_ids = set()
+        self._broadcast_downloaded_fb = None
         self._mg_orig_indices: list[int] | None = None
 
     async def broadcast(self) -> list:
@@ -630,8 +673,10 @@ class MessageBroadcaster:
                 async with storage_lock:
                     if self.post_num in messages_storage and isinstance(messages_storage[self.post_num], dict):
                         pcontent = messages_storage[self.post_num].get('content')
-                        if isinstance(pcontent, dict) and ('file_id' in pcontent or 'file_id' in messages_storage[self.post_num]):
-                            pcontent.pop('image_bytes', None)
+                        if isinstance(pcontent, dict):
+                            stored_fid = pcontent.get('file_id') or messages_storage[self.post_num].get('file_id')
+                            if isinstance(stored_fid, str) and stored_fid.strip() and not stored_fid.strip().startswith("<"):
+                                pcontent.pop('image_bytes', None)
             except Exception:
                 pass
 
@@ -663,6 +708,8 @@ class MessageBroadcaster:
                 if post_data:
                     self.post_data_copy = post_data.copy()
             reply_to_post_num = self.content.get('reply_to_post')
+            if (reply_to_post_num is None or reply_to_post_num == "") and self.content.get('collage_parent_post'):
+                reply_to_post_num = self.content.get('collage_parent_post')
             if reply_to_post_num is not None and reply_to_post_num != "":
                 try:
                     reply_to_post_num = int(reply_to_post_num)
@@ -756,7 +803,7 @@ class MessageBroadcaster:
             quote_info=self.content_for_common.get('quote_info')
         )
 
-        self.base_header_text = _normalize_ai_voice_header(self.content.get('header', ''), self.content)
+        self.base_header_text = "" if self.content.get('skip_post_header') else _normalize_ai_voice_header(self.content.get('header', ''), self.content)
         highlight_header_text = self.base_header_text
         if "Пост" in highlight_header_text:
             highlight_header_text = highlight_header_text.replace("Пост", "🔴 Пост", 1)
@@ -846,10 +893,13 @@ class MessageBroadcaster:
                         save_fn()
 
             if recovered_fname and banners_dir:
-                candidate = os.path.join(str(banners_dir), recovered_fname)
-                if os.path.isfile(candidate):
-                    with open(candidate, "rb") as f:
-                        disk_bytes = f.read()
+                _safe_rfname = os.path.basename(str(recovered_fname).replace("\\", "/").strip())
+                if _safe_rfname and _safe_rfname == str(recovered_fname).strip() and _safe_rfname not in (".", ".."):
+                    _bdir_real = os.path.realpath(str(banners_dir))
+                    candidate_real = os.path.realpath(os.path.join(_bdir_real, _safe_rfname))
+                    if os.path.commonpath([_bdir_real, candidate_real]) == _bdir_real and os.path.isfile(candidate_real):
+                        with open(candidate_real, "rb") as f:
+                            disk_bytes = f.read()
         except Exception as e:
             runtime_logger.debug(f"_invalidate_broken_banner_cache skipped/failed: {e}")
         return disk_bytes
@@ -1060,15 +1110,36 @@ class MessageBroadcaster:
                 return False
 
     async def _persist_uploaded_voice_file_id(self, new_fid: str) -> None:
-        """Атомарно сохраняет Telegram file_id загруженного voice_bytes в Posts.content, FileRegistry и PostFiles."""
-        if not self.post_num or not new_fid or not isinstance(new_fid, str):
+        """Backward-compatible wrapper around _persist_uploaded_single_file_id for voice payloads."""
+        await self._persist_uploaded_single_file_id(new_fid, media_type="voice")
+
+    async def _persist_uploaded_single_file_id(
+        self,
+        new_fid: str,
+        media_type: str | None = None,
+        new_thumb_fid: str | None = None,
+    ) -> None:
+        """Атомарно сохраняет Telegram file_id загруженного медиа в Posts.content, FileRegistry и PostFiles."""
+        parent_collage_pnum = 0
+        if not self.post_num and isinstance(self.content, dict) and self.content.get("is_collage"):
+            try:
+                parent_collage_pnum = int(self.content.get("collage_parent_post") or 0)
+            except (TypeError, ValueError):
+                parent_collage_pnum = 0
+        target_pnum = int(self.post_num or parent_collage_pnum or 0)
+        if not target_pnum or target_pnum <= 0 or not new_fid or not isinstance(new_fid, str):
             return
+        m_type = str(media_type or self.content.get("type") or "photo").split(".")[-1].lower()
+        is_attached_collage = bool(not self.post_num and parent_collage_pnum > 0)
+        _cooldown_key = (target_pnum, m_type)
         async with self._media_heal_lock:
             if new_fid in self._persisted_file_ids:
                 return
             _retry_after_map = getattr(self, "_persist_file_id_retry_after", None)
             if isinstance(_retry_after_map, dict):
-                _next_try_ts = _retry_after_map.get(new_fid, 0.0)
+                _next_try_ts = _retry_after_map.get(_cooldown_key, 0.0)
+                if not _next_try_ts:
+                    _next_try_ts = _retry_after_map.get(new_fid, 0.0)
                 if _next_try_ts and time.monotonic() < _next_try_ts:
                     return
             try:
@@ -1081,7 +1152,7 @@ class MessageBroadcaster:
                     async with db_transaction(db):
                         async with db.execute(
                             "SELECT content FROM Posts WHERE post_num = ? LIMIT 1",
-                            (self.post_num,),
+                            (target_pnum,),
                         ) as cur_post:
                             post_row = await cur_post.fetchone()
                         if not post_row:
@@ -1095,87 +1166,383 @@ class MessageBroadcaster:
                             return
                         if not isinstance(db_content, dict):
                             return
-                        existing_fid = db_content.get("file_id")
-                        has_existing_fid = (
-                            isinstance(existing_fid, str)
-                            and bool(existing_fid.strip())
-                            and not existing_fid.strip().startswith("<")
-                        )
-                        is_healing_failed = has_existing_fid and existing_fid in self._failed_media_ids
-                        if has_existing_fid and existing_fid != new_fid and not is_healing_failed:
-                            effective_fid = existing_fid
-                        else:
-                            content_changed = (
-                                existing_fid != new_fid
-                                or "voice_bytes" in db_content
-                                or "image_bytes" in db_content
-                                or "file_path" in db_content
+                        if is_attached_collage:
+                            col_meta = dict(db_content.get("collage") or {}) if isinstance(db_content.get("collage"), dict) else {}
+                            existing_fid = col_meta.get("file_id")
+                            has_existing_fid = (
+                                isinstance(existing_fid, str)
+                                and bool(existing_fid.strip())
+                                and not existing_fid.strip().startswith("<")
                             )
-                            db_content["file_id"] = new_fid
-                            db_content.pop("voice_bytes", None)
-                            db_content.pop("image_bytes", None)
-                            db_content.pop("file_path", None)
-                            content_json = json.dumps(db_content, default=_json_serializer)
-                            if content_changed:
+                            is_healing_failed = has_existing_fid and existing_fid in self._failed_media_ids
+                            if has_existing_fid and existing_fid != new_fid and not is_healing_failed:
+                                effective_fid = existing_fid
+                            else:
+                                col_meta.update({
+                                    "type": "document",
+                                    "file_id": new_fid,
+                                    "filename": self.content.get("filename") or col_meta.get("filename"),
+                                    "mime_type": self.content.get("mime_type") or col_meta.get("mime_type"),
+                                    "is_nsfw": bool(self.content.get("is_nsfw")),
+                                    "is_collage": True,
+                                })
+                                if new_thumb_fid and not col_meta.get("thumbnail_file_id"):
+                                    col_meta["thumbnail_file_id"] = new_thumb_fid
+                                db_content["collage"] = col_meta
                                 await db.execute(
                                     "UPDATE Posts SET content = ? WHERE post_num = ?",
-                                    (content_json, self.post_num),
+                                    (json.dumps(db_content, default=_json_serializer), target_pnum),
                                 )
-                            await db.execute(
-                                "INSERT OR IGNORE INTO FileRegistry (sha256, file_id, thumbnail_id, file_type, created_at) "
-                                "VALUES (?, ?, ?, ?, ?)",
-                                (sha_temp, new_fid, None, "voice", time.time()),
-                            )
-                            cur_pf = await db.execute(
-                                "SELECT rowid, original_file_id FROM PostFiles WHERE post_num = ? AND (original_file_id = ? OR file_type = 'voice') LIMIT 1",
-                                (self.post_num, new_fid),
-                            )
-                            existing_pf = await cur_pf.fetchone()
-                            if existing_pf is None:
                                 await db.execute(
-                                    "INSERT INTO PostFiles (post_num, file_type, original_file_id, thumbnail_file_id, original_url, thumbnail_url) "
-                                    "VALUES (?, ?, ?, ?, ?, ?)",
-                                    (self.post_num, "voice", new_fid, None, None, None),
+                                    "INSERT OR IGNORE INTO FileRegistry (sha256, file_id, thumbnail_id, file_type, created_at) "
+                                    "VALUES (?, ?, ?, ?, ?)",
+                                    (sha_temp, new_fid, new_thumb_fid, "document", time.time()),
                                 )
-                            elif is_healing_failed and existing_pf[1] != new_fid:
+                                cur_pf_col = await db.execute(
+                                    "SELECT rowid FROM PostFiles WHERE post_num = ? AND original_file_id = ? LIMIT 1",
+                                    (target_pnum, new_fid),
+                                )
+                                if (await cur_pf_col.fetchone()) is None:
+                                    await db.execute(
+                                        "INSERT INTO PostFiles (post_num, file_type, original_file_id, thumbnail_file_id, original_url, thumbnail_url) "
+                                        "VALUES (?, ?, ?, ?, ?, ?)",
+                                        (target_pnum, "document", new_fid, new_thumb_fid, None, None),
+                                    )
+                        else:
+                            existing_fid = db_content.get("file_id")
+                            has_existing_fid = (
+                                isinstance(existing_fid, str)
+                                and bool(existing_fid.strip())
+                                and not existing_fid.strip().startswith("<")
+                            )
+                            is_healing_failed = has_existing_fid and existing_fid in self._failed_media_ids
+                            promoted_doc = (
+                                m_type == "document"
+                                and str(db_content.get("type") or "").split(".")[-1].lower() == "photo"
+                            )
+                            if has_existing_fid and existing_fid != new_fid and not is_healing_failed and not promoted_doc:
+                                effective_fid = existing_fid
+                            else:
+                                content_changed = (
+                                    existing_fid != new_fid
+                                    or db_content.get("type") != m_type
+                                    or bool(new_thumb_fid and not db_content.get("thumbnail_file_id"))
+                                    or "voice_bytes" in db_content
+                                    or "image_bytes" in db_content
+                                    or "file_path" in db_content
+                                )
+                                db_content["type"] = m_type
+                                db_content["file_id"] = new_fid
+                                if new_thumb_fid and not db_content.get("thumbnail_file_id"):
+                                    db_content["thumbnail_file_id"] = new_thumb_fid
+                                db_content.pop("voice_bytes", None)
+                                db_content.pop("image_bytes", None)
+                                db_content.pop("file_path", None)
+                                content_json = json.dumps(db_content, default=_json_serializer)
+                                if content_changed:
+                                    await db.execute(
+                                        "UPDATE Posts SET content = ? WHERE post_num = ?",
+                                        (content_json, target_pnum),
+                                    )
                                 await db.execute(
-                                    "UPDATE PostFiles SET original_file_id = ? WHERE rowid = ?",
-                                    (new_fid, existing_pf[0]),
+                                    "INSERT OR IGNORE INTO FileRegistry (sha256, file_id, thumbnail_id, file_type, created_at) "
+                                    "VALUES (?, ?, ?, ?, ?)",
+                                    (sha_temp, new_fid, new_thumb_fid, m_type, time.time()),
                                 )
+                                cur_pf = await db.execute(
+                                    "SELECT rowid, original_file_id FROM PostFiles WHERE post_num = ? AND (original_file_id = ? OR file_type = ?) LIMIT 1",
+                                    (target_pnum, new_fid, m_type),
+                                )
+                                existing_pf = await cur_pf.fetchone()
+                                if existing_pf is None:
+                                    await db.execute(
+                                        "INSERT INTO PostFiles (post_num, file_type, original_file_id, thumbnail_file_id, original_url, thumbnail_url) "
+                                        "VALUES (?, ?, ?, ?, ?, ?)",
+                                        (target_pnum, m_type, new_fid, new_thumb_fid, None, None),
+                                    )
+                                elif is_healing_failed and existing_pf[1] != new_fid:
+                                    await db.execute(
+                                        "UPDATE PostFiles SET original_file_id = ?, thumbnail_file_id = COALESCE(?, thumbnail_file_id) WHERE rowid = ?",
+                                        (new_fid, new_thumb_fid, existing_pf[0]),
+                                    )
 
                 async with storage_lock:
-                    if self.post_num in messages_storage and isinstance(messages_storage[self.post_num], dict):
-                        p_content = messages_storage[self.post_num].get("content")
+                    if target_pnum in messages_storage and isinstance(messages_storage[target_pnum], dict):
+                        p_content = messages_storage[target_pnum].get("content")
                         if isinstance(p_content, dict):
-                            p_content["file_id"] = effective_fid
-                            p_content.pop("voice_bytes", None)
-                            p_content.pop("image_bytes", None)
-                            p_content.pop("file_path", None)
+                            if is_attached_collage:
+                                p_col = dict(p_content.get("collage") or {}) if isinstance(p_content.get("collage"), dict) else {}
+                                p_col.update({
+                                    "type": "document",
+                                    "file_id": effective_fid,
+                                    "filename": self.content.get("filename") or p_col.get("filename"),
+                                    "mime_type": self.content.get("mime_type") or p_col.get("mime_type"),
+                                    "is_nsfw": bool(self.content.get("is_nsfw")),
+                                    "is_collage": True,
+                                })
+                                if new_thumb_fid and not p_col.get("thumbnail_file_id"):
+                                    p_col["thumbnail_file_id"] = new_thumb_fid
+                                p_content["collage"] = p_col
+                            else:
+                                if (m_type == "document" and str(p_content.get("type") or "").split(".")[-1].lower() == "photo") or effective_fid == new_fid:
+                                    p_content["type"] = m_type
+                                p_content["file_id"] = effective_fid
+                                if new_thumb_fid and not p_content.get("thumbnail_file_id"):
+                                    p_content["thumbnail_file_id"] = new_thumb_fid
+                                p_content.pop("voice_bytes", None)
+                                p_content.pop("image_bytes", None)
+                                p_content.pop("file_path", None)
 
                 if isinstance(self.content, dict):
                     self.content["file_id"] = effective_fid
+                    if new_thumb_fid and not self.content.get("thumbnail_file_id"):
+                        self.content["thumbnail_file_id"] = new_thumb_fid
                     self.content.pop("voice_bytes", None)
                     self.content.pop("file_path", None)
+                collage_fp_to_rm = None
+                try:
+                    if m_type == "document" and (is_attached_collage or (isinstance(self.content, dict) and self.content.get("is_collage"))):
+                        raw_fname_c = str((self.content or {}).get("filename") or "collage.png")
+                        for cand_ext in ("png", "jpg", "jpeg", "webp", os.path.splitext(raw_fname_c)[1].lstrip(".")):
+                            if not cand_ext:
+                                continue
+                            cand_fp = os.path.join("data", "delivery_media", f"collage_{target_pnum}.{cand_ext}")
+                            if os.path.isfile(cand_fp):
+                                collage_fp_to_rm = cand_fp
+                                break
+                        if collage_fp_to_rm and os.path.isfile(collage_fp_to_rm):
+                            os.remove(collage_fp_to_rm)
+                except Exception as _col_rm_err:
+                    runtime_logger.debug("collage_spool_cleanup_failed post=%s err=%s", target_pnum, _col_rm_err)
                 if isinstance(self.content_for_common, dict):
                     self.content_for_common["file_id"] = effective_fid
+                    if new_thumb_fid and not self.content_for_common.get("thumbnail_file_id"):
+                        self.content_for_common["thumbnail_file_id"] = new_thumb_fid
                     self.content_for_common.pop("voice_bytes", None)
                     self.content_for_common.pop("file_path", None)
                 self._persisted_file_ids.add(new_fid)
                 self._persisted_file_ids.add(effective_fid)
                 if isinstance(_retry_after_map, dict):
+                    _retry_after_map.pop(_cooldown_key, None)
                     _retry_after_map.pop(new_fid, None)
                     _retry_after_map.pop(effective_fid, None)
             except Exception as exc:
                 if isinstance(_retry_after_map, dict):
                     _cooldown = float(getattr(self, "_persist_file_id_cooldown_sec", 30.0))
-                    _retry_after_map[new_fid] = time.monotonic() + _cooldown
+                    _retry_after_map[_cooldown_key] = time.monotonic() + _cooldown
                 runtime_logger.warning(
-                    "persist_uploaded_voice_file_id_failed post=%s err=%s",
-                    self.post_num,
+                    "persist_uploaded_single_file_id_failed post=%s type=%s err=%s",
+                    target_pnum,
+                    m_type,
                     exc,
                 )
 
-    async def _record_healed_file_id(self, old_fid: str | None, new_fid: str, banner_filename: str | None = None) -> None:
+    def _build_collage_download_keyboard(self) -> InlineKeyboardMarkup | None:
+        target_pnum = self.post_num
+        if (not target_pnum or int(target_pnum) <= 0) and isinstance(self.content, dict):
+            target_pnum = self.content.get("collage_parent_post")
+        if not target_pnum or int(target_pnum) <= 0:
+            return self.final_keyboard
+        btn = InlineKeyboardButton(text="📄 Скачать HD-коллаж", callback_data=f"dl_collage:{int(target_pnum)}")
+        base_rows = (
+            list(self.final_keyboard.inline_keyboard)
+            if (self.final_keyboard and getattr(self.final_keyboard, "inline_keyboard", None))
+            else []
+        )
+        return InlineKeyboardMarkup(inline_keyboard=[*base_rows, [btn]])
+
+    async def _persist_uploaded_preview_file_id(
+        self,
+        new_preview_fid: str,
+        old_preview_fid: str | None = None,
+    ) -> None:
+        if not new_preview_fid or not isinstance(new_preview_fid, str):
+            return
+        target_bot_id = getattr(self.bot_instance, "id", None)
+        if old_preview_fid and old_preview_fid != new_preview_fid:
+            self._healed_media_cache[old_preview_fid] = new_preview_fid
+        try:
+            from common.task_manager import spawn_task
+            if target_bot_id:
+                spawn_task(register_file_owner(new_preview_fid, target_bot_id))
+                if old_preview_fid and old_preview_fid != new_preview_fid and not old_preview_fid.startswith("http"):
+                    spawn_task(add_file_mirror(old_preview_fid, f"tg_bot_{target_bot_id}", new_preview_fid))
+        except Exception:
+            pass
+        if isinstance(self.content, dict):
+            self.content["preview_file_id"] = new_preview_fid
+        if isinstance(self.content_for_common, dict):
+            self.content_for_common["preview_file_id"] = new_preview_fid
+        parent_collage_pnum = 0
+        if not self.post_num and isinstance(self.content, dict) and self.content.get("is_collage"):
+            try:
+                parent_collage_pnum = int(self.content.get("collage_parent_post") or 0)
+            except (TypeError, ValueError):
+                parent_collage_pnum = 0
+        target_pnum = int(self.post_num or parent_collage_pnum or 0)
+        is_attached_collage = bool(not self.post_num and parent_collage_pnum > 0)
+        async with storage_lock:
+            if target_pnum and target_pnum in messages_storage and isinstance(messages_storage[target_pnum], dict):
+                p_content = messages_storage[target_pnum].get("content")
+                if isinstance(p_content, dict):
+                    if is_attached_collage:
+                        p_col = dict(p_content.get("collage") or {}) if isinstance(p_content.get("collage"), dict) else {}
+                        existing_mem = p_col.get("preview_file_id")
+                        if not existing_mem or existing_mem in self._failed_media_ids:
+                            p_col["preview_file_id"] = new_preview_fid
+                            p_col.setdefault("is_collage", True)
+                            p_content["collage"] = p_col
+                    else:
+                        existing_mem = p_content.get("preview_file_id")
+                        if not existing_mem or existing_mem in self._failed_media_ids:
+                            p_content["preview_file_id"] = new_preview_fid
+        if target_pnum <= 0:
+            return
+        try:
+            from common.db_pool import get_pool, db_lock, db_transaction
+            async with db_lock:
+                db = await get_pool()
+                async with db_transaction(db):
+                    async with db.execute(
+                        "SELECT content FROM Posts WHERE post_num = ? LIMIT 1",
+                        (target_pnum,),
+                    ) as cur_post:
+                        row = await cur_post.fetchone()
+                    if not row:
+                        return
+                    raw_c = row[0]
+                    db_c = json.loads(raw_c) if isinstance(raw_c, str) else (dict(raw_c) if isinstance(raw_c, dict) else None)
+                    if not isinstance(db_c, dict):
+                        return
+                    if is_attached_collage:
+                        col_meta = dict(db_c.get("collage") or {}) if isinstance(db_c.get("collage"), dict) else {}
+                        existing_db_prev = col_meta.get("preview_file_id")
+                        if (
+                            isinstance(existing_db_prev, str)
+                            and existing_db_prev.strip()
+                            and not existing_db_prev.strip().startswith("<")
+                            and existing_db_prev != new_preview_fid
+                            and existing_db_prev not in self._failed_media_ids
+                        ):
+                            return
+                        if existing_db_prev == new_preview_fid:
+                            return
+                        col_meta["preview_file_id"] = new_preview_fid
+                        col_meta.setdefault("is_collage", True)
+                        col_meta.setdefault("filename", self.content.get("filename"))
+                        col_meta.setdefault("mime_type", self.content.get("mime_type"))
+                        col_meta.setdefault("is_nsfw", bool(self.content.get("is_nsfw")))
+                        db_c["collage"] = col_meta
+                    else:
+                        existing_db_prev = db_c.get("preview_file_id")
+                        if (
+                            isinstance(existing_db_prev, str)
+                            and existing_db_prev.strip()
+                            and not existing_db_prev.strip().startswith("<")
+                            and existing_db_prev != new_preview_fid
+                            and existing_db_prev not in self._failed_media_ids
+                        ):
+                            return
+                        if existing_db_prev == new_preview_fid:
+                            return
+                        db_c["preview_file_id"] = new_preview_fid
+                    db_c.pop("image_bytes", None)
+                    db_c.pop("voice_bytes", None)
+                    await db.execute(
+                        "UPDATE Posts SET content = ? WHERE post_num = ?",
+                        (json.dumps(db_c, default=_json_serializer), target_pnum),
+                    )
+        except Exception:
+            pass
+
+    async def _prepare_nsfw_collage_preview(
+        self,
+        current_content: dict,
+        doc_fid: str | None,
+        force_rebuild: bool = False,
+    ) -> tuple[str | None, bytes | None]:
+        pfid = None if force_rebuild else (
+            current_content.get("preview_file_id")
+            or (self.content.get("preview_file_id") if isinstance(self.content, dict) else None)
+        )
+        if isinstance(pfid, str) and pfid.strip() and not pfid.strip().startswith("<"):
+            if pfid in self._healed_media_cache:
+                return self._healed_media_cache[pfid], None
+            if pfid not in self._failed_media_ids:
+                mirrored = await self._lookup_bot_mirror(pfid)
+                if mirrored:
+                    self._healed_media_cache[pfid] = mirrored
+                    current_content.setdefault("original_preview_fid", pfid)
+                    current_content["preview_file_id"] = mirrored
+                    return mirrored, None
+                target_bot_id = getattr(self.bot_instance, "id", None)
+                try:
+                    owner_id = await get_file_owner_id(pfid)
+                except Exception:
+                    owner_id = None
+                if not owner_id or not target_bot_id or int(owner_id) == int(target_bot_id):
+                    return pfid, None
+                current_content.setdefault("original_preview_fid", pfid)
+        async with self._media_heal_lock:
+            if not force_rebuild:
+                pfid = self.content.get("preview_file_id") if isinstance(self.content, dict) else None
+                if isinstance(pfid, str) and pfid.strip() and not pfid.strip().startswith("<") and pfid not in self._failed_media_ids:
+                    if pfid in self._healed_media_cache:
+                        return self._healed_media_cache[pfid], None
+                    mirrored = await self._lookup_bot_mirror(pfid)
+                    if mirrored:
+                        self._healed_media_cache[pfid] = mirrored
+                        return mirrored, None
+                    target_bot_id = getattr(self.bot_instance, "id", None)
+                    try:
+                        owner_id = await get_file_owner_id(pfid)
+                    except Exception:
+                        owner_id = None
+                    if not owner_id or not target_bot_id or int(owner_id) == int(target_bot_id):
+                        return pfid, None
+                    current_content.setdefault("original_preview_fid", pfid)
+                    if isinstance(self.content, dict):
+                        self.content.setdefault("original_preview_fid", pfid)
+            cached_bytes = getattr(self, "_cached_collage_preview_bytes", None)
+            if isinstance(cached_bytes, (bytes, bytearray)) and cached_bytes:
+                return None, bytes(cached_bytes)
+            if not force_rebuild:
+                pre_prev = current_content.get("preview_bytes") or (
+                    self.content.get("preview_bytes") if isinstance(self.content, dict) else None
+                )
+                if isinstance(pre_prev, (bytes, bytearray)) and pre_prev:
+                    self._cached_collage_preview_bytes = bytes(pre_prev)
+                    return None, self._cached_collage_preview_bytes
+            src_bytes = current_content.get("image_bytes") or (self.content.get("image_bytes") if isinstance(self.content, dict) else None)
+            if not src_bytes:
+                fp = current_content.get("file_path") or (self.content.get("file_path") if isinstance(self.content, dict) else None)
+                if isinstance(fp, str) and os.path.isfile(fp):
+                    try:
+                        def _read_fp_sync(path_str: str) -> bytes:
+                            with open(path_str, "rb") as f:
+                                return f.read()
+                        src_bytes = await asyncio.to_thread(_read_fp_sync, fp)
+                    except Exception:
+                        src_bytes = None
+            if not src_bytes and isinstance(doc_fid, str) and doc_fid.strip() and not doc_fid.strip().startswith("<"):
+                src_bytes, _ = await self._download_media_bytes_resilient(doc_fid, banner_filename=current_content.get("filename"))
+            if isinstance(src_bytes, (bytes, bytearray)) and src_bytes:
+                try:
+                    prev_bytes = await asyncio.to_thread(_build_collage_preview_jpeg_sync, bytes(src_bytes))
+                    self._cached_collage_preview_bytes = prev_bytes
+                    return None, prev_bytes
+                except Exception:
+                    return None, None
+            return None, None
+
+    async def _record_healed_file_id(
+        self,
+        old_fid: str | None,
+        new_fid: str,
+        banner_filename: str | None = None,
+        new_thumb_fid: str | None = None,
+        promoted_to_doc: bool = False,
+    ) -> None:
         if not new_fid or not isinstance(new_fid, str):
             return
         target_bot_id = getattr(self.bot_instance, "id", None)
@@ -1190,8 +1557,19 @@ class MessageBroadcaster:
         except Exception:
             pass
         ct = str(self.content.get("type") or "").split('.')[-1].lower()
-        if self.post_num and ct == "voice" and (not old_fid or _is_ai_content(self.content)):
-            await self._persist_uploaded_voice_file_id(new_fid)
+        should_persist = (
+            not old_fid
+            or old_fid in self._failed_media_ids
+            or promoted_to_doc
+            or _is_ai_content(self.content)
+        )
+        target_persist_pnum = self.post_num or (
+            self.content.get("collage_parent_post")
+            if isinstance(self.content, dict) and self.content.get("is_collage")
+            else None
+        )
+        if target_persist_pnum and ct in {"voice", "document", "photo", "video", "animation", "audio"} and should_persist:
+            await self._persist_uploaded_single_file_id(new_fid, media_type=ct, new_thumb_fid=new_thumb_fid)
         self._update_banner_cache_after_heal(new_fid, banner_filename)
 
     async def _prewarm_cross_bot_media(self) -> None:
@@ -1226,6 +1604,25 @@ class MessageBroadcaster:
                         self.content_for_common[buf_key] = fb
                         self.content["file_id"] = None
                         self.content_for_common["file_id"] = None
+            if ct == "document" and self.content.get("is_collage"):
+                pfid = self.content.get("preview_file_id")
+                if isinstance(pfid, str) and pfid and not pfid.startswith("http") and not pfid.strip().startswith("<"):
+                    mirrored_prev = await self._lookup_bot_mirror(pfid)
+                    if mirrored_prev:
+                        self.content["original_preview_fid"] = pfid
+                        self.content["preview_file_id"] = mirrored_prev
+                        self.content_for_common["original_preview_fid"] = pfid
+                        self.content_for_common["preview_file_id"] = mirrored_prev
+                    else:
+                        try:
+                            prev_owner = await get_file_owner_id(pfid)
+                        except Exception:
+                            prev_owner = None
+                        if prev_owner and int(prev_owner) != int(target_bot_id):
+                            self.content["original_preview_fid"] = pfid
+                            self.content_for_common["original_preview_fid"] = pfid
+                            self.content["preview_file_id"] = None
+                            self.content_for_common["preview_file_id"] = None
         elif ct == "media_group" and isinstance(self.content.get("media"), list):
             for item in self.content["media"]:
                 if not isinstance(item, dict):
@@ -1266,8 +1663,15 @@ class MessageBroadcaster:
         consecutive_success_chunks = 0
         consecutive_timeout_chunks = 0
 
+        _del_target_pnum = self.post_num
+        if not _del_target_pnum and isinstance(self.content, dict) and self.content.get("is_collage"):
+            try:
+                _del_target_pnum = int(self.content.get("collage_parent_post") or 0) or None
+            except (TypeError, ValueError):
+                _del_target_pnum = None
+
         while queue:
-            if self.post_num and self.post_num in posts_pending_deletion:
+            if _del_target_pnum and _del_target_pnum in posts_pending_deletion:
                 queue.clear()
                 remaining_recipients_for_later.clear()
                 interrupted_reason = "post_deleted_pending_deletion"
@@ -1276,7 +1680,7 @@ class MessageBroadcaster:
                     json.dumps(
                         {
                             "board_id": self.board_id,
-                            "post_num": self.post_num,
+                            "post_num": _del_target_pnum,
                             "phase": self.delivery_phase,
                         },
                         ensure_ascii=False,
@@ -1328,11 +1732,22 @@ class MessageBroadcaster:
             _has_cached_fid = (
                 isinstance(self.content.get("file_id"), str)
                 and bool(self.content.get("file_id").strip())
+                and not self.content.get("file_id").strip().startswith("<")
                 and self.content.get("file_id") not in self._failed_media_ids
+            )
+            _has_cached_collage_prev = (
+                ct_queue == "document"
+                and bool(self.content.get("is_collage"))
+                and bool(self.content.get("is_nsfw"))
+                and isinstance(self.content.get("preview_file_id"), str)
+                and bool(self.content.get("preview_file_id").strip())
+                and not self.content.get("preview_file_id").strip().startswith("<")
+                and self.content.get("preview_file_id") not in self._failed_media_ids
             )
             if (
                 (self.stats['success'] > 0 and not has_raw_media)
                 or _has_cached_fid
+                or _has_cached_collage_prev
                 or getattr(self, "_broadcast_media_download_failed", False)
                 or getattr(self, "media_group_fallback_to_text", False)
                 or getattr(self, "media_url_text_fallback", False)
@@ -1595,13 +2010,21 @@ class MessageBroadcaster:
 
 
     async def _save_copies_to_db(self, keep_volatile_bytes: bool = False):
-        if self.post_num and self.post_num not in posts_pending_deletion and not self.content.get('is_shadow_reject'):
+        parent_collage_pnum = 0
+        if not self.post_num and isinstance(self.content, dict) and self.content.get("is_collage"):
+            try:
+                parent_collage_pnum = int(self.content.get("collage_parent_post") or 0)
+            except (TypeError, ValueError):
+                parent_collage_pnum = 0
+        is_attached_collage = bool(not self.post_num and parent_collage_pnum > 0)
+        copy_post_num = int(self.post_num or parent_collage_pnum or 0)
+        if copy_post_num > 0 and copy_post_num not in posts_pending_deletion and not self.content.get('is_shadow_reject'):
             copies_for_db = []
             trimmed_copy_posts = 0
             trimmed_copy_refs = 0
             trimmed_msg_storage = 0
             async with storage_lock:
-                keep_copy_maps_in_ram = self.post_num in messages_storage and MAX_COPY_MAP_POSTS_IN_MEMORY > 0
+                keep_copy_maps_in_ram = copy_post_num in messages_storage and MAX_COPY_MAP_POSTS_IN_MEMORY > 0
                 for uid, item in self.all_results:
                     items = item if isinstance(item, list) else [item]
                     msg_ids = [m.message_id if hasattr(m, 'message_id') else int(m) for m in items if m is not None]
@@ -1609,9 +2032,13 @@ class MessageBroadcaster:
                         for mid in msg_ids:
                             copies_for_db.append((uid, mid))
                         if keep_copy_maps_in_ram:
-                            post_to_messages.setdefault(self.post_num, {})[uid] = msg_ids[0] if len(msg_ids) == 1 else msg_ids
+                            if is_attached_collage:
+                                c_map = collage_to_messages.setdefault(copy_post_num, {})
+                                c_map[uid] = msg_ids[0] if len(msg_ids) == 1 else msg_ids
+                            else:
+                                post_to_messages.setdefault(copy_post_num, {})[uid] = msg_ids[0] if len(msg_ids) == 1 else msg_ids
                             for mid in msg_ids:
-                                message_to_post[(uid, mid)] = self.post_num
+                                message_to_post[(uid, mid)] = copy_post_num
                 if keep_copy_maps_in_ram and MAX_COPY_MAP_POSTS_IN_MEMORY > 0:
                     trimmed_copy_posts, trimmed_copy_refs = _trim_post_copy_maps_unlocked(MAX_COPY_MAP_POSTS_IN_MEMORY)
                 if MAX_MESSAGES_IN_MEMORY > 0:
@@ -1633,22 +2060,74 @@ class MessageBroadcaster:
                 )
             if copies_for_db:
                 try:
-                    await add_post_copies(self.post_num, copies_for_db)
+                    if is_attached_collage:
+                        await add_collage_copies(copy_post_num, copies_for_db)
+                    else:
+                        await add_post_copies(copy_post_num, copies_for_db)
                 except Exception as e:
                     if "FOREIGN KEY constraint failed" in str(e):
                         pass
                     else:
-                        print(f"⚠️ Ошибка сохранения копий для #{self.post_num}: {e}")
+                        print(f"⚠️ Ошибка сохранения копий для #{copy_post_num}: {e}")
 
-            # Free temporary media buffers once upload succeeded or no recipients remain
-            self._broadcast_downloaded_fb = None
-            if not keep_volatile_bytes:
-                if hasattr(self, 'content') and isinstance(self.content, dict):
-                    self.content.pop("image_bytes", None)
-                    self.content.pop("voice_bytes", None)
-                if hasattr(self, 'content_for_common') and isinstance(self.content_for_common, dict):
-                    self.content_for_common.pop("image_bytes", None)
-                    self.content_for_common.pop("voice_bytes", None)
+        # Free temporary media buffers once upload succeeded or no recipients remain.
+        # If an NSFW HD collage was only delivered via blurred preview_file_id (no document file_id yet),
+        # preserve one spooled copy on disk for dl_collage:{post_num} / later /nsfw off recipients.
+        target_spool_pnum = 0
+        try:
+            target_spool_pnum = int(
+                self.post_num
+                or (self.content.get("collage_parent_post") if isinstance(self.content, dict) else 0)
+                or 0
+            )
+        except (TypeError, ValueError):
+            target_spool_pnum = 0
+        raw_fid_saved = self.content.get("file_id") if isinstance(self.content, dict) else None
+        has_doc_fid_saved = (
+            isinstance(raw_fid_saved, str)
+            and bool(raw_fid_saved.strip())
+            and not raw_fid_saved.strip().startswith("<")
+        )
+        raw_collage_bytes = (
+            (self.content.get("image_bytes") if isinstance(self.content, dict) else None)
+            or getattr(self, "_broadcast_downloaded_fb", None)
+        )
+        if (
+            not keep_volatile_bytes
+            and target_spool_pnum > 0
+            and not has_doc_fid_saved
+            and isinstance(self.content, dict)
+            and self.content.get("is_collage")
+            and self.content.get("is_nsfw")
+            and isinstance(raw_collage_bytes, (bytes, bytearray))
+            and raw_collage_bytes
+        ):
+            try:
+                c_ext = os.path.splitext(str(self.content.get("filename") or "collage.png"))[1].lstrip(".").lower()
+                if not c_ext or not c_ext.isalnum() or len(c_ext) > 5:
+                    c_ext = "jpg" if bytes(raw_collage_bytes)[:3] == b"\xff\xd8\xff" else "png"
+                spool_dir = os.path.join("data", "delivery_media")
+                spool_path = os.path.join(spool_dir, f"collage_{target_spool_pnum}.{c_ext}")
+                def _write_collage_spool_sync(d: str, p: str, payload: bytes) -> None:
+                    os.makedirs(d, exist_ok=True)
+                    with open(p, "wb") as f_sp:
+                        f_sp.write(payload)
+                await asyncio.to_thread(_write_collage_spool_sync, spool_dir, spool_path, bytes(raw_collage_bytes))
+                self.content["file_path"] = spool_path
+                if isinstance(self.content_for_common, dict):
+                    self.content_for_common["file_path"] = spool_path
+            except Exception as sp_err:
+                runtime_logger.warning("collage_spool_preserve_failed post=%s err=%s", target_spool_pnum, sp_err)
+        self._broadcast_downloaded_fb = None
+        if not keep_volatile_bytes:
+            if hasattr(self, 'content') and isinstance(self.content, dict):
+                self.content.pop("image_bytes", None)
+                self.content.pop("preview_bytes", None)
+                self.content.pop("voice_bytes", None)
+            if hasattr(self, 'content_for_common') and isinstance(self.content_for_common, dict):
+                self.content_for_common.pop("image_bytes", None)
+                self.content_for_common.pop("preview_bytes", None)
+                self.content_for_common.pop("voice_bytes", None)
 
     async def _remove_blocked_users(self):
         if not self.blocked_users:
@@ -2271,9 +2750,10 @@ class MessageBroadcaster:
                 return BufferedInputFile(current_content["voice_bytes"], filename="roast.ogg")
             fb = getattr(self, '_broadcast_downloaded_fb', None) or current_content.get("image_bytes")
             if fb:
-                extensions = {'photo': 'jpg', 'animation': 'gif', 'audio': 'mp3', 'voice': 'ogg'}
-                ext = extensions.get(media_type, 'mp4')
-                return BufferedInputFile(fb, filename=f"file.{ext}")
+                extensions = {'photo': 'jpg', 'animation': 'gif', 'audio': 'mp3', 'voice': 'ogg', 'document': 'png'}
+                fname_hint = current_content.get("filename") or current_content.get("banner_filename")
+                fname_out = fname_hint if (isinstance(fname_hint, str) and fname_hint.strip()) else f"file.{extensions.get(media_type, 'mp4')}"
+                return BufferedInputFile(fb, filename=fname_out)
             src = current_content.get("file_id") or current_content.get("image_url")
             if isinstance(src, str) and (src.strip().startswith('<') or not src.strip()):
                 return None
@@ -2284,6 +2764,66 @@ class MessageBroadcaster:
             ct = str(current_content.get("type") or "").split('.')[-1].lower()
             if ct == "text" or reason == "bad_file_id":
                 return await _send_plain_text_parts(reason, plain_text)
+            if ct == 'document' and has_spoiler and current_content.get("is_nsfw") and current_content.get("is_collage"):
+                doc_fid = current_content.get("file_id") if (isinstance(current_content.get("file_id"), str) and not current_content.get("file_id").strip().startswith('<')) else None
+                kb = self._build_collage_download_keyboard()
+                prev_fid, prev_bytes = await self._prepare_nsfw_collage_preview(current_content, doc_fid)
+                res_p = None
+                for attempt_idx in range(2):
+                    if not (prev_fid or prev_bytes):
+                        break
+                    prev_src = prev_fid if prev_fid else BufferedInputFile(prev_bytes, filename="collage_preview.jpg")
+                    kwargs = {
+                        'chat_id': uid,
+                        'photo': prev_src,
+                        'has_spoiler': True,
+                        'reply_to_message_id': reply_to_mid,
+                        'reply_markup': kb,
+                        'disable_notification': is_sage,
+                        'request_timeout': request_timeout,
+                    }
+                    if plain_text and get_telegram_utf16_len(plain_text) <= 1024:
+                        kwargs['caption'] = plain_text
+                    try:
+                        res_p = await self.bot_instance.send_photo(**kwargs)
+                        break
+                    except TelegramForbiddenError:
+                        self.blocked_users.add(uid)
+                        raise
+                    except TelegramRetryAfter:
+                        raise
+                    except TelegramBadRequest as br_p:
+                        br_low = str(br_p).lower()
+                        if _is_blocked_bad_request(br_low):
+                            self.blocked_users.add(uid)
+                            raise TelegramForbiddenError(method=br_p.method, message=br_p.message)
+                        if "reply" in br_low and reply_to_mid:
+                            reply_to_mid = None
+                            continue
+                        if prev_fid and attempt_idx == 0:
+                            self._failed_media_ids.add(prev_fid)
+                            current_content.setdefault("original_preview_fid", prev_fid)
+                            prev_fid, prev_bytes = await self._prepare_nsfw_collage_preview(current_content, doc_fid, force_rebuild=True)
+                            continue
+                        res_p = None
+                        break
+                if res_p is not None:
+                    pfid, _ = _extract_msg_file_and_thumb(res_p)
+                    if pfid:
+                        await self._persist_uploaded_preview_file_id(pfid, old_preview_fid=current_content.get("original_preview_fid"))
+                    self.stats['success'] += 1
+                    return res_p
+                notice_plain = f"{plain_text}\n\n[HD-коллаж скрыт настройкой /nsfw on]".strip()
+                msg_n = await self.bot_instance.send_message(
+                    chat_id=uid,
+                    text=notice_plain[:4096],
+                    reply_to_message_id=reply_to_mid,
+                    reply_markup=kb,
+                    disable_notification=is_sage,
+                    request_timeout=request_timeout,
+                )
+                self.stats['success'] += 1
+                return msg_n
             if ct in {'photo', 'video', 'animation', 'document', 'audio', 'voice'}:
                 file_source = _plain_media_source(ct)
                 if not file_source:
@@ -2313,19 +2853,13 @@ class MessageBroadcaster:
                         else:
                             raise
                     if media_msg:
-                        fid = None
-                        if getattr(media_msg, 'photo', None): fid = media_msg.photo[-1].file_id
-                        elif getattr(media_msg, 'video', None): fid = media_msg.video.file_id
-                        elif getattr(media_msg, 'animation', None): fid = media_msg.animation.file_id
-                        elif getattr(media_msg, 'voice', None): fid = media_msg.voice.file_id
-                        elif getattr(media_msg, 'audio', None): fid = media_msg.audio.file_id
-                        elif getattr(media_msg, 'document', None): fid = media_msg.document.file_id
+                        fid, thumb_fid = _extract_msg_file_and_thumb(media_msg)
                         if fid and isinstance(fid, str):
                             old_fid_val = current_content.get("original_file_id") or current_content.get("file_id")
                             self.content['file_id'] = fid
                             self.content_for_common['file_id'] = fid
                             current_content['file_id'] = fid
-                            await self._record_healed_file_id(old_fid_val, fid, current_content.get("banner_filename"))
+                            await self._record_healed_file_id(old_fid_val, fid, current_content.get("banner_filename"), new_thumb_fid=thumb_fid)
                     fb_res = await _send_plain_text_parts(
                         reason,
                         plain_text,
@@ -2346,19 +2880,13 @@ class MessageBroadcaster:
                     else:
                         raise
                 if res:
-                    fid = None
-                    if getattr(res, 'photo', None): fid = res.photo[-1].file_id
-                    elif getattr(res, 'video', None): fid = res.video.file_id
-                    elif getattr(res, 'animation', None): fid = res.animation.file_id
-                    elif getattr(res, 'voice', None): fid = res.voice.file_id
-                    elif getattr(res, 'audio', None): fid = res.audio.file_id
-                    elif getattr(res, 'document', None): fid = res.document.file_id
+                    fid, thumb_fid = _extract_msg_file_and_thumb(res)
                     if fid and isinstance(fid, str):
                         old_fid_val = current_content.get("original_file_id") or current_content.get("file_id")
                         self.content['file_id'] = fid
                         self.content_for_common['file_id'] = fid
                         current_content['file_id'] = fid
-                        await self._record_healed_file_id(old_fid_val, fid, current_content.get("banner_filename"))
+                        await self._record_healed_file_id(old_fid_val, fid, current_content.get("banner_filename"), new_thumb_fid=thumb_fid)
                 _log_plain_fallback(reason)
                 self.stats['success'] += 1
                 return res
@@ -2589,6 +3117,7 @@ class MessageBroadcaster:
                         and not _cur_fid.strip().startswith('<')
                         and _cur_fid not in self._failed_media_ids
                     )
+                    promoted_to_doc = False
                     if _cur_fid_valid:
                         file_source = _cur_fid
                     elif current_content.get("voice_bytes") and isinstance(current_content.get("voice_bytes"), (bytes, bytearray)):
@@ -2599,7 +3128,11 @@ class MessageBroadcaster:
                             if 10_485_760 < ib_len <= 52_428_800:
                                 # Photo exceeds Telegram's 10MB photo ceiling but fits document 50MB ceiling!
                                 ct = 'document'
-                                filename = "image.jpg"
+                                promoted_to_doc = True
+                                self.content['type'] = 'document'
+                                self.content_for_common['type'] = 'document'
+                                current_content['type'] = 'document'
+                                filename = current_content.get("filename") or "image.jpg"
                             else:
                                 filename = "file.jpg"
                         elif ct == 'animation':
@@ -2608,6 +3141,8 @@ class MessageBroadcaster:
                             filename = "roast.ogg"
                         elif ct == 'audio':
                             filename = "audio.mp3"
+                        elif ct == 'document':
+                            filename = current_content.get("filename") or "collage.png"
                         else:
                             filename = "video.mp4"
                         file_source = BufferedInputFile(current_content["image_bytes"], filename=filename)
@@ -2618,10 +3153,14 @@ class MessageBroadcaster:
                                     return f.read()
                             disk_bytes = await asyncio.to_thread(_read_fp, current_content["file_path"])
                             if disk_bytes:
-                                ext = os.path.splitext(current_content["file_path"])[1].lstrip('.') or ("jpg" if ct == 'photo' else "dat")
+                                ext = os.path.splitext(current_content["file_path"])[1].lstrip('.') or ("jpg" if ct == 'photo' else ("png" if ct == 'document' else "dat"))
                                 if ct == 'photo' and 10_485_760 < len(disk_bytes) <= 52_428_800:
                                     ct = 'document'
-                                _up_name = "roast.ogg" if ct == 'voice' else f"file.{ext}"
+                                    promoted_to_doc = True
+                                    self.content['type'] = 'document'
+                                    self.content_for_common['type'] = 'document'
+                                    current_content['type'] = 'document'
+                                _up_name = current_content.get("filename") or ("roast.ogg" if ct == 'voice' else f"file.{ext}")
                                 file_source = BufferedInputFile(disk_bytes, filename=_up_name)
                         except Exception as fpe:
                             runtime_logger.warning("Error reading file_path in broadcaster: %s", fpe)
@@ -2677,19 +3216,20 @@ class MessageBroadcaster:
                                 import banner_manager
                                 _bdir = getattr(banner_manager, "BANNERS_DIR", None)
                                 if _bdir:
-                                    _bdir_abs = os.path.abspath(str(_bdir))
-                                    _bpath_abs = os.path.abspath(os.path.join(_bdir_abs, _safe_bname))
+                                    _bdir_real = os.path.realpath(str(_bdir))
+                                    _bpath_real = os.path.realpath(os.path.join(_bdir_real, _safe_bname))
                                     if (
-                                        os.path.commonpath([_bdir_abs, _bpath_abs]) == _bdir_abs
-                                        and os.path.isfile(_bpath_abs)
+                                        os.path.commonpath([_bdir_real, _bpath_real]) == _bdir_real
+                                        and os.path.isfile(_bpath_real)
                                     ):
                                         def _read_banner_fp(p: str) -> bytes:
                                             with open(p, "rb") as f:
                                                 return f.read()
-                                        _b_bytes = await asyncio.to_thread(_read_banner_fp, _bpath_abs)
+                                        _b_bytes = await asyncio.to_thread(_read_banner_fp, _bpath_real)
                                         if _b_bytes:
                                             if ct == 'photo' and 10_485_760 < len(_b_bytes) <= 52_428_800:
                                                 ct = 'document'
+                                                promoted_to_doc = True
                                                 self.content['type'] = 'document'
                                                 self.content_for_common['type'] = 'document'
                                                 current_content['type'] = 'document'
@@ -2708,12 +3248,122 @@ class MessageBroadcaster:
                         return await _send_text_fallback("cached_bad_media_url")
                     if ct == 'photo' and hasattr(file_source, 'data') and 10_485_760 < len(file_source.data) <= 52_428_800:
                         ct = 'document'
+                        promoted_to_doc = True
+                        self.content['type'] = 'document'
+                        self.content_for_common['type'] = 'document'
+                        current_content['type'] = 'document'
                     if has_spoiler and ct in ['photo', 'video', 'animation']:
                         common_kwargs['has_spoiler'] = True
                     if ct == 'video':
                         common_kwargs['supports_streaming'] = True
                     if ct == 'document':
                         common_kwargs.pop('has_spoiler', None)
+                    # Dual-ID privacy guard: sendDocument cannot carry has_spoiler and renders an unblurred preview.
+                    # For /nsfw on recipients of an NSFW collage document, send a spoilered photo preview + HD button.
+                    if ct == 'document' and has_spoiler and current_content.get("is_nsfw") and current_content.get("is_collage"):
+                        doc_fid_hint = _cur_fid if _cur_fid_valid else None
+                        dl_kb = self._build_collage_download_keyboard()
+                        prev_fid, prev_bytes = await self._prepare_nsfw_collage_preview(current_content, doc_fid_hint)
+                        prev_sent_msg = None
+                        for prev_try in range(2):
+                            if not (prev_fid or prev_bytes):
+                                break
+                            prev_src = prev_fid if prev_fid else BufferedInputFile(prev_bytes, filename="collage_preview.jpg")
+                            prev_kwargs = dict(common_kwargs)
+                            prev_kwargs['has_spoiler'] = True
+                            prev_kwargs['photo'] = prev_src
+                            is_long_cap = get_telegram_utf16_len(full_text) > 1024
+                            if is_long_cap:
+                                prev_kwargs.pop('reply_markup', None)
+                            else:
+                                prev_kwargs['reply_markup'] = dl_kb
+                                prev_kwargs['caption'] = full_text
+                                prev_kwargs['parse_mode'] = "HTML"
+                            try:
+                                prev_sent_msg = await self.bot_instance.send_photo(**prev_kwargs)
+                                break
+                            except TelegramForbiddenError:
+                                self.blocked_users.add(uid)
+                                raise
+                            except TelegramRetryAfter:
+                                raise
+                            except TelegramBadRequest as prev_br:
+                                prev_low = str(prev_br).lower()
+                                if _is_blocked_bad_request(prev_low):
+                                    self.blocked_users.add(uid)
+                                    raise TelegramForbiddenError(method=prev_br.method, message=prev_br.message)
+                                if "reply" in prev_low and common_kwargs.get('reply_to_message_id'):
+                                    common_kwargs['reply_to_message_id'] = None
+                                    continue
+                                if _telegram_parse_error(prev_low):
+                                    return await _send_plain_media_fallback("preview_html_parse_error")
+                                if prev_fid and prev_try == 0:
+                                    self._failed_media_ids.add(prev_fid)
+                                    current_content.setdefault("original_preview_fid", prev_fid)
+                                    prev_fid, prev_bytes = await self._prepare_nsfw_collage_preview(current_content, doc_fid_hint, force_rebuild=True)
+                                    continue
+                                prev_sent_msg = None
+                                break
+                        if prev_sent_msg is not None:
+                            new_pfid, _ = _extract_msg_file_and_thumb(prev_sent_msg)
+                            if new_pfid:
+                                await self._persist_uploaded_preview_file_id(new_pfid, old_preview_fid=current_content.get("original_preview_fid"))
+                            if get_telegram_utf16_len(full_text) > 1024:
+                                text_parts = split_text(full_text, 4096)
+                                sent_text_msgs = []
+                                anchor_mid = getattr(prev_sent_msg, "message_id", None)
+                                for idx_p, part in enumerate(text_parts):
+                                    try:
+                                        txt_m = await self.bot_instance.send_message(
+                                            chat_id=uid, text=part, parse_mode="HTML",
+                                            reply_to_message_id=anchor_mid,
+                                            reply_markup=dl_kb if idx_p == len(text_parts) - 1 else None,
+                                            disable_notification=is_sage,
+                                            link_preview_options=LinkPreviewOptions(is_disabled=True),
+                                            request_timeout=request_timeout,
+                                        )
+                                    except TelegramBadRequest as txt_br:
+                                        if "reply" in str(txt_br).lower() and anchor_mid:
+                                            anchor_mid = None
+                                            txt_m = await self.bot_instance.send_message(
+                                                chat_id=uid, text=part, parse_mode="HTML",
+                                                reply_to_message_id=None,
+                                                reply_markup=dl_kb if idx_p == len(text_parts) - 1 else None,
+                                                disable_notification=is_sage,
+                                                link_preview_options=LinkPreviewOptions(is_disabled=True),
+                                                request_timeout=request_timeout,
+                                            )
+                                        elif _telegram_parse_error(str(txt_br).lower()):
+                                            plain_p = html.unescape(clean_html_tags(part or "")) or part
+                                            txt_m = await self.bot_instance.send_message(
+                                                chat_id=uid, text=plain_p[:4096],
+                                                reply_to_message_id=anchor_mid,
+                                                reply_markup=dl_kb if idx_p == len(text_parts) - 1 else None,
+                                                disable_notification=is_sage,
+                                                link_preview_options=LinkPreviewOptions(is_disabled=True),
+                                                request_timeout=request_timeout,
+                                            )
+                                        else:
+                                            raise
+                                    if txt_m:
+                                        sent_text_msgs.append(txt_m)
+                                self.stats['success'] += 1
+                                return [prev_sent_msg] + sent_text_msgs
+                            self.stats['success'] += 1
+                            return prev_sent_msg
+                        hidden_text = f"{full_text}\n\n🔞 <i>HD-коллаж скрыт настройкой</i> <code>/nsfw on</code>".strip()
+                        res_notice = await self.bot_instance.send_message(
+                            chat_id=uid,
+                            text=hidden_text[:4096],
+                            parse_mode="HTML",
+                            reply_to_message_id=common_kwargs.get('reply_to_message_id'),
+                            reply_markup=dl_kb,
+                            disable_notification=is_sage,
+                            link_preview_options=LinkPreviewOptions(is_disabled=True),
+                            request_timeout=request_timeout,
+                        )
+                        self.stats['success'] += 1
+                        return res_notice
                     force_split_caption = bool(current_content.pop("_force_split_caption", False))
                     if force_split_caption or get_telegram_utf16_len(full_text) > 1024:
                         media_kwargs = dict(common_kwargs)
@@ -2722,19 +3372,13 @@ class MessageBroadcaster:
                         send_method = getattr(self.bot_instance, f"send_{ct}")
                         media_msg = await send_method(**media_kwargs)
                         if media_msg:
-                            fid = None
-                            if getattr(media_msg, 'photo', None): fid = media_msg.photo[-1].file_id
-                            elif getattr(media_msg, 'video', None): fid = media_msg.video.file_id
-                            elif getattr(media_msg, 'animation', None): fid = media_msg.animation.file_id
-                            elif getattr(media_msg, 'voice', None): fid = media_msg.voice.file_id
-                            elif getattr(media_msg, 'audio', None): fid = media_msg.audio.file_id
-                            elif getattr(media_msg, 'document', None): fid = media_msg.document.file_id
+                            fid, thumb_fid = _extract_msg_file_and_thumb(media_msg)
                             if fid and isinstance(fid, str):
                                 old_fid_val = current_content.get("original_file_id") or current_content.get("file_id")
                                 self.content['file_id'] = fid
                                 self.content_for_common['file_id'] = fid
                                 current_content['file_id'] = fid
-                                await self._record_healed_file_id(old_fid_val, fid, current_content.get("banner_filename"))
+                                await self._record_healed_file_id(old_fid_val, fid, current_content.get("banner_filename"), new_thumb_fid=thumb_fid, promoted_to_doc=promoted_to_doc)
                         text_parts = split_text(full_text, 4096)
                         sent_text_msgs = []
                         reply_anchor = getattr(media_msg, "message_id", None)
@@ -2814,19 +3458,13 @@ class MessageBroadcaster:
                         if inspect.isawaitable(res):
                             res = await res
                         if res:
-                            fid = None
-                            if getattr(res, 'photo', None): fid = res.photo[-1].file_id
-                            elif getattr(res, 'video', None): fid = res.video.file_id
-                            elif getattr(res, 'animation', None): fid = res.animation.file_id
-                            elif getattr(res, 'voice', None): fid = res.voice.file_id
-                            elif getattr(res, 'audio', None): fid = res.audio.file_id
-                            elif getattr(res, 'document', None): fid = res.document.file_id
+                            fid, thumb_fid = _extract_msg_file_and_thumb(res)
                             if fid and isinstance(fid, str):
                                 old_fid_val = current_content.get("original_file_id") or current_content.get("file_id")
                                 self.content['file_id'] = fid
                                 self.content_for_common['file_id'] = fid
                                 current_content['file_id'] = fid
-                                await self._record_healed_file_id(old_fid_val, fid, current_content.get("banner_filename"))
+                                await self._record_healed_file_id(old_fid_val, fid, current_content.get("banner_filename"), new_thumb_fid=thumb_fid, promoted_to_doc=promoted_to_doc)
                         self.stats['success'] += 1
                         return res
                 elif ct == "media_group":
@@ -3438,6 +4076,9 @@ class MessageBroadcaster:
                 if any(k in err_low for k in ("photo_invalid_dimensions", "webpage_media_empty", "webpage_curl_failed", "image_process_failed")):
                     if ct == "voice":
                         return await _send_text_fallback("voice_media_error")
+                    if current_content.get("image_url"):
+                        self.media_url_text_fallback = True
+                        return await _send_text_fallback("telegram_rejected_media_url")
                     self.media_group_fallback_to_text = True
                     self.media_group_invalid_dimensions = True
                     return await _send_media_group_text_link_fallback("outer_photo_invalid_dimensions_or_webpage_empty")
@@ -3648,12 +4289,17 @@ class MessageBroadcaster:
 
                         if fb:
                             ct = str(current_content.get("type") or "").split('.')[-1].lower()
-                            ext = "jpg" if ct == "photo" else ("mp4" if ct in ["video", "animation"] else ("ogg" if ct == "voice" else "dat"))
-                            file_source = BufferedInputFile(fb, filename=f"media.{ext}")
+                            if ct == 'document' and has_spoiler and current_content.get("is_nsfw") and current_content.get("is_collage"):
+                                return await _send_plain_media_fallback("nsfw_collage_spoiler_guard")
+                            ext = "jpg" if ct == "photo" else ("mp4" if ct in ["video", "animation"] else ("ogg" if ct == "voice" else ("png" if ct == "document" else "dat")))
+                            heal_fname = current_content.get("filename") or banner_fname or f"media.{ext}"
+                            file_source = BufferedInputFile(fb, filename=heal_fname)
                             send_method = getattr(self.bot_instance, f"send_{ct}")
                             old_fid_for_mirror = current_content.get("original_file_id") or fid
+                            if old_fid_for_mirror:
+                                self._failed_media_ids.add(old_fid_for_mirror)
 
-                            async def _commit_new_fid(new_fid_val: str | None) -> None:
+                            async def _commit_new_fid(new_fid_val: str | None, new_thumb_val: str | None = None) -> None:
                                 if not new_fid_val:
                                     return
                                 async with self._media_heal_lock:
@@ -3669,7 +4315,12 @@ class MessageBroadcaster:
                                     if hasattr(self, 'content') and isinstance(self.content, dict):
                                         self.content['file_id'] = new_fid_val
                                         self.content.pop('image_bytes', None)
-                                await self._record_healed_file_id(old_fid_for_mirror, new_fid_val, banner_fname)
+                                await self._record_healed_file_id(
+                                    old_fid_for_mirror,
+                                    new_fid_val,
+                                    banner_fname,
+                                    new_thumb_fid=new_thumb_val,
+                                )
                                 if self.post_num:
                                     try:
                                         async with storage_lock:
@@ -3688,12 +4339,14 @@ class MessageBroadcaster:
                                 common_kwargs[ct] = file_source
                                 res = await send_method(**common_kwargs)
                                 self.stats['success'] += 1
-                                await _commit_new_fid(_extract_uploaded_fid(res))
+                                healed_fid_val, healed_thumb_val = _extract_msg_file_and_thumb(res)
+                                await _commit_new_fid(healed_fid_val, healed_thumb_val)
                                 return res
                             else:
                                 common_kwargs[ct] = file_source
                                 media_msg = await send_method(**common_kwargs)
-                                await _commit_new_fid(_extract_uploaded_fid(media_msg))
+                                healed_fid_val, healed_thumb_val = _extract_msg_file_and_thumb(media_msg)
+                                await _commit_new_fid(healed_fid_val, healed_thumb_val)
                                 text_parts = split_text(full_text, 4096)
                                 sent_text_msgs = []
                                 reply_anchor = getattr(media_msg, "message_id", None)

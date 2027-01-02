@@ -538,6 +538,14 @@ body:not([class*="theme-"]) .board-nav a.active, html.theme-light .board-nav a.a
     padding-bottom: 5px;
 }
 .post-files-container::-webkit-scrollbar { display: none; }
+.post-files-container:has(.file-thumb:nth-child(7))::-webkit-scrollbar {
+    display: block;
+    height: 6px;
+}
+.post-files-container:has(.file-thumb:nth-child(7))::-webkit-scrollbar-thumb {
+    background: var(--border-input, #64748b);
+    border-radius: 3px;
+}
 .post-files-container:has(.file-thumb:nth-child(2)) .file-thumb { max-width: 122px; }
 .post-files-container:has(.file-thumb:nth-child(2)) { width: 100%; }
 .file-thumb {
@@ -4306,6 +4314,9 @@ code, pre, kbd, samp, var {
         max-width: 100% !important;
         box-sizing: border-box !important;
     }
+    .overboard-reply .post-files-container {
+        margin-right: 0 !important;
+    }
     .post-files-container .file-thumb:not(.is-expanded),
     .post-files-container .broken-media,
     .post-files-container .broken-media-card,
@@ -5227,7 +5238,7 @@ html.theme-lain .mascot-img {
 @media (max-width: 768px) {
     .file-thumb.is-expanded {
         width: 100% !important;
-        margin: 5px -5px !important;
+        margin: 5px 0 !important;
         flex-basis: 100% !important;
     }
     .file-thumb.is-expanded img,
@@ -9250,6 +9261,7 @@ body.page-random-img #mascot-wrapper {
 }
 
 .gallery-thumb {
+    position: relative;
     width: 100%;
     height: 180px;
     background-color: var(--bg-placeholder);
@@ -10093,9 +10105,20 @@ body.nsfw-mode .file-thumb:not(:has(.blurhash-canvas)) .post-image {
 .catalog-thumb video.loaded,
 .lazy-media-wrapper.loaded video {
     opacity: 1 !important;
-    filter: none !important;
     visibility: visible !important;
     z-index: 10 !important;
+}
+.post-image.loaded:not(.blurred-media),
+.post-sticker.loaded:not(.blurred-media),
+.post-video.loaded:not(.blurred-media),
+.catalog-thumb img.loaded:not(.blurred-media),
+.catalog-thumb video.loaded:not(.blurred-media),
+.lazy-media-wrapper.loaded video:not(.blurred-media) {
+    filter: none !important;
+}
+.collage-badge {
+    z-index: 12;
+    letter-spacing: 0.03em;
 }
 
 /* Принудительно гасим канвас, если под ним есть загруженное фото */
@@ -10111,7 +10134,12 @@ canvas.blurhash-canvas {
 }
 
 /* Если ты КЛИКНУЛ по размытой картинке, она ОБЯЗАНА открыться */
+.blurred-media.loaded:not(:hover):not(.revealed) {
+    filter: blur(30px) grayscale(0.5) !important;
+}
+.blurred-media:hover,
 .blurred-media.revealed,
+.blurred-media.loaded.revealed,
 .post-image.revealed {
     filter: none !important;
     opacity: 1 !important;

@@ -202,6 +202,7 @@ class NewPostProcessor:
             or self.content.get('is_game')
             or self.content.get('is_newspaper')
             or self.content.get('is_bot_message')
+            or self.content.get('is_collage')
         )
         if apply_transform and not is_skip_mode_transform:
             self.author_content = await apply_transform(self.content, self.board_id)
@@ -519,7 +520,11 @@ class NewPostProcessor:
                     [InlineKeyboardButton(text=board_btn_text, url=site_url)]
                 ])
 
-            await update_post_content(self.current_post_num, self.final_content)
+            db_content_to_save = dict(self.final_content)
+            db_content_to_save.pop('image_bytes', None)
+            db_content_to_save.pop('preview_bytes', None)
+            db_content_to_save.pop('voice_bytes', None)
+            await update_post_content(self.current_post_num, db_content_to_save)
         finally:
             if self.image_bytes_to_send:
                 self.final_content['image_bytes'] = self.image_bytes_to_send
@@ -655,6 +660,7 @@ class NewPostProcessor:
                     thread_info_safe['last_activity_at'] = time.time()
             content_for_ram = self.final_content.copy()
             content_for_ram.pop('image_bytes', None)
+            content_for_ram.pop('preview_bytes', None)
             content_for_ram.pop('voice_bytes', None)
             if content_for_ram.get('type') == 'media_group' and isinstance(content_for_ram.get('media'), list):
                 cleaned_media = []
@@ -734,6 +740,7 @@ class NewPostProcessor:
                 self.final_content['media'] = new_media_items
                 self.final_content.pop('image_url', None)
                 self.final_content.pop('image_bytes', None)
+                self.final_content.pop('preview_bytes', None)
                 self.final_content.pop('voice_bytes', None)
                 async with storage_lock:
                     if self.current_post_num in messages_storage:
@@ -743,34 +750,90 @@ class NewPostProcessor:
         elif messages_to_process:
             msg = messages_to_process[0]
             file_id_to_persist = None
+            thumb_id_to_persist = None
             file_type_to_persist = str(self.final_content.get('type') or '').split('.')[-1].lower()
             p_attr = getattr(msg, 'photo', None)
             v_attr = getattr(msg, 'video', None)
             anim_attr = getattr(msg, 'animation', None)
             voice_attr = getattr(msg, 'voice', None)
             a_attr = getattr(msg, 'audio', None)
-            if p_attr and hasattr(p_attr[-1], 'file_id') and isinstance(p_attr[-1].file_id, str):
+            d_attr = getattr(msg, 'document', None)
+            is_nsfw_collage_preview = (
+                file_type_to_persist == 'document'
+                and bool(self.final_content.get('is_collage'))
+                and bool(self.final_content.get('is_nsfw'))
+                and bool(p_attr)
+                and not d_attr
+            )
+            if is_nsfw_collage_preview and hasattr(p_attr[-1], 'file_id') and isinstance(p_attr[-1].file_id, str):
+                # Author with /nsfw on received a spoilered photo preview; preserve document bytes for /nsfw off recipients.
+                pfid = p_attr[-1].file_id
+                self.final_content['preview_file_id'] = pfid
+                author_bot_id = getattr(self.bot_instance, 'id', None)
+                if author_bot_id:
+                    try:
+                        from common.database import register_file_owner
+                        spawn_task(register_file_owner(pfid, author_bot_id))
+                    except Exception as _own_err:
+                        logger.debug("register_file_owner failed for collage preview post #%s: %s", self.current_post_num, _own_err)
+                if self.current_post_num:
+                    async with storage_lock:
+                        p_rec = messages_storage.get(self.current_post_num)
+                        if isinstance(p_rec, dict) and isinstance(p_rec.get('content'), dict):
+                            p_rec['content']['preview_file_id'] = pfid
+            elif file_type_to_persist == 'document' and d_attr and hasattr(d_attr, 'file_id') and isinstance(d_attr.file_id, str):
+                file_id_to_persist = d_attr.file_id
+                file_type_to_persist = 'document'
+                t_obj = getattr(d_attr, 'thumbnail', None) or getattr(d_attr, 'thumb', None)
+                if t_obj and isinstance(getattr(t_obj, 'file_id', None), str):
+                    thumb_id_to_persist = t_obj.file_id
+            elif p_attr and hasattr(p_attr[-1], 'file_id') and isinstance(p_attr[-1].file_id, str):
                 file_id_to_persist = p_attr[-1].file_id
                 file_type_to_persist = file_type_to_persist or 'photo'
+                if len(p_attr) > 1 and hasattr(p_attr[0], 'file_id') and isinstance(p_attr[0].file_id, str):
+                    thumb_id_to_persist = p_attr[0].file_id
             elif v_attr and hasattr(v_attr, 'file_id') and isinstance(v_attr.file_id, str):
                 file_id_to_persist = v_attr.file_id
                 file_type_to_persist = file_type_to_persist or 'video'
+                t_obj = getattr(v_attr, 'thumbnail', None) or getattr(v_attr, 'thumb', None)
+                if t_obj and isinstance(getattr(t_obj, 'file_id', None), str):
+                    thumb_id_to_persist = t_obj.file_id
             elif anim_attr and hasattr(anim_attr, 'file_id') and isinstance(anim_attr.file_id, str):
                 file_id_to_persist = anim_attr.file_id
                 file_type_to_persist = file_type_to_persist or 'animation'
+                t_obj = getattr(anim_attr, 'thumbnail', None) or getattr(anim_attr, 'thumb', None)
+                if t_obj and isinstance(getattr(t_obj, 'file_id', None), str):
+                    thumb_id_to_persist = t_obj.file_id
             elif voice_attr and hasattr(voice_attr, 'file_id') and isinstance(voice_attr.file_id, str):
                 file_id_to_persist = voice_attr.file_id
                 file_type_to_persist = 'voice'
             elif a_attr and hasattr(a_attr, 'file_id') and isinstance(a_attr.file_id, str):
                 file_id_to_persist = a_attr.file_id
                 file_type_to_persist = file_type_to_persist or 'audio'
+                t_obj = getattr(a_attr, 'thumbnail', None) or getattr(a_attr, 'thumb', None)
+                if t_obj and isinstance(getattr(t_obj, 'file_id', None), str):
+                    thumb_id_to_persist = t_obj.file_id
+            elif d_attr and hasattr(d_attr, 'file_id') and isinstance(d_attr.file_id, str):
+                file_id_to_persist = d_attr.file_id
+                file_type_to_persist = file_type_to_persist or 'document'
+                t_obj = getattr(d_attr, 'thumbnail', None) or getattr(d_attr, 'thumb', None)
+                if t_obj and isinstance(getattr(t_obj, 'file_id', None), str):
+                    thumb_id_to_persist = t_obj.file_id
             if file_id_to_persist:
                 self.final_content['file_id'] = file_id_to_persist
+                if thumb_id_to_persist and not self.final_content.get('thumbnail_file_id'):
+                    self.final_content['thumbnail_file_id'] = thumb_id_to_persist
                 self.final_content.pop('image_url', None)
                 self.final_content.pop('image_bytes', None)
+                self.final_content.pop('preview_bytes', None)
                 self.final_content.pop('voice_bytes', None)
-                media_entries_for_db.append((file_type_to_persist or 'photo', file_id_to_persist))
-        await update_post_content(self.current_post_num, self.final_content)
+                self.final_content.pop('file_path', None)
+                media_entries_for_db.append((file_type_to_persist or 'photo', file_id_to_persist, thumb_id_to_persist))
+        db_content_to_save = dict(self.final_content)
+        db_content_to_save.pop('image_bytes', None)
+        db_content_to_save.pop('preview_bytes', None)
+        db_content_to_save.pop('voice_bytes', None)
+        await update_post_content(self.current_post_num, db_content_to_save)
         if self.current_post_num and media_entries_for_db:
             try:
                 import hashlib
@@ -779,24 +842,34 @@ class NewPostProcessor:
                 async with db_lock:
                     db = await get_pool()
                     async with db_transaction(db):
-                        for m_type, m_fid in media_entries_for_db:
+                        for entry in media_entries_for_db:
+                            m_type = entry[0]
+                            m_fid = entry[1]
+                            m_thumb = entry[2] if len(entry) > 2 else None
                             if not (isinstance(m_fid, str) and m_fid.strip() and not m_fid.strip().startswith('<')):
                                 continue
                             sha_temp = hashlib.sha256(m_fid.encode('utf-8')).hexdigest()
                             await db.execute(
                                 "INSERT OR IGNORE INTO FileRegistry (sha256, file_id, thumbnail_id, file_type, created_at) "
                                 "VALUES (?, ?, ?, ?, ?)",
-                                (sha_temp, m_fid, None, m_type, now_ts),
+                                (sha_temp, m_fid, m_thumb, m_type, now_ts),
                             )
                             async with db.execute(
-                                "SELECT 1 FROM PostFiles WHERE post_num = ? AND original_file_id = ? LIMIT 1",
+                                "SELECT thumbnail_file_id FROM PostFiles WHERE post_num = ? AND original_file_id = ? LIMIT 1",
                                 (self.current_post_num, m_fid),
                             ) as cur_pf:
-                                if (await cur_pf.fetchone()) is None:
+                                pf_row = await cur_pf.fetchone()
+                                if pf_row is None:
                                     await db.execute(
                                         "INSERT INTO PostFiles (post_num, file_type, original_file_id, thumbnail_file_id, original_url, thumbnail_url) "
                                         "VALUES (?, ?, ?, ?, ?, ?)",
-                                        (self.current_post_num, m_type, m_fid, None, None, None),
+                                        (self.current_post_num, m_type, m_fid, m_thumb, None, None),
+                                    )
+                                elif m_thumb and not pf_row[0]:
+                                    await db.execute(
+                                        "UPDATE PostFiles SET thumbnail_file_id = COALESCE(thumbnail_file_id, ?) "
+                                        "WHERE post_num = ? AND original_file_id = ?",
+                                        (m_thumb, self.current_post_num, m_fid),
                                     )
             except Exception as pf_err:
                 logger.warning("Failed to persist PostFiles for post #%s: %s", self.current_post_num, pf_err)
@@ -813,6 +886,7 @@ class NewPostProcessor:
                 stored['author_message_id'] = author_message_ids_to_archive
                 clean_content = self.final_content.copy()
                 clean_content.pop('image_bytes', None)
+                clean_content.pop('preview_bytes', None)
                 clean_content.pop('voice_bytes', None)
                 stored['content'] = clean_content
             post_to_messages.setdefault(self.current_post_num, {})[self.user_id] = (

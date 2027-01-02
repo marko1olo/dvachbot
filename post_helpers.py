@@ -755,7 +755,14 @@ async def safe_edit_message(
     return await _execute_edit(is_media)
 
 from summarize import summarize_text_with_hf
-from common.database import create_post, update_post_content, get_all_channel_copies, get_post_copies, delete_post_by_num
+from common.database import (
+    create_post,
+    update_post_content,
+    get_all_channel_copies,
+    get_post_copies,
+    get_collage_copies,
+    delete_post_by_num,
+)
 from common.db_pool import get_pool
 from common.task_manager import spawn_task
 try:
@@ -1534,13 +1541,20 @@ async def delete_single_post(post_num: int, bot_instance: Bot, background: bool 
     try:
         from delivery_manager import _cleanup_delivery_media, purge_deleted_post_from_delivery_queues
         purge_deleted_post_from_delivery_queues(post_num, board_id)
-        _cleanup_delivery_media(int(post_num))
+        _cleanup_delivery_media(int(post_num), include_collage=True)
     except Exception as cleanup_err:
-        logging.getLogger("runtime").debug("delete_single_post queue/media cleanup failed (post=#%s): %s", post_num, cleanup_err)
+        logging.getLogger("runtime").debug("delete_single_post queue/media cleanup failed for #%s: %s", post_num, cleanup_err)
 
     channel_copies = await get_all_channel_copies(post_num)
     raw_copies = await get_post_copies(post_num)
+    raw_collage_copies = await get_collage_copies(post_num)
     messages_to_delete_info = list(raw_copies) if raw_copies else []
+    if raw_collage_copies:
+        seen_pairs = set(messages_to_delete_info)
+        for pair in raw_collage_copies:
+            if pair not in seen_pairs:
+                messages_to_delete_info.append(pair)
+                seen_pairs.add(pair)
     deleted_from_db = await delete_post_by_num(post_num)
     async with storage_lock:
         post_data = messages_storage.pop(post_num, None)
@@ -1559,16 +1573,18 @@ async def delete_single_post(post_num: int, bot_instance: Bot, background: bool 
                         except (ValueError, KeyError):
                             import traceback; traceback.print_exc()
         message_copies_in_mem = post_to_messages.pop(post_num, {})
-        for uid, mid_or_list in message_copies_in_mem.items():
-            if isinstance(mid_or_list, list):
-                for mid in mid_or_list:
-                    message_to_post.pop((uid, mid), None)
-                    if (uid, mid) not in messages_to_delete_info:
-                        messages_to_delete_info.append((uid, mid))
-            else:
-                message_to_post.pop((uid, mid_or_list), None)
-                if (uid, mid_or_list) not in messages_to_delete_info:
-                    messages_to_delete_info.append((uid, mid_or_list))
+        collage_copies_in_mem = collage_to_messages.pop(post_num, {})
+        for mem_map in (message_copies_in_mem, collage_copies_in_mem):
+            for uid, mid_or_list in mem_map.items():
+                if isinstance(mid_or_list, list):
+                    for mid in mid_or_list:
+                        message_to_post.pop((uid, mid), None)
+                        if (uid, mid) not in messages_to_delete_info:
+                            messages_to_delete_info.append((uid, mid))
+                else:
+                    message_to_post.pop((uid, mid_or_list), None)
+                    if (uid, mid_or_list) not in messages_to_delete_info:
+                        messages_to_delete_info.append((uid, mid_or_list))
     if not deleted_from_db and not messages_to_delete_info and not channel_copies:
         return 0
     if channel_copies:
@@ -1619,10 +1635,14 @@ async def delete_thread_atomic(bot_instance: Bot, board_id: str, thread_id: str,
     async with storage_lock:
         for post_num in posts_to_delete:
             messages_storage.pop(post_num, None)
-            message_copies = post_to_messages.pop(post_num, {})
-            if message_copies:
-                for user_id, message_id in message_copies.items():
-                    message_to_post.pop((user_id, message_id), None)
+            for mem_map in (post_to_messages.pop(post_num, {}), collage_to_messages.pop(post_num, {})):
+                if mem_map:
+                    for user_id, message_id in mem_map.items():
+                        if isinstance(message_id, list):
+                            for mid in message_id:
+                                message_to_post.pop((user_id, mid), None)
+                        else:
+                            message_to_post.pop((user_id, message_id), None)
         threads_data.pop(thread_id, None)
         b_data.get('thread_locks', {}).pop(thread_id, None)
         for uid in users_in_thread:
@@ -1705,8 +1725,13 @@ async def _delete_user_posts_from_db(user_id: int, time_threshold_ts: float, boa
                     FROM PostCopies pc
                     JOIN Posts p ON pc.post_num = p.post_num
                     WHERE pc.post_num IN (SELECT value FROM json_each(?))
+                    UNION ALL
+                    SELECT col.recipient_id, col.message_id, p.board_id
+                    FROM CollageCopies col
+                    JOIN Posts p ON col.parent_post_num = p.post_num
+                    WHERE col.parent_post_num IN (SELECT value FROM json_each(?))
                 """
-                async with db.execute(query_copies, (posts_json,)) as cursor:
+                async with db.execute(query_copies, (posts_json, posts_json)) as cursor:
                     messages_to_delete_from_api = await cursor.fetchall()
 
                 query_channels = """
@@ -1718,6 +1743,7 @@ async def _delete_user_posts_from_db(user_id: int, time_threshold_ts: float, boa
                 async with db.execute(query_channels, (posts_json,)) as cursor:
                     channel_messages_to_delete = await cursor.fetchall()
 
+                await db.execute("DELETE FROM CollageCopies WHERE parent_post_num IN (SELECT value FROM json_each(?))", (posts_json,))
                 await db.execute("DELETE FROM Posts WHERE post_num IN (SELECT value FROM json_each(?))", (posts_json,))
                 await db.execute("DELETE FROM PostCopies WHERE post_num IN (SELECT value FROM json_each(?))", (posts_json,))
                 await db.execute("DELETE FROM ChannelCopies WHERE post_num IN (SELECT value FROM json_each(?))", (posts_json,))
@@ -1756,13 +1782,13 @@ async def _clean_posts_from_ram(posts_to_delete_nums: list[int], board_id: str):
                                     threads_data[thread_id]['posts'].remove(post_num)
                             except (ValueError, KeyError):
                                 pass
-            message_copies_in_mem = post_to_messages.pop(post_num, {})
-            for uid, mid_or_list in message_copies_in_mem.items():
-                if isinstance(mid_or_list, list):
-                    for mid in mid_or_list:
-                        message_to_post.pop((uid, mid), None)
-                else:
-                    message_to_post.pop((uid, mid_or_list), None)
+            for mem_map in (post_to_messages.pop(post_num, {}), collage_to_messages.pop(post_num, {})):
+                for uid, mid_or_list in mem_map.items():
+                    if isinstance(mid_or_list, list):
+                        for mid in mid_or_list:
+                            message_to_post.pop((uid, mid), None)
+                    else:
+                        message_to_post.pop((uid, mid_or_list), None)
 
 def _clean_posts_from_caches(posts_to_delete_nums: list[int]):
     from common.database import _THREAD_CACHE, _VIDEO_CACHE, _IMAGE_CACHE
@@ -1860,7 +1886,7 @@ async def delete_user_posts(bot_instance: Bot, user_id: int, time_period_minutes
             from delivery_manager import _cleanup_delivery_media, purge_deleted_post_from_delivery_queues
             for p_num in posts_to_delete_nums:
                 purge_deleted_post_from_delivery_queues(p_num, board_id if board_id != 'all' else None)
-                _cleanup_delivery_media(int(p_num))
+                _cleanup_delivery_media(int(p_num), include_collage=True)
         except Exception as cleanup_err:
             logging.getLogger("runtime").debug("delete_user_posts queue/media cleanup failed (user=%s): %s", user_id, cleanup_err)
 
@@ -1909,8 +1935,14 @@ async def execute_sdel_user_posts(bot_instance: Bot, user_id: int, time_period_m
                     JOIN Posts p ON pc.post_num = p.post_num
                     WHERE pc.post_num IN (SELECT value FROM json_each(?))
                       AND pc.recipient_id != ?
+                    UNION ALL
+                    SELECT col.recipient_id, col.message_id, p.board_id
+                    FROM CollageCopies col
+                    JOIN Posts p ON col.parent_post_num = p.post_num
+                    WHERE col.parent_post_num IN (SELECT value FROM json_each(?))
+                      AND col.recipient_id != ?
                 """
-                async with db.execute(query_copies, (posts_json, user_id)) as cursor:
+                async with db.execute(query_copies, (posts_json, user_id, posts_json, user_id)) as cursor:
                     messages_to_delete_from_api = await cursor.fetchall()
 
                 query_channels = """
@@ -1927,6 +1959,10 @@ async def execute_sdel_user_posts(bot_instance: Bot, user_id: int, time_period_m
                     (posts_json, user_id)
                 )
                 await db.execute(
+                    "DELETE FROM CollageCopies WHERE parent_post_num IN (SELECT value FROM json_each(?)) AND recipient_id != ?",
+                    (posts_json, user_id)
+                )
+                await db.execute(
                     "DELETE FROM ChannelCopies WHERE post_num IN (SELECT value FROM json_each(?))",
                     (posts_json,)
                 )
@@ -1938,14 +1974,15 @@ async def execute_sdel_user_posts(bot_instance: Bot, user_id: int, time_period_m
             for p_num in user_posts:
                 if p_num in messages_storage:
                     messages_storage[p_num]['is_shadow'] = 1
-                copies = post_to_messages.get(p_num, {})
-                for uid, mid in list(copies.items()):
-                    if uid != user_id:
-                        if isinstance(mid, list):
-                            for m in mid: message_to_post.pop((uid, m), None)
-                        else:
-                            message_to_post.pop((uid, mid), None)
-                        copies.pop(uid, None)
+                for container in (post_to_messages, collage_to_messages):
+                    copies = container.get(p_num, {})
+                    for uid, mid in list(copies.items()):
+                        if uid != user_id:
+                            if isinstance(mid, list):
+                                for m in mid: message_to_post.pop((uid, m), None)
+                            else:
+                                message_to_post.pop((uid, mid), None)
+                            copies.pop(uid, None)
 
         return len(user_posts)
     except Exception as e:

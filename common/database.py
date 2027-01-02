@@ -259,6 +259,15 @@ async def _create_tables(db):
         );
         """)
         await cursor.execute("""
+        CREATE TABLE IF NOT EXISTS CollageCopies (
+            parent_post_num INTEGER NOT NULL,
+            recipient_id INTEGER NOT NULL,
+            message_id INTEGER NOT NULL,
+            PRIMARY KEY (recipient_id, message_id),
+            FOREIGN KEY (parent_post_num) REFERENCES Posts(post_num) ON DELETE CASCADE
+        );
+        """)
+        await cursor.execute("""
         CREATE TABLE IF NOT EXISTS BroadcastQueue (
             post_num INTEGER PRIMARY KEY,
             created_at REAL NOT NULL,
@@ -1292,6 +1301,8 @@ async def _create_indices(db):
         # Без него SQLite делает skip-scan по PK(recipient_id, message_id) — 4.8ms на промахе
         # (3.18M строк). С индексом — прямой b-tree поиск, <0.1ms.
         await cursor.execute("CREATE INDEX IF NOT EXISTS idx_postcopies_message_id ON PostCopies(message_id);")
+        await cursor.execute("CREATE INDEX IF NOT EXISTS idx_collagecopies_parent ON CollageCopies(parent_post_num);")
+        await cursor.execute("CREATE INDEX IF NOT EXISTS idx_collagecopies_message_id ON CollageCopies(message_id);")
         await cursor.execute("CREATE INDEX IF NOT EXISTS idx_broadcastqueue_created_at ON BroadcastQueue(created_at);")
         # ЧАСТИЧНЫЙ индекс только по неотправленным. get_and_clear_broadcast_queue
         # опрашивает мост сайт -> бот в цикле запросом
@@ -1673,6 +1684,19 @@ async def get_post_info_by_copy(recipient_id: int, message_id: int) -> tuple[int
                 if result:
                     return (result[0], result[1])
 
+            # 1b. Поиск по CollageCopies (коллаж привязан к parent_post_num)
+            query_col = """
+                SELECT p.post_num, p.author_id
+                FROM Posts p
+                JOIN CollageCopies cc ON p.post_num = cc.parent_post_num
+                WHERE cc.recipient_id = ? AND cc.message_id = ?
+                LIMIT 1
+            """
+            async with db.execute(query_col, (recipient_id, message_id)) as cursor:
+                result = await cursor.fetchone()
+                if result:
+                    return (result[0], result[1])
+
             # 2. Поиск по ChannelCopies (строго по точному channel_id, без опасного wildcard OR cc.message_id)
             query_cc = """
                 SELECT p.post_num, p.author_id
@@ -1749,6 +1773,19 @@ async def get_post_info_by_copy(recipient_id: int, message_id: int) -> tuple[int
                 LIMIT 1
             """
             async with db.execute(query_cc_mid, (message_id,)) as cursor:
+                result = await cursor.fetchone()
+                if result:
+                    return (result[0], result[1])
+
+            query_col_mid = """
+                SELECT p.post_num, p.author_id
+                FROM Posts p
+                JOIN CollageCopies cc ON p.post_num = cc.parent_post_num
+                WHERE cc.message_id = ?
+                ORDER BY p.post_num DESC
+                LIMIT 1
+            """
+            async with db.execute(query_col_mid, (message_id,)) as cursor:
                 result = await cursor.fetchone()
                 if result:
                     return (result[0], result[1])
@@ -4020,6 +4057,7 @@ async def delete_post_by_num(post_num: int) -> bool:
                                 chunk + chunk
                             )
                             await db.execute(f"DELETE FROM PostCopies WHERE post_num IN ({placeholders})", chunk)
+                            await db.execute(f"DELETE FROM CollageCopies WHERE parent_post_num IN ({placeholders})", chunk)
                             await db.execute(f"DELETE FROM ChannelCopies WHERE post_num IN ({placeholders})", chunk)
                             await db.execute(f"DELETE FROM DeliveryQueue WHERE post_num IN ({placeholders})", chunk)
                             await db.execute(f"DELETE FROM ModQueue WHERE post_num IN ({placeholders})", chunk)
@@ -4058,6 +4096,7 @@ async def delete_post_by_num(post_num: int) -> bool:
                     await db.execute("DELETE FROM BroadcastQueue WHERE post_num = ?", (post_id_int,))
                     await db.execute("DELETE FROM NotificationQueue WHERE source_post_num = ? OR reply_post_num = ?", (post_id_int, post_id_int))
                     await db.execute("DELETE FROM PostCopies WHERE post_num = ?", (post_id_int,))
+                    await db.execute("DELETE FROM CollageCopies WHERE parent_post_num = ?", (post_id_int,))
                     await db.execute("DELETE FROM ChannelCopies WHERE post_num = ?", (post_id_int,))
                     await db.execute("DELETE FROM DeliveryQueue WHERE post_num = ?", (post_id_int,))
                     await db.execute("DELETE FROM ModQueue WHERE post_num = ?", (post_id_int,))
@@ -4259,6 +4298,92 @@ async def get_post_copies(post_num: int | list[int]) -> list[tuple[int, int]] | 
         if isinstance(post_num, list):
             return {num: [] for num in post_num}
         return []
+
+
+async def add_collage_copies(parent_post_num: int, copies_data: list[tuple[int, int]]) -> None:
+    """Persists delivered collage message_ids linked to parent_post_num without touching PostCopies."""
+    if not copies_data or not parent_post_num or parent_post_num <= 0:
+        return
+    from common.db_pool import get_pool, db_sleep, db_transaction
+
+    CHUNK_SIZE = 200
+    try:
+        async with asyncio.timeout(30.0):
+            db = await get_pool()
+            for chunk_start in range(0, len(copies_data), CHUNK_SIZE):
+                chunk = copies_data[chunk_start:chunk_start + CHUNK_SIZE]
+                rows = [(int(parent_post_num), int(recipient_id), int(msg_id)) for recipient_id, msg_id in chunk]
+                for attempt in range(10):
+                    try:
+                        async with db_transaction(db):
+                            await db.executemany(
+                                "INSERT OR IGNORE INTO CollageCopies (parent_post_num, recipient_id, message_id) VALUES (?, ?, ?)",
+                                rows,
+                            )
+                        break
+                    except sqlite3.OperationalError as e:
+                        err_str = str(e).lower()
+                        if "locked" in err_str or "busy" in err_str:
+                            await db_sleep(0.1 * (attempt + 1))
+                            continue
+                        if "foreign key constraint failed" in err_str:
+                            return
+                        logger.error(f"⛔ Ошибка при сохранении копий коллажа #{parent_post_num}: {e}")
+                        break
+                    except Exception as e:
+                        if "foreign key constraint failed" in str(e).lower():
+                            return
+                        logger.error(f"⛔ Ошибка при сохранении копий коллажа #{parent_post_num}: {e}")
+                        break
+                if chunk_start + CHUNK_SIZE < len(copies_data):
+                    await asyncio.sleep(0.001)
+    except Exception as e:
+        logger.warning(f"⚠️ add_collage_copies timeout / error for #{parent_post_num}: {type(e).__name__} - {e}")
+
+
+async def get_collage_copies(parent_post_num: int | list[int]) -> list[tuple[int, int]] | dict[int, list[tuple[int, int]]]:
+    """Returns (recipient_id, message_id) copies of attached collages for parent_post_num."""
+    from common.db_pool import get_pool
+    try:
+        async with asyncio.timeout(5.0):
+            db = await get_pool()
+            if isinstance(parent_post_num, list):
+                if not parent_post_num:
+                    return {}
+                out: dict[int, list[tuple[int, int]]] = {int(n): [] for n in parent_post_num}
+                for chunk in iter_sql_chunks(list(parent_post_num), chunk_size=400):
+                    placeholders = ",".join("?" for _ in chunk)
+                    query = (
+                        "SELECT parent_post_num, recipient_id, message_id "
+                        f"FROM CollageCopies WHERE parent_post_num IN ({placeholders})"
+                    )
+                    async with db.execute(query, chunk) as cursor:
+                        for p_num, rec_id, msg_id in await cursor.fetchall():
+                            out.setdefault(int(p_num), []).append((rec_id, msg_id))
+                return out
+            async with db.execute(
+                "SELECT recipient_id, message_id FROM CollageCopies WHERE parent_post_num = ?",
+                (int(parent_post_num),),
+            ) as cursor:
+                return await cursor.fetchall()
+    except Exception:
+        if isinstance(parent_post_num, list):
+            return {int(n): [] for n in parent_post_num}
+        return []
+
+
+async def delete_collage_copies(parent_post_num: int) -> None:
+    """Deletes CollageCopies rows for a single parent post."""
+    if not parent_post_num or parent_post_num <= 0:
+        return
+    from common.db_pool import get_pool, db_transaction
+    try:
+        async with asyncio.timeout(5.0):
+            db = await get_pool()
+            async with db_transaction(db):
+                await db.execute("DELETE FROM CollageCopies WHERE parent_post_num = ?", (int(parent_post_num),))
+    except Exception as e:
+        logger.warning(f"⚠️ delete_collage_copies error for #{parent_post_num}: {e}")
 async def upsert_delivery_queue_item(
     board_id: str,
     post_num: int,

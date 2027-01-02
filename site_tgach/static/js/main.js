@@ -10212,7 +10212,7 @@ const GalleryManager = {
                     el: el,
                     filename: el.dataset.filename || 'file',
                     fileId: el.dataset.fileId || null,
-                    isCensored: !!el.closest('.post')?.querySelector('.blurred-media') // Проверка на блюр
+                    isCensored: el.classList.contains('blurred-media') || !!el.querySelector('.blurred-media') || !!el.closest('.post')?.querySelector('.blurred-media') // Проверка на блюр
                 });
             }
         });
@@ -10245,7 +10245,7 @@ const GalleryManager = {
                 el: el,
                 filename: el.dataset.filename || 'file',
                 fileId: el.dataset.fileId || null,
-                isCensored: !!el.closest('.post')?.querySelector('.blurred-media')
+                isCensored: el.classList.contains('blurred-media') || !!el.querySelector('.blurred-media') || !!el.closest('.post')?.querySelector('.blurred-media')
             });
         });
         
@@ -11141,11 +11141,20 @@ const WSManager = {
                     }
                     const existingPost = document.getElementById(`post-${data.post.id}`);
                     if (existingPost) {
-                        const newPost = PostRenderer.create(data.post, location.pathname.includes('/res/') ? 'thread' : 'board');
+                        const renderMode = existingPost.closest('.chat-list')
+                            ? 'chat'
+                            : (existingPost.classList.contains('reply-preview')
+                                ? 'board-reply'
+                                : (location.pathname.includes('/res/') ? 'thread' : 'board'));
+                        const newPost = PostRenderer.create(data.post, renderMode);
                         existingPost.innerHTML = newPost.innerHTML;
+                        existingPost.classList.toggle('is-sage', newPost.classList.contains('is-sage'));
                         delete existingPost.dataset.initialized;
                         window.initializePostFeatures(existingPost);
                         window.parseTextEffects(existingPost);
+                        if (typeof GalleryManager !== 'undefined' && (GalleryManager.items.length > 0 || GalleryManager.els?.viewer?.classList.contains('active'))) {
+                            GalleryManager.addFromPost(existingPost);
+                        }
                         
                         existingPost.classList.add('target-highlight');
                         setTimeout(() => existingPost.classList.remove('target-highlight'), 1000);
@@ -11815,9 +11824,12 @@ const PostRenderer = {
                                 ${bayanHtml}
                             </div>`;
                         } else {
-                            imgContent += `<a href="${safeUrl}" class="file-thumb" data-filename="${filename}" data-src="${safeUrl}" data-type="image" ${fileIdAttr}>
+                            const collageAttr = f.is_collage ? ' data-is-collage="true"' : '';
+                            const collageBadge = f.is_collage ? '<span class="lazy-badge collage-badge" title="HD Collage">COLLAGE</span>' : '';
+                            imgContent += `<a href="${safeUrl}" class="file-thumb" data-filename="${filename}" data-src="${safeUrl}" data-type="image" ${fileIdAttr}${collageAttr}>
                                 ${blurHtml}
                                 <img src="${placeholder}" data-src="${safeThumb || safeUrl}" class="post-image lazy-load${blurClass}" alt="img" referrerpolicy="no-referrer">
+                                ${collageBadge}
                                 ${bayanHtml}
                             </a>`;
                         }

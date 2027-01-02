@@ -73,7 +73,7 @@ from site_tgach.mirror_worker import close_internal_file_bots, process_mirror_qu
 _VIDEO_THUMB_SEMAPHORE = asyncio.Semaphore(2)
 from site_tgach.tagging_worker import tagging_loop
 import logging
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from fastapi.responses import StreamingResponse
 import orjson
 import uuid
@@ -850,6 +850,8 @@ _MIME_TO_EXT = {
     "audio/wav": ".wav",
     "audio/opus": ".opus",
     "audio/webm": ".webm",
+    "application/pdf": ".pdf",
+    "application/zip": ".zip",
 }
 
 _EXT_TO_MIME = {
@@ -878,6 +880,188 @@ _BROWSER_UNPLAYABLE_VIDEO_MIMES = {
     "video/x-ms-wmv", "video/x-flv", "video/mp2t", "video/3gpp",
 }
 
+_STATIC_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".bmp")
+_VIDEO_MEDIA_EXTS = (".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v", ".gif")
+
+
+def _sniff_media_mime_from_bytes(head: bytes | bytearray | None) -> str | None:
+    """Detect common media MIME types from leading magic bytes."""
+    if not head:
+        return None
+    raw = bytes(head[:32])
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    if raw.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if raw.startswith(b"BM"):
+        return "image/bmp"
+    if len(raw) >= 8 and raw[4:8] == b"ftyp":
+        return "video/mp4"
+    if raw.startswith(b"\x1a\x45\xdf\xa3"):
+        return "video/webm"
+    if raw.startswith(b"%PDF-"):
+        return "application/pdf"
+    if raw.startswith((b"PK\x03\x04", b"PK\x05\x06")):
+        return "application/zip"
+    return None
+
+
+def _extract_post_file_metadata(
+    content_raw: Any, file_id: str
+) -> tuple[str | None, str | None, bool, str | None]:
+    """Extract (filename, mime_type, is_collage, media_type) for file_id from Posts.content."""
+    content = content_raw
+    if isinstance(content, str):
+        try:
+            content = json.loads(content)
+        except Exception:
+            return None, None, False, None
+    if not isinstance(content, dict):
+        return None, None, False, None
+
+    post_is_collage = bool(content.get("is_collage"))
+    ctype = str(content.get("type") or "").split(".")[-1].lower()
+    single_obj = content.get(ctype) if isinstance(content.get(ctype), dict) else None
+    single_fid = (single_obj.get("file_id") if single_obj else None) or content.get("file_id")
+    if single_fid == file_id:
+        fname = (
+            (single_obj.get("filename") if single_obj else None)
+            or content.get("filename")
+        )
+        mime = (
+            (single_obj.get("mime_type") if single_obj else None)
+            or content.get("mime_type")
+        )
+        return (
+            str(fname).strip() if fname else None,
+            str(mime).strip().lower() if mime else None,
+            post_is_collage,
+            ctype or None,
+        )
+
+    for key in ("files", "media"):
+        items = content.get(key)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            item_fid = item.get("original_file_id") or item.get("file_id") or item.get("media")
+            if item_fid == file_id:
+                fname = item.get("filename") or content.get("filename")
+                mime = item.get("mime_type") or content.get("mime_type")
+                itype = str(item.get("type") or ctype or "").split(".")[-1].lower()
+                return (
+                    str(fname).strip() if fname else None,
+                    str(mime).strip().lower() if mime else None,
+                    bool(item.get("is_collage") or post_is_collage),
+                    itype or None,
+                )
+
+    collage_obj = content.get("collage")
+    if isinstance(collage_obj, dict):
+        col_fid = collage_obj.get("original_file_id") or collage_obj.get("file_id")
+        col_prev = collage_obj.get("preview_file_id")
+        if col_fid == file_id or col_prev == file_id:
+            fname = collage_obj.get("filename") or content.get("filename")
+            mime = collage_obj.get("mime_type") or content.get("mime_type")
+            itype = (
+                "photo"
+                if (col_prev == file_id and col_fid != file_id)
+                else str(collage_obj.get("type") or "document").split(".")[-1].lower()
+            )
+            return (
+                str(fname).strip() if fname else None,
+                str(mime).strip().lower() if mime else None,
+                True,
+                itype or "document",
+            )
+
+    return None, None, False, None
+
+
+async def _lookup_telegram_file_db_meta(
+    file_id: str,
+) -> tuple[str | None, str | None, str | None, bool]:
+    """Lookup (thumbnail_id, filename, mime_type, is_static_image) in DB safely."""
+    thumb_fid: str | None = None
+    db_filename: str | None = None
+    db_mime: str | None = None
+    is_static_image = False
+    pf_url: str | None = None
+    pf_post_num: Any = None
+    file_types: list[str] = []
+
+    try:
+        async with get_db_connection() as conn:
+            async with conn.execute(
+                "SELECT thumbnail_id, file_type FROM FileRegistry WHERE file_id = ? LIMIT 1",
+                (file_id,),
+            ) as cursor:
+                row = await cursor.fetchone()
+                if row:
+                    if row[0]:
+                        thumb_fid = row[0]
+                    if len(row) > 1 and row[1]:
+                        file_types.append(str(row[1]).lower())
+
+            async with conn.execute(
+                "SELECT thumbnail_file_id, file_type, original_url, post_num FROM PostFiles WHERE original_file_id = ? LIMIT 1",
+                (file_id,),
+            ) as cursor:
+                row = await cursor.fetchone()
+                if row:
+                    if not thumb_fid and row[0]:
+                        thumb_fid = row[0]
+                    if len(row) > 1 and row[1]:
+                        file_types.append(str(row[1]).lower())
+                    if len(row) > 2 and row[2]:
+                        pf_url = str(row[2])
+                    if len(row) > 3 and row[3]:
+                        pf_post_num = row[3]
+
+            if pf_post_num:
+                async with conn.execute(
+                    "SELECT content FROM Posts WHERE post_num = ? LIMIT 1",
+                    (pf_post_num,),
+                ) as cursor:
+                    prow = await cursor.fetchone()
+                    if prow and prow[0]:
+                        p_fname, p_mime, p_collage, p_type = _extract_post_file_metadata(
+                            prow[0], file_id
+                        )
+                        if p_fname:
+                            db_filename = p_fname
+                        if p_mime:
+                            db_mime = p_mime
+                        if p_type:
+                            file_types.append(p_type)
+                        if p_collage:
+                            is_static_image = True
+    except Exception as e:
+        logger.debug("Error querying file metadata for %s: %s", file_id[:16], e)
+
+    if not db_filename and pf_url and "/files/" in pf_url:
+        tail = pf_url.split("/files/", 1)[1].split("?", 1)[0].strip("/")
+        if "/" in tail:
+            db_filename = tail.split("/", 1)[1].rsplit("/", 1)[-1] or None
+
+    ext_source = (db_filename or pf_url or "").split("?", 1)[0].lower()
+    if ext_source.endswith(_STATIC_IMAGE_EXTS):
+        is_static_image = True
+    if db_mime and db_mime.startswith("image/"):
+        is_static_image = True
+    if any(ft in ("photo", "image") for ft in file_types) and not ext_source.endswith(_VIDEO_MEDIA_EXTS):
+        is_static_image = True
+    if ext_source.endswith(_VIDEO_MEDIA_EXTS) or (db_mime and db_mime.startswith("video/")):
+        is_static_image = False
+
+    return thumb_fid, db_filename, db_mime, is_static_image
+
 
 def _normalize_media_type(raw_type: str | None) -> str:
     if not raw_type:
@@ -891,8 +1075,10 @@ def _infer_media_type(
     filename: str | None,
     header_type: str | None,
     default_type: str = "application/octet-stream",
+    magic_bytes: bytes | bytearray | None = None,
+    mime_hint: str | None = None,
 ) -> str:
-    """Resolve canonical browser-safe Content-Type from upstream header, path/filename extension, or Telegram file_id prefix."""
+    """Resolve canonical browser-safe Content-Type from upstream header, path/filename extension, magic bytes, or Telegram file_id prefix."""
     normalized_header = _normalize_media_type(header_type)
     clean_path = (file_path or "").split("?", 1)[0].strip()
     clean_name = (filename or "").split("?", 1)[0].strip()
@@ -912,11 +1098,21 @@ def _infer_media_type(
     guessed_mime = mimetypes.guess_type(clean_path or clean_name)[0]
     if guessed_mime:
         guessed_mime = _normalize_media_type(guessed_mime)
+        if guessed_mime in ("application/octet-stream", "binary/octet-stream"):
+            guessed_mime = ""
 
     if normalized_header and normalized_header not in ("application/octet-stream", "binary/octet-stream"):
         return normalized_header
     if guessed_mime:
         return guessed_mime
+
+    sniffed_mime = _sniff_media_mime_from_bytes(magic_bytes)
+    if sniffed_mime:
+        return sniffed_mime
+
+    normalized_hint = _normalize_media_type(mime_hint)
+    if normalized_hint and normalized_hint not in ("application/octet-stream", "binary/octet-stream"):
+        return normalized_hint
 
     fid = file_id or ""
     if fid.startswith(("AgAC", "AAMC")):
@@ -1292,8 +1488,11 @@ async def set_user_incognito_status(user_id: int, enabled: bool) -> bool:
     now_ts = time.time()
     async with db_lock:
         db = await get_pool()
-        await safe_begin_immediate(db)
+        started = await safe_begin_immediate(db)
         try:
+            # safe_begin_immediate may recycle the shared pooled connection on
+            # interrupted/orphaned transaction recovery; always re-fetch live pool.
+            db = await get_pool()
             cursor = await db.execute(
                 "UPDATE Users SET is_isolated = ?, isolation_last_toggle = ? WHERE user_id = ?",
                 (val, now_ts, user_id),
@@ -1311,9 +1510,9 @@ async def set_user_incognito_status(user_id: int, enabled: bool) -> bool:
                     """,
                     (user_id, target_board, val, now_ts),
                 )
-            await safe_commit(db)
-        except Exception:
-            await safe_rollback(db)
+            await safe_commit(db, started)
+        except BaseException:
+            await safe_rollback(db, started)
             raise
 
     try:
@@ -2336,7 +2535,11 @@ class ConnectionManager:
 
     async def broadcast_post_update(self, post_data: dict):
         enriched_list = _convert_and_enrich_posts([post_data])
-        await apply_incognito_masking(enriched_list)
+        try:
+            await enrich_extra_data(enriched_list, is_ru=True)
+        except Exception as enrich_err:
+            logger.debug(f"broadcast_post_update enrich skipped: {enrich_err}")
+            await apply_incognito_masking(enriched_list)
         _strip_public_author_ids(enriched_list)
         enriched = enriched_list[0]
 
@@ -2430,13 +2633,20 @@ class ConnectionManager:
             except Exception:
                 pass
 
-    async def broadcast_post(self, post_data: dict, board_id: str):
+    async def broadcast_post(self, post_data: dict, board_id: str, pre_enriched: bool = False):
         if post_data.get("is_shadow"):
             return
         stream = post_data.get("stream", "ru")
         is_thread = post_data.get("thread_id") is not None
-        enriched_list = _convert_and_enrich_posts([post_data])
-        await apply_incognito_masking(enriched_list)
+        if pre_enriched:
+            enriched_list = [post_data]
+        else:
+            enriched_list = _convert_and_enrich_posts([post_data])
+            try:
+                await enrich_extra_data(enriched_list, is_ru=True)
+            except Exception as enrich_err:
+                logger.debug(f"broadcast_post enrich skipped: {enrich_err}")
+                await apply_incognito_masking(enriched_list)
         _strip_public_author_ids(enriched_list)
         enriched_post = enriched_list[0]
 
@@ -3990,19 +4200,20 @@ async def check_post_cooldown(request: Request, user: dict):
     user_id = user["id"]
     limit_seconds = 25 if is_guest else 5
     key = f"cooldown_{'guest' if is_guest else 'user'}_{user_id}"
-    backend = FastAPICache.get_backend()
-    last_post_time = await backend.get(key)
-    if last_post_time:
-        try:
-            elapsed = time.time() - float(last_post_time)
-            if elapsed < limit_seconds:
-                raise HTTPException(
-                    status_code=429,
-                    detail=f"Подожди {int(limit_seconds - elapsed) + 1} сек.",
-                )
-        except (ValueError, TypeError):
-            logger.warning("Corrupt last_post_time in rate limiter, resetting")
-    await backend.set(key, str(time.time()), expire=limit_seconds)
+    backend = _get_cache_backend_safe()
+    if backend:
+        last_post_time = await backend.get(key)
+        if last_post_time:
+            try:
+                elapsed = time.time() - float(last_post_time)
+                if elapsed < limit_seconds:
+                    raise HTTPException(
+                        status_code=429,
+                        detail=f"Подожди {int(limit_seconds - elapsed) + 1} сек.",
+                    )
+            except (ValueError, TypeError):
+                logger.warning("Corrupt last_post_time in rate limiter, resetting")
+        await backend.set(key, str(time.time()), expire=limit_seconds)
 
 
 def to_makaba_post(post_data: dict, board_id: str) -> dict:
@@ -4235,6 +4446,12 @@ def _extract_post_file_ids(post: dict) -> list[str]:
                 val = f_obj.get(key)
                 if val:
                     fids.append(str(val))
+    collage_obj = content.get("collage")
+    if isinstance(collage_obj, dict):
+        for key in ("original_file_id", "file_id", "preview_file_id"):
+            val = collage_obj.get(key)
+            if isinstance(val, str) and val.strip() and not val.strip().startswith("<"):
+                fids.append(val.strip())
     return list(dict.fromkeys(fids))
 
 
@@ -4515,7 +4732,9 @@ def _select_mirror_strategically(
     return selected_original, selected_thumbnail
 
 
-async def enrich_extra_data(posts: List[dict], is_ru: bool = True):
+async def enrich_extra_data(
+    posts: List[dict], is_ru: bool = True, viewer_id: Union[int, str, None] = None
+):
     if not posts:
         return
     all_fids = []
@@ -4678,7 +4897,7 @@ async def enrich_extra_data(posts: List[dict], is_ru: bool = True):
             for r in p["latest_replies"]:
                 apply_votes(r)
 
-    await apply_incognito_masking(posts)
+    await apply_incognito_masking(posts, viewer_id=viewer_id)
 
 
 def _process_media_group(content: dict) -> None:
@@ -4691,18 +4910,21 @@ def _process_media_group(content: dict) -> None:
             found_caption = item.get("caption")
         if f_id and isinstance(f_id, str) and not f_id.startswith("<"):
             clean_type = "image" if f_type == "photo" else f_type
-            file_list.append(
-                {
-                    "type": clean_type,
-                    "original_file_id": f_id,
-                    "thumbnail_file_id": f_id,
-                    "filename": (
-                        f"media_{f_id[:8]}.jpg"
-                        if clean_type == "image"
-                        else f"media_{f_id[:8]}.mp4"
-                    ),
-                }
-            )
+            entry = {
+                "type": clean_type,
+                "original_file_id": f_id,
+                "thumbnail_file_id": item.get("thumbnail_file_id") or item.get("thumbnail_id") or f_id,
+                "filename": item.get("filename") or (
+                    f"media_{f_id[:8]}.jpg"
+                    if clean_type == "image"
+                    else f"media_{f_id[:8]}.mp4"
+                ),
+            }
+            if item.get("mime_type"):
+                entry["mime_type"] = item.get("mime_type")
+            if item.get("is_collage"):
+                entry["is_collage"] = True
+            file_list.append(entry)
     content["files"] = file_list
     if not content.get("text") and found_caption:
         content["text"] = found_caption
@@ -4790,9 +5012,28 @@ def _process_single_media(content: dict) -> None:
         thumb_source = f_obj.get("thumb") or f_obj.get("thumbnail")
         if thumb_source and isinstance(thumb_source, dict):
             file_info["thumbnail_file_id"] = thumb_source.get("file_id")
-        mime = f_obj.get("mime_type", "")
-        if ctype == "document" and mime.startswith("video/"):
-            file_info["type"] = "video"
+        elif isinstance(f_obj, dict) and (f_obj.get("thumbnail_file_id") or f_obj.get("thumbnail_id")):
+            file_info["thumbnail_file_id"] = f_obj.get("thumbnail_file_id") or f_obj.get("thumbnail_id")
+        elif content.get("thumbnail_file_id") or content.get("thumbnail_id"):
+            file_info["thumbnail_file_id"] = content.get("thumbnail_file_id") or content.get("thumbnail_id")
+        mime = str(f_obj.get("mime_type") or content.get("mime_type") or "").lower()
+        doc_fname = str(f_obj.get("filename") or content.get("filename") or "").strip()
+        if doc_fname and not file_info.get("filename"):
+            file_info["filename"] = doc_fname
+        if mime and not file_info.get("mime_type"):
+            file_info["mime_type"] = mime
+        if content.get("is_collage"):
+            file_info["is_collage"] = True
+        if ctype == "document":
+            if mime.startswith("video/"):
+                file_info["type"] = "video"
+            elif (
+                bool(file_info.get("is_collage"))
+                or mime.startswith("image/")
+                or doc_fname.lower().endswith((".png", ".jpg", ".jpeg", ".webp"))
+            ):
+                file_info["type"] = "image"
+                file_info["original_type"] = "document"
         if f_id:
             file_info["original_file_id"] = f_id
     if ctype == "voice" and not str(content.get("text") or "").strip():
@@ -4803,6 +5044,101 @@ def _process_single_media(content: dict) -> None:
             content["text"] = voice_text.strip()
     if file_info.get("original_file_id"):
         content["files"] = [file_info]
+
+
+def _append_attached_collage_to_files(content: dict) -> None:
+    """Appends valid nested content['collage'] media into content['files'] idempotently."""
+    col = content.get("collage")
+    if not isinstance(col, dict):
+        return
+
+    def _clean_ref(val: Any) -> str | None:
+        if not isinstance(val, str):
+            return None
+        s = val.strip()
+        if not s or s.startswith("<"):
+            return None
+        return s
+
+    clean_fid = _clean_ref(col.get("file_id")) or _clean_ref(col.get("original_file_id"))
+    clean_url = _clean_ref(col.get("original_url")) or _clean_ref(col.get("url"))
+    clean_prev = _clean_ref(col.get("preview_file_id"))
+    clean_thumb = _clean_ref(col.get("thumbnail_file_id")) or _clean_ref(col.get("thumbnail_id"))
+
+    fname = _clean_ref(col.get("filename"))
+    mime = (_clean_ref(col.get("mime_type")) or "").lower()
+
+    oid: str | None = clean_fid
+    using_preview_only = False
+    if not oid and clean_url:
+        if clean_url.startswith(("http://", "https://")):
+            oid = clean_url
+            if not fname:
+                base = os.path.basename(urlparse(clean_url).path.rstrip("/"))
+                if base and "." in base:
+                    fname = base
+        elif "local_file://" in clean_url:
+            oid = clean_url.split("local_file://", 1)[1].strip("/") or None
+        elif clean_url.startswith("/files/"):
+            tail = clean_url.split("/files/", 1)[1].split("?", 1)[0].strip("/")
+            if "/" in tail:
+                oid_part, name_part = tail.split("/", 1)
+                oid = oid_part.strip() or None
+                if not fname:
+                    fname = name_part.rsplit("/", 1)[-1] or None
+            elif tail:
+                oid = tail
+
+    if not oid and clean_prev:
+        oid = clean_prev
+        using_preview_only = True
+
+    if not oid:
+        return
+
+    files_list = content.get("files")
+    if not isinstance(files_list, list):
+        files_list = []
+
+    existing_fids = {
+        str(f.get("original_file_id") or "").strip()
+        for f in files_list
+        if isinstance(f, dict)
+    }
+    existing_urls = {
+        str(f.get("original_url") or "").strip()
+        for f in files_list
+        if isinstance(f, dict)
+    }
+    if oid in existing_fids or (clean_url and clean_url in existing_urls):
+        return
+
+    ctype_col = "photo" if using_preview_only else str(col.get("type") or "document").split(".")[-1].lower()
+    if ctype_col not in ("document", "photo", "image"):
+        ctype_col = "document"
+    entry: dict[str, Any] = {
+        "type": "image" if ctype_col == "photo" else ctype_col,
+        "original_file_id": oid,
+        "is_collage": True,
+    }
+    thumb_fid = clean_thumb or (clean_prev if clean_prev and not using_preview_only else None)
+    if using_preview_only:
+        if fname:
+            stem, ext_cur = os.path.splitext(fname)
+            entry["filename"] = fname if ext_cur.lower() in (".jpg", ".jpeg") else f"{stem}.jpg"
+        else:
+            entry["filename"] = f"collage_{oid[:8]}.jpg"
+        entry["mime_type"] = "image/jpeg"
+    else:
+        if thumb_fid:
+            entry["thumbnail_file_id"] = thumb_fid
+        if fname:
+            entry["filename"] = fname
+        if mime:
+            entry["mime_type"] = mime
+
+    files_list.append(entry)
+    content["files"] = files_list
 
 
 def _process_files_list(content: dict) -> None:
@@ -4821,10 +5157,18 @@ def _process_files_list(content: dict) -> None:
         if not oid or oid.startswith("<"):
             continue
         fname = file_info.get("filename", "").lower()
+        mime_type = str(file_info.get("mime_type") or "").lower()
         if fname.endswith((".mp4", ".webm", ".mov", ".mkv")) and file_info.get(
             "type"
         ) not in ["voice", "audio"]:
             file_info["type"] = "video"
+        elif file_info.get("type") == "document" and (
+            file_info.get("is_collage")
+            or mime_type.startswith("image/")
+            or fname.endswith((".png", ".jpg", ".jpeg", ".webp"))
+        ):
+            file_info["type"] = "image"
+            file_info.setdefault("original_type", "document")
         if fname.endswith(".webm") and file_info.get("type") == "sticker":
             file_info["type"] = "video"
         ftype = file_info.get("type", "file")
@@ -4838,10 +5182,13 @@ def _process_files_list(content: dict) -> None:
             "video_note": "mp4",
             "animation": "mp4",
             "gif": "mp4",
+            "document": "bin",
         }
 
         if not fname or fname.startswith(".") or fname == "file" or "." not in fname:
-            ext = ext_map.get(ftype, "dat")
+            clean_mime = mime_type.split(";", 1)[0].strip()
+            mime_ext = _MIME_TO_EXT.get(clean_mime, "").lstrip(".")
+            ext = mime_ext or ext_map.get(ftype, "dat")
             prefix = (
                 "vid"
                 if ftype in ["video", "animation", "video_note", "gif"]
@@ -4879,7 +5226,15 @@ def _process_files_list(content: dict) -> None:
                 if tid_str.startswith(("http://", "https://")):
                     file_info["thumbnail_url"] = tid_str
                 else:
-                    file_info["thumbnail_url"] = f"/files/{tid_str.strip('/')}/{safe_name}"
+                    thumb_safe_name = safe_name
+                    if (
+                        file_info.get("is_collage")
+                        and tid_str.strip("/") != clean_oid
+                        and str(file_info.get("filename") or "").lower().endswith((".png", ".webp", ".bmp"))
+                    ):
+                        thumb_base = os.path.splitext(str(file_info.get("filename") or "collage").strip("/"))[0]
+                        thumb_safe_name = quote(f"{thumb_base}.jpg")
+                    file_info["thumbnail_url"] = f"/files/{tid_str.strip('/')}/{thumb_safe_name}"
             else:
                 file_info["thumbnail_url"] = ""
         valid_files.append(file_info)
@@ -4923,6 +5278,8 @@ def _convert_and_enrich_posts(posts: List[dict]) -> List[dict]:
             and "files" not in content
         ):
             _process_single_media(content)
+
+        _append_attached_collage_to_files(content)
 
         if "files" in content and isinstance(content["files"], list):
             _process_files_list(content)
@@ -5061,8 +5418,184 @@ async def get_posts_from_broadcast_queue_by_post_num(last_post_num: int) -> tupl
         return [], last_post_num
 
 
+def _extract_collage_signature(content: Any) -> tuple[str, str, str, str] | None:
+    """Extracts a compact change-detection signature for nested content['collage']."""
+    if not isinstance(content, dict):
+        return None
+    col = content.get("collage")
+    if not isinstance(col, dict):
+        return None
+
+    def _clean(val: Any) -> str:
+        if not isinstance(val, str):
+            return ""
+        s = val.strip()
+        return "" if not s or s.startswith("<") else s
+
+    fid = _clean(col.get("file_id")) or _clean(col.get("original_file_id"))
+    prev = _clean(col.get("preview_file_id"))
+    thumb = _clean(col.get("thumbnail_file_id")) or _clean(col.get("thumbnail_id"))
+    url = _clean(col.get("original_url")) or _clean(col.get("url"))
+    if not (fid or prev or url):
+        return None
+    return (fid, prev, thumb, url)
+
+
+async def _invalidate_post_caches(
+    board_id: str | None,
+    thread_id: str | int | None,
+    post_num: str | int | None = None,
+    *,
+    bump_versions: bool = True,
+) -> None:
+    """Bumps board/thread cache versions and safely clears cached HTML/post keys."""
+    if bump_versions:
+        now = time.time()
+        if board_id:
+            BOARD_VERSIONS[board_id] = now
+        BOARD_VERSIONS["overboard"] = now
+        if thread_id:
+            THREAD_VERSIONS[str(thread_id)] = now
+
+    backend = _get_cache_backend_safe()
+    if not backend:
+        return
+
+    store = getattr(backend, "_store", None)
+    lock = getattr(backend, "_lock", None)
+    if isinstance(store, dict):
+        prefixes = []
+        if post_num:
+            prefixes.append(f"api_get_post:{post_num}")
+        if board_id and thread_id:
+            prefixes.append(f"thread_html:{board_id}:{thread_id}:")
+            prefixes.append(f"gallery_html:{board_id}:{thread_id}")
+        if board_id:
+            prefixes.append(f"bot_board_html:{board_id}:")
+        prefixes.append("bot_overboard_html:")
+
+        async def _purge_matching() -> None:
+            for key in list(store.keys()):
+                if any(
+                    key == prefix or key.startswith(prefix) or f":{prefix}" in key
+                    for prefix in prefixes
+                ):
+                    store.pop(key, None)
+
+        if lock:
+            async with lock:
+                await _purge_matching()
+        else:
+            await _purge_matching()
+        return
+
+    try:
+        if post_num:
+            await FastAPICache.clear(namespace="main", key=f"api_get_post:{post_num}")
+        if board_id and thread_id:
+            await FastAPICache.clear(
+                namespace="main", key=f"gallery_html:{board_id}:{thread_id}"
+            )
+            for stream in ("ru", "en", "jp"):
+                await FastAPICache.clear(
+                    namespace="main", key=f"thread_html:{board_id}:{thread_id}:{stream}"
+                )
+    except Exception:
+        pass
+
+
+async def _seed_recent_collage_signatures(
+    min_post_num: int,
+    max_post_num: int,
+    seen_sigs: OrderedDict[int, tuple[str, str, str, str]],
+    max_tracked: int = 500,
+) -> None:
+    """Seeds initial collage signatures at listener startup so restarts do not re-broadcast old posts."""
+    if max_post_num <= 0:
+        return
+    db = await get_pool()
+    try:
+        query = (
+            "SELECT post_num, content FROM Posts "
+            "WHERE post_num > ? AND post_num <= ? AND IFNULL(is_shadow, 0) = 0 "
+            "AND content LIKE '%\"collage\"%' "
+            "ORDER BY post_num DESC LIMIT 200"
+        )
+        async with db.execute(query, (max(0, min_post_num), max_post_num)) as cursor:
+            rows = await cursor.fetchall()
+        for p_num, raw_content in reversed(rows):
+            if p_num is None:
+                continue
+            try:
+                content = json.loads(raw_content) if isinstance(raw_content, str) else raw_content
+            except (json.JSONDecodeError, TypeError):
+                continue
+            sig = _extract_collage_signature(content)
+            if sig:
+                seen_sigs[int(p_num)] = sig
+                seen_sigs.move_to_end(int(p_num))
+        while len(seen_sigs) > max_tracked:
+            seen_sigs.popitem(last=False)
+    except Exception as e:
+        logger.debug(f"Seed collage signatures skipped: {e}")
+
+
+async def _get_recent_collage_updated_posts(
+    min_post_num: int,
+    max_post_num: int,
+    seen_sigs: OrderedDict[int, tuple[str, str, str, str]],
+    max_tracked: int = 500,
+) -> list[dict]:
+    """Finds already-delivered recent posts whose nested content['collage'] was attached or upgraded."""
+    if max_post_num <= 0:
+        return []
+    db = await get_pool()
+    try:
+        query = (
+            "SELECT * FROM Posts "
+            "WHERE post_num > ? AND post_num <= ? AND IFNULL(is_shadow, 0) = 0 "
+            "AND content LIKE '%\"collage\"%' "
+            "ORDER BY post_num ASC"
+        )
+        async with db.execute(query, (max(0, min_post_num), max_post_num)) as cursor:
+            columns = [description[0] for description in cursor.description]
+            rows = await cursor.fetchall()
+        if not rows:
+            return []
+
+        updated_posts: list[dict] = []
+        for row in rows:
+            post_dict = dict(zip(columns, row))
+            p_num = post_dict.get("post_num")
+            if p_num is None:
+                continue
+            try:
+                if isinstance(post_dict.get("content"), str):
+                    post_dict["content"] = json.loads(post_dict["content"])
+            except (json.JSONDecodeError, TypeError):
+                continue
+            sig = _extract_collage_signature(post_dict.get("content"))
+            if not sig:
+                continue
+            p_int = int(p_num)
+            if seen_sigs.get(p_int) == sig:
+                continue
+            seen_sigs[p_int] = sig
+            seen_sigs.move_to_end(p_int)
+            post_dict["id"] = p_int
+            updated_posts.append(post_dict)
+
+        while len(seen_sigs) > max_tracked:
+            seen_sigs.popitem(last=False)
+        return updated_posts
+    except Exception as e:
+        logger.debug(f"Recent collage watcher query error: {e}")
+        return []
+
+
 async def queue_listener(manager: "ConnectionManager"):
     last_post_num = 0
+    seen_collage_sigs: OrderedDict[int, tuple[str, str, str, str]] = OrderedDict()
     try:
         db = await get_pool()
         async with db.execute("SELECT COALESCE(MAX(post_num), 0) FROM Posts") as cursor:
@@ -5073,13 +5606,18 @@ async def queue_listener(manager: "ConnectionManager"):
             bq_max = row[0] if row else 0
             if bq_max > last_post_num:
                 last_post_num = bq_max
+        await _seed_recent_collage_signatures(
+            max(0, last_post_num - 500), last_post_num, seen_collage_sigs
+        )
     except Exception as e:
         logger.warning(f"Could not initialize last_post_num from DB: {e}")
 
     logger.info(f"INFO:     DB Queue listener started. Last post_num base: {last_post_num}")
+    poll_tick = 0
     try:
         while True:
             try:
+                poll_tick += 1
                 new_posts, new_post_num = await get_posts_from_broadcast_queue_by_post_num(last_post_num)
                 if new_posts:
                     affected_boards = set()
@@ -5088,6 +5626,13 @@ async def queue_listener(manager: "ConnectionManager"):
                     for p in new_posts:
                         if "post_num" in p and "id" not in p:
                             p["id"] = p["post_num"]
+                        p_int = int(p["id"]) if p.get("id") else 0
+                        sig = _extract_collage_signature(p.get("content"))
+                        if p_int and sig:
+                            seen_collage_sigs[p_int] = sig
+                            seen_collage_sigs.move_to_end(p_int)
+                            while len(seen_collage_sigs) > 500:
+                                seen_collage_sigs.popitem(last=False)
                         affected_boards.add(p["board_id"])
 
                         t_id = p.get("thread_id")
@@ -5111,15 +5656,31 @@ async def queue_listener(manager: "ConnectionManager"):
                     for p in new_posts:
                         if not isinstance(p.get("content"), dict):
                             p["content"] = {"text": "", "type": "text"}
-                        if not isinstance(p["content"].get("files"), list):
-                            p["content"]["files"] = []
+                        elif "files" in p["content"] and not isinstance(p["content"].get("files"), list):
+                            p["content"].pop("files", None)
+                    new_posts = _convert_and_enrich_posts(new_posts)
                     await enrich_extra_data(new_posts, is_ru=True)
 
                     for post in new_posts:
-                        await manager.broadcast_post(post, post["board_id"])
+                        await manager.broadcast_post(post, post["board_id"], pre_enriched=True)
                         await asyncio.sleep(0.05)
                 if new_post_num > last_post_num:
                     last_post_num = new_post_num
+
+                if poll_tick % 3 == 0 and last_post_num > 0:
+                    collage_updates = await _get_recent_collage_updated_posts(
+                        max(0, last_post_num - 500),
+                        last_post_num,
+                        seen_collage_sigs,
+                    )
+                    for upd_post in collage_updates:
+                        u_bid = upd_post.get("board_id")
+                        u_tid = upd_post.get("thread_id") or upd_post.get("id")
+                        u_pnum = upd_post.get("id")
+                        await _invalidate_post_caches(u_bid, u_tid, u_pnum)
+                        await manager.broadcast_post_update(upd_post)
+                        await asyncio.sleep(0.02)
+
                 await asyncio.sleep(1)
             except asyncio.CancelledError:
                 raise
@@ -5701,9 +6262,10 @@ async def overboard_page(
     boards_key = ",".join(sorted(selected_boards)) if selected_boards else "all"
     stream = getattr(request.state, "stream", "ru")
 
-    cache_key = f"bot_overboard_html:{sort_mode}:{view_mode}:{overboard_mode}:{boards_key}:{stream}"
+    over_ver = BOARD_VERSIONS.get("overboard", 0)
+    cache_key = f"bot_overboard_html:{sort_mode}:{view_mode}:{overboard_mode}:{boards_key}:{stream}:{over_ver}"
     if is_bot and not user:
-        backend = FastAPICache.get_backend()
+        backend = _get_cache_backend_safe()
         if backend:
             cached = await backend.get(cache_key)
             if cached:
@@ -5776,7 +6338,7 @@ async def overboard_page(
     )
 
     if is_bot and not user:
-        backend = FastAPICache.get_backend()
+        backend = _get_cache_backend_safe()
         if backend:
             await backend.set(cache_key, html_content, expire=300)  # Кэш на 5 минут
 
@@ -6002,7 +6564,7 @@ async def search_tags_page(
     # 1. Формируем уникальный ключ для кэша (зависит от тегов и страницы)
     # Кэшируем только для гостей (чтобы у админов работали кнопки)
     cache_key = f"search_tags:{tags}:{page}"
-    backend = FastAPICache.get_backend()
+    backend = _get_cache_backend_safe()
 
     if not user and backend:
         cached_html = await backend.get(cache_key)
@@ -6092,7 +6654,7 @@ async def tags_index_page(
 ):
     # Кэшируем страницу целиком на 5 минут для всех
     cache_key = "tags_index_page_html"
-    backend = FastAPICache.get_backend()
+    backend = _get_cache_backend_safe()
 
     if not user and backend:
         cached = await backend.get(cache_key)
@@ -6137,7 +6699,7 @@ async def tag_seo_page(
 
     # Кэшируем страницу конкретного тега
     cache_key = f"seo_tag:{clean_tag}:{page}"
-    backend = FastAPICache.get_backend()
+    backend = _get_cache_backend_safe()
 
     if not user and backend:
         cached = await backend.get(cache_key)
@@ -7024,14 +7586,15 @@ async def api_captcha_generate(request: Request):
 
 
 @app.get("/api/updates/{board_id}")
-async def api_get_updates(board_id: str, since: float):
+async def api_get_updates(board_id: str, since: float, request: Request):
     board_id = board_id.lower()
     if board_id != "overboard" and board_id not in BOARD_CONFIG:
         raise HTTPException(status_code=404, detail="Board not found")
     safe_since = max(since, time.time() - 86400)
     raw_posts = await get_updates_since(board_id, safe_since)
     posts = await asyncio.to_thread(_convert_and_enrich_posts, raw_posts)
-    await apply_incognito_masking(posts)
+    is_ru = await is_request_from_ru(request)
+    await enrich_extra_data(posts, is_ru=is_ru)
     _strip_public_author_ids(posts)
     return Response(
         content=orjson.dumps(posts),
@@ -7430,8 +7993,8 @@ async def api_makaba_posting(
     limit_seconds = 60 if is_new_thread else 15
     action_key = "thread" if is_new_thread else "post"
     cooldown_key = f"cooldown_{board}_{author_id}_{action_key}"
-    backend = FastAPICache.get_backend()
-    last_post_time = await backend.get(cooldown_key)
+    backend = _get_cache_backend_safe()
+    last_post_time = await backend.get(cooldown_key) if backend else None
     if last_post_time and (time.time() - float(last_post_time)) < limit_seconds:
         wait_time = int(limit_seconds - (time.time() - float(last_post_time))) + 1
         return JSONResponse(
@@ -7506,11 +8069,12 @@ async def api_makaba_posting(
         f"{comment}{board}{thread}{file_sig}".encode()
     ).hexdigest()
     idemp_key = f"idemp_mob_{author_id}_{content_hash}"
-    if await backend.get(idemp_key):
+    if backend and await backend.get(idemp_key):
         return JSONResponse(
             {"Error": t("post_dup"), "Status": "Error"}, status_code=429
         )
-    await backend.set(idemp_key, "1", expire=15)
+    if backend:
+        await backend.set(idemp_key, "1", expire=15)
     if comment:
         comment = clean_zalgo(comment)
     stop_words = SPAM_WORDS_CACHE.get("all", set()) | SPAM_WORDS_CACHE.get(board, set())
@@ -7518,7 +8082,8 @@ async def api_makaba_posting(
         log_system_event(
             f"🛡️ SPAM BLOCKED (Makaba): User {author_id} tried to post stop-word."
         )
-        await backend.set(cooldown_key, str(time.time()), expire=limit_seconds)
+        if backend:
+            await backend.set(cooldown_key, str(time.time()), expire=limit_seconds)
         return JSONResponse({"Error": "Spam detected", "Status": "Error"})
 
     files_data = []
@@ -7616,7 +8181,8 @@ async def api_makaba_posting(
     if not new_post_num:
         return JSONResponse({"Error": "DB Error", "Status": "Error"})
 
-    await backend.set(cooldown_key, str(time.time()), expire=limit_seconds)
+    if backend:
+        await backend.set(cooldown_key, str(time.time()), expire=limit_seconds)
 
     spawn_task(
         process_cross_links(
@@ -7816,9 +8382,10 @@ async def read_board_threads(
     sort_mode = "new" if sort == "new" else "bump"
     stream = getattr(request.state, "stream", "ru")
 
-    cache_key = f"bot_board_html:{board_id}:{sort_mode}:{stream}"
+    bver = BOARD_VERSIONS.get(board_id, 0)
+    cache_key = f"bot_board_html:{board_id}:{sort_mode}:{stream}:{bver}"
     if is_bot and not user:
-        backend = FastAPICache.get_backend()
+        backend = _get_cache_backend_safe()
         if backend:
             cached = await backend.get(cache_key)
             if cached:
@@ -7868,7 +8435,7 @@ async def read_board_threads(
     )
 
     if is_bot and not user:
-        backend = FastAPICache.get_backend()
+        backend = _get_cache_backend_safe()
         if backend:
             await backend.set(cache_key, html_content, expire=300)  # Кэш на 5 минут
 
@@ -7898,7 +8465,8 @@ async def read_board_chat(
     chat_view_posts = _convert_and_enrich_posts(chat_posts)
     if feed_order == "tg":
         chat_view_posts = list(reversed(chat_view_posts))
-    await apply_incognito_masking(chat_view_posts, viewer_id=observer_id)
+    is_ru = await is_request_from_ru(request)
+    await enrich_extra_data(chat_view_posts, is_ru=is_ru, viewer_id=observer_id)
 
     response = templates.TemplateResponse(
         request=request,
@@ -8022,9 +8590,10 @@ async def read_thread(
 
     stream = getattr(request.state, "stream", "ru")
     lang = getattr(request.state, "lang", "ru")
+    tver = THREAD_VERSIONS.get(str(post_num), THREAD_VERSIONS.get(post_num, 0))
     # Кэширование HTML только для анонимов и ботов (SSR)
     # Для скелета кэш не нужен (он и так легкий)
-    cache_key = f"thread_html:{board_id}:{post_num}:{stream}:{lang}:{'ru' if is_ru else 'intl'}"
+    cache_key = f"thread_html:{board_id}:{post_num}:{stream}:{lang}:{'ru' if is_ru else 'intl'}:{tver}"
 
     if not user and not is_skeleton:
         backend = _get_cache_backend_safe()
@@ -8288,7 +8857,7 @@ async def thread_gallery_page(
     # Кеш HTML для анонимов на 10 сек (галерея тяжелая — много файлов)
     if not user:
         _gcache_key = f"gallery_html:{board_id}:{post_num}"
-        _gbackend = FastAPICache.get_backend()
+        _gbackend = _get_cache_backend_safe()
         if _gbackend:
             _gcached = await _gbackend.get(_gcache_key)
             if _gcached:
@@ -8309,7 +8878,7 @@ async def thread_gallery_page(
         }
     )
     if not user:
-        _gbackend = FastAPICache.get_backend()
+        _gbackend = _get_cache_backend_safe()
         if _gbackend:
             await _gbackend.set(_gcache_key, html_content, expire=10)
     return HTMLResponse(content=html_content)
@@ -8987,26 +9556,16 @@ async def api_admin_toggle_blur(
     results = await toggle_post_censorship([data.post_num])
     new_state = results.get(data.post_num, False)
 
-    # Сброс кэша для этого поста, чтобы пользователи сразу увидели изменения
-    from fastapi_cache import FastAPICache
-
-    await FastAPICache.clear(namespace="main", key=f"api_get_post:{data.post_num}")
-
-    # Если это ОП-пост, сбрасываем кэш треда
+    # Сброс кэша для этого поста и треда/досок, чтобы пользователи сразу увидели изменения
     post_data = await get_post_by_num(data.post_num)
     if post_data:
         board_id = post_data.get("board_id")
-        thread_id = post_data.get("thread_id")
-        if board_id and thread_id:
-            for stream in ["ru", "en", "jp"]:
-                # Сброс кэша HTML страницы треда
-                await FastAPICache.clear(
-                    namespace="main", key=f"thread_html:{board_id}:{thread_id}:{stream}"
-                )
-                # Сброс кэша JSON API треда (версия в ключе меняется временем, но для надежности можно и так)
-                # Однако версии досок обновляются в queue_listener, который сработает ниже через broadcast
+        thread_id = post_data.get("thread_id") or post_data.get("id") or data.post_num
+        await _invalidate_post_caches(board_id, thread_id, data.post_num)
+    else:
+        await _invalidate_post_caches(None, None, data.post_num, bump_versions=False)
 
-    # Отправляем обновление через вебсокеты (это также обновит версии досок/тредов в queue_listener)
+    # Отправляем обновление через вебсокеты
     updated_post = await get_post_for_broadcast(data.post_num)
     if updated_post:
         await request.app.state.broadcast_queue.put(updated_post)
@@ -9169,17 +9728,9 @@ async def api_admin_stealth_edit(
     content["type"] = "files" if current_files else "text"
     await update_post_content(post_num, content)
 
-    from fastapi_cache import FastAPICache
-
-    await FastAPICache.clear(namespace="main", key=f"api_get_post:{post_num}")
-
     thread_id = post.get("thread_id") or post.get("id")
     board_id = post.get("board_id")
-    if thread_id and board_id:
-        for stream in ["ru", "en", "jp"]:
-            await FastAPICache.clear(
-                namespace="main", key=f"thread_html:{board_id}:{thread_id}:{stream}"
-            )
+    await _invalidate_post_caches(board_id, thread_id, post_num)
 
     broadcast_data = await get_post_for_broadcast(post_num)
     if broadcast_data:
@@ -9352,12 +9903,13 @@ async def api_create_post(
             if verify_pow(pow_challenge, pow_nonce, DEFAULT_POW_DIFFICULTY):
                 is_pow_valid = True
                 nonce_key = f"used_pow_{pow_challenge}_{pow_nonce}"
-                backend = FastAPICache.get_backend()
-                if await backend.get(nonce_key):
-                    raise HTTPException(
-                        400, t("pow_replay", "Повторное использование решения")
-                    )
-                await backend.set(nonce_key, "1", expire=600)
+                backend = _get_cache_backend_safe()
+                if backend:
+                    if await backend.get(nonce_key):
+                        raise HTTPException(
+                            400, t("pow_replay", "Повторное использование решения")
+                        )
+                    await backend.set(nonce_key, "1", expire=600)
 
         if not is_pow_valid:
             logger.warning(f"🛡️ POW BLOCK: User {author_id}")
@@ -9471,10 +10023,11 @@ async def api_create_post(
     context_sig = f"{board_id}_{reply_to or 'OP'}"
     content_hash = hashlib.sha256(f"{text}{file_sig}{context_sig}".encode()).hexdigest()
     idemp_key = f"idemp_{author_id}_{content_hash}"
-    backend = FastAPICache.get_backend()
-    if await backend.get(idemp_key):
-        raise HTTPException(status_code=409, detail=t("post_dup"))
-    await backend.set(idemp_key, "1", expire=10)
+    backend = _get_cache_backend_safe()
+    if backend:
+        if await backend.get(idemp_key):
+            raise HTTPException(status_code=409, detail=t("post_dup"))
+        await backend.set(idemp_key, "1", expire=10)
     if is_guest and post_mode == "chat_post":
         raise HTTPException(status_code=403, detail=t("err_guest_chat"))
     if SITE_ACCESS_MODE == "PUBLIC_READ" and is_guest:
@@ -9488,8 +10041,8 @@ async def api_create_post(
 
     action_key = "thread" if post_mode == "new_thread" else "post"
     key = f"cooldown_{board_id}_{author_id}_{action_key}"
-    backend = FastAPICache.get_backend()
-    last_post_time = await backend.get(key)
+    backend = _get_cache_backend_safe()
+    last_post_time = await backend.get(key) if backend else None
 
     if last_post_time:
         try:
@@ -9517,7 +10070,8 @@ async def api_create_post(
                 log_system_event(
                     f"🛡️ SPAM BLOCKED: User {author_id} tried to post '{word}'"
                 )
-                await backend.set(key, str(time.time()), expire=limit_seconds)
+                if backend:
+                    await backend.set(key, str(time.time()), expire=limit_seconds)
                 return {
                     "id": int(time.time()),
                     "board_id": board_id,
@@ -9929,7 +10483,8 @@ async def api_create_post(
                     err_msg = f"{base_msg} [{req_str}]"
 
                 raise HTTPException(status_code=400, detail=err_msg)
-    await backend.set(key, str(time.time()), expire=limit_seconds)
+    if backend:
+        await backend.set(key, str(time.time()), expire=limit_seconds)
     current_ts = time.time()
     new_post_num = 0
 
@@ -10332,7 +10887,7 @@ async def api_remove_spam_word(
 
 def get_fastapi_cache_snapshot() -> dict:
     try:
-        backend = FastAPICache.get_backend()
+        backend = _get_cache_backend_safe()
         store = getattr(backend, "_store", None)
         if not isinstance(store, dict):
             return {}
@@ -10382,7 +10937,7 @@ def _maybe_run_site_gc() -> bool:
 
 
 async def cleanup_fastapi_cache_once() -> dict:
-    backend = FastAPICache.get_backend()
+    backend = _get_cache_backend_safe()
     store = getattr(backend, "_store", None)
     lock = getattr(backend, "_lock", None)
     if not isinstance(store, dict):
@@ -11761,23 +12316,9 @@ async def api_admin_delete_post(
                     logger.error(f"Counter decrement error: {e}", exc_info=True)
 
         # 3. Инвалидация кэша (чтобы пост исчез сразу после F5)
-        now = time.time()
         bid = post["board_id"]
         tid = str(post.get("thread_id") or post["id"])
-
-        BOARD_VERSIONS[bid] = now
-        BOARD_VERSIONS["overboard"] = now
-        THREAD_VERSIONS[tid] = now
-
-        from fastapi_cache import FastAPICache
-
-        # Чистим кэш конкретной ручки API для этого поста
-        await FastAPICache.clear(namespace="main", key=f"api_get_post:{data.post_num}")
-        # Чистим HTML страницы треда во всех переводах
-        for s in ["ru", "en", "jp"]:
-            await FastAPICache.clear(
-                namespace="main", key=f"thread_html:{bid}:{tid}:{s}"
-            )
+        await _invalidate_post_caches(bid, tid, data.post_num)
 
         log_system_event(f"🗑️ DEL: Post #{data.post_num} deleted by {user.get('id')}")
         # Уведомляем открытые вкладки через WS
@@ -12432,6 +12973,7 @@ async def _proxy_protected_telegram_file(
     token: str,
     filename: str | None = None,
     request: Request | None = None,
+    mime_hint: str | None = None,
 ):
     try:
         now_ts = time.time()
@@ -12516,6 +13058,8 @@ async def _proxy_protected_telegram_file(
         raise HTTPException(status_code=404, detail="File unavailable.")
 
     closed = False
+    first_chunk = b""
+    stream_it = None
 
     async def close_upstream():
         nonlocal closed
@@ -12525,17 +13069,71 @@ async def _proxy_protected_telegram_file(
         resp.release()
 
     try:
+        header_ct = resp.headers.get("Content-Type")
+        effective_filename = filename
+        effective_mime_hint = mime_hint
+        resolved_media = _infer_media_type(
+            file_id=file_id,
+            file_path=file_path,
+            filename=effective_filename,
+            header_type=header_ct,
+            default_type="",
+            mime_hint=effective_mime_hint,
+        )
+        if not resolved_media and file_id.startswith("BQAC") and (
+            not effective_filename or "." not in os.path.basename(effective_filename)
+        ):
+            _, db_fname, db_mime, _ = await _lookup_telegram_file_db_meta(file_id)
+            if db_fname and not effective_filename:
+                effective_filename = db_fname
+            if db_mime and not effective_mime_hint:
+                effective_mime_hint = db_mime
+            resolved_media = _infer_media_type(
+                file_id=file_id,
+                file_path=file_path,
+                filename=effective_filename,
+                header_type=header_ct,
+                default_type="",
+                mime_hint=effective_mime_hint,
+            )
+
+        content_range_low = str(resp.headers.get("Content-Range") or "").lower()
+        can_sniff_head = (
+            not resolved_media
+            and (request is None or request.method != "HEAD")
+            and (resp.status == 200 or content_range_low.startswith("bytes 0-"))
+        )
+        if can_sniff_head:
+            try:
+                raw_iter = resp.content.iter_chunked(64 * 1024)
+                stream_it = raw_iter.__aiter__()
+                while True:
+                    try:
+                        chunk = await stream_it.__anext__()
+                    except StopAsyncIteration:
+                        break
+                    if chunk:
+                        first_chunk = chunk
+                        break
+            except Exception as sniff_err:
+                logger.debug("Magic sniff skipped for %s: %s", file_id[:16], sniff_err)
+                stream_it = None
+                first_chunk = b""
+
+        fallback_default = "application/octet-stream" if file_id.startswith("BQAC") else "image/jpeg"
         media_type = _infer_media_type(
             file_id=file_id,
             file_path=file_path,
-            filename=filename,
-            header_type=resp.headers.get("Content-Type"),
-            default_type="image/jpeg",
+            filename=effective_filename,
+            header_type=header_ct,
+            default_type=fallback_default,
+            magic_bytes=first_chunk,
+            mime_hint=effective_mime_hint,
         )
         headers = _build_proxy_media_headers_and_disposition(
             resp=resp,
             fallback_path=file_path,
-            filename=filename,
+            filename=effective_filename,
             media_type=media_type,
             cache_control="public, max-age=2592000, immutable",
         )
@@ -12553,9 +13151,20 @@ async def _proxy_protected_telegram_file(
 
     async def body_iter():
         try:
-            async for chunk in resp.content.iter_chunked(64 * 1024):
-                if chunk:
-                    yield chunk
+            if first_chunk:
+                yield first_chunk
+            if stream_it is not None:
+                while True:
+                    try:
+                        chunk = await stream_it.__anext__()
+                    except StopAsyncIteration:
+                        break
+                    if chunk:
+                        yield chunk
+            else:
+                async for chunk in resp.content.iter_chunked(64 * 1024):
+                    if chunk:
+                        yield chunk
         except asyncio.CancelledError:
             logger.debug(f"ℹ️ [STREAM_PROXY] Client aborted stream ({file_id})")
             raise
@@ -13007,166 +13616,178 @@ async def _serve_telegram_file(
     # Video thumbnail resolution & dynamic ffmpeg extraction for /thumb/ & /preview/ routes
     req_path_lower = request.url.path.lower()
     is_thumb_endpoint = any(seg in req_path_lower for seg in ["/thumb/", "/preview/"])
-    is_video_id = file_id.startswith(("BAAC", "CQAC", "BQAC", "CgAC")) or (
-        filename and any(filename.lower().endswith(ext) for ext in [".mp4", ".webm", ".mov", ".gif"])
-    ) or any(x in req_path_lower for x in ["mp4", "webm", "mov", "gif"])
+    fname_clean_low = (filename or "").split("?", 1)[0].lower()
+    req_clean_low = req_path_lower.split("?", 1)[0]
+    has_static_img_ext = fname_clean_low.endswith(_STATIC_IMAGE_EXTS) or any(
+        req_clean_low.endswith(ext) for ext in _STATIC_IMAGE_EXTS
+    )
+    has_explicit_vid_ext = fname_clean_low.endswith(_VIDEO_MEDIA_EXTS) or req_clean_low.endswith(
+        _VIDEO_MEDIA_EXTS
+    )
+    is_bqac = file_id.startswith("BQAC")
+    is_video_prefix = file_id.startswith(("BAAC", "CQAC", "CgAC"))
+    is_video_id = is_video_prefix or is_bqac or has_explicit_vid_ext
+    is_static_image_doc = bool(is_bqac and has_static_img_ext and not has_explicit_vid_ext)
+    db_mime_hint: str | None = None
+    prefetched_cached_path: tuple[str, str] | None = None
+    prefetched_tg_checked = False
 
     if is_thumb_endpoint and is_video_id:
-        # 1. Check DB for registered thumbnail_id
-        thumb_fid = None
-        try:
-            async with get_db_connection() as conn:
-                async with conn.execute(
-                    "SELECT thumbnail_id FROM FileRegistry WHERE file_id = ? LIMIT 1",
-                    (file_id,),
-                ) as cursor:
-                    row = await cursor.fetchone()
-                    if row and row[0]:
-                        thumb_fid = row[0]
-                if not thumb_fid:
-                    async with conn.execute(
-                        "SELECT thumbnail_file_id FROM PostFiles WHERE original_file_id = ? LIMIT 1",
-                        (file_id,),
-                    ) as cursor:
-                        row = await cursor.fetchone()
-                        if row and row[0]:
-                            thumb_fid = row[0]
-        except Exception as e:
-            logger.warning(f"Error querying thumbnail for video {file_id}: {e}")
+        # 1. Check DB for registered thumbnail_id and BQAC image/collage metadata
+        thumb_fid, db_filename, db_mime, db_is_static = await _lookup_telegram_file_db_meta(file_id)
+        if db_filename and not filename:
+            filename = db_filename
+        if db_mime:
+            db_mime_hint = db_mime
+        if is_bqac and db_is_static and not has_explicit_vid_ext:
+            is_static_image_doc = True
 
         if thumb_fid and thumb_fid != file_id and thumb_fid not in visited_fids and not _is_random_dead_file(thumb_fid):
             logger.info(f"Resolved video {file_id[:10]} -> thumbnail {thumb_fid[:10]}")
             return await _serve_telegram_file(thumb_fid, request, filename, skip, visited_fids=visited_fids)
 
-        # 2. Check disk cache for dynamic thumbnail
-        safe_thumb_id = re.sub(r'[^a-zA-Z0-9_-]', '', file_id)
-        thumb_disk_path = os.path.join("data", "thumbnails", f"{safe_thumb_id}.jpg") if safe_thumb_id else ""
-        if thumb_disk_path and os.path.exists(thumb_disk_path) and os.path.getsize(thumb_disk_path) > 100:
-            return FileResponse(
-                thumb_disk_path,
-                media_type="image/jpeg",
-                headers={
-                    "Cache-Control": "public, max-age=86400",
-                    "Access-Control-Allow-Origin": "*",
-                },
-            )
-
-        # 3. Dynamic 1-frame ffmpeg extraction from video stream
-        if request.method != "HEAD" and not _is_video_thumb_extract_cached_fail(file_id):
-            info = await get_cached_file_path(file_id, allow_protected_tokens=True)
-            if info:
-                v_path, v_token = info
-                v_url = f"https://api.telegram.org/file/bot{v_token}/{v_path}"
-                session = _get_shared_aiohttp_session()
-                extract_timeout = aiohttp.ClientTimeout(
-                    connect=5.0,
-                    sock_connect=5.0,
-                    sock_read=8.0,
-                    total=12.0,
+        if not is_static_image_doc:
+            # 2. Check disk cache for dynamic thumbnail
+            safe_thumb_id = re.sub(r'[^a-zA-Z0-9_-]', '', file_id)
+            thumb_disk_path = os.path.join("data", "thumbnails", f"{safe_thumb_id}.jpg") if safe_thumb_id else ""
+            if thumb_disk_path and os.path.exists(thumb_disk_path) and os.path.getsize(thumb_disk_path) > 100:
+                return FileResponse(
+                    thumb_disk_path,
+                    media_type="image/jpeg",
+                    headers={
+                        "Cache-Control": "public, max-age=86400",
+                        "Access-Control-Allow-Origin": "*",
+                    },
                 )
-                try:
-                    v_bytes = b""
-                    range_status = None
-                    try:
-                        async with session.get(
-                            v_url,
-                            headers={"Range": "bytes=0-2097151"},
-                            timeout=extract_timeout,
-                        ) as v_resp:
-                            range_status = v_resp.status
-                            if v_resp.status in (200, 206):
-                                v_bytes = await _read_capped_response_bytes(
-                                    v_resp, _VIDEO_THUMB_MAX_DOWNLOAD_BYTES
-                                )
-                    except (asyncio.TimeoutError, TimeoutError, aiohttp.ClientError, OSError):
-                        if not PROXY_URL:
-                            raise
-                        async with session.get(
-                            v_url,
-                            headers={"Range": "bytes=0-2097151"},
-                            proxy=PROXY_URL,
-                            timeout=extract_timeout,
-                        ) as v_resp:
-                            range_status = v_resp.status
-                            if v_resp.status in (200, 206):
-                                v_bytes = await _read_capped_response_bytes(
-                                    v_resp, _VIDEO_THUMB_MAX_DOWNLOAD_BYTES
-                                )
 
-                    if not v_bytes and (
-                        range_status in (400, 416)
-                        or (range_status == 206)
-                    ):
-                        async with session.get(v_url, timeout=extract_timeout) as v_resp:
-                            if v_resp.status == 200:
-                                v_bytes = await _read_capped_response_bytes(
-                                    v_resp, _VIDEO_THUMB_MAX_DOWNLOAD_BYTES
-                                )
-
-                    if not v_bytes or len(v_bytes) < _VIDEO_THUMB_MIN_BYTES:
-                        is_perm = range_status in (200, 206)
-                        _record_video_thumb_extract_fail(file_id, permanent=is_perm)
-                        logger.debug(
-                            "Dynamic video frame extraction skipped for %s (status=%s, bytes=%d)",
-                            file_id[:20],
-                            range_status,
-                            len(v_bytes),
-                        )
+            # 3. Dynamic 1-frame ffmpeg extraction from video stream
+            if request.method != "HEAD" and not _is_video_thumb_extract_cached_fail(file_id):
+                info = await get_cached_file_path(file_id, allow_protected_tokens=True)
+                if info:
+                    v_path, v_token = info
+                    v_path_low = str(v_path or "").split("?", 1)[0].lower()
+                    if is_bqac and v_path_low.endswith(_STATIC_IMAGE_EXTS):
+                        is_static_image_doc = True
+                        prefetched_cached_path = info
+                        prefetched_tg_checked = True
                     else:
-                        from site_tgach.tagging_worker import extract_video_frame_cpu
-                        async with _VIDEO_THUMB_SEMAPHORE:
-                            jpeg_bytes = await asyncio.to_thread(extract_video_frame_cpu, v_bytes)
-                        if jpeg_bytes:
-                            _VIDEO_THUMB_FAIL_CACHE.pop(file_id, None)
-                            if thumb_disk_path:
-                                try:
-                                    def _save_thumb_file(p_out, b_data):
-                                        dirname = os.path.dirname(p_out)
-                                        if dirname:
-                                            os.makedirs(dirname, exist_ok=True)
-                                        with open(p_out, "wb") as f_out:
-                                            f_out.write(b_data)
-                                    await asyncio.to_thread(_save_thumb_file, thumb_disk_path, jpeg_bytes)
-                                except Exception as e:
-                                    logger.warning(f"Failed to cache extracted thumbnail: {e}")
-                            return Response(
-                                content=jpeg_bytes,
-                                media_type="image/jpeg",
-                                headers={
-                                    "Cache-Control": "public, max-age=2592000, immutable",
-                                    "Access-Control-Allow-Origin": "*",
-                                },
-                            )
-                        _record_video_thumb_extract_fail(file_id, permanent=True)
-                        logger.debug(
-                            "Dynamic video frame extraction returned no frame for %s (bytes=%d); negative-cached",
-                            file_id[:20],
-                            len(v_bytes),
+                        v_url = f"https://api.telegram.org/file/bot{v_token}/{v_path}"
+                        session = _get_shared_aiohttp_session()
+                        extract_timeout = aiohttp.ClientTimeout(
+                            connect=5.0,
+                            sock_connect=5.0,
+                            sock_read=8.0,
+                            total=12.0,
                         )
-                except (
-                    asyncio.TimeoutError,
-                    TimeoutError,
-                    aiohttp.ClientError,
-                    ConnectionResetError,
-                    BrokenPipeError,
-                    ConnectionAbortedError,
-                    OSError,
-                ) as e:
-                    _record_video_thumb_extract_fail(file_id, permanent=False)
-                    logger.debug(
-                        "Dynamic video frame extraction failed for %s (%s): %s",
-                        file_id[:20],
-                        type(e).__name__,
-                        e,
-                    )
-                except Exception as e:
-                    _record_video_thumb_extract_fail(file_id, permanent=False)
-                    logger.warning(
-                        "Dynamic video frame extraction unexpected error for %s (%s): %s",
-                        file_id[:20],
-                        type(e).__name__,
-                        e,
-                    )
+                        try:
+                            v_bytes = b""
+                            range_status = None
+                            try:
+                                async with session.get(
+                                    v_url,
+                                    headers={"Range": "bytes=0-2097151"},
+                                    timeout=extract_timeout,
+                                ) as v_resp:
+                                    range_status = v_resp.status
+                                    if v_resp.status in (200, 206):
+                                        v_bytes = await _read_capped_response_bytes(
+                                            v_resp, _VIDEO_THUMB_MAX_DOWNLOAD_BYTES
+                                        )
+                            except (asyncio.TimeoutError, TimeoutError, aiohttp.ClientError, OSError):
+                                if not PROXY_URL:
+                                    raise
+                                async with session.get(
+                                    v_url,
+                                    headers={"Range": "bytes=0-2097151"},
+                                    proxy=PROXY_URL,
+                                    timeout=extract_timeout,
+                                ) as v_resp:
+                                    range_status = v_resp.status
+                                    if v_resp.status in (200, 206):
+                                        v_bytes = await _read_capped_response_bytes(
+                                            v_resp, _VIDEO_THUMB_MAX_DOWNLOAD_BYTES
+                                        )
+
+                            if not v_bytes and (
+                                range_status in (400, 416)
+                                or (range_status == 206)
+                            ):
+                                async with session.get(v_url, timeout=extract_timeout) as v_resp:
+                                    if v_resp.status == 200:
+                                        v_bytes = await _read_capped_response_bytes(
+                                            v_resp, _VIDEO_THUMB_MAX_DOWNLOAD_BYTES
+                                        )
+
+                            sniffed_v = _sniff_media_mime_from_bytes(v_bytes) if v_bytes else None
+                            if is_bqac and sniffed_v in ("image/png", "image/jpeg", "image/webp", "image/bmp"):
+                                is_static_image_doc = True
+                                prefetched_cached_path = info
+                                prefetched_tg_checked = True
+                                db_mime_hint = db_mime_hint or sniffed_v
+                            elif not v_bytes or len(v_bytes) < _VIDEO_THUMB_MIN_BYTES:
+                                is_perm = range_status in (200, 206)
+                                _record_video_thumb_extract_fail(file_id, permanent=is_perm)
+                                logger.debug(
+                                    "Dynamic video frame extraction skipped for %s (status=%s, bytes=%d)",
+                                    file_id[:20],
+                                    range_status,
+                                    len(v_bytes),
+                                )
+                            else:
+                                from site_tgach.tagging_worker import extract_video_frame_cpu
+                                async with _VIDEO_THUMB_SEMAPHORE:
+                                    jpeg_bytes = await asyncio.to_thread(extract_video_frame_cpu, v_bytes)
+                                if jpeg_bytes:
+                                    _VIDEO_THUMB_FAIL_CACHE.pop(file_id, None)
+                                    if thumb_disk_path:
+                                        try:
+                                            def _save_thumb_file(p_out, b_data):
+                                                dirname = os.path.dirname(p_out)
+                                                if dirname:
+                                                    os.makedirs(dirname, exist_ok=True)
+                                                with open(p_out, "wb") as f_out:
+                                                    f_out.write(b_data)
+                                            await asyncio.to_thread(_save_thumb_file, thumb_disk_path, jpeg_bytes)
+                                        except Exception as e:
+                                            logger.warning(f"Failed to cache extracted thumbnail: {e}")
+                                    return Response(
+                                        content=jpeg_bytes,
+                                        media_type="image/jpeg",
+                                        headers={
+                                            "Cache-Control": "public, max-age=2592000, immutable",
+                                            "Access-Control-Allow-Origin": "*",
+                                        },
+                                    )
+                                _record_video_thumb_extract_fail(file_id, permanent=True)
+                                logger.debug(
+                                    "Dynamic video frame extraction returned no frame for %s (bytes=%d); negative-cached",
+                                    file_id[:20],
+                                    len(v_bytes),
+                                )
+                        except (
+                            asyncio.TimeoutError,
+                            TimeoutError,
+                            aiohttp.ClientError,
+                            ConnectionResetError,
+                            BrokenPipeError,
+                            ConnectionAbortedError,
+                            OSError,
+                        ) as e:
+                            _record_video_thumb_extract_fail(file_id, permanent=False)
+                            logger.debug(
+                                "Dynamic video frame extraction failed for %s (%s): %s",
+                                file_id[:20],
+                                type(e).__name__,
+                                e,
+                            )
+                        except Exception as e:
+                            _record_video_thumb_extract_fail(file_id, permanent=False)
+                            logger.warning(
+                                "Dynamic video frame extraction unexpected error for %s (%s): %s",
+                                file_id[:20],
+                                type(e).__name__,
+                                e,
+                            )
 
     # --- SMART WAIT LOOP ---
     backend = _get_cache_backend_safe()
@@ -13182,8 +13803,8 @@ async def _serve_telegram_file(
             except Exception:
                 pass
     mirrors = {}
-    cached_path_info = None
-    tg_checked = False
+    cached_path_info = prefetched_cached_path
+    tg_checked = prefetched_tg_checked
 
     max_attempts = 1
 
@@ -13301,6 +13922,10 @@ async def _serve_telegram_file(
             path, token = info
             try:
                 # Always proxy through server to prevent bot token leakage in HTTP 307 headers
+                if db_mime_hint:
+                    return await _proxy_protected_telegram_file(
+                        file_id, path, token, filename, request, mime_hint=db_mime_hint
+                    )
                 return await _proxy_protected_telegram_file(file_id, path, token, filename, request)
             except HTTPException:
                 logger.debug(f"Telegram proxy failed for {file_id[:10]}, continuing fallback")
@@ -13311,6 +13936,10 @@ async def _serve_telegram_file(
         if info_shadow:
             path, token = info_shadow
             try:
+                if db_mime_hint:
+                    return await _proxy_protected_telegram_file(
+                        shadow_file_id, path, token, filename, request, mime_hint=db_mime_hint
+                    )
                 return await _proxy_protected_telegram_file(shadow_file_id, path, token, filename, request)
             except HTTPException:
                 logger.debug(f"Shadow telegram proxy failed for {shadow_file_id[:10]}, continuing fallback")
@@ -13378,7 +14007,7 @@ async def _serve_telegram_file(
             logger.info(f"Fallback thumbnail {file_id[:10]} -> original {orig_fid[:10]}")
             return await _serve_telegram_file(orig_fid, request, filename, skip, visited_fids=visited_fids)
 
-    elif is_thumb_endpoint and file_id.startswith(("BAAC", "CQAC", "BQAC", "CgAC")):
+    elif is_thumb_endpoint and file_id.startswith(("BAAC", "CQAC", "BQAC", "CgAC")) and not is_static_image_doc:
         thumb_fid = None
         try:
             db = await get_pool()

@@ -274,17 +274,18 @@
                                         {% set file_orig_src = file.original_url or (file.original_file_id and '/files/' ~ file.original_file_id) %}
                                         {% set file_thumb_src = file.thumbnail_url or (file.thumbnail_file_id and '/files/' ~ file.thumbnail_file_id) or (file.original_file_id and '/thumb/' ~ file.original_file_id) or file.original_url or (file.original_file_id and '/files/' ~ file.original_file_id) %}
                                                 {% if file.type == 'image' or file.type == 'photo' %}
-                                                    <a href="{{ file_orig_src }}" class="file-thumb" data-filename="{{ file.filename }}" data-file-id="{{ file.original_file_id }}">
+                                                    <a href="{{ file_orig_src }}" class="file-thumb" data-filename="{{ file.filename }}" data-file-id="{{ file.original_file_id }}"{% if file.is_collage %} data-is-collage="true"{% endif %}>
                                                         <img loading="lazy" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" 
                                                             data-src="{{ file_thumb_src }}" 
                                                             data-file-id="{{ file.original_file_id }}"
-                                                            class="post-image lazy-load" alt="img" referrerpolicy="no-referrer" onload="this.classList.add('loaded')" onerror="handleImageError(this)">
+                                                            class="post-image lazy-load{% if post.content.is_censored %} blurred-media{% endif %}" alt="img" referrerpolicy="no-referrer" onload="this.classList.add('loaded')" onerror="handleImageError(this)">
+                                                        {% if file.is_collage %}<span class="lazy-badge collage-badge" title="HD Collage">COLLAGE</span>{% endif %}
                                                     </a>
                                                 {% elif file.type == 'sticker' %}
                                                     <div class="sticker-wrapper" style="display:inline-block; vertical-align:bottom;">
                                                         <a href="{{ file_orig_src }}" class="gallery-trigger" data-type="{{ 'video' if (file.filename or '').endswith('.webm') else 'image' }}" data-filename="{{ file.filename }}" data-file-id="{{ file.original_file_id }}">
                                                             {% if (file.filename or '').endswith('.webm') %}
-                                                                <video class="post-sticker" 
+                                                                <video class="post-sticker{% if post.content.is_censored %} blurred-media{% endif %}" 
                                                                        src="{{ file_orig_src }}" 
                                                                        autoplay loop muted playsinline webkit-playsinline 
                                                                        referrerpolicy="no-referrer" 
@@ -294,7 +295,7 @@
                                                                 <img loading="lazy" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" 
                                                                     data-src="{{ file_thumb_src }}" 
                                                                     data-file-id="{{ file.original_file_id }}"
-                                                                    class="post-sticker lazy-load" referrerpolicy="no-referrer" 
+                                                                    class="post-sticker lazy-load{% if post.content.is_censored %} blurred-media{% endif %}" referrerpolicy="no-referrer" 
                                                                     style="max-height: 150px; width: auto; background: transparent; display: block;"
                                                                     onerror="handleImageError(this)">
                                                             {% endif %}
@@ -321,7 +322,7 @@
                                                         {% if file.blurhash %}
                                                             <canvas class="blurhash-canvas" data-hash="{{ file.blurhash }}" width="32" height="32"></canvas>
                                                         {% endif %}
-                                                        <video class="post-image lazy-load" 
+                                                        <video class="post-image lazy-load{% if post.content.is_censored %} blurred-media{% endif %}" 
                                                                preload="metadata" 
                                                                muted 
                                                                playsinline

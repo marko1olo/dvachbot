@@ -631,35 +631,40 @@ def _iter_message_ids_for_copy(mid_or_list):
 
 def _drop_post_copy_maps_unlocked(post_num: int, drop_reverse: bool = True) -> int:
     copies_map = post_to_messages.pop(post_num, None)
-    if not copies_map:
+    collage_map = collage_to_messages.pop(post_num, None)
+    if not copies_map and not collage_map:
         return 0
     removed = 0
-    for uid, mid_or_list in copies_map.items():
-        for mid in _iter_message_ids_for_copy(mid_or_list):
-            if drop_reverse:
-                if message_to_post.pop((uid, mid), None) is not None:
+    for src_map in (copies_map, collage_map):
+        if not src_map:
+            continue
+        for uid, mid_or_list in src_map.items():
+            for mid in _iter_message_ids_for_copy(mid_or_list):
+                if drop_reverse:
+                    if message_to_post.pop((uid, mid), None) is not None:
+                        removed += 1
+                else:
                     removed += 1
-            else:
-                removed += 1
     return removed
 
 def _drop_user_copy_maps_unlocked(uids: set[int]) -> int:
     """
-    Удаляет записи указанных пользователей из post_to_messages и message_to_post.
+    Удаляет записи указанных пользователей из post_to_messages, collage_to_messages и message_to_post.
     Вызывается под storage_lock.
     """
     if not uids:
         return 0
     removed = 0
-    for post_num, copies_map in list(post_to_messages.items()):
-        if not isinstance(copies_map, dict):
-            continue
-        for uid in uids:
-            mid_or_list = copies_map.pop(uid, None)
-            if mid_or_list is not None:
-                for mid in _iter_message_ids_for_copy(mid_or_list):
-                    if message_to_post.pop((uid, mid), None) is not None:
-                        removed += 1
+    for container in (post_to_messages, collage_to_messages):
+        for post_num, copies_map in list(container.items()):
+            if not isinstance(copies_map, dict):
+                continue
+            for uid in uids:
+                mid_or_list = copies_map.pop(uid, None)
+                if mid_or_list is not None:
+                    for mid in _iter_message_ids_for_copy(mid_or_list):
+                        if message_to_post.pop((uid, mid), None) is not None:
+                            removed += 1
     return removed
 
 async def remove_blocked_user_copies(uids: int | list[int] | set[int]) -> None:
@@ -689,23 +694,26 @@ async def remove_blocked_user_copies(uids: int | list[int] | set[int]) -> None:
                 chunk = uid_list[i : i + chunk_size]
                 placeholders = ",".join("?" for _ in chunk)
                 await db.execute(f"DELETE FROM PostCopies WHERE recipient_id IN ({placeholders})", chunk)
+                await db.execute(f"DELETE FROM CollageCopies WHERE recipient_id IN ({placeholders})", chunk)
     except Exception as e:
         runtime_logger.warning("Error deleting PostCopies for blocked users: %s", e)
 
 def _trim_post_copy_maps_unlocked(max_posts: int) -> tuple[int, int]:
     if max_posts < 0:
         return 0, 0
-    excess = len(post_to_messages) - max_posts
-    if excess <= 0:
-        return 0, 0
-    if max_posts == 0:
-        stale_posts = list(post_to_messages)
-    else:
-        stale_posts = [k for k, _ in zip(post_to_messages, range(excess))]
+    removed_posts = 0
     removed_reverse = 0
-    for post_num in stale_posts:
-        removed_reverse += _drop_post_copy_maps_unlocked(post_num, drop_reverse=False)
-    return len(stale_posts), removed_reverse
+    for container in (post_to_messages, collage_to_messages):
+        excess = len(container) - max_posts
+        if excess <= 0:
+            continue
+        stale_posts = list(container) if max_posts == 0 else [k for k, _ in zip(container, range(excess))]
+        removed_posts += len(stale_posts)
+        for post_num in stale_posts:
+            copies_map = container.pop(post_num, None)
+            if copies_map:
+                removed_reverse += sum(len(_iter_message_ids_for_copy(v)) for v in copies_map.values())
+    return removed_posts, removed_reverse
 
 def _trim_messages_storage_unlocked(max_posts: int) -> int:
     if max_posts < 0:
@@ -874,6 +882,7 @@ MAX_COPY_MAP_POSTS_IN_MEMORY = BOT_COPY_CACHE_POST_LIMIT
 MAX_MESSAGES_IN_MEMORY = BOT_MESSAGES_STORAGE_LIMIT
 messages_storage = BoundedDict(max_size=BOT_MESSAGES_STORAGE_LIMIT)
 post_to_messages = BoundedDict(max_size=BOT_COPY_CACHE_POST_LIMIT)
+collage_to_messages = BoundedDict(max_size=BOT_COPY_CACHE_POST_LIMIT)
 message_to_post = BoundedDict(max_size=BOT_MESSAGE_TO_POST_LIMIT)
 
 @dataclass
@@ -1305,6 +1314,7 @@ __all__ = [
     'prune_shared_state',
     'messages_storage',
     'post_to_messages',
+    'collage_to_messages',
     'message_to_post',
     'BroadcastConfig',
     'THREAD_BOARDS',
