@@ -644,7 +644,8 @@ class TestLootboxCorruptedActiveItemsHealing:
             case_type="gold"
         )
         assert isinstance(res_items, dict)
-        assert res_items.get("custom_title") == "[Король Помойки]"
+        # Legacy custom status titles are intentionally ignored on the anonymous board (lootbox_engine.py:657, 837; commit dc8457a8)
+        assert "custom_title" not in res_items
         assert res_items.get("equipped_face") == "face_monocle"
         assert final_cash >= 100
 

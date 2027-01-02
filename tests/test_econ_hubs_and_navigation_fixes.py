@@ -50,10 +50,15 @@ def find_button_by_text(kb: InlineKeyboardMarkup, needle: str):
     return None
 
 
-def assert_has_navigation_buttons(kb: InlineKeyboardMarkup, back_needle: str = "назад", main_menu_data: str = "menu_main"):
+def assert_has_navigation_buttons(
+    kb: InlineKeyboardMarkup,
+    back_needle: str = "назад",
+    main_menu_data: str = "menu_main",
+    require_back: bool = True,
+):
     """
-    Asserts that the keyboard contains both a Back button (containing back_needle or ◀️)
-    and a Main Menu button (⚡ Главное меню).
+    Asserts that the keyboard contains a Main Menu button (⚡ Главное меню)
+    and, unless marked as a root hub (require_back=False), a Back button.
     """
     assert isinstance(kb, InlineKeyboardMarkup), f"Expected InlineKeyboardMarkup, got {type(kb)}"
 
@@ -63,13 +68,14 @@ def assert_has_navigation_buttons(kb: InlineKeyboardMarkup, back_needle: str = "
         main_menu_btn = find_button_by_text(kb, "главное меню")
     assert main_menu_btn is not None, f"Keyboard missing [⚡ Главное меню] button! Buttons: {[[b.text for b in r] for r in kb.inline_keyboard]}"
 
-    # 2. Check Back button
-    back_btn = find_button_by_text(kb, back_needle)
-    if not back_btn:
-        back_btn = find_button_by_text(kb, "◀️")
-    if not back_btn:
-        back_btn = find_button_by_text(kb, "⬅️")
-    assert back_btn is not None, f"Keyboard missing Back button (needle: '{back_needle}')! Buttons: {[[b.text for b in r] for r in kb.inline_keyboard]}"
+    # 2. Check Back button (optional for root hubs / single-page root views)
+    if require_back:
+        back_btn = find_button_by_text(kb, back_needle)
+        if not back_btn:
+            back_btn = find_button_by_text(kb, "◀️")
+        if not back_btn:
+            back_btn = find_button_by_text(kb, "⬅️")
+        assert back_btn is not None, f"Keyboard missing Back button (needle: '{back_needle}')! Buttons: {[[b.text for b in r] for r in kb.inline_keyboard]}"
 
 
 # =============================================================================
@@ -136,15 +142,17 @@ class TestEconKeyboardsNavigation:
         assert_has_navigation_buttons(kb, back_needle="назад")
 
     def test_auction_list_keyboard_single_and_multi_page(self):
+        # Single-page auction list is a root economy hub linking sibling hubs + Main Menu (auction_engine.py:945-994)
         kb_single = auction_engine.build_auction_list_kb(1, 1)
-        assert_has_navigation_buttons(kb_single, back_needle="назад")
+        assert_has_navigation_buttons(kb_single, back_needle="назад", require_back=False)
 
         kb_multi = auction_engine.build_auction_list_kb(2, 5)
         assert_has_navigation_buttons(kb_multi, back_needle="назад")
 
     def test_casino_hub_keyboard(self):
+        # Casino hub is a root economy hub linking sibling hubs + Main Menu (casino_engine.py:978-1022)
         kb = casino_engine.get_casino_hub_keyboard()
-        assert_has_navigation_buttons(kb, back_needle="назад")
+        assert_has_navigation_buttons(kb, back_needle="назад", require_back=False)
 
     def test_slots_lobby_keyboard(self):
         kb = casino_engine.get_slots_lobby_keyboard(bet=100, balance=10000)
@@ -266,6 +274,7 @@ class TestCallbackSpinnersElimination:
         mock_callback.answer.assert_called()
 
         mock_callback.answer.reset_mock()
+        mock_callback._answered = False  # safe_callback_answer sets _answered=True on first call (common/bot_helpers.py:76)
         with patch("market_engine.get_pool", AsyncMock()), \
              patch("market_engine.get_user_global_balance", AsyncMock(return_value=1500.0)), \
              patch("market_engine._render_market_view", AsyncMock(side_effect=ValueError("Render fault"))):
@@ -289,6 +298,7 @@ class TestCallbackSpinnersElimination:
         mock_callback.answer.assert_called()
 
         mock_callback.answer.reset_mock()
+        mock_callback._answered = False  # safe_callback_answer sets _answered=True on first call (common/bot_helpers.py:76)
         with patch("auction_engine.get_pool", AsyncMock(side_effect=RuntimeError("Auction lock down"))):
             with pytest.raises(RuntimeError):
                 await auction_engine.cb_auction_page(mock_callback)

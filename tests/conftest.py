@@ -249,9 +249,10 @@ _PRISTINE_MODULES = dict(sys.modules)
 
 
 @pytest.fixture(scope="session", autouse=True)
-def _session_logging_isolation():
+def _session_logging_isolation(tmp_path_factory):
     """
-    Один раз на сессию: отключаем FileHandler'ы боевых логгеров.
+    Один раз на сессию: отключаем FileHandler'ы боевых логгеров и изолируем
+    файловые пути bot_watchdog во временную директорию pytest.
     Не создаём event loop — pytest-asyncio strict mode управляет им сам.
     """
     import logging
@@ -262,7 +263,31 @@ def _session_logging_isolation():
                 log_obj.removeHandler(h)
         if not any(isinstance(h, logging.NullHandler) for h in log_obj.handlers):
             log_obj.addHandler(logging.NullHandler())
-    yield
+
+    # Redirect bot_watchdog paths so tests (e.g., test_bot_watchdog.py pid=1000/9999)
+    # never append to live logs/bot_supervisor.log or mutate root locks/signals.
+    # Note: BOT_FATAL_CRASH_DUMP_PATH does not exist in production code
+    # (faulthandler.enable() only lives at site_tgach/main.py:212).
+    wd_root = tmp_path_factory.mktemp("watchdog_isolated")
+    wd_logs = wd_root / "logs"
+    wd_logs.mkdir(parents=True, exist_ok=True)
+    mp = pytest.MonkeyPatch()
+    try:
+        import bot_watchdog
+        mp.setattr(bot_watchdog, "LOG_DIR", wd_logs)
+        mp.setattr(bot_watchdog, "SUPERVISOR_LOG", wd_logs / "bot_supervisor.log")
+        mp.setattr(bot_watchdog, "STDOUT_LOG", wd_logs / "bot_stdout_utf8.log")
+        mp.setattr(bot_watchdog, "HEARTBEAT_LOG", wd_logs / "bot_heartbeat.json")
+        mp.setattr(bot_watchdog, "BOT_LOCK", wd_root / "bot.lock")
+        mp.setattr(bot_watchdog, "BOT_RESTART_PATH", wd_root / "bot.restart")
+        mp.setattr(bot_watchdog, "STOP_REQUEST", wd_root / "bot.stop")
+        mp.setattr(bot_watchdog, "SUPERVISOR_LOCK", wd_root / "supervisor.lock")
+    except ImportError:
+        pass
+    try:
+        yield
+    finally:
+        mp.undo()
 
 
 @pytest.fixture(autouse=True)

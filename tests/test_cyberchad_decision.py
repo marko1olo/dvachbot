@@ -303,14 +303,15 @@ async def test_full_fallback_cascade_and_gemma_no_mime_and_isolation():
         q_pen.assert_not_called()
         q_ban.assert_not_called()
 
-    # B) Tiers 1-2 fail -> Tier 3 Groq (llama-3.1-8b-instant, max_tokens=4096)
+    # B) Tiers 1-2 fail -> Tier 3 Groq (openai/gpt-oss-20b, last live model in FALLBACK_GROQ_MODELS, max_tokens=4096)
+    # llama-3.3-70b-versatile and llama-3.1-8b-instant were intentionally removed as dead 404 models (commit dc8457a8).
     dec_mod.clear_decision_state()
     calls_b: list[tuple[str, dict[str, Any]]] = []
 
     def _resp_b(url: str, kwargs: dict[str, Any]):
         if "api.groq.com" in url:
             assert kwargs["json"]["max_tokens"] == 4096
-            if kwargs["json"]["model"] == "llama-3.1-8b-instant":
+            if kwargs["json"]["model"] == dec_mod.FALLBACK_GROQ_MODELS[-1]:
                 return _FakeResponse(200, {"choices": [{"message": {"content": json_ok}}]})
             return _FakeResponse(429)
         return _FakeResponse(404)
@@ -320,7 +321,7 @@ async def test_full_fallback_cascade_and_gemma_no_mime_and_isolation():
          mock.patch.object(dec_mod, "_get_groq_keys_readonly", return_value=["qk1"]), \
          mock.patch.object(groq_pool, "penalize_token") as q_pen:
         d_groq = await dec_mod.evaluate_cyberchad_trigger("киберчед поясни", board_id="b", user_id=42, post_num=2)
-        assert d_groq.source == "fallback_llm:llama-3.1-8b-instant"
+        assert d_groq.source == "fallback_llm:openai/gpt-oss-20b"
         q_pen.assert_not_called()
 
     # C) Tiers 1-3 fail -> Tier 4 AgentRouter (/responses 404 -> /chat/completions, 8192, UA opencode/1.18.25)

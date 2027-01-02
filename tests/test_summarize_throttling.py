@@ -40,12 +40,17 @@ async def test_throttle_provider_enforces_cooldown():
 
 @pytest.mark.asyncio
 @patch("summarize.AsyncOpenAI")
+@patch("summarize.agentrouter_pool.get_all_active_tokens", return_value=[])
 @patch("summarize.google_pool.get_all_active_tokens", return_value=["gkey1", "gkey2", "gkey3", "gkey4"])
 @patch("summarize.groq_pool.get_all_active_tokens", return_value=["groq1", "groq2"])
 async def test_safety_filter_skips_model_and_tries_next_gemini_model(
-    mock_groq_tokens, mock_google_tokens, mock_async_openai
+    mock_groq_tokens, mock_google_tokens, mock_ar_tokens, mock_async_openai
 ):
-    """When Gemini returns finish_reason='safety', remaining keys for that model are skipped and the next Gemini model is tried (commit b00848f9)."""
+    """When Gemini returns finish_reason='safety', remaining keys for that model are skipped and the next Gemini model is tried (commit b00848f9).
+
+    agentrouter_pool is mocked empty so live .envagentrouter keys do not preempt position #2
+    in the cross-provider persona cascade (summarize.py:1291-1300).
+    """
     mock_client = AsyncMock()
     mock_async_openai.return_value = mock_client
 
@@ -78,10 +83,11 @@ async def test_safety_filter_skips_model_and_tries_next_gemini_model(
 
 @pytest.mark.asyncio
 @patch("summarize.AsyncOpenAI")
+@patch("summarize.agentrouter_pool.get_all_active_tokens", return_value=[])
 @patch("summarize.google_pool.get_all_active_tokens", return_value=["gkey1", "gkey2", "gkey3", "gkey4"])
 @patch("summarize.groq_pool.get_all_active_tokens", return_value=["groq1"])
 async def test_empty_content_skips_after_two_attempts(
-    mock_groq_tokens, mock_google_tokens, mock_async_openai
+    mock_groq_tokens, mock_google_tokens, mock_ar_tokens, mock_async_openai
 ):
     """When a model returns empty content twice, it skips to the next model without querying all keys."""
     mock_client = AsyncMock()
@@ -115,12 +121,17 @@ async def test_empty_content_skips_after_two_attempts(
 
 @pytest.mark.asyncio
 @patch("summarize.AsyncOpenAI")
+@patch("summarize.agentrouter_pool.get_all_active_tokens", return_value=[])
 @patch("summarize.google_pool.get_all_active_tokens", return_value=["gkey1", "gkey2", "gkey3"])
 @patch("summarize.groq_pool.get_all_active_tokens", return_value=["groq1"])
 async def test_consecutive_429_halts_provider_and_sets_cooldown(
-    mock_groq_tokens, mock_google_tokens, mock_async_openai
+    mock_groq_tokens, mock_google_tokens, mock_ar_tokens, mock_async_openai
 ):
-    """When every Gemini model in cascade hits consecutive 429s, provider is put in cooldown and Groq takes over."""
+    """Verify per-model cooldown + Groq failover when gemini-* hit 429, and provider halt once gemma-4-* are also exhausted.
+
+    In _build_models_cascade("gemini") (summarize.py:1337-1352, commit bd7ddbb5), gemma-4-31b-it and
+    gemma-4-26b-a4b-it run under provider="gemini" at the tail AFTER AgentRouter and Groq (separate 14.4K RPD bucket).
+    """
     mock_client = AsyncMock()
     mock_async_openai.return_value = mock_client
 
@@ -131,15 +142,29 @@ async def test_consecutive_429_halts_provider_and_sets_cooldown(
     ok_completion.choices = [ok_choice]
 
     async def mock_create(**kwargs):
-        if kwargs.get("model", "").startswith("gemini-"):
+        if kwargs.get("model", "").startswith(("gemini-", "gemma-")):
             raise Exception("429 Too Many Requests")
         return ok_completion
 
     mock_client.chat.completions.create.side_effect = mock_create
 
     import summarize
+    # Phase 1: Groq succeeds before gemma-4-* are reached -> all gemini-* models cooled, Groq answers,
+    # and provider="gemini" is NOT prematurely halted so gemma-4-* stay available for separate quota.
     res = await summarize_text_with_hf("Prompt", "Text", model_preference="gemini")
     assert res == "Groq fallback result"
+    assert summarize._model_cooldowns.get("gemini-3.5-flash-lite", 0) > time.time()
+    assert summarize._model_cooldowns.get("gemini-helium", 0) > time.time()
+    assert "gemini" not in summarize._provider_cooldowns
+
+    # Phase 2: With Groq absent, cascade reaches gemma-4-31b-it / gemma-4-26b-a4b-it;
+    # exhausting all 9 provider="gemini" models triggers the provider-wide cooldown.
+    summarize._key_cooldowns.clear()
+    summarize._key_model_cooldowns.clear()
+    summarize._model_cooldowns.clear()
+    summarize._provider_cooldowns.clear()
+    with patch("summarize.groq_pool.get_all_active_tokens", return_value=[]):
+        await summarize_text_with_hf("Prompt", "Text", model_preference="gemini")
     assert "gemini" in summarize._provider_cooldowns
     assert summarize._provider_cooldowns["gemini"] > time.time()
 

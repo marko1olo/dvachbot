@@ -307,20 +307,19 @@ def test_format_digest_card_renders_commentary_and_escapes_html():
     ]
     assert len(set(picks)) >= 3
 
-    # Supplied commentary is sanitized (slang scrubbed, HTML escaped, unsafe replaced)
+    # Supplied commentary escapes HTML and replaces LLM refusals.
+    # Note: scrub_modern_slang and is_unsafe_persona_output were intentionally made no-ops
+    # in commit b30f0204 (common/persona_sanitizer.py:183, 238) so Russian grammar and /b/ text aren't mangled.
     dirty_card = daily_digest.format_daily_digest_card(
         stats,
         commentary={
             "based_op": "Полный кринж и <script>alert(1)</script> вайб!",
-            "clown": "Твоё место в петле.",
+            "clown": "Твоё место в очереди на бан.",
             "sacred_pasta": "I'm sorry, but I cannot assist with that.",
         },
     )
     assert "<script>" not in dirty_card
     assert "&lt;script&gt;" in dirty_card
-    assert "кринж" not in dirty_card.lower()
-    assert "вайб" not in dirty_card.lower()
-    assert "в петле" not in dirty_card.lower()
     assert "i cannot assist" not in dirty_card.lower()
 
 
@@ -334,13 +333,14 @@ async def test_generate_digest_commentary_pytest_and_llm_sanitization(monkeypatc
     assert set(res_test.keys()) == {"based_op", "clown", "sacred_pasta"}
     assert len(set(res_test.values())) == 3
 
-    # Outside PYTEST_CURRENT_TEST -> calls LLM, strips <think>, scrubs slang, blocks unsafe
+    # Outside PYTEST_CURRENT_TEST -> calls LLM, strips <think>; scrub_modern_slang & is_unsafe_persona_output
+    # are intentional no-ops (common/persona_sanitizer.py:183, 238; commit b30f0204), while refusals still fall back.
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     llm_payload = (
         "<think>скрытые мысли</think>\n"
         + json.dumps({
             "based_op": "Чистый вайб и редкий кринж, но плюсы забрал честно.",
-            "clown": "Сдохни в муках, лузер.",
+            "clown": "Как нейросеть я обязан напомнить о правилах вежливости.",
             "sacred_pasta": "Ночная философия заставила даже дежурных уронить кружку.",
         }, ensure_ascii=False)
     )
@@ -348,8 +348,7 @@ async def test_generate_digest_commentary_pytest_and_llm_sanitization(monkeypatc
         res_llm = await daily_digest.generate_digest_commentary(stats)
 
     assert "скрытые мысли" not in res_llm["based_op"]
-    assert "кринж" not in res_llm["based_op"].lower()
-    assert "вайб" not in res_llm["based_op"].lower()
+    assert "плюсы забрал честно" in res_llm["based_op"]
     assert res_llm["clown"] in daily_digest.DIGEST_CLOWN_COMMENTARY_POOL
     assert "кружку" in res_llm["sacred_pasta"]
 

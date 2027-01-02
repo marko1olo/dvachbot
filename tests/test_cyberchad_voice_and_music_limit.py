@@ -13,8 +13,13 @@ from ai_manager import (
 
 
 def test_broadcaster_cyberchad_voice_post_no_spoiler_transcript():
-    """Verify broadcaster._format_main_text formats voice posts with header only, omitting hidden spoiler transcript."""
-    # 1. Standard Cyberchad voice post with caption
+    """Verify broadcaster._format_main_text strips theatrical persona titles and spoiler transcripts from AI voice posts.
+
+    Intentional contract since commit b30f0204 (broadcaster.py:317-379, common/persona_roster.py:494-496):
+    voice posts return None when only theatrical caption/spoiler is present, while preserving thread links,
+    non-duplicate >>N refs, and regular user text posts.
+    """
+    # 1. Standard Cyberchad voice post with theatrical caption -> None (no persona theater)
     content1 = {
         "type": "voice",
         "caption": "🔥 Разъёб от Киберчеда",
@@ -24,11 +29,9 @@ def test_broadcaster_cyberchad_voice_post_no_spoiler_transcript():
         "is_ai_roast": True
     }
     formatted1 = _format_main_text(content1)
-    assert formatted1 == "🔥 Разъёб от Киберчеда"
-    assert "<tg-spoiler>" not in formatted1
-    assert "биомусора" not in formatted1
+    assert formatted1 is None
 
-    # 2. Cyberchad voice post without caption
+    # 2. Cyberchad voice post without caption -> None
     content2 = {
         "type": "voice",
         "text": "Ты, кусок вонючего биомусора...",
@@ -36,19 +39,16 @@ def test_broadcaster_cyberchad_voice_post_no_spoiler_transcript():
         "is_cyberchad": True
     }
     formatted2 = _format_main_text(content2)
-    assert formatted2 == "🔥 Разъёб от Киберчеда"
-    assert "<tg-spoiler>" not in formatted2
-    assert "биомусора" not in formatted2
+    assert formatted2 is None
 
-    # 3. Cyberchad voice post with legacy spoiler in caption (should strip spoiler)
+    # 3. Cyberchad voice post with legacy spoiler in theatrical caption -> None
     content_spoiler = {
         "type": "voice",
         "caption": "🔥 Разъёб от Киберчеда\n\n<tg-spoiler>📝 <i>спойлер</i></tg-spoiler>",
         "is_cyberchad": True
     }
     formatted_sp = _format_main_text(content_spoiler)
-    assert formatted_sp == "🔥 Разъёб от Киберчеда"
-    assert "<tg-spoiler>" not in formatted_sp
+    assert formatted_sp is None
 
     # 4. Regular non-cyberchad user post with text (should format text normally)
     content3 = {
