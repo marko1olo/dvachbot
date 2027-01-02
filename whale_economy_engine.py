@@ -12,7 +12,6 @@ import json
 import logging
 import math
 import random
-import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -291,9 +290,35 @@ async def buy_whale_safe(db: Any, user_id: int, board_id: str = "b") -> Dict[str
             # Validate balance
             bal = await get_user_global_balance(db, user_id)
             if bal < price:
+                bank_bal = 0.0
+                try:
+                    async with db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='BankDeposits'") as tc:
+                        if await tc.fetchone():
+                            async with db.execute(
+                                "SELECT COALESCE(SUM(principal + accrued_interest), 0.0) FROM BankDeposits WHERE user_id = ? AND status = 'active'",
+                                (user_id,),
+                            ) as bc:
+                                brow = await bc.fetchone()
+                                if brow and brow[0]:
+                                    bank_bal = float(brow[0])
+                except Exception:
+                    bank_bal = 0.0
+                bank_hint = (
+                    f" В банке лежит {int(bank_bal):,} ₪ — сними через /bank!"
+                    if bank_bal > 0
+                    else ""
+                )
                 return {
                     "ok": False,
-                    "error": f"Недостаточно шекелей для Сейфа Китов #{n+1} (требуется {price:,} ₪, у тебя {int(bal):,} ₪). Цена растёт в 1.5x за каждый открытый сегодня сейф (сегодня открыто: {n}). Сброс счётчика завтра в 00:00 UTC."
+                    "needed": int(price),
+                    "balance": int(bal),
+                    "deficit": max(0, int(price - bal)),
+                    "bank_balance": int(bank_bal),
+                    "error": (
+                        f"Недостаточно шекелей для Сейфа Китов #{n+1} (требуется {price:,} ₪, у тебя {int(bal):,} ₪). "
+                        f"Цена растёт в 1.5x за каждый открытый сегодня сейф (сегодня открыто: {n}). "
+                        f"Сброс счётчика завтра в 00:00 UTC.{bank_hint}"
+                    ),
                 }
 
             # Deduct price from user
@@ -490,7 +515,9 @@ async def place_auction_bid(
     await ensure_auction_schema(db)
 
     # 1. Numerical validation
-    if bid_amount is None or not isinstance(bid_amount, (int, float)):
+    if isinstance(auction_id, bool) or not isinstance(auction_id, int) or auction_id <= 0:
+        return {"ok": False, "error": "Некорректный ID аукциона."}
+    if bid_amount is None or isinstance(bid_amount, bool) or not isinstance(bid_amount, (int, float)):
         return {"ok": False, "error": "Некорректная сумма ставки."}
     if math.isnan(bid_amount) or math.isinf(bid_amount) or bid_amount <= 0:
         return {"ok": False, "error": "Ставка должна быть положительным конечным числом."}
@@ -529,6 +556,9 @@ async def place_auction_bid(
             if bid_amount < min_required:
                 return {
                     "ok": False,
+                    "code": "bid_too_low",
+                    "min_required": float(min_required),
+                    "min_bid_step": float(min_step),
                     "error": f"Слишком маленькая ставка! Минимальная ставка: {min_required:,} ₪ (шаг: +{min_step:,} ₪)."
                 }
 
@@ -590,6 +620,7 @@ async def place_auction_bid(
         "ok": True,
         "auction_id": auction_id,
         "bid_amount": bid_amount,
+        "min_bid_step": float(min_step),
         "ends_at": new_ends_at,
         "extended": (new_ends_at > ends_at),
         "previous_winner": cur_winner,
@@ -683,6 +714,7 @@ async def finish_active_auctions(
                                             f"[finish_active_auctions] Corrupt active_items JSON for winner {winner_id} auction #{auc_id}: {je}"
                                         )
                                         ai_valid = False
+                                        reward_skipped_reason = "corrupt_active_items"
 
                                 if ai_valid and effective_lot_type in ALLOWED_AUCTION_LOT_TYPES:
                                     sync_keys: Tuple[str, ...] = ()
@@ -1268,7 +1300,11 @@ async def execute_oligarch_raid(
     now = time.time()
 
     # 1. Validate qualified proletarian voters
-    unique_voters = list(dict.fromkeys(voter_ids))
+    clean_voters = [
+        int(v) for v in (voter_ids or [])
+        if not isinstance(v, bool) and isinstance(v, int) and v > 0
+    ]
+    unique_voters = list(dict.fromkeys(clean_voters))
     qualified_voters = []
 
     has_bank = False
@@ -1365,7 +1401,7 @@ async def execute_oligarch_raid(
                         ) u
                         LEFT JOIN w ON u.user_id = w.user_id
                         LEFT JOIN b ON u.user_id = b.user_id
-                        WHERE u.user_id NOT IN (SELECT user_id FROM Users WHERE is_isolated = 1)
+                        WHERE u.user_id NOT IN (SELECT user_id FROM Users WHERE COALESCE(is_isolated, 0) = 1)
                           AND u.user_id NOT IN ({worker_placeholders})
                         ORDER BY total_wealth DESC
                         LIMIT 1
@@ -1375,7 +1411,7 @@ async def execute_oligarch_raid(
                     query = f"""
                         SELECT user_id, SUM(balance) as total_wealth
                         FROM Users
-                        WHERE user_id NOT IN (SELECT user_id FROM Users WHERE is_isolated = 1)
+                        WHERE user_id NOT IN (SELECT user_id FROM Users WHERE COALESCE(is_isolated, 0) = 1)
                           AND user_id NOT IN ({worker_placeholders})
                         GROUP BY user_id
                         ORDER BY total_wealth DESC
@@ -1409,48 +1445,95 @@ async def execute_oligarch_raid(
                 if iso_row and iso_row[0]:
                     return {"ok": False, "error": "Цель находится в режиме самоизоляции и защищена от раскулачивания."}
 
-            # 3. Check target defensive gear in active_items
+            # 3. Check target defensive gear in active_items (cross-board safe)
             async with db.execute(
-                "SELECT active_items FROM Users WHERE user_id = ? AND board_id = ?",
-                (target_id, board_id)
+                "SELECT board_id, active_items FROM Users WHERE user_id = ?",
+                (target_id,)
             ) as c:
-                row = await c.fetchone()
-                raw_ai = row[0] if (row and row[0]) else {}
+                all_tgt_rows = await c.fetchall()
+
+            ai: Dict[str, Any] = {}
+            tgt_has_board_row = False
+            board_ai_corrupt = False
+            max_dp_until = 0.0
+            any_perm_dp = False
+            max_obep_charges = 0
+            any_obep_row = False
+            obep_from_other_board = False
+            for r_bid, raw_ai in all_tgt_rows:
+                parsed_ai: Dict[str, Any] = {}
+                row_corrupt = False
                 if isinstance(raw_ai, str):
                     try:
                         parsed = json.loads(raw_ai) if raw_ai.strip() else {}
-                        ai = parsed if isinstance(parsed, dict) else {}
+                        parsed_ai = parsed if isinstance(parsed, dict) else {}
                     except Exception:
-                        ai = {}
+                        parsed_ai = {}
+                        row_corrupt = True
                 elif isinstance(raw_ai, dict):
-                    ai = raw_ai
-                else:
-                    ai = {}
+                    parsed_ai = raw_ai
+                if r_bid == board_id:
+                    ai = parsed_ai
+                    tgt_has_board_row = True
+                    board_ai_corrupt = row_corrupt
+                raw_dp_until = parsed_ai.get("diplomatic_passport_until")
+                dp_u_val = 0.0
+                if raw_dp_until is not None and not isinstance(raw_dp_until, bool):
+                    try:
+                        dp_u_val = float(raw_dp_until)
+                        if math.isnan(dp_u_val) or math.isinf(dp_u_val):
+                            dp_u_val = 0.0
+                    except (TypeError, ValueError):
+                        dp_u_val = 0.0
+                if dp_u_val > max_dp_until:
+                    max_dp_until = dp_u_val
+                elif dp_u_val == 0.0 and raw_dp_until in (None, 0, 0.0, "") and parsed_ai.get("diplomatic_passport"):
+                    any_perm_dp = True
+                if parsed_ai.get("extinguisher_obep"):
+                    raw_ch = parsed_ai.get("extinguisher_obep_charges")
+                    if raw_ch is None:
+                        ch_val = 1
+                    elif isinstance(raw_ch, bool):
+                        ch_val = 0
+                    else:
+                        try:
+                            ch_val = int(raw_ch)
+                        except (TypeError, ValueError):
+                            ch_val = 0
+                    if ch_val > 0:
+                        any_obep_row = True
+                        if ch_val > max_obep_charges:
+                            max_obep_charges = ch_val
+                        if r_bid != board_id:
+                            obep_from_other_board = True
 
             # Defense A: Diplomatic Passport (blocks raid completely; expired _until invalidates permanent flag)
-            dp_until = float(ai.get("diplomatic_passport_until") or 0)
-            has_dp = (dp_until > now) if dp_until > 0 else bool(ai.get("diplomatic_passport"))
+            has_dp = (max_dp_until > now) or (max_dp_until == 0.0 and any_perm_dp)
             if has_dp:
                 return {
                     "ok": False,
                     "blocked": True,
+                    "defense_used": "diplomatic_passport",
+                    "target_id": target_id,
                     "error": "🛡️ Олигарх предъявил Дипломатический Паспорт! Рейд ОБЭП заблокирован дипломатическим иммунитетом."
                 }
 
             # Defense B: ОБЭП Extinguisher (consumes 1 charge across all boards and blocks raid)
-            if ai.get("extinguisher_obep"):
+            if any_obep_row and max_obep_charges > 0:
                 from common.bot_helpers import sync_cross_board_combat_state
-                charges = int(ai.get("extinguisher_obep_charges", 1) or 1) - 1
+                charges = max_obep_charges - 1
                 if charges <= 0:
                     ai.pop("extinguisher_obep", None)
                     ai.pop("extinguisher_obep_charges", None)
                 else:
+                    ai["extinguisher_obep"] = True
                     ai["extinguisher_obep_charges"] = charges
 
-                await db.execute(
-                    "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-                    (json.dumps(ai), target_id, board_id)
-                )
+                if tgt_has_board_row and not board_ai_corrupt:
+                    await db.execute(
+                        "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                        (json.dumps(ai, ensure_ascii=False), target_id, board_id)
+                    )
                 await sync_cross_board_combat_state(
                     db, target_id, board_id, ai,
                     keys=("extinguisher_obep", "extinguisher_obep_charges"),
@@ -1458,8 +1541,26 @@ async def execute_oligarch_raid(
                 return {
                     "ok": False,
                     "blocked": True,
+                    "defense_used": "extinguisher_obep",
+                    "charges_left": max(0, charges),
+                    "target_id": target_id,
+                    "source_other_board": obep_from_other_board,
                     "error": "🧯 Олигарх применил Огнетушитель ОБЭП! Раскулачивание успешно потушено, заряд огнетушителя израсходован."
                 }
+            elif ai.get("extinguisher_obep"):
+                # Clean up stale 0-charge flag without granting a phantom free block.
+                from common.bot_helpers import sync_cross_board_combat_state
+                ai.pop("extinguisher_obep", None)
+                ai.pop("extinguisher_obep_charges", None)
+                if tgt_has_board_row and not board_ai_corrupt:
+                    await db.execute(
+                        "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                        (json.dumps(ai, ensure_ascii=False), target_id, board_id)
+                    )
+                await sync_cross_board_combat_state(
+                    db, target_id, board_id, ai,
+                    keys=("extinguisher_obep", "extinguisher_obep_charges"),
+                )
 
             # 4. Confiscation calculations (10% capped at 1,000,000 ₪)
             confiscated = min(round(total_oligarch_wealth * 0.10, 2), 1000000.0)

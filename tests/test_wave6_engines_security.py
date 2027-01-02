@@ -472,11 +472,13 @@ async def test_finish_active_auctions_survives_corrupt_winner_json(isolated_test
     ) as cur:
         assert (await cur.fetchone())[0] == "{corrupt"
 
-    # Good winner still got reward
+    # Good winner received converted chaos lot (custom_badge -> cyberchad_hit voucher, no vanity badge written)
     async with db.execute(
         "SELECT active_items FROM Users WHERE user_id = ? AND board_id = 'b'", (good_winner,)
     ) as cur:
-        assert json.loads((await cur.fetchone())[0])["custom_badge"] == "Gold Star"
+        good_ai = json.loads((await cur.fetchone())[0])
+        assert good_ai.get("cyberchad_hit_vouchers") == 1
+        assert "custom_badge" not in good_ai
 
 
 @pytest.mark.asyncio

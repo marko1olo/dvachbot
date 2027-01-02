@@ -28,11 +28,18 @@ def _get_current_date_str(ts: Optional[int] = None) -> str:
 
 def get_or_create_daily_quests(user_items: dict, now: Optional[int] = None) -> Dict[str, Any]:
     """
-    Returns current daily quests dict. If day rolled over, generates fresh daily quests.
+    Returns current daily quests dict. If day rolled over or payload is corrupt/empty,
+    generates fresh daily quests from QUEST_POOL.
     """
     date_str = _get_current_date_str(now)
     dq = user_items.get("daily_quests")
-    if not dq or dq.get("date") != date_str or not isinstance(dq.get("quests"), list):
+    has_valid_quests = (
+        isinstance(dq, dict)
+        and dq.get("date") == date_str
+        and isinstance(dq.get("quests"), list)
+        and any(isinstance(q, dict) and q.get("id") for q in dq["quests"])
+    )
+    if not has_valid_quests:
         quests = [
             {
                 "id": q["id"],
@@ -61,19 +68,26 @@ def record_quest_progress(user_items: dict, event_type: str, count: int = 1, now
     - 'side_hustle': increments 'side_hustle'
     - 'risk_action': increments 'risk_action' and 'side_hustle'
     """
+    safe_count = _safe_quest_int(count, default=0)
+    if safe_count <= 0:
+        return False
+
+    norm_event = str(event_type or "").strip().lower()
     dq = get_or_create_daily_quests(user_items, now=now)
     if dq.get("claimed"):
         return False
 
     changed = False
     for q in dq.get("quests", []):
-        qid = q["id"]
-        if (event_type == "work" and qid == "work_shifts") or \
-           (event_type in ["side_hustle", "risk_action"] and qid == "side_hustle") or \
-           (event_type == "risk_action" and qid == "risk_action"):
-            old_p = q.get("progress", 0)
-            target = q.get("target", 1)
-            new_p = min(target, old_p + count)
+        if not isinstance(q, dict):
+            continue
+        qid = q.get("id")
+        if (norm_event == "work" and qid == "work_shifts") or \
+           (norm_event in ("side_hustle", "risk_action") and qid == "side_hustle") or \
+           (norm_event == "risk_action" and qid == "risk_action"):
+            old_p = _safe_quest_int(q.get("progress", 0))
+            target = max(1, _safe_quest_int(q.get("target", 1), 1))
+            new_p = min(target, old_p + safe_count)
             if new_p != old_p:
                 q["progress"] = new_p
                 changed = True
@@ -85,7 +99,7 @@ def _safe_quest_int(value: Any, default: int = 0) -> int:
         return default
     try:
         return max(0, int(value or 0))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -114,8 +128,9 @@ def claim_daily_quests_reward(user_items: dict, now: Optional[int] = None) -> Tu
         return False, 0, "❌ Не все наряды смены выполнены! Закрой все 3 пункта.", None
 
     dq["claimed"] = True
-    cash = dq.get("reward_cash", DAILY_REWARD_CASH)
-    item = dq.get("reward_item", DAILY_REWARD_ITEM)
+    raw_cash = _safe_quest_int(dq.get("reward_cash", DAILY_REWARD_CASH), DAILY_REWARD_CASH)
+    cash = min(raw_cash, DAILY_REWARD_CASH)
+    item = dq.get("reward_item") or DAILY_REWARD_ITEM
 
     msg = (
         f"🎖 <b>ПРЕМИЯ ОТ АБУ ПОЛУЧЕНА!</b>\n\n"
@@ -125,6 +140,16 @@ def claim_daily_quests_reward(user_items: dict, now: Optional[int] = None) -> Tu
         f"<i>«Молодец, работяга. Не всё же тебе в /b/ говно постить.» — Абу</i>"
     )
     return True, cash, msg, item
+
+
+def format_quests_ready_hint(user_items: dict, now: Optional[int] = None) -> str:
+    """Returns a compact toast/banner hint when all 3 daily quests are completed but unclaimed."""
+    dq = get_or_create_daily_quests(user_items, now=now)
+    if dq.get("claimed") or not are_all_quests_completed(user_items, now=now):
+        return ""
+    raw_cash = _safe_quest_int(dq.get("reward_cash", DAILY_REWARD_CASH), DAILY_REWARD_CASH)
+    reward_cash = min(raw_cash, DAILY_REWARD_CASH)
+    return f"🎁 Все наряды дня закрыты! Открой /work → «Наряд дня» и забери +{reward_cash:,} ₪ + лутбокс!"
 
 
 def render_quests_text(user_items: dict, now: Optional[int] = None) -> Tuple[str, bool]:
@@ -220,6 +245,10 @@ def build_quests_keyboard(user_items: dict, now: Optional[int] = None) -> Any:
     rows.append([
         InlineKeyboardButton(text="📈 Ставки", callback_data="bet:hub"),
         InlineKeyboardButton(text="⚖️ Суд", callback_data="court:info"),
+    ])
+    rows.append([
+        InlineKeyboardButton(text="👕 Гардероб", callback_data="wardrobe_dressing_room"),
+        InlineKeyboardButton(text="👥 Рефералы", callback_data="prof_ref"),
     ])
     rows.append([
         InlineKeyboardButton(text="🏦 Банк Абу", callback_data="bank_main_hub"),
