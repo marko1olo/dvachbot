@@ -1056,6 +1056,8 @@ class ShadowRejectContext:
     reply_to_post: int | None = None
     stream: str = 'ru'
     reply_to_message_id: int | None = None
+    drop_source: str = ""
+    drop_reason: str = ""
 
 @dataclass
 class NewPostParams:

@@ -37,6 +37,7 @@ import logging
 import re
 import os
 import random
+import subprocess
 import tempfile
 import time
 import httpx
@@ -439,7 +440,7 @@ DOWNLOAD_DATA_TIMEOUT_PER_BOT = 25.0
 DOWNLOAD_TIMEOUT_PER_BOT = 28.0
 DOWNLOAD_TOTAL_TIMEOUT = 45.0
 MAX_FILE_SIZE_BOT_API = 20 * 1024 * 1024  # 20 МБ — жесткий лимит Telegram Bot API
-MAX_TAGGER_FILE_SIZE = 15 * 1024 * 1024  # 15 МБ — практический лимит для быстрого теггера медиа
+MAX_TAGGER_FILE_SIZE = MAX_FILE_SIZE_BOT_API  # 20 МБ — синхронизировано с лимитом Bot API (BATCH_SIZE=1)
 
 
 def _remove_temp_file(path: str | None) -> None:
@@ -526,18 +527,25 @@ def encode_blurhash_internal(image: Image.Image, components_x: int, components_y
 # ==========================================
 # CPU TASKS (HASHER & RESIZER)
 # ==========================================
-def _extract_video_frame_with_meta(video_bytes: bytes) -> tuple[bytes | None, bool]:
+def _extract_video_frame_with_meta(
+    video_bytes: bytes,
+    *,
+    raise_on_timeout: bool = False,
+) -> tuple[bytes | None, bool]:
     """
     Быстро извлекает 4 кадра (10%, 35%, 65%, 85% длительности) через fast input seek (-ss до -i)
     и склеивает их в легкий 2x2 JPEG-коллаж (768x768) для отправки в Vision API вместо самого видеофайла.
     На коротких видео (<1.2с) или при сбое — откатывается на одиночный кадр (0.5с -> 0.0с).
     Возвращает (jpeg_bytes | None, is_storyboard_grid).
+    При raise_on_timeout=True пробрасывает subprocess.TimeoutExpired наружу, чтобы отличить
+    временный таймаут от повреждённого/неподдерживаемого контейнера.
     """
     if not video_bytes:
         return None, False
-    import subprocess
 
     tmp_v_path = ""
+    frames: list[Image.Image] = []
+    unique_frames: list[Image.Image] = []
     try:
         with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tmp_v:
             tmp_v_path = tmp_v.name
@@ -580,7 +588,7 @@ def _extract_video_frame_with_meta(video_bytes: bytes) -> tuple[bytes | None, bo
             if duration >= 0.25
             else [0.05, 0.25, 0.50, 0.85]
         )
-        frames: list[Image.Image] = []
+        timed_out_exc: subprocess.TimeoutExpired | None = None
         for ts in timestamps:
             cmd_f = [
                 "ffmpeg",
@@ -594,19 +602,23 @@ def _extract_video_frame_with_meta(video_bytes: bytes) -> tuple[bytes | None, bo
                 "-q:v", "5",
                 "-",
             ]
-            res_f = subprocess.run(
-                cmd_f, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=8
-            )
+            try:
+                res_f = subprocess.run(
+                    cmd_f, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=8
+                )
+            except subprocess.TimeoutExpired as te:
+                timed_out_exc = te
+                break
             if res_f.returncode == 0 and res_f.stdout and len(res_f.stdout) > 100:
                 try:
                     im = Image.open(io.BytesIO(res_f.stdout)).convert("RGB")
                     frames.append(im)
+                    unique_frames.append(im)
                 except Exception as frame_err:
                     logger.debug(f"[tagging_worker] Failed to decode storyboard frame: {frame_err}")
 
         if len(frames) >= 2:
             # Добиваем до 4 кадров, если какой-то seek не вернул кадр
-            unique_frames = list(frames)
             while len(frames) < 4:
                 frames.append(frames[-1])
             cell = 384
@@ -625,11 +637,18 @@ def _extract_video_frame_with_meta(video_bytes: bytes) -> tuple[bytes | None, bo
                 grid.close()
                 for im in unique_frames:
                     im.close()
+                unique_frames.clear()
+                frames.clear()
             if len(collage_bytes) > 500:
                 return collage_bytes, True
         else:
-            for im in frames:
+            for im in unique_frames:
                 im.close()
+            unique_frames.clear()
+            frames.clear()
+
+        if timed_out_exc is not None:
+            raise timed_out_exc
 
         # 3. Fallback: одиночный кадр на 0.5с, затем на 0.0с
         cmd = [
@@ -663,9 +682,16 @@ def _extract_video_frame_with_meta(video_bytes: bytes) -> tuple[bytes | None, bo
         )
     except subprocess.TimeoutExpired:
         logger.warning(f"⚠️ [TAGGER] ffmpeg timeout на {len(video_bytes)} байт видео.")
+        if raise_on_timeout:
+            raise
     except Exception as e:
         logger.warning(f"⚠️ [TAGGER] ffmpeg frame extraction failed: {e}")
     finally:
+        for im in unique_frames:
+            try:
+                im.close()
+            except Exception:
+                pass
         _remove_temp_file(tmp_v_path)
     return None, False
 
@@ -725,7 +751,12 @@ def _process_image_cpu_with_meta(image_bytes):
                 or image_bytes.startswith(b"\x30\x26\xb2\x75")
             )
             if is_video_magic:
-                frame_bytes, is_storyboard = _extract_video_frame_with_meta(image_bytes)
+                try:
+                    frame_bytes, is_storyboard = _extract_video_frame_with_meta(
+                        image_bytes, raise_on_timeout=True
+                    )
+                except (subprocess.TimeoutExpired, TimeoutError) as te:
+                    return (sha, None, None, None), f"ffmpeg_timeout: {te}", False
                 if frame_bytes:
                     try:
                         img = Image.open(io.BytesIO(frame_bytes))
@@ -1649,7 +1680,7 @@ async def tagging_loop():
                             await _flag_uninspected_media_for_review(
                                 db,
                                 file_id,
-                                f"Uninspected >15/20MB video/media (error_too_large, thumb_status={dl_status})",
+                                f"Uninspected >20MB video/media (error_too_large, thumb_status={dl_status})",
                                 score=0.6,
                             )
                         await _mark_terminal_tag(terminal_tag, dummy_prefix)
@@ -1668,8 +1699,8 @@ async def tagging_loop():
                     None, _process_image_cpu_with_meta, img_bytes
                 )
 
-                # Если видео скачалось, но ffmpeg/PIL не смог его декодировать — пробуем превью до отказа с format_unsupported
-                if error_msg and "unsupported_format" in error_msg and not inspected_via_thumbnail and is_video_like:
+                # Если видео скачалось, но ffmpeg/PIL не смог его декодировать или словил таймаут — пробуем превью
+                if error_msg and ("unsupported_format" in error_msg or error_msg.startswith("ffmpeg_timeout")) and not inspected_via_thumbnail and is_video_like:
                     fb_bytes, _fb_bot, _fb_status, fb_id = await _try_download_thumbnail_fallback(
                         db, file_id, fallback_target_id or thumb_id, file_type, fmime, fname, bot
                     )
@@ -1749,6 +1780,19 @@ async def tagging_loop():
                                 )
 
                     await execute_with_retry(_save_lottie, max_retries=5, base_delay=0.1)
+                    continue
+                elif error_msg and error_msg.startswith("ffmpeg_timeout"):
+                    entry = TEMP_FAILED_FILES.get(file_id)
+                    fail_cnt = ((entry.get("cnt", 0) + 1) if isinstance(entry, dict) else 1)
+                    retry_delay = min(1800.0, 180.0 * (2 ** min(fail_cnt - 1, 4)))
+                    TEMP_FAILED_FILES[file_id] = {
+                        "until": time.time() + retry_delay,
+                        "cnt": fail_cnt,
+                    }
+                    logger.warning(
+                        f"⏱️ [BG_TAGGER] Transient ffmpeg timeout for {file_id[:12]} "
+                        f"(attempt {fail_cnt}). Deferring retry in {retry_delay:.0f}s without terminal tag."
+                    )
                     continue
                 elif error_msg and "unsupported_format" in error_msg:
                     logger.info(

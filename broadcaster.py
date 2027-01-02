@@ -1138,8 +1138,6 @@ class MessageBroadcaster:
             _retry_after_map = getattr(self, "_persist_file_id_retry_after", None)
             if isinstance(_retry_after_map, dict):
                 _next_try_ts = _retry_after_map.get(_cooldown_key, 0.0)
-                if not _next_try_ts:
-                    _next_try_ts = _retry_after_map.get(new_fid, 0.0)
                 if _next_try_ts and time.monotonic() < _next_try_ts:
                     return
             try:

@@ -1876,7 +1876,7 @@ async def execute_pickpocket(
                 silent_phrase = random.choice(PICKPOCKET_SILENT_SUCCESS_PHRASES)
                 crowbar_note = "\n🗝️ <i>Медвежатницкая монтировка помогла обойти замки! (+20% шанс)</i>" if has_master_key else ""
                 dm_text = (
-                    f"🤫 <b>ТИХИЙ КАРМАННЫЙ КРАЖ!</b>\n"
+                    f"🤫 <b>ТИХАЯ КАРМАННАЯ КРАЖА!</b>\n"
                     f"<i>«{silent_phrase}»</i>\n\n"
                     f"Ты ювелирно подрезал кошелёк у анона [<code>{victim_tag}</code>] в толпе треда!{crowbar_note}\n\n"
                     f"💰 Срезано грязных шекелей: <b>+{stolen:,.2f} ₪</b>\n"

@@ -2297,3 +2297,61 @@ async def on_admin_archive_callback(callback: types.CallbackQuery):
             )
         except TelegramBadRequest:
             pass
+
+
+@archive_admin_router.message(Command("userlog"))
+async def cmd_userlog(message: types.Message, board_id: str | None = None, stream: str = 'ru'):
+    """Admin-only command: /userlog <user_id> [limit 1..50]."""
+    from common.config import ADMIN_IDS
+
+    if not message.from_user:
+        return
+    uid = message.from_user.id
+    if not (is_admin(uid, board_id) or uid in ADMIN_IDS):
+        return
+
+    args = (message.text or message.caption or "").split()
+    usage_text = "Использование: <code>/userlog &lt;user_id&gt; [limit 1..50]</code>"
+    if len(args) < 2:
+        await message.answer(usage_text, parse_mode="HTML")
+        return
+
+    raw_uid = args[1].strip().lstrip("@")
+    if not raw_uid or not raw_uid.isascii() or not raw_uid.isdecimal():
+        await message.answer(usage_text, parse_mode="HTML")
+        return
+    target_user_id = int(raw_uid)
+    if target_user_id <= 0:
+        await message.answer(usage_text, parse_mode="HTML")
+        return
+
+    limit = 20
+    if len(args) >= 3:
+        raw_limit = args[2].strip()
+        try:
+            parsed_limit = int(raw_limit)
+        except ValueError:
+            await message.answer(usage_text, parse_mode="HTML")
+            return
+        limit = max(1, min(parsed_limit, 50))
+
+    from common.user_action_log import (
+        format_user_action_report,
+        get_user_action_history,
+        get_user_action_summary,
+    )
+
+    entries = await get_user_action_history(target_user_id, limit=limit)
+    summary = await get_user_action_summary(target_user_id)
+    report = format_user_action_report(
+        target_user_id,
+        entries,
+        summary,
+        max_entries=limit,
+        max_chars=3800,
+    )
+    if len(report) > 4000:
+        from common.text_chunker import safe_html_truncate
+        report = safe_html_truncate(report, 4000)
+
+    await message.answer(report, parse_mode="HTML")

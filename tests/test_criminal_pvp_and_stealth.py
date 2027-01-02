@@ -432,7 +432,7 @@ class TestCriminalSyndicateSuite(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(meta["stars"], 2)
         self.assertEqual(meta["bounty"], 10000.0)
         self.assertEqual(meta["lockpicks_left"], 2)
-        self.assertIn("ТИХИЙ КАРМАННЫЙ КРАЖ", dm_msg)
+        self.assertIn("ТИХАЯ КАРМАННАЯ КРАЖА", dm_msg)
 
         # Verify DB updates
         async with self.db.execute("SELECT balance FROM Users WHERE user_id = ?", (victim,)) as cursor:
@@ -1762,7 +1762,7 @@ async def test_multiboard_no_resurrection_and_lawyer_mute_isolation(isolated_tes
     msg_law.answer = AsyncMock()
     with patch("common.database.is_shadow_muted", AsyncMock(return_value=False)):
         await cmd_lawyer(msg_law, board_id="b")
-    assert "находитесь в муте" in msg_law.answer.call_args[0][0]
+    assert "Не выйдет — ты в муте" in msg_law.answer.call_args[0][0]
     # RAM mute and /partyvan 'mute' row must still exist
     assert criminal in shared_state.board_data["b"]["mutes"]
     async with db.execute("SELECT COUNT(*) FROM Mutes WHERE user_id = ? AND mute_type = 'mute'", (criminal,)) as c:

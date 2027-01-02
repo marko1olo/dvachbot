@@ -16,6 +16,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Coroutine, Optional
 
+from common.task_manager import spawn_task
+
 logger = logging.getLogger(__name__)
 
 # User directive constants:
@@ -345,7 +347,10 @@ def start_debounce_session(
     _DEBOUNCE_SESSIONS[key] = session
 
     if on_flush:
-        session.timer_task = asyncio.create_task(_debounce_worker(session, on_flush))
+        session.timer_task = spawn_task(
+            _debounce_worker(session, on_flush),
+            name=f"cyberchad_debounce:{board_id}:{user_id}",
+        )
 
     logger.info(
         f"⏳ [Cyberchad Debounce] Started {max_wait_seconds:g}s/{silence_seconds:g}s debounce window "

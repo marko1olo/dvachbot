@@ -222,14 +222,14 @@ async def test_persist_uploaded_single_file_id_applies_cooldown_after_db_error(i
     assert "voice_fid_1" not in mb._persisted_file_ids
 
     # Expire cooldown -> retry succeeds against isolated_test_db and clears cooldown entry
-    mb._persist_file_id_retry_after["voice_fid_1"] = time.monotonic() - 1.0
+    mb._persist_file_id_retry_after[(639154, "voice")] = time.monotonic() - 1.0
     ok_pool = AsyncMock(return_value=isolated_test_db)
     with patch("common.db_pool.get_pool", ok_pool):
         await mb._persist_uploaded_voice_file_id("voice_fid_1")
 
     assert ok_pool.await_count == 1
     assert "voice_fid_1" in mb._persisted_file_ids
-    assert "voice_fid_1" not in mb._persist_file_id_retry_after
+    assert (639154, "voice") not in mb._persist_file_id_retry_after
 
 
 @pytest.mark.asyncio

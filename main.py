@@ -25717,7 +25717,7 @@ async def handle_download_collage_callback(callback: types.CallbackQuery, board_
             t_obj = getattr(uploaded_doc, "thumbnail", None) or getattr(uploaded_doc, "thumb", None)
             new_thumb_fid = getattr(t_obj, "file_id", None) if t_obj else None
             try:
-                from common.database import register_file_owner, add_file_mirror
+                from common.database import register_file_owner, add_file_mirror, _json_serializer
                 if cur_bot_id:
                     spawn_task(register_file_owner(new_fid, cur_bot_id))
                     if doc_fid and doc_fid != new_fid:

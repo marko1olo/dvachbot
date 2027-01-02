@@ -10,6 +10,7 @@ from common.config import *
 from common.database import *
 from common.db_pool import LazyLock
 from common.anon_identity import get_anon_id
+from common.task_manager import spawn_task
 from typing import Optional, Any, Union
 from post_processor import process_new_post
 from post_helpers import (
@@ -986,7 +987,7 @@ async def accept_duel_logic(message: types.Message, challenger_id: int, board_id
     if net_win >= 300000 and bot:
         try:
             from news_channel_publisher import publish_casino_jackpot_news
-            asyncio.create_task(publish_casino_jackpot_news(
+            spawn_task(publish_casino_jackpot_news(
                 bot=bot,
                 user_id=winner_id,
                 game_type="duel",
@@ -995,7 +996,7 @@ async def accept_duel_logic(message: types.Message, challenger_id: int, board_id
                 multiplier=round(net_win / max(1, amount), 2),
                 symbols=f"{w_tag} vs {l_tag}",
                 board_id=board_id
-            ))
+            ), name="duel_jackpot_news")
         except Exception:
             pass
 
@@ -1018,7 +1019,7 @@ async def accept_duel_logic(message: types.Message, challenger_id: int, board_id
                 is_shadow_muted=False,
                 stream='ru'
             )
-            asyncio.create_task(process_new_post(params))
+            spawn_task(process_new_post(params), name="duel_hype_post")
         except Exception:
             pass
 
@@ -1134,7 +1135,7 @@ async def decline_duel_logic(message: types.Message, challenger_id: int, user_id
                 f"⚔️ <b>ВЫЗОВ НА ДУЭЛЬ ОТКЛОНЕН</b>\n\n"
                 f"Анон [{get_anon_id(user_id)}] отклонил твой вызов на дуэль."
             )
-            asyncio.create_task(send_pvp_direct_notification(bot, challenger_id, decline_notify_text))
+            spawn_task(send_pvp_direct_notification(bot, challenger_id, decline_notify_text), name="duel_decline_notify")
 
         await message.answer(f"⚔️ Вызов на дуэль отклонен Анон [{get_anon_id(user_id)}].")
         return True

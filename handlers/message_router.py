@@ -2844,13 +2844,141 @@ async def _resolve_shadow_reply_target(
 
     return reply_to_post, reply_to_mid
 
+_last_early_drop_meta: dict[tuple[str, int], tuple[str, str]] = {}
+
+
+def _remember_early_drop_meta(board_id: str, user_id: int, drop_source: str, drop_reason: str) -> None:
+    if len(_last_early_drop_meta) > 5000:
+        _last_early_drop_meta.clear()
+    _last_early_drop_meta[(board_id, user_id)] = (drop_source, drop_reason)
+
+
+def _ensure_user_settings_entry(b_data: dict, user_id: int) -> dict:
+    """Safely initializes a user_settings entry in RAM without clobbering existing flags."""
+    settings_map = b_data.setdefault('user_settings', {})
+    entry = settings_map.get(user_id)
+    if not isinstance(entry, dict):
+        entry = {}
+        settings_map[user_id] = entry
+    entry.setdefault('nsfw', False)
+    if not isinstance(entry.get('hide'), set):
+        entry['hide'] = set(entry.get('hide') or ())
+    entry.setdefault('disable_ai_roasts', False)
+    entry.setdefault('hide_ai_slop', False)
+    entry.setdefault('shadow_gif', False)
+    entry.setdefault('shadow_sticker', False)
+    entry.setdefault('shadow_media', False)
+    entry.setdefault('lie_media', False)
+    entry.setdefault('is_isolated', False)
+    entry.setdefault('isolation_last_toggle', 0.0)
+    return entry
+
+
+def _is_gif_document_message(message: Message) -> bool:
+    """Detects GIF animations uploaded as document (image/gif or *.gif) to close shadow_gif bypass."""
+    doc = getattr(message, 'document', None)
+    if not doc:
+        return False
+    mime = str(getattr(doc, 'mime_type', '') or '').lower().strip()
+    if mime == 'image/gif':
+        return True
+    fname = str(getattr(doc, 'file_name', '') or '').lower().strip()
+    return fname.endswith('.gif')
+
+
+async def _load_user_settings_from_db_if_missing(b_data: dict, user_id: int, board_id: str) -> dict:
+    """Ensures full user_settings entry exists in RAM, lazy-loading moderation/privacy flags from SQLite."""
+    settings_map = b_data.setdefault('user_settings', {})
+    existing = settings_map.get(user_id)
+    required_keys = ('nsfw', 'shadow_gif', 'shadow_sticker', 'shadow_media', 'lie_media', 'is_isolated')
+    if isinstance(existing, dict) and all(k in existing for k in required_keys):
+        return existing
+    existing_keys = set(existing.keys()) if isinstance(existing, dict) else set()
+    entry = _ensure_user_settings_entry(b_data, user_id)
+    if not user_id or user_id <= 0:
+        return entry
+    try:
+        import json as _json
+        db = await get_pool()
+        async with db.execute(
+            "SELECT nsfw_spoiler, hidden_words, shadow_ban_gif, shadow_ban_sticker, "
+            "shadow_ban_media, lie_media, disable_ai_roasts, COALESCE(is_isolated, 0), "
+            "COALESCE(isolation_last_toggle, 0.0) "
+            "FROM Users WHERE user_id = ? AND board_id = ? LIMIT 1",
+            (user_id, board_id),
+        ) as cur:
+            row = await cur.fetchone()
+        if row:
+            nsfw, words_json, s_gif, s_sticker, s_media, s_lie, d_ai, is_iso, iso_toggle = row
+            if 'nsfw' not in existing_keys:
+                entry['nsfw'] = bool(nsfw)
+            if 'hide' not in existing_keys:
+                try:
+                    raw_words = _json.loads(words_json) if words_json else []
+                    entry['hide'] = {
+                        str(w).strip().lower() for w in raw_words if str(w).strip()
+                    } if isinstance(raw_words, (list, set, tuple)) else set()
+                except Exception:
+                    entry['hide'] = set()
+            if 'shadow_gif' not in existing_keys:
+                entry['shadow_gif'] = bool(s_gif)
+            if 'shadow_sticker' not in existing_keys:
+                entry['shadow_sticker'] = bool(s_sticker)
+            if 'shadow_media' not in existing_keys:
+                entry['shadow_media'] = bool(s_media)
+            if 'lie_media' not in existing_keys:
+                entry['lie_media'] = bool(s_lie)
+            if 'disable_ai_roasts' not in existing_keys:
+                entry['disable_ai_roasts'] = bool(d_ai)
+            if 'hide_ai_slop' not in existing_keys:
+                entry['hide_ai_slop'] = bool(d_ai)
+            if 'is_isolated' not in existing_keys:
+                entry['is_isolated'] = bool(is_iso)
+            if 'isolation_last_toggle' not in existing_keys:
+                entry['isolation_last_toggle'] = float(iso_toggle or 0.0)
+        else:
+            async with db.execute(
+                "SELECT MAX(COALESCE(nsfw_spoiler, 0)), MAX(COALESCE(shadow_ban_gif, 0)), "
+                "MAX(COALESCE(shadow_ban_sticker, 0)), MAX(COALESCE(shadow_ban_media, 0)), "
+                "MAX(COALESCE(lie_media, 0)), MAX(COALESCE(disable_ai_roasts, 0)), "
+                "MAX(COALESCE(is_isolated, 0)), MAX(COALESCE(isolation_last_toggle, 0.0)) "
+                "FROM Users WHERE user_id = ?",
+                (user_id,),
+            ) as cur2:
+                agg = await cur2.fetchone()
+            if agg and any(agg):
+                if 'nsfw' not in existing_keys:
+                    entry['nsfw'] = bool(agg[0])
+                if 'shadow_gif' not in existing_keys:
+                    entry['shadow_gif'] = bool(agg[1])
+                if 'shadow_sticker' not in existing_keys:
+                    entry['shadow_sticker'] = bool(agg[2])
+                if 'shadow_media' not in existing_keys:
+                    entry['shadow_media'] = bool(agg[3])
+                if 'lie_media' not in existing_keys:
+                    entry['lie_media'] = bool(agg[4])
+                if 'disable_ai_roasts' not in existing_keys:
+                    entry['disable_ai_roasts'] = bool(agg[5])
+                if 'hide_ai_slop' not in existing_keys:
+                    entry['hide_ai_slop'] = bool(agg[5])
+                if 'is_isolated' not in existing_keys:
+                    entry['is_isolated'] = bool(agg[6])
+                if 'isolation_last_toggle' not in existing_keys:
+                    entry['isolation_last_toggle'] = float(agg[7] or 0.0)
+    except Exception:
+        pass
+    return entry
+
+
 async def _is_user_shadow_muted_early(user_id: int, board_id: str, message: Message) -> bool:
     if is_admin(user_id, board_id):
+        _last_early_drop_meta.pop((board_id, user_id), None)
         return False
     now_ts = time.time()
 
     # 0. Fast in-memory check FIRST (< 0.01ms, ZERO DB, ZERO LOCKS)
     if is_user_in_memory_shadow_muted(user_id, board_id, now_ts=now_ts):
+        _remember_early_drop_meta(board_id, user_id, "early_drop:shadow_mute", "shadow_mute (RAM)")
         return True
 
     now_dt = datetime.now(UTC)
@@ -2903,10 +3031,17 @@ async def _is_user_shadow_muted_early(user_id: int, board_id: str, message: Mess
         if info.get('is_muted'):
             exp_ts = info.get('expires_at') or (now_ts + info.get('remaining_seconds', 1200.0))
             set_in_memory_shadow_mute(user_id, board_id, exp_ts)
+            _remember_early_drop_meta(
+                board_id,
+                user_id,
+                "early_drop:shadow_mute",
+                str(info.get("reason") or "Mutes.shadow"),
+            )
             return True
     except Exception:
         pass
 
+    _last_early_drop_meta.pop((board_id, user_id), None)
     return False
 
 @message_router.message(~F.media_group_id, ~(F.text.startswith("/") | F.caption.startswith("/")))
@@ -2920,6 +3055,7 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
 
     # Early Shadow-Mute & Spammer Drop (bypass heavy pipeline, LLM, SQLite, thread verification, and console I/O)
     if await _is_user_shadow_muted_early(user_id, board_id, message):
+        drop_source, drop_reason = _last_early_drop_meta.pop((board_id, user_id), ("early_drop", ""))
         logger.info(f"👻 [SHADOW_EARLY_DROP] user={user_id} board={board_id} type={message.content_type}")
         try:
             await message.delete()
@@ -2948,7 +3084,9 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
             content=echo_content,
             reply_to_post=echo_reply_to_post,
             stream=stream,
-            reply_to_message_id=echo_reply_to_mid
+            reply_to_message_id=echo_reply_to_mid,
+            drop_source=drop_source,
+            drop_reason=drop_reason,
         )
         if delay > 0.0:
             async def _delayed_shadow_echo(wait_sec: float, s_ctx: shared_state.ShadowRejectContext):
@@ -3156,6 +3294,18 @@ async def handle_message(message: Message, board_id: str | None, stream: str = '
                     except Exception:
                         pass
                     if not mute_exp or mute_exp <= 0.0:
+                        if toxic_response:
+                            try:
+                                from common.shadow_reject_store import record_shadow_reject_log
+                                spawn_task(record_shadow_reject_log(
+                                    user_id=user_id,
+                                    board_id=board_id,
+                                    content=_build_shadow_echo_content(message),
+                                    drop_source="repost_spam:silent_drop",
+                                    drop_reason=str(toxic_response),
+                                ))
+                            except Exception:
+                                pass
                         return
                     try:
                         from common.database import log_global_event
@@ -4307,6 +4457,19 @@ async def process_shadow_reject(ctx: shared_state.ShadowRejectContext):
         reply_info=reply_info_for_author
     ))
     _record_shadow_fake_post(ctx.user_id, fake_post_num, ctx.board_id, user_content, send_results)
+    try:
+        from common.shadow_reject_store import record_shadow_reject_log
+        spawn_task(record_shadow_reject_log(
+            user_id=ctx.user_id,
+            board_id=ctx.board_id,
+            content=user_content,
+            fake_post_num=fake_post_num,
+            reply_to_post=ctx.reply_to_post,
+            drop_source=getattr(ctx, "drop_source", "") or "shadow_reject",
+            drop_reason=getattr(ctx, "drop_reason", "") or "",
+        ))
+    except Exception:
+        pass
     logger.info(f"👻 [SHADOW] Теневой отброс поста #{fake_post_num} от {ctx.user_id} на доске {ctx.board_id}")
 
 async def build_quick_quote_info(reply_to_post: int | None, current_max_override: int | None = None) -> dict | None:
@@ -4438,6 +4601,29 @@ async def _send_notification_quietly(bot: Bot, chat_id: int, text: str) -> None:
         await asyncio.sleep(float(getattr(e, "retry_after", 5) or 5) + 1.0)
     except Exception as e:
         logger.exception("_send_notification_quietly failed for %s: %s", chat_id, e)
+
+def _spawn_media_group_shadow_log(
+    user_id: int,
+    board_id: str,
+    message: Message,
+    drop_source: str,
+    drop_reason: str = "",
+) -> None:
+    try:
+        from common.shadow_reject_store import record_shadow_reject_log
+        payload = _build_shadow_echo_content(message)
+        if getattr(message, "media_group_id", None):
+            payload["media_group_id"] = str(message.media_group_id)
+        spawn_task(record_shadow_reject_log(
+            user_id=user_id,
+            board_id=board_id,
+            content=payload,
+            drop_source=drop_source,
+            drop_reason=drop_reason,
+        ))
+    except Exception:
+        pass
+
 
 @message_router.message(F.media_group_id)
 async def handle_media_group_init(message: Message, board_id: str | None, stream: str = 'ru'):

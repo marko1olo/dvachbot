@@ -268,6 +268,23 @@ async def _create_tables(db):
         );
         """)
         await cursor.execute("""
+        CREATE TABLE IF NOT EXISTS ShadowRejectLogs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            fake_post_num INTEGER,
+            user_id INTEGER NOT NULL,
+            anon_name TEXT NOT NULL DEFAULT '',
+            board_id TEXT NOT NULL,
+            content_type TEXT NOT NULL DEFAULT 'text',
+            text_content TEXT NOT NULL DEFAULT '',
+            file_id TEXT,
+            reply_to_post INTEGER,
+            drop_source TEXT NOT NULL DEFAULT '',
+            drop_reason TEXT NOT NULL DEFAULT '',
+            meta_json TEXT NOT NULL DEFAULT '{}',
+            created_at REAL NOT NULL
+        );
+        """)
+        await cursor.execute("""
         CREATE TABLE IF NOT EXISTS BroadcastQueue (
             post_num INTEGER PRIMARY KEY,
             created_at REAL NOT NULL,
@@ -1303,6 +1320,10 @@ async def _create_indices(db):
         await cursor.execute("CREATE INDEX IF NOT EXISTS idx_postcopies_message_id ON PostCopies(message_id);")
         await cursor.execute("CREATE INDEX IF NOT EXISTS idx_collagecopies_parent ON CollageCopies(parent_post_num);")
         await cursor.execute("CREATE INDEX IF NOT EXISTS idx_collagecopies_message_id ON CollageCopies(message_id);")
+        await cursor.execute("CREATE INDEX IF NOT EXISTS idx_shadowreject_created ON ShadowRejectLogs(created_at DESC);")
+        await cursor.execute("CREATE INDEX IF NOT EXISTS idx_shadowreject_user_ts ON ShadowRejectLogs(user_id, created_at DESC);")
+        await cursor.execute("CREATE INDEX IF NOT EXISTS idx_shadowreject_board_ts ON ShadowRejectLogs(board_id, created_at DESC);")
+        await cursor.execute("CREATE INDEX IF NOT EXISTS idx_shadowreject_post_num ON ShadowRejectLogs(fake_post_num);")
         await cursor.execute("CREATE INDEX IF NOT EXISTS idx_broadcastqueue_created_at ON BroadcastQueue(created_at);")
         # ЧАСТИЧНЫЙ индекс только по неотправленным. get_and_clear_broadcast_queue
         # опрашивает мост сайт -> бот в цикле запросом
@@ -3029,7 +3050,7 @@ async def get_shadow_mute_info(user_id: int, board_id: str) -> dict:
             try:
                 db = await get_pool()
                 query = """
-                    SELECT expires_at 
+                    SELECT expires_at, reason
                     FROM Mutes 
                     WHERE user_id = ? 
                       AND (board_id = ? OR board_id = 'ALL')
@@ -3048,6 +3069,7 @@ async def get_shadow_mute_info(user_id: int, board_id: str) -> dict:
                             'is_muted': True,
                             'expires_at': exp_ts,
                             'remaining_seconds': max(0.0, exp_ts - now_ts),
+                            'reason': str(row[1] or ""),
                         }
                 break
             except sqlite3.OperationalError as e:
@@ -4959,6 +4981,8 @@ def _cleanup_logs_and_alerts(con, logs_lifetime, alerts_lifetime):
     _delete_in_chunks(con, "UserAlerts", "created_at < ?", (time.time() - alerts_lifetime,))
     replies_cutoff = time.time() - (8 * 24 * 3600)
     _delete_in_chunks(con, "UserReplies", "created_at < ?", (replies_cutoff,))
+    shadow_reject_cutoff = time.time() - (14 * 24 * 3600)
+    _delete_in_chunks(con, "ShadowRejectLogs", "created_at < ?", (shadow_reject_cutoff,))
     try:
         con.execute("BEGIN IMMEDIATE")
         hf_cutoff = time.time() - (24 * 3600)
@@ -4985,6 +5009,19 @@ def _cleanup_logs_and_alerts(con, logs_lifetime, alerts_lifetime):
 def _cleanup_shadow_posts(con, shadow_lifetime):
     shadow_cutoff = time.time() - shadow_lifetime
     _delete_in_chunks(con, "Posts", "is_shadow = 1 AND timestamp < ?", (shadow_cutoff,))
+
+
+async def clean_old_shadow_reject_logs(retention_days: int = 14) -> int:
+    """Deletes ShadowRejectLogs entries older than retention_days."""
+    cutoff = time.time() - max(1, int(retention_days)) * 86400.0
+    from common.db_pool import get_pool, db_lock, db_transaction
+    async with db_lock:
+        db = await get_pool()
+        if not db:
+            return 0
+        async with db_transaction(db):
+            cur = await db.execute("DELETE FROM ShadowRejectLogs WHERE created_at < ?", (cutoff,))
+            return int(cur.rowcount or 0)
 
 def _cleanup_orphans(con):
     cleanup_targets = [
