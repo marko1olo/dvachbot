@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'tgach-v3';
+const CACHE_VERSION = 'tgach-v4';
 const STATIC_CACHE = `static-${CACHE_VERSION}`;
 const DYNAMIC_CACHE = `dynamic-${CACHE_VERSION}`;
 const IMAGE_CACHE = `images-${CACHE_VERSION}`;
@@ -62,22 +62,57 @@ self.addEventListener('activate', (event) => {
 // --- FETCH STRATEGIES ---
 self.addEventListener('fetch', (event) => {
     const req = event.request;
-    const url = new URL(req.url);
-
-    // 1. Игнорируем API, WS и Админку (всегда сеть)
-    if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/ws/') || url.pathname.startsWith('/admin')) {
+    if (req.method !== 'GET') {
+        return;
+    }
+    let url;
+    try {
+        url = new URL(req.url);
+    } catch (_) {
+        return;
+    }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
         return;
     }
 
-    // 2. СТАТИКА (Fonts, CSS, JS) -> Cache First (Скорость!)
+    // 1. Игнорируем API, WS, Auth, Login и Админку (всегда сеть)
+    if (
+        url.pathname.startsWith('/api/') ||
+        url.pathname.startsWith('/ws/') ||
+        url.pathname.startsWith('/admin') ||
+        url.pathname.startsWith('/auth/') ||
+        url.pathname === '/login' ||
+        url.pathname === '/static/sw.js'
+    ) {
+        return;
+    }
+
+    // 2a. JS/CSS статика -> Network First (свежие фиксы применяются сразу без Ctrl+Shift+R)
+    if (url.pathname.startsWith('/static/') && (url.pathname.endsWith('.js') || url.pathname.endsWith('.css'))) {
+        event.respondWith(
+            fetch(req)
+                .then((networkResp) => {
+                    if (networkResp && networkResp.ok) {
+                        const copy = networkResp.clone();
+                        caches.open(STATIC_CACHE).then((cache) => cache.put(req, copy));
+                    }
+                    return networkResp;
+                })
+                .catch(() => caches.match(req))
+        );
+        return;
+    }
+
+    // 2b. Остальная статика (Fonts, Icons, Sounds) -> Cache First (Скорость!)
     if (url.pathname.startsWith('/static/')) {
         event.respondWith(
             caches.match(req).then((cached) => {
                 return cached || fetch(req).then((networkResp) => {
-                    return caches.open(STATIC_CACHE).then((cache) => {
-                        cache.put(req, networkResp.clone());
-                        return networkResp;
-                    });
+                    if (networkResp && networkResp.ok) {
+                        const copy = networkResp.clone();
+                        caches.open(STATIC_CACHE).then((cache) => cache.put(req, copy));
+                    }
+                    return networkResp;
                 });
             })
         );
@@ -91,11 +126,14 @@ self.addEventListener('fetch', (event) => {
                 if (cached) return cached;
 
                 return fetch(req).then((networkResp) => {
-                    return caches.open(IMAGE_CACHE).then((cache) => {
-                        cache.put(req, networkResp.clone());
-                        trimCache(IMAGE_CACHE, MAX_IMAGES); // Чистим старое
-                        return networkResp;
-                    });
+                    if (networkResp && networkResp.ok) {
+                        const copy = networkResp.clone();
+                        caches.open(IMAGE_CACHE).then((cache) => {
+                            cache.put(req, copy);
+                            trimCache(IMAGE_CACHE, MAX_IMAGES); // Чистим старое
+                        });
+                    }
+                    return networkResp;
                 });
             })
         );
@@ -103,21 +141,22 @@ self.addEventListener('fetch', (event) => {
     }
 
     // 4. СТРАНИЦЫ (HTML) -> Network First -> Cache -> Offline Page
-    if (req.headers.get('accept').includes('text/html')) {
+    const acceptHeader = req.headers.get('accept') || '';
+    if (acceptHeader.includes('text/html')) {
         event.respondWith(
             fetch(req)
                 .then((networkResp) => {
-                    return caches.open(DYNAMIC_CACHE).then((cache) => {
-                        // Кэшируем копию страницы, чтобы она была доступна офлайн
-                        cache.put(req, networkResp.clone());
-                        return networkResp;
-                    });
+                    if (networkResp && networkResp.ok) {
+                        const copy = networkResp.clone();
+                        caches.open(DYNAMIC_CACHE).then((cache) => {
+                            cache.put(req, copy);
+                        });
+                    }
+                    return networkResp;
                 })
                 .catch(() => {
-                    // Если нет сети, ищем в кэше
                     return caches.match(req).then((cached) => {
                         if (cached) return cached;
-                        // Если нет в кэше, отдаем страницу заглушку
                         return caches.match('/static/offline.html');
                     });
                 })

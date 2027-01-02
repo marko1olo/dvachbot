@@ -3324,13 +3324,12 @@ async def ddos_guard_middleware(request: Request, call_next):
 async def security_headers_middleware(request: Request, call_next):
     response = await call_next(request)
     req_proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "").split(",")[0].strip().lower()
-    req_host = (request.headers.get("host") or "").split(":")[0].strip().lower()
-    is_local_http = req_proto != "https" and req_host in ("127.0.0.1", "localhost", "::1")
+    is_https = req_proto == "https"
 
     response.headers["X-Frame-Options"] = "SAMEORIGIN"
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-XSS-Protection"] = "1; mode=block"
-    if not is_local_http:
+    if is_https:
         response.headers["Strict-Transport-Security"] = (
             "max-age=63072000; includeSubDomains; preload"
         )
@@ -3341,10 +3340,10 @@ async def security_headers_middleware(request: Request, call_next):
         "style-src 'self' 'unsafe-inline'",
         "img-src 'self' data: https: blob:",
         "media-src 'self' https: blob:",
-        "connect-src 'self' https: wss:",
+        "connect-src 'self' https: wss:" if is_https else "connect-src 'self' http: https: ws: wss:",
         "frame-src 'self' https://www.youtube.com",
     ]
-    if not is_local_http:
+    if is_https:
         csp_parts.append("upgrade-insecure-requests")
     response.headers["Content-Security-Policy"] = "; ".join(csp_parts) + ";"
 
@@ -3358,7 +3357,11 @@ site_root = os.path.dirname(os.path.abspath(__file__))
 class CachedStaticFiles(StaticFiles):
     async def get_response(self, path: str, scope):
         clean_path = path.split("?")[0]
-        return await super().get_response(clean_path, scope)
+        resp = await super().get_response(clean_path, scope)
+        if clean_path.lstrip("/").lower() == "sw.js":
+            resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+            resp.headers["Pragma"] = "no-cache"
+        return resp
 
     def file_response(self, *args, **kwargs):
         resp = super().file_response(*args, **kwargs)
@@ -3406,7 +3409,7 @@ app.mount(
     name="static",
 )
 templates = Jinja2Templates(directory=os.path.join(site_root, "templates"))
-templates.env.globals["static_version"] = "10.10"
+templates.env.globals["static_version"] = "10.11"
 # Wave 10: Active-vs-quiet board nav ordering (30d activity); quiet boards stay 100% accessible by URL.
 ACTIVE_BOARD_ORDER = (
     "b",
@@ -3948,10 +3951,7 @@ class ProxyAwareSessionMiddleware(SessionMiddleware):
             await super().__call__(scope, receive, send)
             return
 
-        is_https, has_xfp = _is_https_request(scope)
-        client = scope.get("client")
-        client_host = client[0] if client else ""
-        is_local_direct = (not has_xfp) and client_host in ("127.0.0.1", "::1", "testclient")
+        is_https, _has_xfp = _is_https_request(scope)
         cookie_prefix = f"{self.session_cookie}=".encode("latin-1")
 
         async def _send_with_proto_secure(message) -> None:
@@ -3964,7 +3964,7 @@ class ProxyAwareSessionMiddleware(SessionMiddleware):
                         if is_https and not has_secure:
                             raw_headers[idx] = (k, v + b"; secure")
                             updated = True
-                        elif not is_https and is_local_direct and has_secure:
+                        elif not is_https and has_secure:
                             cleaned = re.sub(rb";\s*secure\b", b"", v, flags=re.IGNORECASE)
                             raw_headers[idx] = (k, cleaned)
                             updated = True
