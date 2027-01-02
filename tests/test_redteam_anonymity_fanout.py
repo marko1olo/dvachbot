@@ -257,17 +257,16 @@ async def test_pepperspray_dual_channel_mirror_reflection():
         ]
         assert len(chat_calls) >= 1
         chat_text = chat_calls[0].args[1] if len(chat_calls[0].args) > 1 else chat_calls[0].kwargs.get("text", "")
-        assert "РИКОШЕТ ЗЕРКАЛЬНОГО ЩИТА" in chat_text
+        assert "ТРЕЩИНА В ЗЕРКАЛЕ" in chat_text
 
-        # 2. Victim DM
+        # 2. Victim DM (shield cracked in half, zero raw attacker ID leak)
         dm_calls = [
             c for c in msg.bot.send_message.call_args_list
             if (c.args and c.args[0] == victim_id) or (c.kwargs.get("chat_id") == victim_id)
         ]
         assert len(dm_calls) >= 1
         victim_dm_text = dm_calls[0].args[1] if len(dm_calls[0].args) > 1 else dm_calls[0].kwargs.get("text", "")
-        assert "ЗЕРКАЛЬНЫЙ ЩИТ ОТРАЗИЛ ПЕРЦОВКУ" in victim_dm_text
-        assert generate_anon_name(attacker_id) in victim_dm_text
+        assert "ТВОЙ ЗЕРКАЛЬНЫЙ ЩИТ ПОМУТНЕЛ" in victim_dm_text
         assert str(attacker_id) not in victim_dm_text
 
 

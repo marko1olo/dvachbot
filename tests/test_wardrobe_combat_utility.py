@@ -518,6 +518,8 @@ async def test_shit_wardrobe_immunity_and_reflection(isolated_test_db):
         import shared_state
         shared_state._GLOBAL_COMBAT_COOLDOWNS.clear()
         shared_state._TARGET_LAST_ATTACKED_TS.clear()
+        if hasattr(main, "_SHIT_USER_COOLDOWN"):
+            main._SHIT_USER_COOLDOWN.clear()
 
         fake_msg.answer.reset_mock()
         await main.cmd_shit(fake_msg, board_id, stream="ru")
@@ -584,6 +586,8 @@ async def test_curse_and_schizopill_immunities(isolated_test_db):
         import shared_state
         shared_state._GLOBAL_COMBAT_COOLDOWNS.clear()
         shared_state._TARGET_LAST_ATTACKED_TS.clear()
+        if hasattr(main, "_SHIT_USER_COOLDOWN"):
+            main._SHIT_USER_COOLDOWN.clear()
 
         # /schizopill on Ward 6 patient -> immune
         fake_msg.answer.reset_mock()

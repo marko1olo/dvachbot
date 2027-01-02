@@ -419,26 +419,31 @@ def get_help_keyboard(category: str, board_id: str, stream: str = 'ru') -> Inlin
         builder.button(text=btn_menu, callback_data="menu_main")
         builder.adjust(2, 2, 2, 2)
     elif category == "boards":
+        import common.config as _cfg
+        site_online = bool(getattr(_cfg, "SITE_ONLINE", False))
         btn_back = "⬅️ Back to Help" if lang == 'en' else ("⬅️ ヘルプ一覧" if lang == 'jp' else "⬅️ Назад в Справку")
         btn_menu = "⚡ Quick Menu" if lang == 'en' else ("⚡ クイックメニュー" if lang == 'jp' else "⚡ Быстрое меню")
         if lang == 'en':
-            builder.button(text="🌐 Open tgach.top", url="https://tgach.top")
+            if site_online:
+                builder.button(text="🌐 Open tgach.top", url="https://tgach.top")
             builder.button(text="📢 News @tgach_bot", url="https://t.me/tgach_bot")
             builder.button(text="📂 Archive @tgchan_archive", url="https://t.me/tgchan_archive")
             builder.button(text="🆘 Support & FAQ", url="https://t.me/voprosy?start=rba30")
         elif lang == 'jp':
-            builder.button(text="🌐 tgach.top を開く", url="https://tgach.top")
+            if site_online:
+                builder.button(text="🌐 tgach.top を開く", url="https://tgach.top")
             builder.button(text="📢 @tgach_bot チャンネル", url="https://t.me/tgach_bot")
             builder.button(text="📂 @tgchan_archive 過去ログ", url="https://t.me/tgchan_archive")
             builder.button(text="🆘 サポート・問い合わせ", url="https://t.me/voprosy?start=rba30")
         else:
-            builder.button(text="🌐 Открыть tgach.top", url="https://tgach.top")
+            if site_online:
+                builder.button(text="🌐 Открыть tgach.top", url="https://tgach.top")
             builder.button(text="📢 Канал @tgach_bot", url="https://t.me/tgach_bot")
             builder.button(text="📂 Архив @tgchan_archive", url="https://t.me/tgchan_archive")
             builder.button(text="🆘 Поддержка / Вопросы", url="https://t.me/voprosy?start=rba30")
         builder.button(text=btn_back, callback_data="help:main")
         builder.button(text=btn_menu, callback_data="menu_main")
-        builder.adjust(1, 2, 1, 2)
+        builder.adjust(1, 2, 1, 2) if site_online else builder.adjust(2, 1, 2)
     else:
         btn_back = "⬅️ Back to Help" if lang == 'en' else ("⬅️ ヘルプ一覧" if lang == 'jp' else "⬅️ Назад в Справку")
         btn_menu = "⚡ Quick Menu" if lang == 'en' else ("⚡ クイックメニュー" if lang == 'jp' else "⚡ Быстрое меню")

@@ -130,6 +130,8 @@ class TestM2RoutersAndHandlers(unittest.IsolatedAsyncioTestCase):
         self.pool_patch_bank = patch("bank_engine.get_pool", AsyncMock(return_value=self.db))
         self.pool_patch.start()
         self.pool_patch_bank.start()
+        self.announce_patch_m = patch("market_engine.maybe_announce_market_listing", AsyncMock(return_value=False))
+        self.announce_patch_m.start()
 
         # Patch banner_manager.send_banner_message to route to bot.send_message
         async def _mock_send_banner(bot, chat_id, caption, reply_markup=None, category=None, parse_mode="HTML", **kwargs):
@@ -139,7 +141,7 @@ class TestM2RoutersAndHandlers(unittest.IsolatedAsyncioTestCase):
         self.banner_patch_b = patch("bank_engine._render_bank_view")
 
         # We can implement a clean transparent render wrapper
-        async def _test_render_market(target, text, kb, category="shop"):
+        async def _test_render_market(target, text, kb, category="shop", prefer_banner=True):
             if isinstance(target, CallbackQuery) or hasattr(target, "message"):
                 msg = getattr(target, "message", target)
                 if hasattr(msg, "edit_text"):
@@ -147,7 +149,7 @@ class TestM2RoutersAndHandlers(unittest.IsolatedAsyncioTestCase):
             else:
                 await target.answer(text=text, reply_markup=kb, parse_mode="HTML")
 
-        async def _test_render_bank(target, text, kb, category="wallet"):
+        async def _test_render_bank(target, text, kb, category="wallet", original_user_id=None):
             if isinstance(target, CallbackQuery) or hasattr(target, "message"):
                 msg = getattr(target, "message", target)
                 if hasattr(msg, "edit_text"):
@@ -163,6 +165,7 @@ class TestM2RoutersAndHandlers(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         self.banner_patch_m.stop()
         self.banner_patch_b.stop()
+        self.announce_patch_m.stop()
         self.pool_patch.stop()
         self.pool_patch_bank.stop()
         await self.db.close()
@@ -290,7 +293,7 @@ class TestM2RoutersAndHandlers(unittest.IsolatedAsyncioTestCase):
         msg_bad_price = make_mock_message(user_id=user_id, text="/sell заточка abc")
         await cmd_sell(msg_bad_price, board_id="b")
         sent_text_bad = msg_bad_price.answer.call_args.args[0] if msg_bad_price.answer.call_args.args else msg_bad_price.answer.call_args.kwargs.get("text")
-        self.assertIn("Неверный формат цены", sent_text_bad)
+        self.assertIn("Укажи корректную цену", sent_text_bad)
 
     # -------------------------------------------------------------------------
     # 3. Market Callback Handlers Tests
@@ -401,24 +404,24 @@ class TestM2RoutersAndHandlers(unittest.IsolatedAsyncioTestCase):
         items = {"knife_gun": True}
         await self.db.execute("INSERT INTO Users (user_id, board_id, balance, active_items) VALUES (?, 'b', 500, ?)", (user_id, json.dumps(items)))
 
-        # 1. Preset menu
+        # 1. Preset menu (dynamic 50% / 70% / 90% of knife shop price 300 ₪ -> 150 / 210 / 270)
         cb_preset = make_mock_callback(user_id=user_id, data="market_sell_item:knife")
         await cb_market_sell_item(cb_preset, board_id="b")
         cb_preset.message.edit_text.assert_called_once()
         edit_args = cb_preset.message.edit_text.call_args
         sent_kb = edit_args.kwargs.get("reply_markup")
         cb_datas = [btn.callback_data for row in sent_kb.inline_keyboard for btn in row]
-        self.assertIn("market_do_sell:knife:50", cb_datas)
-        self.assertIn("market_do_sell:knife:100", cb_datas)
-        self.assertIn("market_do_sell:knife:250", cb_datas)
+        self.assertIn("market_do_sell:knife:150", cb_datas)
+        self.assertIn("market_do_sell:knife:210", cb_datas)
+        self.assertIn("market_do_sell:knife:270", cb_datas)
 
-        # 2. Click preset 250 ₪
-        cb_do = make_mock_callback(user_id=user_id, data="market_do_sell:knife:250")
+        # 2. Click suggested preset 210 ₪
+        cb_do = make_mock_callback(user_id=user_id, data="market_do_sell:knife:210")
         await cb_market_do_sell(cb_do, board_id="b")
 
         listings = await get_user_listings(self.db, user_id)
         self.assertEqual(len(listings), 1)
-        self.assertEqual(listings[0]["price"], 250.0)
+        self.assertEqual(listings[0]["price"], 210.0)
 
     # -------------------------------------------------------------------------
     # 4. Bank Command Handlers Tests

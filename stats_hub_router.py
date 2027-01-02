@@ -256,10 +256,12 @@ async def on_stats_v2_callback(callback: types.CallbackQuery, board_id: str | No
         return
     action = parts[1]
     msg = callback.message if isinstance(callback.message, types.Message) else None
+    _chat = getattr(msg, "chat", None) if msg is not None else None
+    _cid = getattr(_chat, "id", None) if _chat is not None else None
     is_non_private = bool(
-        msg is not None and (
-            getattr(getattr(msg, "chat", None), "type", "private") in ("channel", "group", "supergroup")
-            or (isinstance(getattr(getattr(msg, "chat", None), "id", 0), int) and msg.chat.id < 0)
+        _chat is not None and (
+            getattr(_chat, "type", "private") in ("channel", "group", "supergroup")
+            or (isinstance(_cid, int) and _cid < 0)
         )
     )
 

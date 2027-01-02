@@ -144,15 +144,16 @@ class TestAnchorPromptFilteringAndAntiRepeat:
         assert "Объём:" in prompt
 
     @pytest.mark.asyncio
-    async def test_generate_anchor_reply_rejects_duplicate_and_unsafe_and_retries_llama(self):
+    async def test_generate_anchor_reply_rejects_duplicate_and_refusal_and_retries_llama(self):
         recent = ["Пафоса много, толку ноль, сиди тихо и не мешай нормальным людям."]
-        # Primary returns near-duplicate -> retries llama -> llama returns unsafe -> uses fallback
+        # Primary returns near-duplicate -> retries llama -> llama returns refusal -> uses fallback
+        # (Second-layer unsafe-word censor is intentionally disabled per policy.)
         with patch(
             "summarize.summarize_text_with_hf",
             new_callable=AsyncMock,
             side_effect=[
                 "Пафоса много, толку ноль, сиди тихо и не мешай остальным людям.",
-                "Выйди в окно прямо сейчас, неудачник.",
+                "Извините, как языковая модель, я не могу генерировать оскорбительные ответы.",
             ],
         ) as mock_llm:
             reply = await anchor_bot.generate_anchor_reply(

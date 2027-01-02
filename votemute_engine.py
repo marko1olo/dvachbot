@@ -512,7 +512,7 @@ def _format_remaining_ru(seconds: float) -> str:
 async def compute_dynamic_quorum(db, board_id: str, now: Optional[float] = None) -> int:
     """
     Computes dynamic quorum based on distinct non-shadow authors on board_id in the last 60 min:
-    max(5, min(9, ceil(active_1h * 0.45)))
+    max(3, min(6, ceil(active_1h * 0.35)))
     """
     ts = float(now if now is not None else time.time())
     cutoff = ts - ACTIVE_BOARD_WINDOW_SEC
@@ -1994,7 +1994,8 @@ async def cmd_votemute(message: types.Message, board_id: Optional[str] = None):
             "1. Ответь командой <code>/votemute</code> на пост нарушителя (реплаем).\n"
             "2. Или напиши <code>/votemute &lt;номер_поста&gt;</code>.\n\n"
             f"⚖️ При сборе <b>динамического кворума (от {VOTES_REQUIRED} до {DYNAMIC_QUORUM_MAX} голосов анонов за 10 минут)</b> нарушитель отправляется в <b>ЖЕЛЕЗНЫЙ МУТ на 30 минут</b> "
-            "(не продается за взятки в /shop!).",
+            "(не продается за взятки в /shop!).\n"
+            f"ℹ️ Голосовать могут аноны с ≥{MIN_POSTS_REQUIRED_FOR_QUORUM} постами за 7 дней; кворум растёт с онлайном.",
             parse_mode="HTML"
         )
         return

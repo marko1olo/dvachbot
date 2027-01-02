@@ -294,8 +294,10 @@ async def test_isolation_masking_and_leaderboard_strip_prefix(isolated_test_db):
         assert get_anon_id(uid_iso) not in c.kwargs["header_text"]
         assert get_anon_id(uid_iso) not in c.kwargs["body_text"]
 
-    # abu_engine drops anon hash tags next to fake op_id
-    assert "[" not in abu_engine._format_thread_mirror("hello").split("\n")[2]
+    # Wave 13 intentionally restored synthetic [tag] on _format_thread_mirror;
+    # _format_opushchenie and _format_punitive_deanon omit [tag] next to fake op_id.
+    mirror_line = abu_engine._format_thread_mirror("hello").split("\n")[2]
+    assert "[" in mirror_line and "]" in mirror_line
     assert "[" not in abu_engine._format_opushchenie("hello").split("\n")[2]
     assert "[" not in abu_engine._format_punitive_deanon("hello").split("\n")[2]
 

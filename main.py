@@ -5316,9 +5316,24 @@ def get_current_item_price(item_key: str, user_id: int | None = None, balance: f
     mult = market_state.get('multipliers', {}).get(item_key, 1.0)
     return max(10, int(base * mult))
 
-def _build_main_shop_hub(user_id: int, balance: float):
+async def _fetch_active_market_count(db) -> int:
+    """Fast best-effort count of active P2P listings for the shop hub discovery badge."""
+    try:
+        async with db.execute("SELECT COUNT(*) FROM MarketListings WHERE status = 'active'") as cur:
+            row = await cur.fetchone()
+        return int(row[0] or 0) if row and row[0] is not None else 0
+    except Exception:
+        return 0
+
+
+def _build_main_shop_hub(user_id: int, balance: float, market_count: int = 0):
     from shared_state import market_state
     market_event = market_state.get('event_text', 'Цены стабильны. Биржа работает в штатном режиме.')
+    market_btn_text = (
+        f"🏪 P2P Барахолка ({market_count} лотов)"
+        if market_count > 0
+        else "🏪 P2P Барахолка (/market)"
+    )
     text = (
         f"🏬 <b>ТОРГОВЫЙ ХАБ «ДВАЧ-ПЛАЗА»</b>\n"
         f"Твой баланс: <code>{int(balance):,} ₪</code> (Шекелей)\n\n"
@@ -5335,7 +5350,7 @@ def _build_main_shop_hub(user_id: int, balance: float):
     )
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [
-            InlineKeyboardButton(text="🏪 P2P Барахолка (/market)", callback_data="market_main_hub"),
+            InlineKeyboardButton(text=market_btn_text, callback_data="market_main_hub"),
             InlineKeyboardButton(text="🏦 Банк Абу (/bank)", callback_data="bank_main_hub")
         ],
         [
@@ -5544,7 +5559,10 @@ def _build_dressing_room_content(user_id: int, balance: float, active_items: dic
         for itm in page_items:
             st = "✅ Снять" if itm["is_equipped"] else "🔘 Надеть"
             cb_data = f"wardrobe_unequip_{itm['slot']}:p{page}" if itm["is_equipped"] else f"wardrobe_equip_{itm['id']}:p{page}"
-            kb_rows.append([InlineKeyboardButton(text=f"{st} {itm['name']}", callback_data=cb_data)])
+            row = [InlineKeyboardButton(text=f"{st} {itm['name']}", callback_data=cb_data)]
+            if not itm.get("is_equipped") and not itm.get("is_broken"):
+                row.append(InlineKeyboardButton(text="🏷 Продать", callback_data=f"market_sell_item:{itm['id']}"))
+            kb_rows.append(row)
 
         if total_pages > 1:
             nav_row = []
@@ -5678,7 +5696,71 @@ def _build_lootbox_shop_content(user_id: int, balance: float, active_items: dict
 
 
 
-def _build_lootbox_opened_content(reveal_text: str, user_id: int, balance: float, active_items: dict | None = None):
+def _resolve_lootbox_sellable_item_id(
+    reveal_text: str,
+    active_items: dict | None = None,
+    sellable_item_id: str | None = None,
+) -> str | None:
+    """Resolves a sellable market item_id from explicit arg or freshly dropped reward title."""
+    if sellable_item_id:
+        return sellable_item_id
+    if not reveal_text or not active_items:
+        return None
+    low_rev = reveal_text.lower()
+    if any(
+        tok in low_rev
+        for tok in (
+            "дубликат",
+            "компенсац",
+            "переплав",
+            "уже есть",
+            "уже в кармане",
+            "кэшбэк",
+            "кешбэк",
+            "утиль",
+            "сдан в ломбард",
+        )
+    ):
+        return None
+    m = re.search(r"Награда:</b>\s*<b>(.*?)</b>", reveal_text)
+    if not m:
+        return None
+    reward_title = re.sub(r"<[^>]+>", "", m.group(1)).strip().lower()
+    norm_title = re.sub(r"[^\wа-яё]+", " ", reward_title, flags=re.IGNORECASE).strip()
+    if not norm_title:
+        return None
+    try:
+        from market_engine import get_user_sellable_items_list
+        from wardrobe_engine import is_wardrobe_item_broken
+        sellable = get_user_sellable_items_list(active_items)
+    except Exception:
+        return None
+    candidates: list[tuple[int, str]] = []
+    for s_id, s_type, s_name in sellable:
+        if s_type == "lootbox":
+            continue
+        if s_type == "clothing" and is_wardrobe_item_broken(active_items, s_id):
+            continue
+        norm_name = re.sub(r"[^\wа-яё]+", " ", s_name.lower(), flags=re.IGNORECASE).strip()
+        if not norm_name:
+            continue
+        if norm_name == norm_title:
+            return s_id
+        if len(norm_name) >= 4 and norm_name in norm_title:
+            candidates.append((len(norm_name), s_id))
+    if candidates:
+        candidates.sort(reverse=True)
+        return candidates[0][1]
+    return None
+
+
+def _build_lootbox_opened_content(
+    reveal_text: str,
+    user_id: int,
+    balance: float,
+    active_items: dict | None = None,
+    sellable_item_id: str | None = None,
+):
     p_trash = get_current_item_price("lootbox_trash")
     p_gold = get_current_item_price("lootbox_gold")
 
@@ -5706,7 +5788,8 @@ def _build_lootbox_opened_content(reveal_text: str, user_id: int, balance: float
         f"📦 <b>Открыть еще кейсы:</b>\n"
         f"🗑️ Пакет ({p_trash} ₪) | 👑 Сейф ({p_gold} ₪) | 🐋 Олигарх ({current_whale_price:,} ₪)"
     )
-    kb = InlineKeyboardMarkup(inline_keyboard=[
+    resolved_sell_id = _resolve_lootbox_sellable_item_id(reveal_text, active_items, sellable_item_id)
+    kb_rows = [
         [
             InlineKeyboardButton(text=f"🗑️ Еще Пакет ({p_trash}₪)", callback_data="shop_buy_lootbox_trash"),
             InlineKeyboardButton(text=f"👑 Еще Сейф ({p_gold}₪)", callback_data="shop_buy_lootbox_gold")
@@ -5714,11 +5797,16 @@ def _build_lootbox_opened_content(reveal_text: str, user_id: int, balance: float
         [
             InlineKeyboardButton(text=whale_btn_text, callback_data="shop_buy_lootbox_whale")
         ],
-        [
-            InlineKeyboardButton(text="📋 Шансы и таблица дропов", callback_data="shop_cat_lootbox"),
-            InlineKeyboardButton(text="⬅️ В Хаб", callback_data="shop_main_hub")
-        ]
+    ]
+    if resolved_sell_id:
+        kb_rows.append([
+            InlineKeyboardButton(text="🏷 Продать на Барахолке", callback_data=f"market_sell_item:{resolved_sell_id}")
+        ])
+    kb_rows.append([
+        InlineKeyboardButton(text="📋 Шансы и таблица дропов", callback_data="shop_cat_lootbox"),
+        InlineKeyboardButton(text="⬅️ В Хаб", callback_data="shop_main_hub")
     ])
+    kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
     return text, kb
 
 
@@ -6097,7 +6185,8 @@ async def cmd_shop(message: types.Message, board_id: str | None, stream: str = '
     user_id = message.from_user.id
     db = await get_pool()
     balance = await get_user_global_balance(db, user_id)
-    text, kb = _build_main_shop_hub(user_id, balance)
+    market_count = await _fetch_active_market_count(db)
+    text, kb = _build_main_shop_hub(user_id, balance, market_count=market_count)
 
     from banner_manager import send_banner_message
     sent_msg = await send_banner_message(
@@ -6763,8 +6852,15 @@ async def cmd_amulet(message: types.Message, board_id: str | None, stream: str =
                 f"2. Иммунитет от спонтанных наездов Киберчеда и Anchor.\n"
                 f"3. Разворот стрелок на атакующего.\n"
                 f"4. 5 стилей ответа (Микс с анти-повтором, Падает ниц, База, Серьёзно, С неохотой).\n\n"
-                f"Купить за <b>{p_amulet} ₪</b> можно в /shop."
+                f"Купить за <b>{p_amulet} ₪</b> можно кнопкой ниже или в /shop.\n"
+                f"💡 <i>Бесплатно отключить роасты: <code>/slop hide</code></i>"
             )
+            kb = InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(
+                    text=f"🧿 Купить Оберег ({p_amulet} ₪)",
+                    callback_data="shop_buy_cyberchad_amulet",
+                )
+            ]])
         else:
             is_off_request = cmd_name in ("unamulet", "unamule", "снятьоберег", "снять_оберег", "noamulet") or sub in (
                 "off", "none", "0", "remove", "del", "clear", "снять", "убрать", "выкл", "reset"
@@ -6806,7 +6902,12 @@ async def cmd_amulet(message: types.Message, board_id: str | None, stream: str =
                 reply_msg, kb = _render_amulet_card(active_items, now)
 
     if reply_mode == "reply":
-        await message.reply(reply_msg, parse_mode="HTML")
+        if kb is not None:
+            sent_reply = await message.reply(reply_msg, reply_markup=kb, parse_mode="HTML")
+            if sent_reply and hasattr(sent_reply, 'message_id') and getattr(getattr(sent_reply, 'chat', None), 'id', None) is not None:
+                _record_menu_owner(sent_reply.chat.id, sent_reply.message_id, user_id)
+        else:
+            await message.reply(reply_msg, parse_mode="HTML")
         return
 
     from banner_manager import send_banner_message
@@ -7092,7 +7193,8 @@ async def cb_shop_main_hub(callback: types.CallbackQuery, board_id: str | None):
     user_id = callback.from_user.id
     db = await get_pool()
     balance = await get_user_global_balance(db, user_id)
-    text, kb = _build_main_shop_hub(user_id, balance)
+    market_count = await _fetch_active_market_count(db)
+    text, kb = _build_main_shop_hub(user_id, balance, market_count=market_count)
     await _render_shop_subview(callback, text, kb, category="shop")
     await safe_callback_answer(callback)
 
@@ -8706,7 +8808,8 @@ async def cb_shop_buy(callback: types.CallbackQuery, board_id: str | None):
         text, kb = _build_weapons_shop_content(user_id, new_bal, shit_charges=_get_shit_charges(ai_updated))
         await _render_shop_subview(callback, text, kb, category="weapons")
     else:
-        text, kb = _build_main_shop_hub(user_id, new_bal)
+        market_count = await _fetch_active_market_count(db)
+        text, kb = _build_main_shop_hub(user_id, new_bal, market_count=market_count)
         await _render_shop_subview(callback, text, kb, category="shop")
 
 
@@ -9629,26 +9732,6 @@ async def cmd_pepperspray(message: types.Message, board_id: str | None, stream: 
         )
         try:
             await message.bot.send_message(target_id, crack_dm, parse_mode="HTML")
-        except Exception:
-            pass
-        return
-    elif action_type == "reflected":
-        await message.bot.send_message(
-            message.chat.id,
-            "🔰 <b>РИКОШЕТ ЗЕРКАЛЬНОГО ЩИТА!</b>\n"
-            "Струя перца отразилась от Зеркального Щита жертвы прямо тебе в глаза!\n"
-            "Ты ослеплен на 30 минут! <i>(Баллончик израсходован)</i>",
-            reply_to_message_id=message.reply_to_message.message_id,
-            parse_mode="HTML"
-        )
-        try:
-            attacker_anon = generate_anon_name(user_id)
-            await message.bot.send_message(
-                target_id,
-                f"🪞 <b>ЗЕРКАЛЬНЫЙ ЩИТ ОТРАЗИЛ ПЕРЦОВКУ В /{board_id}/!</b>\n"
-                f"Анон {attacker_anon} попытался залить тебя перцем, но твой щит отразил струю прямо ему в глаза!",
-                parse_mode="HTML"
-            )
         except Exception:
             pass
         return
@@ -14697,7 +14780,7 @@ async def cmd_wallet(message: types.Message, board_id: str | None, stream: str =
 
     is_new_wallet = False
     if balance == 0 and is_verified == 0 and last_failed == 0:
-        start_bal = float(random.randint(8, 15))
+        start_bal = float(random.randint(50, 100))
         is_new_wallet = True
         async with db_transaction(db):
             await db.execute(
@@ -26599,9 +26682,10 @@ async def reply_notifier_task():
                     if bot_username and board_id in THREAD_BOARDS and thread_id:
                         tg_url = f"https://t.me/{bot_username}?start=thread_{thread_id}"
                         buttons.append(InlineKeyboardButton(text=tg_btn_text, url=tg_url))
-                    buttons.append(InlineKeyboardButton(text=web_btn_text, url=thread_url))
+                    if _is_site_online():
+                        buttons.append(InlineKeyboardButton(text=web_btn_text, url=thread_url))
 
-                    keyboard = InlineKeyboardMarkup(inline_keyboard=[buttons])
+                    keyboard = InlineKeyboardMarkup(inline_keyboard=[buttons]) if buttons else None
                     sent_msg = None
                     try:
                         sent_msg = await bot_instance.send_message(recipient_id, text, reply_markup=keyboard, parse_mode="HTML")
@@ -36351,14 +36435,13 @@ async def start_background_tasks(bots: dict[str, Bot], healthcheck_site: web.TCP
     except Exception:
         pass
     tasks_to_run["wave13_combat_buff_announcer"] = lambda: _announce_wave13_combat_buff_once(bots)
-    _wh_bot = bots.get('ru') or bots.get('b') or (active_bots_list[0] if active_bots_list else None)
     _wh_sched_task = _WITCHING_HOUR_TASKS.get("witching_hour_scheduler")
     if _wh_sched_task is None or (callable(getattr(_wh_sched_task, "done", None)) and _wh_sched_task.done()):
         tasks_to_run["witching_hour_scheduler"] = lambda: __import__('witching_hour').witching_hour_scheduler()
-    if _wh_bot is not None:
+    if bots:
         _wh_ghost_task = _WITCHING_HOUR_TASKS.get("witching_hour_ghost_worker")
         if _wh_ghost_task is None or (callable(getattr(_wh_ghost_task, "done", None)) and _wh_ghost_task.done()):
-            tasks_to_run["witching_hour_ghost_worker"] = lambda _b=_wh_bot: __import__('witching_hour').witching_hour_ghost_worker(_b)
+            tasks_to_run["witching_hour_ghost_worker"] = lambda _bs=bots: __import__('witching_hour').witching_hour_ghost_worker(_bs)
     if ENABLE_REPLY_NOTIFICATIONS:
         tasks_to_run["reply_notifier_task"] = lambda: reply_notifier_task()
     tasks = []
@@ -37240,7 +37323,14 @@ async def process_report_pipeline(
 
     # 6. Notify all admins with interactive multi-select keyboard
     from common.anon_identity import get_anon_id, safe_user_hash, generate_anon_name
-    post_link_str = f"<a href=\"https://tgach.top/{board_id}/res/{thread_id or post_num}.html#post-{post_num}\">#{post_num}</a>" if post_num else f"сообщение <code>{msg_id}</code>"
+    if post_num:
+        post_link_str = (
+            f"<a href=\"https://tgach.top/{board_id}/res/{thread_id or post_num}.html#post-{post_num}\">#{post_num}</a>"
+            if _is_site_online()
+            else f"<code>#{post_num}</code>"
+        )
+    else:
+        post_link_str = f"сообщение <code>{msg_id}</code>"
     anon_suspect_name = generate_anon_name(author_id) if author_id else "Неизвестный"
     reason_line = f"\n💬 <b>Причина:</b> <i>{escape_html(reason_text)}</i>" if reason_text else ""
     anon_reporter_str = generate_anon_name(reporter_id) if reporter_id else "Анонимус"

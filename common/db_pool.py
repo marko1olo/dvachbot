@@ -1134,7 +1134,10 @@ async def safe_begin_immediate(db, priority: bool = False, max_retries: int = 5,
                 in_tx = getattr(conn, "in_transaction", False)
         if in_tx:
             logger.warning("⚠️ [DB_POOL] safe_begin_immediate: обнаружена осиротевшая транзакция, сбрасываем...")
+            was_shared = (db is _db_connection)
             await reset_orphaned_transaction(db)
+            if was_shared and db is not _db_connection:
+                db = await get_pool()
 
         for attempt in range(max_retries):
             try:
@@ -1148,12 +1151,20 @@ async def safe_begin_immediate(db, priority: bool = False, max_retries: int = 5,
                     logger.warning("⚠️ [DB_POOL] safe_begin_immediate: незакрытая транзакция, выполняем ROLLBACK и повторяем BEGIN IMMEDIATE...")
                     try:
                         await db.execute("ROLLBACK")
-                    except Exception:
-                        pass
+                    except Exception as rb_err:
+                        if _is_sqlite_interrupted_error(rb_err) and db is _db_connection and attempt < max_retries - 1:
+                            await recycle_interrupted_connection(db)
+                            db = await get_pool()
+                            continue
                     await db.execute("BEGIN IMMEDIATE")
                     _task_tx_depth.set(depth + 1)
                     _task_safe_begin_acquired_lock.set(lock_acquired)
                     return True
+                if _is_sqlite_interrupted_error(e) and attempt < max_retries - 1:
+                    if db is _db_connection:
+                        await recycle_interrupted_connection(db)
+                        db = await get_pool()
+                        continue
                 if ("locked" in err_str or "busy" in err_str) and attempt < max_retries - 1:
                     if lock_acquired:
                         db_lock.release()

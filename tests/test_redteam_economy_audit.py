@@ -49,19 +49,19 @@ from dice_duel_engine import (
 
 def test_pay_parse_arithmetic_fuzzing():
     """RedTeam fuzzing on _parse_pay_amount with extreme/malicious inputs."""
-    assert _parse_pay_amount("nan", 1000.0) == (None, "negative_or_zero")
-    assert _parse_pay_amount("inf", 1000.0) == (None, "negative_or_zero")
-    assert _parse_pay_amount("-inf", 1000.0) == (None, "negative_or_zero")
-    assert _parse_pay_amount("infinity", 1000.0) == (None, "negative_or_zero")
-    assert _parse_pay_amount("-infinity", 1000.0) == (None, "negative_or_zero")
+    assert _parse_pay_amount("nan", 1000.0) == (None, "invalid_format")
+    assert _parse_pay_amount("inf", 1000.0) == (None, "too_large")
+    assert _parse_pay_amount("-inf", 1000.0) == (None, "too_large")
+    assert _parse_pay_amount("infinity", 1000.0) == (None, "too_large")
+    assert _parse_pay_amount("-infinity", 1000.0) == (None, "too_large")
 
     assert _parse_pay_amount("1e308", 1000.0) == (None, "too_large")
-    assert _parse_pay_amount("1e999", 1000.0) == (None, "negative_or_zero")
+    assert _parse_pay_amount("1e999", 1000.0) == (None, "too_large")
     assert _parse_pay_amount("-1e308", 1000.0) == (None, "negative_or_zero")
 
     assert _parse_pay_amount("0", 1000.0) == (None, "negative_or_zero")
     assert _parse_pay_amount("-100", 1000.0) == (None, "negative_or_zero")
-    assert _parse_pay_amount("0.1", 1000.0) == (None, "negative_or_zero")
+    assert _parse_pay_amount("0.1", 1000.0) == (None, "fractional_less_than_one")
     assert _parse_pay_amount("50.5", 1000.0) == (50, None)
     assert _parse_pay_amount("1,5k", 10000.0) == (1500, None)
 
@@ -199,8 +199,8 @@ async def test_auction_instant_outbid_refund_guarantee(isolated_test_db):
     await add_user_global_balance(db, user_c, "b", 200_000.0)
 
     auc_id = await create_auction(
-        db, lot_type="custom_role", title="VIP Role",
-        description="VIP Role Description", start_price=50000.0,
+        db, lot_type="cyberchad_hit", title="CyberChad Hit",
+        description="Voucher for /chad_hit", start_price=50000.0,
         min_bid_step=5000.0, duration_sec=3600.0, board_id="b"
     )
 
@@ -229,8 +229,8 @@ async def test_auction_bid_validations_and_rejections(isolated_test_db):
     await add_user_global_balance(db, user_a, "b", 100_000.0)
 
     auc_id = await create_auction(
-        db, lot_type="board_pin", title="Top Pin",
-        description="Pin for 24h", start_price=50000.0,
+        db, lot_type="extinguisher_pack", title="OBEP Extinguisher Pack",
+        description="Extinguisher pack", start_price=50000.0,
         min_bid_step=5000.0, duration_sec=3600.0, board_id="b"
     )
 
@@ -267,8 +267,8 @@ async def test_auction_finish_burns_100_percent_to_abu_fund(isolated_test_db):
     await add_user_global_balance(db, user_a, "b", 200_000.0)
 
     auc_id = await create_auction(
-        db, lot_type="custom_role", title="Role 1",
-        description="[Олигарх]", start_price=50000.0,
+        db, lot_type="lootbox_bundle", title="Lootbox Bundle",
+        description="Bundle of safes", start_price=50000.0,
         min_bid_step=5000.0, duration_sec=300.0, board_id="b"
     )
 
@@ -401,8 +401,15 @@ async def test_dice_duel_self_play_and_atomic_escrow(isolated_test_db):
     assert not ok_spent
     assert "У создателя вызова уже не хватает шекелей" in msg_spent
 
+    # Insolvent challenger auto-cancels stale pending challenge; re-challenge after topping up.
     await add_user_global_balance(db, user_a, "b", 900.0)
-    ok_acc, msg_acc, game = await accept_dice_challenge(gid, user_b)
+    ok_stale, _, _ = await accept_dice_challenge(gid, user_b)
+    assert not ok_stale
+    import dice_duel_engine
+    dice_duel_engine.user_last_dice_created.pop(user_a, None)
+    ok_new, _, gid2 = await create_dice_challenge("b", user_a, 500)
+    assert ok_new
+    ok_acc, msg_acc, game = await accept_dice_challenge(gid2, user_b)
     assert ok_acc
 
     assert await get_user_global_balance(db, user_a) == 500.0

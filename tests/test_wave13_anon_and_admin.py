@@ -481,8 +481,7 @@ async def test_stats_hub_menu_callback_and_site_offline():
 @pytest.mark.asyncio
 async def test_newbie_grant_keyboard_and_auto_auction_rotation(isolated_test_db):
     lot_types = [t[0] for t in daily_abu_airdrop_engine.AUTO_AUCTION_LOTS]
-    assert "extinguisher_pack" not in lot_types
-    assert set(lot_types) == {"cyberchad_hit", "diplomatic_passport", "lootbox_bundle"}
+    assert set(lot_types) == {"cyberchad_hit", "extinguisher_pack", "diplomatic_passport", "lootbox_bundle"}
 
     # With NY active & unclaimed -> includes ny:claim_gift
     kb_ny = daily_abu_airdrop_engine.build_newbie_grant_keyboard(ny_active=True, ny_gift_claimed=False)

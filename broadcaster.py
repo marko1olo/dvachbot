@@ -38,6 +38,21 @@ runtime_logger = getattr(main, 'runtime_logger', None) or logging.getLogger('run
 
 DELIVERY_MAX_CHUNK_SIZE = BOT_DELIVERY_MAX_CHUNK_SIZE
 
+_BLOCKED_BAD_REQUEST_MARKERS = (
+    "user_is_blocked",
+    "chat not found",
+    "user not found",
+    "bot was blocked by the user",
+    "user is deactivated",
+    "bot_to_bot",
+    "user_bot_to_bot_disabled",
+    "group chat was deactivated",
+)
+
+
+def _is_blocked_bad_request(err_low: str) -> bool:
+    return any(marker in err_low for marker in _BLOCKED_BAD_REQUEST_MARKERS)
+
 
 def add_you_to_my_posts_fast(text: str, user_id: int, post_authors: dict[int, int]) -> str:
     """Улучшенная версия: не использует замок, защищена от порчи префиксов чисел постов."""
@@ -541,6 +556,8 @@ class MessageBroadcaster:
         self._media_probe_done = False
         self._healed_media_cache = {}
         self._persisted_file_ids = set()
+        self._persist_file_id_retry_after: dict[str, float] = {}
+        self._persist_file_id_cooldown_sec: float = 30.0
         self._failed_media_ids = set()
         self._mg_orig_indices: list[int] | None = None
 
@@ -1049,6 +1066,11 @@ class MessageBroadcaster:
         async with self._media_heal_lock:
             if new_fid in self._persisted_file_ids:
                 return
+            _retry_after_map = getattr(self, "_persist_file_id_retry_after", None)
+            if isinstance(_retry_after_map, dict):
+                _next_try_ts = _retry_after_map.get(new_fid, 0.0)
+                if _next_try_ts and time.monotonic() < _next_try_ts:
+                    return
             try:
                 import hashlib
                 from common.db_pool import get_pool, db_lock, db_transaction
@@ -1140,7 +1162,13 @@ class MessageBroadcaster:
                     self.content_for_common.pop("file_path", None)
                 self._persisted_file_ids.add(new_fid)
                 self._persisted_file_ids.add(effective_fid)
+                if isinstance(_retry_after_map, dict):
+                    _retry_after_map.pop(new_fid, None)
+                    _retry_after_map.pop(effective_fid, None)
             except Exception as exc:
+                if isinstance(_retry_after_map, dict):
+                    _cooldown = float(getattr(self, "_persist_file_id_cooldown_sec", 30.0))
+                    _retry_after_map[new_fid] = time.monotonic() + _cooldown
                 runtime_logger.warning(
                     "persist_uploaded_voice_file_id_failed post=%s err=%s",
                     self.post_num,
@@ -1627,14 +1655,22 @@ class MessageBroadcaster:
             return
 
         # CIRCUIT BREAKER & SAFETY GUARDS:
-        # 1. Bot identity check: verify this bot is actually authorized for this board
+        # 1. Bot identity check: verify this board has its own dedicated token and this bot matches it.
+        # Never fall back to /b/'s token — otherwise a foreign /b/ bot broadcast could purge tokenless boards like /biz/.
         from common.board_config import BOARD_CONFIG
-        board_token = BOARD_CONFIG.get(self.board_id, {}).get("token") or BOARD_CONFIG.get("b", {}).get("token")
+        raw_board_token = BOARD_CONFIG.get(self.board_id, {}).get("token")
+        board_token = raw_board_token.strip() if isinstance(raw_board_token, str) else ""
         current_token = getattr(self.bot_instance, "token", None)
-        if board_token and current_token and current_token != board_token:
+        if not board_token:
+            runtime_logger.warning(
+                f"🚨 [CIRCUIT BREAKER] Suppressed user removal on '{self.board_id}': "
+                f"board has no dedicated bot token configured. No users will be removed!"
+            )
+            return
+        if not isinstance(current_token, str) or not current_token.strip() or current_token.strip() != board_token:
             runtime_logger.critical(
                 f"🚨 [CIRCUIT BREAKER] Suppressed user removal on '{self.board_id}': "
-                f"bot token mismatch (broadcast used foreign bot). No users will be removed!"
+                f"bot token mismatch (broadcast used foreign or tokenless bot). No users will be removed!"
             )
             return
 
@@ -2400,7 +2436,7 @@ class MessageBroadcaster:
                         return res
                     except TelegramBadRequest as s_err:
                         err_s = s_err.message.lower()
-                        if "user_is_blocked" in err_s:
+                        if _is_blocked_bad_request(err_s):
                             self.blocked_users.add(uid)
                             raise TelegramForbiddenError(method=s_err.method, message=s_err.message)
                         if any(k in err_s for k in ("photo_invalid_dimensions", "webpage_media_empty", "webpage_curl_failed", "image_process_failed")):
@@ -2426,7 +2462,7 @@ class MessageBroadcaster:
                         break
                     except TelegramBadRequest as mg_err:
                         err_mg = mg_err.message.lower()
-                        if "user_is_blocked" in err_mg:
+                        if _is_blocked_bad_request(err_mg):
                             self.blocked_users.add(uid)
                             raise TelegramForbiddenError(method=mg_err.method, message=mg_err.message)
                         m_bad = re.search(r'failed to send message #(\d+)', mg_err.message, re.IGNORECASE)
@@ -2629,6 +2665,43 @@ class MessageBroadcaster:
                                         "delivery_ai_voice_resynth_failed post=%s err=%s",
                                         self.post_num, _resynth_err,
                                     )
+                    if (
+                        (not file_source or (isinstance(file_source, str) and (file_source.strip().startswith('<') or not file_source.strip())))
+                        and isinstance(current_content.get("banner_filename"), str)
+                        and current_content.get("banner_filename").strip()
+                    ):
+                        _raw_bname = current_content["banner_filename"].strip()
+                        _safe_bname = os.path.basename(_raw_bname.replace("\\", "/"))
+                        if _safe_bname and _safe_bname == _raw_bname and _safe_bname not in (".", ".."):
+                            try:
+                                import banner_manager
+                                _bdir = getattr(banner_manager, "BANNERS_DIR", None)
+                                if _bdir:
+                                    _bdir_abs = os.path.abspath(str(_bdir))
+                                    _bpath_abs = os.path.abspath(os.path.join(_bdir_abs, _safe_bname))
+                                    if (
+                                        os.path.commonpath([_bdir_abs, _bpath_abs]) == _bdir_abs
+                                        and os.path.isfile(_bpath_abs)
+                                    ):
+                                        def _read_banner_fp(p: str) -> bytes:
+                                            with open(p, "rb") as f:
+                                                return f.read()
+                                        _b_bytes = await asyncio.to_thread(_read_banner_fp, _bpath_abs)
+                                        if _b_bytes:
+                                            if ct == 'photo' and 10_485_760 < len(_b_bytes) <= 52_428_800:
+                                                ct = 'document'
+                                                self.content['type'] = 'document'
+                                                self.content_for_common['type'] = 'document'
+                                                current_content['type'] = 'document'
+                                            file_source = BufferedInputFile(_b_bytes, filename=_safe_bname)
+                                            self.content["image_bytes"] = _b_bytes
+                                            self.content_for_common["image_bytes"] = _b_bytes
+                                            current_content["image_bytes"] = _b_bytes
+                            except Exception as _b_err:
+                                runtime_logger.warning(
+                                    "Error reading banner_filename fallback in broadcaster post=%s: %s",
+                                    self.post_num, _b_err,
+                                )
                     if not file_source or (isinstance(file_source, str) and (file_source.strip().startswith('<') or not file_source.strip())):
                         return await _send_text_fallback("missing_or_invalid_file_source")
                     if self.media_url_text_fallback and current_content.get("image_url"):
@@ -2861,8 +2934,13 @@ class MessageBroadcaster:
                                         request_timeout=request_timeout,
                                     )
                                     break
+                                except (TelegramForbiddenError, TelegramRetryAfter):
+                                    raise
                                 except TelegramBadRequest as single_mg_err:
                                     err_smg = single_mg_err.message.lower()
+                                    if _is_blocked_bad_request(err_smg):
+                                        self.blocked_users.add(uid)
+                                        raise TelegramForbiddenError(method=single_mg_err.method, message=single_mg_err.message)
                                     if "message to be replied not found" in err_smg and reply_to_mid:
                                         reply_to_mid = None
                                         continue
@@ -2912,7 +2990,7 @@ class MessageBroadcaster:
                                 break
                             except TelegramBadRequest as single_err:
                                 err_single = single_err.message.lower()
-                                if "user_is_blocked" in err_single:
+                                if _is_blocked_bad_request(err_single):
                                     self.blocked_users.add(uid)
                                     raise TelegramForbiddenError(method=single_err.method, message=single_err.message)
                                 if "message to be replied not found" in err_single and reply_to_mid:
@@ -2972,13 +3050,7 @@ class MessageBroadcaster:
                             raise
                         except TelegramBadRequest as mg_err:
                             err_low = mg_err.message.lower()
-                            if (
-                                "user_is_blocked" in err_low
-                                or "chat not found" in err_low
-                                or "user not found" in err_low
-                                or "bot was blocked by the user" in err_low
-                                or "user is deactivated" in err_low
-                            ):
+                            if _is_blocked_bad_request(err_low):
                                 self.blocked_users.add(uid)
                                 raise TelegramForbiddenError(method=mg_err.method, message=mg_err.message)
                             if "message to be replied not found" in err_low and reply_to_mid:
@@ -3131,6 +3203,9 @@ class MessageBroadcaster:
                                         caption_delivered = True
                             except TelegramBadRequest as ind_err:
                                 ind_low = ind_err.message.lower()
+                                if _is_blocked_bad_request(ind_low):
+                                    self.blocked_users.add(uid)
+                                    raise TelegramForbiddenError(method=ind_err.method, message=ind_err.message)
                                 if "message to be replied not found" in ind_low and item_kwargs.get('reply_to_message_id'):
                                     if not sent_individual_msgs:
                                         reply_to_mid = None
@@ -3143,6 +3218,13 @@ class MessageBroadcaster:
                                             if cap:
                                                 caption_delivered = True
                                         continue
+                                    except (TelegramForbiddenError, TelegramRetryAfter):
+                                        raise
+                                    except TelegramBadRequest as ind_retry_err:
+                                        if _is_blocked_bad_request(ind_retry_err.message.lower()):
+                                            self.blocked_users.add(uid)
+                                            raise TelegramForbiddenError(method=ind_retry_err.method, message=ind_retry_err.message)
+                                        runtime_logger.debug(f"Retry without reply_to failed in sequential fallback: {ind_retry_err}")
                                     except Exception as ind_retry_err:
                                         runtime_logger.debug(f"Retry without reply_to failed in sequential fallback: {ind_retry_err}")
                                 if m_type == 'photo' and ("too big" in ind_low or "file of size" in ind_low or "photo_invalid_dimensions" in ind_low):
@@ -3161,6 +3243,8 @@ class MessageBroadcaster:
                                     except Exception as doc_err:
                                         runtime_logger.debug(f"Document fallback after photo rejection failed: {doc_err}")
                                 runtime_logger.debug(f"Skipping broken item in sequential fallback: {ind_err}")
+                            except (TelegramForbiddenError, TelegramRetryAfter):
+                                raise
                             except Exception:
                                 pass
 
@@ -3330,7 +3414,7 @@ class MessageBroadcaster:
                     return res
             except TelegramBadRequest as e:
                 err_low = e.message.lower()
-                if "user_is_blocked" in err_low:
+                if _is_blocked_bad_request(err_low):
                     self.blocked_users.add(uid)
                     raise TelegramForbiddenError(method=e.method, message=e.message)
                 is_photo_size_err = ct == 'photo' and (

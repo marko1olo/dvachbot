@@ -185,13 +185,23 @@ class TestWitchingHourWave13:
         async def _fake_get_pool():
             return isolated_test_db
 
+        fake_cfg = {
+            "b": {"token": "fake_b_tok"},
+            "sex": {"token": "fake_sex_tok"},
+            "biz": {"token": None},
+        }
+        bot_b = AsyncMock(token="fake_b_tok")
+        bot_sex = AsyncMock(token="fake_sex_tok")
+        bots_dict = {"b": bot_b, "sex": bot_sex}
+
         caplog.set_level(logging.INFO, logger="witching_hour")
-        with patch("common.db_pool.get_pool", side_effect=_fake_get_pool), \
+        with patch.dict("common.board_config.BOARD_CONFIG", fake_cfg, clear=False), \
+             patch("common.db_pool.get_pool", side_effect=_fake_get_pool), \
              patch("witching_hour.time.time", return_value=night_ts), \
              patch("witching_hour.is_witching_hour_active", return_value=True), \
              patch("witching_hour.random.random", return_value=0.02), \
              patch("summarize.summarize_text_with_hf", new_callable=AsyncMock, side_effect=RuntimeError("llm down")):
-            posted = await witching_hour._run_ghost_tick(AsyncMock(), _main=fake_main)
+            posted = await witching_hour._run_ghost_tick(bot_b, _main=fake_main)
 
         assert posted is True
         cfg = send_mock.call_args.args[0]
@@ -234,26 +244,31 @@ class TestWitchingHourWave13:
         )
 
         # Anti-loop cooldowns: +60s blocked globally, +421s blocked per-board on 'b', allowed on 'sex'
-        with patch("common.db_pool.get_pool", side_effect=_fake_get_pool), \
+        with patch.dict("common.board_config.BOARD_CONFIG", fake_cfg, clear=False), \
+             patch("common.db_pool.get_pool", side_effect=_fake_get_pool), \
              patch("witching_hour.time.time", return_value=night_ts + 60.0), \
              patch("witching_hour.is_witching_hour_active", return_value=True), \
              patch("witching_hour.random.random", return_value=0.02):
-            assert await witching_hour._run_ghost_tick(AsyncMock(), _main=fake_main) is False
+            assert await witching_hour._run_ghost_tick(bot_b, _main=fake_main) is False
 
-        with patch("common.db_pool.get_pool", side_effect=_fake_get_pool), \
+        with patch.dict("common.board_config.BOARD_CONFIG", fake_cfg, clear=False), \
+             patch("common.db_pool.get_pool", side_effect=_fake_get_pool), \
              patch("witching_hour.time.time", return_value=night_ts + 421.0), \
              patch("witching_hour.is_witching_hour_active", return_value=True), \
              patch("witching_hour.random.random", return_value=0.02):
-            assert await witching_hour._run_ghost_tick(AsyncMock(), _main=fake_main) is False
+            assert await witching_hour._run_ghost_tick(bot_b, _main=fake_main) is False
 
         fake_main.board_data["sex"] = {"users": {"active": {303}, "banned": set()}}
-        with patch("common.db_pool.get_pool", side_effect=_fake_get_pool), \
+        fake_main.board_data["biz"] = {"users": {"active": {401, 402, 403}, "banned": set()}}
+        with patch.dict("common.board_config.BOARD_CONFIG", fake_cfg, clear=False), \
+             patch("common.db_pool.get_pool", side_effect=_fake_get_pool), \
              patch("witching_hour.time.time", return_value=night_ts + 421.0), \
              patch("witching_hour.is_witching_hour_active", return_value=True), \
              patch("witching_hour.random.random", return_value=0.02), \
              patch("summarize.summarize_text_with_hf", new_callable=AsyncMock, return_value="Шепот из шкафа"):
-            assert await witching_hour._run_ghost_tick(AsyncMock(), _main=fake_main) is True
+            assert await witching_hour._run_ghost_tick(bots_dict, _main=fake_main) is True
         assert send_mock.call_args.args[0].board_id == "sex"
+        assert send_mock.call_args.args[0].bot_instance is bot_sex
         assert send_mock.call_args.args[0].content["post_num"] > ghost_pnum
 
     @pytest.mark.asyncio
@@ -264,11 +279,15 @@ class TestWitchingHourWave13:
         monkeypatch.setenv("NY_EVENT_UNTIL", "2027-01-07T01:00:00Z")
         caplog.set_level(logging.INFO, logger="witching_hour")
 
+        fake_cfg = {"b": {"token": "fake_b_tok"}, "biz": {"token": None}}
+        bot_b = AsyncMock(token="fake_b_tok")
+
         empty_main = SimpleNamespace(board_data={})
-        with patch("witching_hour.time.time", return_value=night_ts), \
+        with patch.dict("common.board_config.BOARD_CONFIG", fake_cfg, clear=False), \
+             patch("witching_hour.time.time", return_value=night_ts), \
              patch("witching_hour.is_witching_hour_active", return_value=True), \
              patch("witching_hour.random.random", return_value=0.01):
-            assert await witching_hour._run_ghost_tick(AsyncMock(), _main=empty_main) is False
+            assert await witching_hour._run_ghost_tick(bot_b, _main=empty_main) is False
         assert any("error=empty_board_data" in r.message for r in caplog.records)
 
         send_mock = AsyncMock()
@@ -281,26 +300,51 @@ class TestWitchingHourWave13:
             get_board_chunk=AsyncMock(return_value="контекст"),
         )
         giant_llm = "А" * 9000
-        with patch("witching_hour.time.time", return_value=night_ts), \
+        with patch.dict("common.board_config.BOARD_CONFIG", fake_cfg, clear=False), \
+             patch("witching_hour.time.time", return_value=night_ts), \
              patch("witching_hour.is_witching_hour_active", return_value=True), \
              patch("witching_hour.random.random", return_value=0.01), \
              patch("summarize.summarize_text_with_hf", new_callable=AsyncMock, return_value=giant_llm), \
              patch("common.database.create_post", new_callable=AsyncMock, return_value=None):
-            assert await witching_hour._run_ghost_tick(AsyncMock(), _main=valid_main) is False
+            assert await witching_hour._run_ghost_tick(bot_b, _main=valid_main) is False
         send_mock.assert_not_awaited()
         assert any("reserve_post_num:create_post_returned_none" in r.message for r in caplog.records)
 
         # Now succeed with giant NYE text -> prefix + zalgo stays <= 3800 (< 4096)
-        with patch("witching_hour.time.time", return_value=night_ts), \
+        with patch.dict("common.board_config.BOARD_CONFIG", fake_cfg, clear=False), \
+             patch("witching_hour.time.time", return_value=night_ts), \
              patch("witching_hour.is_witching_hour_active", return_value=True), \
              patch("witching_hour.random.random", return_value=0.01), \
              patch("summarize.summarize_text_with_hf", new_callable=AsyncMock, return_value=giant_llm), \
              patch("common.database.create_post", new_callable=AsyncMock, return_value=999):
-            assert await witching_hour._run_ghost_tick(AsyncMock(), _main=valid_main) is True
+            assert await witching_hour._run_ghost_tick(bot_b, _main=valid_main) is True
         cfg = send_mock.call_args.args[0]
         assert cfg.content["post_num"] == 999
         assert "ПЬЯНЫЙ ДЕД МОРОЗ" in cfg.content["text"]
         assert len(cfg.content["text"]) <= witching_hour.ZALGO_MAX_LEN
+
+    @pytest.mark.asyncio
+    async def test_ghost_tick_skips_tokenless_board(self, caplog):
+        night_ts = datetime(2026, 11, 15, 2, 30, 0, tzinfo=MSK).timestamp()
+        fake_cfg = {"b": {"token": "fake_b_tok"}, "biz": {"token": None}}
+        bot_b = AsyncMock(token="fake_b_tok")
+        send_mock = AsyncMock()
+        biz_only_main = SimpleNamespace(
+            board_data={"biz": {"users": {"active": {10, 11, 12}, "banned": set()}}},
+            state={"post_counter": 50},
+            format_header=AsyncMock(return_value="HDR"),
+            send_message_to_users=send_mock,
+            BroadcastConfig=shared_state.BroadcastConfig,
+            get_board_chunk=AsyncMock(return_value="контекст"),
+        )
+        caplog.set_level(logging.INFO, logger="witching_hour")
+        with patch.dict("common.board_config.BOARD_CONFIG", fake_cfg, clear=False), \
+             patch("witching_hour.time.time", return_value=night_ts), \
+             patch("witching_hour.is_witching_hour_active", return_value=True), \
+             patch("witching_hour.random.random", return_value=0.01):
+            assert await witching_hour._run_ghost_tick({"b": bot_b}, _main=biz_only_main) is False
+        send_mock.assert_not_awaited()
+        assert any("error=no_eligible_boards" in r.message for r in caplog.records)
 
 
 class TestAnchorWave13OptOutImmunityProfileAndSexBoard:

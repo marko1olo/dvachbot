@@ -1667,18 +1667,23 @@ async def execute_pickpocket(
         posts_count = int(row[0] or 0) if row else 0
         is_isolated = bool(row[1] or 0) if row else False
 
-        # Cross-board isolation check
+        # Cross-board isolation check (prefers canonical get_isolated_user_ids, safe on minimal schemas)
         if not is_isolated:
             try:
-                async with db.execute(
-                    "SELECT MAX(COALESCE(is_isolated, 0)) FROM Users WHERE user_id = ?",
-                    (victim_id,),
-                ) as iso_c:
-                    iso_row = await iso_c.fetchone()
-                    if iso_row and iso_row[0]:
-                        is_isolated = True
+                from common.database import get_isolated_user_ids
+                if victim_id in await get_isolated_user_ids([victim_id], db=db):
+                    is_isolated = True
             except Exception:
-                pass
+                try:
+                    async with db.execute(
+                        "SELECT MAX(COALESCE(is_isolated, 0)) FROM Users WHERE user_id = ?",
+                        (victim_id,),
+                    ) as iso_c:
+                        iso_row = await iso_c.fetchone()
+                        if iso_row and iso_row[0]:
+                            is_isolated = True
+                except Exception:
+                    pass
 
         # Check shared_state isolation fallback
         try:
@@ -1688,10 +1693,13 @@ async def execute_pickpocket(
         except Exception:
             pass
 
+        # Never leak persistent [anon_tag] for self-isolated targets
+        victim_label = "Анона" if is_isolated else f"анона [<code>{victim_tag}</code>]"
+
         if posts_count < 15:
             msg = (
                 f"🐣 <b>ЗАЩИТА НЬЮФАГА!</b>\n"
-                f"У анона [<code>{victim_tag}</code>] меньше 15 постов в тредах.\n"
+                f"У {victim_label} меньше 15 постов в тредах.\n"
                 f"Трогать свежих ньюфагов западло даже для дворовых щипачей! Отмычка спасена."
             )
             return False, msg, {"beginner_protected": True}
@@ -1699,8 +1707,8 @@ async def execute_pickpocket(
         if is_isolated:
             msg = (
                 f"🧘 <b>ЦЕЛЬ В САМОИЗОЛЯЦИИ!</b>\n"
-                f"Анон [<code>{victim_tag}</code>] заперся в бункере и ни с кем не контактирует.\n"
-                f"Карманнику сюда не подлезть! Отмычка сохранена."
+                f"Анон недоступен для карманной кражи — подойти не выйдет.\n"
+                f"Отмычка сохранена."
             )
             return False, msg, {"isolated": True}
 
@@ -1708,7 +1716,7 @@ async def execute_pickpocket(
         if victim_balance < 1.0:
             msg = (
                 f"🪹 <b>У ЖЕРТВЫ ПУСТО!</b>\n"
-                f"В карманах анона [<code>{victim_tag}</code>] только дырки и дохлая моль.\n"
+                f"В карманах {victim_label} только дырки и дохлая моль.\n"
                 f"Срезать нечего! Отмычка сохранена."
             )
             return False, msg, {"empty_wallet": True}

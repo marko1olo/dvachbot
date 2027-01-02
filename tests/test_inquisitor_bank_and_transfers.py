@@ -449,7 +449,7 @@ def test_extreme_amounts_pay_amount_parser():
     assert amt is None and err == "negative_or_zero"
 
     amt, err = _parse_pay_amount("0.00001", bal)
-    assert amt is None and err == "negative_or_zero"
+    assert amt is None and err in ("fractional_less_than_one", "negative_or_zero")
 
     amt, err = _parse_pay_amount("nan", bal)
     assert amt is None and err in ("invalid_format", "negative_or_zero")

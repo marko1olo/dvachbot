@@ -31,8 +31,8 @@ FORBIDDEN_VANITY_RE = re.compile(
 
 def test_auto_auction_lots_are_strictly_anonymous_chaos_lots():
     lots = daily_abu_airdrop_engine.AUTO_AUCTION_LOTS
-    assert isinstance(lots, list) and len(lots) == 3
-    expected_types = {"cyberchad_hit", "diplomatic_passport", "lootbox_bundle"}
+    assert isinstance(lots, list) and len(lots) == 4
+    expected_types = {"cyberchad_hit", "extinguisher_pack", "diplomatic_passport", "lootbox_bundle"}
     seen_types = set()
 
     for item in lots:
@@ -40,7 +40,7 @@ def test_auto_auction_lots_are_strictly_anonymous_chaos_lots():
         lot_type, title, desc, start_price, min_step = item
         assert lot_type in expected_types, f"Unexpected auto-auction lot found: {item!r}"
         seen_types.add(lot_type)
-        assert 5_000.0 <= float(start_price) <= 10_000.0
+        assert 2_000.0 <= float(start_price) <= 5_000.0
         assert 0 < float(min_step) < float(start_price)
 
         combined = f"{title} {desc}"

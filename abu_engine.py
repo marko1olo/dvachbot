@@ -243,14 +243,19 @@ _HUMILIATION_INSERTS = [
 # ФОРМАТЫ ГЕНЕРАЦИИ ДВИЖКА (13 УНИКАЛЬНЫХ АРХЕТИПОВ)
 # ══════════════════════════════════════════════════════════════════════════════
 
+_ABU_LEXICON_LOWER: dict[str, list[str]] = {k.lower(): v for k, v in _ABU_LEXICON.items()}
+_ABU_LEXICON_PATTERN = re.compile(
+    r'\b(?:' + '|'.join(re.escape(k) for k in sorted(_ABU_LEXICON_LOWER.keys(), key=len, reverse=True)) + r')\b',
+    flags=re.IGNORECASE,
+)
+
+
 def _mutate_text(text: str) -> str:
-    """Глубокая контекстная замена слов по гигантскому словарю с процедурными унижениями."""
-    res = text.strip()
-    sorted_keys = sorted(_ABU_LEXICON.keys(), key=len, reverse=True)
-    for key in sorted_keys:
-        pattern = r'\b' + re.escape(key) + r'\b'
-        repl = random.choice(_ABU_LEXICON[key])
-        res = re.sub(pattern, repl, res, flags=re.IGNORECASE)
+    """Глубокая контекстная замена слов по словарю за один проход (без двойной мутации)."""
+    res = _ABU_LEXICON_PATTERN.sub(
+        lambda m: random.choice(_ABU_LEXICON_LOWER[m.group(0).lower()]),
+        text.strip(),
+    )
 
     words = res.split()
     if len(words) >= 4 and random.random() < 0.35:

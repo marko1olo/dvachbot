@@ -1963,24 +1963,38 @@ async def cmd_token(message: types.Message, board_id: str | None, stream: str = 
     lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
     try:
         token = await get_or_create_api_token(user_id, generate_unique_token)
+        import common.config as _cfg
+        site_online = bool(getattr(_cfg, "SITE_ONLINE", False))
         WEBAPP_URL_DISPLAY = "https://tgach.top"
         if lang == 'en':
+            offline_note = (
+                "\n\n<i>ℹ️ Note: the website is temporarily under maintenance, but your token is saved and ready when it returns.</i>"
+                if not site_online else ""
+            )
             response_text = (
-                "🔑 **Your personal token for website access:**\n\n"
-                f"Use it to log in on {WEBAPP_URL_DISPLAY}. **Do not share it with anyone.**\n\n"
-                "Tap the token below to copy it:"
+                "🔑 <b>Your personal token for website access:</b>\n\n"
+                f"Use it to log in on {WEBAPP_URL_DISPLAY}. <b>Do not share it with anyone.</b>\n\n"
+                f"Tap the token below to copy it:{offline_note}"
             )
         elif lang == 'jp':
+            offline_note = (
+                "\n\n<i>ℹ️ お知らせ: サイトは現在メンテナンス中ですが、トークンは保存され復旧後に利用できます。</i>"
+                if not site_online else ""
+            )
             response_text = (
-                "🔑 **ウェブサイトアクセスのための個人トークン:**\n\n"
-                f"{WEBAPP_URL_DISPLAY} でログインするために使用します。**他人には教えないでください。**\n\n"
-                "下のトークンをタップしてコピー:"
+                "🔑 <b>ウェブサイトアクセスのための個人トークン:</b>\n\n"
+                f"{WEBAPP_URL_DISPLAY} でログインするために使用します。<b>他人には教えないでください。</b>\n\n"
+                f"下のトークンをタップしてコピー:{offline_note}"
             )
         else:
+            offline_note = (
+                "\n\n<i>ℹ️ Примечание: сайт временно на техобслуживании, но ключ сохранён и сработает сразу после запуска.</i>"
+                if not site_online else ""
+            )
             response_text = (
-                "🔑 **Ваш токен для входа на сайт ТГАЧа:**\n\n"
-                f"Используйте его для входа на {WEBAPP_URL_DISPLAY}.\n**Никому его не показывайте.**\n\n"
-                "Нажмите на токен ниже, чтобы скопировать его:"
+                "🔑 <b>Ваш токен для входа на сайт ТГАЧа:</b>\n\n"
+                f"Используйте его для входа на {WEBAPP_URL_DISPLAY}.\n<b>Никому его не показывайте.</b>\n\n"
+                f"Нажмите на токен ниже, чтобы скопировать его:{offline_note}"
             )
         token_display = f"<code>{token}</code>"
         await message.answer(response_text, parse_mode="HTML")

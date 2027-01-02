@@ -58,7 +58,7 @@ def test_all_16_vacancies_boundary_locks(job_id, job):
     assert isinstance(succ, bool)
     assert change > 0
     assert len(msg) > 0
-    assert "заблокирована" not in msg.lower()
+    assert "требуется стаж" not in msg.lower() and "вакансия" not in msg.lower()
 
 
 def test_unknown_job_id_rejection():
@@ -238,16 +238,16 @@ def test_wardrobe_set_bonuses_all():
     # E. Anime Set (2.0x drop rate multiplier)
     items_anime = {"work_shifts": 50, "work_cooldowns": {}}
     with patch("wardrobe_engine.get_active_set_bonus", return_value={"id": "set_anime_hikka"}), \
-         patch("random.random", side_effect=[0.5, 0.15]):
-        # bottles drop chance = 0.08 * 2.0 = 0.16. 0.15 < 0.16 -> drop occurs!
+         patch("random.random", side_effect=[0.5, 0.19]):
+        # bottles drop chance = 0.10 * 2.0 = 0.20. 0.19 < 0.20 -> drop occurs!
         succ, change, msg, drop = execute_job_action("bottles", items_anime)
         assert succ is True
         assert drop == "trash_lootbox"
 
     # F. Hat Bag (1.5x drop rate multiplier)
     items_bag = {"work_shifts": 50, "work_cooldowns": {}, "equipped_head": "hat_bag"}
-    with patch("random.random", side_effect=[0.5, 0.11]):
-        # bottles drop chance = 0.08 * 1.5 = 0.12. 0.11 < 0.12 -> drop occurs!
+    with patch("random.random", side_effect=[0.5, 0.14]):
+        # bottles drop chance = 0.10 * 1.5 = 0.15. 0.14 < 0.15 -> drop occurs!
         succ, change, msg, drop = execute_job_action("bottles", items_bag)
         assert succ is True
         assert drop == "trash_lootbox"
@@ -573,9 +573,9 @@ async def test_cb_work_do_drop_keys_handling():
     items10 = await _test_drop("schizopill")
     assert items10.get("schizopill") is True
 
-    # 11. megaphone
+    # 11. megaphone (canonical key in main.py:cb_work_do is megaphone_gun; cmd_mega consumes both)
     items11 = await _test_drop("megaphone")
-    assert items11.get("megaphone") is True
+    assert items11.get("megaphone_gun") is True
 
     # 12. shield
     items12 = await _test_drop("shield")

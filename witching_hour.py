@@ -225,6 +225,25 @@ def _format_escaped_zalgo(text: str, max_len: int) -> str:
     return escaped
 
 
+def _resolve_matching_bot_for_board(bot_or_bots: object, board_id: str) -> object | None:
+    """Returns a bot whose token strictly matches BOARD_CONFIG[board_id]['token'], or None."""
+    try:
+        from common.board_config import BOARD_CONFIG
+    except Exception:
+        return None
+    raw_token = BOARD_CONFIG.get(board_id, {}).get("token")
+    board_token = raw_token.strip() if isinstance(raw_token, str) else ""
+    if not board_token:
+        return None
+    candidate = bot_or_bots.get(board_id) if isinstance(bot_or_bots, dict) else bot_or_bots
+    if candidate is None:
+        return None
+    cand_token = getattr(candidate, "token", None)
+    if isinstance(cand_token, str) and cand_token.strip() == board_token:
+        return candidate
+    return None
+
+
 def _select_target_board(active_boards_map: dict[str, set[int]]) -> str:
     """Prefers boards with >= GHOST_MIN_PREFERRED_BOARD_RECIPIENTS weighted by active recipient count."""
     preferred = {
@@ -502,12 +521,17 @@ async def _run_ghost_tick(bot_instance, _main=None) -> bool:
         return False
 
     active_boards_map: dict[str, set[int]] = {}
+    board_bots_map: dict[str, object] = {}
     for bid, binfo in board_data.items():
         if _last_ghost_post_ts.get(bid, 0.0) > 0.0 and 0.0 <= (now_ts - _last_ghost_post_ts[bid]) < GHOST_BOARD_COOLDOWN_SEC:
+            continue
+        matched_bot = _resolve_matching_bot_for_board(bot_instance, bid)
+        if matched_bot is None:
             continue
         board_recipients = _extract_board_recipients(binfo)
         if board_recipients:
             active_boards_map[bid] = board_recipients
+            board_bots_map[bid] = matched_bot
 
     active_boards = list(active_boards_map.keys())
     if not active_boards:
@@ -594,9 +618,10 @@ async def _run_ghost_tick(bot_instance, _main=None) -> bool:
     if reserve_src == "db":
         await _sync_ghost_post_state(target_board, ghost_post_num, content, now_ts, _main=_main)
 
+    chosen_bot = board_bots_map[target_board]
     try:
         await send_fn(broadcast_cls(
-            bot_instance=bot_instance,
+            bot_instance=chosen_bot,
             board_id=target_board,
             recipients=recipients,
             content=content,
@@ -643,6 +668,7 @@ async def witching_hour_ghost_worker(bot_instance):
     """
     Wakes up during the witching hour and occasionally posts terrifying AI-generated messages
     in active boards (switching to a drunk Moroz ghost variant on Dec 31 / Jan 1).
+    Accepts either a single Bot instance or a dict[str, Bot] keyed by board_id.
     """
     while True:
         try:

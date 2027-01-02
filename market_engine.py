@@ -172,6 +172,8 @@ __all__ = [
     "classify_item",
     "find_item_by_name_or_id",
     "parse_market_price",
+    "get_suggested_market_price",
+    "get_market_price_presets",
     "get_user_sellable_items_list",
     "extract_item_for_escrow",
     "restore_item_to_active_items",
@@ -279,6 +281,83 @@ def classify_item(item_id: str) -> Tuple[str, str, Dict[str, Any]]:
         return "lootbox", f"📦 {clean_id}", {}
 
     return "pharma", f"📦 {clean_id}", {}
+
+
+MARKET_BASE_ITEM_PRICES: Dict[str, int] = {
+    "shit": 80,
+    "vomit": 90,
+    "flag_ua": 120,
+    "flag_ru": 120,
+    "knife": 300,
+    "pepperspray": 300,
+    "mute": 500,
+    "laxative": 500,
+    "schizopill": 650,
+    "janitor": 850,
+    "partyvan": 1500,
+    "extinguisher_obep": 1200,
+    "megaphone": 400,
+    "pills": 60,
+    "shield": 500,
+    "bribe": 450,
+    "tinfoil": 450,
+    "ksiva_polkovnik": 650,
+    "badge_druzhinnik": 400,
+    "cyberchad_amulet": 2500,
+    "lootbox_trash": 150,
+    "lootbox_gold": 500,
+    "lootbox_whale": 50000,
+}
+
+_FALLBACK_MARKET_PRESETS: Tuple[int, ...] = (50, 100, 250, 500, 1000)
+
+
+def _lookup_reference_shop_price(item_id: str) -> Optional[int]:
+    """Looks up the canonical retail shop/catalog price for an item ID, or None if unknown."""
+    clean_id = (item_id or "").lower().strip()
+    if not clean_id:
+        return None
+    if clean_id in CLOTHING_CATALOG:
+        raw_price = CLOTHING_CATALOG[clean_id].get("price")
+        if isinstance(raw_price, (int, float)) and math.isfinite(raw_price) and raw_price > 0:
+            return int(raw_price)
+    canonical = None
+    if clean_id in WEAPONS_CATALOG:
+        canonical = WEAPONS_CATALOG[clean_id]["id"]
+    elif clean_id in PHARMA_CATALOG:
+        canonical = PHARMA_CATALOG[clean_id]["id"]
+    elif clean_id in LOOTBOXES_CATALOG:
+        canonical = LOOTBOXES_CATALOG[clean_id]["id"]
+    for key in (clean_id, canonical):
+        if key and key in MARKET_BASE_ITEM_PRICES:
+            return int(MARKET_BASE_ITEM_PRICES[key])
+    return None
+
+
+def _round_to_10_min_50(value: float) -> int:
+    rounded = int(round(value / 10.0) * 10)
+    return max(50, rounded)
+
+
+def get_suggested_market_price(item_id: str) -> int:
+    """Returns suggested P2P sell price: 70% of shop/catalog price rounded to nearest 10 ₪ (min 50 ₪)."""
+    ref = _lookup_reference_shop_price(item_id)
+    if ref is None:
+        return 100
+    return _round_to_10_min_50(ref * 0.70)
+
+
+def get_market_price_presets(item_id: str) -> List[int]:
+    """Returns dynamic [50%, 70%, 90%] presets rounded to 10 ₪ (min 50, deduped), or legacy fallback."""
+    ref = _lookup_reference_shop_price(item_id)
+    if ref is None:
+        return list(_FALLBACK_MARKET_PRESETS)
+    presets: List[int] = []
+    for pct in (0.50, 0.70, 0.90):
+        val = _round_to_10_min_50(ref * pct)
+        if val not in presets:
+            presets.append(val)
+    return presets
 
 
 def parse_market_price(price_input: Any) -> Optional[float]:
@@ -2485,22 +2564,41 @@ async def cb_market_sell_item(callback: types.CallbackQuery, board_id: str | Non
             if is_tax_holiday_active()
             else "<i>Налог Абу 5% будет удержан с продавца при покупке.</i>"
         )
+        presets = get_market_price_presets(item_id)
+        ref_price = _lookup_reference_shop_price(item_id)
+        preset_rows: List[List[InlineKeyboardButton]] = []
+        if ref_price is not None:
+            suggested = get_suggested_market_price(item_id)
+            row: List[InlineKeyboardButton] = []
+            for p_val in presets:
+                label = f"⭐ {p_val:,} ₪" if p_val == suggested else f"{p_val:,} ₪"
+                row.append(InlineKeyboardButton(text=label.replace(",", " "), callback_data=f"market_do_sell:{item_id}:{p_val}"))
+            preset_rows.append(row)
+        else:
+            preset_rows.append([
+                InlineKeyboardButton(text=f"{p_val} ₪", callback_data=f"market_do_sell:{item_id}:{p_val}")
+                for p_val in presets[:3]
+            ])
+            if len(presets) > 3:
+                preset_rows.append([
+                    InlineKeyboardButton(text=f"{p_val} ₪", callback_data=f"market_do_sell:{item_id}:{p_val}")
+                    for p_val in presets[3:]
+                ])
+
+        ref_note = (
+            f"<i>Цена в /shop: ~{ref_price:,} ₪ (пресеты: 50% / 70% / 90%).</i>\n"
+            if ref_price is not None
+            else ""
+        )
         text = (
             f"🏷 <b>ВЫСТАВЛЕНИЕ НА ПРОДАЖУ: {safe_name}</b>\n\n"
+            f"{ref_note}"
             f"Выбери готовую цену из кнопок ниже или отправь в чат точную сумму:\n"
             f"<code>/sell {item_id} [цена]</code>\n\n"
             f"{tax_note}"
         )
         kb = InlineKeyboardMarkup(inline_keyboard=[
-            [
-                InlineKeyboardButton(text="50 ₪", callback_data=f"market_do_sell:{item_id}:50"),
-                InlineKeyboardButton(text="100 ₪", callback_data=f"market_do_sell:{item_id}:100"),
-                InlineKeyboardButton(text="250 ₪", callback_data=f"market_do_sell:{item_id}:250"),
-            ],
-            [
-                InlineKeyboardButton(text="500 ₪", callback_data=f"market_do_sell:{item_id}:500"),
-                InlineKeyboardButton(text="1000 ₪", callback_data=f"market_do_sell:{item_id}:1000"),
-            ],
+            *preset_rows,
             [
                 InlineKeyboardButton(text="◀️ Назад к предметам", callback_data="market_sell_menu"),
                 InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main"),
