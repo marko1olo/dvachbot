@@ -2,7 +2,7 @@
 """Dedicated ~12h (+/-1h) 18+/anime promo broadcaster for /b/ and /sex/.
 
 Alternates between:
-- 'overview': full 14-category overview card with quick x5/x10/Hub inline buttons.
+- 'overview': full 15-category overview card with quick x5/x10/Hub inline buttons.
 - 'detail': rotating deep-dive cards from help_text.HENTAI_INFO_TEXT_* (combos, /loli roulette,
   Russian aliases, /nsfw spoilers, waifu bonus drop, niche tags, archive).
 
@@ -109,7 +109,7 @@ def build_promo_keyboard(stream: str, mode: str) -> InlineKeyboardMarkup:
                     InlineKeyboardButton(text="🔥 Hentai x5", callback_data="menu_hent5"),
                     InlineKeyboardButton(text="📦 Hentai x10", callback_data="menu_hent10"),
                 ],
-                [InlineKeyboardButton(text="🔞 All 14 Categories (Hub)", callback_data="menu_18hub")],
+                [InlineKeyboardButton(text="🔞 All 15 Categories (Hub)", callback_data="menu_18hub")],
                 [
                     InlineKeyboardButton(text="🐱 Neko x5", callback_data="menu_neko5"),
                     InlineKeyboardButton(text="🍭 Loli x5", callback_data="menu_loli5"),
@@ -122,7 +122,7 @@ def build_promo_keyboard(stream: str, mode: str) -> InlineKeyboardMarkup:
                     InlineKeyboardButton(text="🔥 ヘンタイ x5", callback_data="menu_hent5"),
                     InlineKeyboardButton(text="📦 ヘンタイ x10", callback_data="menu_hent10"),
                 ],
-                [InlineKeyboardButton(text="🔞 全14カテゴリ (ハブ)", callback_data="menu_18hub")],
+                [InlineKeyboardButton(text="🔞 全15カテゴリ (ハブ)", callback_data="menu_18hub")],
                 [
                     InlineKeyboardButton(text="🐱 ネコ x5", callback_data="menu_neko5"),
                     InlineKeyboardButton(text="🍭 ロリ x5", callback_data="menu_loli5"),
@@ -134,7 +134,7 @@ def build_promo_keyboard(stream: str, mode: str) -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="🔥 Хентай x5", callback_data="menu_hent5"),
                 InlineKeyboardButton(text="📦 Хентай x10", callback_data="menu_hent10"),
             ],
-            [InlineKeyboardButton(text="🔞 Все 14 категорий (Хаб)", callback_data="menu_18hub")],
+            [InlineKeyboardButton(text="🔞 Все 15 категорий (Хаб)", callback_data="menu_18hub")],
             [
                 InlineKeyboardButton(text="🐱 Нэко x5", callback_data="menu_neko5"),
                 InlineKeyboardButton(text="🍭 Лоли x5", callback_data="menu_loli5"),

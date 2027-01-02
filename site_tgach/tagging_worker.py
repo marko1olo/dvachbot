@@ -125,18 +125,45 @@ SUSPICIOUS_KEYWORDS = {
 }
 SAFE_KEYWORDS = {
     "anime",
+    "anime_style",
+    "anime_art",
+    "anime_girl",
+    "anime_boy",
+    "anime_character",
     "illustration",
+    "digital_illustration",
     "sketch",
     "digital art",
     "2d_digital_art",
+    "2d",
+    "2d_art",
+    "2d_illustration",
+    "2d_art_or_cartoon",
+    "cel_shaded",
     "painting",
     "3d_render",
     "cartoon",
     "manga",
     "comic",
+    "fanart",
+    "fan_art",
+    "chibi",
+    "lineart",
+    "vtuber",
+    "hololive",
+    "lolita_fashion",
+    "gothic_lolita",
     "meme",
     "wojak",
     "soyjak",
+    "loli",
+    "lolicon",
+    "shota",
+    "shotacon",
+    "hentai",
+    "ecchi",
+    "doujin",
+    "manhwa",
 }
 
 MUSIC_EXTENSIONS = (
@@ -1510,7 +1537,15 @@ def evaluate_tagging_moderation_actions(
     is_ext, ext_cat, _ = classify_extreme_media(tags, description or "")
 
     full_text = f"{tags} {description or ''}".lower()
-    cleaned_text = re.sub(r'\bcharon[_\s]*baby\b', '', full_text)
+    cleaned_text = re.sub(
+        r'\b(?:'
+        r'charon[_\s]*baby'
+        r'|baby[_\s]*(?:doll|oil|powder|girl|boy|face|blue|pink|teeth|bump|shark|animal|cat|dog|dragon|yoda|clothes|talk)'
+        r'|(?:cry|beanie|fur|nepo|sugar)[_\s]*baby'
+        r')\b',
+        '',
+        full_text,
+    )
     has_suspicious = any(
         re.search(r'\b' + re.escape(w).replace(r'\ ', r'[\s_]+') + r'\b', cleaned_text)
         for w in SUSPICIOUS_KEYWORDS
@@ -1519,31 +1554,50 @@ def evaluate_tagging_moderation_actions(
         re.search(r'\b' + re.escape(s).replace(r'\ ', r'[\s_]+') + r'\b', full_text)
         for s in SAFE_KEYWORDS
     )
-    is_realistic_context = any(
+    has_strict_photo_context = any(
         re.search(r'\b' + re.escape(r).replace(r'\ ', r'[\s_]+') + r'\b', full_text)
-        for r in ("photograph", "photorealistic", "real_life", "real life", "video_frame", "video_capture", "raw_footage")
+        for r in ("photograph", "photorealistic", "real_life", "real life", "real_footage", "cctv", "webcam", "raw_footage")
     )
+    has_video_capture_only = any(
+        re.search(r'\b' + re.escape(r).replace(r'\ ', r'[\s_]+') + r'\b', full_text)
+        for r in ("video_frame", "video_capture")
+    )
+    is_realistic_context = has_strict_photo_context or (has_video_capture_only and not is_safe_style)
 
     violence_suspected = is_suspected_violence_or_guro(tags, description or "")
 
     if is_ext:
-        if ext_cat in ("GURO", "REAL_GORE") and not is_excluded_media and has_image_bytes:
-            # Передаем в DeepCheck для подтверждения реального человеческого гуро/казни
+        if ext_cat in ("GURO", "REAL_GORE", "DRAWN_CSAM") and not is_excluded_media and has_image_bytes:
+            # Передаем в DeepCheck для точного подтверждения (реальное гуро vs арт / тоддлер NSFW)
             return False, True
         if ext_cat in ZERO_TOLERANCE_CATEGORIES and not is_excluded_media and has_image_bytes:
             # Не запускаем перманентный бан/вайп параллельно с DeepCheck:
             # сначала временно скрываем пост (shadow) и ждём подтверждения DeepCheck.
             return False, True
         should_dc = has_image_bytes and (not is_excluded_media) and (
-            ext_cat in ZERO_TOLERANCE_CATEGORIES or violence_suspected
+            ext_cat in ZERO_TOLERANCE_CATEGORIES or ext_cat == "DRAWN_CSAM" or violence_suspected
         )
         return True, should_dc
 
     if is_excluded_media:
         return False, False
 
+    _toddler_sus_words = ("toddler", "infant", "baby", "newborn", "toddlercon")
+    _nsfw_hint_words = (
+        "nude", "nudity", "naked", "nsfw", "hentai", "ecchi", "sex", "porn",
+        "panties", "underwear", "lingerie", "topless", "bottomless", "explicit",
+        "penetration", "genitalia", "vulva", "vagina", "penis", "ahegao",
+        "uncensored", "lewd", "erotic",
+    )
+    has_toddler_nsfw_suspect = (
+        any(re.search(r'\b' + re.escape(w).replace(r'\ ', r'[\s_]+') + r'\b', cleaned_text) for w in _toddler_sus_words)
+        and any(re.search(r'\b' + re.escape(n).replace(r'\ ', r'[\s_]+') + r'\b', full_text) for n in _nsfw_hint_words)
+    )
+
     should_dc = False
-    if has_suspicious and (not is_safe_style or is_realistic_context):
+    if has_toddler_nsfw_suspect:
+        should_dc = True
+    elif has_suspicious and (not is_safe_style or is_realistic_context):
         should_dc = True
     elif violence_suspected:
         should_dc = True

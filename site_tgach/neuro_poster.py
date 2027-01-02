@@ -316,7 +316,7 @@ class NeuroManager:
                             err_low = err_str.lower()
                             if "429" in err_str or "rate limit" in err_low:
                                 logger.warning(f"⚠️ Groq Rate Limit ({current_groq_model}) via {strategy['name']}. Penalizing key...")
-                                groq_pool.penalize_token(api_key, 120.0)
+                                groq_pool.penalize_token(api_key, 120.0, model=current_groq_model)
                                 await asyncio.sleep(0.01 if os.environ.get("PYTEST_CURRENT_TEST") else 2.5)
                                 break
 

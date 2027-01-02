@@ -713,14 +713,15 @@ def _is_passive_delivery_item(item) -> bool:
     return phase in _PASSIVE_DELIVERY_PHASES
 
 
-def _delivery_sort_key(item, fifo_index: int) -> tuple[int, int, float, int]:
+def _delivery_sort_key(item, fifo_index: int) -> tuple[int, int, int, float, int]:
     """
     Orders items inside a single lane (priority/full or passive):
-    strictly ascending by valid positive post_num, then enqueued_at, then FIFO index.
-    Items without a valid positive post_num sort after numbered posts in FIFO order.
+    strictly ascending by valid positive post_num (and keeps postless collages anchored
+    immediately after their collage_parent_post rather than starving behind newer posts),
+    then enqueued_at, then FIFO index.
     """
     if not isinstance(item, dict):
-        return (1, 0, float("inf"), fifo_index)
+        return (1, 0, 0, float("inf"), fifo_index)
     raw_post_num = item.get("post_num")
     try:
         post_num = int(raw_post_num)
@@ -734,8 +735,11 @@ def _delivery_sort_key(item, fifo_index: int) -> tuple[int, int, float, int]:
     if enqueued_at != enqueued_at:  # NaN guard
         enqueued_at = float("inf")
     if post_num > 0:
-        return (0, post_num, enqueued_at, fifo_index)
-    return (1, 0, enqueued_at, fifo_index)
+        return (0, post_num, 0, enqueued_at, fifo_index)
+    collage_parent = _extract_collage_parent_post(item)
+    if collage_parent > 0:
+        return (0, collage_parent, 1, enqueued_at, fifo_index)
+    return (1, 0, 0, enqueued_at, fifo_index)
 
 
 def _record_scheduler_dispatch(
@@ -861,9 +865,24 @@ async def _get_next_scheduled_item(board_id: str, queue: asyncio.Queue):
         and not shared_state.drain_shutdown_requested
     ):
         retry_after = float(selected_item.get("passive_retry_after") or 0.0)
-        wait_sec = retry_after - time.monotonic()
-        if wait_sec > 0.0:
-            await asyncio.sleep(min(wait_sec, 1.0))
+        while True:
+            if shared_state.is_shutting_down or shared_state.drain_shutdown_requested:
+                break
+            wait_sec = retry_after - time.monotonic()
+            if wait_sec <= 0.0:
+                break
+            raw_deque = getattr(queue, "_queue", None)
+            if raw_deque:
+                now_m = time.monotonic()
+                has_ready = any(
+                    not _is_passive_delivery_item(cand)
+                    or (isinstance(cand, dict) and float(cand.get("passive_retry_after") or 0.0) <= now_m)
+                    for cand in raw_deque
+                )
+                if has_ready:
+                    raw_deque.append(selected_item)
+                    return _select_next_scheduled_item(board_id, queue)
+            await asyncio.sleep(min(wait_sec, 0.25))
     return selected_item, anti_starvation
 
 
@@ -1805,14 +1824,20 @@ class MessageDeliveryTask:
                 and planned_content_sig is not None
                 and _durable_content_signature(self.content) == planned_content_sig
             )
+            persisted_ok = bool(reuse_planned_durable)
             if not reuse_planned_durable:
                 persist_reason = "shutdown_drain_deferred" if is_shutdown_defer else "deferred_after_send"
                 new_id = await _persist_durable_delivery_item(self.board_id, passive_item, persist_reason)
+                persisted_ok = bool(new_id)
                 if old_durable_id and old_durable_id != new_id and old_durable_id != planned_passive_durable_id:
                     await _delete_durable_delivery_item(old_durable_id, "replaced_by_passive")
             if is_shutdown_defer:
-                runtime_logger.info(
-                    "delivery_shutdown_defer_persisted %s",
+                if not persisted_ok and not shared_state.is_shutting_down:
+                    await self.queue.put(passive_item)
+                log_fn = runtime_logger.info if persisted_ok else runtime_logger.warning
+                log_evt = "delivery_shutdown_defer_persisted" if persisted_ok else "delivery_shutdown_defer_skipped"
+                log_fn(
+                    f"{log_evt} %s",
                     json.dumps(
                         {
                             "ts": round(time.time(), 3),

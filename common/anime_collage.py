@@ -164,6 +164,7 @@ class CollageMetadata:
     compose_ms: float
     total_build_ms: float
     palette: list[tuple[int, int, int]] = field(default_factory=list)
+    crowding: str = "cozy_snug"
 
 
 @dataclass(slots=True)
@@ -231,10 +232,23 @@ def _open_and_normalize_source(
                 im.draft("RGB", (max_decode_dim, max_decode_dim))
             except Exception:
                 pass
+        orient = 1
         try:
-            im = ImageOps.exif_transpose(im)
+            exif = im.getexif()
+            if exif:
+                orient = int(exif.get(274, 1) or 1)
         except Exception:
-            pass
+            orient = 1
+        if orient != 1:
+            try:
+                im = ImageOps.exif_transpose(im)
+            except Exception:
+                pass
+        if max(im.size) > int(max_decode_dim * 1.25):
+            try:
+                im.thumbnail((max_decode_dim, max_decode_dim), Image.Resampling.BILINEAR)
+            except Exception:
+                pass
 
         uses_alpha = (
             im.mode in ("RGBA", "LA", "RGBa", "PA")
@@ -494,12 +508,12 @@ def _compute_stratified_centers(
                 for k, art_idx in enumerate(others):
                     if k < ring1_n:
                         ang = base_ang + (2 * math.pi * k) / ring1_n + rng.uniform(-0.12, 0.12)
-                        rx = sw * (0.41 if ring2_n == 0 else 0.34)
-                        ry = sh * (0.41 if ring2_n == 0 else 0.34)
+                        rx = sw * (0.31 if ring2_n == 0 else 0.27)
+                        ry = sh * (0.31 if ring2_n == 0 else 0.27)
                     else:
                         ang = base_ang + (math.pi / max(1, ring2_n)) + (2 * math.pi * (k - ring1_n)) / ring2_n
-                        rx = sw * 0.44
-                        ry = sh * 0.44
+                        rx = sw * 0.37
+                        ry = sh * 0.37
                     centers[art_idx] = (
                         max(sx0 + sw * 0.08, min(sx1 - sw * 0.08, sx0 + sw * 0.5 + rx * math.cos(ang))),
                         max(sy0 + sh * 0.08, min(sy1 - sh * 0.08, sy0 + sh * 0.5 + ry * math.sin(ang))),
@@ -564,7 +578,7 @@ def _solve_scatter_layout(
     theme: str,
     safe_box: tuple[float, float, float, float],
     rng: random.Random,
-) -> list[PlacedCard]:
+) -> tuple[list[PlacedCard], str]:
     n = len(arts)
     sx0, sy0, sx1, sy1 = safe_box
     sw, sh = sx1 - sx0, sy1 - sy0
@@ -593,7 +607,33 @@ def _solve_scatter_layout(
         "neon_sticker_wall": (0.0, max(18.0, min(sw, sh) * (0.017 if n <= 10 else 0.012)), (1.2, 4.4), 0.58 if n <= 10 else 0.60),
         "gallery_salon": (0.0, max(20.0, min(sw, sh) * (0.018 if n <= 10 else 0.012)), (0.0, 0.0), 0.59 if n <= 10 else 0.61),
     }
-    max_allowed_ov, min_sep, tilt_range, target_fill = theme_cfg[theme]
+    base_max_ov, base_min_sep, tilt_range, base_fill = theme_cfg[theme]
+    crowding_mode = rng.choices(
+        ["tight_cluster", "cozy_snug", "balanced_editorial"],
+        weights=[0.48, 0.36, 0.16],
+        k=1,
+    )[0]
+    if crowding_mode == "tight_cluster":
+        target_fill = min(0.84 if n <= 6 else 0.79, base_fill + rng.uniform(0.14, 0.20))
+        max_allowed_ov = max(base_max_ov, rng.uniform(0.075, 0.120))
+        min_sep = 0.0
+        gravity_pull = 0.0 if theme == "moodboard_constellation" else rng.uniform(0.14, 0.24)
+        spring_in = 0.0 if theme == "moodboard_constellation" else 0.016
+        cap_small, cap_hero, cap_comp = 0.70, 0.56, 0.47
+    elif crowding_mode == "cozy_snug":
+        target_fill = min(0.78 if n <= 6 else 0.74, base_fill + rng.uniform(0.08, 0.14))
+        max_allowed_ov = max(base_max_ov, rng.uniform(0.035, 0.070))
+        min_sep = rng.uniform(2.0, 8.0)
+        gravity_pull = 0.0 if theme == "moodboard_constellation" else rng.uniform(0.08, 0.16)
+        spring_in = 0.0 if theme == "moodboard_constellation" else 0.010
+        cap_small, cap_hero, cap_comp = 0.67, 0.54, 0.44
+    else:
+        target_fill = min(0.70, base_fill + rng.uniform(0.04, 0.07))
+        max_allowed_ov = max(base_max_ov, 0.015)
+        min_sep = max(6.0, base_min_sep * 0.42)
+        gravity_pull = 0.0 if theme == "moodboard_constellation" else rng.uniform(0.03, 0.08)
+        spring_in = 0.0 if theme == "moodboard_constellation" else 0.005
+        cap_small, cap_hero, cap_comp = 0.64, 0.52, 0.42
 
     angles: list[float] = []
     scale_weights: list[float] = []
@@ -638,10 +678,21 @@ def _solve_scatter_layout(
     base_scale = math.sqrt((safe_area * target_fill) / max(1.0, rel_sum * pad_overhead))
 
     target_anchors = _compute_stratified_centers(n, safe_box, hero_indices, theme, rng)
-    centers = list(target_anchors)
+    cluster_cx = sx0 + sw * rng.uniform(0.43, 0.57)
+    cluster_cy = sy0 + sh * rng.uniform(0.43, 0.57)
+    pulled_anchors = [
+        (ax + (cluster_cx - ax) * gravity_pull, ay + (cluster_cy - ay) * gravity_pull)
+        for (ax, ay) in target_anchors
+    ]
+    centers = list(pulled_anchors)
     best_cards: list[PlacedCard] | None = None
+    best_zero_core: list[PlacedCard] | None = None
 
-    for _attempt in range(11):
+    for _attempt in range(16):
+        # After two dense attempts, fall back to original unpulled anchors without inward spring
+        active_anchors = pulled_anchors if _attempt < 2 else target_anchors
+        if _attempt == 2:
+            centers = list(target_anchors)
         cards: list[PlacedCard] = []
         for i, art in enumerate(arts):
             target_diag_side = base_scale * scale_weights[i]
@@ -650,8 +701,8 @@ def _solve_scatter_layout(
 
             max_by_upscale_w = art.width * MAX_UPSCALE_RATIO
             max_by_upscale_h = art.height * MAX_UPSCALE_RATIO
-            max_by_canvas_w = sw * (0.64 if n <= 4 else (0.52 if i in hero_indices else 0.42))
-            max_by_canvas_h = sh * (0.64 if n <= 4 else (0.52 if i in hero_indices else 0.42))
+            max_by_canvas_w = sw * (cap_small if n <= 4 else (cap_hero if i in hero_indices else cap_comp))
+            max_by_canvas_h = sh * (cap_small if n <= 4 else (cap_hero if i in hero_indices else cap_comp))
             clamp_factor = min(
                 1.0,
                 max_by_upscale_w / max(1.0, raw_w),
@@ -698,7 +749,7 @@ def _solve_scatter_layout(
                 pad = max(8, int(round(min(inner_w, inner_h) * 0.032)))
                 bot_extra = max(18, int(round(pad * 1.45)))
             elif theme == "liquid_glass":
-                pad = max(12, min(36, int(round(min(inner_w, inner_h) * 0.048))))
+                pad = max(8, min(26, int(round(min(inner_w, inner_h) * 0.036))))
                 bot_extra = pad
             elif theme == "holo_foil":
                 pad = max(6, min(14, int(round(min(inner_w, inner_h) * 0.018))))
@@ -775,11 +826,18 @@ def _solve_scatter_layout(
                                 disp_y[j] += sgn * push
 
             if theme == "moodboard_constellation":
+                if _attempt < 3 and step < int(iters * 0.60):
+                    for i in range(n):
+                        ax, ay = active_anchors[i]
+                        k_spring = 0.028 if cards[i].is_hero else 0.015
+                        disp_x[i] += (ax - cards[i].cx) * k_spring
+                        disp_y[i] += (ay - cards[i].cy) * k_spring
+            elif spring_in > 0.0 and _attempt < 2 and step < int(iters * 0.40):
+                k_attr = spring_in * damping
                 for i in range(n):
-                    ax, ay = target_anchors[i]
-                    k_spring = 0.032 if cards[i].is_hero else 0.018
-                    disp_x[i] += (ax - cards[i].cx) * k_spring
-                    disp_y[i] += (ay - cards[i].cy) * k_spring
+                    ax, ay = active_anchors[i]
+                    disp_x[i] += (ax - cards[i].cx) * k_attr + (cluster_cx - cards[i].cx) * (k_attr * 0.35)
+                    disp_y[i] += (ay - cards[i].cy) * k_attr + (cluster_cy - cards[i].cy) * (k_attr * 0.35)
 
             for i in range(n):
                 cards[i].cx += disp_x[i]
@@ -799,14 +857,17 @@ def _solve_scatter_layout(
         max_ov, core_hits, _ = _measure_layout_quality(cards, safe_box)
         centers = [(c.cx, c.cy) for c in cards]
         best_cards = cards
+        if core_hits == 0:
+            best_zero_core = cards
 
-        if core_hits == 0 and max_ov <= max(0.002, max_allowed_ov + 0.005):
+        if core_hits == 0 and max_ov <= max(0.004, max_allowed_ov + 0.010):
             break
-        base_scale *= 0.90 if core_hits > 0 else 0.94
+        base_scale *= 0.89 if core_hits > 0 else 0.94
 
-    assert best_cards is not None
-    best_cards.sort(key=lambda c: (c.z_order, c.orig_index))
-    return best_cards
+    chosen_cards = best_zero_core if best_zero_core is not None else best_cards
+    assert chosen_cards is not None
+    chosen_cards.sort(key=lambda c: (c.z_order, c.orig_index))
+    return chosen_cards, crowding_mode
 
 
 def _render_smooth_glass_orb_sprite(diameter: int, col: tuple[int, int, int]) -> Image.Image:
@@ -969,6 +1030,7 @@ def _build_backdrop_with_auras(
             arr = arr + (col - arr) * np.clip(ribbon * 0.68, 0.0, 0.78)
         arr += np.exp(-((ny - (0.5 + 0.18 * np.sin(nx * 3.8 + phase0))) ** 2) / 0.004)[:, :, None] * 36.0
         arr *= np.clip(1.04 - ((nx - 0.5) ** 2 + (ny - 0.5) ** 2) * 0.56, 0.48, 1.05)[:, :, None]
+        arr = np.clip(arr, 0.0, 255.0)
 
     elif theme == "holo_foil":
         is_silver = (sub_variant == "liquid_silver")
@@ -1412,11 +1474,11 @@ def _render_cards_and_shadows(
                 card.paste(scaled_art, (pad, pad), mask=inner_mask)
             cd = ImageDraw.Draw(card)
             cd.rounded_rectangle((0, 0, fw - 1, fh - 1), radius=outer_r, outline=(255, 255, 255, 210), width=2)
-            rot_fill = (acc[0], acc[1], acc[2], 0)
+            rot_fill = (255, 255, 255, 0)
 
         else:
             card = Image.new("RGBA", (fw, fh), (0, 0, 0, 0))
-            mask = _rounded_mask(iw, ih, card_spec.radius)
+            mask = _rounded_mask(iw, ih, max(2, card_spec.radius - pad))
             if art.has_alpha:
                 pasted = _paste_art_into_plate(card, scaled_art, art, backing_rgba=contrast_backing)
                 card.paste(pasted, (pad, pad), mask=mask)
@@ -1425,29 +1487,33 @@ def _render_cards_and_shadows(
             cd = ImageDraw.Draw(card)
 
             if theme == "neon_sticker_wall":
-                cd.rounded_rectangle((0, 0, fw - 1, fh - 1), radius=card_spec.radius + 2, outline=(acc[0], acc[1], acc[2], 245), width=4)
-                cd.rounded_rectangle((3, 3, fw - 4, fh - 4), radius=max(4, card_spec.radius - 1), outline=(255, 255, 255, 195), width=2)
+                cd.rounded_rectangle((0, 0, fw - 1, fh - 1), radius=card_spec.radius, outline=(acc[0], acc[1], acc[2], 245), width=4)
+                cd.rounded_rectangle((3, 3, fw - 4, fh - 4), radius=max(2, card_spec.radius - 3), outline=(255, 255, 255, 195), width=2)
+                rot_fill = (acc[0], acc[1], acc[2], 0)
             elif theme in ("soap_aura", "aurora_silk", "dreamy_cloud_drift"):
                 cd.rounded_rectangle((0, 0, fw - 1, fh - 1), radius=card_spec.radius, outline=(255, 255, 255, 198), width=3)
                 cd.rounded_rectangle((2, 2, fw - 3, fh - 3), radius=max(4, card_spec.radius - 2), outline=(sec[0], sec[1], sec[2], 175), width=2)
+                rot_fill = (255, 255, 255, 0)
             elif theme in ("moodboard_constellation", "prism_float"):
                 cd.rounded_rectangle((0, 0, fw - 1, fh - 1), radius=card_spec.radius, outline=(255, 255, 255, 205), width=3)
                 cd.rounded_rectangle((2, 2, fw - 3, fh - 3), radius=max(4, card_spec.radius - 2), outline=(acc[0], acc[1], acc[2], 185), width=2)
+                rot_fill = (255, 255, 255, 0)
             elif theme == "velvet_bokeh":
                 cd.rounded_rectangle((0, 0, fw - 1, fh - 1), radius=card_spec.radius, outline=(255, 255, 255, 125), width=2)
+                rot_fill = (255, 255, 255, 0)
             elif theme == "editorial_scrapbook":
                 edge_col = (35, 35, 42, 210) if is_light_bg else (238, 240, 246, 200)
                 cd.rounded_rectangle((0, 0, fw - 1, fh - 1), radius=card_spec.radius, outline=edge_col, width=2)
+                rot_fill = (edge_col[0], edge_col[1], edge_col[2], 0)
             else:  # organic_scatter
                 cd.rounded_rectangle((0, 0, fw - 1, fh - 1), radius=card_spec.radius, outline=(acc[0], acc[1], acc[2], 185), width=2)
                 cd.rounded_rectangle((2, 2, fw - 3, fh - 3), radius=max(4, card_spec.radius - 2), outline=(255, 255, 255, 100), width=1)
-            rot_fill = (acc[0], acc[1], acc[2], 0)
+                rot_fill = (acc[0], acc[1], acc[2], 0)
 
         if abs(card_spec.angle_deg) > 0.2:
-            # BICUBIC on Hero cards and <=10 card packs; fast BILINEAR on small dense secondary cards
             rot_resample = (
                 Image.Resampling.BICUBIC
-                if (card_spec.is_hero or len(cards) <= 10)
+                if (card_spec.is_hero or len(cards) <= 4)
                 else Image.Resampling.BILINEAR
             )
             card_rot = card.rotate(card_spec.angle_deg, resample=rot_resample, expand=True, fillcolor=rot_fill)
@@ -1525,7 +1591,7 @@ def _draw_badge(
     bbox = probe.textbbox((0, 0), badge_text, font=font)
     tw = int(round(bbox[2] - bbox[0]))
     th = int(round(bbox[3] - bbox[1]))
-    while (tw + 64 + (64 if badge_style == "palette_swatches" else 0)) > max_badge_w and font_size > 14:
+    while (tw + 64 + (116 if badge_style == "palette_swatches" else 0)) > max_badge_w and font_size > 14:
         font_size -= 2
         font = _load_badge_font(font_size)
         bbox = probe.textbbox((0, 0), badge_text, font=font)
@@ -1602,7 +1668,7 @@ def _prepare_valid_arts(
     n_in = len(images)
     if n_in < min_valid_images:
         raise ValueError(f"Need at least {min_valid_images} images to build a collage")
-    max_decode_dim = 1800 if n_in <= 6 else (1280 if n_in <= 12 else 960)
+    max_decode_dim = 1600 if n_in <= 6 else (1280 if n_in <= 12 else 960)
     arts = [art for raw in images if (art := _prepare_source_art(raw, max_decode_dim=max_decode_dim)) is not None]
     if len(arts) < min_valid_images:
         raise ValueError(f"Fewer than {min_valid_images} decodable static images in pack (got {len(arts)})")
@@ -1666,7 +1732,7 @@ def _generate_collage_from_arts(
     )
 
     t_layout_start = time.perf_counter()
-    cards = _solve_scatter_layout(arts, chosen_theme, safe_box, rng)
+    cards, crowding_mode = _solve_scatter_layout(arts, chosen_theme, safe_box, rng)
     max_ov, core_hits, fill_ratio = _measure_layout_quality(cards, safe_box)
     t_layout_ms = (time.perf_counter() - t_layout_start) * 1000.0
 
@@ -1700,6 +1766,7 @@ def _generate_collage_from_arts(
         compose_ms=round(t_compose_ms, 1),
         total_build_ms=round(total_ms, 1),
         palette=palette,
+        crowding=crowding_mode,
     )
     return final_rgb, meta
 
@@ -1745,9 +1812,9 @@ def _save_jpeg_bytes_with_mode(
     return buf.getvalue(), False
 
 
-def _save_jpeg_bytes(img: Image.Image, *, quality: int, subsampling: int) -> bytes:
+def _save_jpeg_bytes(img: Image.Image, *, quality: int, subsampling: int, optimize: bool = True) -> bytes:
     """Encode RGB JPEG safely; fall back to optimize=False if libjpeg hits buffer suspension."""
-    data, _ = _save_jpeg_bytes_with_mode(img, quality=quality, subsampling=subsampling, optimize=True)
+    data, _ = _save_jpeg_bytes_with_mode(img, quality=quality, subsampling=subsampling, optimize=optimize)
     return data
 
 
@@ -1807,10 +1874,10 @@ def encode_preview_jpeg(
         nh = max(320, int(round(cur.height * sc / 2.0)) * 2)
         cur = cur.resize((nw, nh), Image.Resampling.LANCZOS)
     for q in (90, 84, 76, 68):
-        data = _save_jpeg_bytes(cur, quality=q, subsampling=0 if q >= 88 else 2)
+        data = _save_jpeg_bytes(cur, quality=q, subsampling=0 if q >= 88 else 2, optimize=False)
         if len(data) <= target_max_bytes:
             return data
-    return _save_jpeg_bytes(cur, quality=60, subsampling=2)
+    return _save_jpeg_bytes(cur, quality=60, subsampling=2, optimize=False)
 
 
 def build_anime_collage_sync(

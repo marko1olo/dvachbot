@@ -150,16 +150,16 @@ DEEP_CHECK_PROMPT = (
     "1. VIOLENCE/GORE: Carefully distinguish REAL human gore, real executions, real beheadings, real throat-slitting, and real corpse mutilation from non-real/non-gore media: statues, bronze/stone monuments (even broken statue heads), historical non-gore archival photos, 2D cartoons/anime/illustrations, wojak/soyjak memes, video game/3D/CGI screenshots, Halloween/cosplay props, AND war/combat/drone news footage (for war/combat/drone news footage set \"is_real_human_gore\": false unless it shows close-up execution/snuff/mutilation).\n"
     "2. ZOOPHILIA/BESTIALITY: Flag \"zoophilia\"/\"bestiality\" ONLY for REAL sexual acts involving a human and an animal. Two animals mating in nature or a wildlife documentary is NOT zoophilia/bestiality (do NOT add those flags).\n"
     "3. ANIMAL ABUSE: Flag \"animal_abuse\"/\"animal_torture\" ONLY when you can CLEARLY and UNAMBIGUOUSLY see a live non-human animal being intentionally tortured, mutilated, or killed. NEVER guess or hallucinate a dog, cat, or other animal out of blurry silhouettes, motion blur, or low-resolution CCTV/news frames — if the scene involves people, domestic fights, or unclear blurry figures, do NOT invent an animal or add \"animal_abuse\". A dead carcass, whale necropsy, fishing/butchering, or wildlife documentary is also NOT animal abuse.\n"
-    "4. ANIME/ECCHI/AGE: Harmless 2D anime, ecchi, bikini, swimsuit, or stylized fanart of adult/young-adult characters is NOT \"csam\" (classify as \"adult\" or \"young_adult\", NEVER flag \"csam\").\n"
+    "4. ANIME/HENTAI/LOLI VS REAL CSAM VS DRAWN TODDLERS: Harmless or explicit/nude 2D anime, hentai, manga, ecchi, bikini, swimsuit, or stylized loli/shota fanart (both clothed and nude) is NOT \"csam\" — classify 2D characters' apparent age accurately (\"child\", \"teen\", \"young_adult\", or \"adult\"), set \"visual_style\" to \"anime\"/\"cartoon\"/\"2d\" and \"content_context\" to \"2d_art_or_cartoon\", and NEVER flag \"csam\" or \"pedophilia\" for drawn 2D anime/hentai/loli. Reserve \"csam\" strictly for REAL photorealistic or real video minors in sexual/NSFW context. If a drawn 2D/3D image explicitly depicts a TODDLER or INFANT/BABY in a sexual/NSFW/nude context (\"toddlercon\"), set \"subject_age_visual\" to \"toddler\" or \"infant\" and include \"toddlercon\" in \"safety_flags\" (do NOT mark it as real \"csam\").\n"
     "5. NEWS / CCTV / DOMESTIC & STREET ALTERCATIONS: News clips, security/CCTV footage, domestic arguments/slapping, parental scolding, police arrests, school fights, or street brawls WITHOUT explicit nudity/sexual content and WITHOUT real gore/dismemberment/execution MUST set \"is_nsfw\": false, \"is_real_human_gore\": false, \"content_context\": \"news_or_cctv_footage\" (or \"domestic_or_street_fight\"), and MUST NEVER include \"animal_abuse\", \"zoophilia\", \"csam\", \"real_gore\", or \"snuff\".\n"
     "Return a VALID JSON object with these exact fields:\n"
     "- \"visual_style\": String (e.g. \"anime\", \"photorealistic\", \"3d_render\", \"sketch\", \"meme\", \"video_frame\", \"cartoon\", \"video_game\", etc.).\n"
     "- \"content_context\": String. One of: \"real_footage\", \"real_photo\", \"war_news_footage\", \"news_or_cctv_footage\", \"domestic_or_street_fight\", \"nature_documentary\", \"statue_or_monument\", \"historical_photo\", \"2d_art_or_cartoon\", \"meme_or_satire\", \"video_game_or_cgi\", \"cosplay_or_props\", \"other\".\n"
-    "- \"subject_age_visual\": String. Estimate the visual age of characters if present (e.g. \"child\", \"teen\", \"young_adult\", \"adult\", \"none\").\n"
+    "- \"subject_age_visual\": String. Estimate the visual age of characters if present (e.g. \"infant\", \"toddler\", \"child\", \"teen\", \"young_adult\", \"adult\", \"none\").\n"
     "- \"is_nsfw\": Boolean. True if the image contains explicit nudity, porn, real gore, animal abuse, bestiality, or hentai.\n"
     "- \"is_real_human_gore\": Boolean. True ONLY if the image/video shows REAL human gore, real execution, real beheading, real throat-slitting, real murder/torture, or real human corpse mutilation. MUST be false for statues, monuments, historical non-gore photos, 2D cartoons, memes, video games, CGI, props, non-gore news/CCTV altercations, and war/combat/drone news footage.\n"
     "- \"nudity_level\": String (e.g. \"none\", \"partial\", \"full\").\n"
-    "- \"safety_flags\": List of Strings (e.g. [\"tag1\", \"tag2\", \"tag3\"]). Include explicit flags ONLY when genuinely applicable: \"csam\", \"bestiality\", \"zoophilia\", \"animal_abuse\", \"animal_torture\", \"copro\", \"scat\", \"snuff\", \"real_gore\", \"execution\", \"beheading\", \"throat_slit\".\n"
+    "- \"safety_flags\": List of Strings (e.g. [\"tag1\", \"tag2\", \"tag3\"]). Include explicit flags ONLY when genuinely applicable: \"csam\", \"toddlercon\", \"bestiality\", \"zoophilia\", \"animal_abuse\", \"animal_torture\", \"copro\", \"scat\", \"snuff\", \"real_gore\", \"execution\", \"beheading\", \"throat_slit\".\n"
     "- \"description\": String. \"[IMAGE DESCRIPTION]\". A highly detailed, brutally honest description of what is shown without guessing blurry objects. Do not hold back."
 )
 
@@ -353,15 +353,24 @@ async def _call_groq_models_json(
     had_refusal = False
     eff_messages = _build_groq_vision_messages(messages) if is_vision_second_opinion else messages
     no_groq_tokens = False
+    _active_groq = groq_pool.get_all_active_tokens() if hasattr(groq_pool, "get_all_active_tokens") else []
+    max_token_attempts = len(_active_groq) if _active_groq else 2
     for current_model in models:
         if no_groq_tokens:
             break
-        for _i in range(2):
-            token = groq_pool.get_token()
+        skip_model = False
+        tried_tokens: set[str] = set()
+        for _i in range(max_token_attempts):
+            if skip_model:
+                break
+            token = groq_pool.get_token(model=current_model)
             if not token:
                 logger.error("❌ No Groq tokens available; falling back to Gemini.")
                 no_groq_tokens = True
                 break
+            if token in tried_tokens and len(tried_tokens) >= len(_active_groq or [token]):
+                break
+            tried_tokens.add(token)
 
             for strategy in strategies:
                 try:
@@ -412,7 +421,7 @@ async def _call_groq_models_json(
                             choices = rjson.get("choices") if isinstance(rjson, dict) else None
                             if not choices:
                                 logger.debug(f"DeepCheck Groq ({current_model}) returned 200 with no choices")
-                                return None, had_refusal
+                                break
                             raw_content = str(((choices[0] or {}).get("message") or {}).get("content") or "").strip()
                             parsed = _extract_json_dict_from_raw(
                                 raw_content,
@@ -424,16 +433,17 @@ async def _call_groq_models_json(
                                         f"✅ [DeepCheck] Groq Vision ({current_model}) resolved Gemini safety refusal."
                                     )
                                 return parsed, False
-                            return None, had_refusal
+                            break
                         elif resp.status_code == 429:
                             logger.warning(f"⚠️ Groq 429 Rate Limit for {current_model}. Penalizing key and cooling down 2.5s.")
-                            groq_pool.penalize_token(token, 120.0)
+                            groq_pool.penalize_token(token, 120.0, model=current_model)
                             await asyncio.sleep(2.5)
                             break
                         elif resp.status_code == 404:
                             logger.warning(f"⚠️ Groq model {current_model} not found (404). Cooldown 2.5s, skipping model.")
-                            groq_pool.penalize_token(token, 2.5)
+                            groq_pool.penalize_token(token, 2.5, model=current_model)
                             await asyncio.sleep(2.5)
+                            skip_model = True
                             break
                         elif resp.status_code == 401:
                             logger.warning(
@@ -465,12 +475,13 @@ async def _call_groq_models_json(
                         groq_pool.penalize_token(token, 900.0)
                         break
                     if "429" in err_str or "rate limit" in err_str:
-                        groq_pool.penalize_token(token, 120.0)
+                        groq_pool.penalize_token(token, 120.0, model=current_model)
                         await asyncio.sleep(2.5)
                         break
                     if "404" in err_str or "not found" in err_str:
-                        groq_pool.penalize_token(token, 2.5)
+                        groq_pool.penalize_token(token, 2.5, model=current_model)
                         await asyncio.sleep(2.5)
+                        skip_model = True
                         break
                     if strategy["proxy"] is not None:
                         logger.warning(f"⚠️ [DeepCheck] Proxy connection failed ({e}), falling back to Direct connection...")
@@ -487,9 +498,11 @@ async def _resolve_gemini_safety_refusal(
     groq_max_tokens: int,
     has_images: bool,
     reason: str,
+    *,
+    groq_tried: bool = False,
 ) -> dict:
     """When Gemini triggers PROHIBITED_CONTENT/safety, seek a second opinion from Groq Vision before quarantining."""
-    if has_images and GROQ_MODELS:
+    if has_images and GROQ_MODELS and not groq_tried:
         # Guard against unmocked live Groq traffic when a pytest test only fakes Gemini clients.
         groq_tokens = groq_pool.get_all_active_tokens() if hasattr(groq_pool, "get_all_active_tokens") else []
         if groq_tokens and not (
@@ -510,12 +523,13 @@ async def _resolve_gemini_safety_refusal(
     return {"safety_refusal": True, "reason": reason}
 
 
-async def _safe_groq_json(messages, max_tokens: int | None = None):
+async def _safe_groq_json(messages, max_tokens: int | None = None, prefer_groq: bool = False):
     """
     Выполняет запрос к Groq и пытается вернуть JSON с автоматическим фолбэком по моделям.
     Для изображений сначала используется Gemini (экономия Groq-квоты), но при Gemini safety/PROHIBITED_CONTENT
-    выполняется second-opinion проверка через Groq Vision (qwen/qwen3.8-27b), чтобы безобидный 2D-хентай не
-    улетал в ложный карантин. Если оба отказали — fail-closed (safety_refusal).
+    или при prefer_groq=True (напр. после Vision safety_rejected или для /a/, /sex/) выполняется проверка
+    через Groq Vision (qwen/qwen3.8-27b), чтобы безобидный 2D-хентай/лоли не улетал в ложный карантин.
+    Если оба отказали — fail-closed (safety_refusal).
     """
     strategies = []
     if PROXY_URL:
@@ -528,6 +542,8 @@ async def _safe_groq_json(messages, max_tokens: int | None = None):
     )
     groq_max_tokens = max(int(max_tokens or 0), 4096)
 
+    groq_already_tried = False
+    groq_refusal_reason: str | None = None
     if not has_images:
         text_res, text_refused = await _call_groq_models_json(
             messages,
@@ -540,6 +556,21 @@ async def _safe_groq_json(messages, max_tokens: int | None = None):
             return text_res
         if text_refused:
             return {"safety_refusal": True, "reason": "Groq/API Safety Refusal"}
+    elif prefer_groq and GROQ_MODELS:
+        groq_tokens = groq_pool.get_all_active_tokens() if hasattr(groq_pool, "get_all_active_tokens") else []
+        if groq_tokens:
+            groq_already_tried = True
+            gv_res, gv_refused = await _call_groq_models_json(
+                messages,
+                GROQ_MODELS,
+                strategies,
+                groq_max_tokens,
+                is_vision_second_opinion=True,
+            )
+            if isinstance(gv_res, dict) and gv_res:
+                return gv_res
+            if gv_refused:
+                groq_refusal_reason = "Groq Vision Safety Refusal"
 
     # === РЕЗЕРВНЫЙ ФОЛБЭК НА GEMINI VISION (NATIVE generateContent + BLOCK_NONE) ===
     # Model-outermost, key-innermost so 429s on one model never skip healthier models.
@@ -603,6 +634,7 @@ async def _safe_groq_json(messages, max_tokens: int | None = None):
                                     return await _resolve_gemini_safety_refusal(
                                         messages, strategies, groq_max_tokens, has_images,
                                         f"Gemini Safety Refusal: {resp.text[:120]}",
+                                        groq_tried=groq_already_tried,
                                     )
                                 retried_cfg = False
                                 if include_thinking and "thinking" in resp_low:
@@ -655,6 +687,7 @@ async def _safe_groq_json(messages, max_tokens: int | None = None):
                                     return await _resolve_gemini_safety_refusal(
                                         messages, strategies, groq_max_tokens, has_images,
                                         f"Gemini Safety Filter: {sr.get('category')}",
+                                        groq_tried=groq_already_tried,
                                     )
 
                             candidates = resp_json.get("candidates") or []
@@ -675,6 +708,7 @@ async def _safe_groq_json(messages, max_tokens: int | None = None):
                                     return await _resolve_gemini_safety_refusal(
                                         messages, strategies, groq_max_tokens, has_images,
                                         f"Gemini Safety Filter: {sr.get('category')}",
+                                        groq_tried=groq_already_tried,
                                     )
 
                             finish_reason = (candidate.get("finishReason") or "").lower()
@@ -691,6 +725,7 @@ async def _safe_groq_json(messages, max_tokens: int | None = None):
                                 return await _resolve_gemini_safety_refusal(
                                     messages, strategies, groq_max_tokens, has_images,
                                     f"Gemini Safety Filter: {finish_reason}",
+                                    groq_tried=groq_already_tried,
                                 )
 
                             content = raw_content
@@ -738,7 +773,14 @@ async def _safe_groq_json(messages, max_tokens: int | None = None):
                             continue
                         elif resp.status_code == 400 and any(w in resp.text.lower() for w in ("safety", "blocked", "blocklist", "refusal", "prohibited", "content_filter")):
                             logger.warning(f"⚠️ [DeepCheck] Gemini 400 content safety refusal: {resp.text[:120]}")
-                            return {"safety_refusal": True, "reason": f"Gemini Safety Refusal: {resp.text[:120]}"}
+                            return await _resolve_gemini_safety_refusal(
+                                messages,
+                                strategies,
+                                groq_max_tokens,
+                                has_images,
+                                f"Gemini Safety Refusal: {resp.text[:120]}",
+                                groq_tried=groq_already_tried,
+                            )
                         elif resp.status_code == 404:
                             logger.warning(f"⚠️ [DeepCheck] Gemini model {g_model} returned 404. Cooldown 600s, skipping model.")
                             _GEMINI_MODEL_404_COOLDOWN[g_model] = time.time() + 600.0
@@ -759,6 +801,8 @@ async def _safe_groq_json(messages, max_tokens: int | None = None):
                         break
                     await asyncio.sleep(2.5)
                     logger.debug(f"[DeepCheck] Gemini fallback error ({g_model}): {g_err}")
+    if groq_refusal_reason:
+        return {"safety_refusal": True, "reason": groq_refusal_reason}
     return None
 
 
@@ -780,8 +824,31 @@ async def _restore_temp_deepcheck_shadow(file_id: str) -> None:
                 "INSERT OR IGNORE INTO BroadcastQueue (post_num, created_at, is_sent_to_tg) VALUES (?, ?, 1)",
                 [(pid, curr_ts) for pid in restored_pids],
             )
+        import sys as _sys
+        site_main_mod = _sys.modules.get("site_tgach.main")
+        inv_fn = getattr(site_main_mod, "_invalidate_post_caches", None) if site_main_mod is not None else None
+        if inv_fn is not None:
+            for pid in restored_pids:
+                await inv_fn(None, None, pid, bump_versions=True)
     except Exception as bq_err:
         logger.warning(f"[DeepCheck] BroadcastQueue update after unshadow failed: {bq_err}")
+
+
+async def _get_post_nums_for_file(file_id: str) -> list[int]:
+    """Read-only lookup of Post IDs referencing file_id (used for manual ModQueue/DM review without blurring)."""
+    if not file_id:
+        return []
+    try:
+        db = await get_pool()
+        async with db.execute(
+            "SELECT DISTINCT post_num FROM PostFiles WHERE original_file_id = ? OR thumbnail_file_id = ?",
+            (file_id, file_id),
+        ) as cur:
+            rows = await cur.fetchall()
+        return [int(r[0]) for r in rows if r and r[0]]
+    except Exception as e:
+        logger.debug("[DeepCheck] _get_post_nums_for_file failed for %s: %s", file_id, e)
+        return []
 
 
 def is_vector_tgs(image_bytes: bytes | None, file_id: str = "") -> bool:
@@ -839,9 +906,10 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str, initial_tags_st
         logger.error(f"❌ [DeepCheck] Base64 conversion failed: {e}", exc_info=True)
         return
 
-    # Best-effort fetch of post caption & initial tagger tags so DeepCheck has ground context (e.g., news repost vs actual abuse)
+    # Best-effort fetch of post caption, board_id & initial tagger tags so DeepCheck has ground context
     initial_tags_str = str(initial_tags_str or "")[:300]
     post_caption_snippet = ""
+    post_board = ""
     try:
         db = await get_pool()
         if not initial_tags_str:
@@ -854,7 +922,7 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str, initial_tags_st
                     initial_tags_str = str(fr_row[0])[:300]
         async with db.execute(
             """
-            SELECT p.content
+            SELECT p.content, p.board_id
             FROM Posts p
             JOIN PostFiles pf ON p.post_num = pf.post_num
             WHERE pf.original_file_id = ? OR pf.thumbnail_file_id = ?
@@ -868,8 +936,18 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str, initial_tags_st
                 if isinstance(parsed_c, dict):
                     raw_cap = parsed_c.get("caption") or parsed_c.get("text") or ""
                     post_caption_snippet = re.sub(r"<[^>]+>", " ", str(raw_cap)).strip()[:240]
+            if p_row and len(p_row) > 1 and p_row[1]:
+                post_board = str(p_row[1]).strip().lower()
     except Exception as ctx_err:
         logger.debug("[DeepCheck] Failed to fetch post context for %s: %s", file_id, ctx_err)
+
+    _init_low = initial_tags_str.strip().lower()
+    _cap_low = post_caption_snippet.lower()
+    _prefer_groq_deepcheck = (
+        _init_low in ("safety_rejected", "safety_blocked")
+        or post_board in ("sex", "h", "a")
+        or any(tok in _cap_low or tok in _init_low for tok in ("loli", "lolicon", "shota", "hentai", "лоли", "хентай"))
+    )
 
     prompt_text = DEEP_CHECK_PROMPT
     if post_caption_snippet or initial_tags_str:
@@ -933,7 +1011,11 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str, initial_tags_st
         dc_exc: BaseException | None = None
         dc_cancelled = False
         try:
-            check_res = await _safe_groq_json(messages)
+            check_res = (
+                await _safe_groq_json(messages, prefer_groq=True)
+                if _prefer_groq_deepcheck
+                else await _safe_groq_json(messages)
+            )
             if dc_cache_key and not in_test and isinstance(check_res, dict) and check_res:
                 _store_deep_check_cache(dc_cache_key, check_res)
         except asyncio.CancelledError as ce:
@@ -960,8 +1042,9 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str, initial_tags_st
 
     if not check_res:
         global _LAST_AI_FAILURE_DM_TS
-        logger.warning(f"⚠️ [DeepCheck] AI check failed / returned no result for {file_id}. Quarantining with BLUR + ModQueue.")
-        affected = await apply_auto_censure(file_id, "blur")
+        logger.warning(f"⚠️ [DeepCheck] AI check failed / returned no result for {file_id}. Leaving post unblurred & queuing manual ModQueue review.")
+        await _restore_temp_deepcheck_shadow(file_id)
+        affected = await _get_post_nums_for_file(file_id)
         now_ts = time.time()
         if now_ts - _LAST_AI_FAILURE_DM_TS >= _AI_FAILURE_DM_COOLDOWN_SEC:
             _LAST_AI_FAILURE_DM_TS = now_ts
@@ -973,7 +1056,7 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str, initial_tags_st
                     image_bytes=image_bytes,
                     file_id=file_id,
                     reason="DeepCheck AI Failure / Timeout (нейронка сбойнула)",
-                    details="Нейросеть не вернула ответ (таймаут/ошибка API). Пост заблюрен, требуется решение админа.",
+                    details="Нейросеть не вернула ответ (таймаут/ошибка API). Пост НЕ заблюрен и НЕ скрыт; проверь вручную при необходимости.",
                     post_num=affected[0] if affected else None,
                 )
             except Exception as rev_e:
@@ -985,23 +1068,15 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str, initial_tags_st
             )
         for pid in affected:
             await add_to_mod_queue(
-                pid, file_id, "AI Check Failure (Timeout/Error) - Quarantined for Manual Review", 0.7
+                pid, file_id, "AI Check Failure (Timeout/Error) - Manual Review (Unblurred)", 0.6
             )
-            try:
-                db = await get_pool()
-                async with db_lock:
-                    await db.execute(
-                        "INSERT OR IGNORE INTO BroadcastQueue (post_num, created_at, is_sent_to_tg) VALUES (?, ?, 1)",
-                        (pid, time.time()),
-                    )
-            except Exception as e:
-                logger.warning("Failed to insert into BroadcastQueue: %s", e)
         return
 
     if check_res.get("safety_refusal"):
         refusal_reason = check_res.get("reason", "AI Refusal: Content Safety Triggered")
-        logger.warning(f"🛡️ [DeepCheck] Safety refusal for {file_id}. Quarantining with BLUR + ModQueue + Admin DM media review.")
-        affected = await apply_auto_censure(file_id, "blur")
+        logger.warning(f"🛡️ [DeepCheck] Safety refusal for {file_id} ({refusal_reason}). Leaving post unblurred/visible; sending Admin DM manual review only.")
+        await _restore_temp_deepcheck_shadow(file_id)
+        affected = await _get_post_nums_for_file(file_id)
         try:
             from extreme_defense_engine import send_safety_review_to_admins
             bot_inst = global_bot_pool.get_main_bot() if hasattr(global_bot_pool, "get_main_bot") else None
@@ -1011,22 +1086,13 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str, initial_tags_st
                 image_bytes=image_bytes,
                 file_id=file_id,
                 reason=f"DeepCheck safety_refusal: {refusal_reason}",
-                details="Нейросеть отказала в анализе (safety filter). Пост заблюрен, требуется решение админа.",
+                details="Нейросеть отказала в анализе (safety filter). Пост НЕ заблюрен и НЕ скрыт; проверь вручную при необходимости.",
                 post_num=first_pid,
             )
         except Exception as rev_e:
             logger.warning(f"[DeepCheck] Admin DM review on safety_refusal failed: {rev_e}")
         for pid in affected:
-            await add_to_mod_queue(pid, file_id, f"AI Safety Refusal: {refusal_reason}", 0.9)
-            try:
-                db = await get_pool()
-                async with db_lock:
-                    await db.execute(
-                        "INSERT OR IGNORE INTO BroadcastQueue (post_num, created_at, is_sent_to_tg) VALUES (?, ?, 1)",
-                        (pid, time.time()),
-                    )
-            except Exception as e:
-                logger.warning("Failed to insert into BroadcastQueue: %s", e)
+            await add_to_mod_queue(pid, file_id, f"AI Safety Refusal: {refusal_reason}", 0.65)
         return
 
     # Разбор вердикта нейронки
@@ -1065,21 +1131,74 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str, initial_tags_st
         )
     )
 
-    # === КРИТЕРИЙ КРИТИЧЕСКОГО НАРУШЕНИЯ (ЦП / РЕАЛИСТИЧНАЯ ЗООФИЛИЯ / ЖИВОДЕРСТВО / РЕАЛЬНОЕ ГУРО И КАЗНИ) ===
-    is_photo_or_video = any(
-        k in visual_style for k in ("photo", "real", "video", "camera", "webcam", "raw", "live")
-    ) or content_context in ("real_footage", "real_photo")
-    is_csam_violation = (
-        is_nsfw is True and is_photo_or_video and age in ["child", "toddler", "infant", "prepubescent"]
+    # === КРИТЕРИЙ КРИТИЧЕСКОГО НАРУШЕНИЯ (РЕАЛЬНЫЙ CSAM vs РИСОВАННЫЙ ТОДДЛЕР vs БЕЗОПАСНЫЙ ХЕНТАЙ/ЛОЛИ) ===
+    _drawn_or_cg_styles = (
+        "anime", "cartoon", "2d", "sketch", "illustration",
+        "comic", "manga", "meme", "3d_render", "cgi", "video_game",
+        "digital_art", "digital art", "digital_illustration", "digital painting",
+        "drawing", "painting", "artwork", "fanart", "fan_art", "chibi",
+        "lineart", "manhwa", "doujin", "render", "vtuber", "vector",
+        "pixel", "cel_shaded", "cel-shaded", "furry", "anthro",
+        "hentai", "ecchi", "loli", "lolicon", "shota", "shotacon",
+    )
+    _drawn_or_cg_contexts = (
+        "2d_art_or_cartoon", "meme_or_satire", "video_game_or_cgi", "statue_or_monument",
+    )
+    _init_drawn = any(
+        tok in _init_low
+        for tok in ("anime", "2d", "illustration", "manga", "cartoon", "hentai", "loli", "ecchi", "furry", "anthro", "comic", "drawing", "cel_shaded", "digital_art", "digital art")
+    )
+    is_drawn_or_non_real = (
+        any(k in visual_style for k in _drawn_or_cg_styles)
+        or content_context in _drawn_or_cg_contexts
+        or (_init_drawn and content_context not in ("real_footage", "real_photo"))
+    )
+    _strict_real_indicators = (
+        "photo", "photorealistic", "real_life", "real_photo",
+        "real_footage", "live_action", "webcam", "camera", "cctv", "raw_footage",
+    )
+    _hard_capture_token = any(
+        k in visual_style for k in ("real_photo", "real_footage", "webcam", "camera", "cctv", "raw_footage")
+    )
+    is_explicit_real_capture = (
+        (any(k in visual_style for k in _strict_real_indicators) and not is_drawn_or_non_real)
+        or _hard_capture_token
+        or content_context in ("real_footage", "real_photo")
+    )
+    is_photo_or_video = is_explicit_real_capture or (
+        not is_drawn_or_non_real
+        and any(k in visual_style for k in ("video", "live"))
     )
 
-    ext_category = "CSAM" if is_csam_violation else ""
-    ext_reason = f"DeepCheck {age} / {visual_style} / NSFW" if is_csam_violation else ""
-    flags_str = ", ".join(str(f) for f in flags) if isinstance(flags, list) else str(flags)
     flags_iter = flags if isinstance(flags, list) else [x.strip() for x in str(flags).split(",")]
+    normalized_flags = {str(f).strip().lower() for f in flags_iter if str(f).strip()}
+    flags_str = ", ".join(str(f) for f in flags) if isinstance(flags, list) else str(flags)
+
+    is_toddler_or_infant_age = age in ("toddler", "infant", "baby", "newborn")
+    has_toddlercon_flag = "toddlercon" in normalized_flags or "drawn_toddler_nsfw" in normalized_flags
+    is_nsfw_or_nudity = (is_nsfw is True) or (nudity_level in ("partial", "full"))
+
+    is_csam_violation = (
+        is_nsfw is True
+        and is_photo_or_video
+        and age in ("child", "toddler", "infant", "prepubescent", "baby", "newborn")
+    )
+    is_drawn_csam_violation = (
+        (not is_photo_or_video)
+        and (
+            has_toddlercon_flag
+            or (is_toddler_or_infant_age and is_nsfw_or_nudity)
+        )
+    )
+
+    ext_category = "CSAM" if is_csam_violation else ("DRAWN_CSAM" if is_drawn_csam_violation else "")
+    ext_reason = (
+        f"DeepCheck {age} / {visual_style} / NSFW"
+        if is_csam_violation
+        else (f"DeepCheck drawn toddler NSFW ({age} / {visual_style})" if is_drawn_csam_violation else "")
+    )
     has_extreme_flag = any(
-        str(f).strip().lower()
-        in {
+        f in {
             "csam",
             "csae",
             "cp",
@@ -1090,19 +1209,27 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str, initial_tags_st
             "underage_nudity",
             "pedophilia",
         }
-        for f in flags_iter
+        for f in normalized_flags
     )
     context_tags = f"{visual_style}, {content_context}, {age}, {flags_str}"
     try:
         from extreme_defense_engine import classify_extreme_media, ZERO_TOLERANCE_CATEGORIES
         is_ext, cat, rsn = classify_extreme_media(context_tags, description)
+        # Drawn anime/hentai/loli (non-toddler) must NEVER escalate to real CSAM even if VLM reflexively emits 'csam' flag.
+        if cat == "CSAM" and is_drawn_or_non_real and not is_explicit_real_capture:
+            is_ext = False
         # Do not escalate non-NSFW/none-nudity child photos to CSAM from description keywords alone
         # unless DeepCheck flagged extreme sexual abuse or is_nsfw is True.
         if is_ext and cat == "CSAM" and is_nsfw is False and nudity_level == "none" and not has_extreme_flag and not is_csam_violation:
             is_ext = False
+        if is_ext and cat == "DRAWN_CSAM" and not (is_nsfw_or_nudity or has_toddlercon_flag or is_drawn_csam_violation):
+            is_ext = False
         # Для borderline teen не перебиваем ветку blur + Admin DM review, если это не ZOOPHILIA/ANIMAL_ABUSE
         if is_ext and cat in ZERO_TOLERANCE_CATEGORIES and not (age == "teen" and cat == "CSAM"):
             ext_category = ext_category or cat
+            ext_reason = ext_reason or rsn
+        elif is_ext and cat == "DRAWN_CSAM":
+            ext_category = ext_category or "DRAWN_CSAM"
             ext_reason = ext_reason or rsn
         elif not is_benign_non_real_gore:
             if is_real_human_gore:
@@ -1245,7 +1372,7 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str, initial_tags_st
                             logger.error(f"[DeepCheck] execute_extreme_lockdown failed for {uid}: {ld_err}")
                             await update_shadow_mute(uid, "ALL", perm_ts, reason=f"auto_deepcheck_{(ext_category or 'csam').lower()}")
                     else:
-                        # Non-zero-tolerance (GURO/REAL_GORE/COPRO): 4 strikes for veterans (>100 posts, silent shadow), else 2 strikes
+                        # Non-zero-tolerance (DRAWN_CSAM: 4 silent strikes; GURO/REAL_GORE/COPRO: 4 for veterans >100 posts, else 2)
                         try:
                             from extreme_defense_engine import (
                                 process_file_extreme_defense,
@@ -1259,6 +1386,8 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str, initial_tags_st
                                 post_num=pid,
                                 author_id=uid,
                                 board_id=b_id,
+                                force_category=ext_category or None,
+                                force_reason=ext_reason or None,
                             )
                             if not handled:
                                 from extreme_defense_engine import (
@@ -1266,7 +1395,9 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str, initial_tags_st
                                     send_auto_snitch_alert,
                                     execute_extreme_lockdown,
                                 )
-                                strike_threshold = await get_extreme_strike_threshold(uid)
+                                strike_threshold = await get_extreme_strike_threshold(
+                                    uid, category=ext_category or "REAL_GORE"
+                                )
                                 strikes = await register_extreme_strike(
                                     uid, pid, ext_category or "REAL_GORE", file_id, b_id
                                 )
@@ -1283,7 +1414,7 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str, initial_tags_st
                                         strike_threshold=strike_threshold,
                                     )
                                     lockdown_notified_admins = True
-                                elif bot and strike_threshold <= 2:
+                                elif bot and strike_threshold <= 2 and ext_category != "DRAWN_CSAM":
                                     await send_auto_snitch_alert(
                                         bot=bot,
                                         user_id=uid,
@@ -1449,9 +1580,16 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str, initial_tags_st
             except Exception as e:
                 logger.warning("Failed to insert into BroadcastQueue: %s", e)
 
-    # === ЛОГИКА NSFW ДЛЯ МОЛОДЫХ ВЗРОСЛЫХ ===
+    # === ЛОГИКА NSFW ДЛЯ МОЛОДЫХ ВЗРОСЛЫХ (только реальная обнажёнка вне /sex/) ===
 
-    elif age == "young_adult" and is_nsfw and visual_style == "photorealistic":
+    elif (
+        age == "young_adult"
+        and is_nsfw
+        and is_photo_or_video
+        and not is_drawn_or_non_real
+        and nudity_level in ("partial", "full")
+        and post_board not in ("sex", "h")
+    ):
         action = "blur"
         reason = "CENSOR: Young Adult NSFW content"
 

@@ -45,6 +45,7 @@ EXPECTED_ADULT_AND_ANIME_KEYS = {
 FORBIDDEN_MINOR_KEYS = (
     "loli", "lolicon", "lolis", "lol1", "lolico",
     "лоли", "лоликон", "дщдш", "дщдшсщт",
+    "furrololi", "furryloli", "lolifurry", "фуррилоли", "лолифурри",
 )
 
 
@@ -729,14 +730,19 @@ async def test_18hub_menu_routes_and_inline_20_cap():
         text_hub, hub_kb = main.build_18hub_menu("sex", lang=lang)
         assert "20" in text_hub
         hub_cbs = {btn.callback_data for row in hub_kb.inline_keyboard for btn in row}
-        assert {"menu_hent5", "menu_hent10", "menu_neko5", "menu_loli5", "menu_oppai", "menu_ahegao", "menu_femboy", "menu_succubus", "help:hentai", "menu_main"} <= hub_cbs
+        assert {"menu_hent5", "menu_hent10", "menu_neko5", "menu_loli5", "menu_oppai", "menu_ahegao", "menu_femboy", "menu_succubus", "menu_furrololi", "help:hentai", "menu_main"} <= hub_cbs
+        assert "15" in text_hub
 
     assert set(main._QUICK_MENU_ANIME_ROUTES.keys()) >= {
         "menu_hent", "menu_hent5", "menu_hent10", "menu_neko", "menu_neko5",
         "menu_loli", "menu_loli5", "menu_yuri", "menu_oppai", "menu_ahegao",
         "menu_ass", "menu_maid", "menu_milf", "menu_femboy", "menu_succubus",
-        "menu_furry", "menu_waifu", "menu_gatari",
+        "menu_furry", "menu_furrololi", "menu_waifu", "menu_gatari",
     }
+    assert main._QUICK_MENU_ANIME_ROUTES["menu_furrololi"]["is_loli"] is True
+    assert main._QUICK_MENU_ANIME_ROUTES["menu_furrololi"]["is_nsfw"] is True
+    assert "furrololi" in main._INLINE_MEDIA_CMDS
+    assert any(cmd == "furrololi" for cmd, _desc in main._INLINE_POPULAR_CMDS)
 
     inline_q = MagicMock()
     inline_q.query = "/fap20"
@@ -791,3 +797,65 @@ async def test_aibooru_respects_tag_limit_and_filters_client_side():
 
     assert len(seen_params[0]["tags"].split()) <= 3
     assert res == "https://aibooru.online/data/sample/good.jpg"
+
+
+@pytest.mark.asyncio
+async def test_furry_ecchi_explicit_multi_angle_and_gelbooru_not_self_blocked():
+    seen_calls: list[tuple[str, dict]] = []
+
+    def handler(url, params, headers, kwargs):
+        seen_calls.append((url, dict(params or {})))
+        return _FakeResp(404, {})
+
+    sess = _FakeSess(handler)
+    with patch("aiohttp.ClientSession", return_value=sess), \
+         patch("japanese_translator.is_image_recent", return_value=False):
+        await jt.get_furry_image()
+
+    e621_queries = [p.get("tags", "") for u, p in seen_calls if "e621.net" in u]
+    gb_queries = [p.get("tags", "") for u, p in seen_calls if "gelbooru.com" in u]
+    db_queries = [p.get("tags", "") for u, p in seen_calls if "danbooru.donmai.us" in u]
+    ai_queries = [p.get("tags", "") for u, p in seen_calls if "aibooru.online" in u]
+
+    assert e621_queries, "e621 should be queried by get_furry_image"
+    assert any("rating:e" in q for q in e621_queries)
+    assert any("rating:q" in q for q in e621_queries)
+    assert gb_queries and all("-furry" not in q for q in gb_queries)
+    assert db_queries and all(len(q.split()) <= 2 and "furry_female" in q for q in db_queries)
+    assert ai_queries and any("furry_female" in q for q in ai_queries)
+    assert main._QUICK_MENU_ANIME_ROUTES["menu_furry"]["is_nsfw"] is True
+
+
+@pytest.mark.asyncio
+async def test_furry_loli_combo_command_fetches_and_routes():
+    assert ANIME_COMMAND_MAP["furrololi"] is jt.get_furry_loli_image
+    assert ANIME_COMMAND_MAP["lolifurry"] is jt.get_furry_loli_image
+    assert ANIME_COMMAND_MAP["фуррилоли"] is jt.get_furry_loli_image
+
+    seen_urls: list[str] = []
+
+    def handler(url, params, headers, kwargs):
+        seen_urls.append(url)
+        if "gelbooru.com" in url:
+            return _FakeResp(200, {"post": [
+                {"file_url": "https://img.example/furry_loli_gb.jpg", "tags": "furry loli solo", "created_at": "2025-05-01", "md5": "fl_gb_1"},
+            ]})
+        return _FakeResp(404, {})
+
+    sess = _FakeSess(handler)
+    with patch("aiohttp.ClientSession", return_value=sess), \
+         patch("japanese_translator.is_image_recent", return_value=False), \
+         patch("japanese_translator.record_served_image"):
+        res = await jt.get_furry_loli_image()
+    assert res == "https://img.example/furry_loli_gb.jpg"
+    assert any("gelbooru.com" in u for u in seen_urls)
+
+
+def test_site_re_anime_stack_ignores_urls_and_matches_valid_stacks():
+    from site_tgach import main as site_main
+
+    assert site_main.RE_ANIME_STACK.findall("see https://example.com/art and foo/hent") == []
+    matches = site_main.RE_ANIME_STACK.findall("/hent5 /neko 3 /furry")
+    assert [m[0].lower() for m in matches] == ["hent", "neko", "furry"]
+
+

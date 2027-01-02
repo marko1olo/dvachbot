@@ -486,7 +486,7 @@ from help_text import (
 )
 from japanese_translator import (
     anime_transform, get_monogatari_image,
-    get_nsfw_anime_image, get_loli_image, get_furry_image, get_event_anime_images, classify_media_url,
+    get_nsfw_anime_image, get_loli_image, get_furry_image, get_furry_loli_image, get_event_anime_images, classify_media_url,
     get_random_anime_image, init_anime_dedup_cache,
     get_neko_nsfw_image, get_yuri_image, get_ahegao_image,
     get_oppai_image, get_ass_thigh_image, get_maid_bikini_image,
@@ -580,6 +580,11 @@ ANIME_COMMAND_MAP = {
     "furry": get_furry_image,
     "furri": get_furry_image,
     "фурри": get_furry_image,
+    "furrololi": get_furry_loli_image,
+    "furryloli": get_furry_loli_image,
+    "lolifurry": get_furry_loli_image,
+    "фуррилоли": get_furry_loli_image,
+    "лолифурри": get_furry_loli_image,
     "waifu": get_random_anime_image,
     "вайфу": get_random_anime_image,
     "art": get_random_anime_image,
@@ -22530,11 +22535,13 @@ class StackedAnimeHandler:
 
         final_caption = self._generate_caption(command_counts)
 
-        is_loli_cmd = 'loli' in command_counts
+        is_loli_cmd = 'loli' in command_counts or 'furrololi' in command_counts
         cat_tag = next(iter(command_counts.keys()), None) if len(command_counts) == 1 else "mix"
         is_nsfw_hint = bool(
             'loli' in command_counts
+            or 'furrololi' in command_counts
             or 'fap' in command_counts
+            or 'furry' in command_counts
             or self.board_id in ('sex', 'h')
         )
         await _process_stacked_anime_command(
@@ -22757,6 +22764,7 @@ class StackedAnimeHandler:
             },
             **{k: 'gatari' for k in ("gatari", "monogatari")},
             **{k: 'loli' for k in ("loli", "lolicon", "lolis", "lol1", "lolico", "лоли", "лоликон", "дщдш", "дщдшсщт")},
+            **{k: 'furrololi' for k in ("furrololi", "furryloli", "lolifurry", "фуррилоли", "лолифурри")},
             **{k: 'furry' for k in ("furry", "furri", "фурри")},
             **{k: 'waifu' for k in ("waifu", "вайфу", "art", "арт", "animepic", "анимепик")},
         }
@@ -22804,7 +22812,7 @@ class StackedAnimeHandler:
                 if self.lang == 'en': phrase_list = GATARI_SUCCESS_PHRASES_EN
                 elif self.lang == 'jp': phrase_list = GATARI_SUCCESS_PHRASES_JP
                 else: phrase_list = GATARI_SUCCESS_PHRASES
-            elif chosen_category == 'loli':
+            elif chosen_category in ('loli', 'furrololi'):
                 if self.lang == 'en': phrase_list = LOLI_SUCCESS_PHRASES_EN
                 elif self.lang == 'jp': phrase_list = LOLI_SUCCESS_PHRASES_JP
                 else: phrase_list = LOLI_SUCCESS_PHRASES
@@ -25906,7 +25914,8 @@ _QUICK_MENU_ANIME_ROUTES: dict[str, dict[str, Any]] = {
     "menu_milf": {"fetcher": get_milf_image, "count": 3, "flavor": "hent", "is_nsfw": True, "is_loli": False},
     "menu_femboy": {"fetcher": get_femboy_image, "count": 3, "flavor": "hent", "is_nsfw": True, "is_loli": False},
     "menu_succubus": {"fetcher": get_succubus_image, "count": 3, "flavor": "hent", "is_nsfw": True, "is_loli": False},
-    "menu_furry": {"fetcher": get_furry_image, "count": 3, "flavor": "furry", "is_nsfw": False, "is_loli": False},
+    "menu_furry": {"fetcher": get_furry_image, "count": 3, "flavor": "furry", "is_nsfw": True, "is_loli": False},
+    "menu_furrololi": {"fetcher": get_furry_loli_image, "count": 3, "flavor": "loli", "is_nsfw": True, "is_loli": True},
     "menu_waifu": {"fetcher": get_random_anime_image, "count": 3, "flavor": "waifu", "is_nsfw": False, "is_loli": False},
     "menu_gatari": {"fetcher": get_monogatari_image, "count": 3, "flavor": "gatari", "is_nsfw": False, "is_loli": False},
 }
@@ -25921,7 +25930,7 @@ def build_18hub_menu(board_id: str, lang: str = 'ru') -> tuple[str, InlineKeyboa
         web_suffix = ' • Web: <a href="https://tgach.top/h/">tgach.top/h/</a>' if site_online else ""
         text = (
             f"🔞 <b>18+ GACHA HUB /{safe_board}/</b>\n"
-            f"<i>14 art categories &amp; fast packs straight to the board</i>\n\n"
+            f"<i>15 art categories &amp; fast packs straight to the board</i>\n\n"
             f"• <b>Board Cap:</b> up to <b>{board_cap} pics</b> per roll "
             f"(<code>/fap {board_cap}</code> or mixes like <code>/neko 5 /oppai 5</code>)\n"
             f"• <b>HD Collage:</b> auto bonus document for 3+ static pics (add <code>nocollage</code> to skip)\n"
@@ -25937,14 +25946,14 @@ def build_18hub_menu(board_id: str, lang: str = 'ru') -> tuple[str, InlineKeyboa
             "oppai": "🍒 Oppai", "ahegao": "🥵 Ahegao", "ass": "🍑 Ass/Thighs",
             "maid": "🎀 Maids", "milf": "🍷 Milfs", "femboy": "⚧ Femboys",
             "succubus": "😈 Succubus", "loli": "🍭 Loli", "waifu": "✨ Waifu",
-            "gatari": "📚 Monogatari", "furry": "🦊 Furry",
+            "gatari": "📚 Monogatari", "furry": "🦊 Furry", "furrololi": "🐾 Furry Loli",
             "guide": "📖 /help hentai", "menu": "⬅️ Menu",
         }
     elif lang == 'jp':
         web_suffix = ' • Web: <a href="https://tgach.top/h/">tgach.top/h/</a>' if site_online else ""
         text = (
             f"🔞 <b>18+ ガチャハブ /{safe_board}/</b>\n"
-            f"<i>14カテゴリ＆まとめ出しをワンタップで投稿</i>\n\n"
+            f"<i>15カテゴリ＆まとめ出しをワンタップで投稿</i>\n\n"
             f"• <b>枚数上限:</b> 1回最大 <b>{board_cap}枚</b> "
             f"(<code>/fap {board_cap}</code> / コンボ <code>/neko 5 /oppai 5</code>)\n"
             f"• <b>HDコラージュ:</b> 3枚以上で無編集コラージュ文書を自動添付 (<code>nocollage</code> で無効)\n"
@@ -25960,14 +25969,14 @@ def build_18hub_menu(board_id: str, lang: str = 'ru') -> tuple[str, InlineKeyboa
             "oppai": "🍒 おっぱい", "ahegao": "🥵 アヘ顔", "ass": "🍑 お尻・太もも",
             "maid": "🎀 メイド", "milf": "🍷 熟女", "femboy": "⚧ 男の娘",
             "succubus": "😈 サキュバス", "loli": "🍭 ロリ", "waifu": "✨ 嫁・アニメ",
-            "gatari": "📚 物語", "furry": "🦊 ケモノ",
+            "gatari": "📚 物語", "furry": "🦊 ケモノ", "furrololi": "🐾 ケモノロリ",
             "guide": "📖 /help hentai", "menu": "⬅️ メニュー",
         }
     else:
         web_suffix = ' • <a href="https://tgach.top/h/">tgach.top/h/</a>' if site_online else ""
         text = (
             f"🔞 <b>18+ раздел /{safe_board}/</b>\n"
-            f"<i>14 категорий артов и быстрые паки прямо в ленту</i>\n\n"
+            f"<i>15 категорий артов и быстрые паки прямо в ленту</i>\n\n"
             f"• <b>Лимит борды:</b> до <b>{board_cap} артов</b> за раз "
             f"(<code>/fap {board_cap}</code> или миксы <code>/neko 5 /oppai 5</code>)\n"
             f"• <b>HD-коллаж:</b> от 3 пикч без обрезки (отключить: <code>nocollage</code>)\n"
@@ -25983,7 +25992,7 @@ def build_18hub_menu(board_id: str, lang: str = 'ru') -> tuple[str, InlineKeyboa
             "oppai": "🍒 Оппай", "ahegao": "🥵 Ахегао", "ass": "🍑 Попки",
             "maid": "🎀 Горничные", "milf": "🍷 Милфы", "femboy": "⚧ Фембои",
             "succubus": "😈 Суккубы", "loli": "🍭 Лоли", "waifu": "✨ Вайфу",
-            "gatari": "📚 Monogatari", "furry": "🦊 Фурри",
+            "gatari": "📚 Monogatari", "furry": "🦊 Фурри", "furrololi": "🐾 Фурри-лоли",
             "guide": "📖 /help hentai", "menu": "⬅️ Меню",
         }
 
@@ -25994,7 +26003,7 @@ def build_18hub_menu(board_id: str, lang: str = 'ru') -> tuple[str, InlineKeyboa
         (("oppai", "menu_oppai"), ("ahegao", "menu_ahegao"), ("ass", "menu_ass")),
         (("maid", "menu_maid"), ("milf", "menu_milf"), ("femboy", "menu_femboy")),
         (("succubus", "menu_succubus"), ("loli", "menu_loli"), ("waifu", "menu_waifu")),
-        (("gatari", "menu_gatari"), ("furry", "menu_furry")),
+        (("gatari", "menu_gatari"), ("furry", "menu_furry"), ("furrololi", "menu_furrololi")),
         (("guide", "help:hentai"), ("menu", "menu_main")),
     )
     kb = InlineKeyboardMarkup(inline_keyboard=[
@@ -26147,7 +26156,13 @@ async def handle_download_collage_callback(callback: types.CallbackQuery, board_
     mem_content = (mem_post or {}).get("content")
     if isinstance(mem_content, dict):
         for k in ("file_id", "image_bytes", "file_path", "filename", "is_collage", "collage", "caption", "text"):
-            if k not in p_content or not p_content.get(k):
+            if k == "collage" and isinstance(mem_content.get("collage"), dict) and isinstance(p_content.get("collage"), dict):
+                merged_col = dict(p_content["collage"])
+                for ck, cv in mem_content["collage"].items():
+                    if (ck not in merged_col or not merged_col.get(ck) or str(merged_col.get(ck)).startswith("<")) and cv is not None:
+                        merged_col[ck] = cv
+                p_content["collage"] = merged_col
+            elif k not in p_content or not p_content.get(k):
                 if mem_content.get(k) is not None:
                     p_content[k] = mem_content[k]
 
@@ -26164,6 +26179,7 @@ async def handle_download_collage_callback(callback: types.CallbackQuery, board_
         await safe_callback_answer(callback, gone, show_alert=True)
         return
 
+    _COLLAGE_DL_COOLDOWNS[cd_key] = now_ts
     col_src = nested_collage if is_attached_collage else p_content
     doc_fid = col_src.get("file_id")
     if not isinstance(doc_fid, str) or not doc_fid.strip() or doc_fid.strip().startswith("<"):
@@ -26236,25 +26252,67 @@ async def handle_download_collage_callback(callback: types.CallbackQuery, board_
             doc_source = None
 
     if doc_source is None:
+        _COLLAGE_DL_COOLDOWNS.pop(cd_key, None)
         miss = "⚠️ HD source is no longer available." if lang == 'en' else ("⚠️ HDファイルが利用できません。" if lang == 'jp' else "⚠️ HD-файл коллажа больше недоступен.")
         await safe_callback_answer(callback, miss, show_alert=True)
         return
 
-    _COLLAGE_DL_COOLDOWNS[cd_key] = now_ts
     ack = "📄 Sending HD collage…" if lang == 'en' else ("📄 HDコラージュを送信中…" if lang == 'jp' else "📄 Отправляю HD-коллаж…")
     await safe_callback_answer(callback, ack)
 
     cap_out = f"📄 <b>HD-коллаж</b>" if lang == 'ru' else ("📄 <b>HD Collage</b>" if lang == 'en' else "📄 <b>HDコラージュ</b>")
     try:
-        sent_msg = await callback.bot.send_document(
-            chat_id=callback.message.chat.id,
-            document=doc_source,
-            caption=cap_out,
-            parse_mode="HTML",
-            reply_to_message_id=callback.message.message_id,
-            disable_notification=True,
-            request_timeout=45,
-        )
+        try:
+            sent_msg = await callback.bot.send_document(
+                chat_id=callback.message.chat.id,
+                document=doc_source,
+                caption=cap_out,
+                parse_mode="HTML",
+                reply_to_message_id=callback.message.message_id,
+                disable_notification=True,
+                request_timeout=45,
+            )
+        except exceptions.TelegramBadRequest:
+            if not isinstance(doc_source, str):
+                raise
+            fb_source = None
+            raw_b_fb = col_src.get("image_bytes")
+            if isinstance(raw_b_fb, (bytes, bytearray)) and raw_b_fb:
+                fb_source = types.BufferedInputFile(bytes(raw_b_fb), filename=fname)
+            if fb_source is None:
+                cand_fb = []
+                fp_fb = col_src.get("file_path")
+                if isinstance(fp_fb, str) and fp_fb:
+                    cand_fb.append(fp_fb)
+                for ext_c in ("png", "jpg", "jpeg", "webp"):
+                    cand_fb.append(os.path.join("data", "delivery_media", f"collage_{post_num}.{ext_c}"))
+                for cp_fb in cand_fb:
+                    if cp_fb and os.path.isfile(cp_fb):
+                        disk_fb = await asyncio.to_thread(lambda p=cp_fb: open(p, "rb").read())
+                        if disk_fb:
+                            fb_source = types.BufferedInputFile(disk_fb, filename=fname)
+                            spool_to_cleanup = cp_fb if os.path.basename(cp_fb).startswith(f"collage_{post_num}.") else None
+                            break
+            if fb_source is None and doc_fid:
+                from common.bot_pool import global_bot_pool
+                extra_bots = [b for b in GLOBAL_BOTS.values() if b is not None]
+                dl_fb = await global_bot_pool.download_media_bytes_with_pool(
+                    doc_fid, primary_bot=callback.bot, owner_id=doc_owner_id, extra_bots=extra_bots
+                )
+                if isinstance(dl_fb, (bytes, bytearray)) and dl_fb:
+                    fb_source = types.BufferedInputFile(bytes(dl_fb), filename=fname)
+            if fb_source is None:
+                raise
+            need_persist_fid = True
+            sent_msg = await callback.bot.send_document(
+                chat_id=callback.message.chat.id,
+                document=fb_source,
+                caption=cap_out,
+                parse_mode="HTML",
+                reply_to_message_id=callback.message.message_id,
+                disable_notification=True,
+                request_timeout=45,
+            )
         uploaded_doc = getattr(sent_msg, "document", None)
         new_fid = getattr(uploaded_doc, "file_id", None) if uploaded_doc else None
         if isinstance(new_fid, str) and new_fid and need_persist_fid:
@@ -26316,7 +26374,24 @@ async def handle_download_collage_callback(callback: types.CallbackQuery, board_
                                     mc["thumbnail_file_id"] = new_thumb_fid
                                 mc.pop("image_bytes", None)
                                 mc.pop("file_path", None)
-                if spool_to_cleanup and os.path.isfile(spool_to_cleanup):
+                still_needs_spool = False
+                board_q = message_queues.get(post_board)
+                raw_q_items = getattr(board_q, "_queue", None)
+                if raw_q_items:
+                    for q_item in raw_q_items:
+                        if not isinstance(q_item, dict):
+                            continue
+                        qc = q_item.get("content")
+                        if not isinstance(qc, dict):
+                            continue
+                        if q_item.get("post_num") == post_num or qc.get("collage_parent_post") == post_num:
+                            if not qc.get("file_id") or str(qc.get("file_id")).startswith("<"):
+                                qc["file_id"] = new_fid
+                                if new_thumb_fid and not qc.get("thumbnail_file_id"):
+                                    qc["thumbnail_file_id"] = new_thumb_fid
+                                qc.pop("image_bytes", None)
+                                qc.pop("file_path", None)
+                if spool_to_cleanup and not still_needs_spool and os.path.isfile(spool_to_cleanup):
                     os.remove(spool_to_cleanup)
             except Exception as persist_err:
                 runtime_logger.warning("dl_collage_persist_failed post=%s err=%s", post_num, persist_err)
@@ -26481,7 +26556,7 @@ async def _handle_quick_menu_anime(
             success_phrases = _pick_anime_success_phrases(flavor, lang)
             caption = f"<i>{random.choice(success_phrases)}</i>"
             content = _prepare_anime_content(successful_downloads, caption)
-            if route.get("is_nsfw") and isinstance(content, dict):
+            if (route.get("is_nsfw") or is_loli or board_id in ('sex', 'h')) and isinstance(content, dict):
                 content.setdefault("is_nsfw", True)
 
             shadow_mutes = b_data.get('shadow_mutes', {})
@@ -31343,7 +31418,7 @@ async def _collect_stacked_anime_downloads(
                 user_id,
                 round_source,
                 min_success_quorum=dl_quorum,
-                quorum_grace_sec=8.0,
+                quorum_grace_sec=4.5,
             )
             for local_index, orig_url, res in download_results:
                 if local_index >= len(url_slots):
@@ -37087,7 +37162,7 @@ async def periodic_economy_broadcast():
                     ) as cur_act:
                         row_act = await cur_act.fetchone()
                         act_cnt = row_act[0] if row_act else 0
-                    if act_cnt < 60:
+                    if act_cnt < min_act:
                         continue
                 except Exception:
                     pass
@@ -40394,8 +40469,15 @@ _INLINE_MEDIA_CMDS = {
     "furry": ("Фурри-арт", "furry"),
     "furri": ("Фурри-арт", "furry"),
     "фурри": ("Фурри-арт", "furry"),
+    "furrololi": ("18+ Фурри-лоли арт", "furrololi"),
+    "furryloli": ("18+ Фурри-лоли арт", "furrololi"),
+    "lolifurry": ("18+ Фурри-лоли арт", "furrololi"),
+    "фуррилоли": ("18+ Фурри-лоли арт", "furrololi"),
+    "лолифурри": ("18+ Фурри-лоли арт", "furrololi"),
     "waifu": ("Случайная аниме-вайфу", "waifu"),
     "вайфу": ("Случайная аниме-вайфу", "waifu"),
+    "art": ("Случайный аниме-арт", "art"),
+    "арт": ("Случайный аниме-арт", "art"),
     "animepic": ("Случайный аниме-арт", "animepic"),
     "анимепик": ("Случайный аниме-арт", "animepic"),
 }
@@ -40433,6 +40515,7 @@ _INLINE_POPULAR_CMDS = [
     ("succubus", "18+ Суккубы"),
     ("waifu", "Случайная аниме-вайфу"),
     ("furry", "Фурри-арт"),
+    ("furrololi", "18+ Фурри-лоли арт"),
     ("gatari", "Серия Monogatari"),
     ("nsfw", "18+ NSFW-пикча"),
     ("random", "Случайное медиа с доски"),

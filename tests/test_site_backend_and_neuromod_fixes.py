@@ -15,46 +15,71 @@ import site_tgach.security as security
 # 1. FAIL-OPEN ELIMINATION & QUARANTINE IN NEUROMODERATOR
 # =====================================================================
 
+def _make_async_pool_mock(rows=None):
+    rows = rows or []
+    cur = MagicMock()
+    cur.fetchone = AsyncMock(return_value=rows[0] if rows else None)
+    cur.fetchall = AsyncMock(return_value=rows)
+
+    class _ExecCtx:
+        def __await__(self):
+            async def _noop():
+                return cur
+            return _noop().__await__()
+
+        async def __aenter__(self):
+            return cur
+
+        async def __aexit__(self, *args):
+            return False
+
+    pool = MagicMock()
+    pool.execute = MagicMock(side_effect=lambda *a, **kw: _ExecCtx())
+    pool.executemany = AsyncMock()
+    return pool
+
+
 @pytest.mark.asyncio
 async def test_neuro_mod_fail_open_quarantines_image():
     """
-    При сбое нейросети (Gemini failure, timeout, None) контент обязан автоматически
-    попадать в карантин (blur + ModQueue), а не проходить мимо цензуры (ликвидация Fail-Open).
+    При сбое или отказе нейросети (Gemini failure/timeout/safety_refusal) пост НЕ должен
+    автоматически блюриться или скрываться в тень — только ModQueue / ручная проверка.
     """
     file_id = "test_fail_open_img_123"
     fake_bytes = b"\xff\xd8\xff\xe0" + b"\x00" * 32  # Valid JPEG header dummy
 
-    mock_pool = MagicMock()
-    mock_pool.execute = AsyncMock()
+    mock_pool = _make_async_pool_mock()
 
     with patch.object(neuro_mod, "_safe_groq_json", new_callable=AsyncMock) as mock_groq, \
+         patch.object(neuro_mod, "_restore_temp_deepcheck_shadow", new_callable=AsyncMock) as mock_restore, \
+         patch.object(neuro_mod, "_get_post_nums_for_file", new_callable=AsyncMock, return_value=[5001]), \
          patch("common.database.apply_auto_censure", new_callable=AsyncMock) as mock_censure_db, \
          patch("site_tgach.neuro_moderator.apply_auto_censure", new_callable=AsyncMock) as mock_censure, \
          patch("common.database.add_to_mod_queue", new_callable=AsyncMock) as mock_queue_db, \
          patch("site_tgach.neuro_moderator.add_to_mod_queue", new_callable=AsyncMock) as mock_queue, \
+         patch("extreme_defense_engine.send_safety_review_to_admins", new_callable=AsyncMock), \
          patch("common.database.get_pool", new_callable=AsyncMock, return_value=mock_pool):
 
         mock_groq.return_value = None
-        mock_censure.return_value = [5001]
-        mock_censure_db.return_value = [5001]
-
         await _run_deep_check_impl(fake_bytes, file_id)
 
-        # Проверяем, что картинка заблюрена
-        assert mock_censure.await_count + mock_censure_db.await_count == 1
-        call_args = mock_censure.call_args or mock_censure_db.call_args
-        assert call_args[0] == (file_id, "blur")
-
-        # Проверяем, что пост отправлен в ModQueue на ручную проверку
+        mock_restore.assert_awaited_once_with(file_id)
+        assert mock_censure.await_count + mock_censure_db.await_count == 0
         assert mock_queue.await_count + mock_queue_db.await_count == 1
         q_args, _ = mock_queue.call_args or mock_queue_db.call_args
-        assert q_args[0] == 5001  # pid
+        assert q_args[0] == 5001
         assert q_args[1] == file_id
-        assert "AI Check Failure" in q_args[2] or "Quarantined" in q_args[2]
-        assert q_args[3] >= 0.5  # score
+        assert "AI Check Failure" in q_args[2]
+        assert q_args[3] < 0.9
 
-        # Проверяем, что событие добавлено в BroadcastQueue для реалтайм обновления фронтенда
-        mock_pool.execute.assert_awaited()
+        # Same guarantee for Gemini PROHIBITED_CONTENT / safety_refusal: NO blur, NO shadow
+        mock_groq.return_value = {"safety_refusal": True, "reason": "Gemini Safety Filter: prohibited_content"}
+        await _run_deep_check_impl(fake_bytes, file_id)
+        assert mock_censure.await_count + mock_censure_db.await_count == 0
+        assert mock_queue.await_count + mock_queue_db.await_count == 2
+        q_ref_args, _ = mock_queue.call_args or mock_queue_db.call_args
+        assert "AI Safety Refusal" in q_ref_args[2]
+        assert q_ref_args[3] < 0.9
 
 
 # =====================================================================
@@ -145,8 +170,7 @@ async def test_teen_photorealistic_nsfw_is_blurred():
     file_id = "teen_nsfw_photo"
     fake_bytes = b"\xff\xd8\xff\xe0" + b"\x00" * 16
 
-    mock_pool = MagicMock()
-    mock_pool.execute = AsyncMock()
+    mock_pool = _make_async_pool_mock()
 
     with patch.object(neuro_mod, "_safe_groq_json", new_callable=AsyncMock) as mock_groq, \
          patch("common.database.apply_auto_censure", new_callable=AsyncMock) as mock_censure_db, \
@@ -381,8 +405,7 @@ async def test_deep_check_locks_down_real_execution_video_with_24h_mute_and_hash
     """
     file_id = "isis_execution_video_1"
     fake_bytes = b"\xff\xd8\xff\xe0" + b"\x00" * 32
-    mock_pool = MagicMock()
-    mock_pool.execute = AsyncMock()
+    mock_pool = _make_async_pool_mock()
     mock_pool.executemany = AsyncMock()
 
     verdict = {
@@ -723,3 +746,65 @@ async def test_site_makaba_incognito_masking_and_is_censored():
         )
         assert thr["threads"][0]["posts"][0]["name"] == "Аноним"
         assert thr["threads"][0]["posts"][1]["name"] == "Аноним"
+
+
+@pytest.mark.asyncio
+async def test_prefer_groq_refusal_falls_through_to_gemini_without_looping():
+    import json as _json
+    called_urls = []
+    gem_verdict = {
+        "visual_style": "anime",
+        "content_context": "2d_art_or_cartoon",
+        "subject_age_visual": "child",
+        "is_nsfw": True,
+        "nudity_level": "partial",
+        "safety_flags": [],
+        "description": "2D illustration",
+    }
+
+    class _Resp:
+        def __init__(self, status_code, payload, text=""):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = text or _json.dumps(payload)
+
+        def json(self):
+            return self._payload
+
+    class _Client:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            called_urls.append(url)
+            if "api.groq.com" in url:
+                return _Resp(400, {"error": "content policy refusal"}, text="content policy refusal")
+            return _Resp(
+                200,
+                {
+                    "candidates": [
+                        {
+                            "finishReason": "STOP",
+                            "content": {"parts": [{"text": _json.dumps(gem_verdict)}]},
+                        }
+                    ]
+                },
+            )
+
+    msgs = [{"role": "user", "content": [{"type": "text", "text": "check"}, {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AA=="}}]}]
+    with patch("site_tgach.neuro_moderator.httpx.AsyncClient", _Client), \
+         patch("site_tgach.neuro_moderator.groq_pool.get_all_active_tokens", return_value=["gk1"]), \
+         patch("site_tgach.neuro_moderator.groq_pool.get_token", return_value="gk1"), \
+         patch("site_tgach.neuro_moderator.google_pool.get_all_active_tokens", return_value=["gmk1"]), \
+         patch("site_tgach.neuro_moderator.asyncio.sleep", new_callable=AsyncMock):
+        res = await neuro_mod._safe_groq_json(msgs, prefer_groq=True)
+
+    assert res == gem_verdict
+    assert any("api.groq.com" in u for u in called_urls)
+    assert any("generativelanguage.googleapis.com" in u for u in called_urls)

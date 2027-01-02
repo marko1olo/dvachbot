@@ -330,3 +330,24 @@ async def test_random_uniqueness_and_async_entrypoint(varied_pack_20: list[bytes
     for o in outputs:
         assert len(o.data) <= TELEGRAM_SAFE_MAX_BYTES
     assert outputs[0].preview_data is not None and outputs[1].preview_data is not None
+
+
+def test_randomized_crowding_modes_tight_bias_and_zero_core_collisions(varied_pack_20: list[bytes]) -> None:
+    modes: list[str] = []
+    fills: list[float] = []
+    for s_idx in range(12):
+        out = build_anime_collage_sync(
+            varied_pack_20[:8],
+            theme="liquid_glass" if s_idx % 2 == 0 else "polaroid_table",
+            geometry="vertical_2_3",
+            seed=1200 + s_idx * 19,
+        )
+        modes.append(out.meta.crowding)
+        fills.append(out.meta.canvas_fill_ratio)
+        assert out.meta.core_collisions == 0
+        assert len(out.data) <= TELEGRAM_SAFE_MAX_BYTES
+
+    assert "tight_cluster" in modes
+    assert sum(1 for m in modes if m in ("tight_cluster", "cozy_snug")) >= 6
+    assert (sum(fills) / len(fills)) >= 0.63
+

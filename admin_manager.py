@@ -1463,6 +1463,7 @@ async def handle_snitch_callback(callback: types.CallbackQuery):
             cached_content = messages_storage[post_num].get("content")
             if isinstance(cached_content, dict):
                 cached_content["is_censored"] = False
+                cached_content.pop("deepcheck_temp_shadow", None)
 
         if unbanned_ips_list:
             sec_mod = sys.modules.get("site_tgach.security")

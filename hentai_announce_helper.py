@@ -54,30 +54,32 @@ def build_showcase_fetcher_tasks() -> list[FetcherFn]:
 
 def build_launch_announcement_text(board_id: str) -> str:
     """Builds a crisp <=950-char HTML notice fitting Telegram media captions cleanly."""
+    from common.config import SITE_ONLINE
+    web_ref = '<a href="https://tgach.top/h/">tgach.top/h/</a>' if SITE_ONLINE else "<code>tgach.top/h/</code>"
     if board_id == "sex":
         return (
             "🔞 <b>Обновили 18+ команды на /sex/</b>\n\n"
-            "• <b>14 категорий:</b> "
+            "• <b>15 категорий:</b> "
             "<code>/fap</code> (<code>/hentai</code>), <code>/neko</code>, <code>/yuri</code>, "
             "<code>/oppai</code> (<code>/сиськи</code>), <code>/ahegao</code> (<code>/ахегао</code>), "
             "<code>/ass</code> (<code>/жопа</code>), <code>/maid</code> (<code>/бикини</code>), "
             "<code>/milf</code>, <code>/femboy</code> (<code>/трап</code>), <code>/succubus</code>, "
-            "<code>/loli</code>, <code>/waifu</code>, <code>/gatari</code>, <code>/furry</code>\n"
+            "<code>/loli</code>, <code>/furrololi</code>, <code>/waifu</code>, <code>/gatari</code>, <code>/furry</code>\n"
             "• <b>Паки и комбо до 20 пикч:</b> <code>/neko 5 /oppai 5 /fap 10 подпись</code>\n"
             "• <b>/loli-рулетка</b> раз в час (до +250 ₪, с ксивой полковника без облавы), "
-            "<b>бонус-дроп</b> (+5 вайфу) и архив <a href=\"https://tgach.top/h/\">tgach.top/h/</a>\n"
+            f"<b>бонус-дроп</b> (+5 вайфу) и архив {web_ref}\n"
             "• <code>/nsfw on</code> — спойлеры | <code>/menu</code> — раздел 18+ | <code>/help hentai</code>"
         )
     return (
         f"ℹ️ <b>Аниме и 18+ команды на /{board_id}/ (/help hentai)</b>\n\n"
-        "Доступны 14 категорий и комбо до <b>20</b> картинок: "
+        "Доступны 15 категорий и комбо до <b>20</b> картинок: "
         "<code>/fap</code> (<code>/hentai</code>), <code>/neko</code>, <code>/yuri</code>, "
         "<code>/oppai</code> (<code>/сиськи</code>), <code>/ahegao</code> (<code>/ахегао</code>), "
         "<code>/ass</code> (<code>/жопа</code>), <code>/maid</code> (<code>/бикини</code>), "
         "<code>/milf</code>, <code>/femboy</code> (<code>/трап</code>), <code>/succubus</code>, "
-        "<code>/loli</code>, <code>/waifu</code>, <code>/gatari</code>, <code>/furry</code>.\n"
-        "• Пример: <code>/neko 5 /oppai 5 подпись</code> • <code>/loli</code> рулетка до +250 ₪ • "
-        "архив <a href=\"https://tgach.top/h/\">tgach.top/h/</a>\n"
+        "<code>/loli</code>, <code>/furrololi</code>, <code>/waifu</code>, <code>/gatari</code>, <code>/furry</code>.\n"
+        f"• Пример: <code>/neko 5 /oppai 5 подпись</code> • <code>/loli</code> рулетка до +250 ₪ • "
+        f"архив {web_ref}\n"
         "• Спойлеры: <code>/nsfw on</code> • Быстрые кнопки: <code>/menu</code>"
     )
 
@@ -89,7 +91,7 @@ def build_launch_announcement_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="🔥 Хентай x5", callback_data="menu_hent5"),
             InlineKeyboardButton(text="📦 Хентай x10", callback_data="menu_hent10"),
         ],
-        [InlineKeyboardButton(text="🔞 Все 14 категорий (Хаб)", callback_data="menu_18hub")],
+        [InlineKeyboardButton(text="🔞 Все 15 категорий (Хаб)", callback_data="menu_18hub")],
         [
             InlineKeyboardButton(text="🐱 Нэко x5", callback_data="menu_neko5"),
             InlineKeyboardButton(text="🍭 Лоли x5", callback_data="menu_loli5"),

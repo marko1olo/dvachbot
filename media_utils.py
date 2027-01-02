@@ -94,6 +94,10 @@ def _resolve_cdn_referer(domain: str, scheme: str) -> str:
     domain_l = (domain or '').lower()
     if 'gelbooru' in domain_l:
         return 'https://gelbooru.com/'
+    if 'xbooru' in domain_l:
+        return 'https://xbooru.com/'
+    if 'tbib' in domain_l:
+        return 'https://tbib.org/'
     if 'konachan.net' in domain_l:
         return 'https://konachan.net/'
     if 'konachan' in domain_l:
@@ -110,6 +114,12 @@ def _resolve_cdn_referer(domain: str, scheme: str) -> str:
         return 'https://nekobot.xyz/'
     if 'nekos.best' in domain_l:
         return 'https://nekos.best/'
+    if 'nekos.moe' in domain_l:
+        return 'https://nekos.moe/'
+    if 'purrbot' in domain_l:
+        return 'https://purrbot.site/'
+    if 'nekos.life' in domain_l:
+        return 'https://nekos.life/'
     if 'pic.re' in domain_l:
         return 'https://pic.re/'
     if 'e621' in domain_l or 'e926' in domain_l:

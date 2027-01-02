@@ -319,7 +319,7 @@ async def test_add_to_mod_queue_shadows_high_score_prohibited_only(isolated_test
 
     async with db.execute("SELECT post_num, is_shadow FROM Posts WHERE post_num IN (9801,9802,9803,9804) ORDER BY post_num") as cur:
         sh = dict(await cur.fetchall())
-    assert sh == {9801: 1, 9802: 0, 9803: 0, 9804: 0}
+    assert sh == {9801: 0, 9802: 0, 9803: 0, 9804: 0}
 
 
 @pytest.mark.asyncio

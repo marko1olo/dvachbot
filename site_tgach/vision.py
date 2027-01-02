@@ -306,10 +306,12 @@ NSFW_KEYWORDS = {
     "erotic", "erotica", "sex", "sexual", "explicit", "boobs", "breast", "breasts", "tits",
     "pussy", "dick", "penis", "vagina", "fap", "blowjob", "handjob", "dildo",
     "orgasm", "anal", "bdsm", "upskirt", "topless", "bottomless", "lewd",
+    "loli", "lolicon", "shota", "shotacon", "ahegao", "oppai", "futanari",
     # Russian
     "порно", "порнуха", "хентай", "хентайчик", "эротика", "секс", "сиськи", "грудь", "член",
     "хуй", "пизда", "вагина", "обнаженка", "обнаженный", "голая", "голый", "нюдс", "нюдсы",
     "дрочка", "дрочить", "минет", "куни", "анал", "эрекция", "оргазм",
+    "лоли", "лоликон", "шота", "ахегао", "оппай", "футанари",
 }
 
 # Benign/mild anime & fashion terms that Gemini with BLOCK_NONE handles without skipping Gemini
@@ -1155,9 +1157,9 @@ async def describe_image(
                                     sleep_time = global_wait
                                     _LAST_VISION_CALL_TIME[api_key] = eff_now + 3.0
                                     if provider == "gemini":
-                                        _GLOBAL_GEMINI_LAST_CALL = eff_now + 3.0
+                                        _GLOBAL_GEMINI_LAST_CALL = max(_GLOBAL_GEMINI_LAST_CALL, min(eff_now + 0.25, time.time() + 1.5))
                                     else:
-                                        _GLOBAL_GROQ_LAST_CALL = eff_now + 3.0
+                                        _GLOBAL_GROQ_LAST_CALL = max(_GLOBAL_GROQ_LAST_CALL, min(eff_now + 0.25, time.time() + 1.5))
                                     break
 
                             # PASS 2: Find key with the minimum wait time
@@ -1183,9 +1185,9 @@ async def describe_image(
                                     sleep_time = global_wait + min_wait
                                     _LAST_VISION_CALL_TIME[selected_key] = eff_now + min_wait + 3.0
                                     if provider == "gemini":
-                                        _GLOBAL_GEMINI_LAST_CALL = eff_now + min_wait + 3.0
+                                        _GLOBAL_GEMINI_LAST_CALL = max(_GLOBAL_GEMINI_LAST_CALL, min(eff_now + 0.25, time.time() + 1.5))
                                     else:
-                                        _GLOBAL_GROQ_LAST_CALL = eff_now + min_wait + 3.0
+                                        _GLOBAL_GROQ_LAST_CALL = max(_GLOBAL_GROQ_LAST_CALL, min(eff_now + 0.25, time.time() + 1.5))
 
                         if not selected_key:
                             logger.warning(f"⚠️ [VISION] [{source}] All keys for {model_name} are penalized. Skipping model.")

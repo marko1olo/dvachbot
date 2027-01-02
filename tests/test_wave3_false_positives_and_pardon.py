@@ -180,8 +180,15 @@ def test_csam_stays_strict_zero_tolerance():
     assert {"CSAM", "ZOOPHILIA", "ANIMAL_ABUSE"}.issubset(ZERO_TOLERANCE_CATEGORIES)
     ok, cat, _ = classify_extreme_media("photorealistic, child, nude, explicit")
     assert ok is True and cat == "CSAM"
-    ok, cat, _ = classify_extreme_media("csam, anime, illustration")
-    assert ok is True and cat == "CSAM"
+    ok_real, cat_real, _ = classify_extreme_media("csam, real_photo")
+    assert ok_real is True and cat_real == "CSAM"
+    # Рисованное аниме/лоли без реальной съёмки и тоддлеров больше не триггерит CSAM
+    ok_drawn, cat_drawn, _ = classify_extreme_media("csam, anime, illustration")
+    assert (ok_drawn, cat_drawn) == (False, "")
+    # Рисованный тоддлер классифицируется отдельно (DRAWN_CSAM, без 1-strike пермабана)
+    ok_toddler, cat_toddler, _ = classify_extreme_media("anime, toddler, nude, sex")
+    assert (ok_toddler, cat_toddler) == (True, "DRAWN_CSAM")
+    assert "DRAWN_CSAM" not in ZERO_TOLERANCE_CATEGORIES
 
 
 @pytest.mark.asyncio

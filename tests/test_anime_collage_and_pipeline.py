@@ -758,3 +758,187 @@ async def test_menu_threads_guard_shadow_cooldown_and_multi_album_sfw_flag():
     assert "10–20%" in main.build_18hub_menu("b", lang="en")[0]
     assert "10〜20%" in main.build_18hub_menu("b", lang="jp")[0]
 
+
+def test_delivery_sort_key_places_collage_before_newer_posts():
+    parent_100 = {"post_num": 100, "enqueued_at": 100.0, "content": {"type": "media_group"}}
+    collage_100 = {
+        "post_num": None,
+        "enqueued_at": 105.0,
+        "content": {"type": "document", "is_collage": True, "collage_parent_post": 100},
+    }
+    newer_101 = {"post_num": 101, "enqueued_at": 102.0, "content": {"type": "text"}}
+    assert (
+        delivery_manager._delivery_sort_key(parent_100, 0)
+        < delivery_manager._delivery_sort_key(collage_100, 2)
+        < delivery_manager._delivery_sort_key(newer_101, 1)
+    )
+
+
+@pytest.mark.asyncio
+async def test_broadcaster_collage_singleflight_uploads_once_across_concurrent_users(isolated_test_db):
+    await _seed_boards(("b",))
+    parent_pnum = await create_post(
+        author_id=9401,
+        board_id="b",
+        content={"type": "media_group", "media": [{"type": "photo", "file_id": "AgAC_m"}]},
+        timestamp=time.time(),
+    )
+    assert parent_pnum is not None
+    bot = MagicMock(id=999)
+    doc_uploads = 0
+    prev_uploads = 0
+
+    async def _fake_send_photo(**kwargs):
+        nonlocal prev_uploads
+        if not isinstance(kwargs.get("photo"), str):
+            prev_uploads += 1
+            await asyncio.sleep(0.02)
+            return SimpleNamespace(message_id=100 + prev_uploads, photo=[SimpleNamespace(file_id="AgAC_prev_once")])
+        return SimpleNamespace(message_id=200, photo=[SimpleNamespace(file_id=kwargs["photo"])])
+
+    async def _fake_send_document(**kwargs):
+        nonlocal doc_uploads
+        if not isinstance(kwargs.get("document"), str):
+            doc_uploads += 1
+            await asyncio.sleep(0.02)
+            return SimpleNamespace(
+                message_id=300 + doc_uploads,
+                document=SimpleNamespace(file_id="BQAC_doc_once", thumbnail=None),
+            )
+        return SimpleNamespace(
+            message_id=400,
+            document=SimpleNamespace(file_id=kwargs["document"], thumbnail=None),
+        )
+
+    bot.send_photo = AsyncMock(side_effect=_fake_send_photo)
+    bot.send_document = AsyncMock(side_effect=_fake_send_document)
+
+    cfg = shared_state.BroadcastConfig(
+        bot_instance=bot,
+        board_id="b",
+        recipients=set(range(101, 111)),
+        content={
+            "type": "document",
+            "filename": f"tgach_b_{parent_pnum}.jpg",
+            "mime_type": "image/jpeg",
+            "caption": "🎨 HD-коллаж",
+            "is_collage": True,
+            "skip_post_header": True,
+            "collage_parent_post": parent_pnum,
+            "is_nsfw": True,
+            "image_bytes": _make_tiny_image_bytes((120, 140, 180)),
+            "preview_bytes": _make_tiny_image_bytes((90, 100, 110)),
+        },
+        reply_info={},
+    )
+    bc = broadcaster.MessageBroadcaster(cfg)
+    bc._persist_uploaded_preview_file_id = AsyncMock(
+        side_effect=lambda pfid, **_kw: cfg.content.__setitem__("preview_file_id", pfid) or bc.content.__setitem__("preview_file_id", pfid)
+    )
+    bc._record_healed_file_id = AsyncMock()
+
+    async def _run_prev(uid: int):
+        return await bc._send_collage_preview_singleflight(
+            current_content=dict(cfg.content),
+            doc_fid_hint=None,
+            prev_fid=None,
+            prev_bytes=cfg.content["preview_bytes"],
+            prev_kwargs={"chat_id": uid, "has_spoiler": True},
+        )
+
+    async def _run_doc(uid: int):
+        return await bc._send_raw_media_singleflight(
+            ct="document",
+            file_source=broadcaster.BufferedInputFile(cfg.content["image_bytes"], filename="col.jpg"),
+            send_kwargs={"chat_id": uid, "caption": "ok"},
+            current_content=dict(cfg.content),
+            promoted_to_doc=False,
+        )
+
+    await asyncio.gather(
+        *[_run_prev(u) for u in range(101, 106)],
+        *[_run_doc(u) for u in range(106, 111)],
+    )
+    assert prev_uploads == 1
+    assert doc_uploads == 1
+    assert bc.content["file_id"] == "BQAC_doc_once"
+    assert bc.content["preview_file_id"] == "AgAC_prev_once"
+
+
+@pytest.mark.asyncio
+async def test_prepare_preview_force_rebuild_reuses_healed_fid_and_keeps_fallback():
+    bot = MagicMock(id=999)
+    cfg = shared_state.BroadcastConfig(
+        bot_instance=bot,
+        board_id="b",
+        recipients={101},
+        content={
+            "type": "document",
+            "is_collage": True,
+            "is_nsfw": True,
+            "preview_file_id": "AgAC_broken_prev",
+            "preview_bytes": _make_tiny_image_bytes((40, 50, 60)),
+        },
+        reply_info={},
+    )
+    bc = broadcaster.MessageBroadcaster(cfg)
+    bc._failed_media_ids.add("AgAC_broken_prev")
+    bc._healed_media_cache["AgAC_broken_prev"] = "AgAC_fresh_prev"
+    fid, bts = await bc._prepare_nsfw_collage_preview(dict(cfg.content), None, force_rebuild=True)
+    assert fid == "AgAC_fresh_prev"
+    assert bts is None
+
+    # If no healed fid and force_rebuild cannot rebuild from empty doc_fid, keep pre_prev fallback
+    cfg2 = shared_state.BroadcastConfig(
+        bot_instance=bot,
+        board_id="b",
+        recipients={101},
+        content={
+            "type": "document",
+            "is_collage": True,
+            "is_nsfw": True,
+            "preview_file_id": "AgAC_broken_prev",
+            "preview_bytes": b"\xff\xd8\xff\xe0FALLBACK_PREV",
+        },
+        reply_info={},
+    )
+    bc2 = broadcaster.MessageBroadcaster(cfg2)
+    bc2._failed_media_ids.add("AgAC_broken_prev")
+    fid2, bts2 = await bc2._prepare_nsfw_collage_preview(dict(cfg2.content), None, force_rebuild=True)
+    assert fid2 is None
+    assert bts2 == b"\xff\xd8\xff\xe0FALLBACK_PREV"
+
+
+@pytest.mark.asyncio
+async def test_delivery_scheduler_wakes_early_when_priority_item_arrives():
+    import time
+    import delivery_manager
+
+    q: asyncio.Queue = asyncio.Queue()
+    cooling_passive = {
+        "delivery_phase": "passive",
+        "passive_retry_after": time.monotonic() + 20.0,
+        "post_num": 100,
+    }
+    q.put_nowait(cooling_passive)
+
+    async def _inject_priority():
+        await asyncio.sleep(0.15)
+        q.put_nowait({"post_num": 101, "recipients": {1}})
+
+    inj = asyncio.create_task(_inject_priority())
+    t0 = time.monotonic()
+    picked, _ = await delivery_manager._get_next_scheduled_item("b", q)
+    dt = time.monotonic() - t0
+    await inj
+
+    assert picked["post_num"] == 101
+    assert dt < 1.5
+    q.task_done()
+    assert q.qsize() == 1
+    rest_item = q.get_nowait()
+    assert rest_item["post_num"] == 100
+    q.task_done()
+    assert q._unfinished_tasks == 0
+
+

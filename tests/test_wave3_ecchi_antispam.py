@@ -387,22 +387,26 @@ class TestNeuroModeratorWave3:
         mock_pool.execute = AsyncMock()
 
         with patch.object(neuro_mod, "_safe_groq_json", new_callable=AsyncMock, return_value=None), \
+             patch.object(neuro_mod, "_restore_temp_deepcheck_shadow", new_callable=AsyncMock) as mock_restore, \
+             patch.object(neuro_mod, "_get_post_nums_for_file", new_callable=AsyncMock, return_value=[101]), \
              patch.object(neuro_mod, "apply_auto_censure", new_callable=AsyncMock, return_value=[101]) as mock_blur, \
              patch.object(neuro_mod, "add_to_mod_queue", new_callable=AsyncMock) as mock_queue, \
              patch("common.database.get_pool", new_callable=AsyncMock, return_value=mock_pool), \
              patch("extreme_defense_engine.send_safety_review_to_admins", new_callable=AsyncMock) as mock_dm, \
-             patch("site_tgach.neuro_moderator.time.time", side_effect=[10000.0, 10000.0, 10100.0, 10100.0, 12000.0, 12000.0]):
+             patch("site_tgach.neuro_moderator.time.time", side_effect=[10000.0, 10100.0, 12000.0, 12000.0]):
             await neuro_mod._run_deep_check_impl(fake_bytes, "fail_1")
             await neuro_mod._run_deep_check_impl(fake_bytes, "fail_2")
             await neuro_mod._run_deep_check_impl(fake_bytes, "fail_3")
 
-            assert mock_blur.await_count == 3
+            mock_blur.assert_not_awaited()
+            assert mock_restore.await_count == 3
             assert mock_queue.await_count == 3
             assert mock_dm.await_count == 2  # fail_2 suppressed by 30m throttle
 
-            # Safety refusal inside cooldown MUST still DM admin immediately
+            # Safety refusal inside cooldown keeps DM notification active without blurring the post
             with patch.object(neuro_mod, "_safe_groq_json", new_callable=AsyncMock, return_value={"safety_refusal": True, "reason": "blocked"}):
                 await neuro_mod._run_deep_check_impl(fake_bytes, "refusal_1")
+            mock_blur.assert_not_awaited()
             assert mock_dm.await_count == 3
 
     @pytest.mark.asyncio

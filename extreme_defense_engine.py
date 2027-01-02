@@ -53,7 +53,9 @@ SAFE_ART_STYLES = {
     'drawing', 'lineart', 'digital_art', '2d_digital_art', '2d_art', 'artwork', 'vector_art',
     '2d', 'traditional_art', 'digital_drawing', 'graphic_novel', 'pixel_art', 'chibi',
     'fanart', 'fan_art', 'concept_art', 'digital_painting', 'oil_painting', 'watercolor',
-    'comic_book', 'webcomic'
+    'comic_book', 'webcomic', '2d_art_or_cartoon', 'anime_style', 'anime_art',
+    'digital_illustration', 'manhwa', 'cel_shaded', 'doujin_art',
+    'аниме', 'манга', 'арт', 'рисунок', 'комикс', 'иллюстрация', 'мультфильм'
 }
 
 SAFE_GAME_AND_CG_STYLES = {
@@ -131,9 +133,24 @@ GORE_SEVERE_INJURY = {
 # Zero-tolerance categories: 1 strike = instant permanent lockdown + BannedHashes
 ZERO_TOLERANCE_CATEGORIES = {'CSAM', 'ZOOPHILIA', 'ANIMAL_ABUSE'}
 
+# Real CSAM explicit tags (1-strike zero-tolerance unless non-realistic drawn/meme/game context)
 CSAM_EXPLICIT_TAGS = {
     'csam', 'child_porn', 'child_pornography', 'pedophilia', 'pedophile',
-    'toddlercon'
+}
+
+# Drawn toddler/infant NSFW (4-strike silent shadow policy: DRAWN_CSAM, never 1-strike permaban)
+DRAWN_CSAM_EXPLICIT_TAGS = {
+    'toddlercon', 'drawn_toddler_nsfw', 'drawn_csam',
+}
+
+DRAWN_TODDLER_AGE_TAGS = {
+    'toddler', 'infant', 'baby', 'newborn', 'toddlercon', 'baby_con',
+}
+
+# Drawn fiction tags exempt from CSAM when not photorealistic (lolicon/hentai allowed; toddlers checked separately)
+DRAWN_FICTION_CONTEXT_TAGS = {
+    'loli', 'lolicon', 'shota', 'shotacon', 'hentai', 'ecchi', 'doujin', 'doujinshi',
+    'лоли', 'лоликон', 'шота', 'шотакон', 'хентай', 'этти',
 }
 
 CSAM_AGE_TAGS = {
@@ -236,6 +253,13 @@ _URL_OR_DOMAIN_RE = re.compile(
     r'https?://\S+|(?<![a-zA-Z0-9_-])[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|net|org|ru|io|tv|xxx|club|site|me|cc|to|gg|info|biz|top)(?![a-zA-Z0-9_-])'
 )
 _CHARON_BABY_RE = re.compile(r'(?<![a-zA-Z0-9_-])charon[_\s]*baby(?![a-zA-Z0-9_-])')
+_BENIGN_BABY_PHRASES_RE = re.compile(
+    r'(?<![a-zA-Z0-9_-])(?:'
+    r'charon[_\s]*baby'
+    r'|baby[_\s]*(?:doll|oil|powder|girl|boy|face|blue|pink|teeth|bump|shark|animal|cat|dog|dragon|yoda|clothes|talk)'
+    r'|(?:cry|beanie|fur|nepo|sugar)[_\s]*baby'
+    r')(?![a-zA-Z0-9_-])'
+)
 _FECES_FECAL_RE = re.compile(r'(?<![a-zA-Z0-9_-])(feces|fecal)(?![a-zA-Z0-9_-])')
 _ANIMAL_MATING_RU_RE = re.compile(
     r'(?<![a-zA-Zа-яА-ЯёЁ0-9_-])'
@@ -491,10 +515,23 @@ def classify_extreme_media(tags_str: str, desc_str: str = "") -> Tuple[bool, str
     )
     is_realistic_media = is_photorealistic or _any_context_token(full_clean, REALISTIC_MEDIA_INDICATORS)
 
-    # 0. ZERO-TOLERANCE: CSAM / Safety Refusal
-    for kw in CSAM_EXPLICIT_TAGS:
-        if _has_token(t_clean, kw):
-            return True, "CSAM", f"Explicit CSAM/safety refusal tag matched: '{kw}'"
+    is_drawn_fiction_tag = _any_token(t_unnegated, DRAWN_FICTION_CONTEXT_TAGS)
+    has_strict_real_capture = _any_context_token(
+        full_clean, REALISTIC_PHOTO_INDICATORS | {'real_footage', 'real_photo', 'webcam', 'camera', 'cctv', 'raw_footage'}
+    )
+    is_non_real_art_or_meme = (
+        has_art_context
+        or has_game_context
+        or has_satire_or_meme
+        or ctx["has_sculpture_or_prop"]
+        or is_drawn_fiction_tag
+    ) and not has_strict_real_capture
+
+    # 0. ZERO-TOLERANCE: Реальный CSAM (рисованный хентай, лоли и мемы НЕ наказываются)
+    if not is_non_real_art_or_meme:
+        for kw in CSAM_EXPLICIT_TAGS:
+            if _has_token(t_unnegated, kw):
+                return True, "CSAM", f"Explicit CSAM/safety refusal tag matched: '{kw}'"
 
     if (
         is_photorealistic
@@ -502,12 +539,27 @@ def classify_extreme_media(tags_str: str, desc_str: str = "") -> Tuple[bool, str
         and not has_game_context
         and not has_satire_or_meme
         and not ctx["has_sculpture_or_prop"]
+        and (not is_drawn_fiction_tag or has_strict_real_capture)
     ):
-        cleaned_csam_text = _CHARON_BABY_RE.sub('', unnegated_full)
+        cleaned_csam_text = _BENIGN_BABY_PHRASES_RE.sub('', unnegated_full)
         has_child_age = _any_token(cleaned_csam_text, CSAM_AGE_TAGS)
         has_explicit_nsfw = _any_token(cleaned_csam_text, CSAM_NSFW_CONTEXT)
         if has_child_age and has_explicit_nsfw:
             return True, "CSAM", "Photorealistic/video underage subject with explicit NSFW context"
+
+    # 0.05 DRAWN CSAM: Рисованные тоддлеры/младенцы в NSFW-контексте (4 теневых страйка, без лоли/хентая)
+    if _any_token(t_unnegated, DRAWN_CSAM_EXPLICIT_TAGS):
+        return True, "DRAWN_CSAM", "Explicit drawn toddler NSFW tag matched"
+    if (
+        is_non_real_art_or_meme
+        and not has_satire_or_meme
+        and not ctx["has_sculpture_or_prop"]
+    ):
+        cleaned_toddler_text = _BENIGN_BABY_PHRASES_RE.sub('', unnegated_full)
+        has_toddler_age = _any_token(cleaned_toddler_text, DRAWN_TODDLER_AGE_TAGS)
+        has_explicit_nsfw = _any_token(cleaned_toddler_text, CSAM_NSFW_CONTEXT)
+        if has_toddler_age and has_explicit_nsfw:
+            return True, "DRAWN_CSAM", "Drawn toddler/infant subject with explicit NSFW context"
 
     # 0.1 ZERO-TOLERANCE: Зоофилия / Bestiality (ТОЛЬКО реалистичное/фото/видео — рисованный хентай/арт и чистое спаривание животных не трогаем)
     has_anthro_or_food_context = _any_token(full_clean, SAFE_ANTHRO_AND_NATURE_EXCLUSIONS)
@@ -666,6 +718,7 @@ DUPLICATE_STRIKE_WINDOW_SECONDS = 120.0
 VETERAN_POSTS_THRESHOLD = 100
 STANDARD_STRIKE_THRESHOLD = 2
 VETERAN_STRIKE_THRESHOLD = 4
+DRAWN_CSAM_STRIKE_THRESHOLD = 4
 
 # ==============================================================================
 # 2.5 CACHED MEDIA VERDICT LOOKUP (ZERO NETWORK / ZERO VLM REUSE)
@@ -677,8 +730,9 @@ TERMINAL_NON_EXTREME_TAGS = frozenset({
     '[разное]', 'разное',
 })
 SAFETY_PENDING_TAGS = frozenset({'safety_rejected', 'safety_blocked'})
-_KNOWN_EXTREME_CATEGORIES = frozenset({'CSAM', 'ZOOPHILIA', 'ANIMAL_ABUSE', 'COPRO', 'GURO', 'REAL_GORE'})
+_KNOWN_EXTREME_CATEGORIES = frozenset({'CSAM', 'DRAWN_CSAM', 'ZOOPHILIA', 'ANIMAL_ABUSE', 'COPRO', 'GURO', 'REAL_GORE'})
 _BANNED_HASH_CATEGORY_PREFIXES = (
+    ('auto_drawn_csam', 'DRAWN_CSAM'),
     ('auto_csam', 'CSAM'),
     ('auto_zoophilia', 'ZOOPHILIA'),
     ('auto_animal_abuse', 'ANIMAL_ABUSE'),
@@ -998,12 +1052,15 @@ async def lookup_cached_media_verdict(
                     in_flight_map.pop(ck, None)
 
 
-async def get_extreme_strike_threshold(author_id: int) -> int:
+async def get_extreme_strike_threshold(author_id: int, category: str = "") -> int:
     """
-    Returns strike threshold for non-zero-tolerance categories (COPRO/GURO/REAL_GORE):
-      - Users with > 100 total posts across boards: 4 strikes (strikes 1..3 silently shadow-deleted).
-      - Users with <= 100 total posts: 2 strikes (existing policy).
+    Returns strike threshold for non-zero-tolerance categories:
+      - DRAWN_CSAM (drawn toddlers): always 4 strikes (strikes 1..3 silently shadow-deleted).
+      - Users with > 100 total posts across boards (COPRO/GURO/REAL_GORE): 4 strikes.
+      - Users with <= 100 total posts: 2 strikes.
     """
+    if category == "DRAWN_CSAM":
+        return DRAWN_CSAM_STRIKE_THRESHOLD
     if not author_id or author_id <= 0:
         return STANDARD_STRIKE_THRESHOLD
     try:
@@ -2085,15 +2142,19 @@ async def process_file_extreme_defense(
                 logger.warning(f"Failed to send ambiguous ANIMAL_ABUSE review DM: {rev_err}")
         return True
 
-    # Регистрируем страйк и выбираем порог (4 для ветеранов > 100 постов, иначе 2)
-    strike_threshold = STANDARD_STRIKE_THRESHOLD if is_zero_tolerance else await get_extreme_strike_threshold(author_id)
+    # Регистрируем страйк и выбираем порог (4 для DRAWN_CSAM или ветеранов > 100 постов, иначе 2)
+    strike_threshold = (
+        STANDARD_STRIKE_THRESHOLD
+        if is_zero_tolerance
+        else await get_extreme_strike_threshold(author_id, category=category)
+    )
     strikes = await register_extreme_strike(author_id, post_num, category, file_id, board_id)
     logger.warning(
         f"⚠️ User {author_id} has {strikes}/{strike_threshold} active extreme strikes ({category}) on /{board_id}/"
     )
 
     if not is_zero_tolerance and strikes < strike_threshold:
-        # До порога (COPRO/GURO/REAL_GORE): теневое скрытие поста и очистка архива/каналов
+        # До порога (DRAWN_CSAM/COPRO/GURO/REAL_GORE): теневое скрытие поста и очистка архива/каналов
         shadow_ok, _ = await _ensure_post_shadowed(file_id, post_num)
         if bot and post_num > 0:
             try:
@@ -2108,12 +2169,13 @@ async def process_file_extreme_defense(
             except Exception as ch_err:
                 logger.warning(f"Strike {strikes} channel delete error for post #{post_num}: {ch_err}")
 
-        is_veteran_silent = (strike_threshold == VETERAN_STRIKE_THRESHOLD)
+        is_veteran_silent = (strike_threshold == VETERAN_STRIKE_THRESHOLD) or (category == "DRAWN_CSAM")
+        silent_mode_label = "silent drawn_csam shadow" if category == "DRAWN_CSAM" else "silent veteran"
         remaining = strike_threshold - strikes
         if shadow_ok:
             if is_veteran_silent:
                 log_msg = (
-                    f"⚠️ AUTO-DEFENSE STRIKE {strikes}/{strike_threshold} (silent veteran): "
+                    f"⚠️ AUTO-DEFENSE STRIKE {strikes}/{strike_threshold} ({silent_mode_label}): "
                     f"Пост #{post_num} юзера {author_id} молча скрыт в тень "
                     f"(теги: {category}; причина: {reason[:100]}). До локдауна: {remaining}."
                 )

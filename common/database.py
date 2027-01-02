@@ -62,6 +62,32 @@ logger = logging.getLogger(__name__)
 SQL_VAR_CHUNK = 900
 
 
+def _sync_messages_storage_moderation(
+    post_nums: list[int],
+    *,
+    is_censored: Optional[bool] = None,
+    clear_temp_shadow: bool = False,
+) -> None:
+    """Best-effort RAM cache sync when running inside the bot process (no cross-domain import)."""
+    if not post_nums:
+        return
+    import sys as _sys
+    ss = _sys.modules.get("shared_state")
+    msg_map = getattr(ss, "messages_storage", None) if ss is not None else None
+    if not isinstance(msg_map, dict):
+        return
+    for p_num in post_nums:
+        entry = msg_map.get(p_num) or msg_map.get(int(p_num))
+        if not isinstance(entry, dict):
+            continue
+        content = entry.get("content")
+        if isinstance(content, dict):
+            if is_censored is not None:
+                content["is_censored"] = is_censored
+            if clear_temp_shadow:
+                content.pop("deepcheck_temp_shadow", None)
+
+
 def iter_sql_chunks(items, chunk_size: int = SQL_VAR_CHUNK):
     """
     Режет список параметров на куски, гарантированно влезающие в лимит
@@ -6019,6 +6045,12 @@ async def apply_auto_censure(file_id: str, action: str) -> list[int]:
                     await db.executemany("UPDATE Posts SET content = ? WHERE post_num = ?", blur_updates)
 
                 await db.execute("COMMIT")
+                if affected_posts:
+                    _sync_messages_storage_moderation(
+                        affected_posts,
+                        is_censored=(True if action == "blur" else None),
+                        clear_temp_shadow=(action == "blur"),
+                    )
                 return affected_posts
 
             except sqlite3.OperationalError as e:
@@ -6110,6 +6142,8 @@ async def clear_temp_deepcheck_shadow(file_id: str) -> list[int]:
                 )
                 if is_shadow:
                     restored.append(int(p_num))
+            if restored:
+                _sync_messages_storage_moderation(restored, clear_temp_shadow=True)
     except Exception as e:
         print(f"⚠️ clear_temp_deepcheck_shadow note: {e}")
     return restored
@@ -8889,18 +8923,13 @@ async def log_global_event(source: str, text: str):
                 break
 async def add_to_mod_queue(post_num: int, file_id: str, reason: str, score: float):
     """
-    Добавляет пост в очередь на ручную проверку.
-    При score >= 0.9 и 'prohibited_content' в reason (и status='pending') атомарно
-    скрывает пост (Posts.is_shadow = 1) до ручной проверки владельца.
+    Добавляет пост в очередь на ручную проверку БЕЗ авто-теневого скрытия.
+    Отказ/таймаут нейросети никогда не скрывает пост — shadow/ban применяются только
+    после подтверждённой проверки extreme_defense_engine.
     """
     from common.db_pool import get_pool, db_lock
 
-    try:
-        score_val = float(score)
-    except (TypeError, ValueError):
-        score_val = 0.0
-    reason_str = str(reason or "")
-    should_shadow = score_val >= 0.9 and "prohibited_content" in reason_str.lower()
+    should_shadow = False
 
     async with db_lock:
         for attempt in range(10):
@@ -8912,8 +8941,6 @@ async def add_to_mod_queue(post_num: int, file_id: str, reason: str, score: floa
                 async with db.execute("SELECT status FROM ModQueue WHERE post_num = ?", (post_num,)) as cursor:
                     existing = await cursor.fetchone()
                     if existing:
-                        if should_shadow and str(existing[0] or "pending").lower() == "pending":
-                            await db.execute("UPDATE Posts SET is_shadow = 1 WHERE post_num = ?", (post_num,))
                         await db.execute("COMMIT")
                         return
 
@@ -8921,20 +8948,8 @@ async def add_to_mod_queue(post_num: int, file_id: str, reason: str, score: floa
                     "INSERT INTO ModQueue (post_num, file_id, reason, score, created_at) VALUES (?, ?, ?, ?, ?)",
                     (post_num, file_id, reason, score, time.time())
                 )
-                if should_shadow:
-                    await db.execute("UPDATE Posts SET is_shadow = 1 WHERE post_num = ?", (post_num,))
 
                 await db.execute("COMMIT")
-                if should_shadow:
-                    try:
-                        from shared_state import messages_storage
-                        cached = messages_storage.get(post_num)
-                        if isinstance(cached, dict):
-                            cached["is_shadow"] = 1
-                            if isinstance(cached.get("content"), dict):
-                                cached["content"]["is_shadow"] = 1
-                    except Exception:
-                        pass
                 return
             except sqlite3.OperationalError as e:
                 try: await db.execute("ROLLBACK")

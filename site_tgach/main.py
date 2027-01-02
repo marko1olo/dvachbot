@@ -1821,7 +1821,7 @@ ANIME_COMMAND_MAP = {
 _ANIME_KEYS_SORTED = sorted(ANIME_COMMAND_MAP.keys(), key=len, reverse=True)
 _ANIME_CMDS_PATTERN = "|".join(re.escape(k) for k in _ANIME_KEYS_SORTED)
 RE_ANIME_STACK = re.compile(
-    rf"/({_ANIME_CMDS_PATTERN})(?:@\w+)?(?=\s|\d|$)(?:(\d+)|(?:\s+(\d+)))?", re.IGNORECASE
+    rf"(?<![A-Za-z0-9_.:/\-])/({_ANIME_CMDS_PATTERN})(?:@\w+)?(?:(\d+)|(?:\s+(\d+)))?(?=\s|$)", re.IGNORECASE
 )
 
 
@@ -7639,20 +7639,26 @@ class ModDecision(BaseModel):
 async def api_mod_decision(data: ModDecision, user: dict = Depends(get_required_user)):
     if not user.get("is_admin"):
         raise HTTPException(403, "Forbidden")
+    post = await get_post_by_num(data.post_num)
+    board_id = post.get("board_id") if post else None
+    thread_id = (post.get("thread_id") or post.get("id") or data.post_num) if post else None
     if data.action == "ban":
-        post = await get_post_by_num(data.post_num)
         if post:
             await ban_user_on_board(post["author_id"], post["board_id"])
             await delete_post_by_num(data.post_num)
+            await _invalidate_post_caches(board_id, thread_id, data.post_num)
             log_system_event(f"🔨 NEURO-MOD BAN: Post #{data.post_num}")
     elif data.action == "delete":
         await delete_post_by_num(data.post_num)
+        await _invalidate_post_caches(board_id, thread_id, data.post_num, bump_versions=bool(post))
         log_system_event(f"🗑️ NEURO-MOD DEL: Post #{data.post_num}")
     elif data.action == "ignore":
         # Actually clear blur / temp DeepCheck shadow on the post approved by the admin.
         try:
             from common.db_pool import db_transaction as _db_tx
             conn = await get_pool()
+            changed = False
+            unshadow = False
             async with _db_tx(conn):
                 async with conn.execute(
                     "SELECT content, is_shadow FROM Posts WHERE post_num = ? LIMIT 1",
@@ -7662,13 +7668,20 @@ async def api_mod_decision(data: ModDecision, user: dict = Depends(get_required_
                 if row and row[0]:
                     p_content = json.loads(row[0]) if isinstance(row[0], str) else dict(row[0])
                     if isinstance(p_content, dict):
-                        changed = False
                         if p_content.pop("is_censored", None):
                             changed = True
                         unshadow = bool(p_content.pop("deepcheck_temp_shadow", None))
+                        if not unshadow and row[1]:
+                            async with conn.execute(
+                                "SELECT reason, score FROM ModQueue WHERE id = ? LIMIT 1",
+                                (int(data.queue_id),),
+                            ) as mq_cur:
+                                mq_row = await mq_cur.fetchone()
+                            if mq_row and (float(mq_row[1] or 0) >= 0.9 or "prohibited_content" in str(mq_row[0] or "").lower()):
+                                unshadow = True
                         if unshadow:
                             changed = True
-                        if changed:
+                        if changed or unshadow:
                             await conn.execute(
                                 "UPDATE Posts SET content = ?" + (", is_shadow = 0" if unshadow else "") + " WHERE post_num = ?",
                                 (json.dumps(p_content, ensure_ascii=False), int(data.post_num)),
@@ -7677,6 +7690,13 @@ async def api_mod_decision(data: ModDecision, user: dict = Depends(get_required_
                                 "INSERT OR IGNORE INTO BroadcastQueue (post_num, created_at, is_sent_to_tg) VALUES (?, ?, 1)",
                                 (int(data.post_num), time.time()),
                             )
+            if changed or unshadow:
+                await _invalidate_post_caches(board_id, thread_id, data.post_num, bump_versions=bool(post))
+                bq = getattr(getattr(app, "state", None), "broadcast_queue", None)
+                if bq is not None:
+                    updated_post = await get_post_for_broadcast(data.post_num)
+                    if updated_post:
+                        await bq.put(updated_post)
             log_system_event(f"✅ NEURO-MOD APPROVE: Post #{data.post_num}")
         except Exception as ign_err:
             logger.warning("Failed to clear blur on approve for post #%s: %s", data.post_num, ign_err)
