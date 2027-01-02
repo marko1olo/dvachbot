@@ -13988,6 +13988,16 @@ async def cmd_pay(message: types.Message, board_id: str | None, stream: str = 'r
 
     # Проверка баланса до лока
     if sender_bal < total_deduct:
+        _pay_nf_kb = InlineKeyboardMarkup(inline_keyboard=[
+            [
+                InlineKeyboardButton(text="💼 Заработать (/work)", callback_data="work_main_hub"),
+                InlineKeyboardButton(text="🤝 Друг (бонус)", callback_data="prof_ref"),
+            ],
+            [
+                InlineKeyboardButton(text="💳 Кошелёк (/wallet)", callback_data="prof_wallet"),
+                InlineKeyboardButton(text="🎁 Бонус (/daily)", callback_data="bonus_daily"),
+            ],
+        ])
         await message.reply(
             f"💸 <b>Не хватает шекелей на кармане!</b>\n\n"
             f"💳 Твой баланс: <code>{int(sender_bal):,} ₪</code>\n"
@@ -13995,6 +14005,7 @@ async def cmd_pay(message: types.Message, board_id: str | None, stream: str = 'r
             f"🏛 Налог Абу ({_fmt_pay_pct(eff_fee_pct)}): <code>{fee:,} ₪</code>\n"
             f"🧾 Итого к списанию: <b>{total_deduct:,} ₪</b>\n\n"
             f"<i>Не хватает: <code>{int(total_deduct - sender_bal):,} ₪</code>. Иди заработай на помойке: /work</i>",
+            reply_markup=_pay_nf_kb,
             parse_mode="HTML"
         )
         return
@@ -15039,6 +15050,25 @@ async def cmd_wallet(message: types.Message, board_id: str | None, stream: str =
     if stars > 0:
         text += f"\n🚨 <b>Статус розыска:</b> {'⭐️' * stars} (Награда за голову: <code>{int(bounty):,} ₪</code>! Сбрось через /bribe_cop или жди ареста)"
 
+    from common.pay_stats import (
+        format_pay_fee_summary,
+        get_pay_fee_quote,
+        get_user_total_posts_safe,
+        _format_pct as _fmt_wallet_pay_pct,
+    )
+    _wallet_posts = await get_user_total_posts_safe(db, user_id)
+    _wallet_fee_quote = get_pay_fee_quote(_wallet_posts)
+    if lang == 'en':
+        text += (
+            f"\n💸 <b>/pay fee now:</b> <b>{_fmt_wallet_pay_pct(_wallet_fee_quote.effective_pct)}</b> "
+            f"<i>(dynamic 2–7% / 6h, veterans −1..−3%)</i>"
+        )
+    else:
+        text += (
+            f"\n💸 <b>Перевод /pay:</b> {format_pay_fee_summary(_wallet_fee_quote)} "
+            f"<i>(2–7% / 6ч, стаж −1..−3%)</i>"
+        )
+
     from common.referral_engine import REFERRAL_REWARD_REFERRER
     _ref_bonus_int = int(REFERRAL_REWARD_REFERRER)
     bot_user = await message.bot.get_me()
@@ -15058,6 +15088,10 @@ async def cmd_wallet(message: types.Message, board_id: str | None, stream: str =
                 InlineKeyboardButton(text="📦 Lootboxes (/lootbox)", callback_data="shop_cat_lootbox")
             ],
             [
+                InlineKeyboardButton(text="🏦 Bank (/bank)", callback_data="bank_main_hub"),
+                InlineKeyboardButton(text="🪪 Passport (/profile)", callback_data="prof_card")
+            ],
+            [
                 InlineKeyboardButton(text="🎭 Character (/avatar)", callback_data="avatar_view"),
                 InlineKeyboardButton(text="🏆 Trophies (/ach)", callback_data="achievements_view")
             ],
@@ -15066,7 +15100,8 @@ async def cmd_wallet(message: types.Message, board_id: str | None, stream: str =
                 InlineKeyboardButton(text="📊 Rates", callback_data="scam_rates")
             ],
             [
-                InlineKeyboardButton(text=f"🤝 Invite Friend (+{_ref_bonus_int:,} ₪)", switch_inline_query=f"\nJoin Tgach! Referral (+{_ref_bonus_int:,} ₪): {ref_link}")
+                InlineKeyboardButton(text=f"🤝 +{_ref_bonus_int:,} ₪ / Friend", callback_data="prof_ref"),
+                InlineKeyboardButton(text="📤 Share link", switch_inline_query=f"\nJoin Tgach! Referral (+{_ref_bonus_int:,} ₪): {ref_link}")
             ]
         ])
     else:
@@ -15080,6 +15115,10 @@ async def cmd_wallet(message: types.Message, board_id: str | None, stream: str =
                 InlineKeyboardButton(text="📦 Лутбоксы (/lootbox)", callback_data="shop_cat_lootbox")
             ],
             [
+                InlineKeyboardButton(text="🏦 Банк (/bank)", callback_data="bank_main_hub"),
+                InlineKeyboardButton(text="🪪 Паспорт (/profile)", callback_data="prof_card")
+            ],
+            [
                 InlineKeyboardButton(text="🎭 Персонаж RPG (/avatar)", callback_data="avatar_view"),
                 InlineKeyboardButton(text="🏆 Достижения (/ach)", callback_data="achievements_view")
             ],
@@ -15088,12 +15127,13 @@ async def cmd_wallet(message: types.Message, board_id: str | None, stream: str =
                 InlineKeyboardButton(text="📊 Курс биржи", callback_data="scam_rates")
             ],
             [
-                InlineKeyboardButton(text=f"🤝 Пригласить друга (+{_ref_bonus_int:,} ₪)", switch_inline_query=f"\nЗаходи в Тгач! За каждого друга начисляют +{_ref_bonus_int:,} шекелей и платят за реакции! Моя ссылка: {ref_link}")
+                InlineKeyboardButton(text=f"🤝 +{_ref_bonus_int:,} ₪ за друга", callback_data="prof_ref"),
+                InlineKeyboardButton(text="📤 Поделиться", switch_inline_query=f"\nЗаходи в Тгач! За каждого друга начисляют +{_ref_bonus_int:,} шекелей и платят за реакции! Моя ссылка: {ref_link}")
             ]
         ])
 
     from banner_manager import send_banner_message
-    await send_banner_message(
+    sent_wallet = await send_banner_message(
         bot=message.bot,
         chat_id=message.chat.id,
         caption=text,
@@ -15101,6 +15141,8 @@ async def cmd_wallet(message: types.Message, board_id: str | None, stream: str =
         category="wallet",
         parse_mode="HTML"
     )
+    if sent_wallet and hasattr(sent_wallet, "message_id") and getattr(sent_wallet, "chat", None):
+        _record_menu_owner(sent_wallet.chat.id, sent_wallet.message_id, user_id)
     try: await message.delete()
     except Exception: pass
 @dp.callback_query(F.data == "start_withdrawal")
@@ -15116,7 +15158,7 @@ async def cb_start_withdrawal(callback: types.CallbackQuery, state: FSMContext, 
         balance = row[0] if row and row[0] is not None else 0
 
     if balance < 80:
-        await callback.answer(f"❌ Минимальная сумма вывода: 80 ₪ (У вас: {int(balance)} ₪)", show_alert=True)
+        await safe_callback_answer(callback, f"❌ Минимальная сумма вывода: 80 ₪ (У вас: {int(balance)} ₪)", show_alert=True)
         return
 
     # Клавиатура методов (остается без изменений)
@@ -15130,13 +15172,14 @@ async def cb_start_withdrawal(callback: types.CallbackQuery, state: FSMContext, 
     )
     await _render_shop_subview(callback, wd_text, kb, category="wallet")
     await state.set_state(WithdrawalStates.choosing_method)
+    await safe_callback_answer(callback)
 
 # --- 2. Запрос реквизитов ---
 @dp.callback_query(F.data.startswith("wd_method_"), WithdrawalStates.choosing_method)
 async def cb_select_method(callback: types.CallbackQuery, state: FSMContext):
     parts = callback.data.split("_")
     if len(parts) < 3:
-        await callback.answer("Ошибка в callback данных", show_alert=True)
+        await safe_callback_answer(callback, "Ошибка в callback данных", show_alert=True)
         return
     method = parts[2] # sber, usdt, etc.
     await state.update_data(wd_method=method)
@@ -15235,7 +15278,7 @@ async def cmd_rates(message: types.Message, board_id: str | None = None, stream:
 async def cb_scam_rates(callback: types.CallbackQuery):
     text, kb = _get_tgach_rates_content()
     await _render_shop_subview(callback, text, kb, category="rates")
-    await callback.answer()
+    await safe_callback_answer(callback)
 
 @dp.callback_query(F.data == "scam_history")
 async def cb_scam_history(callback: types.CallbackQuery):
@@ -16330,7 +16373,8 @@ async def cb_economy_daily(callback: types.CallbackQuery, board_id: str | None):
     db = await get_pool()
     res = await _execute_daily_claim(db, user_id, board_id)
     if not res["ok"]:
-        await callback.answer(
+        await safe_callback_answer(
+            callback,
             f"⏳ Бонус уже взят! След. через: {res['hours_left']}ч {res['mins_left']}м",
             show_alert=True,
         )
@@ -16339,7 +16383,8 @@ async def cb_economy_daily(callback: types.CallbackQuery, board_id: str | None):
     if len(plain_note) > 100:
         plain_note = plain_note[:97].rstrip() + "..."
     extra = f"\n{plain_note}" if plain_note else ""
-    await callback.answer(
+    await safe_callback_answer(
+        callback,
         f"✅ День {res['streak']}/7: +{res['cash_bonus']} ₪! Баланс: {int(res['new_balance']):,} ₪{extra}",
         show_alert=True,
     )
@@ -16358,17 +16403,18 @@ async def cb_economy_work(callback: types.CallbackQuery, board_id: str | None):
         category="work",
         parse_mode="HTML"
     )
-    await callback.answer()
+    await safe_callback_answer(callback)
 
 @dp.callback_query(F.data == "economy_dice")
 async def cb_economy_dice(callback: types.CallbackQuery, board_id: str | None):
     board_id = board_id or 'b'
     user_id = callback.from_user.id
     db = await get_pool()
-    async with db.execute("SELECT SUM(balance) FROM Users WHERE user_id = ?", (user_id,)) as c:
-        row = await c.fetchone()
-        balance = row[0] if row and row[0] is not None else 0
-    kb = InlineKeyboardMarkup(inline_keyboard=[
+    async with db_lock:
+        async with db.execute("SELECT SUM(balance) FROM Users WHERE user_id = ?", (user_id,)) as c:
+            row = await c.fetchone()
+            balance = row[0] if row and row[0] is not None else 0
+    rows = [
         [
             InlineKeyboardButton(text="🎲 25 ₪", callback_data="dice_bet_25"),
             InlineKeyboardButton(text="🎲 50 ₪", callback_data="dice_bet_50"),
@@ -16378,31 +16424,50 @@ async def cb_economy_dice(callback: types.CallbackQuery, board_id: str | None):
             InlineKeyboardButton(text="🎲 250 ₪", callback_data="dice_bet_250"),
             InlineKeyboardButton(text="🎲 500 ₪", callback_data="dice_bet_500"),
             InlineKeyboardButton(text="🔥 ВА-БАНК", callback_data="dice_bet_all"),
-        ]
+        ],
+        [
+            InlineKeyboardButton(text="🎲 PvP Кости 2d6", callback_data="cas:menu:dice"),
+            InlineKeyboardButton(text="◀️ В Казино", callback_data="cas:hub"),
+        ],
+    ]
+    if balance < 10:
+        rows.append([
+            InlineKeyboardButton(text="💼 На работу (/work)", callback_data="work_main_hub"),
+            InlineKeyboardButton(text="🎁 Бонус (/daily)", callback_data="bonus_daily"),
+        ])
+    rows.append([
+        InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main"),
     ])
+    kb = InlineKeyboardMarkup(inline_keyboard=rows)
     text = (
         f"🎲 <b>ПОДПОЛЬНЫЕ КОСТИ ТГАЧА</b>\n\n"
         f"💳 Твой баланс: <code>{int(balance)} ₪</code>\n"
-        f"• Ролл <b>≥ 55</b> → <b>Удвоение ставки (x2)</b>\n"
+        f"• Ролл <b>≥ 55</b> (на серии/крупном балансе ≥ 60) → <b>Удвоение (x2)</b>\n"
         f"• Ролл <b>100</b> → <b>ДЖЕКПОТ (x4)</b>\n"
-        f"• Ролл <b>&lt; 55</b> → Слив ставки\n\n"
+        f"• Ролл ниже порога → Слив ставки\n\n"
         f"👇 Выбери размер ставки для броска:"
     )
-    await callback.message.answer(text, reply_markup=kb, parse_mode="HTML")
-    await callback.answer()
+    edited = False
+    if callback.message:
+        edited = await safe_edit_message(callback.message, text=text, reply_markup=kb, parse_mode="HTML")
+    if not edited and callback.message:
+        await callback.message.answer(text, reply_markup=kb, parse_mode="HTML")
+    await safe_callback_answer(callback)
 
 @dp.callback_query(F.data.startswith("dice_bet_"))
 async def cb_dice_bet_quick(callback: types.CallbackQuery, board_id: str | None):
     board_id = board_id or 'b'
     user_id = callback.from_user.id
     if casino_engine.is_casino_in_flight(user_id):
-        await callback.answer("⏳ Бросок костей уже обрабатывается! Подожди завершения.", show_alert=True)
+        await safe_callback_answer(callback, "⏳ Бросок костей уже обрабатывается! Подожди завершения.", show_alert=True)
         return
     try:
         async with casino_engine.casino_in_flight_guard(user_id, action_name="dice"):
             await _handle_dice_bet_quick(callback, board_id, user_id)
     except casino_engine.CasinoInFlightError:
-        await callback.answer("⏳ Бросок костей уже обрабатывается! Подожди завершения.", show_alert=True)
+        await safe_callback_answer(callback, "⏳ Бросок костей уже обрабатывается! Подожди завершения.", show_alert=True)
+    finally:
+        await safe_callback_answer(callback)
 
 async def _handle_dice_bet_quick(callback: types.CallbackQuery, board_id: str | None, user_id: int):
     raw_bet = callback.data.replace("dice_bet_", "")
@@ -16483,19 +16548,28 @@ async def _handle_dice_bet_quick(callback: types.CallbackQuery, board_id: str | 
                     new_bal = await get_user_global_balance(db, user_id)
 
     if err_text:
-        try:
-            await callback.answer(err_text, show_alert=True)
-        except Exception as e:
-            logger.error("Failed to delete message: %s", e, exc_info=True)
-            pass
+        await safe_callback_answer(callback, err_text, show_alert=True)
         return
 
-    kb_again = InlineKeyboardMarkup(inline_keyboard=[
+    again_rows = [
         [
             InlineKeyboardButton(text="🎲 Еще раз (та же ставка)", callback_data=f"dice_bet_{raw_bet}"),
             InlineKeyboardButton(text="🎰 Другая ставка", callback_data="economy_dice")
-        ]
+        ],
+        [
+            InlineKeyboardButton(text="🎲 PvP Кости 2d6", callback_data="cas:menu:dice"),
+            InlineKeyboardButton(text="◀️ В Казино", callback_data="cas:hub"),
+        ],
+    ]
+    if new_bal < 10:
+        again_rows.append([
+            InlineKeyboardButton(text="💼 На работу (/work)", callback_data="work_main_hub"),
+            InlineKeyboardButton(text="🎁 Бонус (/daily)", callback_data="bonus_daily"),
+        ])
+    again_rows.append([
+        InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main"),
     ])
+    kb_again = InlineKeyboardMarkup(inline_keyboard=again_rows)
     caption = (
         f"🎲 <b>РЕЗУЛЬТАТ БРОСКА КОСТЕЙ</b>\n"
         f"Ставка: <code>{bet} ₪</code> | Выпало: <b>{result}/100</b>\n\n"
@@ -16511,6 +16585,7 @@ async def _handle_dice_bet_quick(callback: types.CallbackQuery, board_id: str | 
         category="dice",
         parse_mode="HTML"
     )
+    await safe_callback_answer(callback)
 
 # =============================================================================
 # 🎰 ПОДПОЛЬНОЕ КАЗИНО ТГАЧА & 💸 ДРОП ШЕКЕЛЕЙ В ТРЕД (ЧЕКИ НА РЕАКЦИЮ)
@@ -17120,23 +17195,80 @@ async def _show_slots_lobby(bot, chat_id: int, user_id: int, board_id: str, bet:
 
 
 
+def _build_casino_exit_keyboard(back_cb: str = "cas:hub", back_label: str = "◀️ Назад в Казино") -> InlineKeyboardMarkup:
+    """Actionable quick-exit keyboard for casino insufficient-funds / dead-end states."""
+    from common.referral_engine import REFERRAL_REWARD_REFERRER
+    _ref_bonus = int(REFERRAL_REWARD_REFERRER)
+    rows = [
+        [
+            InlineKeyboardButton(text="💼 На работу (/work)", callback_data="work_main_hub"),
+            InlineKeyboardButton(text="🎁 Бонус (/daily)", callback_data="bonus_daily"),
+        ],
+        [
+            InlineKeyboardButton(text=f"🤝 Друг (+{_ref_bonus:,} ₪)", callback_data="prof_ref"),
+            InlineKeyboardButton(text="🏦 Банк (/bank)", callback_data="bank_main_hub"),
+        ],
+        [
+            InlineKeyboardButton(text=back_label, callback_data=back_cb),
+            InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main"),
+        ],
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _build_roulette_replay_keyboard(bet: int, balance: int) -> InlineKeyboardMarkup:
+    """One-tap replay keyboard for solo Russian roulette death & cashout finals."""
+    dynamic_max = min(casino_engine.MAX_ROULETTE_BET, casino_engine.get_max_bet_for_balance(balance))
+    clamped_bet = min(dynamic_max, max(casino_engine.MIN_CASINO_BET, int(bet or casino_engine.MIN_CASINO_BET)))
+    double_bet = min(dynamic_max, min(max(0, int(balance)), clamped_bet * 2)) if balance >= clamped_bet * 2 else clamped_bet
+    top_row = [
+        InlineKeyboardButton(
+            text=f"🔄 Снова ({casino_engine.format_shekels(clamped_bet)})",
+            callback_data=f"cas:roulette:shoot:{clamped_bet}",
+        )
+    ]
+    if balance >= clamped_bet * 2 and double_bet > clamped_bet:
+        top_row.append(
+            InlineKeyboardButton(
+                text=f"⚡ Удвоить ({casino_engine.format_shekels(double_bet)})",
+                callback_data=f"cas:roulette:shoot:{double_bet}",
+            )
+        )
+    rows = [
+        top_row,
+        [
+            InlineKeyboardButton(text="⚙️ Выбрать ставку", callback_data=f"cas:roulette:lobby:{clamped_bet}"),
+            InlineKeyboardButton(text="◀️ Назад в Казино", callback_data="cas:hub"),
+        ],
+    ]
+    if balance < casino_engine.MIN_CASINO_BET or balance < clamped_bet:
+        from common.referral_engine import REFERRAL_REWARD_REFERRER
+        _ref_bonus = int(REFERRAL_REWARD_REFERRER)
+        rows.append([
+            InlineKeyboardButton(text="💼 На работу (/work)", callback_data="work_main_hub"),
+            InlineKeyboardButton(text="🎁 Бонус (/daily)", callback_data="bonus_daily"),
+        ])
+        rows.append([
+            InlineKeyboardButton(text=f"🤝 Друг (+{_ref_bonus:,} ₪)", callback_data="prof_ref"),
+            InlineKeyboardButton(text="🏦 Банк (/bank)", callback_data="bank_main_hub"),
+        ])
+    rows.append([
+        InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main"),
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 async def _execute_slots_spin(bot, chat_id: int, user_id: int, board_id: str, bet: int, message_to_edit: types.Message | None = None, callback: types.CallbackQuery | None = None):
     if casino_engine.is_casino_in_flight(user_id):
         if callback:
-            try:
-                await callback.answer("⏳ Барабан уже крутится! Не кликай повторно.", show_alert=True)
-            except Exception:
-                pass
+            await safe_callback_answer(callback, "⏳ Барабан уже крутится! Не кликай повторно.", show_alert=True)
         return
     try:
         async with casino_engine.casino_in_flight_guard(user_id, action_name="slots"):
             await _run_slots_spin(bot, chat_id, user_id, board_id, bet, message_to_edit, callback=callback)
     except casino_engine.CasinoInFlightError:
         if callback:
-            try:
-                await callback.answer("⏳ Барабан уже крутится! Не кликай повторно.", show_alert=True)
-            except Exception:
-                pass
+            await safe_callback_answer(callback, "⏳ Барабан уже крутится! Не кликай повторно.", show_alert=True)
         return
 
 async def _run_slots_spin(bot, chat_id: int, user_id: int, board_id: str, bet: int, message_to_edit: types.Message | None = None, callback: types.CallbackQuery | None = None):
@@ -17144,10 +17276,7 @@ async def _run_slots_spin(bot, chat_id: int, user_id: int, board_id: str, bet: i
     is_ok, rem = casino_engine.check_casino_cooldown(user_id)
     if not is_ok:
         if callback:
-            try:
-                await callback.answer(f"⏳ Барабан еще остывает! Подожди {rem}с перед следующим спином.", show_alert=True)
-            except Exception:
-                pass
+            await safe_callback_answer(callback, f"⏳ Барабан еще остывает! Подожди {rem}с перед следующим спином.", show_alert=True)
             return
         cooldown_caption = f"⏳ <b>Барабан еще остывает!</b>\nПодожди <code>{rem}с</code> перед следующим спином."
         db = await get_pool()
@@ -17172,14 +17301,13 @@ async def _run_slots_spin(bot, chat_id: int, user_id: int, board_id: str, bet: i
         balance = await get_user_global_balance(db, user_id)
         bet = casino_engine.clamp_bet_to_limits(bet, balance)
         if balance < bet:
-            no_funds_caption = f"❌ <b>Недостаточно средств для спина!</b>\nТвой баланс: <code>{int(balance)} ₪</code>, ставка: <code>{bet} ₪</code>.\nЗаработай в <code>/work</code> или уменьши ставку."
+            no_funds_caption = f"❌ <b>Недостаточно средств для спина!</b>\nТвой баланс: <code>{int(balance)} ₪</code>, ставка: <code>{bet} ₪</code>.\nЗаработай в <code>/work</code>, забери <code>/daily</code> или уменьши ставку."
+            kb = _build_casino_exit_keyboard(f"cas:slots:lobby:{bet}", "⚙️ К ставкам Слотов")
             if message_to_edit:
-                kb = casino_engine.get_slots_keyboard(bet, balance=int(balance))
                 edited = await safe_edit_message(message_to_edit, text=no_funds_caption, reply_markup=kb, parse_mode="HTML")
                 if edited:
                     return
             from banner_manager import send_banner_message
-            kb = casino_engine.get_slots_keyboard(bet, balance=int(balance))
             await send_banner_message(
                 bot=bot,
                 chat_id=chat_id,
@@ -17192,6 +17320,16 @@ async def _run_slots_spin(bot, chat_id: int, user_id: int, board_id: str, bet: i
 
         ok, balance = await deduct_user_global_balance(db, user_id, board_id, bet)
         if not ok:
+            kb = _build_casino_exit_keyboard(f"cas:slots:lobby:{bet}", "⚙️ К ставкам Слотов")
+            from banner_manager import send_banner_message
+            await send_banner_message(
+                bot=bot,
+                chat_id=chat_id,
+                caption="❌ <b>Не удалось списать ставку — баланс изменился.</b>\nПроверь кошелёк или пополни его через <code>/work</code> / <code>/daily</code>.",
+                reply_markup=kb,
+                category="slots",
+                parse_mode="HTML"
+            )
             return
         await record_user_transaction(db, user_id, -bet, 'casino', f'Ставка в Слоты 777 (ставка {bet} ₪)')
 
@@ -17395,20 +17533,14 @@ async def _show_coinflip_lobby(bot, chat_id: int, user_id: int, board_id: str, b
 async def _execute_coinflip(bot, chat_id: int, user_id: int, board_id: str, bet: int, chosen_side: str, message_to_edit: types.Message | None = None, callback: types.CallbackQuery | None = None):
     if casino_engine.is_casino_in_flight(user_id):
         if callback:
-            try:
-                await callback.answer("⏳ Монетка уже в воздухе! Не кликай повторно.", show_alert=True)
-            except Exception:
-                pass
+            await safe_callback_answer(callback, "⏳ Монетка уже в воздухе! Не кликай повторно.", show_alert=True)
         return
     try:
         async with casino_engine.casino_in_flight_guard(user_id, action_name="coinflip"):
             await _run_coinflip(bot, chat_id, user_id, board_id, bet, chosen_side, message_to_edit, callback=callback)
     except casino_engine.CasinoInFlightError:
         if callback:
-            try:
-                await callback.answer("⏳ Монетка уже в воздухе! Не кликай повторно.", show_alert=True)
-            except Exception:
-                pass
+            await safe_callback_answer(callback, "⏳ Монетка уже в воздухе! Не кликай повторно.", show_alert=True)
         return
 
 async def _run_coinflip(bot, chat_id: int, user_id: int, board_id: str, bet: int, chosen_side: str, message_to_edit: types.Message | None = None, callback: types.CallbackQuery | None = None):
@@ -17416,10 +17548,7 @@ async def _run_coinflip(bot, chat_id: int, user_id: int, board_id: str, bet: int
     is_ok, rem = casino_engine.check_casino_cooldown(user_id)
     if not is_ok:
         if callback:
-            try:
-                await callback.answer(f"⏳ Монетка еще не остыла! Подожди {rem}с перед следующим броском.", show_alert=True)
-            except Exception:
-                pass
+            await safe_callback_answer(callback, f"⏳ Монетка еще не остыла! Подожди {rem}с перед следующим броском.", show_alert=True)
             return
         cooldown_caption = f"⏳ <b>Монетка еще не остыла!</b>\nПодожди <code>{rem}с</code> перед следующим броском."
         db = await get_pool()
@@ -17445,13 +17574,12 @@ async def _run_coinflip(bot, chat_id: int, user_id: int, board_id: str, bet: int
         bet = casino_engine.clamp_bet_to_limits(bet, balance)
         if balance < bet:
             no_funds_caption = f"❌ <b>Недостаточно средств для броска монетки!</b>\nБаланс: <code>{int(balance)} ₪</code>, ставка: <code>{bet} ₪</code>."
+            kb = _build_casino_exit_keyboard(f"cas:coin:lobby:{bet}", "⚙️ К ставкам Монетки")
             if message_to_edit:
-                kb = casino_engine.get_coinflip_keyboard(bet, balance=int(balance))
                 edited = await safe_edit_message(message_to_edit, text=no_funds_caption, reply_markup=kb, parse_mode="HTML")
                 if edited:
                     return
             from banner_manager import send_banner_message
-            kb = casino_engine.get_coinflip_keyboard(bet, balance=int(balance))
             await send_banner_message(
                 bot=bot,
                 chat_id=chat_id,
@@ -17464,6 +17592,16 @@ async def _run_coinflip(bot, chat_id: int, user_id: int, board_id: str, bet: int
 
         ok, balance = await deduct_user_global_balance(db, user_id, board_id, bet)
         if not ok:
+            kb = _build_casino_exit_keyboard(f"cas:coin:lobby:{bet}", "⚙️ К ставкам Монетки")
+            from banner_manager import send_banner_message
+            await send_banner_message(
+                bot=bot,
+                chat_id=chat_id,
+                caption="❌ <b>Не удалось списать ставку — баланс изменился.</b>\nПроверь кошелёк или пополни его через <code>/work</code> / <code>/daily</code>.",
+                reply_markup=kb,
+                category="coinflip",
+                parse_mode="HTML"
+            )
             return
         await record_user_transaction(db, user_id, -bet, 'casino', f'Ставка в Монетку (ставка {bet} ₪)')
 
@@ -17652,10 +17790,7 @@ async def _start_blackjack_game(bot, chat_id: int, user_id: int, board_id: str, 
     is_ok, rem = casino_engine.check_casino_cooldown(user_id)
     if not is_ok:
         if callback:
-            try:
-                await callback.answer(f"⏳ Колода еще тасуется! Подожди {rem}с перед следующей раздачей.", show_alert=True)
-            except Exception:
-                pass
+            await safe_callback_answer(callback, f"⏳ Колода еще тасуется! Подожди {rem}с перед следующей раздачей.", show_alert=True)
             return
         from banner_manager import send_banner_message
         db = await get_pool()
@@ -17674,10 +17809,17 @@ async def _start_blackjack_game(bot, chat_id: int, user_id: int, board_id: str, 
     async with casino_engine.session_lock:
         if user_id in casino_engine.active_bj_sessions:
             from banner_manager import send_banner_message
+            kb_active = InlineKeyboardMarkup(inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="◀️ Назад в Казино", callback_data="cas:hub"),
+                    InlineKeyboardButton(text="⚡ Главное меню", callback_data="menu_main"),
+                ]
+            ])
             await send_banner_message(
                 bot=bot,
                 chat_id=chat_id,
                 caption="⚠️ <b>У тебя уже есть активная партия в Блэкджек!</b>\nЗаверши текущую партию перед началом новой.",
+                reply_markup=kb_active,
                 category="blackjack",
                 parse_mode="HTML"
             )
@@ -17701,10 +17843,12 @@ async def _start_blackjack_game(bot, chat_id: int, user_id: int, board_id: str, 
                 async with casino_engine.session_lock:
                     casino_engine.active_bj_sessions.pop(user_id, None)
                 from banner_manager import send_banner_message
+                kb_nf = _build_casino_exit_keyboard(f"cas:bj:lobby:{bet}", "⚙️ К ставкам Блэкджека")
                 await send_banner_message(
                     bot=bot,
                     chat_id=chat_id,
                     caption=f"❌ <b>Недостаточно средств для игры в Блэкджек!</b>\nТвой баланс: <code>{int(balance)} ₪</code>, ставка: <code>{bet} ₪</code>.",
+                    reply_markup=kb_nf,
                     category="blackjack",
                     parse_mode="HTML"
                 )
@@ -17721,7 +17865,7 @@ async def _start_blackjack_game(bot, chat_id: int, user_id: int, board_id: str, 
                 new_bal = await get_user_global_balance(db, user_id)
                 from banner_manager import send_banner_message
                 caption = f"🚨 <b>ОБЛАВА ЗА КАРТОЧНЫМ СТОЛОМ!</b>\n{raid_notice['reason']}\n\n<i>{raid_notice['quote']}</i>\n\n📉 Ставка <code>-{bet} ₪</code> изъята в Казну Абу.\n💳 Баланс: <code>{int(new_bal)} ₪</code>"
-                kb = casino_engine.get_casino_hub_keyboard()
+                kb = _build_casino_exit_keyboard("cas:bj:lobby:100", "⚙️ К ставкам Блэкджека") if new_bal < casino_engine.MIN_CASINO_BET else casino_engine.get_blackjack_replay_keyboard(bet, balance=int(new_bal))
                 await send_banner_message(bot=bot, chat_id=chat_id, caption=caption, reply_markup=kb, category="blackjack", parse_mode="HTML")
                 return
 
@@ -17734,6 +17878,16 @@ async def _start_blackjack_game(bot, chat_id: int, user_id: int, board_id: str, 
             if not ok:
                 async with casino_engine.session_lock:
                     casino_engine.active_bj_sessions.pop(user_id, None)
+                from banner_manager import send_banner_message
+                kb_nf = _build_casino_exit_keyboard(f"cas:bj:lobby:{bet}", "⚙️ К ставкам Блэкджека")
+                await send_banner_message(
+                    bot=bot,
+                    chat_id=chat_id,
+                    caption="❌ <b>Не удалось списать ставку — баланс изменился.</b>\nПроверь кошелёк или пополни его через <code>/work</code> / <code>/daily</code>.",
+                    reply_markup=kb_nf,
+                    category="blackjack",
+                    parse_mode="HTML"
+                )
                 return
             await record_user_transaction(db, user_id, -bet, 'casino', f'Ставка в Блэкджек (ставка {bet} ₪)')
 
@@ -17874,13 +18028,12 @@ async def _run_russian_roulette_shot(bot, chat_id: int, user_id: int, board_id: 
                 if not ok:
                     balance = await get_user_global_balance(db, user_id)
                     no_funds_caption = f"❌ <b>Недостаточно средств для Русской Рулетки!</b>\nБаланс: <code>{int(balance)} ₪</code>, ставка: <code>{bet} ₪</code>."
+                    kb = _build_casino_exit_keyboard(f"cas:roulette:lobby:{bet}", "⚙️ К ставкам Рулетки")
                     if message_to_edit:
-                        kb = casino_engine.get_roulette_lobby_keyboard(bet, balance=int(balance))
                         edited = await safe_edit_message(message_to_edit, text=no_funds_caption, reply_markup=kb, parse_mode="HTML")
                         if edited:
                             return
                     from banner_manager import send_banner_message
-                    kb = casino_engine.get_roulette_lobby_keyboard(bet, balance=int(balance))
                     await send_banner_message(
                         bot=bot,
                         chat_id=chat_id,
@@ -17916,7 +18069,7 @@ async def _run_russian_roulette_shot(bot, chat_id: int, user_id: int, board_id: 
             f"• Потеряно: <code>{bet} ₪</code>\n"
             f"💳 Баланс: <code>{int(new_bal)} ₪</code>"
         )
-        kb = casino_engine.get_casino_hub_keyboard()
+        kb = _build_roulette_replay_keyboard(bet, int(new_bal))
         if message_to_edit:
             edited = await safe_edit_message(message_to_edit, text=caption, reply_markup=kb, parse_mode="HTML")
             if edited:
@@ -18095,8 +18248,9 @@ async def _cb_casino_handler_impl(callback: types.CallbackQuery, board_id: str |
         elif game == "balance":
             async with db_lock:
                 bal = await get_user_global_balance(db, user_id)
-            await callback.answer(f"💳 Твой баланс: {int(bal)} ₪", show_alert=True)
-        await callback.answer()
+            await safe_callback_answer(callback, f"💳 Твой баланс: {int(bal)} ₪", show_alert=True)
+            return
+        await safe_callback_answer(callback)
         return
 
     elif section == "slots":
@@ -18104,11 +18258,11 @@ async def _cb_casino_handler_impl(callback: types.CallbackQuery, board_id: str |
         if action == "lobby":
             bet = int(parts[3]) if len(parts) > 3 and parts[3].isascii() and parts[3].isdecimal() else 100
             await _show_slots_lobby(callback.bot, callback.message.chat.id, user_id, board_id, bet, message_to_edit=callback.message)
-            await callback.answer(f"Ставка: {bet} ₪")
+            await safe_callback_answer(callback, f"Ставка: {bet} ₪")
         elif action == "spin":
             bet = int(parts[3]) if len(parts) > 3 and parts[3].isascii() and parts[3].isdecimal() else 100
             if casino_engine.is_casino_in_flight(user_id):
-                await callback.answer("⏳ Барабан уже крутится! Не кликай повторно.", show_alert=True)
+                await safe_callback_answer(callback, "⏳ Барабан уже крутится! Не кликай повторно.", show_alert=True)
                 return
             await _execute_slots_spin(callback.bot, callback.message.chat.id, user_id, board_id, bet, message_to_edit=callback.message, callback=callback)
 
@@ -18117,11 +18271,11 @@ async def _cb_casino_handler_impl(callback: types.CallbackQuery, board_id: str |
         if side_or_action == "lobby":
             bet = int(parts[3]) if len(parts) > 3 and parts[3].isascii() and parts[3].isdecimal() else 100
             await _show_coinflip_lobby(callback.bot, callback.message.chat.id, user_id, board_id, bet, message_to_edit=callback.message)
-            await callback.answer(f"Ставка: {bet} ₪")
+            await safe_callback_answer(callback, f"Ставка: {bet} ₪")
         elif side_or_action in ["heads", "tails"]:
             bet = int(parts[3]) if len(parts) > 3 and parts[3].isascii() and parts[3].isdecimal() else 100
             if casino_engine.is_casino_in_flight(user_id):
-                await callback.answer("⏳ Монетка уже в воздухе! Не кликай повторно.", show_alert=True)
+                await safe_callback_answer(callback, "⏳ Монетка уже в воздухе! Не кликай повторно.", show_alert=True)
                 return
             await _execute_coinflip(callback.bot, callback.message.chat.id, user_id, board_id, bet, side_or_action, message_to_edit=callback.message, callback=callback)
         elif side_or_action == "preset":
@@ -18133,31 +18287,28 @@ async def _cb_casino_handler_impl(callback: types.CallbackQuery, board_id: str |
                 await callback.message.edit_reply_markup(reply_markup=kb)
             except Exception:
                 pass
-            await callback.answer(f"Ставка изменена на {bet} ₪")
+            await safe_callback_answer(callback, f"Ставка изменена на {bet} ₪")
 
     elif section == "bj":
         action = parts[2] if len(parts) > 2 else ""
         if action == "lobby":
             bet = int(parts[3]) if len(parts) > 3 and parts[3].isascii() and parts[3].isdecimal() else 100
             await _show_blackjack_lobby(callback.bot, callback.message.chat.id, user_id, board_id, bet, message_to_edit=callback.message)
-            await callback.answer(f"Ставка: {bet} ₪")
+            await safe_callback_answer(callback, f"Ставка: {bet} ₪")
             return
         elif action == "start":
             bet = int(parts[3]) if len(parts) > 3 and parts[3].isascii() and parts[3].isdecimal() else 100
             await _start_blackjack_game(callback.bot, callback.message.chat.id, user_id, board_id, bet, message_to_edit=callback.message, callback=callback)
-            try:
-                await callback.answer()
-            except Exception:
-                pass
+            await safe_callback_answer(callback)
             return
 
         async with casino_engine.session_lock:
             session = casino_engine.active_bj_sessions.get(user_id)
             if not session:
-                await callback.answer("❌ Сессия блэкджека завершена или не найдена. Начни новую игру!", show_alert=True)
+                await safe_callback_answer(callback, "❌ Сессия блэкджека завершена или не найдена. Начни новую игру!", show_alert=True)
                 return
             if session.get("busy"):
-                await callback.answer("⏳ Ход обрабатывается...")
+                await safe_callback_answer(callback, "⏳ Ход обрабатывается...")
                 return
             session["busy"] = True
 
@@ -18188,7 +18339,7 @@ async def _cb_casino_handler_impl(callback: types.CallbackQuery, board_id: str |
                 kb = casino_engine.get_blackjack_replay_keyboard(bet, balance=int(new_bal))
                 from banner_manager import send_banner_message
                 await send_banner_message(bot=callback.bot, chat_id=callback.message.chat.id, caption=caption, reply_markup=kb, category="blackjack", parse_mode="HTML")
-                await callback.answer("Перебор!")
+                await safe_callback_answer(callback, "Перебор!")
                 return
 
             # Still in game
@@ -18202,7 +18353,7 @@ async def _cb_casino_handler_impl(callback: types.CallbackQuery, board_id: str |
             )
             await safe_edit_message(callback.message, text=caption, reply_markup=kb, parse_mode="HTML")
             session["busy"] = False
-            await callback.answer()
+            await safe_callback_answer(callback)
             return
 
         elif action in ["stand", "double"]:
@@ -18212,7 +18363,7 @@ async def _cb_casino_handler_impl(callback: types.CallbackQuery, board_id: str |
                     ok, new_bal = await deduct_user_global_balance(db, user_id, board_id, bet)
                     if not ok:
                         session["busy"] = False
-                        await callback.answer("❌ Недостаточно средств для дабла!", show_alert=True)
+                        await safe_callback_answer(callback, "❌ Недостаточно средств для дабла!", show_alert=True)
                         return
                     await record_user_transaction(db, user_id, -bet, 'casino', f'Удвоение ставки (Дабл) в Блэкджеке (+{bet} ₪)')
                 bet *= 2
@@ -18238,7 +18389,7 @@ async def _cb_casino_handler_impl(callback: types.CallbackQuery, board_id: str |
                 kb = casino_engine.get_blackjack_replay_keyboard(bet, balance=int(new_bal))
                 from banner_manager import send_banner_message
                 await send_banner_message(bot=callback.bot, chat_id=callback.message.chat.id, caption=caption, reply_markup=kb, category="blackjack", parse_mode="HTML")
-                await callback.answer()
+                await safe_callback_answer(callback)
                 return
 
             # Dealer plays: hits until >= 17
@@ -18301,7 +18452,7 @@ async def _cb_casino_handler_impl(callback: types.CallbackQuery, board_id: str |
             kb = casino_engine.get_blackjack_replay_keyboard(bet, balance=int(new_bal))
             from banner_manager import send_banner_message
             await send_banner_message(bot=callback.bot, chat_id=callback.message.chat.id, caption=caption, reply_markup=kb, category="blackjack", parse_mode="HTML")
-            await callback.answer()
+            await safe_callback_answer(callback)
 
         elif action == "surrender":
             casino_engine.active_bj_sessions.pop(user_id, None)
@@ -18321,37 +18472,37 @@ async def _cb_casino_handler_impl(callback: types.CallbackQuery, board_id: str |
             kb = casino_engine.get_blackjack_replay_keyboard(bet, balance=int(new_bal))
             from banner_manager import send_banner_message
             await send_banner_message(bot=callback.bot, chat_id=callback.message.chat.id, caption=caption, reply_markup=kb, category="blackjack", parse_mode="HTML")
-            await callback.answer()
+            await safe_callback_answer(callback)
 
     elif section in ("roulette", "rr"):
         action = parts[2] if len(parts) > 2 else ""
         if action == "lobby":
             bet = int(parts[3]) if len(parts) > 3 and parts[3].isascii() and parts[3].isdecimal() else 100
             await _show_roulette_lobby(callback.bot, callback.message.chat.id, user_id, board_id, bet, message_to_edit=callback.message)
-            await callback.answer(f"Ставка: {bet} ₪")
+            await safe_callback_answer(callback, f"Ставка: {bet} ₪")
             return
 
         bet = int(parts[3]) if len(parts) > 3 and parts[3].isascii() and parts[3].isdecimal() else 100
 
         if action == "shoot":
             if casino_engine.is_casino_in_flight(user_id):
-                await callback.answer("⏳ Выстрел уже обрабатывается! Не кликай повторно.", show_alert=True)
+                await safe_callback_answer(callback, "⏳ Выстрел уже обрабатывается! Не кликай повторно.", show_alert=True)
                 return
             ok_debounce, debounce_msg = casino_engine.check_action_debounce(user_id, action="roulette", min_interval=1.0)
             if not ok_debounce:
-                await callback.answer(debounce_msg, show_alert=True)
+                await safe_callback_answer(callback, debounce_msg, show_alert=True)
                 return
             await _execute_russian_roulette_shot(callback.bot, callback.message.chat.id, user_id, board_id, bet, message_to_edit=callback.message)
-            await callback.answer()
+            await safe_callback_answer(callback)
         elif action in ("cashout", "take"):
             async with casino_engine.session_lock:
                 session = casino_engine.active_roulette_sessions.pop(user_id, None)
             if not session:
-                await callback.answer("Сессия не найдена", show_alert=True)
+                await safe_callback_answer(callback, "Сессия не найдена", show_alert=True)
                 return
             session_bet = int(session.get("bet", 0))
             if session_bet <= 0:
-                await callback.answer("Некорректная ставка в сессии", show_alert=True)
+                await safe_callback_answer(callback, "Некорректная ставка в сессии", show_alert=True)
                 return
             mult = float(session.get("current_mult", 1.15))
             payout = int(session_bet * mult)
@@ -18410,15 +18561,15 @@ async def _cb_casino_handler_impl(callback: types.CallbackQuery, board_id: str |
                 f"💳 Новый баланс: <code>{int(new_bal)} ₪</code>"
                 f"{tax_note}"
             )
-            kb = casino_engine.get_casino_hub_keyboard()
+            kb = _build_roulette_replay_keyboard(session_bet, int(new_bal))
             if callback.message:
                 edited = await safe_edit_message(callback.message, text=caption, reply_markup=kb, parse_mode="HTML")
                 if edited:
-                    await callback.answer(f"Забрано +{payout} ₪!")
+                    await safe_callback_answer(callback, f"Забрано +{actual_payout} ₪!")
                     return
             from banner_manager import send_banner_message
             await send_banner_message(bot=callback.bot, chat_id=callback.message.chat.id, caption=caption, reply_markup=kb, category="russian_roulette", parse_mode="HTML")
-            await callback.answer(f"Забрано +{payout} ₪!")
+            await safe_callback_answer(callback, f"Забрано +{actual_payout} ₪!")
 
 @dp.message(Command("mystats", "my_stats", "statsme", "карта", "деградация", "карточка"))
 async def cmd_my_stats(message: types.Message, board_id: str | None, stream: str = 'ru'):
@@ -18693,9 +18844,12 @@ async def cmd_passport(message: types.Message, board_id: str | None = None, stre
     from common.text_utils import safe_tg_caption
     import asyncio
 
+    from common.referral_engine import REFERRAL_REWARD_REFERRER as _prof_ref_reward
+    _prof_ref_bonus_int = int(_prof_ref_reward)
+
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [
-            InlineKeyboardButton(text="🤝 Пригласить друга (+22,320 ₪)", callback_data="prof_ref"),
+            InlineKeyboardButton(text=f"🤝 Пригласить друга (+{_prof_ref_bonus_int:,} ₪)", callback_data="prof_ref"),
         ],
         [
             InlineKeyboardButton(text="🎭 Персонаж RPG", callback_data="avatar_view"),
@@ -18846,9 +19000,12 @@ async def cb_prof_card(callback: types.CallbackQuery, board_id: str | None, stre
     from aiogram.types import BufferedInputFile
     import asyncio
 
+    from common.referral_engine import REFERRAL_REWARD_REFERRER as _prof_ref_reward
+    _prof_ref_bonus_int = int(_prof_ref_reward)
+
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [
-            InlineKeyboardButton(text="🤝 Пригласить друга (+22,320 ₪)", callback_data="prof_ref"),
+            InlineKeyboardButton(text=f"🤝 Пригласить друга (+{_prof_ref_bonus_int:,} ₪)", callback_data="prof_ref"),
         ],
         [
             InlineKeyboardButton(text="🎭 Персонаж RPG", callback_data="avatar_view"),
@@ -19097,7 +19254,17 @@ async def cmd_dossier(message: types.Message, board_id: str | None = None, strea
                 await add_to_abu_fund(db, int(DOSSIER_PRICE * 0.5), donor_id=caller_id, reason='Пошлина за архивный пробив')
 
     if dossier_err:
-        await message.answer(dossier_err, parse_mode="HTML")
+        dossier_err_kb = InlineKeyboardMarkup(inline_keyboard=[
+            [
+                InlineKeyboardButton(text="💼 На работу (/work)", callback_data="work_main_hub"),
+                InlineKeyboardButton(text="🎰 В казино (/casino)", callback_data="casino_main_hub"),
+            ],
+            [
+                InlineKeyboardButton(text="🤝 Друг (бонус)", callback_data="prof_ref"),
+                InlineKeyboardButton(text="💰 Кошелёк (/wallet)", callback_data="prof_wallet"),
+            ],
+        ])
+        await message.answer(dossier_err, reply_markup=dossier_err_kb, parse_mode="HTML")
         return
 
     if target_id == 0:
