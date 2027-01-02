@@ -3323,23 +3323,30 @@ async def ddos_guard_middleware(request: Request, call_next):
 @app.middleware("http")
 async def security_headers_middleware(request: Request, call_next):
     response = await call_next(request)
+    req_proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "").split(",")[0].strip().lower()
+    req_host = (request.headers.get("host") or "").split(":")[0].strip().lower()
+    is_local_http = req_proto != "https" and req_host in ("127.0.0.1", "localhost", "::1")
+
     response.headers["X-Frame-Options"] = "SAMEORIGIN"
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-XSS-Protection"] = "1; mode=block"
-    response.headers["Strict-Transport-Security"] = (
-        "max-age=63072000; includeSubDomains; preload"
-    )
+    if not is_local_http:
+        response.headers["Strict-Transport-Security"] = (
+            "max-age=63072000; includeSubDomains; preload"
+        )
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-    response.headers["Content-Security-Policy"] = (
-        "default-src 'self'; "
-        "script-src 'self' 'unsafe-inline' https://www.youtube.com https://cdn.jsdelivr.net; "
-        "style-src 'self' 'unsafe-inline'; "
-        "img-src 'self' data: https: blob:; "
-        "media-src 'self' https: blob:; "
-        "connect-src 'self' https: wss:; "
-        "frame-src 'self' https://www.youtube.com; "
-        "upgrade-insecure-requests;"
-    )
+    csp_parts = [
+        "default-src 'self'",
+        "script-src 'self' 'unsafe-inline' https://www.youtube.com https://cdn.jsdelivr.net",
+        "style-src 'self' 'unsafe-inline'",
+        "img-src 'self' data: https: blob:",
+        "media-src 'self' https: blob:",
+        "connect-src 'self' https: wss:",
+        "frame-src 'self' https://www.youtube.com",
+    ]
+    if not is_local_http:
+        csp_parts.append("upgrade-insecure-requests")
+    response.headers["Content-Security-Policy"] = "; ".join(csp_parts) + ";"
 
     return response
 
