@@ -20,6 +20,8 @@ Logging:
 import logging
 import asyncio
 import base64
+import contextlib
+import hashlib
 import html
 import ipaddress
 import time
@@ -55,6 +57,62 @@ _DEEP_CHECK_SEMAPHORE_LOOP = None
 _AI_FAILURE_DM_COOLDOWN_SEC = 1800.0  # Max 1 admin DM per 30 minutes for transient AI failures
 _LAST_AI_FAILURE_DM_TS = 0.0
 _GEMINI_MODEL_404_COOLDOWN: dict[str, float] = {}
+_ORIG_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
+_SHARED_NEUROMOD_CLIENTS: dict[tuple[int, str | None], httpx.AsyncClient] = {}
+_DEEP_CHECK_CACHE: dict[str, tuple[dict, float]] = {}
+_DEEP_CHECK_CACHE_TTL_SEC = 3600.0
+_DEEP_CHECK_CACHE_MAX_ENTRIES = 512
+_DEEP_CHECK_IN_FLIGHT: dict[str, asyncio.Future] = {}
+_USE_CACHE_IN_TESTS = False
+
+
+def _get_neuromod_http_client(proxy_url: str | None):
+    """Returns a loop-aware keep-alive httpx.AsyncClient unless tests patch httpx.AsyncClient."""
+    if httpx.AsyncClient is not _ORIG_HTTPX_ASYNC_CLIENT:
+        transport = AsyncHTTPTransport(local_address="0.0.0.0", retries=1)
+        return httpx.AsyncClient(timeout=GROQ_TIMEOUT, proxy=proxy_url, transport=transport, verify=True)
+    try:
+        cur_loop = asyncio.get_running_loop()
+        loop_id = id(cur_loop)
+    except RuntimeError:
+        loop_id = 0
+    cache_key = (loop_id, proxy_url)
+    client = _SHARED_NEUROMOD_CLIENTS.get(cache_key)
+    if client is None or getattr(client, "is_closed", False):
+        # Drop stale entries for closed loops/clients
+        for k, old_c in list(_SHARED_NEUROMOD_CLIENTS.items()):
+            if getattr(old_c, "is_closed", False):
+                _SHARED_NEUROMOD_CLIENTS.pop(k, None)
+        transport = AsyncHTTPTransport(local_address="0.0.0.0", retries=1)
+        client = httpx.AsyncClient(
+            timeout=GROQ_TIMEOUT,
+            proxy=proxy_url,
+            transport=transport,
+            verify=True,
+            limits=httpx.Limits(max_keepalive_connections=16, max_connections=32),
+        )
+        _SHARED_NEUROMOD_CLIENTS[cache_key] = client
+        try:
+            from common.task_manager import register_http_client
+            register_http_client(client)
+        except Exception:
+            pass
+    return contextlib.nullcontext(client)
+
+
+def _store_deep_check_cache(cache_key: str, verdict: dict) -> None:
+    if not isinstance(verdict, dict) or not verdict:
+        return
+    now = time.time()
+    if len(_DEEP_CHECK_CACHE) >= _DEEP_CHECK_CACHE_MAX_ENTRIES:
+        expired = [k for k, (_, exp) in _DEEP_CHECK_CACHE.items() if exp <= now]
+        for k in expired:
+            _DEEP_CHECK_CACHE.pop(k, None)
+        if len(_DEEP_CHECK_CACHE) >= _DEEP_CHECK_CACHE_MAX_ENTRIES:
+            oldest = sorted(_DEEP_CHECK_CACHE.items(), key=lambda it: it[1][1])[:max(1, _DEEP_CHECK_CACHE_MAX_ENTRIES // 4)]
+            for k, _ in oldest:
+                _DEEP_CHECK_CACHE.pop(k, None)
+    _DEEP_CHECK_CACHE[cache_key] = (dict(verdict), now + _DEEP_CHECK_CACHE_TTL_SEC)
 
 def _get_deep_check_semaphore():
     global _DEEP_CHECK_SEMAPHORE, _DEEP_CHECK_SEMAPHORE_LOOP
@@ -253,10 +311,7 @@ async def _safe_groq_json(messages, max_tokens: int | None = None):
 
                 for strategy in strategies:
                     try:
-                        transport = AsyncHTTPTransport(local_address="0.0.0.0", retries=1)
-                        async with httpx.AsyncClient(
-                            timeout=GROQ_TIMEOUT, proxy=strategy["proxy"], transport=transport, verify=True
-                        ) as client:
+                        async with _get_neuromod_http_client(strategy["proxy"]) as client:
                             groq_payload = {
                                 "model": current_model,
                                 "messages": messages,
@@ -411,13 +466,12 @@ async def _safe_groq_json(messages, max_tokens: int | None = None):
                 if g_key in banned_keys:
                     continue
                 try:
-                    transport = AsyncHTTPTransport(local_address="0.0.0.0", retries=1)
                     url = f"https://generativelanguage.googleapis.com/v1beta/models/{g_model}:generateContent"
                     headers = {
                         "Content-Type": "application/json",
                         "x-goog-api-key": g_key,
                     }
-                    async with httpx.AsyncClient(timeout=GROQ_TIMEOUT, proxy=PROXY_URL, transport=transport, verify=True) as client:
+                    async with _get_neuromod_http_client(PROXY_URL) as client:
                         resp = None
                         include_mime = not is_gemma
                         include_thinking = not is_gemma
@@ -708,8 +762,72 @@ async def _run_deep_check_impl(image_bytes: bytes, file_id: str, initial_tags_st
         }
     ]
 
-    # Выполняем запрос к Groq (JSON mode)
-    check_res = await _safe_groq_json(messages)
+    # Выполняем запрос к Groq/Gemini (JSON mode) с SHA-256 кэшем и single-flight coalescing
+    # (экономит повторные VLM-вызовы при Skip Neuro safety_rejected и дублирующих репостах,
+    #  при этом ниже всё равно выполняются все меры модерации для нового file_id).
+    in_test = bool(os.environ.get("PYTEST_CURRENT_TEST")) and not _USE_CACHE_IN_TESTS
+    dc_cache_key: str | None = None
+    check_res = None
+    if not in_test:
+        dc_hasher = hashlib.sha256()
+        dc_hasher.update(image_bytes)
+        dc_hasher.update(b"\x00")
+        dc_hasher.update(initial_tags_str.encode("utf-8", errors="ignore"))
+        dc_hasher.update(b"\x00")
+        dc_hasher.update(post_caption_snippet.encode("utf-8", errors="ignore"))
+        dc_cache_key = dc_hasher.hexdigest()
+        cached_dc = _DEEP_CHECK_CACHE.get(dc_cache_key)
+        if cached_dc and time.time() < cached_dc[1]:
+            logger.info(f"⚡ [DeepCheck] Cache hit for image hash {dc_cache_key[:8]} (file_id={file_id[:16]}).")
+            check_res = dict(cached_dc[0])
+        else:
+            in_flight_dc = _DEEP_CHECK_IN_FLIGHT.get(dc_cache_key)
+            if in_flight_dc is not None and not in_flight_dc.done():
+                try:
+                    fut_loop = in_flight_dc.get_loop()
+                    cur_loop = asyncio.get_running_loop()
+                except Exception:
+                    fut_loop, cur_loop = None, None
+                if fut_loop is cur_loop and fut_loop is not None:
+                    logger.info(f"⚡ [DeepCheck] Coalescing in-flight check for hash {dc_cache_key[:8]} (file_id={file_id[:16]}).")
+                    res_joined = await asyncio.shield(in_flight_dc)
+                    check_res = dict(res_joined) if isinstance(res_joined, dict) else res_joined
+
+    if check_res is None:
+        my_dc_fut = None
+        if dc_cache_key and not in_test:
+            try:
+                my_dc_fut = asyncio.get_running_loop().create_future()
+                _DEEP_CHECK_IN_FLIGHT[dc_cache_key] = my_dc_fut
+            except Exception:
+                my_dc_fut = None
+        dc_exc: BaseException | None = None
+        dc_cancelled = False
+        try:
+            check_res = await _safe_groq_json(messages)
+            if dc_cache_key and not in_test and isinstance(check_res, dict) and check_res:
+                _store_deep_check_cache(dc_cache_key, check_res)
+        except asyncio.CancelledError as ce:
+            dc_cancelled = True
+            dc_exc = ce
+            raise
+        except BaseException as exc:
+            dc_exc = exc
+            raise
+        finally:
+            if my_dc_fut is not None and dc_cache_key is not None:
+                _DEEP_CHECK_IN_FLIGHT.pop(dc_cache_key, None)
+                if not my_dc_fut.done():
+                    try:
+                        if dc_cancelled:
+                            my_dc_fut.cancel()
+                        elif dc_exc is not None:
+                            my_dc_fut.set_exception(dc_exc)
+                            my_dc_fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+                        else:
+                            my_dc_fut.set_result(check_res)
+                    except asyncio.InvalidStateError:
+                        pass
 
     if not check_res:
         global _LAST_AI_FAILURE_DM_TS

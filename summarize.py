@@ -34,6 +34,24 @@ _SHARED_HTTP_CLIENT = None
 _SUMMARY_CACHE: dict[str, tuple[str, float]] = {}
 _CACHE_MAX_ENTRIES = 256
 _IN_FLIGHT_REQUESTS: dict[str, asyncio.Future] = {}
+_USE_CACHE_IN_TESTS = False
+_TRIVIAL_NOISE_WORD_RE = re.compile(r"\w", re.UNICODE)
+
+
+def _normalize_cache_text(text: str | None) -> str:
+    """Normalizes line endings and trailing horizontal whitespace for higher cache hit rates."""
+    if not text:
+        return ""
+    lines = [ln.rstrip(" \t") for ln in text.replace("\r\n", "\n").replace("\r", "\n").strip().split("\n")]
+    return "\n".join(lines)
+
+
+def _is_trivial_noise_dump(text_dump: str) -> bool:
+    """Returns True for tiny non-alphanumeric punctuation noise (e.g. '.', '...', '??', '—')."""
+    stripped = (text_dump or "").strip()
+    if not stripped or len(stripped) > 3:
+        return False
+    return _TRIVIAL_NOISE_WORD_RE.search(stripped) is None
 
 # Ограничиваем параллельные LLM-вызовы Персоны: строго 1 одновременно
 # Иначе 10+ конкурентных горутин дёргают все ключи одновременно и спамят 429
@@ -1073,14 +1091,20 @@ async def dispatch_llm_completion(
         logger.warning("⚠️ dispatch_llm_completion received empty text_dump. Skipping LLM call.")
         return ""
 
+    if model_preference not in ("persona", "persona_gemini") and _is_trivial_noise_dump(text_dump):
+        logger.info("⏭️ dispatch_llm_completion skipped trivial punctuation noise dump.")
+        return ""
+
     if model_preference not in ("persona", "persona_gemini") and is_media_only_dump(text_dump):
         logger.info("🖼️ dispatch_llm_completion detected media-only dump without text. Returning concise media summary.")
         return summarize_media_only_dump(text_dump, output_format=fmt)
 
-    in_test = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+    in_test = bool(os.environ.get("PYTEST_CURRENT_TEST")) and not _USE_CACHE_IN_TESTS
     cache_key = None
     if not in_test:
-        cache_key = hashlib.sha256(f"{model_preference or 'default'}:{fmt}:{prompt.strip()}:{text_dump.strip()}".encode("utf-8")).hexdigest()
+        norm_prompt = _normalize_cache_text(prompt)
+        norm_dump = _normalize_cache_text(text_dump)
+        cache_key = hashlib.sha256(f"{model_preference or 'default'}:{fmt}:{norm_prompt}:{norm_dump}".encode("utf-8")).hexdigest()
         now_ts = time.time()
         if cache_key in _SUMMARY_CACHE:
             cached_val, expires_at = _SUMMARY_CACHE[cache_key]
@@ -1508,14 +1532,14 @@ async def _summarize_inner(
         # - не-Gemma Gemini: None (без maxOutputTokens, нативный потолок модели)
         # - Gemma 4: динамический maxOutputTokens = max(1024, min(8192, 15500 - est_in)) внутри _call_gemini_native_rest
         # - AgentRouter (DeepSeek reasoning): 16384 (с 400-ретраем на 8192)
-        # - Groq: 4096 для persona, 8192 для саммари (с 400-ретраем на 4096/2048)
+        # - Groq: 2048 для persona (экономит TPM бюджет при <think>+JSON), 8192 для саммари (с 400-ретраем)
         is_persona = model_preference in ("persona", "persona_gemini")
         if provider == "gemini":
             model_max_tokens = None
         elif provider == "agentrouter":
             model_max_tokens = 16384
         elif is_persona:
-            model_max_tokens = 4096
+            model_max_tokens = 2048 if provider == "groq" else 4096
         else:
             model_max_tokens = 8192
 
@@ -1527,16 +1551,21 @@ async def _summarize_inner(
         effective_dump = provider_dump_overrides.get(provider, text_dump)
         if provider == "groq":
             if is_persona:
-                if len(effective_dump) > 5500:
-                    effective_dump = compress_thread_dump(effective_dump, 5500)
+                # Groq free-tier on-demand TPM is ~6K-8K tokens; Cyrillic is ~1.7 chars/token.
+                # Cap BOTH system prompt and combined (sys + dump) so persona calls don't blow 429/413 TPM.
+                if len(effective_sys) > 4500:
+                    effective_sys = _cap_system_instruction(prompt, "", max_chars=4500)
+                max_persona_dump = min(4500, max(1200, 7200 - len(effective_sys)))
+                if len(effective_dump) > max_persona_dump:
+                    effective_dump = compress_thread_dump(effective_dump, max_persona_dump)
             else:
                 # Groq free-tier on-demand TPM is ~6K-8K tokens; Cyrillic tokenizes at ~1.7-2.2 chars/token.
                 if len(effective_sys) > 6000:
                     effective_sys = _cap_system_instruction(prompt, extra_rules, max_chars=6000)
                 if len(effective_dump) > 9500:
                     effective_dump = compress_thread_dump(effective_dump, 9500)
-                if len(effective_sys) + len(effective_dump) > 11500:
-                    max_dump_for_groq = max(1200, 11500 - len(effective_sys))
+                if len(effective_sys) + len(effective_dump) > 9500:
+                    max_dump_for_groq = max(1200, 9500 - len(effective_sys))
                     if len(effective_dump) > max_dump_for_groq:
                         effective_dump = compress_thread_dump(effective_dump, max_dump_for_groq)
         elif provider == "gemini":

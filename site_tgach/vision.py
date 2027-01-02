@@ -1,5 +1,6 @@
 import base64
 import contextlib
+import hashlib
 import json
 import logging
 import random
@@ -16,6 +17,7 @@ from PIL import Image
 Image.MAX_IMAGE_PIXELS = 16_000_000
 from openai import AsyncOpenAI
 from common.secret_redaction import secret_fingerprint
+from common.persona_sanitizer import strip_reasoning_and_markup
 from common.token_pool import TokenRotator, google_pool, groq_pool
 
 async def prepare_image_for_analysis(file_path: str, timeout: int = 45):
@@ -27,9 +29,16 @@ async def prepare_image_for_analysis(file_path: str, timeout: int = 45):
         loop = asyncio.get_running_loop()
         def _load_and_resize():
             with Image.open(file_path) as img:
+                w, h = img.size
+                is_already_compact_jpeg = (img.format or "").upper() == "JPEG" and img.mode == "RGB" and max(w, h) <= 1024
+                if is_already_compact_jpeg:
+                    # Skip redundant decode/re-encode when tagging_worker already prepared a <=1024px RGB JPEG.
+                    with open(file_path, "rb") as raw_f:
+                        raw_bytes = raw_f.read()
+                    if raw_bytes:
+                        return raw_bytes
                 img = img.convert("RGB")
                 max_side = 1024
-                w, h = img.size
                 if max(w, h) > max_side:
                     scale = max_side / max(w, h)
                     img = img.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
@@ -95,6 +104,56 @@ def _set_model_transient_cooldown(
     return cd_sec
 _SHARED_VISION_HTTP_CLIENT: httpx.AsyncClient | None = None
 _SHARED_VISION_HTTP_CLIENT_LOOP: asyncio.AbstractEventLoop | None = None
+# Bounded content-hash TTL cache & single-flight coalescing to avoid duplicate VLM calls on reposts/bursts
+_VISION_CACHE: dict[str, tuple[str, float]] = {}
+_VISION_CACHE_MAX_ENTRIES = 256
+_VISION_CACHE_TTL_SEC = 300.0
+_VISION_SAFETY_CACHE_TTL_SEC = 120.0
+_VISION_IN_FLIGHT: dict[str, asyncio.Future] = {}
+_USE_CACHE_IN_TESTS = False
+_REASONING_LEAK_RE = re.compile(
+    r"^\s*(?:the\s+user\s+wants\b|okay,\s*let(?:'s|\s+me)\b|let(?:'s|\s+me)\s+analyze\b|i\s+need\s+to\b|"
+    r"first,\s*i\s+(?:need\s+to|should|will)\b|thinking\s+process\s*:)",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_reasoning_leak(text: str | None) -> bool:
+    """Detects leaked English CoT preambles (e.g. 'The user wants a concise description...')."""
+    if not text:
+        return False
+    return bool(_REASONING_LEAK_RE.search(text.strip()))
+
+
+def _build_vision_cache_key(
+    images_data: list[bytes],
+    source: str,
+    caption: str | None,
+    is_video_storyboard: bool,
+) -> str:
+    h = hashlib.sha256()
+    h.update(f"{source}|{int(bool(is_video_storyboard))}|{(caption or '').strip()}|".encode("utf-8"))
+    for img_bytes in images_data:
+        h.update(hashlib.sha256(img_bytes).digest())
+    return h.hexdigest()
+
+
+def _store_vision_cache(cache_key: str, result: str) -> None:
+    if not result:
+        return
+    if result in ("error_api_exhausted", "error_413", "error_file_invalid"):
+        return
+    ttl = _VISION_SAFETY_CACHE_TTL_SEC if result == "safety_rejected" else _VISION_CACHE_TTL_SEC
+    now = time.time()
+    if len(_VISION_CACHE) >= _VISION_CACHE_MAX_ENTRIES:
+        expired = [k for k, (_, exp) in _VISION_CACHE.items() if exp <= now]
+        for k in expired:
+            _VISION_CACHE.pop(k, None)
+        if len(_VISION_CACHE) >= _VISION_CACHE_MAX_ENTRIES:
+            oldest = sorted(_VISION_CACHE.items(), key=lambda it: it[1][1])[:max(1, _VISION_CACHE_MAX_ENTRIES // 4)]
+            for k, _ in oldest:
+                _VISION_CACHE.pop(k, None)
+    _VISION_CACHE[cache_key] = (result, now + ttl)
 
 
 def _get_pool_cooldown_until(pool, api_key: str, model_name: str | None = None) -> float:
@@ -826,22 +885,63 @@ async def describe_image(
 
     logger.info(f"🖼 [VISION] [{source}] Starting image analysis for {len(file_paths)} image(s) (caption='{caption or ''}')")
 
-    async with _get_vision_semaphore():
-        try:
-            image_urls = []
-            images_data = []
-            for fp in file_paths:
-                resized_bytes, error = await prepare_image_for_analysis(
-                    fp,
-                    timeout=VISION_IMAGE_PREP_TIMEOUT_SECONDS,
-                )
-                if not error and resized_bytes:
-                    image_urls.append(f"data:image/jpeg;base64,{base64.b64encode(resized_bytes).decode('utf-8')}")
-                    images_data.append(resized_bytes)
+    # Prepare images BEFORE acquiring the Vision semaphore so duplicate/cached reposts return without blocking API slots.
+    image_urls = []
+    images_data = []
+    try:
+        for fp in file_paths:
+            resized_bytes, error = await prepare_image_for_analysis(
+                fp,
+                timeout=VISION_IMAGE_PREP_TIMEOUT_SECONDS,
+            )
+            if not error and resized_bytes:
+                image_urls.append(f"data:image/jpeg;base64,{base64.b64encode(resized_bytes).decode('utf-8')}")
+                images_data.append(resized_bytes)
+    except Exception as prep_err:
+        logger.error(f"❌ [VISION] [{source}] Critical error preparing image: {prep_err}", exc_info=True)
+        return "error_api_exhausted"
 
-            if not image_urls:
-                logger.error(f"❌ [VISION] [{source}] Ошибка подготовки фото: ни одно фото не удалось обработать.")
-                return "error_file_invalid"
+    if not image_urls:
+        logger.error(f"❌ [VISION] [{source}] Ошибка подготовки фото: ни одно фото не удалось обработать.")
+        return "error_file_invalid"
+
+    in_test = bool(os.environ.get("PYTEST_CURRENT_TEST")) and not _USE_CACHE_IN_TESTS
+    cache_key: str | None = None
+    if not in_test:
+        cache_key = _build_vision_cache_key(images_data, source, caption, is_video_storyboard)
+        cached = _VISION_CACHE.get(cache_key)
+        if cached and time.time() < cached[1]:
+            logger.info(f"⚡ [VISION] [{source}] Cache hit for image hash {cache_key[:8]}.")
+            return cached[0]
+        in_flight_fut = _VISION_IN_FLIGHT.get(cache_key)
+        if in_flight_fut is not None and not in_flight_fut.done():
+            try:
+                fut_loop = in_flight_fut.get_loop()
+                cur_loop = asyncio.get_running_loop()
+            except Exception:
+                fut_loop, cur_loop = None, None
+            if fut_loop is cur_loop and fut_loop is not None:
+                logger.info(f"⚡ [VISION] [{source}] Coalescing in-flight call for hash {cache_key[:8]}.")
+                return await asyncio.shield(in_flight_fut)
+
+    my_fut = None
+    if cache_key and not in_test:
+        try:
+            my_fut = asyncio.get_running_loop().create_future()
+            _VISION_IN_FLIGHT[cache_key] = my_fut
+        except Exception:
+            my_fut = None
+
+    final_result = "error_api_exhausted"
+    leader_exc: BaseException | None = None
+    leader_cancelled = False
+    try:
+        async with _get_vision_semaphore():
+            if cache_key and not in_test:
+                cached = _VISION_CACHE.get(cache_key)
+                if cached and time.time() < cached[1]:
+                    final_result = cached[0]
+                    return final_result
 
             context = f" Context from the author: '{caption}'." if caption else ""
             storyboard_note = ""
@@ -1118,14 +1218,14 @@ async def describe_image(
                             else:
                                 if groq_image_urls is None:
                                     groq_image_urls = []
-                                    for i, fp in enumerate(file_paths):
-                                        src = fp if (isinstance(fp, (str, Path)) and os.path.exists(fp)) else (images_data[i] if i < len(images_data) else None)
-                                        groq_bytes, g_err = await asyncio.to_thread(prepare_image_for_groq, src, 640)
+                                    for img_bytes in images_data:
+                                        # Reuse already-loaded JPEG bytes instead of re-reading file_paths from disk
+                                        groq_bytes, g_err = await asyncio.to_thread(prepare_image_for_groq, img_bytes, 640)
                                         if not g_err and groq_bytes:
                                             b64_g = base64.b64encode(groq_bytes).decode("utf-8")
                                             groq_image_urls.append(f"data:image/jpeg;base64,{b64_g}")
-                                        elif i < len(images_data):
-                                            b64_g = base64.b64encode(images_data[i]).decode("utf-8")
+                                        else:
+                                            b64_g = base64.b64encode(img_bytes).decode("utf-8")
                                             groq_image_urls.append(f"data:image/jpeg;base64,{b64_g}")
                                 client = AsyncOpenAI(
                                     api_key=selected_key,
@@ -1200,14 +1300,12 @@ async def describe_image(
                                 break
 
                             if content:
-                                # Quick cleanup just in case
-                                if "<think>" in content:
-                                    if "</think>" in content:
-                                        content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
-                                    else:
-                                        parts = content.split("<think>", 1)
-                                        content = parts[0].strip()
+                                # Strip closed/escaped/unclosed <think>/<reasoning>/<thought> and DSML leaks
+                                content = strip_reasoning_and_markup(content)
                                 content = content.replace("```json", "").replace("```", "").strip()
+                                if not content:
+                                    logger.info(f"ℹ️ [VISION] [{source}] {provider} ({model_name}) empty after reasoning strip. Trying next model candidate...")
+                                    break
 
                                 try:
                                     # Extract JSON substring if the model added conversational text
@@ -1227,19 +1325,29 @@ async def describe_image(
                                             tags_str = ", ".join(str(t).strip() for t in raw_t if t)
                                         else:
                                             tags_str = str(raw_t).strip()
-                                        desc_str = str(raw_d).strip()
+                                        desc_str = strip_reasoning_and_markup(str(raw_d).strip())
+                                        if _looks_like_reasoning_leak(tags_str) or _looks_like_reasoning_leak(desc_str):
+                                            logger.warning(f"⚠️ [VISION] [{source}] {provider} ({model_name}) leaked reasoning preamble inside JSON. Trying next model.")
+                                            break
                                         if is_video_storyboard:
                                             tags_str, desc_str = _scrub_video_storyboard_artifacts(tags_str, desc_str)
 
                                         _MODEL_503_COOLDOWN.pop(model_name, None)
                                         _MODEL_TRANSIENT_STREAK.pop(model_name, None)
                                         logger.info(f"👁️ [VISION] [{source}] ✅ Success via {provider} ({model_name}).")
-                                        return json.dumps({"tags": tags_str, "description": desc_str}, ensure_ascii=False)
+                                        final_result = json.dumps({"tags": tags_str, "description": desc_str}, ensure_ascii=False)
+                                        if cache_key and not in_test:
+                                            _store_vision_cache(cache_key, final_result)
+                                        return final_result
                                     else:
                                         logger.warning(f"⚠️ [VISION] [{source}] {provider} JSON missing 'tags'/'description' keys. Trying next model.")
                                         permanent_model_failures += 1
                                         break  # malformed schema — next model
                                 except (json.JSONDecodeError, Exception):
+                                    # Reject unstructured reasoning leaks instead of synthesizing junk tags like 'the, user, wants'
+                                    if _looks_like_reasoning_leak(content):
+                                        logger.warning(f"⚠️ [VISION] [{source}] {provider} ({model_name}) returned unstructured reasoning leak. Trying next model.")
+                                        break
                                     # Fallback: extract tags and description via regex before saving
                                     tags_match = re.search(r'"tags"\s*:\s*\[?(?:"([^"]+)"|([^}\]\n]+))', content)
                                     desc_match = re.search(r'"description"\s*:\s*"([^"]*(?:\\.[^"]*)*)"', content, flags=re.DOTALL)
@@ -1248,6 +1356,9 @@ async def describe_image(
 
                                     extracted_tags = tags_match.group(1) or tags_match.group(2) if tags_match else None
                                     extracted_desc = desc_match.group(1).strip('" \t\r\n') if desc_match else content.strip()
+                                    if _looks_like_reasoning_leak(extracted_tags) or _looks_like_reasoning_leak(extracted_desc):
+                                        logger.warning(f"⚠️ [VISION] [{source}] {provider} ({model_name}) regex-recovered reasoning leak. Trying next model.")
+                                        break
 
                                     if extracted_tags and len(extracted_tags.strip()) > 3:
                                         cleaned_tags = extracted_tags.replace('"', '').replace('[', '').replace(']', '').strip()
@@ -1256,7 +1367,10 @@ async def describe_image(
                                         _MODEL_503_COOLDOWN.pop(model_name, None)
                                         _MODEL_TRANSIENT_STREAK.pop(model_name, None)
                                         logger.info(f"👁️ [VISION] [{source}] ✅ Recovered JSON via regex from {provider} ({model_name}).")
-                                        return json.dumps({"tags": cleaned_tags, "description": extracted_desc}, ensure_ascii=False)
+                                        final_result = json.dumps({"tags": cleaned_tags, "description": extracted_desc}, ensure_ascii=False)
+                                        if cache_key and not in_test:
+                                            _store_vision_cache(cache_key, final_result)
+                                        return final_result
 
                                     words = [w.lower().strip(".,!?:;()[]\"'") for w in extracted_desc.split() if len(w) > 3]
                                     clean_words = [w for w in words if not w.startswith("http") and not w.startswith("data:")]
@@ -1266,7 +1380,10 @@ async def describe_image(
                                     _MODEL_503_COOLDOWN.pop(model_name, None)
                                     _MODEL_TRANSIENT_STREAK.pop(model_name, None)
                                     logger.warning(f"⚠️ [VISION] [{source}] {provider} returned unstructured text. Synthesized tags: {synthesized_tags[:60]}")
-                                    return json.dumps({"tags": synthesized_tags, "description": extracted_desc}, ensure_ascii=False)
+                                    final_result = json.dumps({"tags": synthesized_tags, "description": extracted_desc}, ensure_ascii=False)
+                                    if cache_key and not in_test:
+                                        _store_vision_cache(cache_key, final_result)
+                                    return final_result
 
                             else:
                                 if provider == "gemini" and finish_reason in ("safety", "content_filter", "other"):
@@ -1422,15 +1539,22 @@ async def describe_image(
 
             if had_safety_block:
                 logger.warning(f"🚫 [VISION] [{source}] Image rejected by safety filter. Returning 'safety_rejected'.")
-                return "safety_rejected"
+                final_result = "safety_rejected"
+                if cache_key and not in_test:
+                    _store_vision_cache(cache_key, final_result)
+                return final_result
 
             if explicit_nsfw_text and skip_gemini_models:
                 logger.warning(f"🚫 [VISION] [{source}] Explicit NSFW text detected and Groq models exhausted. Returning 'safety_rejected'.")
-                return "safety_rejected"
+                final_result = "safety_rejected"
+                if cache_key and not in_test:
+                    _store_vision_cache(cache_key, final_result)
+                return final_result
 
             if permanent_model_failures >= len(models_cascade):
                 logger.error(f"\u274c [VISION] [{source}] Image rejected by all models (permanent error). Marking as invalid.")
-                return "error_file_invalid"
+                final_result = "error_file_invalid"
+                return final_result
 
             global _LAST_EXHAUSTED_LOG_TIME
             now_log = time.time()
@@ -1439,8 +1563,28 @@ async def describe_image(
                 _LAST_EXHAUSTED_LOG_TIME = now_log
             else:
                 logger.debug(f"ℹ️ [VISION] [{source}] Vision models still in cooldown/exhausted.")
-            return "error_api_exhausted"
+            final_result = "error_api_exhausted"
+            return final_result
 
-        except Exception as e:
-            logger.error(f"\u274c [VISION] [{source}] Critical error in Vision module: {e}", exc_info=True)
-            return "error_api_exhausted"
+    except asyncio.CancelledError as ce:
+        leader_cancelled = True
+        leader_exc = ce
+        raise
+    except Exception as e:
+        logger.error(f"\u274c [VISION] [{source}] Critical error in Vision module: {e}", exc_info=True)
+        final_result = "error_api_exhausted"
+        return final_result
+    finally:
+        if my_fut is not None and cache_key is not None:
+            _VISION_IN_FLIGHT.pop(cache_key, None)
+            if not my_fut.done():
+                try:
+                    if leader_cancelled:
+                        my_fut.cancel()
+                    elif leader_exc is not None:
+                        my_fut.set_exception(leader_exc)
+                        my_fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+                    else:
+                        my_fut.set_result(final_result)
+                except asyncio.InvalidStateError:
+                    pass

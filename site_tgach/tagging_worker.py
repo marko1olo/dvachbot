@@ -49,6 +49,7 @@ from PIL import Image
 # Импорты проекта
 from common.db_pool import get_pool, db_transaction, execute_with_retry
 from common.bot_pool import global_bot_pool
+from common.persona_sanitizer import strip_reasoning_and_markup
 from aiogram.exceptions import (
     TelegramBadRequest,
     TelegramRetryAfter,
@@ -352,6 +353,141 @@ async def _flag_uninspected_media_for_review(
             f"🚩 [TAGGER] Flagged {queued} post(s) {post_nums} in ModQueue for human review ({reason})."
         )
     return queued
+
+
+_SAFE_REUSABLE_TERMINAL_TAGS = frozenset({"audio", "sticker_animated", "format_unsupported"})
+_TAGGER_REASONING_LEAK_RE = re.compile(
+    r"^\s*(?:the\s+user\s+wants\b|okay,\s*let(?:'s|\s+me)\b|let(?:'s|\s+me)\s+analyze\b|i\s+need\s+to\b|"
+    r"first,\s*i\s+(?:need\s+to|should|will)\b|thinking\s+process\s*:)",
+    re.IGNORECASE,
+)
+
+
+async def _try_reuse_cached_verdict_before_download(
+    db,
+    file_id: str,
+    thumb_id: str | None,
+    file_type: str | None,
+    file_unique_id: str | None = None,
+    fname: str = "",
+) -> bool:
+    """
+    Pre-download cache check via extreme_defense_engine.lookup_cached_media_verdict()
+    (FileRegistry by file_id/thumbnail_id, MediaReposts by file_unique_id, BannedHashes).
+    Copies tags/description/phash/blurhash into FileRegistry for file_id and skips both
+    Telegram download and VLM call when a reusable verdict already exists.
+    Never writes a non-terminal tag with phash=NULL (prevents get_tasks infinite loops).
+    """
+    if not db or not file_id:
+        return False
+    try:
+        from extreme_defense_engine import lookup_cached_media_verdict
+
+        verdict = await lookup_cached_media_verdict(
+            file_id=file_id,
+            file_unique_id=file_unique_id,
+            db=db,
+        )
+    except Exception as e:
+        logger.debug(f"[TAGGER] Pre-download verdict lookup failed for {str(file_id)[:15]}: {e}")
+        return False
+
+    if not verdict or not verdict.get("found"):
+        return False
+
+    source = str(verdict.get("source") or "")
+    matched_fid = str(verdict.get("matched_file_id") or "")
+    tags_val = str(verdict.get("tags") or "").strip()
+    desc_val = str(verdict.get("description") or "").strip() or None
+    sha_base = str(verdict.get("sha256") or "").strip()
+    is_banned_hash = bool(verdict.get("is_banned_hash"))
+    is_terminal = bool(verdict.get("is_terminal"))
+    safety_pending = bool(verdict.get("safety_pending"))
+
+    # Banned hash shortcut: mark safety_rejected (terminal) without downloading or calling VLM.
+    if is_banned_hash:
+        await _mark_terminal_tag_in_db(db, file_id, thumb_id, file_type, "safety_rejected", "banned")
+        if file_id in TEMP_FAILED_FILES:
+            del TEMP_FAILED_FILES[file_id]
+        logger.warning(f"⛔ [TAGGER] Pre-download BannedHashes hit for {file_id[:15]} (src={source}). Skipped DL/VLM.")
+        return True
+
+    if safety_pending or not tags_val or tags_val == "[разное]":
+        return False
+    if _TAGGER_REASONING_LEAK_RE.search(tags_val):
+        return False
+    if is_terminal and (tags_val.lower() not in _SAFE_REUSABLE_TERMINAL_TAGS or source == "file_registry_id"):
+        return False
+
+    # Avoid self-matching a pending/null-phash record when no distinct cached row exists.
+    if matched_fid == file_id and not is_terminal and source in ("file_registry_id", "cache"):
+        async def _fetch_self_phash():
+            async with db.execute(
+                "SELECT phash, blurhash, sha256 FROM FileRegistry WHERE file_id = ? AND phash IS NOT NULL AND tags IS NOT NULL AND tags != '' AND tags != '[разное]' LIMIT 1",
+                (file_id,),
+            ) as cur:
+                return await cur.fetchone()
+        self_row = await execute_with_retry(_fetch_self_phash, max_retries=3, base_delay=0.1)
+        if not self_row:
+            return False
+        matched_phash, matched_blurhash, matched_sha = self_row[0], self_row[1], str(self_row[2] or sha_base).split("_")[0]
+    else:
+        matched_phash = None
+        matched_blurhash = None
+        matched_sha = sha_base
+        if matched_fid:
+            async def _fetch_matched_meta():
+                async with db.execute(
+                    "SELECT phash, blurhash, sha256 FROM FileRegistry WHERE file_id = ? LIMIT 1",
+                    (matched_fid,),
+                ) as cur:
+                    return await cur.fetchone()
+            meta_row = await execute_with_retry(_fetch_matched_meta, max_retries=3, base_delay=0.1)
+            if meta_row:
+                matched_phash = meta_row[0]
+                matched_blurhash = meta_row[1]
+                if meta_row[2]:
+                    matched_sha = str(meta_row[2]).split("_")[0]
+
+    # Guard against creating a non-terminal row with phash IS NULL (would re-loop in get_tasks forever).
+    if not is_terminal and not matched_phash:
+        return False
+
+    async def _save_cached_hit():
+        async with db_transaction(db):
+            async with db.execute(
+                "UPDATE FileRegistry SET tags = ?, description = COALESCE(?, description), phash = COALESCE(?, phash), blurhash = COALESCE(?, blurhash) WHERE file_id = ?",
+                (tags_val, desc_val, matched_phash, matched_blurhash, file_id),
+            ) as cur:
+                updated = cur.rowcount
+            if updated == 0:
+                sec_sha = f"{matched_sha}_{file_id}" if matched_sha else f"cached_{file_id}"
+                await db.execute(
+                    """
+                    INSERT OR REPLACE INTO FileRegistry
+                    (sha256, phash, file_id, thumbnail_id, file_type, created_at, blurhash, tags, description)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (sec_sha, matched_phash, file_id, thumb_id, file_type, time.time(), matched_blurhash, tags_val, desc_val),
+                )
+
+    await execute_with_retry(_save_cached_hit, max_retries=5, base_delay=0.1)
+    if file_id in TEMP_FAILED_FILES:
+        del TEMP_FAILED_FILES[file_id]
+    logger.info(
+        f"⚡ [TAGGER] Pre-download cache hit ({source}) for {file_id[:15]} from {matched_fid[:15] or 'hash'} -> skipped DL & VLM."
+    )
+    if not is_terminal:
+        await dispatch_post_tag_moderation(
+            file_id=file_id,
+            tags=tags_val,
+            description=desc_val or "",
+            file_type=file_type or "",
+            fname=fname,
+            resized_bytes=None,
+            db_save_ok=True,
+        )
+    return True
 
 
 async def _mark_terminal_tag_in_db(
@@ -919,7 +1055,8 @@ async def get_tasks(db, exclude_fids: set | list | None = None, limit: int | Non
                     COALESCE(json_extract(j.value, '$.thumbnail_file_id'), json_extract(j.value, '$.thumb_id')) as thumb_id,
                     COALESCE(json_extract(j.value, '$.file_name'), json_extract(j.value, '$.filename')) as fname,
                     json_extract(j.value, '$.mime_type') as fmime,
-                    COALESCE(json_extract(j.value, '$.file_size'), json_extract(j.value, '$.size')) as fsize
+                    COALESCE(json_extract(j.value, '$.file_size'), json_extract(j.value, '$.size')) as fsize,
+                    json_extract(j.value, '$.file_unique_id') as fuid
                 FROM (
                     SELECT content, post_num FROM Posts 
                     WHERE post_num > (SELECT COALESCE(MAX(post_num), 0) - 250 FROM Posts)
@@ -927,7 +1064,7 @@ async def get_tasks(db, exclude_fids: set | list | None = None, limit: int | Non
                       AND json_type(content, '$.files') IS NOT NULL
                 ) p, json_each(p.content, '$.files') j
             )
-            SELECT DISTINCT fid, ftype, thumb_id, fname, fmime, fsize
+            SELECT DISTINCT fid, ftype, thumb_id, fname, fmime, fsize, fuid
             FROM raw_files
             WHERE fid IS NOT NULL
               AND ftype IN ('image', 'photo', 'video', 'animation', 'gif', 'video_note', 'sticker', 'document')
@@ -943,7 +1080,8 @@ async def get_tasks(db, exclude_fids: set | list | None = None, limit: int | Non
                     COALESCE(json_extract(j.value, '$.thumbnail_file_id'), json_extract(j.value, '$.thumb_id')) as thumb_id,
                     COALESCE(json_extract(j.value, '$.file_name'), json_extract(j.value, '$.filename')) as fname,
                     json_extract(j.value, '$.mime_type') as fmime,
-                    COALESCE(json_extract(j.value, '$.file_size'), json_extract(j.value, '$.size')) as fsize
+                    COALESCE(json_extract(j.value, '$.file_size'), json_extract(j.value, '$.size')) as fsize,
+                    json_extract(j.value, '$.file_unique_id') as fuid
                 FROM (
                     SELECT content, post_num FROM Posts 
                     WHERE post_num > (SELECT COALESCE(MAX(post_num), 0) - 250 FROM Posts)
@@ -951,7 +1089,7 @@ async def get_tasks(db, exclude_fids: set | list | None = None, limit: int | Non
                       AND json_type(content, '$.media') IS NOT NULL
                 ) p, json_each(p.content, '$.media') j
             )
-            SELECT DISTINCT fid, ftype, thumb_id, fname, fmime, fsize
+            SELECT DISTINCT fid, ftype, thumb_id, fname, fmime, fsize, fuid
             FROM raw_media
             WHERE fid IS NOT NULL
               AND ftype IN ('image', 'photo', 'video', 'animation', 'gif', 'video_note', 'sticker', 'document')
@@ -971,14 +1109,15 @@ async def get_tasks(db, exclude_fids: set | list | None = None, limit: int | Non
                     COALESCE(json_extract(p.content, '$.thumbnail_file_id'), json_extract(p.content, '$.thumb_id')) as thumb_id,
                     COALESCE(json_extract(p.content, '$.file_name'), json_extract(p.content, '$.filename')) as fname,
                     json_extract(p.content, '$.mime_type') as fmime,
-                    COALESCE(json_extract(p.content, '$.file_size'), json_extract(p.content, '$.size')) as fsize
+                    COALESCE(json_extract(p.content, '$.file_size'), json_extract(p.content, '$.size')) as fsize,
+                    json_extract(p.content, '$.file_unique_id') as fuid
                 FROM Posts p
                 WHERE p.post_num > (SELECT COALESCE(MAX(post_num), 0) - 250 FROM Posts)
                   AND json_valid(p.content)
                   AND json_type(p.content, '$.files') IS NULL
                   AND json_type(p.content, '$.media') IS NULL
             )
-            SELECT DISTINCT fid, ftype, thumb_id, fname, fmime, fsize
+            SELECT DISTINCT fid, ftype, thumb_id, fname, fmime, fsize, fuid
             FROM raw_single
             WHERE fid IS NOT NULL
               AND ftype IN ('image', 'photo', 'video', 'animation', 'gif', 'video_note', 'sticker', 'document')
@@ -1003,6 +1142,7 @@ async def get_tasks(db, exclude_fids: set | list | None = None, limit: int | Non
                                     "fname": row[3],
                                     "fmime": row[4],
                                     "file_size": _parse_file_size(row[5]),
+                                    "file_unique_id": row[6] if len(row) > 6 else None,
                                     "bot_id": None,
                                 }
                             )
@@ -1021,6 +1161,7 @@ async def get_tasks(db, exclude_fids: set | list | None = None, limit: int | Non
                                     "fname": row[3],
                                     "fmime": row[4],
                                     "file_size": _parse_file_size(row[5]),
+                                    "file_unique_id": row[6] if len(row) > 6 else None,
                                     "bot_id": None,
                                 }
                             )
@@ -1039,6 +1180,7 @@ async def get_tasks(db, exclude_fids: set | list | None = None, limit: int | Non
                                     "fname": row[3],
                                     "fmime": row[4],
                                     "file_size": _parse_file_size(row[5]),
+                                    "file_unique_id": row[6] if len(row) > 6 else None,
                                     "bot_id": None,
                                 }
                             )
@@ -1134,6 +1276,37 @@ async def _download_via_bot(bot, file_id: str) -> tuple[bytes | None, str]:
     return (data, "ok") if data else (None, "empty")
 
 
+async def _safe_http_download_bytes(
+    client: httpx.AsyncClient,
+    url: str,
+    max_bytes: int = MAX_TAGGER_FILE_SIZE,
+) -> bytes | None:
+    """Streams an HTTP response while aborting early if Content-Length or streamed bytes exceed max_bytes."""
+    async with client.stream("GET", url) as resp:
+        if resp.status_code != 200:
+            return None
+        cl_raw = resp.headers.get("content-length")
+        if cl_raw:
+            try:
+                if int(cl_raw) > max_bytes:
+                    logger.debug("Skipping HTTP media download (>%dB Content-Length): %s", max_bytes, url[:40])
+                    return None
+            except ValueError:
+                pass
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in resp.aiter_bytes(chunk_size=65536):
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > max_bytes:
+                logger.debug("Aborting HTTP media download (>%dB streamed): %s", max_bytes, url[:40])
+                return None
+            chunks.append(chunk)
+        data = b"".join(chunks)
+        return data if data else None
+
+
 async def download_file_with_fallback(
     file_id: str,
     primary_bot=None,
@@ -1163,10 +1336,10 @@ async def download_file_with_fallback(
             logger.warning(f"🚨 [TAGGER] Blocked unsafe/SSRF URL: {str(file_id)[:40]}")
             return None, None, "failed"
         try:
-            async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
-                resp = await client.get(file_id)
-                if resp.status_code == 200 and resp.content:
-                    return resp.content, None, "ok"
+            async with httpx.AsyncClient(timeout=12.0, follow_redirects=True, trust_env=False) as client:
+                data = await _safe_http_download_bytes(client, str(file_id), max_bytes=MAX_TAGGER_FILE_SIZE)
+                if data:
+                    return data, None, "ok"
         except Exception as http_err:
             logger.debug(f"Direct HTTP DL failed for {file_id[:15]}: {http_err}")
 
@@ -1262,24 +1435,25 @@ async def download_file_with_fallback(
                     global_bot_pool.mark_bot_cooldown_by_bot(b, duration_sec=15.0)
             continue
 
-    # Если через Bot API не получилось, проверяем внешние зеркала (Catbox, Pixhost, etc.)
-    try:
-        from common.database import get_file_mirrors
-        mirrors = await get_file_mirrors(file_id)
-        if mirrors and isinstance(mirrors, dict):
-            async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as http_c:
-                for m_type in ['catbox', 'pixhost', 'huggingface', '0x0', 'imgbb']:
-                    m_url = mirrors.get(m_type)
-                    if m_url and isinstance(m_url, str) and is_safe_url(m_url):
-                        try:
-                            resp = await http_c.get(m_url)
-                            if resp.status_code == 200 and resp.content:
-                                logger.info(f"🌐 [TAGGER] Recovered media {file_id[:15]} from mirror {m_type}")
-                                return resp.content, None, "ok"
-                        except Exception:
-                            continue
-    except Exception:
-        pass
+    # Если через Bot API не получилось (и файл не >20MB), проверяем внешние зеркала (Catbox, Pixhost, etc.)
+    if not is_too_big:
+        try:
+            from common.database import get_file_mirrors
+            mirrors = await get_file_mirrors(file_id)
+            if mirrors and isinstance(mirrors, dict):
+                async with httpx.AsyncClient(timeout=8.0, follow_redirects=True, trust_env=False) as http_c:
+                    for m_type in ['catbox', 'pixhost', 'huggingface', '0x0', 'imgbb']:
+                        m_url = mirrors.get(m_type)
+                        if m_url and isinstance(m_url, str) and is_safe_url(m_url):
+                            try:
+                                data = await _safe_http_download_bytes(http_c, m_url, max_bytes=MAX_TAGGER_FILE_SIZE)
+                                if data:
+                                    logger.info(f"🌐 [TAGGER] Recovered media {file_id[:15]} from mirror {m_type}")
+                                    return data, None, "ok"
+                            except Exception:
+                                continue
+        except Exception:
+            pass
 
     if is_too_big:
         return None, None, "file_too_big"
@@ -1604,6 +1778,18 @@ async def tagging_loop():
                     await _mark_terminal_tag("download_failed", "invalid")
                     continue
 
+                # 0.55 Pre-download cache lookup (FileRegistry / MediaReposts(file_unique_id) / BannedHashes)
+                if await _try_reuse_cached_verdict_before_download(
+                    db,
+                    file_id=file_id,
+                    thumb_id=thumb_id,
+                    file_type=file_type,
+                    file_unique_id=valid_task.get("file_unique_id"),
+                    fname=fname or "",
+                ):
+                    await asyncio.sleep(0.05)
+                    continue
+
                 # 0.6 Pre-check known file_size > 20MB before multi-bot downloads
                 primary_known_size = known_file_size
                 skipped_oversized_primary = False
@@ -1925,7 +2111,7 @@ async def tagging_loop():
                         tags = "error_no_tags"  # Permanent failure
                     elif ai_response:
                         import json
-                        stripped = ai_response.strip()
+                        stripped = strip_reasoning_and_markup(ai_response).strip()
                         # Strip markdown fences if present
                         if stripped.startswith("```"):
                             lines = stripped.splitlines()
@@ -1945,7 +2131,12 @@ async def tagging_loop():
                                         tags = str(raw_t or "").strip()
                                     if tags == "parse_error":
                                         tags = "media, photo"
-                                    description = str(parsed.get("description", "")).strip()
+                                    description = strip_reasoning_and_markup(str(parsed.get("description", "")).strip())
+                                    if tags and _TAGGER_REASONING_LEAK_RE.search(tags):
+                                        logger.warning(f"⚠️ [TAGGER] Rejected reasoning-leak tags for {file_id[:15]}.")
+                                        tags = None
+                                    if description and _TAGGER_REASONING_LEAK_RE.search(description):
+                                        description = ""
                                     if tags:
                                         tags = re.sub(r"[\r\n\t]+", " ", tags)
                                         tags = re.sub(r"\s{2,}", " ", tags).strip()
@@ -1956,9 +2147,9 @@ async def tagging_loop():
                                     _GLOBAL_API_EXHAUSTED_STREAK = 0
                                     _GLOBAL_API_EXHAUSTED_UNTIL = 0.0
                             except Exception:
-                                tags = stripped
+                                tags = None if _TAGGER_REASONING_LEAK_RE.search(stripped) else stripped
                         else:
-                            tags = stripped
+                            tags = None if _TAGGER_REASONING_LEAK_RE.search(stripped) else stripped
                         if tags:
                             tags = re.sub(r"[\r\n\t]+", " ", tags)
                             tags = re.sub(r"\s{2,}", " ", tags).strip()
