@@ -775,11 +775,20 @@ def _select_next_scheduled_item(board_id: str, queue: asyncio.Queue):
     best_priority_key = None
     best_passive_idx = None
     best_passive_key = None
+    best_cooling_passive_idx = None
+    best_cooling_passive_key = None
+    now_mono = time.monotonic()
 
     for idx, candidate in enumerate(raw_deque):
         key = _delivery_sort_key(candidate, idx)
         if _is_passive_delivery_item(candidate):
-            if best_passive_key is None or key < best_passive_key:
+            retry_after = float(candidate.get("passive_retry_after") or 0.0) if isinstance(candidate, dict) else 0.0
+            if retry_after > now_mono:
+                cooling_key = (retry_after, key)
+                if best_cooling_passive_key is None or cooling_key < best_cooling_passive_key:
+                    best_cooling_passive_key = cooling_key
+                    best_cooling_passive_idx = idx
+            elif best_passive_key is None or key < best_passive_key:
                 best_passive_key = key
                 best_passive_idx = idx
         else:
@@ -801,6 +810,8 @@ def _select_next_scheduled_item(board_id: str, queue: asyncio.Queue):
         chosen_idx = best_priority_idx
     elif best_passive_idx is not None:
         chosen_idx = best_passive_idx
+    elif best_cooling_passive_idx is not None:
+        chosen_idx = best_cooling_passive_idx
     else:
         chosen_idx = 0
 
@@ -836,10 +847,24 @@ async def _get_next_scheduled_item(board_id: str, queue: asyncio.Queue):
         raw_deque = getattr(queue, "_queue", None)
         if not raw_deque:
             _record_scheduler_dispatch(board_id, first_item, had_passive_waiting=False)
-            return first_item, False
-        raw_deque.appendleft(first_item)
-        return _select_next_scheduled_item(board_id, queue)
-    return _select_next_scheduled_item(board_id, queue)
+            selected_item, anti_starvation = first_item, False
+        else:
+            raw_deque.appendleft(first_item)
+            selected_item, anti_starvation = _select_next_scheduled_item(board_id, queue)
+    else:
+        selected_item, anti_starvation = _select_next_scheduled_item(board_id, queue)
+
+    if (
+        isinstance(selected_item, dict)
+        and _is_passive_delivery_item(selected_item)
+        and not shared_state.is_shutting_down
+        and not shared_state.drain_shutdown_requested
+    ):
+        retry_after = float(selected_item.get("passive_retry_after") or 0.0)
+        wait_sec = retry_after - time.monotonic()
+        if wait_sec > 0.0:
+            await asyncio.sleep(min(wait_sec, 1.0))
+    return selected_item, anti_starvation
 
 
 def _queue_has_full_message(queue: asyncio.Queue) -> bool:
@@ -1727,6 +1752,12 @@ class MessageDeliveryTask:
 
         if passive_recipients_for_later:
             old_durable_id = self.msg_data.get("durable_delivery_id")
+            interrupted_reason_val = getattr(delivery_results, "interrupted_reason", None)
+            is_shutdown_defer = (
+                interrupted_reason_val == "shutdown_drain"
+                or shared_state.is_shutting_down
+                or shared_state.drain_shutdown_requested
+            )
             passive_item = _build_passive_queue_item(
                 PassiveQueueItemParams(
                     source_item=self.msg_data,
@@ -1739,6 +1770,34 @@ class MessageDeliveryTask:
             )
             if planned_passive_durable_id:
                 passive_item["durable_delivery_id"] = planned_passive_durable_id
+
+            zero_progress_backoff = 0.0
+            if not is_shutdown_defer and delivered_now_count == 0 and budget_deferred_count > 0:
+                zp_attempts = int(self.msg_data.get("passive_zero_progress_attempts", 0) or 0) + 1
+                zero_progress_backoff = min(120.0, 5.0 * (2 ** min(zp_attempts - 1, 5)))
+                passive_item["passive_zero_progress_attempts"] = zp_attempts
+                passive_item["passive_retry_after"] = time.monotonic() + zero_progress_backoff
+                runtime_logger.warning(
+                    "delivery_passive_zero_progress %s",
+                    json.dumps(
+                        {
+                            "ts": round(time.time(), 3),
+                            "board_id": self.board_id,
+                            "post_num": self.post_num,
+                            "phase": delivery_phase_for_send,
+                            "reason": deferred_reason,
+                            "remaining": len(passive_recipients_for_later),
+                            "attempts": zp_attempts,
+                            "backoff_sec": zero_progress_backoff,
+                        },
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ),
+                )
+            elif delivered_now_count > 0:
+                passive_item.pop("passive_zero_progress_attempts", None)
+                passive_item.pop("passive_retry_after", None)
+
             reuse_planned_durable = (
                 bool(planned_passive_durable_id)
                 and not old_durable_id
@@ -1747,10 +1806,27 @@ class MessageDeliveryTask:
                 and _durable_content_signature(self.content) == planned_content_sig
             )
             if not reuse_planned_durable:
-                new_id = await _persist_durable_delivery_item(self.board_id, passive_item, "deferred_after_send")
+                persist_reason = "shutdown_drain_deferred" if is_shutdown_defer else "deferred_after_send"
+                new_id = await _persist_durable_delivery_item(self.board_id, passive_item, persist_reason)
                 if old_durable_id and old_durable_id != new_id and old_durable_id != planned_passive_durable_id:
                     await _delete_durable_delivery_item(old_durable_id, "replaced_by_passive")
-            await self.queue.put(passive_item)
+            if is_shutdown_defer:
+                runtime_logger.info(
+                    "delivery_shutdown_defer_persisted %s",
+                    json.dumps(
+                        {
+                            "ts": round(time.time(), 3),
+                            "board_id": self.board_id,
+                            "post_num": self.post_num,
+                            "phase": delivery_phase_for_send,
+                            "remaining": len(passive_recipients_for_later),
+                        },
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ),
+                )
+            else:
+                await self.queue.put(passive_item)
             runtime_logger.debug(
                 "delivery_passive_deferred %s",
                 json.dumps(

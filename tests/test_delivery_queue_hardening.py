@@ -213,3 +213,99 @@ async def test_chunked_media_group_inherits_reply_to_post():
     # Check media chunks (first 3)
     for idx, param in enumerate(captured_params[:3]):
         assert param.reply_to_post == 77777, f"Chunk {idx} lost reply_to_post!"
+
+
+@pytest.mark.asyncio
+async def test_shutdown_drain_persists_without_requeue_spin():
+    """During shutdown_drain, MessageDeliveryTask persists remaining recipients once and does NOT re-put into queue."""
+    import delivery_manager as dm
+    from broadcaster import DeliveryResults
+
+    board_id = "test_drain_nospin"
+    q = asyncio.Queue()
+    msg_data = {
+        "post_num": 9001,
+        "content": {"type": "text", "text": "Drain item"},
+        "recipients": {101, 102},
+        "delivery_phase": "passive",
+        "board_id": board_id,
+        "durable_delivery_id": 55,
+    }
+    task = MessageDeliveryTask("Worker-test", board_id, MagicMock(), q, msg_data)
+    fake_res = DeliveryResults([], remaining_recipients={101, 102}, interrupted_reason="shutdown_drain", stats={})
+    mock_persist = AsyncMock(return_value=55)
+
+    with patch.object(dm, "_remove_already_delivered_recipients", AsyncMock(return_value={101, 102})), \
+         patch.object(dm, "send_message_to_users", AsyncMock(return_value=fake_res)), \
+         patch.object(dm, "_persist_durable_delivery_item", mock_persist), \
+         patch.object(dm, "board_data", {board_id: {"users": {"banned": set()}, "user_state": {}, "user_settings": {}}}), \
+         patch.object(shared_state, "drain_shutdown_requested", True):
+        await task.process()
+
+    mock_persist.assert_awaited_once()
+    assert mock_persist.call_args.args[2] == "shutdown_drain_deferred"
+    assert q.empty()
+
+
+@pytest.mark.asyncio
+async def test_zero_progress_passive_backs_off_and_yields_to_newer_passive():
+    """A passive item making zero progress gets exponential backoff and yields to ready newer passive items."""
+    import time as _time
+    import delivery_manager as dm
+    from broadcaster import DeliveryResults
+
+    board_id = "test_zp_backoff"
+    q = asyncio.Queue()
+    old_item = {
+        "post_num": 643638,
+        "content": {"type": "text", "text": "Old stuck"},
+        "recipients": {1, 2},
+        "delivery_phase": "passive",
+        "board_id": board_id,
+        "durable_delivery_id": 70,
+    }
+    task = MessageDeliveryTask("Worker-test", board_id, MagicMock(), q, old_item)
+    fake_res = DeliveryResults([], remaining_recipients={1, 2}, interrupted_reason="phase_budget_guard", stats={})
+
+    with patch.object(dm, "_remove_already_delivered_recipients", AsyncMock(return_value={1, 2})), \
+         patch.object(dm, "send_message_to_users", AsyncMock(return_value=fake_res)), \
+         patch.object(dm, "_persist_durable_delivery_item", AsyncMock(return_value=70)), \
+         patch.object(dm, "board_data", {board_id: {"users": {"banned": set()}, "user_state": {}, "user_settings": {}}}), \
+         patch.object(shared_state, "drain_shutdown_requested", False), \
+         patch.object(shared_state, "is_shutting_down", False):
+        await task.process()
+
+    assert q.qsize() == 1
+    requeued = q.get_nowait()
+    assert requeued["passive_zero_progress_attempts"] == 1
+    assert requeued["passive_retry_after"] > _time.monotonic() + 3.0
+
+    # Scheduler must prefer ready newer passive item (#643639) over cooling old item (#643638)
+    newer_item = {
+        "post_num": 643639,
+        "content": {"type": "text", "text": "Newer ready"},
+        "recipients": {3, 4},
+        "delivery_phase": "passive",
+        "board_id": board_id,
+    }
+    q.put_nowait(requeued)
+    q.put_nowait(newer_item)
+    picked, _ = dm._select_next_scheduled_item(board_id, q)
+    assert picked["post_num"] == 643639
+
+    # When progress IS made, backoff metadata is cleared
+    prog_res = DeliveryResults([(3, [10])], remaining_recipients={4}, interrupted_reason="phase_budget_guard", stats={"success": 1})
+    requeued["recipients"] = {3, 4}
+    q_prog = asyncio.Queue()
+    task2 = MessageDeliveryTask("Worker-test", board_id, MagicMock(), q_prog, requeued)
+    with patch.object(dm, "_remove_already_delivered_recipients", AsyncMock(return_value={3, 4})), \
+         patch.object(dm, "send_message_to_users", AsyncMock(return_value=prog_res)), \
+         patch.object(dm, "_persist_durable_delivery_item", AsyncMock(return_value=70)), \
+         patch.object(dm, "board_data", {board_id: {"users": {"banned": set()}, "user_state": {}, "user_settings": {}}}), \
+         patch.object(shared_state, "drain_shutdown_requested", False), \
+         patch.object(shared_state, "is_shutting_down", False):
+        await task2.process()
+
+    next_item = q_prog.get_nowait()
+    assert "passive_zero_progress_attempts" not in next_item
+    assert "passive_retry_after" not in next_item
