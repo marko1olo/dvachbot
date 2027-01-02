@@ -143,7 +143,22 @@ def fetch_user_wrapped_data(user_id: int) -> Dict[str, Any]:
             GROUP BY partner ORDER BY cnt DESC LIMIT 1
         """, (user_id, user_id))
         part_row = c.fetchone()
-        top_partner = generate_anon_name(part_row['partner']).split('(')[0] if part_row and part_row['partner'] is not None else "Никто (Одинокий Волк)"
+        if part_row and part_row['partner'] is not None:
+            partner_id = part_row['partner']
+            partner_isolated = False
+            try:
+                c.execute("PRAGMA table_info(Users)")
+                if any(r[1] == "is_isolated" for r in c.fetchall()):
+                    c.execute(
+                        "SELECT 1 FROM Users WHERE user_id = ? AND COALESCE(is_isolated, 0) = 1 LIMIT 1",
+                        (partner_id,),
+                    )
+                    partner_isolated = c.fetchone() is not None
+            except sqlite3.Error:
+                partner_isolated = False
+            top_partner = "Анон" if partner_isolated else generate_anon_name(partner_id).split('(')[0]
+        else:
+            top_partner = "Никто (Одинокий Волк)"
         top_partner_cnt = (part_row['cnt'] or 0) if part_row else 0
 
         # 5. Degradation & Toxicity Score (excluding shadow posts)

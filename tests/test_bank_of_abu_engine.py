@@ -760,19 +760,20 @@ async def test_abu_bank_haircut_accrued_interest_capitalization(bank_db):
     )
 
     # Execute haircut of 40% on threshold 500,000
+    # Total value = 600,000 principal + ~6,000 accrued = ~606,000 -> shave ~242,400 from principal first
     res = await be.execute_abu_bank_haircut(bank_db, haircut_pct=0.40, threshold=500_000.0, dry_run=False)
     assert res["status"] == "success"
     assert res["affected_deposits_count"] == 1
-    assert res["total_confiscated"] == 240_000.0  # 40% of 600,000
+    assert 242_390.0 <= res["total_confiscated"] <= 242_420.0
 
-    # Verify DB state: principal = 360,000, accrued_interest materialized (~6,000), last_accrual_at updated
+    # Verify DB state: principal shaved by 40% of total_value, accrued_interest materialized (~6,000), last_accrual_at updated
     async with bank_db.execute(
         "SELECT principal, accrued_interest, last_accrual_at FROM BankDeposits WHERE id = ?",
         (dep["id"],)
     ) as c:
         row = await c.fetchone()
         p, acc, last_acc = row
-        assert p == 360_000.0
+        assert 357_580.0 <= p <= 357_610.0
         assert acc >= 5990.0  # ~6,000 accrued
         assert last_acc >= now - 5  # timestamp advanced to haircut time
 
@@ -781,9 +782,9 @@ async def test_abu_bank_haircut_accrued_interest_capitalization(bank_db):
         bank_db, dep["id"], user_id, "b"
     )
     assert ok_w is True
-    assert principal == 360_000.0
+    assert 357_580.0 <= principal <= 357_610.0
     assert interest_paid >= 5990.0  # Prior accrued interest was NOT lost!
-    expected_gross = 360_000.0 + interest_paid
+    expected_gross = principal + interest_paid
     expected_fee = round(expected_gross * 0.01, 2)
     assert payout == round(expected_gross - expected_fee, 2)
 

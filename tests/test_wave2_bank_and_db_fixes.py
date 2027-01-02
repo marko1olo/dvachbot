@@ -116,7 +116,7 @@ async def test_execute_abu_bank_haircut_uses_deposit_state_and_skips_zero_princi
     for uid in (u_shell, u_mmm, u_nolock):
         await db.execute("INSERT INTO Users (user_id, board_id, balance, active_items) VALUES (?, 'b', 0.0, '{}')", (uid,))
 
-    # Shell with principal=0.0 and accrued_interest=600,000 -> must be skipped completely
+    # 1. Shell with principal=0.0 and accrued_interest=600,000 -> shaved by total_value (600,000 * 0.40 = 240,000)
     await db.execute(
         """
         INSERT INTO BankDeposits (id, user_id, board_id, tier_id, principal, daily_rate, created_at, locked_until, last_accrual_at, accrued_interest, status)
@@ -125,14 +125,17 @@ async def test_execute_abu_bank_haircut_uses_deposit_state_and_skips_zero_princi
         (u_shell, now - 10 * day, now - 9 * day, now - 2 * day),
     )
 
-    # First run with ONLY shell -> noop, no tx, no achievement
-    noop_res = await bank_engine.execute_abu_bank_haircut(db, haircut_pct=0.40, threshold=500_000.0, dry_run=False)
-    assert noop_res["status"] == "noop"
-    assert noop_res["affected_deposits_count"] == 0
+    shell_res = await bank_engine.execute_abu_bank_haircut(db, haircut_pct=0.40, threshold=500_000.0, dry_run=False)
+    assert shell_res["status"] == "success"
+    assert shell_res["affected_deposits_count"] == 1
+    assert shell_res["total_confiscated"] == pytest.approx(240_000.0, abs=0.01)
+    async with db.execute("SELECT principal, accrued_interest, daily_rate FROM BankDeposits WHERE id = 5001") as cur:
+        s_p, s_a, s_r = await cur.fetchone()
+    assert s_p == pytest.approx(0.0, abs=0.01)
+    assert s_a == pytest.approx(360_000.0, abs=0.01)
+    assert s_r == pytest.approx(0.0, abs=1e-6)  # principal=0 -> accrual rate halted at 0.0
     async with db.execute("SELECT COUNT(*) FROM UserTransactions WHERE user_id = ? AND category = 'bank_haircut'", (u_shell,)) as cur:
-        assert (await cur.fetchone())[0] == 0
-    async with db.execute("SELECT active_items FROM Users WHERE user_id = ?", (u_shell,)) as cur:
-        assert "ach_mmm_investor" not in json.loads((await cur.fetchone())[0] or "{}").get("unlocked_achievements", [])
+        assert (await cur.fetchone())[0] == 1
 
     # Expired mmm_abu (locked 10d..9d ago, last accrual 2d ago -> 2d @ 0.5% = 10,000, NOT 120,000)
     await db.execute(
@@ -154,16 +157,18 @@ async def test_execute_abu_bank_haircut_uses_deposit_state_and_skips_zero_princi
     res = await bank_engine.execute_abu_bank_haircut(db, haircut_pct=0.40, threshold=500_000.0, dry_run=False)
     assert res["status"] == "success"
     assert res["affected_deposits_count"] == 2
-    assert res["total_confiscated"] == pytest.approx(640_000.0, abs=0.01)
+    # 5002: (1,000,000 + 10,000) * 0.40 = 404,000 (from principal -> 596,000, accrued stays 10,000)
+    # 5003: (600,000 + 3,000) * 0.40 = 241,200 (from principal -> 358,800, accrued stays 3,000)
+    assert res["total_confiscated"] == pytest.approx(645_200.0, abs=10.0)
 
     async with db.execute("SELECT id, principal, accrued_interest, daily_rate FROM BankDeposits WHERE id IN (5002, 5003) ORDER BY id") as cur:
         rows = {r[0]: r[1:] for r in await cur.fetchall()}
 
-    assert rows[5002][0] == pytest.approx(600_000.0, abs=0.01)
+    assert rows[5002][0] == pytest.approx(596_000.0, abs=5.0)
     assert rows[5002][1] == pytest.approx(10_000.0, abs=5.0)
     assert rows[5002][2] == pytest.approx(0.005, abs=1e-6)
 
-    assert rows[5003][0] == pytest.approx(360_000.0, abs=0.01)
+    assert rows[5003][0] == pytest.approx(358_800.0, abs=5.0)
     assert rows[5003][1] == pytest.approx(3_000.0, abs=5.0)
     assert rows[5003][2] == pytest.approx(0.005, abs=1e-6)
 

@@ -307,6 +307,37 @@ def _build_challenge_keyboard(battle: BattleDuel) -> InlineKeyboardMarkup:
     ])
 
 
+def _is_non_private_chat(message: Any) -> bool:
+    chat = getattr(message, "chat", None)
+    if not chat:
+        return False
+    ctype = str(getattr(chat, "type", "") or "").lower()
+    if ctype in ("channel", "group", "supergroup"):
+        return True
+    cid = getattr(chat, "id", 0)
+    return isinstance(cid, (int, float)) and not isinstance(cid, bool) and cid < 0
+
+
+async def _send_dm_panel(
+    callback: types.CallbackQuery,
+    text: str,
+    kb: Optional[InlineKeyboardMarkup],
+    cmd_hint: str = "/battle",
+) -> Optional[Any]:
+    bot = callback.bot
+    uid = callback.from_user.id if callback.from_user else 0
+    if not bot or not uid:
+        await safe_callback_answer(callback, f"Напиши {cmd_hint} в личку боту!", show_alert=True)
+        return None
+    try:
+        sent = await bot.send_message(chat_id=uid, text=text, reply_markup=kb, parse_mode="HTML")
+        await safe_callback_answer(callback, "📩 Открыл в личке с ботом!")
+        return sent
+    except (TelegramForbiddenError, TelegramBadRequest):
+        await safe_callback_answer(callback, f"Напиши {cmd_hint} в личку боту!", show_alert=True)
+        return None
+
+
 def _format_hub_text(board_id: str) -> str:
     now = time.time()
     bid = _board_active_battle.get(board_id)
@@ -316,15 +347,14 @@ def _format_hub_text(board_id: str) -> str:
         deadline = active.accept_expires_at if active.status == "pending" else active.submit_expires_at
         rem_sec = max(0, int(deadline - now))
         status_line = (
-            f"🔴 <b>Сейчас идёт дуэль:</b> пост <code>#{active.post_num}</code> · "
+            f"Сейчас идёт дуэль: пост <code>#{active.post_num}</code> · "
             f"ставка <b>{_fmt_shekels(active.stake)}</b> · {phase} ({rem_sec} сек.)"
         )
     else:
-        status_line = "🟢 <b>Арена свободна:</b> на доске нет активных баттлов."
+        status_line = "Арена свободна: на доске нет активных баттлов."
 
     return (
-        f"🎤 <b>ГОЛОСОВОЙ БАТТЛ /{html.escape(board_id)}/</b>\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
+        f"<b>ГОЛОСОВОЙ БАТТЛ /{html.escape(board_id)}/</b>\n"
         f"{status_line}\n\n"
         f"Ответь реплаем на пост другого анона и отправь:\n"
         f"<code>/battle [ставка]</code> (или <code>/баттл</code>, <code>/версус</code>, <code>/дуэль_гс</code>)\n\n"
@@ -347,12 +377,11 @@ def _format_challenge_card(battle: BattleDuel) -> str:
         else "🤝 <b>Формат:</b> товарищеский баттл (0 ₪)"
     )
     return (
-        f"🎤 <b>ВЫЗОВ НА БАТТЛ /{html.escape(battle.board_id)}/</b>\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"⚔️ <b>Дуэлянты:</b> Анон №1 vs Анон №2 (пост <code>#{battle.post_num}</code>)\n"
-        f"📝 <b>Повод:</b> «{html.escape(battle.excerpt)}»\n"
+        f"<b>ВЫЗОВ НА БАТТЛ /{html.escape(battle.board_id)}/</b>\n"
+        f"Дуэлянты: Анон №1 vs Анон №2 (пост <code>#{battle.post_num}</code>)\n"
+        f"Повод: «{html.escape(battle.excerpt)}»\n"
         f"{stake_line}\n"
-        f"⏳ <b>На принятие:</b> {rem_sec // 60:02d}:{rem_sec % 60:02d}\n"
+        f"На принятие: <b>{rem_sec // 60:02d}:{rem_sec % 60:02d}</b>\n"
         f"<i>Принять может только вызванный анон. При отмене или таймауте — возврат 100%.</i>"
     )
 
@@ -418,10 +447,9 @@ def _format_result_card(battle: BattleDuel, summary: Dict[str, Any]) -> str:
 
     return (
         f"{header}\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"👤 <b>Пост-повод:</b> <code>#{battle.post_num}</code>\n"
-        f"🅰️ <b>{c_lbl}:</b> «{c_line}»\n"
-        f"🅱️ <b>{o_lbl}:</b> «{o_line}»\n"
+        f"Пост-повод: <code>#{battle.post_num}</code>\n"
+        f"<b>{c_lbl}:</b> «{c_line}»\n"
+        f"<b>{o_lbl}:</b> «{o_line}»\n"
         f"{money_line}{verdict_block}{amulet_note}"
     )
 
@@ -495,6 +523,20 @@ async def _resolve_post_by_num(post_num: int, board_id: Optional[str] = None) ->
 
     if post_data is None or author_id is None:
         return None, None, None
+    if int(post_data.get("is_shadow") or 0) == 1:
+        return None, None, None
+    if "is_shadow" not in post_data:
+        try:
+            db = await get_pool()
+            async with db.execute(
+                "SELECT IFNULL(is_shadow, 0) FROM Posts WHERE post_num = ?",
+                (int(post_num),),
+            ) as cur:
+                sh_row = await cur.fetchone()
+                if sh_row and int(sh_row[0] or 0) == 1:
+                    return None, None, None
+        except Exception as exc:
+            logger.debug("battle: shadow post check skipped for #%s: %s", post_num, exc)
     return int(post_num), author_id, post_data
 
 
@@ -690,9 +732,20 @@ def _heuristic_pick_winner(battle: BattleDuel) -> str:
     return "challenger" if (digest[0] % 2 == 0) else "opponent"
 
 
+def _swap_anon_numbers_in_verdict(verdict: str) -> str:
+    return re.sub(
+        r"(?i)(анон[ауе]?)\s*№\s*([12])",
+        lambda m: f"{m.group(1)} №{'2' if m.group(2) == '1' else '1'}",
+        verdict,
+    )
+
+
 async def _judge_duel_with_llm(battle: BattleDuel, judge_id: str) -> Tuple[str, str]:
-    """Asks judge persona for strict JSON verdict; falls back deterministically."""
+    """Asks judge persona for strict JSON verdict with randomized blind order; falls back deterministically."""
     judge_label = JUDGE_LABELS.get(judge_id, "Киберчед")
+    swapped = bool(secrets.randbelow(2))
+    first_line = battle.opponent_line if swapped else battle.challenger_line
+    second_line = battle.challenger_line if swapped else battle.opponent_line
     prompt = (
         f"Ты — судья голосового баттла /b/ ({judge_label}). Оцени два анонимных панча по жёсткости, "
         f"оригинальности и чёрному юмору. Ответь СТРОГО валидным JSON без markdown-обёрток: "
@@ -701,8 +754,8 @@ async def _judge_duel_with_llm(battle: BattleDuel, judge_id: str) -> Tuple[str, 
     )
     payload = (
         f"Повод (пост #{battle.post_num}): {battle.excerpt}\n"
-        f"Анон №1 (challenger): {battle.challenger_line}\n"
-        f"Анон №2 (opponent): {battle.opponent_line}"
+        f"Анон №1 (challenger): {first_line}\n"
+        f"Анон №2 (opponent): {second_line}"
     )
     try:
         from summarize import summarize_text_with_hf
@@ -715,6 +768,9 @@ async def _judge_duel_with_llm(battle: BattleDuel, judge_id: str) -> Tuple[str, 
                 winner = str(parsed.get("winner") or "").strip().lower()
                 verdict = _clean_text(parsed.get("verdict") or "", max_chars=420)
                 if winner in ("challenger", "opponent") and len(verdict) >= 12:
+                    if swapped:
+                        winner = "opponent" if winner == "challenger" else "challenger"
+                        verdict = _swap_anon_numbers_in_verdict(verdict)
                     return winner, verdict
     except Exception as exc:
         logger.warning("battle: LLM judge failed for %s: %s", battle.battle_id, exc)
@@ -931,6 +987,16 @@ async def resolve_battle(battle_id: str, bots: Any = None) -> Optional[Dict[str,
             if o_paid > 0:
                 refunds[battle.opponent_id] = o_paid
             summary["refunds"] = refunds
+        elif c_line == BATTLE_VOICE_FALLBACK_MARKER and o_line == BATTLE_VOICE_FALLBACK_MARKER:
+            summary["outcome"] = "no_submissions"
+            summary["judge_id"] = random.choice(BATTLE_JUDGES)
+            summary["verdict"] = "Оба голосовых не расшифровались — расходимся, ставки вернули полностью."
+            refunds = {}
+            if c_paid > 0:
+                refunds[battle.challenger_id] = c_paid
+            if o_paid > 0:
+                refunds[battle.opponent_id] = o_paid
+            summary["refunds"] = refunds
         elif c_line is not None and o_line is None:
             summary["outcome"] = "challenger"
             summary["winner_id"] = battle.challenger_id
@@ -996,6 +1062,10 @@ async def resolve_battle(battle_id: str, bots: Any = None) -> Optional[Dict[str,
         battle.resolved = True
         battle.status = "resolved"
         battle.timer_task = None
+        c_iso = await _is_user_isolated_db(db, battle.challenger_id)
+        o_iso = await _is_user_isolated_db(db, battle.opponent_id)
+        battle.challenger_label = _format_public_label(battle.challenger_id, is_isolated=c_iso)
+        battle.opponent_label = _format_public_label(battle.opponent_id, is_isolated=o_iso)
 
     await _pop_battle_registries(battle)
     if timer_to_cancel is not None and timer_to_cancel is not asyncio.current_task() and not timer_to_cancel.done():
@@ -1070,6 +1140,16 @@ async def refund_all_active_battles() -> int:
     return refunded_count
 
 
+def _has_real_photo(message: Any) -> bool:
+    raw_photo = getattr(message, "photo", None)
+    return isinstance(raw_photo, (list, tuple)) and len(raw_photo) > 0
+
+
+def _has_real_sticker(message: Any) -> bool:
+    sticker = getattr(message, "sticker", None)
+    return sticker is not None and isinstance(getattr(sticker, "file_id", None), str)
+
+
 class IsActiveBattleReplyFilter(BaseFilter):
     """Matches ONLY non-command replies by an active battler to a stored battle prompt message."""
 
@@ -1087,9 +1167,11 @@ class IsActiveBattleReplyFilter(BaseFilter):
         has_voice = getattr(message, "voice", None) is not None
         has_video_note = getattr(message, "video_note", None) is not None
         has_audio = getattr(message, "audio", None) is not None
+        has_photo = _has_real_photo(message)
+        has_sticker = _has_real_sticker(message)
         has_text = isinstance(raw_text, str) and bool(raw_text.strip())
         has_caption = isinstance(raw_caption, str) and bool(raw_caption.strip())
-        if not (has_voice or has_video_note or has_audio or has_text or has_caption):
+        if not (has_voice or has_video_note or has_audio or has_photo or has_sticker or has_text or has_caption):
             return False
         uid = user.id
         reply_chat = getattr(reply, "chat", None)
@@ -1190,9 +1272,11 @@ async def _create_battle_challenge(
     if await _is_user_isolated_db(db, opponent_id):
         return None, "❌ Этот анон сейчас недоступен для вызова на баттл."
 
-    opp_pub_muted, _ = await _check_mute_state(db, opponent_id, b_id)
+    opp_pub_muted, opp_shadow_muted = await _check_mute_state(db, opponent_id, b_id)
     if opp_pub_muted:
         return None, "🔇 Этот анон сейчас в муте и не может принять вызов на баттл."
+    if opp_shadow_muted:
+        return None, "❌ Этот анон сейчас недоступен для вызова на баттл."
 
     challenger_label = _format_public_label(caller_id, is_isolated=False)
     opponent_label = _format_public_label(opponent_id, is_isolated=False)
@@ -1430,18 +1514,29 @@ async def cb_battle_quick(callback: types.CallbackQuery, board_id: Optional[str]
         await safe_callback_answer(callback, _TAG_RE.sub("", err or "Не удалось создать баттл."), show_alert=True)
         return
 
-    await safe_callback_answer(callback, f"🎤 Вызов #{battle.post_num} отправлен!")
     card_text = _format_challenge_card(battle)
     kb = _build_challenge_keyboard(battle)
-    if callback.message:
-        try:
-            sent = await callback.message.answer(card_text, reply_markup=kb, parse_mode="HTML")
-            if sent and getattr(sent, "chat", None) and getattr(sent, "message_id", None):
+    challenger_dm_ok = False
+    if _is_non_private_chat(callback.message):
+        dm_card = await _send_dm_panel(callback, card_text, kb, cmd_hint="/battle")
+        if dm_card is not None:
+            challenger_dm_ok = True
+            if getattr(dm_card, "chat", None) and getattr(dm_card, "message_id", None):
                 async with battle.lock:
-                    battle.cards.append((sent.chat.id, sent.message_id))
-        except (TelegramBadRequest, TelegramForbiddenError):
-            pass
+                    battle.cards.append((dm_card.chat.id, dm_card.message_id))
+    else:
+        await safe_callback_answer(callback, f"🎤 Вызов #{battle.post_num} отправлен!")
+        challenger_dm_ok = True
+        if callback.message:
+            try:
+                sent = await callback.message.answer(card_text, reply_markup=kb, parse_mode="HTML")
+                if sent and getattr(sent, "chat", None) and getattr(sent, "message_id", None):
+                    async with battle.lock:
+                        battle.cards.append((sent.chat.id, sent.message_id))
+            except (TelegramBadRequest, TelegramForbiddenError):
+                pass
 
+    opp_dm_ok = False
     if callback.bot is not None:
         try:
             dm_sent = await callback.bot.send_message(
@@ -1455,6 +1550,7 @@ async def cb_battle_quick(callback: types.CallbackQuery, board_id: Optional[str]
                 reply_markup=kb,
                 parse_mode="HTML",
             )
+            opp_dm_ok = True
             if dm_sent and getattr(dm_sent, "chat", None) and getattr(dm_sent, "message_id", None):
                 async with battle.lock:
                     battle.cards.append((dm_sent.chat.id, dm_sent.message_id))
@@ -1462,6 +1558,22 @@ async def cb_battle_quick(callback: types.CallbackQuery, board_id: Optional[str]
             pass
         except Exception as exc:
             logger.debug("battle: quick DM challenge failed for %s: %s", opponent_id, exc)
+
+    if not challenger_dm_ok and not opp_dm_ok:
+        if battle.challenger_paid > 0:
+            async with db_transaction(db):
+                await add_user_global_balance(db, caller_id, b_id, battle.challenger_paid)
+                await record_user_transaction(
+                    db, caller_id, battle.challenger_paid, "battle_refund",
+                    f"Отмена баттла #{battle.battle_id}: ЛС недоступны",
+                )
+                await _delete_battle_escrow(db, battle.battle_id)
+        battle.resolved = True
+        battle.status = "resolved"
+        await _pop_battle_registries(battle)
+        async with _state_lock:
+            _user_battle_cooldowns.pop(caller_id, None)
+        return
 
     async with battle.lock:
         if not battle.resolved and battle.status == "pending":
@@ -1477,6 +1589,9 @@ async def cb_battle_hub(callback: types.CallbackQuery, board_id: Optional[str] =
     b_id = board_id or "b"
     text = _format_hub_text(b_id)
     kb = _build_hub_keyboard()
+    if _is_non_private_chat(callback.message):
+        await _send_dm_panel(callback, text, kb, cmd_hint="/battle")
+        return
     await safe_callback_answer(callback)
     if callback.message and hasattr(callback.message, "edit_text"):
         try:
@@ -1566,9 +1681,12 @@ async def cb_battle_action(callback: types.CallbackQuery, board_id: Optional[str
     if await _is_user_isolated_db(db, uid):
         await safe_callback_answer(callback, "🧘 В режиме самоизоляции баттл недоступен.", show_alert=True)
         return
-    is_public_muted, _ = await _check_mute_state(db, uid, b_id)
+    is_public_muted, is_shadow_muted = await _check_mute_state(db, uid, b_id)
     if is_public_muted:
         await safe_callback_answer(callback, "🔇 Замученным нельзя участвовать в баттле.", show_alert=True)
+        return
+    if is_shadow_muted:
+        await safe_callback_answer(callback, "⏳ Вызов временно недоступен.", show_alert=True)
         return
 
     old_timer: Optional[asyncio.Task[Any]] = None
@@ -1691,6 +1809,15 @@ async def cmd_battle_say(message: types.Message) -> None:
         await message.reply("ℹ️ Сейчас у тебя нет активного баттла в фазе подачи панчей.")
         return
 
+    db = await get_pool()
+    is_public_muted, is_shadow_muted = await _check_mute_state(db, uid, battle.board_id)
+    if is_public_muted:
+        await message.reply("🔇 Замученным нельзя участвовать в баттле.")
+        return
+    if is_shadow_muted:
+        await message.reply("✅ Панч принят! Ждём ответ оппонента…")
+        return
+
     raw_text = message.text if isinstance(message.text, str) else ""
     parts = raw_text.split(maxsplit=1)
     punch = parts[1].strip() if len(parts) > 1 else ""
@@ -1723,10 +1850,15 @@ async def handle_active_battle_reply(message: types.Message) -> None:
         await _record_battle_submission(message, battle, uid, raw_caption, input_type="caption")
         return
 
-    if getattr(message, "video_note", None) is not None or getattr(message, "audio", None) is not None:
+    if (
+        getattr(message, "video_note", None) is not None
+        or getattr(message, "audio", None) is not None
+        or _has_real_photo(message)
+        or _has_real_sticker(message)
+    ):
         await message.reply(
             "⚠️ Для баттла отправь <b>голосовое сообщение</b> (ГС) или текст "
-            "(либо <code>/battle_say &lt;панч&gt;</code>). Кружки и аудиофайлы не улетели в общую ленту.",
+            "(либо <code>/battle_say &lt;панч&gt;</code>). Фото, стикеры, кружки и аудиофайлы не улетели в общую ленту.",
             parse_mode="HTML",
         )
         return

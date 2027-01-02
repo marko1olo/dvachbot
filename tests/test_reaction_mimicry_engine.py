@@ -76,44 +76,46 @@ def test_all_five_personas_exist_with_valid_palettes():
 
 
 def test_horny_weeb_reaction_emojis():
-    """Verifies horny_weeb uses hearts, fires, and affectionate emojis."""
+    """Verifies horny_weeb uses normalized heart and fire emojis."""
     options = PERSONAS["horny_weeb"]["reaction_options"]
     all_emojis = [e for opt in options for e in opt]
-    assert "❤️" in all_emojis or "😍" in all_emojis
-    assert "🔥" in all_emojis or "❤‍🔥" in all_emojis
+    assert "❤" in all_emojis
+    assert "🔥" in all_emojis
 
 
 def test_toxic_oldfag_reaction_emojis():
-    """Verifies toxic_oldfag uses poop, vomit, middle finger, and disgust emojis."""
+    """Verifies toxic_oldfag uses poop, vomit, and thumbs-down emojis."""
     options = PERSONAS["toxic_oldfag"]["reaction_options"]
     all_emojis = [e for opt in options for e in opt]
     assert "💩" in all_emojis
-    assert "🤮" in all_emojis or "🤢" in all_emojis
-    assert "🖕" in all_emojis
+    assert "🤮" in all_emojis
+    assert "👎" in all_emojis
 
 
 def test_clown_troll_reaction_emojis():
-    """Verifies clown_troll uses clown and laughing emojis."""
+    """Verifies clown_troll uses clown and live /b/ laughing emojis."""
     options = PERSONAS["clown_troll"]["reaction_options"]
     all_emojis = [e for opt in options for e in opt]
     assert "🤡" in all_emojis
-    assert "😂" in all_emojis or "🤣" in all_emojis
+    assert "🤣" in all_emojis
+    assert "😁" in all_emojis
 
 
 def test_based_chad_reaction_emojis():
-    """Verifies based_chad uses thumbs up, ok, and 100 emojis."""
+    """Verifies based_chad uses thumbs up, fire, and grin emojis."""
     options = PERSONAS["based_chad"]["reaction_options"]
     all_emojis = [e for opt in options for e in opt]
     assert "👍" in all_emojis
-    assert "👌" in all_emojis or "💯" in all_emojis
+    assert "🔥" in all_emojis or "😁" in all_emojis
 
 
 def test_deep_sych_reaction_emojis():
-    """Verifies deep_sych uses thinking, mindblown, and sad emojis."""
+    """Verifies deep_sych uses authentic sad/empathetic emojis without AI giveaways."""
     options = PERSONAS["deep_sych"]["reaction_options"]
     all_emojis = [e for opt in options for e in opt]
-    assert "🤔" in all_emojis or "🧐" in all_emojis
-    assert "😢" in all_emojis or "🤯" in all_emojis
+    assert "😢" in all_emojis
+    assert "❤" in all_emojis
+    assert all(e not in all_emojis for e in ("🤔", "🧐", "🤯"))
 
 
 # =============================================================================
@@ -130,7 +132,7 @@ def test_heuristic_triggers_horny_weeb_by_tags():
     }
     persona, reactions = evaluate_post_heuristics(post)
     assert persona == "horny_weeb"
-    assert any(e in ["❤️", "🔥", "😍", "❤‍🔥", "🥰"] for e in reactions)
+    assert any(e in ["❤", "🔥"] for e in reactions)
 
 
 def test_heuristic_triggers_horny_weeb_by_sex_board():
@@ -153,7 +155,7 @@ def test_heuristic_triggers_toxic_oldfag_by_cringe_keywords():
     }
     persona, reactions = evaluate_post_heuristics(post)
     assert persona == "toxic_oldfag"
-    assert any(e in ["💩", "🤮", "🖕", "🤢"] for e in reactions)
+    assert any(e in ["💩", "🤮", "👎"] for e in reactions)
 
 
 def test_heuristic_triggers_toxic_oldfag_by_gay_cringe():
@@ -165,7 +167,7 @@ def test_heuristic_triggers_toxic_oldfag_by_gay_cringe():
     }
     persona, reactions = evaluate_post_heuristics(post)
     assert persona == "toxic_oldfag"
-    assert any(e in ["💩", "🤮", "🖕", "🤢"] for e in reactions)
+    assert any(e in ["💩", "🤮", "👎"] for e in reactions)
 
 
 def test_heuristic_triggers_clown_troll():
@@ -177,7 +179,7 @@ def test_heuristic_triggers_clown_troll():
     }
     persona, reactions = evaluate_post_heuristics(post)
     assert persona == "clown_troll"
-    assert any(e in ["🤡", "😂", "🤣"] for e in reactions)
+    assert any(e in ["🤡", "🤣", "😁"] for e in reactions)
 
 
 def test_heuristic_triggers_based_chad_by_greentext():
@@ -189,7 +191,7 @@ def test_heuristic_triggers_based_chad_by_greentext():
     }
     persona, reactions = evaluate_post_heuristics(post)
     assert persona == "based_chad"
-    assert any(e in ["👍", "👌", "💯"] for e in reactions)
+    assert any(e in ["👍", "🔥", "😁"] for e in reactions)
 
 
 def test_heuristic_triggers_deep_sych_by_doomer_loneliness():
@@ -201,7 +203,7 @@ def test_heuristic_triggers_deep_sych_by_doomer_loneliness():
     }
     persona, reactions = evaluate_post_heuristics(post)
     assert persona == "deep_sych"
-    assert any(e in ["🤔", "🧐", "🤯", "😢"] for e in reactions)
+    assert any(e in ["😢", "❤"] for e in reactions)
 
 
 def test_feature_extraction_nested_content():
@@ -227,13 +229,13 @@ def test_feature_extraction_nested_content():
 # =============================================================================
 
 def test_parse_llm_json_response_valid():
-    """_parse_llm_json_response correctly parses valid markdown JSON (capped at 1 emoji)."""
+    """_parse_llm_json_response normalizes hearts and caps at 1 emoji."""
     raw = '```json\n{"persona": "horny_weeb", "reactions": ["❤️", "🔥"]}\n```'
     parsed = _parse_llm_json_response(raw)
     assert parsed is not None
     persona, reactions = parsed
     assert persona == "horny_weeb"
-    assert reactions == ["❤️"]
+    assert reactions == ["❤"]
 
 
 def test_parse_llm_json_response_malformed():
@@ -251,13 +253,13 @@ def test_parse_llm_json_response_malformed():
 async def test_evaluate_post_llm_success():
     """evaluate_post_llm returns LLM parsed result when LLM succeeds."""
     post = {"text": "Тестовый пост", "board_id": "b"}
-    fake_json = '{"persona": "based_chad", "reactions": ["💯"]}'
+    fake_json = '{"persona": "based_chad", "reactions": ["👍"]}'
 
     with patch("reaction_mimicry_engine._invoke_llm_completion_safe", AsyncMock(return_value=fake_json)):
         persona, reactions = await evaluate_post_llm(post, timeout_sec=1.0)
 
     assert persona == "based_chad"
-    assert reactions == ["💯"]
+    assert reactions == ["👍"]
 
 
 @pytest.mark.asyncio
@@ -278,7 +280,7 @@ async def test_evaluate_post_llm_timeout_fallback():
 
     # Must fallback to deep_sych from heuristic analysis
     assert persona == "deep_sych"
-    assert any(e in ["🤔", "🧐", "🤯", "😢"] for e in reactions)
+    assert any(e in ["😢", "❤"] for e in reactions)
 
 
 @pytest.mark.asyncio
@@ -294,7 +296,7 @@ async def test_evaluate_post_llm_rate_limit_429_fallback():
 
     # Must fallback to clown_troll from heuristic analysis
     assert persona == "clown_troll"
-    assert any(e in ["🤡", "😂", "🤣"] for e in reactions)
+    assert any(e in ["🤡", "🤣", "😁"] for e in reactions)
 
 
 @pytest.mark.asyncio
@@ -557,7 +559,7 @@ def test_heuristic_triggers_horny_weeb_by_vision_tags():
     }
     persona, reactions = evaluate_post_heuristics(post)
     assert persona == "horny_weeb"
-    assert any(e in ["❤️", "🔥", "😍", "❤‍🔥", "🥰"] for e in reactions)
+    assert any(e in ["❤", "🔥"] for e in reactions)
 
 
 def test_heuristic_triggers_toxic_oldfag_by_cringe_tags():
@@ -569,7 +571,7 @@ def test_heuristic_triggers_toxic_oldfag_by_cringe_tags():
     }
     persona, reactions = evaluate_post_heuristics(post)
     assert persona == "toxic_oldfag"
-    assert any(e in ["💩", "🤮", "🖕", "🤢"] for e in reactions)
+    assert any(e in ["💩", "🤮", "👎"] for e in reactions)
 
 
 @pytest.mark.asyncio

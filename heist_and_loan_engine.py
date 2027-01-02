@@ -1151,6 +1151,9 @@ async def resolve_heist(
     # Crew size requirement: 2 to 4
     if num_crew < 2:
         lobby.status = "cancelled"
+        if lobby.timer_task and lobby.timer_task is not asyncio.current_task() and not lobby.timer_task.done():
+            lobby.timer_task.cancel()
+        lobby.timer_task = None
         cancel_text = (
             "❌ <b>НАЛЁТ СОРВАН!</b>\n"
             "Не набралось смельчаков! Сычи струсили перед пулемётом «Корд» (нужно минимум 2 бойца). "
@@ -1364,6 +1367,9 @@ async def resolve_heist(
     async with heist_engine_lock:
         active_heist_lobbies.pop(lobby_id, None)
         chat_active_heist.pop(lobby.chat_id, None)
+        now_done = time.time()
+        for uid in crew_ids:
+            _user_last_heist_ts[uid] = now_done
 
     return result_summary
 
@@ -1479,6 +1485,17 @@ async def cb_heist_join(callback: CallbackQuery):
 
             if len(lobby.participants) >= 4:
                 await safe_callback_answer(callback, "Банда уже укомплектована (4/4)! Мест нет!", show_alert=True)
+                return
+
+            last_heist = _user_last_heist_ts.get(user_id, 0.0)
+            now_join = time.time()
+            if now_join - last_heist < HEIST_USER_COOLDOWN_SEC:
+                rem_m = max(1, int((HEIST_USER_COOLDOWN_SEC - (now_join - last_heist)) // 60) + 1)
+                await safe_callback_answer(
+                    callback,
+                    f"⏳ Отдышался сначала — следующий налёт для тебя через {rem_m} мин!",
+                    show_alert=True,
+                )
                 return
 
         try:
@@ -1691,7 +1708,12 @@ async def process_borrow_loan(
                 {"error": "invalid_amount"}
             )
 
-        async def _borrow_inner(items: Dict[str, Any], bal_val: float, bank_bal: float = 0.0) -> Tuple[bool, str, Dict[str, Any]]:
+        async def _borrow_inner(
+            items: Dict[str, Any],
+            bal_val: float,
+            bank_bal: float = 0.0,
+            dirty_bal: float = 0.0,
+        ) -> Tuple[bool, str, Dict[str, Any]]:
             if float(items.get("loan_owed", 0.0) or 0.0) > 0:
                 owed_existing = int(items["loan_owed"])
                 return (
@@ -1703,8 +1725,17 @@ async def process_borrow_loan(
 
             safe_bal_val = bal_val if math.isfinite(bal_val) and bal_val > 0 else 0.0
             safe_bank_bal = bank_bal if math.isfinite(bank_bal) and bank_bal > 0 else 0.0
-            total_wealth = safe_bal_val + safe_bank_bal
+            safe_dirty_bal = _sanitize_dirty_balance(dirty_bal)
+            total_wealth = safe_bal_val + safe_bank_bal + safe_dirty_bal
             if total_wealth > 500.0:
+                if safe_dirty_bal > 0.0:
+                    return (
+                        False,
+                        f"❌ Пахом учуял запах краски на купюрах: <i>«У тебя <b>{int(safe_bal_val):,} ₪</b> на руках, "
+                        f"<b>{int(safe_bank_bal):,} ₪</b> во вкладах и <b>{int(safe_dirty_bal):,} ₪</b> мечеными "
+                        f"(всего <b>{int(total_wealth):,} ₪</b>)! Быстрошекель только для нищих до 500 ₪!»</i>",
+                        {"error": "balance_too_high", "balance": safe_bal_val, "bank_balance": safe_bank_bal, "dirty_balance": safe_dirty_bal}
+                    )
                 if safe_bank_bal > 0.0:
                     return (
                         False,
@@ -1756,9 +1787,12 @@ async def process_borrow_loan(
             return (True, contract_text, {"amount": amount, "owed": owed, "due_at": due_at})
 
         if db is None:
+            no_db_items = active_items if isinstance(active_items, dict) else {}
             return await _borrow_inner(
-                active_items if isinstance(active_items, dict) else {},
+                no_db_items,
                 float(current_balance) if current_balance is not None else 0.0,
+                0.0,
+                _sanitize_dirty_balance(no_db_items.get("dirty_balance", 0.0)),
             )
 
         try:
@@ -1773,6 +1807,23 @@ async def process_borrow_loan(
                 items = db_items if (exists and db_items is not None) else (active_items if isinstance(active_items, dict) else {})
                 from common.database import get_user_global_balance
                 bal_val = await get_user_global_balance(db, user_id)
+                dirty_bal = _sanitize_dirty_balance(items.get("dirty_balance", 0.0))
+                try:
+                    async with db.execute(
+                        "SELECT board_id, active_items FROM Users WHERE user_id = ? AND board_id != ?",
+                        (user_id, b_id),
+                    ) as cur_sib:
+                        for _, sib_raw in await cur_sib.fetchall():
+                            if not sib_raw:
+                                continue
+                            try:
+                                sib_ai = json.loads(sib_raw) if isinstance(sib_raw, str) else sib_raw
+                                if isinstance(sib_ai, dict):
+                                    dirty_bal += _sanitize_dirty_balance(sib_ai.get("dirty_balance", 0.0))
+                            except (ValueError, TypeError):
+                                continue
+                except Exception as sib_err:
+                    logger.debug("Sibling dirty_balance check skipped for %s: %s", user_id, sib_err)
                 bank_bal = 0.0
                 try:
                     async with db.execute(
@@ -1786,7 +1837,7 @@ async def process_borrow_loan(
                 except Exception as bank_err:
                     if "no such table" not in str(bank_err).lower():
                         raise
-                return await _borrow_inner(items, float(bal_val), bank_bal)
+                return await _borrow_inner(items, float(bal_val), bank_bal, dirty_bal)
         except Exception as e:
             logger.error("Atomic borrow loan failed for user=%s: %s", user_id, e)
             return (

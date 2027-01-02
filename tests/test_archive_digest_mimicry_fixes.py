@@ -306,17 +306,17 @@ def test_mimicry_personas_use_single_allowlisted_emoji():
 def test_parse_collective_anon_rejects_words_and_off_palette_and_caps_one():
     raw = json.dumps({
         "101": ["база", "ator", "👍", "🔥"],
-        "102": ["🧠", "🗿", "✨", "💖"],
-        "103": ["❤️‍🔥", "😍"],
+        "102": ["🧠", "🗿", "✨", "💖", "🤔", "🧐", "🤯"],
+        "103": ["❤️", "😂"],
         "104": ["база"],
-        "105": ["🤡", "😂"],
+        "105": ["🤡", "🤣"],
     }, ensure_ascii=False)
 
     parsed = reaction_mimicry_engine.parse_collective_anon_batch_response(raw)
 
     assert parsed == {
         101: ["👍"],
-        103: ["❤‍🔥"],
+        103: ["❤"],
         105: ["🤡"],
     }
     assert 102 not in parsed
@@ -357,7 +357,7 @@ async def test_local_apply_mimicry_caps_one_emoji_and_rejects_invalid():
                 board_id="b",
             )
             assert ok is True
-            assert post_data["reactions"]["users"][770100010] == ["❤️"]
+            assert post_data["reactions"]["users"][770100010] == ["❤"]
             mock_upd.assert_awaited_once()
     finally:
         async with reaction_mimicry_worker.storage_lock:

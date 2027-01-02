@@ -14,6 +14,7 @@ from aiogram.exceptions import (
 from aiogram.types import BufferedInputFile, InputMediaPhoto
 
 # We will run the generator in a separate thread so it doesn't block the async loop
+import stats_generator as _stats_generator
 from stats_generator import generate_all_charts
 
 logger = logging.getLogger("stats_publisher")
@@ -38,18 +39,33 @@ POST_PUBLISH_COOLDOWN = 3600
 # at once (weekly publisher vs. an admin firing /bot_stats).
 _chart_generation_lock = asyncio.Lock()
 
-CAPTIONS = [
-    "📊 <b>Еженедельная статистика — Базовый Срез (Часть 1/4)</b> 📊\n\n1. Объем высеров по дням\n2. Размер онлайна (WAU)\n3. Матоемкость борды\n4. Топ-10 главных шизоидов\n5. Топ-20 главных байтеров\n6. Длина постов (Одноклеточные vs Пасты)\n7. Клуб Полуночников vs Дневной онлайн\n8. Медиа-формат (Текст vs Фото/Видео/GIF/Стикеры)\n9. Уровень Дискуссии и Latency ответов\n10. Циркадные ритмы Анона\n\nСмотри графики в альбоме 👇",
-    "🧠 <b>Продвинутая Аналитика и Социология (Часть 2/4)</b> 🧠\n\n11. Граф эхо-камер сообщества\n12. Топ-10 хабов внимания (PageRank)\n13. Топ-10 взаимных перепихонов (Circlejerk)\n14. Длина непрерывного залипания (Сессии)\n15. Мем-радар взлетающих трендов\n16. Частотный шитпост-словарь (Топ-30)\n17. Сентимент-анализ (Токсичность vs База)\n18. Лексическое разнообразие (MSTTR)\n19. Популярность разделов борды\n20. Неравенство шитпостинга (Кривая Лоренца)\n\nСмотри продолжение 👇",
-    "🔥 <b>Ритмы, Календари и Динамика (Часть 3/4)</b> 🔥\n\n21. Тепловая карта час × день (180д)\n22. Ритм активности по дням (Ridge-плот)\n23. Часовой циферблат активности (Полярный)\n24. GitHub-календарь активности (180д)\n25. Кумулятивный рост постов борды\n26. Глубина цепочек ответов (Reply Depth)\n27. Радар здоровья борды\n28. Пузырьковая карта топ-тредов\n29. Тренд Медиа vs Текст (30д)\n30. Когорты новых авторов\n\nСмотри продолжение 👇",
-    "🤖 <b>Глубокие Метрики и AI-Дайджест (Часть 4/4)</b> 🤖\n\n31. Недельная активность досок\n32. Стрик-чемпионы (Топ-20)\n33. Velocity Map скорости деградации\n34. Churned Users (Кто слился)\n35. Bump Chart рейтинга топ-авторов\n36. Хронотипы анонов (Карта сов и жаворонков)\n37. Матрица форса 7×24 со стрелками тренда\n38. Эмодзи-борда (Топ-20 эмодзи)\n39. Сеть тредов через общих авторов\n40. AI Weekly Digest (Нарратив от Qwen-3.8-27B)\n\nФинал еженедельного отчета! 🚀"
-]
+def _load_ssot_captions() -> list[str]:
+    """Loads album captions from stats_generator.CHART_REGISTRY when real module is loaded."""
+    builder = getattr(_stats_generator, "build_weekly_captions", None)
+    if callable(builder):
+        try:
+            built = builder()
+            if isinstance(built, list) and built and all(isinstance(x, str) for x in built):
+                return built
+        except Exception:
+            pass
+    # Safe fallback used only if stats_generator is replaced by a test MagicMock.
+    return [
+        "⚡ <b>Еженедельная статистика — Пульс и Активность (Часть 1/4)</b> ⚡\n\nСмотри графики в альбоме 👇",
+        "🧠 <b>Социология, Тексты и Богатство (Часть 2/4)</b> 🧠\n\nСмотри графики в альбоме 👇",
+        "🔥 <b>Ритмы, Реакции и Экономика Абу (Часть 3/4)</b> 🔥\n\nСмотри графики в альбоме 👇",
+        "🏆 <b>Войны, ИИ-каст и Итоги недели (Часть 4/4)</b> 🏆\n\nФинал еженедельного отчета! 🚀",
+    ]
+
+
+CAPTIONS = _load_ssot_captions()
 
 
 def caption_for(chunk_idx: int) -> str:
-    """Подпись для альбома по его порядковому номеру."""
-    if chunk_idx < len(CAPTIONS):
-        return CAPTIONS[chunk_idx]
+    """Подпись для альбома по его порядковому номеру (SSOT из stats_generator.CHART_REGISTRY)."""
+    captions = _load_ssot_captions()
+    if chunk_idx < len(captions):
+        return captions[chunk_idx]
     return f"📊 <b>Статистика Борды (Часть {chunk_idx + 1})</b> 📊"
 
 
@@ -79,7 +95,7 @@ def _drain_chart_buffers(images: Sequence[tuple]) -> list[tuple[str, bytes]]:
     """
     Вытягивает байты из BytesIO графиков и закрывает буферы.
 
-    generate_all_charts отдаёт 30 открытых BytesIO. Раньше их только читали
+    generate_all_charts отдаёт 40 открытых BytesIO. Раньше их только читали
     (buf.read()), из-за чего исходные буферы жили до GC параллельно с копией
     байтов — двойной расход RAM на каждый прогон. Здесь закрываем сразу.
 
@@ -279,7 +295,7 @@ async def _purge_dead_user(user_id: int, board_id: str = 'b') -> None:
 async def send_stats_to_user(bot: Bot, chat_id: int):
     """Generates and sends stats directly to a user/admin, and copies them to the archive."""
     try:
-        await bot.send_message(chat_id, "⏳ <i>Рисую 40 графиков вашей деградации (погоди пару секунд)...</i>", parse_mode="HTML")
+        await bot.send_message(chat_id, "⏳ <i>Рисую 40 графиков борды (погоди пару секунд)...</i>", parse_mode="HTML")
     except TelegramForbiddenError:
         logger.warning("send_stats_to_user forbidden for chat_id %s, purging user", chat_id)
         await _purge_dead_user(chat_id, 'b')
@@ -479,7 +495,7 @@ async def periodic_stats_publisher(bots: dict, active_users_getter):
             print(f"✅ [STATS PUBLISHER] Графики успешно отправлены в архивный канал "
                   f"({len(uploaded_groups_file_ids)} частей).")
 
-            # Освобождаем ~30 PNG из RAM: дальше рассылаем по file_id.
+            # Освобождаем ~40 PNG из RAM: дальше рассылаем по file_id.
             media_groups.clear()
 
             # 2. Broadcast to all active users on board /b/

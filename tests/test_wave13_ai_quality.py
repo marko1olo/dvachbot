@@ -273,6 +273,7 @@ class TestDailyDigestWave13:
             total_reactions=30,
         )
         bot = AsyncMock()
+        bot.get_me = AsyncMock(return_value=MagicMock(username="dvach_chatbot"))
         with patch(
             "common.tts_engine.synthesize_cyberchad_voice_with_meta",
             new_callable=AsyncMock,
@@ -281,8 +282,18 @@ class TestDailyDigestWave13:
             ok = await daily_digest.publish_digest_voice_recap(bot, -1002827087363, stats)
         assert ok is True
         kb = bot.send_voice.call_args.kwargs["reply_markup"]
-        cbs = [btn.callback_data for row in kb.inline_keyboard for btn in row]
-        assert cbs == ["bet:hub", "court:info", "shub:menu"]
+        # Channels MUST use DM deep-link URLs (never callback_data posting hubs into the news channel!)
+        assert all(btn.callback_data is None for row in kb.inline_keyboard for btn in row)
+        urls = [btn.url for row in kb.inline_keyboard for btn in row]
+        assert urls == [
+            "https://t.me/dvach_chatbot?start=bet",
+            "https://t.me/dvach_chatbot?start=court",
+            "https://t.me/dvach_chatbot?start=stats_hub",
+        ]
+        # Private DM chats still get instant callback_data buttons
+        dm_kb = daily_digest._build_digest_voice_keyboard(is_channel=False)
+        dm_cbs = [btn.callback_data for row in dm_kb.inline_keyboard for btn in row]
+        assert dm_cbs == ["bet:hub", "court:info", "shub:menu"]
 
     @pytest.mark.asyncio
     async def test_publish_daily_digest_blocks_dead_channel_even_if_explicit(self):

@@ -93,14 +93,14 @@ async def test_apply_mimic_reaction_atomic_save_and_sync():
 
         assert success is True
 
-        # Check post_data in storage
-        assert post_data["reactions"]["users"][770100012] == ["❤️", "🔥"]
-        assert post_data["content"]["reactions"]["users"][770100012] == ["❤️", "🔥"]
+        # Check post_data in storage (normalized ❤️ -> ❤ and capped at 1 emoji)
+        assert post_data["reactions"]["users"][770100012] == ["❤"]
+        assert post_data["content"]["reactions"]["users"][770100012] == ["❤"]
 
         # Check DB update called with updated reactions
         mock_upd.assert_awaited_once()
         saved_content = mock_upd.call_args[0][1]
-        assert saved_content["reactions"]["users"][770100012] == ["❤️", "🔥"]
+        assert saved_content["reactions"]["users"][770100012] == ["❤"]
 
         # Check delayed edit task was spawned
         async with pending_edit_lock:

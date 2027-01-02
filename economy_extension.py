@@ -47,7 +47,7 @@ import json
 import time
 import random
 import re
-from typing import Tuple
+from typing import Any, Tuple
 import os
 import logging
 
@@ -138,6 +138,156 @@ def apply_tinfoil_damage(
         left_h = new_remaining // 3600
         left_m = (new_remaining % 3600) // 60
         return False, left_h, left_m, new_remaining
+
+
+def rescue_stranded_inventory_lootboxes(active_items: dict) -> int:
+    """
+    Moves stranded lootboxes from legacy active_items['inventory'] subdict into canonical
+    top-level keys (e.g. 'trash_lootbox' -> 'lootbox_trash', 'gold_safe' -> 'lootbox_gold').
+    Returns total count rescued.
+    """
+    if not isinstance(active_items, dict):
+        return 0
+    inv = active_items.get("inventory")
+    if not isinstance(inv, dict) or not inv:
+        return 0
+    key_map = {
+        "trash_lootbox": "lootbox_trash",
+        "lootbox_trash": "lootbox_trash",
+        "gold_safe": "lootbox_gold",
+        "lootbox_gold": "lootbox_gold",
+        "whale_safe": "lootbox_whale",
+        "lootbox_whale": "lootbox_whale",
+    }
+    rescued = 0
+    for src_key, dst_key in key_map.items():
+        if src_key not in inv:
+            continue
+        raw_qty = inv.pop(src_key, 0)
+        if isinstance(raw_qty, bool):
+            qty = 1 if raw_qty else 0
+        else:
+            try:
+                qty = max(0, int(raw_qty))
+            except (TypeError, ValueError):
+                qty = 0
+        if qty > 0:
+            cur_val = active_items.get(dst_key, 0)
+            try:
+                cur_int = 0 if isinstance(cur_val, bool) else max(0, int(cur_val or 0))
+            except (TypeError, ValueError):
+                cur_int = 0
+            active_items[dst_key] = cur_int + qty
+            rescued += qty
+    if not inv:
+        active_items.pop("inventory", None)
+    return rescued
+
+
+def _merge_daily_quests_dicts(primary: Any, other: Any) -> dict | None:
+    """
+    Merges two daily_quests dicts preferring the newer date, OR on same date:
+    claimed=True precedence and MAX per-quest progress (prevents multi-board claim dupes).
+    """
+    p_ok = isinstance(primary, dict) and bool(primary.get("date"))
+    o_ok = isinstance(other, dict) and bool(other.get("date"))
+    if not p_ok and not o_ok:
+        return None
+    if p_ok and not o_ok:
+        return dict(primary)
+    if o_ok and not p_ok:
+        return dict(other)
+    p_date = str(primary.get("date", ""))
+    o_date = str(other.get("date", ""))
+    if p_date > o_date:
+        return dict(primary)
+    if o_date > p_date:
+        return dict(other)
+    merged = dict(primary)
+    merged["claimed"] = bool(primary.get("claimed") or other.get("claimed"))
+    p_quests = primary.get("quests") if isinstance(primary.get("quests"), list) else []
+    o_quests = other.get("quests") if isinstance(other.get("quests"), list) else []
+    o_prog = {
+        q.get("id"): int(q.get("progress", 0) or 0)
+        for q in o_quests
+        if isinstance(q, dict) and q.get("id")
+    }
+    merged_quests = []
+    for q in p_quests:
+        if not isinstance(q, dict):
+            continue
+        q_copy = dict(q)
+        qid = q_copy.get("id")
+        if qid in o_prog:
+            target = int(q_copy.get("target", 1) or 1)
+            q_copy["progress"] = min(target, max(int(q_copy.get("progress", 0) or 0), o_prog[qid]))
+        merged_quests.append(q_copy)
+    if merged_quests:
+        merged["quests"] = merged_quests
+    return merged
+
+
+async def _load_merged_daily_quests_active_items(db: Any, user_id: int, board_id: str, active_items: dict) -> dict:
+    """Folds sibling boards' daily_quests into active_items with claimed=True / MAX progress precedence."""
+    if db is None or not hasattr(db, "execute"):
+        return active_items
+    try:
+        async with db.execute(
+            "SELECT board_id, active_items FROM Users WHERE user_id = ? AND board_id != ?",
+            (user_id, board_id),
+        ) as cur:
+            rows = await cur.fetchall()
+    except Exception:
+        return active_items
+    cur_dq = active_items.get("daily_quests")
+    for _ob_id, ob_raw in rows:
+        try:
+            ob_data = json.loads(ob_raw) if isinstance(ob_raw, str) and ob_raw else {}
+        except Exception:
+            ob_data = {}
+        if not isinstance(ob_data, dict):
+            continue
+        merged = _merge_daily_quests_dicts(cur_dq, ob_data.get("daily_quests"))
+        if merged is not None:
+            cur_dq = merged
+    if cur_dq is not None:
+        active_items["daily_quests"] = cur_dq
+    return active_items
+
+
+async def _sync_daily_quests_cross_board(db: Any, user_id: int, source_board_id: str, active_items: dict) -> None:
+    """Persists merged daily_quests state across all sibling board rows."""
+    from common.bot_helpers import sync_cross_board_combat_state
+    if "daily_quests" in active_items:
+        await sync_cross_board_combat_state(
+            db, user_id, source_board_id, active_items,
+            keys=("daily_quests",),
+        )
+
+
+def _grant_canonical_quest_reward_item(active_items: dict, item: str) -> None:
+    """Maps daily quest reward item keys to canonical top-level active_items keys."""
+    if not item:
+        return
+    canonical_map = {
+        "trash_lootbox": "lootbox_trash",
+        "lootbox_trash": "lootbox_trash",
+        "gold_safe": "lootbox_gold",
+        "lootbox_gold": "lootbox_gold",
+        "whale_safe": "lootbox_whale",
+        "lootbox_whale": "lootbox_whale",
+    }
+    dst_key = canonical_map.get(item)
+    if dst_key:
+        cur_val = active_items.get(dst_key, 0)
+        try:
+            cur_int = 0 if isinstance(cur_val, bool) else max(0, int(cur_val or 0))
+        except (TypeError, ValueError):
+            cur_int = 0
+        active_items[dst_key] = cur_int + 1
+    else:
+        inv = active_items.setdefault("inventory", {})
+        inv[item] = inv.get(item, 0) + 1
 
 
 # ====================
@@ -463,10 +613,16 @@ async def cb_work_action(callback: types.CallbackQuery, board_id: str | None = N
                         except Exception:
                             other_data = {}
                         updated = False
-                        for sync_k in ("last_bottles", "last_dumpster", "last_flyers", "last_microloan", "microloan_debt", "mother_sold", "overtime_day", "overtime_uses_today", "last_overtime"):
+                        for sync_k in ("last_bottles", "last_dumpster", "last_flyers", "last_microloan", "microloan_debt", "mother_sold", "overtime_day", "overtime_uses_today", "last_overtime", "daily_quests"):
                             if sync_k in active_items and other_data.get(sync_k) != active_items[sync_k]:
-                                other_data[sync_k] = active_items[sync_k]
-                                updated = True
+                                if sync_k == "daily_quests":
+                                    merged_dq = _merge_daily_quests_dicts(active_items[sync_k], other_data.get(sync_k))
+                                    if merged_dq is not None and other_data.get(sync_k) != merged_dq:
+                                        other_data[sync_k] = merged_dq
+                                        updated = True
+                                else:
+                                    other_data[sync_k] = active_items[sync_k]
+                                    updated = True
                         if action == "overtime":
                             if not isinstance(other_data.get("work_cooldowns"), dict):
                                 other_data["work_cooldowns"] = {}
@@ -512,6 +668,7 @@ async def cb_work_quests(callback: types.CallbackQuery, board_id: str | None = N
     async with db_transaction(db):
         from common.bot_helpers import _get_user_active_items
         active_items = await _get_user_active_items(db, user_id, board_id)
+        active_items = await _load_merged_daily_quests_active_items(db, user_id, board_id, active_items)
         from common.daily_quests_engine import render_quests_text
         text, can_claim = render_quests_text(active_items)
 
@@ -565,19 +722,26 @@ async def cb_work_claim_quests(callback: types.CallbackQuery, board_id: str | No
     async with db_transaction(db):
         from common.bot_helpers import _get_user_active_items
         active_items = await _get_user_active_items(db, user_id, board_id)
+        active_items = await _load_merged_daily_quests_active_items(db, user_id, board_id, active_items)
         from common.daily_quests_engine import claim_daily_quests_reward, render_quests_text
         ok, cash, msg, item = claim_daily_quests_reward(active_items)
         if ok:
+            rescue_stranded_inventory_lootboxes(active_items)
+            _grant_canonical_quest_reward_item(active_items, item)
             await add_user_global_balance(db, user_id, board_id, cash)
             await record_user_transaction(db, user_id, cash, 'work', 'Премия от Абу за наряд дня')
-            if item:
-                inv = active_items.setdefault("inventory", {})
-                inv[item] = inv.get(item, 0) + 1
             await db.execute(
                 "INSERT INTO Users (user_id, board_id, active_items) VALUES (?, ?, ?) "
                 "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
                 (user_id, board_id, json.dumps(active_items))
             )
+            await _sync_daily_quests_cross_board(db, user_id, board_id, active_items)
+            if item in ("trash_lootbox", "lootbox_trash", "gold_safe", "lootbox_gold", "whale_safe", "lootbox_whale"):
+                from common.bot_helpers import sync_cross_board_combat_state
+                await sync_cross_board_combat_state(
+                    db, user_id, board_id, active_items,
+                    keys=("lootbox_trash", "lootbox_gold", "lootbox_whale", "inventory"),
+                )
             ans_text = "🎉 Премия от Абу успешно получена!"
         else:
             ans_text = msg
@@ -668,11 +832,7 @@ async def cmd_heist(message: types.Message, board_id: str | None = None):
         return
 
     db = await get_pool()
-    from common.bot_helpers import _get_user_active_items, is_admin
-
-    if is_admin(target_id, board_id) and not is_admin(user_id, board_id):
-        await message.reply("🕶️ <i>Цель растворилась в тенях борды. Грабеж сорван.</i>", parse_mode="HTML")
-        return
+    from common.bot_helpers import _get_user_active_items
 
     # Check mute — shadow mute (silent) + DB mute
     from common.database import is_shadow_muted as _sm_heist

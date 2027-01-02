@@ -256,6 +256,12 @@ async def on_stats_v2_callback(callback: types.CallbackQuery, board_id: str | No
         return
     action = parts[1]
     msg = callback.message if isinstance(callback.message, types.Message) else None
+    is_non_private = bool(
+        msg is not None and (
+            getattr(getattr(msg, "chat", None), "type", "private") in ("channel", "group", "supergroup")
+            or (isinstance(getattr(getattr(msg, "chat", None), "id", 0), int) and msg.chat.id < 0)
+        )
+    )
 
     if action == "site_offline":
         await safe_callback_answer(
@@ -263,6 +269,44 @@ async def on_stats_v2_callback(callback: types.CallbackQuery, board_id: str | No
             "🛠 Сайт tgach.top временно оффлайн — пользуйся кнопками постеров и Wrapped прямо в боте!",
             show_alert=True,
         )
+        return
+
+    if is_non_private:
+        # Never post/edit/delete interactive stats hubs inside public channels or groups
+        target_uid = callback.from_user.id if callback.from_user else 0
+        if not target_uid or not callback.bot:
+            await safe_callback_answer(callback, "Напиши /stats_hub в личку боту.", show_alert=True)
+            return
+        try:
+            if action in ("refresh", "home", "menu"):
+                text, _ = await asyncio.to_thread(stats_v2.generate_instant_snapshot_text, board_id=board_id)
+                await callback.bot.send_message(
+                    chat_id=target_uid,
+                    text=text,
+                    parse_mode="HTML",
+                    reply_markup=build_stats_hub_keyboard(),
+                    disable_web_page_preview=True,
+                )
+            elif action == "wrapped":
+                buf = await asyncio.to_thread(my_wrapped_generator.generate_my_wrapped_poster, target_uid)
+                input_file = BufferedInputFile(buf.getvalue(), filename=f"wrapped_{get_anon_id(target_uid)}.png")
+                await callback.bot.send_photo(
+                    chat_id=target_uid,
+                    photo=input_file,
+                    caption="🎴 <b>Твой персональный ТГАЧ Wrapped</b>",
+                    parse_mode="HTML",
+                    reply_markup=build_poster_nav_keyboard("wrapped"),
+                )
+            else:
+                await callback.bot.send_message(
+                    chat_id=target_uid,
+                    text="📊 Напиши <code>/stats_hub</code> в личке, чтобы открыть все графики.",
+                    parse_mode="HTML",
+                    reply_markup=build_stats_hub_keyboard(),
+                )
+            await safe_callback_answer(callback, "📩 Открыл в личке с ботом!")
+        except Exception:
+            await safe_callback_answer(callback, "Открой личку с ботом и напиши /stats_hub.", show_alert=True)
         return
 
     if action in ("refresh", "home", "menu"):

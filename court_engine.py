@@ -101,6 +101,8 @@ class CourtTrial:
     timer_task: Optional[asyncio.Task[Any]] = None
     resolved: bool = False
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    _prev_user_cd: Optional[float] = None
+    _prev_def_cd: Optional[float] = None
 
     def effective_sides(self) -> Dict[int, str]:
         """Each unique voter or bettor counts once toward side tally and quorum."""
@@ -323,6 +325,37 @@ def _build_trial_keyboard(trial: CourtTrial) -> InlineKeyboardMarkup:
     ])
 
 
+def _is_non_private_chat(message: Any) -> bool:
+    chat = getattr(message, "chat", None)
+    if not chat:
+        return False
+    ctype = str(getattr(chat, "type", "") or "").lower()
+    if ctype in ("channel", "group", "supergroup"):
+        return True
+    cid = getattr(chat, "id", 0)
+    return isinstance(cid, (int, float)) and not isinstance(cid, bool) and cid < 0
+
+
+async def _send_dm_panel(
+    callback: types.CallbackQuery,
+    text: str,
+    kb: Optional[InlineKeyboardMarkup],
+    cmd_hint: str = "/court",
+) -> Optional[Any]:
+    bot = callback.bot
+    uid = callback.from_user.id if callback.from_user else 0
+    if not bot or not uid:
+        await safe_callback_answer(callback, f"Напиши {cmd_hint} в личку боту!", show_alert=True)
+        return None
+    try:
+        sent = await bot.send_message(chat_id=uid, text=text, reply_markup=kb, parse_mode="HTML")
+        await safe_callback_answer(callback, "📩 Открыл в личке с ботом!")
+        return sent
+    except (TelegramForbiddenError, TelegramBadRequest):
+        await safe_callback_answer(callback, f"Напиши {cmd_hint} в личку боту!", show_alert=True)
+        return None
+
+
 def _format_trial_card(trial: CourtTrial) -> str:
     rem_sec = max(0, int(trial.expires_at - time.time()))
     rem_min, rem_s = divmod(rem_sec, 60)
@@ -330,15 +363,12 @@ def _format_trial_card(trial: CourtTrial) -> str:
     max_stake = COURT_BET_AMOUNT * COURT_MAX_BETS_PER_USER
     def_label = html.escape(trial.defendant_label or "Анон")
     return (
-        f"⚖️ <b>НАРОДНЫЙ СУД /{html.escape(trial.board_id)}/</b>\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"👤 <b>Подсудимый:</b> {def_label} (пост <code>#{trial.post_num}</code>)\n"
-        f"📝 <b>Материалы дела:</b> «{safe_excerpt}»\n\n"
-        f"📊 <b>Голоса (кворум {COURT_MIN_VOTES}+):</b>\n"
-        f"  🔨 Виновен: <b>{trial.guilty_votes}</b> | 👑 База: <b>{trial.innocent_votes}</b>\n"
-        f"💰 <b>Тотализатор (банк {_fmt_shekels(trial.total_pot)}):</b>\n"
-        f"  🔨 {_fmt_shekels(trial.guilty_pot)} | 👑 {_fmt_shekels(trial.innocent_pot)}\n\n"
-        f"⏳ <b>До вердикта:</b> {rem_min:02d}:{rem_s:02d}\n"
+        f"<b>НАРОДНЫЙ СУД /{html.escape(trial.board_id)}/</b>\n"
+        f"Подсудимый: <b>{def_label}</b> (пост <code>#{trial.post_num}</code>)\n"
+        f"Материалы: «{safe_excerpt}»\n\n"
+        f"Голоса (кворум {COURT_MIN_VOTES}+): Виновен <b>{trial.guilty_votes}</b> | База <b>{trial.innocent_votes}</b>\n"
+        f"Банк {_fmt_shekels(trial.total_pot)}: {_fmt_shekels(trial.guilty_pot)} | {_fmt_shekels(trial.innocent_pot)}\n\n"
+        f"До вердикта: <b>{rem_min:02d}:{rem_s:02d}</b>\n"
         f"<i>Ставка {COURT_BET_AMOUNT} ₪ (до {COURT_MAX_BETS_PER_USER} шт. / "
         f"{_fmt_shekels(max_stake)}, инициатор — {COURT_INITIATOR_MAX_BETS} шт.). "
         f"Комиссия: {int(COURT_BURN_RATE * 100)}% в Фонд Абу. Виновен → мут на 10 мин.</i>"
@@ -415,9 +445,8 @@ def _format_result_card(trial: CourtTrial, summary: Dict[str, Any]) -> str:
 
     return (
         f"{header}\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"👤 <b>Подсудимый:</b> {def_label} (пост <code>#{trial.post_num}</code>)\n"
-        f"📊 <b>Итоги:</b> 🔨 Виновен <b>{g_votes}</b> | 👑 База <b>{i_votes}</b>\n"
+        f"Подсудимый: <b>{def_label}</b> (пост <code>#{trial.post_num}</code>)\n"
+        f"Итоги: Виновен <b>{g_votes}</b> | База <b>{i_votes}</b>\n"
         f"{penalty_line}\n"
         f"{money_line}"
     )
@@ -516,6 +545,20 @@ async def _resolve_post_by_num(post_num: int, board_id: Optional[str] = None) ->
 
     if post_data is None or author_id is None:
         return None, None, None
+    if int(post_data.get("is_shadow") or 0) == 1:
+        return None, None, None
+    if "is_shadow" not in post_data:
+        try:
+            db = await get_pool()
+            async with db.execute(
+                "SELECT IFNULL(is_shadow, 0) FROM Posts WHERE post_num = ?",
+                (int(post_num),),
+            ) as cur:
+                sh_row = await cur.fetchone()
+                if sh_row and int(sh_row[0] or 0) == 1:
+                    return None, None, None
+        except Exception as exc:
+            logger.debug("court: shadow post check skipped for #%s: %s", post_num, exc)
     return int(post_num), author_id, post_data
 async def _check_mute_state(db: Any, user_id: int, board_id: str) -> Tuple[bool, bool]:
     """Returns (is_public_muted, is_shadow_muted) without leaking shadow mutes."""
@@ -1023,6 +1066,10 @@ async def resolve_court_trial(trial_id: str, bots: Any = None) -> Optional[Dict[
         summary["muted"] = muted
         summary["amulet_deflected"] = not muted
 
+    db_iso = await get_pool()
+    def_iso = await _is_user_isolated_db(db_iso, trial.defendant_id)
+    trial.defendant_label = _format_public_label(trial.defendant_id, is_isolated=def_iso)
+
     bot = _resolve_bot_for_board(trial.board_id, bots=bots)
     if bot is not None:
         closed_text = _format_closed_card_summary(trial, summary)
@@ -1157,6 +1204,8 @@ async def _open_court_trial(
         if excerpt == "(пост без текста)" and fallback_text:
             excerpt = _strip_excerpt(fallback_text)
 
+        prev_user_cd = _user_court_cooldowns.get(caller_id)
+        prev_def_cd = _defendant_court_cooldowns.get(defendant_id)
         trial = CourtTrial(
             trial_id=trial_id,
             board_id=b_id,
@@ -1168,6 +1217,8 @@ async def _open_court_trial(
             expires_at=now + COURT_DURATION_SEC,
             stream=stream or "ru",
             defendant_label=defendant_label,
+            _prev_user_cd=prev_user_cd,
+            _prev_def_cd=prev_def_cd,
         )
         _active_trials[trial_id] = trial
         _board_active_trial[b_id] = trial_id
@@ -1175,6 +1226,23 @@ async def _open_court_trial(
         _defendant_court_cooldowns[defendant_id] = now
 
     return trial, None
+
+
+async def _rollback_failed_trial_open(trial: CourtTrial) -> None:
+    """Rolls back active registry and cooldowns if sending the initial court card fails."""
+    async with _state_lock:
+        if _active_trials.get(trial.trial_id) is trial:
+            _active_trials.pop(trial.trial_id, None)
+        if _board_active_trial.get(trial.board_id) == trial.trial_id:
+            _board_active_trial.pop(trial.board_id, None)
+        if trial._prev_user_cd is None:
+            _user_court_cooldowns.pop(trial.initiator_id, None)
+        else:
+            _user_court_cooldowns[trial.initiator_id] = trial._prev_user_cd
+        if trial._prev_def_cd is None:
+            _defendant_court_cooldowns.pop(trial.defendant_id, None)
+        else:
+            _defendant_court_cooldowns[trial.defendant_id] = trial._prev_def_cd
 
 
 @court_router.message(Command("court", "суд", "трибунал", ignore_case=True, ignore_mention=True))
@@ -1232,12 +1300,16 @@ async def cmd_court(message: types.Message, board_id: Optional[str] = None, stre
     card_text = _format_trial_card(trial)
     kb = _build_trial_keyboard(trial)
     reply_mid = message.reply_to_message.message_id if message.reply_to_message else None
-    sent = await message.answer(
-        card_text,
-        reply_markup=kb,
-        parse_mode="HTML",
-        reply_to_message_id=reply_mid,
-    )
+    try:
+        sent = await message.answer(
+            card_text,
+            reply_markup=kb,
+            parse_mode="HTML",
+            reply_to_message_id=reply_mid,
+        )
+    except Exception:
+        await _rollback_failed_trial_open(trial)
+        raise
     if sent and getattr(sent, "chat", None) and getattr(sent, "message_id", None):
         async with trial.lock:
             trial.cards.append((sent.chat.id, sent.message_id))
@@ -1294,17 +1366,31 @@ async def cb_court_quick(callback: types.CallbackQuery, board_id: Optional[str] 
         await safe_callback_answer(callback, _TAG_RE.sub("", err or "Не удалось открыть суд."), show_alert=True)
         return
 
-    await safe_callback_answer(callback, f"⚖️ Суд по #{trial.post_num} открыт!")
     card_text = _format_trial_card(trial)
     kb = _build_trial_keyboard(trial)
-    if callback.message:
+    if _is_non_private_chat(callback.message):
+        sent = await _send_dm_panel(callback, card_text, kb, cmd_hint="/court")
+        if sent is None:
+            await _rollback_failed_trial_open(trial)
+            return
+    elif not callback.message:
+        await _rollback_failed_trial_open(trial)
+        await safe_callback_answer(callback, "⚠️ Не удалось открыть суд.", show_alert=True)
+        return
+    else:
         try:
             sent = await callback.message.answer(card_text, reply_markup=kb, parse_mode="HTML")
-            if sent and getattr(sent, "chat", None) and getattr(sent, "message_id", None):
-                async with trial.lock:
-                    trial.cards.append((sent.chat.id, sent.message_id))
         except (TelegramBadRequest, TelegramForbiddenError):
-            pass
+            await _rollback_failed_trial_open(trial)
+            await safe_callback_answer(callback, "⚠️ Не удалось отправить карточку суда.", show_alert=True)
+            return
+        except Exception:
+            await _rollback_failed_trial_open(trial)
+            raise
+        await safe_callback_answer(callback, f"⚖️ Суд по #{trial.post_num} открыт!")
+    if sent and getattr(sent, "chat", None) and getattr(sent, "message_id", None):
+        async with trial.lock:
+            trial.cards.append((sent.chat.id, sent.message_id))
 
     trial.timer_task = spawn_task(
         _run_trial_timer(trial.trial_id, COURT_DURATION_SEC, bots=callback.bot),
@@ -1342,6 +1428,10 @@ async def cb_court_info(callback: types.CallbackQuery, board_id: Optional[str] =
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="🔙 В меню", callback_data="menu_main")],
         ])
+
+    if _is_non_private_chat(callback.message):
+        await _send_dm_panel(callback, text, kb, cmd_hint="/court")
+        return
 
     await safe_callback_answer(callback)
     if callback.message:

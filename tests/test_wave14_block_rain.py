@@ -254,6 +254,25 @@ async def test_blocking_news_only_while_active_on_b_skipped(isolated_test_db):
 
 
 @pytest.mark.asyncio
+async def test_blocking_b_while_active_on_other_board_skipped(isolated_test_db):
+    db = isolated_test_db
+    now_ts = time.time()
+    leaver_id = 400051
+    await _seed_user(db, leaver_id, "b", status="blocked", balance=5000.0)
+    await _seed_user(db, leaver_id, "sex", status="active", balance=9000.0)
+    await _seed_post(db, leaver_id, "b", timestamp=now_ts - 500)
+    await _seed_active_winners(db, [500053, 500054], now_ts, board_id="b")
+    await db.commit()
+
+    with patch("common.config.ADMIN_IDS", set()):
+        res = await br.execute_block_rain(leaver_id, "b", db=db, now_ts=now_ts, announce=False, send_dms=False)
+
+    assert res is None
+    assert await _get_balance(db, leaver_id, "b") == 5000.0
+    assert await _get_balance(db, leaver_id, "sex") == 9000.0
+
+
+@pytest.mark.asyncio
 async def test_startup_burst_respects_300s_cooldown(isolated_test_db):
     db = isolated_test_db
     now_ts = time.time()

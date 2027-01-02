@@ -289,7 +289,9 @@ CLOTHING_CATALOG = {
         "defense": 5,
         "toxicity": 20,
         "sanity": 15,
-        "desc": "Пиксельные очки на 7 дней. +5% к выигрышу в казино и слотах 777."
+        # Note: casino_bonus_pct is currently cosmetic profile luck (never applied in casino_engine.py
+        # so casino house edge stays negative and cannot become a positive-EV printer).
+        "desc": "Пиксельные очки на 7 дней. +5% престиж-удачи в карточке /avatar (косм. бонус, не влияет на RTP казино)."
     },
     "face_wasserman_glasses": {
         "id": "face_wasserman_glasses",
@@ -342,7 +344,8 @@ CLOTHING_CATALOG = {
         "defense": 25,
         "toxicity": 15,
         "sanity": 40,
-        "desc": "Неоновый визор кибер-синдиката на 30 дней. +25 к Защите, +40 к Рассудку, +15% к победам в казино (только в профиле)."
+        # Note: casino_bonus_pct is profile-card prestige only; posts remain anonymous.
+        "desc": "Неоновый визор кибер-синдиката на 30 дней. +25 к Защите, +40 к Рассудку, +15% престиж-удачи в карточке /avatar (на RTP казино не влияет)."
     },
 
     # === ОБУВЬ И ПЕДАЛИ (FEET / SHOES) ===
@@ -463,8 +466,9 @@ SET_BONUSES = {
         "id": "set_neo",
         "name": "🕶️ Сет «Избранный / Нео»",
         "items": ["body_cloak", "face_anon_mask"],
-        "bonus_desc": "+50 к Защите, скрытность баланса от налётов, +25% к ЗП на работе и +20% к выигрышу в казино.",
-        "short_desc": "+50 Защита, скрытность, +25% ЗП, +20% казино",
+        # Note: casino_bonus_pct is profile-card prestige only (never applied in casino_engine.py).
+        "bonus_desc": "+50 к Защите, скрытность баланса от налётов, +25% к ЗП на работе и +20% престиж-удачи в карточке /avatar.",
+        "short_desc": "+50 Защита, скрытность, +25% ЗП",
         "salary_mult": 1.25,
         "casino_bonus_pct": 20,
         "stealth": True,
@@ -476,7 +480,8 @@ SET_BONUSES = {
         "id": "set_oligarch",
         "name": "👑 Сет «Шекелевый Олигарх»",
         "items": ["hat_golden_crown", "body_sheikh_mantle"],
-        "bonus_desc": "+50 к Защите, скрытность от налётов, 50% шанс отражения /rob, +30% к зарплате /work и королевский статус 👑👑 в постах.",
+        # Note: compact_post_icon is rendered in stats_generator.py (/avatar profile), not in anonymous post headers.
+        "bonus_desc": "+50 к Защите, скрытность от налётов, 50% шанс отражения /rob, +30% к зарплате /work и королевский значок 👑👑 в профиле /avatar.",
         "short_desc": "+50 Защита, скрытность, 50% отражение /rob, +30% ЗП",
         "salary_mult": 1.30,
         "stealth": True,
@@ -487,8 +492,9 @@ SET_BONUSES = {
         "id": "set_cyber_syndicate",
         "name": "🛸 Сет «Кибер-Синдикат»",
         "items": ["face_cyber_visor", "body_cyber_suit"],
-        "bonus_desc": "+50 к Защите, 50% уворот от пативэна, +25% казино, стелс и статус 🛸 в постах.",
-        "short_desc": "+50 Защита, 50% уворот, +25% казино, стелс",
+        # Note: casino_bonus_pct and compact_post_icon are profile-card prestige only (/avatar), not RTP or post headers.
+        "bonus_desc": "+50 к Защите, 50% уворот от пативэна, +25% престиж-удачи в /avatar, стелс и значок 🛸 в профиле.",
+        "short_desc": "+50 Защита, 50% уворот, стелс, 🛸 в /avatar",
         "evasion_chance": 0.50,
         "casino_bonus_pct": 25,
         "stealth": True,
@@ -1856,7 +1862,8 @@ def format_wardrobe_stats_summary(active_items: Any, current_time: Optional[int]
         cool_pct = int(round((1.0 - stats["cooldown_mult"]) * 100))
         perks.append(f"⏱️ Отдых: кулдаун работы сокращен на <b>{cool_pct}%</b>")
     if stats.get("casino_bonus_pct", 0) > 0:
-        perks.append(f"🎰 Казино-удача: <b>+{stats['casino_bonus_pct']}%</b> к кушу")
+        # Honest copy: casino_bonus_pct is cosmetic profile-card prestige only (never alters casino RTP).
+        perks.append(f"🎰 Престиж-удача (/avatar): <b>+{stats['casino_bonus_pct']}%</b> (на RTP не влияет)")
     if stats.get("lootbox_flat_chance", 0.0) > 0 or stats.get("lootbox_drop_mult", 1.0) > 1.0:
         perks.append("📦 Лутбокс-магнит: повышенный шанс дропа кейсов на работе")
 

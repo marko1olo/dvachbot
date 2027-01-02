@@ -144,8 +144,8 @@ class TestSendStatsToUser(MockedImportsTestCase):
                     self.assertEqual(bot_mock.send_media_group.call_args_list, [
                         call(chat_id=user_id, media=['group1']),
                         call(chat_id=user_id, media=['group2']),
-                        call(chat_id=archive_id, media=['group1']),
-                        call(chat_id=archive_id, media=['group2']),
+                        call(chat_id=archive_id, media=['group1'], disable_notification=True),
+                        call(chat_id=archive_id, media=['group2'], disable_notification=True),
                     ])
 
     async def test_send_stats_to_user_exception(self):
@@ -175,6 +175,25 @@ class TestSendStatsToUser(MockedImportsTestCase):
                     mock_get.return_value = [['group1']]
                     await send_stats_to_user(bot_mock, user_id)
                     bot_mock.send_message.assert_called()
+
+class TestCaptionsSSOT(unittest.TestCase):
+    def test_captions_match_chart_registry_and_have_no_dev_jargon(self):
+        import stats_generator
+        from periodic_publisher import CAPTIONS, caption_for
+
+        built = stats_generator.build_weekly_captions()
+        self.assertEqual(len(built), 4)
+        self.assertEqual(len(CAPTIONS), 4)
+        for idx in range(4):
+            self.assertEqual(caption_for(idx), built[idx])
+            low = built[idx].lower()
+            for banned in ("qwen", "groq", "gemini", "msttr", "latency", "velocity map", "churned users", "bump chart", "github"):
+                self.assertNotIn(banned, low)
+
+        # Ensure #20 caption accurately describes real Lorenz/Gini wealth curve and #40 is clean
+        self.assertIn("20. Неравенство богатства: Лоренц и Джини", built[1])
+        self.assertIn("40. Итоги недели и доска рекордов", built[3])
+
 
 if __name__ == '__main__':
     unittest.main()

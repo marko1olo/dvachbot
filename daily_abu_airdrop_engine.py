@@ -26,6 +26,7 @@ from datetime import datetime, timezone, timedelta
 from typing import Optional
 
 from aiogram import Bot
+from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
 
 logger = logging.getLogger("daily_abu_airdrop")
 
@@ -142,7 +143,7 @@ async def run_daily_economy_housekeeping(db, bots: Optional[dict] = None) -> dic
     """
     Once-per-day economy maintenance:
     1. Expires stale P2P market listings via market_engine.expire_stale_market_listings().
-    2. If zero active auctions exist, seeds 1 rotating lot (15k-35k ₪, 24h) and announces it.
+    2. If zero active auctions exist, seeds 1 rotating lot (5k-8k ₪, 24h) and announces it.
     """
     result = {
         "expired_market": None,
@@ -995,7 +996,7 @@ async def execute_daily_airdrop(db, bots: dict) -> dict:
                                 messages_storage[pnum] = {
                                     "board_id": "b",
                                     "author_id": 0,
-                                    "content": content,
+                                    "content": dict(content),
                                     "timestamp": time.time(),
                                 }
                         enqueue_payload = {
@@ -1004,14 +1005,14 @@ async def execute_daily_airdrop(db, bots: dict) -> dict:
                             "post_num": pnum,
                             "author_id": 0,
                             "author_name": "Абу",
-                            "content": content,
+                            "content": dict(content),
                             "reply_to": None,
                             "is_op": False,
                         }
                         if airdrop_kb is not None:
                             enqueue_payload["keyboard"] = airdrop_kb
                         await enqueue_board_message(target_board, enqueue_payload)
-                    if pnum:
+                    if pnum and target_board == "b":
                         try:
                             from archive_manager import _forward_post_to_realtime_archive
                             from common.task_manager import spawn_task
@@ -1052,7 +1053,28 @@ async def execute_daily_airdrop(db, bots: dict) -> dict:
                 try:
                     await b.send_message(chat_id=uid, text=pm_text, parse_mode="HTML")
                     break
-                except Exception:
+                except TelegramRetryAfter as r_err:
+                    logger.warning(
+                        "[DailyAirdrop] Flood wait sending PM to user %s (retry_after=%ss): %s",
+                        uid,
+                        getattr(r_err, "retry_after", "?"),
+                        r_err,
+                    )
+                    continue
+                except TelegramForbiddenError as f_err:
+                    logger.info(
+                        "[DailyAirdrop] User %s blocked bot (PM skipped): %s",
+                        uid,
+                        f_err,
+                    )
+                    continue
+                except Exception as send_err:
+                    logger.warning(
+                        "[DailyAirdrop] Failed sending PM to user %s: %s: %s",
+                        uid,
+                        type(send_err).__name__,
+                        send_err,
+                    )
                     continue
             # Персистентный алерт в БД
             if create_alert is not None:

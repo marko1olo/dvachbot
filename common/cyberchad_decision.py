@@ -286,6 +286,17 @@ _REPLY_CALL_HINT_RE = re.compile(
 _LEGACY_EXPLICIT_RE = re.compile(
     r"(?i)(?:(?<![а-яa-z0-9])кибер[\s_-]*(?:чед|чад|чат|дед)[а-яa-z]*|(?<![a-z0-9])cyber[\s_-]*chad[a-z]*)"
 )
+_EXPLICIT_NEGATION_RE = re.compile(
+    r"(?i)\b(?:не\s+(?:зов\w*|вызыв\w*|надо|нужн\w*|трога\w*|пиши|отвечай)|без\s+(?:бота|киберчед\w*|нейрон\w*))\b"
+)
+
+
+def _detect_explicit_body_persona(text: str) -> str | None:
+    """Checks detect_requested_persona on author body ONLY (excludes QUOTE_BLOCK) and ignores explicit negations."""
+    body, _ = _split_quote_and_body(text)
+    if not body or _EXPLICIT_NEGATION_RE.search(body):
+        return None
+    return detect_requested_persona(body)
 
 
 def _matches_soft_alias(text: str) -> bool:
@@ -626,7 +637,13 @@ def _parse_decisions_answers(
         should_respond = False
 
     if not should_respond:
-        trig_kind = "none"
+        explicit_body_persona = _detect_explicit_body_persona(text)
+        if explicit_body_persona is not None and not is_injection:
+            should_respond = True
+            trig_kind = "reply_to_ai" if parent_is_ai else "direct_summon"
+            want_voice_p = max(want_voice_p, 0.9)
+        else:
+            trig_kind = "none"
 
     target_mode, tone = _apply_target_safety_overrides(
         target_mode=target_mode,
@@ -939,7 +956,12 @@ def _dict_to_decision(
         should_val = False
         trig_kind = "none"
     if not should_val:
-        trig_kind = "none"
+        explicit_body_persona = _detect_explicit_body_persona(text)
+        if explicit_body_persona is not None and not bool(parsed.get("is_prompt_injection", False)):
+            should_val = True
+            trig_kind = "reply_to_ai" if parent_is_ai else "direct_summon"
+        else:
+            trig_kind = "none"
 
     target_mode = str(parsed.get("target_mode") or "caller").strip()
     if target_mode not in VALID_TARGET_MODES:

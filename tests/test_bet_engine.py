@@ -67,16 +67,23 @@ def _make_callback(user_id: int, data: str, chat_id: int | None = None, msg_id: 
     return cb
 
 
-async def _seed_user(db, user_id: int, balance: float = 0.0, board_id: str = "b", is_isolated: int = 0) -> None:
+async def _seed_user(
+    db,
+    user_id: int,
+    balance: float = 0.0,
+    board_id: str = "b",
+    is_isolated: int = 0,
+    posts_count: int = 5,
+) -> None:
     async with db_transaction(db):
         await db.execute(
             "INSERT INTO Boards (board_id, name) VALUES (?, ?) ON CONFLICT(board_id) DO NOTHING",
             (board_id, f"/{board_id}/"),
         )
         await db.execute(
-            "INSERT INTO Users (user_id, board_id, balance, is_isolated) VALUES (?, ?, ?, ?) "
-            "ON CONFLICT(user_id, board_id) DO UPDATE SET balance = ?, is_isolated = ?",
-            (user_id, board_id, balance, is_isolated, balance, is_isolated),
+            "INSERT INTO Users (user_id, board_id, balance, is_isolated, posts_count) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(user_id, board_id) DO UPDATE SET balance = ?, is_isolated = ?, posts_count = ?",
+            (user_id, board_id, balance, is_isolated, posts_count, balance, is_isolated, posts_count),
         )
 
 

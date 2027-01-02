@@ -72,8 +72,8 @@ BANK_TIERS: Dict[str, Dict[str, Any]] = {
     },
     "skuf": {
         "id": "skuf",
-        "name": "🍺 Депозит Сыча (3-Day Term)",
-        "short_name": "Депозит Сыча",
+        "name": "🍺 Депозит Скуфа (3-Day Term)",
+        "short_name": "Депозит Скуфа",
         "daily_rate": 0.025,           # 2.5% в сутки (0.025 / 86400 в сек, 7.5% за 3 дня)
         "lockup_seconds": 72 * 3600,   # 72 часа (259 200 сек)
         "withdrawal_fee_pct": 0.0,     # 0% комиссия по истечении срока
@@ -750,7 +750,7 @@ async def withdraw_bank_deposit(
             if is_locked and not force_early:
                 rem_str = format_remaining_time(state["remaining_lock_sec"])
                 return False, 0.0, 0.0, 0.0, 0.0, False, (
-                    f"Депозит Сыча заблокирован (осталось {rem_str}). "
+                    f"Депозит Скуфа заблокирован (осталось {rem_str}). "
                     f"При досрочном снятии все начисленные проценты (+{total_accrued:,.2f} ₪) сгорят, "
                     f"а с тела вклада удержится штраф 3% ({round(principal * 0.03, 2):,.2f} ₪)."
                 )
@@ -867,16 +867,18 @@ async def execute_abu_bank_haircut(
     except (ValueError, TypeError):
         threshold = 500000.0
 
+    # Shave total_value = principal + accrued_interest (principal first, then accrued)
+    # so principal=0 zombie shells cannot evade haircuts.
     query = """
         SELECT id, user_id, board_id, tier_id, principal, accrued_interest, last_accrual_at, created_at, locked_until, daily_rate
         FROM BankDeposits
-        WHERE status = 'active' AND principal > 0 AND (principal >= ? OR (principal + accrued_interest) >= ?)
+        WHERE status = 'active' AND (principal + accrued_interest) >= ?
     """
     affected_deposits = []
     affected_users = set()
     total_confiscated = 0.0
 
-    async with db.execute(query, (threshold, threshold)) as c:
+    async with db.execute(query, (threshold,)) as c:
         rows = await c.fetchall()
 
     if not rows:
@@ -898,8 +900,8 @@ async def execute_abu_bank_haircut(
     now = time.time()
     for dep_id, user_id, board_id, tier_id, principal, accrued_interest, last_accrual_at, created_at, locked_until, daily_rate in rows:
         principal = float(principal or 0.0)
-        if math.isnan(principal) or math.isinf(principal) or principal <= 0.0:
-            continue
+        if math.isnan(principal) or math.isinf(principal) or principal < 0.0:
+            principal = 0.0
         tier_info = get_tier_info(tier_id) or BANK_TIERS.get(tier_id, BANK_TIERS["sych"])
         d_rate = float(daily_rate) if daily_rate is not None else float(tier_info["daily_rate"])
         dep_state = calculate_deposit_state(
@@ -919,11 +921,17 @@ async def execute_abu_bank_haircut(
         )
         new_accrued = float(dep_state["accrued_interest"])
         eff_daily_rate = float(dep_state["daily_rate"])
+        total_value = round(principal + new_accrued, 2)
+        if total_value < threshold or total_value <= 0.0:
+            continue
 
-        shave = round(principal * haircut_pct, 2)
+        shave = round(total_value * haircut_pct, 2)
         if shave <= 0.0:
             continue
-        new_principal = round(principal - shave, 2)
+        shave_from_principal = min(principal, shave)
+        shave_from_accrued = round(shave - shave_from_principal, 2)
+        new_principal = round(max(0.0, principal - shave_from_principal), 2)
+        remaining_accrued = round(max(0.0, new_accrued - shave_from_accrued), 2)
         total_confiscated += shave
         affected_users.add(user_id)
 
@@ -933,18 +941,19 @@ async def execute_abu_bank_haircut(
             "board_id": board_id or "b",
             "tier_id": tier_id,
             "old_principal": principal,
+            "old_accrued_interest": new_accrued,
             "shaved_amount": shave,
             "new_principal": new_principal,
-            "accrued_interest": new_accrued,
+            "accrued_interest": remaining_accrued,
         }
         affected_deposits.append(detail)
 
         if not dry_run:
             async with db_transaction(db):
-                # Обновляем тело вклада и фиксируем начисленные проценты и актуальную ставку до момента стрижки
+                # Обновляем тело вклада и начисленные проценты (приоритет списания: principal, затем accrued)
                 async with db.execute(
                     "UPDATE BankDeposits SET principal = ?, accrued_interest = ?, daily_rate = ?, last_accrual_at = ? WHERE id = ? AND status = 'active'",
-                    (new_principal, new_accrued, eff_daily_rate, now, dep_id)
+                    (new_principal, remaining_accrued, eff_daily_rate, now, dep_id)
                 ) as upd_cursor:
                     if getattr(upd_cursor, "rowcount", 0) == 0:
                         continue  # Уже отозван или закрыт параллельно
@@ -987,7 +996,7 @@ async def execute_abu_bank_haircut(
     if not affected_deposits:
         return {
             "status": "noop",
-            "message": f"Нет активных вкладов с телом свыше 0 ₪ и порогом {threshold:,.0f} ₪.",
+            "message": f"Нет активных вкладов свыше {threshold:,.0f} ₪.",
             "threshold": threshold,
             "haircut_pct": haircut_pct,
             "affected_users_count": 0,
@@ -1173,7 +1182,7 @@ def build_deposit_tiers_kb() -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="📦 Сейф Сыча (0.5%/день, Flex)", callback_data="bank_deposit_tier:sych"),
         ],
         [
-            InlineKeyboardButton(text="🍺 Депозит Сыча (2.5%/день, 72ч)", callback_data="bank_deposit_tier:skuf"),
+            InlineKeyboardButton(text="🍺 Депозит Скуфа (2.5%/день, 72ч)", callback_data="bank_deposit_tier:skuf"),
         ],
         [
             InlineKeyboardButton(text="🚀 МММ Абу (6.0%/день, 24ч)", callback_data="bank_deposit_tier:mmm_abu"),
@@ -1191,9 +1200,24 @@ def build_deposit_presets_kb(tier_id: str, wallet_balance: float) -> Tuple[str, 
     tier_info = BANK_TIERS.get(tier_id, BANK_TIERS["sych"])
     min_dep = tier_info["min_deposit"]
 
-    p25 = max(min_dep, math.floor(wallet_balance * 0.25 * 100.0) / 100.0)
-    p50 = max(min_dep, math.floor(wallet_balance * 0.50 * 100.0) / 100.0)
-    p100 = max(min_dep, math.floor(wallet_balance * 100.0) / 100.0)
+    if wallet_balance >= min_dep:
+        p25 = max(min_dep, math.floor(wallet_balance * 0.25 * 100.0) / 100.0)
+        p50 = max(min_dep, math.floor(wallet_balance * 0.50 * 100.0) / 100.0)
+        p100 = max(min_dep, math.floor(wallet_balance * 100.0) / 100.0)
+        pct_row = []
+        seen_amounts = set()
+        for label, amt in (("25%", p25), ("50%", p50), ("100%", p100)):
+            amt_key = round(amt, 2)
+            if amt_key in seen_amounts:
+                continue
+            seen_amounts.add(amt_key)
+            pct_row.append(
+                InlineKeyboardButton(text=f"{label} ({amt:,.0f} ₪)", callback_data=f"bank_do_deposit:{tier_id}:{amt:.2f}")
+            )
+    else:
+        pct_row = [
+            InlineKeyboardButton(text=f"Мин. вклад ({min_dep:,.0f} ₪)", callback_data=f"bank_do_deposit:{tier_id}:{min_dep:.2f}")
+        ]
 
     text = (
         f"{tier_info['icon']} <b>ОФОРМЛЕНИЕ ВКЛАДА: {tier_info['name']}</b>\n\n"
@@ -1205,11 +1229,7 @@ def build_deposit_presets_kb(tier_id: str, wallet_balance: float) -> Tuple[str, 
     )
 
     kb_rows = [
-        [
-            InlineKeyboardButton(text=f"25% ({p25:,.0f} ₪)", callback_data=f"bank_do_deposit:{tier_id}:{p25:.2f}"),
-            InlineKeyboardButton(text=f"50% ({p50:,.0f} ₪)", callback_data=f"bank_do_deposit:{tier_id}:{p50:.2f}"),
-            InlineKeyboardButton(text=f"100% ({p100:,.0f} ₪)", callback_data=f"bank_do_deposit:{tier_id}:{p100:.2f}"),
-        ],
+        pct_row,
         [
             InlineKeyboardButton(text="100 ₪", callback_data=f"bank_do_deposit:{tier_id}:100"),
             InlineKeyboardButton(text="500 ₪", callback_data=f"bank_do_deposit:{tier_id}:500"),
@@ -1455,7 +1475,7 @@ async def cmd_deposit(message: types.Message, board_id: str | None = None, strea
         "🏦 <b>ОФОРМЛЕНИЕ ВКЛАДА В БАНК АБУ</b>\n\n"
         "Выбери один из доступных тарифов для надежного сохранения и преумножения шекелей:\n\n"
         f"1. 📦 <b>Сейф Сыча (0.5%/сутки)</b> — бессрочный, вывод в любой момент ({sych_fee_note})\n"
-        "2. 🍺 <b>Депозит Сыча (2.5%/сутки)</b> — заморозка 72ч (7.5% за срок), 0% комиссия\n"
+        "2. 🍺 <b>Депозит Скуфа (2.5%/сутки)</b> — заморозка 72ч (7.5% за срок), 0% комиссия\n"
         "3. 🚀 <b>Пирамида МММ Абу (6.0%/сутки)</b> — заморозка 24ч, 3% риск облавы ОБЭП (-50%)\n\n"
         "<i>Нажми на нужный тариф ниже или просто отправь сумму сообщением в чат:</i>"
     )
@@ -1757,7 +1777,7 @@ async def cb_bank_deposit_menu(callback: types.CallbackQuery, board_id: str | No
             "🏦 <b>ОФОРМЛЕНИЕ ВКЛАДА В БАНК АБУ</b>\n\n"
             "Выбери один из доступных тарифов для надежного сохранения и преумножения шекелей:\n\n"
             f"1. 📦 <b>Сейф Сыча (0.5%/сутки)</b> — бессрочный, вывод в любой момент ({sych_fee_note})\n"
-            "2. 🍺 <b>Депозит Сыча (2.5%/сутки)</b> — заморозка 72ч (7.5% за срок), 0% комиссия\n"
+            "2. 🍺 <b>Депозит Скуфа (2.5%/сутки)</b> — заморозка 72ч (7.5% за срок), 0% комиссия\n"
             "3. 🚀 <b>Пирамида МММ Абу (6.0%/сутки)</b> — заморозка 24ч, 3% риск облавы ОБЭП (-50%)\n\n"
             "<i>Нажми на нужный тариф ниже или напиши сумму сообщением прямо в чат:</i>"
         )

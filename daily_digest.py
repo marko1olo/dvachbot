@@ -46,6 +46,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 logger = logging.getLogger("daily_digest")
 
 UTC = timezone.utc
+MSK = timezone(timedelta(hours=3))
 
 # ─── Финансовые награды и константы ──────────────────────────────────────────
 BASED_OP_REWARD = 25000.0
@@ -83,7 +84,7 @@ except ImportError:
 # Непересекающиеся корзины реакций для небинарного дайджеста (#639631)
 DRAMA_SET: Set[str] = set(SAD_REACTIONS) | {'🙏', '🌚'}
 LAUGH_SET: Set[str] = set(LAUGHING_REACTIONS)
-POSITIVE_SET: Set[str] = set(POSITIVE_REACTIONS) - DRAMA_SET - LAUGH_SET
+POSITIVE_SET: Set[str] = (set(POSITIVE_REACTIONS) | {'👏'}) - DRAMA_SET - LAUGH_SET
 NEGATIVE_SET: Set[str] = set(NEGATIVE_REACTIONS) | set(CLOWN_REACTION) | set(INSULT_REACTIONS)
 THINKING_SET: Set[str] = set(THINKING_REACTIONS) | set(SHOCK_REACTIONS)
 
@@ -114,6 +115,7 @@ class DailyReactionStats:
     sacred_pasta_author_id: Optional[int] = None
     sacred_pasta_reactions: int = 0
     sacred_pasta_snippet: str = ""
+    unique_human_reactors: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -207,6 +209,7 @@ async def collect_daily_reaction_stats(
     author_pos_reactors: Dict[int, Set[int]] = defaultdict(set)
     author_neg_reactors: Dict[int, Set[int]] = defaultdict(set)
     author_earliest_ts: Dict[int, float] = {}
+    all_human_reactors: Set[int] = set()
     # post_num -> (author_id, thinking_or_drama_votes, unique_reactor_count, text_snippet, timestamp)
     post_thinking_map: Dict[int, Tuple[int, int, int, str, float]] = {}
 
@@ -290,6 +293,8 @@ async def collect_daily_reaction_stats(
                 if bucket_key not in seen_post_buckets:
                     seen_post_buckets.add(bucket_key)
                     stats.total_reactions += 1
+                    if reactor_id > 0:
+                        all_human_reactors.add(reactor_id)
                     if bucket == "positive":
                         stats.positive_reactions_total += 1
                     elif bucket == "laugh":
@@ -331,15 +336,37 @@ async def collect_daily_reaction_stats(
                 row_ts,
             )
 
+    stats.unique_human_reactors = len(all_human_reactors)
+
+    # Исключаем пользователей с is_isolated=1 из публичных корон дайджеста,
+    # чтобы награды и карточки получали открытые аноны с видимыми [Тегами].
+    candidate_author_ids: Set[int] = (
+        set(author_pos_counts.keys())
+        | set(author_neg_counts.keys())
+        | {info[0] for info in post_thinking_map.values()}
+    )
+    isolated_uids: Set[int] = set()
+    if candidate_author_ids:
+        try:
+            from common.database import get_isolated_user_ids
+            isolated_uids = set(await get_isolated_user_ids(candidate_author_ids, db=db) or ())
+        except Exception as iso_err:
+            logger.debug("collect_daily_reaction_stats: get_isolated_user_ids fallback: %s", iso_err)
+            isolated_uids = set()
+
     # 1. Базированный ОП: автор с наибольшим количеством уникальных положительных голосов.
     # Детерминированный tie-breaker:
     # 1) максимальное число голосов (x[1])
     # 2) максимальное число уникальных реакторов (len(author_pos_reactors[x[0]]))
     # 3) при равенстве — более ранний пост автора (-author_earliest_ts)
     # 4) при равенстве времени — наименьший author_id (-x[0])
-    if author_pos_counts:
+    pos_candidates = [
+        item for item in author_pos_counts.items()
+        if item[1] > 0 and item[0] not in isolated_uids
+    ]
+    if pos_candidates:
         top_pos_author = max(
-            author_pos_counts.items(),
+            pos_candidates,
             key=lambda x: (
                 x[1],
                 len(author_pos_reactors.get(x[0], ())),
@@ -347,36 +374,41 @@ async def collect_daily_reaction_stats(
                 -x[0],
             )
         )
-        if top_pos_author[1] > 0:
-            stats.based_op_id = top_pos_author[0]
-            stats.based_op_reactions = top_pos_author[1]
+        stats.based_op_id = top_pos_author[0]
+        stats.based_op_reactions = top_pos_author[1]
 
     # 2. Сорт говна: автор с наибольшим количеством уникальных негативных голосов.
     # Не выдаём одновременно based_op и clown одному и тому же анону, если есть второй кандидат.
-    if author_neg_counts:
+    neg_candidates = [
+        item for item in author_neg_counts.items()
+        if item[1] > 0 and item[0] not in isolated_uids and item[0] != stats.based_op_id
+    ]
+    if not neg_candidates:
         neg_candidates = [
             item for item in author_neg_counts.items()
-            if item[1] > 0 and item[0] != stats.based_op_id
+            if item[1] > 0 and item[0] not in isolated_uids
         ]
-        if not neg_candidates:
-            neg_candidates = [item for item in author_neg_counts.items() if item[1] > 0]
-        if neg_candidates:
-            top_neg_author = max(
-                neg_candidates,
-                key=lambda x: (
-                    x[1],
-                    len(author_neg_reactors.get(x[0], ())),
-                    -author_earliest_ts.get(x[0], float('inf')),
-                    -x[0],
-                )
+    if neg_candidates:
+        top_neg_author = max(
+            neg_candidates,
+            key=lambda x: (
+                x[1],
+                len(author_neg_reactors.get(x[0], ())),
+                -author_earliest_ts.get(x[0], float('inf')),
+                -x[0],
             )
-            stats.clown_id = top_neg_author[0]
-            stats.clown_reactions = top_neg_author[1]
+        )
+        stats.clown_id = top_neg_author[0]
+        stats.clown_reactions = top_neg_author[1]
 
     # 3. Священная Паста: пост с наибольшим количеством уникальных реакций мыслей/шока/драмы (минимум 2).
-    if post_thinking_map:
+    pasta_candidates = [
+        item for item in post_thinking_map.items()
+        if item[1][0] not in isolated_uids
+    ]
+    if pasta_candidates:
         top_post = max(
-            post_thinking_map.items(),
+            pasta_candidates,
             key=lambda x: (x[1][1], x[1][2], -x[1][4], -x[0])
         )
         if top_post[1][1] >= MIN_SACRED_PASTA_REACTIONS:
@@ -683,44 +715,44 @@ async def award_daily_digest_winners(
     return awarded_details
 
 
-# ─── Ироничные вердикты редакции /b/ для карточки дайджеста ──────────────────
+# ─── Злые вердикты редакции /b/ для карточки дайджеста ─────────────────────
 DIGEST_BASED_OP_COMMENTARY_POOL: Tuple[str, ...] = (
-    "Борда сегодня расщедрилась на плюсы — случай редкий, как трезвый олдфаг в пятницу. Лови шекели, пока аноны не передумали и не утопили следующий пост в саже.",
-    "Местная публика неожиданно одобрила этот поток сознания. Наслаждайся короной ровно до завтрашнего утра, дальше снова на общих правах.",
-    "Выжал из сырой ленты максимум лайков и даже не спалился на самобусте. По меркам /b/ это уже почти государственная награда.",
-    "Пока остальные строчили простыни в пустоту, этот анон попал в нерв треда. Редакция с подозрением жмёт руку и прячет кассу.",
-    "Столько плюсов за сутки тут не видели со времён последнего обвала биржи. Смотри не зазнайся, местная слава протухает быстрее молока.",
-    "Анон умудрился сказать что-то внятное среди ночного бреда и сорвал банк. Редкая аномалия — записываем в анналы до следующего срача.",
-    "Сутки прошли, а победителя даже не хочется гнать ссаными тряпками. Держи премию, на пару пачек доширака и моральное превосходство хватит.",
-    "Тред единодушно кивнул и потянулся к плюсам — подозрительная дисциплина. Возможно, все просто устали спорить и вымещают силы на кнопке.",
-    "Победил честно, собрал живые реакции и оставил конкурентов глотать пыль в архиве. В паспорте заблестел очередной повод спорить с ньюфагами.",
-    "Если бы на борде платили за вменяемость, экономика давно бы рухнула. Но сегодня исключение — забирай призовой фонд и не слей его в рулетке.",
+    "Хуй знает как, но ты умудрился высрать что-то годное и срубить плюсов. Не расслабляй булки, завтра эта же борда тебя обоссыт с первого поста.",
+    "Народ сегодня расщедрился на лайки вместо привычной сажи. Забирай бабки и не сливай всё в рулетку за пять минут, еблан.",
+    "Единственный внятный пост за сутки среди сплошного ночного поноса. По меркам /b/ это уже тянет на орден, хоть и пахнет подозрением.",
+    "Аноны даже палец с минуса сняли и дотянулись до плюса — событие уровня затмения. Лови шекели, пока публика не протрезвела.",
+    "Пока полконфы месило одну и ту же блевоту, ты попал ровно в нерв. Забирай куш и молись, чтобы завтра не вспомнили твои старые высеры.",
+    "Собрать живые плюсы в этом гадюшнике без накрутки — уже почти фокус. Держи премию, моральное превосходство протухнет к обеду.",
+    "Тред на секунду перестал сраться и молча кивнул. Пиздец редкое зрелище, так что скринь карточку на память о пике формы.",
+    "Забрал кассу честно и оставил остальных жрать архивную пыль. Не зазнавайся, тут с трона выкидывают быстрее, чем остывает доширак.",
+    "Местная публика сегодня добрая как пьяный батя после зарплаты. Выноси двадцать пять косарей, пока не пересчитали.",
+    "Если бы за хуйню тут не платили, раздел давно бы вымер, но сегодня повезло тебе. Считай, отбил подписку на собственные нервы.",
 )
 
 DIGEST_CLOWN_COMMENTARY_POOL: Tuple[str, ...] = (
-    "Настолько уверенно поймать все минусы суток — это почти искусство. Редакция снимает шляпу и молча кладёт ржавую монету в протянутую кружку.",
-    "Пост ещё не успел остыть, а публика уже достала лопаты. Зато в историю дня вошёл без очереди и даже без взятки.",
-    "С таким талантом собирать гнилые помидоры можно открывать овощную лавку прямо в треде. Увы, прибыль за смену ровно один шекель.",
-    "Борда проголосовала единогласно и без апелляций: этот заход отправляется в золотой фонд испанского стыда. Проветривай тред и приходи завтра.",
-    "Не каждый день удаётся сплотить враждующие лагеря одной репликой — обычно для этого нужен апокалипсис. Поздравляем с выдающимся обвалом репутации.",
-    "Народная любовь на /b/ выглядит именно так: громко, коллективно и с запахом серы. Ржавый шекель уже отчеканен, можешь вставить в рамочку.",
-    "Даже самые терпеливые молчуны не выдержали и потянулись к минусу. В следующий раз попробуй хотя бы перечитать текст перед отправкой.",
-    "Показательный мастер-класс, как за одно сообщение потерять уважение половины конфы. Слава дурная, зато охват выше, чем у рекламы.",
-    "Обычно за такую работу берут штраф, но редакция сегодня добрая. Держи утешительную монетку на обратный билет из архива.",
-    "Статистика вещь упрямая: сколько ни оправдывайся, табло уже всё записало. До следующего утра это твоя личная доска почёта.",
+    "С разбега нырнул в выгребную яму и ещё удивляешься, откуда брызги. Забирай ржавый шекель и обтекай до завтрашнего дайджеста.",
+    "Не успел дописать пост, а ссаные тряпки уже долетели до монитора. Поздравляю, сплотил весь срач в одну дружную очередь за минусом.",
+    "Так хуёво зайти в тред — это ещё надо постараться. Проветривай ветку, один шекель на билет из позора мы тебе уже отчеканили.",
+    "Народная любовь на /b/ выглядит именно так: громко, дружно и с лопатой говна сверху. Вытрись и приходи за добавкой завтра.",
+    "Даже самые ленивые молчаливые сычи проснулись, чтобы ткнуть в твой высер. Охват бешеный, уважение строго в минусе.",
+    "Показательный мастер-класс, как одним сообщением заставить половину раздела потянуться за блевотой. Держи монетку, артист.",
+    "Статистика не врёт, как ни оправдывайся в реплаях: табло уже всё записало. До утра висишь на доске позора без права апелляции.",
+    "Борда сегодня и так обленилась жать кнопки, но ради твоего шедевра даже она нашла силы. Цени признание, ёпта.",
+    "За такую работу обычно доплачивают санитарам, но редакция сегодня щедрая. Получи свой ржавый грош и сиди тихо.",
+    "Обычно тут спорят до утра, а тут все молча согласились, что это пиздец. Историческое единодушие, хоть и не в твою пользу.",
 )
 
 DIGEST_SACRED_PASTA_COMMENTARY_POOL: Tuple[str, ...] = (
-    "Аноны на секунду перестали кидаться грязью и уставились в монитор с пустым взглядом. Для ночной ленты это уже полноценное философское открытие.",
-    "Глубина мысли под вопросом, но коллективный ступор в реакциях зафиксирован официально. Скриньте, пока автор сам не понял, что написал.",
-    "Редкий текст, после которого хочется налить чаю, посмотреть в потолок и молча закрыть вкладку. Редакция выписывает премию за удар по мозгу.",
-    "Никто не уверен, это гениальное озарение или недосып третьих суток. В любом случае народ думал громче обычного — значит, паста удалась.",
-    "Пост вызвал больше вопросительных знаков, чем налоговая декларация. Отправляем в скрижаль борды, пусть потомки расшифровывают.",
-    "Пока в соседних ветках мерились скринами, здесь внезапно включили мозги. Короткий проблеск разума оплачен по утверждённому тарифу.",
-    "Эффект разорвавшейся методички: половина читателей зависла, вторая перечитывает третий раз. Заслуженный кусок славы и пять тысяч сверху.",
-    "Иногда для статуса классики не нужен роман — хватает одной фразы, которая ломает ход мыслей. Анон попал точно в висок.",
-    "Спорный шедевр, но равнодушных не оставил даже среди сонных дежурных. В архиве эта строка точно не запылится.",
-    "Уровень задумчивости зашкалил так, что модераторы на минуту забыли про банхаммер. Премия уходит автору — трать с умом, если остался.",
+    "Аноны на минуту перестали кидаться говном и тупо уставились в экран. Для местной помойки это уже почти прорыв в философию.",
+    "Никто так и не понял, это глубокая мысль или тебя просто накрыло на третьих сутках без сна. В любом случае мозги скрипнули — держи пятёру.",
+    "Пост, после которого хочется налить чаю, молча охуеть от жизни и закрыть вкладку. Скриньте, пока автор сам не удалил.",
+    "Половина читателей зависла, вторая перечитывает третий раз и не верит глазам. Заслуженная премия за аккуратный вынос мозга.",
+    "Запустил такой пиздец в головы, что даже дежурные срачеры забыли ответить матом. Отправляем в архив под стекло.",
+    "Не уверен, что автор сам разберёт свой же текст на трезвую голову. Но народ задумался, а значит паста своё отработала.",
+    "Редкий момент, когда посреди ночного болота кто-то сказал не хуйню, а загадочную хуйню. Пять тысяч уходят по тарифу.",
+    "Текст пробил броню даже самым отбитым завсегдатаям. Завязывай с этим, а то раздел ещё начнёт думать на постоянку.",
+    "В соседних ветках мерились картинками, а тут внезапно включили серое вещество. Пусть потомки расшифровывают этот выстрел в висок.",
+    "Уровень охуевания в реакциях зашкалил выше нормы. Поздравляю, эта строка в архиве уже не запылится.",
 )
 
 _DIGEST_COMMENTARY_POOLS: Dict[str, Tuple[str, ...]] = {
@@ -728,7 +760,82 @@ _DIGEST_COMMENTARY_POOLS: Dict[str, Tuple[str, ...]] = {
     "clown": DIGEST_CLOWN_COMMENTARY_POOL,
     "sacred_pasta": DIGEST_SACRED_PASTA_COMMENTARY_POOL,
 }
+
+# ─── Ротация углов подачи, шапок, подзаголовков и подвалов по дате ───────────
+DIGEST_EDITORIAL_ANGLES: Tuple[str, ...] = (
+    "протокол ночного патологоанатома: сухой чёрный юмор, диагнозы и факты без жалости",
+    "злой вахтёр общаги: коротко, грубо, по делу, всех подозреваешь в тупости и накрутке",
+    "криминальная сводка с помойки: протокол, подельники, улики, приговор без апелляции",
+    "сметчик-циник: считаешь плюсы, минусы и проёбанное время как грязные бабки в кассе",
+    "дежурный редактор после третьей смены без сна: злая усталость, сарказм и крепкий мат",
+    "военкор траншейного срача: докладываешь, кто отжал высоту, а кто захлебнулся в жиже",
+)
+
+DIGEST_LEAD_TEMPLATES: Tuple[str, ...] = (
+    "Вскрываем суточную помойку: кто реально зажёг тред, а кого коллективно утопили в говне.",
+    "Ночной разбор полётов без вазелина. Считаем живые голоса, раздаём бабки и выписываем позор.",
+    "Смена закрыта, санитары вышли на обход. Смотрим, кто утащил кассу, а кто обтёк.",
+    "Никакой толерантности и фальшивых накруток — только голая арифметика суточного срача.",
+    "За сутки тут снова навалили гору текста. Отделяем редкую годноту от отборной срани.",
+    "Докладываем обстановку из окопов /b/: кому медаль и шекели, кому ржавый грош в кружку.",
+)
+
+DIGEST_FOOTER_TEMPLATES: Tuple[str, ...] = (
+    "Не нойте потом в треде — жмите реакции, иначе корону снова унесут случайные ебланы.",
+    "Плюсуйте годноту и топите понос: завтра в 03:00 МСК табло снова всё запишет.",
+    "Лень жать кнопку — не скулите, что пять минусов решают судьбу раздела.",
+    "Голосуйте руками, а не соплями в реплаях. Следующий расчёт ровно через сутки.",
+    "Хотите другую доску почёта — вставайте с дивана и ставьте сажу тем, кто заслужил.",
+    "Архив не прощает: ставьте реакции честно, завтра снова вскроем свежую смену.",
+)
+
+DIGEST_OP_LINE_TEMPLATES: Tuple[str, ...] = (
+    "Забрал <b>{n}</b> живых плюсов и угара — редкость для этой ямы.",
+    "Выжал <b>{n}</b> одобрительных голосов, пока остальные месили жижу.",
+    "Срубил <b>{n}</b> живых лайков от людей, а не от ботов.",
+    "Набил <b>{n}</b> плюсов и оставил весь раздел глотать пыль.",
+    "Собрал <b>{n}</b> живых реакций одобрения — касса сегодня твоя.",
+    "Вытащил <b>{n}</b> плюсов без накрутки и самобуста.",
+)
+
+DIGEST_CLOWN_LINE_LOW_TEMPLATES: Tuple[str, ...] = (
+    "Всего <b>{n}</b> живых минусов — борда сегодня размякла и зажала сажу.",
+    "<b>{n}</b> живых минусов, и этого хватило — раздел обленился в край.",
+    "Поймал <b>{n}</b> минусов — мало, но остальные вообще ссали жать кнопку.",
+    "Скромные <b>{n}</b> живых дизлайков: даже хейтеры сегодня спят.",
+    "Наскрёб <b>{n}</b> минусов — слабый урожай, но ты всё равно первый снизу.",
+    "Ровно <b>{n}</b> живых тычков сажи — народ зажал помидоры, но приз твой.",
+)
+
+DIGEST_CLOWN_LINE_HIGH_TEMPLATES: Tuple[str, ...] = (
+    "Поймал <b>{n}</b> живых минусов и ссаных тряпок от борды.",
+    "Огрёб <b>{n}</b> живых дизлайков и сажи — единодушие редкое.",
+    "Собрал <b>{n}</b> живых минусов в табло без права апелляции.",
+    "Народ дружно накидал <b>{n}</b> порций сажи и блевоты.",
+    "Выгреб <b>{n}</b> живых минусов — тред не пожалел лопат.",
+    "Схлопотал <b>{n}</b> отрицательных реакций от живых людей.",
+)
+
+DIGEST_PASTA_LINE_TEMPLATES: Tuple[str, ...] = (
+    "Заставил народ зависнуть: <b>{n}</b> живых мыслей, шока и драмы.",
+    "Вклинил ступор в головы: <b>{n}</b> реакций размышлений и охуевания.",
+    "Поймал <b>{n}</b> живых реакций шока, драмы и тяжелых дум.",
+    "Нагнал философии на <b>{n}</b> живых голосов без мимиков.",
+    "Пробил броню ленты: <b>{n}</b> мыслей, шока и драмы в сумме.",
+    "Собрал <b>{n}</b> живых реакций задумавшихся анонов.",
+)
+
 _RECENT_DIGEST_VERDICTS: deque[str] = deque(maxlen=18)
+
+
+def _format_digest_window_msk(stats: DailyReactionStats) -> str:
+    """Форматирует точное расчётное окно суток в МСК для шапки карточки."""
+    try:
+        start_s = datetime.fromtimestamp(float(stats.start_ts), tz=MSK).strftime("%d.%m %H:%M")
+        end_s = datetime.fromtimestamp(float(stats.end_ts), tz=MSK).strftime("%d.%m %H:%M")
+        return f"окно {start_s}–{end_s} МСК"
+    except (OverflowError, OSError, ValueError, TypeError):
+        return f"за сутки {stats.digest_date}"
 _HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
 
 
@@ -816,16 +923,27 @@ async def generate_digest_commentary(
     if not fallbacks or os.getenv("PYTEST_CURRENT_TEST"):
         return fallbacks
 
+    reactors_info = (
+        f", уникальных живых реакторов: {stats.unique_human_reactors}"
+        if stats.unique_human_reactors > 0
+        else ""
+    )
     summary_lines = [
         f"Дата: {stats.digest_date}",
-        f"Постов: {stats.total_posts}, реакций: {stats.total_reactions} "
+        f"Постов: {stats.total_posts}, живых реакций (без ботов/мимиков): {stats.total_reactions}{reactors_info} "
         f"(+{stats.positive_reactions_total} / 😂{stats.laugh_reactions_total} / "
         f"-{stats.negative_reactions_total} / 🤔{stats.thinking_reactions_total} / 😢{stats.drama_reactions_total})",
     ]
     if "based_op" in fallbacks:
         summary_lines.append(f"based_op: {stats.based_op_reactions} положительных реакций")
     if "clown" in fallbacks:
-        summary_lines.append(f"clown: {stats.clown_reactions} негативных реакций")
+        if stats.clown_reactions <= 5:
+            summary_lines.append(
+                f"clown: {stats.clown_reactions} негативных реакций "
+                "(МАЛО! Высмей обленившийся /b/, который размяк и зажал минусы, НЕ раздувай эти крохи до сенсации)"
+            )
+        else:
+            summary_lines.append(f"clown: {stats.clown_reactions} негативных реакций")
     if "sacred_pasta" in fallbacks:
         snippet = re.sub(r"\s+", " ", (stats.sacred_pasta_snippet or "").strip())[:160]
         summary_lines.append(
@@ -833,12 +951,20 @@ async def generate_digest_commentary(
         )
 
     current_year = datetime.now(UTC).year
+    editorial_angle = DIGEST_EDITORIAL_ANGLES[_digest_seed(stats.digest_date, 11) % len(DIGEST_EDITORIAL_ANGLES)]
     prompt = (
-        "Ты — язвительный главред культовой анонимной газеты раздела /b/. "
+        "Ты — злой, циничный главред ночного раздела /b/. "
         f"Текущий год: {current_year} — НЕ упоминай 2023/2024 как текущий год. "
-        "Напиши по 1-2 коротких хлестких ироничных предложения для каждой указанной номинации суточного дайджеста. "
-        "Стиль: сухой ироничный цинизм классической имиджборды, без канцеляризма, без зумерского сленга "
-        "(кринж, клоун, вайб, дофамин, токсик, ред флаг), без угроз, призывов к суициду, деанона и HTML-тегов. "
+        f"Угол подачи на сегодня: {editorial_angle}. "
+        "Напиши по 1-2 коротких хлестких предложения с чёрным юмором и уместным русским матом для каждой номинации. "
+        "Жёсткий стиль классической имиджборды: без соевого пиара, без пресс-релизов, без воды и без морализаторства. "
+        "ЗАПРЕЩЁННЫЕ штампы: «персонаж дня», «местная сенсация», «местной сенсацией», «графоман», «настроение толпы», "
+        "«балансом тянуть», «новогодняя дата отключила», «удивительно, но». "
+        "Также запрещены зумерский сленг (кринж, клоун, вайб, дофамин, токсик, ред флаг), угрозы, суицид, деанон и HTML-теги. "
+        "Примеры нужного тона (не копируй дословно, держи планку):\n"
+        '- based_op: "Хуй знает как, но ты высрал единственный внятный пост среди ночного поноса. Забирай бабки, завтра тебя всё равно обоссут."\n'
+        '- clown: "Пять минусов на полторы тысячи постов — борда вообще охуела и размякла. Но даже этого хватило, чтобы ты унёс ржавый шекель."\n'
+        '- sacred_pasta: "Аноны на минуту перестали кидаться говном и тупо уставились в экран. Держи пятёру за аккуратный вынос мозга."\n'
         f"Язык ответа: {'русский' if stream == 'ru' else stream}. "
         "Верни строго валидный JSON-объект с ключами "
         + ", ".join(f'"{k}"' for k in fallbacks.keys())
@@ -915,14 +1041,23 @@ def format_daily_digest_card(
         verdicts[key] = v
         used_verdicts.append(v)
 
+    lead_line = DIGEST_LEAD_TEMPLATES[_digest_seed(stats.digest_date, 21) % len(DIGEST_LEAD_TEMPLATES)]
+    footer_line = DIGEST_FOOTER_TEMPLATES[_digest_seed(stats.digest_date, 22) % len(DIGEST_FOOTER_TEMPLATES)]
+    op_line_tpl = DIGEST_OP_LINE_TEMPLATES[_digest_seed(stats.digest_date, 23) % len(DIGEST_OP_LINE_TEMPLATES)]
+    clown_low_tpl = DIGEST_CLOWN_LINE_LOW_TEMPLATES[_digest_seed(stats.digest_date, 24) % len(DIGEST_CLOWN_LINE_LOW_TEMPLATES)]
+    clown_high_tpl = DIGEST_CLOWN_LINE_HIGH_TEMPLATES[_digest_seed(stats.digest_date, 25) % len(DIGEST_CLOWN_LINE_HIGH_TEMPLATES)]
+    pasta_line_tpl = DIGEST_PASTA_LINE_TEMPLATES[_digest_seed(stats.digest_date, 26) % len(DIGEST_PASTA_LINE_TEMPLATES)]
+    window_label = _format_digest_window_msk(stats)
+
     # Форматирование номинанта Базированного ОП
     if stats.based_op_id and stats.based_op_reactions > 0:
         op_anon = _mask_anon(stats.based_op_id)
         op_verdict = html.escape(verdicts["based_op"])
+        op_count_line = op_line_tpl.format(n=stats.based_op_reactions)
         op_block = (
             f"👑 <b>Базированный ОП суток:</b>\n"
             f"👉 <b>{op_anon}</b>\n"
-            f"Собрал <b>{stats.based_op_reactions}</b> одобрительных реакций анонов!\n"
+            f"{op_count_line}\n"
             f"🗞 <i>«{op_verdict}»</i>\n"
             f"💰 <i>Награда: +{int(BASED_OP_REWARD):,} ₪ и золотой бейдж в /passport.</i>"
         )
@@ -936,10 +1071,14 @@ def format_daily_digest_card(
     if stats.clown_id and stats.clown_reactions > 0:
         clown_anon = _mask_anon(stats.clown_id)
         clown_verdict = html.escape(verdicts["clown"])
+        if stats.clown_reactions <= 5:
+            clown_count_line = clown_low_tpl.format(n=stats.clown_reactions)
+        else:
+            clown_count_line = clown_high_tpl.format(n=stats.clown_reactions)
         clown_block = (
             f"💩 <b>Обосрамс суток:</b>\n"
             f"👉 <b>{clown_anon}</b>\n"
-            f"Собрал <b>{stats.clown_reactions}</b> минусов и сажи от борды.\n"
+            f"{clown_count_line}\n"
             f"🗞 <i>«{clown_verdict}»</i>\n"
             f"🪙 <i>Утешительный приз: 1 ржавый шекель на проезд.</i>"
         )
@@ -953,6 +1092,7 @@ def format_daily_digest_card(
     if stats.sacred_pasta_post_num and stats.sacred_pasta_reactions >= MIN_SACRED_PASTA_REACTIONS:
         pasta_anon = _mask_anon(stats.sacred_pasta_author_id or 0)
         pasta_verdict = html.escape(verdicts["sacred_pasta"])
+        pasta_count_line = pasta_line_tpl.format(n=stats.sacred_pasta_reactions)
         raw_text = stats.sacred_pasta_snippet.strip()
         if len(raw_text) > 180:
             raw_text = raw_text[:180] + "..."
@@ -961,7 +1101,7 @@ def format_daily_digest_card(
         pasta_block = (
             f"📜 <b>Священная Паста суток:</b>\n"
             f"Пост <b>#{stats.sacred_pasta_post_num}</b> от <b>{pasta_anon}</b>\n"
-            f"Собрал <b>{stats.sacred_pasta_reactions}</b> реакций мыслей, шока и драмы!\n"
+            f"{pasta_count_line}\n"
             f"💬 <i>«{safe_snippet}»</i>\n"
             f"🗞 <i>«{pasta_verdict}»</i>\n"
             f"💰 <i>Премия автору: +{int(SACRED_PASTA_REWARD):,} ₪ и почетный статус.</i>"
@@ -972,12 +1112,19 @@ def format_daily_digest_card(
             "<i>Философов и шок-контента сегодня не нашлось — думайте шире, аноны.</i>"
         )
 
+    human_note = (
+        f" (от <b>{stats.unique_human_reactors}</b> живых анонов, без ботов/мимиков)"
+        if stats.unique_human_reactors > 0
+        else " (без ботов/мимиков)"
+    )
+
     card = (
         f"📰 <b>СУТОЧНЫЙ ДАЙДЖЕСТ РЕАКЦИЙ ТГАЧ | {stats.digest_date}</b>\n"
-        f"<i>Итоги реакции-войн за прошедшие 24 часа. Кто сорвал банк треда, а кто поймал все помидоры.</i>\n\n"
+        f"<i>{window_label} · только живые реакции без ботов</i>\n"
+        f"<i>{lead_line}</i>\n\n"
         f"📊 <b>Суточная сводка:</b>\n"
         f"• Опубликовано постов: <code>{stats.total_posts}</code>\n"
-        f"• Всего реакций: <code>{stats.total_reactions}</code>\n"
+        f"• Всего реакций: <code>{stats.total_reactions}</code>{human_note}\n"
         f"  (🔥 Одобрение: <b>{stats.positive_reactions_total}</b> | "
         f"😂 Угар/Ор: <b>{stats.laugh_reactions_total}</b> | "
         f"💩 Сажа/Минус: <b>{stats.negative_reactions_total}</b> | "
@@ -988,7 +1135,7 @@ def format_daily_digest_card(
         f"{clown_block}\n\n"
         f"{pasta_block}\n"
         f"────────────────────\n"
-        f"🎲 <i>Ставь реакции на посты — решай, кто тянет тред, а кто летит в архив с позором.</i>"
+        f"🎲 <i>{footer_line}</i>"
     )
 
     return card
@@ -1236,10 +1383,27 @@ def build_digest_voice_script(
     return script
 
 
-def _build_digest_voice_keyboard() -> Any:
-    """Compact inline action bar attached to the daily radio voice recap."""
+def _build_digest_voice_keyboard(
+    *,
+    is_channel: bool = False,
+    bot_username: Optional[str] = None,
+) -> Any:
+    """Compact inline action bar attached to the daily radio voice recap.
+
+    On public channels (chat_id < 0 / username), uses deep-link URLs opening the bot DM
+    so tapping buttons never posts or edits interactive hubs inside the news channel.
+    """
     from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+    if is_channel:
+        uname = (bot_username or "dvach_chatbot").lstrip("@").strip() or "dvach_chatbot"
+        return InlineKeyboardMarkup(
+            inline_keyboard=[[
+                InlineKeyboardButton(text="🎲 /bet", url=f"https://t.me/{uname}?start=bet"),
+                InlineKeyboardButton(text="⚖️ Суд /b/", url=f"https://t.me/{uname}?start=court"),
+                InlineKeyboardButton(text="📊 /stats_hub", url=f"https://t.me/{uname}?start=stats_hub"),
+            ]]
+        )
     return InlineKeyboardMarkup(
         inline_keyboard=[[
             InlineKeyboardButton(text="🎲 /bet", callback_data="bet:hub"),
@@ -1298,11 +1462,26 @@ async def publish_digest_voice_recap(
             return False
 
         from aiogram.types import BufferedInputFile
+        is_channel_target = (
+            (isinstance(chat_id, int) and chat_id < 0)
+            or (isinstance(chat_id, str) and (chat_id.strip().startswith("-") or chat_id.strip().startswith("@")))
+        )
+        bot_uname = "dvach_chatbot"
+        if is_channel_target:
+            try:
+                me = await bot.get_me()
+                if me and getattr(me, "username", None):
+                    bot_uname = str(me.username)
+            except Exception as _me_err:
+                logger.debug("digest voice get_me fallback: %s", _me_err)
         send_kwargs: Dict[str, Any] = {
             "chat_id": chat_id,
             "voice": BufferedInputFile(audio, filename="digest_radio.ogg"),
             "caption": "📻 Сводка /b/",
-            "reply_markup": _build_digest_voice_keyboard(),
+            "reply_markup": _build_digest_voice_keyboard(
+                is_channel=is_channel_target,
+                bot_username=bot_uname,
+            ),
         }
         if isinstance(reply_to_message_id, int) and not isinstance(reply_to_message_id, bool):
             send_kwargs["reply_to_message_id"] = reply_to_message_id

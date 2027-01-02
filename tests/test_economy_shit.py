@@ -161,11 +161,12 @@ class TestLiveShitHandler(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(thrower_items["shit_gun"])
             self.assertLessEqual(before + 3600, thrower_items["shit_until"])
             self.assertLessEqual(thrower_items["shit_until"], before + 3602)
-            # Цель не тронута, и фольга не расходуется - она защищает
-            # многократно, пока не истекла.
+            # Цель не тронута говном, а фольга получила износ (-2ч) или сгорела (5% шанс).
             target_items = await live.items_of(TARGET)
             self.assertNotIn("shit_until", target_items)
-            self.assertEqual(target_items["tinfoil_hat"], hat_until)
+            if "tinfoil_hat" in target_items:
+                self.assertLessEqual(target_items["tinfoil_hat"], hat_until)
+            msg.bot.send_message.assert_awaited()
 
     async def test_expired_tinfoil_hat_does_not_protect(self):
         """Просроченная фольга не отражает: статус уходит цели, а не стрелку."""

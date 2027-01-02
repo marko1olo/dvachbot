@@ -429,9 +429,10 @@ async def _load_user_active_items_for_update(db, user_id: int, board_id: str) ->
     return await _get_user_active_items(db, user_id, board_id)
 
 
-async def _save_user_active_items(db, user_id: int, board_id: str, items: Dict[str, Any]):
+async def _save_user_active_items(db, user_id: int, board_id: str, items: Dict[str, Any], sync_keys: Optional[Tuple[str, ...]] = None):
     """
-    Сохраняет active_items пользователя в БД и синхронизирует состояние по всем строкам бордов.
+    Сохраняет active_items пользователя в БД и аккуратно синхронизирует затронутые ключи
+    на соседних досках (без полной перезаписи чужих бордовых флагов).
     """
     serialized = json.dumps(items, ensure_ascii=False)
     await db.execute(
@@ -439,12 +440,36 @@ async def _save_user_active_items(db, user_id: int, board_id: str, items: Dict[s
         "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
         (user_id, board_id, serialized)
     )
-    # Кросс-борд синхронизация эскроу для предотвращения дюпа на других бордах
-    async with db.execute("SELECT board_id FROM Users WHERE user_id = ? AND board_id != ?", (user_id, board_id)) as c:
-        other_boards = [r[0] for r in await c.fetchall()]
-    for ob_id in other_boards:
-        await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
-                         (serialized, user_id, ob_id))
+    # Safe key-level cross-board escrow sync so sibling boards keep unrelated board-local state
+    async with db.execute("SELECT board_id, active_items FROM Users WHERE user_id = ? AND board_id != ?", (user_id, board_id)) as c:
+        other_rows = await c.fetchall()
+    if not other_rows:
+        return
+    if sync_keys is None:
+        from common.bot_helpers import sync_cross_board_combat_state
+        await sync_cross_board_combat_state(db, user_id, board_id, items)
+        return
+    for ob_id, ob_raw in other_rows:
+        try:
+            ob_data = json.loads(ob_raw) if isinstance(ob_raw, str) and ob_raw else {}
+        except Exception:
+            ob_data = {}
+        if not isinstance(ob_data, dict):
+            ob_data = {}
+        changed = False
+        for k in sync_keys:
+            if k in items:
+                if ob_data.get(k) != items[k] or k not in ob_data:
+                    ob_data[k] = items[k]
+                    changed = True
+            elif k in ob_data:
+                ob_data.pop(k, None)
+                changed = True
+        if changed:
+            await db.execute(
+                "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                (json.dumps(ob_data, ensure_ascii=False), user_id, ob_id),
+            )
 
 
 def extract_item_for_escrow(active_items: Dict[str, Any], item_id: str, item_type: str) -> Tuple[bool, Dict[str, Any], str]:

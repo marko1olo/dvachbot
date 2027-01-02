@@ -363,5 +363,5 @@ class TestExtinguisherAndCombatRebalance(unittest.IsolatedAsyncioTestCase):
         for _ in range(5):
             await main.cb_shop_buy(cb, board_id="b")
         items = await main._get_user_active_items(self.db, user_id, "b")
-        max_cap = now + 4 * 3600
-        self.assertTrue(items.get("shield_until") <= max_cap)
+        max_cap = int(time.time()) + 4 * 3600
+        self.assertLessEqual(items.get("shield_until"), max_cap)

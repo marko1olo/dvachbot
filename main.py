@@ -5649,17 +5649,17 @@ def _build_lootbox_shop_content(user_id: int, balance: float, active_items: dict
         f"🗑️ <b>1. Мусорный Пакет ({p_trash} ₪):</b>\n"
         f"• 50% — Мусор/заначки (кешбэк 10-20 ₪)\n"
         f"• 32% — Расходники (Говно, Аминазин, Заточка, Баллон)\n"
-        f"• 15% — Редкий лут + титул [Сборщик Стеклотары]\n"
-        f"• 3% — 🔥 <b>ДЖЕКПОТ</b> (Пативэн/Мут-Ган/350 ₪ + [Король Помойки])\n\n"
+        f"• 15% — Редкий лут и запчасти\n"
+        f"• 3% — 🔥 <b>ДЖЕКПОТ</b> (Пативэн / Мут-Ган / 350 ₪)\n\n"
         f"👑 <b>2. Золотой Сейф Китов ({p_gold} ₪):</b>\n"
-        f"• 35% — Артефакты (кешбэк 50-130 ₪)\n"
-        f"• 35% — Элитный шмот (10% перм + [Шекелевый Барон], 90% 30д)\n"
-        f"• 25% — Щит + Заточка/Баллон + Аминазин\n"
-        f"• 5% — 🌟 <b>МИФ-ДЖЕКПОТ</b> (1.5k ₪/Шапочка перм/3k ₪ + [Золотой Кит])\n\n"
+        f"• 40% — Артефакты (кешбэк 50-130 ₪)\n"
+        f"• 25% — Элитный шмот (часть перм., остальное 30д)\n"
+        f"• 30% — Щит + Заточка/Баллон + Аминазин\n"
+        f"• 5% — 🌟 <b>МИФ-ДЖЕКПОТ</b> (до 3k ₪ / перм. реликвия)\n\n"
         f"🐋 <b>3. Сейф Олигарха ({whale_price_header}):</b>\n"
         f"{whale_extra_line}"
         f"• 50 000 ₪ × 1.5ⁿ (сброс в 00:00 UTC) | 70% стоимости burn в Фонд Абу\n"
-        f"• 10% — 👑👑 <b>Миф-статус</b> (Префикс 👑👑 на 24ч / Указ Абу)\n"
+        f"• 10% — 🎙️👑 <b>Миф-дроп</b> (5% ваучер <code>/chad_hit</code> + 5% 2× Огнетушитель ОБЭП)\n"
         f"• 25% — ⚜️ Престиж-шмот (Монокль, Мантия Падишаха)\n"
         f"• 20% — 🧯 Дип-Паспорт и Огнетушитель ОБЭП\n"
         f"• 15% — 🪙 Слиток (+15k ₪) | 30% — 📜 Грамота лоха (+1 ₪)"
@@ -6277,29 +6277,30 @@ async def cmd_buy(message: types.Message, board_id: str | None, stream: str = 'r
 
     text_parts = (message.text or "").split(maxsplit=1)
     if len(text_parts) < 2:
+        p = lambda k: get_current_item_price(k, user_id=user_id)
         await message.reply(
             "🛒 <b>БЫСТРАЯ ПОКУПКА /buy (ВИТРИНА)</b>\n\n"
             "Использование: <code>/buy &lt;номер или название&gt;</code>\n\n"
             "<b>⚔️ Черный рынок (товары 1..12):</b>\n"
-            "1. 🔪 Заточка — 300 ₪ (<code>/buy 1</code> или <code>/buy заточка</code>)\n"
-            "2. 🧯 Перцовка — 300 ₪ (<code>/buy 2</code> или <code>/buy перцовка</code>)\n"
-            "3. 🔇 Мутган — 500 ₪ (<code>/buy 3</code> или <code>/buy мутган</code>)\n"
-            "4. 🚽 Слабительное — 500 ₪ (<code>/buy 4</code> или <code>/buy слабительное</code>)\n"
-            "5. 💊 Шизотаблетка — 650 ₪ (<code>/buy 5</code> или <code>/buy шизотаблетка</code>)\n"
-            "6. 🚮 Билет Дворника — 850 ₪ (<code>/buy 6</code> или <code>/buy дворник</code>)\n"
-            "7. 🚔 Пативэн — 1500 ₪ (<code>/buy 7</code> или <code>/buy пативэн</code>)\n"
-            "8. 🧯 Огнетушитель ОБЭП — 1200 ₪ (<code>/buy 8</code> или <code>/buy огнетушитель</code>)\n"
-            "9. 🐒 Говно — 80 ₪ (<code>/buy говно</code> или <code>/buy говно 5</code>, до 20 шт)\n"
-            "10. 🤮 Блевота — 90 ₪ (<code>/buy 10</code> или <code>/buy блевота</code>)\n"
-            "11. 🇺🇦 Флаг Украины — 120 ₪ (<code>/buy 11</code> или <code>/buy flag_ua</code>)\n"
-            "12. 🇷🇺 Флаг России — 120 ₪ (<code>/buy 12</code> или <code>/buy flag_ru</code>)\n\n"
+            f"1. 🔪 Заточка — {p('knife'):,} ₪ (<code>/buy 1</code> или <code>/buy заточка</code>)\n"
+            f"2. 🧯 Перцовка — {p('pepperspray'):,} ₪ (<code>/buy 2</code> или <code>/buy перцовка</code>)\n"
+            f"3. 🔇 Мутган — {p('mute'):,} ₪ (<code>/buy 3</code> или <code>/buy мутган</code>)\n"
+            f"4. 🚽 Слабительное — {p('laxative'):,} ₪ (<code>/buy 4</code> или <code>/buy слабительное</code>)\n"
+            f"5. 💊 Шизотаблетка — {p('schizopill'):,} ₪ (<code>/buy 5</code> или <code>/buy шизотаблетка</code>)\n"
+            f"6. 🚮 Билет Дворника — {p('janitor'):,} ₪ (<code>/buy 6</code> или <code>/buy дворник</code>)\n"
+            f"7. 🚔 Пативэн — {p('partyvan'):,} ₪ (<code>/buy 7</code> или <code>/buy пативэн</code>)\n"
+            f"8. 🧯 Огнетушитель ОБЭП — {p('extinguisher_obep'):,} ₪ (<code>/buy 8</code> или <code>/buy огнетушитель</code>)\n"
+            f"9. 🐒 Говно — {p('shit'):,} ₪ (<code>/buy говно</code> или <code>/buy говно 5</code>, до 20 шт)\n"
+            f"10. 🤮 Блевота — {p('vomit'):,} ₪ (<code>/buy 10</code> или <code>/buy блевота</code>)\n"
+            f"11. 🇺🇦 Флаг Украины — {p('flag_ua'):,} ₪ (<code>/buy 11</code> или <code>/buy flag_ua</code>)\n"
+            f"12. 🇷🇺 Флаг России — {p('flag_ru'):,} ₪ (<code>/buy 12</code> или <code>/buy flag_ru</code>)\n\n"
             "<b>💊 Аптека, защита и кейсы:</b>\n"
-            "• 💊 Аптечка (Аминазин) — 60 ₪ (<code>/buy аптечка</code>)\n"
-            "• 🪞 Зеркальный щит — 500 ₪ (<code>/buy щит</code>)\n"
-            "• 👽 Фольга (Шапочка) — 450 ₪ (<code>/buy фольга</code>)\n"
-            "• 📦 Мусорный пакет — 150 ₪ (<code>/buy кейс</code>)\n"
-            "• 👑 Золотой сейф — 500 ₪ (<code>/buy сейф</code>)\n"
-            "• 🐋 Сейф олигарха — 50 000 ₪ (<code>/buy кит</code>)\n\n"
+            f"• 💊 Аптечка (Аминазин) — {p('pills'):,} ₪ (<code>/buy аптечка</code>)\n"
+            f"• 🪞 Зеркальный щит — {p('shield'):,} ₪ (<code>/buy щит</code>)\n"
+            f"• 👽 Фольга (Шапочка) — {p('tinfoil'):,} ₪ (<code>/buy фольга</code>)\n"
+            f"• 📦 Мусорный пакет — {p('lootbox_trash'):,} ₪ (<code>/buy кейс</code>)\n"
+            f"• 👑 Золотой сейф — {p('lootbox_gold'):,} ₪ (<code>/buy сейф</code>)\n"
+            f"• 🐋 Сейф олигарха — от 50 000 ₪ (<code>/buy кит</code>)\n\n"
             "💡 Полный ассортимент доступен в меню: <b>/shop</b> и <b>/wardrobe</b>.",
             parse_mode="HTML"
         )
@@ -8339,49 +8340,43 @@ async def execute_shop_purchase(db, user_id: int, board_id: str, item: str) -> t
 
         active_items = await _get_user_active_items(db, user_id, board_id)
 
-        # Lootbox openings
-        if item == "lootbox_trash":
-            tier, title, desc, payload, base_cash = lootbox_engine.roll_trash_lootbox(active_items)
-            ok, _ = await deduct_user_global_balance(db, user_id, board_id, price)
-            if not ok:
-                return False, "Ошибка списания баланса.", balance
-            await record_user_transaction(db, user_id, -price, 'shop', f'Покупка: {item}')
-            active_items, final_cash, recycle_note = lootbox_engine.apply_lootbox_reward(active_items, payload, base_cash, case_type="trash")
-            if final_cash > 0:
-                await add_user_global_balance(db, user_id, board_id, final_cash)
-                await record_user_transaction(db, user_id, final_cash, 'shop', f'Кешбэк/награда: {item}')
+        # Lootbox openings (fully atomic inside db_transaction)
+        if item in ("lootbox_trash", "lootbox_gold"):
+            is_gold = (item == "lootbox_gold")
+            if is_gold:
+                tier, title, desc, payload, base_cash = lootbox_engine.roll_gold_safe(active_items)
+                case_type = "gold"
+                header_line = "👑 <b>ЗОЛОТОЙ СЕЙФ ВЗЛОМАН!</b>"
+                tier_line = f"🌟 <b>Тир:</b> {tier}"
+            else:
+                tier, title, desc, payload, base_cash = lootbox_engine.roll_trash_lootbox(active_items)
+                case_type = "trash"
+                header_line = "📦 <b>МУСОРНЫЙ ПАКЕТ РАСПАКОВАН!</b>"
+                tier_line = f"🏅 <b>Тир:</b> {tier}"
+            final_cash = 0
+            recycle_note = ""
             async with db_transaction(db):
-                await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
+                ok, _ = await deduct_user_global_balance(db, user_id, board_id, price)
+                if not ok:
+                    return False, "Ошибка списания баланса.", balance
+                await record_user_transaction(db, user_id, -price, 'shop', f'Покупка: {item}')
+                active_items, final_cash, recycle_note = lootbox_engine.apply_lootbox_reward(
+                    active_items, payload, base_cash, case_type=case_type
+                )
+                if final_cash > 0:
+                    await add_user_global_balance(db, user_id, board_id, final_cash)
+                    await record_user_transaction(db, user_id, final_cash, 'shop', f'Кешбэк/награда: {item}')
+                await db.execute(
+                    "UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?",
+                    (json.dumps(active_items), user_id, board_id),
+                )
                 await sync_cross_board_combat_state(db, user_id, board_id, active_items)
-            await lootbox_engine.record_lootbox_purchase_persistent(db, user_id, item)
+                await lootbox_engine.burn_lootbox_to_abu(db, item, donor_id=user_id, custom_price=price)
+            await lootbox_engine.record_lootbox_purchase_persistent(db, user_id, item, burn_to_abu=False)
             rec_str = f"\n\n{recycle_note}" if recycle_note else ""
             reveal_text = (
-                f"📦 <b>МУСОРНЫЙ ПАКЕТ РАСПАКОВАН!</b>\n\n"
-                f"🏅 <b>Тир:</b> {tier}\n"
-                f"🎁 <b>Награда:</b> <b>{title}</b>\n"
-                f"📝 <i>{desc}</i>{rec_str}"
-            )
-            new_bal = balance - price + final_cash
-            return True, reveal_text, new_bal
-
-        elif item == "lootbox_gold":
-            tier, title, desc, payload, base_cash = lootbox_engine.roll_gold_safe(active_items)
-            ok, _ = await deduct_user_global_balance(db, user_id, board_id, price)
-            if not ok:
-                return False, "Ошибка списания баланса.", balance
-            await record_user_transaction(db, user_id, -price, 'shop', f'Покупка: {item}')
-            active_items, final_cash, recycle_note = lootbox_engine.apply_lootbox_reward(active_items, payload, base_cash, case_type="gold")
-            if final_cash > 0:
-                await add_user_global_balance(db, user_id, board_id, final_cash)
-                await record_user_transaction(db, user_id, final_cash, 'shop', f'Кешбэк/награда: {item}')
-            async with db_transaction(db):
-                await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
-                await sync_cross_board_combat_state(db, user_id, board_id, active_items)
-            await lootbox_engine.record_lootbox_purchase_persistent(db, user_id, item)
-            rec_str = f"\n\n{recycle_note}" if recycle_note else ""
-            reveal_text = (
-                f"👑 <b>ЗОЛОТОЙ СЕЙФ ВЗЛОМАН!</b>\n\n"
-                f"🌟 <b>Тир:</b> {tier}\n"
+                f"{header_line}\n\n"
+                f"{tier_line}\n"
                 f"🎁 <b>Награда:</b> <b>{title}</b>\n"
                 f"📝 <i>{desc}</i>{rec_str}"
             )
@@ -8496,6 +8491,8 @@ async def execute_shop_purchase(db, user_id: int, board_id: str, item: str) -> t
             active_items["tinfoil_until"] = new_until
             active_items["equipped_head"] = "hat_tinfoil"
             active_items["owned_hat_tinfoil"] = True
+            active_items["hat_tinfoil_durability"] = 100.0
+            active_items["hat_tinfoil_broken"] = False
             msg = "👽 Ты надел Шапочку из фольги на 6 часов! Защищает от /shit и /rob."
 
         elif item == "bribe":
@@ -8593,7 +8590,7 @@ async def execute_shop_purchase(db, user_id: int, board_id: str, item: str) -> t
                     if newly_unlocked:
                         for ach in newly_unlocked:
                             await add_user_global_balance(db, user_id, board_id, ach["reward_cash"])
-                            await record_user_transaction(db, user_id, ach["reward_cash"], 'achievements', f'Сет-достижение: {ach["name"]}')
+                            await record_user_transaction(db, user_id, ach["reward_cash"], 'achievement', f'Сет-достижение: {ach["name"]}')
                         ach_names = ", ".join(a["name"] for a in newly_unlocked)
                         ach_note = f"\n🏆 <b>ДОСТИЖЕНИЕ:</b> {ach_names}!"
 
@@ -8674,7 +8671,27 @@ async def cb_shop_buy(callback: types.CallbackQuery, board_id: str | None):
     item = callback.data.replace("shop_buy_", "")
     db = await get_pool()
 
-    if item == "shit_5":
+    if item != "bribe":
+        from common.database import is_shadow_muted as _sm_shop
+        if await _sm_shop(user_id, board_id, db=db):
+            await callback.answer("⏳ Магазин временно недоступен.", show_alert=True)
+            return
+        from common.database import get_isolated_user_ids as _get_iso_shop
+        try:
+            if user_id in await _get_iso_shop([user_id], db=db):
+                await callback.answer("🧘 В режиме самоизоляции покупки отключены.", show_alert=True)
+                return
+        except Exception as _iso_err:
+            logger.debug("cb_shop_buy isolation check skipped: %s", _iso_err)
+
+    if item in ("lootbox_whale", "whale_safe", "lootbox_trash", "lootbox_gold"):
+        try:
+            async with lootbox_engine.lootbox_in_flight_guard(user_id):
+                ok, msg, new_bal = await execute_shop_purchase(db, user_id, board_id, item)
+        except RuntimeError:
+            await callback.answer("⏳ Подожди секунду — прошлый кейс ещё открывается!", show_alert=True)
+            return
+    elif item == "shit_5":
         ok, msg, new_bal = await _execute_bulk_shit_purchase(db, user_id, board_id, 5)
     else:
         ok, msg, new_bal = await execute_shop_purchase(db, user_id, board_id, item)
@@ -9005,22 +9022,6 @@ async def check_target_grief_protection(message: types.Message, target_id: int, 
         return True
     return False
 
-def _get_stealth_admin_miss_text() -> str:
-    """
-    Возвращает случайный лорный игровой текст промаха/уворота/рикошета,
-    чтобы полностью скрыть факт наличия админского иммунитета у цели.
-    """
-    import random
-    variants = [
-        "💨 <b>ПРОМАХ!</b> Анон ловко нырнул в подворотню, атака ушла в молоко!",
-        "🔰 <b>РИКОШЕТ!</b> Заряд отскочил от кирпичной стены и рассеялся в воздухе.",
-        "💨 <b>ОСЕЧКА!</b> Спуск сорвался, цель успела скрыться в толпе сычей.",
-        "💨 <b>МИМО!</b> Анон почуял неладное и вовремя отскочил в сторону.",
-        "🌫️ <b>СКРЫЛСЯ!</b> Цель растворилась в дыму и скрылась во дворах.",
-        "💨 <b>НЕУДАЧА!</b> Атака сорвалась в самый последний момент."
-    ]
-    return random.choice(variants)
-
 @dp.message(Command("shoot", "shot", "mutegun", "мутган", "стрелять", "пиу"))
 async def cmd_shoot(message: types.Message, board_id: str | None, stream: str = 'ru'):
     if not board_id: return
@@ -9246,7 +9247,7 @@ async def cmd_shoot(message: types.Message, board_id: str | None, stream: str = 
 
     # 2. 15% stealth from body_cloak (checks expiry & durability)
     torso_item = t_items.get("equipped_torso")
-    if torso_item == "body_cloak" and not is_wardrobe_item_broken(t_items, "body_cloak", current_time):
+    if torso_item == "body_cloak" and not is_wardrobe_item_broken(t_items, "body_cloak"):
         c_perm = bool(t_items.get("body_cloak_is_permanent", False))
         c_exp = _coerce_finite_ts(t_items.get("body_cloak_expires"))
         if (c_perm or c_exp > current_time) and random.random() < 0.15:
@@ -10562,23 +10563,38 @@ async def cmd_shit(message: types.Message, board_id: str | None, stream: str = '
     if has_foil:
         no_shit_gun = False
         eff_dur_self = duration_sec
+        destroyed = False
+        left_h = left_m = 0
         async with db_transaction(db):
             active_items = await _get_user_active_items(db, user_id, board_id)
             if _get_shit_charges(active_items) <= 0:
                 no_shit_gun = True
             else:
+                t_items = await _get_user_active_items(db, target_id, board_id)
                 _consume_shit_charge(active_items)
                 eff_dur_self, _ = _apply_shit_stack(active_items, duration_sec)
+                destroyed, left_h, left_m, _ = apply_tinfoil_damage(t_items, current_time, hours_damage=2.0, burn_chance=0.05)
                 await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
+                await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(t_items), target_id, board_id))
                 await sync_cross_board_combat_state(db, user_id, board_id, active_items)
+                await sync_cross_board_combat_state(db, target_id, board_id, t_items)
         if no_shit_gun:
             await message.answer("⚠️ У тебя нет куска говна в карманах! Купи его в /shop.")
             return
 
         dur_str = _fmt_shit_dur(eff_dur_self)
         await log_global_event('bot', f"👽 SHIT_FOIL: Говно от Anon[{get_anon_id(user_id)}] отскочило от фольги Anon[{get_anon_id(target_id)}] на /{board_id}/ (метатель в говне на {dur_str})")
-        reply_txt = f"👽 <b>ШАПОЧКА ИЗ ФОЛЬГИ!</b>\nЖертва оказалась под защитой! Говно отскочило от фольги прямо тебе в лицо. Теперь ТЫ обмазан говном на {dur_str}!"
+        if destroyed:
+            reply_txt = f"👽 <b>ШАПОЧКА ИЗ ФОЛЬГИ!</b>\nЖертва оказалась под защитой! Говно отскочило прямо тебе в лицо — теперь ТЫ обмазан на {dur_str}!\nОт удара фольга жертвы <b>СГОРЕЛА ДОТЛА</b>."
+            target_txt = "🔥 <b>ШАПОЧКА СГОРЕЛА!</b>\nВ тебя кинули говном — фольга отбила удар обратно, но <b>сгорела дотла</b>."
+        else:
+            reply_txt = f"👽 <b>ШАПОЧКА ИЗ ФОЛЬГИ!</b>\nЖертва оказалась под защитой! Говно отскочило прямо тебе в лицо — теперь ТЫ обмазан на {dur_str}!\nФольга жертвы помялась (-2ч, осталось {left_h}ч {left_m}мин)."
+            target_txt = f"⚡️ <b>УДАР ПО ФОЛЬГЕ!</b>\nВ тебя кинули говном — фольга отбила его обратно (-2ч прочности, осталось {left_h}ч {left_m}мин)."
         await message.answer(reply_txt, parse_mode="HTML")
+        try:
+            await message.bot.send_message(target_id, target_txt, parse_mode="HTML")
+        except Exception as _foil_dm_err:
+            logger.debug("shit foil target DM failed: %s", _foil_dm_err)
         return
 
     shit_wear_alerts: list[str] = []
@@ -10888,6 +10904,15 @@ async def cmd_flag_ua(message: types.Message, board_id: str | None, stream: str 
     db = await get_pool()
     current_time = int(time.time())
 
+    from common.bot_helpers import check_user_is_muted, check_attacker_combat_debuffs
+    if await check_user_is_muted(db, user_id, board_id):
+        await message.answer("⛔ <b>В муте вешать флаги запрещено!</b> Отбывай наказание спокойно.", parse_mode="HTML")
+        return
+    from common.database import is_shadow_muted as _sm_flag_ua
+    if await _sm_flag_ua(user_id, board_id, db=db):
+        await message.answer("💨 <b>Промах!</b> Флаг унесло ветром.", parse_mode="HTML")
+        return
+
     target_id = await get_author_id_by_reply(message)
     if not target_id or target_id == 0 or target_id == user_id:
         await message.answer("⚠️ Не удалось прицелиться или ты пытаешься повесить флаг сам себе.")
@@ -10900,8 +10925,17 @@ async def cmd_flag_ua(message: types.Message, board_id: str | None, stream: str 
         await message.answer("⚠️ У тебя нет Флага Украины в карманах! Купи его в /shop.")
         return
 
-    from common.bot_helpers import check_attacker_combat_debuffs
     if await check_attacker_combat_debuffs(message, active_items, current_time):
+        return
+
+    target_posts = await get_user_posts_count(db, target_id, board_id)
+    if target_posts < 15:
+        await message.answer(
+            "🔰 <b>ОТЛЁТ АТАКИ! ИММУНИТЕТ НОВИЧКА!</b>\n"
+            "Цель защищена статусом новичка (менее 15 постов на борде). Нельзя вешать флаги на новичков!\n"
+            "<i>(Флаг остался в твоем рюкзаке)</i>",
+            parse_mode="HTML"
+        )
         return
 
     t_items = await _get_user_active_items(db, target_id, board_id)
@@ -10916,6 +10950,48 @@ async def cmd_flag_ua(message: types.Message, board_id: str | None, stream: str 
     dur_h = duration_sec // 3600
     dur_m = (duration_sec % 3600) // 60
     dur_str = f"{dur_h}ч {dur_m}мин" if dur_m else f"{dur_h}ч"
+
+    if max(_coerce_finite_ts(t_items.get("reflect_shield_until")), _coerce_finite_ts(t_items.get("shield_until"))) > current_time:
+        shield_outcome = "bounced"
+        async with db_transaction(db):
+            active_items = await _get_user_active_items(db, user_id, board_id)
+            if not active_items.get("flag_ua_gun"):
+                shield_outcome = "no_gun"
+            else:
+                t_items = await _get_user_active_items(db, target_id, board_id)
+                if max(_coerce_finite_ts(t_items.get("reflect_shield_until")), _coerce_finite_ts(t_items.get("shield_until"))) <= current_time:
+                    shield_outcome = "no_shield"
+                else:
+                    t_items["reflect_shield_until"] = 0
+                    t_items["shield_until"] = 0
+                    t_items["shield"] = False
+                    active_items["flag_ua_gun"] = False
+                    active_items["flag_ua_until"] = current_time + duration_sec
+                    active_items["flag_ru_until"] = 0
+                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
+                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(t_items), target_id, board_id))
+                    await sync_cross_board_combat_state(db, user_id, board_id, active_items)
+                    await sync_cross_board_combat_state(db, target_id, board_id, t_items)
+        if shield_outcome == "no_gun":
+            await message.answer("⚠️ У тебя нет Флага Украины в карманах! Купи его в /shop.")
+            return
+        if shield_outcome == "bounced":
+            await message.answer(
+                f"🪞 <b>РИКОШЕТ ЗЕРКАЛА ЗАДНЕГО ВИДА!</b>\n"
+                f"Флаг Украины отскочил от Зеркала жертвы прямо к твоему лбу!\n"
+                f"Теперь у ТЕБЯ флаг 🇺🇦 на {dur_str}!\n"
+                f"<i>(Зеркало жертвы израсходовано)</i>",
+                parse_mode="HTML"
+            )
+            try:
+                await message.bot.send_message(
+                    target_id,
+                    "🪞 <b>ЗЕРКАЛО СПАСЛО ОТ ФЛАГА!</b>\nКакой-то анон пытался повесить на тебя флаг Украины, но твоё Зеркало отразило его обратно и разбилось!",
+                    parse_mode="HTML"
+                )
+            except Exception as e:
+                logger.warning("Failed to notify target of flag_ua shield bounce: %s", e)
+            return
 
     if max(_coerce_finite_ts(t_items.get("tinfoil_hat")), _coerce_finite_ts(t_items.get("tinfoil_until"))) > current_time:
         no_ua_gun = False
@@ -11030,6 +11106,15 @@ async def cmd_flag_ru(message: types.Message, board_id: str | None, stream: str 
     db = await get_pool()
     current_time = int(time.time())
 
+    from common.bot_helpers import check_user_is_muted, check_attacker_combat_debuffs
+    if await check_user_is_muted(db, user_id, board_id):
+        await message.answer("⛔ <b>В муте вешать флаги запрещено!</b> Отбывай наказание спокойно.", parse_mode="HTML")
+        return
+    from common.database import is_shadow_muted as _sm_flag_ru
+    if await _sm_flag_ru(user_id, board_id, db=db):
+        await message.answer("💨 <b>Промах!</b> Флаг унесло ветром.", parse_mode="HTML")
+        return
+
     target_id = await get_author_id_by_reply(message)
     if not target_id or target_id == 0 or target_id == user_id:
         await message.answer("⚠️ Не удалось прицелиться или ты пытаешься повесить флаг сам себе.")
@@ -11042,8 +11127,17 @@ async def cmd_flag_ru(message: types.Message, board_id: str | None, stream: str 
         await message.answer("⚠️ У тебя нет Флага России в карманах! Купи его в /shop.")
         return
 
-    from common.bot_helpers import check_attacker_combat_debuffs
     if await check_attacker_combat_debuffs(message, active_items, current_time):
+        return
+
+    target_posts = await get_user_posts_count(db, target_id, board_id)
+    if target_posts < 15:
+        await message.answer(
+            "🔰 <b>ОТЛЁТ АТАКИ! ИММУНИТЕТ НОВИЧКА!</b>\n"
+            "Цель защищена статусом новичка (менее 15 постов на борде). Нельзя вешать флаги на новичков!\n"
+            "<i>(Флаг остался в твоем рюкзаке)</i>",
+            parse_mode="HTML"
+        )
         return
 
     t_items = await _get_user_active_items(db, target_id, board_id)
@@ -11058,6 +11152,48 @@ async def cmd_flag_ru(message: types.Message, board_id: str | None, stream: str 
     dur_h = duration_sec // 3600
     dur_m = (duration_sec % 3600) // 60
     dur_str = f"{dur_h}ч {dur_m}мин" if dur_m else f"{dur_h}ч"
+
+    if max(_coerce_finite_ts(t_items.get("reflect_shield_until")), _coerce_finite_ts(t_items.get("shield_until"))) > current_time:
+        shield_outcome = "bounced"
+        async with db_transaction(db):
+            active_items = await _get_user_active_items(db, user_id, board_id)
+            if not active_items.get("flag_ru_gun"):
+                shield_outcome = "no_gun"
+            else:
+                t_items = await _get_user_active_items(db, target_id, board_id)
+                if max(_coerce_finite_ts(t_items.get("reflect_shield_until")), _coerce_finite_ts(t_items.get("shield_until"))) <= current_time:
+                    shield_outcome = "no_shield"
+                else:
+                    t_items["reflect_shield_until"] = 0
+                    t_items["shield_until"] = 0
+                    t_items["shield"] = False
+                    active_items["flag_ru_gun"] = False
+                    active_items["flag_ru_until"] = current_time + duration_sec
+                    active_items["flag_ua_until"] = 0
+                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(active_items), user_id, board_id))
+                    await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(t_items), target_id, board_id))
+                    await sync_cross_board_combat_state(db, user_id, board_id, active_items)
+                    await sync_cross_board_combat_state(db, target_id, board_id, t_items)
+        if shield_outcome == "no_gun":
+            await message.answer("⚠️ У тебя нет Флага России в карманах! Купи его в /shop.")
+            return
+        if shield_outcome == "bounced":
+            await message.answer(
+                f"🪞 <b>РИКОШЕТ ЗЕРКАЛА ЗАДНЕГО ВИДА!</b>\n"
+                f"Флаг России отскочил от Зеркала жертвы прямо к твоему лбу!\n"
+                f"Теперь у ТЕБЯ флаг 🇷🇺 на {dur_str}!\n"
+                f"<i>(Зеркало жертвы израсходовано)</i>",
+                parse_mode="HTML"
+            )
+            try:
+                await message.bot.send_message(
+                    target_id,
+                    "🪞 <b>ЗЕРКАЛО СПАСЛО ОТ ФЛАГА!</b>\nКакой-то анон пытался повесить на тебя флаг России, но твоё Зеркало отразило его обратно и разбилось!",
+                    parse_mode="HTML"
+                )
+            except Exception as e:
+                logger.warning("Failed to notify target of flag_ru shield bounce: %s", e)
+            return
 
     if max(_coerce_finite_ts(t_items.get("tinfoil_hat")), _coerce_finite_ts(t_items.get("tinfoil_until"))) > current_time:
         no_ru_gun = False
@@ -11365,6 +11501,8 @@ async def cmd_extinguish(message: types.Message, board_id: str | None, stream: s
         return
 
     # 2. ПРИМЕНЕНИЕ С РЕПЛАЕМ НА ДРУГОГО ПОЛЬЗОВАТЕЛЯ
+    if await check_isolation_combat_guard(message, user_id, target_id, board_id):
+        return
     t_items = await _get_user_active_items(db, target_id, board_id)
 
     target_has_debuff = any(_coerce_finite_ts(t_items.get(k)) > now for k in DEBUFF_KEYS if k != "shit_stacks")
@@ -11434,6 +11572,17 @@ async def cmd_extinguish(message: types.Message, board_id: str | None, stream: s
         return
 
     # СЦЕНАРИЙ Б: АКТИВНОЕ ПЕННОЕ ОБЕЗОРУЖИВАНИЕ (У цели нет дебаффов -> атака пеной)
+    from common.bot_helpers import check_user_is_muted, check_attacker_combat_debuffs
+    if await check_user_is_muted(db, user_id, board_id):
+        await message.answer("⛔ <b>В муте заливать анонов пеной запрещено!</b> Отбывай наказание спокойно.", parse_mode="HTML")
+        return
+    from common.database import is_shadow_muted as _sm_ext
+    if await _sm_ext(user_id, board_id, db=db):
+        await message.answer("💨 <b>Пшик!</b> Баллон дал сбой, пена не долетела до цели.", parse_mode="HTML")
+        return
+    if await check_attacker_combat_debuffs(message, active_items, now):
+        return
+
     if await handle_attack_abuse_check(message, db, board_id, user_id, target_id):
         return
 
@@ -11615,17 +11764,6 @@ async def cmd_curse(message: types.Message, board_id: str | None, stream: str = 
         )
         return
 
-    # Защита от спама: 1 активный дебафф (кроме говна)
-    is_neut, reason = await is_target_neutralized(target_id, board_id, db)
-    if is_neut:
-        await message.answer(
-            f"🚽 <b>Защита от спама:</b> У этой цели УЖЕ активен дебафф ({reason})!\n"
-            f"На аноне может быть только 1 активный дебафф (кроме броска говна).\n"
-            f"Слабительное осталось в твоем рюкзаке.",
-            parse_mode="HTML"
-        )
-        return
-
     t_items = await _get_user_active_items(db, target_id, board_id)
     _record_nonlethal_cooldown("curse", user_id, float(current_time))
 
@@ -11675,7 +11813,7 @@ async def cmd_curse(message: types.Message, board_id: str | None, stream: str = 
         await message.answer("🪞 <b>РИКОШЕТ ЗЕРКАЛА ЗАДНЕГО ВИДА!</b>\nСлабительное отразилось от Зеркала жертвы прямо тебе в кружку!\nТеперь у ТЕБЯ словесный понос на 30 минут!\n<i>(Зеркало жертвы израсходовано)</i>", parse_mode="HTML")
         return
 
-    if _coerce_finite_ts(t_items.get("tinfoil_hat")) > current_time:
+    if max(_coerce_finite_ts(t_items.get("tinfoil_hat")), _coerce_finite_ts(t_items.get("tinfoil_until"))) > current_time:
         destroyed = False
         left_h = left_m = 0
         no_gun = False
@@ -11845,17 +11983,6 @@ async def cmd_schizopill(message: types.Message, board_id: str | None, stream: s
         )
         return
 
-    # Защита от спама: 1 активный дебафф (кроме говна)
-    is_neut, reason = await is_target_neutralized(target_id, board_id, db)
-    if is_neut:
-        await message.answer(
-            f"💊 <b>Защита от спама:</b> У этой цели УЖЕ активен дебафф ({reason})!\n"
-            f"На аноне может быть только 1 активный дебафф (кроме броска говна).\n"
-            f"Шизо-Таблетка осталась в твоем рюкзаке.",
-            parse_mode="HTML"
-        )
-        return
-
     t_items = await _get_user_active_items(db, target_id, board_id)
     _record_nonlethal_cooldown("schizopill", user_id, float(current_time))
 
@@ -11906,7 +12033,7 @@ async def cmd_schizopill(message: types.Message, board_id: str | None, stream: s
         await message.answer("🪞 <b>РИКОШЕТ ЗЕРКАЛА ЗАДНЕГО ВИДА!</b>\nШизо-таблетка отскочила от Зеркала жертвы прямо тебе в рот!\nТеперь ТЫ бредишь шизой на 30 минут!\n<i>(Зеркало жертвы израсходовано)</i>", parse_mode="HTML")
         return
 
-    if _coerce_finite_ts(t_items.get("tinfoil_hat")) > current_time:
+    if max(_coerce_finite_ts(t_items.get("tinfoil_hat")), _coerce_finite_ts(t_items.get("tinfoil_until"))) > current_time:
         destroyed = False
         left_h = left_m = 0
         no_gun = False
@@ -12276,7 +12403,7 @@ async def cmd_partyvan(message: types.Message, board_id: str | None, stream: str
     # 2. 15% stealth from body_cloak (checks expiry & durability)
     from common.bot_helpers import _coerce_finite_ts
     torso_item = t_items.get("equipped_torso")
-    if torso_item == "body_cloak" and not is_wardrobe_item_broken(t_items, "body_cloak", current_time):
+    if torso_item == "body_cloak" and not is_wardrobe_item_broken(t_items, "body_cloak"):
         c_perm = t_items.get("body_cloak_is_permanent", False)
         c_exp = _coerce_finite_ts(t_items.get("body_cloak_expires"))
         if (c_perm or c_exp > current_time) and random.random() < 0.15:
@@ -16824,8 +16951,8 @@ async def _run_slots_spin(bot, chat_id: int, user_id: int, board_id: str, bet: i
                 rake_note = f"\n🎩 <b>VIP-рейк (2%):</b> -{rake:,} ₪ в фонд Абу."
 
         reels, mult, title = casino_engine.roll_slots(user_id=user_id, balance=int(balance))
-        win_amt = int(bet * mult)
-        net_change = win_amt - bet
+        win_amt = int(active_bet * mult)
+        net_change = win_amt - active_bet
 
         lootbox_bonus_note = ""
         if mult >= 50.0:
@@ -16839,6 +16966,7 @@ async def _run_slots_spin(bot, chat_id: int, user_id: int, board_id: str, bet: i
                 await add_user_global_balance(db, user_id, board_id, ach_info["reward_cash"])
                 lootbox_bonus_note += f"\n🏆 <b>ДОСТИЖЕНИЕ:</b> {ach_info['name']} (+{ach_info['reward_cash']} ₪)!"
             await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(user_items), user_id, board_id))
+            await sync_cross_board_combat_state(db, user_id, board_id, user_items)
             lootbox_bonus_note += f"\n👑 <b>БОНУС СЛОТОВ:</b> Открыт Золотой Сейф: <b>{lb_title}</b>!"
         elif mult >= 15.0:
             tier, lb_title, _, lb_payload, lb_cash = lootbox_engine.roll_trash_lootbox()
@@ -16846,15 +16974,18 @@ async def _run_slots_spin(bot, chat_id: int, user_id: int, board_id: str, bet: i
             user_items, final_cash, recycle_note = lootbox_engine.apply_lootbox_reward(user_items, lb_payload, lb_cash, case_type="trash")
             if final_cash > 0: await add_user_global_balance(db, user_id, board_id, final_cash)
             await db.execute("UPDATE Users SET active_items = ? WHERE user_id = ? AND board_id = ?", (json.dumps(user_items), user_id, board_id))
+            await sync_cross_board_combat_state(db, user_id, board_id, user_items)
             lootbox_bonus_note = f"\n📦 <b>БОНУС СЛОТОВ:</b> Открыт Мусорный Лутбокс: <b>{lb_title}</b> (+{final_cash} ₪)!"
 
         if win_amt > 0:
             tax_amt = 0
             if net_change > 0:
-                tax_amt, _ = calculate_win_tax(net_change)
+                tax_amt, _, _tax_msg = casino_engine.calculate_jackpot_tax(net_change, multiplier=mult)
                 if tax_amt > 0:
                     await add_to_abu_fund(db, int(tax_amt))
                     tax_note = f"\n💸 <b>Налог на занос:</b> -{int(tax_amt)} ₪ удержано в казну Абу."
+                elif _tax_msg:
+                    tax_note = f"\n{_tax_msg}"
             payout = win_amt - int(tax_amt)
             new_balance = await add_user_global_balance(db, user_id, board_id, payout)
             await record_user_transaction(db, user_id, payout, 'casino', f'Выигрыш в Слоты 777 (ставка {bet} ₪, множитель x{mult:.1f})')
@@ -18561,6 +18692,13 @@ async def cb_prof_card(callback: types.CallbackQuery, board_id: str | None, stre
     except Exception as e:
         runtime_logger.warning("cb_prof_card: failed regenerating stats card: %s", e)
 
+
+
+@dp.message(Command("ref", "referral", "реф", "рефералка", ignore_case=True, ignore_mention=True))
+async def cmd_ref(message: types.Message, board_id: str | None = None, stream: str = 'ru'):
+    """Открывает реферальный хаб и статистику приглашений."""
+    from common.referral_engine import handle_referral_command
+    await handle_referral_command(message, board_id=board_id or 'b', stream=stream)
 
 
 @dp.callback_query(F.data.in_(["prof_ref", "ref_hub"]))
@@ -20391,12 +20529,18 @@ async def _send_motivation_message(board_id: str, stream: str, recipients: set):
         site_btn = "🌐 Web Version" if stream == 'en' else ("🌐 ウェブ版" if stream == 'jp' else "🌐 Веб-версия")
         pic_btn = "🖼 Graphic Invite" if stream == 'en' else ("🖼 QR画像" if stream == 'jp' else "🖼 Картинка с QR")
 
-        keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [
+        if _is_site_online():
+            mot_row1 = [
                 InlineKeyboardButton(text=site_btn, url=site_url),
                 InlineKeyboardButton(text=pic_btn, callback_data=f"gen_invite_pic:{board_id}")
             ]
-        ])
+        else:
+            threads_btn = "🧵 Active Threads" if stream == 'en' else ("🧵 スレッド一覧" if stream == 'jp' else "🧵 Треды")
+            mot_row1 = [
+                InlineKeyboardButton(text=threads_btn, callback_data="menu_threads"),
+                InlineKeyboardButton(text=pic_btn, callback_data=f"gen_invite_pic:{board_id}")
+            ]
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[mot_row1])
 
         file_id = None
         saved_path = None
@@ -20470,13 +20614,25 @@ async def _send_motivation_message(board_id: str, stream: str, recipients: set):
             btn_text = "🔗 Перейти на сайт"
             menu_btn_text = "⚡ Быстрое меню"
 
-        message_text = f"{text_body}\n\n👉 <a href='{site_url}'>{site_url}</a>"
-        keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [
+        if _is_site_online():
+            message_text = f"{text_body}\n\n👉 <a href='{site_url}'>{site_url}</a>"
+            mot_row2 = [
                 InlineKeyboardButton(text=btn_text, url=site_url),
                 InlineKeyboardButton(text=menu_btn_text, callback_data="menu_main"),
             ]
-        ])
+        else:
+            bet_btn_text = "📈 Thread Bets" if stream == 'en' else ("📈 スレッド賭け" if stream == 'jp' else "📈 Тотализатор (/bet)")
+            message_text = (
+                "⚡ The board is alive right here in Telegram — check the quick menu or place a bet in the thread!"
+                if stream == 'en'
+                else ("⚡ 掲示板はTelegram内で稼働中。クイックメニューや賭けに参加しよう！" if stream == 'jp'
+                else "⚡ Борда кипит прямо здесь, в Telegram — открывай быстрое меню или залетай в тотализатор!")
+            )
+            mot_row2 = [
+                InlineKeyboardButton(text=bet_btn_text, callback_data="bet:hub"),
+                InlineKeyboardButton(text=menu_btn_text, callback_data="menu_main"),
+            ]
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[mot_row2])
         from banner_manager import get_banner_delivery_payload_async, is_video_banner, BANNERS_DIR
         target_bot = GLOBAL_BOTS.get(board_id) or shared_state.GLOBAL_BOTS.get(board_id) or GLOBAL_BOTS.get('b')
         b_bot_id = getattr(target_bot, "id", None)
@@ -20523,12 +20679,14 @@ async def _send_motivation_message(board_id: str, stream: str, recipients: set):
             f"{copy_lbl}\n"
             f"<code>{escape_html(invite_text)}</code>"
         )
-        keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [
+        if _is_site_online():
+            mot_row3 = [
                 InlineKeyboardButton(text=site_btn, url=site_url),
                 InlineKeyboardButton(text=pic_btn, callback_data=f"gen_invite_pic:{board_id}")
             ]
-        ])
+        else:
+            mot_row3 = [InlineKeyboardButton(text=pic_btn, callback_data=f"gen_invite_pic:{board_id}")]
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[mot_row3])
         from banner_manager import get_banner_delivery_payload_async, is_video_banner
         target_bot = GLOBAL_BOTS.get(board_id) or shared_state.GLOBAL_BOTS.get(board_id) or GLOBAL_BOTS.get('b')
         b_bot_id = getattr(target_bot, "id", None)
@@ -21371,6 +21529,20 @@ async def cmd_start(message: types.Message, state: FSMContext, board_id: str | N
     if command_payload and command_payload.lower() in ("token", "token_request"):
         await cmd_token(message, board_id, stream=stream)
         return
+    if command_payload and command_payload.lower() in ("bet", "court", "stats_hub"):
+        payload_key = command_payload.lower()
+        if payload_key == "bet":
+            from bet_engine import cmd_bet
+            await cmd_bet(message, board_id=board_id, stream=stream)
+            return
+        if payload_key == "court":
+            from court_engine import cmd_court
+            await cmd_court(message, board_id=board_id, stream=stream)
+            return
+        if payload_key == "stats_hub":
+            from stats_hub_router import cmd_stats_hub
+            await cmd_stats_hub(message, board_id=board_id, stream=stream)
+            return
     if (
         command_payload
         and command_payload.lower().startswith(("ref_", "ref-", "r_"))
@@ -23204,10 +23376,15 @@ async def show_tagged_photos_gallery(event: types.Message | types.CallbackQuery,
         curr_file_id, thumb_id, file_tags = files[0]
         target_fid = curr_file_id or thumb_id
 
+        gallery_footer = (
+            "🌐 <i>Видно в боте и на сайте tgach.top</i>"
+            if _is_site_online()
+            else "🏷️ <i>Просмотр по тегу в боте (/tags)</i>"
+        )
         caption = (
             f"🏷️ <b>Категория:</b> <code>#{tag_name}</code> ({offset + 1} из {total_count})\n"
             f"📝 <b>Теги:</b> <i>{file_tags}</i>\n\n"
-            f"🌐 <i>Видно в боте и на сайте tgach.top</i>"
+            f"{gallery_footer}"
         )
 
         nav_btns = []
@@ -24944,7 +25121,9 @@ def build_18hub_menu(board_id: str, lang: str = 'ru') -> tuple[str, InlineKeyboa
     """Builds the interactive 18+ Gacha Hub message and keyboard for RU/EN/JP."""
     board_cap = 20 if board_id in ('b', 'sex') else 10
     safe_board = escape_html(board_id)
+    site_online = _is_site_online()
     if lang == 'en':
+        web_suffix = ' • Web: <a href="https://tgach.top/h/">tgach.top/h/</a>' if site_online else ""
         text = (
             f"🔞 <b>18+ GACHA HUB /{safe_board}/</b>\n"
             f"<i>14 art categories &amp; fast packs straight to the board</i>\n\n"
@@ -24952,7 +25131,7 @@ def build_18hub_menu(board_id: str, lang: str = 'ru') -> tuple[str, InlineKeyboa
             f"(<code>/fap {board_cap}</code> or mixes like <code>/neko 5 /oppai 5</code>)\n"
             f"• <b>/loli Roulette:</b> hourly payout up to +250 ₪ (or bust risk)\n"
             f"• <b>15% Bonus Drop:</b> +5 extra waifu pics on /b/, /h/, /a/, /sex/\n"
-            f"• <b>Spoilers:</b> <code>/nsfw on</code> • Web: <a href=\"https://tgach.top/h/\">tgach.top/h/</a>\n\n"
+            f"• <b>Spoilers:</b> <code>/nsfw on</code>{web_suffix}\n\n"
             f"👇 <i>Pick a quick pack or category below:</i>"
         )
         labels = {
@@ -24966,6 +25145,7 @@ def build_18hub_menu(board_id: str, lang: str = 'ru') -> tuple[str, InlineKeyboa
             "guide": "📖 /help hentai", "menu": "⬅️ Menu",
         }
     elif lang == 'jp':
+        web_suffix = ' • Web: <a href="https://tgach.top/h/">tgach.top/h/</a>' if site_online else ""
         text = (
             f"🔞 <b>18+ ガチャハブ /{safe_board}/</b>\n"
             f"<i>14カテゴリ＆まとめ出しをワンタップで投稿</i>\n\n"
@@ -24973,7 +25153,7 @@ def build_18hub_menu(board_id: str, lang: str = 'ru') -> tuple[str, InlineKeyboa
             f"(<code>/fap {board_cap}</code> / コンボ <code>/neko 5 /oppai 5</code>)\n"
             f"• <b>/loli ルーレット:</b> 1時間毎に最大 +250 ₪（摘発リスクあり）\n"
             f"• <b>15%ボーナス:</b> /b/, /h/, /a/, /sex/ で5枚追加ドロップ\n"
-            f"• <b>モザイク:</b> <code>/nsfw on</code> • Web: <a href=\"https://tgach.top/h/\">tgach.top/h/</a>\n\n"
+            f"• <b>モザイク:</b> <code>/nsfw on</code>{web_suffix}\n\n"
             f"👇 <i>パックまたはカテゴリを選択:</i>"
         )
         labels = {
@@ -24987,6 +25167,7 @@ def build_18hub_menu(board_id: str, lang: str = 'ru') -> tuple[str, InlineKeyboa
             "guide": "📖 /help hentai", "menu": "⬅️ メニュー",
         }
     else:
+        web_suffix = ' • <a href="https://tgach.top/h/">tgach.top/h/</a>' if site_online else ""
         text = (
             f"🔞 <b>18+ раздел /{safe_board}/</b>\n"
             f"<i>14 категорий артов и быстрые паки прямо в ленту</i>\n\n"
@@ -24994,7 +25175,7 @@ def build_18hub_menu(board_id: str, lang: str = 'ru') -> tuple[str, InlineKeyboa
             f"(<code>/fap {board_cap}</code> или миксы <code>/neko 5 /oppai 5</code>)\n"
             f"• <b>/loli-рулетка:</b> раз в час награда до +250 ₪ (или облава)\n"
             f"• <b>Бонус-дроп:</b> +5 артов к запросу на /sex/, /h/, /a/ и /b/\n"
-            f"• <b>Спойлеры:</b> <code>/nsfw on</code> • <a href=\"https://tgach.top/h/\">tgach.top/h/</a>\n\n"
+            f"• <b>Спойлеры:</b> <code>/nsfw on</code>{web_suffix}\n\n"
             f"Выбери пак или категорию:"
         )
         labels = {
@@ -28568,13 +28749,17 @@ async def cmd_invite(message: types.Message, board_id: str | None, stream: str =
         footer = "<i>Просто скопируй и отправь</i>"
         site_btn = "🌐 Веб-версия"
 
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=share_btn, url=share_url)],
-        [
+    invite_kb_rows = [[InlineKeyboardButton(text=share_btn, url=share_url)]]
+    if _is_site_online():
+        invite_kb_rows.append([
             InlineKeyboardButton(text=site_btn, url=site_url),
             InlineKeyboardButton(text=pic_btn, callback_data=f"gen_invite_pic:{board_id}")
-        ]
-    ])
+        ])
+    else:
+        invite_kb_rows.append([
+            InlineKeyboardButton(text=pic_btn, callback_data=f"gen_invite_pic:{board_id}")
+        ])
+    keyboard = InlineKeyboardMarkup(inline_keyboard=invite_kb_rows)
 
     await message.answer(
         f"{header}\n\n<code>{escape_html(invite_text)}</code>\n\n{ref_block}\n\n{footer}",
@@ -28610,10 +28795,10 @@ async def cmd_invite_pic(message: types.Message, board_id: str | None, stream: s
     invite_text_raw = random.choice(source_list)
     invite_text = invite_text_raw.replace("@dvach_chatbot", board_username).replace("@tgchan_chatbot", board_username)
     _, share_url, ref_block, share_btn = await _build_invite_referral_context(user_id, board_username, invite_text, lang)
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=share_btn, url=share_url)],
-        [InlineKeyboardButton(text=site_btn, url=site_url)]
-    ])
+    pic_kb_rows = [[InlineKeyboardButton(text=share_btn, url=share_url)]]
+    if _is_site_online():
+        pic_kb_rows.append([InlineKeyboardButton(text=site_btn, url=site_url)])
+    keyboard = InlineKeyboardMarkup(inline_keyboard=pic_kb_rows)
 
     try:
         from invite_image_generator import generate_invite_image_async
@@ -28776,10 +28961,10 @@ async def callback_gen_invite_pic(callback: types.CallbackQuery, board_id: str |
             bot=bot_instance,
         )
         input_file = BufferedInputFile(buf.getvalue(), filename=f"invite_{target_board}.jpg")
-        keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text=share_btn, url=share_url)],
-            [InlineKeyboardButton(text=site_btn, url=site_url)]
-        ])
+        cb_kb_rows = [[InlineKeyboardButton(text=share_btn, url=share_url)]]
+        if _is_site_online():
+            cb_kb_rows.append([InlineKeyboardButton(text=site_btn, url=site_url)])
+        keyboard = InlineKeyboardMarkup(inline_keyboard=cb_kb_rows)
         caption = safe_tg_caption(
             f"{caption_header}\n\n<code>{escape_html(invite_text)}</code>\n\n{ref_block}",
             max_len=1024,
@@ -31435,8 +31620,17 @@ async def cmd_app(message: types.Message, board_id: str | None, stream: str = 'r
     Отправляет кнопку для открытия веб-приложения (сайта).
     """
     if not board_id: return
-    WEBAPP_URL = "https://tgach.top"
     lang = stream if ENABLE_MULTILANG else ('en' if board_id == 'int' else 'ru')
+    if not _is_site_online():
+        if lang == 'en':
+            offline_text = "🛠 <b>Web version is temporarily under maintenance.</b>\nAll boards, games, and media work right here in Telegram — open /menu."
+        elif lang == 'jp':
+            offline_text = "🛠 <b>Web版は現在メンテナンス中です。</b>\n掲示板・ゲーム・メディアはTelegram内でそのまま利用できます（/menu）。"
+        else:
+            offline_text = "🛠 <b>Веб-версия временно на техобслуживании.</b>\nВсе борды, игры и медиа работают прямо здесь, в Telegram — открывай /menu."
+        await message.answer(offline_text, parse_mode="HTML")
+        return
+    WEBAPP_URL = "https://tgach.top"
     if lang == 'en':
         text = "Click the button below to open the TGACH web interface:"
         btn_text = "Open Web App"
@@ -33214,22 +33408,34 @@ async def cmd_token(message: types.Message, board_id: str | None, stream: str = 
         token = await get_or_create_api_token(user_id, generate_unique_token)
         WEBAPP_URL_DISPLAY = "https://tgach.top"
         if lang == 'en':
+            offline_note = (
+                "\n\n<i>ℹ️ Note: the website is temporarily under maintenance, but your token is saved and ready when it returns.</i>"
+                if not _is_site_online() else ""
+            )
             response_text = (
-                "🔑 **Your personal token for website access:**\n\n"
-                f"Use it to log in on {WEBAPP_URL_DISPLAY}. **Do not share it with anyone.**\n\n"
-                "Tap the token below to copy it:"
+                "🔑 <b>Your personal token for website access:</b>\n\n"
+                f"Use it to log in on {WEBAPP_URL_DISPLAY}. <b>Do not share it with anyone.</b>\n\n"
+                f"Tap the token below to copy it:{offline_note}"
             )
         elif lang == 'jp':
+            offline_note = (
+                "\n\n<i>ℹ️ お知らせ: サイトは現在メンテナンス中ですが、トークンは保存され復旧後に利用できます。</i>"
+                if not _is_site_online() else ""
+            )
             response_text = (
-                "🔑 **ウェブサイトアクセスのための個人トークン:**\n\n"
-                f"{WEBAPP_URL_DISPLAY} でログインするために使用します。**他人には教えないでください。**\n\n"
-                "下のトークンをタップしてコピー:"
+                "🔑 <b>ウェブサイトアクセスのための個人トークン:</b>\n\n"
+                f"{WEBAPP_URL_DISPLAY} でログインするために使用します。<b>他人には教えないでください。</b>\n\n"
+                f"下のトークンをタップしてコピー:{offline_note}"
             )
         else:
+            offline_note = (
+                "\n\n<i>ℹ️ Примечание: сайт временно на техобслуживании, но ключ сохранён и сработает сразу после запуска.</i>"
+                if not _is_site_online() else ""
+            )
             response_text = (
                 "🔑 <b>Ваш токен для входа на сайт ТГАЧа:</b>\n\n"
                 f"Логинься на {WEBAPP_URL_DISPLAY}.\n<b>Кому сольёшь — сам себе злобный буратино.</b>\n\n"
-                "Тапай по ключу ниже, чтобы скопировать:"
+                f"Тапай по ключу ниже, чтобы скопировать:{offline_note}"
             )
         token_display = f"<code>{token}</code>"
         await message.answer(response_text, parse_mode="HTML")
@@ -34981,7 +35187,7 @@ async def periodic_newspaper_broadcast():
             print(f"❌ Ошибка отправки газеты: {e}")
 
 async def periodic_shop_broadcast():
-    """Ежедневная реклама теневого магазина, даркнета, бутика и кейсов в 18:00 MSK (15:00 UTC)."""
+    """Ежедневная реклама теневого магазина, даркнета, бутика и кейсов в 17:00 MSK (14:00 UTC)."""
     import random
     from datetime import datetime, timezone, timedelta
     SHOP_PROMO_VARIANTS = [
@@ -35025,7 +35231,7 @@ async def periodic_shop_broadcast():
     ]
     while True:
         now = datetime.now(timezone.utc)
-        target = now.replace(hour=15, minute=0, second=0, microsecond=0)
+        target = now.replace(hour=14, minute=0, second=0, microsecond=0)
         if now >= target:
             target += timedelta(days=1)
         sleep_seconds = max(5, (target - now).total_seconds()) + random.randint(0, 1800)
@@ -36453,7 +36659,7 @@ async def setup_bot_commands(bots: dict):
         BotCommand(command="lootbox", description="📦 Открыть кейсы и лутбоксы"),
         BotCommand(command="work", description="💼 Биржа труда (заработок)"),
         BotCommand(command="daily", description="🎁 Ежедневный бонус шекелей"),
-        BotCommand(command="airdrop", description="🪂 Еженедельный аирдроп"),
+        BotCommand(command="airdrop", description="🪂 Ежедневный и недельный дроп"),
         BotCommand(command="drop", description="💸 Раздать шекели в тред"),
         BotCommand(command="pay", description="💸 Перевести шекели (реплай)"),
 
@@ -36468,7 +36674,7 @@ async def setup_bot_commands(bots: dict):
 
         # Статистика, постеры и инфографика (9)
         BotCommand(command="stats", description="📊 Статистика доски"),
-        BotCommand(command="stats_hub", description="🌐 Пульс статистики WebApp"),
+        BotCommand(command="stats_hub", description="📊 Пульс статистики и Wrapped"),
         BotCommand(command="my_wrapped", description="🎴 Мой 2ch Wrapped года"),
         BotCommand(command="top", description="🏆 Топ пользователей доски"),
         BotCommand(command="wordcloud", description="☁️ Облако слов дня"),

@@ -92,11 +92,11 @@ async def test_mimic_like_awards_shekels_within_daily_limit(isolated_test_db):
 
 @pytest.mark.asyncio
 async def test_mimic_like_capped_at_daily_limit_no_extra_emission(isolated_test_db):
-    """Verify that after 3 rewards in 24h, further mimic likes do NOT mint shekels."""
+    """Verify that after 2 rewards in 24h, further mimic likes do NOT mint shekels."""
     author_id = 445566
     now = time.time()
-    # Pre-fill 3 rewards (cap reached)
-    _daily_mimic_author_rewards[author_id] = [now - 1000, now - 500, now - 100]
+    # Pre-fill 2 rewards (cap reached)
+    _daily_mimic_author_rewards[author_id] = [now - 1000, now - 500]
     await isolated_test_db.execute(
         "INSERT INTO Users (user_id, board_id, balance) VALUES (?, ?, ?)",
         (author_id, "b", 500.0),
@@ -125,10 +125,10 @@ async def test_mimic_like_capped_at_daily_limit_no_extra_emission(isolated_test_
         )
 
         assert ok is True
-        # Visual reaction IS applied
-        assert post_data["reactions"]["users"][770100002] == ["❤️"]
-        # Rewards count remains 3 (cap maintained)
-        assert len(_daily_mimic_author_rewards[author_id]) == 3
+        # Visual reaction IS applied (normalized ❤️ -> ❤)
+        assert post_data["reactions"]["users"][770100002] == ["❤"]
+        # Rewards count remains 2 (cap maintained)
+        assert len(_daily_mimic_author_rewards[author_id]) == 2
         async with isolated_test_db.execute(
             "SELECT balance FROM Users WHERE user_id = ? AND board_id = ?",
             (author_id, "b"),

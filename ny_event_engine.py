@@ -206,7 +206,19 @@ async def _check_gift_eligibility(
     except Exception:
         non_shadow_posts = 0
 
-    account_age_sec = 0.0
+    earliest_ts: Optional[float] = None
+
+    def _consider_ts(val: Any) -> None:
+        nonlocal earliest_ts
+        if val is None:
+            return
+        try:
+            fval = float(val)
+        except (TypeError, ValueError):
+            return
+        if 0 < fval <= now_ts and (earliest_ts is None or fval < earliest_ts):
+            earliest_ts = fval
+
     if "created_at" in cols:
         try:
             async with db.execute(
@@ -214,10 +226,35 @@ async def _check_gift_eligibility(
                 (int(user_id),),
             ) as cur:
                 row = await cur.fetchone()
-                if row and row[0] and float(row[0]) > 0:
-                    account_age_sec = max(0.0, now_ts - float(row[0]))
+                if row and row[0]:
+                    _consider_ts(row[0])
         except Exception:
-            account_age_sec = 0.0
+            pass
+
+    if earliest_ts is None or (now_ts - earliest_ts) < NY_GIFT_MIN_ACCOUNT_AGE_SEC:
+        try:
+            async with db.execute(
+                "SELECT MIN(timestamp) FROM Posts WHERE author_id = ? AND timestamp > 0",
+                (int(user_id),),
+            ) as cur:
+                row_p = await cur.fetchone()
+                if row_p and row_p[0]:
+                    _consider_ts(row_p[0])
+        except Exception:
+            pass
+    if earliest_ts is None or (now_ts - earliest_ts) < NY_GIFT_MIN_ACCOUNT_AGE_SEC:
+        try:
+            async with db.execute(
+                "SELECT MIN(timestamp) FROM UserTransactions WHERE user_id = ? AND timestamp > 0",
+                (int(user_id),),
+            ) as cur:
+                row_tx = await cur.fetchone()
+                if row_tx and row_tx[0]:
+                    _consider_ts(row_tx[0])
+        except Exception:
+            pass
+
+    account_age_sec = max(0.0, now_ts - earliest_ts) if earliest_ts is not None else 0.0
 
     if non_shadow_posts >= NY_GIFT_MIN_POSTS or account_age_sec >= NY_GIFT_MIN_ACCOUNT_AGE_SEC:
         return True, "", non_shadow_posts, account_age_sec
@@ -374,9 +411,11 @@ async def _grant_ny_gift_in_tx(
     ai["pills_gun"] = True
     ai["shit_gun"] = True
     prev_ext = int(ai.get("extinguisher_obep_charges", 1 if ai.get("extinguisher_obep") else 0) or 0)
+    new_ext = min(3, max(0, prev_ext) + 1)
     ai["extinguisher_obep"] = True
-    ai["extinguisher_obep_charges"] = max(0, prev_ext) + 1
-    drops_summary.append("💊 Аминазин + 💩 Кусок говна + 🧯 Огнетушитель ОБЭП (+1 зар.)")
+    ai["extinguisher_obep_charges"] = new_ext
+    ext_note = "макс. 3/3" if new_ext == prev_ext else f"{new_ext}/3 зар."
+    drops_summary.append(f"💊 Аминазин + 💩 Кусок говна + 🧯 Огнетушитель ОБЭП ({ext_note})")
 
     # 4. 10% surprise roll
     surprise_label, surprise_payload, surprise_cash = _roll_ny_surprise(now_int)
@@ -411,12 +450,13 @@ async def _grant_ny_gift_in_tx(
         await deduct_from_abu_fund(db, fund_deduct, reason=f"{source_tag}_{user_id}")
 
     await add_user_global_balance(db, int(user_id), board_id, float(total_cash))
+    base_cash_fmt = f"{int(base_cash):,}".replace(",", " ")
     await record_user_transaction(
         db=db,
         user_id=int(user_id),
         amount=float(total_cash),
         category=source_tag,
-        description="Новогодний подарок Абу-2027 (2 027 ₪ + сейф + 2 пакета + расходники)",
+        description=f"Новогодний подарок Абу-2027 ({base_cash_fmt} ₪ + сейф + 2 пакета + расходники)",
     )
 
     ai[NY_GIFT_CLAIM_KEY] = True
@@ -749,7 +789,7 @@ async def execute_helicopter_money_drop(
         record_user_transaction,
     )
     from common.db_pool import db_lock, db_transaction
-    from common.bot_helpers import _get_user_active_items
+    from common.bot_helpers import _get_user_active_items, sync_cross_board_combat_state
 
     ts = time.time() if now_ts is None else float(now_ts)
     pool, isolated_ids = await _fetch_heli_candidate_pool(db, ts)
@@ -805,6 +845,7 @@ async def execute_helicopter_money_drop(
                     try:
                         async with db_transaction(db):
                             ai = await _get_user_active_items(db, uid, "b")
+                            orig_ai = dict(ai)
                             _, t_title, _, t_payload, t_cash = lootbox_engine.roll_trash_lootbox(ai)
                             ai, t_final_cash, _ = lootbox_engine.apply_lootbox_reward(ai, t_payload, t_cash, case_type="trash")
                             bonus_cash = min(int(t_final_cash), int(remaining_spendable)) if t_final_cash > 0 else 0
@@ -822,6 +863,14 @@ async def execute_helicopter_money_drop(
                                 "ON CONFLICT(user_id, board_id) DO UPDATE SET active_items = excluded.active_items",
                                 (uid, json.dumps(ai, ensure_ascii=False)),
                             )
+                            changed_keys = tuple(sorted({
+                                k for k, v in ai.items()
+                                if isinstance(k, str) and (k not in orig_ai or orig_ai.get(k) != v)
+                            }))
+                            if changed_keys:
+                                await sync_cross_board_combat_state(
+                                    db, uid, "b", ai, keys=changed_keys, sync_wardrobe_wear=True
+                                )
                         if bonus_cash > 0:
                             total_bonus_cash += bonus_cash
                             remaining_spendable = max(0.0, remaining_spendable - float(bonus_cash))

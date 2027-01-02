@@ -220,7 +220,7 @@ async def test_50_active_deposits_withdraw_specific_premature_and_mature(inq_db)
         inq_db, dep2_id, user_id, "b", force_early=False
     )
     assert ok is False
-    assert "Депозит Сыча заблокирован" in err
+    assert "Депозит Скуфа заблокирован" in err
 
     # 3. Premature skuf deposit with force_early -> burns interest, 3% penalty
     ok, payout, principal, interest, fee, is_def, err = await bank_engine.withdraw_bank_deposit(

@@ -29,6 +29,27 @@ warnings.filterwarnings("ignore", message=".*Glyph.*")
 from common.anon_identity import generate_anon_name
 from common.chart_lock import matplotlib_guard
 
+
+def _has_is_isolated_column(cursor: sqlite3.Cursor) -> bool:
+    """Checks whether Users.is_isolated exists (keeps minimal test schemas safe)."""
+    try:
+        cursor.execute("PRAGMA table_info(Users)")
+        return any(row[1] == "is_isolated" for row in cursor.fetchall())
+    except sqlite3.Error:
+        return False
+
+
+def _isolated_exclusion_clause(cursor: sqlite3.Cursor, col_expr: str) -> str:
+    """Returns SQL predicate excluding users with is_isolated=1 on any board row."""
+    if not _has_is_isolated_column(cursor):
+        return ""
+    return (
+        f" AND NOT EXISTS ("
+        f"SELECT 1 FROM Users _iso_u "
+        f"WHERE _iso_u.user_id = {col_expr} AND COALESCE(_iso_u.is_isolated, 0) = 1"
+        f")"
+    )
+
 # -----------------------------------------------------------------------------
 # Dark Cyberpunk Styling Configuration
 # -----------------------------------------------------------------------------
@@ -218,21 +239,25 @@ def generate_economy_heists_poster() -> io.BytesIO:
         with contextlib.closing(connect_ro_db()) as conn:
             c = conn.cursor()
 
-            # 1. Top Robbers or Top Earners Fallback
-            c.execute("""
+            # 1. Top Robbers or Top Earners Fallback (exclude is_isolated=1 on any board)
+            iso_tx_filter = _isolated_exclusion_clause(c, "UserTransactions.user_id")
+            c.execute(f"""
                 SELECT user_id, 
                        SUM(CASE WHEN amount > 0 THEN amount ELSE 0 END) as stolen
                 FROM UserTransactions
-                WHERE category = 'rob' OR description LIKE '%ограбл%' OR description LIKE '%пырнул%'
+                WHERE (category = 'rob' OR description LIKE '%ограбл%' OR description LIKE '%пырнул%')
+                  {iso_tx_filter}
                 GROUP BY user_id
                 ORDER BY stolen DESC LIMIT 6
             """)
             rob_data = c.fetchall()
             if not rob_data or all((r['stolen'] or 0) == 0 for r in rob_data):
                 # Fallback: Top Transaction Volume Users
-                c.execute("""
+                c.execute(f"""
                     SELECT user_id, SUM(ABS(amount)) as volume
                     FROM UserTransactions
+                    WHERE 1=1
+                      {iso_tx_filter}
                     GROUP BY user_id
                     ORDER BY volume DESC LIMIT 6
                 """)
@@ -729,8 +754,10 @@ def generate_drama_beef_poster() -> io.BytesIO:
         with contextlib.closing(connect_ro_db()) as conn:
             c = conn.cursor()
 
-            # 1. Nemesis Pairs (30-day time window for fast indexed join)
-            c.execute("""
+            # 1. Nemesis Pairs (30-day time window, exclude is_isolated=1 on any board)
+            iso_repl_filter = _isolated_exclusion_clause(c, "repl.author_id")
+            iso_orig_filter = _isolated_exclusion_clause(c, "orig.author_id")
+            c.execute(f"""
                 SELECT 
                     repl.author_id as u1,
                     orig.author_id as u2,
@@ -742,6 +769,8 @@ def generate_drama_beef_poster() -> io.BytesIO:
                   AND repl.author_id IS NOT NULL AND orig.author_id IS NOT NULL 
                   AND repl.author_id != orig.author_id
                   AND (repl.content LIKE '%хуй%' OR repl.content LIKE '%бля%' OR repl.content LIKE '%пизд%' OR repl.content LIKE '%сояк%' OR repl.content LIKE '%шиз%')
+                  {iso_repl_filter}
+                  {iso_orig_filter}
                 GROUP BY u1, u2
                 ORDER BY clashes DESC LIMIT 6
             """)
@@ -784,10 +813,14 @@ def generate_drama_beef_poster() -> io.BytesIO:
                 ax2.set_xticks([]); ax2.set_yticks([])
                 ax2.set_title("Токсичность досок (% мата)", fontsize=11, fontweight='bold', color=COLOR_PINK)
 
-            # 3. Attention Vampires vs Donors
-            c.execute("""
+            # 3. Attention Vampires vs Donors (exclude is_isolated=1 on any board)
+            iso_post_filter = _isolated_exclusion_clause(c, "Posts.author_id")
+            c.execute(f"""
                 SELECT author_id, COUNT(*) as posts_cnt 
-                FROM Posts WHERE author_id IS NOT NULL AND author_id > 0 AND timestamp > (strftime('%s', 'now') - 30 * 86400)
+                FROM Posts
+                WHERE author_id IS NOT NULL AND author_id > 0
+                  AND timestamp > (strftime('%s', 'now') - 30 * 86400)
+                  {iso_post_filter}
                 GROUP BY author_id ORDER BY posts_cnt DESC LIMIT 8
             """)
             top_posters = c.fetchall()

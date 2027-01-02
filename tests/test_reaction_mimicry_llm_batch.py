@@ -148,38 +148,38 @@ def test_collective_anon_batch_prompt_generation_50_posts():
 
 def test_parse_collective_anon_batch_response_formats():
     """Tests various LLM output formats: clean JSON, markdown-wrapped, mixed types, nested reactions."""
-    # 1. Clean JSON with string keys (strictly capped to 1 emoji per virtual user)
+    # 1. Clean JSON with string keys (normalized & strictly capped to 1 emoji per virtual user)
     raw1 = '{"1001": ["❤️", "🔥"], "1002": ["💩"], "1003": []}'
     parsed1 = parse_collective_anon_batch_response(raw1)
-    assert parsed1 == {1001: ["❤️"], 1002: ["💩"]}
+    assert parsed1 == {1001: ["❤"], 1002: ["💩"]}
     assert 1003 not in parsed1  # Empty reaction list must be omitted
 
-    # 2. Markdown fenced code block ```json ... ```
+    # 2. Markdown fenced code block ```json ... ``` (alien emojis like 🤔/🤯 filtered out)
     raw2 = """
     Вот реакции от анона:
     ```json
     {
       "2001": ["🤡"],
-      "2002": ["🤔", "🤯"]
+      "2002": ["🤔", "😢"]
     }
     ```
     Надеюсь, помог.
     """
     parsed2 = parse_collective_anon_batch_response(raw2)
-    assert parsed2 == {2001: ["🤡"], 2002: ["🤔"]}
+    assert parsed2 == {2001: ["🤡"], 2002: ["😢"]}
 
-    # 3. Numeric keys and single emoji string normalization
-    raw3 = '{"3001": "👍", "3002": ["😍", "🥰", "🔥"]}'
+    # 3. Numeric keys and single emoji string normalization (😂 -> 🤣)
+    raw3 = '{"3001": "👍", "3002": ["😍", "😂", "🔥"]}'
     parsed3 = parse_collective_anon_batch_response(raw3)
     assert parsed3[3001] == ["👍"]
-    # Maximum 1 emoji per virtual user per post enforced
+    # Maximum 1 valid /b/ emoji per virtual user per post enforced
     assert len(parsed3[3002]) == 1
-    assert parsed3[3002] == ["😍"]
+    assert parsed3[3002] == ["🤣"]
 
     # 4. Dict with "reactions" wrapper
-    raw4 = '{"4001": {"reactions": ["🤮"]}, "4002": {"reactions": ["💯", "👌"]}}'
+    raw4 = '{"4001": {"reactions": ["🤮"]}, "4002": {"reactions": ["💯", "👎"]}}'
     parsed4 = parse_collective_anon_batch_response(raw4)
-    assert parsed4 == {4001: ["🤮"], 4002: ["💯"]}
+    assert parsed4 == {4001: ["🤮"], 4002: ["👎"]}
 
     # 5. Invalid / malformed inputs
     assert parse_collective_anon_batch_response("") == {}
@@ -192,32 +192,27 @@ def test_parse_collective_anon_batch_response_formats():
 # =============================================================================
 
 def test_infer_persona_from_reactions_archetypes():
-    """Verifies that emoji sets map deterministically to the corresponding personas."""
+    """Verifies that normalized /b/ emoji sets map deterministically to personas."""
     # Anime Weeb
+    assert infer_persona_from_reactions(["❤"]) == "horny_weeb"
     assert infer_persona_from_reactions(["❤️", "🔥"]) == "horny_weeb"
-    assert infer_persona_from_reactions(["😍"]) == "horny_weeb"
-    assert infer_persona_from_reactions(["🥰"]) == "horny_weeb"
-    assert infer_persona_from_reactions(["❤‍🔥"]) == "horny_weeb"
+    assert infer_persona_from_reactions(["🔥"]) == "horny_weeb"
 
     # Toxic Hater
     assert infer_persona_from_reactions(["💩"]) == "toxic_oldfag"
-    assert infer_persona_from_reactions(["🤮", "🤢"]) == "toxic_oldfag"
-    assert infer_persona_from_reactions(["🖕"]) == "toxic_oldfag"
+    assert infer_persona_from_reactions(["🤮"]) == "toxic_oldfag"
+    assert infer_persona_from_reactions(["👎"]) == "toxic_oldfag"
 
     # Clown / Troll
     assert infer_persona_from_reactions(["🤡"]) == "clown_troll"
     assert infer_persona_from_reactions(["😂", "🤣"]) == "clown_troll"
+    assert infer_persona_from_reactions(["😁"]) == "clown_troll"
 
     # Philosopher / Sych
-    assert infer_persona_from_reactions(["🤔"]) == "deep_sych"
-    assert infer_persona_from_reactions(["🧐"]) == "deep_sych"
-    assert infer_persona_from_reactions(["🤯"]) == "deep_sych"
     assert infer_persona_from_reactions(["😢"]) == "deep_sych"
 
     # Normie / Chad
     assert infer_persona_from_reactions(["👍"]) == "based_chad"
-    assert infer_persona_from_reactions(["👌", "💯"]) == "based_chad"
-    assert infer_persona_from_reactions(["👏"]) == "based_chad"
     assert infer_persona_from_reactions([]) == "based_chad"
 
 
@@ -238,7 +233,7 @@ async def test_evaluate_batch_llm_success():
         mock_dispatch.return_value = mock_llm_output
         result = await evaluate_batch_llm(posts, timeout_sec=5.0)
 
-    assert result == {5001: ["❤️"], 5002: ["💩"]}
+    assert result == {5001: ["❤"], 5002: ["💩"]}
     mock_dispatch.assert_awaited_once()
 
 
@@ -261,9 +256,9 @@ async def test_evaluate_batch_llm_timeout_fallback_to_heuristics():
     assert len(result) >= 1
     # Fallback heuristics should have evaluated post 6001 (anime) and 6002 (cringe)
     assert 6001 in result
-    assert any(e in ["❤️", "🔥", "😍", "❤‍🔥", "🥰"] for e in result[6001])
+    assert any(e in ["❤", "🔥"] for e in result[6001])
     assert 6002 in result
-    assert any(e in ["💩", "🤮", "🖕", "🤢"] for e in result[6002])
+    assert any(e in ["💩", "🤮", "👎"] for e in result[6002])
 
 
 @pytest.mark.asyncio
@@ -277,7 +272,7 @@ async def test_evaluate_batch_llm_error_fallback():
         result = await evaluate_batch_llm(posts, timeout_sec=5.0)
 
     assert 7001 in result
-    assert any(e in ["👍", "👌", "💯"] for e in result[7001])
+    assert any(e in ["👍", "🔥", "😁"] for e in result[7001])
 
 
 # =============================================================================
@@ -295,10 +290,10 @@ async def test_jitter_queue_scheduling_pauses():
         8001: ["❤️", "🔥"],
         8002: ["💩"],
         8003: ["🤡"],
-        8004: ["🤔"],
+        8004: ["😢"],
         8005: ["👍"],
         8006: ["🤮"],
-        8007: ["😍"],
+        8007: ["🤣"],
     }
     board_map = {p: "b" for p in batch_reactions.keys()}
 
@@ -469,11 +464,13 @@ async def test_batch_processor_end_to_end_flow():
             "reactions": {"users": {}},
         })
 
-    mock_llm_resp = '{"20001": ["❤️", "🔥"], "20005": ["💩"], "20010": ["🤔"], "20025": ["🤡"], "20050": ["👍"]}'
+    mock_llm_resp = '{"20001": ["❤️", "🔥"], "20005": ["💩"], "20010": ["😢"], "20025": ["🤡"], "20050": ["👍"]}'
     mock_apply = AsyncMock(return_value=True)
 
     with patch("summarize.dispatch_llm_completion", new_callable=AsyncMock) as mock_dispatch, \
-         patch("reaction_mimicry_worker.apply_mimic_reaction_to_post", mock_apply):
+         patch("reaction_mimicry_worker.apply_mimic_reaction_to_post", mock_apply), \
+         patch("reaction_mimicry_engine.is_msk_low_activity_hours", return_value=False), \
+         patch("reaction_mimicry_worker.is_msk_low_activity_hours", return_value=False):
 
         mock_dispatch.return_value = mock_llm_resp
 
@@ -565,9 +562,11 @@ async def test_50_post_batch_marks_all_posts_as_processed():
             messages_storage[p_num] = post_obj
 
     # LLM reacts to only 5 posts out of 50
-    mock_llm_resp = '{"30001": ["👍"], "30010": ["🤡"], "30020": ["💩"], "30030": ["❤️"], "30040": ["🤔"]}'
+    mock_llm_resp = '{"30001": ["👍"], "30010": ["🤡"], "30020": ["💩"], "30030": ["❤️"], "30040": ["😢"]}'
 
-    with patch("summarize.dispatch_llm_completion", new_callable=AsyncMock, return_value=mock_llm_resp):
+    with patch("summarize.dispatch_llm_completion", new_callable=AsyncMock, return_value=mock_llm_resp), \
+         patch("reaction_mimicry_engine.is_msk_low_activity_hours", return_value=False), \
+         patch("reaction_mimicry_worker.is_msk_low_activity_hours", return_value=False):
         scheduled = await MimicryBatchProcessor.process_batch(
             candidate_posts=candidates,
             min_pause=0.0,
@@ -619,12 +618,13 @@ async def test_50_post_batch_marks_all_posts_as_processed():
 
 
 @pytest.mark.asyncio
-async def test_50_post_batch_strict_cap_5_to_10_reactions():
+async def test_50_post_batch_strict_cap_2_to_5_reactions():
     """
     Regression test:
-    A 50-post batch must NEVER schedule more than 10 reactions (5..10 range)
-    even when LLM returns 40 reactions or falls back to heuristics.
+    A 50-post daytime batch must NEVER schedule more than 5 reactions (2..5 range;
+    0..2 during 02:00-09:00 MSK) even when LLM returns 40 reactions or falls back to heuristics.
     """
+    day_dt = datetime(2027, 1, 2, 12, 0, tzinfo=timezone.utc)  # 15:00 MSK
     now = time.time()
     posts = [
         {
@@ -639,38 +639,40 @@ async def test_50_post_batch_strict_cap_5_to_10_reactions():
         for i in range(1, 51)
     ]
 
-    # Case 1: LLM returns 40 reactions for a 50-post batch -> capped at 5..10
+    # Case 1: LLM returns 40 reactions for a 50-post batch -> capped at 2..5 (day)
     forty_reactions = {str(40000 + i): ["👍"] for i in range(1, 41)}
     with patch("summarize.dispatch_llm_completion", new_callable=AsyncMock, return_value=json.dumps(forty_reactions)):
-        llm_res = await evaluate_batch_llm(posts, timeout_sec=5.0)
-    assert 5 <= len(llm_res) <= 10
+        llm_res = await evaluate_batch_llm(posts, timeout_sec=5.0, now_dt=day_dt)
+    assert 2 <= len(llm_res) <= 5
 
-    # Case 2: LLM fails -> heuristic fallback on 50 posts -> capped at 5..10
+    # Case 2: LLM fails -> heuristic fallback on 50 posts -> capped at 2..5 (day)
     with patch("summarize.dispatch_llm_completion", side_effect=RuntimeError("429 Too Many Requests")):
-        fallback_res = await evaluate_batch_llm(posts, timeout_sec=5.0)
-    assert 5 <= len(fallback_res) <= 10
+        fallback_res = await evaluate_batch_llm(posts, timeout_sec=5.0, now_dt=day_dt)
+    assert 2 <= len(fallback_res) <= 5
 
-    # Case 3: MimicryBatchProcessor.process_batch with use_llm=False -> capped at 5..10
-    scheduled_heuristics = await MimicryBatchProcessor.process_batch(
-        candidate_posts=posts,
-        use_llm=False,
-        min_pause=0.0,
-        max_pause=0.0,
-        initial_delay=0.0,
-    )
-    assert 5 <= len(scheduled_heuristics) <= 10
-
-    # Case 4: MimicryBatchProcessor.process_batch even if evaluate_batch_llm returns 40 items -> capped at 5..10
-    forty_int_reactions = {40000 + i: ["🔥"] for i in range(1, 41)}
-    with patch("reaction_mimicry_worker.evaluate_batch_llm", new_callable=AsyncMock, return_value=forty_int_reactions):
-        scheduled_llm = await MimicryBatchProcessor.process_batch(
+    # Case 3: MimicryBatchProcessor.process_batch with use_llm=False -> capped at 2..5 (day)
+    with patch("reaction_mimicry_engine.is_msk_low_activity_hours", return_value=False), \
+         patch("reaction_mimicry_worker.is_msk_low_activity_hours", return_value=False):
+        scheduled_heuristics = await MimicryBatchProcessor.process_batch(
             candidate_posts=posts,
-            use_llm=True,
+            use_llm=False,
             min_pause=0.0,
             max_pause=0.0,
             initial_delay=0.0,
         )
-    assert 5 <= len(scheduled_llm) <= 10
+        assert 2 <= len(scheduled_heuristics) <= 5
+
+        # Case 4: MimicryBatchProcessor.process_batch even if evaluate_batch_llm returns 40 items -> capped at 2..5
+        forty_int_reactions = {40000 + i: ["🔥"] for i in range(1, 41)}
+        with patch("reaction_mimicry_worker.evaluate_batch_llm", new_callable=AsyncMock, return_value=forty_int_reactions):
+            scheduled_llm = await MimicryBatchProcessor.process_batch(
+                candidate_posts=posts,
+                use_llm=True,
+                min_pause=0.0,
+                max_pause=0.0,
+                initial_delay=0.0,
+            )
+        assert 2 <= len(scheduled_llm) <= 5
 
 
 @pytest.mark.asyncio
@@ -743,7 +745,7 @@ def test_parse_collective_anon_batch_response_thinking_tags_and_truncated_json()
         '```json\n{"1001": ["❤️", "🔥"], "1002": ["🤡"]}\n```'
     )
     assert parse_collective_anon_batch_response(raw_with_think) == {
-        1001: ["❤️"],
+        1001: ["❤"],
         1002: ["🤡"],
     }
 

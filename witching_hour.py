@@ -1,8 +1,10 @@
 import asyncio
+import html
 import json
 import logging
 import os
 import random
+import re
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -15,8 +17,11 @@ witching_hour_start_ts = 0
 witching_hour_end_ts = 0
 GHOST_BOARD_COOLDOWN_SEC: float = 900.0   # >= 15 min between ghost posts on same board
 GHOST_GLOBAL_COOLDOWN_SEC: float = 420.0  # >= 7 min between ghost posts across boards
+GHOST_MIN_PREFERRED_BOARD_RECIPIENTS: int = 10
 WITCHING_SCHEDULE_STAT_KEY = "witching_hour_schedule_json"
 ZALGO_MAX_LEN = 3800
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_THINK_UNCLOSED_RE = re.compile(r"<think>.*$", re.DOTALL | re.IGNORECASE)
 _last_ghost_post_ts: dict[str, float] = {}
 _last_any_ghost_ts: float = 0.0
 
@@ -197,6 +202,41 @@ async def witching_hour_scheduler():
         except Exception as sched_err:
             logger.exception("[WITCHING HOUR] Scheduler error: %s", sched_err)
             await asyncio.sleep(60)
+
+def _strip_think_tags(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = _THINK_BLOCK_RE.sub("", str(text))
+    cleaned = _THINK_UNCLOSED_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
+def _format_escaped_zalgo(text: str, max_len: int) -> str:
+    """Strips <think>, applies Zalgo, then html-escapes so entities are never broken by combining marks."""
+    cap = max(1, int(max_len))
+    plain = _strip_think_tags(text)
+    if not plain:
+        return ""
+    zalgo_plain = apply_zalgo(plain, max_len=cap)
+    escaped = html.escape(zalgo_plain, quote=False)
+    while len(escaped) > cap and zalgo_plain:
+        zalgo_plain = zalgo_plain[:-1]
+        escaped = html.escape(zalgo_plain, quote=False)
+    return escaped
+
+
+def _select_target_board(active_boards_map: dict[str, set[int]]) -> str:
+    """Prefers boards with >= GHOST_MIN_PREFERRED_BOARD_RECIPIENTS weighted by active recipient count."""
+    preferred = {
+        bid: recs
+        for bid, recs in active_boards_map.items()
+        if len(recs) >= GHOST_MIN_PREFERRED_BOARD_RECIPIENTS
+    }
+    pool = preferred if preferred else active_boards_map
+    boards = list(pool.keys())
+    weights = [len(pool[bid]) for bid in boards]
+    return random.choices(boards, weights=weights, k=1)[0]
+
 
 def apply_zalgo(text: str, max_len: int = ZALGO_MAX_LEN) -> str:
     """Applies Zalgo corruption while keeping total length <= max_len (Telegram 4096 safe)."""
@@ -479,7 +519,7 @@ async def _run_ghost_tick(bot_instance, _main=None) -> bool:
         )
         return False
 
-    target_board = random.choice(active_boards)
+    target_board = _select_target_board(active_boards_map)
     recipients = active_boards_map[target_board]
     if not recipients:
         logger.info(
@@ -509,13 +549,13 @@ async def _run_ghost_tick(bot_instance, _main=None) -> bool:
         ghost_text = None
 
     used_fallback = False
-    if not ghost_text or "Нейронка" in ghost_text:
+    if not ghost_text or "Нейронка" in ghost_text or not _strip_think_tags(ghost_text):
         ghost_text = random.choice(fallback_pool)
         used_fallback = True
 
     moroz_prefix = "🎅 <b>[ПЬЯНЫЙ ДЕД МОРОЗ ИЗ СЕРВЕРНОЙ]:</b>\n" if is_drunk_moroz else ""
     zalgo_cap = max(1, ZALGO_MAX_LEN - len(moroz_prefix))
-    ghost_text = f"{moroz_prefix}{apply_zalgo(ghost_text, max_len=zalgo_cap)}"
+    ghost_text = f"{moroz_prefix}{_format_escaped_zalgo(ghost_text, max_len=zalgo_cap)}"
 
     # Reserve a real non-colliding post_num (never base_floor + random.randint)
     ghost_id = random.randint(666000, 666999)  # Spooky anonymous ID (never exposes TG user)

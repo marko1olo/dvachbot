@@ -2,6 +2,37 @@
 # -*- coding: utf-8 -*-
 import random
 
+
+def _is_site_online() -> bool:
+    """Reads common.config.SITE_ONLINE dynamically (default False)."""
+    try:
+        from common import config as _cfg
+        return bool(getattr(_cfg, "SITE_ONLINE", False))
+    except Exception:
+        return False
+
+
+def _apply_site_status(text: str, lang: str = 'ru') -> str:
+    """Softens dead tgach.top links when SITE_ONLINE is False."""
+    if _is_site_online() or "tgach.top" not in text:
+        return text
+    if lang == 'en':
+        note = "temporarily offline"
+    elif lang == 'jp':
+        note = "一時停止中"
+    else:
+        note = "временно оффлайн"
+    text = text.replace(
+        '<a href="https://tgach.top/h/">tgach.top/h/</a>',
+        f'<code>tgach.top/h/</code> ({note})',
+    )
+    text = text.replace(
+        '<a href="https://tgach.top">tgach.top</a>',
+        f'<code>tgach.top</code> ({note})',
+    )
+    text = text.replace('(tgach.top)', f'(tgach.top — {note})')
+    return text
+
 # ============================================================================
 # ⚡ МНОГОУРОВНЕВЫЙ ИНТЕРАКТИВНЫЙ СПРАВОЧНЫЙ ЦЕНТР ТГАЧ (HELP HUB)
 # ============================================================================
@@ -41,7 +72,7 @@ HELP_HUB_PAGES_EN = {
     'hentai': '🔞 <b>Section: Hentai, Anime 18+ &amp; Art Rolls (/help hentai)</b>\n\nFetch art across 14 categories — single rolls, packs, or stacked combos:\n\n🔥 <b>General 18+ &amp; Hentai:</b>\n• <code>/fap</code> (<code>/hentai</code>, <code>/hent</code>, <code>/hentay</code>, <code>/nsfw</code>, <code>/ecchi</code>, <code>/ero</code>, <code>/lewd</code>) [1-20] — Random 18+ hentai art.\n\n🍑 <b>Themed 18+ Categories [1-20]:</b>\n• <code>/neko</code> (<code>/hneko</code>) — 18+ Neko girls\n• <code>/yuri</code> — Yuri art\n• <code>/ahegao</code> — Ahegao\n• <code>/oppai</code> (<code>/boobs</code>, <code>/paizuri</code>) — Oppai &amp; paizuri\n• <code>/ass</code> (<code>/thigh</code>, <code>/pantsu</code>) — Ass, thighhighs &amp; pantsu\n• <code>/maid</code> (<code>/bikini</code>) — Maids &amp; swimsuits\n• <code>/milf</code> — 18+ Milfs\n• <code>/femboy</code> (<code>/trap</code>) — Femboys &amp; traps\n• <code>/succubus</code> — Succubus &amp; demon girls\n\n🌸 <b>Anime, Furry &amp; Specials [1-20]:</b>\n• <code>/loli</code> (<code>/lolicon</code>) — Loli art + hourly risk/reward roulette!\n• <code>/waifu</code> (<code>/animepic</code>) — Random anime art\n• <code>/gatari</code> (<code>/monogatari</code>) — Monogatari series art\n• <code>/furry</code> — Furry/anthro art\n\n⚡ <b>Combo Packs, 18+ Hub &amp; Captions:</b>\n• Add count (up to <b>20</b> on <code>/b/</code> &amp; <code>/sex/</code>, <b>10</b> on other boards): <code>/neko 5</code> or <code>/fap 20</code> (splits &gt;10 into 2 albums).\n• Stack categories in one message: <code>/neko 5 /yuri 5 /oppai 5 night drop</code>.\n• Interactive <b>🔞 18+ Hub</b> inside <code>/menu</code>: instant <b>x5</b>/<b>x10</b> packs &amp; all 14 categories + quick buttons <b>🔞 Hentai</b>, <b>🐱 Neko / Waifu</b>, <b>🍭 Loli</b>.\n\n🍭 <b>Hourly /loli Roulette (1/hour):</b>\n• 1–2 pics: <b>+15 ₪</b> (0% risk) | 3–5: <b>+50 ₪</b> (15% bust, 30 ₪ fine)\n• 6–8 pics: <b>+120 ₪</b> (30% bust, 100 ₪ fine) | 9+: <b>+250 ₪</b> (50% bust, 200 ₪ fine)\n• 🎖️ <b>Colonel Badge</b> (<code>/shop</code>) prevents busts 100%; explanation note gives 25% chance for 50% refund!\n\n🎁 <b>Bonus &amp; Spoilers:</b>\n• 15% chance for a secret 5-art waifu drop on <code>/b/</code>, <code>/h/</code>, <code>/a/</code>, and <code>/sex/</code>.\n• <code>/nsfw on</code> / <code>off</code> — auto-spoiler incoming media (bare <code>/nsfw</code> rolls 18+ art).',
     'ai': '🧠 <b>Section: AI, Analytics, Generators & Posters</b>\n\n• <code>/stats_hub</code> (<code>/deck</code>) — <b>Main Analytics Console!</b> Real-time pulse with sparklines, poster menus & WebApp.\n• <code>/my_wrapped</code> (<code>/wrapped</code>) — <b>Personal 2ch Wrapped:</b> HD poster with personality archetype, chronotype, rivals & AI diagnosis.\n• <code>/economy_stats</code> (<code>/econ</code>) — HD chart of shadow economy, casino and heists.\n• <code>/pvp_stats</code> — HD chart of debuff wars, poop battles and armor defense.\n• <code>/drama_stats</code> — HD chart of sworn enemies, board toxicity and nocturnal psychosis.\n• <code>/memes_stats</code> — HD viral meme meter, AI tags and slang trends.\n• <code>/passport</code> (<code>/me</code>) / <code>/mystats</code> — Anon Passport & degradation card with rank, balance & items.\n• <code>/dossier</code> — Secret KGB file with charges and surveillance notes (self or reply).\n• <code>/summarize</code> — AI summary of last 50 thread posts.\n• <code>/roast</code> — Brutal AI roast of current discussions.\n• <code>/slop</code> (<code>/slop hide</code> / <code>/slop show</code>) — Toggle AI roasts and neural slop.\n• <code>/bugurt</code> — Authentic imageboard bugurt generator (text or reply).\n• <code>/psychiatry</code> — Punitive psychiatry journal: official diagnosis & haloperidol prescription.\n• <code>/abu_voice</code> — Text-to-speech voiceover by Abu from Dubai.\n• <code>/holiday</code> — Daily festive celebration and drinking pretext.\n• <code>/generate &lt;prompt&gt;</code> — Quick image generation from text prompt.\n• <b>Voice AI Personas (no slash!):</b> mention <i>cyberchad</i>, <i>cyberwaifu</i> (<i>waifu</i> — distinct from <code>/waifu</code> art), <i>schizo</i>, <i>oldfag</i>, <i>interrogator</i>, or <i>doomer</i>. They also drop in spontaneously!\n• <code>/stats</code> / <code>/board_stats</code> — Activity graphs and detailed board metrics.\n• <code>/graph</code> — Visual 90-day post dynamics timeline.\n• <code>/tags</code> / <code>/wordcloud</code> — 24-hour trending topic & keyword cloud.',
     'modes': "🎭 <b>Section: Speech Modes (5 Minutes)</b>\n\n• 🌸 <code>/anime</code> — Kawaii anime style\n• 🇷🇺 <code>/zaputin</code> — Patriotic Z-mode\n• 🇺🇦 <code>/slavaukraine</code> — Ukrainian dialect\n• ⚔️ <code>/warhammer</code> — Warhammer 40k roleplay\n• 📜 <code>/imperial</code> — Tsarist Russian dialect\n• 👊 <code>/gopnik</code> — Street slang\n• 🧠 <code>/schizo</code> — Paranoid schizo theories\n• 🇵🇱 <code>/polish</code> — Polish dialect\n• 🐊 <code>/rus</code> — <b>Ancient Rus vs Lizards v6.0:</b> Prof. Bagirov lectures, mammoth cavalry raids & Baikal water\n• 🐒 <code>/abu</code> — Dvach creator Surzhyk\n• 🕶 <code>/matrix</code> — Neo & Matrix terminal\n• 📟 <code>/oldweb</code> — 56k dial-up, Web 1.0 & FIDO\n• ✡️ <code>/jewish</code> — Business & kosher talk\n• 🦅 <code>/america</code> — Freedom & capitalism\n• ⏹️ <code>/stop</code> — Stop active mode\n\n🐊 <b>Rus vs Lizards — interactive commands:</b>\n• 🎓 <code>/bagirov</code> — Prof. Bagirov lecture (Hyperborea MGU)\n• ⚔️ <code>/drocheslav</code> (<code>/raid</code>, <code>/mammoth</code>) — Drocheslav's mammoth cavalry raid\n• 🧬 <code>/yashchertest</code> (<code>/dna</code>) — Slavic bloodline DNA purity test\n• ⚖️ <code>/veche</code> — Novgorod Veche tribunal\n• 🌌 <code>/horoscope_rus</code> (<code>/chertog</code>) — Slavic-Aryan horoscope (Svarog's Halls)\n• 📜 <code>/slav_trade</code> (<code>/gramota</code>) — Novgorod merchants trade charter\n• 🚀 <code>/hyperborea</code> (<code>/vimana</code>) — Hyperborea chronicle (Vimanas vs Lizards)\n• ⚡ <code>/slav_curse</code> (<code>/anathema</code>) — Volkhv curse against lizard infiltrators\n• 💢 <code>/suka_blyat</code> — Unfiltered swearing mode",
-    'actions': "⚔️ <b>Section: Actions, Duels, Weapons & PvP (As Reply)</b>\n\n• <code>/shoot</code> — <b>Mute-Gun Shot:</b> Mute victim for 1 hour (requires Mute-Gun from /shop).\n• <code>/pepperspray</code> — <b>Pepper Spray:</b> Spray victim's eyes with caustic gas, applying debuff (requires /shop).\n• <code>/bribe</code> — <b>Bribe Officer:</b> Remove handcuffs and cancel mute immediately (requires Bribe from /shop).\n• <code>/cure</code> — <b>Aminazine:</b> Instantly wash away all debuffs (poop, vomit, curses, schizo).\n• <code>/rob</code> — <b>Robbery:</b> Steal 10-30% of target's shekel wallet.\n• <code>/extinguish</code> — <b>OBEP Extinguisher (3 charges):</b> Washes ALL debuff layers (including stacked <code>💩×N</code>) off self/ally, or foams &amp; disarms an enemy for 5 min.\n• <code>/shit</code> / <code>/vomit</code> / <code>/curse</code> / <code>/schizopill</code> / <code>/flag_ru</code> / <code>/flag_ua</code> — <b>Buffed meme combat:</b> no grief-lock — poop stacks up to 20 charges (<code>/buy shit 5</code>, 3s CD / 6 per 30s, up to 3h, header shows <code>💩×N</code>!), vomit/laxative/schizopill have a light 10s CD without locking lethal weapons, flags have no CD! (<code>/curse</code> &amp; <code>/schizopill</code> don't overwrite another active debuff.) Countered by Tin Foil, OMON Boots &amp; Ward #6 set; washed by <code>/extinguish</code> or <code>/cure</code>.\n• <code>/partyvan</code> — Dispatch police van with sirens to jail target.\n• <code>/opushchenie</code> — Read verdict and degrade loser to bottom rank.\n• <code>/duel &lt;bet&gt;</code> — Shekel shootout duel (50/50 win chance).\n• <code>/accept</code> / <code>/decl</code> — Accept or decline an incoming duel challenge.\n• <code>/ttt &lt;bet&gt;</code> — PvP Tic-Tac-Toe duel on shekels (60s turn timer).\n• <code>/dice_duel &lt;bet&gt;</code> — 2d6 PvP Dice duel on shekels.\n• <code>/duel_rr &lt;bet&gt;</code> — Russian Roulette PvP duel (loser muted 30 min).\n• <code>/deanon</code> — Mock IP & geolocation spoofing lookup.\n• 🗳️ <code>/votemute</code> — <b>Community Vote / Schizo-Mute:</b> Put post up for vote. Dynamic quorum of 3–6 votes in 10 min triggers <b>30-MIN HARD MUTE</b> (cannot be bribed off!).\n• ⚖️ <code>/court</code> — <b>People's Court:</b> 5-min trial with free votes &amp; 250 ₪ bets (max 4, 15% burn to Abu Fund), 10-min mute &amp; voice verdict.\n• 📈 <code>/bet</code> — <b>Thread Betting Pool:</b> anonymous pari-mutuel wagers on any topic.\n• 🎤 <code>/battle</code> — <b>1v1 Voice Battle (Reply):</b> voice or text (<code>/battle_say</code>) duel with AI judge verdict.\n• 🧿 <code>/amulet</code> — <b>Cyberchad Amulet (7d):</b> blocks <code>/chad_hit</code>, deflects attacks &amp; 5 styles (<code>mix</code>/<code>kneel</code>/<code>based</code>/<code>serious</code>/<code>grudge</code>).\n• 📋 <code>/dopros</code> — <b>Department K Interrogation</b> (reply). Pay 50₪ bribe, take 5th amendment, or snitch on neighbors!\n• 🪪 <code>/fine</code> — <b>Vigilante Fine (Reply):</b> Requires Vigilante ID from /shop. Fine target 15 ₪ once daily.\n• <code>/chad_hit</code> — Anonymous Cyberchad voice roast (requires voucher, reply).",
+    'actions': "⚔️ <b>Section: Actions, Duels, Weapons & PvP (As Reply)</b>\n\n• <code>/shoot</code> — <b>Mute-Gun Shot:</b> Escalating mute 15m→10m→5m→1m over 24h (newbies &lt;50 posts don't consume ammo; Toxicity from <code>/wardrobe</code> boosts armor pierce &amp; duration up to +30%).\n• <code>/pepperspray</code> — <b>Pepper Spray:</b> Spray victim's eyes with caustic gas, applying debuff (requires /shop).\n• <code>/bribe</code> — <b>Bribe Officer:</b> Remove handcuffs and cancel mute immediately (requires Bribe from /shop).\n• <code>/cure</code> — <b>Aminazine:</b> Instantly wash away all debuffs (poop, vomit, curses, schizo).\n• <code>/rob</code> — <b>Robbery:</b> Steal 10-30% of target's shekel wallet.\n• <code>/extinguish</code> — <b>OBEP Extinguisher (3 charges):</b> Washes ALL debuff layers (including stacked <code>💩×N</code>) off self/ally, or foams &amp; disarms an enemy for 5 min.\n• <code>/shit</code> / <code>/vomit</code> / <code>/curse</code> / <code>/schizopill</code> / <code>/flag_ru</code> / <code>/flag_ua</code> — <b>Buffed meme combat:</b> no grief-lock — poop stacks up to 20 charges (<code>/buy shit 5</code>, 3s CD / 6 per 30s, up to 3h, header shows <code>💩×N</code>!), vomit/laxative/schizopill have a light 10s CD without locking lethal weapons, flags have no CD! (<code>/curse</code> &amp; <code>/schizopill</code> don't overwrite another active debuff.) Countered by Tin Foil, OMON Boots &amp; Ward #6 set; washed by <code>/extinguish</code> or <code>/cure</code>.\n• <code>/partyvan</code> — Dispatch police van with sirens to jail target.\n• <code>/opushchenie</code> — Read verdict and degrade loser to bottom rank.\n• <code>/duel &lt;bet&gt;</code> — Shekel shootout duel (50/50 win chance).\n• <code>/accept</code> / <code>/decl</code> — Accept or decline an incoming duel challenge.\n• <code>/ttt &lt;bet&gt;</code> — PvP Tic-Tac-Toe duel on shekels (60s turn timer).\n• <code>/dice_duel &lt;bet&gt;</code> — 2d6 PvP Dice duel on shekels.\n• <code>/duel_rr &lt;bet&gt;</code> — Russian Roulette PvP duel (loser muted 30 min).\n• <code>/deanon</code> — Mock IP & geolocation spoofing lookup.\n• 🗳️ <code>/votemute</code> — <b>Community Vote / Schizo-Mute:</b> Put post up for vote. Dynamic quorum of 3–6 votes in 10 min triggers <b>30-MIN HARD MUTE</b> (cannot be bribed off!).\n• ⚖️ <code>/court</code> — <b>People's Court:</b> 5-min trial with free votes &amp; 250 ₪ bets (max 4, 15% burn to Abu Fund), 10-min mute &amp; voice verdict.\n• 📈 <code>/bet</code> — <b>Thread Betting Pool:</b> anonymous pari-mutuel wagers on any topic.\n• 🎤 <code>/battle</code> — <b>1v1 Voice Battle (Reply):</b> voice or text (<code>/battle_say</code>) duel with AI judge verdict.\n• 🧿 <code>/amulet</code> — <b>Cyberchad Amulet (7d):</b> blocks <code>/chad_hit</code>, deflects attacks &amp; 5 styles (<code>mix</code>/<code>kneel</code>/<code>based</code>/<code>serious</code>/<code>grudge</code>).\n• 📋 <code>/dopros</code> — <b>Department K Interrogation</b> (reply). Pay 50₪ bribe, take 5th amendment, or snitch on neighbors!\n• 🪪 <code>/fine</code> — <b>Vigilante Fine (Reply):</b> Requires Vigilante ID from /shop. Fine target 15 ₪ once daily.\n• <code>/chad_hit</code> — Anonymous Cyberchad voice roast (requires voucher, reply).",
     'settings': '⚙️ <b>Section: Settings, Filters & Personalization</b>\n\n• <code>/color</code> — Choose neon aura color & nickname badge.\n• <code>/slop</code> (<code>/slop hide</code> / <code>/slop show</code>) — Toggle AI roasts and neural slop.\n• <code>/nsfw on</code> / <code>/nsfw off</code> (<code>status</code>) — Toggle automatic spoiler on all incoming media (bare <code>/nsfw</code> fetches 18+ art).\n• <code>/hide &lt;word&gt;</code> — Add word to personal blacklist (hidden posts).\n• <code>/token</code> — Get personal auth token for TGACH Web UI (tgach.top).\n• <code>/admin</code> — Board moderator panel (staff only).',
     'all': '📋 <b>Complete Command Index:</b>\n\n<b>Chat & Navigation:</b> /start, /help, /menu, /boards, /search, /feedback (/suggest), /redact, /whisper, /poll, /report, /whois (admin), /getid, /app, /active, /threads, /create, /cancel, /leave, /quote, /anon (/whoami)\n<b>Profile & Dossier:</b> /passport (/me, /profile), /my_wrapped (/wrapped), /mystats, /dossier, /inv, /avatar, /wardrobe, /items (/wiki), /achievements (/ach), /amulet, /color, /rest\n<b>Analytics & Charts:</b> /stats_hub (/deck), /stats, /graph, /board_stats (/bstats), /global_top (/gtop), /economy_stats (/econ), /pvp_stats, /drama_stats, /memes_stats, /tags, /wordcloud\n<b>Economy, Market & Casino:</b> /wallet (/balance), /bank (/safe), /deposit, /withdraw, /abu_fund (/yacht), /auction, /bid, /whale_safe, /raid_oligarch, /market, /sell, /buy_market, /cancel_market, /my_lots, /work, /daily, /ny_gift, /shop, /buy, /equip, /unequip, /use, /repair, /craft, /rates, /ledger, /pay, /airdrop, /top, /casino, /slots, /coinflip, /blackjack (/bj), /poker, /rroulette, /bet, /duel, /ttt, /dice_duel (/dice), /duel_rr, /drop, /lootbox (/cases)\n<b>Crime & Darknet:</b> /heist, /ai_heist, /launder, /scout, /pickpocket, /arrest, /chloroform, /darknet, /buy_darknet, /wanted, /jail, /loan, /paydebt, /bribe_cop, /lawyer, /fake_passport, /surrender\n<b>Media & 18+:</b> /banner, /random (/randpic, /randvid), /dem, /invite_pic, /invite, /fap (/hentai, /nsfw, /ecchi, /ero, /lewd), /loli, /neko, /yuri, /ahegao, /oppai (/boobs, /paizuri), /ass (/thigh, /pantsu), /maid, /bikini, /milf, /femboy (/trap), /succubus, /furry, /gatari, /waifu (/animepic), /roll, /roll100 (/d100), /ruletka\n<b>AI & Generators:</b> /summarize, /roast, /slop, /bugurt, /psychiatry, /abu_voice, /holiday, /generate\n<b>PvP & Actions (Reply):</b> /rob, /shit, /curse, /partyvan, /deanon, /swat, /shoot, /pepperspray, /bribe, /cure, /extinguish, /schizopill, /vomit (/puke), /opushchenie, /flag_ru, /flag_ua, /votemute (/voteban), /court, /battle, /battle_say, /dopros, /fine, /chad_hit, /mega, /ans, /accept, /decl\n<b>Settings:</b> /settings, /isolation (/incognito), /nsfw on/off, /hide, /token, /slop, /color\n<b>Modes:</b> /anime, /zaputin, /slavaukraine, /warhammer, /imperial, /gopnik, /schizo, /polish, /rus, /abu, /matrix, /oldweb, /jewish, /america, /suka_blyat, /stop\n<b>Rus vs Lizards subcmds:</b> /bagirov, /drocheslav, /yashchertest, /veche, /horoscope_rus, /slav_trade, /hyperborea, /slav_curse\n<b>Boards:</b> /b/, /a/, /po/, /soc/, /sex/, /h/, /bunker/, /vg/, /v/, /tech/, /ai/, /wh40k/, /mu/, /tv/, /fit/, /sci/, /biz/, /news/, /fa/, /x/, /vt/, /au/, /me/, /int/, /meta/, /thread/',
     'boards': '🌐 <b>TGACH Boards &amp; Channels Hub</b>\n\nNext-generation anonymous ecosystem with live Telegram boards and web portals!\n\n🤖 <b>Active Telegram Boards (Bots):</b>\n• <b>/b/</b> (@dvach_chatbot) — General Discussion\n• <b>/a/</b> (@dvach_a_chatbot) — Anime &amp; Manga\n• <b>/po/</b> (@dvach_po_chatbot) — Politics &amp; Debates\n• <b>/sex/</b> (@dvach_sex_chatbot) — Sex &amp; Relationships\n• <b>/vg/</b> (@dvach_vg_chatbot) — Video Game Generals\n• <b>/v/</b> (@tgach_v_bot) — Video Games &amp; Consoles\n• <b>/tech/</b> (@tgach_tech_bot) — Tech, Software &amp; IT\n• <b>/ai/</b> (@tgach_ai_bot) — AI &amp; Neural Nets\n• <b>/news/</b> (@tgach_news_bot) — News\n• <b>/int/</b> (@tgchan_chatbot) — International Board\n• <b>/meta/</b> (@tgach_meta_bot) — Board Operations\n• <b>/thread/</b> (@thread_chatbot) — Catalog &amp; Custom Threads\n\n🌐 <b>Web Boards (<a href="https://tgach.top">tgach.top</a>):</b>\n• /soc/ (Social), /h/ (Hentai), /bunker/ (Refuge), /fit/ (Fitness), /me/ (Medicine), /tv/ (TV/Cinema), /sci/ (Science), /wh40k/ (Warhammer), /biz/ (Business), /mu/ (Music), /fa/ (Fashion), /x/ (Paranormal), /vt/ (VTubers), /au/ (Auto)\n\n📢 <b>Official Telegram Channels:</b>\n• <b>News &amp; Updates:</b> @tgach_bot\n• <b>Permanent Post Archive:</b> @tgchan_archive\n\n🌐 <b>Official Web Portal:</b>\n• <a href="https://tgach.top">tgach.top</a> — WebApp, catalog, search &amp; radio\n\n🆘 <b>Support &amp; Feedback:</b>\n• <a href="https://t.me/voprosy?start=rba30">TGACH Support Bot</a>',
@@ -68,7 +99,7 @@ HELP_HUB_PAGES_JP = {
     'hentai': '🔞 <b>カテゴリー: ヘンタイ・18+アニメ画像ガチャ (/help hentai)</b>\n\n14カテゴリから単発・まとめ出し・コンボミックスで画像を取得できます：\n\n🔥 <b>総合 18+ / ヘンタイ:</b>\n• <code>/fap</code> (<code>/hentai</code>, <code>/hent</code>, <code>/hentay</code>, <code>/nsfw</code>, <code>/ecchi</code>, <code>/ero</code>, <code>/lewd</code>) [1-20] — ランダム18+エロ画像。\n\n🍑 <b>テーマ別 18+ カテゴリ [1-20]:</b>\n• <code>/neko</code> (<code>/hneko</code>) — ケモミミ・猫娘 18+\n• <code>/yuri</code> — 百合イラスト\n• <code>/ahegao</code> — アヘ顔\n• <code>/oppai</code> (<code>/boobs</code>, <code>/paizuri</code>) — おっぱい・パイズリ\n• <code>/ass</code> (<code>/thigh</code>, <code>/pantsu</code>) — お尻・太もも・パンツ\n• <code>/maid</code> (<code>/bikini</code>) — メイド・水着\n• <code>/milf</code> — 人妻・熟女 18+\n• <code>/femboy</code> (<code>/trap</code>) — 男の娘・女装\n• <code>/succubus</code> — サキュバス・悪魔娘\n\n🌸 <b>アニメ・ケモノ・特集 [1-20]:</b>\n• <code>/loli</code> (<code>/lolicon</code>) — ロリアート＋1時間毎のリスク報酬ルーレット！\n• <code>/waifu</code> (<code>/animepic</code>) — ランダムアニメ絵\n• <code>/gatari</code> (<code>/monogatari</code>) — 物語シリーズ\n• <code>/furry</code> — ケモノ絵\n\n⚡ <b>コンボ出し・18+ハブ＆キャプション:</b>\n• 枚数指定（<code>/b/</code>・<code>/sex/</code>は最大<b>20枚</b>、他板は<b>10枚</b>）: <code>/neko 5</code>、<code>/fap 20</code>（10枚超は2分割）。\n• 1投稿で複数結合: <code>/neko 5 /yuri 5 /oppai 5 今夜のおかず</code>。\n• <code>/menu</code> の <b>🔞 18+ハブ</b> で<b>x5</b>/<b>x10</b>＆全14カテゴリを即投下（<b>🔞 ヘンタイ</b>・<b>🐱 ネコ / 嫁</b>・<b>🍭 ロリ</b>も搭載）。\n\n🍭 <b>/loli ルーレット（1時間に1回）:</b>\n• 1–2枚: <b>+15 ₪</b> (リスク0%) | 3–5枚: <b>+50 ₪</b> (摘発15%, 罰金30 ₪)\n• 6–8枚: <b>+120 ₪</b> (摘発30%, 罰金100 ₪) | 9枚以上: <b>+250 ₪</b> (摘発50%, 罰金200 ₪)\n• 🎖️ <b>大佐の身分証</b>（<code>/shop</code>）で摘発100%回避！\n\n🎁 <b>ボーナス＆スポイラー:</b>\n• <code>/b/</code>, <code>/h/</code>, <code>/a/</code>, <code>/sex/</code> では15%の確率で5枚の隠しワイフドロップが発生。\n• <code>/nsfw on</code> / <code>off</code> で自動モザイク切替（引数なし <code>/nsfw</code> は18+画像取得）。',
     'ai': '🧠 <b>カテゴリー: AI、分析、ジェネレーター＆ポスター</b>\n\n• <code>/stats_hub</code> (<code>/deck</code>) — <b>総合分析ダッシュボード！</b> スパークライン付きリアルタイム分析、ポスターメニュー、WebApp連携。\n• <code>/my_wrapped</code> (<code>/wrapped</code>) — <b>パーソナル 2ch Wrapped:</b> 性格アーキタイプ、睡眠型、ライバル、AI診断ポスター。\n• <code>/economy_stats</code> (<code>/econ</code>) — 経済・カジノ・強盗のHD統計スライス。\n• <code>/pvp_stats</code> — デバフ戦争、糞投げ、アルミホイル防御のHD統計。\n• <code>/drama_stats</code> — 宿敵マップ、板の毒性、深夜の精神状態分析。\n• <code>/memes_stats</code> — ミーム・AIタグ・スラングのトレンドメーター。\n• <code>/passport</code> (<code>/me</code>) / <code>/mystats</code> — アノンパスポートと堕落カード（階級・残高・装備）。\n• <code>/dossier</code> — KGB調書風ファイル（自分または相手に返信）。\n• <code>/summarize</code> — スレッド過去50件のAI要約。\n• <code>/roast</code> — 板の議論に対する辛口AIロースト。\n• <code>/slop</code> (<code>/slop hide</code> / <code>/slop show</code>) — AI煽り・スロップの表示／非表示切替。\n• <code>/bugurt</code> — 掲示板定番ブグルト（怒りのグリーンテキスト）生成。\n• <code>/psychiatry</code> — 懲罰的精神医学カルテ: 公式診断書とハロペリドール処方。\n• <code>/abu_voice</code> — ドバイのアブの声で文章を読み上げ。\n• <code>/holiday</code> — 今日の祝日と飲む口実。\n• <code>/generate &lt;文&gt;</code> — プロンプトから画像を簡易生成。\n• <b>AI音声人格（スラッシュ不要）:</b> <i>cyberchad</i>・<i>cyberwaifu</i>（<code>/waifu</code>画像コマンドとは別）・<i>schizo</i>・<i>oldfag</i>・<i>doomer</i> を呼べます（ランダム登場もあり）。\n• <code>/stats</code> / <code>/board_stats</code> — 板のアクティビティグラフと詳細統計。\n• <code>/graph</code> — 90日間の投稿動向タイムライン。\n• <code>/tags</code> / <code>/wordcloud</code> — 24時間の注目トピック＆ワードクラウド。',
     'modes': '🎭 <b>カテゴリー: 会話モード（5分間）</b>\n\n• 🌸 <code>/anime</code> — カワイイアニメ風\n• 🇷🇺 <code>/zaputin</code> — 愛国Zモード\n• 🇺🇦 <code>/slavaukraine</code> — ウクライナ風\n• ⚔️ <code>/warhammer</code> — WH40k風\n• 📜 <code>/imperial</code> — 帝政ロシア風\n• 👊 <code>/gopnik</code> — ヤンキー風\n• 🧠 <code>/schizo</code> — 統合失調症風\n• 🇵🇱 <code>/polish</code> — ポーランド風\n• 🐊 <code>/rus</code> — <b>古代スラヴ戦士 vs トカゲ星人 v6.0:</b> バギロフ教授講義・マンモス騎兵隊・バイカル聖水\n• 🐒 <code>/abu</code> — アブのドバイ弁\n• 🕶 <code>/matrix</code> — マトリックス端末風\n• 📟 <code>/oldweb</code> — ダイヤルアップ・Web 1.0・FIDO\n• ✡️ <code>/jewish</code> — ビジネス風\n• 🦅 <code>/america</code> — アメリカ・自由主義風\n• ⏹️ <code>/stop</code> — モード停止\n\n🐊 <b>スラヴ戦士 vs トカゲ — サブコマンド:</b>\n• 🎓 <code>/bagirov</code> — バギロフ教授の特別講義\n• ⚔️ <code>/drocheslav</code> (<code>/raid</code>, <code>/mammoth</code>) — マンモス騎兵隊の襲撃\n• 🧬 <code>/yashchertest</code> (<code>/dna</code>) — スラヴ血統DNAテスト\n• ⚖️ <code>/veche</code> — ノヴゴロド民会裁判\n• 🌌 <code>/horoscope_rus</code> (<code>/chertog</code>) — スラヴ星座占い\n• 📜 <code>/slav_trade</code> (<code>/gramota</code>) — ノヴゴロド商人の証書\n• 🚀 <code>/hyperborea</code> (<code>/vimana</code>) — ヒュペルボレア年代記\n• ⚡ <code>/slav_curse</code> (<code>/anathema</code>) — トカゲへの呪詛\n• 💢 <code>/suka_blyat</code> — 暴言全開モード',
-    'actions': '⚔️ <b>カテゴリー: PvP、対戦、武器＆アクション（返信で使用）</b>\n\n• <code>/shoot</code> — <b>ミュート銃発射:</b> 相手を1時間ミュート（/shop のミュート銃が必要）。\n• <code>/pepperspray</code> — <b>催涙スプレー:</b> 相手の目を潰しデバフを付与（/shop が必要）。\n• <code>/bribe</code> — <b>賄賂を渡す:</b> 手錠を外しミュートを即時解除（/shop の賄賂が必要）。\n• <code>/cure</code> — <b>アミナジン服用:</b> 糞、嘔吐、呪い、シゾ等の全デバフを即時浄化。\n• <code>/rob</code> — <b>強盗:</b> 相手の財布から10-30%のシェケルを強奪。\n• <code>/extinguish</code> — <b>消火器 (3回):</b> 重ねがけされた <code>💩×N</code> を含む全デバフを一括洗浄、または敵を5分間泡で武装解除。\n• <code>/shit</code> / <code>/vomit</code> / <code>/curse</code> / <code>/schizopill</code> / <code>/flag_ru</code> / <code>/flag_ua</code> — <b>非致死ミーム戦闘（強化済！）:</b> グリーフ制限なし — 糞は最大20発までスタック（<code>/buy shit 5</code>、CD 3秒・30秒6発、最大3時間、投稿ヘッダーに <code>💩×N</code> 表示！）、嘔吐・下剤・シゾ薬は軽いCD 10秒（他武器をロックせず）、国旗はCDなし！（<code>/curse</code>・<code>/schizopill</code> は他の有効デバフと重複不可。）アルミホイル・ブーツ・病棟6セットで対策可、<code>/extinguish</code> または <code>/cure</code> で洗浄。\n• <code>/partyvan</code> — パトカーを呼んでアノンを投獄。\n• <code>/opushchenie</code> — 判決を読み上げ負け犬を最下層へ格下げ。\n• <code>/duel &lt;賭け金&gt;</code> — シェケル決闘銃撃戦（勝率50/50）。\n• <code>/accept</code> / <code>/decl</code> — 挑まれた決闘を受諾または拒否。\n• <code>/ttt &lt;賭け金&gt;</code> — 三目並べ PvP 決闘（60秒タイマー）。\n• <code>/dice_duel &lt;賭け金&gt;</code> — 2d6 サイコロ決闘。\n• <code>/duel_rr &lt;賭け金&gt;</code> — ロシアンルーレット（敗者は30分ミュート）。\n• <code>/deanon</code> — フェイクIP特定スプーフィング。\n• 🗳️ <code>/votemute</code> — <b>住民投票ミュート:</b> 10分以内に3〜6票（動的クオラム）集まると <b>30分間の鉄壁ミュート</b>（賄賂解除不可！）。\n• ⚖️ <code>/court</code> — <b>人民裁判:</b> 5分間の審理、投票＆250 ₪ 賭け（最大4口、15%バーン）、有罪10分ミュート＆音声判決。\n• 📈 <code>/bet</code> — <b>匿名予想プール:</b> スレの話題に賭けるパリミュチュエル。\n• 🎤 <code>/battle</code> — <b>1v1音声バトル (返信):</b> 音声またはテキスト（<code>/battle_say</code>）でAI審判と決闘。\n• 🧿 <code>/amulet</code> — <b>サイバーチャドのお守り (7日):</b> <code>/chad_hit</code>無効化・5スタイル（<code>mix</code>/<code>kneel</code>/<code>based</code>/<code>serious</code>/<code>grudge</code>）。\n• 📋 <code>/dopros</code> — <b>K課の尋問</b>（返信で使用、自分不可）。50₪の賄賂、黙秘権、密告から選択！\n• 🪪 <code>/fine</code> — <b>自警団の罰金 (Reply):</b> 自警団員証が必要。違反者に15₪の罰金を科す。\n• <code>/chad_hit</code> — サイバーチャドによる匿名ボイスロースト（バウチャー消費、返信）。',
+    'actions': '⚔️ <b>カテゴリー: PvP、対戦、武器＆アクション（返信で使用）</b>\n\n• <code>/shoot</code> — <b>ミュート銃発射:</b> 24時間内に段階的ミュート 15分→10分→5分→1分（50投稿未満の新参は弾消費なし・装備の毒性で貫通＆時間最大+30%）。\n• <code>/pepperspray</code> — <b>催涙スプレー:</b> 相手の目を潰しデバフを付与（/shop が必要）。\n• <code>/bribe</code> — <b>賄賂を渡す:</b> 手錠を外しミュートを即時解除（/shop の賄賂が必要）。\n• <code>/cure</code> — <b>アミナジン服用:</b> 糞、嘔吐、呪い、シゾ等の全デバフを即時浄化。\n• <code>/rob</code> — <b>強盗:</b> 相手の財布から10-30%のシェケルを強奪。\n• <code>/extinguish</code> — <b>消火器 (3回):</b> 重ねがけされた <code>💩×N</code> を含む全デバフを一括洗浄、または敵を5分間泡で武装解除。\n• <code>/shit</code> / <code>/vomit</code> / <code>/curse</code> / <code>/schizopill</code> / <code>/flag_ru</code> / <code>/flag_ua</code> — <b>非致死ミーム戦闘（強化済！）:</b> グリーフ制限なし — 糞は最大20発までスタック（<code>/buy shit 5</code>、CD 3秒・30秒6発、最大3時間、投稿ヘッダーに <code>💩×N</code> 表示！）、嘔吐・下剤・シゾ薬は軽いCD 10秒（他武器をロックせず）、国旗はCDなし！（<code>/curse</code>・<code>/schizopill</code> は他の有効デバフと重複不可。）アルミホイル・ブーツ・病棟6セットで対策可、<code>/extinguish</code> または <code>/cure</code> で洗浄。\n• <code>/partyvan</code> — パトカーを呼んでアノンを投獄。\n• <code>/opushchenie</code> — 判決を読み上げ負け犬を最下層へ格下げ。\n• <code>/duel &lt;賭け金&gt;</code> — シェケル決闘銃撃戦（勝率50/50）。\n• <code>/accept</code> / <code>/decl</code> — 挑まれた決闘を受諾または拒否。\n• <code>/ttt &lt;賭け金&gt;</code> — 三目並べ PvP 決闘（60秒タイマー）。\n• <code>/dice_duel &lt;賭け金&gt;</code> — 2d6 サイコロ決闘。\n• <code>/duel_rr &lt;賭け金&gt;</code> — ロシアンルーレット（敗者は30分ミュート）。\n• <code>/deanon</code> — フェイクIP特定スプーフィング。\n• 🗳️ <code>/votemute</code> — <b>住民投票ミュート:</b> 10分以内に3〜6票（動的クオラム）集まると <b>30分間の鉄壁ミュート</b>（賄賂解除不可！）。\n• ⚖️ <code>/court</code> — <b>人民裁判:</b> 5分間の審理、投票＆250 ₪ 賭け（最大4口、15%バーン）、有罪10分ミュート＆音声判決。\n• 📈 <code>/bet</code> — <b>匿名予想プール:</b> スレの話題に賭けるパリミュチュエル。\n• 🎤 <code>/battle</code> — <b>1v1音声バトル (返信):</b> 音声またはテキスト（<code>/battle_say</code>）でAI審判と決闘。\n• 🧿 <code>/amulet</code> — <b>サイバーチャドのお守り (7日):</b> <code>/chad_hit</code>無効化・5スタイル（<code>mix</code>/<code>kneel</code>/<code>based</code>/<code>serious</code>/<code>grudge</code>）。\n• 📋 <code>/dopros</code> — <b>K課の尋問</b>（返信で使用、自分不可）。50₪の賄賂、黙秘権、密告から選択！\n• 🪪 <code>/fine</code> — <b>自警団の罰金 (Reply):</b> 自警団員証が必要。違反者に15₪の罰金を科す。\n• <code>/chad_hit</code> — サイバーチャドによる匿名ボイスロースト（バウチャー消費、返信）。',
     'settings': '⚙️ <b>カテゴリー: 設定、フィルター＆個人設定</b>\n\n• <code>/color</code> — ネオンオーラの色とニックネームバッジを選択。\n• <code>/slop</code> (<code>/slop hide</code> / <code>/slop show</code>) — AIロースト・スロップの表示／非表示切替。\n• <code>/nsfw on</code> / <code>/nsfw off</code> (<code>status</code>) — 受信メディアのNSFW自動スポイラー切替（引数なしの <code>/nsfw</code> は18+画像を送信）。\n• <code>/hide &lt;単語&gt;</code> — NGワード追加（該当投稿を非表示）。\n• <code>/token</code> — Web APIログイン用トークン発行 (tgach.top)。\n• <code>/admin</code> — モデレーターパネル（管理者専用）。',
     'all': '📋 <b>全コマンド一覧:</b>\n\n<b>チャット:</b> /start, /help, /menu, /boards, /search, /feedback (/suggest), /redact, /whisper, /poll, /report, /whois (admin), /getid, /app, /active, /threads, /create, /cancel, /leave, /quote, /anon\n<b>プロフィール＆調書:</b> /passport (/me), /my_wrapped (/wrapped), /mystats, /dossier, /inv, /avatar, /wardrobe, /items (/wiki), /achievements (/ach), /amulet, /color, /rest\n<b>分析＆グラフ:</b> /stats_hub (/deck), /stats, /graph, /board_stats (/bstats), /global_top (/gtop), /economy_stats (/econ), /pvp_stats, /drama_stats, /memes_stats, /tags, /wordcloud\n<b>経済・市場・カジノ:</b> /wallet (/balance), /bank, /deposit, /withdraw, /abu_fund, /auction, /bid, /whale_safe, /raid_oligarch, /market, /sell, /buy_market, /cancel_market, /my_lots, /work, /daily, /ny_gift, /shop, /buy, /equip, /unequip, /use, /repair, /craft, /rates, /ledger, /pay, /airdrop, /top, /casino, /slots, /coinflip, /blackjack (/bj), /poker, /rroulette, /bet, /duel, /ttt, /dice_duel (/dice), /duel_rr, /drop, /lootbox (/cases)\n<b>犯罪＆闇ネット:</b> /heist, /ai_heist, /launder, /scout, /pickpocket, /arrest, /chloroform, /darknet, /buy_darknet, /wanted, /jail, /loan, /paydebt, /bribe_cop, /lawyer, /fake_passport, /surrender\n<b>メディア＆18+:</b> /banner, /random (/randpic, /randvid), /dem, /invite_pic, /invite, /fap (/hentai, /nsfw, /ecchi, /ero, /lewd), /loli, /neko, /yuri, /ahegao, /oppai (/boobs, /paizuri), /ass (/thigh, /pantsu), /maid, /bikini, /milf, /femboy (/trap), /succubus, /furry, /gatari, /waifu (/animepic), /roll, /roll100 (/d100), /ruletka\n<b>AI＆生成:</b> /summarize, /roast, /slop, /bugurt, /psychiatry, /abu_voice, /holiday, /generate\n<b>対戦＆アクション (Reply):</b> /rob, /shit, /curse, /partyvan, /deanon, /swat, /shoot, /pepperspray, /bribe, /cure, /extinguish, /schizopill, /vomit (/puke), /opushchenie, /flag_ru, /flag_ua, /votemute (/voteban), /court, /battle, /battle_say, /dopros, /fine, /chad_hit, /mega, /ans, /accept, /decl\n<b>設定:</b> /settings, /isolation, /nsfw on/off, /hide, /token, /slop, /color\n<b>モード:</b> /anime, /zaputin, /slavaukraine, /warhammer, /imperial, /gopnik, /schizo, /polish, /rus, /abu, /matrix, /oldweb, /jewish, /america, /suka_blyat, /stop\n<b>スラヴ戦士サブコマンド:</b> /bagirov, /drocheslav, /yashchertest, /veche, /horoscope_rus, /slav_trade, /hyperborea, /slav_curse\n<b>板:</b> /b/, /a/, /po/, /soc/, /sex/, /h/, /bunker/, /vg/, /v/, /tech/, /ai/, /wh40k/, /mu/, /tv/, /fit/, /sci/, /biz/, /news/, /fa/, /x/, /vt/, /au/, /me/, /int/, /meta/, /thread/',
     'boards': '🌐 <b>TGちゃん 板＆チャンネル一覧</b>\n\nTelegram上のリアルタイム掲示板とWebポータルからなる次世代匿名ネットワーク！\n\n🤖 <b>Telegram上で稼働中の板（ボット）:</b>\n• <b>/b/</b> (@dvach_chatbot) — 雑談・何でもあり\n• <b>/a/</b> (@dvach_a_chatbot) — アニメ＆マンガ\n• <b>/po/</b> (@dvach_po_chatbot) — 政治・時事\n• <b>/sex/</b> (@dvach_sex_chatbot) — セックス＆恋愛\n• <b>/vg/</b> (@dvach_vg_chatbot) — ゲーム全般・開発\n• <b>/v/</b> (@tgach_v_bot) — ビデオゲーム・コンシューマ\n• <b>/tech/</b> (@tgach_tech_bot) — 技術＆IT\n• <b>/ai/</b> (@tgach_ai_bot) — AI＆ニューラルネット\n• <b>/news/</b> (@tgach_news_bot) — ニュース速報\n• <b>/int/</b> (@tgchan_chatbot) — 国際英語板\n• <b>/meta/</b> (@tgach_meta_bot) — 運営・要望\n• <b>/thread/</b> (@thread_chatbot) — 技術板＆個別スレッド\n\n🌐 <b>Web限定板 (<a href="https://tgach.top">tgach.top</a>):</b>\n• /soc/ (出会い), /h/ (変態), /bunker/ (避難所), /fit/ (健康), /me/ (医学), /tv/ (映画), /sci/ (科学), /wh40k/ (WH40K), /biz/ (ビジネス), /mu/ (音楽), /fa/ (ファッション), /x/ (オカルト), /vt/ (VTuber), /au/ (自動車)\n\n📢 <b>公式Telegramチャンネル:</b>\n• <b>速報・アプデ:</b> @tgach_bot\n• <b>永久ログ保管庫:</b> @tgchan_archive\n\n🌐 <b>公式Webポータル:</b>\n• <a href="https://tgach.top">tgach.top</a> — WebApp、スレ一覧、検索、ラジオ\n\n🆘 <b>サポート・連絡先:</b>\n• <a href="https://t.me/voprosy?start=rba30">TGちゃんお問い合わせ</a>',
@@ -129,7 +160,8 @@ def get_help_hub_page(category: str, lang: str = 'ru') -> str:
         "арты": "hentai",
     }
     target_cat = alias_map.get(cat_clean, cat_clean)
-    return pages.get(target_cat, pages.get(cat_clean, pages.get("main", "⚡ Справка ТГАЧ")))
+    page = pages.get(target_cat, pages.get(cat_clean, pages.get("main", "⚡ Справка ТГАЧ")))
+    return _apply_site_status(page, lang=lang)
 
 HELP_TEXT_COMMANDS = [
     (
@@ -259,7 +291,7 @@ def generate_boards_list(board_configs: dict, lang: str = 'ru') -> str:
     """
     Генерирует честный каталог досок:
     - Разделяет живые Telegram-боты (с токенами в .env или username)
-    - И веб-доски на сайте (доступные на tgach.top)
+    - И веб-доски на сайте (tgach.top, если сайт онлайн)
     """
     tg_lines = []
     web_names = []
@@ -283,18 +315,31 @@ def generate_boards_list(board_configs: dict, lang: str = 'ru') -> str:
         else:
             web_names.append(f"<b>{config['name']}</b> ({desc_str})")
 
+    site_online = _is_site_online()
     if lang == 'en':
         main_header = random.choice(BOARD_LIST_HEADERS_EN)
         tg_header = "🤖 <b>Telegram Boards (Active Bots):</b>"
-        web_header = "🌐 <b>Web Boards (<a href=\"https://tgach.top\">tgach.top</a>):</b>"
+        web_header = (
+            "🌐 <b>Web Boards (<a href=\"https://tgach.top\">tgach.top</a>):</b>"
+            if site_online
+            else "🌐 <b>Web Boards (tgach.top — temporarily offline):</b>"
+        )
     elif lang == 'jp':
         main_header = random.choice(BOARD_LIST_HEADERS_JP)
         tg_header = "🤖 <b>Telegram 板（稼働中ボット）:</b>"
-        web_header = "🌐 <b>Web 板 (<a href=\"https://tgach.top\">tgach.top</a>):</b>"
+        web_header = (
+            "🌐 <b>Web 板 (<a href=\"https://tgach.top\">tgach.top</a>):</b>"
+            if site_online
+            else "🌐 <b>Web 板 (tgach.top — 一時停止中):</b>"
+        )
     else:
         main_header = random.choice(BOARD_LIST_HEADERS_RU)
         tg_header = "🤖 <b>Доски прямо в Telegram (живые боты):</b>"
-        web_header = "🌐 <b>Доски на сайте (<a href=\"https://tgach.top\">tgach.top</a>):</b>"
+        web_header = (
+            "🌐 <b>Доски на сайте (<a href=\"https://tgach.top\">tgach.top</a>):</b>"
+            if site_online
+            else "🌐 <b>Веб-доски (tgach.top — временно оффлайн):</b>"
+        )
 
     body = f"{tg_header}\n" + "\n".join(tg_lines)
     if web_names:
@@ -312,7 +357,13 @@ def generate_secondary_welcome_message(board_configs: dict, lang: str = 'ru') ->
     - Официальные каналы и архив
     """
     boards_block = generate_boards_list(board_configs, lang=lang)
+    site_online = _is_site_online()
     if lang == 'en':
+        site_line = (
+            "• Web Mirror: <a href=\"https://tgach.top\">tgach.top</a>"
+            if site_online
+            else "• Web Mirror: <code>tgach.top</code> <i>(temporarily offline)</i>"
+        )
         return (
             f"{boards_block}\n\n"
             "⚡ <b>Essential Commands:</b>\n"
@@ -328,9 +379,14 @@ def generate_secondary_welcome_message(board_configs: dict, lang: str = 'ru') ->
             "📢 <b>Official Channels & Archive:</b>\n"
             "• News & Updates: @tgach_bot\n"
             "• Permanent Thread Archive: @tgchan_archive\n"
-            "• Web Mirror: <a href=\"https://tgach.top\">tgach.top</a>"
+            f"{site_line}"
         )
     elif lang == 'jp':
+        site_line = (
+            "• Webミラー: <a href=\"https://tgach.top\">tgach.top</a>"
+            if site_online
+            else "• Webミラー: <code>tgach.top</code> <i>(一時停止中)</i>"
+        )
         return (
             f"{boards_block}\n\n"
             "⚡ <b>基本コマンド:</b>\n"
@@ -346,9 +402,14 @@ def generate_secondary_welcome_message(board_configs: dict, lang: str = 'ru') ->
             "📢 <b>公式チャンネル・アーカイブ:</b>\n"
             "• ニュース: @tgach_bot\n"
             "• スレッドアーカイブ: @tgchan_archive\n"
-            "• Webミラー: <a href=\"https://tgach.top\">tgach.top</a>"
+            f"{site_line}"
         )
     else:
+        site_line = (
+            "• Сайт-зеркало: <a href=\"https://tgach.top\">tgach.top</a>"
+            if site_online
+            else "• Сайт-зеркало: <code>tgach.top</code> <i>(временно оффлайн)</i>"
+        )
         return (
             f"{boards_block}\n\n"
             "⚡ <b>Главные команды борды:</b>\n"
@@ -364,7 +425,7 @@ def generate_secondary_welcome_message(board_configs: dict, lang: str = 'ru') ->
             "📢 <b>Официальные ресурсы:</b>\n"
             "• Новости и обновления: @tgach_bot\n"
             "• Вечный архив тредов: @tgchan_archive\n"
-            "• Сайт-зеркало: <a href=\"https://tgach.top\">tgach.top</a>"
+            f"{site_line}"
         )
 
 
@@ -381,7 +442,7 @@ THREAD_PROMO_TEXT_RU = [
     ),
     (
         "<b>Каждый чатик в Telegram — это архив компромата на тебя.</b>\n\n"
-        "Тгач не требует регистрации и не привязан к SIM-карте. Здесь нет истории сообщений, которую можно 'слить'.\n\n"
+        "Тгач не требует регистрации и не привязан к SIM-карте. Личных профилей и привязки к паспорту нет — публичные треды уходят в анонимный архив @tgchan_archive.\n\n"
         "Пиши что хочешь — твоя тушка остаётся в тени."
     ),
     (
@@ -426,7 +487,7 @@ THREAD_PROMO_TEXT_RU = [
     ),
     (
         "<b>Надоело, что админ решает, что тебе говорить?</b>\n\n"
-        "Здесь нет админа с синдромом вахтера. Единственный модератор — это бот, который наказывает только за спам и флуд. За содержание — никогда.\n\n"
+        "Здесь нет вахтёрства за взгляды и мат: режут только спам, флуд и жёсткий экстрим (бот + /admin по жалобам), а шизиков в ленте глушит сам чат через /votemute.\n\n"
         "Это твоя территория. Говори, что хочешь. Или будь готов, что скажут о тебе."
     ),
     (
@@ -447,13 +508,13 @@ THREAD_PROMO_TEXT_EN = [
     "<b>Every Telegram chat is an archive of digital dirt on you.</b>\n\nTGACH requires no registration and isn't tied to your phone number. There's no message history to be leaked.\n\nThis isn't just anonymity. It's digital freedom.",
     "<b>Looking for a place for civilized discourse? This ain't it.</b>\n\nTGACH is a cozy digital dumpster for shitposting, toxicity, and rare glimpses of genius.\n\nBetter than regular chats (no snowflakes) and better than imageboards (no captchas).",
     '<b>Tired of wearing a mask in polite chats?</b>\n\nIn TGACH, your identity is strictly your words. No reputation to maintain, no normies to impress.\n\nDrop the mask. Let your inner degenerate speak freely.',
-    '<b>Your messages here burn like spy letters.</b>\n\nIn regular chats, every post is a digital footprint. In TGACH, there are no logs and no archives tied to you.\n\nSpeak freely knowing tomorrow your words vanish into the stream of chaotic banter.',
+    '<b>Your messages here burn like spy letters.</b>\n\nIn regular chats, every post is tied to your profile. In TGACH, posts stay detached from your real identity — public threads only flow into @tgchan_archive.\n\nSpeak freely knowing tomorrow your words vanish into the stream of chaotic banter.',
     '<b>No one looks at your avatar or status here.</b>\n\nNobody cares where you vacationed or what you had for breakfast. Only spicy posts, wit, and original humor matter.\n\nThis is the unvarnished internet the way it was meant to be.',
     "<b>Can your regular chat do /fap on demand? How about /deanon?</b>\n\nTGACH isn't just a text box. It's an interactive platform with high-speed media, duels, and 15+ chat modes.\n\nWhile friends swap stickers, you command a powerful autonomous text engine.",
     "<b>Don't fear surveillance here.</b>\n\nTGACH operates without phone number linkage, and its architecture never maintains user dossier logs.\n\nYour only threat is a spam mute, not digital tracking.",
     "<b>This isn't a normie chat — it's Imageboard 2.0 in your pocket.</b>\n\nWe kept the raw freedom of anonymous boards and trashed the slow loading, ads, and captchas.\n\nZero jannies, pure chaos, always online.",
     "<b>Want genuine freedom of speech? Take it.</b>\n\nTrue freedom isn't liking approved opinions. It's the ability to post pure absurdity without judgment.\n\nYour words either sink into the stream or become a legendary local meme.",
-    '<b>Sick of admin dictatorships?</b>\n\nThere are no power-tripping mods here. The only referee is an automated bot punishing spam. Never content.\n\nThis is your playground. Say what you want.',
+    '<b>Sick of admin dictatorships?</b>\n\nNo power-tripping over opinions or banter: only spam, flood, and extreme violations get hit (bot + /admin reports), and the board mutes pests via /votemute.\n\nThis is your playground. Say what you want.',
     "<b>Think anonymity is only for paranoids?</b>\n\nAnonymity is digital hygiene. It's the right to a private space where you can just be yourself.\n\nTGACH is your digital fight club. First rule: you never reveal your identity.",
     '<b>An antidote to toxic positivity and fake success.</b>\n\nWhile people scroll curated feeds, anons gather here for raw cynicism, honest irony, and unhinged fun.\n\nNo motivational fluff. Just pure, unadulterated web culture.',
 ]
@@ -579,7 +640,7 @@ MECHANICS_INFO_TEXT_EN = [
     '🖼 <b>Media Tools:</b>\n• <code>/dem Title | Subtitle</code> — Instant demotivational poster generator.\n• <code>/fap</code>, <code>/loli</code>, <code>/neko</code>, <code>/yuri</code>, <code>/oppai</code>, <code>/ahegao</code>, <code>/ass</code>, <code>/maid</code>, <code>/milf</code>, <code>/femboy</code>, <code>/succubus</code>, <code>/waifu</code> — Anime & 18+ rolls.\n• <code>/invite_pic</code> — Stylized QR invite generator.',
     '🧠 <b>AI & Analytics:</b>\n• <code>/summarize</code> — AI summary of the last 50 posts.\n• <code>/roast</code> — AI roast of the thread mood.\n• <code>/passport</code> — Your anonymous RPG card.',
     '🛡 <b>Privacy & Control:</b>\n• <code>/nsfw</code> — Toggle media spoilers.\n• <code>/hide &lt;word&gt;</code> — Mute trigger words.\n• <code>/redact</code> — Delete your last post via reply.',
-    '📦 <b>Loot & Wardrobe:</b>\n• <code>/lootbox</code> — Open crates for rare items.\n• <code>/avatar</code> — Customize your RPG character avatar.\n• <code>/ach</code> — Unlock 12 unique achievements.',
+    '📦 <b>Loot & Wardrobe:</b>\n• <code>/lootbox</code> — Open crates for rare items.\n• <code>/avatar</code> — Customize your RPG character avatar.\n• <code>/ach</code> — Unlock 32 unique achievements.',
     '💸 <b>Money Drops:</b>\nType <code>/drop 500</code> to throw a stack of shekels into the thread for the fastest anon to claim!',
 ]
 
@@ -657,10 +718,10 @@ HENTAI_INFO_TEXT_RU = [
         "👉 Все 14 категорий: <code>/help hentai</code>"
     ),
     (
-        "🖥️ <b>АРХИВ 18+ В БРАУЗЕРЕ: ДОСКА /h/ НА TGACH.TOP</b>\n\n"
-        "Все 18+ арты, альбомы и видео-подгоны с досок сохраняются в удобной ленте без тормозов:\n"
+        "🖥️ <b>АРХИВ 18+ В БРАУЗЕРЕ: ДОСКА /h/ (TGACH.TOP)</b>\n\n"
+        "Когда веб-зеркало онлайн, 18+ арты и альбомы доступны и в браузере:\n"
         "• Быстрый вызов в боте: кнопки ниже или <code>/fap</code> / <code>/neko</code> / <code>/loli</code>\n"
-        "• Веб-раздел хентая: <a href=\"https://tgach.top/h/\">tgach.top/h/</a>\n"
+        "• Веб-раздел хентая (если сайт онлайн): <code>tgach.top/h/</code>\n"
         "• Включить защитные спойлеры в чате: <code>/nsfw on</code>"
     ),
 ]
@@ -701,7 +762,7 @@ HENTAI_INFO_TEXT_EN = [
         "• <code>/succubus 3</code> — demon girls | <code>/maid 3</code> — maids &amp; bikinis\n"
         "• <code>/femboy 3</code> (<code>/trap</code>) — femboys | <code>/ass 3</code> — thighs &amp; pantsu\n"
         "• <code>/milf 3</code>, <code>/gatari 3</code>, <code>/furry 3</code>\n\n"
-        "Browse the full web archive too: <a href=\"https://tgach.top/h/\">tgach.top/h/</a>"
+        "Web archive (when online): <code>tgach.top/h/</code>"
     ),
     (
         "✨ <b>15% SECRET WAIFU BONUS DROP:</b>\n\n"
@@ -745,7 +806,7 @@ HENTAI_INFO_TEXT_JP = [
         "• <code>/maid 3</code> (<code>/bikini</code>) — メイド・水着\n"
         "• <code>/femboy 3</code> (<code>/trap</code>) — 男の娘・女装\n"
         "• <code>/milf 3</code>・<code>/gatari 3</code>・<code>/ass 3</code>\n\n"
-        "Webアーカイブ版も公開中：<a href=\"https://tgach.top/h/\">tgach.top/h/</a>"
+        "Webアーカイブ版（稼働時）：<code>tgach.top/h/</code>"
     ),
     (
         "✨ <b>15%確率のシークレットワイフドロップ！</b>\n\n"
@@ -768,7 +829,7 @@ CRIME_INFO_TEXT_RU = [
         "👉 Запускай <code>/heist</code> или жми <code>/help heist</code>!"
     ),
     (
-        "🕵️ <b>ДАРНКЕТ И КАРМАННЫЕ КРАЖИ (/darknet)</b>\n\n"
+        "🕵️ <b>ДАРКНЕТ И КАРМАННЫЕ КРАЖИ (/darknet)</b>\n\n"
         "Подпольная лавка снаряжения для шпионажа и срезки кошельков:\n"
         "• <code>/scout</code> (Reply) — пробить карманы жертвы (блокируется 5G-глушилкой)\n"
         "• <code>/pickpocket</code> (Reply) — срезать до 25,000 ₪ с отмычкой\n"

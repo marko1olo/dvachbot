@@ -308,7 +308,7 @@ async def execute_block_rain(
         has_other_active = any(
             _normalize_board_id(r[0]) != b and str(r[1] or "").lower() == "active" for r in user_rows
         )
-        if b != "b" and has_other_active:
+        if has_other_active:
             return None
 
         wallet_total = round(sum(float(r[2] or 0.0) for r in user_rows), 2)
@@ -330,7 +330,7 @@ async def execute_block_rain(
             return None
 
         async with conn.execute(
-            "UPDATE Users SET balance = 0.0 WHERE user_id = ? AND COALESCE(balance, 0.0) != 0.0", (leaver_id,)
+            "UPDATE Users SET balance = 0.0 WHERE user_id = ? AND COALESCE(balance, 0.0) > 0.0", (leaver_id,)
         ) as cur:
             if cur.rowcount == 0:
                 return None

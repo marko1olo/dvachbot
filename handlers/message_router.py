@@ -1403,8 +1403,10 @@ async def notify_service_timeout(
 
 # Reactions & Mimicry Anti-Exploit
 _daily_mimic_author_rewards: dict[int, list[float]] = {}
+_daily_mimic_author_penalties: dict[int, list[float]] = {}
 _daily_mimic_reward_lock = asyncio.Lock()
-MAX_MIMIC_PAID_REACTIONS_PER_DAY = 3
+MAX_MIMIC_PAID_REACTIONS_PER_DAY = 2
+MAX_MIMIC_PENALTY_PER_DAY = 1
 MAX_MIMIC_SHEKELS_PER_DAY = 750
 MAX_REACTION_PAIR_PAID_PER_DAY = 3
 
@@ -2205,6 +2207,7 @@ async def apply_mimic_reaction_to_post(
     content_to_save = None
     effective_board_id = board_id or 'b'
     current_positive_count = 0
+    human_positive_count = 0
     is_already_best = False
 
     async with storage_lock:
@@ -2253,11 +2256,18 @@ async def apply_mimic_reaction_to_post(
         if isinstance(post_data.get('content'), dict):
             post_data['content']['reactions'] = post_data['reactions']
 
-        for u_emojis in reactions_storage.values():
+        for r_uid, u_emojis in reactions_storage.items():
+            try:
+                r_uid_int = int(r_uid)
+                is_mimic_r = 770100001 <= r_uid_int <= 770199999
+            except (TypeError, ValueError):
+                is_mimic_r = False
             if isinstance(u_emojis, (list, tuple, set)):
                 for em in u_emojis:
                     if em in POSITIVE_REACTIONS or em in LAUGHING_REACTIONS:
                         current_positive_count += 1
+                        if not is_mimic_r:
+                            human_positive_count += 1
 
         is_already_best = bool(post_data.get('forwarded_to_best', False))
         if isinstance(post_data.get('content'), dict):
@@ -2270,73 +2280,88 @@ async def apply_mimic_reaction_to_post(
         except Exception as upd_err:
             logger.warning(f"[apply_mimic_reaction] Failed to update post content for #{post_num}: {upd_err}")
 
-    # 2. Economy reward / penalty with daily anti-inflation cap (max 3 rewards / 24h per author)
+    # 2. Economy reward / penalty with symmetric DB-backed daily caps (max 2 bonuses / 1 penalty per 24h per author)
     author_id = post_data.get('author_id')
     if author_id and author_id > 0:
         is_pos = any(em in POSITIVE_REACTIONS or em in LAUGHING_REACTIONS for em in clean_emojis)
         is_neg = any(em in NEGATIVE_REACTIONS or em in CLOWN_REACTION or em in INSULT_REACTIONS for em in clean_emojis)
         now_ts = time.time()
+        from reaction_mimicry_worker import _count_recent_mimic_tx
         async with _daily_mimic_reward_lock:
             _prune_daily_mimic_author_rewards(now_ts)
             past_rewards = _daily_mimic_author_rewards.get(author_id, [])
             cleaned_rewards = [t for t in past_rewards if (now_ts - t) < 86400.0]
+            past_penalties = _daily_mimic_author_penalties.get(author_id, [])
+            cleaned_penalties = [t for t in past_penalties if (now_ts - t) < 86400.0]
             if is_pos and len(cleaned_rewards) < MAX_MIMIC_PAID_REACTIONS_PER_DAY:
-                cleaned_rewards.append(now_ts)
-                _daily_mimic_author_rewards[author_id] = cleaned_rewards
-                reward_amt = random.randint(150, 300)
-                try:
-                    db = await get_pool()
-                    async with db_transaction(db):
-                        await db.execute(
-                            """
-                            INSERT INTO Users (user_id, board_id, balance, reaction_reward_counter)
-                            VALUES (?, ?, ?, 1)
-                            ON CONFLICT(user_id, board_id) DO UPDATE SET
-                            balance = balance + ?,
-                            reaction_reward_counter = COALESCE(reaction_reward_counter, 0) + 1
-                            """,
-                            (author_id, effective_board_id, reward_amt, reward_amt)
-                        )
-                        await record_user_transaction(
-                            db,
-                            author_id,
-                            reward_amt,
-                            "reaction_mimicry_bonus",
-                            f"Реакция анонов на пост #{post_num} ({''.join(clean_emojis)})",
-                        )
-                except Exception as econ_err:
-                    logger.debug(f"[apply_mimic_reaction] Reward DB error: {econ_err}")
+                db = await get_pool()
+                db_bonus_cnt = await _count_recent_mimic_tx(db, author_id, "reaction_mimicry_bonus", now_ts)
+                if db_bonus_cnt < MAX_MIMIC_PAID_REACTIONS_PER_DAY:
+                    cleaned_rewards.append(now_ts)
+                    _daily_mimic_author_rewards[author_id] = cleaned_rewards
+                    reward_amt = random.randint(150, 300)
+                    try:
+                        async with db_transaction(db):
+                            await db.execute(
+                                """
+                                INSERT INTO Users (user_id, board_id, balance, reaction_reward_counter)
+                                VALUES (?, ?, ?, 1)
+                                ON CONFLICT(user_id, board_id) DO UPDATE SET
+                                balance = balance + ?,
+                                reaction_reward_counter = COALESCE(reaction_reward_counter, 0) + 1
+                                """,
+                                (author_id, effective_board_id, reward_amt, reward_amt)
+                            )
+                            await record_user_transaction(
+                                db,
+                                author_id,
+                                reward_amt,
+                                "reaction_mimicry_bonus",
+                                f"Реакция анонов на пост #{post_num} ({''.join(clean_emojis)})",
+                            )
+                    except Exception as econ_err:
+                        logger.debug(f"[apply_mimic_reaction] Reward DB error: {econ_err}")
+                elif cleaned_rewards:
+                    _daily_mimic_author_rewards[author_id] = cleaned_rewards
             else:
                 if cleaned_rewards:
                     _daily_mimic_author_rewards[author_id] = cleaned_rewards
                 else:
                     _daily_mimic_author_rewards.pop(author_id, None)
-                if is_neg:
-                    penalty_amt = random.randint(50, 100)
-                    try:
-                        db = await get_pool()
-                        async with db_transaction(db):
-                            async with db.execute("SELECT balance FROM Users WHERE user_id = ? AND board_id = ?", (author_id, effective_board_id)) as cur_bal:
-                                b_row = await cur_bal.fetchone()
-                                cur_b = b_row[0] if b_row and b_row[0] else 0
-                            if cur_b > 0:
-                                actual_penalty = min(penalty_amt, cur_b)
-                                deducted, _ = await deduct_user_global_balance(db, author_id, effective_board_id, actual_penalty)
-                                if deducted:
-                                    await record_user_transaction(
-                                        db,
-                                        author_id,
-                                        -actual_penalty,
-                                        "reaction_mimicry_penalty",
-                                        f"Штраф за реакции на пост #{post_num} ({''.join(clean_emojis)})",
-                                    )
-                    except Exception as econ_err:
-                        logger.debug(f"[apply_mimic_reaction] Penalty DB error: {econ_err}")
+                if is_neg and len(cleaned_penalties) < MAX_MIMIC_PENALTY_PER_DAY:
+                    db = await get_pool()
+                    db_pen_cnt = await _count_recent_mimic_tx(db, author_id, "reaction_mimicry_penalty", now_ts)
+                    if db_pen_cnt < MAX_MIMIC_PENALTY_PER_DAY:
+                        penalty_amt = random.randint(50, 100)
+                        try:
+                            async with db_transaction(db):
+                                async with db.execute("SELECT balance FROM Users WHERE user_id = ? AND board_id = ?", (author_id, effective_board_id)) as cur_bal:
+                                    b_row = await cur_bal.fetchone()
+                                    cur_b = b_row[0] if b_row and b_row[0] else 0
+                                if cur_b > 0:
+                                    actual_penalty = min(penalty_amt, cur_b)
+                                    deducted, _ = await deduct_user_global_balance(db, author_id, effective_board_id, actual_penalty)
+                                    if deducted:
+                                        cleaned_penalties.append(now_ts)
+                                        _daily_mimic_author_penalties[author_id] = cleaned_penalties
+                                        await record_user_transaction(
+                                            db,
+                                            author_id,
+                                            -actual_penalty,
+                                            "reaction_mimicry_penalty",
+                                            f"Штраф за реакции на пост #{post_num} ({''.join(clean_emojis)})",
+                                        )
+                        except Exception as econ_err:
+                            logger.debug(f"[apply_mimic_reaction] Penalty DB error: {econ_err}")
+                elif cleaned_penalties:
+                    _daily_mimic_author_penalties[author_id] = cleaned_penalties
+                else:
+                    _daily_mimic_author_penalties.pop(author_id, None)
 
-    # 3. Publish to 'Лучшее' channel if threshold met (4+ for /b/, 3+ for other boards)
+    # 3. Publish to 'Лучшее' channel only if >= 2 REAL human positive reactions (mimics alone never promote!)
     from shared_state import LIKES_THRESHOLD
     best_threshold = 3 if effective_board_id and effective_board_id not in ('b',) else LIKES_THRESHOLD
-    if current_positive_count >= best_threshold and not is_already_best:
+    if human_positive_count >= 2 and current_positive_count >= best_threshold and not is_already_best:
         resolved_bot = bot_instance
         if not resolved_bot:
             resolved_bot = _resolve_interactive_bot(effective_board_id)

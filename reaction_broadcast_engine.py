@@ -529,7 +529,7 @@ async def send_reaction_motivation_broadcast(
     
     Args:
         bot: aiogram Bot instance
-        force: If True, ignores the 12-hour cooldown (e.g. for manual admin command)
+        force: If True, ignores the 48-hour cooldown (e.g. for manual admin command)
         max_recipients: Optional upper bound on users to message (e.g. for testing)
         specific_user_ids: Optional explicit recipient list (for dry runs or tests)
         category: Banner category to pick from (default 'all' or 'motivation')
@@ -655,14 +655,23 @@ async def reaction_motivation_broadcast_loop(
             last_ts = state.get("last_broadcast_timestamp", 0.0)
             elapsed = now - last_ts
 
+            from shared_state import adjust_delay_for_msk_night
+
             if elapsed >= interval_seconds:
+                night_wait = adjust_delay_for_msk_night(0.0, now_ts=now)
+                if night_wait > 0:
+                    logger.debug(
+                        f"[reaction_broadcast] MSK quiet hours (00:00-09:00). Deferring broadcast by {int(night_wait)}s"
+                    )
+                    await asyncio.sleep(max(60.0, night_wait))
+                    continue
                 logger.debug("[reaction_broadcast] Scheduled interval reached. Triggering broadcast...")
                 res = await send_reaction_motivation_broadcast(bot=bot, force=False)
                 logger.debug(f"[reaction_broadcast] Auto-broadcast completed: {res.get('status')}")
-                # Sleep interval after broadcast
-                await asyncio.sleep(interval_seconds)
+                # Sleep interval after broadcast (shifted out of 00:00-09:00 MSK quiet hours)
+                await asyncio.sleep(max(60.0, adjust_delay_for_msk_night(float(interval_seconds))))
             else:
-                sleep_need = max(60.0, float(interval_seconds - elapsed))
+                sleep_need = adjust_delay_for_msk_night(max(60.0, float(interval_seconds - elapsed)), now_ts=now)
                 logger.debug(f"[reaction_broadcast] Next scheduled run in {int(sleep_need // 3600)}h {int((sleep_need % 3600) // 60)}m (sleeping {int(sleep_need)}s)")
                 await asyncio.sleep(sleep_need)
 

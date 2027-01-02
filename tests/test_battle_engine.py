@@ -371,6 +371,7 @@ async def test_reply_filter_voice_stt_and_battle_say_resolution(isolated_test_db
     }, ensure_ascii=False)
 
     with patch("post_processor.process_new_post", side_effect=_fake_post), \
+         patch("battle_engine.secrets.randbelow", return_value=0), \
          patch("summarize.summarize_text_with_hf", AsyncMock(return_value=llm_json)), \
          patch("ai_manager.check_user_has_cyberchad_amulet", AsyncMock(return_value=True)), \
          patch("common.tts_engine.synthesize_cyberchad_voice_with_meta", AsyncMock(return_value=(b"OGG_VERDICT", None))) as mock_tts:

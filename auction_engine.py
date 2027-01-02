@@ -1314,6 +1314,14 @@ async def cmd_whale_safe(message: types.Message, board_id: str | None = None, **
     user_id = message.from_user.id
     db = await get_pool()
 
+    # Enforce shadow-mute & self-isolation parity with /deposit, /bid, /raid_oligarch
+    from common.database import is_shadow_muted as check_db_shadow_muted
+    if await check_db_shadow_muted(user_id, board_id, db=db):
+        return
+    if await _is_user_isolated_db(db, user_id):
+        await message.reply("🧘 В режиме самоизоляции покупка Сейфа Олигарха заблокирована.", parse_mode="HTML")
+        return
+
     res = await buy_whale_safe(db, user_id, board_id)
 
     if not res.get("ok"):
@@ -1461,7 +1469,10 @@ async def cmd_raid_oligarch(message: types.Message, board_id: str | None = None,
                 parse_mode="HTML",
             )
             return
-        res = await execute_oligarch_raid(db, provided_voters, target_id, board_id)
+        res = await execute_oligarch_raid(
+            db, provided_voters, target_id, board_id,
+            max_voter_wealth=RAID_PROLETARIAN_MAX_WEALTH,
+        )
         if not res.get("ok"):
             await message.reply(f"❌ <b>Рейд не удался:</b> {html.escape(str(res.get('error')))}")
             return
@@ -1539,7 +1550,7 @@ async def cmd_raid_oligarch(message: types.Message, board_id: str | None = None,
         if target_id:
             oligarch_bal = int(await _get_bal(db_push, target_id))
         oligarch_anon = get_anon_id(target_id) if target_id else "???"
-        potential_loot = min(int(oligarch_bal * 0.10 * 0.30), 60000)
+        potential_loot = min(int(oligarch_bal * 0.10 * 0.30), int(300_000 / max(1, required_crew)))
         _push_kwargs = {
             "bot": message.bot,
             "board_id": board_id,
@@ -1613,6 +1624,10 @@ async def cb_raid_join(callback: types.CallbackQuery):
                 await safe_callback_answer(callback, "❌ Олигарх не может участвовать в рейде против самого себя!", show_alert=True)
                 answered = True
                 return
+            if raid.get("executing"):
+                await safe_callback_answer(callback, "⏳ Рейд уже выполняется!", show_alert=True)
+                answered = True
+                return
             if user_id in raid["voters"]:
                 await safe_callback_answer(callback, f"⚠️ Ты уже в строю! Собрано: {len(raid['voters'])}/{required_crew}", show_alert=True)
                 answered = True
@@ -1621,7 +1636,7 @@ async def cb_raid_join(callback: types.CallbackQuery):
             cnt = len(raid["voters"])
             should_execute = False
             if cnt >= required_crew:
-                _ACTIVE_RAIDS.pop(raid_id, None)
+                raid["executing"] = True
                 should_execute = True
 
         if not should_execute:
@@ -1670,8 +1685,17 @@ async def cb_raid_join(callback: types.CallbackQuery):
         )
 
         if not res.get("ok"):
-            err_msg = html.escape(str(res.get('error', 'Ошибка')))
-            fail_text = f"❌ <b>Рейд ОБЭП провален:</b> {err_msg}"
+            if res.get("blocked"):
+                # Close lobby explicitly after defense block rather than hanging or silently wasting state.
+                async with _raid_lock:
+                    _ACTIVE_RAIDS.pop(raid_id, None)
+                err_msg = html.escape(str(res.get('error', 'Защита цели сработала')))
+                fail_text = f"🛡️ <b>Рейд ОБЭП отбит защитой цели!</b>\n{err_msg}\n<i>Лобби закрыто — собери новый рейд позже.</i>"
+            else:
+                async with _raid_lock:
+                    _ACTIVE_RAIDS.pop(raid_id, None)
+                err_msg = html.escape(str(res.get('error', 'Ошибка')))
+                fail_text = f"❌ <b>Рейд ОБЭП провален:</b> {err_msg}"
             fail_kb = InlineKeyboardMarkup(inline_keyboard=[
                 [
                     InlineKeyboardButton(text="◀️ Назад в Банк", callback_data="bank_main_hub"),
@@ -1690,6 +1714,8 @@ async def cb_raid_join(callback: types.CallbackQuery):
             answered = True
             return
 
+        async with _raid_lock:
+            _ACTIVE_RAIDS.pop(raid_id, None)
         from common.anon_identity import generate_anon_name, get_anon_id
         oligarch_name = generate_anon_name(res['target_id'])
         crew_cnt = len(res.get("voters") or raid.get("voters") or []) or int(raid.get("required_crew", RAID_DEFAULT_CREW))

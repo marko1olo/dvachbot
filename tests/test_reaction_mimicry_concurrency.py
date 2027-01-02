@@ -88,7 +88,7 @@ async def test_low_volume_does_not_trigger_early_in_worker_and_direct_batch_work
 
     # Direct process_batch with explicit small candidate_posts still works cleanly
     with patch("summarize.dispatch_llm_completion", new_callable=AsyncMock) as mock_llm:
-        mock_llm.return_value = '{"30001": ["🤔"], "30002": ["👍"]}'
+        mock_llm.return_value = '{"30001": ["😢"], "30002": ["👍"]}'
         results = await MimicryBatchProcessor.process_batch(
             candidate_posts=candidates,
             min_pause=0.0,
@@ -123,7 +123,7 @@ async def test_jitter_queue_crash_recovery():
         40001: ["❤️", "🔥"],
         40002: ["💩"],
         40003: ["🤡"],
-        40004: ["🤔"],
+        40004: ["😢"],
         40005: ["👍"],
     }
     await queue.schedule_batch(

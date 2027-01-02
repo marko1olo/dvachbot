@@ -65,6 +65,9 @@ from reaction_mimicry_engine import (
     save_mimicry_state,
     _STATE_FILE_THREAD_LOCK,
     get_or_assign_virtual_reactor,
+    get_current_mood,
+    compute_batch_reaction_cap,
+    is_msk_low_activity_hours,
     evaluate_batch_llm,
     infer_persona_from_reactions,
     evaluate_post_heuristics,
@@ -77,10 +80,29 @@ from common.task_manager import spawn_task
 
 logger = logging.getLogger("reaction_mimicry")
 
-# Daily anti-inflation limit: maximum 3 paid mimicry rewards per author every 24 hours
-MAX_MIMIC_PAID_REACTIONS_PER_DAY = 3
+# Symmetric 24h anti-inflation / anti-griefing limits per author from mimicry
+MAX_MIMIC_PAID_REACTIONS_PER_DAY = 2
+MAX_MIMIC_PENALTY_PER_DAY = 1
 _daily_mimic_author_rewards: Dict[int, List[float]] = {}
+_daily_mimic_author_penalties: Dict[int, List[float]] = {}
 _daily_mimic_reward_lock = asyncio.Lock()
+
+# Sentinel tags in FileRegistry that do NOT represent real vision descriptions
+_JUNK_VISION_TAGS: frozenset[str] = frozenset({
+    "error", "download_failed", "safety_rejected", "dead", "no_tags",
+    "format_unsupported", "error_no_tags", "error_too_large", "parse_error",
+    "unknown", "none", "null", "audio", "sticker_animated",
+    "media", "image", "photo", "video", "sticker", "animation", "разное",
+})
+_NOISE_FILLER_WORDS: frozenset[str] = frozenset({
+    "да", "нет", "не", "ага", "угу", "ок", "окей", "пон", "я", "ты", "он",
+    "мы", "вы", "i", "yes", "no", "ok", "okay", "k", "lol", "kek", "лол",
+    "кек", "ап", "bump", "sage", "бамп", "хз", "xz", "эм", "ну", "мда",
+})
+_MEDIA_CONTENT_TYPES: frozenset[str] = frozenset({
+    "photo", "video", "animation", "sticker", "media_group", "document",
+    "audio", "voice", "video_note",
+})
 
 
 def _resolve_mimic_bot(effective_board_id: str | None = None) -> Optional[Bot]:
@@ -110,22 +132,57 @@ def _resolve_mimic_bot(effective_board_id: str | None = None) -> Optional[Bot]:
     return None
 
 
-def _prune_daily_mimic_author_rewards(now_ts: float, max_entries: int = 2000) -> None:
-    """Prunes authors whose mimicry reward timestamps are older than 24h and bounds dict size."""
+def _prune_daily_mimic_author_map(
+    mapping: Dict[int, List[float]],
+    now_ts: float,
+    max_entries: int = 2000,
+) -> None:
+    """Prunes authors whose mimicry timestamps are older than 24h and bounds dict size."""
     expired_uids = [
-        uid for uid, ts_list in list(_daily_mimic_author_rewards.items())
+        uid for uid, ts_list in list(mapping.items())
         if not ts_list or all((now_ts - t) >= 86400.0 for t in ts_list)
     ]
     for uid in expired_uids:
-        _daily_mimic_author_rewards.pop(uid, None)
-    if len(_daily_mimic_author_rewards) > max_entries:
-        excess = len(_daily_mimic_author_rewards) - max_entries
+        mapping.pop(uid, None)
+    if len(mapping) > max_entries:
+        excess = len(mapping) - max_entries
         oldest_uids = sorted(
-            _daily_mimic_author_rewards.items(),
+            mapping.items(),
             key=lambda kv: max(kv[1]) if kv[1] else 0.0,
         )[:excess]
         for uid, _ in oldest_uids:
-            _daily_mimic_author_rewards.pop(uid, None)
+            mapping.pop(uid, None)
+
+
+def _prune_daily_mimic_author_rewards(now_ts: float, max_entries: int = 2000) -> None:
+    """Prunes authors whose mimicry reward/penalty timestamps are older than 24h."""
+    _prune_daily_mimic_author_map(_daily_mimic_author_rewards, now_ts, max_entries=max_entries)
+    _prune_daily_mimic_author_map(_daily_mimic_author_penalties, now_ts, max_entries=max_entries)
+
+
+async def _count_recent_mimic_tx(db: Any, author_id: int, category: str, now_ts: float) -> Optional[int]:
+    """Counts persisted mimicry reward/penalty rows in last 24h; returns None on minimal schemas."""
+    cutoff_ts = int(now_ts - 86400.0)
+    try:
+        async with db.execute(
+            "SELECT COUNT(*) FROM UserTransactions WHERE user_id = ? AND category = ? AND timestamp >= ?",
+            (author_id, category, cutoff_ts),
+        ) as cur:
+            row = await cur.fetchone()
+        if row and isinstance(row[0], int) and not isinstance(row[0], bool):
+            return row[0]
+    except Exception:
+        return None
+    return None
+
+
+def _sample_skewed_pause(min_pause: float, max_pause: float) -> float:
+    """Returns a right-skewed lognormal-like delay strictly clamped to [min_pause, max_pause]."""
+    if max_pause <= min_pause:
+        return min_pause
+    u = random.lognormvariate(-0.35, 0.75)
+    frac = min(1.0, u / 3.0)
+    return min_pause + frac * (max_pause - min_pause)
 
 
 # =============================================================================
@@ -156,6 +213,7 @@ async def _local_apply_mimic_reaction_to_post(
     content_to_save = None
     effective_board_id = board_id or 'b'
     current_positive_count = 0
+    human_positive_count = 0
     is_already_best = False
 
     async with storage_lock:
@@ -203,11 +261,18 @@ async def _local_apply_mimic_reaction_to_post(
         if isinstance(post_data.get('content'), dict):
             post_data['content']['reactions'] = post_data['reactions']
 
-        for u_emojis in reactions_storage.values():
+        for r_uid, u_emojis in reactions_storage.items():
             if isinstance(u_emojis, (list, tuple, set)):
+                is_virtual = False
+                try:
+                    is_virtual = 770100001 <= int(r_uid) <= 770199999
+                except (ValueError, TypeError):
+                    is_virtual = False
                 for em in u_emojis:
                     if em in POSITIVE_REACTIONS or em in LAUGHING_REACTIONS:
                         current_positive_count += 1
+                        if not is_virtual:
+                            human_positive_count += 1
 
         is_already_best = bool(post_data.get('forwarded_to_best', False))
         if isinstance(post_data.get('content'), dict):
@@ -220,7 +285,7 @@ async def _local_apply_mimic_reaction_to_post(
         except Exception as upd_err:
             logger.warning(f"[apply_mimic_reaction] Failed to update post content for #{post_num}: {upd_err}")
 
-    # 2. Economy reward / penalty with daily anti-inflation cap (max 3 rewards / 24h per author)
+    # 2. Symmetric economy reward / penalty with 24h DB-persisted caps (+2 bonus / -1 penalty)
     author_id = post_data.get('author_id')
     if author_id and author_id > 0:
         is_pos = any(em in POSITIVE_REACTIONS or em in LAUGHING_REACTIONS for em in clean_emojis)
@@ -228,50 +293,66 @@ async def _local_apply_mimic_reaction_to_post(
         now_ts = time.time()
         async with _daily_mimic_reward_lock:
             _prune_daily_mimic_author_rewards(now_ts)
-            past_rewards = _daily_mimic_author_rewards.get(author_id, [])
-            cleaned_rewards = [t for t in past_rewards if (now_ts - t) < 86400.0]
-            if is_pos and len(cleaned_rewards) < MAX_MIMIC_PAID_REACTIONS_PER_DAY:
-                cleaned_rewards.append(now_ts)
+            cleaned_rewards = [t for t in _daily_mimic_author_rewards.get(author_id, []) if (now_ts - t) < 86400.0]
+            cleaned_penalties = [t for t in _daily_mimic_author_penalties.get(author_id, []) if (now_ts - t) < 86400.0]
+            if cleaned_rewards:
                 _daily_mimic_author_rewards[author_id] = cleaned_rewards
-                reward_amt = random.randint(150, 300)
+            else:
+                _daily_mimic_author_rewards.pop(author_id, None)
+            if cleaned_penalties:
+                _daily_mimic_author_penalties[author_id] = cleaned_penalties
+            else:
+                _daily_mimic_author_penalties.pop(author_id, None)
+
+            if is_pos and len(cleaned_rewards) < MAX_MIMIC_PAID_REACTIONS_PER_DAY:
                 try:
                     db = await get_pool()
-                    async with db_transaction(db):
-                        await db.execute(
-                            """
-                            INSERT INTO Users (user_id, board_id, balance, reaction_reward_counter)
-                            VALUES (?, ?, ?, 1)
-                            ON CONFLICT(user_id, board_id) DO UPDATE SET
-                            balance = balance + ?,
-                            reaction_reward_counter = COALESCE(reaction_reward_counter, 0) + 1
-                            """,
-                            (author_id, effective_board_id, reward_amt, reward_amt)
-                        )
-                        await record_user_transaction(
-                            db,
-                            author_id,
-                            reward_amt,
-                            "reaction_mimicry_bonus",
-                            f"Реакция анонов на пост #{post_num} ({''.join(clean_emojis)})",
-                        )
+                    db_bonus_count = await _count_recent_mimic_tx(db, author_id, "reaction_mimicry_bonus", now_ts)
+                    effective_bonus_count = max(len(cleaned_rewards), db_bonus_count or 0)
+                    if effective_bonus_count < MAX_MIMIC_PAID_REACTIONS_PER_DAY:
+                        reward_amt = random.randint(150, 300)
+                        async with db_transaction(db):
+                            await db.execute(
+                                """
+                                INSERT INTO Users (user_id, board_id, balance, reaction_reward_counter)
+                                VALUES (?, ?, ?, 1)
+                                ON CONFLICT(user_id, board_id) DO UPDATE SET
+                                balance = balance + ?,
+                                reaction_reward_counter = COALESCE(reaction_reward_counter, 0) + 1
+                                """,
+                                (author_id, effective_board_id, reward_amt, reward_amt)
+                            )
+                            await record_user_transaction(
+                                db,
+                                author_id,
+                                reward_amt,
+                                "reaction_mimicry_bonus",
+                                f"Реакция анонов на пост #{post_num} ({''.join(clean_emojis)})",
+                            )
+                        cleaned_rewards.append(now_ts)
+                        _daily_mimic_author_rewards[author_id] = cleaned_rewards
                 except Exception as econ_err:
                     logger.debug(f"[apply_mimic_reaction] Reward DB error: {econ_err}")
-            else:
-                if cleaned_rewards:
-                    _daily_mimic_author_rewards[author_id] = cleaned_rewards
-                else:
-                    _daily_mimic_author_rewards.pop(author_id, None)
-                if is_neg:
-                    penalty_amt = random.randint(50, 100)
-                    try:
-                        db = await get_pool()
+            elif is_neg and len(cleaned_penalties) < MAX_MIMIC_PENALTY_PER_DAY:
+                try:
+                    db = await get_pool()
+                    db_penalty_count = await _count_recent_mimic_tx(db, author_id, "reaction_mimicry_penalty", now_ts)
+                    effective_penalty_count = max(len(cleaned_penalties), db_penalty_count or 0)
+                    if effective_penalty_count < MAX_MIMIC_PENALTY_PER_DAY:
+                        penalty_amt = random.randint(50, 100)
+                        deducted = False
                         async with db_transaction(db):
-                            async with db.execute("SELECT balance FROM Users WHERE user_id = ? AND board_id = ?", (author_id, effective_board_id)) as cur_bal:
+                            async with db.execute(
+                                "SELECT balance FROM Users WHERE user_id = ? AND board_id = ?",
+                                (author_id, effective_board_id),
+                            ) as cur_bal:
                                 b_row = await cur_bal.fetchone()
                                 cur_b = b_row[0] if b_row and b_row[0] else 0
                             if cur_b > 0:
                                 actual_penalty = min(penalty_amt, cur_b)
-                                deducted, _ = await deduct_user_global_balance(db, author_id, effective_board_id, actual_penalty)
+                                deducted, _ = await deduct_user_global_balance(
+                                    db, author_id, effective_board_id, actual_penalty
+                                )
                                 if deducted:
                                     await record_user_transaction(
                                         db,
@@ -280,12 +361,15 @@ async def _local_apply_mimic_reaction_to_post(
                                         "reaction_mimicry_penalty",
                                         f"Штраф за реакции на пост #{post_num} ({''.join(clean_emojis)})",
                                     )
-                    except Exception as econ_err:
-                        logger.debug(f"[apply_mimic_reaction] Penalty DB error: {econ_err}")
+                        if deducted:
+                            cleaned_penalties.append(now_ts)
+                            _daily_mimic_author_penalties[author_id] = cleaned_penalties
+                except Exception as econ_err:
+                    logger.debug(f"[apply_mimic_reaction] Penalty DB error: {econ_err}")
 
-    # 3. Publish to 'Лучшее' channel if threshold met (4+ for /b/, 3+ for other boards)
+    # 3. Publish to 'Лучшее' ONLY when real humans drive it (human_positive >= 2)
     best_threshold = 3 if effective_board_id and effective_board_id not in ('b',) else LIKES_THRESHOLD
-    if current_positive_count >= best_threshold and not is_already_best:
+    if human_positive_count >= 2 and current_positive_count >= best_threshold and not is_already_best:
         resolved_bot = bot_instance
         if not resolved_bot:
             resolved_bot = _resolve_mimic_bot(effective_board_id)
@@ -501,8 +585,8 @@ class MimicryJitterQueue:
                 self._tasks.append(task)
                 scheduled_tasks.append(task)
 
-                # Advance cursor with jitter pause (30s - 180s)
-                pause = random.uniform(min_pause, max_pause) if max_pause > min_pause else min_pause
+                # Advance cursor with right-skewed lognormal-like jitter pause
+                pause = _sample_skewed_pause(min_pause, max_pause)
                 current_schedule_cursor += pause
 
             # Cap queue capacity
@@ -804,6 +888,136 @@ def _is_excluded_ai_or_system_post(post: Optional[Dict[str, Any]]) -> bool:
     return False
 
 
+def _extract_post_file_ids(post: Dict[str, Any]) -> List[str]:
+    """Extracts unique Telegram file_ids from single-media and media_group posts."""
+    fids: List[str] = []
+    cnt = post.get("content") if isinstance(post.get("content"), dict) else {}
+    for src in (post, cnt):
+        for key in ("file_id", "media_id"):
+            val = src.get(key)
+            if isinstance(val, str) and val and val not in fids:
+                fids.append(val)
+        media_obj = src.get("media")
+        if isinstance(media_obj, dict):
+            val = media_obj.get("file_id")
+            if isinstance(val, str) and val and val not in fids:
+                fids.append(val)
+        elif isinstance(media_obj, list):
+            for item in media_obj:
+                if isinstance(item, dict):
+                    val = item.get("file_id") or item.get("id")
+                    if isinstance(val, str) and val and val not in fids:
+                        fids.append(val)
+        for list_key in ("files", "media_files"):
+            items = src.get(list_key)
+            if isinstance(items, (list, tuple, set)):
+                for item in items:
+                    if isinstance(item, str) and item and item not in fids:
+                        fids.append(item)
+                    elif isinstance(item, dict):
+                        val = item.get("file_id") or item.get("id")
+                        if isinstance(val, str) and val and val not in fids:
+                            fids.append(val)
+    return fids
+
+
+def _extract_plain_post_text(post: Dict[str, Any]) -> str:
+    """Extracts HTML-stripped text/caption from a post dict."""
+    cnt = post.get("content") if isinstance(post.get("content"), dict) else {}
+    for candidate in (
+        post.get("text"),
+        post.get("text_content"),
+        cnt.get("text"),
+        cnt.get("text_content"),
+        post.get("caption"),
+        cnt.get("caption"),
+    ):
+        if isinstance(candidate, str) and candidate.strip():
+            plain = _HTML_TAG_STRIP_RE.sub(" ", candidate)
+            return re.sub(r"\s+", " ", plain).strip()
+    return ""
+
+
+def _extract_valid_vision_tags(post: Dict[str, Any]) -> List[str]:
+    """Returns non-placeholder vision tags attached to a post or hydrated from FileRegistry."""
+    raw_items: List[Any] = []
+    cnt = post.get("content") if isinstance(post.get("content"), dict) else {}
+    for src in (post, cnt):
+        for key in ("tags", "vision_tags", "media_tags"):
+            val = src.get(key)
+            if isinstance(val, (list, tuple, set)):
+                raw_items.extend(val)
+            elif isinstance(val, str) and val.strip():
+                raw_items.append(val)
+    valid: List[str] = []
+    for item in raw_items:
+        if not isinstance(item, str):
+            continue
+        for part in re.split(r"[,;\n\r/]+", item):
+            tok = part.strip().lower()
+            if tok and len(tok) >= 2 and tok not in _JUNK_VISION_TAGS and tok not in valid:
+                valid.append(tok)
+    return valid
+
+
+def _has_valid_description(post: Dict[str, Any]) -> bool:
+    cnt = post.get("content") if isinstance(post.get("content"), dict) else {}
+    desc = post.get("description") or cnt.get("description")
+    if not isinstance(desc, str):
+        return False
+    clean = re.sub(r"\s+", " ", desc).strip().lower()
+    return len(clean) >= 8 and clean not in _JUNK_VISION_TAGS
+
+
+def _is_noise_or_empty_post(post: Dict[str, Any]) -> bool:
+    """
+    Returns True for:
+      - Media-only posts with empty/noise text AND zero valid vision tags/description.
+      - Pure 1-word / punctuation / filler noise posts ('да', 'нет', 'I', 'я', '+', 'ага').
+    """
+    cnt = post.get("content") if isinstance(post.get("content"), dict) else {}
+    plain_text = _extract_plain_post_text(post)
+    post_type = str(post.get("type") or cnt.get("type") or "text").strip().lower()
+    has_media = post_type in _MEDIA_CONTENT_TYPES or bool(_extract_post_file_ids(post))
+
+    normalized = re.sub(r"[\W_]+", " ", plain_text, flags=re.UNICODE).strip().lower()
+    words = normalized.split() if normalized else []
+    is_text_meaningful = bool(
+        normalized
+        and len(normalized) > 2
+        and not (len(words) == 1 and words[0] in _NOISE_FILLER_WORDS)
+        and any(ch.isalpha() for ch in normalized)
+    )
+
+    if has_media:
+        if is_text_meaningful:
+            return False
+        if _extract_valid_vision_tags(post) or _has_valid_description(post):
+            return False
+        return True
+
+    return not is_text_meaningful
+
+
+def _extract_reply_to_num(post: Dict[str, Any]) -> Optional[int]:
+    cnt = post.get("content") if isinstance(post.get("content"), dict) else {}
+    for candidate in (
+        post.get("reply_to_post_num"),
+        post.get("reply_to_post"),
+        cnt.get("reply_to_post"),
+        cnt.get("reply_to"),
+    ):
+        if isinstance(candidate, bool) or candidate is None:
+            continue
+        try:
+            num = int(candidate)
+            if num > 0:
+                return num
+        except (ValueError, TypeError):
+            continue
+    return None
+
+
 class MimicryBatchProcessor:
     """
     Orchestrates batch reaction mimicry:
@@ -880,33 +1094,40 @@ class MimicryBatchProcessor:
                 db = db_conn_for_filters
                 if board_id:
                     query = (
-                        "SELECT post_num, board_id, author_id, content, timestamp "
+                        "SELECT post_num, board_id, author_id, content, timestamp, reply_to_post_num "
                         "FROM Posts WHERE board_id = ? AND IFNULL(is_shadow, 0) = 0 ORDER BY post_num DESC LIMIT ?"
                     )
                     params: Tuple[Any, ...] = (board_id, limit * 2)
                 else:
                     placeholders = ",".join("?" for _ in excluded_boards)
                     query = (
-                        f"SELECT post_num, board_id, author_id, content, timestamp "
+                        f"SELECT post_num, board_id, author_id, content, timestamp, reply_to_post_num "
                         f"FROM Posts WHERE board_id NOT IN ({placeholders}) AND IFNULL(is_shadow, 0) = 0 ORDER BY post_num DESC LIMIT ?"
                     )
                     params = tuple(sorted(excluded_boards)) + (limit * 2,)
-                async with db.execute(query, params) as cur:
-                    rows = await cur.fetchall()
-                    existing_nums = {p.get("post_num") for p in raw_candidates}
-                    for row in rows:
-                        p_num = row[0]
-                        if p_num not in existing_nums:
-                            cnt = json.loads(row[3]) if isinstance(row[3], str) else (row[3] or {})
-                            rx = cnt.get("reactions", {"users": {}})
-                            raw_candidates.append({
-                                "post_num": p_num,
-                                "board_id": row[1] or "b",
-                                "author_id": row[2],
-                                "content": cnt,
-                                "reactions": rx,
-                                "timestamp": row[4]
-                            })
+                try:
+                    async with db.execute(query, params) as cur:
+                        rows = await cur.fetchall()
+                except Exception:
+                    fallback_query = query.replace(", reply_to_post_num", "")
+                    async with db.execute(fallback_query, params) as cur:
+                        rows = await cur.fetchall()
+                existing_nums = {p.get("post_num") for p in raw_candidates}
+                for row in rows:
+                    p_num = row[0]
+                    if p_num not in existing_nums:
+                        cnt = json.loads(row[3]) if isinstance(row[3], str) else (row[3] or {})
+                        rx = cnt.get("reactions", {"users": {}})
+                        reply_to_num = row[5] if len(row) > 5 else None
+                        raw_candidates.append({
+                            "post_num": p_num,
+                            "board_id": row[1] or "b",
+                            "author_id": row[2],
+                            "content": cnt,
+                            "reactions": rx,
+                            "timestamp": row[4],
+                            "reply_to_post_num": reply_to_num,
+                        })
             except Exception as db_err:
                 logger.debug(f"[MimicryBatchProcessor] DB fetch error: {db_err}")
 
@@ -943,6 +1164,31 @@ class MimicryBatchProcessor:
 
         global_banned_users = banned_users_by_board.get("ALL", set())
         global_muted_users = muted_users_by_board.get("ALL", set())
+
+        # Hydrate FileRegistry vision tags & descriptions for media candidates (chunked <=500)
+        file_meta_map: Dict[str, Tuple[str, str]] = {}
+        if db_conn_for_filters is not None:
+            all_fids: List[str] = []
+            seen_fids: Set[str] = set()
+            for post in raw_candidates:
+                for fid in _extract_post_file_ids(post):
+                    if fid not in seen_fids:
+                        seen_fids.add(fid)
+                        all_fids.append(fid)
+            for chunk_start in range(0, len(all_fids), 500):
+                chunk = all_fids[chunk_start:chunk_start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                try:
+                    async with db_conn_for_filters.execute(
+                        f"SELECT file_id, tags, description FROM FileRegistry WHERE file_id IN ({placeholders})",
+                        tuple(chunk),
+                    ) as cur:
+                        for row in await cur.fetchall():
+                            if row[0]:
+                                file_meta_map[row[0]] = (str(row[1] or ""), str(row[2] or ""))
+                except Exception as fr_err:
+                    logger.debug(f"[MimicryBatchProcessor] FileRegistry hydrate error: {fr_err}")
+                    break
 
         # Filter candidates
         eligible: List[Dict[str, Any]] = []
@@ -1012,9 +1258,80 @@ class MimicryBatchProcessor:
             if _is_excluded_ai_or_system_post(post):
                 continue
 
+            # Attach hydrated FileRegistry tags/description before empty-media check
+            if file_meta_map:
+                hydrated_tags: List[str] = list(post.get("vision_tags") or []) if isinstance(post.get("vision_tags"), list) else (
+                    [post["vision_tags"]] if isinstance(post.get("vision_tags"), str) and post["vision_tags"].strip() else []
+                )
+                hydrated_desc = post.get("description") if isinstance(post.get("description"), str) else ""
+                for fid in _extract_post_file_ids(post):
+                    meta = file_meta_map.get(fid)
+                    if not meta:
+                        continue
+                    raw_tags, raw_desc = meta
+                    if raw_tags.strip():
+                        hydrated_tags.append(raw_tags.strip())
+                    if not hydrated_desc and raw_desc.strip():
+                        hydrated_desc = raw_desc.strip()
+                if hydrated_tags:
+                    post["vision_tags"] = hydrated_tags
+                if hydrated_desc and not post.get("description"):
+                    post["description"] = hydrated_desc
+
+            # Skip blind empty-text media with zero valid vision tags & pure 1-word noise
+            if _is_noise_or_empty_post(post):
+                continue
+
             eligible.append(post)
             if len(eligible) >= limit:
                 break
+
+        # Attach compact parent post snippet (1-2 lines) for reply context
+        parent_ids: List[int] = []
+        seen_parents: Set[int] = set()
+        for post in eligible:
+            reply_num = _extract_reply_to_num(post)
+            if reply_num:
+                post["reply_to_post_num"] = reply_num
+                if reply_num not in seen_parents:
+                    seen_parents.add(reply_num)
+                    parent_ids.append(reply_num)
+
+        parent_snippets: Dict[int, str] = {}
+        if parent_ids:
+            missing_parent_ids: List[int] = []
+            async with storage_lock:
+                for p_id in parent_ids:
+                    p_obj = messages_storage.get(p_id)
+                    if isinstance(p_obj, dict):
+                        snip = _extract_plain_post_text(p_obj)
+                        if snip:
+                            parent_snippets[p_id] = snip[:160]
+                        continue
+                    missing_parent_ids.append(p_id)
+            if missing_parent_ids and db_conn_for_filters is not None:
+                for chunk_start in range(0, len(missing_parent_ids), 500):
+                    chunk = missing_parent_ids[chunk_start:chunk_start + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    try:
+                        async with db_conn_for_filters.execute(
+                            f"SELECT post_num, content FROM Posts WHERE post_num IN ({placeholders}) AND IFNULL(is_shadow, 0) = 0",
+                            tuple(chunk),
+                        ) as cur:
+                            for row in await cur.fetchall():
+                                p_num_val = row[0]
+                                p_cnt = json.loads(row[1]) if isinstance(row[1], str) else (row[1] or {})
+                                snip = _extract_plain_post_text({"content": p_cnt})
+                                if snip:
+                                    parent_snippets[p_num_val] = snip[:160]
+                    except Exception as parent_err:
+                        logger.debug(f"[MimicryBatchProcessor] Parent snippet fetch error: {parent_err}")
+                        break
+
+            for post in eligible:
+                r_num = post.get("reply_to_post_num")
+                if r_num and r_num in parent_snippets:
+                    post["reply_to_snippet"] = parent_snippets[r_num]
 
         return eligible
 
@@ -1050,25 +1367,32 @@ class MimicryBatchProcessor:
             await queue.load_state()
         queue.start(bot_instance=bot_instance)
 
+        # Refresh active mood (fixes stale last_mood_update when worker runs continuously)
+        active_mood = await asyncio.to_thread(get_current_mood)
+
         # Batch evaluation
         if use_llm:
-            batch_results = await evaluate_batch_llm(posts)
+            batch_results = await evaluate_batch_llm(posts, current_mood=active_mood)
         else:
             batch_results = {}
             for p in posts:
                 p_num = p.get("post_num") or p.get("num")
                 if p_num:
-                    _, reactions = evaluate_post_heuristics(p)
+                    _, reactions = evaluate_post_heuristics(p, current_mood=active_mood)
                     cleaned = filter_allowed_mimicry_emojis(reactions, max_count=1)
                     if cleaned:
                         batch_results[p_num] = cleaned
 
-        # Enforce strict 5-10 reactions ceiling on batches >= 20 posts
+        # Enforce conservative day (2-5) / MSK night (0-2) cap on batches >= 20 posts
         if batch_results and len(posts) >= 20:
-            cap = random.randint(5, 10)
-            if len(batch_results) > cap:
-                selected_keys = set(random.sample(list(batch_results.keys()), cap))
-                batch_results = {k: v for k, v in batch_results.items() if k in selected_keys}
+            max_allowed = 2 if is_msk_low_activity_hours() else 5
+            if len(batch_results) > max_allowed:
+                cap = compute_batch_reaction_cap(len(posts))
+                if cap == 0:
+                    batch_results = {}
+                elif len(batch_results) > cap:
+                    selected_keys = set(random.sample(list(batch_results.keys()), cap))
+                    batch_results = {k: v for k, v in batch_results.items() if k in selected_keys}
 
         # Map boards for candidates
         board_map: Dict[int, str] = {}
@@ -1197,13 +1521,17 @@ async def reaction_mimicry_worker_loop(
                 should_run_batch = len(candidates) >= batch_size
 
                 if should_run_batch:
-                    logger.info(f"⚡ [reaction_mimicry] Triggering batch for {len(candidates)} posts...")
+                    is_night = is_msk_low_activity_hours()
+                    logger.info(
+                        f"⚡ [reaction_mimicry] Triggering batch for {len(candidates)} posts "
+                        f"(night_mode={is_night})..."
+                    )
                     await MimicryBatchProcessor.process_batch(
                         candidate_posts=candidates,
                         bot_instance=bot_instance,
-                        min_pause=30.0,
-                        max_pause=180.0,
-                        initial_delay=random.uniform(5.0, 20.0)
+                        min_pause=45.0 if is_night else 30.0,
+                        max_pause=300.0 if is_night else 180.0,
+                        initial_delay=random.uniform(10.0, 45.0) if is_night else random.uniform(5.0, 20.0)
                     )
 
             except asyncio.CancelledError:

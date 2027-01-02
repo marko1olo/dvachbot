@@ -1637,7 +1637,8 @@ WORK_VACANCIES: Dict[str, Dict[str, Any]] = {
         "required_shifts": 1000,
         "cooldown_sec": 79200,
         "penalty": 10000,
-        "reward_range": (25000, 52000),
+        # Aligned with MAX_SHIFT_REWARD_CAP = 45,000 ₪ so displayed max never lies to players.
+        "reward_range": (25000, MAX_SHIFT_REWARD_CAP),
         "risk_pct": 0.45,
         "item_drop": "partyvan",
         "item_drop_chance": 0.08,
@@ -1696,7 +1697,8 @@ WORK_VACANCIES: Dict[str, Dict[str, Any]] = {
         "required_shifts": 1337,
         "cooldown_sec": 86400,
         "penalty": 15000,
-        "reward_range": (40000, 88888),
+        # Aligned with MAX_SHIFT_REWARD_CAP = 45,000 ₪ so displayed max never lies to players.
+        "reward_range": (35000, MAX_SHIFT_REWARD_CAP),
         "risk_pct": 0.48,
         "item_drop": "gold_safe",
         "item_drop_chance": 0.12,

@@ -4,11 +4,11 @@ reaction_mimicry_engine.py — Reaction Mimicry Core Engine & Persona Logic
 
 Implements an automated, human-like reaction system mimicking genuine 2ch/Telegram users.
 Personas:
-  1. horny_weeb  — Anime, waifus, hentai, ecchi, 1girl, 2D art -> ['❤️', '🔥'], ['😍'], ['❤‍🔥'], ['🥰']
-  2. toxic_oldfag — Normie whining, cringe, gay/fag themes, spam, disgust -> ['💩'], ['🤮'], ['🖕'], ['🤢']
-  3. clown_troll — Mockery, clown takes, epic fails, absurdity, shitposts -> ['🤡'], ['😂'], ['🤣']
-  4. based_chad  — Baza, chad moves, good memes, greentexts, win/respect -> ['👍'], ['👌'], ['💯']
-  5. deep_sych   — Night doomer, sadness, existential despair, philosophy -> ['🤔'], ['🧐'], ['🤯'], ['😢']
+  1. horny_weeb  — Anime, waifus, hentai, ecchi, 1girl, 2D art -> ['❤'], ['🔥']
+  2. toxic_oldfag — Normie whining, cringe, gay/fag themes, spam, disgust -> ['💩'], ['🤮'], ['👎']
+  3. clown_troll — Mockery, clown takes, epic fails, absurdity, shitposts -> ['🤡'], ['🤣'], ['😁']
+  4. based_chad  — Baza, chad moves, good memes, greentexts, win/respect -> ['👍'], ['🔥'], ['😁']
+  5. deep_sych   — Night doomer, sadness, existential despair, philosophy -> ['😢'], ['❤']
 
 Features:
   - Dynamic Mood Cycle: 'chill', 'toxic', 'horny', 'troll', 'based' shifting with diurnal rhythm or time.
@@ -18,7 +18,7 @@ Features:
 """
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import logging
@@ -48,11 +48,9 @@ PERSONAS: Dict[str, Dict[str, Any]] = {
         "name": "Horny Weeb",
         "desc": "Любитель аниме, вайфу, красивых тянок и хентая. Ставит сердечки и огоньки.",
         "reaction_options": [
-            ["❤️"],
+            ["❤"],
+            ["❤"],
             ["🔥"],
-            ["😍"],
-            ["❤‍🔥"],
-            ["🥰"],
         ],
         "tags": {
             "anime", "hentai", "1girl", "2girls", "ecchi", "breasts", "cosplay", "nsfw",
@@ -75,8 +73,7 @@ PERSONAS: Dict[str, Dict[str, Any]] = {
         "reaction_options": [
             ["💩"],
             ["🤮"],
-            ["🖕"],
-            ["🤢"],
+            ["👎"],
         ],
         "tags": {
             "cringe", "gross", "ugly", "spam", "shitpost", "normie", "fail", "whining",
@@ -96,8 +93,8 @@ PERSONAS: Dict[str, Dict[str, Any]] = {
         "desc": "Угарает над эпичными фейлами, нелепыми тейками, абсурдом и шизой.",
         "reaction_options": [
             ["🤡"],
-            ["😂"],
             ["🤣"],
+            ["😁"],
         ],
         "tags": {
             "meme", "funny", "humor", "joke", "clown", "fail", "comedy"
@@ -115,8 +112,8 @@ PERSONAS: Dict[str, Dict[str, Any]] = {
         "desc": "Базированный гигачад, одобряет факты, победы, крутые пасты и годный контент.",
         "reaction_options": [
             ["👍"],
-            ["👌"],
-            ["💯"],
+            ["🔥"],
+            ["😁"],
         ],
         "tags": {
             "based", "chad", "gigachad", "fitness", "win", "cool", "sigma", "greentext"
@@ -134,10 +131,9 @@ PERSONAS: Dict[str, Dict[str, Any]] = {
         "name": "Deep Sych",
         "desc": "Ночной сыч и думмер, размышляет о бытии, пустоте, экзистенциальной тоске.",
         "reaction_options": [
-            ["🤔"],
-            ["🧐"],
-            ["🤯"],
             ["😢"],
+            ["😢"],
+            ["❤"],
         ],
         "tags": {
             "night", "dark", "sad", "alone", "philosophy", "doomer", "lonely"
@@ -156,22 +152,51 @@ PERSONAS: Dict[str, Dict[str, Any]] = {
 
 VALID_MOODS = ["chill", "toxic", "horny", "troll", "based"]
 
-# Strict allowlist matching canonical bot persona palette & Telegram valid reaction emojis
+# Strict allowlist aligned with live /b/ human reaction glyphs (no AI giveaway emojis)
 ALLOWED_MIMICRY_EMOJIS: frozenset[str] = frozenset({
-    # horny_weeb
-    "❤️", "❤", "🔥", "😍", "🥰", "❤‍🔥",
-    # toxic_oldfag
-    "💩", "🤮", "🖕", "🤢",
-    # clown_troll
-    "🤡", "😂", "🤣",
-    # based_chad
-    "👍", "👌", "💯", "👏",
-    # deep_sych
-    "🤔", "🧐", "🤯", "😢",
+    "❤", "🤣", "🤡", "👍", "🤮", "💩", "🔥", "👎", "😁", "😢",
 })
 _EMOJI_NORMALIZE_MAP: Dict[str, str] = {
-    "❤️‍🔥": "❤‍🔥",
+    "❤️": "❤",
+    "♥️": "❤",
+    "😂": "🤣",
 }
+MSK_TZ = timezone(timedelta(hours=3))
+MOOD_LABELS_RU: Dict[str, str] = {
+    "chill": "ночной спокойный, чуть меланхоличный",
+    "toxic": "раздражённый и желчный, без сюсюканья",
+    "horny": "вечерний игривый, с акцентом на арты и тянок",
+    "troll": "ехидный и стёбный, ловит иронию и абсурд",
+    "based": "деловой и одобрительный к годным мыслям",
+}
+
+
+def is_msk_low_activity_hours(now_dt: Optional[datetime] = None) -> bool:
+    """Returns True during 02:00-08:59 MSK when organic board activity is minimal."""
+    dt = now_dt or datetime.now(timezone.utc)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    msk_hour = dt.astimezone(MSK_TZ).hour
+    return 2 <= msk_hour < 9
+
+
+def compute_batch_reaction_cap(batch_len: int, now_dt: Optional[datetime] = None) -> int:
+    """
+    Computes target maximum reactions for a batch:
+      - Full batch (>=20 posts): 2..5 by day, sharply slashed to 0..2 during 02:00-09:00 MSK.
+      - Medium batch (4..19 posts): scaled conservatively.
+      - Tiny batch (<=3 posts): up to batch_len.
+    """
+    if batch_len <= 0:
+        return 0
+    if batch_len <= 3:
+        return batch_len
+    night = is_msk_low_activity_hours(now_dt)
+    if batch_len >= 20:
+        return random.randint(0, 2) if night else random.randint(2, 5)
+    ratio = 0.06 if night else 0.14
+    max_cap = 2 if night else 5
+    return max(1, min(batch_len, max_cap, int(round(batch_len * ratio))))
 
 
 def normalize_mimicry_emoji(raw: Any) -> Optional[str]:
@@ -325,7 +350,11 @@ def get_current_mood(state: Optional[Dict[str, Any]] = None) -> str:
         state = _ACTIVE_STATE or load_mimicry_state()
 
     now = time.time()
-    last_update = state.get("last_mood_update", 0.0)
+    raw_last_update = state.get("last_mood_update", 0.0)
+    try:
+        last_update = float(raw_last_update) if raw_last_update else 0.0
+    except (ValueError, TypeError):
+        last_update = 0.0
     current_mood = state.get("current_mood", "chill")
 
     # Shift mood periodically if 3+ hours have passed
@@ -621,11 +650,11 @@ def _build_llm_classification_prompt(text: str, tags: List[str], board_id: str) 
     return (
         "You are an anonymous 2ch imageboard reader classifying posts to select emotional reactions.\n"
         "Choose EXACTLY ONE persona matching this post:\n"
-        "1. horny_weeb: anime, waifus, hentai, ecchi, cute girls, 2D art -> reactions: ❤️, 🔥, 😍\n"
-        "2. toxic_oldfag: cringe, normie whining, gay/fag themes, spam, disgust -> reactions: 💩, 🤮, 🖕\n"
-        "3. clown_troll: mockery, absurd takes, clown logic, epic fails -> reactions: 🤡, 😂, 🤣\n"
-        "4. based_chad: baza, gigachad moves, good memes, greentext, respect -> reactions: 👍, 👌, 💯\n"
-        "5. deep_sych: night doomer, melancholy, loneliness, existential thoughts -> reactions: 🤔, 🧐, 😢\n\n"
+        "1. horny_weeb: anime, waifus, hentai, ecchi, cute girls, 2D art -> reactions: ❤, 🔥\n"
+        "2. toxic_oldfag: cringe, normie whining, gay/fag themes, spam, disgust -> reactions: 💩, 🤮, 👎\n"
+        "3. clown_troll: mockery, absurd takes, clown logic, epic fails, irony -> reactions: 🤡, 🤣, 😁\n"
+        "4. based_chad: baza, gigachad moves, good memes, greentext, respect -> reactions: 👍, 🔥, 😁\n"
+        "5. deep_sych: night doomer, melancholy, loneliness, existential thoughts -> reactions: 😢, ❤\n\n"
         f"Post Board: /{board_id}/\n"
         f"Image Tags: {tags_str}\n"
         f"Post Text: {clean_text}\n\n"
@@ -769,24 +798,29 @@ async def decide_post_reactions(
 
 COLLECTIVE_ANON_SYSTEM_PROMPT = (
     "Ты — коллективный анон борды (2ch / ТГАЧ). Архетипы:\n"
-    "1. Анимешник (аниме, вайфу, 2D-арт) -> ❤️, 🔥, 😍, 🥰\n"
-    "2. Хейтер/желчный олдфаг (позорище, сопли, нытье, тупость) -> 💩, 🤡, 🤮, 🖕\n"
-    "3. Философ (годные пасты, глубокие мысли, ночная тоска, база) -> 🤔, 🧐, 🤯, 👍, 💯\n"
-    "4. Нормис/нейтрал (удачные мемы, нелепые провалы, абсурд) -> 👍, 👌, 😂, 👏\n\n"
-    "Оцени список постов ниже (текст + описание/теги изображений).\n"
-    "ЖЁСТКОЕ ОГРАНИЧЕНИЕ: из всей пачки (до 50 постов) выбери ТОЛЬКО 5–10 (МАКСИМУМ 10!) самых выразительных, "
-    "смешных, позорных, базированных или цепляющих постов и поставь им ровно 1 эмодзи-реакцию из списка выше.\n"
-    "Обычные и проходные посты (~40+) ОБЯЗАТЕЛЬНО пропусти (не включай в JSON или оставь []).\n"
-    "Оценивай смысл, иронию, желчь и эстетику по контексту как живой анон борды.\n\n"
+    "1. Анимешник (аниме, вайфу, 2D-арт, годнота) -> ❤, 🔥\n"
+    "2. Хейтер/желчный олдфаг (позорище, сопли, нытье, тупость, слабый вброс) -> 💩, 🤮, 👎\n"
+    "3. Философ (годные пасты, глубокие мысли, ночная тоска, база) -> ❤, 👍, 😢\n"
+    "4. Нормис/нейтрал (удачные мемы, нелепые провалы, стёб, абсурд) -> 🤣, 🤡, 😁, 👍\n\n"
+    "Оцени список постов ниже (текст + контекст ответа + описание/теги изображений).\n"
+    "ЖЁСТКОЕ ОГРАНИЧЕНИЕ: из всей пачки (до 50 постов) выбери ТОЛЬКО 2–5 (МАКСИМУМ 5!) самых выразительных, "
+    "смешных, позорных, базированных или цепляющих постов и поставь им ровно 1 эмодзи-реакцию СТРОГО из списка: "
+    "❤, 🤣, 🤡, 👍, 🤮, 💩, 🔥, 👎, 😁, 😢.\n"
+    "Обычные, односложные и проходные посты (~45+) ОБЯЗАТЕЛЬНО пропусти (не включай в JSON).\n"
+    "Читай сарказм, иронию, подколы и строку 'Ответ на #...' — короткая реплика без родительского поста может быть шуткой или подколом.\n"
+    "Не ставь одинаковые реакции подряд и не пытайся отреагировать на медиа без текста и тегов.\n\n"
     "Верни СТРОГО JSON-объект без пояснений и без markdown:\n"
     '{\n  "<post_num>": ["<emoji>"]\n}'
 )
 
 
-def build_collective_anon_batch_prompt(posts: List[Dict[str, Any]]) -> Tuple[str, str]:
+def build_collective_anon_batch_prompt(
+    posts: List[Dict[str, Any]],
+    current_mood: Optional[str] = None,
+) -> Tuple[str, str]:
     """
-    Builds system prompt and structured corpus text for collective anon batch analysis.
-    Extracts text, vision tags, and media descriptions for up to 50 posts.
+    Builds system prompt (with active mood context) and structured corpus text
+    for collective anon batch analysis (including reply context and vision tags).
     """
     formatted_posts = []
     for p in posts:
@@ -808,12 +842,23 @@ def build_collective_anon_batch_prompt(posts: List[Dict[str, Any]]) -> Tuple[str
         if not media_desc:
             media_desc = "медиа нет"
 
+        reply_line = ""
+        reply_to_num = p.get("reply_to_post_num") or p.get("reply_to_post") or cnt.get("reply_to_post")
+        reply_snippet = p.get("reply_to_snippet")
+        if isinstance(reply_snippet, str) and reply_snippet.strip():
+            clean_snip = re.sub(r"\s+", " ", reply_snippet).strip()[:160]
+            prefix = f"Ответ на #{reply_to_num}" if reply_to_num else "Ответ на пост"
+            reply_line = f"\n  {prefix}: {clean_snip}"
+
         formatted_posts.append(
-            f"Пост #{p_num} [/{b_id}/]:\n  Текст: {clean_text}\n  Медиа: {media_desc}"
+            f"Пост #{p_num} [/{b_id}/]:{reply_line}\n  Текст: {clean_text}\n  Медиа: {media_desc}"
         )
 
+    mood_key = current_mood if current_mood in VALID_MOODS else get_current_mood()
+    mood_desc = MOOD_LABELS_RU.get(mood_key, MOOD_LABELS_RU["chill"])
+    sys_prompt = f"{COLLECTIVE_ANON_SYSTEM_PROMPT}\n\nТекущий настрой борды: {mood_desc}."
     corpus_text = "\n\n".join(formatted_posts)
-    return COLLECTIVE_ANON_SYSTEM_PROMPT, corpus_text
+    return sys_prompt, corpus_text
 
 
 def parse_collective_anon_batch_response(raw_resp: str) -> Dict[int, List[str]]:
@@ -880,26 +925,27 @@ def parse_collective_anon_batch_response(raw_resp: str) -> Dict[int, List[str]]:
 
 def infer_persona_from_reactions(emojis: List[str]) -> str:
     """
-    Maps emoji reactions to one of the canonical board personas:
-    - horny_weeb: ❤️, 🔥, 😍, 🥰, ❤‍🔥
-    - toxic_oldfag: 💩, 🤮, 🖕, 🤢
-    - clown_troll: 🤡, 😂, 🤣
-    - deep_sych: 🤔, 🧐, 🤯, 😢
-    - based_chad: 👍, 👌, 💯, 👏
+    Maps normalized /b/ emoji reactions to one of the canonical board personas:
+    - horny_weeb: ❤, 🔥
+    - toxic_oldfag: 💩, 🤮, 👎
+    - clown_troll: 🤡, 🤣, 😁
+    - deep_sych: 😢
+    - based_chad: 👍
     """
     if not emojis:
         return "based_chad"
 
     for em in emojis:
-        if em in ("❤️", "🔥", "😍", "🥰", "❤‍🔥"):
+        norm = _EMOJI_NORMALIZE_MAP.get(em.strip(), em.strip()) if isinstance(em, str) else ""
+        if norm in ("❤", "🔥"):
             return "horny_weeb"
-        if em in ("💩", "🤮", "🖕", "🤢"):
+        if norm in ("💩", "🤮", "👎"):
             return "toxic_oldfag"
-        if em in ("🤡", "😂", "🤣"):
+        if norm in ("🤡", "🤣", "😁"):
             return "clown_troll"
-        if em in ("🤔", "🧐", "🤯", "😢"):
+        if norm == "😢":
             return "deep_sych"
-        if em in ("👍", "👌", "💯", "👏"):
+        if norm == "👍":
             return "based_chad"
 
     return "based_chad"
@@ -907,22 +953,29 @@ def infer_persona_from_reactions(emojis: List[str]) -> str:
 
 async def evaluate_batch_llm(
     posts: List[Dict[str, Any]],
-    timeout_sec: float = 20.0
+    timeout_sec: float = 20.0,
+    current_mood: Optional[str] = None,
+    now_dt: Optional[datetime] = None,
 ) -> Dict[int, List[str]]:
     """
     Evaluates up to 50 posts simultaneously using LLM with collective anon prompt.
-    If LLM times out or fails, falls back gracefully to evaluate_post_heuristics for each post.
+    Logs LLM vs heuristic fallback source explicitly at INFO level.
+    If LLM times out or fails, falls back gracefully to evaluate_post_heuristics.
     Guarantees no unhandled exceptions.
     """
     if not posts:
         return {}
 
-    system_prompt, corpus_text = build_collective_anon_batch_prompt(posts)
+    active_mood = current_mood if current_mood in VALID_MOODS else get_current_mood()
+    system_prompt, corpus_text = build_collective_anon_batch_prompt(posts, current_mood=active_mood)
     valid_post_nums = {
         p.get("post_num") or p.get("num")
         for p in posts
         if (p.get("post_num") or p.get("num"))
     }
+    cap = compute_batch_reaction_cap(len(posts), now_dt=now_dt)
+    t0 = time.monotonic()
+    fallback_reason = "empty_response"
 
     try:
         from summarize import dispatch_llm_completion
@@ -934,46 +987,73 @@ async def evaluate_batch_llm(
             ),
             timeout=timeout_sec
         )
-        parsed = parse_collective_anon_batch_response(raw_output or "")
+        raw_str = raw_output or ""
+        cleaned_raw = _strip_llm_thinking_and_fences(raw_str)
+        decoded_obj = _decode_first_json_dict(cleaned_raw) if cleaned_raw else None
+        parsed = parse_collective_anon_batch_response(raw_str)
         if parsed and valid_post_nums:
             parsed = {k: v for k, v in parsed.items() if k in valid_post_nums}
-        if parsed:
-            if len(posts) >= 20:
-                cap = random.randint(5, 10)
-                if len(parsed) > cap:
-                    selected_keys = set(random.sample(list(parsed.keys()), cap))
+        if isinstance(decoded_obj, dict) and (parsed or len(decoded_obj) == 0):
+            raw_count = len(parsed)
+            max_allowed = (2 if is_msk_low_activity_hours(now_dt) else 5) if len(posts) >= 20 else cap
+            if max_allowed == 0:
+                parsed = {}
+            elif len(parsed) > max_allowed:
+                trim_cap = compute_batch_reaction_cap(len(posts), now_dt=now_dt)
+                if trim_cap == 0:
+                    parsed = {}
+                elif len(parsed) > trim_cap:
+                    selected_keys = set(random.sample(list(parsed.keys()), trim_cap))
                     parsed = {k: v for k, v in parsed.items() if k in selected_keys}
+            logger.info(
+                "🎭 [reaction_mimicry] Batch eval source=llm posts=%d raw_picks=%d final=%d max_allowed=%d mood=%s ms=%.0f",
+                len(posts), raw_count, len(parsed), max_allowed, active_mood, (time.monotonic() - t0) * 1000.0,
+            )
             return parsed
-    except (asyncio.TimeoutError, Exception) as e:
+        fallback_reason = "unparseable_or_filtered"
+    except asyncio.TimeoutError:
+        fallback_reason = f"timeout_{timeout_sec:.1f}s"
+    except Exception as e:
+        fallback_reason = type(e).__name__
         logger.debug(f"evaluate_batch_llm falling back to heuristics: {e}")
 
-    # Fallback to heuristics for candidate posts (strictly 5-10 reactions on full batches)
+    # Fallback to heuristics respecting conservative day/night caps
     fallback_results: Dict[int, List[str]] = {}
+    if cap == 0:
+        logger.info(
+            "🎭 [reaction_mimicry] Batch eval source=heuristic_fallback reason=%s posts=%d final=0 cap=0 mood=%s ms=%.0f",
+            fallback_reason, len(posts), active_mood, (time.monotonic() - t0) * 1000.0,
+        )
+        return fallback_results
+
     if len(posts) <= 3:
         candidates_to_eval = posts
     else:
-        if len(posts) >= 20:
-            sample_target = min(len(posts), random.randint(5, 10))
-        else:
-            sample_target = max(1, min(len(posts), int(round(len(posts) * 0.35))))
         scored_posts = sorted(
             posts,
             key=lambda p: (
-                len(p.get("tags") or []) * 3 + (len(str(p.get("text") or "")) // 50) + random.uniform(0, 2)
+                len(p.get("tags") or []) * 3
+                + len(p.get("vision_tags") or []) * 3
+                + (len(str(p.get("text") or "")) // 50)
+                + random.uniform(0, 2)
             ),
             reverse=True
         )
-        candidates_to_eval = scored_posts[:sample_target]
+        candidates_to_eval = scored_posts[:cap]
 
     for p in candidates_to_eval:
         p_num = p.get("post_num") or p.get("num")
         if not p_num:
             continue
-        _, reactions = evaluate_post_heuristics(p)
+        _, reactions = evaluate_post_heuristics(p, current_mood=active_mood)
         cleaned = filter_allowed_mimicry_emojis(reactions, max_count=1)
         if cleaned:
             fallback_results[p_num] = cleaned
 
+    logger.info(
+        "🎭 [reaction_mimicry] Batch eval source=heuristic_fallback reason=%s posts=%d final=%d cap=%d mood=%s ms=%.0f",
+        fallback_reason, len(posts), len(fallback_results), cap, active_mood, (time.monotonic() - t0) * 1000.0,
+    )
     return fallback_results
 
 
